@@ -2733,7 +2733,7 @@ def _parsed_row(line: bytes) -> dict[str, Any] | None:
 
 
 def _collector_read(stream: BinaryIO, index: CollectorRowIndex) -> tuple[list[dict[str, Any]], Counter[str]]:
-    """Reuse only the positions of survivors of a byte-identical prefix under the same sample rules.
+    """Reuse only the positions and checks of survivors of a byte-identical prefix under the same sample rules.
 
     Hash the very bytes being parsed. A changed or shortened prefix (including a completed partial line)
     discards the tentative result. Always parse the tail, even when a file was replaced between reads.
@@ -2750,13 +2750,17 @@ def _collector_read(stream: BinaryIO, index: CollectorRowIndex) -> tuple[list[di
         found = {}
         for number, line in enumerate(islice(stream, prefix.valid + prefix.malformed)):
             digest.update(line)
-            if number in keep and (row := _parsed_row(line)) is not None:
-                found[number] = row
+            if number in keep:
+                try:
+                    found[number] = _load_line(line)
+                except (ValueError, RecursionError):  # not the line that was checked: the hash differs too
+                    break
         if digest.digest() == prefix.digest and len(found) == len(keep):
             for number in prefix.positions:
-                row = found[number]
-                latest[row["task_id"]] = row
-                positions[row["task_id"]] = number
+                # The same bytes passed _well_formed under the same catalog in the reading that kept them.
+                kept = _sanitised(found[number])
+                latest[kept["task_id"]] = kept
+                positions[kept["task_id"]] = number
             valid, malformed = prefix.valid, prefix.malformed
         else:
             stream.seek(0)

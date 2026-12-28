@@ -13,7 +13,7 @@
 # collection and execution with the candidate wheel.
 #
 # Pinned 2026-12-27 by release cut v0.1.170 (verified merged adoption commit for learn-ukrainian/learn-ukrainian.github.io#14914; uv.lock verified).
-commit 4cc4a90dcf700062219f78b2ffa0bfd43370028a
+commit 3d08b2dd54b2c6b8e0f2f96f164e9723a0e88b59
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py

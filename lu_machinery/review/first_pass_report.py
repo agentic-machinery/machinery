@@ -281,6 +281,7 @@ def delivered_findings(inputs: FirstPassInputs, merged: Mapping[tuple[str, int],
                 by_pr[pr].append((at, pub))
 
     counts: Counter[str] = Counter()
+    identify = msr._identity_per_read()
     for pr in merged:
         ordered = sorted(
             by_pr[pr],
@@ -291,7 +292,7 @@ def delivered_findings(inputs: FirstPassInputs, merged: Mapping[tuple[str, int],
         missing = missing_later = not ordered
         later = 0
         for at, pub in ordered:
-            task, identity, number, head, verdict = msr.publication_key(pub)
+            task, identity, number, head, verdict = msr.publication_key(pub, identity=identify)
             if (task, head) in seen or (verdict == "APPROVED" and task in seen_approved):
                 continue
             seen.add((task, head))
@@ -540,8 +541,9 @@ def build_first_pass_report(
     seen_blocking: set[tuple[str, int | str, int, str, str]] = set()
     finding_counts: dict[str, Counter[str]] = defaultdict(Counter)
     pair_findings: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+    identify = msr._identity_per_read()
     for published_at, entry in blocked_pubs_in_window:
-        key = msr.publication_key(entry)
+        key = msr.publication_key(entry, identity=identify)
         if key in seen_blocking:
             continue
         seen_blocking.add(key)

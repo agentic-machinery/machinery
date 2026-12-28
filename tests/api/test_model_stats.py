@@ -7380,13 +7380,36 @@ def test_collector_rechecks_superseded_rows_when_ledger_prefix_changes(tmp_path)
     ledger = rows.rows_path(state)
     ledger.parent.mkdir()
     index = rows.CollectorRowIndex()
-    for data in (first + latest, other + latest, other, other + latest[:-3], other + latest, b"", first):
+    for data in (first + latest, other + latest, other, other + latest[:-3], other + latest, b"[]\n" + latest, b"{\n",
+                 b"", first):
         ledger.write_bytes(data)
         expected = rows.read_rows(state)
         with index.use():
             actual = rows.read_rows(state)
         assert actual[0] == expected[0]
         assert dict(actual[1]) == dict(expected[1])
+
+
+def test_collector_checks_a_stored_row_once_while_its_bytes_and_the_catalog_stay_the_same(tmp_path, monkeypatch):
+    """Catch every stored row being checked again in each round, or an added row being taken over unchecked."""
+    state, tasks = _state(tmp_path)
+    row = rows.summary_row(tasks / "one.json", _record(tasks, "one"))
+    assert row
+    rows.append_row(state, row)
+    checked = []
+    check = rows._well_formed
+    monkeypatch.setattr(rows, "_well_formed", lambda value: checked.append(value["task_id"]) or check(value))
+    index = rows.CollectorRowIndex()
+    with index.use():
+        first = rows.read_rows(state)
+        assert rows.read_rows(state) == first
+        assert checked == ["one"]
+        with rows.rows_path(state).open("ab") as ledger:
+            ledger.write(rows._line({**row, "task_id": "two"}) + rows._line({**row, "task_id": "bad", "tokens": None}))
+        found, counts = rows.read_rows(state)
+    assert checked == ["one", "two", "bad"]
+    assert [value["task_id"] for value in found] == ["one", "two"]
+    assert counts["malformed_lines"] == 1
 
 
 def test_collector_reconsiders_rejected_samples_when_visibility_changes(tmp_path, monkeypatch):

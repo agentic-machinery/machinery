@@ -276,30 +276,9 @@ verify_codex_pending_rollover() {
 bootstrap_codex_checkout() {
   local canonical_root="$1"
   local worktree_root="$2"
-  local deploy_failure_policy="${3:-fail}"
-  # The deploy code is this library's own tree; the checkout is only the deploy target.
-  local deploy_helper="$PROJECT_CODE_ROOT/$PROJECT_PACKAGE/lib/deploy_extensions.sh"
-
+  # Launcher core verifies extensions once for every provider.
   ensure_codex_venv_link "$canonical_root" "$worktree_root" || return 1
-  ensure_thread_rollover_link "$canonical_root" "$worktree_root" || return 1
-
-  if [ ! -f "$deploy_helper" ]; then
-    printf 'Error: Codex deploy helper not found at %s.\n' "$deploy_helper" >&2
-    return 1
-  fi
-  # shellcheck disable=SC1090
-  source "$deploy_helper"
-  local deploy_exit=0
-  deploy_agent_extensions "$worktree_root" agents:deploy || deploy_exit=$?
-  if [ "$deploy_exit" -eq 0 ]; then
-    return 0
-  fi
-
-  if [ "$deploy_failure_policy" = "continue" ]; then
-    echo "Continuing launch despite deploy failure (see banner above)."
-    return 0
-  fi
-  return "$deploy_exit"
+  ensure_thread_rollover_link "$canonical_root" "$worktree_root"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
@@ -307,5 +286,14 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     echo "Usage: bash $THREAD_ROLLOVER_PACKAGE/lib/thread_rollover_link.sh <canonical-repo-root> <checkout-root>" >&2
     exit 2
   fi
-  bootstrap_codex_checkout "$1" "$2"
+  bootstrap_codex_checkout "$1" "$2" || exit 1
+  # Standalone bootstrap has no shared launcher gate.
+  # shellcheck disable=SC1090
+  source "$PROJECT_CODE_ROOT/$PROJECT_PACKAGE/lib/deploy_extensions.sh" || exit 1
+  if linked_agent_checkout "$2"; then
+    deploy_agent_extensions "$2" agents:deploy
+  else
+    interpreter="$(project_interpreter_resolve "$1")" || exit 1
+    verify_agent_extensions "$2" "$interpreter"
+  fi
 fi

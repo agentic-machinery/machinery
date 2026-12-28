@@ -6,78 +6,34 @@ verbatim from its adapted wheel fixture for the three driver-scope imports.
 
 from __future__ import annotations
 
-
 import fcntl
-
-
 import os
-
-
 import re
-
-
 import selectors
-
-
 import shlex
-
-
-
-
 import signal
-
-
 import struct
-
-
 import subprocess
-
-
 import sys
-
-
 import termios
-
-
 import time
-
-
 from collections.abc import Callable
-
-
 from contextlib import suppress
-
-
 from pathlib import Path
-
 
 import pytest
 
-
-
-
 from tests.helpers import machinery_package
-
-
 from tests.helpers.product_tree import configured_roots as configured_roots
-
-
 from tests.launcher_sandbox import (
     copy_launcher_sources,
     copy_slot_registry,
     launcher_environment,
 )
-
-
 from tests.lib.test_launcher_driver_scope import default_hup as default_hup
-
-
 from tests.lib.test_launcher_driver_scope import (
     scope_sandbox,
 )
-
-
-
 
 MACHINERY = machinery_package()
 
@@ -296,7 +252,7 @@ def _checkout(tmp_path: Path) -> tuple[Path, dict[str, str]]:
         + 'rules_core_load() { lu_test_event rules; LC_RULES_CORE=""; LC_RULES_SEAT=core; LC_RULES_CORE_BYTES=0; }\n'
         + "rules_core_prefix() { printf '%s' \"$1\"; }\n",
     )
-    _write(root / MACHINERY / "lib/deploy_extensions.sh", _EVENT + "deploy_agent_extensions() { lu_test_event deploy; }\n")
+    _write(root / MACHINERY / "lib/deploy_extensions.sh", _EVENT + "verify_agent_extensions() { lu_test_event verify; }\n")
     _write(root / MACHINERY / "lib/claude_weekly_used.py", "print('0')\n")
     # The interpreter intercepts the rollover import by path; the slot registry
     # may import the real module, so keep it when present.

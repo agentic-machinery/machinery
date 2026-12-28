@@ -31,6 +31,14 @@ exit status zero. Compare the reported stream, harness, slot and proposed
 arguments with the authorized move. A dry run previews the route without
 claiming a lease. Check health and authorization separately.
 
+On a primary checkout, the real launcher verifies the installed agent
+extensions before it starts a provider. The dry run only previews this
+check. If verification fails, keep the successor stopped. Reconcile any
+missing or changed files with the release owner. The owner can then run
+the deployment command printed by the launcher. On a locked checkout
+the command restores the lock even if deployment fails. Retry the launch
+after a successful repair.
+
 ## 4. Type the real launcher into the existing shell pane
 
 Run the same command without the dry-run prefix, in the foreground. Keep the

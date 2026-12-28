@@ -1,13 +1,8 @@
 #!/bin/bash
 # deploy_extensions.sh — fail-honest agent-extensions deploy for launchers.
 #
-# Both launchers (start-claude.sh, start-codex.sh) deploy
-# agents_extensions/shared → .claude/.codex/.agents/... at startup. The old
-# inline blocks ran `npm run <script> --silent 2>/dev/null || true` and then
-# unconditionally printed a success line — so a failing deploy (orphan-path
-# guard trip, prompt-lint violation, rsync error) launched the session
-# against a silently STALE deploy target with zero signal. Same fail-silent
-# bug class as the codexbar budget-guard blindness (#4823).
+# Primary launches check the installed outputs. Linked worktrees still
+# need their own initial deployment because those outputs are ignored.
 #
 # This helper runs the deploy with output captured, prints one line on
 # success, and on failure prints a loud banner plus the tail of the real
@@ -128,6 +123,27 @@ deploy_agent_report() {
     fi
     rm -f "$log_file"
     return "$exit_code"
+}
+
+# Only a checkout proven distinct from its primary can deploy at startup.
+linked_agent_checkout() {
+    local primary
+    [ -f "$1/.git" ] && primary="$(project_primary_root_resolve "$1")" && ! [ "$primary" -ef "$1" ]
+}
+
+verify_agent_extensions() {
+    local -a repair=("$2" -I -m "$PROJECT_PACKAGE.agent_deploy" --project-root "$1")
+    if ! project_python_run "$2" -m "$PROJECT_PACKAGE.agent_deploy" --project-root "$1" --check; then
+        if [ ! -w "$1" ]; then
+            repair=("$2" -I -m "$PROJECT_PACKAGE.hygiene.checkout_lock" run "$1" -- "${repair[@]}")
+        fi
+        {
+            printf 'After reconciling the reported changes, the release owner can deploy with\n'
+            printf ' %q' "${repair[@]}"
+            printf '\n'
+        } >&2
+        return 1
+    fi
 }
 
 # verify_agent_workspace <workspace> <python>

@@ -1631,6 +1631,30 @@ def test_private_github_url_cannot_leak_through_fallback_alias_or_standing_check
     assert "org/internal" not in tracker.format_owner_orders_digest(report)["fleet_body"]
 
 
+def test_order_listing_reads_the_registry_once_and_still_withholds_every_private_order(monkeypatch):
+    """Defect class: one registry file read for each order, so the listing grows slower with every order."""
+    reads = []
+    monkeypatch.setattr(
+        tracker, "_fleet_repo_maps", lambda: reads.append(1) or ({"ops", "public"}, {"org/internal": "ops", "org/open": "public"}),
+    )
+    monkeypatch.setattr(tracker, "_public_repo_keys", lambda: {"public"})
+    now = datetime(2026, 12, 25, tzinfo=UTC)
+    conn = _OrderFakeConn(now=now)
+    for number, slug in enumerate(("org/internal", "org/open", "org/internal"), start=1):
+        ident = f"C-{number:04d}"
+        conn.items[ident] = {
+            "id": ident, "alias": None, "lane": "test", "kind": "operator_order", "parent_id": None,
+            "statement": f"Ship part {number} of https://github.com/{slug}/pull/{number}", "source_ref": None,
+            "owner": "tester", "target_utc": None, "done_when": "Merged", "status": "open",
+            "created_utc": now - timedelta(days=5), "updated_utc": now,
+        }
+    report = tracker.owner_orders_list(conn, include_all=True, scan_owner_messages=False)
+    assert {item["id"]: item["summary_withheld"] for item in report["items"]} == {
+        "C-0001": True, "C-0002": False, "C-0003": True,
+    }
+    assert len(reads) == 1
+
+
 @pytest.mark.parametrize("kind", ["operator_order", "standing_order"])
 def test_nonlead_order_covers_one_message_but_unattributed_goal_does_not(tmp_path, kind):
     now = datetime(2026, 12, 25, tzinfo=UTC)
