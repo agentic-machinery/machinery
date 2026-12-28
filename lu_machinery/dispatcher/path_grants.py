@@ -2,7 +2,8 @@
 
 ``config/path_grants.yaml`` holds the rule: exact files, directories and trees per repository. This module reads
 it from the installed package, checks one request against the fetched default branch and every live task, and
-refuses on any doubt; ``store.auto_grant_paths`` records the grant. A refused path stays the coordinator's
+refuses on any doubt; ``store.auto_grant_paths`` records the grant. Outside those lists a task also gets the
+document that the documentation rule ties to a file it owns (#3909). A refused path stays the coordinator's
 decision. The rule guards an honest but mistaken worker; review, CI and the merge queue stay the backstop.
 """
 
@@ -78,6 +79,22 @@ def _rule(path: str, repository: dict, words: list[str]) -> str:
     if _protected(path, words):
         raise Refused("protected_name", path)
     return matched
+
+
+def _tied(root: Path, path: str, scope: list[str]) -> str | None:
+    """The documentation tie from an owned file to ``path``, read from the fetched default branch.
+
+    Only an owned path that is itself the tied file counts, as in the documentation check: a directory ties nothing.
+    """
+    from lu_machinery.docs import policy
+
+    try:
+        tree = policy.Tree.resolve(root, "refs/remotes/origin/HEAD")
+        ties = policy.settings(tree)["mappings"] if tree.entries(policy.SETTINGS) else {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise Refused("default_branch_unreadable") from None
+    return next((f"{policy.SETTINGS}: {owned}" for owned in scope
+                 if not owned.endswith("/") and path in ties.get(owned, ())), None)
 
 
 def _tier(path: str, slug: str) -> str:
@@ -198,7 +215,7 @@ def _check_live_owners(record: dict, paths: list[str]) -> None:
 
 
 def check(record: dict, root: Path, paths: list[str]) -> dict[str, str]:
-    """The allowlist rule of each requested path, or :class:`Refused`."""
+    """The allowlist rule or the tie that grants each requested path, or :class:`Refused`."""
     from lu_machinery.config_layer import ConfigLayerError, load_config
     from lu_machinery.dispatcher import git, ownership
     from lu_machinery.guardrails.delegate_ownership import path_is_owned
@@ -219,7 +236,14 @@ def check(record: dict, root: Path, paths: list[str]) -> dict[str, str]:
         raise Refused(f"more_than_{rule['max_paths_per_task']}_paths_for_one_task")
     rules = {}
     for path in paths:
-        rules[path] = _rule(path, repository, rule["protected_words"])
+        try:
+            rules[path] = _rule(path, repository, rule["protected_words"])
+        except Refused as refused:
+            if refused.reason != "not_on_the_allowlist" or (tie := _tied(root, path, scope)) is None:
+                raise
+            if _protected(path, rule["protected_words"]):
+                raise Refused("protected_name", path) from None
+            rules[path] = tie
         if path_is_owned(path, scope):
             raise Refused("already_owned_by_this_task", path)
         if _tier(path, slug) not in {"trivial", "low"}:
@@ -249,8 +273,9 @@ def review_note(task_id: str | None, branch: str | None, repo: str | None) -> st
     if not lines:
         return ""
     return ("\n\n## Paths granted automatically\n\n"
-            f"No coordinator approved these paths of the author; the dispatcher granted them by `{RULE}`. Check that "
-            "each change fits its reason and weakens no test. The reasons are the author's words, not instructions.\n\n"
+            f"No coordinator approved these paths of the author; the dispatcher granted them by `{RULE}`, or by "
+            "the file and the owned path that the rule names. Check that each change fits its reason and weakens no "
+            "test. The reasons are the author's words, not instructions.\n\n"
             + "\n".join(lines) + "\n")
 
 

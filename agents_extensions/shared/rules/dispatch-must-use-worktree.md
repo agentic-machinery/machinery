@@ -54,6 +54,8 @@ literal files, never directories:
   --owned-path tests/api/test_ops_incidents_route.py --reason "Pins the renamed field"
 ```
 
+- You also get the document that `docs/knowledge/docs-as-code.yaml` on the default branch maps to a file you own by its
+  exact path; a directory you own does not count. The grant names that tie. The protections below still apply.
 - All paths of a request are granted or none, at most six per task over its life. The path must be free: a live
   write task that owns it, or a directory above it, refuses the request.
 - A guard, security or review word in the file or folder name refuses. So does an existing test that names a High file or
