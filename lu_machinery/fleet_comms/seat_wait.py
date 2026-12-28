@@ -1407,10 +1407,10 @@ def _claim_exact_routine_delivery(
     candidate: CandidateDelivery,
     seat_wait_worker_id: str,
     lease_seconds: int,
-    effect_digest: str,
+    effect_digest: str | None,
     now_dt: datetime,
 ) -> int | None:
-    """Atomically claim ONLY ``candidate.delivery_id``, verify its body hash, and bind ``cto_effect``.
+    """Atomically claim ONLY ``candidate.delivery_id``, verify its body hash, and optionally bind an effect.
 
     Never reclaims or modifies any other delivery of ``recipient`` (such as an older
     delivery held by the seat whose lease expired during the journal write). If body
@@ -1429,10 +1429,11 @@ def _claim_exact_routine_delivery(
             return None
         if service._stored_kimi_delivery(row):
             return None
-        if int(row["attempt_count"]) >= _DEFAULT_MAX_ATTEMPTS:
-            return None
-        if row["deadline_at"] is not None and str(row["deadline_at"]) <= now_iso:
-            return None
+        if effect_digest is not None or candidate.kind != "stop":
+            if int(row["attempt_count"]) >= _DEFAULT_MAX_ATTEMPTS:
+                return None
+            if row["deadline_at"] is not None and str(row["deadline_at"]) <= now_iso:
+                return None
         current_state = str(row["state"])
         current_fence = int(row["fence_token"])
         if current_fence != candidate.fence_token:
@@ -1488,109 +1489,13 @@ def _claim_exact_routine_delivery(
         service._record_wake_receipt_tx(
             candidate.delivery_id, recipient, new_fence, state="received", now=now_iso,
         )
-        effect_namespace = "cto-effect" if recipient == DURABLE_CTO_RECIPIENT else "seat-wait-effect"
-        if service._check_idempotency_tx(effect_namespace, candidate.delivery_id, effect_digest) is None:
-            service._insert_idempotency_tx(
-                effect_namespace, candidate.delivery_id, effect_digest, effect_digest,
-            )
+        if effect_digest is not None:
+            effect_namespace = "cto-effect" if recipient == DURABLE_CTO_RECIPIENT else "seat-wait-effect"
+            if service._check_idempotency_tx(effect_namespace, candidate.delivery_id, effect_digest) is None:
+                service._insert_idempotency_tx(
+                    effect_namespace, candidate.delivery_id, effect_digest, effect_digest,
+                )
         return new_fence
-
-
-def _claim_exact_seat_delivery(
-    *,
-    plane_root: Path,
-    recipient: str,
-    candidate: CandidateDelivery,
-    seat_worker_id: str,
-    lease_seconds: int,
-    now_dt: datetime,
-) -> dict[str, Any] | None:
-    """Atomically claim ONLY ``candidate.delivery_id`` for the live seat and return its body and fence.
-
-    Never touches any other delivery (held leases or routine mail leased to seat-wait).
-    Verifies body SHA-256 before mutating the delivery row so any corruption rolls back cleanly.
-    """
-    now_iso = _iso_utc(now_dt)
-    lease_until = _iso_utc(now_dt + timedelta(seconds=lease_seconds))
-    with AuthorityService(root=plane_root) as service, service._write_transaction():
-        row = service._conn.execute(
-            "SELECT * FROM authority_deliveries WHERE delivery_id = ?",
-            (candidate.delivery_id,),
-        ).fetchone()
-        if row is None or str(row["recipient"]) != recipient:
-            return None
-        if service._stored_kimi_delivery(row):
-            return None
-        if candidate.kind != "stop":
-            if int(row["attempt_count"]) >= _DEFAULT_MAX_ATTEMPTS:
-                return None
-            if row["deadline_at"] is not None and str(row["deadline_at"]) <= now_iso:
-                return None
-        current_state = str(row["state"])
-        current_fence = int(row["fence_token"])
-        if current_fence != candidate.fence_token:
-            return None
-        if current_state == "queued":
-            pass
-        elif (
-            current_state == "running"
-            and candidate.state == "running"
-            and str(row["lease_owner"] or "") == (candidate.lease_owner or "")
-            and row["lease_expires_at"] is not None
-            and str(row["lease_expires_at"]) <= now_iso
-        ):
-            service._conn.execute(
-                """UPDATE authority_delivery_attempts
-                   SET state = 'expired', finished_at = ?
-                   WHERE delivery_id = ? AND fence_token = ? AND state = 'running'""",
-                (now_iso, candidate.delivery_id, current_fence),
-            )
-        else:
-            return None
-
-        body = service.read_message_body(str(row["message_id"]))
-        if hashlib.sha256(body.encode("utf-8")).hexdigest() != candidate.content_sha256:
-            raise AuthorityServiceError("seat_delivery_body_digest_mismatch")
-
-        new_fence = current_fence + 1
-        cursor = service._conn.execute(
-            """UPDATE authority_deliveries
-               SET state = 'running', lease_owner = ?, lease_expires_at = ?,
-                   fence_token = ?, attempt_count = attempt_count + 1, updated_at = ?
-               WHERE delivery_id = ? AND state = ? AND fence_token = ?""",
-            (
-                seat_worker_id,
-                lease_until,
-                new_fence,
-                now_iso,
-                candidate.delivery_id,
-                current_state,
-                current_fence,
-            ),
-        )
-        if cursor.rowcount != 1:
-            return None
-        service._conn.execute(
-            """INSERT INTO authority_delivery_attempts(
-                attempt_id, delivery_id, fence_token, state, started_at
-            ) VALUES (?, ?, ?, 'running', ?)""",
-            (new_id("authority-delivery-attempt"), candidate.delivery_id, new_fence, now_iso),
-        )
-        service._record_wake_receipt_tx(
-            candidate.delivery_id, recipient, new_fence, state="received", now=now_iso,
-        )
-        delivered: dict[str, Any] = {
-            "delivery_id": candidate.delivery_id,
-            "message_id": candidate.message_id,
-            "sender": candidate.sender,
-            "kind": candidate.kind,
-            "fence_token": new_fence,
-            "lease_expires_at": lease_until,
-            "body": body,
-        }
-        if recipient == DURABLE_CTO_RECIPIENT and candidate.cto_effect_sha256:
-            delivered["effect_sha256"] = candidate.cto_effect_sha256
-        return delivered
 
 
 def _delivered_mail_payload(
@@ -1619,14 +1524,34 @@ def _delivered_mail_payload(
             })
             continue
         try:
-            claimed = _claim_exact_seat_delivery(
+            now_dt = utc_now()
+            new_fence = _claim_exact_routine_delivery(
                 plane_root=plane_root,
                 recipient=recipient,
                 candidate=candidate,
-                seat_worker_id=seat_worker_id,
+                seat_wait_worker_id=seat_worker_id,
                 lease_seconds=cfg.lease_seconds,
-                now_dt=utc_now(),
+                effect_digest=None,
+                now_dt=now_dt,
             )
+            if new_fence is None:
+                continue
+            with AuthorityService(root=plane_root) as service:
+                body = service.read_delivery_body(
+                    candidate.delivery_id, worker_id=seat_worker_id, fence_token=new_fence,
+                )
+                delivery = service.get_delivery(candidate.delivery_id)
+            claimed: dict[str, Any] = {
+                "delivery_id": candidate.delivery_id,
+                "message_id": candidate.message_id,
+                "sender": candidate.sender,
+                "kind": candidate.kind,
+                "fence_token": new_fence,
+                "lease_expires_at": delivery.lease_expires_at,
+                "body": body,
+            }
+            if recipient == DURABLE_CTO_RECIPIENT and candidate.cto_effect_sha256:
+                claimed["effect_sha256"] = candidate.cto_effect_sha256
         except (AuthorityServiceError, ArtifactStoreError, OSError, sqlite3.Error):
             entry: dict[str, Any] = {
                 "delivery_id": candidate.delivery_id,
@@ -1638,8 +1563,6 @@ def _delivered_mail_payload(
             if filing_error is not None:
                 entry["filing_error"] = filing_error
             deliveries.append(entry)
-            continue
-        if claimed is None:
             continue
         if filing_error is not None:
             claimed["filing_error"] = filing_error

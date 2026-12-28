@@ -31,7 +31,7 @@ from lu_machinery.orchestration.pr_wait import (
 HEAD = "a" * 40
 OTHER_HEAD = "b" * 40
 MERGE_SHA = "c" * 40
-REPO = "unit/public"
+REPO = "agentic-machinery/machinery"
 RECORDER_LOGIN = "recorder-bot"
 
 
@@ -698,17 +698,21 @@ def test_local_and_relayed_mail_only_wait_delivers_body_and_handles_leased_mail(
     assert r_fail.ok is False and r_fail.reason == "mail_unavailable"
 
 
-def test_log_and_findings_extractors_handle_actions_logs_and_private_verdicts() -> None:
-    """Defect class: failed log or findings extractors drop pytest nodes, leak raw noise, or misread private verdicts."""
+def test_log_and_findings_extractors_handle_actions_logs_and_private_verdicts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: failed log or findings extractors leak Actions shell echoes, drop pytest nodes, misdetect required checks, or hang relayed review probes."""
     raw_log = (
+        "PR Tests\tRun pytest\t2026-12-28T00:01:01.000000Z \x1b[36;1mecho '::error::shell echo line'\x1b[0m\n"
         "PR Tests\tRun pytest\t2026-12-28T00:01:02.123456Z collecting ... collected 5 items\n"
-        "PR Tests\tRun pytest\t2026-12-28T00:01:03.123456Z FAILED tests/orchestration/test_pr_wait.py::test_x - AssertionError: boom\n"
+        "PR Tests\tRun pytest\t2026-12-28T00:01:03.123456Z \x1b[31mFAILED tests/orchestration/test_pr_wait.py::test_x - AssertionError: boom\x1b[0m\n"
         "PR Tests\tRun pytest\t2026-12-28T00:01:03.223456Z ##[error]Process completed with exit code 1.\n"
     )
     assert extract_failed_test_nodes(raw_log) == ["tests/orchestration/test_pr_wait.py::test_x"]
     lines = extract_failed_log_lines(raw_log, max_lines=5)
     assert any("FAILED tests/orchestration/test_pr_wait.py::test_x" in line for line in lines)
     assert all("PR Tests\tRun pytest" not in line for line in lines)
+    assert all("shell echo line" not in line and "\x1b[" not in line for line in lines)
 
     private_findings, is_private = extract_open_findings(
         comment_body="### Cross-family review\nVERDICT: CHANGES_REQUESTED\n\nFindings are held privately.\n"
@@ -720,6 +724,21 @@ def test_log_and_findings_extractors_handle_actions_logs_and_private_verdicts() 
     empty_checks = evaluate_checks([], HEAD, required_checks=("CI Gate",))
     assert empty_checks.state == "pending"
     assert empty_checks.pending == ("CI Gate",)
+
+    # default_required_checks resolves machinery's CI Gate from fleet_repos.yaml by GitHub slug.
+    assert pr_wait.default_required_checks("agentic-machinery/machinery") == ("CI Gate",)
+
+    # Relayed review probe must pass --timeout 1 (never 0, which peer_relay.review_call treats as unbounded).
+    seen_cmd: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        seen_cmd.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, EXIT_STILL_WAITING, '{"status": "running"}', "")
+
+    monkeypatch.setattr(pr_wait.subprocess, "run", fake_run)
+    probe = pr_wait._poll_review_task_live("r1", "a" * 32)
+    assert probe.ok is True and probe.status == "running"
+    assert seen_cmd and seen_cmd[0][seen_cmd[0].index("--timeout") + 1] == "1"
 
 
 def test_cli_argument_validation_and_write_boundary_guard(

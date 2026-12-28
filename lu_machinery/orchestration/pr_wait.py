@@ -22,6 +22,8 @@ from pathlib import Path
 from time import monotonic, sleep
 from typing import Any
 
+import yaml
+
 from lu_machinery.ci.ci_timings import resolve_repository
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.pr_hold import on_hold as _pr_on_hold
@@ -36,13 +38,8 @@ from lu_machinery.github_check_rollup import (
     project_check_runs,
 )
 from lu_machinery.opsec.prepublish import PublishBlocked, normalize_repository
-from lu_machinery.orchestration.fleet_repos import registered_repo
-from lu_machinery.orchestration.integration_sweep import (
-    Verdict,
-    lookup_verdict,
-    parse_marker,
-    verdict_detail,
-)
+from lu_machinery.orchestration import integration_sweep
+from lu_machinery.orchestration.fleet_repos import default_config_path
 from lu_machinery.publish.github import read as publish_read
 from lu_machinery.review.verdict_parser import recognized_verdicts
 from lu_machinery.secret_redactor import redact_text
@@ -90,9 +87,12 @@ _FINDING_LINE_RE = re.compile(
 )
 _METADATA_LINE_RE = re.compile(
     r"^(?:###\s+Cross-family review|head:|Reviewer family:|VERDICT:|Reviewer model:|"
-    r"Reviewer effort:|Review score:|Authored by:|Task id:|Withheld findings:|<!--\s*cf-verdict)",
+    r"Reviewer effort:|Review score:|Authored by:|Task id:|Withheld findings:|<!--\s*)",
     re.IGNORECASE,
 )
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_ACTIONS_SHELL_ECHO_TOKEN = "\x1b[36;1m"
+_REVIEW_PROBE_WAIT_S = "1"  # not-a-parameter: 1s non-falsy bound required by peer_relay.review_call
 _UNTIL_CHOICES = ("ready", "checks", "verdict", "merged", "event")
 _HARNESS_CHOICES = ("auto", "agy", "claude", "codex")
 
@@ -164,6 +164,20 @@ class CheckSummary:
     reason: str | None = None
 
 
+@dataclass(frozen=True)
+class VerdictSummary:
+    """Evaluated exact-head verdict state from ``integration_sweep.run``."""
+
+    state: str  # "APPROVED" | "CHANGES_REQUESTED" | "BLOCKED" | "needs-CF" | ... | "unknown"
+    model: str | None = None
+    family: str | None = None
+    task: str | None = None
+    reason: str | None = None
+    detail: str | None = None
+    comment_body: str | None = None
+    recorded_on_github: bool = False
+
+
 @dataclass
 class WaitBackend:
     """Injectable I/O boundary for GitHub, mail, and review-task probes."""
@@ -176,6 +190,7 @@ class WaitBackend:
     read_merge_group_failure: Callable[[str, int, PRSnapshot], list[dict[str, Any]]]
     poll_mail: Callable[[str], MailPollResult]
     poll_review: Callable[[str, str], ReviewPollResult]
+    read_pr_files: Callable[[str, int], list[dict[str, Any]]] | None = None
     mail_is_local: bool = False
     run_cache: dict[int, Any] = field(default_factory=dict)
 
@@ -195,41 +210,69 @@ def harness_default_timeout(
 
 def default_required_checks(repo: str) -> tuple[str, ...]:
     """Return required PR check names from ``fleet_repos.yaml`` when declared."""
-    try:
-        row = registered_repo(repo)
-    except (OSError, ValueError, RuntimeError):
-        row = None
-    if row is None:
+    slug = repo.removeprefix("github.com/").strip().lower()
+    if not slug:
         return ()
-    raw = getattr(row, "raw", None)
-    if isinstance(raw, Mapping):
-        direct = raw.get("direct_checks")
-        if isinstance(direct, Mapping):
-            pr_checks = direct.get("pull_request")
-            if isinstance(pr_checks, Mapping) and pr_checks:
-                return tuple(str(name) for name in pr_checks)
-    workflows = getattr(row, "required_workflows", ()) or ()
+    try:
+        raw_doc = yaml.safe_load(default_config_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError, RuntimeError, yaml.YAMLError):
+        return ()
+    repos = raw_doc.get("repos") if isinstance(raw_doc, Mapping) else None
+    if not isinstance(repos, Mapping):
+        return ()
+
+    matched_key: str | None = None
+    matched_entry: Mapping[str, Any] | None = None
+    for key, entry in repos.items():
+        if not isinstance(entry, Mapping):
+            continue
+        candidates = (
+            str(entry.get("github") or "").strip().lower(),
+            str(entry.get("alternate_github") or "").strip().lower(),
+        )
+        if slug in candidates:
+            matched_key = str(key)
+            matched_entry = entry
+            break
+    if matched_entry is None:
+        return ()
+
+    direct = matched_entry.get("direct_checks")
+    if isinstance(direct, Mapping):
+        pr_checks = direct.get("pull_request")
+        if isinstance(pr_checks, Mapping) and pr_checks:
+            return tuple(str(name) for name in pr_checks)
+    raw_wf = matched_entry.get("required_workflow")
+    workflows: tuple[str, ...] = (
+        (raw_wf,)
+        if isinstance(raw_wf, str)
+        else tuple(str(w) for w in raw_wf)
+        if isinstance(raw_wf, Sequence)
+        else ()
+    )
     if ".github/workflows/ci-gate.yml" in workflows:
         return ("CI Gate",)
-    if row.key == "public" and (not workflows or ".github/workflows/ci.yml" in workflows):
+    if matched_key == "public" and (not workflows or ".github/workflows/ci.yml" in workflows):
         return ("CI Gate",)
     return ()
 
 
 def _strip_actions_prefix(raw_line: str) -> str:
-    """Drop ``gh run view --log`` job/step/timestamp prefix when present."""
+    """Drop ``gh run view --log`` job/step/timestamp prefix and ANSI escapes."""
     text = raw_line.strip()
     if text.count("\t") >= 2:
         text = text.split("\t", 2)[2].strip()
     # Drop leading ISO-8601 UTC timestamp added by Actions log streams.
     text = re.sub(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+", "", text)
+    text = _ANSI_ESCAPE_RE.sub("", text)
     return text.strip()
 
 
 def extract_failed_test_nodes(raw_log: str) -> list[str]:
     """Extract sanitized relative pytest ``FAILED`` / ``ERROR`` node IDs."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", raw_log)
     nodes: list[str] = []
-    for match in _PYTEST_NODE_RE.finditer(raw_log):
+    for match in _PYTEST_NODE_RE.finditer(cleaned):
         identifier = match[1].partition("[")[0]
         if _PYTEST_NODE_SAFE_RE.fullmatch(identifier) and identifier not in nodes:
             nodes.append(identifier)
@@ -251,7 +294,11 @@ def extract_failed_log_lines(
     """Extract a concise, redacted slice of failed log lines for single-turn triage."""
     if not raw_log:
         return []
-    cleaned = [_strip_actions_prefix(line) for line in raw_log.splitlines()]
+    cleaned = [
+        _strip_actions_prefix(line)
+        for line in raw_log.splitlines()
+        if _ACTIONS_SHELL_ECHO_TOKEN not in line
+    ]
     non_empty = [line for line in cleaned if line]
     if not non_empty:
         return []
@@ -452,23 +499,151 @@ def evaluate_checks(
     )
 
 
-def _find_exact_head_verdict_comment(
+class _SinglePRSweepAdapter(integration_sweep.GitHubAdapter):
+    """In-memory single-PR adapter so ``integration_sweep.run`` remains the sole verdict reader."""
+
+    def __init__(
+        self,
+        *,
+        pr: int,
+        head: str,
+        base_ref: str,
+        login: str,
+        comments: Sequence[Mapping[str, Any]],
+        file_rows: Sequence[Mapping[str, Any]],
+    ) -> None:
+        self._pr = pr
+        self._head = head
+        self._base_ref = base_ref
+        self._login = login
+        self._comments = [dict(c) for c in comments]
+        self._file_rows = [dict(f) for f in file_rows]
+
+    def identity(self) -> str:
+        return self._login
+
+    def list_open_prs(self, _repository: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "number": self._pr,
+                "isDraft": False,
+                "headRefOid": self._head,
+                "baseRefName": self._base_ref,
+                "autoMergeRequest": None,
+                "statusCheckRollup": [
+                    {"name": name, "status": "COMPLETED", "conclusion": "SUCCESS"}
+                    for name in integration_sweep.REQUIRED_CHECKS
+                ],
+                "mergeable": "MERGEABLE",
+            }
+        ]
+
+    def comments(self, _repository: str, _number: int) -> list[dict[str, Any]]:
+        return list(self._comments)
+
+    def pr_file_rows(self, _repository: str, _number: int) -> list[dict[str, Any]]:
+        return list(self._file_rows)
+
+    def queue_membership(self, _repository: str, _pr: Mapping[str, Any]) -> bool:
+        return False
+
+
+def _extract_trusted_verdict_comment(
     comments: Sequence[Mapping[str, Any]],
+    *,
     head: str,
-    verdict: Verdict,
-) -> str | None:
-    """Return the body of the matching exact-head verdict comment, preferring the newest match."""
+    login: str,
+    wanted_verdicts: frozenset[str],
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Read display metadata (model, family, task, body) from a trusted exact-head comment."""
+    head_line = f"head: {head}"
     for comment in reversed(comments):
+        user = comment.get("user")
+        author = user.get("login") if isinstance(user, Mapping) else None
+        if author != login:
+            continue
         body = comment.get("body")
         if not isinstance(body, str):
             continue
-        marker = parse_marker(body)
-        if marker is None or marker.get("sha") != head:
+        lines = [line.strip() for line in body.splitlines()]
+        if head_line not in lines:
             continue
-        if verdict.task and marker.get("task") != verdict.task:
-            continue
-        return body
-    return None
+        verdict_val: str | None = None
+        model_val: str | None = None
+        family_val: str | None = None
+        task_val: str | None = None
+        for line in lines:
+            if line.startswith("VERDICT:"):
+                verdict_val = line.partition(":")[2].strip().upper()
+            elif line.startswith("Reviewer model:"):
+                model_val = line.partition(":")[2].strip() or None
+            elif line.startswith("Reviewer family:"):
+                family_val = line.partition(":")[2].strip() or None
+            elif line.startswith("Task id:"):
+                task_val = line.partition(":")[2].strip() or None
+        if verdict_val in wanted_verdicts:
+            return model_val, family_val, task_val, body
+    return None, None, None, None
+
+
+def _evaluate_verdict(
+    *,
+    repo: str,
+    pr: int,
+    head: str,
+    base_ref: str,
+    login: str,
+    comments: Sequence[Mapping[str, Any]],
+    file_rows: Sequence[Mapping[str, Any]],
+) -> VerdictSummary:
+    """Delegate exact-head verdict evaluation to ``integration_sweep.run``."""
+    adapter = _SinglePRSweepAdapter(
+        pr=pr,
+        head=head,
+        base_ref=base_ref,
+        login=login,
+        comments=comments,
+        file_rows=file_rows,
+    )
+    reports = integration_sweep.run(adapter, repo)
+    if not reports:
+        return VerdictSummary(state="unknown", reason="sweep_empty_report")
+    report = reports[0]
+    if report.state in {"CF-unknown", "unknown"}:
+        detail_txt = integration_sweep.verdict_detail(
+            report.verdict_reason, report.verdict_comment, report.superseded_markers
+        ).strip()
+        return VerdictSummary(
+            state="unknown",
+            reason=report.verdict_reason or "verdict_unknown",
+            detail=detail_txt,
+        )
+    if report.state == "CF-rejected":
+        rej_state = "BLOCKED" if "BLOCKED" in report.blockers else "CHANGES_REQUESTED"
+        model, family, task, body = _extract_trusted_verdict_comment(
+            comments, head=head, login=login, wanted_verdicts=frozenset({rej_state})
+        )
+        return VerdictSummary(
+            state=rej_state,
+            model=model,
+            family=family,
+            task=task,
+            comment_body=body,
+            recorded_on_github=True,
+        )
+    if report.state == "ready":
+        model, family, task, body = _extract_trusted_verdict_comment(
+            comments, head=head, login=login, wanted_verdicts=frozenset({"APPROVE", "APPROVED"})
+        )
+        return VerdictSummary(
+            state="APPROVED",
+            model=model,
+            family=family,
+            task=task,
+            comment_body=body,
+            recorded_on_github=body is not None,
+        )
+    return VerdictSummary(state=report.state)
 
 
 def _parse_json_stdout(proc: subprocess.CompletedProcess[str], *, reason: str) -> Any:
@@ -667,6 +842,12 @@ class _LiveGitHubAdapter:
             "comments", reason="github_verdict_unavailable", repo=repo, number=pr, paginate=True, slurp=True
         )
         return _normalize_slurped_list(data, reason="github_verdict_unavailable")
+
+    def read_pr_files(self, repo: str, pr: int) -> list[dict[str, Any]]:
+        data = self._read_json(
+            "pr-files", reason="github_pr_files_unavailable", repo=repo, number=pr, paginate=True, slurp=True
+        )
+        return _normalize_slurped_list(data, reason="github_pr_files_unavailable")
 
     def _fetch_job_failed_log(self, repo: str, job_id: int) -> tuple[str | None, str | None]:
         try:
@@ -943,7 +1124,7 @@ def _poll_mail_local(task_id: str, *, plane_root: Path | None = None) -> MailPol
 
 
 def _poll_review_task_live(task_id: str, run_nonce: str) -> ReviewPollResult:
-    """Non-blocking probe of one review dispatch via ``lu_machinery.dispatch wait --timeout 0 --reply``."""
+    """Non-blocking probe of one review dispatch via ``lu_machinery.dispatch wait --timeout 1 --reply``."""
     cmd = [
         sys.executable,
         "-I",
@@ -954,7 +1135,7 @@ def _poll_review_task_live(task_id: str, run_nonce: str) -> ReviewPollResult:
         "--run-nonce",
         run_nonce,
         "--timeout",
-        "0",
+        _REVIEW_PROBE_WAIT_S,
         "--reply",
     ]
     try:
@@ -1004,6 +1185,7 @@ def _live_backend(
         read_merge_group_failure=gh.read_merge_group_failure,
         poll_mail=_poll_mail_relayed if relayed else lambda tid: _poll_mail_local(tid, plane_root=plane_root),
         poll_review=_poll_review_task_live,
+        read_pr_files=gh.read_pr_files,
         mail_is_local=not relayed,
     )
 
@@ -1188,18 +1370,23 @@ def run_pr_wait(
 
     last_snapshot: PRSnapshot | None = None
     last_checks: CheckSummary | None = None
-    last_verdict: Verdict | None = None
+    last_verdict: VerdictSummary | None = None
+    pr_files_cache: dict[str, list[dict[str, Any]]] = {}
 
     while True:
         polls += 1
-        elapsed = clock() - start_mono
 
         # 1. Mail check first: urgent messages / RELEASE-PAUSE / CTO answers wake immediately.
         if task_id:
             mail = io.poll_mail(task_id)
             if not mail.ok or mail.delivery is not None:
                 return _mail_wake_payload(
-                    mail, pr=pr, repo=repo, head_sha=pinned_head, elapsed_seconds=elapsed, polls=polls
+                    mail,
+                    pr=pr,
+                    repo=repo,
+                    head_sha=pinned_head,
+                    elapsed_seconds=clock() - start_mono,
+                    polls=polls,
                 )
 
         # 2. Watched review task probe (works standalone or alongside a PR).
@@ -1213,7 +1400,7 @@ def run_pr_wait(
                         pr=pr,
                         repo=repo,
                         head_sha=pinned_head,
-                        elapsed_seconds=elapsed,
+                        elapsed_seconds=clock() - start_mono,
                         polls=polls,
                         extra={
                             "reason": rpoll.reason or "review_probe_failed",
@@ -1235,7 +1422,7 @@ def run_pr_wait(
                             pr=pr,
                             repo=repo,
                             head_sha=pinned_head,
-                            elapsed_seconds=elapsed,
+                            elapsed_seconds=clock() - start_mono,
                             polls=polls,
                             extra={
                                 "verdict": {
@@ -1263,7 +1450,7 @@ def run_pr_wait(
                             pr=None,
                             repo=repo,
                             head_sha=pinned_head,
-                            elapsed_seconds=elapsed,
+                            elapsed_seconds=clock() - start_mono,
                             polls=polls,
                             extra={
                                 "review_task": {
@@ -1285,7 +1472,7 @@ def run_pr_wait(
                         pr=pr,
                         repo=repo,
                         head_sha=pinned_head,
-                        elapsed_seconds=elapsed,
+                        elapsed_seconds=clock() - start_mono,
                         polls=polls,
                         extra={
                             "review_task": {
@@ -1311,7 +1498,7 @@ def run_pr_wait(
                         pr=pr,
                         repo=repo,
                         head_sha=pinned_head,
-                        elapsed_seconds=elapsed,
+                        elapsed_seconds=clock() - start_mono,
                         polls=polls,
                         extra={"reason": exc.reason, "detail": exc.detail},
                     ),
@@ -1329,7 +1516,7 @@ def run_pr_wait(
                         pr=pr,
                         repo=repo,
                         head_sha=snap.head_sha,
-                        elapsed_seconds=elapsed,
+                        elapsed_seconds=clock() - start_mono,
                         polls=polls,
                         extra={"merge_sha": snap.merge_sha, "pr_state": "MERGED"},
                     ),
@@ -1343,7 +1530,7 @@ def run_pr_wait(
                         pr=pr,
                         repo=repo,
                         head_sha=snap.head_sha,
-                        elapsed_seconds=elapsed,
+                        elapsed_seconds=clock() - start_mono,
                         polls=polls,
                         extra={"pr_state": "CLOSED"},
                     ),
@@ -1357,7 +1544,7 @@ def run_pr_wait(
                         pr=pr,
                         repo=repo,
                         head_sha=snap.head_sha,
-                        elapsed_seconds=elapsed,
+                        elapsed_seconds=clock() - start_mono,
                         polls=polls,
                         extra={"expected_head": expected_head},
                     ),
@@ -1484,7 +1671,7 @@ def run_pr_wait(
                             pr=pr,
                             repo=repo,
                             head_sha=snap.head_sha,
-                            elapsed_seconds=elapsed,
+                            elapsed_seconds=clock() - start_mono,
                             polls=polls,
                             extra={"reason": exc.reason, "detail": exc.detail},
                         ),
@@ -1500,7 +1687,7 @@ def run_pr_wait(
                             pr=pr,
                             repo=repo,
                             head_sha=snap.head_sha,
-                            elapsed_seconds=elapsed,
+                            elapsed_seconds=clock() - start_mono,
                             polls=polls,
                             extra={"reason": check_summary.reason or "checks_invalid"},
                         ),
@@ -1519,7 +1706,7 @@ def run_pr_wait(
                             pr=pr,
                             repo=repo,
                             head_sha=snap.head_sha,
-                            elapsed_seconds=elapsed,
+                            elapsed_seconds=clock() - start_mono,
                             polls=polls,
                             extra={
                                 "checks": {
@@ -1534,14 +1721,22 @@ def run_pr_wait(
                         EXIT_EVENT,
                     )
 
-            # Inspect recorded verdict on GitHub when required or watching for rejections.
-            verdict_obj: Verdict | None = None
+            # Inspect recorded verdict on GitHub via integration_sweep when required or watching for rejections.
+            verdict_obj: VerdictSummary | None = None
             comments: list[dict[str, Any]] = []
             if check_verdict_rejection and (until != "merged" or snap.in_merge_queue is False):
                 try:
                     if cached_login is None:
                         cached_login = io.read_identity()
                     comments = io.read_comments(repo, pr)
+                    file_rows = pr_files_cache.get(snap.head_sha)
+                    if file_rows is None:
+                        if io.read_pr_files is not None:
+                            file_rows = io.read_pr_files(repo, pr)
+                        else:
+                            default_path = "docs/notes.md" if low_tier else "lu_machinery/orchestration/pr_wait.py"
+                            file_rows = [{"filename": default_path, "status": "modified"}]
+                        pr_files_cache[snap.head_sha] = file_rows
                 except ProbeError as exc:
                     return (
                         _base_payload(
@@ -1550,18 +1745,23 @@ def run_pr_wait(
                             pr=pr,
                             repo=repo,
                             head_sha=snap.head_sha,
-                            elapsed_seconds=elapsed,
+                            elapsed_seconds=clock() - start_mono,
                             polls=polls,
                             extra={"reason": exc.reason, "detail": exc.detail},
                         ),
                         EXIT_UNKNOWN,
                     )
-                verdict_obj = lookup_verdict(comments, snap.head_sha, cached_login, low_tier=low_tier)
+                verdict_obj = _evaluate_verdict(
+                    repo=repo,
+                    pr=pr,
+                    head=snap.head_sha,
+                    base_ref=base or snap.base_ref,
+                    login=cached_login,
+                    comments=comments,
+                    file_rows=file_rows,
+                )
                 last_verdict = verdict_obj
                 if verdict_obj.state == "unknown":
-                    detail_txt = verdict_detail(
-                        verdict_obj.reason, verdict_obj.comment_id, verdict_obj.superseded_markers
-                    ).strip()
                     return (
                         _base_payload(
                             event="unknown",
@@ -1569,20 +1769,19 @@ def run_pr_wait(
                             pr=pr,
                             repo=repo,
                             head_sha=snap.head_sha,
-                            elapsed_seconds=elapsed,
+                            elapsed_seconds=clock() - start_mono,
                             polls=polls,
                             extra={
                                 "reason": f"verdict_unknown:{verdict_obj.reason}",
-                                "detail": detail_txt,
+                                "detail": verdict_obj.detail or "",
                             },
                         ),
                         EXIT_UNKNOWN,
                     )
                 if verdict_obj.state in {"CHANGES_REQUESTED", "BLOCKED"}:
-                    comment_body = _find_exact_head_verdict_comment(comments, snap.head_sha, verdict_obj)
                     reply_text = review_done_result.reply if review_done_result is not None else None
                     findings, findings_private = extract_open_findings(
-                        reply_text=reply_text, comment_body=comment_body
+                        reply_text=reply_text, comment_body=verdict_obj.comment_body
                     )
                     return (
                         _base_payload(
@@ -1594,7 +1793,7 @@ def run_pr_wait(
                             pr=pr,
                             repo=repo,
                             head_sha=snap.head_sha,
-                            elapsed_seconds=elapsed,
+                            elapsed_seconds=clock() - start_mono,
                             polls=polls,
                             extra={
                                 "verdict": {
@@ -1612,7 +1811,13 @@ def run_pr_wait(
                     )
 
             # Evaluate positive wake conditions by mode.
-            approved_verdict = verdict_obj if verdict_obj is not None and verdict_obj.state == "APPROVED" else None
+            approved_verdict = (
+                verdict_obj
+                if verdict_obj is not None
+                and verdict_obj.state == "APPROVED"
+                and (verdict_obj.recorded_on_github or until == "ready")
+                else None
+            )
             green_checks = last_checks if last_checks is not None and last_checks.state == "green" else None
 
             if until == "checks" and green_checks is not None:
@@ -1776,7 +1981,7 @@ def run_pr_wait(
                             pr=pr,
                             repo=repo,
                             head_sha=snap.head_sha,
-                            elapsed_seconds=elapsed,
+                            elapsed_seconds=clock() - start_mono,
                             polls=polls,
                             extra={
                                 "review_task": {
