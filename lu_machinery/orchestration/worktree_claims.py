@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -769,6 +770,37 @@ def worktree_is_dirty(worktree: Path) -> bool | None:
     return bool((proc.stdout or "").strip())
 
 
+STALE_INDEX_LOCK_AGE_S = 24 * 3600  # not-a-parameter: fixed 24h safety floor for abandoned index.lock (AC-2)
+
+
+def _reraise_os_error(exc: OSError) -> None:
+    raise exc
+
+
+def stale_index_lock_refusal(admin: Path, repo_root: Path, *, now: float | None = None) -> tuple[bool, str | None]:
+    """Return ``(present, refusal)`` for a linked worktree's ``index.lock``."""
+    try:
+        common = (repo_root / ".git").resolve(strict=True)
+        if (not stat.S_ISDIR((repo_root / ".git").lstat().st_mode)
+                or admin.parent != common / "worktrees" or admin.resolve(strict=True) != admin):
+            return False, "worktree registration mismatch"
+        index_lock = admin / "index.lock"
+        for root, dirs, files in os.walk(admin, followlinks=False, onerror=_reraise_os_error):
+            if any(name.endswith(".lock") and Path(root) / name != index_lock for name in (*dirs, *files)):
+                return False, "other git lock present"
+        try:
+            info = index_lock.lstat()
+        except FileNotFoundError:
+            return False, None
+    except (OSError, RuntimeError) as exc:
+        return False, f"index.lock unreadable ({type(exc).__name__})"
+    if not stat.S_ISREG(info.st_mode) or info.st_size != 0:
+        return True, "index.lock is not an empty regular file"
+    if (time.time() if now is None else now) - info.st_mtime <= STALE_INDEX_LOCK_AGE_S:
+        return True, "index.lock is not older than 24 hours"
+    return True, None
+
+
 def git_worktree_remove(
     repo_root: Path,
     worktree: Path,
@@ -861,7 +893,10 @@ def git_worktree_remove(
         git_dir = _git_probe(["rev-parse", "--absolute-git-dir"], cwd=target)
         if git_dir is None or git_dir.returncode != 0:
             return "git directory of the worktree is unreadable"
-        lock = Path(git_dir.stdout.strip()) / "locked"
+        admin = Path(git_dir.stdout.strip())
+        if interrupted_checkout is not None and (index_lock_why := stale_index_lock_refusal(admin, repo_root)[1]) is not None:
+            return REMOVAL_STAGE_REFUSED + index_lock_why
+        lock = admin / "locked"
         if os.path.lexists(lock):
             if interrupted_checkout is None:
                 return "locked with git worktree lock"

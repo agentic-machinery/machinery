@@ -2927,9 +2927,10 @@ def interrupted_start(record: dict) -> bool:
 def _broken_checkout_refusal(repo: Path, tree: Path, record: dict, head: str) -> str | None:
     """An interrupted reset can leave an empty index and *untracked* copies of HEAD files."""
     from lu_machinery.hygiene.tmp_sweep import liveness_snapshot
+    from lu_machinery.orchestration import worktree_claims
     from lu_machinery.orchestration.worktree_git import _proven_linked_worktree_primary
 
-    if _proven_linked_worktree_primary(tree) != repo or head != record.get("worktree_start_sha"):
+    if _proven_linked_worktree_primary(tree) != repo:
         return "checkout or starting commit changed"
     local = partial(execution_safe_git, cwd=tree, capture_output=True, check=True)
     admin = Path(os.fsdecode(local(["rev-parse", "--absolute-git-dir"]).stdout.rstrip(b"\n")))
@@ -2942,10 +2943,18 @@ def _broken_checkout_refusal(repo: Path, tree: Path, record: dict, head: str) ->
         return "checkout branch changed"
     if not local(["for-each-ref", "--count=1", "--contains", head, "refs/heads", "refs/remotes"]).stdout:
         return "HEAD on no branch"
+    if local(["rev-list", "-n1", head, "--not", "--remotes"]).stdout:
+        return "commits on no remote"
+    if head != record.get("worktree_start_sha"):
+        return "checkout or starting commit changed"
     if local(["rev-parse", "HEAD"]).stdout != head.encode() + b"\n":
         return "HEAD moved"
     if local(["diff-index", "--cached", "--diff-filter=d", "--no-renames", head, "--"]).stdout:
         return "index contains more than deletions"
+    lock_present, lock_why = worktree_claims.stale_index_lock_refusal(admin, repo)
+    if lock_why is not None:
+        return lock_why
+    partial_allowed = lock_present and not any(p.name == "index" for p in admin.iterdir())
 
     expected = {}
     for entry in local(["ls-tree", "-rz", head]).stdout.split(b"\0")[:-1]:
@@ -2955,7 +2964,9 @@ def _broken_checkout_refusal(repo: Path, tree: Path, record: dict, head: str) ->
             return "unsupported Git entry"
         expected[os.fsdecode(name)] = mode, oid.decode()
     present: list[tuple[Path, str, bool]] = []
-    observed = {tree: tree.lstat().st_ctime_ns}
+    observed = {tree: tree.lstat().st_ctime_ns, admin: admin.lstat().st_ctime_ns}
+    if lock_present:
+        observed[admin / "index.lock"] = (admin / "index.lock").lstat().st_ctime_ns
 
     def visit(folder: Path) -> None:
         for path in folder.iterdir():
@@ -2977,12 +2988,18 @@ def _broken_checkout_refusal(repo: Path, tree: Path, record: dict, head: str) ->
     visit(tree)
     if not expected:
         return "no missing files"
+    partial_seen = False
     for start in range(0, len(present), 64):
         batch = present[start:start + 64]
         blobs = _batch_blobs(local, [oid for _, oid, _ in batch])
         for (path, _, link), blob in zip(batch, blobs, strict=True):
-            if (os.fsencode(os.readlink(path)) if link else path.read_bytes()) != blob:
-                return "file differs from HEAD"
+            data = os.fsencode(os.readlink(path)) if link else path.read_bytes()
+            if data == blob:
+                continue
+            if partial_allowed and not link and not partial_seen and len(data) < len(blob) and blob.startswith(data):
+                partial_seen = True
+                continue
+            return "file differs from HEAD"
     refs, complete, _ = liveness_snapshot(tree)
     if any(path.is_relative_to(tree) or path.is_relative_to(admin) for _, path in refs):
         return "checkout in use"

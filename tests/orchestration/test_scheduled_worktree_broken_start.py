@@ -1,13 +1,17 @@
 """A stopped Git checkout is neither authored deletions nor permission to discard untracked bytes."""
 
 import json
+import os
+import time
 from functools import partial
+from pathlib import Path
 
 import pytest
 
 from lu_machinery.dispatcher import git
 from lu_machinery.hygiene import tmp_sweep
 from lu_machinery.orchestration import scheduled_worktree_cleanup as cleanup
+from lu_machinery.orchestration import worktree_claims
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.orchestration.test_scheduled_worktree_cleanup import _git
 
@@ -24,9 +28,11 @@ def broken(configured_roots, monkeypatch):
     run = partial(_git, repo)
     (repo / ".gitignore").write_bytes(b"ignored\n")
     (repo / "part").write_bytes(b"original\r\n")
+    (repo / "missing").write_bytes(b"missing\n")
     run("add", ".")
     run("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
     head = run("rev-parse", "HEAD")
+    run("update-ref", "refs/remotes/origin/main", head)
     tree = repo / ".worktrees/dispatch/codex/stopped"
     run("worktree", "add", "--no-checkout", "-b", "codex/stopped", str(tree), head)
     (tree / "part").write_bytes((repo / "part").read_bytes())
@@ -112,3 +118,78 @@ def test_failed_start_keeps_unique_bytes_and_uncertain_ownership(broken, monkeyp
     assert (tree / "part").is_file()
     if fault in {"locked", "live", "unknown"}:
         assert "locked " in _git(repo, "worktree", "list", "--porcelain")
+
+
+def _stale_lock(path: Path, *, data: bytes = b"", age_s: float = 25 * 3600) -> Path:
+    path.write_bytes(data)
+    os.utime(path, (time.time() - age_s,) * 2)
+    return path
+
+
+@pytest.mark.parametrize("prefix", [b"", b"orig"])
+def test_interrupted_checkout_truncated_file_with_stale_index_lock_is_removed(broken, monkeypatch, prefix):
+    """Defect class: interrupted reset leaving one truncated file and a stale empty index.lock stays stuck or fails retry."""
+    repo, tree, state = broken
+    (tree / "part").write_bytes(prefix)
+    lock = _stale_lock(Path(_git(tree, "rev-parse", "--absolute-git-dir")) / "index.lock")
+    main_lock = _stale_lock(repo / ".git/index.lock")
+    assert [r["task_id"] for r in sweep(False) if r.get("would_remove")] == ["stopped"]
+    if prefix:
+        real_git, failed = worktree_claims.safe_git, []
+        monkeypatch.setattr(worktree_claims, "safe_git", lambda a, **k: (failed.append(1) or (_ for _ in ()).throw(PermissionError("busy"))) if a[:2] == ["worktree", "remove"] and not failed else real_git(a, **k))
+        assert sweep(True)[0]["reason"] == "removal_refused" and lock.exists() and tree.exists()
+    assert lock.exists() and tree.exists() and main_lock.exists() and sweep(True) == []
+    assert not tree.exists() and not lock.exists() and main_lock.exists()
+    assert json.loads(state.read_text())["worktree_disposition_reason"] == "interrupted_checkout"
+    assert worktree_claims.stale_index_lock_refusal(repo / ".git", repo)[1] is not None
+
+
+@pytest.mark.parametrize("fault", [
+    "fresh_lock", "nonempty_lock", "symlink_lock", "unreadable_lock", "lock_holder",
+    "scan_incomplete", "other_lock", "two_prefixes", "prefix_no_lock", "prefix_with_index", "active_task",
+])
+def test_stale_index_lock_guards_refuse_unsafe_locks_and_other_locks(broken, monkeypatch, fault):
+    """Defect class: unsafe, fresh, held, unreadable, or non-index locks removed during broken-start cleanup."""
+    repo, tree, state = broken
+    admin = Path(_git(tree, "rev-parse", "--absolute-git-dir"))
+    if fault in {"two_prefixes", "prefix_no_lock", "prefix_with_index"}:
+        (tree / "part").write_bytes(b"orig")
+    if fault == "prefix_with_index":
+        _git(tree, "read-tree", "--empty")
+    lock = None if fault == "prefix_no_lock" else admin / "index.lock"
+    if fault == "symlink_lock" and lock is not None:
+        lock.symlink_to(_stale_lock(repo / "empty"))
+    elif lock is not None:
+        _stale_lock(lock, data=b"x" if fault == "nonempty_lock" else b"", age_s=3600 if fault == "fresh_lock" else 25 * 3600)
+    if fault == "unreadable_lock":
+        original = type(admin).lstat
+        monkeypatch.setattr(type(admin), "lstat", lambda p: (_ for _ in ()).throw(PermissionError()) if p == lock else original(p))
+    elif fault in {"lock_holder", "scan_incomplete"}:
+        monkeypatch.setattr(tmp_sweep, "liveness_snapshot", lambda _p: ([(1, lock)] if fault == "lock_holder" else [], fault == "lock_holder", None))
+    elif fault == "other_lock":
+        _stale_lock(admin / "HEAD.lock")
+    elif fault == "two_prefixes":
+        (tree / ".gitignore").write_bytes(b"ign")
+    elif fault == "active_task":
+        state.write_text(json.dumps(dict(json.loads(state.read_bytes()), status="running")))
+        assert sweep(True) == [] and tree.exists() and lock is not None and lock.exists()
+        return
+    dry, row = sweep(False)[0], sweep(True)[0]
+    assert not dry.get("would_remove") and row["reason"] == "removal_refused" and row["detail"] and tree.exists()
+    assert fault not in {"two_prefixes", "prefix_no_lock", "prefix_with_index"} or row["detail"] == "file differs from HEAD"
+    assert (lock is None or os.path.lexists(lock)) and (fault != "other_lock" or (admin / "HEAD.lock").exists())
+
+
+def test_interrupted_checkout_with_unpushed_commits_is_retained(broken):
+    """Defect class: interrupted checkout whose HEAD has commits on no remote is removed instead of retained."""
+    repo, tree, state = broken
+    head = _git(repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "local only")
+    _git(repo, "update-ref", "refs/heads/codex/stopped", head)
+    state.write_text(json.dumps(dict(json.loads(state.read_bytes()), worktree_start_sha=head)))
+    lock = _stale_lock(Path(_git(tree, "rev-parse", "--absolute-git-dir")) / "index.lock")
+    dry, row = sweep(False)[0], sweep(True)[0]
+    assert not dry.get("would_remove") and "no remote" in (dry.get("detail") or "")
+    assert row["reason"] == "removal_refused" and "no remote" in (row.get("detail") or "")
+    assert "no remote" in json.loads(state.read_text()).get("worktree_disposition_detail", "") and tree.exists() and lock.exists()
+
