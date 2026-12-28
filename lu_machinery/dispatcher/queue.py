@@ -455,7 +455,7 @@ def _record_unstarted(ticket: Ticket, status: str, error: str) -> None:
         "provider_pgid": None, "usage": None, "error": error,
         "admission_queue": {name: ticket.get(name) for name in ("queued_at", "limits", "tries", "writer_run", "turn")},
     }
-    if ticket.get("writer_run") or ticket.get("turn"):
+    if (ticket.get("writer_run") or ticket.get("turn")) and ticket.get("submitter") is not None:
         record["admission_queue"]["submitter"] = ticket["submitter"]
     if _priority(ticket) == OWNER_PRIORITY:
         record["priority"] = OWNER_PRIORITY
