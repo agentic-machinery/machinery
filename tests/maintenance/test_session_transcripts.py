@@ -24,7 +24,7 @@ def worker(tmp_path, monkeypatch):
     monkeypatch.setattr(sessions.scratch, "process_evidence", sessions.scratch.ProcessEvidence)
     old = datetime.now(UTC) - timedelta(days=3)
     record = dict(schema_version=2, task_id="child", run_nonce="a" * 32, agent="claude", claude_account="a",
-                  parent_task_id="driver", provider_pgid=None, started_at=(old - timedelta(hours=1)).isoformat(),
+                  mode="workspace-write", provider_pgid=None, started_at=(old - timedelta(hours=1)).isoformat(),
                   finished_at=old.isoformat(), status="done")
     (tmp_path / "logs").mkdir()
     (tmp_path / "logs/child.stdout.log").write_text(json.dumps(dict(type="system", subtype="init", session_id=sid)) + "\n")
@@ -47,9 +47,9 @@ def test_restore_preserves_bytes_permissions_and_age(worker, monkeypatch):
     path, run = worker
     raw, before = path.read_bytes(), path.stat()
     monkeypatch.delenv("LU_SESSION_TRANSCRIPT_COMPRESS")
-    assert run()["GB"] == len(raw) / 1e9 and path.exists()
+    assert run(parent_task_id="driver")["GB"] == len(raw) / 1e9 and path.exists()
     monkeypatch.setenv("LU_SESSION_TRANSCRIPT_COMPRESS", "1")
-    assert run()["compressed"] == 1 and not path.exists()
+    assert run(parent_task_id="driver")["compressed"] == 1 and not path.exists()
     archive = path.with_suffix(".jsonl.gz")
     after = archive.stat()
     assert after.st_size < len(raw) / 3
@@ -83,16 +83,59 @@ def test_invalid_worker_output_does_not_break_cleanup(worker, tmp_path):
     assert run(status="failed")["errors"] == 0 and path.exists()
 
 
-def test_open_and_nonterminal_or_lead_sessions_stay_plain(worker):
+def test_open_and_nonterminal_or_lead_sessions_stay_plain(worker, monkeypatch):
+    """Defect class: open, live, nonterminal, orchestrator, or post-run modified sessions are compressed."""
     path, run = worker
     with path.open("rb"):
         assert run()["compressed"] == 0
     assert run(status="running")["files"] == 0
     assert run(status="waiting")["files"] == 0
+    assert run(orchestrator=None)["files"] == 0
     assert run(orchestrator=True)["files"] == 0
-    assert run(parent_task_id=None)["files"] == 0
+    assert run(orchestrator={"stream": "epic:3198"})["files"] == 0
+    assert run(mode="orchestrator")["files"] == 0
+    assert run(options={"orchestrator_stream": "epic:3198"})["files"] == 0
+    monkeypatch.setattr(
+        sessions.scratch, "process_evidence",
+        lambda: sessions.scratch.ProcessEvidence(live_sessions=frozenset({path.stem})),
+    )
+    assert run()["files"] == 0
+    monkeypatch.setattr(sessions.scratch, "process_evidence", sessions.scratch.ProcessEvidence)
     path.touch()
     assert run()["files"] == 0 and path.exists()
+
+
+@pytest.mark.parametrize("fields", [{}, {"parent_task_id": None}])
+def test_parentless_settled_worker_compresses(worker, monkeypatch, fields):
+    """Defect class: settled Claude worker records without parent_task_id are skipped."""
+    path, run = worker
+    monkeypatch.delenv("LU_SESSION_TRANSCRIPT_COMPRESS")
+    assert run(**fields)["files"] == 1 and path.exists()
+    monkeypatch.setenv("LU_SESSION_TRANSCRIPT_COMPRESS", "1")
+    report = run(**fields)
+    assert report["files"] == 1 and report["compressed"] == 1
+    assert not path.exists() and path.with_suffix(".jsonl.gz").exists()
+
+
+def test_unproven_interactive_session_stays_plain(worker, tmp_path):
+    """Defect class: an interactive transcript with no proving worker record or init event is compressed."""
+    worker_path, run = worker
+    interactive_sid = str(uuid4())
+    interactive = worker_path.with_name(f"{interactive_sid}.jsonl")
+    interactive.write_bytes(worker_path.read_bytes())
+    os.utime(interactive, (worker_path.stat().st_mtime,) * 2)
+    log = tmp_path / "logs/child.stdout.log"
+    init = log.read_text()
+    log.write_text(json.dumps({"type": "user", "message": interactive_sid}) + "\n")
+    report = run()
+    assert report["files"] == 0 and report["compressed"] == 0
+    assert worker_path.exists() and interactive.exists()
+
+    log.write_text(log.read_text() + init)
+    report = run()
+    assert report["files"] == 1 and report["compressed"] == 1
+    assert not worker_path.exists() and worker_path.with_suffix(".jsonl.gz").exists()
+    assert interactive.exists() and not interactive.with_suffix(".jsonl.gz").exists()
 
 
 def test_interrupted_publication_keeps_complete_plain_and_archive(worker, monkeypatch):

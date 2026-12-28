@@ -21,8 +21,9 @@ from lu_machinery.maintenance import task_log_retention as retention
 def _worker_session(root: Path, record: dict, cutoff: float) -> tuple[str, float, float] | None:
     # Dispatch starts a fresh Claude -p session, never --resume. Require its own
     # native init event inside this run, not a UUID mentioned in prompt text.
-    if (record.get("agent") != "claude" or record.get("orchestrator")
-            or (record.get("options") or {}).get("orchestrator_stream") or not record.get("parent_task_id")):
+    if (record.get("agent") != "claude" or "orchestrator" in record
+            or record.get("mode") == "orchestrator"
+            or (record.get("options") or {}).get("orchestrator_stream")):
         return None
     start = task_log_io.run_not_before(record)
     reason, end = retention._record_settlement(record, cutoff)
