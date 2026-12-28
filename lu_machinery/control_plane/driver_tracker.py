@@ -1472,7 +1472,10 @@ def journal_parser(subs: argparse._SubParsersAction) -> None:
     )
 
 
-def _fleet_repo_maps() -> tuple[set[str], dict[str, str]]:
+type _RepoMaps = tuple[set[str], dict[str, str]]
+
+
+def _fleet_repo_maps() -> _RepoMaps:
     """Return (repo_keys, github_slug_lower -> repo_key) from the packaged fleet registry."""
     import yaml
 
@@ -1771,10 +1774,12 @@ def contains_non_public_github_url(text: str, public_slugs: set[str]) -> bool:
     return any(match[1].lower() not in public_slugs for match in _GITHUB_REPO_URL_RE.finditer(unquote(text)))
 
 
-def _contains_non_public_repo_ref(raw_text: str, public_keys: set[str] | None) -> bool:
+def _contains_non_public_repo_ref(
+    raw_text: str, public_keys: set[str] | None, repo_maps: _RepoMaps | None = None,
+) -> bool:
     if not raw_text:
         return False
-    keys, slug_to_key = _fleet_repo_maps()
+    keys, slug_to_key = repo_maps or _fleet_repo_maps()
     public_slugs = {slug for slug, key in slug_to_key.items() if public_keys and key in public_keys}
     if contains_non_public_github_url(raw_text, public_slugs):
         return True
@@ -1791,8 +1796,12 @@ def _contains_non_public_repo_ref(raw_text: str, public_keys: set[str] | None) -
 
 def sanitize_public_order_summary(
     statement: str, *, item_id: str, alias: str | None = None, public_keys: set[str] | None = None,
+    repo_maps: _RepoMaps | None = None,
 ) -> tuple[str, bool]:
-    """Produce a public-safe one-line order summary with zero owner words, host details, or private refs."""
+    """Produce a public-safe one-line order summary with zero owner words, host details, or private refs.
+
+    A caller with many orders passes the ``repo_maps`` it read: each reading of the registry costs a file read.
+    """
     from lu_machinery.api.opsec_scan import scan_text
 
     raw = " ".join(str(statement or "").splitlines()).strip()
@@ -1800,14 +1809,14 @@ def sanitize_public_order_summary(
     safe_alias = (
         alias
         if isinstance(alias, str) and alias and not _QUOTE_MARKS.intersection(alias) and not scan_text(alias)
-        and not _contains_non_public_repo_ref(alias, resolved_public)
+        and not _contains_non_public_repo_ref(alias, resolved_public, repo_maps)
         else None
     )
     fallback = f"Order {safe_alias or item_id} (details withheld — run lu-driver-state show {item_id})"
     # Never echo statements that carry quoted speech, verbatim operator chat, or private repo refs.
     if _QUOTE_MARKS.intersection(raw) or _QUOTED_SPAN_RE.search(raw) or _VERBATIM_OWNER_RE.search(raw):
         return fallback, True
-    if _contains_non_public_repo_ref(raw, resolved_public):
+    if _contains_non_public_repo_ref(raw, resolved_public, repo_maps):
         return fallback, True
     cleaned = _strip_leading_attribution(raw)
     cleaned = _OWNER_PAREN_SCRUB_RE.sub("", cleaned)
@@ -2273,15 +2282,18 @@ def owner_orders_list(
             tier = 2 if (overdue_target or row["status"] == "blocked") else 3
 
         summary, withheld = sanitize_public_order_summary(
-            "" if kind == "handoff_note" else stmt, item_id=ident, alias=row.get("alias"), public_keys=public_keys
+            "" if kind == "handoff_note" else stmt, item_id=ident, alias=row.get("alias"), public_keys=public_keys,
+            repo_maps=repo_maps,
         )
         safe_alias = row.get("alias") if not withheld and row.get("alias") else None
         if safe_alias is not None:
             from lu_machinery.api.opsec_scan import scan_text
 
-            if _QUOTE_MARKS.intersection(safe_alias) or scan_text(safe_alias) or _contains_non_public_repo_ref(safe_alias, public_keys):
+            if _QUOTE_MARKS.intersection(safe_alias) or scan_text(safe_alias) or _contains_non_public_repo_ref(
+                safe_alias, public_keys, repo_maps
+            ):
                 safe_alias = None
-        if sc_obj and _contains_non_public_repo_ref(sc_obj["check"], public_keys):
+        if sc_obj and _contains_non_public_repo_ref(sc_obj["check"], public_keys, repo_maps):
             sc_obj["check"] = "check withheld"
         missing_text = _describe_missing(
             is_standing_step=is_standing_step,
