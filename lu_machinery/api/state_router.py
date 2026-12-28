@@ -2022,7 +2022,7 @@ def _compute_dispatch_routing_budget(
         try:
             runtime = summarize_lane_runtime(lane, usage_dir=usage_dir)
         except Exception as exc:  # never break routing-budget on telemetry I/O
-            logging.getLogger("state_router").debug("lane runtime summary failed for %s: %s", lane, exc)
+            logging.getLogger("state_router").warning("lane runtime summary failed for %s", lane, exc_info=exc)
             # Unreadable telemetry: outcome counts are unknown, never measured zeros (#9740 F5).
             runtime = {
                 "source": "agent_runtime_jsonl",
@@ -2038,7 +2038,7 @@ def _compute_dispatch_routing_budget(
                 "models_rate_limited": [],
                 "headroom_blocked": False,
                 "headroom_reason": "",
-                "summary_error": str(exc),
+                "summary_error": "runtime_summary_failed",
             }
         agents[lane]["runtime"] = runtime
         if runtime.get("total"):

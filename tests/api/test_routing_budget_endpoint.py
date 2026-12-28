@@ -735,6 +735,26 @@ def test_runtime_headroom_blocked_demotes_lane(monkeypatch, tmp_path):
     assert first_sub["lane"]  # smoke
 
 
+def test_failed_runtime_summary_is_named_in_the_budget_and_traced_in_the_log(monkeypatch, tmp_path, caplog):
+    """Defect class: the text of a caught exception, such as a host path, becomes part of an answer (code scanning alert 108)."""
+    now = datetime(2026, 5, 13, 20, 30, tzinfo=UTC)
+    _configure(monkeypatch, tmp_path, [_record("claude", 650.0, now)])
+    fault = OSError("cannot read /fixture-private/usage.jsonl")
+
+    def _unreadable(agent: str, **_kwargs) -> dict:
+        if agent == "codex":
+            raise fault
+        return _empty_runtime(agent)
+
+    monkeypatch.setattr(state_router, "summarize_lane_runtime", _unreadable)
+    with caplog.at_level("WARNING", logger="state_router"):
+        data = state_router.compute_routing_budget(now)
+
+    assert data["agents"]["codex"]["runtime"]["summary_error"] == "runtime_summary_failed"
+    assert "fixture-private" not in json.dumps(data, default=str)
+    assert [record.exc_info[1] for record in caplog.records if record.exc_info] == [fault]
+
+
 def test_api_projects_sanitized_reserve_and_can_recommend_codex(monkeypatch, tmp_path):
     now = datetime(2026, 5, 13, 20, 30, tzinfo=UTC)
     _configure(
