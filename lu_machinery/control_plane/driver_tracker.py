@@ -1472,10 +1472,7 @@ def journal_parser(subs: argparse._SubParsersAction) -> None:
     )
 
 
-type _RepoMaps = tuple[set[str], dict[str, str]]
-
-
-def _fleet_repo_maps() -> _RepoMaps:
+def _fleet_repo_maps() -> tuple[set[str], dict[str, str]]:
     """Return (repo_keys, github_slug_lower -> repo_key) from the packaged fleet registry."""
     import yaml
 
@@ -1775,7 +1772,7 @@ def contains_non_public_github_url(text: str, public_slugs: set[str]) -> bool:
 
 
 def _contains_non_public_repo_ref(
-    raw_text: str, public_keys: set[str] | None, repo_maps: _RepoMaps | None = None,
+    raw_text: str, public_keys: set[str] | None, repo_maps: tuple[set[str], dict[str, str]] | None = None,
 ) -> bool:
     if not raw_text:
         return False
@@ -1796,7 +1793,7 @@ def _contains_non_public_repo_ref(
 
 def sanitize_public_order_summary(
     statement: str, *, item_id: str, alias: str | None = None, public_keys: set[str] | None = None,
-    repo_maps: _RepoMaps | None = None,
+    repo_maps: tuple[set[str], dict[str, str]] | None = None,
 ) -> tuple[str, bool]:
     """Produce a public-safe one-line order summary with zero owner words, host details, or private refs.
 
