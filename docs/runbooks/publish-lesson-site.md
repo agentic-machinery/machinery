@@ -83,6 +83,23 @@ shows the page. A new B1 or B2 page is refused with `no plan`.
 A page that was never public gets no exception. If a recorded source reading has no finished run, print the whole page with
 `source:order -- <page> --all`, have it read and record the answer. The earlier entry can stay. It neither counts nor blocks.
 
+## Outside-link-only repairs
+
+A dead or hijacked outside link on an already-public page can be repaired without a new teacher reading or a new
+version when `plans/link-repairs/<kind>/<slug>.json` (`link-repairs.v1`) records each replacement with its `date`
+and `changes` list (`old`, `new`, `reason`).
+
+`page_proof` builds both the deployed public page and the candidate page with the deployed commit's build code,
+extracts visible text through `scripts/review/teacher_read.py`, and compares the built `<main>` DOM, page title
+and description, local images, audio files, and inside links. It accepts only when every visible word, picture,
+sound, and inside address is identical and only listed outside `http`/`https` link targets differ. Any other
+change, added or removed link, unlisted URL change, or unreadable page fails closed and requires full proof.
+
+Each `new` URL must either answer an HTTP check over a public address or be a recognized archive copy (a dated
+Wayback Machine snapshot, `archive.org` item, `archive.today` mirror, or `perma.cc` snapshot). When the check
+passes, the page keeps its version number, previously proved steps remain valid in `page_life` and `page_history`,
+and the Monitor history shows the repair entry with its date.
+
 ## Reading the result
 
 The Monitor and publisher check the version index against all inputs to the selected edition, including audio.

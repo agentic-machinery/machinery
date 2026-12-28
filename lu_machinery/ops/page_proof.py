@@ -1318,9 +1318,8 @@ def _diff_dom(node_a: _DomNode | str, node_b: _DomNode | str, changed_links: lis
             raise page_state.Invalid("link attributes differ")
         old_href, new_href = node_a.attrs.get("href"), node_b.attrs.get("href")
         if old_href != new_href:
-            if not (is_outside_url(old_href) and is_outside_url(new_href)):
+            if not (isinstance(old_href, str) and isinstance(new_href, str) and is_outside_url(old_href) and is_outside_url(new_href)):
                 raise page_state.Invalid("inside link or invalid address differs")
-            assert isinstance(old_href, str) and isinstance(new_href, str)
             changed_links.append((old_href, new_href))
     elif node_a.attrs != node_b.attrs:
         raise page_state.Invalid(f"built page differs on <{node_a.tag}>")
