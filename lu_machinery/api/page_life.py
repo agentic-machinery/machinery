@@ -3845,8 +3845,9 @@ def _deployment_diff(root: Path, deployed: str | None, head: str | None) -> set[
         return None
 
 
-def _deployed_versions(root: Path, page: str, commit: str) -> dict[str, Any] | None:
-    """A later merge is awaiting publication. Read the version and its inputs at the deployment."""
+@lru_cache(maxsize=1024)
+def _versions_at(root: Path, page: str, commit: str) -> dict[str, Any]:
+    """A commit never changes, so one good reading of it stays right. A failed one raises and is not kept."""
     def git(*args: str) -> bytes:
         return subprocess.check_output(["git", *args], cwd=root, env=sanitized_git_env(),
                                        timeout=_GIT_TIMEOUT_S, stderr=subprocess.DEVNULL)
@@ -3854,17 +3855,21 @@ def _deployed_versions(root: Path, page: str, commit: str) -> dict[str, Any] | N
     def read(path: str) -> bytes:
         return git("cat-file", "blob", f"{commit}:{path}")
 
+    paths = []
+    for entry in git("ls-tree", "-r", "-z", commit, "--", *page_state.directories(page)).split(b"\0"):
+        if entry:
+            meta, name = entry.split(b"\t", 1)
+            if meta.split()[0] not in (b"100644", b"100755"):
+                raise ValueError("a page input is not a regular file")
+            paths.append(name.decode())
+    return page_state.versions(page, read(f"site/page-versions/{page}/index.json"),
+                               lambda: page_state.fingerprint(page, paths, read), max_depth=_MAX_JSON_DEPTH)
+
+
+def _deployed_versions(root: Path, page: str, commit: str) -> dict[str, Any] | None:
+    """A later merge is awaiting publication. Read the version and its inputs at the deployment."""
     try:
-        files = git("ls-tree", "-r", "-z", commit, "--", *page_state.directories(page))
-        paths = []
-        for entry in files.split(b"\0"):
-            if entry:
-                meta, name = entry.split(b"\t", 1)
-                if meta.split()[0] not in (b"100644", b"100755"):
-                    return None
-                paths.append(name.decode())
-        return page_state.versions(page, read(f"site/page-versions/{page}/index.json"),
-                                   lambda: page_state.fingerprint(page, paths, read), max_depth=_MAX_JSON_DEPTH)
+        return _versions_at(root, page, commit)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
 

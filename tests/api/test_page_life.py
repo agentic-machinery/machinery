@@ -3677,3 +3677,35 @@ def test_old_footer_does_not_hide_a_revised_lesson_for_the_whole_deployment(monk
     with pytest.raises(ValueError, match="another edition"):
         number()
     assert number() == "1.1"
+
+
+def test_a_deployed_edition_is_read_from_git_once_and_a_failed_reading_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catch Git started for every input again on each look, a kept failure, or an old deployment's edition."""
+    repo = tmp_path / "site-repo"
+    _init_git_repo(repo)
+    page, path = "bio/story", "site/src/data/bio/entries/story/entry.json"
+
+    def deploy(change: str) -> str:
+        _write_json(repo / path, {"published": True, "text": change})
+        _write_json(repo / f"site/page-versions/{page}/index.json", {
+            "schema": "page-versions.v1", "page": page, "kept": [], "selected": {
+                "version": "0.9", "date": "2026-12-26", "change": change, "sha256": _edition_digest(repo, page, path)}})
+        return _git_commit_all(repo, change)
+
+    def look(commit: str) -> str | None:
+        found = page_life._deployed_versions(repo, page, commit)
+        return found and found["selected"]["change"]
+
+    first, second = deploy("First edition."), deploy("Second edition.")
+    run, started = subprocess.check_output, []
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: started.append(a) or run(*a, **k))
+    with monkeypatch.context() as broken:
+        broken.setattr(page_life, "_GIT_TIMEOUT_S", 0)
+        assert look(first) is None
+    assert look(first) == "First edition."
+    begun = len(started)
+    assert look(first) == "First edition."
+    assert len(started) == begun
+    assert look(second) == "Second edition."
