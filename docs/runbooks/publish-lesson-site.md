@@ -54,6 +54,8 @@ remains required where the workflow calls for it.
   several runs, in any order. Every listed sentence must stand in a finished run of the named model with the recorded
   faults, word for word. One answer that stands in no run fails the whole check. Never edit an answer after the run.
   A whole reading must hold every sentence that its runs were asked.
+  The order may also be an attached file (`--input`) if the brief names its SHA-256. Keep the file unchanged, best as
+  `page-proof-packets/<sha256>.md` in the batch state. Without a copy that has this hash the run does not count.
   An older partial check without `ids` must be one run with that number of sentences, and each run counts for one such
   check. When more runs fit than checks name them, a sentence that is not in all of them needs one repeated reading.
 - **Text of the last publication.** Its recorded sentences and whole readings stay accepted. Only new or changed sentences need a run.

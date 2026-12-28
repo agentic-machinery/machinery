@@ -269,7 +269,7 @@ class Runs:
         """Files that the run was given and that its prompt names by hash. One that is lost or changed is not there."""
         try:
             given = {item["sha256"] for item in run["write_boundary"]["inputs"]}
-            attached = [(item["sha256"], item["bytes"], Path(item["path"]))
+            attached = [(item["sha256"], int(item["bytes"]), Path(item["path"]))
                         for item in page_state.decode(run["options"]["inputs"], max_depth=page_life._MAX_JSON_DEPTH)
                         if item["sha256"] in given and page_state.DIGEST.fullmatch(item["sha256"])
                         and mentions(prompt.decode(errors="replace"), item["sha256"])]
@@ -277,7 +277,7 @@ class Runs:
             return
         for sha, size, path in attached:
             for copy in (self.root.parent / PACKETS / f"{sha}.md", path, *self.attachments.get(size, ())):
-                with suppress(OSError):  # Another copy may still be there.
+                with suppress(OSError, ValueError):  # Another copy may still be there.
                     raw = store.read_regular_bytes(copy)
                     if digest(raw) == sha:
                         yield raw
