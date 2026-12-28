@@ -79,7 +79,8 @@ _ACCOUNT_HELD = re.compile(r"(?<!\w)(MODEL_PAUSED|MODEL_HEADROOM(?:_USAGE_UNKNOW
                            r"|CREDIT_PERIOD_MODEL_REFUSED(?!.* is policy_error\b))(?=:|\s*$)")
 # What names the cause of a start deferred by exit status. It never decides whether the start counts as checked.
 _DEFER_CAUSE = re.compile(r"((?:subscription_meter|load)_defer=[a-z_]+)|(memory_pressure_high|memory_pressure_unknown"
-                          r"|release_hold_active|release_hold_unreadable|allowance pacing):|(rate limited)")
+                          r"|release_hold_active|release_hold_unreadable|allowance pacing):|(rate limited)"
+                          r"|(MemAvailable|load) [\d.]+ (?:GiB|per CPU)")
 # The dispatcher's code for a check that turned red after ``is_green`` read it. Another PR may still do.
 _RED_PR = "REVIEW_REQUIRED_CHECK_FAILED"
 HELD = "not_checked:"  # begins the reason of a cell whose start was only refused for now; the cause's code follows
@@ -649,7 +650,7 @@ UNSETTLED = "task_not_settled"  # the canary may still run, so nothing more is l
 # A PR with failed checks or a used-up review budget is refused. A reviewer then tries one more PR, so a single bad PR
 # does not read as a seat that cannot be measured.
 MAX_TARGETS = 2
-MAX_LOOKS = 10  # not-a-parameter: with the 20 seconds of one read, a search never holds up the other cells for long
+MAX_LOOKS = 20  # not-a-parameter: reading one PR's checks takes seconds, and older PRs are seldom green
 Command = Callable[[Sequence[str], float], CommandResult]
 
 
@@ -658,10 +659,7 @@ class RunSettings:
     """Bounds of one daily run. Production uses the defaults; tests pass their own."""
 
     window_s: float = 4 * 3600.0  # no canary is launched later than this
-    pause_s: float = 600.0  # before a cell without a start is asked again; doubles each time, up to the next value
-    max_pause_s: float = 1800.0  # not-a-parameter: with one canary in between, a cell is asked again within the hour
     settle_margin_s: float = 600.0
-    sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
 
 
@@ -791,8 +789,7 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
              settings: RunSettings, launch_by: float = math.inf) -> dict[str, Any]:
     """Dispatch one canary, wait for it and judge every tool its role needs.
 
-    A start that is refused only for now is asked for once. The caller decides when to ask again. ``launch_by`` is the
-    clock time from which no canary starts.
+    ``launch_by`` is the clock time from which no canary starts.
     """
     nonce = secrets.token_hex(4)
     cell: dict[str, Any] = {"server": label, "seat": seat.id, "role": seat.role, "family": seat.family, "mode": seat.mode,
@@ -858,14 +855,13 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
     return result or unmeasured(f"{HELD}no_green_pull_request" if readable else "pull_requests_unreadable")
 
 
-def run_check(config: Config, places: Mapping[str, str], *, slug: str, pulls: Callable[[], Sequence[PullRequest] | None],
+def run_check(config: Config, places: Mapping[str, str], *, slug: str, pulls: Sequence[PullRequest] | None,
               read_record: Callable[[str], Mapping[str, Any]], command: Command, only: Sequence[str] = (),
               settings: RunSettings | None = None) -> dict[str, Any]:
     """Every seat (or ``only`` these) on every server, one canary at a time.
 
-    Real work comes first: a cell whose start is refused only for now waits, and its pause doubles up to a limit. The
-    others go on meanwhile. A cell still without a start when the window closes is stored as ``not_checked:<cause>``.
-    ``pulls`` reads the open PRs. It is asked again once the list is older than the first pause, so a retry sees new ones.
+    Real work comes first: a cell whose start is refused only for now is stored as ``not_checked:<cause>``, and the next
+    daily run tries it again.
     """
     settings = settings or RunSettings()
     run_id = f"toolcheck-{datetime.now(UTC):%Y%m%d}-{secrets.token_hex(3)}"
@@ -874,37 +870,17 @@ def run_check(config: Config, places: Mapping[str, str], *, slug: str, pulls: Ca
         return {"server": label, "seat": seat.id, "role": seat.role, "family": seat.family, "mode": seat.mode,
                 "model": seat.model or None, "task_id": None, "tools": {tool: _cell(NOT_RUN, reason) for tool in seat.tools}}
 
-    started, begin = datetime.now(UTC), settings.clock()
-    deadline = begin + settings.window_s
-    waiting = [(label, seat) for label in places for seat in config.seats if not only or seat.id in only]
-    found = {(label, seat.id): unmeasured(label, seat, WINDOW_CLOSED) for label, seat in waiting}
-    # When each cell is asked, the pause if it gets no start then, and how often it was asked before. Only one cell not
-    # asked yet stands in the queue, from the end of the canary before it. So neither it nor a retry waits for long.
-    queue: list[tuple[float, float, int, str, Seat]] = []
-    listed, listed_at = None, begin
-    while (queue or waiting) and (now := settings.clock()) < deadline:
-        if waiting and all(asked for _, _, asked, *_ in queue):
-            queue.append((now, settings.pause_s, 0, *waiting.pop(0)))
-        entry = min(queue, key=lambda item: item[0])
-        if entry[0] > now:
-            settings.sleep(entry[0] - now)
-            continue
-        queue.remove(entry)
-        _due, pause, asked, label, seat = entry
-        if listed is None or now - listed_at >= settings.pause_s:
-            listed, listed_at = pulls(), now
-        # A start refused after its dry run may have used up its task id, so each new try has its own.
-        cell = run_seat(config, seat, label, places[label], f"{run_id}-{asked + 1}" if asked else run_id, slug=slug, pulls=listed,
-                        command=command, read_record=read_record, settings=settings, launch_by=deadline)
-        measured = cell["tools"].values()
-        if any(result["reason"] == WINDOW_CLOSED for result in measured):
-            break  # the cell keeps what an earlier try found
-        found[label, seat.id] = cell
-        if any(result["reason"] == UNSETTLED for result in measured):
+    started, deadline = datetime.now(UTC), settings.clock() + settings.window_s
+    pending = [(label, seat) for label in places for seat in config.seats if not only or seat.id in only]
+    found = {(label, seat.id): unmeasured(label, seat, WINDOW_CLOSED) for label, seat in pending}
+    for label, seat in pending:
+        if settings.clock() >= deadline:
             break
-        # A canary cut short after some steps keeps what it measured.
-        if all(held(result) for result in measured) and (again := settings.clock() + pause) < deadline:
-            queue.append((again, min(pause * 2, settings.max_pause_s), asked + 1, label, seat))
+        cell = run_seat(config, seat, label, places[label], run_id, slug=slug, pulls=pulls, command=command,
+                        read_record=read_record, settings=settings, launch_by=deadline)
+        found[label, seat.id] = cell
+        if any(result["reason"] == UNSETTLED for result in cell["tools"].values()):
+            break
     cells = [*found.values(), *(unmeasured(label, seat, seat.reason) for label in places for seat in config.unmeasured if not only)]
     return {"schema": RUN_SCHEMA, "run_id": run_id, "owner": config.owner, "started_at": _utc(started), "finished_at": _utc(datetime.now(UTC)),
             "cells": cells}
@@ -988,7 +964,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     places = {label: name for label, name in places.items() if not args.server or label in args.server}
     slug = resolve_active_fleet_repo(config.repo).active_github
     command = command_in(resolve_fleet_repo(config.repo, primary_root=batch_state_dir().parent)[1])
-    finished = run_check(config, places, slug=slug, pulls=lambda: open_pull_requests(slug, command), only=args.seat, command=command,
+    finished = run_check(config, places, slug=slug, pulls=open_pull_requests(slug, command), only=args.seat, command=command,
                          read_record=lambda task_id: store.read(task_id) or {})
     if args.no_store:
         print(json.dumps(finished, ensure_ascii=False, indent=2))
