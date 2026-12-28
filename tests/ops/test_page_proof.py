@@ -5,6 +5,9 @@ import hashlib
 import json
 import os
 import subprocess
+import threading
+from collections import Counter
+from contextvars import ContextVar
 from datetime import UTC, datetime
 
 import pytest
@@ -2033,6 +2036,71 @@ def test_release_receipt_loses_no_required_file_steps_and_cannot_use_a_local_dra
     receipt = page_history.read(root, PERSON)["publication"]
     assert receipt["head"] == HEAD and receipt["verdict"] == "proved"
     assert all(receipt["steps"][step["id"]] == "proved" for step in workflow["steps"])
+
+
+def test_pages_wait_for_github_side_by_side_and_keep_their_order_and_the_callers_context(monkeypatch):
+    """Defect class: pages wait for GitHub one after the other, change places, or read outside the caller's budget and landing class."""
+    both, caller = threading.Barrier(2, timeout=20), ContextVar("caller", default="lost")
+
+    def prove(page, *_):
+        both.wait()  # Breaks when the second page starts only after the first.
+        yield proof.Step(page, caller.get(), 0, "")
+
+    monkeypatch.setattr(proof, "prove", prove)
+    caller.set("landing")
+    rows = list(proof.target(lambda _: None, HEAD, ["b2/second", "b1/first"]))
+    assert [(row.page, row.step) for row in rows] == [("b2/second", "landing"), ("b1/first", "landing")]
+
+
+def test_pages_of_one_check_share_the_search_and_the_next_check_searches_again(life, publish, capsys, monkeypatch):
+    """Defect class: every page searches the whole task store again, or a later check trusts what an earlier one has read."""
+    root, _, api, *_, prove = life
+    assert prove(capsys)[0] == 0
+    tree_api(api, LIFE)
+    assert publish({path: (root / path).read_text() for path in (
+        LIFE, SOURCES, f"plans/teacher-reads/{PERSON}.json", f"site/page-versions/{PERSON}/index.json", "plans/workflow/life.json")}, [LIFE]) is None
+    reads, read = Counter(), proof.store.read_regular_bytes
+    monkeypatch.setattr(proof.store, "read_regular_bytes", lambda path: reads.update([path.name]) or read(path))
+
+    def check():
+        return [(row.step, row.code) for row in proof.target(api.get, HEAD, [PERSON, PERSON]) if row.step == "source_check"]
+
+    assert check() == [("source_check", 0)] * 4
+    assert reads["source-neon.prompt"] == reads["source-sol.prompt"] == 1
+    (root / "tasks/source-sol.result").write_text("changed later")
+    assert check() == [("source_check", 1)] * 2
+
+
+@pytest.mark.parametrize("faults", ["429", "503", "429 behind 503"])
+def test_refused_first_read_of_a_proof_file_is_not_forgiven_by_a_second_one(life, publish, capsys, faults):
+    """Defect class: fetching ahead hides GitHub's refusal, and a page is proved by asking again."""
+    root, _, api, *_, prove = life
+    assert prove(capsys)[0] == 0
+    tree_api(api, LIFE)
+    teacher, draft = f"plans/teacher-reads/{PERSON}.json", "plans/bio-drafts/person/draft.md"
+    workflow = json.loads((root / "plans/workflow/life.json").read_text())
+    workflow["steps"][0]["proof"] = {"path": teacher}
+    workflow["steps"].append(dict(id="draft", required_for_publish=True, proof=dict(kind="file", path=draft)))
+    files = {path: (root / path).read_text() for path in (LIFE, SOURCES, teacher, f"site/page-versions/{PERSON}/index.json")}
+    assert publish({**files, draft: "text", "plans/workflow/life.json": json.dumps(workflow)}, [LIFE]) is None
+    limited, broken = pub.github_client.GitHubRateLimited(9001), OSError("HTTP 503")
+    once = {"429": {teacher: limited}, "503": {teacher: broken}, "429 behind 503": {draft: broken, teacher: limited}}[faults]
+
+    def get(path):
+        if refusal := once.pop(path.removeprefix("contents/").partition("?")[0], None):
+            raise refusal
+        return api.get(path)
+
+    def check():
+        return {row.step: row.code for row in proof.target(get, HEAD, [PERSON])}
+
+    if faults == "503":
+        assert check()["teacher_read"] == 2
+    else:
+        with pytest.raises(pub.github_client.GitHubRateLimited) as stopped:
+            check()
+        assert stopped.value.reset_at == 9001
+    assert not once and not any(check().values())  # The next check asks again.
 
 
 def restored_life(api):

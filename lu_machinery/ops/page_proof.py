@@ -10,11 +10,13 @@ import os
 import re
 import subprocess
 import sys
+import threading
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from functools import cached_property
 from itertools import groupby
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -45,6 +47,8 @@ NEW_WORKFLOWS = frozenset({"a1", "bio", "hist"})
 # Lives and lessons with a "published" switch. The lesson site builds nothing from one that says false.
 SWITCH = {"bio": "site/src/data/bio/entries/{}/entry.json", "hist": "site/src/data/history/lessons/{}/lesson.json"}
 HIDDEN = "hidden, not checked"
+# not-a-parameter: together far below the 100 requests that GitHub serves one account at a time
+PAGES_AT_ONCE, FILES_AT_ONCE = 8, 4
 # Same set as WRITING_STEPS in learn-ukrainian's scripts/review/teacher_read.py: steps that one commit may hold together.
 WRITING_STEPS = frozenset({"sources", "scenes", "draft", "fact_check", "edit", "additions", "render", "hidden_page"})
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
@@ -69,6 +73,8 @@ ORDER_PAGE = re.compile(r"(?m)^## The page: (\S+)$")
 ORDER_SENTENCE = re.compile(r"(?m)^- \[([0-9a-f]{8})\] ")
 # Permanent copies of the attached orders, as <sha256>.md in the batch state. The CTO seat keeps them.
 PACKETS = "page-proof-packets"
+NAMED_DIGEST = re.compile(r"(?<![\w/-])[0-9a-f]{64}(?![\w/-])")
+_HEX_ONLY = bytes(byte if byte in b"0123456789abcdef" else 32 for byte in range(256))
 
 
 @dataclass
@@ -172,28 +178,152 @@ def _point_matches(point: Any, item: Any) -> bool:
     )
 
 
+class Asked(NamedTuple):
+    """One run and the sentences that it was asked to compare, for each page."""
+
+    result: Path
+    run: dict[str, Any] | None  # None when the record is unreadable.
+    written: dict[str, list[str]]  # In the prompt.
+    attached: list[dict[str, list[str]]]  # In files that the run was given and its prompt names by SHA-256.
+
+
+def named_digests(raw):
+    """Every SHA-256 that a prompt names. Few of thousands of prompts have one, and this first look is three times faster."""
+    if not [word for word in raw.translate(_HEX_ONLY).split() if len(word) >= 64]:
+        return frozenset()
+    return frozenset(NAMED_DIGEST.findall(raw.decode(errors="replace")))
+
+
+def questions(raw):
+    """The sentences of each page in an order. One brief can hold the orders of several pages."""
+    pages: dict[str, list[str]] = {}
+    if b"## The page: " in raw:
+        parts = ORDER_PAGE.split(raw.decode(errors="replace"))
+        for page, order in zip(parts[1::2], parts[2::2], strict=True):
+            pages.setdefault(page, []).extend(ORDER_SENTENCE.findall(order))
+    return pages
+
+
+class TaskFiles:
+    """The task store as one check sees it. Its pages share what was read, and the next check reads anew."""
+
+    def __init__(self, state=None):
+        self._state = state  # By default the configured one, looked up only when a page needs a run.
+        self._lock = threading.RLock()
+        self._kept = {}
+
+    def _once(self, key, make):
+        with self._lock:  # Pages are judged side by side. The second one waits instead of reading the same again.
+            if key not in self._kept:
+                self._kept[key] = make()
+            return self._kept[key]
+
+    @property
+    def root(self):
+        return self._once("root", lambda: (self._state or batch_state_dir()) / "tasks")
+
+    @property
+    def names(self):
+        def make():  # Keys keep the order of the listing and are found at once among more than 100,000 names.
+            names = {self.root: dict.fromkeys(os.listdir(self.root))}
+            archive = self.root / store.ARCHIVE_DIR_NAME
+            with suppress(FileNotFoundError):
+                names[archive] = dict.fromkeys(os.listdir(archive))
+            return names
+
+        return self._once("names", make)
+
+    @property
+    def results(self):
+        def make():
+            sizes = {}
+            for root, names in self.names.items():
+                for file in names:
+                    if file.endswith(".result"):
+                        path = root / file
+                        sizes.setdefault(path.lstat().st_size, []).append(path)
+            return sizes
+
+        return self._once("results", make)
+
+    @property
+    def attachments(self):
+        def make():
+            sizes = {}
+            for folder in ("*.inputs", "*.artifacts"):
+                for path in self.root.glob(f"{folder}/*"):
+                    with suppress(OSError):  # A file that went away is no copy.
+                        sizes.setdefault(path.stat().st_size, []).append(path)
+            return sizes
+
+        return self._once("attachments", make)
+
+    def asked(self, days):
+        """The runs whose prompts were written on these days, if a prompt holds an order or names a file by hash."""
+        def by_day():
+            found = {}
+            for file in self.names[self.root]:
+                if file.endswith(".prompt"):
+                    path = self.root / file
+                    found.setdefault(datetime.fromtimestamp(path.lstat().st_mtime, UTC).date(), []).append(path)
+            return found
+
+        def on(day):
+            found = []
+            for path in self._once("days", by_day).get(day, ()):
+                raw = store.read_regular_bytes(path)
+                written, named = questions(raw), named_digests(raw)
+                if not written and not named:
+                    continue
+                for root, names in self.names.items():
+                    if f"{path.stem}.json" not in names:
+                        continue
+                    try:
+                        run = read_run(root / f"{path.stem}.json") or {}
+                    except UNKNOWN:
+                        run = None
+                    if run is None or digest(raw) == run.get("prompt_sha256"):
+                        found.append(Asked(root / f"{path.stem}.result", run, written, list(self.packets(run, named))))
+            return found
+
+        for day in sorted(days):
+            yield from self._once(("asked", day), lambda day=day: on(day))
+
+    def packets(self, run, named):
+        """Orders that the run was given and that its prompt names by hash. One that is lost or changed is not there."""
+        try:
+            given = {item["sha256"] for item in run["write_boundary"]["inputs"]}
+            attached = [(item["sha256"], int(item["bytes"]), Path(item["path"]))
+                        for item in page_state.decode(run["options"]["inputs"], max_depth=page_life._MAX_JSON_DEPTH)
+                        if item["sha256"] in given and item["sha256"] in named]
+        except UNKNOWN:
+            return
+        for item in attached:
+            yield self._once(("packet", *item), lambda item=item: self._packet(*item))
+
+    def _packet(self, sha, size, path):
+        def copies():
+            yield self.root.parent / PACKETS / f"{sha}.md"
+            yield path
+            yield from self.attachments.get(size, ())
+
+        for copy in copies():
+            with suppress(OSError, ValueError):  # Another copy may still be there.
+                raw = store.read_regular_bytes(copy)
+                if digest(raw) == sha:
+                    return questions(raw)
+        return {}
+
+
 class Runs:
     """History supplies candidates, never a verdict. Read only the matching run's prompt and final answer."""
 
-    def __init__(self, state, page):
-        self.root = state / "tasks"
+    def __init__(self, state, page, files=None):
+        self.files = files or TaskFiles(state)
+        self.root, self.names = self.files.root, self.files.names
         self.page, self.history = page, page_history.read(state, page)
         self.used = set()
         self._by_fp = {}
-        self.names = {self.root: os.listdir(self.root)}
-        archive = self.root / store.ARCHIVE_DIR_NAME
-        with suppress(FileNotFoundError):
-            self.names[archive] = os.listdir(archive)
-
-    @cached_property
-    def results(self):
-        sizes = {}
-        for root, names in self.names.items():
-            for file in names:
-                if file.endswith(".result"):
-                    path = root / file
-                    sizes.setdefault(path.lstat().st_size, []).append(path)
-        return sizes
 
     def prompt_matches(self, fp):
         if fp not in self._by_fp:
@@ -234,7 +364,7 @@ class Runs:
                 yield from self.candidates(row["task_id"], answer)
         # Older unlabelled readings predate the page index. Filter by byte count before hashing.
         for size in sorted(sizes):
-            for path in self.results.get(size, []):
+            for path in self.files.results.get(size, []):
                 if digest(store.read_regular_bytes(path)) in hashes:
                     yield path.with_suffix(".json")
         # Private history deliberately omits the model and hash. An ID is only a locator.
@@ -258,84 +388,36 @@ class Runs:
             return None, "different page or repository"
         return (start.replace(microsecond=0), end), None
 
-    @cached_property
-    def attachments(self):
-        sizes = {}
-        for folder in ("*.inputs", "*.artifacts"):
-            for path in self.root.glob(f"{folder}/*"):
-                with suppress(OSError):  # A file that went away is no copy.
-                    sizes.setdefault(path.stat().st_size, []).append(path)
-        return sizes
-
-    def packets(self, run, prompt):
-        """Files that the run was given and that its prompt names by hash. One that is lost or changed is not there."""
-        try:
-            given = {item["sha256"] for item in run["write_boundary"]["inputs"]}
-            attached = [(item["sha256"], int(item["bytes"]), Path(item["path"]))
-                        for item in page_state.decode(run["options"]["inputs"], max_depth=page_life._MAX_JSON_DEPTH)
-                        if item["sha256"] in given and page_state.DIGEST.fullmatch(item["sha256"])
-                        and mentions(prompt.decode(errors="replace"), item["sha256"])]
-        except UNKNOWN:
-            return
-        for sha, size, path in attached:
-            for copy in (self.root.parent / PACKETS / f"{sha}.md", path, *self.attachments.get(size, ())):
-                with suppress(OSError, ValueError):  # Another copy may still be there.
-                    raw = store.read_regular_bytes(copy)
-                    if digest(raw) == sha:
-                        yield raw
-                        break
-
-    def questions(self, raw):
-        """The sentences of this page in an order. One brief can hold the orders of several pages."""
-        parts = ORDER_PAGE.split(raw.decode(errors="replace"))
-        return [i for page, order in zip(parts[1::2], parts[2::2], strict=True) if page == self.page
-                for i in ORDER_SENTENCE.findall(order)]
-
     def comparisons(self, days):
         """The order names its page and sentences, so a run without a page label counts as well.
 
         The order stands in the prompt, or in an attached file that the prompt names by its SHA-256.
         """
-        for file in self.names[self.root]:
-            if not file.endswith(".prompt"):
+        for path, run, written, attached in self.files.asked(days):
+            asked = written.get(self.page)
+            if run is None:
+                if asked:
+                    raise ValueError("unreadable run")
+                continue  # Nothing says that this run is about the page.
+            times, _ = self.finished(run)
+            asked = asked or [i for order in attached for i in order.get(self.page, ())]
+            model = canonical_model_id(run.get("resolved_model") or run.get("model")) if times and asked else None
+            if not model:
                 continue
-            path = self.root / file
-            if datetime.fromtimestamp(path.lstat().st_mtime, UTC).date() not in days:
+            result = store.read_regular_bytes(path)
+            if digest(result) != run.get("result_sha256"):
                 continue
-            raw = store.read_regular_bytes(path)
-            written = self.questions(raw)
-            if not written and not re.search(rb"[0-9a-f]{64}", raw):
-                continue
-            for root, names in self.names.items():
-                if f"{path.stem}.json" not in names:
-                    continue
-                try:
-                    run = read_run(root / f"{path.stem}.json") or {}
-                except UNKNOWN:
-                    if written:
-                        raise
-                    continue  # Nothing says that this run is about the page.
-                times, _ = self.finished(run)
-                model = canonical_model_id(run.get("resolved_model") or run.get("model"))
-                if not times or not model or digest(raw) != run.get("prompt_sha256"):
-                    continue
-                asked = written or [i for packet in self.packets(run, raw) for i in self.questions(packet)]
-                if not asked:
-                    continue
-                result = store.read_regular_bytes(root / f"{path.stem}.result")
-                if digest(result) != run.get("result_sha256"):
-                    continue
-                answered, faults = set(), {}
-                for line in result.decode().splitlines():
-                    if line.strip().startswith("{"):
-                        with suppress(ValueError):  # A broken line answers nothing.
-                            reply = page_state.decode(line, max_depth=page_life._MAX_JSON_DEPTH)
-                            ids = set(re.split(r"[\s,]+", str(reply.get("id")))) & set(asked)
-                            answered |= ids
-                            if reply.get("verdict") not in ("ok", "none"):
-                                for i in ids:
-                                    faults.setdefault(i, set()).add((str(reply.get("verdict")), str(reply.get("why"))))
-                yield Comparison(re.sub(r"[^a-z0-9]+", "-", model), *times, asked, answered, run, faults)
+            answered, faults, expected = set(), {}, set(asked)
+            for line in result.decode().splitlines():
+                if line.strip().startswith("{"):
+                    with suppress(ValueError):  # A broken line answers nothing.
+                        reply = page_state.decode(line, max_depth=page_life._MAX_JSON_DEPTH)
+                        ids = set(re.split(r"[\s,]+", str(reply.get("id")))) & expected
+                        answered |= ids
+                        if reply.get("verdict") not in ("ok", "none"):
+                            for i in ids:
+                                faults.setdefault(i, set()).add((str(reply.get("verdict")), str(reply.get("why"))))
+            yield Comparison(re.sub(r"[^a-z0-9]+", "-", model), *times, asked, answered, run, faults)
 
     def find(self, step, name, *, model=None, fp=None, answer=None, nonce=None, at=None, sound=None):
         reason = "no matching run"
@@ -946,7 +1028,12 @@ def commit_inputs(page, head, get):
 def edition_at(page, read, get, head):
     raw = read.raw(f"site/page-versions/{page}/index.json")
     if head:
-        edition = page_state.versions(page, raw, lambda: page_state.fingerprint(page, commit_inputs(page, head, get), read.raw),
+        def fingerprint():
+            inputs = list(commit_inputs(page, head, get))
+            fetch_ahead(read, inputs)
+            return page_state.fingerprint(page, inputs, read.raw)
+
+        edition = page_state.versions(page, raw, fingerprint,
                                       max_depth=page_life._MAX_JSON_DEPTH)
     else:
         edition = page_state.local_versions(product_root(), page, raw, timeout=page_life._GIT_TIMEOUT_S,
@@ -1057,7 +1144,7 @@ def public_without_plan(page, read, base):
     return raw is not None and mdx_published(raw.decode("utf-8"))
 
 
-def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=None):
+def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=None, files=None):
     step = "teacher_read"
     try:
         kind, slug = page.split("/")
@@ -1085,6 +1172,13 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
             yield Step(page, "workflow", 1, "incomplete plan")
             return
 
+        try:
+            fetch_ahead(read, sorted({name for spec in required.values() for name in _proof_paths(kind, slug, spec, read)}))
+        except github_client.GitHubRateLimited:
+            raise
+        except UNKNOWN:
+            pass  # A proof without a valid path. Its own step refuses it.
+
         def path(sid, default):
             return page_life._expand_template(required.get(sid, {}).get("path", default), kind=kind, slug=slug)
 
@@ -1105,7 +1199,7 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
             times.setdefault("teacher_read", page_state.timestamp(rec["recorded_at"]))
         change = page_state.reading_change(rec, max_depth=page_life._MAX_JSON_DEPTH)
         a1 = kind == "a1" and slug != "index"
-        runs = Runs(batch_state_dir(), page)
+        runs = Runs(batch_state_dir(), page, files)
         yield from readings(page, rec, runs, required)
         # Linking a review of this very head would change the head. Only an unclaimed final
         # reading can use the independent Ukrainian review of record. Never ignore a bad link.
@@ -1301,7 +1395,7 @@ def hidden(page, read, *, strict=False):
 
 
 class Reader:
-    """Read JSON or raw bytes from one commit or checkout, caching each path once."""
+    """Read JSON or raw bytes from one commit or checkout, each path once. A failed read stays failed for the whole check."""
 
     def __init__(self, raw, commit=None):
         self.commit = commit
@@ -1310,8 +1404,13 @@ class Reader:
 
     def raw(self, path):
         if path not in self._cache:
-            self._cache[path] = self._raw(path)
-        return self._cache[path]
+            try:
+                self._cache.setdefault(path, self._raw(path))
+            except UNKNOWN as exc:
+                self._cache[path] = exc  # Also over another thread's success.
+        if isinstance(found := self._cache[path], Exception):
+            raise found
+        return found
 
     def __call__(self, path):
         data = self.raw(path)
@@ -1339,15 +1438,19 @@ def contents(get, commit):
 
 
 def public_reader(get):
-    reader = None
+    """The deployed commit, looked up at the first read and then kept for every page that shares this reader."""
+    reader, lock = None, threading.Lock()
 
     def fetch(path):
         nonlocal reader
-        if reader is None:
-            reader = contents(get, deployment(get))
+        with lock:
+            if reader is None:
+                reader = contents(get, deployment(get))
+                public.commit = reader.commit
         return reader.raw(path)
 
-    return Reader(fetch)
+    public = Reader(fetch)
+    return public
 
 
 def restored_version(page, read, base, get, head):
@@ -1434,40 +1537,70 @@ def restored_version(page, read, base, get, head):
     return row
 
 
-def target(get, head, pages, pr=None, public=None, metadata=(), *, read=None, review_data=None):
+def side_by_side(work, items, at_once):
+    """Yield ``work(item)`` in the order of the items. The context carries the caller's GitHub budget into the threads."""
+    if items := list(items):
+        with ThreadPoolExecutor(min(len(items), at_once)) as pool:
+            for done in [pool.submit(copy_context().run, work, item) for item in items]:
+                yield done.result()
+
+
+def fetch_ahead(read, paths):
+    """Fetch files together. A rate limit stops the check; any other failure waits in the reader for the step that needs the file."""
+    def fetch(path):
+        try:
+            read.raw(path)
+        except github_client.GitHubRateLimited:
+            raise
+        except UNKNOWN:
+            pass
+
+    deque(side_by_side(fetch, paths, FILES_AT_ONCE), maxlen=0)
+
+
+def judged(get, head, pages, pr=None, public=None, metadata=(), *, read=None, review_data=None):
+    """Yield all steps of one page after the other. Nearly all the time goes into single reads from GitHub, so pages do not wait in line."""
     read = read or contents(get, head)
-    base = public
-    for page in pages:
-        if hidden(page, read, strict=pr is not None):
-            yield Step(page, HIDDEN, 0, "")
-            continue
-        if page in metadata and page_state.VERSIONED.fullmatch(page):
-            try:
-                row = version(page, read, get, head)
-            except page_state.Invalid as exc:
-                yield Step(page, "version", 1, str(exc))
-                continue
-            if row.reason == "0.9":
-                yield row
-                continue
-        if page.split("/")[0] in SWITCH:
-            try:
-                restored = None
-                if read.raw(f"site/page-versions/{page}/index.json") is not None:
-                    base = base or contents(get, deployment(get))
-                    restored = restored_version(page, read, base, get, head)
-            except page_state.Invalid as exc:
-                yield Step(page, "version", 1, str(exc))
-                continue
-            except github_client.GitHubRateLimited:
-                raise
-            except UNKNOWN:
-                yield Step(page, "version", 2, "cannot read edition history")
-                continue
-            if restored:
-                yield restored  # Like index-only edits, a switch cannot mint publication proof.
-                continue
-        yield from prove(page, read, get, pr, head, base, review_data)
+    base = public or public_reader(get)
+    files = TaskFiles()
+    yield from side_by_side(lambda page: list(_judge(page, read, base, get, head, pr, metadata, review_data, files)), pages, PAGES_AT_ONCE)
+
+
+def target(*args, **kwargs):
+    for rows in judged(*args, **kwargs):
+        yield from rows
+
+
+def _judge(page, read, base, get, head, pr, metadata, review_data, files):
+    if hidden(page, read, strict=pr is not None):
+        yield Step(page, HIDDEN, 0, "")
+        return
+    if page in metadata and page_state.VERSIONED.fullmatch(page):
+        try:
+            row = version(page, read, get, head)
+        except page_state.Invalid as exc:
+            yield Step(page, "version", 1, str(exc))
+            return
+        if row.reason == "0.9":
+            yield row
+            return
+    if page.split("/")[0] in SWITCH:
+        try:
+            restored = None
+            if read.raw(f"site/page-versions/{page}/index.json") is not None:
+                restored = restored_version(page, read, base, get, head)
+        except page_state.Invalid as exc:
+            yield Step(page, "version", 1, str(exc))
+            return
+        except github_client.GitHubRateLimited:
+            raise
+        except UNKNOWN:
+            yield Step(page, "version", 2, "cannot read edition history")
+            return
+        if restored:
+            yield restored  # Like index-only edits, a switch cannot mint publication proof.
+            return
+    yield from prove(page, read, get, pr, head, base, review_data, files)
 
 
 def _comparison_files(get, base, head, *, local_available=True):
@@ -1589,8 +1722,7 @@ def publication(reader, cwd, env) -> tuple[str | None, str | None]:
         public = contents(get, base_sha)
         metadata: set[str] = set()
         pages = comparison(get, base_sha, head, metadata)
-        for page in pages:
-            rows = list(target(get, head, [page], public=public, metadata=metadata))
+        for page, rows in zip(pages, judged(get, head, pages, public=public, metadata=metadata), strict=True):
             if not rows or (len(rows) == 1 and rows[0].step == "version" and not rows[0].code):
                 continue  # metadata alone cannot create a publication receipt
             if rows[0].step == HIDDEN:
