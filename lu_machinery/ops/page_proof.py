@@ -1030,7 +1030,7 @@ def edition_at(page, read, get, head):
     if head:
         def fingerprint():
             inputs = list(commit_inputs(page, head, get))
-            deque(side_by_side(read.raw, inputs, FILES_AT_ONCE), maxlen=0)  # The fingerprint takes them from the reader.
+            fetch_ahead(read, inputs)
             return page_state.fingerprint(page, inputs, read.raw)
 
         edition = page_state.versions(page, raw, fingerprint,
@@ -1172,9 +1172,12 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
             yield Step(page, "workflow", 1, "incomplete plan")
             return
 
-        with suppress(UNKNOWN):  # Only fetches. The step that needs a file reads it again if this failed, and judges it.
-            proofs = {name for spec in required.values() for name in _proof_paths(kind, slug, spec, read)}
-            deque(side_by_side(read.raw, sorted(proofs), FILES_AT_ONCE), maxlen=0)
+        try:
+            fetch_ahead(read, sorted({name for spec in required.values() for name in _proof_paths(kind, slug, spec, read)}))
+        except github_client.GitHubRateLimited:
+            raise
+        except UNKNOWN:
+            pass  # A proof without a valid path. Its own step refuses it.
 
         def path(sid, default):
             return page_life._expand_template(required.get(sid, {}).get("path", default), kind=kind, slug=slug)
@@ -1392,7 +1395,7 @@ def hidden(page, read, *, strict=False):
 
 
 class Reader:
-    """Read JSON or raw bytes from one commit or checkout, caching each path once."""
+    """Read JSON or raw bytes from one commit or checkout, each path once. A failed read stays failed for the whole check."""
 
     def __init__(self, raw, commit=None):
         self.commit = commit
@@ -1401,8 +1404,13 @@ class Reader:
 
     def raw(self, path):
         if path not in self._cache:
-            self._cache[path] = self._raw(path)
-        return self._cache[path]
+            try:
+                self._cache.setdefault(path, self._raw(path))
+            except UNKNOWN as exc:
+                self._cache[path] = exc  # Also over another thread's success.
+        if isinstance(found := self._cache[path], Exception):
+            raise found
+        return found
 
     def __call__(self, path):
         data = self.raw(path)
@@ -1535,6 +1543,19 @@ def side_by_side(work, items, at_once):
         with ThreadPoolExecutor(min(len(items), at_once)) as pool:
             for done in [pool.submit(copy_context().run, work, item) for item in items]:
                 yield done.result()
+
+
+def fetch_ahead(read, paths):
+    """Fetch files together. A rate limit stops the check; any other failure waits in the reader for the step that needs the file."""
+    def fetch(path):
+        try:
+            read.raw(path)
+        except github_client.GitHubRateLimited:
+            raise
+        except UNKNOWN:
+            pass
+
+    deque(side_by_side(fetch, paths, FILES_AT_ONCE), maxlen=0)
 
 
 def judged(get, head, pages, pr=None, public=None, metadata=(), *, read=None, review_data=None):

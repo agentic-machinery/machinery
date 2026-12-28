@@ -2071,6 +2071,38 @@ def test_pages_of_one_check_share_the_search_and_the_next_check_searches_again(l
     assert check() == [("source_check", 1)] * 2
 
 
+@pytest.mark.parametrize("faults", ["429", "503", "429 behind 503"])
+def test_refused_first_read_of_a_proof_file_is_not_forgiven_by_a_second_one(life, publish, capsys, faults):
+    """Defect class: fetching ahead hides GitHub's refusal, and a page is proved by asking again."""
+    root, _, api, *_, prove = life
+    assert prove(capsys)[0] == 0
+    tree_api(api, LIFE)
+    teacher, draft = f"plans/teacher-reads/{PERSON}.json", "plans/bio-drafts/person/draft.md"
+    workflow = json.loads((root / "plans/workflow/life.json").read_text())
+    workflow["steps"][0]["proof"] = {"path": teacher}
+    workflow["steps"].append(dict(id="draft", required_for_publish=True, proof=dict(kind="file", path=draft)))
+    files = {path: (root / path).read_text() for path in (LIFE, SOURCES, teacher, f"site/page-versions/{PERSON}/index.json")}
+    assert publish({**files, draft: "text", "plans/workflow/life.json": json.dumps(workflow)}, [LIFE]) is None
+    limited, broken = pub.github_client.GitHubRateLimited(9001), OSError("HTTP 503")
+    once = {"429": {teacher: limited}, "503": {teacher: broken}, "429 behind 503": {draft: broken, teacher: limited}}[faults]
+
+    def get(path):
+        if refusal := once.pop(path.removeprefix("contents/").partition("?")[0], None):
+            raise refusal
+        return api.get(path)
+
+    def check():
+        return {row.step: row.code for row in proof.target(get, HEAD, [PERSON])}
+
+    if faults == "503":
+        assert check()["teacher_read"] == 2
+    else:
+        with pytest.raises(pub.github_client.GitHubRateLimited) as stopped:
+            check()
+        assert stopped.value.reset_at == 9001
+    assert not once and not any(check().values())  # The next check asks again.
+
+
 def restored_life(api):
     """The last deployment kept this pre-reading edition when it published the replacement."""
     story = '{"published":true}'
