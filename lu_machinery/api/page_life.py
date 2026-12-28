@@ -27,7 +27,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from functools import cache, lru_cache
+from functools import cache, lru_cache, partial
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -4128,6 +4128,7 @@ class Look:
     proposal: Proposal | None = None
     deployed: str | None = None
     task_index: TaskIndex | None = None
+    read_history: Callable[[str], tuple[dict[str, Any], str | None]] | None = None
 
 
 def file_history(ctx: MonitorContext) -> tuple[Path, tuple[bool, dict[str, Any], dict[str, list[int]], dict[str, Any]]]:
@@ -4220,6 +4221,7 @@ def collect_page_life_snapshot(
     content_repos = task_index.content_repos
     all_tasks, verdicts_by_pr, verdicts_by_page = task_index.tasks, task_index.verdicts_by_pr, task_index.verdicts_by_page
     histories: dict[str, tuple[dict[str, Any], str | None]] = {}
+    read_history = look.read_history if look and look.read_history else partial(_load_history, ctx.roots.batch_state_dir)
     history_rows: dict[str, dict[str, list[dict[str, Any]]]] = {}
 
     # Load shared language-checks accepted words if present ({"words": {...}} or flat mapping).
@@ -4523,12 +4525,12 @@ def collect_page_life_snapshot(
                 if str(task.get("status")) in settled_statuses:
                     history_rows.setdefault(page_key, {}).setdefault("tasks", []).append(page_history.task_row(
                         task, match_kind=task["match_kind"], matched_by=task["matched_by"], prompt_private=prompt_private))
-            histories[page_key] = _load_history(ctx.roots.batch_state_dir, page_key)
-            record = histories[page_key][0]
+            record, record_fault = read_history(page_key)
             public_key = _public_page(wf, slug)
             versions = _page_versions(root, public_key)
             # The publisher keys a life by bio/slug and a history lesson by hist/slug.
-            gate_record = record if public_key == page_key else _load_history(ctx.roots.batch_state_dir, public_key)[0]
+            gate_record, gate_fault = (record, record_fault) if public_key == page_key else read_history(public_key)
+            histories[page_key] = record, record_fault or (gate_fault if look else None)
             versioned = bool(page_state.VERSIONED.fullmatch(public_key))
             waiting = bool(versioned and pending is not None and public_key in pending)
             uncompared = bool(versioned and proposal is None and deployed_head and pending is None)

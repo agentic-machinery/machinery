@@ -892,18 +892,40 @@ def test_an_unreadable_active_task_does_not_disappear_from_live_views(watch: Wat
 def test_healthy_task_updates_survive_an_unreadable_history_source(
     watch: Watch, ctx: MonitorContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, silent: str,
 ) -> None:
-    """Defect class: a silent history source freezes healthy worker updates in an open detail."""
+    """Defect class: a history fault drops archived step proof or freezes healthy worker updates."""
+    repo = watch.github.repo
+    _write_json(repo / f"plans/teacher-reads/{PAGE}.json", {
+        "page": PAGE, "fingerprint": "e" * 64, "tutor_sha256": "a" * 64,
+        "model": "gemini-4-neon", "date": "2026-12-25", "could_count": 0, "must": [],
+    })
+    watch.github.main = _git_commit_all(repo, "Complete the teacher reading")
+    past = datetime.fromtimestamp(watch.now, UTC) - timedelta(days=5)
+    archived = {
+        "task_id": "archived-review", "run_nonce": "a" * 32, "agent": "agy", "model": "gemini-4-neon-high",
+        "repo": "public", "status": "done", "pr": 14558, "finished_at": past.isoformat(),
+    }
+    verdict = {**archived, "reviewed_sha": watch.github.main, "review_round": 1,
+               "verdict": "APPROVED", "ts": past.isoformat()}
+    page_history.add(ctx.roots.batch_state_dir, PAGE, {
+        "tasks": [page_history.task_row(archived, match_kind="page_label")],
+        "verdicts": [page_history.verdict_row(verdict)],
+    }, now=past)
     with AuthorityService(root=tmp_path / "plane") as service:
         service.publish_message(sender="claude-cto", body=f"{PAGE} is ready for work.", created_at=page_live._utc(watch.now))
     before = watch.look()
     assert before["page"]["history"]["messages_total"] == 1
+    assert _states(before["page"])["review"] == "done"
+    assert [row["task_id"] for row in before["page"]["tasks"]] == ["archived-review"]
     name = "message_rows" if silent == "messages" else "read"
     with monkeypatch.context() as patch:
         patch.setattr(page_history, name, lambda *a, **k: _raise(page_history.HistoryError(f"{silent}_unreadable")))
         watch.now += 70
         run = _task(ctx, "worker", started_at=page_live._utc(watch.now))
         started = watch.look()
-        assert [(row["task_id"], row["status"]) for row in started["page"]["tasks"]] == [("worker", "running")]
+        assert _states(started["page"])["review"] == "done"
+        assert {row["task_id"]: row["status"] for row in started["page"]["tasks"]} == {
+            "worker": "running", "archived-review": "done",
+        }
         assert started["page"]["history"]["messages"] == before["page"]["history"]["messages"]
         assert _source(started, "tasks")["state"] == "ok"
         assert _source(started, silent)["state"] == "unreachable"

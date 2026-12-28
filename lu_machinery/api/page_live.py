@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -430,8 +431,19 @@ class Live:
                 raise OSError("no file history")  # not kept: the next look reads it again
             self._history = (head, found)
         root, history = self._history[1]
+        history_records: dict[str, dict[str, Any]] = dict(previous.answer["history_records"]) if previous else {}
+
+        @cache
+        def read_history(key: str) -> tuple[dict[str, Any], str | None]:
+            # Use one observation for the public page and proposals. Archived proofs are inputs to their steps.
+            record, fault = page_life._load_history(self._ctx.roots.batch_state_dir, key)
+            if fault is None:
+                history_records[key] = record
+            return history_records.get(key, record), fault
+
         look = page_life.Look(kind=kind, slug=slug, head=clean_head, history=history, since=now - _RECENT,
-                              deployed=next((d.sha for d in github.deployments if d.at), None), task_index=task_index)
+                              deployed=next((d.sha for d in github.deployments if d.at), None), task_index=task_index,
+                              read_history=read_history)
         snapshot = page_life.collect_page_life_snapshot(self._ctx, repo_root=root, now=now, look=look)
         if snapshot.get("availability") != "ok":
             raise ValueError("records_unavailable")
@@ -440,17 +452,11 @@ class Live:
             raise PageNotFound(page)
         versions = [self._version(pull, page, root, look, github, now) for pull in github.pulls if self._touches(pull, page)]
         history = detail["page"].get("history") or {}
-        if previous:
+        if previous and history.get("messages_reason"):
             held = previous.answer["detail"]["page"].get("history") or {}
-            if history.get("state") == "fault":
-                history.update({name: held[name] for name in ("updated_at", "tasks_total", "private_tasks", "verdicts") if name in held})
-            if history.get("messages_reason"):
-                history.update({name: held[name] for name in ("messages", "messages_total") if name in held})
+            history.update({name: held[name] for name in ("messages", "messages_total") if name in held})
         whole = look.head is not None and not history.get("messages_reason") and history.get("state") != "fault"
-        try:
-            runs = page_history.read(self._ctx.roots.batch_state_dir, page).get("runner") or []
-        except page_history.HistoryError:  # the history of the page says so
-            runs = []
+        runs = history_records.get(page, {}).get("runner") or []
         # Who reviews or repairs a pull request belongs to the version, not to the public page. Both are named.
         pages = [detail["page"], *(found for _, found in versions if found)]
         work = [row for row, _ in versions]
@@ -472,6 +478,7 @@ class Live:
         said = {key: value for key, value in detail.items() if key not in ("collected_at", "age_s")}
         body = [said, work, running, changes]
         return {"detail": detail, "work": work, "running": running, "changes": changes, "whole": whole,
+                "history_records": history_records,
                 "revision": hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()[:16]}
 
     def _version(self, pull: Pull, page: str, root: Path, look: page_life.Look, github: _GitHub,
