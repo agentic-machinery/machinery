@@ -4529,11 +4529,13 @@ def collect_page_life_snapshot(
             versions = _page_versions(root, public_key)
             # The publisher keys a life by bio/slug and a history lesson by hist/slug.
             gate_record = record if public_key == page_key else _load_history(ctx.roots.batch_state_dir, public_key)[0]
-            waiting = bool(proposal is None and deployed_head and page_state.VERSIONED.fullmatch(public_key)
-                           and (pending is None or public_key in pending))
+            versioned = bool(page_state.VERSIONED.fullmatch(public_key))
+            waiting = bool(versioned and pending is not None and public_key in pending)
+            uncompared = bool(versioned and proposal is None and deployed_head and pending is None)
+            use_deployed = waiting or uncompared
             deployed = bool(pending is not None and not waiting and published and versions)
-            publication = _publication(gate_record, deployed_head if waiting else head, root, public_key,
-                                       page_exact_paths, deployed=deployed or waiting)
+            publication = _publication(gate_record, deployed_head if use_deployed else head, root, public_key,
+                                       page_exact_paths, deployed=deployed or use_deployed)
             checked = {**publication, "steps": dict(publication["steps"])}
             # The A1 plan calls the publisher's final Ukrainian head review "review_of_record".
             if "review_of_record" in missing_by_step and "ukrainian_review" in checked["steps"]:
@@ -5055,19 +5057,20 @@ def collect_page_life_snapshot(
                 default_url=url,
             )
 
-            if waiting and deployed_head:
+            if use_deployed and deployed_head:
                 versions = _deployed_versions(root, public_key, deployed_head)
-                difference = ("The version in our files could not be compared to the deployment." if pending is None
+                difference = ("The version in our files could not be compared to the deployment." if uncompared
                               else "The latest merge is not deployed.")
-                places["public_site"].update(state="stale" if versions else "not_confirmed", public=bool(versions),
+                site_state = ("stale" if waiting else "deployed") if versions else "not_confirmed"
+                places["public_site"].update(state=site_state, public=bool(versions),
                                              source="deployment", note=difference)
-                places.update(merged_not_public=True, difference=difference)
+                places.update(merged_not_public=waiting, difference=difference)
             if deployed and places["public_site"]["state"] != "public":
                 places["public_site"].update(state="deployed", public=True, source="deployment",
                                              note="The published commit contains this edition.")
                 places.update(merged_not_public=False, difference="This edition is deployed.")
             if (versions and lesson_footer and public_key.startswith("a1/") and proposal is None
-                    and (deployed or waiting or places["public_site"]["state"] == "public")):
+                    and (deployed or use_deployed or places["public_site"]["state"] == "public")):
                 try:
                     selected = versions["selected"]
                     number = _lesson_number(public_key, deployed_head or head or "", selected["date"], selected["change"], lesson_footer)
@@ -5203,7 +5206,7 @@ def collect_page_life_snapshot(
                 "published_at": published_at if announcement and places["public_site"]["public"] else None,
                 "versions": versions,
                 "publication": publication,
-                "release": page_state.release(None if waiting else versions, checked, evaluated_steps),
+                "release": page_state.release(None if use_deployed else versions, checked, evaluated_steps),
                 "workflow_file": wf["workflow_file"],
                 "workflow_sha256": wf_sha256,
                 "workflow_version": wf_version or wf_sha256[:12],

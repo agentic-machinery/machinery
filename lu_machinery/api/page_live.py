@@ -107,6 +107,7 @@ class _PageReading:
     checked_at: float
     sources: tuple[dict[str, Any], ...]
     changed_at: str | None
+    history_unreadable: bool
 
 
 # A backing store can refuse a read or return a record of an unexpected shape.
@@ -421,7 +422,7 @@ class Live:
                 for row in rows.values()]
 
     def _collect(self, page: str, head: str, clean_head: str | None, github: _GitHub, now: datetime,
-                 task_index: page_life.TaskIndex) -> dict[str, Any]:
+                 task_index: page_life.TaskIndex, previous: _PageReading | None) -> dict[str, Any]:
         kind, _, slug = page.partition("/")
         if self._history is None or self._history[0] != head:
             found = page_life.file_history(self._ctx)
@@ -439,6 +440,12 @@ class Live:
             raise PageNotFound(page)
         versions = [self._version(pull, page, root, look, github, now) for pull in github.pulls if self._touches(pull, page)]
         history = detail["page"].get("history") or {}
+        if previous:
+            held = previous.answer["detail"]["page"].get("history") or {}
+            if history.get("state") == "fault":
+                history.update({name: held[name] for name in ("updated_at", "tasks_total", "private_tasks", "verdicts") if name in held})
+            if history.get("messages_reason"):
+                history.update({name: held[name] for name in ("messages", "messages_total") if name in held})
         whole = look.head is not None and not history.get("messages_reason") and history.get("state") != "fault"
         try:
             runs = page_history.read(self._ctx.roots.batch_state_dir, page).get("runner") or []
@@ -460,7 +467,7 @@ class Live:
                 places["merged_not_public"] = False
                 changes += [{"what": "published", "at": public[1], "pr": None}] if public[1] else []
                 changes.sort(key=lambda row: page_life._parse_utc_ts(row["at"]) or now, reverse=True)
-            elif site.get("state") != "public":
+            elif (not public[0] or places.get("merged_not_public")) and site.get("state") != "public":
                 running.append({"what": "publication", "state": "deploy", "since": repository["commit_date"], "pr": repository["pr_number"]})
         said = {key: value for key, value in detail.items() if key not in ("collected_at", "age_s")}
         body = [said, work, running, changes]
@@ -595,20 +602,15 @@ class Live:
         try:
             marks = self._marks(page, head, clean_head, github)
             answer = (previous.answer if previous and marks == previous.marks
-                      else self._collect(page, head, clean_head, github, clock, index))
+                      else self._collect(page, head, clean_head, github, clock, index, previous))
             files = self._files_source(now, head, github)
             history = answer["detail"]["page"].get("history") or {}
-            if history.get("state") == "fault" and previous:
-                raise OSError("page history unreadable")
-            messages = _source("messages", now)
-            if reason := history.get("messages_reason"):
-                if previous:
-                    with self._lock:
-                        entry.fault = "messages_unreadable"
-                    return
-                messages = _unreachable(_source("messages", None), reason)
-            sources = (files, _source("tasks", now), messages, _github_source(github, now))
-            saved = _PageReading(answer, marks if answer["whole"] else None, now, sources, _last_change(answer, now))
+            record_fault = history.get("reason") if history.get("state") == "fault" else None
+            message_fault = history.get("messages_reason")
+            sources = (files, _source("tasks", now), _history_source("messages", now, message_fault, previous),
+                       _history_source("history", now, record_fault, previous), _github_source(github, now))
+            saved = _PageReading(answer, marks if answer["whole"] else None, now, sources, _last_change(answer, now),
+                                 bool(record_fault or message_fault))
         except PageNotFound:
             with self._lock:
                 entry.saved, entry.fault = None, "page_not_found"
@@ -640,7 +642,7 @@ class Live:
         with self._lock:
             entry = self._pages.get(page)
             saved = entry.saved if entry and not entry.fault else None
-            if saved is None or self._clock() - saved.checked_at > STALE_AFTER_S:
+            if saved is None or saved.history_unreadable or self._clock() - saved.checked_at > STALE_AFTER_S:
                 return None
             found: dict[str, Any] = saved.answer["detail"]["page"]
             return found
@@ -675,7 +677,8 @@ class Live:
             "sources": sources,
         }
         age = max(0.0, now - saved.checked_at)
-        freshness = {"age_s": age, "stale_after_s": STALE_AFTER_S, "stale": fault is not None or age > STALE_AFTER_S}
+        freshness = {"age_s": age, "stale_after_s": STALE_AFTER_S,
+                     "stale": fault is not None or saved.history_unreadable or age > STALE_AFTER_S}
         if known == answer["revision"]:
             return {"schema_version": SCHEMA, "unchanged": True, "live": live, **freshness}
         return {**answer["detail"], "schema_version": SCHEMA, "live": live, **freshness,
@@ -699,6 +702,13 @@ def _source(name: str, read_at: float | None) -> dict[str, Any]:
 
 def _unreachable(source: dict[str, Any], reason: str) -> dict[str, Any]:
     return {**source, "state": "unreachable", "reason": reason}
+
+
+def _history_source(name: str, now: float, fault: str | None, previous: _PageReading | None) -> dict[str, Any]:
+    if not fault:
+        return _source(name, now)
+    held = next((source for source in previous.sources if source["id"] == name), None) if previous else None
+    return _unreachable(held or _source(name, None), fault)
 
 
 def _aged(source: dict[str, Any], now: float, limit: float) -> dict[str, Any]:

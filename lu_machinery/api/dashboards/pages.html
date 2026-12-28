@@ -1006,7 +1006,7 @@ function renderChanges(data) {
     + (rows.length > recent ? fold("changes", `${count(rows.length - recent, "earlier change", "earlier changes")}`, `<ul class="pl-changes">${rows.slice(recent).join("")}</ul>`) : "");
 }
 
-const OWN_SOURCES = {files: "Our own files", tasks: "The list of tasks", messages: "The messages"};
+const OWN_SOURCES = {files: "Our own files", tasks: "The list of tasks", messages: "The messages", history: "The page history"};
 const SOURCE_REASONS = {
   github_rate_limited: "The limit of calls is reached.",
 };

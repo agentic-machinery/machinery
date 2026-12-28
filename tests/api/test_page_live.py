@@ -888,6 +888,31 @@ def test_an_unreadable_active_task_does_not_disappear_from_live_views(watch: Wat
     assert watch.live.overview()["running"] == []
 
 
+@pytest.mark.parametrize("silent", ["messages", "history"])
+def test_healthy_task_updates_survive_an_unreadable_history_source(
+    watch: Watch, ctx: MonitorContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, silent: str,
+) -> None:
+    """Defect class: a silent history source freezes healthy worker updates in an open detail."""
+    with AuthorityService(root=tmp_path / "plane") as service:
+        service.publish_message(sender="claude-cto", body=f"{PAGE} is ready for work.", created_at=page_live._utc(watch.now))
+    before = watch.look()
+    assert before["page"]["history"]["messages_total"] == 1
+    name = "message_rows" if silent == "messages" else "read"
+    with monkeypatch.context() as patch:
+        patch.setattr(page_history, name, lambda *a, **k: _raise(page_history.HistoryError(f"{silent}_unreadable")))
+        watch.now += 70
+        run = _task(ctx, "worker", started_at=page_live._utc(watch.now))
+        started = watch.look()
+        assert [(row["task_id"], row["status"]) for row in started["page"]["tasks"]] == [("worker", "running")]
+        assert started["page"]["history"]["messages"] == before["page"]["history"]["messages"]
+        assert _source(started, "tasks")["state"] == "ok"
+        assert _source(started, silent)["state"] == "unreachable"
+        assert _source(started, silent)["read_at"] == _source(before, silent)["read_at"]
+        _settle(ctx, run, datetime.fromtimestamp(watch.now, UTC), status="done")
+        assert watch.look()["page"]["tasks"][0]["status"] == "done"
+    assert _source(watch.look(), silent)["state"] == "ok"
+
+
 def test_unpublished_merge_cannot_replace_the_version_shown_on_the_public_page(watch: Watch) -> None:
     """An unrelated main commit must not hide a deployment, or a later edition claim it before it goes live."""
     repo = watch.github.repo
@@ -934,6 +959,24 @@ def test_dirty_checkout_cannot_substitute_an_unpublished_lesson_for_its_deployed
     assert lesson["versions"]["selected"]["version"] == "0.9"
     assert lesson["places"]["public_site"]["public"]
     assert lesson["release"]["ready"] is False
+
+
+def test_unknown_deployment_comparison_does_not_invent_publication_work(watch: Watch) -> None:
+    """Defect class: an unrelated dirty file makes a deployed edition look like a merge awaiting publication."""
+    repo = watch.github.repo
+    entry = "site/src/data/bio/entries/oleksa-dovbush/entry.json"
+    _write_json(repo / f"site/page-versions/{PAGE}/index.json", {
+        "schema": "page-versions.v1", "page": PAGE, "kept": [], "selected": {
+            "version": "1.0", "date": "2026-12-26", "sha256": _edition_digest(repo, PAGE, entry), "change": "Edition."}})
+    deployed = watch.github.main = _git_commit_all(repo, "Deploy the first edition")
+    watch.github.deployments = [{"id": 1, "sha": deployed, "states": [{"state": "success", "created_at": page_live._utc(watch.now)}]}]
+    (repo / "unrelated.md").write_text("Local notes")
+    answer = watch.after_github()
+    assert answer["page"]["versions"]["selected"]["version"] == "1.0"
+    places = answer["page"]["places"]
+    assert places["public_site"]["state"] == "deployed"
+    assert not places["merged_not_public"]
+    assert not any(row["what"] == "publication" for row in answer["running"])
 
 
 def test_lagging_checkout_does_not_attribute_other_merged_pages_to_a_pull_request(watch: Watch) -> None:
