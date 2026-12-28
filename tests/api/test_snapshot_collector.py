@@ -2470,7 +2470,7 @@ def test_landed_sizes_reach_the_next_child_of_the_same_scope_only(
     given: list[dict[str, str]] = []
 
     @asynccontextmanager
-    async def pipe(batch: Any) -> Any:
+    async def pipe(batch: Any, _holders: Any) -> Any:
         given.append(batch.landed_sizes)
         messages = iter([("landed-sizes", 0.0, {f"commit-{len(given)}": "small"}), ("finished", 0, (0.0, 0))])
         yield SimpleNamespace(recv=lambda: next(messages))
@@ -2504,7 +2504,7 @@ def test_hung_analytics_child_is_reaped_without_erasing_last_good_report(
         key=spec.key, status_code=200, content_type="application/json", body=b'{"previous":true}',
         collected_at=time.time(), stale_after_s=spec.stale_after_s,
     )
-    monkeypatch.setattr(snapshot_collector, "_analytics_child", _blocked_child)
+    monkeypatch.setattr(snapshot_collector, "_serve_batches", _blocked_child)
     monkeypatch.setattr(snapshot_collector, "_EVENT_BATCH_SECONDS", 0.3)
     try:
         assert not asyncio.run(collector.collect_one(spec))
@@ -2530,13 +2530,11 @@ def _child_whose_report_cannot_read_task_files(pipe: Any) -> None:
     coordinator_shift_report.read_task_record_bytes = refuse
     coordinator_shift_report.parse_task_record = refuse
     query._now = lambda: _REPORT_NOW
-    snapshot_collector._analytics_child(pipe)
+    snapshot_collector._serve_batches(pipe)
 
 
-def test_process_report_child_builds_its_shifts_from_the_inventory_it_already_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Catch the spawned report job opening every task file a second time, or losing a shift by not doing so."""
+def _spawnable_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A context whose state and one-repository registry a spawned interpreter, without pytest's patches, also uses."""
     from lu_machinery import host_context
 
     ctx = fixture_context(tmp_path).with_roots(batch_state_dir=tmp_path / "custom-batch")
@@ -2557,6 +2555,14 @@ def test_process_report_child_builds_its_shifts_from_the_inventory_it_already_re
         "open": {"github": "org/open", "local_name": "open", "role": "public-labs", "default": True},
     }}))
     monkeypatch.setenv("LU_PROFILE_PATH", str(profile))
+    return ctx
+
+
+def test_process_report_child_builds_its_shifts_from_the_inventory_it_already_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catch the spawned report job opening every task file a second time, or losing a shift by not doing so."""
+    ctx = _spawnable_context(tmp_path, monkeypatch)
     # The report covers the last complete UTC day before its own clock, which the child pins.
     tasks = ctx.roots.batch_state_dir / "tasks"
     _coordinator_fixture(tasks, _REPORT_NOW.replace(hour=0) - timedelta(days=1))
@@ -2564,7 +2570,7 @@ def test_process_report_child_builds_its_shifts_from_the_inventory_it_already_re
     async def skip() -> None:
         pass
 
-    monkeypatch.setattr(snapshot_collector, "_analytics_child", _child_whose_report_cannot_read_task_files)
+    monkeypatch.setattr(snapshot_collector, "_serve_batches", _child_whose_report_cannot_read_task_files)
     specs = [SNAPSHOT_SPECS_BY_KEY["telemetry:process-report:trusted"]]
     collector = SnapshotCollector(ctx, specs=specs, include_metrics=False)
     monkeypatch.setattr(collector, "_run_repo_leftovers_refresh", skip)
@@ -2583,6 +2589,133 @@ def test_process_report_child_builds_its_shifts_from_the_inventory_it_already_re
     finally:
         reader.close()
         collector.close()
+
+
+def test_analytics_holder_shows_a_changed_record_and_a_new_event_in_the_next_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catch a kept inventory or event log answering a later round, or a private event reaching the public holder."""
+    from lu_machinery.telemetry import emit
+
+    ctx = _spawnable_context(tmp_path, monkeypatch)
+    state = ctx.roots.batch_state_dir
+    _coordinator_fixture(state / "tasks", _REPORT_NOW.replace(hour=0) - timedelta(days=1))
+    record = state / "tasks" / "turn-failed.json"
+    reading = _public_reading()
+    reading["repositories"] = [{**repo, "private": False} for repo in reading["repositories"] if repo["key"] == "open"]
+    state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(ctx), reading)
+    seen = _REPORT_NOW - timedelta(hours=1)
+
+    def settle(task_id: str, repo: str) -> None:
+        event = emit.settlement_event({"task_id": task_id, "run_nonce": "n", "repo": repo, "status": "done"}, now=seen)
+        assert emit.append_event(state, event, now=seen) == "written"
+
+    monkeypatch.setattr(snapshot_collector, "_serve_batches", _child_whose_report_cannot_read_task_files)
+    specs = [SNAPSHOT_SPECS_BY_KEY[f"telemetry:process-report:{scope}"] for scope in ("trusted", "public")]
+    collector = SnapshotCollector(ctx, specs=specs, include_metrics=False)
+    reader = SnapshotStoreReader(collector.db_path)
+
+    def answers() -> tuple[int, int, int]:
+        assert asyncio.run(collector.run_once()) == {spec.key: True for spec in specs}
+        trusted, public = (json.loads(reader.read_snapshot(spec.key).body) for spec in specs)
+        shifts = {row["task_id"]: row for row in trusted["result"]["coordinator_shifts"]["shifts"]}
+        return (shifts["turn-failed"]["tokens"]["input_tokens"], trusted["denominators"]["events_considered"],
+                public["denominators"]["events_considered"])
+
+    def rewrite(tokens: int) -> None:
+        value = json.loads(record.read_text())
+        value["usage"] = {"input_tokens": tokens, "output_tokens": 1}
+        record.write_text(json.dumps(value))
+
+    try:
+        rewrite(700)
+        settle("work-first", "open")
+        assert answers() == (700, 1, 1)
+        holders = {public: holder.child.pid for public, holder in collector._holders.items()}
+        assert set(holders) == {True, False}
+        rewrite(98765)
+        settle("work-second", "open")
+        settle("work-hidden", "elsewhere")
+        assert answers() == (98765, 3, 2)
+        assert {public: holder.child.pid for public, holder in collector._holders.items()} == holders
+    finally:
+        reader.close()
+        collector.close()
+
+
+def test_public_analytics_holder_reads_no_task_and_no_private_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catch private records kept in the memory of the process that every public answer is forked from."""
+    scopes: list[str] = []
+    monkeypatch.setattr(snapshot_collector.telemetry_reader, "events",
+                        lambda _state, scope, **_kwargs: scopes.append(scope) or ())
+    index = snapshot_collector._SnapshotTaskIndex(tmp_path / "tasks")
+    refreshed: list[bool] = []
+    monkeypatch.setattr(index, "refresh", lambda: refreshed.append(True))
+
+    def batch(proof: Any) -> Any:
+        return snapshot_collector._AnalyticsBatch(
+            {"batch_state_dir": tmp_path}, tmp_path, tmp_path / "s.sqlite3", (), proof, None)
+
+    snapshot_collector._read_ahead(batch(snapshot_collector.VisibilityProof(frozenset(), frozenset(), 0.0)), index)
+    assert (scopes, refreshed) == (["public"], [])
+    snapshot_collector._read_ahead(batch(None), index)
+    assert (sorted(scopes[1:]), refreshed) == (["private", "public"], [True])
+
+
+def _child_with_a_hung_round(pipe: Any) -> None:
+    import os
+    import signal
+
+    def hang(_batch: Any, _index: Any, output: Any, _spent: float) -> None:
+        output.send(os.getpid())
+        signal.pause()
+
+    snapshot_collector._analytics_child = hang
+    snapshot_collector._serve_batches(pipe)
+
+
+def test_stopping_an_analytics_holder_also_ends_its_hung_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catch a forked round that outlives the deadline because only the process holding the readings was stopped."""
+    import psutil
+
+    ctx = _spawnable_context(tmp_path, monkeypatch)
+    monkeypatch.setattr(snapshot_collector, "_serve_batches", _child_with_a_hung_round)
+    holder = snapshot_collector._AnalyticsHolder.start()
+    try:
+        holder.pipe.send(snapshot_collector._AnalyticsBatch(
+            {"batch_state_dir": ctx.roots.batch_state_dir}, ctx.root, tmp_path / "s.sqlite3", (), None, None))
+        assert holder.pipe.poll(60)
+        hung = psutil.Process(holder.pipe.recv())
+        assert hung.pid != holder.child.pid
+    finally:
+        holder.stop()
+    hung.wait(timeout=10)
+
+
+def test_a_killed_analytics_round_closes_the_pipe_that_the_collector_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catch a collector that waits for its whole time limit because only the forked round was killed."""
+    import os
+    import signal
+
+    ctx = _spawnable_context(tmp_path, monkeypatch)
+    monkeypatch.setattr(snapshot_collector, "_serve_batches", _child_with_a_hung_round)
+    holder = snapshot_collector._AnalyticsHolder.start()
+    try:
+        holder.pipe.send(snapshot_collector._AnalyticsBatch(
+            {"batch_state_dir": ctx.roots.batch_state_dir}, ctx.root, tmp_path / "s.sqlite3", (), None, None))
+        assert holder.pipe.poll(60)
+        os.kill(holder.pipe.recv(), signal.SIGKILL)
+        assert holder.pipe.poll(60)
+        with pytest.raises(EOFError):
+            holder.pipe.recv()
+    finally:
+        holder.stop()
 
 
 def test_public_wave_pagination_preserves_superseded_settlement_before_cutoff(
@@ -3666,12 +3799,12 @@ def test_analytics_children_skip_only_superseded_rows_in_their_own_scope(tmp_pat
         readings.append(await asyncio.to_thread(rows.read_rows, state, independent=batch.proof is not None))
 
     @asynccontextmanager
-    async def pipe(batch):
+    async def pipe(batch, _holders):
         # Exercise both ends of the child protocol without starting a second event loop on this thread.
         parent, child = snapshot_collector.multiprocessing.Pipe()
         with parent, child:
-            parent.send(batch)
-            await asyncio.to_thread(snapshot_collector._analytics_child, child)
+            index = snapshot_collector._SnapshotTaskIndex(state / "tasks")
+            await asyncio.to_thread(snapshot_collector._analytics_child, batch, index, child)
             yield parent
 
     monkeypatch.setattr(snapshot_collector, "_render_analytics", render)

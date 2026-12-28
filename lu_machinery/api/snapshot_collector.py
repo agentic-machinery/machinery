@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import ctypes
+import gc
 import logging
 import math
 import multiprocessing
@@ -31,6 +32,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
@@ -40,7 +42,7 @@ from datetime import UTC
 from functools import partial
 from multiprocessing.connection import Connection
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import psutil
 from fastapi import Response
@@ -119,6 +121,7 @@ from lu_machinery.fleet import prepaid_status
 from lu_machinery.orchestration.dispatch_admission import NEVER_STARTED_LAUNCH_FIELDS, ORCHESTRATOR_KEY
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos
 from lu_machinery.orchestration.task_record_store import REVIEW_TASK_FLAG_FIELDS
+from lu_machinery.telemetry import emit as telemetry_emit
 from lu_machinery.telemetry import reader as telemetry_reader
 
 logger = logging.getLogger(__name__)
@@ -550,7 +553,7 @@ class _AnalyticsBatch:
 
 
 async def _render_analytics(batch: _AnalyticsBatch, output: Connection) -> None:
-    """Fresh interpreter, no inherited heap, no writer. Stream one response at a time."""
+    """In its own process, without a writer. Stream one response at a time."""
     from lu_machinery.api.main import create_app  # noqa: PLC0415  # break main <-> collector cycle
 
     reader = SnapshotStoreReader(batch.database)
@@ -625,52 +628,121 @@ async def _render_analytics(batch: _AnalyticsBatch, output: Connection) -> None:
         await ctx.runtime.close_resources()
 
 
-def _analytics_child(output: Connection) -> None:
+def _analytics_child(batch: _AnalyticsBatch, index: _SnapshotTaskIndex, output: Connection, spent: float = 0.0) -> None:
+    """Answer one batch. ``spent`` is the processor time its holder used for it."""
+    try:
+        previous = batch.row_index.prefix
+        with CollectorTaskBatch(index).use(), batch.row_index.use():
+            asyncio.run(_render_analytics(batch, output))
+        if batch.row_index.prefix is not previous:
+            output.send(("row-index", 0.0, batch.row_index))
+    except Exception as exc:
+        last = traceback.extract_tb(exc.__traceback__)[-1]
+        output.send(("failed", last.name, type(exc).__name__))
+        return
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    jobs = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = spent + usage.ru_utime + usage.ru_stime + jobs.ru_utime + jobs.ru_stime
+    output.send(("finished", os.getpid(), (cpu, _peak_rss_bytes())))
+
+
+def _read_ahead(batch: _AnalyticsBatch, index: _SnapshotTaskIndex) -> None:
+    """Bring the readings that every round needs up to date. A public holder never reads a task or a private event."""
+    state = batch.roots["batch_state_dir"]
+    if batch.proof is None:
+        index.refresh()
+    for scope in telemetry_emit.SCOPES if batch.proof is None else (telemetry_emit.PUBLIC,):
+        deque(telemetry_reader.events(state, scope, trusted=True), maxlen=0)
+
+
+def _serve_batches(output: Connection) -> None:
+    """Hold one audience's task inventory and decoded events, and fork a short-lived process for each batch.
+
+    The fork starts with these readings and checks every file again itself, so an answer is as fresh as one from a
+    cold start. All other memory and every other cache ends with the fork. This process runs no threads.
+    """
+    os.setpgid(0, 0)  # the collector stops a hung round together with its holder
+    from lu_machinery.api import main  # noqa: F401, PLC0415  # break main <-> collector cycle; forks inherit it
+
+    accounted = 0.0
     with output:
-        batch: _AnalyticsBatch = output.recv()
-        index = _SnapshotTaskIndex(batch.roots["batch_state_dir"] / "tasks")
-        try:
-            previous = batch.row_index.prefix
-            with CollectorTaskBatch(index).use(), batch.row_index.use():
-                asyncio.run(_render_analytics(batch, output))
-            if batch.row_index.prefix is not previous:
-                output.send(("row-index", 0.0, batch.row_index))
-        except Exception as exc:
-            last = traceback.extract_tb(exc.__traceback__)[-1]
-            output.send(("failed", last.name, type(exc).__name__))
-            return
-        usage = resource.getrusage(resource.RUSAGE_SELF)
-        jobs = resource.getrusage(resource.RUSAGE_CHILDREN)
-        cpu = usage.ru_utime + usage.ru_stime + jobs.ru_utime + jobs.ru_stime
-        output.send(("finished", os.getpid(), (cpu, _peak_rss_bytes())))
+        index: _SnapshotTaskIndex | None = None
+        while True:
+            try:
+                batch: _AnalyticsBatch = output.recv()
+            except EOFError:
+                return
+            index = index or _SnapshotTaskIndex(batch.roots["batch_state_dir"] / "tasks")
+            with suppress(Exception):  # the round reads the same files and reports what is wrong
+                _read_ahead(batch, index)
+            _trim_heap()
+            used = time.process_time()
+            gc.freeze()  # a collection in the fork would otherwise copy every page of the readings
+            pid = os.fork()
+            if pid == 0:
+                status = 1
+                try:
+                    _analytics_child(batch, index, output, used - accounted)
+                    status = 0
+                finally:
+                    os._exit(status)
+            accounted = used
+            gc.unfreeze()
+            if os.waitpid(pid, 0)[1] != 0:
+                return  # it died without a word: the closed pipe tells the collector
 
 
 _EVENT_BATCH_SECONDS = float(_COLLECTOR["event_batch_timeout_s"])
 _MODEL_BATCH_SECONDS = float(_COLLECTOR["model_batch_timeout_s"])
 
 
+@dataclass(frozen=True)
+class _AnalyticsHolder:
+    child: multiprocessing.process.BaseProcess
+    pipe: Connection
+
+    @classmethod
+    def start(cls) -> _AnalyticsHolder:
+        spawn = multiprocessing.get_context("spawn")
+        pipe, far = spawn.Pipe()
+        with far:
+            child = spawn.Process(target=_serve_batches, args=(far,), name="monitor-analytics", daemon=True)
+            child.start()
+        return cls(child, pipe)
+
+    def stop(self) -> None:
+        if self.child.exitcode is None:  # reaped otherwise, and its number may belong to another process
+            with suppress(ProcessLookupError):
+                os.killpg(cast(int, self.child.pid), signal.SIGKILL)
+        self.child.kill()
+        self.child.join()
+        self.child.close()
+        self.pipe.close()
+
+
 @asynccontextmanager
-async def _analytics_pipe(batch: _AnalyticsBatch) -> AsyncIterator[Connection]:
-    """Bound even a wedged native call and reap the child on shutdown or revocation."""
+async def _analytics_pipe(batch: _AnalyticsBatch, holders: dict[bool, _AnalyticsHolder]) -> AsyncIterator[Connection]:
+    """Bound even a wedged native call. Only a holder whose round ended cleanly serves its audience again."""
     budget = (_EVENT_BATCH_SECONDS if any(map(_event_window, batch.keys)) else 0.0) + (
         _MODEL_BATCH_SECONDS if any(map(_model_window, batch.keys)) else 0.0)
-    spawn = multiprocessing.get_context("spawn")
-    incoming, outgoing = spawn.Pipe()
-    child = spawn.Process(target=_analytics_child, args=(outgoing,), name="monitor-analytics")
-    with incoming, outgoing:
-        child.start()
-        outgoing.close()
-        try:
-            async with asyncio.timeout(budget):
-                # Transfer large inputs off the event loop so heartbeats continue.
-                await asyncio.to_thread(incoming.send, batch)
-                yield incoming
-                await asyncio.to_thread(child.join, 2.0)
-        finally:
-            if child.is_alive():
-                child.kill()
-            await asyncio.to_thread(child.join)
-            child.close()
+    public = batch.proof is not None
+    holder = holders.pop(public, None)
+    if holder is not None and not holder.child.is_alive():
+        holder.stop()
+        holder = None
+    holder = holder or _AnalyticsHolder.start()
+    try:
+        async with asyncio.timeout(budget):
+            # Transfer large inputs off the event loop so heartbeats continue.
+            await asyncio.to_thread(holder.pipe.send, batch)
+            yield holder.pipe
+    except BaseException:
+        await asyncio.to_thread(holder.stop)
+        raise
+    if public in holders:  # a second round of this audience ran at the same time
+        await asyncio.to_thread(holder.stop)
+    else:
+        holders[public] = holder
 
 
 class SnapshotCollector:
@@ -747,6 +819,7 @@ class SnapshotCollector:
         self._landed_sizes: dict[bool, dict[str, str]] = {True: {}, False: {}}  # by public scope, never mixed
         self._row_indexes = {public: model_stats_rows.CollectorRowIndex() for public in (True, False)}
         self._task_index = _SnapshotTaskIndex(ctx.roots.batch_state_dir / "tasks")
+        self._holders: dict[bool, _AnalyticsHolder] = {}  # by public scope, never mixed
 
     def _ensure_app(self) -> ASGIApp:
         if self._app is None:
@@ -1524,7 +1597,7 @@ class SnapshotCollector:
                     )
             batch = _AnalyticsBatch(roots, self.ctx.root, self.db_path, tuple(pending), proof, readings,
                                     self._landed_sizes[public], self._row_indexes[public])
-            async with _analytics_pipe(batch) as incoming:
+            async with _analytics_pipe(batch, self._holders) as incoming:
                 while True:
                     key, observed, value = await asyncio.to_thread(incoming.recv)
                     if key == "failed":
@@ -1741,6 +1814,8 @@ class SnapshotCollector:
                     codexbar_usage.stop_periodic_refresh()
 
     def close(self) -> None:
+        while self._holders:
+            self._holders.popitem()[1].stop()
         self.writer.close()
 
 
