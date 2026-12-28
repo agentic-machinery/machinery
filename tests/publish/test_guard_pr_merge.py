@@ -447,6 +447,11 @@ def _run(
         "python - <<'END'\nprint(['gh', 'pr', 'view', '--json', 'mergeable'])\nEND",
         "python - <<'END'\nprint('Review through the merge window')\nEND",
         'echo "$(git merge-tree HEAD topic)"; python -m lu_machinery.publish pr-comment --number 5',
+        "cat > note <<'END'\nDo not merge the pr before checks.\nEND\nid=$(date -u)",
+        'titles="$(\n  gh pr view 5 --json mergedAt --jq .mergedAt\n)"',
+        """echo "$(gh pr view 5 --json mergeCommit)" | grep -E 'done$'""",
+        "python - <<'END'\nprint('through the pr review and merge queue')\nEND",
+        'echo "$(gh run list --event merge_group)"; cat <<\'END\'\nThe pr is ready to merge.\nEND',
     ],
 )
 def test_metadata_git_and_prose_do_not_turn_unreadable_shell_into_a_merge(monkeypatch, command):
@@ -462,6 +467,8 @@ def test_metadata_git_and_prose_do_not_turn_unreadable_shell_into_a_merge(monkey
         _pinned_merge() + '; cmd="gh pr merge"; $cmd 6',
         'verb=merge; gh pr "$verb" 5 --auto',
         'cli=gh; "$cli" pr merge 5 -R owner/other',
+        'cli=gh; group=pr; "$cli" "$group" merge 5',
+        "gh pr 2>log merge 5",
         'cmd="gh pr merge 5"; bash -c "$cmd"',
         'eval "$CLI pr merge 5 -R owner/other"',
         'python -c "import os; os.system(\'gh pr merge 5\')"',

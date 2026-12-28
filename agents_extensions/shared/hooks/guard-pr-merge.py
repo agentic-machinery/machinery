@@ -73,22 +73,29 @@ def _merge_candidate(command: str) -> bool:
     probe = command.replace("\\\n", "").replace("\\", "").replace("'", "").replace('"', "")
     if "merge" not in probe or "pr" not in probe:
         return False
-    publisher = any(package in probe for package in _PUBLISHER_PACKAGES)
-    if "gh" not in probe and not publisher and "$" not in probe:
+    # The executable can itself be a variable. Keep literal verbs visible
+    # even when the program or module name is supplied at run time.
+    if "$" in probe and re.search(r"\bpr(?:-|\s+)merge\b", probe):
+        return True
+    if "gh" not in probe and not any(package in probe for package in _PUBLISHER_PACKAGES):
         return False
-    # Re-evaluation, ANSI-C escapes and unterminated substitutions do not
-    # provide reliable word boundaries.
-    if "$'" in command or re.search(r"\beval\b|\$\([^)\n]*$|\$\{[^}\n]*$", probe, re.MULTILINE):
+    # A substitution can span lines. Keep the conservative check when
+    # there is no closer, or re-evaluation can change word boundaries.
+    if (
+        probe.rfind("$(") > probe.rfind(")")
+        or probe.rfind("${") > probe.rfind("}")
+        or re.search(r"\beval\b", probe)
+        or re.search(r"\$'[^'\n]*\\", command)
+    ):
         return True
-    if "pr-merge" in probe:
+    if "pr-merge" in probe or re.search(r"\bpr\s+merge\b", probe):
         return True
-    # Redirections, script argument lists and assignments can separate the
-    # words. A PR read cannot supply the subcommand for a separate git
-    # merge. Neither metadata like mergedAt nor merge-base is the verb.
+    # In a split invocation, require evidence of the command as well as
+    # the verb. Allow for redirections, script argv and dynamic words.
     return bool(
-        re.search(r"(?<![\w-])pr\b(?![ \t]+(?:view|list|checks)\b)", probe)
-        and re.search(r"\bmerge(?![\w-])", probe)
-        and ("gh" in probe or "$" in probe)
+        re.search(r"\bmerge(?![\w-])", probe)
+        and re.search(r"\bgh\b", probe)
+        and re.search(r"\bpr\b\s*(?:[$,]|--?\w|(?:\d+|&|\{\w+\})?[<>])|\bgh\s+\$|=(?:gh|pr)\b", probe)
     )
 
 
