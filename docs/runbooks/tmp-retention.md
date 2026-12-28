@@ -863,6 +863,17 @@ ZIP and embedded `index.json`. Preserve both copies on `artifact_pack_withheld`.
 [Check the settlement result](worktree-cleanup.md#logs-at-settlement) first.
 A task can already have compressed logs before the maintenance pass.
 
+An open tracker entry (`driver_state`) alone allows the sweep to compress
+settled stdout and stderr logs under the usual age, size and checksum checks.
+Any other hold keeps them raw. The tracker blocks expiry and keeps artifacts
+loose because a pack can depend on Git references. The one exception is
+staged `.inputs`, which still expire on their own schedule. The
+`task-retention-tracker` line and the private receipt count eligible logs
+and their allocated bytes before compression. A log can qualify even if gzip
+saves no space or verification fails. A withheld sweep reports `unknown`.
+`compression.compress_tracker_logs` defaults to `true` when omitted. Set it
+to `false` in `task_log_retention.yaml` to keep these logs raw on future sweeps.
+
 The maintenance command separately handles older raw logs. It checks expiry
 holds, settlement time and file modification time before compression. See
 `.venv/bin/python -m lu_machinery.maintenance.task_log_retention --help` for the age
