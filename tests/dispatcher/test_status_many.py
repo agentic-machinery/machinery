@@ -54,10 +54,12 @@ def test_placed_lead_cannot_read_unowned_child_or_local_copy(placed_coordinator_
 def test_one_dispatch_returns_all_200_runs_in_order(tmp_path):
     """A dropped, reordered or misbound run must fail even if the process exits zero."""
     state = tmp_path / "state"
+    state.mkdir(mode=0o700)
     tasks = state / "batch_state" / "tasks"
     tasks.mkdir(parents=True)
     binding = tmp_path / "context.json"
     binding.write_text(json.dumps({"schema": "machinery.sandbox-state.v1", "state_root": str(state)}))
+    binding.chmod(0o600)
     runs = [(f"task-{i}", f"{i:032x}", "done" if i % 2 else "failed") for i in range(200)]
     for task, nonce, status in runs:
         (tasks / f"{task}.json").write_text(json.dumps(dict(schema_version=2, task_id=task, run_nonce=nonce, status=status)))
@@ -65,8 +67,9 @@ def test_one_dispatch_returns_all_200_runs_in_order(tmp_path):
     load = os.getloadavg()
     start = time.monotonic()
     result = subprocess.run(args, env={"LU_HOST_CONTEXT": str(binding), "HOME": str(tmp_path)},
-                            capture_output=True, text=True, timeout=30, check=True)
+                            capture_output=True, text=True, timeout=30, check=False)
     elapsed = time.monotonic() - start
+    assert result.returncode == 0, result.stderr
     rows = map(json.loads, result.stdout.splitlines())
     assert [(row["task_id"], row["run_nonce"], row["status"]) for row in rows] == runs
     print(f"200 answers in {elapsed:.3f}s, load {load}")

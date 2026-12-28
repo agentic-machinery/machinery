@@ -2851,11 +2851,20 @@ def _classify_dispatch_exception(exc: BaseException) -> DispatchRefusal | None:
 
 def _batch_status_record(task_id: str, nonce: str | None) -> dict:
     """Keep single-status precedence, loading the worker only when a record may need recovery."""
-    from lu_machinery.dispatcher import queue, store
+    from lu_machinery.dispatcher import store
 
-    if waiting := queue.find(task_id, nonce):
-        return waiting
-    record = store.read(task_id, nonce, missing_ok=True)
+    # queue._answered: a supervised or final record answers its own nonce. A retry gets a fresh nonce.
+    record = None
+    if nonce:
+        with contextlib.suppress(ValueError, OSError):
+            record = store.read(task_id, nonce, missing_ok=True)
+    status = record.get("status") if record else None
+    if record is None or not isinstance(status, str) or (record.get("pid") is None and status not in store.TERMINAL):
+        from lu_machinery.dispatcher import queue
+
+        if waiting := queue.find(task_id, nonce):
+            return waiting
+        record = store.read(task_id, nonce, missing_ok=True)
     if record is None:
         raise ValueError("task not found")
     if "lu_machinery.dispatcher.worker" not in sys.modules and not _needs_observe(record, store.ACTIVE):
@@ -2908,9 +2917,11 @@ def _status_many(requests: list[str]) -> int:
                     rc, body = peer_relay.review_call("helper-status", {"review_task": task_id, "review_nonce": nonce})
                 if rc:
                     raise ValueError("relay_status_refused")
-                row = json_depth.loads(body, max_depth=16)
+                row = json_depth.loads(body, max_depth=16)  # not-a-parameter: same reply bound as peer_relay.task_scope
+                if not isinstance(row, dict) or row.get("task_id") != task_id:
+                    raise ValueError("relay_status_invalid")
             line = json.dumps(row, allow_nan=False)
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError) as exc:
             code = 2
             error = {"task not found": "task_not_found", "run nonce mismatch": "run_nonce_mismatch",
                      "relay_scope_run_mismatch": "run_nonce_mismatch"}.get(str(exc), "status_unavailable")
