@@ -4012,3 +4012,80 @@ def test_non_link_edit_with_link_repair_receipt_still_marks_steps_outdated(
     _git_commit_all(repo, "Tampered edit")
     snapshot = page_life.collect_page_life_snapshot(ctx, repo_root=repo)
     assert snapshot["pages"]["life/skovoroda"]["steps"][0]["reason"] == "outdated", tamper
+
+
+def test_page_life_markdown_link_repair_keeps_proved_steps_current(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Defect class: Markdown [text](url) closing ')' and trailing punctuation must not mark proved steps outdated."""
+    old_url = "https://old.example.org/a"
+    new_url = "https://web.archive.org/web/20230501120000/https://old.example.org/a"
+    wiki_old = "https://uk.wikipedia.org/wiki/Коврай_(село)"
+    wiki_new = "https://web.archive.org/web/20230501120000/https://uk.wikipedia.org/wiki/Коврай_(село)"
+
+    # Direct tokenization checks for Markdown links with punctuation, balanced parens, adjacent links, and injection.
+    assert page_life._only_listed_outside_links_changed(
+        f"Див. [Коврай]({old_url}).", f"Див. [Коврай]({new_url}).", {(old_url, new_url)},
+    )
+    assert page_life._only_listed_outside_links_changed(
+        f"Див. [Коврай]({wiki_old}).", f"Див. [Коврай]({wiki_new}).", {(wiki_old, wiki_new)},
+    )
+    assert page_life._only_listed_outside_links_changed(
+        f"[A]({old_url})[B](https://keep.example.org/b)",
+        f"[A]({new_url})[B](https://keep.example.org/b)",
+        {(old_url, new_url)},
+    )
+    assert not page_life._only_listed_outside_links_changed(
+        f"[Коврай]({old_url})", f"[Коврай]({new_url})extra)", {(old_url, new_url)},
+    )
+
+    # End-to-end page_life snapshot on an a1 lesson whose lesson.ts contains a Markdown link followed by a full stop.
+    ctx = fixture_context(tmp_path)
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _a1_workflow()
+    wf["steps"] = [{
+        "id": "teacher_read",
+        "title": "Teacher read",
+        "required_for_publish": True,
+        "needs": [],
+        "proof": {
+            "kind": "teacher_read",
+            "path": "plans/teacher-reads/a1/{slug}.json",
+            "require_exact_fingerprint": True,
+        },
+    }]
+    _write_json(repo / "plans/workflow/a1.json", wf)
+    lesson_rel = "site/src/data/a1/lessons/lesson-01/lesson.ts"
+    (repo / lesson_rel).parent.mkdir(parents=True, exist_ok=True)
+    (repo / lesson_rel).write_text(f'export const lesson = {{ title: "Lesson 1", note: "Див. [Коврай]({old_url})." }};\n', encoding="utf-8")
+    _write_json(repo / "plans/teacher-reads/a1/lesson-01.json", {
+        "page": "a1/lesson-01",
+        "fingerprint": "a" * 64,
+        "tutor_sha256": "b" * 64,
+        "model": "gemini-4-neon",
+        "date": "2026-12-26",
+        "could_count": 0,
+        "must": [],
+    })
+    before_sha = page_life.page_state.fingerprint("a1/lesson-01", [lesson_rel], lambda rel: (repo / rel).read_bytes())
+    _git_commit_all(repo, "Original A1 lesson")
+
+    monkeypatch.setenv("GIT_AUTHOR_DATE", _LATER)
+    monkeypatch.setenv("GIT_COMMITTER_DATE", _LATER)
+    (repo / lesson_rel).write_text(f'export const lesson = {{ title: "Lesson 1", note: "Див. [Коврай]({new_url})." }};\n', encoding="utf-8")
+    after_sha = page_life.page_state.fingerprint("a1/lesson-01", [lesson_rel], lambda rel: (repo / rel).read_bytes())
+    _write_json(repo / "plans/link-repairs/a1/lesson-01.json", {
+        "schema": "link-repairs.v1",
+        "page": "a1/lesson-01",
+        "repairs": [{
+            "date": "2026-12-28",
+            "before_sha256": before_sha,
+            "after_sha256": after_sha,
+            "links": [{"old": old_url, "new": new_url, "reason": "Original domain hijacked."}],
+        }],
+    })
+    _git_commit_all(repo, "Repair Markdown link")
+    snapshot = page_life.collect_page_life_snapshot(ctx, repo_root=repo)
+    page = snapshot["pages"]["a1/lesson-01"]
+    assert page["steps"][0]["status"] == "done"
+    assert page["history"]["link_repairs"][0]["date"] == "2026-12-28"
+

@@ -97,8 +97,6 @@ _ACTIVE_TASK_STATUSES = (*sorted(dispatch_admission.ACTIVE_STATUSES), "queued", 
 _PLAN_FP_KEYS = page_state.PLAN_FIELDS
 _DEFAULT_PUBLIC_BASELINE_PATH = "plans/teacher-reads/before-check.json"
 _LINK_REPAIRS_DIR = "plans/link-repairs"
-_URL_SPLIT_RE = re.compile(r'(https?://[^\s"\'<>\\]+)')
-_LINK_CONTEXT_RE = re.compile(r'(?:href\s*=\s*(?:\\?["\'])|\]\()\s*$', re.IGNORECASE)
 _DEFAULT_PLANNED_LISTS: dict[str, dict[str, Any]] = {
     "a1": {
         "path": "plans/a1-course/lessons.tsv",
@@ -3900,23 +3898,9 @@ def _current_page_inputs(
 
 def _only_listed_outside_links_changed(prior_text: str, current_text: str, expected_pairs: set[tuple[str, str]]) -> bool:
     """Fail-closed check that only listed outside URLs inside link contexts changed between two source texts."""
-    old_tokens = _URL_SPLIT_RE.split(prior_text)
-    new_tokens = _URL_SPLIT_RE.split(current_text)
-    if len(old_tokens) != len(new_tokens):
-        return False
-    observed: set[tuple[str, str]] = set()
-    for idx in range(0, len(old_tokens), 2):
-        if old_tokens[idx] != new_tokens[idx]:
-            return False
-    for idx in range(1, len(old_tokens), 2):
-        if old_tokens[idx] != new_tokens[idx]:
-            if not _LINK_CONTEXT_RE.search(old_tokens[idx - 1]):
-                return False
-            pair = (old_tokens[idx], new_tokens[idx])
-            if pair not in expected_pairs:
-                return False
-            observed.add(pair)
-    return observed == expected_pairs
+    from lu_machinery.ops import page_proof  # noqa: PLC0415  # lazy-ok: the publisher imports this reader
+
+    return page_proof.only_listed_outside_links_changed(prior_text, current_text, expected_pairs)
 
 
 def _link_repair_only_since(

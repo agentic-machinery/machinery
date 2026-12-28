@@ -86,14 +86,36 @@ A page that was never public gets no exception. If a recorded source reading has
 ## Outside-link-only repairs
 
 A dead or hijacked outside link on an already-public page can be repaired without a new teacher reading or a new
-version when `plans/link-repairs/<kind>/<slug>.json` (`link-repairs.v1`) records each replacement with its `date`
-and `changes` list (`old`, `new`, `reason`).
+version by appending an entry to `plans/link-repairs/<kind>/<slug>.json` (`link-repairs.v1`). Each entry records
+`date` (`YYYY-MM-DD`), `before_sha256` and `after_sha256` (the `selected.sha256` input digests from
+`site/page-versions/<page>/index.json` before and after the edit, or the page input fingerprint for unversioned
+pages), and `links` (`old`, `new`, `reason`):
 
-`page_proof` builds both the deployed public page and the candidate page with the deployed commit's build code,
-extracts visible text through `scripts/review/teacher_read.py`, and compares the built `<main>` DOM, page title
-and description, local images, audio files, and inside links. It accepts only when every visible word, picture,
-sound, and inside address is identical and only listed outside `http`/`https` link targets differ. Any other
-change, added or removed link, unlisted URL change, or unreadable page fails closed and requires full proof.
+```json
+{
+  "schema": "link-repairs.v1",
+  "page": "bio/hryhorii-skovoroda",
+  "repairs": [
+    {
+      "date": "2026-12-28",
+      "before_sha256": "<64-hex digest before edit>",
+      "after_sha256": "<64-hex digest after edit>",
+      "links": [
+        {"old": "https://old.example.org/a", "new": "https://web.archive.org/web/20230501120000/https://old.example.org/a", "reason": "Original domain hijacked; archived snapshot."}
+      ]
+    }
+  ]
+}
+```
+
+Before running any build, `page_proof` verifies at source level that the input file list is unchanged, no binary
+or non-text input changed, and only receipt-listed outside URLs in link contexts changed (refusing live source
+characters such as `$`, `{`, `}`, or backticks). It then builds both the deployed public page and the candidate
+page with the deployed commit's build code, extracts visible text through `scripts/review/teacher_read.py`, and
+compares the built `<main>` DOM, page title and description, local images, audio files, and inside links. Any
+other change, added or removed link, unlisted URL change, or unreadable page fails closed; if a PR also has full
+readings and review for a text edit, `prove()` falls back to normal full proof instead of blocking on an earlier
+undeployed link repair.
 
 Each `new` URL must either answer an HTTP check over a public address or be a recognized archive copy (a dated
 Wayback Machine snapshot, `archive.org` item, `archive.today` mirror, or `perma.cc` snapshot). When the check

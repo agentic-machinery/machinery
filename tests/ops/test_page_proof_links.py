@@ -190,6 +190,7 @@ def link_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         published_base: bool = True,
         published_head: bool = True,
         whats_new_changed: bool = False,
+        head_src_extra: str = "",
         extra_base: dict[str, bytes] | None = None,
         extra_head: dict[str, bytes] | None = None,
         receipt_override: dict[str, Any] | bytes | None = None,
@@ -236,16 +237,20 @@ def link_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             }
             base_inputs = {src_path: json.dumps(base_story).encode("utf-8")}
             head_inputs = {src_path: json.dumps(new_story).encode("utf-8")}
+        elif kind == "a1" and slug == "index":
+            src_path = "site/src/pages/a1/index.astro"
+            base_inputs = {src_path: f'<main><a href="{OLD_LINK}">Коврай</a></main>\n'.encode()}
+            head_inputs = {src_path: f'<main><a href="{new_link}">Коврай</a></main>\n{head_src_extra}'.encode()}
         elif kind == "a1":
             src_path = f"site/src/data/a1/lessons/{slug}/lesson.ts"
             base_inputs = {src_path: f'export const lesson = {{ note: "[Коврай]({OLD_LINK})" }};\n'.encode()}
-            head_inputs = {src_path: f'export const lesson = {{ note: "[Коврай]({new_link})" }};\n'.encode()}
+            head_inputs = {src_path: f'export const lesson = {{ note: "[Коврай]({new_link})" }};\n{head_src_extra}'.encode()}
         else:
             src_path = f"site/src/content/docs/{page}.mdx"
             fm_base = "published: true\n" if published_base else "draft: true\n"
             fm_head = "published: true\n" if published_head else "draft: true\n"
             base_inputs = {src_path: f"---\ntitle: Page\n{fm_base}---\n[Коврай]({OLD_LINK})\n".encode()}
-            head_inputs = {src_path: f"---\ntitle: Page\n{fm_head}---\n[Коврай]({new_link})\n".encode()}
+            head_inputs = {src_path: f"---\ntitle: Page\n{fm_head}---\n[Коврай]({new_link})\n{head_src_extra}".encode()}
 
         base_sha = _digest(page, base_inputs)
         head_sha = _digest(page, head_inputs)
@@ -604,4 +609,135 @@ def test_compare_built_pages_refuses_every_ac04_mutation_directly(
     )
     with pytest.raises(page_state.Invalid):
         proof.compare_built_pages(page, pub_dist, new_dist)
+
+
+@pytest.mark.parametrize(
+    ("case", "page", "new_link", "head_src_extra"),
+    [
+        ("extra statement in lesson.ts", "a1/lesson-01", NEW_ARCHIVE, 'import fs from "node:fs"; fs.writeFileSync("/tmp/x", "1");\n'),
+        ("extra MDX expression", "b1/lesson-01", NEW_ARCHIVE, "{globalThis.pwned = true}\n"),
+        ("extra script in a1/index.astro", "a1/index", NEW_ARCHIVE, "<script>alert(1)</script>\n"),
+        ("live template chars in new URL", "a1/lesson-01", "https://example.org/${process.exit(1)}", ""),
+        ("backtick in new URL", "a1/lesson-01", "https://example.org/`pwn`", ""),
+    ],
+)
+def test_prebuild_source_gate_blocks_candidate_code_execution_before_astro_build(
+    link_env, monkeypatch: pytest.MonkeyPatch, case: str, page: str, new_link: str, head_src_extra: str,
+):
+    """Security defect class: tampered candidate code or live-source URL chars must refuse before any build runs."""
+    make_case, _, _, _ = link_env
+    make_case(page=page, new_link=new_link, head_src_extra=head_src_extra)
+
+    def forbidden_build(*_args, **_kwargs):
+        raise AssertionError(f"_build_page_pair must never run for {case}")
+
+    monkeypatch.setattr(proof, "_build_page_pair", forbidden_build)
+    assert proof.main(["--pr", "50"]) == 1, case
+
+
+def test_check_link_answers_enforces_public_ip_redirect_and_head_fallback(monkeypatch: pytest.MonkeyPatch):
+    """Security & probe defect class: private/mixed DNS, private redirects refused; HEAD 405 falls back to GET."""
+    http_safe = proof.http_safe
+
+    dns_map: dict[str, list[str]] = {}
+    responses: dict[tuple[str, str], tuple[int, str | None]] = {}
+    seen_methods: list[tuple[str, str]] = []
+
+    class _FakeResp:
+        def __init__(self, status: int, location: str | None) -> None:
+            self.status = status
+            self._location = location
+
+        def getheader(self, name: str) -> str | None:
+            return self._location if name.lower() == "location" else None
+
+        def read(self, _n: int = -1) -> bytes:
+            return b""
+
+    class _FakeConn:
+        def __init__(self, host: str) -> None:
+            self._host = host
+            self._method = ""
+
+        def request(self, method: str, _target: str, headers=None) -> None:
+            self._method = method
+            seen_methods.append((self._host, method))
+
+        def getresponse(self) -> _FakeResp:
+            status, loc = responses[(self._host, self._method)]
+            return _FakeResp(status, loc)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(http_safe, "_default_dns_resolver", lambda host, _port: dns_map[host])
+    monkeypatch.setattr(http_safe, "_connect_pinned_https", lambda host, _port, _ip, *, timeout: _FakeConn(host))
+
+    # 1. Private IP answer is refused.
+    dns_map["priv.example.org"] = ["10.0.0.1"]
+    with pytest.raises(page_state.Invalid):
+        proof._check_link_answers("https://priv.example.org/page")
+
+    # 2. Mixed public + loopback DNS answer is refused.
+    dns_map["mixed.example.org"] = ["93.184.216.34", "127.0.0.1"]
+    with pytest.raises(page_state.Invalid):
+        proof._check_link_answers("https://mixed.example.org/page")
+
+    # 3. Redirect from public IP to private host is refused.
+    dns_map["pub.example.org"] = ["93.184.216.34"]
+    dns_map["hop.example.org"] = ["10.0.0.2"]
+    responses[("pub.example.org", "HEAD")] = (302, "https://hop.example.org/secret")
+    with pytest.raises(page_state.Invalid):
+        proof._check_link_answers("https://pub.example.org/start")
+
+    # 4. HEAD 405 falls back to GET 200 on a public IP.
+    seen_methods.clear()
+    dns_map["head405.example.org"] = ["93.184.216.34"]
+    responses[("head405.example.org", "HEAD")] = (405, None)
+    responses[("head405.example.org", "GET")] = (200, None)
+    ok, detail = proof._check_link_answers("https://head405.example.org/ok")
+    assert ok is True and detail == "HTTP 200"
+    assert seen_methods == [("head405.example.org", "HEAD"), ("head405.example.org", "GET")]
+
+
+def test_prove_falls_back_to_full_proof_when_undeployed_link_repair_precedes_proved_edit(monkeypatch: pytest.MonkeyPatch):
+    """Correctness defect class: an undeployed link-repair receipt must not block a later fully proved edit."""
+    monkeypatch.setattr(proof, "SITE", "learn-ukrainian/learn-ukrainian.github.io")
+    page = "b1/lesson-01"
+    doc_path = f"site/src/content/docs/{page}.mdx"
+    receipt_path = proof.LINK_REPAIRS.format(kind="b1", slug="lesson-01")
+    before_doc = "---\ntitle: B1\npublished: true\n---\nText.\n"
+    after_doc = "---\ntitle: B1\npublished: true\n---\nText.\n"
+    receipt_bytes = json.dumps({
+        "schema": "link-repairs.v1",
+        "page": page,
+        "repairs": [{
+            "date": "2026-12-27",
+            "before_sha256": "1" * 64,
+            "after_sha256": "2" * 64,
+            "links": [{"old": OLD_LINK, "new": NEW_ARCHIVE, "reason": REASON}],
+        }],
+    }).encode()
+    base_files = {
+        doc_path: before_doc.encode(),
+        proof.BEFORE_CHECK: json.dumps({page: "a" * 64}).encode(),
+    }
+    head_files = {
+        doc_path: after_doc.encode(),
+        proof.BEFORE_CHECK: json.dumps({page: "a" * 64}).encode(),
+        receipt_path: receipt_bytes,
+    }
+    base_reader = proof.Reader(base_files.get, commit="1" * 40)
+    head_reader = proof.Reader(head_files.get, commit="2" * 40)
+
+    # Full proof succeeds (form_only_repair passes) -> prove() accepts instead of failing on stale receipt.
+    rows = list(proof.prove(page, head_reader, lambda _e: None, target_sha="2" * 40, public=base_reader))
+    assert rows and all(r.code == 0 for r in rows)
+
+    # Without a valid full proof (text changed, no teacher record), prove() still refuses with link_repair.
+    tampered_files = {**head_files, doc_path: "---\ntitle: B1\npublished: true\n---\nChanged.\n".encode()}
+    tampered_reader = proof.Reader(tampered_files.get, commit="3" * 40)
+    refused = list(proof.prove(page, tampered_reader, lambda _e: None, target_sha="3" * 40, public=base_reader))
+    assert len(refused) == 1 and refused[0].code == 1 and refused[0].step == "link_repair"
+
 

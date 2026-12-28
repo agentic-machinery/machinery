@@ -1031,11 +1031,18 @@ def _site_hosts():
     return frozenset(hosts)
 
 
+_UNSAFE_SOURCE_URL_CHARS = frozenset('${}`\\"\'<>')
+_SOURCE_URL_RE = re.compile(r'https?://[^\s"\'<>\\`{}]+')
+_HTML_HREF_CONTEXT_RE = re.compile(r'href\s*=\s*(?:\\?["\'])\s*$', re.IGNORECASE)
+_MD_LINK_CONTEXT_RE = re.compile(r'\]\(\s*$')
+_TEXT_LINK_SUFFIXES = frozenset({".json", ".md", ".mdx", ".ts", ".astro"})
+
+
 def is_outside_url(url: object) -> bool:
     """True only for a plain external http(s) URL outside our own site and private hostnames."""
     if not isinstance(url, str) or not url or url != url.strip() or len(url) > _MAX_LINK_URL_CHARS:
         return False
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in url):
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() or ch in _UNSAFE_SOURCE_URL_CHARS for ch in url):
         return False
     try:
         parsed = urlsplit(url)
@@ -1460,6 +1467,98 @@ def compare_built_pages(page: str, public_dist: Path, new_dist: Path) -> list[tu
     return changed_links
 
 
+def _split_source_urls(text: str) -> list[str]:
+    """Split source text into alternating non-URL and URL tokens, trimming Markdown ')' delimiters."""
+    tokens: list[str] = []
+    pos = 0
+    while True:
+        match = _SOURCE_URL_RE.search(text, pos)
+        if match is None:
+            tokens.append(text[pos:])
+            return tokens
+        start = match.start()
+        prefix = text[pos:start]
+        url = match.group(0)
+        if _MD_LINK_CONTEXT_RE.search(prefix):
+            depth = 0
+            for idx, ch in enumerate(url):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    if depth == 0:
+                        url = url[:idx]
+                        break
+                    depth -= 1
+        tokens.append(prefix)
+        tokens.append(url)
+        pos = start + len(url)
+
+
+def diff_listed_outside_links(
+    prior_text: str, current_text: str, expected_pairs: set[tuple[str, str]],
+) -> set[tuple[str, str]] | None:
+    """Return changed outside link pairs if ONLY listed link targets in link contexts changed; else None."""
+    old_tokens = _split_source_urls(prior_text)
+    new_tokens = _split_source_urls(current_text)
+    if len(old_tokens) != len(new_tokens):
+        return None
+    for idx in range(0, len(old_tokens), 2):
+        if old_tokens[idx] != new_tokens[idx]:
+            return None
+    observed: set[tuple[str, str]] = set()
+    for idx in range(1, len(old_tokens), 2):
+        old_url, new_url = old_tokens[idx], new_tokens[idx]
+        if old_url != new_url:
+            before, after = old_tokens[idx - 1], old_tokens[idx + 1]
+            in_html = bool(_HTML_HREF_CONTEXT_RE.search(before)) and after.startswith(('"', "'", '\\"', "\\'"))
+            in_md = bool(_MD_LINK_CONTEXT_RE.search(before)) and (not after or after[0] in {")", " ", "\t", "\n", "\r"})
+            if not (in_html or in_md):
+                return None
+            if not (is_outside_url(old_url) and is_outside_url(new_url)):
+                return None
+            pair = (old_url, new_url)
+            if pair not in expected_pairs:
+                return None
+            observed.add(pair)
+    return observed
+
+
+def only_listed_outside_links_changed(
+    prior_text: str, current_text: str, expected_pairs: set[tuple[str, str]],
+) -> bool:
+    """True only when every diff between two source texts is a listed outside link in a link context."""
+    return bool(expected_pairs) and diff_listed_outside_links(prior_text, current_text, expected_pairs) == expected_pairs
+
+
+def _verify_source_inputs_link_only(
+    base: Reader, read: Reader, base_inputs: list[str], head_inputs: list[str], expected_pairs: set[tuple[str, str]],
+) -> None:
+    """Prove at source level, before any build, that only listed outside links changed."""
+    if sorted(base_inputs) != sorted(head_inputs):
+        raise page_state.Invalid("page input file list changed")
+    observed: set[tuple[str, str]] = set()
+    changed_any = False
+    for rel in sorted(base_inputs):
+        old_raw, new_raw = base.raw(rel), read.raw(rel)
+        if old_raw is None or new_raw is None:
+            raise page_state.Invalid(f"missing page input: {rel}")
+        if old_raw == new_raw:
+            continue
+        changed_any = True
+        if Path(rel).suffix.lower() not in _TEXT_LINK_SUFFIXES:
+            raise page_state.Invalid(f"non-text page input changed: {rel}")
+        try:
+            old_text, new_text = old_raw.decode("utf-8"), new_raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise page_state.Invalid(f"non-UTF-8 page input changed: {rel}") from exc
+        pairs = diff_listed_outside_links(old_text, new_text, expected_pairs)
+        if not pairs:
+            raise page_state.Invalid(f"non-link source change in {rel}")
+        observed.update(pairs)
+    if not changed_any or observed != expected_pairs:
+        raise page_state.Invalid("source link changes do not match receipt")
+
+
 def _page_inputs_list(page: str, read: Reader, get, head: str | None) -> list[str]:
     if page_state.VERSIONED.fullmatch(page):
         if head:
@@ -1473,10 +1572,6 @@ def _page_inputs_list(page: str, read: Reader, get, head: str | None) -> list[st
     if not suffix:
         raise page_state.Invalid("missing page source")
     return [f"site/src/content/docs/{page}{suffix}"]
-
-
-def _page_inputs_digest(page: str, read: Reader, get, head: str | None) -> str:
-    return page_state.fingerprint(page, _page_inputs_list(page, read, get, head), read.raw)
 
 
 def _prune_single_page_site(site: Path, page: str) -> None:
@@ -1644,8 +1739,10 @@ def link_only_repair(page: str, read: Reader, base: Reader, get, head: str | Non
         if read.raw(proof_path) != base.raw(proof_path):
             raise page_state.Invalid("proof record changed alongside link repair")
 
-    base_digest = _page_inputs_digest(page, base, get, base.commit)
-    head_digest = _page_inputs_digest(page, read, get, head)
+    base_inputs = _page_inputs_list(page, base, get, base.commit)
+    head_inputs = _page_inputs_list(page, read, get, head)
+    base_digest = page_state.fingerprint(page, base_inputs, base.raw)
+    head_digest = page_state.fingerprint(page, head_inputs, read.raw)
     if base_digest == head_digest:
         raise page_state.Invalid("page inputs did not change")
     if added[0]["before_sha256"] != base_digest or added[-1]["after_sha256"] != head_digest:
@@ -1667,6 +1764,8 @@ def link_only_repair(page: str, read: Reader, base: Reader, get, head: str | Non
     expected_pairs = _composed_link_changes(added)
     if not expected_pairs:
         raise page_state.Invalid("link repair receipt lists no net link changes")
+
+    _verify_source_inputs_link_only(base, read, base_inputs, head_inputs, expected_pairs)
 
     with _build_page_pair(page, base, read, get, head) as (public_dist, new_dist):
         observed_pairs = set(compare_built_pages(page, public_dist, new_dist))
@@ -1870,7 +1969,7 @@ def public_without_plan(page, read, base):
     return raw is not None and mdx_published(raw.decode("utf-8"))
 
 
-def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=None, files=None):
+def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=None, files=None, *, _try_link_repair=True):
     step = "teacher_read"
     try:
         kind, slug = page.split("/")
@@ -1879,10 +1978,16 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
         base = public if public is not None else public_reader(get)
         receipt_path = LINK_REPAIRS.format(kind=kind, slug=slug)
         new_receipt_raw = read.raw(receipt_path)
-        if new_receipt_raw is not None and new_receipt_raw != base.raw(receipt_path):
+        if _try_link_repair and new_receipt_raw is not None and new_receipt_raw != base.raw(receipt_path):
             step = "link_repair"
-            yield from link_only_repair(page, read, base, get, target_sha)
-            return
+            try:
+                yield from link_only_repair(page, read, base, get, target_sha)
+                return
+            except page_state.Invalid as exc:
+                full = list(prove(page, read, get, pr=pr, target_sha=target_sha, public=base,
+                                  review_data=review_data, files=files, _try_link_repair=False))
+                yield from (full if full and all(r.code == 0 for r in full) else [Step(page, step, 1, str(exc))])
+                return
         if read.raw(workflow_path) is None and kind not in NEW_WORKFLOWS and read.raw(RECORD.format(kind=kind, slug=slug)) is None:
             step = "before_check"
             if form_only_repair(page, workflow_path, read, base):
