@@ -718,6 +718,7 @@ class ObservedPR:
     cross_repository: bool = False
     checks_state: str = "unknown"  # "green" | "pending" | "red" | "unknown"
     failed_checks: tuple[str, ...] = ()
+    failed_check_keys: tuple[str, ...] = ()
     pending_checks: tuple[str, ...] = ()
     passed_count: int = 0
     verdict_state: str = "unknown"
@@ -1018,6 +1019,7 @@ def _parse_graphql_pr_node(
         files_obj = node.get("files")
         files_nodes = files_obj.get("nodes") if isinstance(files_obj, Mapping) else None
         files_total = files_obj.get("totalCount") if isinstance(files_obj, Mapping) else None
+        files_missing = not isinstance(files_nodes, list)
         files_truncated = (
             isinstance(files_nodes, list) and type(files_total) is int and files_total > len(files_nodes)
         )
@@ -1026,7 +1028,7 @@ def _parse_graphql_pr_node(
             for item in files_nodes
         )
         ukrainian_repo = integration_sweep._repository_ukrainian_quorum_applies(repo)
-        if (files_truncated or has_rename) and ukrainian_repo is not False:
+        if (files_missing or files_truncated or has_rename) and ukrainian_repo is not False:
             verdict_summary = VerdictSummary(state="unknown", reason="pr_files_incomplete")
         else:
             file_rows: list[dict[str, Any]] = []
@@ -1046,6 +1048,11 @@ def _parse_graphql_pr_node(
                 file_rows=file_rows,
             )
 
+    failed_check_keys = tuple(
+        f"{r.get('name') or ''}@{r.get('completed_at') or r.get('details_url') or r.get('started_at') or ''}"
+        for r in check_summary.failed_rows
+        if r.get("name")
+    )
     reason = check_summary.reason or (verdict_summary.reason if verdict_summary.state == "unknown" else None)
     return ObservedPR(
         repo=repo,
@@ -1058,6 +1065,7 @@ def _parse_graphql_pr_node(
         cross_repository=is_cross_repo,
         checks_state=check_summary.state,
         failed_checks=tuple(str(r.get("name") or "") for r in check_summary.failed_rows if r.get("name")),
+        failed_check_keys=failed_check_keys,
         pending_checks=check_summary.pending,
         passed_count=check_summary.passed_count,
         verdict_state=verdict_summary.state,

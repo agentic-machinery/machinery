@@ -1143,6 +1143,7 @@ def test_read_repo_pull_requests_single_graphql_call_evaluates_all_states_and_fa
     assert batch.by_number[101].verdict_state == "APPROVED"
     assert batch.by_number[102].checks_state == "red"
     assert batch.by_number[102].failed_checks == ("Ruff",)
+    assert batch.by_number[102].failed_check_keys == ("Ruff@2026-12-28T00:01:00Z",)
     assert batch.by_number[102].queue_ejected_token == "2026-12-28T00:02:00Z:MERGE_CONFLICT"
     # Truncated check/comment pages must fail closed as unknown, never green.
     assert batch.by_number[103].checks_state == "unknown"
@@ -1151,6 +1152,24 @@ def test_read_repo_pull_requests_single_graphql_call_evaluates_all_states_and_fa
     assert batch.by_number[200].merge_commit == MERGE_SHA
     assert batch.by_number[201].state == "unknown"
     assert batch.by_number[201].reason == "pr_not_found"
+
+    # N1: null files on a Ukrainian repo must fail closed as unknown, never APPROVED.
+    null_files_node = _gql_pr_node(
+        301,
+        comments=[_gql_verdict_comment("APPROVED", task="rev-301")],
+    )
+    null_files_node["files"] = None
+    uk_batch = pr_wait.read_repo_pull_requests(
+        "learn-ukrainian/learn-ukrainian.github.io",
+        pr_numbers=(301,),
+        include_open=False,
+        graphql_fn=lambda _q, _v: {
+            "data": {"viewer": {"login": RECORDER_LOGIN}, "repository": {"p_301": null_files_node}}
+        },
+    )
+    assert uk_batch.ok is True
+    assert uk_batch.by_number[301].verdict_state == "unknown"
+    assert uk_batch.by_number[301].reason == "pr_files_incomplete"
 
     # Non-NOT_FOUND GraphQL failure fails closed for the repository.
     failed_batch = pr_wait.read_repo_pull_requests(

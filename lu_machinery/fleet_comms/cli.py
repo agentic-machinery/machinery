@@ -711,6 +711,7 @@ def cmd_seat_wait(args: argparse.Namespace) -> int:
     tasks_dir = Path(args.tasks_dir).expanduser() if args.tasks_dir else None
     payload, ok = run_seat_wait(
         recipient=opts["recipient"],
+        extra_recipients=opts["extra_recipients"],
         timeout=opts["timeout"],
         watch_cto_tasks=opts["watch_cto_tasks"],
         watch_initiator=opts["watch_initiator"],
