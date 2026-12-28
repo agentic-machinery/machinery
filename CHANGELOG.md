@@ -9,6 +9,19 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.173"></a>
+## [0.1.173] - 2026-12-28
+
+### Changed
+
+- Collect the page list without repeating unchanged work ([#3957](https://github.com/agentic-machinery/machinery/pull/3957))
+
+### Fixed
+
+- Start silent browser announcement budget after relays stand (#3170) ([#3963](https://github.com/agentic-machinery/machinery/pull/3963))
+- Clear stale empty index.lock and truncated file in interrupted checkouts (#3198) ([#3962](https://github.com/agentic-machinery/machinery/pull/3962))
+- Accept A1 pause and cut-end proofs in sound receipts ([#3965](https://github.com/agentic-machinery/machinery/pull/3965))
+
 <a id="v0.1.172"></a>
 ## [0.1.172] - 2026-12-28
 
@@ -4286,7 +4299,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.172...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.173...HEAD
+[0.1.173]: https://github.com/agentic-machinery/machinery/compare/v0.1.172...v0.1.173
 [0.1.172]: https://github.com/agentic-machinery/machinery/compare/v0.1.171...v0.1.172
 [0.1.171]: https://github.com/agentic-machinery/machinery/compare/v0.1.170...v0.1.171
 [0.1.170]: https://github.com/agentic-machinery/machinery/compare/v0.1.169...v0.1.170
