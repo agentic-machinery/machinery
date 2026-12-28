@@ -452,12 +452,33 @@ def _run(
         """echo "$(gh pr view 5 --json mergeCommit)" | grep -E 'done$'""",
         "python - <<'END'\nprint('through the pr review and merge queue')\nEND",
         'echo "$(gh run list --event merge_group)"; cat <<\'END\'\nThe pr is ready to merge.\nEND',
+        """git commit -m 'explain the pr merge step' && "$PY" -m pytest""",
+        """rg -n 'pr-merge' docs; "$PY" -m pytest""",
+        """"$PY" -m lu_machinery.publish pr-comment --number 5 --body 'Landed with pr-merge'""",
+        '"$PY" -m lu_machinery.publish pr-merge --help',
+        ".venv/bin/python -m pytest tests/publish -k 'gh pr merge'",
+        ".venv/bin/python lu_machinery/dispatch.py dispatch --prompt 'land with lu_machinery.publish pr-merge'",
     ],
 )
 def test_metadata_git_and_prose_do_not_turn_unreadable_shell_into_a_merge(monkeypatch, command):
     """#3910: incidental words must not subject unrelated shell syntax to merge admission."""
     monkeypatch.setattr(guard, "_pr_snapshot", lambda *a, **kw: pytest.fail("non-merge reached PR lookup"))
     assert _run(monkeypatch, command) == 0
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        '"$PY" -m lu_machinery.publish pr-merge --repo "$REPO" --number "$PR" '
+        '--match-head "$HEAD_SHA" --expect-queue "$QUEUE"',
+        _pinned_merge().replace("python", '"$PY"'),
+        _pinned_merge().replace("python", '"$LU_PYTHON" -I'),
+    ],
+)
+def test_variable_interpreter_cannot_skip_or_preempt_publisher_readiness(monkeypatch, command):
+    """#3910: the documented interpreter binding must still land only on green checks."""
+    assert _run(monkeypatch, command) == 0
+    assert _run(monkeypatch, command, checks=([], ["CI Gate"], 1)) == 2
 
 
 @pytest.mark.parametrize(
@@ -477,6 +498,13 @@ def test_metadata_git_and_prose_do_not_turn_unreadable_shell_into_a_merge(monkey
         "python - <<'END'\nimport subprocess\nsubprocess.run(['gh', 'pr', 'merge', '5'])\nEND",
         'verb=pr-merge; python -m scripts.publish "$verb" --number 5',
         'module=lu_machinery.publish; python -m "$module" pr-merge --number 5',
+        "python - <<'END'\nimport subprocess\nfor verb in ('ready', 'merge'): "
+        "subprocess.run(f'gh pr {verb} 5 --squash', shell=True, check=True)\nEND",
+        "python - <<'END'\nimport subprocess\nGH = ['gh', 'pr']; subprocess.run(GH + ['merge', '5', '--squash'])\nEND",
+        "python - <<'END'\nimport os\nos.system('gh pr %s 5' % 'merge')\nEND",
+        'GH_PR=(gh pr); "${GH_PR[@]}" merge 5 --squash',
+        "gh pr `echo merge` 5",
+        'for a in ready merge; do .venv/bin/python -m lu_machinery.publish "pr-${a}" --number 5; done',
     ],
 )
 def test_indirect_merge_cannot_change_repo_or_arm_auto_unchecked(monkeypatch, command):
