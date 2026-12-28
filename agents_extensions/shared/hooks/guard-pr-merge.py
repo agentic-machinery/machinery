@@ -46,6 +46,7 @@ _PUBLISHER = "lu_machinery.publish"
 _PUBLISHER_PACKAGES = (_PUBLISHER, "scripts.publish")
 _PUBLISHER_MODULES = {name for package in _PUBLISHER_PACKAGES for name in (package, f"{package}.__main__")}
 _PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
+_PROGRAM_VAR = re.compile(r"\$[A-Za-z_]\w*")
 
 
 def _read_payload() -> dict | None:
@@ -75,7 +76,7 @@ def _merge_candidate(command: str) -> bool:
         return False
     # The executable can itself be a variable. Keep literal verbs visible
     # even when the program or module name is supplied at run time.
-    if "$" in probe and re.search(r"\bpr(?:-|\s+)merge\b", probe):
+    if "$" in probe and re.search(r"\bpr\s+merge\b|\$\w+\s+pr-merge\b", probe):
         return True
     if "gh" not in probe and not any(package in probe for package in _PUBLISHER_PACKAGES):
         return False
@@ -99,7 +100,7 @@ def _merge_candidate(command: str) -> bool:
     # Removing quotes joins a string prefix to the executable (f'gh ...' becomes fgh).
     return bool(
         (re.search(r"\bgh\b", probe) or re.search(r"\bgh\b", command))
-        and re.search(r"\bpr\b\s*(?:[$,{`%)\]]|--?\w|(?:\d+|&|\{\w+\})?[<>])|\bgh\s+\$|=(?:gh|pr)\b", probe)
+        and re.search(r"\bpr\b(?:\s+--?\w|\s*(?:[$,{`%)\]]|(?:\d+|&|\{\w+\})?[<>]))|\bgh\s+\$|=(?:gh|pr)\b", probe)
     )
 
 
@@ -675,7 +676,7 @@ def _quote_after_line(line: str, quote: str) -> str:
 
 def _python_entry(argv: list[str], *, literal_stdin: bool = False) -> tuple[str, str, list[str]] | None:
     """Read CPython's code or module operand, stopping before script arguments."""
-    if not argv or not (_PYTHON.fullmatch(Path(argv[0]).name) or re.fullmatch(r"\$[A-Za-z_]\w*", argv[0])):
+    if not argv or not (_PYTHON.fullmatch(Path(argv[0]).name) or _PROGRAM_VAR.fullmatch(argv[0])):
         return None
     args = iter(argv[1:])
     for arg in args:
@@ -997,18 +998,19 @@ def _literal_reads_only(command: str) -> bool:
     return found_read
 
 
-def _indirect_merge(args: list[str], payload: str | None, command: str, assigned_merges: set[str]) -> bool:
+def _indirect_merge(args: list[str], payload: str | None, command: str) -> bool:
     """A candidate assembled at execution time need not have a literal merge argv."""
     if not args:
         return False
     if args[0] == "gh":
-        return any("$" in word for word in args[1:3])
-    if args[0] in assigned_merges:
-        return True
+        verbs = args[1:3] if args[1:2] == ["pr"] else args[1:2]
+        return any("$" in word for word in verbs)
     executable = Path(args[0]).name
     if executable in _SHELLS:
         if payload is None:
-            return ("|" in command or "<<<" in command) and _merge_candidate(command)
+            # A named script reads its code from the file, even beside another pipeline.
+            reads_stdin = len(args) == 1 or args[1].startswith("-")
+            return reads_stdin and ("|" in command or "<<<" in command) and _merge_candidate(command)
         # _shell_c_payload strips a leading dollar for dollar quotes.
         return "$" + payload in args[1:]
     if entry := _python_entry(args):
@@ -1017,7 +1019,7 @@ def _indirect_merge(args: list[str], payload: str | None, command: str, assigned
         publisher = _publisher_args(entry)
         return bool(publisher and "$" in publisher[0])
     if "$" in args[0]:
-        return any(word in {"merge", "pr-merge"} for word in args[1:3]) or (
+        return "merge" in args[1:3] or (
             args[1:2] == ["pr"] and any("$" in word for word in args[2:3])
         )
     return False
@@ -1081,16 +1083,18 @@ def _may_merge(command: str, depth: int = 0) -> bool:
             name, _, value = word.partition("=")
             if _merge_candidate(value):
                 assigned_merges.add("$" + name)
+        invoked, _ = _invoked_start(argv)
+        if invoked < len(argv) and argv[invoked] in assigned_merges:
+            raise ShellPreprocessLimit("assigned merge command cannot be read safely")
         if _merge_args(argv) is not None:
             found_merge = True
             continue
-        invoked, _ = _invoked_start(argv)
         is_eval = argv[invoked : invoked + 1] == ["eval"]
         operands = argv[invoked + 1 :]
         if is_eval and operands[:1] == ["--"]:
             operands = operands[1:]
         payload = " ".join(operands) if is_eval else _shell_c_payload(argv)
-        if _indirect_merge(argv[invoked:], payload, command, assigned_merges):
+        if _indirect_merge(argv[invoked:], payload, command):
             raise ShellPreprocessLimit("indirect merge command cannot be read safely")
         if is_eval and _plain_pr_read(payload):
             continue
@@ -1210,7 +1214,15 @@ def _judged_segments(
     """
     out: list[_JudgedSegment] = []
     stack: list[tuple[str | None, bool]] = []
-    for kind, argv in _scope_events(command):
+    events = _scope_events(command)
+    if "$" in command and any(_UNREADABLE_MARKER in argv for _, argv in events):
+        # A redirect cannot supply a publisher flag. Keep the original strict
+        # redirect policy for literal, nested and mixed invocations.
+        plain = _scope_events(command, mark_redirect_unreadable=False)
+        calls = [a for kind, a in plain if kind == "segment" and (_merge_args(a) or _shell_c_payload(a))]
+        if calls and all(_PROGRAM_VAR.fullmatch(a[0]) for a in calls):
+            events = plain
+    for kind, argv in events:
         if kind == "open":
             stack.append((cwd, cwd_unreadable))
             continue
@@ -1277,6 +1289,9 @@ def _merge_args(seg: list[str]) -> _MergeArgs | None:
         # where the command begins. A merge mentioned anywhere after it is refused.
         return _MergeArgs([_UNREADABLE_MARKER]) if _merge_candidate(shlex.join(seg[i:])) else None
     publisher = _publisher_args(_python_entry(seg[i:]))
+    # A variable may bind the whole publisher command, including its module options.
+    if seg[i + 1 : i + 2] == ["pr-merge"] and _PROGRAM_VAR.fullmatch(seg[i]):
+        publisher = seg[i + 1 :]
     if publisher and publisher[0] == "pr-merge":
         fields = {}
         rest = publisher[1:]

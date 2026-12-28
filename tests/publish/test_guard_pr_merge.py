@@ -458,11 +458,27 @@ def _run(
         '"$PY" -m lu_machinery.publish pr-merge --help',
         ".venv/bin/python -m pytest tests/publish -k 'gh pr merge'",
         ".venv/bin/python lu_machinery/dispatch.py dispatch --prompt 'land with lu_machinery.publish pr-merge'",
+        "cd docs; cat > note <<'END'\nRun `pr-merge` after $CHECK passes.\nEND",
+        "cat >> notes <<'END'\nReview `pr-merge` with $TEAM.\nEND\nbash report.sh",
+        "python3 - <<'END'\nfrom pathlib import Path\np = Path('test_merge_queue_keeper.py')\n"
+        "p.write_text('pr-merge --number $PR')\nEND",
+        "gh pr view 5 --json state,mergeCommit,mergedAt --jq '[.state]|@tsv'\n"
+        "gh pr view 6 --json state,mergeCommit,mergedAt --jq '[.state]|@tsv'\n"
+        '$PY -m lu_machinery.publish pr-comment --number 5\ngit merge topic -m "merge topic\n\nnotes"',
+        'PUB="$PY -I -m lu_machinery.publish"; $PUB pr-merge --help | head',
     ],
 )
 def test_metadata_git_and_prose_do_not_turn_unreadable_shell_into_a_merge(monkeypatch, command):
     """#3910: incidental words must not subject unrelated shell syntax to merge admission."""
     monkeypatch.setattr(guard, "_pr_snapshot", lambda *a, **kw: pytest.fail("non-merge reached PR lookup"))
+    assert _run(monkeypatch, command) == 0
+
+
+def test_script_before_wrapped_publisher_is_not_a_shell_reading_a_pipeline(monkeypatch):
+    command = (
+        'bash "$PREP" 5; timeout 12 $PY -m lu_machinery.publish pr-merge --repo owner/repo '
+        '--number 5 --match-head $(cat "$FILE") --expect-queue true 2>&1 | tail -3'
+    )
     assert _run(monkeypatch, command) == 0
 
 
@@ -473,12 +489,41 @@ def test_metadata_git_and_prose_do_not_turn_unreadable_shell_into_a_merge(monkey
         '--match-head "$HEAD_SHA" --expect-queue "$QUEUE"',
         _pinned_merge().replace("python", '"$PY"'),
         _pinned_merge().replace("python", '"$LU_PYTHON" -I'),
+        'cd /repo; "$LU_PYTHON" -I -m lu_machinery.publish pr-merge --repo owner/repo '
+        f'--number 5 --match-head {_HEAD} --expect-queue true',
+        "\"$LU_PYTHON\" -I -m lu_machinery.publish 'pr-merge' '--repo' 'owner/repo' "
+        f"'--number' '5' '--match-head' '{_HEAD}' '--expect-queue' 'true'",
+        'PY=.venv/bin/python; $PY -m lu_machinery.publish pr-merge --repo owner/repo '
+        f'--number 5 --match-head {_HEAD} --expect-queue true',
+        'P=.venv/bin/python; R=owner/repo; $P -I -m lu_machinery.publish pr-merge --repo $R '
+        f'--number 5 --match-head {_HEAD} --expect-queue true 2>&1 | tail -4',
+        '"$LU_PYTHON" -m lu_machinery.publish pr-merge --help | sed -n 1,28p; '
+        '"$LU_PYTHON" -m lu_machinery.publish pr-merge --repo owner/repo '
+        f'--number 5 --match-head {_HEAD} --expect-queue true',
+        'bash report.sh; ' + _pinned_merge().replace("python", '"$PY"') + ' 2>&1 | tail -4',
+        _pinned_merge().replace("python", '"$PY"') + '; gh api "repos/$R/pulls/5" --jq .state',
+        'PUB="$PY -I -m lu_machinery.publish"; ' + _pinned_merge().replace("python -m lu_machinery.publish", "$PUB"),
+        _pinned_merge().replace("python", '"$PY"') + ' > "$LOG" 2>&1',
+        'read status < <(echo ok); ' + _pinned_merge().replace("python", '"$PY"'),
     ],
 )
 def test_variable_interpreter_cannot_skip_or_preempt_publisher_readiness(monkeypatch, command):
     """#3910: the documented interpreter binding must still land only on green checks."""
     assert _run(monkeypatch, command) == 0
     assert _run(monkeypatch, command, checks=([], ["CI Gate"], 1)) == 2
+
+
+@pytest.mark.parametrize("suffix", ["--expect-queue", "--expect-queue true --dry-run", "--repository owner/repo"])
+def test_variable_interpreter_cannot_make_malformed_publisher_flags_valid(monkeypatch, suffix):
+    """#3910: missing queue values and unsupported options must fail before lookup."""
+    monkeypatch.setattr(guard, "_pr_snapshot", lambda *a, **kw: pytest.fail("invalid publisher call reached lookup"))
+    command = f'"$PY" -m lu_machinery.publish pr-merge --number 5 --match-head {_HEAD} {suffix}'
+    assert _run(monkeypatch, command) == 2
+
+
+def test_variable_publisher_does_not_clear_a_literal_merges_unreadable_redirect(monkeypatch):
+    command = _pinned_merge().replace("python", '"$PY"') + "; " + _pinned_merge(6) + ' > "$LOG"'
+    assert _run(monkeypatch, command) == 2
 
 
 @pytest.mark.parametrize(
