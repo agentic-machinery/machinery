@@ -792,7 +792,9 @@ def _confirm_enqueued(gh_repo, number, head, dest, temp, readers, cwd, environme
     )
 
 
-def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment, is_cross_repository=None, *, external_ready=False):
+def _refuse_incomplete_seats(
+    dest, number, head, runner, cwd, environment, is_cross_repository=None, *, external_ready=False, recovery_evidence=None,
+):
     """Refuse a head the merge-queue keeper would not land on its recorded verdicts (#12020).
 
     An earlier recorder posted ``fleet/cross-family-review`` success after one seat,
@@ -835,17 +837,20 @@ def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment, is_cr
         raise gate.PublishBlocked("OPSEC: merge refused: the repository's verdict_recorder_login is invalid.")
     reading_sources = True
     try:
-        documents = []
-        for operation, selectors in (("comments", {"number": number}), ("pr-files", {"number": number}), ("identity", {})):
-            paged = operation != "identity"
-            result = read(
-                operation, repo=dest, runner=runner, cwd=cwd, env=environment, capture_output=True,
-                text=True, check=False, timeout=30, paginate=paged, slurp=paged, **selectors,
-            )
-            if result.returncode:
-                raise ValueError
-            documents.append(json_depth.loads(result.stdout, max_depth=512))
-        pages, files, identity = documents
+        if recovery_evidence is not None:
+            pages, files, identity = recovery_evidence
+        else:
+            documents = []
+            for operation, selectors in (("comments", {"number": number}), ("pr-files", {"number": number}), ("identity", {})):
+                paged = operation != "identity"
+                result = read(
+                    operation, repo=dest, runner=runner, cwd=cwd, env=environment, capture_output=True,
+                    text=True, check=False, timeout=30, paginate=paged, slurp=paged, **selectors,
+                )
+                if result.returncode:
+                    raise ValueError
+                documents.append(json_depth.loads(result.stdout, max_depth=512))
+            pages, files, identity = documents
         login = identity.get("login") if isinstance(identity, dict) else None
         if not all(isinstance(paged, list) and all(isinstance(page, list) for page in paged) for paged in (pages, files)):
             raise ValueError
@@ -877,6 +882,8 @@ def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment, is_cr
         raise gate.PublishBlocked(
             f"OPSEC: merge refused: review seats unverifiable ({type(exc).__name__})."
         ) from None
+    if recovery_evidence is not None and tier != "trivial":
+        raise gate.PublishBlocked("RECOVERY_APPROVAL_MISSING: exact-head recorded approval required")
     if verdict.reason == NO_INDEPENDENT_UKRAINIAN_SEAT:
         raise gate.PublishBlocked(
             "OPSEC: merge refused: all three eligible Ukrainian review seat families authored this head "
@@ -985,6 +992,7 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
     """Resolve live PR/run identities and posted evidence before any recovery write."""
     from lu_machinery.gh_merge_queue_status import extract_pr_number
     from lu_machinery.orchestration.integration_sweep import changes_learner_content, lookup_verdict, pr_file_paths
+    from lu_machinery.review.tiers import UNREVIEWED_STATES, classify_pr_files
 
     # An inactive, ambiguous or selector-less spelling is refused before any evidence read.
     catalog_entry = _fleet_catalog_entry(dest, environment)
@@ -1071,7 +1079,8 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
             if name == "pr-files":
                 if not isinstance(value, list) or not all(isinstance(page, list) for page in value):
                     raise ValueError("PR files pagination incomplete")
-                return pr_file_paths([item for page in value for item in page])
+                rows = [item for page in value for item in page]
+                return rows, pr_file_paths(rows)
             if name in {"jobs", "head-runs"}:
                 key = "jobs" if name == "jobs" else "workflow_runs"
                 if (
@@ -1286,18 +1295,28 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
     if prior:
         raise gate.PublishBlocked(recovery.spent_reason(prior))
     comments = fetch("comments", number=number)
-    files = fetch("pr-files", number=number)
+    files, paths = fetch("pr-files", number=number)
     repo_ref = catalog_entry[0].repo.key if catalog_entry is not None else _github_slug_or_none(dest)
-    content = changes_learner_content(files, repository=repo_ref)
+    content = changes_learner_content(paths, repository=repo_ref)
     identity = fetch("identity")
     login = identity.get("login") if isinstance(identity, dict) else None
     if not isinstance(login, str) or not login:
         raise gate.PublishBlocked("RECOVERY_APPROVAL_MISSING: exact-head recorded approval required")
     verdict_login = _configured_verdict_login(dest, login, environment)
-    if lookup_verdict(
-        comments, head, verdict_login, learner_content=content,
-    ).state != "APPROVED":
-        raise gate.PublishBlocked("RECOVERY_APPROVAL_MISSING: exact-head recorded approval required")
+    state = lookup_verdict(comments, head, verdict_login, learner_content=content).state
+    if state != "APPROVED":
+        # Only a replay can lower High to Trivial. Ordinary Trivial changes still need approval to rerun.
+        if not (
+            verb == "run-rerun"
+            and state in UNREVIEWED_STATES
+            and classify_pr_files(files, repository=repo_ref) == "high"
+        ):
+            raise gate.PublishBlocked("RECOVERY_APPROVAL_MISSING: exact-head recorded approval required")
+        # The replay checks both repositories and binds the live PR to this head.
+        _refuse_incomplete_seats(
+            dest, number, head, runner, cwd, environment, is_cross_repository=False,
+            recovery_evidence=([comments], [files], identity),
+        )
     failed_run = run
     live_jobs: list[dict] | None = None
     cancelled_no_artifact = False
@@ -7972,7 +7991,8 @@ def _parse_args(argv):
                 f"  .venv/bin/python -m {_PUBLISHER} read run --repo unit/public --number 12345678901\n"
                 f"  .venv/bin/python -m {_PUBLISHER} run-rerun --repo unit/public --number 12345678901\n"
                 "Outputs: requests a GitHub rerun on the original pinned run, with --failed by default.\n"
-                "  PR recovery requires an eligible failed run, current-head approval and posted failure evidence.\n"
+                "  PR recovery requires an eligible failed run and posted failure evidence.\n"
+                "  The current head needs approval unless the merge check exempts an exact release replay.\n"
                 "  It consumes the one PR-head recovery allowance for reruns before sending the write.\n"
                 "  When a completed all-green PR run has every job and step completed with passing conclusions and\n"
                 "  valid completed_at, and has at least one incoherent check row (non-completed status such as\n"

@@ -14,9 +14,11 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
+from lu_machinery import release_cut
 from lu_machinery.opsec import prepublish as gate
 from lu_machinery.orchestration import merge_queue_keeper as keeper
 from lu_machinery.publish import github as pub
+from lu_machinery.review import release_proof
 from lu_machinery.review.record_cf_verdict import build_comment
 from tests.opsec_fixtures import CATALOG
 
@@ -43,6 +45,7 @@ class Transport:
         self.head = HEAD
         self.proof = evidence()
         self.approved = True
+        self.review_status = False
         self.attempt = 1
         self.status = "completed"
         self.conclusion = "failure"
@@ -95,6 +98,8 @@ class Transport:
                         "__typename": "CheckRun", "name": "CI Gate", "workflowName": "CI",
                         "status": "COMPLETED", "conclusion": "SUCCESS",
                     }]}
+            if self.review_status:
+                data["statusCheckRollup"].append({"name": "fleet/cross-family-review"})
         elif argv[1:3] == ["pr", "checks"]:
             data = [{"name": "CI Gate", "bucket": "pass", "workflow": "CI"}]
         elif argv[1:5] == ["api", "--method", "POST", "graphql"]:
@@ -196,7 +201,7 @@ class Transport:
                     "created_at": "2026-10-09T10:00:01Z",
                     "updated_at": "2026-10-09T10:00:01Z",
                 }
-                comments = [approval]
+                comments = [] if self.approved is None else [approval]
                 for comment_id, proof in enumerate([self.proof, *self.sibling_proofs], start=789):
                     if proof is None:
                         continue
@@ -660,6 +665,110 @@ def test_pull_request_run_uses_pr_head_not_tested_merge_sha(setup):
     transport.event = "pull_request"
     recover(setup, "run-rerun")
     assert len(transport.writes) == 1
+
+
+@pytest.fixture
+def release_rerun(setup, monkeypatch):
+    """Supply the GitHub inputs for a real release replay, with no review comment."""
+    root, transport = setup
+    repo = "agentic-machinery/machinery"
+    monkeypatch.setattr(gate, "catalog", lambda: {"machinery": {**CATALOG["public"], "github": repo}})
+    transport.approved = None
+    transport.event = "pull_request"
+    transport.proof.update(diagnosis="infrastructure", undermines_approval=False, failed_tests=[])
+    transport.files = [[{"filename": name, "status": "modified"} for name in sorted(release_proof.RECORD)]]
+    base = "d" * 40
+    old, new, day = "0.1.2", "0.1.3", "2026-12-28"
+    notes = "### Fixed\n\n- Repair CI\n"
+    before = {
+        "pyproject.toml": f'[project]\nname = "lu-machinery"\nversion = "{old}"\n',
+        "package.json": json.dumps({"version": old}, indent=2) + "\n",
+        "package-lock.json": json.dumps({"version": old, "packages": {"": {"version": old}}}, indent=2) + "\n",
+        "uv.lock": f'[[package]]\nname = "lu-machinery"\nversion = "{old}"\nsource = {{ editable = "." }}\n',
+        "CHANGELOG.md": f"# Changelog\n\n## [Unreleased]\n\n[Unreleased]: https://github.com/{repo}/compare/v0.1.1...HEAD\n",
+    }
+    after = {name: release_cut.bump_version_file(name, before[name], old, new) for name in release_cut.VERSION_FILES}
+    after["uv.lock"] = before["uv.lock"].replace(old, new)
+    after["CHANGELOG.md"] = release_cut.record_changelog(
+        before["CHANGELOG.md"], version=old, previous="0.1.1", date=day, notes=notes, repo=repo,
+    )
+    api = {
+        f"repos/{repo}/pulls/42": {
+            "number": 42, "state": "open", "created_at": day, "changed_files": len(before),
+            "title": release_cut.BUMP_TITLE.format(released=old, next=new),
+            "base": {"sha": base, "ref": "main", "repo": {"full_name": repo}},
+            "head": {"sha": HEAD, "repo": {"full_name": repo}},
+        },
+        f"repos/{repo}/compare/{base}...{HEAD}": {"files": transport.files[0], "merge_base_commit": {"sha": base}},
+        f"repos/{repo}/releases/tags/v{old}": {
+            "tag_name": f"v{old}", "draft": False, "prerelease": False, "published_at": day,
+            "body": notes + "\n\n## Build\n",
+            "assets": [{
+                "name": f"lu_machinery-{old}-py3-none-any.whl", "state": "uploaded", "digest": "sha256:" + "3" * 64,
+                "browser_download_url": f"https://github.com/{repo}/releases/download/v{old}/lu_machinery-{old}-py3-none-any.whl",
+            }],
+        },
+    }
+    monkeypatch.setattr(release_proof, "_api", api.__getitem__)
+    monkeypatch.setattr(release_proof, "_blobs", lambda *_: {base: before, HEAD: after})
+
+    def rerun():
+        return pub.publish("run-rerun", number=123, repo=repo, cwd=root, env={}, runner=transport)
+
+    return transport, rerun, after, api[f"repos/{repo}/pulls/42"]
+
+
+@pytest.mark.parametrize("conclusion", ["cancelled", "failure"])
+def test_exact_release_replay_can_rerun_once_without_review(release_rerun, conclusion):
+    """Defect class: the rerun gate demands an approval for a release the merge gate exempts."""
+    transport, rerun, _, _ = release_rerun
+    transport.conclusion = conclusion
+    transport.jobs = [{"id": 456, "conclusion": conclusion}]
+    assert rerun().returncode == 0
+    with pytest.raises(gate.PublishBlocked, match="RECOVERY_ALLOWANCE_SPENT"):
+        rerun()
+    assert len(transport.writes) == 1
+    assert transport.writes[0][:4] == ["gh", "run", "rerun", "123"]
+
+
+@pytest.mark.parametrize("fault", ["extra-file", "extra-edit", "wrong-head", "ordinary-trivial", "rejection", "orphan-status"])
+def test_release_exemption_requires_exact_replay_and_no_review_objection(release_rerun, fault):
+    """Defect class: an unrelated change or a recorded objection inherits the release exemption."""
+    transport, rerun, after, pull = release_rerun
+    if fault == "extra-file":
+        transport.files[0].append({"filename": "tests/extra.py", "status": "added"})
+    elif fault == "extra-edit":
+        after["pyproject.toml"] += 'description = "Extra edit"\n'
+    elif fault == "wrong-head":
+        pull["head"]["sha"] = NEW_HEAD
+    elif fault == "ordinary-trivial":
+        transport.files = [[{"filename": "README.md", "status": "modified"}]]
+    elif fault == "rejection":
+        transport.approved = False
+    else:
+        transport.review_status = True
+    with pytest.raises(gate.PublishBlocked):
+        rerun()
+    assert transport.writes == []
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("missing-proof", "RECOVERY_EVIDENCE_MISSING"),
+    ("failed-test", "RECOVERY_TEST_FAILURE_FORBIDDEN"),
+    ("moved-head", "RECOVERY_HEAD_MOVED"),
+])
+def test_release_exemption_still_requires_evidence_and_a_stable_head(release_rerun, fault, reason):
+    """Defect class: the release exemption bypasses the evidence or final head check."""
+    transport, rerun, _, _ = release_rerun
+    if fault == "missing-proof":
+        transport.proof = None
+    elif fault == "failed-test":
+        transport.proof["failed_tests"] = ["tests/test_release.py::test_failure"]
+    else:
+        transport.moved = True
+    with pytest.raises(gate.PublishBlocked, match=reason):
+        rerun()
+    assert transport.writes == []
 
 
 @pytest.fixture
