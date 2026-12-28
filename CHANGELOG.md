@@ -9,6 +9,32 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.172"></a>
+## [0.1.172] - 2026-12-28
+
+### Added
+
+- Put news about our agent programs in the morning report ([#3942](https://github.com/agentic-machinery/machinery/pull/3942))
+- Refuse a new retro that takes more changes than were finished ([#3945](https://github.com/agentic-machinery/machinery/pull/3945))
+- Make Claude transcript compression age configurable (#3198) ([#3951](https://github.com/agentic-machinery/machinery/pull/3951))
+- Show the daily limits of the Gemini voice models ([#3954](https://github.com/agentic-machinery/machinery/pull/3954))
+
+### Changed
+
+- Answer the publication check in seconds again ([#3953](https://github.com/agentic-machinery/machinery/pull/3953))
+
+### Fixed
+
+- Let PR reads and Git metadata pass the merge guard ([#3915](https://github.com/agentic-machinery/machinery/pull/3915))
+- Queue relayed cadence deferrals and classify unqueued deferrals ([#3940](https://github.com/agentic-machinery/machinery/pull/3940))
+- Say in plain words what ten more alerts mean ([#3941](https://github.com/agentic-machinery/machinery/pull/3941))
+- Say on the fleet page which sessions it cannot see ([#3944](https://github.com/agentic-machinery/machinery/pull/3944))
+- The daily tool check reports broken tools, not a busy account ([#3943](https://github.com/agentic-machinery/machinery/pull/3943))
+- Say in plain words what seven more alerts mean ([#3946](https://github.com/agentic-machinery/machinery/pull/3946))
+- Judge old B1 and B2 pages and equal writing times like the website ([#3950](https://github.com/agentic-machinery/machinery/pull/3950))
+- Accept a second approval beside the independent final reading ([#3955](https://github.com/agentic-machinery/machinery/pull/3955))
+- Repair one scan finding and record the triage of two ([#3956](https://github.com/agentic-machinery/machinery/pull/3956))
+
 <a id="v0.1.171"></a>
 ## [0.1.171] - 2026-12-28
 
@@ -4260,7 +4286,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.171...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.172...HEAD
+[0.1.172]: https://github.com/agentic-machinery/machinery/compare/v0.1.171...v0.1.172
 [0.1.171]: https://github.com/agentic-machinery/machinery/compare/v0.1.170...v0.1.171
 [0.1.170]: https://github.com/agentic-machinery/machinery/compare/v0.1.169...v0.1.170
 [0.1.169]: https://github.com/agentic-machinery/machinery/compare/v0.1.168...v0.1.169
