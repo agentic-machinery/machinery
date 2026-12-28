@@ -3139,6 +3139,7 @@ _UNDECIDED = {
 
 @pytest.mark.parametrize("reason", _UNDECIDED)
 def test_issue_3910_undecided_command_is_refused_only_with_a_main_folder(repo: Path, outside_dir: Path, reason: str):
+    """Fails when an undecided command is refused without reason, or passes although it names a main folder."""
     dispatch = repo / ".worktrees/dispatch/claude/task-1"
 
     def run(at: Path, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -3153,6 +3154,7 @@ def test_issue_3910_undecided_command_is_refused_only_with_a_main_folder(repo: P
 
 
 def test_issue_3910_nested_shell_limit_is_refused_only_with_a_main_folder(repo: Path):
+    """Fails when too much nesting refuses a harmless command or hides one that names a main folder."""
     dispatch = repo / ".worktrees/dispatch/claude/task-1"
     body = "tee notes.md"
     for _ in range(hook._MAX_SHELL_DEPTH + 1):
@@ -3172,6 +3174,7 @@ def test_issue_3910_xargs_writer_may_name_a_tool_below_the_main_folder(repo: Pat
 
 
 def test_issue_3910_foreign_git_write_passes_from_its_own_worktree(repo: Path, repo_template: Path, tmp_path: Path):
+    """Fails when a compound Git command is refused in another repository's worktree, or passes in its main folder."""
     foreign = _materialize_repo(repo_template, tmp_path / "foreign")
     worktree = foreign / ".worktrees/dispatch/claude/task-1"
     assert _bash(repo, "git add notes.md && git status", cwd=worktree).returncode == 0
@@ -3215,6 +3218,7 @@ _LOOP = "for f in a; do rm $f; done"
     ],
 )
 def test_issue_3910_every_way_to_name_a_main_folder_is_refused(repo: Path, command: str):
+    """Fails when one spelling of a main folder goes unseen, so an undecided write into it passes."""
     dispatch = repo / ".worktrees/dispatch/claude/task-1"
     (dispatch / "link").symlink_to(repo / "curriculum", target_is_directory=True)
     command = command.replace("{repo}", str(repo)).replace("{parent}", str(repo.parent))
@@ -3236,6 +3240,7 @@ def test_issue_3910_every_way_to_name_a_main_folder_is_refused(repo: Path, comma
     ],
 )
 def test_issue_3910_ordinary_worktree_commands_pass(repo: Path, command: str):
+    """Fails when a command that only works in its worktree or scratch is refused again."""
     dispatch = repo / ".worktrees/dispatch/claude/task-1"
     env = {"HOME": str(repo.parent), "SCRATCH": "/nonexistent-3910"}
     result = _bash(repo, command.replace("{repo}", str(repo)), cwd=dispatch, env=env)
@@ -3246,6 +3251,7 @@ def test_issue_3910_ordinary_worktree_commands_pass(repo: Path, command: str):
     "command", ["{loop}; rm {up}/curriculum/tracked.md", "B={parent}; {loop}; rm $B/main/curriculum/tracked.md"]
 )
 def test_issue_3910_a_decided_write_beside_an_undecided_one_is_still_refused(repo: Path, command: str):
+    """Fails when an undecided part of a command hides a known write into a main folder."""
     dispatch = repo / ".worktrees/dispatch/claude/task-1"
     command = command.format(loop=_LOOP, up="../../../..", parent=repo.parent)
     assert _bash(repo, command, cwd=dispatch).returncode == 2
@@ -3264,6 +3270,7 @@ def test_issue_3910_decided_write_is_refused_when_the_reach_check_sees_nothing(r
 
 @pytest.mark.parametrize("kind", ["variable", "implicit", "git", "missing", "relative", "session", "started"])
 def test_issue_3910_unreadable_or_main_surroundings_refuse(repo: Path, tmp_path: Path, kind: str):
+    """Fails open: the working directory, environment or session folder is unreadable or a main folder."""
     dispatch = repo / ".worktrees/dispatch/claude/task-1"
     loop = tmp_path / "loop"
     loop.symlink_to(loop)
@@ -3283,6 +3290,7 @@ def test_issue_3910_unreadable_or_main_surroundings_refuse(repo: Path, tmp_path:
 
 @pytest.mark.parametrize("command, denied", [(_LOOP, False), (f"cd {{repo}}; {_LOOP}", True)])
 def test_issue_3910_agy_answers_the_same_in_its_own_contract(repo: Path, command: str, denied: bool):
+    """Fails when AGY gets another decision than the shell payload, or an answer it does not read."""
     dispatch = repo / ".worktrees/dispatch/claude/task-1"
     args = {"CommandLine": command.replace("{repo}", str(repo)), "Cwd": str(dispatch)}
     result = _run(repo, {"cwd": str(dispatch), "toolCall": {"name": "run_command", "args": args}})
@@ -3292,6 +3300,7 @@ def test_issue_3910_agy_answers_the_same_in_its_own_contract(repo: Path, command
 
 @pytest.mark.parametrize("name, value", hook._READ_ONLY_SEAT.items())
 def test_issue_3910_read_only_seat_keeps_every_refusal(repo: Path, name: str, value: str):
+    """Fails when a reviewer or another read-only seat gains a command that it could not run before."""
     dispatch = repo / ".worktrees/dispatch/claude/task-1"
     assert _bash(repo, _LOOP, cwd=dispatch).returncode == 0
     result = _bash(repo, _LOOP, cwd=dispatch, env={name: value})
