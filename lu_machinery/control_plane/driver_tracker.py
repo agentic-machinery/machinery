@@ -59,6 +59,12 @@ STANDING_PROOF_STALE_ERROR = "STANDING_PROOF_STALE"
 STANDING_CHECK_EVENT = "standing_check"
 STANDING_RULE_EVENT = "standing_rule"
 OWNER_ORDERS_SCHEMA_VERSION = "owner_orders.v1"
+OWNER_ORDERS_APPLY_SCHEMA_VERSION = "owner_orders_apply.v1"
+OWNER_ORDERS_APPLY_VERDICTS = frozenset({"HOLDS", "REPLACED", "DOUBLE", "PAST", "OPEN", "UNKNOWN"})
+OWNER_ORDERS_CLOSE_VERDICTS = frozenset({"REPLACED", "DOUBLE", "PAST"})
+# PR #3536 (a6d445bd5b) merged at 2026-12-25T12:20:12Z, introducing the stricter order proof rule.
+ORDER_PROOF_RULE_MERGED_UTC = datetime(2026, 12, 25, 12, 20, 12, tzinfo=UTC)
+_SHORT_ITEM_ID_RE = re.compile(r"^C-0*([1-9][0-9]*)$")
 OWNER_ORDERS_MAX_LINES = 10  # not-a-parameter: fixed ten-line digest contract (#3024)
 OWNER_ORDERS_OVERDUE_DAYS = 3.0  # not-a-parameter: three-day grace window from #3024 contract
 OWNER_ORDERS_DEFAULT_STANDING_PERIOD_HOURS = 24.0  # not-a-parameter: one-day repeating check period
@@ -546,6 +552,14 @@ def change_status(
     )
     if updated.rowcount == 0:
         raise ValueError("item no longer exists or cannot reopen a closed owner wait")
+    if status == "open":
+        sr_row = conn.execute(
+            "SELECT to_value, utc FROM driver_state.event "
+            "WHERE item_id=%s AND what=%s ORDER BY utc DESC, ctid DESC LIMIT 1",
+            (ident, STANDING_RULE_EVENT),
+        ).fetchone()
+        if sr_row is not None and str(sr_row.get("to_value") or "").strip().lower() == "true":
+            record_event(conn, ident, STANDING_RULE_EVENT, reason, "false")
 
 
 def list_items(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> list[dict]:
@@ -2138,6 +2152,8 @@ def owner_orders_list(
     links_by_item: dict[str, list[dict[str, Any]]] = {ident: [] for ident in item_ids}
     ev_by_item: dict[str, list[dict[str, Any]]] = {ident: [] for ident in item_ids}
     sc_by_item: dict[str, dict[str, Any]] = {}
+    sr_by_item: dict[str, bool] = {}
+    done_at_by_item: dict[str, datetime] = {}
     if item_ids:
         for row in conn.execute(
             "SELECT item_id, kind, ref FROM driver_state.link WHERE item_id = ANY(%s) ORDER BY added_utc ASC, ref ASC",
@@ -2154,14 +2170,20 @@ def owner_orders_list(
             ev_by_item[row["item_id"]].append(row)
         for row in conn.execute(
             "SELECT item_id, what, to_value, utc FROM driver_state.event "
-            "WHERE item_id = ANY(%s) AND what=%s ORDER BY utc ASC",
-            (item_ids, STANDING_CHECK_EVENT),
+            "WHERE item_id = ANY(%s) AND what IN (%s, %s, %s, %s) ORDER BY utc ASC, ctid ASC",
+            (item_ids, STANDING_CHECK_EVENT, STANDING_RULE_EVENT, "status", "created"),
         ).fetchall():
             if as_of is not None and isinstance(row.get("utc"), datetime) and row["utc"] > now:
                 continue
-            parsed = parse_standing_check_event(row)
-            if parsed is not None:
-                sc_by_item[row["item_id"]] = parsed
+            what = row["what"]
+            if what == STANDING_CHECK_EVENT:
+                parsed = parse_standing_check_event(row)
+                if parsed is not None:
+                    sc_by_item[row["item_id"]] = parsed
+            elif what == STANDING_RULE_EVENT:
+                sr_by_item[row["item_id"]] = str(row.get("to_value") or "").strip().lower() == "true"
+            elif what in {"status", "created"} and row.get("to_value") == "done" and isinstance(row.get("utc"), datetime):
+                done_at_by_item[row["item_id"]] = row["utc"]
 
     msg_dir = _resolve_owner_messages_dir(owner_messages_dir) if scan_owner_messages else None
     not_entered_entries, owner_messages_files = _scan_unentered_owner_messages(msg_dir, tracked, now)
@@ -2181,6 +2203,7 @@ def owner_orders_list(
         "non_actionable_decisions": 0,
         "joined_duplicates_and_children": 0,
         "not_entered_owner_messages": 0,
+        "finished_without_later_proof": 0,
     }
 
     red_candidates: dict[str, dict[str, Any]] = {}
@@ -2211,6 +2234,12 @@ def owner_orders_list(
         if not _owner_work(row, lead_lane) and not is_standing_step and not decision_requires_action(stmt, dw):
             dispositions["non_actionable_decisions"] += 1
             continue
+
+        if row["status"] == "done":
+            done_at = done_at_by_item.get(ident)
+            if done_at is not None and done_at < ORDER_PROOF_RULE_MERGED_UTC:
+                dispositions["finished_without_later_proof"] += 1
+                continue
 
         issues: list[str] = []
         seen_issues: set[str] = set()
@@ -2260,6 +2289,9 @@ def owner_orders_list(
             )
             category = "standing_step"
             tier = 0
+        elif row["status"] != "done" and sr_by_item.get(ident, False):
+            dispositions["standing_rules_apart"] += 1
+            continue
         elif qualifying:
             dispositions["proven_pending_close"] += 1
             continue
@@ -2323,10 +2355,12 @@ def owner_orders_list(
             "_alias": row.get("alias"),
         }
 
-    # Add not-entered owner messages (from private owner-messages/<date>.md, zero owner words).
-    for entry in not_entered_entries:
-        red_candidates[entry["id"]] = entry
-    dispositions["not_entered_owner_messages"] = len(not_entered_entries)
+    # Count unreviewed owner messages apart, never as open orders or ranked items.
+    oldest_message = min(
+        not_entered_entries,
+        key=lambda item: (item["_created_dt"], item["id"]),
+        default=None,
+    )
     unproven_total = len(red_candidates)
     oldest = min(red_candidates.values(), key=lambda item: (item["_created_dt"], item["id"]), default=None)
     if not include_all:
@@ -2372,6 +2406,10 @@ def owner_orders_list(
         "total_active": sum(by_kind.values()),
         "waiting": waiting,
         "oldest": {"id": oldest["id"], "since": oldest["created_utc"]} if oldest else None,
+        "messages_not_looked_at": {
+            "count": len(not_entered_entries),
+            "oldest": {"id": oldest_message["id"], "since": oldest_message["created_utc"]} if oldest_message else None,
+        },
         "by_kind": by_kind,
         "by_kind_and_age": by_kind_and_age,
         "dispositions": dispositions,
@@ -2381,6 +2419,7 @@ def owner_orders_list(
         "overflow": max(0, groups_total - len(cleaned_items)),
         "owner_messages_files_scanned": owner_messages_files,
     }
+    counts["owner_line"] = owner_orders_line(counts)
     return {
         "schema": OWNER_ORDERS_SCHEMA_VERSION,
         "as_of": _format_utc(now),
@@ -2396,16 +2435,32 @@ def owner_orders_list(
 
 
 def owner_orders_line(counts: Mapping[str, Any]) -> str:
-    """Name the oldest order and pending asks without quoting private messages or question text."""
+    """Name the oldest order, pending asks, and apart counts without quoting private text."""
     def describe(ref: Mapping[str, str]) -> str:
         return f"{ref['id']} since {ref['since'][:10]}"
 
     oldest = counts["oldest"]
     waits = ", ".join(describe(ref) for ref in counts["waiting"])
-    return (
-        f"{counts['unproven_total']} open order{'s' if counts['unproven_total'] != 1 else ''} · oldest {describe(oldest) if oldest else 'none'}"
-        f" · waiting for your answer {waits or 'none'}"
-    )
+    unproven = counts["unproven_total"]
+    parts = [
+        f"{unproven} open order{'s' if unproven != 1 else ''}",
+        f"oldest {describe(oldest) if oldest else 'none'}",
+        f"waiting for your answer {waits or 'none'}",
+    ]
+    msgs = counts.get("messages_not_looked_at")
+    if isinstance(msgs, Mapping):
+        msg_count = int(msgs.get("count") or 0)
+        msg_oldest = msgs.get("oldest")
+        oldest_day = (
+            msg_oldest["since"][:10]
+            if isinstance(msg_oldest, Mapping) and isinstance(msg_oldest.get("since"), str)
+            else "none"
+        )
+        parts.append(f"messages not looked at for orders: {msg_count}, oldest {oldest_day}")
+    disp = counts.get("dispositions")
+    if isinstance(disp, Mapping) and "finished_without_later_proof" in disp:
+        parts.append(f"finished without the later proof: {int(disp['finished_without_later_proof'])}")
+    return " · ".join(parts)
 
 
 def _digest_overdue(item: Mapping[str, Any]) -> bool:
@@ -2464,10 +2519,20 @@ def format_owner_orders_digest(
         raise ValueError("digest needs the complete ungrouped owner-orders list (--all)")
     overdue = sum(_digest_overdue(item) for item in items)
     waits = counts["waiting"]
+    msgs = counts.get("messages_not_looked_at") if isinstance(counts.get("messages_not_looked_at"), Mapping) else {}
+    msg_count = int(msgs.get("count") or 0) if msgs else int(disp.get("not_entered_owner_messages") or 0)
+    msg_oldest = msgs.get("oldest") if msgs else None
+    oldest_msg_day = (
+        msg_oldest["since"][:10]
+        if isinstance(msg_oldest, Mapping) and isinstance(msg_oldest.get("since"), str)
+        else "none"
+    )
+    legacy_done = int(disp.get("finished_without_later_proof") or 0)
     headline = (
         f"Owner orders {day} {slot}: {unproven_total} unproven, {overdue} overdue "
-        f"({disp['red_standing_steps']} checks), {disp['not_entered_owner_messages']} not entered, "
-        f"{len(waits)} awaiting answers"
+        f"({disp['red_standing_steps']} checks), {len(waits)} awaiting answers · "
+        f"messages not looked at for orders: {msg_count}, oldest {oldest_msg_day} · "
+        f"finished without the later proof: {legacy_done}"
     )
     lines = []
     if slot == "morning":
@@ -2606,6 +2671,367 @@ def owner_orders_digest(
     return result
 
 
+def _normalize_apply_item_id(raw: str) -> str:
+    """Normalize short numeric C-<n> IDs to the 4-digit tracker ID shape while leaving aliases intact."""
+    cleaned = raw.strip()
+    match = _SHORT_ITEM_ID_RE.fullmatch(cleaned)
+    if match is not None:
+        digits = match.group(1)
+        return f"C-{int(digits):04d}" if len(digits) < 4 else f"C-{digits}"
+    return cleaned
+
+
+def _normalize_apply_issue_ref(raw: str, repo_maps: tuple[set[str], dict[str, str]]) -> str:
+    """Validate and normalize KEY#N, owner/repo#N, or GitHub issue URL to key#N."""
+    cleaned = raw.strip()
+    keys, slug_to_key = repo_maps
+    url_match = _GITHUB_ISSUE_URL_RE.fullmatch(cleaned)
+    if url_match is not None:
+        mapped = slug_to_key.get(url_match.group(1).lower())
+        if mapped is not None:
+            return f"{mapped}#{url_match.group(2)}"
+    slug_match = _REPO_SLUG_ISSUE_RE.fullmatch(cleaned)
+    if slug_match is not None:
+        mapped = slug_to_key.get(slug_match.group(1).lower())
+        if mapped is not None:
+            return f"{mapped}#{slug_match.group(2)}"
+    key_match = _REPO_KEY_ISSUE_RE.fullmatch(cleaned)
+    if key_match is not None and key_match.group(1) in keys:
+        return f"{key_match.group(1)}#{key_match.group(2)}"
+    raise ValueError("issue must be KEY#N, owner/repo#N, or a GitHub issue URL for an installed fleet repository")
+
+
+def _validate_apply_text(value: str, label: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{label} must not be blank")
+    if any(not ch.isprintable() or unicodedata.category(ch) in _LINK_DISALLOWED_UNICODE_CATS for ch in cleaned):
+        raise ValueError(f"{label} must be one line of printable text")
+    return cleaned
+
+
+def _validate_apply_operator_ref(operator_ref: str | None) -> str:
+    if not isinstance(operator_ref, str):
+        raise ValueError("--operator-ref is required when closing entries (REPLACED, DOUBLE, PAST)")
+    cleaned = _validate_apply_text(operator_ref, "--operator-ref")
+    if cleaned.lower() in _ORDER_PLACEHOLDER_EXCERPTS or len(cleaned) < 3:
+        raise ValueError("--operator-ref must be a real operator reference, e.g. 'OO-123' or 'yes of 2026-12-28 16:09Z'")
+    return cleaned
+
+
+def _resolve_apply_ref(
+    raw_ref: str,
+    by_id: Mapping[str, dict[str, Any]],
+    by_alias: Mapping[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    norm = _normalize_apply_item_id(raw_ref)
+    if norm in by_id:
+        return by_id[norm]
+    if raw_ref in by_id:
+        return by_id[raw_ref]
+    if raw_ref in by_alias:
+        return by_alias[raw_ref]
+    if norm in by_alias:
+        return by_alias[norm]
+    return None
+
+
+def _safe_error_label(line_no: int, raw_id: str) -> str:
+    norm = _normalize_apply_item_id(raw_id)
+    if re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", norm):
+        return f"line {line_no} ({norm})"
+    return f"line {line_no}"
+
+
+def owner_orders_apply(
+    conn: psycopg.Connection[DictRow],
+    file_path: Path,
+    *,
+    apply: bool = False,
+    operator_ref: str | None = None,
+) -> dict[str, Any]:
+    """Validate and optionally apply a TSV batch of order verdicts in one transaction."""
+    if file_path.is_symlink() or not file_path.is_file():
+        raise ValueError("apply file does not exist or is not a regular file")
+    try:
+        raw_lines = file_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise ValueError("apply file could not be read as UTF-8") from exc
+
+    repo_maps = _fleet_repo_maps()
+    errors: list[str] = []
+    parsed_rows: list[dict[str, Any]] = []
+    saw_data = False
+    for line_no, raw_line in enumerate(raw_lines, start=1):
+        if not raw_line.strip():
+            continue
+        cols = raw_line.split("\t")
+        if not saw_data and len(cols) >= 2 and cols[0].strip().lower() == "id" and cols[1].strip().lower() == "verdict":
+            saw_data = True
+            continue
+        saw_data = True
+        if not 3 <= len(cols) <= 5:
+            errors.append(f"line {line_no}: expected 3 to 5 tab-separated columns, got {len(cols)}")
+            continue
+        padded = [*cols, "", ""]
+        raw_id, raw_verdict, raw_reason, raw_repl, raw_issue = (c.strip() for c in padded[:5])
+        if not raw_id:
+            errors.append(f"line {line_no}: missing item id")
+            continue
+        if any(not ch.isprintable() or unicodedata.category(ch) in _LINK_DISALLOWED_UNICODE_CATS for ch in raw_id):
+            errors.append(f"line {line_no}: invalid characters in item id")
+            continue
+        norm_id = _normalize_apply_item_id(raw_id)
+        label = _safe_error_label(line_no, raw_id)
+        if raw_verdict not in OWNER_ORDERS_APPLY_VERDICTS:
+            errors.append(f"{label}: invalid verdict (expected one of {', '.join(sorted(OWNER_ORDERS_APPLY_VERDICTS))})")
+            continue
+        if not raw_reason:
+            errors.append(f"{label}: missing reason")
+            continue
+        if any(not ch.isprintable() or unicodedata.category(ch) in _LINK_DISALLOWED_UNICODE_CATS for ch in raw_reason):
+            errors.append(f"{label}: reason must be printable single-line text")
+            continue
+        if raw_repl:
+            if raw_verdict not in {"REPLACED", "DOUBLE"}:
+                errors.append(f"{label}: replacement id is only allowed for REPLACED or DOUBLE")
+                continue
+            if any(not ch.isprintable() or unicodedata.category(ch) in _LINK_DISALLOWED_UNICODE_CATS for ch in raw_repl):
+                errors.append(f"{label}: invalid characters in replacement id")
+                continue
+        norm_issue: str | None = None
+        if raw_issue:
+            try:
+                norm_issue = _normalize_apply_issue_ref(raw_issue, repo_maps)
+            except ValueError as exc:
+                errors.append(f"{label}: {exc}")
+                continue
+        elif raw_verdict == "OPEN":
+            errors.append(f"{label}: OPEN requires an issue")
+            continue
+        parsed_rows.append({
+            "line_no": line_no,
+            "raw_id": raw_id,
+            "norm_id": norm_id,
+            "verdict": raw_verdict,
+            "reason": raw_reason,
+            "raw_repl": raw_repl,
+            "norm_repl": _normalize_apply_item_id(raw_repl) if raw_repl else None,
+            "issue": norm_issue,
+        })
+
+    if not parsed_rows and not errors:
+        raise ValueError("apply file contains no entries")
+
+    needs_operator_ref = any(r["verdict"] in OWNER_ORDERS_CLOSE_VERDICTS for r in parsed_rows)
+    valid_operator_ref: str | None = None
+    if needs_operator_ref or operator_ref is not None:
+        try:
+            valid_operator_ref = _validate_apply_operator_ref(operator_ref)
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    # Resolve all referenced IDs in one batch query (locking target rows when applying).
+    lookup_tokens = sorted({
+        tok
+        for r in parsed_rows
+        for tok in (r["raw_id"], r["norm_id"], r["raw_repl"], r["norm_repl"])
+        if tok
+    })
+    by_id: dict[str, dict[str, Any]] = {}
+    by_alias: dict[str, dict[str, Any]] = {}
+    if lookup_tokens:
+        query = (
+            "SELECT id, alias, kind, status FROM driver_state.item "
+            "WHERE id = ANY(%s) OR alias = ANY(%s) ORDER BY id FOR UPDATE"
+            if apply
+            else "SELECT id, alias, kind, status FROM driver_state.item "
+            "WHERE id = ANY(%s) OR alias = ANY(%s) ORDER BY id"
+        )
+        db_rows = conn.execute(query, (lookup_tokens, lookup_tokens)).fetchall()
+        for row in db_rows:
+            by_id[row["id"]] = row
+            if row.get("alias"):
+                by_alias[row["alias"]] = row
+
+    resolved_targets: list[str] = []
+    seen_ids: set[str] = set()
+    plan_rows: list[dict[str, Any]] = []
+    for row in parsed_rows:
+        item = _resolve_apply_ref(row["raw_id"], by_id, by_alias)
+        label = _safe_error_label(row["line_no"], row["raw_id"])
+        if item is None:
+            errors.append(f"{label}: unknown item id")
+            continue
+        ident = cast(str, item["id"])
+        if ident in seen_ids:
+            errors.append(f"line {row['line_no']} ({ident}): duplicate item id in file")
+            continue
+        seen_ids.add(ident)
+        if item["kind"] == "owner_wait":
+            errors.append(f"line {row['line_no']} ({ident}): owner_wait items cannot be modified by owner-orders apply")
+            continue
+        resolved_repl: str | None = None
+        if row["raw_repl"]:
+            repl_item = _resolve_apply_ref(row["raw_repl"], by_id, by_alias)
+            if repl_item is None:
+                repl_label = row["norm_repl"] if re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", row["norm_repl"] or "") else ""
+                errors.append(
+                    f"line {row['line_no']} ({ident}): unknown replacement id"
+                    + (f" {repl_label}" if repl_label else "")
+                )
+                continue
+            resolved_repl = cast(str, repl_item["id"])
+            if resolved_repl == ident:
+                errors.append(f"line {row['line_no']} ({ident}): item cannot replace itself")
+                continue
+        resolved_targets.append(ident)
+        plan_rows.append({
+            **row,
+            "resolved_id": ident,
+            "current_status": item["status"],
+            "current_kind": item["kind"],
+            "resolved_repl": resolved_repl,
+        })
+
+    if errors:
+        raise ValueError(f"owner-orders apply refused ({len(errors)} error{'s' if len(errors) != 1 else ''}): " + "; ".join(errors))
+
+    # Inspect current standing_rule flags and linked issues so trial and apply report exact changes.
+    sr_active: dict[str, bool] = {}
+    existing_issues: dict[str, set[str]] = {ident: set() for ident in resolved_targets}
+    if resolved_targets:
+        for ev in conn.execute(
+            "SELECT item_id, what, to_value, utc FROM driver_state.event "
+            "WHERE item_id = ANY(%s) AND what IN (%s) ORDER BY utc ASC, ctid ASC",
+            (resolved_targets, STANDING_RULE_EVENT),
+        ).fetchall():
+            sr_active[ev["item_id"]] = str(ev.get("to_value") or "").strip().lower() == "true"
+        for link in conn.execute(
+            "SELECT item_id, kind, ref FROM driver_state.link WHERE item_id = ANY(%s) ORDER BY added_utc ASC, ref ASC",
+            (resolved_targets,),
+        ).fetchall():
+            if link["kind"] == "issue":
+                existing_issues[link["item_id"]].add(link["ref"])
+
+    entries_out: list[dict[str, Any]] = []
+    counts_by_verdict: dict[str, int] = dict.fromkeys(sorted(OWNER_ORDERS_APPLY_VERDICTS), 0)
+    changed_count = 0
+
+    for plan in plan_rows:
+        ident = plan["resolved_id"]
+        verdict = plan["verdict"]
+        reason = plan["reason"]
+        cur_status = plan["current_status"]
+        cur_kind = plan["current_kind"]
+        repl_id = plan["resolved_repl"]
+        issue = plan["issue"]
+        is_sr = sr_active.get(ident, False)
+        has_issue = issue is not None and issue in existing_issues[ident]
+
+        counts_by_verdict[verdict] += 1
+        new_status = cur_status
+        new_kind = cur_kind
+        will_change = False
+
+        if verdict == "HOLDS":
+            new_kind = "standing_order"
+            new_status = "open"
+            will_change = (
+                cur_kind != "standing_order"
+                or not is_sr
+                or cur_status != "open"
+                or (issue is not None and not has_issue)
+            )
+            if apply and will_change:
+                holds_reason = f"owner-orders apply HOLDS: {reason}"
+                if cur_status != "open":
+                    change_status(conn, ident, "open", holds_reason)
+                if cur_kind != "standing_order":
+                    conn.execute("SELECT set_config('driver_state.reason', %s, true)", (holds_reason,))
+                    conn.execute("UPDATE driver_state.item SET kind='standing_order' WHERE id=%s", (ident,))
+                if not is_sr:
+                    record_event(conn, ident, STANDING_RULE_EVENT, holds_reason, "true")
+                if issue is not None and not has_issue:
+                    inserted = conn.execute(
+                        "INSERT INTO driver_state.link (item_id,kind,ref) VALUES (%s,'issue',%s) "
+                        "ON CONFLICT DO NOTHING RETURNING item_id",
+                        (ident, issue),
+                    ).fetchone()
+                    if inserted:
+                        record_event(conn, ident, "link", "", f"issue:{issue}")
+        elif verdict == "OPEN":
+            if issue is None:
+                raise ValueError("OPEN requires an issue")
+            if cur_status in {"done", "dropped"}:
+                new_status = "open"
+            will_change = cur_status in {"done", "dropped"} or is_sr or not has_issue
+            if apply and will_change:
+                open_reason = f"owner-orders apply OPEN ({issue}): {reason}"
+                if cur_status in {"done", "dropped"}:
+                    change_status(conn, ident, "open", open_reason)
+                elif is_sr:
+                    record_event(conn, ident, STANDING_RULE_EVENT, open_reason, "false")
+                if not has_issue:
+                    inserted = conn.execute(
+                        "INSERT INTO driver_state.link (item_id,kind,ref) VALUES (%s,'issue',%s) "
+                        "ON CONFLICT DO NOTHING RETURNING item_id",
+                        (ident, issue),
+                    ).fetchone()
+                    if inserted:
+                        record_event(conn, ident, "link", "", f"issue:{issue}")
+                record_event(conn, ident, "note", open_reason)
+        elif verdict in OWNER_ORDERS_CLOSE_VERDICTS:
+            if valid_operator_ref is None:
+                raise ValueError("--operator-ref is required when closing entries")
+            new_status = "dropped"
+            will_change = cur_status != "dropped" or (issue is not None and not has_issue)
+            if apply and will_change:
+                repl_part = f" by {repl_id}" if repl_id else ""
+                close_reason = f"owner-orders apply {verdict}{repl_part}: {reason} (operator ref: {valid_operator_ref})"
+                if issue is not None and not has_issue:
+                    inserted = conn.execute(
+                        "INSERT INTO driver_state.link (item_id,kind,ref) VALUES (%s,'issue',%s) "
+                        "ON CONFLICT DO NOTHING RETURNING item_id",
+                        (ident, issue),
+                    ).fetchone()
+                    if inserted:
+                        record_event(conn, ident, "link", "", f"issue:{issue}")
+                if cur_status != "dropped":
+                    change_status(conn, ident, "dropped", close_reason)
+        else:
+            # UNKNOWN changes nothing.
+            will_change = False
+
+        if will_change:
+            changed_count += 1
+        entries_out.append({
+            "line": plan["line_no"],
+            "id": ident,
+            "verdict": verdict,
+            "current_status": cur_status,
+            "current_kind": cur_kind,
+            "new_status": new_status,
+            "new_kind": new_kind,
+            "replacement_id": repl_id,
+            "issue": issue,
+            "changed": will_change,
+        })
+
+    return {
+        "schema": OWNER_ORDERS_APPLY_SCHEMA_VERSION,
+        "mode": "apply" if apply else "trial",
+        "applied": bool(apply),
+        "file": file_path.name,
+        "operator_ref": valid_operator_ref,
+        "total": len(entries_out),
+        "counts": counts_by_verdict,
+        "changed": changed_count,
+        "unchanged": len(entries_out) - changed_count,
+        "entries": entries_out,
+    }
+
+
 def owner_orders_parser(subs: argparse._SubParsersAction) -> None:
     group = subs.add_parser(
         "owner-orders",
@@ -2682,7 +3108,29 @@ def owner_orders_parser(subs: argparse._SubParsersAction) -> None:
         help="Filter out newer orders by age in days (default 0, e.g. 3)",
     )
 
-    for command in (listing, set_check, digest):
+    apply_cmd = commands.add_parser(
+        "apply",
+        description=(
+            "Validate and apply a tab-separated verdict file (id, verdict, reason, optional replacement id, optional issue) "
+            "in one transaction. Trial by default; pass --apply to write."
+        ),
+        epilog=epilog(
+            "apply verdicts.tsv --operator-ref 'yes of 2026-12-28 16:09Z' --apply",
+            "Print one owner_orders_apply.v1 JSON object to stdout. Reopen any entry with: status <ID> open --reason '...'.",
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    apply_cmd.add_argument("file", type=Path, help="Tab-separated file: id, verdict, reason, [replacement_id], [issue]")
+    apply_cmd.add_argument("--apply", action="store_true", help="Write changes to the database (default: trial only)")
+    apply_cmd.add_argument(
+        "--operator-ref",
+        default=None,
+        metavar="REF",
+        help="Operator approval reference given once for the file (required for REPLACED, DOUBLE, PAST)",
+    )
+
+    for command in (listing, set_check, digest, apply_cmd):
         command.add_argument(
             "--actor",
             default=os.environ.get("LU_INBOX_WORKER") or os.environ.get("LU_DRIVER_STATE_ACTOR") or getpass.getuser(),
@@ -3013,6 +3461,14 @@ def execute(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> tupl
             if args.json or args.publish:
                 return result, 0
             return result["digest"]["fleet_body"], 0
+        if args.owner_orders_verb == "apply":
+            context(conn, args.actor)
+            return owner_orders_apply(
+                conn,
+                args.file,
+                apply=args.apply,
+                operator_ref=args.operator_ref,
+            ), 0
         context(conn, args.actor)
         ident = resolve(conn, args.id)
         return owner_orders_set_check(conn, ident, args.check, args.period_hours), 0
@@ -3187,12 +3643,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.verb == "check" and args.tasks_dir is None:
             raise ValueError("DRIVER_STATE_TASKS_DIR_UNSET: set LU_TASKS_DIR or pass --tasks-dir")
         with connect() as conn:
-            if args.verb == "render":
-                # Read open asks and answers from the same snapshot.
+            if args.verb == "render" or (
+                args.verb == "owner-orders" and args.owner_orders_verb == "apply" and not args.apply
+            ):
+                # Read open asks and answers (or trial an apply file) from one read-only snapshot.
                 conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+                if args.verb == "owner-orders":
+                    conn.read_only = True
             if (args.verb == "add" and args.kind == "handoff_note") or (
                 args.verb == "owner-wait" and args.owner_wait_verb != "list"
-            ):
+            ) or (args.verb == "owner-orders" and args.owner_orders_verb == "apply" and args.apply):
                 # Read writes committed by the previous holder of the advisory or row lock.
                 conn.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
             output, code = execute(conn, args)

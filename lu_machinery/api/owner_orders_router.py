@@ -51,6 +51,7 @@ _CHECK_MAX = 300  # not-a-parameter: wire display string width bound
 _ORIG_SUBPROCESS_RUN = subprocess.run
 _NO_STORE_HEADERS = {"Cache-Control": "no-store"}
 _ITEM_ID_RE = re.compile(r"(?:C-[0-9]{4,}|MSG-[0-9]{8}-[0-9]{4}(?:-[0-9]+)?)")
+_MSG_ID_RE = re.compile(r"MSG-[0-9]{8}-[0-9]{4}(?:-[0-9]+)?")
 _REPO_REF_RE = re.compile(r"([a-z0-9][a-z0-9.-]{0,99})#([1-9][0-9]{0,9})")
 _QUOTE_MARKS = frozenset('"\u201c\u201d\u201e\u201f\u00ab\u00bb\u2039\u203a\u300c\u300d\u300e\u300f\uff02')
 _ORDER_KINDS = frozenset(KINDS) - {"owner_wait"}
@@ -271,10 +272,14 @@ def _validate_counts(raw: Any) -> dict[str, Any] | None:
         "non_actionable_decisions",
         "joined_duplicates_and_children",
         "not_entered_owner_messages",
+        "finished_without_later_proof",
     )
     dispositions: dict[str, int] = {}
     for key in disp_keys:
-        raw_val = raw_disp.get(key, 0 if key == "not_entered_owner_messages" else None)
+        raw_val = raw_disp.get(
+            key,
+            0 if key in {"not_entered_owner_messages", "finished_without_later_proof"} else None,
+        )
         val = _nonneg_int(raw_val)
         if val is None:
             return None
@@ -289,6 +294,27 @@ def _validate_counts(raw: Any) -> dict[str, Any] | None:
         "shown": shown,
         "overflow": overflow,
     }
+    if "messages_not_looked_at" in raw:
+        raw_msgs = raw.get("messages_not_looked_at")
+        if not isinstance(raw_msgs, dict) or "oldest" not in raw_msgs:
+            return None
+        msg_count = _nonneg_int(raw_msgs.get("count"))
+        raw_oldest_msg = raw_msgs.get("oldest")
+        if msg_count is None or (raw_oldest_msg is None) != (msg_count == 0):
+            return None
+        oldest_msg: dict[str, str] | None = None
+        if raw_oldest_msg is not None:
+            if (
+                not isinstance(raw_oldest_msg, dict)
+                or not isinstance(raw_oldest_msg.get("id"), str)
+                or not _MSG_ID_RE.fullmatch(raw_oldest_msg["id"])
+            ):
+                return None
+            since = panel_values.timestamp(raw_oldest_msg.get("since"))
+            if since is None:
+                return None
+            oldest_msg = {"id": raw_oldest_msg["id"], "since": since}
+        counts["messages_not_looked_at"] = {"count": msg_count, "oldest": oldest_msg}
     # Old v1 snapshots lack both fields. Never pass a free-text line through the CLI boundary.
     if "waiting" in raw or "oldest" in raw:
         waits, oldest = raw.get("waiting"), raw.get("oldest")

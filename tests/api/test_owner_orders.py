@@ -424,3 +424,38 @@ def test_new_kinds_and_pending_waits_survive_cli_validation_without_forwarding_f
     assert "untrusted" not in line and "MSG-20261215-1100-2" in line and "C-0004" in line and "2026-12-05" in line
     counts["waiting"][0]["id"] = "private text"
     assert owner_orders_router._parse_cli_payload(json.dumps(raw), _repos(), None) is None
+
+
+def test_monitor_router_validates_apart_message_and_legacy_done_counts_and_recomputes_line():
+    """Defect class: Monitor router drops apart message/legacy-done counts, forwards untrusted line text, or accepts malformed message counts (#3539)."""
+    raw = json.loads(_sample_cli_payload([_item("C-0010", issues=["machinery#3539"])]))
+    counts = raw["counts"]
+    counts["dispositions"]["not_entered_owner_messages"] = 0
+    counts["dispositions"]["finished_without_later_proof"] = 828
+    counts["oldest"] = {"id": "C-0010", "since": "2026-12-20T10:00:00Z"}
+    counts["waiting"] = []
+    counts["messages_not_looked_at"] = {
+        "count": 1701,
+        "oldest": {"id": "MSG-20261212-0800", "since": "2026-12-12T08:00:00Z"},
+    }
+    counts["owner_line"] = "forged raw line"
+
+    parsed = owner_orders_router._parse_cli_payload(json.dumps(raw), _repos(), None)
+    assert parsed is not None
+    validated_counts = parsed[1]
+    assert validated_counts["unproven_total"] == 1
+    assert validated_counts["messages_not_looked_at"] == {
+        "count": 1701,
+        "oldest": {"id": "MSG-20261212-0800", "since": "2026-12-12T08:00:00Z"},
+    }
+    assert validated_counts["dispositions"]["finished_without_later_proof"] == 828
+    assert validated_counts["owner_line"] == (
+        "1 open order · oldest C-0010 since 2026-12-20 · waiting for your answer none "
+        "· messages not looked at for orders: 1701, oldest 2026-12-12 "
+        "· finished without the later proof: 828"
+    )
+    assert "forged" not in validated_counts["owner_line"]
+
+    # Non-zero message count with missing oldest is rejected fail-closed.
+    counts["messages_not_looked_at"] = {"count": 3, "oldest": None}
+    assert owner_orders_router._parse_cli_payload(json.dumps(raw), _repos(), None) is None
