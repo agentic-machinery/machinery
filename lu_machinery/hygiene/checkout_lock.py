@@ -18,6 +18,8 @@ from pathlib import Path
 
 from lu_machinery.state_paths import BATCH_STATE_DIRNAME
 
+MAINTENANCE_TIMEOUT = "1h"  # Same ceiling as the scheduled release cut.
+
 # Observed runtime writers (#3910). Keep generated agent policy under the
 # lock even where it shares .agent with leases. Never traverse other trees.
 COMMON = {".git", ".worktrees", BATCH_STATE_DIRNAME, "logs", ".pytest_cache", ".ruff_cache", ".mypy_cache",
@@ -191,7 +193,12 @@ def execute(roots: list[Path], action: str, command: list[str], dry: bool, verbo
         result = 1
         try:
             if apply(True) and not stopped:
-                child = subprocess.Popen(command, start_new_session=True)
+                # Bound the entire foreground job, including descendants. The
+                # operator supplies argv after --, never a shell expression.
+                child = subprocess.Popen(
+                    ["/usr/bin/timeout", "--kill-after=30s", "--", MAINTENANCE_TIMEOUT, *command],
+                    start_new_session=True,
+                )
                 if stopped:
                     stop(stopped, None)
                 result = child.wait()
@@ -214,7 +221,8 @@ def main(argv: list[str] | None = None) -> int:
   .venv/bin/python -m lu_machinery.hygiene.checkout_lock open /work/machinery /work/learn-ukrainian
 Outputs: JSON counts, runtime exceptions and unclassified files (possible writers, not process history).
 Changes permissions unless --dry-run. Provision writable runtime directories before locking.
-Exit codes: 0 success, 1 incomplete operation, 2 usage, otherwise child status after relocking.
+Run uses coreutils timeout (one hour, then 30 seconds before a forced stop).
+Exit codes: 0 success, 1 incomplete operation, 2 usage, 124 timeout, otherwise child status after relocking.
 Related: #3910, primary_write_guard. A killed wrapper or power loss requires running lock again.""")
     parser.add_argument("--dry-run", action="store_true", help="Report only, no command or chmod (default: apply)")
     parser.add_argument("--verbose", action="store_true", help="List each dry-run mode change (default: summary)")

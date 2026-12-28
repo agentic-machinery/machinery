@@ -208,9 +208,14 @@ def test_signal_during_maintenance_relocks_every_checkout_including_linked_binar
 for name in sys.argv[1:]:
     with open(name + '/alias', 'w') as stream:
         stream.write('installed')
-os.kill(os.getppid(), signal.SIGTERM)
+os.kill(int(os.environ['WRAPPER_PID']), signal.SIGTERM)
 """
-    command = [sys.executable, "-m", "lu_machinery.hygiene.checkout_lock", "run", *names, "--", sys.executable,
+    start = """import os, sys
+from lu_machinery.hygiene.checkout_lock import main
+os.environ['WRAPPER_PID'] = str(os.getpid())
+sys.exit(main())
+"""
+    command = [sys.executable, "-c", start, "run", *names, "--", sys.executable,
                "-c", code, *names]
     try:
         assert main(["lock", *names]) == 0
@@ -221,3 +226,22 @@ os.kill(os.getppid(), signal.SIGTERM)
             assert not os.access(root, os.W_OK) and not os.access(root / "alias", os.W_OK)
     finally:
         assert main(["open", *names]) == 0
+
+
+def test_stalled_maintenance_cannot_hold_checkout_open_indefinitely(tmp_path, monkeypatch):
+    root = tmp_path / "machinery"
+    doc = checkout(root)
+    monkeypatch.setattr("lu_machinery.hygiene.checkout_lock.MAINTENANCE_TIMEOUT", "1s")
+    child = """import signal, sys
+signal.alarm(5)
+with open(sys.argv[1], 'w') as stream:
+    stream.write('partial')
+signal.pause()
+"""
+    assert main(["lock", str(root)]) == 0
+    try:
+        assert main(["run", str(root), "--", sys.executable, "-c", child, str(doc)]) == 124
+        assert doc.read_text() == "partial"
+        assert not os.access(root, os.W_OK) and not os.access(doc, os.W_OK)
+    finally:
+        assert main(["open", str(root)]) == 0
