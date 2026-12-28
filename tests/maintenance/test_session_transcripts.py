@@ -20,9 +20,10 @@ def worker(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / ".claude"))
     monkeypatch.setenv("LU_SESSION_TRANSCRIPT_COMPRESS", "1")
+    monkeypatch.delenv("LU_SESSION_TRANSCRIPT_MIN_AGE_DAYS", raising=False)
     monkeypatch.setattr(sessions, "tasks_dir", lambda: tmp_path)
     monkeypatch.setattr(sessions.scratch, "process_evidence", sessions.scratch.ProcessEvidence)
-    old = datetime.now(UTC) - timedelta(days=3)
+    old = datetime.now(UTC) - timedelta(days=8)
     record = dict(schema_version=2, task_id="child", run_nonce="a" * 32, agent="claude", claude_account="a",
                   mode="workspace-write", provider_pgid=None, started_at=(old - timedelta(hours=1)).isoformat(),
                   finished_at=old.isoformat(), status="done")
@@ -36,9 +37,15 @@ def worker(tmp_path, monkeypatch):
     path.chmod(0o640)
     os.utime(path, (old.timestamp() - 1,) * 2)
 
-    def run(**changes):
-        (tmp_path / "child.json").write_text(json.dumps({**record, **changes}))
-        return sessions.sweep(apply=True)
+    def run(*, age_days: float | None = None, apply: bool = True, **changes):
+        data = dict(record)
+        if age_days is not None:
+            when = datetime.now(UTC) - timedelta(days=age_days)
+            data["started_at"] = (when - timedelta(hours=1)).isoformat()
+            data["finished_at"] = when.isoformat()
+            os.utime(path, (when.timestamp() - 1,) * 2)
+        (tmp_path / "child.json").write_text(json.dumps({**data, **changes}))
+        return sessions.sweep(apply=apply)
 
     return path, run
 
@@ -150,3 +157,49 @@ def test_interrupted_publication_keeps_complete_plain_and_archive(worker, monkey
     monkeypatch.setattr(os, "unlink", stop)
     assert run()["withheld"] == 1
     assert path.read_bytes() == gzip.decompress(path.with_suffix(".jsonl.gz").read_bytes()) == raw
+
+
+def test_younger_transcript_than_min_age_days_stays_plain(worker, monkeypatch):
+    """Defect class: transcripts younger than default or configured LU_SESSION_TRANSCRIPT_MIN_AGE_DAYS are taken."""
+    path, run = worker
+    assert run(age_days=6)["files"] == 0 and path.exists()
+    monkeypatch.setenv("LU_SESSION_TRANSCRIPT_MIN_AGE_DAYS", "30")
+    assert run(age_days=29)["files"] == 0 and path.exists()
+    monkeypatch.setenv("LU_SESSION_TRANSCRIPT_MIN_AGE_DAYS", "2")
+    assert run(age_days=1.5)["files"] == 0 and path.exists()
+    report = run(age_days=2.5)
+    assert report["min_age_days"] == 2 and report["compressed"] == 1 and not path.exists()
+
+
+@pytest.mark.parametrize("bad", ["", " ", "0", "07", "1", "31", "-7", "+7", "7.0", " 7", "7 ", "abc", "١٠"])
+def test_invalid_min_age_days_changes_no_file_and_reports_error(worker, monkeypatch, capsys, bad):
+    """Defect class: invalid LU_SESSION_TRANSCRIPT_MIN_AGE_DAYS compresses files or fails without an error."""
+    path, run = worker
+    monkeypatch.setenv("LU_SESSION_TRANSCRIPT_MIN_AGE_DAYS", bad)
+    report = run()
+    assert report["errors"] == 1 and report["files"] == 0 and report["compressed"] == 0
+    assert report["min_age_days"] is None and "LU_SESSION_TRANSCRIPT_MIN_AGE_DAYS" in report["error"]
+    assert "LU_SESSION_TRANSCRIPT_MIN_AGE_DAYS" in capsys.readouterr().err
+    assert path.exists() and not path.with_suffix(".jsonl.gz").exists()
+
+
+def test_cli_report_only_uses_and_reports_min_age_days(worker, monkeypatch, capsys):
+    """Defect class: report-only CLI ignores LU_SESSION_TRANSCRIPT_MIN_AGE_DAYS, omits min_age_days, or exits 0 on bad age."""
+    path, run = worker
+    assert run(age_days=5, apply=False)["files"] == 0
+    assert sessions.main([]) == 0
+    default_out = json.loads(capsys.readouterr().out)
+    assert default_out["min_age_days"] == 7 and default_out["files"] == 0 and path.exists()
+
+    monkeypatch.setenv("LU_SESSION_TRANSCRIPT_MIN_AGE_DAYS", "4")
+    assert sessions.main([]) == 0
+    custom_out = json.loads(capsys.readouterr().out)
+    assert custom_out["min_age_days"] == 4 and custom_out["files"] == 1 and custom_out["compressed"] == 0
+    assert path.exists() and not path.with_suffix(".jsonl.gz").exists()
+
+    monkeypatch.setenv("LU_SESSION_TRANSCRIPT_MIN_AGE_DAYS", "1")
+    assert sessions.main([]) == 1
+    captured = capsys.readouterr()
+    err_out = json.loads(captured.out)
+    assert err_out["errors"] == 1 and err_out["min_age_days"] is None and path.exists()
+    assert "LU_SESSION_TRANSCRIPT_MIN_AGE_DAYS" in err_out["error"] and "LU_SESSION_TRANSCRIPT_MIN_AGE_DAYS" in captured.err
