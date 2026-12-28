@@ -31,6 +31,7 @@ from tests.dispatcher.test_providers_b import (
 )
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 from tests.host_context.conftest import build_host_layout
+from tests.wait_helpers import wait_until
 
 _CID = "11111111-2222-4333-8444-555555555555"
 _TID = "019a2b3c-4d5e-7f00-8123-456789abcdef"
@@ -257,10 +258,13 @@ def test_agy_read_only_sandbox_exports_session_and_removes_scratch_on_exit_and_t
     env_to["LU_SCRATCH_ROOT"] = str(scratch_root)
     proc = subprocess.Popen(argv_to, env=env_to, cwd=worktree, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        deadline = time.monotonic() + 60
-        while not ready_file.exists():
-            assert time.monotonic() < deadline and proc.poll() is None, "sandbox did not reach ready state"
-            time.sleep(0.05)
+        def _ready_or_exited() -> bool:
+            if ready_file.exists():
+                return True
+            assert proc.poll() is None, f"sandbox exited early with code {proc.returncode}"
+            return False
+
+        wait_until(_ready_or_exited, timeout=60.0, message="sandbox ready file")
         proc.send_signal(signal.SIGTERM)
         proc.wait(timeout=30)
     finally:
