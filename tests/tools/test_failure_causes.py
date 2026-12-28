@@ -431,3 +431,60 @@ def test_orphaned_child_tasks_prefix_stripped_before_exact_comparisons(tmp_path:
     crash_reasons = {item["reason"]: item for item in report["reasons"]["crashed"]}
     assert crash_reasons["provider_exited_unsuccessfully"]["total"] == 1
     assert crash_reasons["provider_exited_unsuccessfully"]["named_cause"] is False
+
+
+def test_excludes_deferred_starts_while_still_counting_real_capacity_refusals(tmp_path: Path) -> None:
+    """Defect class (#3325 AC-04/AC-05): failure_causes counts deferred starts as failed tasks or drops real refusals."""
+    _write_record(
+        tmp_path,
+        "t-deferred-cadence",
+        status="failed",
+        never_started_reason="admission_capacity",
+        admission_class="deferred",
+        refusal_reason="subscription_capacity",
+        error="admission_capacity: subscription_meter_defer=cadence",
+        finished_at="2026-12-27T10:00:00+00:00",
+    )
+    _write_record(
+        tmp_path,
+        "t-real-disk",
+        status="failed",
+        never_started_reason="admission_capacity",
+        refusal_reason="disk_pressure",
+        error="admission_capacity: disk full",
+        finished_at="2026-12-27T10:05:00+00:00",
+    )
+    _write_record(
+        tmp_path,
+        "t-real-conserve",
+        status="failed",
+        never_started_reason="admission_capacity",
+        refusal_reason="subscription_capacity",
+        error="admission_capacity: subscription_meter_defer=conserve",
+        finished_at="2026-12-27T10:10:00+00:00",
+    )
+    _write_record(
+        tmp_path,
+        "t-launched-with-stale-marker",
+        status="failed",
+        pid=12345,
+        never_started_reason="admission_capacity",
+        admission_class="deferred",
+        error="admission_capacity: launched",
+        finished_at="2026-12-27T10:15:00+00:00",
+    )
+
+    report = failure_causes.count_failure_causes(
+        start_date="2026-12-27",
+        end_date="2026-12-27",
+        tasks_root=tmp_path,
+        now=datetime(2026, 12, 28, 1, 0, tzinfo=UTC),
+    )
+    by_key = {row["key"]: row for row in report["rows"]}
+    # Only the 2 real refusals + the launched record (contradictory launch evidence) count; the pre-launch deferral does not.
+    assert by_key["start_refused_no_room"]["total"] == 3
+    assert failure_causes.classify_failure_cause({
+        "status": "failed",
+        "never_started_reason": "admission_capacity",
+        "admission_class": "deferred",
+    }) == (None, None)

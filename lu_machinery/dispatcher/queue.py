@@ -636,6 +636,7 @@ def job_key(
     brief_sha256: str,
     account: str | None = None,
     writer_run: str | None = None,
+    turn_run: str | None = None,
 ) -> str:
     """Canonical SHA-256 identity of a dispatch job, shared by queued starts and prepared work."""
     from lu_machinery.dispatcher.providers.claude import model_id
@@ -647,8 +648,9 @@ def job_key(
     named = {**asked, **route, "model": model_id(args.model) or args.model, "account": account,
              "hard_timeout": float(args.hard_timeout), "input": [os.path.abspath(path) for path in args.input],
              **{name: path and os.path.abspath(path) for name, path in (("cwd", args.cwd), ("worktree", args.worktree))}}
-    # A writer can follow only the review its own run asked for, so it never joins another one.
-    job = [brief_sha256, named] if writer_run is None else [brief_sha256, named, writer_run]
+    # A relayed writer or coordinator turn can follow only the child its own run asked for, so it never joins another one.
+    owner_run = writer_run or turn_run
+    job = [brief_sha256, named] if owner_run is None else [brief_sha256, named, owner_run]
     return store.digest(json.dumps(job, sort_keys=True).encode())
 
 
@@ -716,7 +718,14 @@ class Submission:
         brief_sha256 = store.digest(brief)
         route = {"agent": agent, "model": args.model, "mode": args.mode, "repo": repo, "pr": args.pr, "branch": args.branch,
                  "pinned_head": (args.pinned_head or "").lower() or None}
-        key = job_key(args, agent, repo, brief_sha256, account=account, writer_run=self.writer_run)
+        turn_run = None
+        if self.writer_run is None:
+            from lu_machinery.fleet_comms import peer_relay
+
+            turn_run = peer_relay.extract_coordinator_worker_nonce(
+                os.environ.get(TASK_ID_ENV, ""), os.environ.get("LU_INBOX_WORKER", ""),
+            )
+        key = job_key(args, agent, repo, brief_sha256, account=account, writer_run=self.writer_run, turn_run=turn_run)
         server = getattr(args, "server", None)  # absent unless given
         self.request = self.ticket or {
             **route, "file": f"{key}.json", "task_id": task_id, "brief_sha256": brief_sha256,
@@ -727,6 +736,7 @@ class Submission:
             "priority_reason": priority_reason if priority == OWNER_PRIORITY else None,
             "priority_inherited": bool(priority_inherited) if priority == OWNER_PRIORITY else False,
             "submitter": args.initiator or os.environ.get(TASK_ID_ENV), "writer_run": self.writer_run,
+            **({"turn": turn_run} if turn_run is not None else {}),
             "queued_at": None, "tries": 0, "ticket": _public_card(args, repo, brief),
             "cancelling": False, "waits_for": [], "unfit": {}, "meter": None,
             "refusal_reason": None, "never_started_reason": str(StartRefusal.CAPACITY),

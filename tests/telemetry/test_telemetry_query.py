@@ -1338,3 +1338,48 @@ def test_stage_aggregate_does_not_double_count_overlapping_review_and_ci(spans_s
     ov = sa["tasks"][0]
     assert ov["stage_seconds"] == {"queue": 0.0, "review": 600.0, "ci": 300.0, "authoring_other": 2700.0}
     assert sum(ov["stage_seconds"].values()) == 3600.0
+
+
+def test_deferred_admission_settlement_is_never_counted_as_failed_in_errors_trace_or_deploy_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3325 AC-05): telemetry.query counts admission_class='deferred' as a failure in errors, trace, or deploy_check."""
+    bs = tmp_path / "batch_state"
+    bs.mkdir()
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(query, "_now", lambda: NOW)
+    t0 = NOW - timedelta(hours=1)
+
+    deferred_ev = emit_mod.settlement_event({
+        "task_id": "def-rec-1", "requested_task_id": "job-deferred", "run_nonce": "d1" * 16,
+        "repo": "pub", "status": "failed", "pid": None,
+        "never_started_reason": "admission_capacity", "admission_class": "deferred",
+        "refusal_reason": "subscription_capacity", "finished_at": t0.isoformat(),
+    }, now=t0, repos=REPOS)
+    refused_ev = emit_mod.settlement_event({
+        "task_id": "ref-rec-1", "requested_task_id": "job-refused", "run_nonce": "r1" * 16,
+        "repo": "pub", "status": "failed", "pid": None,
+        "never_started_reason": "admission_capacity", "refusal_reason": "disk_pressure",
+        "finished_at": (t0 + timedelta(minutes=1)).isoformat(),
+    }, now=t0 + timedelta(minutes=1), repos=REPOS)
+    fixtures._append(bs, deferred_ev, t0)
+    fixtures._append(bs, refused_ev, t0 + timedelta(minutes=1))
+
+    read = query.open_read(bs, query.TRUSTED_CALLER, repos=REPOS)
+    err = query.errors(read, hours=24)["result"]
+    assert err["deferred"] == 1
+    assert err["failures_total"] == 1
+    assert [f["requested_task_id"] for f in err["failures"]] == ["job-refused"]
+    assert err["work_health"]["refused_tasks_total"] == 1
+
+    tr = query.trace(read, "job-deferred")["result"]
+    assert tr["failed_stage"] is None
+    assert tr["stages"]["admission"] == "deferred"
+    assert tr["timeline"][0]["outcome"] == "deferred"
+    assert tr["timeline"][0]["admission_class"] == "deferred"
+
+    dc = query.deploy_check(
+        read, deployed_at=(t0 - timedelta(minutes=5)).isoformat(), live_revision="a" * 40,
+    )["result"]
+    assert dc["after"]["judged"] == 1 and dc["after"]["failed"] == 1

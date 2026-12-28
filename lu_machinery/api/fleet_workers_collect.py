@@ -58,7 +58,7 @@ from lu_machinery.dispatcher import placement, queue
 from lu_machinery.dispatcher.admission import review_typed
 from lu_machinery.dispatcher.providers.opencode import GEMINI_ENDPOINTS, OPENAI_ENDPOINTS
 from lu_machinery.lib.readonly_sqlite import open_readonly
-from lu_machinery.orchestration.dispatch_admission import _ACTIVE_STATUS_MARKERS
+from lu_machinery.orchestration.dispatch_admission import _ACTIVE_STATUS_MARKERS, is_admission_deferred
 from lu_machinery.orchestration.dispatch_admission import (
     ACTIVE_STATUSES as _DELEGATE_ACTIVE_STATUSES,
 )
@@ -1159,6 +1159,8 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
                 result, code = "finished", None
             elif status == "cancelled":
                 result, code = "stopped", None
+            elif is_admission_deferred(record):
+                result, code = "deferred", _failure_code(record)
             elif status in _FAILED:
                 result, code = "failed", _failure_code(record)
             else:

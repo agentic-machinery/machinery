@@ -2249,3 +2249,258 @@ def test_old_authority_refuses_class_without_retrying_an_untyped_label(monkeypat
     refused = capsys.readouterr()
     assert json.loads(refused.out)["error"] == "relay_request_invalid"
     assert "--finding-class" in refused.err
+
+
+def test_relayed_turn_dispatch_queues_cadence_joins_repeat_and_supports_controls(tasks, tmp_path, monkeypatch):
+    """Defect class (#3325 AC-01/AC-02/AC-03): placed turn-dispatch bypasses the host queue on cadence,
+    records repeated failures, drops --no-queue, or cannot status/wait/cancel/cap-count queued turn children."""
+    import io
+
+    from lu_machinery.dispatcher import admission, cli, host_admission, queue, store
+    from lu_machinery.dispatcher.types import StartRefusal
+    from lu_machinery.orchestration import dead_worker_state, dispatch_admission, dispatch_isolation
+
+    _write_coordinator(tasks)
+    tasks_root = tmp_path / "tasks"
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks_root))
+    monkeypatch.delenv(queue.TICKET_ENV, raising=False)
+    monkeypatch.setattr(queue, "enabled", lambda: True)
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    monkeypatch.setattr(dead_worker_state, "INITIAL_PID_NAMESPACE", dead_worker_state._pid_namespace())
+    monkeypatch.setattr(
+        dispatch_admission, "load_thresholds",
+        lambda: SimpleNamespace(max_children_per_turn=2, max_review_children_per_turn=2),
+    )
+
+    class _Pipe(io.BytesIO):
+        def close(self) -> None:
+            self.sent = self.getvalue()
+            super().close()
+
+    spawned: list[SimpleNamespace] = []
+
+    def fake_spawn(_cmd, **_kwargs):
+        proc = SimpleNamespace(pid=os.getpid(), stdin=_Pipe())
+        spawned.append(proc)
+        return proc, None
+
+    monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker", fake_spawn)
+
+    # Intercept cli._dispatch right after cli.main creates `submission`, proving cli.py passes a real Submission.
+    seen_submissions: list[queue.Submission | None] = []
+    next_refusal: dict[str, host_admission.Refused] = {}
+
+    def fake_dispatch(args, submission=None, **_kwargs):
+        seen_submissions.append(submission)
+        assert submission is not None, "relayed turn-dispatch must receive a queue.Submission"
+        brief = (args.prompt or "").encode()
+        submission.bind(args, args.agent, args.repo or "machinery", args.task_id, brief)
+        submission.ordered_by({"parent_stream": "infra", "parent_run_nonce": COORD_NONCE})
+        with admission.record_refusal(
+            args, args.agent, StartRefusal.CAPACITY,
+            submission=submission, refusal_reason=store.RefusalReason.SUBSCRIPTION_CAPACITY,
+        ):
+            raise next_refusal["exc"]
+
+    monkeypatch.setattr(cli, "_dispatch", fake_dispatch)
+
+    cadence_exc = host_admission.Refused(
+        "❌ dispatch admission deferred: limit hit: subscription (cadence)", 3,
+        refusal_reason=store.RefusalReason.SUBSCRIPTION_CAPACITY,
+        admission_record={
+            "admitted": False, "limits_hit": ["subscription"],
+            "meter": "agy:b", "meter_defer": "cadence", "meter_effective_cap": 3,
+        },
+    )
+    next_refusal["exc"] = cadence_exc
+
+    base_req = {
+        "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
+        "agent": "agy", "model": "gemini-4-neon-high", "mode": "read-only", "repo": "machinery",
+    }
+
+    # 1. First relayed turn-dispatch hitting cadence queues once and leaves ZERO failed records.
+    code1, out1, _ = serve(json.dumps({**base_req, "idempotency_key": "k-cadence-1"}), b"Inspect queue bug")
+    assert code1 == EXIT_OK, out1
+    r1 = json.loads(out1)
+    assert r1["replayed"] is False and peer_relay._NONCE.fullmatch(r1["run_nonce"])
+    assert len(queue.tickets()) == 1
+    assert len(spawned) == 1
+    assert not any(
+        p.name != f"{COORD_TASK}.json" for p in tasks_root.glob("*.json")
+    ), "queued start must not leave a failed task record"
+
+    # 2. Repeating with a DIFFERENT idempotency key for the same job joins the single queued entry.
+    code2, out2, _ = serve(json.dumps({**base_req, "idempotency_key": "k-cadence-2"}), b"Inspect queue bug")
+    assert code2 == EXIT_OK, out2
+    r2 = json.loads(out2)
+    assert (r2["task_id"], r2["run_nonce"], r2["replayed"], r2["joined"]) == (
+        r1["task_id"], r1["run_nonce"], True, True,
+    )
+    assert len(queue.tickets()) == 1 and len(spawned) == 1
+
+    # 3. turn-status and turn-wait(timeout=0) follow the queued child cleanly.
+    st_code, st_out, _ = serve(json.dumps({
+        "verb": "turn-status", "task": COORD_TASK, "nonce": COORD_NONCE,
+        "child_task": r1["task_id"], "child_nonce": r1["run_nonce"],
+    }))
+    assert st_code == EXIT_OK
+    st = json.loads(st_out)
+    assert (st["status"], st["task_id"], st["run_nonce"], st["position"], st["limits"]) == (
+        "queued", r1["task_id"], r1["run_nonce"], 1, ["subscription_pace"],
+    )
+    wt_code, wt_out, _ = serve(json.dumps({
+        "verb": "turn-wait", "task": COORD_TASK, "nonce": COORD_NONCE,
+        "child_task": r1["task_id"], "child_nonce": r1["run_nonce"], "timeout": 0,
+    }))
+    assert wt_code == 124 and json.loads(wt_out)["status"] == "queued"
+
+    # 4. Queued children count toward max_children_per_turn (cap=2): a 2nd distinct child queues, a 3rd hits cap.
+    code3, out3, _ = serve(json.dumps({**base_req, "idempotency_key": "k-cadence-3"}), b"Second distinct job")
+    assert code3 == EXIT_OK, out3
+    assert len(queue.tickets()) == 2
+    code_cap, out_cap, _ = serve(json.dumps({**base_req, "idempotency_key": "k-cadence-4"}), b"Third distinct job")
+    assert (code_cap, json.loads(out_cap)) == (EXIT_ERROR, {"error": "turn_child_cap", "content_included": False})
+
+    # 5. turn-cancel cancels the queued child cleanly and frees a cap slot.
+    cn_code, cn_out, _ = serve(json.dumps({
+        "verb": "turn-cancel", "task": COORD_TASK, "nonce": COORD_NONCE,
+        "child_task": r1["task_id"], "child_nonce": r1["run_nonce"],
+    }))
+    assert cn_code == EXIT_OK
+    assert json.loads(cn_out)["status"] in {"queued", "cancelled"}
+
+    # 6. Explicit no_queue=True on cadence refuses at once and tags the record as admission_class="deferred".
+    code_nq, _out_nq, _ = serve(
+        json.dumps({**base_req, "idempotency_key": "k-no-queue", "no_queue": True}),
+        b"Urgent no-queue job",
+    )
+    assert code_nq == EXIT_ERROR
+    nq_records = [
+        json.loads(p.read_text()) for p in tasks_root.glob("*.json")
+        if p.name != f"{COORD_TASK}.json" and json.loads(p.read_text()).get("never_started_reason") == "admission_capacity"
+    ]
+    assert len(nq_records) == 1
+    assert nq_records[0]["admission_class"] == dispatch_admission.ADMISSION_CLASS_DEFERRED
+    assert dispatch_admission.is_admission_deferred(nq_records[0]) is True
+
+    # 7. Hard control (conserve) still refuses immediately without queueing and without admission_class="deferred".
+    next_refusal["exc"] = host_admission.Refused(
+        "❌ dispatch admission deferred: limit hit: subscription (conserve)", 3,
+        refusal_reason=store.RefusalReason.SUBSCRIPTION_CAPACITY,
+        admission_record={"admitted": False, "limits_hit": ["subscription"], "meter": "agy:b", "meter_defer": "conserve"},
+    )
+    code_hard, _, _ = serve(json.dumps({**base_req, "idempotency_key": "k-hard-conserve"}), b"Conserve check")
+    assert code_hard == EXIT_ERROR
+    hard_records = [
+        json.loads(p.read_text()) for p in tasks_root.glob("*.json")
+        if p.name != f"{COORD_TASK}.json"
+        and json.loads(p.read_text()).get("never_started_reason") == "admission_capacity"
+        and json.loads(p.read_text()).get("admission_class") is None
+    ]
+    assert len(hard_records) == 1
+    assert dispatch_admission.is_admission_deferred(hard_records[0]) is False
+
+
+def test_local_agy_broker_helper_dispatch_queues_cadence_and_supports_no_queue(tasks, tmp_path, monkeypatch, capsys):
+    """Defect class (#3325 AC-01/AC-02/AC-03): local AGY broker helper-dispatch drops writer_run and no_queue,
+    preventing queueing on cadence and preventing queued helpers from being followed or counted."""
+    import io
+
+    from lu_machinery.dispatcher import admission, cli, git, host_admission, queue, store
+    from lu_machinery.dispatcher.types import StartRefusal
+    from lu_machinery.orchestration import dead_worker_state, dispatch_admission, dispatch_isolation
+    from lu_machinery.telemetry import emit
+
+    tasks_root = tmp_path / "tasks"
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks_root))
+    monkeypatch.delenv(queue.TICKET_ENV, raising=False)
+    monkeypatch.setattr(queue, "enabled", lambda: True)
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    monkeypatch.setattr(dead_worker_state, "INITIAL_PID_NAMESPACE", dead_worker_state._pid_namespace())
+
+    prompt_text = "Follow-up cap: 2.\nDo the work."
+    parent_nonce = "b" * 32
+    prompt_path = tasks_root / "agy-writer.prompt"
+    prompt_path.write_text(prompt_text, encoding="utf-8")
+    tasks(
+        "agy-writer",
+        status="running",
+        server=None,
+        agent="agy",
+        mode="workspace-write",
+        run_nonce=parent_nonce,
+        repo="machinery",
+        repository="agentic-machinery/machinery",
+        worktree_branch="agy/writer",
+        prompt_sha256=store.digest(prompt_text.encode()),
+        trace_id="1" * 32,
+        span_id="2" * 16,
+    )
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "agy-writer")
+    monkeypatch.setenv(emit.TRACEPARENT_ENV, f"00-{'1' * 32}-{'2' * 16}-01")
+    monkeypatch.setattr(git, "resolve_repo", lambda _repo: (tmp_path, "agentic-machinery/machinery"))
+
+    class _Pipe(io.BytesIO):
+        def close(self) -> None:
+            self.sent = self.getvalue()
+            super().close()
+
+    monkeypatch.setattr(
+        dispatch_isolation, "spawn_detached_worker",
+        lambda _cmd, **_kw: (SimpleNamespace(pid=os.getpid(), stdin=_Pipe()), None),
+    )
+
+    cadence_exc = host_admission.Refused(
+        "❌ dispatch admission deferred: limit hit: subscription (cadence)", 3,
+        refusal_reason=store.RefusalReason.SUBSCRIPTION_CAPACITY,
+        admission_record={
+            "admitted": False, "limits_hit": ["subscription"],
+            "meter": "agy:b", "meter_defer": "cadence", "meter_effective_cap": 3,
+        },
+    )
+
+    def fake_dispatch(args, submission=None, **_kwargs):
+        assert submission is not None and submission.writer_run == parent_nonce
+        submission.bind(args, args.agent, args.repo or "machinery", args.task_id, (args.prompt or "").encode())
+        with admission.record_refusal(
+            args, args.agent, StartRefusal.CAPACITY,
+            submission=submission, refusal_reason=store.RefusalReason.SUBSCRIPTION_CAPACITY,
+        ):
+            raise cadence_exc
+
+    monkeypatch.setattr(cli, "_dispatch", fake_dispatch)
+
+    def call_local_broker(verb: str, payload: dict) -> tuple[int, str]:
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(payload).encode())))
+        code = peer_relay.local_review_main(["agy-writer", parent_nonce, verb])
+        return code, capsys.readouterr().out
+
+    # 1. Local AGY helper-dispatch queues on cadence with writer_run bound, no failed record created.
+    code, out = call_local_broker("helper-dispatch", {
+        "fields": {"agent": "agy", "model": "gemini-4-neon-high", "mode": "read-only"},
+        "body": "Read the file",
+    })
+    assert code == EXIT_OK, out
+    queued = json.loads(out)
+    assert len(queue.tickets()) == 1
+    assert queue.tickets()[0]["writer_run"] == parent_nonce
+    assert peer_relay._owns_helper_ticket(store.read("agy-writer"), queue.tickets()[0]) is True
+
+    # 2. Local AGY writer can poll the queued helper via review-wait (timeout=0 -> 124 queued).
+    w_code, w_out = call_local_broker("review-wait", {
+        "review_task": queued["task_id"], "review_nonce": queued["run_nonce"], "timeout": 0,
+    })
+    assert w_code == 124 and json.loads(w_out)["status"] == "queued"
+
+    # 3. Passing no_queue=True over the local AGY broker refuses immediately and records deferred class.
+    nq_code, nq_out = call_local_broker("helper-dispatch", {
+        "fields": {"agent": "agy", "model": "gemini-4-neon-high", "mode": "read-only", "no_queue": True},
+        "body": "Another helper with no_queue",
+    })
+    assert nq_code == EXIT_ERROR, nq_out
+    deferred = [
+        json.loads(p.read_text()) for p in tasks_root.glob("*.json")
+        if p.name != "agy-writer.json" and json.loads(p.read_text()).get("never_started_reason") == "admission_capacity"
+    ]
+    assert len(deferred) == 1 and dispatch_admission.is_admission_deferred(deferred[0]) is True

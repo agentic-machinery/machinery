@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery.dispatcher.store import TERMINAL, tasks_dir
-from lu_machinery.orchestration.dispatch_admission import iter_strict_task_inventory
+from lu_machinery.orchestration.dispatch_admission import is_admission_deferred, iter_strict_task_inventory
 
 SCHEMA_VERSION = "failure-causes.v1"
 
@@ -233,6 +233,8 @@ def classify_failure_cause(record: Mapping[str, Any]) -> tuple[str | None, str |
     """
     status = record.get("status")
     if not isinstance(status, str) or status not in TERMINAL or status == "done":
+        return None, None
+    if is_admission_deferred(record):
         return None, None
     nsr = str(record.get("never_started_reason") or "")
     error = _strip_orphaned_prefix(str(record.get("error") or ""))
