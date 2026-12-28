@@ -65,6 +65,8 @@ _FROZEN_IMPORT_LINE = re.compile(rf"(?m)^{re.escape(_FROZEN_IMPORT)}")
 # The lesson site's `source:order` prints these lines and nobody else does.
 ORDER_PAGE = re.compile(r"(?m)^## The page: (\S+)$")
 ORDER_SENTENCE = re.compile(r"(?m)^- \[([0-9a-f]{8})\] ")
+# Permanent copies of the attached orders, as <sha256>.md in the batch state. The CTO seat keeps them.
+PACKETS = "page-proof-packets"
 
 
 @dataclass
@@ -254,8 +256,44 @@ class Runs:
             return None, "different page or repository"
         return (start.replace(microsecond=0), end), None
 
+    @cached_property
+    def attachments(self):
+        sizes = {}
+        for folder in ("*.inputs", "*.artifacts"):
+            for path in self.root.glob(f"{folder}/*"):
+                with suppress(OSError):  # A file that went away is no copy.
+                    sizes.setdefault(path.stat().st_size, []).append(path)
+        return sizes
+
+    def packets(self, run, prompt):
+        """Files that the run was given and that its prompt names by hash. One that is lost or changed is not there."""
+        try:
+            given = {item["sha256"] for item in run["write_boundary"]["inputs"]}
+            attached = [(item["sha256"], item["bytes"], Path(item["path"]))
+                        for item in page_state.decode(run["options"]["inputs"], max_depth=page_life._MAX_JSON_DEPTH)
+                        if item["sha256"] in given and page_state.DIGEST.fullmatch(item["sha256"])
+                        and mentions(prompt.decode(errors="replace"), item["sha256"])]
+        except UNKNOWN:
+            return
+        for sha, size, path in attached:
+            for copy in (self.root.parent / PACKETS / f"{sha}.md", path, *self.attachments.get(size, ())):
+                with suppress(OSError):  # Another copy may still be there.
+                    raw = store.read_regular_bytes(copy)
+                    if digest(raw) == sha:
+                        yield raw
+                        break
+
+    def questions(self, raw):
+        """The sentences of this page in an order. One brief can hold the orders of several pages."""
+        parts = ORDER_PAGE.split(raw.decode(errors="replace"))
+        return [i for page, order in zip(parts[1::2], parts[2::2], strict=True) if page == self.page
+                for i in ORDER_SENTENCE.findall(order)]
+
     def comparisons(self, days):
-        """The order names its page and sentences, so a run without a page label counts as well."""
+        """The order names its page and sentences, so a run without a page label counts as well.
+
+        The order stands in the prompt, or in an attached file that the prompt names by its SHA-256.
+        """
         for file in self.names[self.root]:
             if not file.endswith(".prompt"):
                 continue
@@ -263,21 +301,24 @@ class Runs:
             if datetime.fromtimestamp(path.lstat().st_mtime, UTC).date() not in days:
                 continue
             raw = store.read_regular_bytes(path)
-            if self.page.encode() not in raw:
-                continue
-            # One brief can hold the orders of several pages.
-            parts = ORDER_PAGE.split(raw.decode(errors="replace"))
-            asked = [i for page, order in zip(parts[1::2], parts[2::2], strict=True) if page == self.page
-                     for i in ORDER_SENTENCE.findall(order)]
-            if not asked:
+            written = self.questions(raw)
+            if not written and not re.search(rb"[0-9a-f]{64}", raw):
                 continue
             for root, names in self.names.items():
                 if f"{path.stem}.json" not in names:
                     continue
-                run = read_run(root / f"{path.stem}.json") or {}
+                try:
+                    run = read_run(root / f"{path.stem}.json") or {}
+                except UNKNOWN:
+                    if written:
+                        raise
+                    continue  # Nothing says that this run is about the page.
                 times, _ = self.finished(run)
                 model = canonical_model_id(run.get("resolved_model") or run.get("model"))
                 if not times or not model or digest(raw) != run.get("prompt_sha256"):
+                    continue
+                asked = written or [i for packet in self.packets(run, raw) for i in self.questions(packet)]
+                if not asked:
                     continue
                 result = store.read_regular_bytes(root / f"{path.stem}.result")
                 if digest(result) != run.get("result_sha256"):
