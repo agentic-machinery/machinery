@@ -50,8 +50,8 @@ def _worker_session(root: Path, record: dict, cutoff: float) -> tuple[str, float
 
 
 _MIN_AGE_DAYS_ENV = "LU_SESSION_TRANSCRIPT_MIN_AGE_DAYS"
-_DEFAULT_MIN_AGE_DAYS = 7
-_MIN_AGE_DAYS_BOUNDS = (2, 30)
+_DEFAULT_MIN_AGE_DAYS = 7  # not-a-parameter: AC-1 default when LU_SESSION_TRANSCRIPT_MIN_AGE_DAYS is unset (#3198)
+_MIN_AGE_DAYS_BOUNDS = (2, 30)  # not-a-parameter: AC-1 validation range for LU_SESSION_TRANSCRIPT_MIN_AGE_DAYS (#3198)
 
 
 def _min_age_days() -> int:
