@@ -75,8 +75,9 @@ _UNIT_SELF = "lu_machinery.dispatcher.hands_serve"
 _ACTIVE_STATES_QUIET = frozenset({"inactive", "failed"})
 _LOCAL_POLL_S = 0.05
 _PROBE_STALE_S = 3600.0
-# Output names the protocol owns: ``get`` serves "seal" from the launch, and main rebuilds "task.json" itself.
-_RESERVED_OUTPUTS = frozenset({"seal", "task.json"})
+# Output names the protocol owns: ``get`` serves "seal" from the launch, "scratch-settle" settles task scratch,
+# and main rebuilds "task.json" itself.
+_RESERVED_OUTPUTS = frozenset({"seal", "task.json", "scratch-settle"})
 
 
 def sources_available() -> bool:
@@ -899,6 +900,12 @@ class Host:
 
     def get(self, h: str, n: int, name: str, offset: int, limit: int) -> tuple[dict[str, Any], bytes]:
         with self.locked():
+            if name == "scratch-settle":
+                if offset != 0:
+                    raise Refusal("request_invalid")
+                payload = json.dumps(self._settle_scratch(h), sort_keys=True, separators=(",", ":")).encode("utf-8")
+                data = payload[:min(limit, self.settings.chunk_bytes)]
+                return {"len": len(data)}, data
             kept = self.root / "trash" / h
             released = self._tombstoned(h) or not self.run_dir(h).is_dir()
             launch = self.launch_dir(h, n)
@@ -1069,6 +1076,108 @@ class Host:
                 raise Refusal("placement_recovery_failed") from None
         return exported
 
+    def _run_scratch_metadata(self, tree: Path) -> tuple[str | None, str | None, dict[str, Any] | None]:
+        """Extract ``(task_id, nonce, task_scratch)`` from a run or trash directory."""
+        identity = _read_doc(tree / "run.json") or {}
+        task_id, nonce = identity.get("task_id"), identity.get("nonce")
+        if not isinstance(task_id, str) or not isinstance(nonce, str):
+            return None, None, None
+        task_scratch: dict[str, Any] | None = None
+        launches_dir = tree / "launches"
+        nums = sorted((int(name) for name in _names(launches_dir) if name.isdigit() and str(int(name)) == name), reverse=True)
+        for num in nums:
+            task_doc = _read_doc(launches_dir / str(num) / "out" / ".task" / "task.json")
+            if isinstance(task_doc, dict) and isinstance(task_doc.get("task_scratch"), dict):
+                task_scratch = task_doc["task_scratch"]
+                break
+        return task_id, nonce, task_scratch
+
+    def _settle_peer_scratch(self, task_id: str, task_scratch: dict[str, Any] | None) -> dict[str, Any]:
+        """Settle ``task_id``'s scratch on this peer using the same rule as main and this server's local clones."""
+        from lu_machinery.dispatcher import scratch
+        from lu_machinery.orchestration import dispatch_isolation
+
+        rec: dict[str, Any] = {"task_id": task_id, "status": "done"}
+        if task_scratch is not None:
+            rec["task_scratch"] = task_scratch
+
+        def services_running() -> str | None:
+            try:
+                dispatch_isolation.stop_task_services(rec)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                return "task services not proven stopped"
+            stops = rec.get("task_service_stops")
+            unstopped = stops is not None and (not isinstance(stops, list) or any(
+                not isinstance(row, dict) or row.get("postcondition") != "true" for row in stops))
+            return "task services not proven stopped" if unstopped else None
+
+        clones = tuple(self.settings.repositories.values())
+        scratch.settle(rec, lambda: True, hold=services_running, clones=clones)
+        return {
+            "disposition": rec["task_scratch_disposition"],
+            "reason": rec["task_scratch_disposition_reason"],
+            "bytes": rec["task_scratch_bytes"],
+        }
+
+    def _settle_scratch(self, h: str) -> dict[str, Any]:
+        """Settle run ``h``'s scratch once every launch of ``h`` is proven quiet; cache final outcomes (#3198)."""
+        from lu_machinery.dispatcher import scratch
+
+        run = self.run_dir(h)
+        released = self._tombstoned(h) or not run.is_dir()
+        if not released:
+            for launch_n in self.launches(h):
+                if self._launch_busy(h, launch_n):
+                    return {"disposition": "retained", "reason": "the provider is not proven gone", "bytes": None}
+            cached = _read_doc(run / "scratch-outcome.json")
+            if (
+                isinstance(cached, dict)
+                and isinstance(cached.get("disposition"), str)
+                and cached["disposition"] not in scratch.RETRY
+            ):
+                return cached
+            task_id, nonce, task_scratch = self._run_scratch_metadata(run)
+            if not isinstance(task_id, str) or not isinstance(nonce, str) or placement_base.run_hash(task_id, nonce) != h:
+                raise Refusal("identity_mismatch")
+            outcome = self._settle_peer_scratch(task_id, task_scratch)
+            if outcome["disposition"] not in scratch.RETRY:
+                placement_base._write_json(run / "scratch-outcome.json", outcome, root=self.root)
+            return outcome
+
+        tomb_path = self.tombstone(h)
+        tomb = _read_doc(tomb_path)
+        if tomb is None:
+            raise Refusal("released")
+        cached = tomb.get("scratch_outcome")
+        if (
+            isinstance(cached, dict)
+            and isinstance(cached.get("disposition"), str)
+            and cached["disposition"] not in scratch.RETRY
+        ):
+            return cached
+        kept = self.root / "trash" / h
+        if kept.is_dir():
+            for name in _names(kept / "launches"):
+                if name.isdigit() and str(int(name)) == name and self._launch_busy(h, int(name)):
+                    return {"disposition": "retained", "reason": "the provider is not proven gone", "bytes": None}
+        task_id = tomb.get("task_id")
+        nonce = tomb.get("nonce")
+        task_scratch = tomb.get("task_scratch")
+        if (not isinstance(task_id, str) or not isinstance(nonce, str)) and kept.is_dir():
+            task_id, nonce, kept_scratch = self._run_scratch_metadata(kept)
+            if task_scratch is None:
+                task_scratch = kept_scratch
+        if not isinstance(task_id, str) or not isinstance(nonce, str) or placement_base.run_hash(task_id, nonce) != h:
+            raise Refusal("released")
+        outcome = self._settle_peer_scratch(
+            task_id, task_scratch if isinstance(task_scratch, dict) else None
+        )
+        if outcome["disposition"] not in scratch.RETRY:
+            updated = {k: v for k, v in tomb.items() if k != "task_scratch"}
+            updated.update(task_id=task_id, nonce=nonce, scratch_outcome=outcome)
+            placement_base._write_json(tomb_path, updated, root=self.root)
+        return outcome
+
     def release(self, h: str, *, keep: bool = False) -> dict[str, Any]:
         """Refused while any launch's unit is active or its cgroup exists; otherwise tombstone first, then delete.
 
@@ -1089,7 +1198,24 @@ class Host:
                     # Read-only settlement does not fetch recovery. A failed export keeps the checkout.
                     with suppress(Refusal, OSError):
                         self._exported_recovery(h, self.launch_dir(h, launches_before_release[-1]))
-            placement_base._write_json(self.tombstone(h), {"released": True, "kept": keep}, root=self.root)
+            existing_tomb = _read_doc(self.tombstone(h)) or {}
+            tomb_doc: dict[str, Any] = {"released": True, "kept": keep}
+            for key in ("task_id", "nonce", "task_scratch", "scratch_outcome"):
+                if key in existing_tomb:
+                    tomb_doc[key] = existing_tomb[key]
+            source_tree = run if run.is_dir() else (self.root / "trash" / h if (self.root / "trash" / h).is_dir() else None)
+            if source_tree is not None:
+                task_id, nonce, task_scratch = self._run_scratch_metadata(source_tree)
+                if isinstance(task_id, str) and isinstance(nonce, str) and placement_base.run_hash(task_id, nonce) == h:
+                    tomb_doc["task_id"] = task_id
+                    tomb_doc["nonce"] = nonce
+                    scratch_outcome = _read_doc(source_tree / "scratch-outcome.json")
+                    if isinstance(scratch_outcome, dict):
+                        tomb_doc["scratch_outcome"] = scratch_outcome
+                        tomb_doc.pop("task_scratch", None)
+                    elif task_scratch is not None and "scratch_outcome" not in tomb_doc:
+                        tomb_doc["task_scratch"] = task_scratch
+            placement_base._write_json(self.tombstone(h), tomb_doc, root=self.root)
             trash = self.root / "trash" / h
             if run.is_dir():
                 _remove_durable(trash)  # this run's own leftover from an interrupted release: the target is free
@@ -1128,14 +1254,17 @@ class Host:
 
     def _expire_tombstones(self) -> None:
         """Best effort: delete tombstones older than ``tombstone_retention_s`` whose run has no directory left in
-        ``runs/`` or ``trash/``. A failure is reported on stderr and retried by the next ``list``; it never decides
-        an answer."""
+        ``runs/`` or ``trash/`` and no pending ``task_scratch`` awaiting settlement. A failure is reported on stderr
+        and retried by the next ``list``; it never decides an answer."""
         try:
             expired = time.time() - self.settings.tombstone_retention_s
             for name in _names(self.root / "tombstones"):
                 tombstone = self.root / "tombstones" / name
                 if (tombstone.lstat().st_mtime < expired and not self.run_dir(name).exists()
                         and not (self.root / "trash" / name).exists()):
+                    doc = _read_doc(tombstone)
+                    if isinstance(doc, dict) and isinstance(doc.get("task_scratch"), dict):
+                        continue
                     _remove_durable(tombstone)
         except OSError as exc:
             print(f"hands_serve: tombstone expiry stopped: {type(exc).__name__}", file=sys.stderr)

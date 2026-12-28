@@ -301,14 +301,33 @@ scratch this means:
   quarantine, the next run repeats every check and deletes it. An entry that an
   older sweep, or a manual run with a shorter `--min-age-hours`, put into
   quarantine keeps its 7 days.
-- Audio, PDFs and e-books of 1 KiB or more, outside `site-packages` and
-  `node_modules`, keep the whole folder in both steps. Somebody collected them,
-  and nothing proves a second copy. Settlement records how many there are; the
-  sweep keeps the folder as `collected_files` (`purge_collected_files` in
-  quarantine) and names the task in its summary. Move the files to their store.
-  Settlement then deletes the rest in its next hourly run. Where settlement does
-  not ask again (`kept`, `refused`), the sweep does: 12 quiet hours after the
-  move, then the two runs above.
+- Audio, PDFs and e-books of 1 KiB or more, outside package and build cache
+  directories (`site-packages`, `node_modules`, `.git`, `.astro`, `__pycache__`,
+  `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.npm`, `npm-cache`,
+  `pip-cache`), count as collected files unless their exact Git blob object
+  (`blob <size>\0<bytes>`) is proven present in a local clone of one of our
+  repositories without using the network (`tmp_sweep.unbacked_collected_files`,
+  #3198). Unknown (an unreadable file or clone) keeps the file. At settlement,
+  what can be made again goes immediately even when unbacked collected files
+  remain: only the unbacked collected files stay at their path inside the
+  scratch folder, while the rest of the folder is pruned. Whole-folder guards
+  (a live process, bound socket, FIFO, mount point or changed folder identity)
+  still keep everything untouched. Settlement records how many unbacked
+  collected files stay; `tmp_sweep` keeps a folder with unbacked collected
+  files as `collected_files` (`purge_collected_files` in quarantine) and names
+  the task in its summary. Move the files to their store or commit them to Git.
+  Settlement then deletes the remaining empty path in its next hourly run.
+  Where settlement does not ask again (`kept`, `refused`), the sweep does:
+  12 quiet hours after the move, then the two runs above.
+- Placed write runs on peer servers record their `task_scratch` identity in
+  the peer launch record before starting the provider, and settle their scratch
+  on the peer by the same rule (checked against the peer's configured local
+  clones) only after the peer unit and cgroup are proven gone and main has
+  taken over declared artifacts (`hands_serve` `scratch-settle`, #3198). Main
+  records the real disposition, reason and bytes on its task record. A lost
+  connection or busy peer keeps the disposition retried (never `removed`) for
+  the next hourly pass; the peer preserves scratch identity across run release
+  in its tombstone and caches final outcomes for idempotent retry.
 
 The pass leaves existing unattributed quarantine in place and skips
 pytest retention. The common sweep protects the managed `lu` scratch
@@ -336,11 +355,13 @@ and the next pass checks and removes what remains.
 
 The task record shows the result next to the worktree disposition:
 `task_scratch_disposition`, `task_scratch_disposition_reason` and
-`task_scratch_bytes`: what the pass that recorded the disposition found
-before removal, in allocated bytes of the directories and of the files whose
-every name lies in the scratch (none when that pass did not measure). The
+`task_scratch_bytes`: the allocated bytes of the directories and of the files
+whose every name lies in the scratch, measured before removal for `removed`,
+`in_use` and `failed`, or the remaining allocated bytes when `retained` after
+pruning regenerable files (none when that pass did not measure). The
 dispositions are `removed`, `absent`, `retained` (the provider is not proven
-gone, a service is not proven stopped, or collected files stay), `in_use`, `failed`, `kept` and
+gone, a service is not proven stopped, unbacked collected files stay, or a
+placed peer could not be reached), `in_use`, `failed`, `kept` and
 `refused`. The hourly settlement sweep retries `retained`, `in_use` and
 `failed`, and a scratch a dead supervisor never settled; only the walk before
 removal can refuse for good. Only the seven terminal statuses read as
