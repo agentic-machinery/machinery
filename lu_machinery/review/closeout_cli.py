@@ -2023,7 +2023,8 @@ def _cmd_repeat_packet(args: argparse.Namespace) -> int:
         if args.dispositions_file is not None:
             try:
                 raw_disp = _lazy("json_depth").loads(
-                    Path(args.dispositions_file).read_text(encoding="utf-8"), max_depth=128
+                    Path(args.dispositions_file).read_text(encoding="utf-8"),
+                    max_depth=128,  # not-a-parameter: JSON nesting safety bound
                 )
             except (OSError, UnicodeDecodeError, ValueError) as exc:
                 raise CloseoutStateError(f"dispositions-file unreadable: {exc}") from exc

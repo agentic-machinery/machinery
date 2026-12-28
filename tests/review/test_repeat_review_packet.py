@@ -310,7 +310,13 @@ def test_conflict_merge_between_rounds_forces_full_diff_fallback(tmp_path: Path)
 
     _git(repo, "checkout", "-q", "feature/conflict")
     merge = subprocess.run(
-        ["git", "merge", "trunk"], cwd=str(repo), capture_output=True, text=True, env=sanitized_git_env(), check=False
+        ["git", "merge", "trunk"],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        env=sanitized_git_env(),
+        check=False,
+        timeout=30,
     )
     assert merge.returncode != 0
     (repo / "pkg/app.py").write_text("VALUE = 4\n", encoding="utf-8")

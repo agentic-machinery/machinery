@@ -68,9 +68,15 @@ from lu_machinery.orchestration.fleet_repos import (
     repository_slugs,
     same_repository,
 )
-from lu_machinery.orchestration.integration_sweep import SHA, parse_marker
+from lu_machinery.orchestration.integration_sweep import SHA
 from lu_machinery.review import record_cf_verdict as recorder
-from lu_machinery.review.review_lineage import LineageRefused, check_lineage, lineage_runs, superseded_runs
+from lu_machinery.review.review_lineage import (
+    LineageRefused,
+    check_lineage,
+    is_approved_comment_marker,
+    lineage_runs,
+    superseded_runs,
+)
 from lu_machinery.review.security_paths import is_security_sensitive_change
 from lu_machinery.review.target_resolution import is_test_path
 from lu_machinery.review.verdict_parser import (
@@ -838,14 +844,13 @@ def _parse_previous_reply(
     """Parse prior completion status and open/contested findings; fails closed on missing/incomplete/withheld."""
     if prev_reply is None or not prev_reply.strip():
         return False, "previous review reply missing", []
-    marker = parse_marker(prev_reply)
     if _DETAILS_REPLY_PREFIX in prev_reply:
         tail = prev_reply.partition(_DETAILS_REPLY_PREFIX)[2]
         inner = (tail.rpartition("\n\n</details>")[0] if "\n\n</details>" in tail else tail).strip()
     else:
         inner = prev_reply.strip()
     withheld = _WITHHELD_FINDINGS_RE.search(prev_reply)
-    if marker and marker.get("verdict") == "APPROVED" and withheld and _DETAILS_REPLY_PREFIX not in prev_reply:
+    if withheld and _DETAILS_REPLY_PREFIX not in prev_reply and is_approved_comment_marker(prev_reply):
         return (True, None, []) if withheld.group(1) == "0" else (False, f"previous reply withheld {withheld.group(1)} findings", [])
     try:
         payload: Any = load_findings_json(inner)
@@ -1348,11 +1353,11 @@ def _render_repeat_brief(packet: Mapping[str, Any]) -> str:
                 lines.append("  - Data sources: none outside this module.")
         lines.append("")
 
-    lines += [
-        "### Review scope and checkout access", "",
+    scope_note = (
         f"The verdict remains bound to the full head `{packet['head']}` (`Review target: {packet['merge_base']}..{packet['head']}`). "
-        f"The full read-only checkout and all shell/file inspection tools remain available to open any collaborator, caller, or full diff (`git diff {packet['merge_base']}..{packet['head']}`).",
-    ]
+        f"The full read-only checkout and all shell/file inspection tools remain available to open any collaborator, caller, or full diff (`git diff {packet['merge_base']}..{packet['head']}`)."
+    )
+    lines += ["### Review scope and checkout access", "", scope_note]
     return "\n".join(lines) + "\n"
 
 
@@ -1422,16 +1427,12 @@ def build_repeat_review_packet(
             enclosing_sections.append(sec)
 
     packet: dict[str, Any] = {
-        "schema_version": REPEAT_PACKET_SCHEMA,
-        "mode": "full" if fallback_reasons else "delta",
-        "fallback_reasons": fallback_reasons,
-        "prev_complete": prev_complete,
-        "prev_incomplete_reason": prev_incomplete_reason,
-        "base": base_sha, "prev_merge_base": mb_prev, "prev_head": prev_head_sha,
-        "merge_base": mb_curr, "head": head_sha,
-        "files": sorted(curr_files), "added_files": added_files,
-        "main_touched_pr_files": main_touched, "conflict_commits": conflict_commits,
-        "protection_boundary_evidence": boundary_evidence,
+        "schema_version": REPEAT_PACKET_SCHEMA, "mode": "full" if fallback_reasons else "delta",
+        "fallback_reasons": fallback_reasons, "prev_complete": prev_complete,
+        "prev_incomplete_reason": prev_incomplete_reason, "base": base_sha, "prev_merge_base": mb_prev,
+        "prev_head": prev_head_sha, "merge_base": mb_curr, "head": head_sha,
+        "files": sorted(curr_files), "added_files": added_files, "main_touched_pr_files": main_touched,
+        "conflict_commits": conflict_commits, "protection_boundary_evidence": boundary_evidence,
         "file_manifest": _git(repo_root, "diff", "--stat=120", "--no-color", *_DIFF_SAFE_FLAGS, mb_curr, head_sha, "--")[1].strip(),
         "diff_growth": {
             "prev_shortstat": _git(repo_root, "diff", "--shortstat", *_DIFF_SAFE_FLAGS, mb_prev, prev_head_sha, "--")[1].strip() or "0 files changed",
@@ -1442,8 +1443,7 @@ def build_repeat_review_packet(
             "fix_changed_files": fix_changed_files, "grew_over_half": grew_over_half,
         },
         "range_diff": _range_diff_bundle(repo_root, mb_prev, prev_head_sha, mb_curr, head_sha),
-        "open_findings": open_findings,
-        "enclosing_sections": enclosing_sections,
+        "open_findings": open_findings, "enclosing_sections": enclosing_sections,
         "changed_functions": _collect_callers_and_sources(repo_root, head_sha, fix_hunks, blob_cache, tree_index=tree_index),
     }
     packet["brief_section"] = _render_repeat_brief(packet)

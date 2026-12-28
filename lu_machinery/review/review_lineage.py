@@ -1234,3 +1234,9 @@ def check_lineage(
     elif not seats:
         raise LineageRefused(f"0 seat(s) approved {approved}; this profile requires 1")
     return seats
+
+
+def is_approved_comment_marker(comment: str) -> bool:
+    """True when *comment* carries a valid terminal APPROVED verdict marker."""
+    marker = parse_marker(comment)
+    return bool(marker and marker.get("verdict") == "APPROVED")
