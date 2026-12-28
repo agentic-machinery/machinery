@@ -394,10 +394,10 @@ class KeepSet:
     withheld: str = "none"
     withheld_error: str = "none"
 
-    def reference_reason(self, task_id: str, *, inputs_only: bool = False) -> str | None:
+    def reference_reason(self, task_id: str, *, inputs_only: bool = False, skip_tracker: bool = False) -> str | None:
         if not inputs_only and task_id in self.pr_task_refs:
             return "open_pr"
-        if not inputs_only and task_id in self.tracker:
+        if not inputs_only and not skip_tracker and task_id in self.tracker:
             return "driver_state"
         if task_id in self.lifecycle:
             return "open_issue_lifecycle"
@@ -405,10 +405,12 @@ class KeepSet:
             return "release_pause"
         return None
 
-    def record_reason(self, task_id: str, record: dict, *, inputs_only: bool = False) -> str | None:
+    def record_reason(
+        self, task_id: str, record: dict, *, inputs_only: bool = False, skip_tracker: bool = False,
+    ) -> str | None:
         if not inputs_only and self._record_has_open_pr(record):
             return "open_pr"
-        if reason := self.reference_reason(task_id, inputs_only=inputs_only):
+        if reason := self.reference_reason(task_id, inputs_only=inputs_only, skip_tracker=skip_tracker):
             return reason
         attempt = record.get("review_attempt")
         if attempt is not None:
@@ -500,6 +502,7 @@ class Entry:
     reason: str = "unrecognized_name"
     newest: str | None = None
     compress_eligible: bool = False
+    tracker_compressible: bool = False
     compress_reason: str = "not_applicable"
     pack_net: int = 0
     packed_files: dict[str, tuple[int, ...]] | None = None
@@ -781,12 +784,12 @@ def _retire(
 
 def _recorded_hold(
     task_id: str, records: dict[tuple[str, str], tuple[dict, str]], keep: KeepSet, *, too_recent: bool,
-    inputs_only: bool = False,
+    inputs_only: bool = False, skip_tracker: bool = False,
 ) -> str | None:
     if too_recent:
         return "task_too_recent"
     for record, _ in records.values():
-        if reason := keep.record_reason(task_id, record, inputs_only=inputs_only):
+        if reason := keep.record_reason(task_id, record, inputs_only=inputs_only, skip_tracker=skip_tracker):
             return reason
     return None
 
@@ -981,6 +984,7 @@ def sweep(
         raise ValueError("task root must be absolute")
     if settings is None:
         settings = load_config("task_log_retention.yaml").data
+    compress_tracker_logs = settings.get("compression", {}).get("compress_tracker_logs", True) is True
     now = cutoff + DEFAULT_MIN_AGE_DAYS * 86400 if as_of is None else as_of
     refusal_floor = now - settings.get("refused_age_days", 1) * 86400
     retire = not apply or settings.get("retire_refusals", False)
@@ -1081,9 +1085,10 @@ def sweep(
                                 task_id, records, keep, too_recent=settled_at >= input_floor, inputs_only=True,
                             )
                         if has_raw_logs:
-                            # Keep every existing hold raw; only settled, unheld logs qualify for compression.
+                            # Recheck every run without the tracker so it cannot hide another hold.
                             compress_hold = _recorded_hold(
-                                task_id, records, keep, too_recent=settled_at >= compress_floor, inputs_only=False,
+                                task_id, records, keep, too_recent=settled_at >= compress_floor,
+                                skip_tracker=compress_tracker_logs,
                             )
                         # A custom inputs floor can outlast the anchor floor.
                         # Preserve the recorded finish time until inputs can expire.
@@ -1154,6 +1159,7 @@ def sweep(
                                 c_hold = "below_compress_threshold"
                             if c_hold is None:
                                 entry.compress_eligible = True
+                                entry.tracker_compressible = task_id in keep.tracker
                                 entry.compress_reason = "past_compress_floor"
                             else:
                                 entry.compress_reason = c_hold
@@ -1220,8 +1226,21 @@ def _entry_sample(entry: Entry) -> dict[str, Any]:
     }
     if entry.compress_reason != "not_applicable":
         sample["compress_eligible"] = entry.compress_eligible
+        sample["tracker_compressible"] = entry.tracker_compressible
         sample["compress_reason"] = entry.compress_reason
     return sample
+
+
+def _tracker_compression(result: SweepResult) -> dict[str, int | str]:
+    count = allocated = 0
+    for entry in result.entries:
+        if entry.tracker_compressible:
+            count += 1
+            allocated += entry.allocated
+    return {
+        "tracker_compressible_entries": count if result.withheld == "none" else "unknown",
+        "tracker_compressible_allocated_bytes": allocated if result.withheld == "none" else "unknown",
+    }
 
 
 def _receipt(
@@ -1263,6 +1282,7 @@ def _receipt(
         "by_kind": by_kind,
         "totals": counts,
         "compression": {
+            **_tracker_compression(result),
             "compressible_entries": compressible_entries,
             "compressible_allocated_bytes": compressible_allocated,
             "compressed_entries": result.compressed,
@@ -1317,6 +1337,7 @@ def _journal(result: SweepResult, *, apply: bool, started: float) -> None:
         f"held_by_reason={','.join(f'{key}:{held[key]}' for key in sorted(held)) or 'none'} "
         f"withheld_source={result.withheld} withheld_error={result.withheld_error}"
     )
+    print("task-retention-tracker", *(f"{key}={value}" for key, value in _tracker_compression(result).items()))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1326,7 +1347,7 @@ def main(argv: list[str] | None = None) -> int:
             "Examples:\n"
             "  .venv/bin/python -m lu_machinery.maintenance.task_log_retention\n"
             "  .venv/bin/python -m lu_machinery.maintenance.task_log_retention --receipt FILE --code-sha SHA\n"
-            "Outputs: one public summary line and an optional private JSON receipt.\n"
+            "Outputs: public summary and tracker compression totals, plus an optional private JSON receipt.\n"
             "Exit codes: 0 complete or outside the schedule, 1 withheld or partial, 2 invalid arguments.\n"
             "Related: docs/runbooks/tmp-retention.md, issue #2089."
         ),
@@ -1422,6 +1443,7 @@ def main(argv: list[str] | None = None) -> int:
                     "refused_age_days": settings.get("refused_age_days", 1),
                     "pack_artifacts": settings.get("pack_artifacts", False),
                     "retire_refusals": settings.get("retire_refusals", False),
+                    "compress_tracker_logs": comp_cfg.get("compress_tracker_logs", True),
                     "inputs_days": args.inputs_age_days, "compress_days": compress_age_days,
                     "compress_min_bytes": compress_min_bytes, "compress_logs": compress, "apply": apply,
                 }

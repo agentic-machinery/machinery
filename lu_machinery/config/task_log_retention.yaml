@@ -7,6 +7,7 @@ pack_artifacts: false
 artifact_index_bytes: 33554432
 refused_age_days: 1
 compression:
+  compress_tracker_logs: true
   min_age_days: 1
   min_bytes: 4096
 task_storage:

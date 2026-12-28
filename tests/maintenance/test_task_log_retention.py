@@ -408,11 +408,12 @@ def _seed_stats(tasks: Path) -> None:
 
 
 def _summary(capsys: pytest.CaptureFixture[str]) -> dict[str, str]:
-    line, *more = capsys.readouterr().out.splitlines()
-    assert not more
+    line, tracker = capsys.readouterr().out.splitlines()
     prefix, *fields = line.split()
     assert prefix == "task-retention"
-    return dict(field.split("=", 1) for field in fields)
+    prefix, *tracked = tracker.split()
+    assert prefix == "task-retention-tracker"
+    return dict(field.split("=", 1) for field in fields + tracked)
 
 
 def _held(summary: dict[str, str]) -> dict[str, int]:
@@ -1366,6 +1367,78 @@ def test_task_log_io_missing_stale_unsafe_and_corrupt_fail_closed(tmp_path: Path
         os.close(dir_fd)
 
 
+@pytest.mark.parametrize("hold", ["lifecycle", "pauses", "review", "stats", "pr", "pr_task_refs"])
+def test_tracker_cannot_mask_another_hold(
+    hold: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tasks, archive, logs, _, now, old = _setup_store(tmp_path, monkeypatch)
+    keep = task_log_retention.KeepSet(tracker={"tracked"}, stats={("tracked", "a" * 32)})
+    _write_record(tasks, "tracked", old=old)
+    if hold == "review":
+        _write_record(archive, "tracked", old=old, review_attempt={"review_id": "r", "attempt_id": "a"})
+    elif hold == "stats":
+        _write_record(archive, "tracked", old=old, run_nonce="b" * 32)
+    elif hold == "pr":
+        keep.prs["fixture"] = {42}
+        keep.branches["fixture"] = set()
+        _write_record(archive, "tracked", old=old, pr=42)
+    else:
+        getattr(keep, hold).add("tracked")
+    monkeypatch.setattr(task_log_retention, "_keep_set", lambda *_a, **_kw: keep)
+    log = _write_log(logs, "tracked.stdout.log", 8192, mtime=old)
+    result = task_log_retention.sweep(tasks, cutoff=(now - timedelta(days=7)).timestamp(), apply=True, compress=True)
+    assert not result.errors and not result.compressed
+    assert log.read_bytes() == b"x" * 8192 and not logs.joinpath(log.name + ".gz").exists()
+
+
+@pytest.mark.parametrize("pack", [True, False])
+def test_tracker_compression_cannot_pack_prove_or_delete_held_files(
+    pack: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tasks, _, logs, _, now, _ = _setup_store(tmp_path, monkeypatch)
+    old = now - timedelta(days=40)
+    record, reply, prompt, artifacts = _family(tasks, "tracked", old)
+    data = artifacts / "data.bin"
+    empty = tasks / "tracked.evidence"
+    empty.mkdir()
+    log = _write_log(logs, "tracked.stdout.log", 8192, mtime=old)
+    _seed_stats(tasks)
+    monkeypatch.setattr(task_log_retention, "_tracker_refs", lambda: {"tracked"})
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("A tracked artifact reached the packer or publication proof")
+
+    monkeypatch.setattr(task_log_retention.task_artifact_pack, "pack", forbidden)
+    monkeypatch.setattr(task_log_retention.regenerable_output, "prove_reclaimable_artifacts", forbidden)
+    settings = {**task_log_retention.load_config_data("task_log_retention.yaml"), "pack_artifacts": pack}
+    result = task_log_retention.sweep(
+        tasks, cutoff=(now - timedelta(days=7)).timestamp(), apply=True, compress=True, settings=settings,
+    )
+    assert not result.errors and not result.deleted and not result.packs
+    assert all(path.is_file() for path in (record, reply, prompt, data)) and empty.is_dir()
+    assert not list(tasks.glob("tracked.artifacts.*"))
+    assert result.compressed == 1 and not log.exists()
+    assert task_log_io.read_task_log_bytes(log) == (b"x" * 8192, False)
+
+
+@pytest.mark.parametrize(("value", "code"), [("false", 0), ('"false"', 1)])
+def test_tracker_compression_respects_disabled_setting_and_rejects_non_boolean(
+    value: str, code: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    tasks, _, logs, _, _, old = _setup_store(tmp_path, monkeypatch)
+    _write_record(tasks, "tracked", old=old)
+    log = _write_log(logs, "tracked.stdout.log", 8192, mtime=old)
+    _seed_stats(tasks)
+    monkeypatch.setattr(task_log_retention, "_tracker_refs", lambda: {"tracked"})
+    override = Path(os.environ[CONFIG_DIR_ENV]) / "task_log_retention.yaml"
+    override.write_text(f"compression: {{compress_tracker_logs: {value}}}\n")
+    assert task_log_retention.main(["--apply", "--compress-logs"]) == code
+    summary = _summary(capsys)
+    assert summary["withheld_source"] == ("settings" if code else "none")
+    assert summary["tracker_compressible_entries"] == ("unknown" if code else "0")
+    assert log.is_file() and not logs.joinpath(log.name + ".gz").exists()
+
+
 def test_compress_logs_preserves_bytes_holds_gates_and_expiry_floors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -1405,7 +1478,7 @@ def test_compress_logs_preserves_bytes_holds_gates_and_expiry_floors(
     _write_record(tasks, "too-recent", old=six_hours)
     too_recent_log = _write_bytes_log(logs, "too-recent.stdout.log", stdout_bytes, mtime=two_days)
 
-    # Every existing hold stays raw even past 1d or 7d.
+    # Only the tracker hold permits compression.
     _write_record(tasks, "held-pr", old=ten_days, pr=77, repository="org/repo", repository_id="org/repo")
     held_pr_log = _write_bytes_log(logs, "held-pr.stdout.log", stdout_bytes, mtime=ten_days)
     _write_record(tasks, "held-tracker", old=two_days)
@@ -1433,9 +1506,16 @@ def test_compress_logs_preserves_bytes_holds_gates_and_expiry_floors(
     _seed_stats(tasks)
 
     # Report-only and default --apply (without --compress-logs) mutate no raw logs.
-    assert task_log_retention.main(["--compress-logs"]) == 0
+    receipt = tmp_path / "preview.json"
+    assert task_log_retention.main(["--compress-logs", "--receipt", str(receipt), "--code-sha", "c" * 40]) == 0
     preview = _summary(capsys)
-    assert preview["compressible_entries"] == "4"  # settled-ok out/err + random-incomp + orphan-comp
+    assert preview["compressible_entries"] == "5"
+    assert preview["tracker_compressible_entries"] == "1"
+    allocated = held_tracker_log.stat().st_blocks * 512
+    assert int(preview["tracker_compressible_allocated_bytes"]) == allocated
+    details = json.loads(receipt.read_text())
+    assert details["compression"]["tracker_compressible_allocated_bytes"] == allocated
+    assert details["settings"]["compress_tracker_logs"] is True
     assert preview["compressed_entries"] == "0"
     assert raw_out.is_file() and raw_err.is_file() and orphan_log.is_file()
 
@@ -1472,16 +1552,18 @@ def test_compress_logs_preserves_bytes_holds_gates_and_expiry_floors(
     _write_record(tasks, "held-no-stats", old=two_days)
     held_no_stats_log = _write_bytes_log(logs, "held-no-stats.stdout.log", stdout_bytes, mtime=two_days)
 
-    # Explicit --apply --compress-logs compresses only the 3 eligible compressible logs.
+    # Explicit --apply --compress-logs also compresses the tracker-only log.
     orig_mtime_ns = raw_out.stat().st_mtime_ns
     assert task_log_retention.main(["--apply", "--compress-logs"]) == 0
     applied = _summary(capsys)
     assert applied["errors"] == "0"
-    assert applied["compressed_entries"] == "3"
-    assert int(applied["compressed_before_bytes"]) == len(stdout_bytes) * 2 + len(stderr_bytes)
+    assert applied["compressed_entries"] == "4"
+    assert applied["tracker_compressible_entries"] == "1"
+    assert int(applied["compressed_before_bytes"]) == len(stdout_bytes) * 3 + len(stderr_bytes)
     assert 0 < int(applied["compressed_after_bytes"]) < int(applied["compressed_before_bytes"]) // 4
 
-    for path, expected_bytes in ((raw_out, stdout_bytes), (raw_err, stderr_bytes), (orphan_log, stdout_bytes)):
+    for path, expected_bytes in ((raw_out, stdout_bytes), (raw_err, stderr_bytes),
+                                 (orphan_log, stdout_bytes), (held_tracker_log, stdout_bytes)):
         gz = path.with_name(f"{path.name}.gz")
         assert not path.exists() and gz.is_file()
         assert stat.S_IMODE(gz.stat().st_mode) == 0o600
@@ -1491,7 +1573,7 @@ def test_compress_logs_preserves_bytes_holds_gates_and_expiry_floors(
     # Every held, recent, tiny, incompressible, and non-log file remains untouched and raw.
     kept_raw = (
         sources_log, prompt_file, tiny_log, empty_log, incomp_log, recent_mtime_log, too_recent_log,
-        held_pr_log, held_tracker_log, held_ret_log, held_batch_log, held_pause_log,
+        held_pr_log, held_ret_log, held_batch_log, held_pause_log,
         held_running_log, held_no_stats_log,
     )
     assert all(p.is_file() and not p.with_name(f"{p.name}.gz").exists() for p in kept_raw)
