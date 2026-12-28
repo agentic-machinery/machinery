@@ -7,7 +7,7 @@ schema_version: provider-limits.v1
 
 refresh_s: 600        # how often the collector reads the meter
 stale_after_s: 1500   # an older reading counts as unknown: two missed readings
-read_timeout_s: 60    # for one reading of all accounts
+read_timeout_s: 60    # for one reading of all accounts, at most 80
 
 # One notice a day to the recipient, this many hours before the day ends, when more than this share is left.
 # The program cannot see whether recordings wait. Set enabled to false while nothing is waiting.
@@ -19,7 +19,7 @@ accounts:
   b: Gemini account b
 
 # model: the name in the provider's API and on its limits page. meter_name: the name in its meter, which is shorter
-# for preview models. limit_read_on: the day a person read the limit on the provider's page.
+# for preview models. No two models may share a name. limit_read_on: the day a person read the limit on the provider's page.
 models:
   - {model: gemini-3.8-flash-tts, meter_name: gemini-3.8-flash-tts, requests_per_day: 100, limit_read_on: "2026-12-27"}
   - {model: gemini-3.8-flash-lite-tts, meter_name: gemini-3.8-flash-lite-tts, requests_per_day: 100, limit_read_on: "2026-12-27"}

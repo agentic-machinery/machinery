@@ -549,10 +549,11 @@ async function refreshOwnReports() {
 const VOICE_REASONS = {
   not_configured: "access to the provider's meter is not set up", access_unreadable: "access to the provider's meter does not work",
   provider_error: "the provider's meter did not answer", not_read_yet: "no reading yet", stale_reading: "the last reading is too old",
-  new_day: "a new day began, waiting for its first reading",
+  new_day: "a new day began, waiting for its first reading", clock_changed: "the server's clock was set back, waiting for a new reading",
 };
 
-// The page may outlive its last answer, so it checks the reading's age and the end of the day itself.
+// The page may outlive its last answer, so it checks the reading's age and the end of the day itself. A reading from
+// the future is the server's to refuse: here it only means that this browser's clock is behind.
 function voiceLimitRow(row, staleAfterS, now) {
   const states = {ok: ["OK", "ok"], left_over: ["Will be left over", "warn"], used_up: ["Used up", "bad"]};
   const readAt = toDate(row.read_at), nextDay = toDate(row.next_day_at);

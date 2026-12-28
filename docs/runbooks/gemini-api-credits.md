@@ -160,7 +160,7 @@ America/Los_Angeles. Room that is left then is lost.
 
 The snapshot collector reads Google Cloud Monitoring every 10 minutes and once at the start of a day. Google's meter
 runs up to 150 seconds behind. A row is `unknown`, never zero, when its account could not be read, the reading is
-older than 25 minutes or it belongs to yesterday. A model without use has no series in the meter, so zero is shown
+older than 25 minutes or it belongs to yesterday. The stored answer is judged again each time it is served. A model without use has no series in the meter, so zero is shown
 only after a complete answer. One request can count against several limits, each with its own series; the highest
 series is the number shown.
 
@@ -177,8 +177,9 @@ missing, loose or not in this form gives `access_unreadable`, and a refused or i
 
 `lu_machinery/config/provider_limits.yaml` holds the watched models, their limits and the date a person read each limit
 on Google's page. Google may change a limit without notice: read the page again and change both values. A model needs
-its name in the meter as well, which is shorter for preview models. A wrong meter name shows zero use, so compare a new
-row with Google's page after the first recording.
+its name in the meter as well, which is shorter for preview models. No two models may share a name. After a change of a
+meter name the row is `unknown` until the next reading, within about a minute. A wrong meter name shows zero use, so
+compare a new row with Google's page after the first recording.
 
 Three hours before the day ends, `claude-cto` gets one notice when more than 20 percent of a model is left. The program
 cannot see whether recordings wait. While none do, set `notice: {enabled: false}` in the

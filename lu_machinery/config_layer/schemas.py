@@ -2116,7 +2116,8 @@ def _validate_provider_limits(data: Any, file_path: Path) -> None:
     refresh = _require_number(root["refresh_s"], file_path, "refresh_s", exclusive_min=0)
     if _require_number(root["stale_after_s"], file_path, "stale_after_s") <= refresh:
         _fail(file_path, "stale_after_s", f"must be greater than refresh_s, {refresh}")
-    _require_number(root["read_timeout_s"], file_path, "read_timeout_s", exclusive_min=0)
+    # The collector ends the whole job after 120 seconds; the last request and the notice need 34 of them.
+    _require_number(root["read_timeout_s"], file_path, "read_timeout_s", exclusive_min=0, max_val=80)  # not-a-parameter: see above
     notice = _require_dict(root["notice"], file_path, "notice")
     keys = frozenset({"enabled", "recipient", "hours_before_end", "left_over_pct"})
     _check_keys(notice, file_path, "notice", required=keys, allowed=keys)
@@ -2126,6 +2127,7 @@ def _validate_provider_limits(data: Any, file_path: Path) -> None:
     _require_number(notice["left_over_pct"], file_path, "notice.left_over_pct", min_val=0, max_val=100)  # not-a-parameter: a percentage
     for name, label in _require_dict(root["accounts"], file_path, "accounts").items():
         _require_str(label, file_path, f"accounts.{name}")
+    owners: dict[str, int] = {}
     keys = frozenset({"model", "meter_name", "requests_per_day", "limit_read_on"})
     for index, value in enumerate(_require_list(root["models"], file_path, "models")):
         prefix = f"models[{index}]"
@@ -2135,8 +2137,14 @@ def _validate_provider_limits(data: Any, file_path: Path) -> None:
             # The names go into the filter of the provider's meter.
             if not re.fullmatch(r"[a-z0-9.-]+", _require_str(row[key], file_path, f"{prefix}.{key}")):
                 _fail(file_path, f"{prefix}.{key}", "expected a model name")
+            if owners.setdefault(row[key], index) != index:
+                _fail(file_path, f"{prefix}.{key}", f"models[{owners[row[key]]}] has this name already")
         _require_int(row["requests_per_day"], file_path, f"{prefix}.requests_per_day", min_val=1)
         _require_iso_date(row["limit_read_on"], file_path, f"{prefix}.limit_read_on")
+    if not root["accounts"]:
+        _fail(file_path, "accounts", "expected at least one account")
+    if not 1 <= len(owners) <= 100:  # not-a-parameter: the provider takes at most 100 names in one filter
+        _fail(file_path, "models", "expected 1 to 100 different names")
 
 
 def _validate_health_round(data: Any, file_path: Path) -> None:

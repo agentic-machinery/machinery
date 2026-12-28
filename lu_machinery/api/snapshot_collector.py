@@ -1170,9 +1170,10 @@ class SnapshotCollector:
             self._lesson_read = self._spawn_bg(self._run_bounded_sync_job(
                 "prep:lesson-acceptance", partial(lesson_acceptance.refresh_if_due, self.ctx), 20.0))
         if wave == 1 and "provider-limits:v1" in keys:
-            # In the background as well, for the same reason.
+            # In the background as well, for the same reason. The bound is fixed: reading the settings here would let a
+            # refused override stop the whole wave. The schema keeps read_timeout_s below it.
             self._spawn_bg(self._run_bounded_sync_job(
-                "prep:provider-limits", partial(provider_limits.refresh_if_due, self.ctx), provider_limits.job_timeout_s()))
+                "prep:provider-limits", partial(provider_limits.refresh_if_due, self.ctx), 120.0))
         if not jobs:
             return
         await asyncio.gather(*(self._run_bounded_sync_job(k, fn, t) for k, fn, t in jobs))

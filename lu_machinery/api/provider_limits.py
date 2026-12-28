@@ -30,7 +30,7 @@ from lu_machinery.fleet import account_watch
 
 from . import ai_accounts
 from .monitor_context import MonitorContext, get_ctx
-from .panel_values import isoformat_z, mapping, parse_iso_datetime
+from .panel_values import isoformat_z, mapping, parse_iso_datetime, rows
 from .state_helpers import cache_get_stored, cache_set, ctx_scoped_ttl_key
 
 logger = logging.getLogger(__name__)
@@ -112,11 +112,12 @@ def _pages(project: str, kind: str, params: dict[str, str], headers: dict[str, s
         yield page
 
 
-def _request_meters(project: str, headers: dict[str, str]) -> list[str]:
+def _request_meters(project: str, own: str, headers: dict[str, str]) -> list[str]:
     """The meters that count requests per model. The provider answers a question about one meter at a time."""
     meters = [
         row["type"]
-        for page in _pages(project, "metricDescriptors", {"filter": f'metric.type = starts_with("{_METERS}")'}, headers)
+        for page in _pages(project, "metricDescriptors",
+                           {"filter": f'{own} AND metric.type = starts_with("{_METERS}")'}, headers)
         for row in page.get("metricDescriptors", [])
         if row["type"].startswith(_METERS) and row["type"].endswith("/usage") and "request" in row["type"]
         and any(label["key"] == "model" for label in row.get("labels", []))
@@ -129,18 +130,20 @@ def _request_meters(project: str, headers: dict[str, str]) -> list[str]:
 def _read_project(
     project: object, headers: dict[str, str], models: list[dict[str, Any]], start: datetime, now: datetime,
     deadline: float,
-) -> dict[str, int]:
-    """Requests per watched model since ``start``. A model without a series was not used."""
+) -> dict[tuple[str, str], int]:
+    """Requests since ``start`` per watched model and meter name. A model without a series was not used."""
     if not isinstance(project, str) or re.fullmatch(r"[a-z0-9-]{1,63}", project) is None:
         raise AccessUnreadable
-    model_of = {name: row["model"] for row in models for name in (row["model"], row["meter_name"])}
+    # The project in the address may show the figures of others as well, so the filter names the project again.
+    own = f"project = {project}" if project.isdigit() else f'project = "{project}"'
+    model_of = {name: _watched(row) for row in models for name in _watched(row)}
     names = ", ".join(f'"{name}"' for name in model_of)
-    counts: dict[tuple[str, str, object], int] = defaultdict(int)
-    for meter in _request_meters(project, headers):
+    counts: dict[tuple[tuple[str, str], str, object], int] = defaultdict(int)
+    for meter in _request_meters(project, own, headers):
         if monotonic() > deadline:
             raise TimeoutError
         for page in _pages(project, "timeSeries", {
-            "filter": f'metric.type = "{meter}" AND metric.labels.model = one_of({names})',
+            "filter": f'{own} AND metric.type = "{meter}" AND metric.labels.model = one_of({names})',
             "interval.startTime": isoformat_z(start), "interval.endTime": isoformat_z(now),
             "view": "FULL", "pageSize": "2000",  # not-a-parameter: keeps a page below the reader's size bound
         }, headers):
@@ -154,10 +157,19 @@ def _read_project(
                         counts[model_of[labels["model"]], meter, labels.get("limit_name")] += count
     # One request counts against several limits (a minute, a day, a tier), each with its own series. Adding those
     # up would count it twice, so the fullest limit gives the number.
-    used = {row["model"]: 0 for row in models}
+    used = {_watched(row): 0 for row in models}
     for (model, _meter, _limit), count in counts.items():
         used[model] = max(used[model], count)
     return used
+
+
+def _watched(model: Mapping[str, Any]) -> tuple[str, str]:
+    """What a count belongs to. After a change of the meter name the old count says nothing about the model."""
+    return model["model"], model["meter_name"]
+
+
+def _asked(config: Mapping[str, Any]) -> tuple[Any, ...]:
+    return tuple(config["accounts"]), tuple(_watched(row) for row in config["models"])
 
 
 def _key(ctx: MonitorContext, part: str) -> str:
@@ -187,11 +199,14 @@ def refresh(ctx: MonitorContext, now: datetime) -> None:
     except AccessUnreadable:
         failure = "access_unreadable"
     for account in config["accounts"]:
+        kept = mapping(before.get(account))
+        if account in projects and kept.get("project") != projects[account]:
+            kept = {}  # another project's count
         reason = failure or ("not_configured" if account not in projects else None)
         if reason is None:
             try:
                 used = _read_project(projects[account], headers, config["models"], start, now, deadline)
-                accounts[account] = {"read_at": now, "used": used}
+                accounts[account] = {"read_at": now, "used": used, "project": projects[account]}
                 continue
             except AccessUnreadable:
                 reason = "access_unreadable"
@@ -199,45 +214,66 @@ def refresh(ctx: MonitorContext, now: datetime) -> None:
                 reason = "provider_error"
         if reason != "not_configured":
             logger.warning("provider limits: account %s not read: %s", account, reason)
-        accounts[account] = {**mapping(before.get(account)), "reason": reason}
-    cache_set(_key(ctx, "reading"), {"attempted_at": now, "accounts": accounts})
-
-
-def job_timeout_s() -> float:
-    """Time for the collector's job: the reading, its last request and the notice."""
-    return float(settings()["read_timeout_s"] + ai_accounts._REPORT_DEADLINE_S + account_watch.NOTICE_TIMEOUT_S)
+        accounts[account] = {**kept, "reason": reason}
+    cache_set(_key(ctx, "reading"), {"attempted_at": now, "asked": _asked(config), "accounts": accounts})
 
 
 def refresh_if_due(ctx: MonitorContext, now: datetime | None = None) -> None:
-    """The collector's job: read when a reading is due or a new day began, then send the notice if it is time."""
-    now = now or datetime.now(UTC)
-    attempted = _stored(ctx).get("attempted_at")
-    if (attempted is None or now - attempted >= timedelta(seconds=settings()["refresh_s"])
-            or attempted < provider_day(now)[0]):
+    """The collector's job: read when it is time, then send the notice if it is time for that.
+
+    A reading is also due when a new day began, when the clock was set back and when other models are watched.
+    """
+    now, config = now or datetime.now(UTC), settings()
+    stored = _stored(ctx)
+    attempted = stored.get("attempted_at")
+    if (attempted is None or not timedelta(0) <= now - attempted < timedelta(seconds=config["refresh_s"])
+            or attempted < provider_day(now)[0] or stored["asked"] != _asked(config)):
         refresh(ctx, now)
         _notify_if_due(ctx, now)
+
+
+def _proves_nothing(read_at: datetime | None, now: datetime, stale_after_s: float) -> str | None:
+    """Why a reading of ``read_at`` says nothing about the provider's day at ``now``, or None."""
+    if read_at is None:
+        return "not_read_yet"
+    if read_at > now:
+        return "clock_changed"
+    if read_at < provider_day(now)[0]:
+        return "new_day"
+    return "stale_reading" if (now - read_at).total_seconds() > stale_after_s else None
+
+
+def expire(answer: dict[str, Any], now: datetime) -> bool:
+    """Judge a stored answer of the route again when it is served; whether a number had to be withdrawn."""
+    end, withdrawn = isoformat_z(provider_day(now)[1]), False
+    answer["next_day_at"] = end
+    for row in rows(answer.get("limits"), 1000):  # not-a-parameter: the schema allows fewer models
+        read_at = parse_iso_datetime(row["read_at"])
+        row.update(next_day_at=end, age_s=round((now - read_at).total_seconds(), 1) if read_at else None)
+        reason = _proves_nothing(read_at, now, answer["stale_after_s"])
+        if reason and row["state"] != "unknown":
+            row.update(used_today=None, left=None, state="unknown", reason=reason)
+            withdrawn = True
+    return withdrawn
 
 
 def payload(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
     """One row for every watched model of every account, from the stored reading alone."""
     config, readings = settings(), mapping(_stored(ctx).get("accounts"))
-    start, end = provider_day(now)
+    _start, end = provider_day(now)
     notice = config["notice"]
     last_hours = end - now <= timedelta(hours=notice["hours_before_end"])
-    rows = []
+    limits = []
     for account, label in config["accounts"].items():
         reading = mapping(readings.get(account))
         read_at = reading.get("read_at")
         age_s = (now - read_at).total_seconds() if read_at else None
-        if read_at is None or age_s is None:
-            reason = reading.get("reason", "not_read_yet")
-        elif read_at < start:
-            reason = reading.get("reason", "new_day")
-        else:
-            reason = reading.get("reason", "stale_reading") if age_s > config["stale_after_s"] else None
+        reason = _proves_nothing(read_at, now, config["stale_after_s"])
+        if reason:
+            reason = reading.get("reason", reason)
         for model in config["models"]:
             limit = model["requests_per_day"]
-            used = None if reason else mapping(reading.get("used")).get(model["model"])
+            used = None if reason else reading["used"].get(_watched(model))
             left = None if used is None else max(0, limit - used)
             if left is None:
                 state = "unknown"
@@ -245,7 +281,7 @@ def payload(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
                 state = "used_up"
             else:
                 state = "left_over" if last_hours and left * 100 > limit * notice["left_over_pct"] else "ok"
-            rows.append({
+            limits.append({
                 "account": account, "account_label": label, "model": model["model"],
                 "used_today": used, "limit": limit, "left": left, "state": state,
                 "reason": (reason or "not_read_yet") if used is None else None,
@@ -254,7 +290,7 @@ def payload(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
                 "next_day_at": isoformat_z(end), "limit_read_on": model["limit_read_on"],
             })
     return {"schema_version": _SCHEMA, "generated_at": isoformat_z(now), "next_day_at": isoformat_z(end),
-            "stale_after_s": config["stale_after_s"], "limits": rows}
+            "stale_after_s": config["stale_after_s"], "limits": limits}
 
 
 def _notify_if_due(ctx: MonitorContext, now: datetime) -> None:
@@ -262,12 +298,12 @@ def _notify_if_due(ctx: MonitorContext, now: datetime) -> None:
     notice = settings()["notice"]
     if not notice["enabled"]:
         return
-    rows, (start, end) = payload(ctx, now)["limits"], provider_day(now)
-    waiting = [row for row in rows if row["state"] == "left_over"]
+    limits, (start, end) = payload(ctx, now)["limits"], provider_day(now)
+    waiting = [row for row in limits if row["state"] == "left_over"]
     sent = cache_get_stored(_key(ctx, "notice"))
     if not waiting or (sent is not None and sent[0] == start):
         return
-    unread = sorted({row["account_label"] for row in rows if row["state"] == "unknown"})
+    unread = sorted({row["account_label"] for row in limits if row["state"] == "unknown"})
     lines = [f"Daily voice limits: this room is lost when the provider's day ends at {end:%H:%M} UTC."]
     lines += [f"- {row['account_label']}, {row['model']}: {row['left']} of {row['limit']} left" for row in waiting]
     if unread:
