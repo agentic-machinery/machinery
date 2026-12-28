@@ -869,9 +869,10 @@ Any other hold keeps them raw. The tracker blocks expiry and keeps artifacts
 loose because a pack can depend on Git references. The one exception is
 staged `.inputs`, which still expire on their own schedule. The
 `task-retention-tracker` line and the private receipt count eligible logs
-and their allocated bytes before compression. `compression.compress_tracker_logs`
-defaults to `true` when omitted. Set it to `false` in `task_log_retention.yaml`
-to keep these logs raw on future sweeps.
+and their allocated bytes before compression. A log can qualify even if gzip
+saves no space or verification fails. A withheld sweep reports `unknown`.
+`compression.compress_tracker_logs` defaults to `true` when omitted. Set it
+to `false` in `task_log_retention.yaml` to keep these logs raw on future sweeps.
 
 The maintenance command separately handles older raw logs. It checks expiry
 holds, settlement time and file modification time before compression. See
