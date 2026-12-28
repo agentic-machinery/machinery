@@ -15,7 +15,7 @@
     --until ready
   ```
 
-  Add `--no-verdict` for `trivial`-tier PRs that need no review, or `--low-tier` for Low-tier PRs.
+  Add `--no-verdict` for `trivial`-tier PRs that need no review.
 - **After enqueue (merge queue + ejection + mail in one wait):**
 
   ```bash

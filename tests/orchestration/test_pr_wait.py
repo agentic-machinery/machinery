@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -135,8 +136,9 @@ def _open_pr(
     merged: bool = False,
     merge_sha: str | None = None,
     in_queue: bool | None = None,
-    suites: tuple[dict[str, Any], ...] = (),
+    queue_enabled: bool | None = None,
 ) -> PRSnapshot:
+    resolved_mq_enabled = (True if in_queue is not None else None) if queue_enabled is None else queue_enabled
     return PRSnapshot(
         number=3909,
         repo=REPO,
@@ -148,10 +150,9 @@ def _open_pr(
         draft=False,
         merge_state_status="CLEAN",
         in_merge_queue=in_queue,
-        merge_queue_enabled=True if in_queue is not None else None,
+        merge_queue_enabled=resolved_mq_enabled,
         queue_position=1 if in_queue else None,
         queue_state="AWAITING_CHECKS" if in_queue else None,
-        merge_group_suites=suites,
     )
 
 
@@ -165,6 +166,7 @@ def _backend(
     read_merge_group_failure=None,
     poll_mail=None,
     poll_review=None,
+    read_pr_files=None,
     mail_is_local: bool = False,
 ) -> WaitBackend:
     return WaitBackend(
@@ -186,6 +188,7 @@ def _backend(
         read_merge_group_failure=read_merge_group_failure or (lambda _repo, _pr, _snap: []),
         poll_mail=poll_mail or (lambda _tid: MailPollResult(ok=True, delivery=None)),
         poll_review=poll_review or (lambda _tid, _nonce: ReviewPollResult(ok=True, status="running")),
+        read_pr_files=read_pr_files,
         mail_is_local=mail_is_local,
     )
 
@@ -507,13 +510,24 @@ def test_queue_ejection_head_move_closed_and_review_failure_wake_immediately() -
     assert rf_payload["event"] == "review_failed"
     assert rf_payload["review_task"]["status"] == "timeout"
 
-    # 5. Watched review task ending with structured REQUEST_CHANGES reply wakes with open findings.
+    # 5. Watched review task ending with structured findings + withheld GitHub CHANGES_REQUESTED wakes with open findings.
     reply_json = json.dumps({
-        "schema_version": 1,
-        "overall": "REQUEST_CHANGES",
+        "schema_version": "code-review-findings.v1",
+        "overall": {"correctness": "incorrect", "review_complete": True, "explanation": "One blocker"},
         "findings": [
-            {"id": "F1", "severity": "P1", "disposition": "in_scope_blocker", "location": "pr_wait.py:42", "summary": "Missing fail-closed check"},
-            {"id": "F2", "severity": "P2", "disposition": "fixed", "location": "pr_wait.py:90", "summary": "Already fixed"},
+            {
+                "id": "F1",
+                "priority": "P1",
+                "location": {"path": "lu_machinery/orchestration/pr_wait.py", "start_line": 42},
+                "title": "Missing fail-closed check",
+            },
+            {
+                "id": "F2",
+                "priority": "P2",
+                "disposition": "fixed",
+                "location": {"path": "lu_machinery/orchestration/pr_wait.py", "start_line": 90},
+                "title": "Already fixed",
+            },
         ],
     })
     rej_payload, rej_rc = run_pr_wait(
@@ -524,9 +538,10 @@ def test_queue_ejection_head_move_closed_and_review_failure_wake_immediately() -
         review_nonce="e" * 32,
         timeout=60.0,
         backend=_backend(
-            poll_review=lambda _t, _n: ReviewPollResult(
-                ok=True, status="done", reply=f"VERDICT: REQUEST_CHANGES\n```json\n{reply_json}\n```\n"
-            )
+            read_comments=lambda _r, _p: [
+                _verdict_comment("CHANGES_REQUESTED", task="cto-waitone1-r1", extra_body="Findings are held privately.")
+            ],
+            poll_review=lambda _t, _n: ReviewPollResult(ok=True, status="done", reply=reply_json),
         ),
         clock=clock.monotonic,
         sleep_fn=clock.sleep,
@@ -535,8 +550,9 @@ def test_queue_ejection_head_move_closed_and_review_failure_wake_immediately() -
     assert rej_payload["event"] == "verdict_rejected"
     assert len(rej_payload["verdict"]["open_findings"]) == 1
     assert rej_payload["verdict"]["open_findings"][0]["id"] == "F1"
+    assert rej_payload["verdict"]["open_findings"][0]["location"] == "lu_machinery/orchestration/pr_wait.py:42"
 
-    # 6. Review task done with failed publication_marker wakes with review_done_unrecorded.
+    # 6. Review task done with refused verdict_record wakes early with review_done_unrecorded.
     unrec_payload, unrec_rc = run_pr_wait(
         pr=3909,
         repo=REPO,
@@ -550,7 +566,7 @@ def test_queue_ejection_head_move_closed_and_review_failure_wake_immediately() -
                 ok=True,
                 status="done",
                 reply="VERDICT: APPROVE\n",
-                record={"status": "done", "publication_marker": "failed:github_502"},
+                record={"status": "done", "verdict_record": {"state": "refused", "text": "github 502"}},
             ),
         ),
         clock=clock.monotonic,
@@ -558,6 +574,8 @@ def test_queue_ejection_head_move_closed_and_review_failure_wake_immediately() -
     )
     assert unrec_rc == EXIT_EVENT
     assert unrec_payload["event"] == "review_done_unrecorded"
+    assert unrec_payload["review_task"]["verdict_record_state"] == "refused"
+    assert "github 502" in unrec_payload["review_task"]["verdict_record_text"]
 
 
 def test_harness_timeout_caps_and_still_waiting_exit_124() -> None:
@@ -765,3 +783,205 @@ def test_cli_argument_validation_and_write_boundary_guard(
     rc = pr_wait.main(["--task-id", "t1", "--root", "/tmp/plane"])
     assert rc == EXIT_UNKNOWN
     assert "forbidden inside a read-only write boundary" in capsys.readouterr().err
+
+
+def test_poll_review_reads_dispatcher_result_and_prefers_recorded_pr_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: pr_wait drops dispatcher `result` replies, misses unfenced JSON in <details>, or overrides recorded APPROVED with raw carried-only reply."""
+    carried_only_reply = json.dumps({
+        "schema_version": "code-review-findings.v1",
+        "overall": {"correctness": "incorrect", "review_complete": True, "explanation": "Carried P3 note only"},
+        "findings": [
+            {
+                "id": "F1",
+                "priority": "P3",
+                "title": "Minor style note",
+                "location": {"path": "lu_machinery/orchestration/pr_wait.py", "start_line": 12},
+            }
+        ],
+    })
+    dispatcher_record = {
+        "task_id": "cto-test-r1",
+        "status": "done",
+        "result": carried_only_reply,
+        "verdict_record": {"state": "recorded", "text": "APPROVED"},
+    }
+    monkeypatch.setattr(
+        pr_wait.subprocess,
+        "run",
+        lambda cmd, **_k: subprocess.CompletedProcess(cmd, 0, json.dumps(dispatcher_record), ""),
+    )
+    probe = pr_wait._poll_review_task_live("cto-test-r1", "a" * 32)
+    assert probe.ok is True
+    assert probe.status == "done"
+    assert probe.reply == carried_only_reply
+    assert probe.result_unavailable is None
+
+    # Also surfaces result_unavailable when the dispatcher withholds the reply.
+    monkeypatch.setattr(
+        pr_wait.subprocess,
+        "run",
+        lambda cmd, **_k: subprocess.CompletedProcess(
+            cmd, 0, json.dumps({"status": "done", "result_unavailable": "head_moved"}), ""
+        ),
+    )
+    unavail = pr_wait._poll_review_task_live("cto-test-r1", "a" * 32)
+    assert unavail.ok is True and unavail.reply is None and unavail.result_unavailable == "head_moved"
+
+    # Unfenced JSON inside <details><summary>Reviewer's reply</summary>...</details> is extracted.
+    comment_with_details = _verdict_comment("CHANGES_REQUESTED", extra_body=carried_only_reply)["body"]
+    extracted, is_private = extract_open_findings(comment_body=comment_with_details)
+    assert is_private is False
+    assert len(extracted) == 1
+    assert extracted[0]["id"] == "F1"
+    assert extracted[0]["location"] == "lu_machinery/orchestration/pr_wait.py:12"
+
+    # When PR is given and GitHub records APPROVED (e.g. carried-only P2/P3), pr_wait returns ready, NOT verdict_rejected.
+    clock = FakeClock()
+    ready_payload, ready_rc = run_pr_wait(
+        pr=3909,
+        repo=REPO,
+        expected_head=HEAD,
+        until="ready",
+        required_checks=("CI Gate",),
+        review_task="cto-test-r1",
+        review_nonce="a" * 32,
+        timeout=60.0,
+        backend=_backend(
+            read_comments=lambda _r, _p: [_verdict_comment("APPROVED", task="cto-test-r1")],
+            poll_review=lambda _t, _n: probe,
+        ),
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert ready_rc == EXIT_EVENT
+    assert ready_payload["event"] == "ready"
+    assert ready_payload["verdict"]["state"] == "APPROVED"
+
+    # Standalone review wait (no PR) parses the JSON correctness verdict and returns open findings.
+    standalone_payload, standalone_rc = run_pr_wait(
+        review_task="cto-test-r1",
+        review_nonce="a" * 32,
+        timeout=60.0,
+        backend=_backend(poll_review=lambda _t, _n: probe),
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert standalone_rc == EXIT_EVENT
+    assert standalone_payload["event"] == "review_done"
+    assert standalone_payload["review_task"]["verdict"] == "CHANGES_REQUESTED"
+    assert len(standalone_payload["review_task"]["open_findings"]) == 1
+
+
+def test_fetch_job_failed_log_uses_per_job_rest_endpoint_and_handles_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: failed job log fetch uses `gh run view --log-failed` (refused while sibling jobs run) or breaks on UTF-8 BOM / refusal."""
+    calls: list[list[str]] = []
+    log_body = (
+        "\ufeff2026-12-28T01:08:42.438Z ##[group]Run pytest\n"
+        "2026-12-28T01:08:43.100Z FAILED tests/orchestration/test_pr_wait.py::test_boom - AssertionError\n"
+    )
+
+    def fake_gh(cmd, **_kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, log_body, "")
+
+    monkeypatch.setattr(pr_wait.github_client, "run", fake_gh)
+    adapter = pr_wait._LiveGitHubAdapter()
+    raw, err = adapter._fetch_job_failed_log("agentic-machinery/machinery", 161419399871)
+    assert err is None and raw == log_body
+    assert calls[0][:3] == ["gh", "api", "repos/agentic-machinery/machinery/actions/jobs/161419399871/logs"]
+    assert extract_failed_test_nodes(raw) == ["tests/orchestration/test_pr_wait.py::test_boom"]
+    assert all(not line.startswith("\ufeff") for line in extract_failed_log_lines(raw))
+
+    # Falls back without --allow-escape-sequences when an older gh rejects that flag, and returns error on API refusal.
+    responses = iter([
+        subprocess.CompletedProcess(["gh"], 1, "", "unknown flag: --allow-escape-sequences"),
+        subprocess.CompletedProcess(["gh"], 1, "", "HTTP 404: job logs unavailable"),
+    ])
+    monkeypatch.setattr(pr_wait.github_client, "run", lambda _cmd, **_k: next(responses))
+    raw2, err2 = adapter._fetch_job_failed_log("agentic-machinery/machinery", 161419399871)
+    assert raw2 is None
+    assert err2 is not None and "404" in err2
+
+
+def test_local_mail_probe_fails_closed_on_sqlite_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: a locked SQLite mail store crashes pr_wait with sqlite3.OperationalError instead of exit 3 unknown (AC-03)."""
+    plane = tmp_path / "plane"
+    tasks = tmp_path / "tasks"
+    _register_live_task(tasks, "cto-waitone1")
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(plane))
+    monkeypatch.delenv("LU_FLEET_COMMS_RELAY", raising=False)
+    monkeypatch.delenv("LU_WRITE_BOUNDARY_BROKER", raising=False)
+    with AuthorityService(root=plane) as service:
+        service.publish_message(sender="claude-cto", body="urgent", recipients=("cto-waitone1",), kind="message")
+
+    def _raise_locked(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(pr_wait.AuthorityService, "claim_next_delivery", _raise_locked)
+    clock = FakeClock()
+    payload, rc = run_pr_wait(
+        task_id="cto-waitone1",
+        timeout=30.0,
+        plane_root=plane,
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert rc == EXIT_UNKNOWN
+    assert payload["event"] == "unknown"
+    assert payload["reason"] == "mail_unavailable"
+    assert payload["detail"] == "OperationalError"
+
+
+def test_ejected_between_waits_and_trivial_tier_reporting() -> None:
+    """Defect class: ejection between two waits sleeps silently until timeout, or unreviewed Trivial PR falsely claims recorded GitHub approval."""
+    clock = FakeClock()
+    # F4: restarted --until merged sees merge_queue_enabled=True and in_merge_queue=False on poll 1 -> wakes ejected at once.
+    ej_payload, ej_rc = run_pr_wait(
+        pr=3909,
+        repo=REPO,
+        expected_head=HEAD,
+        until="merged",
+        timeout=540.0,
+        poll_interval=45.0,
+        backend=_backend(
+            read_pr=lambda _r, _p, _b, _q: _open_pr(in_queue=False, queue_enabled=True),
+            read_merge_group_failure=lambda _r, _p, _s: [
+                {"name": "CI Gate", "conclusion": "FAILURE", "log_lines": ["FAILED tests/a.py::test_b"]}
+            ],
+        ),
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert ej_rc == EXIT_EVENT
+    assert ej_payload["event"] == "ejected"
+    assert ej_payload["polls"] == 1
+    assert ej_payload["was_queued_this_wait"] is False
+    assert ej_payload["checks"]["failed"][0]["name"] == "CI Gate"
+
+    # F5: Trivial PR (README.md only) with no recorded verdict reports not_required + recorded_on_github=False.
+    triv_payload, triv_rc = run_pr_wait(
+        pr=3909,
+        repo=REPO,
+        expected_head=HEAD,
+        until="ready",
+        required_checks=("CI Gate",),
+        timeout=60.0,
+        backend=_backend(
+            read_pr_files=lambda _r, _p: [{"filename": "README.md", "status": "modified"}],
+            read_comments=lambda _r, _p: [],
+        ),
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert triv_rc == EXIT_EVENT
+    assert triv_payload["event"] == "ready"
+    assert triv_payload["verdict"]["state"] == "not_required"
+    assert triv_payload["verdict"]["recorded_on_github"] is False

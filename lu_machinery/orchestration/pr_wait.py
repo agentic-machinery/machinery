@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -126,6 +127,7 @@ class ReviewPollResult:
     ok: bool
     status: str
     reply: str | None = None
+    result_unavailable: str | None = None
     record: dict[str, Any] | None = None
     reason: str | None = None
     detail: str | None = None
@@ -149,7 +151,6 @@ class PRSnapshot:
     queue_position: int | None = None
     queue_state: str | None = None
     on_hold: bool = False
-    merge_group_suites: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -258,10 +259,10 @@ def default_required_checks(repo: str) -> tuple[str, ...]:
 
 
 def _strip_actions_prefix(raw_line: str) -> str:
-    """Drop ``gh run view --log`` job/step/timestamp prefix and ANSI escapes."""
-    text = raw_line.strip()
+    """Drop Actions job/step/BOM/timestamp prefix and ANSI escapes."""
+    text = raw_line.strip().lstrip("\ufeff")
     if text.count("\t") >= 2:
-        text = text.split("\t", 2)[2].strip()
+        text = text.split("\t", 2)[2].strip().lstrip("\ufeff")
     # Drop leading ISO-8601 UTC timestamp added by Actions log streams.
     text = re.sub(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+", "", text)
     text = _ANSI_ESCAPE_RE.sub("", text)
@@ -317,11 +318,32 @@ def extract_failed_log_lines(
     return out
 
 
+def _format_finding_location(raw: Any) -> str | None:
+    if isinstance(raw, str) and raw.strip():
+        return _safe_text(raw.strip())
+    if isinstance(raw, Mapping):
+        path = raw.get("path") or raw.get("file")
+        if isinstance(path, str) and path.strip():
+            start = raw.get("start_line")
+            if type(start) is int:
+                return _safe_text(f"{path.strip()}:{start}")
+            return _safe_text(path.strip())
+    return None
+
+
 def _extract_json_findings(text: str) -> list[dict[str, str]]:
-    """Extract structured findings from a top-level JSON object or fenced JSON block."""
+    """Extract structured findings from top-level JSON, fenced JSON, or a ``<details>`` reply block."""
     candidates: list[str] = [text.strip()]
     for match in re.finditer(r"```(?:json)?\s*\n(.*?)\n```", text, re.DOTALL | re.IGNORECASE):
         candidates.append(match.group(1).strip())
+    for match in re.finditer(
+        r"<details>\s*<summary>.*?</summary>\s*(.*?)\s*</details>", text, re.DOTALL | re.IGNORECASE
+    ):
+        inner = match.group(1).strip()
+        if inner:
+            candidates.append(inner)
+            for fenced in re.finditer(r"```(?:json)?\s*\n(.*?)\n```", inner, re.DOTALL | re.IGNORECASE):
+                candidates.append(fenced.group(1).strip())
     for candidate in candidates:
         if not candidate.startswith("{"):
             continue
@@ -354,12 +376,13 @@ def _extract_json_findings(text: str) -> list[dict[str, str]]:
                 ("severity", "severity"),
                 ("priority", "severity"),
                 ("disposition", "disposition"),
-                ("location", "location"),
-                ("file", "location"),
             ):
                 val = entry.get(src_key)
                 if isinstance(val, str) and val.strip() and dst_key not in item:
                     item[dst_key] = _safe_text(val.strip())
+            loc = _format_finding_location(entry.get("location")) or _format_finding_location(entry.get("file"))
+            if loc:
+                item["location"] = loc
             items.append(item)
             if len(items) >= _MAX_FINDINGS:
                 break
@@ -729,7 +752,6 @@ class _LiveGitHubAdapter:
         is_mq_enabled: bool | None = None
         queue_position: int | None = None
         queue_state: str | None = None
-        merge_group_suites: list[dict[str, Any]] = []
         merge_state_status = (
             str(pull["mergeable_state"]).upper() if isinstance(pull.get("mergeable_state"), str) else None
         )
@@ -770,12 +792,6 @@ class _LiveGitHubAdapter:
                 pos = entry.get("position")
                 queue_position = pos if type(pos) is int else None
                 queue_state = str(entry["state"]) if isinstance(entry.get("state"), str) else None
-                hc = entry.get("headCommit")
-                if isinstance(hc, dict):
-                    cs = hc.get("checkSuites")
-                    nodes = cs.get("nodes") if isinstance(cs, dict) else None
-                    if isinstance(nodes, list):
-                        merge_group_suites = [n for n in nodes if isinstance(n, dict)]
 
         return PRSnapshot(
             number=pr,
@@ -792,7 +808,6 @@ class _LiveGitHubAdapter:
             queue_position=queue_position,
             queue_state=queue_state,
             on_hold=bool(_pr_on_hold({"labels": labels})),
-            merge_group_suites=tuple(merge_group_suites),
         )
 
     def _read_head_runs(self, repo: str, head: str) -> None:
@@ -850,21 +865,37 @@ class _LiveGitHubAdapter:
         return _normalize_slurped_list(data, reason="github_pr_files_unavailable")
 
     def _fetch_job_failed_log(self, repo: str, job_id: int) -> tuple[str | None, str | None]:
-        try:
-            proc = github_client.run(
-                ["gh", "run", "view", "-R", repo, "--job", str(job_id), "--log-failed"],
-                cwd=self._cwd,
-                capture_output=True,
-                text=True,
-                timeout=_LOG_FETCH_TIMEOUT_S,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
-            return None, _safe_text(str(exc))
-        if proc.returncode != 0:
+        """Fetch one completed job's log via the per-job REST endpoint (works while sibling jobs still run)."""
+        repo_slug = repo.removeprefix("github.com/")
+        endpoint = f"repos/{repo_slug}/actions/jobs/{job_id}/logs"
+        commands = (
+            ["gh", "api", endpoint, "--allow-escape-sequences"],
+            ["gh", "api", endpoint],
+        )
+        last_err: str | None = None
+        for idx, cmd in enumerate(commands):
+            try:
+                proc = github_client.run(
+                    cmd,
+                    cwd=self._cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=_LOG_FETCH_TIMEOUT_S,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+                return None, _safe_text(str(exc))
+            if proc.returncode == 0:
+                if proc.stdout:
+                    return proc.stdout, None
+                last_err = "empty job log response"
+                continue
             err = _safe_text((proc.stderr or proc.stdout or "").strip())
-            return None, err or f"gh run view exit {proc.returncode}"
-        return proc.stdout or "", None
+            last_err = err or f"gh api job logs exit {proc.returncode}"
+            if idx == 0 and "unknown flag" in (proc.stderr or "").lower():
+                continue
+            return None, last_err
+        return None, last_err
 
     def _fetch_annotations(self, repo: str, check_run_id: int) -> list[dict[str, Any]]:
         try:
@@ -1119,7 +1150,7 @@ def _poll_mail_local(task_id: str, *, plane_root: Path | None = None) -> MailPol
                     detail=delivery.delivery_id,
                 )
             return MailPollResult(ok=True, delivery=payload)
-    except (AuthorityServiceError, ArtifactStoreError, OSError) as exc:
+    except (AuthorityServiceError, ArtifactStoreError, OSError, sqlite3.Error) as exc:
         return MailPollResult(ok=False, reason="mail_unavailable", detail=type(exc).__name__)
 
 
@@ -1164,8 +1195,17 @@ def _poll_review_task_live(task_id: str, run_nonce: str) -> ReviewPollResult:
     if not isinstance(data, dict):
         return ReviewPollResult(ok=False, status="unknown", reason="review_probe_malformed")
     status = str(data.get("status") or ("done" if proc.returncode == 0 else "failed"))
-    reply = data.get("reply") if isinstance(data.get("reply"), str) else None
-    return ReviewPollResult(ok=True, status=status, reply=reply, record=data)
+    reply = data.get("result") if isinstance(data.get("result"), str) else None
+    result_unavailable = (
+        data.get("result_unavailable") if isinstance(data.get("result_unavailable"), str) else None
+    )
+    return ReviewPollResult(
+        ok=True,
+        status=status,
+        reply=reply,
+        result_unavailable=result_unavailable,
+        record=data,
+    )
 
 
 def _live_backend(
@@ -1193,6 +1233,20 @@ def _live_backend(
 def _normalize_reply_verdict(reply_text: str | None) -> str | None:
     if not reply_text:
         return None
+    stripped = reply_text.strip()
+    if stripped.startswith("{"):
+        try:
+            parsed = json_depth.loads(stripped, max_depth=_JSON_MAX_DEPTH)
+        except (ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("overall"), dict):
+            correctness = str(parsed["overall"].get("correctness") or "").strip().lower()
+            if correctness == "correct":
+                return "APPROVED"
+            if correctness == "incorrect":
+                return "CHANGES_REQUESTED"
+            if correctness == "uncertain":
+                return "BLOCKED"
     try:
         verdicts = recognized_verdicts(reply_text)
     except (ValueError, RuntimeError, RecursionError):
@@ -1321,7 +1375,6 @@ def run_pr_wait(
     base: str | None = None,
     until: str = "ready",
     no_verdict: bool = False,
-    low_tier: bool = False,
     required_checks: Sequence[str] | None = None,
     task_id: str | None = None,
     review_task: str | None = None,
@@ -1412,37 +1465,18 @@ def run_pr_wait(
                 )
             if rpoll.status == "done":
                 review_done_result = rpoll
-                reply_verdict = _normalize_reply_verdict(rpoll.reply)
-                findings, _ = extract_open_findings(reply_text=rpoll.reply)
-                if reply_verdict in {"CHANGES_REQUESTED", "BLOCKED"}:
-                    return (
-                        _base_payload(
-                            event="verdict_rejected",
-                            summary=f"review {review_task} ended {reply_verdict} ({len(findings)} open finding(s))",
-                            pr=pr,
-                            repo=repo,
-                            head_sha=pinned_head,
-                            elapsed_seconds=clock() - start_mono,
-                            polls=polls,
-                            extra={
-                                "verdict": {
-                                    "state": reply_verdict,
-                                    "task": review_task,
-                                    "recorded_on_github": False,
-                                    "open_findings": findings,
-                                },
-                                "review_task": {
-                                    "task_id": review_task,
-                                    "run_nonce": review_nonce,
-                                    "status": "done",
-                                    "verdict": reply_verdict,
-                                    "open_findings": findings,
-                                },
-                            },
-                        ),
-                        EXIT_EVENT,
-                    )
                 if pr is None:
+                    reply_verdict = _normalize_reply_verdict(rpoll.reply)
+                    findings, _ = extract_open_findings(reply_text=rpoll.reply)
+                    review_payload: dict[str, Any] = {
+                        "task_id": review_task,
+                        "run_nonce": review_nonce,
+                        "status": "done",
+                        "verdict": reply_verdict,
+                        "open_findings": findings,
+                    }
+                    if rpoll.result_unavailable:
+                        review_payload["result_unavailable"] = rpoll.result_unavailable
                     return (
                         _base_payload(
                             event="review_done",
@@ -1452,15 +1486,7 @@ def run_pr_wait(
                             head_sha=pinned_head,
                             elapsed_seconds=clock() - start_mono,
                             polls=polls,
-                            extra={
-                                "review_task": {
-                                    "task_id": review_task,
-                                    "run_nonce": review_nonce,
-                                    "status": "done",
-                                    "verdict": reply_verdict,
-                                    "open_findings": findings,
-                                },
-                            },
+                            extra={"review_task": review_payload},
                         ),
                         EXIT_EVENT,
                     )
@@ -1554,37 +1580,17 @@ def run_pr_wait(
             if until == "merged":
                 if snap.in_merge_queue is True:
                     saw_in_queue = True
-                    # Check if any merge_group check suite on the queue entry already failed.
-                    failed_suites = [
-                        s
-                        for s in snap.merge_group_suites
-                        if str(s.get("status") or "").upper() == "COMPLETED"
-                        and str(s.get("conclusion") or "").upper() in _FAILED_CONCLUSIONS
-                    ]
-                    if failed_suites:
-                        mg_failures = io.read_merge_group_failure(repo, pr, snap)
-                        return (
-                            _base_payload(
-                                event="ci_red",
-                                summary=f"PR #{pr} merge-group CI failed while queued",
-                                pr=pr,
-                                repo=repo,
-                                head_sha=snap.head_sha,
-                                elapsed_seconds=clock() - start_mono,
-                                polls=polls,
-                                extra={
-                                    "in_merge_queue": True,
-                                    "checks": {"state": "red", "failed": mg_failures},
-                                },
-                            ),
-                            EXIT_EVENT,
-                        )
-                elif saw_in_queue and snap.in_merge_queue is False:
+                elif snap.in_merge_queue is False and (saw_in_queue or snap.merge_queue_enabled is True):
                     mg_failures = io.read_merge_group_failure(repo, pr, snap)
+                    summary_msg = (
+                        f"PR #{pr} was ejected from the merge queue"
+                        if saw_in_queue
+                        else f"PR #{pr} is not in the merge queue (ejected or dequeued)"
+                    )
                     return (
                         _base_payload(
                             event="ejected",
-                            summary=f"PR #{pr} was ejected from the merge queue",
+                            summary=summary_msg,
                             pr=pr,
                             repo=repo,
                             head_sha=snap.head_sha,
@@ -1592,6 +1598,8 @@ def run_pr_wait(
                             polls=polls,
                             extra={
                                 "in_merge_queue": False,
+                                "merge_queue_enabled": snap.merge_queue_enabled,
+                                "was_queued_this_wait": saw_in_queue,
                                 "merge_state_status": snap.merge_state_status,
                                 "checks": {"state": "red" if mg_failures else "unknown", "failed": mg_failures},
                             },
@@ -1734,8 +1742,7 @@ def run_pr_wait(
                         if io.read_pr_files is not None:
                             file_rows = io.read_pr_files(repo, pr)
                         else:
-                            default_path = "docs/notes.md" if low_tier else "lu_machinery/orchestration/pr_wait.py"
-                            file_rows = [{"filename": default_path, "status": "modified"}]
+                            file_rows = [{"filename": "lu_machinery/orchestration/pr_wait.py", "status": "modified"}]
                         pr_files_cache[snap.head_sha] = file_rows
                 except ProbeError as exc:
                     return (
@@ -1922,9 +1929,10 @@ def run_pr_wait(
                     )
 
             if until == "ready" and green_checks is not None and (no_verdict or approved_verdict is not None):
+                recorded_approval = approved_verdict is not None and approved_verdict.recorded_on_github
                 verdict_note = (
                     f"APPROVED by {approved_verdict.model or 'reviewer'}"
-                    if approved_verdict is not None
+                    if recorded_approval and approved_verdict is not None
                     else "no verdict required"
                 )
                 return (
@@ -1952,8 +1960,8 @@ def run_pr_wait(
                                     "task": approved_verdict.task,
                                     "recorded_on_github": True,
                                 }
-                                if approved_verdict is not None
-                                else {"state": "not_required"}
+                                if recorded_approval and approved_verdict is not None
+                                else {"state": "not_required", "recorded_on_github": False}
                             ),
                             "on_hold": snap.on_hold,
                             "is_draft": snap.draft,
@@ -1967,10 +1975,27 @@ def run_pr_wait(
             # worker can record the verdict manually (review-loop Step 7).
             if review_done_result is not None and need_verdict and approved_verdict is None:
                 review_done_polls += 1
-                marker = str((review_done_result.record or {}).get("publication_marker") or "")
-                if marker.startswith("failed:") or review_done_polls > _REVIEW_DONE_UNRECORDED_GRACE_POLLS:
+                raw_vr = (review_done_result.record or {}).get("verdict_record")
+                vr_state = str(raw_vr.get("state") or "") if isinstance(raw_vr, Mapping) else ""
+                vr_text = str(raw_vr.get("text") or "") if isinstance(raw_vr, Mapping) else ""
+                unrecorded_terminal = vr_state in {"refused", "left_to_author"}
+                if unrecorded_terminal or review_done_polls > _REVIEW_DONE_UNRECORDED_GRACE_POLLS:
                     reply_verdict = _normalize_reply_verdict(review_done_result.reply)
                     findings, _ = extract_open_findings(reply_text=review_done_result.reply)
+                    review_payload = {
+                        "task_id": review_task,
+                        "run_nonce": review_nonce,
+                        "status": "done",
+                        "verdict": reply_verdict,
+                        "verdict_record_state": vr_state or None,
+                        **({"verdict_record_text": _safe_text(vr_text)} if vr_text else {}),
+                        **(
+                            {"result_unavailable": review_done_result.result_unavailable}
+                            if review_done_result.result_unavailable
+                            else {}
+                        ),
+                        "open_findings": findings,
+                    }
                     return (
                         _base_payload(
                             event="review_done_unrecorded",
@@ -1983,16 +2008,7 @@ def run_pr_wait(
                             head_sha=snap.head_sha,
                             elapsed_seconds=clock() - start_mono,
                             polls=polls,
-                            extra={
-                                "review_task": {
-                                    "task_id": review_task,
-                                    "run_nonce": review_nonce,
-                                    "status": "done",
-                                    "verdict": reply_verdict,
-                                    "publication_marker": marker or None,
-                                    "open_findings": findings,
-                                }
-                            },
+                            extra={"review_task": review_payload},
                         ),
                         EXIT_EVENT,
                     )
@@ -2142,11 +2158,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --until ready, do not wait for a recorded verdict (e.g. Trivial tier); still wakes on rejections",
     )
     parser.add_argument(
-        "--low-tier",
-        action="store_true",
-        help="Evaluate recorded verdicts at Low review tier (default: false)",
-    )
-    parser.add_argument(
         "--required-check",
         action="append",
         default=None,
@@ -2256,7 +2267,6 @@ def main(argv: list[str] | None = None) -> int:
         base=args.base,
         until=args.until,
         no_verdict=bool(args.no_verdict),
-        low_tier=bool(args.low_tier),
         required_checks=args.required_check,
         task_id=task_id,
         review_task=args.review_task,
