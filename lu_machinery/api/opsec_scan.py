@@ -652,6 +652,9 @@ def _filesystem_candidates(text: str) -> Iterable[_Candidate]:
     # Path candidates in the same run all cover the tail. Selection would
     # keep only the first one, so there is no need to materialize the others.
     for run in _PATH_RUN_RE.finditer(text):
+        # Every finding holds a literal root, or an escape that can decode to one. Most words hold neither.
+        if "%" not in run[0] and _ROOT_PREFIX_RE.search(run[0]) is None:
+            continue
         end = _trim_end(text, run.start(), run.end())
         for part_start, part_end in _markup_parts(text, run.start(), run.end()):
             start = _path_root_in_part(text, part_start, min(part_end, end))

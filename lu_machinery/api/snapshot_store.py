@@ -461,14 +461,12 @@ def _page_views(snapshot: dict[str, Any], etag: str) -> list[tuple[str, str, byt
 
     add("list", page_life.project_dashboard_list(snapshot))
     add("attention", seat_view.page_attention(snapshot))
-    # The same prompt occurs on many steps. Only reuse the decision for identical text in this batch.
-    prompt_checks: dict[str, bool] = {}
     pages = snapshot.get("pages")
     if isinstance(pages, dict):
         for name in pages:
             kind, _, slug = name.partition("/")
             if page_life.valid_kind(kind) and page_life.valid_slug(slug):
-                detail = page_life.project_detail_response(snapshot, kind=kind, slug=slug, prompt_checks=prompt_checks)
+                detail = page_life.project_detail_response(snapshot, kind=kind, slug=slug)
                 if detail is not None:
                     add(name, detail)
     return rows

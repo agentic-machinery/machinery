@@ -64,6 +64,10 @@ def day(value: object) -> date:
     return parsed
 
 
+# The folders that hold the files of every versioned page.
+FOLDERS = ("site/src/data/a1/lessons", "site/public/audio/a1", "site/src/data/bio/entries", "site/src/data/history/lessons")
+
+
 def directories(page: str) -> list[str]:
     if not VERSIONED.fullmatch(page):
         raise Invalid("invalid versioned page")
@@ -74,15 +78,22 @@ def directories(page: str) -> list[str]:
     return [f"site/src/data/{folder}/{slug}"]
 
 
-def local_inputs(root: Path, page: str, *, timeout: float) -> Iterable[str]:
-    """Use the checkout's files, including untracked edits but excluding ignored scratch."""
+def listed_files(root: Path, folders: Iterable[str], *, timeout: float) -> list[str]:
+    """The checkout's files in ``folders``, including untracked edits but excluding ignored scratch."""
+    data = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *folders],
+        cwd=root, env=sanitized_git_env(), timeout=timeout, stderr=subprocess.DEVNULL,
+    )
+    return [name.decode() for name in data.split(b"\0") if name]
+
+
+def local_inputs(root: Path, page: str, *, timeout: float, listed: Callable[[], list[str]] | None = None) -> Iterable[str]:
+    """The files of one page. ``listed`` gives one listing of ``FOLDERS`` that serves many pages."""
     folders = directories(page)
     if (root / ".git").exists():
-        data = subprocess.check_output(
-            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *folders],
-            cwd=root, env=sanitized_git_env(), timeout=timeout, stderr=subprocess.DEVNULL,
-        )
-        files = [root / name.decode() for name in data.split(b"\0") if name]
+        names = listed() if listed else listed_files(root, folders, timeout=timeout)
+        prefixes = tuple(folder + "/" for folder in folders)
+        files = [root / name for name in names if name in folders or name.startswith(prefixes)]
     else:
         files = [item for folder in folders for item in (root / folder).rglob("*") if not item.is_dir() or item.is_symlink()]
     for path in files:
@@ -152,8 +163,9 @@ def versions(page: str, raw: bytes | None, current_digest: Callable[[], str], *,
     return {"selected": data["selected"], "kept": data["kept"]}
 
 
-def local_versions(root: Path, page: str, raw: bytes | None, *, timeout: float, max_depth: int) -> dict[str, Any]:
-    paths = local_inputs(root, page, timeout=timeout)
+def local_versions(root: Path, page: str, raw: bytes | None, *, timeout: float, max_depth: int,
+                   listed: Callable[[], list[str]] | None = None) -> dict[str, Any]:
+    paths = local_inputs(root, page, timeout=timeout, listed=listed)
     return versions(page, raw, lambda: fingerprint(page, paths, lambda p: (root / p).read_bytes()), max_depth=max_depth)
 
 

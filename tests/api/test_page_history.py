@@ -367,10 +367,11 @@ def test_the_backup_keeps_the_place_of_the_records() -> None:
     assert {f"batch_state/{page_history.DIR_NAME}", f"batch_state/{regular_prompts.DIR_NAME}"} <= kept
 
 
-def test_shared_message_scanned_once_per_refresh_and_rechecked_after_change(
+def test_unchanged_message_is_scanned_once_and_rechecked_after_change(
     ctx: MonitorContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A message on many pages multiplies scan time, or a stale scan lets changed text through."""
+    """Every refresh scans unchanged messages again, or a stale scan lets changed text through."""
+    monkeypatch.setattr(page_life, "_SCANNED", {})
     text = "One message for both pages"
     for page in [PAGE, "bio/early-person"]:
         page_history.add(ctx.roots.batch_state_dir, page, {"fleet_messages": [{"message_id": "both", "text": text}]})
@@ -384,9 +385,10 @@ def test_shared_message_scanned_once_per_refresh_and_rechecked_after_change(
 
     monkeypatch.setattr(page_life.opsec_scan, "scan_text", observe)
     assert _page(ctx, tmp_path)["history"]["messages"][0]["text"] == text
+    assert _page(ctx, tmp_path)["history"]["messages"][0]["text"] == text
     assert seen == [text]
     page_history.add(ctx.roots.batch_state_dir, PAGE, {"fleet_messages": [
         {"message_id": "both", "text": "/".join(["", "home", "someone", "work"])},
     ]})
     assert _page(ctx, tmp_path)["history"]["messages"][0]["text_withheld"] == "server_details"
-    assert seen == [text, text]
+    assert seen == [text]
