@@ -24,8 +24,7 @@ refuses `eval` in merge commands because its re-evaluation can change both argv 
 cannot stop an agent that sets out to evade it: `gh api -X PUT repos/{o}/{r}/pulls/{n}/merge`
 never says "gh pr merge" at all, and neither does a Python script hitting the REST API.
 Nothing matching on Bash commands can close that, so the job is to make the CARELESS path
-refuse, not the deliberate path impossible. A shell here-string (`sh <<< '<cmd>'`) is
-likewise unread — a deliberate-only shape, documented rather than papered over.
+refuse, not the deliberate path impossible.
 """
 
 from __future__ import annotations
@@ -46,6 +45,7 @@ _PAYLOAD_MAX_DEPTH = 512
 _PUBLISHER = "lu_machinery.publish"
 _PUBLISHER_PACKAGES = (_PUBLISHER, "scripts.publish")
 _PUBLISHER_MODULES = {name for package in _PUBLISHER_PACKAGES for name in (package, f"{package}.__main__")}
+_PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
 
 
 def _read_payload() -> dict | None:
@@ -69,10 +69,26 @@ def _command(payload: dict) -> str:
 
 
 def _merge_candidate(command: str) -> bool:
-    """Conservative bootstrap/failure probe, never a merge decision."""
+    """Look for a possible landing verb before attempting to interpret shell syntax."""
     probe = command.replace("\\\n", "").replace("\\", "").replace("'", "").replace('"', "")
-    return "pr" in probe and "merge" in probe and (
-        "gh" in probe or any(package in probe for package in _PUBLISHER_PACKAGES)
+    if "merge" not in probe or "pr" not in probe:
+        return False
+    publisher = any(package in probe for package in _PUBLISHER_PACKAGES)
+    if "gh" not in probe and not publisher and "$" not in probe:
+        return False
+    # Re-evaluation, ANSI-C escapes and unterminated substitutions do not
+    # provide reliable word boundaries.
+    if "$'" in command or re.search(r"\beval\b|\$\([^)\n]*$|\$\{[^}\n]*$", probe, re.MULTILINE):
+        return True
+    if "pr-merge" in probe:
+        return True
+    # Redirections, script argument lists and assignments can separate the
+    # words. A PR read cannot supply the subcommand for a separate git
+    # merge. Neither metadata like mergedAt nor merge-base is the verb.
+    return bool(
+        re.search(r"(?<![\w-])pr\b(?![ \t]+(?:view|list|checks)\b)", probe)
+        and re.search(r"\bmerge(?![\w-])", probe)
+        and ("gh" in probe or "$" in probe)
     )
 
 
@@ -648,7 +664,7 @@ def _quote_after_line(line: str, quote: str) -> str:
 
 def _publisher_args(argv: list[str], *, literal_stdin: bool = False) -> list[str] | None:
     """Read the publisher verb and arguments at CPython's module boundary."""
-    if not argv or re.fullmatch(r"python(?:3(?:\.\d+)?)?", Path(argv[0]).name) is None:
+    if not argv or _PYTHON.fullmatch(Path(argv[0]).name) is None:
         return None
     args = iter(argv[1:])
     for arg in args:
@@ -967,6 +983,29 @@ def _literal_reads_only(command: str) -> bool:
     return found_read
 
 
+def _indirect_merge(args: list[str], payload: str | None, command: str) -> bool:
+    """A candidate assembled at execution time need not have a literal merge argv."""
+    if not args:
+        return False
+    if "$" in args[0]:
+        return True
+    if args[0] == "gh":
+        return any("$" in word for word in args[1:3])
+    executable = Path(args[0]).name
+    if executable in _SHELLS:
+        if payload is None:
+            return ("|" in command or "<<<" in command) and _merge_candidate(command)
+        # _shell_c_payload strips a leading dollar for dollar quotes.
+        return "$" + payload in args[1:]
+    if _PYTHON.fullmatch(executable):
+        publisher = _publisher_args(args)
+        if publisher:
+            return "$" in publisher[0]
+        # An interpreter script or a dynamic module is not a literal publisher call.
+        return _merge_candidate(shlex.join(args))
+    return False
+
+
 def _may_merge(command: str, depth: int = 0) -> bool:
     """Recognize merge operations before applying cwd or readiness refusals.
 
@@ -1013,17 +1052,22 @@ def _may_merge(command: str, depth: int = 0) -> bool:
     # lines: preprocessing can drop the later lines as heredoc data.
     if _merge_candidate(command) and ("unreadable", []) in events and len(command.splitlines()) > 1:
         raise _SplitQuoting("quoting spans lines")
+    # A readable landing must not hide an indirect one later in the command.
+    found_merge = False
     for kind, argv in events:
         if kind != "segment":
             continue
         if _merge_args(argv) is not None:
-            return True
+            found_merge = True
+            continue
         invoked, _ = _invoked_start(argv)
         is_eval = argv[invoked : invoked + 1] == ["eval"]
         operands = argv[invoked + 1 :]
         if is_eval and operands[:1] == ["--"]:
             operands = operands[1:]
         payload = " ".join(operands) if is_eval else _shell_c_payload(argv)
+        if _indirect_merge(argv[invoked:], payload, command):
+            raise ShellPreprocessLimit("indirect merge command cannot be read safely")
         if is_eval and _plain_pr_read(payload):
             continue
         if is_eval and any(any(char in arg for char in "$`{}[]*?~") or arg == _UNREADABLE_MARKER for arg in operands):
@@ -1034,8 +1078,8 @@ def _may_merge(command: str, depth: int = 0) -> bool:
             if depth >= _MAX_SHELL_DEPTH:
                 return True
             if _may_merge(payload, depth + 1):
-                return True
-    return False
+                found_merge = True
+    return found_merge
 
 
 # Stand-in segment for a shell payload left uninspected at the recursion cap.

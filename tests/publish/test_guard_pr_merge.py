@@ -436,6 +436,59 @@ def _run(
     return guard.main()
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        'state="$(gh pr view 5 --json mergeStateStatus,mergedAt)"',
+        'echo "$(gh pr checks 5)"; git merge topic',
+        'echo "$(gh pr view 5 --json title)"; printf "%s" "merge after review"',
+        'gh pr checks 5; printf "%s" "$(git merge-base HEAD origin/main)"',
+        'gh run list --event merge_group; gh pr view "${number}" --json mergeCommit',
+        "python - <<'END'\nprint(['gh', 'pr', 'view', '--json', 'mergeable'])\nEND",
+        "python - <<'END'\nprint('Review through the merge window')\nEND",
+        'echo "$(git merge-tree HEAD topic)"; python -m lu_machinery.publish pr-comment --number 5',
+    ],
+)
+def test_metadata_git_and_prose_do_not_turn_unreadable_shell_into_a_merge(monkeypatch, command):
+    """#3910: incidental words must not subject unrelated shell syntax to merge admission."""
+    monkeypatch.setattr(guard, "_pr_snapshot", lambda *a, **kw: pytest.fail("non-merge reached PR lookup"))
+    assert _run(monkeypatch, command) == 0
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'cmd="gh pr merge"; cd "$REPO" && $cmd "$N"',
+        _pinned_merge() + '; cmd="gh pr merge"; $cmd 6',
+        'verb=merge; gh pr "$verb" 5 --auto',
+        'cli=gh; "$cli" pr merge 5 -R owner/other',
+        'cmd="gh pr merge 5"; bash -c "$cmd"',
+        'eval "$CLI pr merge 5 -R owner/other"',
+        'python -c "import os; os.system(\'gh pr merge 5\')"',
+        "printf '%s' 'gh pr merge 5' | sh",
+        r"bash -c $'gh\tpr\tmerge 5'",
+        "python - <<'END'\nimport subprocess\nsubprocess.run(['gh', 'pr', 'merge', '5'])\nEND",
+        'verb=pr-merge; python -m scripts.publish "$verb" --number 5',
+        'module=lu_machinery.publish; python -m "$module" pr-merge --number 5',
+    ],
+)
+def test_indirect_merge_cannot_change_repo_or_arm_auto_unchecked(monkeypatch, command):
+    """#3910: no green default repository can authorize an unreadable target or action."""
+    monkeypatch.setattr(guard, "_pr_snapshot", lambda *a, **kw: pytest.fail("guessed a merge target"))
+    assert _run(monkeypatch, command) == 2
+
+
+@pytest.mark.parametrize(
+    "draft,checks",
+    [(True, ([], [], 1)), (False, (["optional scan"], [], 2)), (False, ([], ["build"], 1))],
+)
+def test_non_main_direct_landing_still_checks_draft_and_all_checks(monkeypatch, draft, checks):
+    """#3910: a base outside the queue rules must not skip readiness."""
+    meta = {"isDraft": draft, "baseRefName": "release", "body": "", "headRefOid": _HEAD, "number": 5, "url": _URL}
+    command = _pinned_merge().replace("python -m lu_machinery.publish", "python -Im scripts.publish.__main__ --")
+    assert _run(monkeypatch, f"cd /other && {command}", meta=meta, checks=checks) == 2
+
+
 # --- detection (pure, no network) ------------------------------------------
 
 
