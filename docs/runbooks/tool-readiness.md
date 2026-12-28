@@ -36,8 +36,8 @@ A seat under `unmeasured` is listed with its reason and opens no case. The coord
 start an orchestrator turn. A seat on a helper-only model (Haiku) declares its `task_family`; without one the dispatcher
 refuses every start.
 
-A reviewer canary needs an open, ready PR written by another family, with every check green. The list is read again before
-each canary. It passes only that family's author model beside
+A reviewer canary needs an open, ready PR written by another family, with every check green. It looks
+at the 20 newest and reads their checks just before the start. It passes only that family's author model beside
 the PR, so it uses no review round, and it posts no verdict. When a PR is refused or its checkout
 cannot be set up, for example for an old Node version, it tries one more. A PR with
 conflicts is never chosen. With no such PR its tools are not checked.

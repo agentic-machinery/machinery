@@ -14,6 +14,8 @@ from lu_machinery.ops import tool_readiness as tr
 from lu_machinery.orchestration.process_identity import CommandResult
 
 NONCE = "ab12cd34"
+GREEN_PR = CommandResult(0, json.dumps({"state": "OPEN", "statusCheckRollup": [
+    {"__typename": "CheckRun", "workflowName": "CI", "name": "tests", "conclusion": "SUCCESS"}]}), "")
 
 
 def test_runtime_override_cannot_redirect_canary_dispatch(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -170,7 +172,8 @@ def test_a_task_that_never_started_tries_the_next_pr_and_keeps_its_reason(tmp_pa
 
     def cell(records: dict[str, dict]) -> dict:
         return tr.run_seat(config, seat, "server-2", "peer", "t", slug="o/r", pulls=[tr.PullRequest(9, "agy"), tr.PullRequest(8, "claude")],
-                           command=lambda _argv, _timeout: CommandResult(0, "", ""), read_record=records.__getitem__,
+                           command=lambda argv, _timeout: GREEN_PR if argv[0] == "gh" else CommandResult(0, "", ""),
+                           read_record=records.__getitem__,
                            settings=tr.RunSettings())["tools"]["fleet"]
 
     first, second = "t-server-2-reviewer-codex", "t-server-2-reviewer-codex-2"
@@ -426,7 +429,7 @@ def _check(tmp_path: Path, codes: dict[str, list[int]], log: list[str],
         code = codes[kind].pop(0) if codes.get(kind) else 0
         return CommandResult(code, "", f"chatter\n{refusal}" if code else "")
 
-    run = tr.run_check(tr.load_config(), {"server-1": "main"}, slug="o/r", pulls=lambda: [tr.PullRequest(7, "claude")],
+    run = tr.run_check(tr.load_config(), {"server-1": "main"}, slug="o/r", pulls=[tr.PullRequest(7, "claude")],
                        command=command, only=["recon-claude"],
                        read_record=lambda _task: {"status": "done", "log_paths": {"stdout": str(tmp_path / "log")}},
                        settings=tr.RunSettings(window_s=100, pause_s=10, sleep=slept.append, clock=lambda: sum(slept)))
@@ -453,7 +456,7 @@ def test_a_busy_server_is_asked_less_and_less_often_and_never_gets_a_refused_lau
 def test_peer_refusal_shapes_cannot_expose_the_placement_name_in_history(tmp_path: Path, detail: str) -> None:
     """Defect class: hiding only a capacity refusal leaks peer names through other dispatcher failures."""
     run = tr.run_check(tr.load_config(), {"peer-x": "private-peer"}, only=["recon-claude"], slug="o/r",
-                       pulls=lambda: [tr.PullRequest(1, "codex")], read_record=lambda _: {},
+                       pulls=[tr.PullRequest(1, "codex")], read_record=lambda _: {},
                        command=lambda *_: CommandResult(2, "", f"dispatcher: {detail}"))
     tr.record_run(tmp_path, run, notify=lambda *_: True)
     history = tr.read_runs(tmp_path)
@@ -494,7 +497,7 @@ def test_nothing_is_launched_after_a_canary_whose_end_is_not_proven(tmp_path: Pa
         return CommandResult(left[kind].pop(0) if left.get(kind) else 0, "", "")
 
     run = tr.run_check(tr.load_config(), {"main": "main", "peer-1": "peer"}, slug="o/r", command=command,
-                       pulls=lambda: [tr.PullRequest(7, "claude"), tr.PullRequest(6, "codex")], read_record=lambda _task: {})
+                       pulls=[tr.PullRequest(7, "claude"), tr.PullRequest(6, "codex")], read_record=lambda _task: {})
     reasons = [{row["reason"] for row in cell["tools"].values()} for cell in run["cells"] if cell["model"]]
     assert launches == 1 and reasons[0] == {tr.UNSETTLED} and set().union(*reasons[1:]) == {"window_closed"}
 
@@ -520,7 +523,7 @@ def test_pre_start_launch_refusal_continues_to_remaining_seats(tmp_path: Path) -
         return {"task_id": task_id, "status": "done", "log_paths": {"stdout": str(tmp_path / "log")}}
 
     run = tr.run_check(tr.load_config(), {"main": "main", "peer-1": "peer"}, slug="o/r", command=command,
-                       pulls=lambda: [tr.PullRequest(7, "claude"), tr.PullRequest(6, "codex")],
+                       pulls=[tr.PullRequest(7, "claude"), tr.PullRequest(6, "codex")],
                        read_record=read_record, only=["recon-claude"])
     assert len(launched) == 2
     by_server = {cell["server"]: cell["tools"]["fleet"] for cell in run["cells"]}
@@ -638,7 +641,7 @@ def test_a_refusal_late_in_the_window_is_still_asked_again_within_the_hour(tmp_p
             now[0] += 60
         return CommandResult(3 if "dispatch" in argv[4:5] else 0, "", "no room")
 
-    tr.run_check(tr.load_config(), {"main": "main"}, slug="o/r", pulls=lambda: [tr.PullRequest(7, "claude")], command=command,
+    tr.run_check(tr.load_config(), {"main": "main"}, slug="o/r", pulls=[tr.PullRequest(7, "claude")], command=command,
                  only=["recon-claude"], read_record=lambda _task: {},
                  settings=tr.RunSettings(sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0]))
     assert max(later - earlier for earlier, later in itertools.pairwise(asked)) <= 3600
@@ -673,6 +676,8 @@ def test_canaries_never_overlap_and_a_waiting_cell_does_not_hold_up_the_others(t
     (tmp_path / "log").write_text("", encoding="utf-8")
 
     def command(argv, _timeout):
+        if argv[0] == "gh":
+            return GREEN_PR
         server = argv[argv.index("--server") + 1] if "--server" in argv else ""
         if server == "busy":
             return CommandResult(3, "", "no room")
@@ -685,7 +690,7 @@ def test_canaries_never_overlap_and_a_waiting_cell_does_not_hold_up_the_others(t
 
     clock = [0.0]
     run = tr.run_check(tr.load_config(), {"server-1": "busy", "server-2": "free"}, slug="o/r", command=command,
-                       pulls=lambda: [tr.PullRequest(7, "claude"), tr.PullRequest(6, "codex")],
+                       pulls=[tr.PullRequest(7, "claude"), tr.PullRequest(6, "codex")],
                        read_record=lambda _task: {"status": "done", "log_paths": {"stdout": str(tmp_path / "log")}},
                        settings=tr.RunSettings(window_s=100, pause_s=60, sleep=lambda s: clock.__setitem__(0, clock[0] + s),
                                                clock=lambda: clock[0]))
@@ -697,11 +702,10 @@ def test_canaries_never_overlap_and_a_waiting_cell_does_not_hold_up_the_others(t
 
 def test_a_pr_with_conflicts_is_never_chosen() -> None:
     """Defect class: the check picks an old branch that cannot be set up and leaves a failed job every day."""
-    rows = [{"number": number, "isDraft": draft, "isCrossRepository": False, "headRefName": "claude/x", "mergeable": state,
-             "statusCheckRollup": None}
+    rows = [{"number": number, "isDraft": draft, "isCrossRepository": False, "headRefName": "claude/x", "mergeable": state}
             for number, draft, state in ((9, False, "CONFLICTING"), (8, True, "MERGEABLE"), (7, False, "MERGEABLE"))]
     found = tr.open_pull_requests("o/r", lambda _argv, _timeout: CommandResult(0, json.dumps(rows), ""))
-    assert found == [tr.PullRequest(7, "claude", green=False)]
+    assert found == [tr.PullRequest(7, "claude")]
 
 
 def _check_run(conclusion: str, started: str = "1", name: str = "tests") -> dict:
@@ -718,10 +722,12 @@ def _check_run(conclusion: str, started: str = "1", name: str = "tests") -> dict
 ])
 def test_only_a_pr_with_green_checks_is_green(checks: list[dict], green: bool) -> None:
     """Defect class: a reviewer canary is sent to a red PR, which the dispatcher refuses, and its tools read as broken."""
-    row = {"number": 7, "isDraft": False, "isCrossRepository": False, "headRefName": "claude/x", "mergeable": "MERGEABLE",
-           "statusCheckRollup": checks}
-    (pull,) = tr.open_pull_requests("o/r", lambda *_: CommandResult(0, json.dumps([row]), ""))
-    assert pull.green is green
+    def read(state: str, code: int = 0) -> bool:
+        body = json.dumps({"state": state, "statusCheckRollup": checks})
+        return tr.is_green("o/r", 7, lambda *_: CommandResult(code, body, ""))
+
+    assert read("OPEN") is green
+    assert read("MERGED") is False and read("OPEN", code=1) is False
 
 
 def test_a_reviewer_without_a_green_pr_is_unchecked_but_an_unreadable_list_is_a_miss() -> None:
@@ -729,16 +735,31 @@ def test_a_reviewer_without_a_green_pr_is_unchecked_but_an_unreadable_list_is_a_
     config = tr.load_config()
     seat = next(seat for seat in config.seats if seat.id == "reviewer-codex")
 
-    def reasons(pulls: list[tr.PullRequest], refusal: str = "") -> set[str]:
+    def reasons(pulls: list[tr.PullRequest], conclusion: str = "FAILURE", refusal: str = "") -> set[str]:
+        body = json.dumps({"state": "OPEN", "statusCheckRollup": [_check_run(conclusion)]})
         cell = tr.run_seat(config, seat, "main", "main", "t", slug="o/r", pulls=pulls, read_record=lambda _task: {},
-                           command=lambda *_: CommandResult(2, "", refusal), settings=tr.RunSettings())
+                           command=lambda argv, _timeout: CommandResult(0, body, "") if argv[0] == "gh" else CommandResult(2, "", refusal),
+                           settings=tr.RunSettings())
         return {row["reason"] for row in cell["tools"].values()}
 
-    assert reasons([tr.PullRequest(9, "claude", green=False)]) == {"not_checked:no_green_pull_request"}
+    assert reasons([tr.PullRequest(9, "claude")]) == {"not_checked:no_green_pull_request"}
     assert reasons([]) == {"no_pull_request"}
-    # The check can turn red between the list and the launch.
+    # The check can turn red between this reading and the launch.
     red = "dispatcher: REVIEW_REQUIRED_CHECK_FAILED: o/r#9 head abc has failed required checks: tests"
-    assert reasons([tr.PullRequest(9, "claude")], red) == {"not_checked:REVIEW_REQUIRED_CHECK_FAILED"}
+    assert reasons([tr.PullRequest(9, "claude")], "SUCCESS", red) == {"not_checked:REVIEW_REQUIRED_CHECK_FAILED"}
+
+
+def test_a_reviewer_skips_red_prs_and_reads_no_more_checks_than_it_needs() -> None:
+    """Defect class: a red PR is chosen, or every canary reads the checks of every open PR and the run takes hours."""
+    config, read = tr.load_config(), []
+    seat = next(seat for seat in config.seats if seat.id == "reviewer-codex")
+    pulls = [tr.PullRequest(number, "claude") for number in range(99, 0, -1)]
+    found = tr.targets_for(config, seat, pulls, lambda number: read.append(number) or number in {97, 95, 94})
+    assert next(found)[0] == 97 and read == [99, 98, 97]
+    assert [number for number, _ in found] == [95] and read[-1] == 95
+    read.clear()
+    assert list(tr.targets_for(config, seat, pulls, lambda number: read.append(number) or False)) == []
+    assert len(read) == tr.MAX_LOOKS
 
 
 def test_every_helper_only_seat_is_started_the_way_the_dispatcher_admits(tmp_path: Path) -> None:
@@ -781,13 +802,13 @@ def test_a_reviewer_canary_reads_another_familys_pr_and_spends_no_round() -> Non
     """Defect class: a reviewer seat is refused as its own family's reviewer, or the daily check uses up a PR's rounds."""
     config = tr.load_config()
     pulls = [tr.PullRequest(9, "claude"), tr.PullRequest(8, "codex"), tr.PullRequest(7, "someone")]
-    chosen = {seat.id: tr.targets_for(config, seat, pulls)[0] for seat in config.seats if seat.pr}
+    chosen = {seat.id: next(tr.targets_for(config, seat, pulls, lambda _number: True)) for seat in config.seats if seat.pr}
     assert chosen["reviewer-claude"] == (8, "gpt-6.2-sol")
     assert {chosen[name][0] for name in ("reviewer-codex", "reviewer-agy")} == {9}
     seat = next(seat for seat in config.seats if seat.id == "reviewer-claude")
     argv = tr._launch_args(config, seat, "main", "t", Path("p"), (8, "gpt-6.2-sol"))
     assert [word for word in argv if word.startswith("--review") or word == "--pr"] == ["--pr", "--review-author-model"]
-    assert tr.targets_for(config, seat, pulls[:1]) == []
+    assert list(tr.targets_for(config, seat, pulls[:1], lambda _number: True)) == []
 
 
 def test_a_reviewer_tries_the_next_pr_and_keeps_the_refusal_text(tmp_path: Path) -> None:
@@ -797,8 +818,8 @@ def test_a_reviewer_tries_the_next_pr_and_keeps_the_refusal_text(tmp_path: Path)
     asked: list[str] = []
 
     def command(argv, _timeout):
-        if "dispatch" not in argv[4:5]:
-            return CommandResult(0, "", "")
+        if argv[0] == "gh":
+            return GREEN_PR
         asked.append(argv[argv.index("--pr") + 1])
         return CommandResult(2, "", "admitted: live workers 4\ndispatcher: required checks failed\n")
 
