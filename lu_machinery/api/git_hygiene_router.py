@@ -34,11 +34,13 @@ from pydantic import AfterValidator, BaseModel
 from lu_machinery.api.config import monitor_projects
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.git_context import sanitized_git_env
+from lu_machinery.common.git_credentials import repository_registry
 from lu_machinery.common.task_store_paths import bind_collector_batch, collector_task_batch, read_monitor_task
 from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
 from lu_machinery.orchestration.fleet_repos import (
     FleetRepo,
     FleetRepoError,
+    default_config_path,
     load_fleet_repos,
     resolve_active_fleet_repo,
     resolve_fleet_repo,
@@ -1348,9 +1350,6 @@ PIN_FILE = "uv.lock"
 # The registry key of the machinery repository itself: its pin column says "self" and its lock
 # is not fetched.
 SELF_KEY = "machinery"
-# The registry keys whose Projects card shows a goal status: only these add their open milestones'
-# issue totals to the one fleet query.
-GOAL_STATUS_KEYS = ("kube-dojo",)
 _CI_STATES = {"success", "failure", "error", "pending", "expected"}
 _QUEUE_STATES = {"queued", "awaiting_checks", "locked", "mergeable", "unmergeable"}
 # A reading older than the delegate panel's own bound is not a live count.
@@ -1422,7 +1421,17 @@ def _graphql_document(project_root: Path, query: str, *, timeout: float) -> tupl
         return None, proc.returncode
 
 
-def _pull_requests_query(repositories: list[tuple[str, str, str] | None]) -> str:
+def goal_status_keys(registry: dict[str, FleetRepo]) -> frozenset[str]:
+    """Read the opt-in from the same cached registry as the typed repository identities."""
+    try:
+        rows = repository_registry(default_config_path().resolve())
+    except (ValueError, OSError, RuntimeError):
+        return frozenset()
+    return frozenset(key for key, repo in registry.items()
+                     if registry_public(repo) and rows.get(key, {}).get("goal_status") is True)
+
+
+def _pull_requests_query(repositories: list[tuple[str, str, str] | None], goal_keys: frozenset[str]) -> str:
     blocks = []
     for index, entry in enumerate(repositories):
         if entry is None:  # an invalid slug stays out of the query; its row says so
@@ -1432,7 +1441,7 @@ def _pull_requests_query(repositories: list[tuple[str, str, str] | None]) -> str
         tip = "defaultBranchRef { target { ... on Commit { statusCheckRollup { state } } } }"
         # The machinery repository's own lock is never fetched: its pin reads "self".
         pin = "" if key == SELF_KEY else f'pin: object(expression: "HEAD:{PIN_FILE}") {{ ... on Blob {{ isTruncated text }} }}'
-        goals = f"{_MILESTONE_ISSUES} " if key in GOAL_STATUS_KEYS else ""
+        goals = f"{_MILESTONE_ISSUES} " if key in goal_keys else ""
         # nameWithOwner is GitHub's canonical slug: a renamed or transferred repository answers the
         # old slug too, so only a canonical slug equal to the requested one confirms the row public.
         blocks.append(
@@ -1733,6 +1742,7 @@ def compute_pull_requests(project_root: Path, *, tasks_dir: Path | None = None) 
         registry = load_fleet_repos()
     except FleetRepoError:
         return _unknown_pull_requests("registry_unavailable", observed_at)
+    goal_keys = goal_status_keys(registry)
     catalog = list(registry.values())
     # Each project is read at its active slug (a transferred row's host-selected one). A row that does not
     # resolve (a dual-slug row without a trusted selector) is that project's unknown row, labelled with its
@@ -1772,7 +1782,7 @@ def compute_pull_requests(project_root: Path, *, tasks_dir: Path | None = None) 
     # Partial data is read per repository; no data at all is a failed read.
     try:
         document, returncode = _graphql_document(
-            project_root, _pull_requests_query(repositories), timeout=PULL_REQUESTS_TIMEOUT_S)
+            project_root, _pull_requests_query(repositories, goal_keys), timeout=PULL_REQUESTS_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         return unknown("github_timeout")
     except OSError:
@@ -1827,7 +1837,7 @@ def compute_pull_requests(project_root: Path, *, tasks_dir: Path | None = None) 
             "unknown_since": None,
             # Internal: the goal status reads it; no served pull-request row carries it.
             **({"_milestone_issues": _milestone_issues(repo, errored="milestoneIssues" in failed)}
-               if key in GOAL_STATUS_KEYS and not private else {}),
+               if key in goal_keys and not private else {}),
             "pull_requests": [
                 _pull_request_row({**node, "mergeStateStatus": merge_states.get((f"r{index}", node["number"]))},
                                   private=private, repository=f"{owner}/{name}",
@@ -1981,6 +1991,18 @@ def redact_unconfirmed(payload: dict[str, Any], confirmed: frozenset[tuple[str, 
                 row = _withhold_repository_row(row)
         out.append(row)
     return {**payload, "repositories": out}
+
+
+def stored_goal_fleet(ctx: MonitorContext) -> tuple[dict[str, Any], frozenset[str]]:
+    """Distinguish explicitly private rows from public rows that lost confirmation during redaction."""
+    stored = cache_get_stored(_pull_requests_cache_key(ctx))
+    payload = _mapping(stored[0]) if stored is not None else {}
+    rows = payload.get("repositories")
+    if not isinstance(rows, list):
+        return {}, frozenset()
+    private = frozenset(row["key"] for row in rows if isinstance(row, dict)
+                        and row.get("private") is True and isinstance(row.get("key"), str))
+    return redact_unconfirmed(payload, confirmed_public_by_key(ctx)), private
 
 
 def stored_pull_requests(ctx: MonitorContext, *, schedule_refresh: bool = True) -> tuple[dict[str, Any], float] | None:

@@ -220,16 +220,16 @@ def project_status(
         registry = load_fleet_repos()
     except FleetRepoError:
         registry = {}
-    stored = prs.stored_pull_requests(ctx, schedule_refresh=False)
-    fleet = stored[0] if stored is not None else {}
+    goal_keys = prs.goal_status_keys(registry)
+    fleet, private = prs.stored_goal_fleet(ctx)
     observed = fleet.get("observed_at")
     projects = []
-    for key in prs.GOAL_STATUS_KEYS:
-        project = monitor.named.get(key)
-        if project is None or key not in registry:
+    for key, project in monitor.named.items():
+        if key not in goal_keys or key in private:
             continue
         row, fleet_row = _row(milestones, key), _row(fleet, key)
-        if not row or row.get("private") is not False or fleet_row.get("private") is not False:
+        if (not row or row.get("private") is not False or fleet_row.get("private") is not False
+                or row.get("repository") != fleet_row.get("repository")):
             readings = _withheld(at)
         else:
             goal, item = _goal(row, at, goal_bound_s)
