@@ -1,7 +1,8 @@
 # Daily tool readiness canaries (#3073): one short real task per seat, on every server.
 # A seat is a model family in a role and mode. ``tools`` are the tools that role's job needs; each is measured
 # from the task's own tool output (lu_machinery/ops/tool_readiness.py), never from what the agent says.
-# Use the cheapest model the catalog admits for the role. ``unmeasured`` seats are listed with the reason, so a
+# Use the cheapest model the catalog admits for the role. A helper-only model (Haiku) also needs the ``task_family`` that
+# the dispatcher requires of it. ``unmeasured`` seats are listed with the reason, so a
 # gap in the check is visible and never reads as a pass.
 schema: tool-readiness-config.v1
 repo: public
@@ -9,7 +10,7 @@ owner: claude-cto
 hard_timeout_s: 600
 seats:
   - {id: writer-claude, role: writer, family: anthropic, agent: claude, model: claude-haiku-5-5,
-     mode: workspace-write, tools: [sources, github, tests, browser, push, fleet]}
+     mode: workspace-write, task_family: routine_mechanical, tools: [sources, github, tests, browser, push, fleet]}
   - {id: writer-codex, role: writer, family: openai, agent: codex, model: gpt-6.2-sol, effort: medium,
      mode: workspace-write, tools: [sources, github, tests, browser, push, fleet]}
   - {id: writer-agy, role: writer, family: google, agent: agy, model: gemini-4-hydrogen-medium,
@@ -21,7 +22,7 @@ seats:
   - {id: reviewer-agy, role: reviewer, family: google, agent: agy, model: gemini-4-neon-high,
      mode: read-only, pr: true, tools: [sources, github, tests, browser, fleet]}
   - {id: recon-claude, role: recon, family: anthropic, agent: claude, model: claude-haiku-5-5,
-     mode: read-only, tools: [sources, github, fleet]}
+     mode: read-only, task_family: routine_mechanical, tools: [sources, github, fleet]}
 unmeasured:
   - {id: coordinator-agy, role: coordinator, family: google, mode: orchestrator, tools: [github, fleet],
      reason: cto_seat_only}

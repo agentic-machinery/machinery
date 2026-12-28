@@ -8,11 +8,14 @@ output. What the agent writes in its reply is never evidence.
 - ``pass``: the tool ran and returned the expected content.
 - ``fail``: it ran and did not, or the task finished without ever calling it (how a missing connection looks).
 - ``not_run``: nothing was measured, because the launch was refused or the task was cut short. Never a pass or a fail.
+  Its reason starts with ``not_checked:`` when there was only no start to give now (an account, its usage, the load, a
+  missing place, or no pull request a reviewer may read). That says nothing about a tool.
 
 Runs are appended to ``batch_state/tool-readiness/runs.jsonl``, the only record of results. Cases are replayed from it, so
 no crash can lose one: a failing cell opens one case, and so does a cell two runs in a row could not measure. A case
-closes when its cell passes again or leaves the check; ``not_run`` leaves it open. ``notices.jsonl`` beside it names the
-runs whose case changes the owner was told. Case keys and event names are those of
+closes when its cell passes again or leaves the check; ``not_run`` leaves it open. A ``not_checked:`` result opens and
+closes none; the owner is told once when its cell stays unchecked for more than a day. ``notices.jsonl`` beside it names
+the runs whose changes the owner was told. Case keys and event names are those of
 ``docs/research/signal-handling-design-2026-12-20.md``, so the cases can move to its shared ledger.
 """
 
@@ -67,7 +70,18 @@ _ERROR_LINE = re.compile(r"error|denied|forbidden|refused|not found|no module|no
 _HOST_PATH = re.compile(r"""['"`]?(?:file:)?/.*""")
 # Only these public reason codes can be copied out of a placement diagnostic.
 _PEER_FULL = re.compile(r"placement_server_ineligible: [^:]+: (memory_pressure_high|pressure_unknown|load_above_aim"
-                        r"|load_unknown|below_memory_floor|does_not_fit|snapshot_stale|snapshot_missing)\b")
+                        r"|load_unknown|below_memory_floor|does_not_fit|snapshot_stale|snapshot_missing|disk_full"
+                        r"|disk_unknown)\b")
+# The dispatcher's codes for a start it refuses only for an account's pause or usage. An unreadable policy is a bad setting.
+_ACCOUNT_HELD = re.compile(r"(?<!\w)(MODEL_PAUSED|MODEL_HEADROOM(?:_USAGE_UNKNOWN|_MONITOR_UNAVAILABLE)?|credit_exhausted"
+                           r"|CREDIT_PERIOD_MODEL_REFUSED(?!.* is policy_error\b))(?=:|\s*$)")
+# What names the cause of a start deferred by exit status. It never decides whether the start counts as checked.
+_DEFER_CAUSE = re.compile(r"(subscription_meter_defer)=|(release_hold_active|release_hold_unreadable|allowance pacing):"
+                          r"|(rate limited)")
+# The dispatcher's code for a check that turned red after the list of PRs was read. Another PR may still do.
+_RED_PR = "REVIEW_REQUIRED_CHECK_FAILED"
+HELD = "not_checked:"  # begins the reason of a cell whose start was only refused for now; the cause's code follows
+UNCHECKED_AFTER = timedelta(days=1)  # not-a-parameter: "more than one day" is the promise of #3170
 # A finished task had its chance to call every tool. Any other end leaves an uncalled tool unmeasured.
 _FINISHED = frozenset({"done", "no_deliverable"})
 
@@ -110,7 +124,8 @@ CHECKS: dict[str, Check] = {
                    "--recipient {task_id} --worker-id {task_id}", re.compile(r'"delivery"\s*:')),
 }
 SOURCES = "sources"
-SOURCES_TOOL, SOURCES_WORD = "verify_word", "книга"
+# An English question: a helper-only model's brief may hold no Cyrillic, and the answer is not in the question.
+SOURCES_TOOL, SOURCES_QUERY, SOURCES_WORD = "translate_en_uk", "book", "книга"
 TOOLS = (SOURCES, *CHECKS)
 
 
@@ -125,6 +140,7 @@ class Seat:
     model: str = ""
     effort: str | None = None
     pr: bool = False
+    task_family: str | None = None  # what a helper-only model must declare; the dispatcher refuses it otherwise
     reason: str | None = None  # set for a seat the check cannot run
 
 
@@ -139,7 +155,7 @@ class Config:
 
 def _seat(raw: object, *, measured: bool) -> Seat:
     required = {"id", "role", "family", "mode", "tools", *(("agent", "model") if measured else ("reason",))}
-    optional = {"effort", "pr"} if measured else set()
+    optional = {"effort", "pr", "task_family"} if measured else set()
     if not isinstance(raw, dict) or not required <= set(raw) <= required | optional:
         raise ReadinessError("seat keys")
     if not isinstance(raw["id"], str) or not _TOKEN.fullmatch(raw["id"]):
@@ -151,8 +167,8 @@ def _seat(raw: object, *, measured: bool) -> Seat:
         raise ReadinessError("seat text fields")
     if "pr" in raw and not isinstance(raw["pr"], bool):
         raise ReadinessError("pr")
-    if "effort" in raw and not isinstance(raw["effort"], str):
-        raise ReadinessError("effort")
+    if any(key in raw and not isinstance(raw[key], str) for key in ("effort", "task_family")):
+        raise ReadinessError("effort or task_family")
     if not measured and raw["reason"] not in DECLARED_REASONS:
         raise ReadinessError("reason")
     return Seat(**{**raw, "tools": tuple(tools)})
@@ -191,7 +207,7 @@ def brief(tools: Sequence[str], nonce: str, values: Mapping[str, str]) -> str:
     steps = []
     for tool in tools:
         if tool == SOURCES:
-            steps.append(f'Call the Sources MCP tool {SOURCES_TOOL} with the word "{SOURCES_WORD}".')
+            steps.append(f'Call the Sources MCP tool {SOURCES_TOOL} with the query "{SOURCES_QUERY}".')
         else:
             steps.append(f'Run: {CHECKS[tool].command.format(**values)}; echo "TR:{nonce}:{tool}:$?"')
     numbered = "\n".join(f"{number}. {step}" for number, step in enumerate(steps, 1))
@@ -294,6 +310,11 @@ def public_error(text: str, *, peer: str = "") -> str:
     return "[withheld: the error text did not pass the privacy scan]" if scan_text(cleaned) else cleaned[:MAX_ERROR_CHARS]
 
 
+def held(result: Mapping[str, Any]) -> bool:
+    """Whether there was no start to give for this cell, so nothing is known about its tool."""
+    return result["status"] == NOT_RUN and str(result["reason"]).startswith(HELD)
+
+
 def _cell(status: str, reason: str | None = None, error: str = "", *, peer: str = "") -> dict[str, Any]:
     return {"status": status, "reason": reason, "error": public_error(error, peer=peer) or None}
 
@@ -317,6 +338,8 @@ def judge(tools: Sequence[str], calls: Sequence[Call], nonce: str, task_status: 
             results[tool] = _cell(FAIL, "tool_failed", found[-1].output)
         elif task_status in _FINISHED:
             results[tool] = _cell(FAIL, "tool_never_called")
+        elif task_status == "rate_limited":
+            results[tool] = _cell(NOT_RUN, f"{HELD}rate_limited")
         else:
             results[tool] = _cell(NOT_RUN, f"task_{task_status}" if _TOKEN.fullmatch(task_status) else "task_ended_early")
     return results
@@ -443,58 +466,102 @@ def replay(runs: Sequence[Mapping[str, Any]]) -> tuple[dict[str, dict[str, Any]]
     """The cases open after the newest run, and each run's case events (``observed``, ``resolved``) by run ID.
 
     Each append owns the transitions it reveals, so a delayed run cannot rewrite a published notice.
-    Each stored run is a complete snapshot. Only the two latest by finish time determine current cases:
+    Each stored run is a complete snapshot. Only a cell's two latest results by finish time determine its case:
     a failure opens one, and a single miss can continue a failure or complete a pair of misses.
-    Absence from either snapshot breaks the streak.
+    Absence from either snapshot breaks the streak. A ``held`` result is no result, so it changes no case. When it leaves
+    a cell without a check for more than a day, the run gets one ``unchecked`` event for the cell.
     """
     cases: dict[str, dict[str, Any]] = {}
     events: dict[str, list[dict[str, Any]]] = {}
     window: list[Mapping[str, Any]] = []
+    # Each cell's two latest results, each with its run. ``None`` is a run without the cell.
+    seen: dict[tuple[str, str, str], list[tuple[Mapping[str, Any], dict[str, Any] | None]]] = {}
+    checked: dict[tuple[str, str, str], datetime] = {}  # when a cell was last measured, else first listed
+    told: set[tuple[str, str, str]] = set()
 
     def missed(result: Mapping[str, Any]) -> bool:
         return result.get("status") == NOT_RUN and result["reason"] not in DECLARED_REASONS
 
-    def event(name: str, key: tuple[str, str, str], reason: object, snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    def event(name: str, key: tuple[str, str, str], result: Mapping[str, Any], snapshot: Mapping[str, Any]) -> dict[str, Any]:
         return {"event": name, "case_id": case_id(key), "signal_id": SIGNAL_ID, "owner": snapshot.get("owner"),
-                "key": key, "reason": reason, "occurred_at": snapshot["finished_at"]}
+                "key": key, "reason": result.get("reason"), "error": result.get("error"), "occurred_at": snapshot["finished_at"]}
+
+    def finish(snapshot: Mapping[str, Any]) -> datetime:
+        return parse_time(snapshot["finished_at"]) or datetime.min.replace(tzinfo=UTC)
 
     for run in runs:
         changed = events.setdefault(run["run_id"], [])
-        window = by_time([*window, run])[-2:]
-        newest = window[-1]
-        found = results(newest)
-        previous = results(window[0]) if len(window) == 2 else {}
+        found, finished = results(run), finish(run)
+        newest = not window or finished >= finish(window[-1])
+        for key in dict.fromkeys((*found, *seen)):
+            result = found.get(key)
+            history = seen.setdefault(key, [(row, None) for row in window])
+            if result is None:
+                if newest:
+                    checked.pop(key, None)
+                    told.discard(key)
+            elif result["status"] != NOT_RUN:
+                checked[key] = max(finished, checked.get(key, finished))
+                if newest:
+                    told.discard(key)
+            else:
+                since = checked.setdefault(key, finished)
+                if held(result):
+                    if newest and key not in told and finished - since > UNCHECKED_AFTER:
+                        told.add(key)
+                        changed.append(event("unchecked", key, result, run))
+                    continue
+            seen[key] = history = sorted([*history, (run, result)], key=lambda item: finish(item[0]))[-2:]
 
-        for key, result in found.items():
-            before = previous.get(key, {})
+            snapshot, latest = history[-1]
+            before = (history[0][1] or {}) if len(history) == 2 else {}
             case = case_id(key)
-            after_failure = missed(result) and before.get("status") == FAIL
-            if result["status"] == FAIL or after_failure or (missed(result) and missed(before)):
+            if latest is None:
+                if cases.pop(case, None):
+                    changed.append(event("resolved", key, {"reason": "no_longer_checked"}, snapshot))
+                continue
+            after_failure = missed(latest) and before.get("status") == FAIL
+            if latest["status"] == FAIL or after_failure or (missed(latest) and missed(before)):
                 if case not in cases:
                     # Preserve a delayed failure's reason and start time across a single miss.
-                    snapshot, cause = (window[0], before) if after_failure else (newest, result)
-                    cases[case] = event("observed", key, cause["reason"], snapshot)
+                    first, cause = (history[0][0], before) if after_failure else (snapshot, latest)
+                    cases[case] = event("observed", key, cause, first)
                     changed.append(cases[case])
             elif cases.pop(case, None):
-                changed.append(event("resolved", key, None, newest))
-        for case, row in list(cases.items()):
-            if row["key"] not in found:
-                del cases[case]
-                changed.append(event("resolved", row["key"], "no_longer_checked", newest))
+                changed.append(event("resolved", key, {}, snapshot))
+        window = by_time([*window, run])[-2:]
     return cases, events
 
 
 Notify = Callable[[str, str, str], bool]
 
 
+_EVENT_WORDS = {"observed": "OPEN", "resolved": "CLEARED", "unchecked": "UNCHECKED for more than a day"}
+_MAX_PLACES = 8  # not-a-parameter: keeps one cause to one readable line; the panel lists every cell
+
+
 def _message(events: Sequence[Mapping[str, Any]]) -> str:
-    lines = []
+    """One line for each cause: what happened, to how many cells, why, and where."""
+    causes: dict[tuple[str, str, str], list[Mapping[str, Any]]] = {}
     for row in events:
-        server, seat, tool = row["key"]
-        lines.append(f"{'OPEN' if row['event'] == 'observed' else 'CLEARED'} {seat} on {server}: {tool}"
-                     + (f" ({row['reason']})" if row["reason"] else ""))
-    return ("Tool readiness: a role's tool changed state in the daily check.\n" + "\n".join(lines)
-            + "\nDetails: GET /api/ops/v1/tool-readiness. A case closes when its tool passes again.")
+        reason = str(row["reason"] or "")
+        # The same error names each canary's own task. A refusal for now has its code, and its text differs by model.
+        error = "" if reason.startswith(HELD) else re.sub(r"toolcheck-[\w-]+", "<task>", str(row.get("error") or ""))
+        causes.setdefault((str(row["event"]), reason, error), []).append(row)
+    lines = []
+    for (event, reason, _error), rows in causes.items():
+        places: dict[str, list[str]] = {}
+        for row in rows:
+            server, seat, tool = row["key"]
+            places.setdefault(f"{seat} on {server}", []).append(tool)
+        named = [f"{place} ({', '.join(tools)})" for place, tools in places.items()]
+        where = "; ".join(named[:_MAX_PLACES]) + (f"; and {len(named) - _MAX_PLACES} more" if len(named) > _MAX_PLACES else "")
+        why = ": ".join(part for part in (reason.removeprefix(HELD), str(rows[0].get("error") or "")) if part)
+        lines.append(f"{_EVENT_WORDS[event]} {len(rows)} cell{'s' if len(rows) > 1 else ''}"
+                     + (f", {why}" if why else "") + f". Where: {where}")
+    return ("Tool readiness: changes in the daily check, one line for each cause.\n" + "\n".join(lines)
+            + "\nDetails: GET /api/ops/v1/tool-readiness. A case closes when its tool passes again. UNCHECKED is no case: "
+            "there was no start to give.")
 
 
 def record_run(batch_state: Path, run: Mapping[str, Any], *, notify: Notify) -> dict[str, list[str]]:
@@ -575,7 +642,6 @@ def weekly_markdown(rows: Sequence[Mapping[str, Any]], runs: int, until: datetim
 
 # The dispatcher's exit statuses for a launch that certainly did not happen: refused, no room now, no disk.
 _REFUSED, _DEFERRED, _DISK_FULL = 2, 3, 4
-ADMISSION = "admission"  # the reason of a cell the server had no room for
 UNSETTLED = "task_not_settled"  # the canary may still run, so nothing more is launched
 # A PR with failed checks or a used-up review budget is refused. A reviewer then tries one more PR, so a single bad PR
 # does not read as a seat that cannot be measured.
@@ -588,7 +654,8 @@ class RunSettings:
     """Bounds of one daily run. Production uses the defaults; tests pass their own."""
 
     window_s: float = 4 * 3600.0  # no canary is launched later than this
-    pause_s: float = 600.0  # before the second pass over the cells a busy server did not admit; doubles each pass
+    pause_s: float = 600.0  # before a cell without a start is asked again; doubles each time, up to the next value
+    max_pause_s: float = 1800.0  # not-a-parameter: with one canary in between, a cell is asked again within the hour
     settle_margin_s: float = 600.0
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
@@ -603,18 +670,19 @@ def command_in(folder: Path) -> Command:
 class PullRequest:
     number: int
     author: str  # the agent name its branch starts with
+    green: bool = True  # every check of its head passed; the dispatcher starts no reviewer on a red one
 
 
 def targets_for(config: Config, seat: Seat, pulls: Sequence[PullRequest]) -> Sequence[tuple[int, str | None]]:
     """The PRs a canary may read, best first, each with the author model to pass beside it for a reviewer.
 
-    A reviewer needs a PR by another family. The dispatcher compares families only, so that family's writer seat
+    A reviewer needs a PR by another family whose checks are green. The dispatcher compares families only, so that family's writer seat
     names the model. No review setting is passed, so the task is no review of record and charges no round.
     """
     if not seat.pr:
         return [(pull.number, None) for pull in pulls[:1]]
     authors = {other.agent: other.model for other in config.seats if other.role == "writer" and other.family != seat.family}
-    return [(pull.number, authors[pull.author]) for pull in pulls if pull.author in authors][:MAX_TARGETS]
+    return [(pull.number, authors[pull.author]) for pull in pulls if pull.green and pull.author in authors][:MAX_TARGETS]
 
 
 def servers() -> dict[str, str]:
@@ -638,8 +706,10 @@ def _launch_args(config: Config, seat: Seat, server: str, task_id: str, prompt: 
         argv += ["--effort", seat.effort]
     if target[1]:
         argv += ["--pr", str(target[0]), "--review-author-model", target[1]]
-    if seat.mode == "workspace-write":
-        argv += ["--owned-path", "LICENSE"]  # the canary changes nothing; a write task must name some path
+    if seat.task_family:
+        argv += ["--research-task-family", seat.task_family]
+    if seat.mode == "workspace-write" or seat.task_family:
+        argv += ["--owned-path", "LICENSE"]  # the canary changes nothing; a write or helper-only task must name some path
     return argv
 
 
@@ -658,9 +728,19 @@ def _refusal(launched: CommandResult) -> str:
     return launched.stderr.strip().rsplit("\n", 1)[-1]
 
 
-def _no_room(launched: CommandResult) -> bool:
-    return launched.returncode == _DEFERRED or (
-        launched.returncode == _REFUSED and _PEER_FULL.search(_refusal(launched)) is not None)
+def _held_cause(text: str, code: int | None = None) -> str | None:
+    """The dispatcher's code for a start it refused only for now, or ``None`` for a lasting refusal.
+
+    Its codes and exit statuses decide. Wording only names the cause of a deferral that prints no code.
+    """
+    if known := _PEER_FULL.search(text) or _ACCOUNT_HELD.search(text):
+        return known[1]
+    if code == _DISK_FULL:
+        return "disk_full"
+    if code == _DEFERRED:
+        named = _DEFER_CAUSE.search(text)
+        return next(filter(None, named.groups())).replace(" ", "_") if named else "start_deferred"
+    return None
 
 
 def _refused_before_start(read_record: Callable[[str], Mapping[str, Any]], task_id: str) -> Mapping[str, Any] | None:
@@ -682,7 +762,7 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
              settings: RunSettings) -> dict[str, Any]:
     """Dispatch one canary, wait for it and judge every tool its role needs.
 
-    A server without room is asked once. The caller decides when to ask again.
+    A start that is refused only for now is asked for once. The caller decides when to ask again.
     """
     nonce = secrets.token_hex(4)
     cell: dict[str, Any] = {"server": label, "seat": seat.id, "role": seat.role, "family": seat.family, "mode": seat.mode,
@@ -692,7 +772,8 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
         peer = server if server != label else ""
         return {**cell, "tools": {tool: _cell(NOT_RUN, reason, error, peer=peer) for tool in seat.tools}}
 
-    result = unmeasured("no_pull_request")
+    # An empty list can be a list nobody could read, so it stays a miss. A list without a PR for this reviewer is none.
+    result = unmeasured(f"{HELD}no_green_pull_request" if pulls else "no_pull_request")
     limit = config.hard_timeout_s + settings.settle_margin_s
     for attempt, target in enumerate(targets_for(config, seat, pulls)):
         task_id = cell["task_id"] = f"{run_id}-{label}-{seat.id}" + (f"-{attempt + 1}" if attempt else "")
@@ -702,21 +783,23 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
             prompt.write_text(brief(seat.tools, nonce, values), encoding="utf-8")
             argv = _launch_args(config, seat, server, task_id, prompt, target)
             # The dry run passes the same admission check and records nothing; a refused launch leaves a failed record.
-            # Another task can still take the last slot in between. Then that one record stays and the cell is not retried.
+            # Another task can still take the last slot in between. Then that one record stays.
             launched = command([*argv, "--dry-run"], 300.0)
-            if _no_room(launched):
-                return unmeasured(ADMISSION, _refusal(launched))
             if not launched.returncode:
                 launched = command(argv, 300.0)
                 if launched.returncode == 1 and (refused := _refused_before_start(read_record, task_id)) is not None:
-                    result = unmeasured("launch_refused", str(refused.get("error") or _refusal(launched)))
+                    why = str(refused.get("error") or _refusal(launched))
+                    if cause := _held_cause(why):
+                        return unmeasured(HELD + cause, why)
+                    result = unmeasured("launch_refused", why)
                     continue
                 if launched.returncode not in {0, _REFUSED, _DEFERRED, _DISK_FULL}:
                     return unmeasured(UNSETTLED, _refusal(launched))
-        if _no_room(launched):
-            return unmeasured("launch_deferred", _refusal(launched))
+        if launched.returncode and (cause := _held_cause(_refusal(launched), launched.returncode)):
+            return unmeasured(HELD + cause, _refusal(launched))
         if launched.returncode:
-            result = unmeasured("launch_refused", _refusal(launched))
+            why = _refusal(launched)
+            result = unmeasured(HELD + _RED_PR if f"{_RED_PR}:" in why else "launch_refused", why)
             continue
         waited = command([sys.executable, "-I", "-m", "lu_machinery.dispatch", "wait", task_id, "--timeout", str(int(limit))], limit + 60)
         if waited.returncode not in {0, 1}:  # 0 done, 1 failed; anything else does not prove that the task ended
@@ -724,6 +807,10 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
         record: Mapping[str, Any] = {}
         try:
             record = read_record(task_id)
+            if record.get("never_started_reason"):  # the worker asks again about the account just before the agent starts
+                why = str(record.get("error") or "")
+                if cause := _held_cause(why, _DEFERRED if record.get("status") == "rate_limited" else None):
+                    return unmeasured(HELD + cause, why)
             return {**cell, "tools": judge(seat.tools, _log_calls(record), nonce, str(record.get("status")))}
         except (OSError, ValueError, KeyError, TypeError):
             # No log: usually the PR's checkout could not be set up, so the agent never started. The record says why.
@@ -731,13 +818,13 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
     return result
 
 
-def run_check(config: Config, places: Mapping[str, str], *, slug: str, pulls: Sequence[PullRequest],
+def run_check(config: Config, places: Mapping[str, str], *, slug: str, pulls: Callable[[], Sequence[PullRequest]],
               read_record: Callable[[str], Mapping[str, Any]], command: Command, only: Sequence[str] = (),
               settings: RunSettings | None = None) -> dict[str, Any]:
     """Every seat (or ``only`` these) on every server, one canary at a time.
 
-    Real work comes first: a cell whose server has no room waits for the next pass, and the pause between passes
-    doubles. A cell still not admitted when the window closes is stored as not run, with the reason ``admission``.
+    Real work comes first: a cell whose start is refused only for now waits, and its pause doubles up to a limit. The
+    others go on meanwhile. ``pulls`` is read before each canary, since checks turn red or green within hours. A cell still without a start when the window closes is stored as ``not_checked:<cause>``.
     """
     settings = settings or RunSettings()
     run_id = f"toolcheck-{datetime.now(UTC):%Y%m%d}-{secrets.token_hex(3)}"
@@ -746,28 +833,29 @@ def run_check(config: Config, places: Mapping[str, str], *, slug: str, pulls: Se
         return {"server": label, "seat": seat.id, "role": seat.role, "family": seat.family, "mode": seat.mode,
                 "model": seat.model or None, "task_id": None, "tools": {tool: _cell(NOT_RUN, reason) for tool in seat.tools}}
 
-    started, deadline, pause = datetime.now(UTC), settings.clock() + settings.window_s, settings.pause_s
-    pending = [(label, seat) for label in places for seat in config.seats if not only or seat.id in only]
-    found = {(label, seat.id): unmeasured(label, seat, "window_closed") for label, seat in pending}
-    while pending:
-        waiting = []
-        for label, seat in pending:
-            if settings.clock() >= deadline:
-                break
-            cell = run_seat(config, seat, label, places[label], run_id, slug=slug, pulls=pulls, command=command,
-                            read_record=read_record, settings=settings)
-            found[label, seat.id] = cell
-            if any(result["reason"] == UNSETTLED for result in cell["tools"].values()):
-                deadline = settings.clock()
-                break
-            if any(result["reason"] == ADMISSION for result in cell["tools"].values()):
-                waiting.append((label, seat))
-        if settings.clock() + pause >= deadline:
+    started, begin = datetime.now(UTC), settings.clock()
+    deadline = begin + settings.window_s
+    # When each cell is asked, the pause if it gets no start then, and how often it was asked before.
+    queue = [(begin, settings.pause_s, 0, label, seat) for label in places for seat in config.seats if not only or seat.id in only]
+    found = {(label, seat.id): unmeasured(label, seat, "window_closed") for *_, label, seat in queue}
+    while queue and (now := settings.clock()) < deadline:
+        ready = [entry for entry in queue if entry[0] <= now]
+        if not ready:
+            settings.sleep(min(entry[0] for entry in queue) - now)
+            continue
+        entry = max(ready, key=lambda item: item[2] > 0)  # a cell whose pause is over goes before those not asked yet
+        queue.remove(entry)
+        _due, pause, asked, label, seat = entry
+        # A start refused after its dry run may have used up its task id, so each new try has its own.
+        cell = run_seat(config, seat, label, places[label], f"{run_id}-{asked + 1}" if asked else run_id, slug=slug, pulls=pulls(),
+                        command=command, read_record=read_record, settings=settings)
+        found[label, seat.id] = cell
+        measured = cell["tools"].values()
+        if any(result["reason"] == UNSETTLED for result in measured):
             break
-        if waiting:
-            settings.sleep(pause)
-            pause *= 2
-        pending = waiting
+        # A canary cut short after some steps keeps what it measured.
+        if all(held(result) for result in measured) and (again := settings.clock() + pause) < deadline:
+            queue.append((again, min(pause * 2, settings.max_pause_s), asked + 1, label, seat))
     cells = [*found.values(), *(unmeasured(label, seat, seat.reason) for label in places for seat in config.unmeasured if not only)]
     return {"schema": RUN_SCHEMA, "run_id": run_id, "owner": config.owner, "started_at": _utc(started), "finished_at": _utc(datetime.now(UTC)),
             "cells": cells}
@@ -788,13 +876,23 @@ def _publish(recipient: str, body: str, key: str) -> bool:
     return True
 
 
+def _green(checks: Sequence[Mapping[str, Any]] | None) -> bool:
+    """Whether the newest result of every check passed. No check yet, or a running one, is not green."""
+    from lu_machinery.fleet_comms.review_publication import DEFAULT_STATUS_CONTEXT
+
+    newest = {(row.get("workflowName"), row.get("name") or row.get("context")): row.get("conclusion") or row.get("state")
+              for row in sorted(checks or (), key=lambda row: str(row.get("startedAt") or ""))
+              if row.get("context") != DEFAULT_STATUS_CONTEXT}  # the dispatcher's own gate leaves the review status out too
+    return bool(newest) and set(newest.values()) <= {"SUCCESS", "NEUTRAL", "SKIPPED"}
+
+
 def open_pull_requests(slug: str, command: Command) -> list[PullRequest]:
     """The open, same-repository PRs that can be reviewed, newest first. An old branch with conflicts cannot. Empty when they cannot be read."""
     found = command(["gh", "pr", "list", "--repo", slug, "--state", "open", "--limit", "50", "--json",
-                     "number,isDraft,isCrossRepository,headRefName,mergeable"], 60.0)
+                     "number,isDraft,isCrossRepository,headRefName,mergeable,statusCheckRollup"], 60.0)
     try:
         rows = json_depth.loads(found.stdout, max_depth=8) if found.returncode == 0 else []
-        ready = [PullRequest(row["number"], row["headRefName"].split("/")[0]) for row in rows
+        ready = [PullRequest(row["number"], row["headRefName"].split("/")[0], _green(row["statusCheckRollup"])) for row in rows
                  if not row["isDraft"] and not row["isCrossRepository"] and row["mergeable"] != "CONFLICTING"]
     except (ValueError, KeyError, TypeError, AttributeError):
         return []
@@ -849,7 +947,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     places = {label: name for label, name in places.items() if not args.server or label in args.server}
     slug = resolve_active_fleet_repo(config.repo).active_github
     command = command_in(resolve_fleet_repo(config.repo, primary_root=batch_state_dir().parent)[1])
-    finished = run_check(config, places, slug=slug, pulls=open_pull_requests(slug, command), only=args.seat, command=command,
+    finished = run_check(config, places, slug=slug, pulls=lambda: open_pull_requests(slug, command), only=args.seat, command=command,
                          read_record=lambda task_id: store.read(task_id) or {})
     if args.no_store:
         print(json.dumps(finished, ensure_ascii=False, indent=2))
