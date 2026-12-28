@@ -112,6 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"Examples:\n  .venv/bin/python {_CLI} dispatch --agent sol --model gpt-6.2-sol --prompt 'Explain X'\n"
         f"  .venv/bin/python {_DISPATCH} wait TASK --run-nonce NONCE --timeout 60\n"
+        f"  .venv/bin/python {_DISPATCH} status alpha:NONCE beta gamma:OTHER_NONCE\n"
         f"  .venv/bin/python {_DISPATCH} grant-paths TASK --run-nonce NONCE --owned-path tests/fix.py "
         "--reason 'Approved fixture change' --approval-ref message-id\n"
         f"  .venv/bin/python {_DISPATCH} retain-worktree TASK --set\n"
@@ -490,7 +491,7 @@ def build_parser() -> argparse.ArgumentParser:
                          help="Turn outcome: done settles done; blocked and handoff settle non-done with typed reasons (default: done)")
     for name in ("wait", "status", "cancel", "list"):
         sub = subs.add_parser(name, help=f"{name.capitalize()} task records", description=(
-            "Read a task record. A placed writer can read its own live scope, including grants, from the authority."
+            "Read one or more task records. A placed writer can read its own live scope, including grants, from the authority."
             if name == "status" else None
         ))
         if name == "list":
@@ -512,6 +513,18 @@ def build_parser() -> argparse.ArgumentParser:
         else:
             sub.add_argument("task_id", help="Task ID returned by dispatch")
             sub.add_argument("--run-nonce", help="Expected run identity (default: omit check)")
+        if name == "status":
+            sub.add_argument("more", nargs="*", metavar="TASK[:NONCE]",
+                             help="For several tasks, append :NONCE to any ID (including the first) to check its run")
+            sub.formatter_class = argparse.RawDescriptionHelpFormatter
+            sub.epilog = (
+                f"Examples:\n  .venv/bin/python {_DISPATCH} status alpha --run-nonce NONCE\n"
+                f"  .venv/bin/python {_DISPATCH} status alpha:NONCE beta gamma:OTHER_NONCE\n"
+                "Outputs: one JSON record, or one JSON line per task in argument order for several tasks.\n"
+                "  Unanswered tasks have only task_id and error (task_not_found, run_nonce_mismatch or status_unavailable).\n"
+                "Exit codes: 0 all answered, 2 invalid request or at least one unanswered task.\n"
+                "Related: dispatch list, dispatch wait, #3918."
+            )
         if name == "wait":
             sub.add_argument("--timeout", type=float, default=0,
                              help="Bounded wait seconds before returning 124; 0 is unlimited (default: 0; turns use e.g. 300 in a loop)")
@@ -2836,6 +2849,87 @@ def _classify_dispatch_exception(exc: BaseException) -> DispatchRefusal | None:
     return None
 
 
+def _batch_status_record(task_id: str, nonce: str | None) -> dict:
+    """Keep single-status precedence, loading the worker only when a record may need recovery."""
+    from lu_machinery.dispatcher import store
+
+    # queue._answered: a supervised or final record answers its own nonce. A retry gets a fresh nonce.
+    record = None
+    if nonce:
+        with contextlib.suppress(ValueError, OSError):
+            record = store.read(task_id, nonce, missing_ok=True)
+    status = record.get("status") if record else None
+    if record is None or not isinstance(status, str) or (record.get("pid") is None and status not in store.TERMINAL):
+        from lu_machinery.dispatcher import queue
+
+        if waiting := queue.find(task_id, nonce):
+            return waiting
+        record = store.read(task_id, nonce, missing_ok=True)
+    if record is None:
+        raise ValueError("task not found")
+    if "lu_machinery.dispatcher.worker" not in sys.modules and not _needs_observe(record, store.ACTIVE):
+        return record
+    from lu_machinery.dispatcher import worker
+
+    return worker._observe(record)
+
+
+def _writer_scope(task: str, nonce: str | None) -> dict:
+    from lu_machinery.dispatcher import ownership
+    from lu_machinery.fleet_comms import peer_relay
+
+    if not task:
+        raise ValueError("relay_scope_task_mismatch")
+    scope = peer_relay.task_scope(os.environ.get(peer_relay.RELAY_ENV, ""), task, include_status=True)
+    if nonce is not None and nonce != scope["run_nonce"]:
+        raise ValueError("relay_scope_run_mismatch")
+    ownership.effective_scope(scope)
+    return {key: scope[key] for key in (
+        "task_id", "run_nonce", "status", "mode", "repository", "owned_paths", "owned_path_grants",
+    )}
+
+
+def _status_many(requests: list[str]) -> int:
+    import json
+    import subprocess
+
+    from lu_machinery.common import json_depth
+    from lu_machinery.dispatcher.ownership import TASK_ID_ENV
+    from lu_machinery.fleet_comms import peer_relay
+
+    placed_task = os.environ.get(TASK_ID_ENV, "") if peer_relay.placed_review() else None
+    turn = peer_relay.placed_coordinator()
+    code = 0
+    for request in requests:
+        task_id, separator, value = request.partition(":")
+        nonce = value if separator else None
+        try:
+            if nonce == "":
+                raise ValueError("empty nonce")
+            if placed_task is None:
+                row = _batch_status_record(task_id, nonce)
+            elif not turn and task_id == placed_task:
+                row = _writer_scope(placed_task, nonce)
+            else:
+                if turn:
+                    rc, body = peer_relay.coordinator_call("turn-status", {"child_task": task_id, "child_nonce": nonce})
+                else:
+                    rc, body = peer_relay.review_call("helper-status", {"review_task": task_id, "review_nonce": nonce})
+                if rc:
+                    raise ValueError("relay_status_refused")
+                row = json_depth.loads(body, max_depth=16)  # not-a-parameter: same reply bound as peer_relay.task_scope
+                if not isinstance(row, dict) or row.get("task_id") != task_id:
+                    raise ValueError("relay_status_invalid")
+            line = json.dumps(row, allow_nan=False)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError) as exc:
+            code = 2
+            error = {"task not found": "task_not_found", "run nonce mismatch": "run_nonce_mismatch",
+                     "relay_scope_run_mismatch": "run_nonce_mismatch"}.get(str(exc), "status_unavailable")
+            line = json.dumps({"task_id": task_id, "error": error})
+        print(line)
+    return code
+
+
 def main(
     argv=None, *, initialize_process: bool = False, refusal_out: list[DispatchRefusal] | None = None,
     writer_run: str | None = None, detached: bool = False,
@@ -2849,6 +2943,10 @@ def main(
     args = parser.parse_args(words)
     if hasattr(args, "rules") and not any(word.partition("=")[0] == "--rules" for word in words):
         parser.error("spell --rules short explicitly")
+    if args.command == "status" and args.more:
+        if args.run_nonce is not None:
+            parser.error("for several tasks use TASK:NONCE instead of --run-nonce")
+        return _status_many([args.task_id, *args.more])
     if args.command == "list":
         import subprocess
 
@@ -2916,17 +3014,7 @@ def main(
                 f"helper-{args.command}", {"review_task": args.task_id, "review_nonce": args.run_nonce},
             )
         if placed and args.command == "status" and not turn_nonce:
-            from lu_machinery.dispatcher import ownership
-
-            if not task or args.task_id != task:
-                raise ValueError("relay_scope_task_mismatch")
-            scope = peer_relay.task_scope(os.environ.get(peer_relay.RELAY_ENV, ""), task, include_status=True)
-            if args.run_nonce is not None and args.run_nonce != scope["run_nonce"]:
-                raise ValueError("relay_scope_run_mismatch")
-            ownership.effective_scope(scope)
-            print(json.dumps({key: scope[key] for key in (
-                "task_id", "run_nonce", "status", "mode", "repository", "owned_paths", "owned_path_grants",
-            )}, indent=2))
+            print(json.dumps(_writer_scope(task, args.run_nonce), indent=2))
             return 0
         if args.command == "status-or-fail":
             return _status_or_fail(args)
