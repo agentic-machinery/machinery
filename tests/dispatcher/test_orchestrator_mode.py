@@ -503,6 +503,42 @@ _KUBE_DOJO_COORDINATORS = (
     ("codex", "gpt-6.2-sol", "codex-kube-dojo"),
     ("agy", "gemini-4-neon-high", "gemini-kube-dojo"),
 )
+_VIDEOS_COORDINATORS = (
+    ("claude", "claude-opus-5-5", "claude-videos"),
+    ("codex", "gpt-6.2-sol", "codex-videos"),
+    ("agy", "gemini-4-neon-high", "gemini-videos"),
+)
+
+
+@pytest.mark.parametrize(("agent", "model", "slot"), _VIDEOS_COORDINATORS)
+def test_videos_orchestrator_dry_run_admits_registered_coordinator_and_successor(
+    sandbox, monitor, cto_seat, dispatch_slice_probe, monkeypatch, capsys, agent, model, slot,
+):
+    """Detect missing films coordinator registration or a slot without stream succession."""
+    from lu_machinery.dispatcher import admission, cli, environment
+    from lu_machinery.fleet import ignored_task_output
+    from lu_machinery.session_streams.receipts import register_manifest_inventory
+    from tests.dispatcher.conftest import in_process_repo
+
+    in_process_repo(sandbox, monkeypatch)
+    dispatch_slice_probe["ready"] = True
+    monkeypatch.setattr(admission, "spawn_supervisor", lambda *_a, **_k: pytest.fail("a dry run spawned"))
+    register_manifest_inventory(
+        monitor.store, sandbox.repo, streams_yaml=Path("lu_machinery/config/issue_streams.yaml"), read_handoff_files=False,
+    )
+    stream, task_id = "epic:14937", f"turn-videos-{agent}"
+    args = ["dispatch", "--agent", agent, "--model", model, "--mode", "orchestrator", "--stream", stream,
+            "--prompt", "Drive the films stream", "--hard-timeout", "600", "--initiator", "claude-cto",
+            "--task-id", task_id, "--dry-run"]
+    # allow-hardcoded-epic: #3907 requires a dry run for this exact epic.
+    assert cli.main(args) == 0, capsys.readouterr().err
+    # allow-hardcoded-epic: check that admission preserves the requested epic from #3907.
+    assert json.loads(capsys.readouterr().out)["orchestrator"] == {"stream": stream}
+    assert store.read(task_id, missing_ok=True) is None
+    identity = environment.orchestrator_identity(stream, agent=agent, model=model)
+    assert (identity.session_epic, identity.slot) == ("videos", slot)
+    # allow-hardcoded-epic: the successor must use the same lease as this dry run.
+    assert ignored_task_output.succession_streams()[0].get(slot) == stream
 
 
 @pytest.mark.parametrize(("agent", "model", "slot"), _KUBE_DOJO_COORDINATORS)

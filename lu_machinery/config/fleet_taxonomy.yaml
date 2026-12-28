@@ -125,3 +125,10 @@ areas:
     epics:
       - number: 13636
         name: "kube-dojo lane (coordinating stream for kube-dojo/kube-dojo.github.io#2272)"
+  videos:
+    id: videos
+    aliases:
+      - videos
+    epics:
+      - number: 14937
+        name: "Our films"

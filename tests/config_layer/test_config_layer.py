@@ -618,7 +618,7 @@ def _operating_readers():
     """Exercise the values consumed by each decision, including warm in-process caches."""
     from lu_machinery.agent_runtime import failover, target_admission
     from lu_machinery.api import config, lesson_acceptance, state_router, subscriptions
-    from lu_machinery.api.session_streams_router import _expected_coordinators
+    from lu_machinery.api.session_streams_router import _coordinator_roster, _expected_coordinators
     from lu_machinery.ci.stack_currency_report import load_pin_rows
     from lu_machinery.config_layer import packaged_config_path
     from lu_machinery.config_layer.agent_defaults import default_account_setting
@@ -645,9 +645,10 @@ def _operating_readers():
         return chain.cooldown_ttl_s if chain else None
 
     def reporting():
-        roster = {str(n): {"stream_ids": [f"epic:{n}"]} for n in (11254, 7994, 5703, 2836, 4431)}
+        roster = _coordinator_roster()
+        assert roster is not None
         assert _expected_coordinators(roster)
-        return roster["7994"]["name"]
+        return roster["epic:7994"]["name"]
 
     return {
         "advisory_watch.yaml": lambda: advisory_watch.settings()["scan_every_minutes"],
