@@ -1605,6 +1605,7 @@ def test_ended_lead_with_planned_next_start_shows_time_without_warning(monkeypat
     "2026-12-29",
     "2026-12-29T08:05:00",
     "2026-02-30T08:05:00Z",
+    "9999-12-31T23:59:59-01:00",
     12345,
     True,
     "2026-12-28T20:00:00Z",

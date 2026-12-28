@@ -530,11 +530,11 @@ def _planned_start(value: object, now: datetime, *, ended_at: str | None = None)
         return None
     try:
         parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
+        if parsed.tzinfo is None:
+            return None
+        utc_dt = parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    utc_dt = parsed.astimezone(UTC)
     if (ended_dt := panel_values.parse_iso_datetime(ended_at)) is not None and utc_dt <= ended_dt:
         return None
     if now - utc_dt > _PLANNED_START_GRACE:

@@ -633,7 +633,7 @@ function renderCloudSessions(cloud) {
 }
 
 const OWNERS_URL = "/api/session-streams/v1/coordinators";
-const PLANNED_START_GRACE_MS = 15 * 60 * 1000;
+const PLANNED_START_GRACE_MS = 15 * 60 * 1000; // not-a-parameter: fixed 15-minute grace window of AC-03 (#3195), mirroring session_streams_router._PLANNED_START_GRACE
 const MONTHS_UTC = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const ISO_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|([+-])(\d{2}):(\d{2}))$/;
 const OWNER_STATE_META = {
