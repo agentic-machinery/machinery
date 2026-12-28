@@ -1066,30 +1066,43 @@ def _locate_record(tasks_root: Path, task_id: str) -> Path | None:
     uses ``is_file()``, which on 3.14 answers False on an access failure.)
     """
     for candidate in (task_record_path(tasks_root, task_id), archived_task_record_path(tasks_root, task_id)):
-        try:
-            if S_ISREG(os.stat(candidate).st_mode):
-                return candidate
-        except FileNotFoundError:
-            if _proven_absent(candidate):
-                continue
-        except OSError as exc:
-            raise TaskRecordError("TASK_RECORD_UNREADABLE") from exc
-        raise TaskRecordError("TASK_RECORD_UNREADABLE")  # a dangling link, a non-regular entry or no reachable directory
+        for attempt in range(2):
+            try:
+                if S_ISREG(os.stat(candidate).st_mode):
+                    return candidate
+            except FileNotFoundError:
+                if _proven_absent(candidate):
+                    break
+                # A concurrent writer may create the record between os.stat and _proven_absent's os.lstat.
+                if attempt == 0:
+                    continue
+            except OSError as exc:
+                raise TaskRecordError("TASK_RECORD_UNREADABLE") from exc
+            raise TaskRecordError("TASK_RECORD_UNREADABLE")  # a dangling link, a non-regular entry or no reachable directory
     return None
 
 
 def read(task_id: str, nonce: str | None = None, *, missing_ok=False, tasks_root: Path | None = None) -> dict | None:
     """The task's record, hot or archived; ``None`` with ``missing_ok`` only when no record is proven to exist."""
     default = record_path(task_id)  # validates the id, whichever store is read
-    path = _locate_record(default.parent if tasks_root is None else tasks_root, task_id)
-    if path is None:
-        if missing_ok:
-            return None
-        raise ValueError("task not found")
-    record = _read_path(path)
-    if nonce is not None and record.get("run_nonce") != nonce:
-        raise ValueError("run nonce mismatch")
-    return record
+    root = default.parent if tasks_root is None else tasks_root
+    for attempt in range(2):
+        path = _locate_record(root, task_id)
+        if path is None:
+            if missing_ok:
+                return None
+            raise ValueError("task not found")
+        try:
+            record = _read_path(path)
+        except TaskRecordError as exc:
+            # An unused hold may be unlinked or a record archived between _locate_record and open.
+            if attempt == 0 and isinstance(exc.__cause__, FileNotFoundError):
+                continue
+            raise
+        if nonce is not None and record.get("run_nonce") != nonce:
+            raise ValueError("run nonce mismatch")
+        return record
+    raise TaskRecordError("TASK_RECORD_UNREADABLE")
 
 
 def task_page(task_id: str) -> str | None:

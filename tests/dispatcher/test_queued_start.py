@@ -1125,3 +1125,79 @@ def test_unreadable_mode_counts_as_an_owner_order(tmp_path, monkeypatch, label, 
     assert active == sorted([f"bad-{label}", "ord-1", "ord-2", "ord-3"])
     with pytest.raises(host_admission.Refused, match=f"bad-{label}"):
         queue.check_owner_cap()
+
+
+def test_a_wait_survives_concurrent_record_creation_and_unused_hold_removal(tmp_path, monkeypatch):
+    """Defect class (#3593): dispatch wait fails with TASK_RECORD_UNREADABLE when a queued start creates its task
+    record between os.stat and _proven_absent's os.lstat in store._locate_record, or when an unused admission hold
+    is removed between _locate_record and _read_path in store.read; a real dangling symlink must still refuse."""
+    from pathlib import Path
+
+    from lu_machinery.dispatcher import store
+
+    host = _isolated_queue(tmp_path, monkeypatch)
+
+    # 1. Record created between os.stat (FileNotFoundError) and _proven_absent's os.lstat while wait polls the ticket.
+    _queue_submit("race-create", refusal=_capacity_refusal("load"))
+    [ticket] = queue.tickets()
+    record_path = host.tasks / "race-create.json"
+    real_stat = os.stat
+    create_armed = False
+    create_fired = False
+
+    def stat_then_create(path, *args, **kwargs):
+        nonlocal create_fired
+        try:
+            return real_stat(path, *args, **kwargs)
+        except FileNotFoundError:
+            if create_armed and not create_fired and Path(path) == record_path:
+                create_fired = True
+                store._write(record_path, {
+                    "schema_version": 2, "task_id": "race-create", "run_nonce": ticket["run_nonce"],
+                    "status": "done", "pid": 1, "agent": "codex", "mode": "workspace-write",
+                }, exclusive=True)
+            raise
+
+    def on_create_tick(number):
+        nonlocal create_armed
+        if number == 1:
+            create_armed = True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", stat_then_create)
+        shown, code, ticks = _wait_with_ticks(monkeypatch, on_create_tick, "race-create", ticket["run_nonce"], timeout=5)
+    assert create_fired
+    assert (shown["status"], shown["run_nonce"], code, ticks) == ("done", ticket["run_nonce"], 0, 1)
+
+    # 2. Unused admission hold unlinked between _locate_record and _read_path while wait polls the ticket.
+    _queue_submit("race-unlink", brief=b"second", refusal=_capacity_refusal("load"))
+    hold_ticket = next(item for item in queue.tickets() if item["task_id"] == "race-unlink")
+    hold_path = host.tasks / "race-unlink.json"
+    store._write(hold_path, {
+        "schema_version": 2, "task_id": "race-unlink", "run_nonce": hold_ticket["run_nonce"],
+        "status": "spawning", "pid": None, "agent": "codex", "mode": "workspace-write",
+        "admission_hold": {"run_nonce": hold_ticket["run_nonce"], "admitted_at": store.now()},
+    }, exclusive=True)
+    real_read_text = store._read_record_text
+    unlink_fired = False
+
+    def unlink_before_open(path):
+        nonlocal unlink_fired
+        if not unlink_fired and Path(path) == hold_path:
+            unlink_fired = True
+            hold_path.unlink()
+        return real_read_text(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_read_record_text", unlink_before_open)
+        shown, code, _ticks = _wait_with_ticks(
+            monkeypatch, lambda _n: None, "race-unlink", hold_ticket["run_nonce"], timeout=2,
+        )
+    assert unlink_fired
+    assert (shown["status"], shown["run_nonce"], code) == ("queued", hold_ticket["run_nonce"], 124)
+
+    # 3. Control: a real dangling symlink at the record path still fails closed as TASK_RECORD_UNREADABLE.
+    dangling = host.tasks / "dangling-task.json"
+    dangling.symlink_to(tmp_path / "missing-target.json")
+    with pytest.raises(store.TaskRecordError, match="TASK_RECORD_UNREADABLE"):
+        store.read("dangling-task", missing_ok=True)
