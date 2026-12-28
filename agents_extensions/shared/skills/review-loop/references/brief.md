@@ -52,11 +52,35 @@ One object matching the
 
 ## Delta rounds (round 2 and later)
 
-Keep the frozen sections. Add both heads, the fix diff and its size, the criteria affected, new evidence, the
-admission receipts, and each earlier ID with disposition and proof. The reviewer marks every earlier ID resolved
-or still open, confirms or contests each `not_applicable`, and contests an outcome label with
-`CONTEST <finding-id>: <reason>` in `overall.explanation`. A repair round's APPROVE says
-`REPAIR_VERIFIED: <delta_sha256>` once the whole delta is only the repair.
+Keep the frozen sections and `Review target: <merge-base>..<head>`. Generate the repeat-review packet with the
+installed CLI:
+
+```bash
+"$PY" -P -m lu_machinery.review.closeout_cli --state-file "$STATE" repeat-packet \
+  --base "origin/$BASE" --prev-head "$PREV_HEAD" --head "$HEAD_SHA" \
+  --prev-reply-file "$PREV_REPLY" --repo-root . --brief-only
+```
+
+Pass `--dispositions-file "$DISPOSITIONS"` for author labels and evidence (or `--pr "$PR"` when the earlier
+reply is published in full on GitHub), and add `--protection-boundary-changed` if the repair alters a
+protection boundary.
+
+- **Use `git range-diff`, never a plain `git diff <prev-head>..<head>`.** Always include: the full PR file
+  manifest (`git diff --stat`), diff-growth delta (previous vs current shortstat), every open or contested
+  finding in full (`id`, priority, `body`, `why_wrong`, `verbatim`, `smallest_fix`, author disposition and
+  evidence) with the complete enclosing function at `HEAD`, and callers plus data sources/direct collaborators
+  of every changed production function.
+- **Keep full checkout access.** Never strip shell or file-read tools; the reviewer keeps the right to open
+  any collaborator or the full diff, and the verdict stays bound to the full head.
+- **Fall back to the full PR diff** (`mode: full`) when: the earlier round was not `review_complete: true`
+  (or its reply/findings are missing or withheld), the base branch touched any file of the change or a
+  conflict merge occurred, the repair added files outside the earlier file set or exceeded half of the earlier
+  round's changed lines, or the repair altered a protection boundary (any non-comment code change on a
+  `security_paths.py` path or explicit `--protection-boundary-changed`).
+- Also include exact-head CI and test output, affected criteria, and admission receipts. The reviewer marks
+  every earlier ID resolved or still open, confirms or contests each `not_applicable`, and contests an outcome
+  label with `CONTEST <finding-id>: <reason>` in `overall.explanation`. A repair round's APPROVE says
+  `REPAIR_VERIFIED: <delta_sha256>` once the whole delta is only the repair.
 
 ## Commands a read-only reviewer can run
 
