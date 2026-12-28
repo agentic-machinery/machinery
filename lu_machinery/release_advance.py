@@ -679,15 +679,11 @@ def _release_state_entry(state: dict[str, Any], version: str) -> dict[str, Any]:
     return entry
 
 
-def _rollout_unsettled(state: Mapping[str, Any], version: str) -> bool:
-    """Whether a canary rollout of ``version`` started and has not yet sent its success notice."""
+def _release_unsettled(state: Mapping[str, Any], version: str) -> bool:
+    """Whether ``version`` already has a tracked release record that has not yet settled."""
     releases = state.get("releases")
     entry = releases.get(version) if isinstance(releases, dict) else None
-    return (
-        isinstance(entry, dict)
-        and isinstance(entry.get("rollout"), dict)
-        and entry.get("ready_notified") is not True
-    )
+    return isinstance(entry, dict) and entry.get("ready_notified") is not True
 
 
 def _resume_generation(rel_state: Mapping[str, Any]) -> int:
@@ -2065,9 +2061,10 @@ def advance_release(
             )
 
         version = release.version
-        # The rollout installs main itself, so an installed version proves nothing while the rollout that
-        # installed it is unverified, halted, or has not sent its notice: settle that first.
-        if ports.installed_version() == version and not _rollout_unsettled(state, version):
+        installed = ports.installed_version()
+        # An installed version proves nothing while a tracked release still has open PRs, an active halt,
+        # an unverified rollout or an unsent final notice: settle that first.
+        if installed == version and not _release_unsettled(state, version):
             scheduled_report = _maybe_trigger_scheduled_cut(
                 ports, resolved_state_dir, state, settings, now=effective_now, x_agent=x_agent,
             )
@@ -2238,6 +2235,15 @@ def advance_release(
             rollout_state = rel_state.get("rollout")
             if rollout_state is not None and not isinstance(rollout_state, dict):
                 raise AdvanceStateError("state.json has invalid rollout record")
+            if installed == version and rollout_state is None:
+                rel_state["ready_notified"] = True
+                _save_state(resolved_state_dir, state)
+                return AdvanceReport(
+                    status="idle",
+                    step="already_installed",
+                    detail=f"lu-machinery {version} is already installed",
+                    version=version,
+                )
             if settings.rollout.enabled or rollout_state is not None:
                 recorded_previous = rollout_state.get("previous_version") if rollout_state else None
                 if rollout_state and rollout_state.get("status") == "rolled_out":
