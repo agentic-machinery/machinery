@@ -1002,6 +1002,87 @@ def test_whole_reading_may_come_from_several_orders(life, capsys, corrected):
 
 
 @pytest.fixture
+def attached(life):
+    """The life whose second whole reading had its order in an attached file. Its prompt only names the file by hash."""
+    root = life[0]
+    tasks = root / "tasks"
+    packet = tasks / "lead.inputs/part-1.md"
+
+    def attach(name="source-sol"):
+        task, prompt = tasks / f"{name}.json", tasks / f"{name}.prompt"
+        was, order = prompt.stat(), prompt.read_text()
+        packet.parent.mkdir(exist_ok=True)
+        packet.write_text(order)
+        brief = f"Compare only the statement IDs in {packet.name}. Packet SHA-256 {sha(order)}. No other packet."
+        prompt.write_text(brief)
+        os.utime(prompt, (was.st_atime, was.st_mtime))
+        proof_of_mount = {"bytes": len(order.encode()), "mount": "/agy-inputs/0", "sha256": sha(order)}
+        write(task, dict(json.loads(task.read_text()), prompt_sha256=sha(brief), write_boundary={"inputs": [proof_of_mount]},
+                         options={"inputs": json.dumps([{**proof_of_mount, "index": 0, "path": str(packet)}])}))
+
+    attach()
+    return life, packet, attach
+
+
+@pytest.mark.parametrize("place", ["given path", "permanent copy", "folder of another run"])
+def test_comparison_with_an_attached_order_counts(attached, capsys, place):
+    """Defect class: a complete comparison counts as never made because its questions came in a file, or that file was moved."""
+    (root, *_, compare, _, prove), packet, attach = attached
+    compare("source-sol", SOL, ["00000001", "00000002"], faults=[("00000002", "wrong", "The source says no.")])
+    attach()
+    if place != "given path":
+        copy = root / (f"page-proof-packets/{sha(packet.read_text())}.md" if place == "permanent copy" else "tasks/next.artifacts/moved.md")
+        copy.parent.mkdir()
+        packet.rename(copy)
+    found = [c for c in proof.Runs(root, PERSON).comparisons({datetime(2026, 12, 25, tzinfo=UTC).date()})
+             if c.run["task_id"] == "source-sol"]
+    assert [(c.asked, c.answered, c.faults) for c in found] == [
+        (["00000001", "00000002"], {"00000001", "00000002"}, {"00000002": {("wrong", "The source says no.")}})]
+    code, out = prove(capsys)
+    assert code == 0, out
+
+
+@pytest.mark.parametrize("fault", ["one changed byte", "not named", "not given", "missing", "another page", "one missing ID"])
+def test_comparison_without_its_exact_attached_order_is_refused(attached, capsys, fault):
+    """Defect class: a run vouches for questions that nobody can show it was asked, or that it did not all answer."""
+    (root, *_, compare, _, prove), packet, attach = attached
+    assert prove(capsys)[0] == 0
+    task, prompt = root / "tasks/source-sol.json", root / "tasks/source-sol.prompt"
+    run = json.loads(task.read_text())
+    match fault:
+        case "one changed byte":
+            packet.write_text(packet.read_text().replace("Text.", "Text!", 1))
+        case "not named":
+            was = prompt.stat()
+            prompt.write_text(prompt.read_text().replace(sha(packet.read_text()), "e" * 64))
+            os.utime(prompt, (was.st_atime, was.st_mtime))
+            write(task, dict(run, prompt_sha256=sha(prompt.read_text())))
+        case "not given":
+            write(task, dict(run, write_boundary={"inputs": []}))
+        case "missing":
+            packet.unlink()
+        case "another page":
+            compare("source-sol", SOL, ["00000001", "00000002"], page="bio/other")
+            attach()
+        case "one missing ID":
+            compare("source-sol", SOL, ["00000001", "00000002"], answered=["00000001"])
+            attach()
+    code, out = prove(capsys)
+    assert code == 1 and f"{PERSON}  source_check  missing  1 of 2 whole readings have a finished run" in out
+
+
+def test_damaged_record_of_an_unrelated_run_does_not_close_the_page(attached, capsys):
+    """Defect class: looking for attached orders reads records of other work, and one damaged file there makes every page unknown."""
+    (root, *_, prove), _, _ = attached
+    order = root / "tasks/source-sol.prompt"
+    (root / "tasks/other.prompt").write_bytes(order.read_bytes())
+    os.utime(root / "tasks/other.prompt", (order.stat().st_atime, order.stat().st_mtime))
+    (root / "tasks/other.json").write_text("{")
+    code, out = prove(capsys)
+    assert code == 0, out
+
+
+@pytest.fixture
 def listed(life):
     """The life with one later check that lists its three sentences. Two runs of one model answered them."""
     *_, sources, compare, check, _ = life
