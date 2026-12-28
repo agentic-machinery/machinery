@@ -1981,8 +1981,8 @@ def _cmd_approval_audit(args: argparse.Namespace) -> int:
     return 0
 
 
-def _read_pr_prev_reply(repo_root: Path, repository: str | None, pr_number: int, prev_head: str) -> str | None:
-    """Latest trusted verdict comment for *prev_head* on *pr_number*, or None when unavailable."""
+def _read_pr_prev_reply(repo_root: Path, repository: str | None, pr_number: int, prev_head: str) -> list[str] | None:
+    """All trusted verdict comments for *prev_head* on *pr_number*, or None when unavailable."""
     from lu_machinery.orchestration.integration_sweep import SweepError
     from lu_machinery.review import record_cf_verdict as recorder
 
@@ -1993,14 +1993,18 @@ def _read_pr_prev_reply(repo_root: Path, repository: str | None, pr_number: int,
     try:
         login = adapter.identity()
         comments = adapter.comments(slug, pr_number)
-    except (SweepError, OSError, RuntimeError):
+        trusted = recorder._trusted_markers(comments, login, reject_malformed=True)
+    except (SweepError, OSError, RuntimeError, recorder.RecordError):
         return None
-    matches = [
-        comments[idx].get("body")
-        for idx, marker in recorder._trusted_markers(comments, login)
-        if marker.get("sha") == prev_head and isinstance(comments[idx].get("body"), str)
-    ]
-    return matches[-1] if matches else None
+    matches: list[str] = []
+    for idx, marker in trusted:
+        if marker.get("sha") != prev_head:
+            continue
+        body = comments[idx].get("body")
+        if not isinstance(body, str):
+            return None
+        matches.append(body)
+    return matches or None
 
 
 def _cmd_repeat_packet(args: argparse.Namespace) -> int:
@@ -2009,7 +2013,7 @@ def _cmd_repeat_packet(args: argparse.Namespace) -> int:
     target_resolution_error = _lazy("TargetResolutionError")
     try:
         repo_root = _lazy("resolve_review_repository")(args.repo_root, args.repo, mode="local")
-        prev_reply: str | None = None
+        prev_reply: str | list[str] | None = None
         if args.prev_reply_file is not None:
             try:
                 prev_reply = Path(args.prev_reply_file).read_text(encoding="utf-8")
@@ -2035,23 +2039,15 @@ def _cmd_repeat_packet(args: argparse.Namespace) -> int:
             dispositions = raw_disp
 
         packet = build_repeat_review_packet(
-            repo_root,
-            base=args.base,
-            prev_head=args.prev_head,
-            head=args.head,
-            prev_base=args.prev_base,
-            prev_reply=prev_reply,
-            dispositions=dispositions,
+            repo_root, base=args.base, prev_head=args.prev_head, head=args.head, prev_base=args.prev_base,
+            prev_reply=prev_reply, dispositions=dispositions,
             protection_boundary_changed=bool(args.protection_boundary_changed),
         )
     except CloseoutStateError:
         raise
     except (RepairRefused, target_resolution_error) as exc:
         raise CloseoutStateError(str(exc)) from exc
-    if args.brief_only:
-        print(packet["brief_section"], end="")
-    else:
-        print(json.dumps(packet, indent=2))
+    print(packet["brief_section"], end="") if args.brief_only else print(json.dumps(packet, indent=2))
     return 0
 
 

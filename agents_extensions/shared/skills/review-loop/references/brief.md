@@ -75,8 +75,8 @@ protection boundary.
 - **Fall back to the full PR diff** (`mode: full`) when: the earlier round was not `review_complete: true`
   (or its reply/findings are missing or withheld), the base branch touched any file of the change or a
   conflict merge occurred, the repair added files outside the earlier file set or exceeded half of the earlier
-  round's changed lines, or the repair altered a protection boundary (trust boundary, guard or permission check
-  on a `security_paths.py` path).
+  round's changed lines, or the repair altered a protection boundary (any non-comment code change on a
+  `security_paths.py` path or explicit `--protection-boundary-changed`).
 - Also include exact-head CI and test output, affected criteria, and admission receipts. The reviewer marks
   every earlier ID resolved or still open, confirms or contests each `not_applicable`, and contests an outcome
   label with `CONTEST <finding-id>: <reason>` in `overall.explanation`. A repair round's APPROVE says

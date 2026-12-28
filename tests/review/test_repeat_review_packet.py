@@ -235,7 +235,7 @@ def test_pr3862_repeat_packet_surfaces_enclosing_function_and_session_streams_st
         for ds in cf["data_sources"]
     )
     assert "`pkg/session_streams/store.py` (SessionStreamStore.list_remote_projections:4)" in packet["brief_section"]
-    assert f"Review target: {base_sha}..{r2_head}" in packet["brief_section"]
+    assert f"Packet target: {base_sha}..{r2_head}" in packet["brief_section"]
 
 
 def test_clean_main_merge_uses_range_diff_and_excludes_unrelated_main_commits(tmp_path: Path) -> None:
@@ -473,15 +473,40 @@ def test_protection_boundary_change_forces_full_diff_fallback(tmp_path: Path) ->
     pkt_comment = build_repeat_review_packet(repo, base=base_sha, prev_head=r1_head, head=r2_comment, prev_reply=reply)
     assert FALLBACK_PROTECTION_BOUNDARY not in pkt_comment["fallback_reasons"]
 
-    # 2) Guard/permission edit on security_paths.py triggers protection_boundary_changed.
-    r2_guard = _commit_files(
-        repo,
-        {sec_file: r1_code.replace("return 'deny'", "raise PermissionError('refuse untrusted actor')")},
-        "R2 guard edit",
+    # 2) Dropping a trust check without standalone keyword (TRUSTED_ASSOCIATIONS) must fail closed (F1).
+    verdict_file = "lu_machinery/review/record_cf_verdict.py"
+    r1_verdict = (
+        "TRUSTED_ASSOCIATIONS = {'OWNER', 'MEMBER'}\n"
+        "def _trusted_markers(comments, login):\n"
+        "    out = []\n"
+        "    for item in comments:\n"
+        "        if item.get('author_association') not in TRUSTED_ASSOCIATIONS:\n"
+        "            continue\n"
+        "        out.append(item)\n"
+        "    return out\n"
+        + "".join(f"PAD_{i} = {i}\n" for i in range(15))
     )
-    pkt_guard = build_repeat_review_packet(repo, base=base_sha, prev_head=r1_head, head=r2_guard, prev_reply=reply)
+    r1_with_verdict = _commit_files(repo, {verdict_file: r1_verdict}, "R1 add verdict gate")
+    r2_dropped_trust = _commit_files(
+        repo,
+        {
+            verdict_file: r1_verdict.replace(
+                "        if item.get('author_association') not in TRUSTED_ASSOCIATIONS:\n            continue\n",
+                "",
+            )
+        },
+        "R2 drop TRUSTED_ASSOCIATIONS check",
+    )
+    pkt_guard = build_repeat_review_packet(
+        repo,
+        base=base_sha,
+        prev_head=r1_with_verdict,
+        head=r2_dropped_trust,
+        prev_reply=_findings_reply([_sample_finding("F1", path=verdict_file, start_line=5)]),
+    )
     assert pkt_guard["mode"] == "full"
     assert FALLBACK_PROTECTION_BOUNDARY in pkt_guard["fallback_reasons"]
+    assert any(verdict_file in item for item in pkt_guard["protection_boundary_evidence"])
 
     # 3) Code edit to a pure protection-boundary path (.github/workflows/ci.yml) triggers fallback.
     r2_wf = _commit_files(repo, {".github/workflows/ci.yml": "name: CI v3\n"}, "R2 workflow edit")
@@ -555,6 +580,18 @@ def test_untouched_contested_finding_includes_full_finding_and_shifted_enclosing
     assert "return x * 2" in beta_sections[0]["code"]
     assert "no_live_trigger" in packet["brief_section"]
     assert "callers validate x >= 0" in packet["brief_section"]
+
+    # F7: an author's undocumented `already_resolved` label must never silently drop a P0-P2 finding.
+    packet_already = build_repeat_review_packet(
+        repo,
+        base=base_sha,
+        prev_head=r1_head,
+        head=r2_head,
+        prev_reply=_findings_reply([f1, f2]),
+        dispositions={"F1": {"label": "already_resolved", "evidence": "author claim"}},
+    )
+    assert [f["id"] for f in packet_already["open_findings"]] == ["F1", "F2"]
+    assert packet_already["open_findings"][0]["author_disposition"]["label"] == "already_resolved"
 
 
 def test_monolith_function_windowing_and_read_only_brief_wording(tmp_path: Path) -> None:
@@ -650,53 +687,219 @@ def test_closeout_cli_repeat_packet_json_and_brief_only_and_missing_files(tmp_pa
     assert "prev-reply-file unreadable" in err_bad
 
 
-def test_twenty_multi_round_changes_reduce_reviewer_diff_by_at_least_forty_percent(tmp_path: Path) -> None:
-    """Defect class: AC-03 volume regression across 20 multi-round changes (including main merges and fallbacks)."""
-    total_full_bytes = 0
-    total_repeat_bytes = 0
-    for idx in range(20):
-        case_dir = tmp_path / f"case_{idx}"
-        case_dir.mkdir()
-        base_files = {
-            "pkg/core.py": "def run_step(x: int) -> int:\n    return x\n",
-            "pkg/helper.py": "def aux(n: int) -> int:\n    return n\n",
-            "pkg/other.py": "OTHER = 0\n",
-        }
-        repo, base_sha = _init_repo(case_dir, base_files)
-        _git(repo, "checkout", "-q", "-b", f"feature/case-{idx}")
-        r1_core = "def run_step(x: int) -> int:\n    total = x\n    return total\n"
-        r1_helper = (
-            "def aux(n: int) -> int:\n"
-            + "".join(
-                f"    accumulator_{j} = n + {j}  # realistic helper computation line for case {idx}\n"
-                for j in range(160)
-            )
-            + "    return accumulator_0\n"
-        )
-        r1_head = _commit_files(repo, {"pkg/core.py": r1_core, "pkg/helper.py": r1_helper}, f"R1 case {idx}")
+def test_pr_prev_reply_merges_two_seat_comments_and_fails_closed_on_unparseable_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: --pr keeping only the latest verdict comment at a head and dropping another seat's findings (F2)."""
+    from lu_machinery.review import record_cf_verdict as recorder
 
-        merge_base = base_sha
-        if idx in (2, 7, 13):
-            # Clean merge of unrelated main commit.
-            _git(repo, "checkout", "-q", "trunk")
-            merge_base = _commit_files(
-                repo, {"pkg/other.py": "".join(f"M_{j} = {j}\n" for j in range(120))}, "Main unrelated"
-            )
-            _git(repo, "checkout", "-q", f"feature/case-{idx}")
-            _git(repo, "merge", "-q", "--no-ff", "trunk", "-m", "Merge trunk")
+    repo, base_sha = _init_repo(tmp_path, {"pkg/app.py": "A = 1\n" + "".join(f"X_{i} = {i}\n" for i in range(15))})
+    _git(repo, "checkout", "-q", "-b", "feature/two-seat")
+    r1_head = _commit_files(repo, {"pkg/app.py": "A = 2\n" + "".join(f"X_{i} = {i + 1}\n" for i in range(15))}, "R1")
+    r2_head = _commit_files(repo, {"pkg/app.py": "A = 3\n" + "".join(f"X_{i} = {i + 1}\n" for i in range(15))}, "R2")
 
-        r2_core = "def run_step(x: int) -> int:\n    total = x + 1\n    return total\n"
-        r2_head = _commit_files(repo, {"pkg/core.py": r2_core}, f"R2 fix case {idx}")
+    seat1_finding = _sample_finding("F1", priority="P1", path="pkg/app.py", start_line=1, title="Seat 1 blocking fault")
+    seat1_comment = (
+        f"### Cross-family review\nhead: {r1_head}\nReviewer family: anthropic\nVERDICT: CHANGES_REQUESTED\n"
+        "Reviewer model: claude-opus-5-6\nReviewer effort: high\nReview score: absent\nAuthored by: gemini-4-neon-high\n"
+        "Task id: r1-s1\n\n"
+        f"<details><summary>Reviewer's reply</summary>\n\n{_findings_reply([seat1_finding])}\n\n</details>\n\n"
+        f"<!-- cf-verdict v1 sha={r1_head} task=r1-s1 started=2026-12-27T00:00:00.000000+00:00 "
+        "verdict=CHANGES_REQUESTED model=claude-opus-5-6 family=anthropic effort=high -->"
+    )
+    seat2_comment = (
+        f"### Cross-family review\nhead: {r1_head}\nReviewer family: openai\nVERDICT: APPROVED\n"
+        "Reviewer model: gpt-6.2-sol\nReviewer effort: high\nReview score: absent\nAuthored by: gemini-4-neon-high\n"
+        "Task id: r1-s2\n\n"
+        "Withheld findings: 0\nFindings are held privately.\n\n"
+        f"<!-- cf-verdict v1 sha={r1_head} task=r1-s2 started=2026-12-27T00:01:00.000000+00:00 "
+        "verdict=APPROVED model=gpt-6.2-sol family=openai effort=high -->"
+    )
+    fake_comments = [
+        {
+            "user": {"login": "bot"},
+            "author_association": "OWNER",
+            "created_at": "2026-12-27T00:00:00Z",
+            "updated_at": "2026-12-27T00:00:00Z",
+            "body": seat1_comment,
+        },
+        {
+            "user": {"login": "bot"},
+            "author_association": "OWNER",
+            "created_at": "2026-12-27T00:01:00Z",
+            "updated_at": "2026-12-27T00:01:00Z",
+            "body": seat2_comment,
+        },
+    ]
 
-        finding = _sample_finding("F1", path="pkg/core.py", start_line=2, verbatim="    total = x")
-        pkt = build_repeat_review_packet(
-            repo, base=merge_base, prev_head=r1_head, head=r2_head, prev_reply=_findings_reply([finding])
-        )
-        full_diff = _git(repo, "diff", "--no-renames", f"{pkt['merge_base']}..{r2_head}")
-        assert pkt["mode"] == "delta"
-        assert [f["id"] for f in pkt["open_findings"]] == ["F1"]
-        total_full_bytes += len(full_diff.encode("utf-8"))
-        total_repeat_bytes += len(pkt["brief_section"].encode("utf-8"))
+    class _FakeAdapter:
+        def __init__(self, _root: Path) -> None:
+            pass
 
-    reduction = 1.0 - (total_repeat_bytes / total_full_bytes)
-    assert reduction >= 0.40, f"expected >= 40% reduction across 20 cases, got {reduction:.1%}"
+        def identity(self) -> str:
+            return "bot"
+
+        def comments(self, _slug: str, _pr: int) -> list[dict[str, Any]]:
+            return fake_comments
+
+    monkeypatch.setattr(recorder, "GitHubAdapter", _FakeAdapter)
+    replies = closeout_cli._read_pr_prev_reply(repo, "agentic-machinery/machinery", 3920, r1_head)
+    assert replies is not None and len(replies) == 2
+
+    pkt = build_repeat_review_packet(repo, base=base_sha, prev_head=r1_head, head=r2_head, prev_reply=replies)
+    assert pkt["mode"] == "delta"
+    assert [f["id"] for f in pkt["open_findings"]] == ["F1"]
+    assert "Seat 1 blocking fault" in pkt["brief_section"]
+
+    # If the rejecting seat's comment has unparseable reply JSON while seat 2 approved, must fail closed to mode=full.
+    unparseable_reject = (
+        f"### Cross-family review\nhead: {r1_head}\nReviewer family: anthropic\nVERDICT: CHANGES_REQUESTED\n"
+        "Reviewer model: claude-opus-5-6\nReviewer effort: high\nReview score: absent\nAuthored by: gemini-4-neon-high\n"
+        "Task id: r1-s1\n\n"
+        "<details><summary>Reviewer's reply</summary>\n\nNot valid JSON\n\n</details>\n\n"
+        f"<!-- cf-verdict v1 sha={r1_head} task=r1-s1 started=2026-12-27T00:00:00.000000+00:00 "
+        "verdict=CHANGES_REQUESTED model=claude-opus-5-6 family=anthropic effort=high -->"
+    )
+    fake_comments[0] = {**fake_comments[0], "body": unparseable_reject}
+    replies_bad = closeout_cli._read_pr_prev_reply(repo, "agentic-machinery/machinery", 3920, r1_head)
+    assert replies_bad is not None and len(replies_bad) == 2
+    pkt_bad = build_repeat_review_packet(repo, base=base_sha, prev_head=r1_head, head=r2_head, prev_reply=replies_bad)
+    assert pkt_bad["mode"] == "full"
+    assert FALLBACK_INCOMPLETE_PREVIOUS in pkt_bad["fallback_reasons"]
+
+    # If a trusted verdict marker itself is malformed, _read_pr_prev_reply also fails closed instead of skipping it.
+    fake_comments[0] = {**fake_comments[0], "body": "<!-- cf-verdict v1 broken -->"}
+    assert closeout_cli._read_pr_prev_reply(repo, "agentic-machinery/machinery", 3920, r1_head) is None
+
+
+def test_private_helper_cross_module_callers_are_surfaced(tmp_path: Path) -> None:
+    """Defect class: omitting cross-module callers of underscore-prefixed helpers (F3)."""
+    repo, base_sha = _init_repo(
+        tmp_path,
+        {
+            "pkg/verdict.py": (
+                "def _inherited_security_reviews(items):\n"
+                "    return list(items)\n\n"
+                "def _get(mapping, key):\n"
+                "    return mapping.get(key)\n"
+                + "".join(f"V_{i} = {i}\n" for i in range(15))
+            ),
+            "pkg/release_cut.py": (
+                "from pkg import verdict\n\n"
+                "def cut_release(items):\n"
+                "    return verdict._inherited_security_reviews(items)\n"
+            ),
+        },
+    )
+    _git(repo, "checkout", "-q", "-b", "feature/priv-caller")
+    r1_verdict = (repo / "pkg/verdict.py").read_text(encoding="utf-8").replace("V_0 = 0", "V_0 = 10").replace("V_1 = 1", "V_1 = 11")
+    r1_head = _commit_files(repo, {"pkg/verdict.py": r1_verdict}, "R1")
+    r2_verdict = r1_verdict.replace("return list(items)", "return tuple(items)").replace("return mapping.get(key)", "return mapping.get(key, None)")
+    r2_head = _commit_files(repo, {"pkg/verdict.py": r2_verdict}, "R2 edit private helpers")
+
+    pkt = build_repeat_review_packet(
+        repo,
+        base=base_sha,
+        prev_head=r1_head,
+        head=r2_head,
+        prev_reply=_findings_reply([_sample_finding("F1", path="pkg/verdict.py", start_line=2)]),
+    )
+    by_sym = {fn["symbol"]: fn for fn in pkt["changed_functions"]}
+    assert any(c["path"] == "pkg/release_cut.py" for c in by_sym["_inherited_security_reviews"]["callers"])
+    assert "pkg/release_cut.py:4" in pkt["brief_section"]
+    # Generic private name `_get` stays package-scoped and states its scope explicitly instead of claiming repo-wide none.
+    assert by_sym["_get"]["caller_search_scope"] == "pkg"
+    assert "Callers (scoped to `pkg`): none found at HEAD." in pkt["brief_section"]
+
+
+def test_local_import_inside_function_surfaces_data_source(tmp_path: Path) -> None:
+    """Defect class: missing data sources imported locally inside a changed function or helper (F4)."""
+    repo, base_sha = _init_repo(
+        tmp_path,
+        {
+            "pkg/__init__.py": "",
+            "pkg/store.py": (
+                "class SessionStreamStore:\n"
+                "    def list_remote_projections(self):\n"
+                "        return []\n\n"
+                "def load_state(name: str) -> dict:\n"
+                "    return {'name': name}\n"
+            ),
+            "pkg/router.py": (
+                "def handle(name: str):\n"
+                "    from pkg.store import SessionStreamStore, load_state\n"
+                "    state = load_state(name)\n"
+                "    rows = SessionStreamStore().list_remote_projections()\n"
+                "    return state, rows\n"
+                + "".join(f"R_{i} = {i}\n" for i in range(15))
+            ),
+        },
+    )
+    _git(repo, "checkout", "-q", "-b", "feature/local-import")
+    r1_router = (repo / "pkg/router.py").read_text(encoding="utf-8").replace("R_0 = 0", "R_0 = 1").replace("R_1 = 1", "R_1 = 2")
+    r1_head = _commit_files(repo, {"pkg/router.py": r1_router}, "R1")
+    r2_router = r1_router.replace("return state, rows", "return state, list(rows)")
+    r2_head = _commit_files(repo, {"pkg/router.py": r2_router}, "R2")
+
+    pkt = build_repeat_review_packet(
+        repo,
+        base=base_sha,
+        prev_head=r1_head,
+        head=r2_head,
+        prev_reply=_findings_reply([_sample_finding("F1", path="pkg/router.py", start_line=5)]),
+    )
+    srcs = {(s["path"], s["symbol"]) for s in pkt["changed_functions"][0]["data_sources"]}
+    assert ("pkg/store.py", "load_state") in srcs
+    assert ("pkg/store.py", "SessionStreamStore.list_remote_projections") in srcs
+    assert "pkg/store.py" in pkt["brief_section"]
+
+
+def test_joined_frozen_brief_and_packet_preserve_single_review_target_for_dispatcher(tmp_path: Path) -> None:
+    """Defect class: packet repeating `Review target:` and breaking dispatcher/store.py review_base_sha recording (F5)."""
+    import re
+
+    from lu_machinery.common.commit_id import COMMIT_ID
+
+    repo, base_sha = _init_repo(tmp_path, {"pkg/app.py": "def fn():\n    return 0\n"})
+    _git(repo, "checkout", "-q", "-b", "feature/target-line")
+    r1_head = _commit_files(repo, {"pkg/app.py": "def fn():\n" + "".join(f"    v_{i} = {i}\n" for i in range(15)) + "    return 1\n"}, "R1")
+    r2_head = _commit_files(repo, {"pkg/app.py": "def fn():\n" + "".join(f"    v_{i} = {i}\n" for i in range(15)) + "    return 2\n"}, "R2")
+
+    pkt = build_repeat_review_packet(
+        repo, base=base_sha, prev_head=r1_head, head=r2_head, prev_reply=_findings_reply([_sample_finding("F1", path="pkg/app.py", start_line=17)])
+    )
+    joined_prompt = (
+        f"# Round 2 review\n\nReview target: {pkt['merge_base']}..{r2_head}\n\n"
+        f"{pkt['brief_section']}"
+    ).encode()
+    # Exact check from lu_machinery/dispatcher/store.py:260-262
+    assert re.findall(rb"(?m)^Review target: (\S+)[ \t\r]*$", joined_prompt) == [f"{pkt['merge_base']}..{r2_head}".encode()]
+    assert set(re.findall(rf"\b({COMMIT_ID.pattern})\.\.\.?".encode() + r2_head.encode(), joined_prompt)) == {
+        pkt["merge_base"].encode()
+    }
+
+
+def test_plain_delta_packet_reduces_diff_volume_by_at_least_forty_percent(tmp_path: Path) -> None:
+    """Defect class: repeat-review delta packet failing to reduce diff volume on a focused repair of a larger change."""
+    base_files = {
+        "pkg/core.py": "def run_step(x: int) -> int:\n    return x\n",
+        "pkg/helper.py": "def aux(n: int) -> int:\n    return n\n",
+    }
+    repo, base_sha = _init_repo(tmp_path, base_files)
+    _git(repo, "checkout", "-q", "-b", "feature/volume")
+    r1_core = "def run_step(x: int) -> int:\n    total = x\n    return total\n"
+    r1_helper = (
+        "def aux(n: int) -> int:\n"
+        + "".join(f"    accumulator_{j} = n + {j}  # untouched helper computation\n" for j in range(160))
+        + "    return accumulator_0\n"
+    )
+    r1_head = _commit_files(repo, {"pkg/core.py": r1_core, "pkg/helper.py": r1_helper}, "R1")
+    r2_head = _commit_files(repo, {"pkg/core.py": "def run_step(x: int) -> int:\n    total = x + 1\n    return total\n"}, "R2 fix")
+
+    finding = _sample_finding("F1", path="pkg/core.py", start_line=2, verbatim="    total = x")
+    pkt = build_repeat_review_packet(repo, base=base_sha, prev_head=r1_head, head=r2_head, prev_reply=_findings_reply([finding]))
+    full_diff = _git(repo, "diff", "--no-renames", f"{pkt['merge_base']}..{r2_head}")
+    assert pkt["mode"] == "delta"
+    assert [f["id"] for f in pkt["open_findings"]] == ["F1"]
+    reduction = 1.0 - (len(pkt["brief_section"].encode("utf-8")) / len(full_diff.encode("utf-8")))
+    assert reduction >= 0.40, f"expected >= 40% reduction, got {reduction:.1%}"

@@ -54,7 +54,6 @@ import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -637,36 +636,18 @@ _JS_FUNC_RE = re.compile(
 )
 _API_ROUTE_RE = re.compile(r"/api/[A-Za-z0-9_./:-]+")
 _GENERIC_ATTR_METHODS = frozenset({
-    "add", "append", "clear", "close", "copy", "count", "decode", "encode", "endswith", "extend",
-    "findall", "format", "fullmatch", "get", "group", "groups", "index", "items", "join", "keys",
-    "lower", "lstrip", "match", "pop", "read", "replace", "rstrip", "search", "setdefault", "sort",
-    "split", "splitlines", "startswith", "strip", "sub", "update", "upper", "values", "write",
+    "add", "append", "clear", "close", "copy", "count", "decode", "encode", "endswith", "extend", "findall", "format",
+    "fullmatch", "get", "group", "groups", "index", "items", "join", "keys", "lower", "lstrip", "match", "pop", "read",
+    "replace", "rstrip", "search", "setdefault", "sort", "split", "splitlines", "startswith", "strip", "sub", "update",
+    "upper", "values", "write",
 })
 _GENERIC_CALLER_NAMES = frozenset({
-    "add", "check", "close", "delete", "format", "get", "load", "open", "parse",
-    "read", "remove", "render", "run", "save", "set", "start", "stop", "update", "write",
+    "add", "check", "close", "delete", "format", "get", "load", "open", "parse", "read", "remove", "render", "run",
+    "save", "set", "start", "stop", "update", "write",
 })
 _OPEN_DISPOSITIONS = frozenset({"wrong", "no_live_trigger", "not_applicable", "contested", "open", "in_scope_blocker"})
 _DIFF_SAFE_FLAGS = ("--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none")
 _MAX_FULL_FUNCTION_LINES, _MONOLITH_HEADER_LINES, _MONOLITH_WINDOW_RADIUS = 260, 25, 50
-
-_PROTECTION_BOUNDARY_PATHS = (
-    ".githooks/**", ".github/workflows/**", "agents_extensions/*/hooks/**", "agents_extensions/*/hooks*.json",
-    "agents_extensions/*/settings*.json", "agents_extensions/*/config.toml", "*/hooks/**", "*/guardrails/**",
-    "*/opsec/**", "*/secret_redactor.py", "*/secret_scan_scope.py", "*/path_grants.yaml", "*/security_paths.py",
-    "scripts/lexical_sandbox.py", "scripts/audit/secret_scan_local.py", "scripts/ocr/_credentials.py",
-    "**/credential_custody.py",
-)
-_BOUNDARY_CHANGE_RE = re.compile(
-    r"\b(?:permission|permissions|allowlist|denylist|whitelist|blacklist|trust_boundary|"
-    r"sandbox|bwrap|nofollow|O_NOFOLLOW|is_relative_to|commonpath|resolve_author_family|"
-    r"SECURITY_VERDICT|security_paths|is_security_sensitive|effective_review_risk|"
-    r"PublishBlocked|RecordError|LineageRefused|RepairRefused|"
-    r"require_no_same_head_rejection|require_no_outside_rejection|"
-    r"owned_paths?|path_grants?|authorize|authorized|authenticate|untrusted|"
-    r"forbid|forbidden|guard|refuse|refused|redact|secret|credential|token|signature|chmod|0o[0-7]{3})\b",
-    re.IGNORECASE,
-)
 
 
 def _inert_path(path: str) -> str:
@@ -707,19 +688,16 @@ def _read_blob_text(
     repo_root: Path, commit: str, path: str, cache: dict[tuple[str, str], str | None],
     *, tree_index: Mapping[str, str] | None = None,
 ) -> str | None:
-    key = (commit, path)
-    if key in cache:
+    if (key := (commit, path)) in cache:
         return cache[key]
-    oid = tree_index.get(path) if tree_index is not None else _tree_blobs(repo_root, commit).get(path)
+    oid = (tree_index if tree_index is not None else _tree_blobs(repo_root, commit)).get(path)
     if oid is None:
-        cache[key] = None
-        return None
+        return cache.setdefault(key, None)
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update({"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull, "GIT_NO_LAZY_FETCH": "1"})
     _, raw = _run_git(["git", "-C", str(repo_root), "--no-replace-objects", "cat-file", "blob", oid], env, (0,))
-    text = None if b"\x00" in raw[:8192] else raw.decode("utf-8", "replace")
-    cache[key] = text
-    return text
+    cache[key] = None if b"\x00" in raw[:8192] else raw.decode("utf-8", "replace")
+    return cache[key]
 
 
 def _numstat(
@@ -727,18 +705,15 @@ def _numstat(
 ) -> tuple[dict[str, tuple[int, int]], int, int]:
     if paths is not None and not paths:
         return {}, 0, 0
-    args = ["diff", "--numstat", "-z", *_DIFF_SAFE_FLAGS, start, end, "--", *(paths or ())]
-    _, out = _git(repo_root, *args)
+    _, out = _git(repo_root, "diff", "--numstat", "-z", *_DIFF_SAFE_FLAGS, start, end, "--", *(paths or ()))
     stats: dict[str, tuple[int, int]] = {}
     ins_total = del_total = 0
     for entry in out.split("\x00"):
         parts = entry.split("\t", 2)
         if len(parts) == 3:
-            ins = int(parts[0]) if parts[0].isdigit() else 0
-            dels = int(parts[1]) if parts[1].isdigit() else 0
+            ins, dels = (int(parts[0]) if parts[0].isdigit() else 0), (int(parts[1]) if parts[1].isdigit() else 0)
             stats[parts[2]] = (ins, dels)
-            ins_total += ins
-            del_total += dels
+            ins_total, del_total = ins_total + ins, del_total + dels
     return stats, ins_total, del_total
 
 
@@ -789,8 +764,7 @@ def _parse_fix_hunks(
                 new_line, new_left = new_line + 1, new_left - 1
             elif line.startswith(" ") and old_left and new_left:
                 old_line, new_line, old_left, new_left = old_line + 1, new_line + 1, old_left - 1, new_left - 1
-            continue
-        if line.startswith("--- "):
+        elif line.startswith("--- "):
             old_path = line[4:]
         elif line.startswith("+++ "):
             raw = old_path if line[4:] == "/dev/null" else line[4:]
@@ -809,12 +783,9 @@ def _conflict_merges(repo_root: Path, mb_curr: str, prev_head: str, head: str) -
     conflicts: list[str] = []
     for sha in (line.strip() for line in out.splitlines() if line.strip()):
         parents = _git(repo_root, "rev-list", "--parents", "-n", "1", sha)[1].strip().split()[1:]
-        if len(parents) != 2:
-            conflicts.append(sha)
-            continue
-        tree = _git(repo_root, "rev-parse", f"{sha}^{{tree}}")[1].strip()
-        code, _lines, edited = _merge_tree(repo_root, parents[0], parents[1], compare=tree)
-        if code != 0 or edited:
+        if len(parents) != 2 or any(
+            _merge_tree(repo_root, parents[0], parents[1], compare=_git(repo_root, "rev-parse", f"{sha}^{{tree}}")[1].strip())[::2]
+        ):
             conflicts.append(sha)
     return conflicts
 
@@ -826,31 +797,27 @@ def _range_diff_bundle(repo_root: Path, mb_prev: str, prev_head: str, mb_curr: s
         if (match := _RANGE_DIFF_HEADER_RE.match(line)) is None:
             continue
         old_sha, op, new_sha, subject = match.groups()
-        entries.append({"old_sha": old_sha, "op": op, "new_sha": new_sha, "subject": subject.strip()})
+        subj = subject.strip()
+        entries.append({"old_sha": old_sha, "op": op, "new_sha": new_sha, "subject": subj})
         if op == ">" and new_sha.strip("-"):
-            _, patch = _git(
-                repo_root, "show", "--no-color", "--patch", *_DIFF_SAFE_FLAGS, "--submodule=short", "--format=medium", new_sha
-            )
-            added_patches.append({"sha": new_sha, "subject": subject.strip(), "patch": patch.rstrip("\n")})
+            _, patch = _git(repo_root, "show", "--no-color", "--patch", *_DIFF_SAFE_FLAGS, "--submodule=short", "--format=medium", new_sha)
+            added_patches.append({"sha": new_sha, "subject": subj, "patch": patch.rstrip("\n")})
         elif op == "<" and old_sha.strip("-"):
             _, summary = _git(repo_root, "show", "--no-color", "--stat", "--no-renames", "--format=oneline", old_sha)
-            dropped_commits.append({"sha": old_sha, "subject": subject.strip(), "stat": summary.rstrip("\n")})
+            dropped_commits.append({"sha": old_sha, "subject": subj, "stat": summary.rstrip("\n")})
     return {"range_diff": raw.rstrip("\n"), "commits": entries, "added_commit_patches": added_patches, "dropped_commits": dropped_commits}
 
 
-def _parse_previous_reply(
-    prev_reply: str | None, *, dispositions: Mapping[str, Mapping[str, Any]] | None = None
+def _parse_single_previous_reply(
+    prev_reply: str, *, dispositions: Mapping[str, Mapping[str, Any]] | None = None
 ) -> tuple[bool, str | None, list[dict[str, Any]]]:
-    """Parse prior completion status and open/contested findings; fails closed on missing/incomplete/withheld."""
-    if prev_reply is None or not prev_reply.strip():
+    if not prev_reply.strip():
         return False, "previous review reply missing", []
+    inner = prev_reply.strip()
     if _DETAILS_REPLY_PREFIX in prev_reply:
         tail = prev_reply.partition(_DETAILS_REPLY_PREFIX)[2]
         inner = (tail.rpartition("\n\n</details>")[0] if "\n\n</details>" in tail else tail).strip()
-    else:
-        inner = prev_reply.strip()
-    withheld = _WITHHELD_FINDINGS_RE.search(prev_reply)
-    if withheld and _DETAILS_REPLY_PREFIX not in prev_reply and is_approved_comment_marker(prev_reply):
+    if (withheld := _WITHHELD_FINDINGS_RE.search(prev_reply)) and _DETAILS_REPLY_PREFIX not in prev_reply and is_approved_comment_marker(prev_reply):
         return (True, None, []) if withheld.group(1) == "0" else (False, f"previous reply withheld {withheld.group(1)} findings", [])
     try:
         payload: Any = load_findings_json(inner)
@@ -867,10 +834,8 @@ def _parse_previous_reply(
     overall, raw_findings = payload.get("overall"), payload.get("findings")
     if not isinstance(overall, dict) or not isinstance(raw_findings, list):
         return False, "previous reply lacks overall or findings", []
-    if overall.get("review_complete") is not True or overall.get("correctness") == "uncertain":
-        return False, "previous round was incomplete or BLOCKED", []
-    if declares_incomplete_review(inner, findings_payloads=[payload]) or declares_missing_capabilities(inner):
-        return False, "previous round declared incomplete review or missing capabilities", []
+    if overall.get("review_complete") is not True or overall.get("correctness") == "uncertain" or declares_incomplete_review(inner, findings_payloads=[payload]) or declares_missing_capabilities(inner):
+        return False, "previous round was incomplete, BLOCKED, or missing capabilities", []
 
     disp_map = dispositions or {}
     open_findings: list[dict[str, Any]] = []
@@ -880,7 +845,7 @@ def _parse_previous_reply(
         fid, priority = str(item.get("id") or ""), str(item.get("priority") or "")
         disp = disp_map.get(fid)
         disp_label = str(disp.get("label") or "").strip().lower() if isinstance(disp, Mapping) else ""
-        if disp_label == "already_resolved" or (priority not in {"P0", "P1", "P2"} and disp_label not in _OPEN_DISPOSITIONS):
+        if priority not in {"P0", "P1", "P2"} and disp_label not in _OPEN_DISPOSITIONS:
             continue
         raw_loc = item.get("location")
         loc: Mapping[str, Any] = raw_loc if isinstance(raw_loc, Mapping) else {}
@@ -895,6 +860,29 @@ def _parse_previous_reply(
             entry["author_disposition"] = {"label": disp.get("label"), "evidence": disp.get("evidence")}
         open_findings.append(entry)
     return True, None, open_findings
+
+
+def _parse_previous_reply(
+    prev_reply: str | Sequence[str] | None, *, dispositions: Mapping[str, Mapping[str, Any]] | None = None
+) -> tuple[bool, str | None, list[dict[str, Any]]]:
+    """Parse one or more prior replies; fails closed if any seat's reply is missing, incomplete, or unparseable."""
+    if prev_reply is None:
+        return False, "previous review reply missing", []
+    replies = [prev_reply] if isinstance(prev_reply, str) else list(prev_reply)
+    if not replies:
+        return False, "previous review reply missing", []
+    merged: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for seat_idx, reply in enumerate(replies, start=1):
+        complete, reason, findings = _parse_single_previous_reply(reply, dispositions=dispositions)
+        if not complete:
+            return False, reason, []
+        for entry in findings:
+            fid = entry["id"]
+            out_entry = {**entry, "id": f"S{seat_idx}:{fid}"} if len(replies) > 1 and fid in seen_ids else entry
+            seen_ids.add(out_entry["id"])
+            merged.append(out_entry)
+    return True, None, merged
 
 
 def _map_line(prev_line: int, file_hunks: Sequence[tuple[int, int, int, int]]) -> int:
@@ -1101,23 +1089,33 @@ def _python_data_sources(
         tree = ast.parse(source)
     except SyntaxError:
         return []
-    imports: dict[str, tuple[str, str | None]] = {}
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if (mod_file := _resolve_local_module_path(path, alias.name, 0, tree_index)):
-                    imports[alias.asname or alias.name.split(".")[-1]] = (mod_file, None)
-        elif isinstance(node, ast.ImportFrom):
-            base_file = _resolve_local_module_path(path, node.module, node.level, tree_index)
-            for alias in node.names:
-                if alias.name == "*":
-                    continue
-                sub_file = _resolve_local_module_path(path, f"{node.module}.{alias.name}" if node.module else alias.name, node.level, tree_index)
-                local_name = alias.asname or alias.name
-                if sub_file and (base_file is None or base_file.endswith("/__init__.py")):
-                    imports[local_name] = (sub_file, None)
-                elif base_file:
-                    imports[local_name] = (base_file, alias.name)
+
+    def _collect_imports(nodes: Sequence[ast.AST]) -> dict[str, tuple[str, str | None]]:
+        found: dict[str, tuple[str, str | None]] = {}
+        for node in nodes:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if (mod_file := _resolve_local_module_path(path, alias.name, 0, tree_index)):
+                        found[alias.asname or alias.name.split(".")[-1]] = (mod_file, None)
+            elif isinstance(node, ast.ImportFrom):
+                base_file = _resolve_local_module_path(path, node.module, node.level, tree_index)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    sub_file = _resolve_local_module_path(path, f"{node.module}.{alias.name}" if node.module else alias.name, node.level, tree_index)
+                    local_name = alias.asname or alias.name
+                    if sub_file and (base_file is None or base_file.endswith("/__init__.py")):
+                        found[local_name] = (sub_file, None)
+                    elif base_file:
+                        found[local_name] = (base_file, alias.name)
+        return found
+
+    mod_nodes = [
+        sub for stmt in tree.body if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        for sub in ast.walk(stmt) if isinstance(sub, (ast.Import, ast.ImportFrom))
+    ]
+    mod_imports = _collect_imports(mod_nodes)
+    imports = {**mod_imports, **_collect_imports(list(ast.walk(fn_node)))}
     local_funcs = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
     def _defs_for(target_file: str) -> dict[str, tuple[int, str]]:
@@ -1141,43 +1139,45 @@ def _python_data_sources(
 
     candidates: set[tuple[str, str]] = set()
 
-    def _scan_calls(root: ast.AST, *, follow_helpers: bool) -> None:
+    def _scan_calls(root: ast.AST, active_imports: Mapping[str, tuple[str, str | None]], *, follow_helpers: bool) -> None:
         for sub in ast.walk(root):
             if not isinstance(sub, ast.Call):
                 continue
             func = sub.func
             if isinstance(func, ast.Name):
-                if func.id in imports:
-                    tfile, tsym = imports[func.id]
+                if func.id in active_imports:
+                    tfile, tsym = active_imports[func.id]
                     candidates.add((tfile, tsym or func.id))
                 elif follow_helpers and func.id in local_funcs and local_funcs[func.id] is not root:
-                    _scan_calls(local_funcs[func.id], follow_helpers=False)
+                    helper = local_funcs[func.id]
+                    _scan_calls(helper, {**mod_imports, **_collect_imports(list(ast.walk(helper)))}, follow_helpers=False)
             elif isinstance(func, ast.Attribute):
                 attr, base = func.attr, func.value
-                if isinstance(base, ast.Name) and (base.id in imports or var_types.get(base.id) in imports):
-                    tfile, tsym = imports[base.id if base.id in imports else var_types[base.id]]
+                if isinstance(base, ast.Name) and (base.id in active_imports or var_types.get(base.id) in active_imports):
+                    tfile, tsym = active_imports[base.id if base.id in active_imports else var_types[base.id]]
                     candidates.add((tfile, f"{tsym}.{attr}" if tsym else attr))
                 elif isinstance(base, ast.Call) and isinstance(base.func, ast.Name):
                     if base.func.id in local_funcs:
                         helper = local_funcs[base.func.id]
+                        h_imports = {**mod_imports, **_collect_imports(list(ast.walk(helper)))}
                         ret = _annotation_name(helper.returns)
-                        if ret and ret in imports:
-                            tfile, tsym = imports[ret]
+                        if ret and ret in h_imports:
+                            tfile, tsym = h_imports[ret]
                             candidates.add((tfile, f"{tsym}.{attr}" if tsym else attr))
                         for inner in ast.walk(helper):
-                            if isinstance(inner, ast.Name) and inner.id in imports:
-                                tfile, tsym = imports[inner.id]
+                            if isinstance(inner, ast.Name) and inner.id in h_imports:
+                                tfile, tsym = h_imports[inner.id]
                                 if tsym and f"{tsym}.{attr}" in _defs_for(tfile):
                                     candidates.add((tfile, f"{tsym}.{attr}"))
-                    elif base.func.id in imports:
-                        tfile, tsym = imports[base.func.id]
+                    elif base.func.id in active_imports:
+                        tfile, tsym = active_imports[base.func.id]
                         candidates.add((tfile, f"{tsym}.{attr}" if tsym else attr))
                 elif attr not in _GENERIC_ATTR_METHODS:
-                    for tfile, tsym in imports.values():
+                    for tfile, tsym in active_imports.values():
                         if tsym and f"{tsym}.{attr}" in _defs_for(tfile):
                             candidates.add((tfile, f"{tsym}.{attr}"))
 
-    _scan_calls(fn_node, follow_helpers=True)
+    _scan_calls(fn_node, imports, follow_helpers=True)
     sources: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
     for tfile, sym in sorted(candidates):
@@ -1200,18 +1200,18 @@ def _python_data_sources(
 
 def _find_callers(
     repo_root: Path, head: str, symbol: str, *, def_path: str, def_line: int
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, str | None]:
     if len(symbol) < 3 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", symbol):
-        return [], [], 0
+        return [], [], 0, None
     scope_paths: list[str] = []
-    if symbol.startswith("_") and not symbol.startswith("__"):
-        scope_paths = [def_path]
-    elif symbol in _GENERIC_CALLER_NAMES:
+    search_scope: str | None = None
+    if symbol.lstrip("_") in _GENERIC_CALLER_NAMES:
         parent = str(Path(def_path).parent)
-        scope_paths = [parent] if parent and parent != "." else [def_path]
+        search_scope = parent if parent and parent != "." else def_path
+        scope_paths = [search_scope]
     code, out = _git(repo_root, "grep", "-n", "-E", "--no-color", rf"\b{symbol}[[:space:]]*\(", head, "--", *scope_paths, ok=(0, 1))
     if code != 0 or not out:
-        return [], [], 0
+        return [], [], 0, search_scope
     prod: list[dict[str, Any]] = []
     tests: list[dict[str, Any]] = []
     prefix = f"{head}:"
@@ -1226,7 +1226,7 @@ def _find_callers(
         if (cpath == def_path and cline == def_line) or def_re.match(snippet):
             continue
         (tests if is_test_path(cpath) else prod).append({"path": cpath, "line": cline, "snippet": snippet[:140]})
-    return prod[:12], tests[:5], len(prod) + len(tests)
+    return prod[:12], tests[:5], len(prod) + len(tests), search_scope
 
 
 def _collect_callers_and_sources(
@@ -1244,19 +1244,19 @@ def _collect_callers_and_sources(
             for name, qual, start_l, end_l, fn_node in _python_changed_functions(text, fix_hunks[path]):
                 if (path, qual) not in seen:
                     seen.add((path, qual))
-                    prod_c, test_c, total_c = _find_callers(repo_root, head, name, def_path=path, def_line=start_l)
+                    prod_c, test_c, total_c, scope = _find_callers(repo_root, head, name, def_path=path, def_line=start_l)
                     srcs = _python_data_sources(repo_root, head, path, text, fn_node, blob_cache, defs_cache, tree_index=tree_index)
-                    items.append({"path": path, "symbol": qual, "start_line": start_l, "end_line": end_l, "callers": prod_c, "test_callers": test_c, "total_callers": total_c, "data_sources": srcs})
+                    items.append({"path": path, "symbol": qual, "start_line": start_l, "end_line": end_l, "callers": prod_c, "test_callers": test_c, "total_callers": total_c, "caller_search_scope": scope, "data_sources": srcs})
         elif suffix in {".js", ".ts", ".tsx", ".jsx", ".html", ".sh", ".mjs", ".cjs"}:
             lines = text.splitlines()
             for _, _, new_s, _ in fix_hunks[path]:
                 if (span := _braced_enclosing_span(lines, new_s)) and (path, span[0]) not in seen:
                     name, start_l, end_l = span
                     seen.add((path, name))
-                    prod_c, test_c, total_c = _find_callers(repo_root, head, name, def_path=path, def_line=start_l)
+                    prod_c, test_c, total_c, scope = _find_callers(repo_root, head, name, def_path=path, def_line=start_l)
                     routes = sorted(set(_API_ROUTE_RE.findall("\n".join(lines[start_l - 1 : end_l]))))
                     srcs = [{"path": r, "symbol": "API endpoint", "line": 0, "signature": r} for r in routes]
-                    items.append({"path": path, "symbol": name, "start_line": start_l, "end_line": end_l, "callers": prod_c, "test_callers": test_c, "total_callers": total_c, "data_sources": srcs})
+                    items.append({"path": path, "symbol": name, "start_line": start_l, "end_line": end_l, "callers": prod_c, "test_callers": test_c, "total_callers": total_c, "caller_search_scope": scope, "data_sources": srcs})
     return items
 
 
@@ -1267,12 +1267,12 @@ def _protection_boundary_changed(
         return True, ["explicit --protection-boundary-changed"]
     hits: list[str] = []
     for path in sorted(p for p in fix_changed_files if is_security_sensitive_change([p])):
-        code_lines = [(ln, txt) for ln, txt in fix_changed_lines.get(path, ()) if txt.strip() and not txt.strip().startswith(("#", "//", "/*", "*", "<!--"))]
-        if not code_lines:
-            continue
-        if any(fnmatchcase(path, pat) for pat in _PROTECTION_BOUNDARY_PATHS):
-            hits.append(path)
-        elif (hit := next((f"{path}:{ln}" for ln, txt in code_lines if _BOUNDARY_CHANGE_RE.search(txt)), None)):
+        raw_lines = fix_changed_lines.get(path, ())
+        hit = path if not raw_lines else next(
+            (f"{path}:{ln}" for ln, txt in raw_lines if txt.strip() and not txt.strip().startswith(("#", "//", "/*", "*", "<!--"))),
+            None,
+        )
+        if hit:
             hits.append(hit)
     return bool(hits), hits
 
@@ -1281,7 +1281,7 @@ def _render_repeat_brief(packet: Mapping[str, Any]) -> str:
     mode, dg = packet["mode"], packet["diff_growth"]
     lines = [
         "## Repeat-review packet", "",
-        f"Review target: {packet['merge_base']}..{packet['head']}",
+        f"Packet target: {packet['merge_base']}..{packet['head']}",
         f"Previous reviewed target: {packet['prev_merge_base']}..{packet['prev_head']}",
         f"Packet mode: `{mode}`",
     ]
@@ -1337,12 +1337,14 @@ def _render_repeat_brief(packet: Mapping[str, Any]) -> str:
         for item in packet["changed_functions"]:
             lines.append(f"- `{item['symbol']}` (`{_inert_path(item['path'])}:{item['start_line']}-{item['end_line']}`)")
             shown = item["callers"][:8] + item["test_callers"][:3]
+            scope = item.get("caller_search_scope")
+            scope_tag = f", scoped to `{_inert_path(scope)}`" if scope else ""
             if shown:
                 caller_refs = ", ".join(f"`{_inert_path(c['path'])}:{c['line']}`" for c in shown)
                 extra = f" (+{item['total_callers'] - len(shown)} more)" if item["total_callers"] > len(shown) else ""
-                lines.append(f"  - Callers ({item['total_callers']}): {caller_refs}{extra}")
+                lines.append(f"  - Callers ({item['total_callers']}{scope_tag}): {caller_refs}{extra}")
             else:
-                lines.append("  - Callers: none found at HEAD.")
+                lines.append(f"  - Callers{f' (scoped to `{_inert_path(scope)}`)' if scope else ''}: none found at HEAD.")
             if item["data_sources"]:
                 grouped: dict[str, list[str]] = {}
                 for s in item["data_sources"]:
@@ -1354,7 +1356,7 @@ def _render_repeat_brief(packet: Mapping[str, Any]) -> str:
         lines.append("")
 
     scope_note = (
-        f"The verdict remains bound to the full head `{packet['head']}` (`Review target: {packet['merge_base']}..{packet['head']}`). "
+        f"The verdict remains bound to the full head `{packet['head']}` (`{packet['merge_base']}..{packet['head']}`). "
         f"The full read-only checkout and all shell/file inspection tools remain available to open any collaborator, caller, or full diff (`git diff {packet['merge_base']}..{packet['head']}`)."
     )
     lines += ["### Review scope and checkout access", "", scope_note]
@@ -1363,7 +1365,7 @@ def _render_repeat_brief(packet: Mapping[str, Any]) -> str:
 
 def build_repeat_review_packet(
     repo_root: Path, *, base: str, prev_head: str, head: str, prev_base: str | None = None,
-    prev_reply: str | None = None, dispositions: Mapping[str, Mapping[str, Any]] | None = None,
+    prev_reply: str | Sequence[str] | None = None, dispositions: Mapping[str, Mapping[str, Any]] | None = None,
     protection_boundary_changed: bool = False,
 ) -> dict[str, Any]:
     """Assemble a round 2+ repeat-review packet from ``git range-diff``, open findings, and callers/data sources."""
