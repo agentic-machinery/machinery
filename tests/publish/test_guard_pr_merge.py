@@ -436,6 +436,173 @@ def _run(
     return guard.main()
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        'state="$(gh pr view 5 --json mergeStateStatus,mergedAt)"',
+        'echo "$(gh pr checks 5)"; git merge topic',
+        'echo "$(gh pr view 5 --json title)"; printf "%s" "merge after review"',
+        'gh pr checks 5; printf "%s" "$(git merge-base HEAD origin/main)"',
+        'gh run list --event merge_group; gh pr view "${number}" --json mergeCommit',
+        "python - <<'END'\nprint(['gh', 'pr', 'view', '--json', 'mergeable'])\nEND",
+        "python - <<'END'\nprint('Review through the merge window')\nEND",
+        'echo "$(git merge-tree HEAD topic)"; python -m lu_machinery.publish pr-comment --number 5',
+        "cat > note <<'END'\nDo not merge the pr before checks.\nEND\nid=$(date -u)",
+        'titles="$(\n  gh pr view 5 --json mergedAt --jq .mergedAt\n)"',
+        """echo "$(gh pr view 5 --json mergeCommit)" | grep -E 'done$'""",
+        "python - <<'END'\nprint('through the pr review and merge queue')\nEND",
+        'echo "$(gh run list --event merge_group)"; cat <<\'END\'\nThe pr is ready to merge.\nEND',
+        """git commit -m 'explain the pr merge step' && "$PY" -m pytest""",
+        "git commit -m \"$(cat <<'EOF'\ndocs: clarify the pr merge step\nEOF\n)\"",
+        'git commit -m "explain the pr merge $(date)"',
+        'echo "pr merge window: $(date -u)"',
+        'grep -rn "pr merge" "${DIR}"',
+        'rg -n "pr merge" docs | head -n "${N}"',
+        """rg -n 'pr-merge' docs; "$PY" -m pytest""",
+        """"$PY" -m lu_machinery.publish pr-comment --number 5 --body 'Landed with pr-merge'""",
+        '"$PY" -m lu_machinery.publish pr-merge --help',
+        ".venv/bin/python -m pytest tests/publish -k 'gh pr merge'",
+        ".venv/bin/python lu_machinery/dispatch.py dispatch --prompt 'land with lu_machinery.publish pr-merge'",
+        "cd docs; cat > note <<'END'\nRun `pr-merge` after $CHECK passes.\nEND",
+        "cat >> notes <<'END'\nReview `pr-merge` with $TEAM.\nEND\nbash report.sh",
+        "python3 - <<'END'\nfrom pathlib import Path\np = Path('test_merge_queue_keeper.py')\n"
+        "p.write_text('pr-merge --number $PR')\nEND",
+        "gh pr view 5 --json state,mergeCommit,mergedAt --jq '[.state]|@tsv'\n"
+        "gh pr view 6 --json state,mergeCommit,mergedAt --jq '[.state]|@tsv'\n"
+        '$PY -m lu_machinery.publish pr-comment --number 5\ngit merge topic -m "merge topic\n\nnotes"',
+        'PUB="$PY -I -m lu_machinery.publish"; $PUB pr-merge --help | head',
+    ],
+)
+def test_metadata_git_and_prose_do_not_turn_unreadable_shell_into_a_merge(monkeypatch, command):
+    """#3910: incidental words must not subject unrelated shell syntax to merge admission."""
+    monkeypatch.setattr(guard, "_pr_snapshot", lambda *a, **kw: pytest.fail("non-merge reached PR lookup"))
+    assert _run(monkeypatch, command) == 0
+
+
+def test_script_before_wrapped_publisher_is_not_a_shell_reading_a_pipeline(monkeypatch):
+    command = (
+        'bash "$PREP" 5; timeout 12 $PY -m lu_machinery.publish pr-merge --repo owner/repo '
+        '--number 5 --match-head $(cat "$FILE") --expect-queue true 2>&1 | tail -3'
+    )
+    assert _run(monkeypatch, command) == 0
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        '"$PY" -m lu_machinery.publish pr-merge --repo "$REPO" --number "$PR" '
+        '--match-head "$HEAD_SHA" --expect-queue "$QUEUE"',
+        _pinned_merge().replace("python", '"$PY"'),
+        _pinned_merge().replace("python", '"$LU_PYTHON" -I'),
+        'cd /repo; "$LU_PYTHON" -I -m lu_machinery.publish pr-merge --repo owner/repo '
+        f'--number 5 --match-head {_HEAD} --expect-queue true',
+        "\"$LU_PYTHON\" -I -m lu_machinery.publish 'pr-merge' '--repo' 'owner/repo' "
+        f"'--number' '5' '--match-head' '{_HEAD}' '--expect-queue' 'true'",
+        'PY=.venv/bin/python; $PY -m lu_machinery.publish pr-merge --repo owner/repo '
+        f'--number 5 --match-head {_HEAD} --expect-queue true',
+        'P=.venv/bin/python; R=owner/repo; $P -I -m lu_machinery.publish pr-merge --repo $R '
+        f'--number 5 --match-head {_HEAD} --expect-queue true 2>&1 | tail -4',
+        '"$LU_PYTHON" -m lu_machinery.publish pr-merge --help | sed -n 1,28p; '
+        '"$LU_PYTHON" -m lu_machinery.publish pr-merge --repo owner/repo '
+        f'--number 5 --match-head {_HEAD} --expect-queue true',
+        'bash report.sh; ' + _pinned_merge().replace("python", '"$PY"') + ' 2>&1 | tail -4',
+        _pinned_merge().replace("python", '"$PY"') + '; gh api "repos/$R/pulls/5" --jq .state',
+        'PUB="$PY -I -m lu_machinery.publish"; ' + _pinned_merge().replace("python -m lu_machinery.publish", "$PUB"),
+        _pinned_merge().replace("python", '"$PY"') + ' > "$LOG" 2>&1',
+        'read status < <(echo ok); ' + _pinned_merge().replace("python", '"$PY"'),
+    ],
+)
+def test_variable_interpreter_cannot_skip_or_preempt_publisher_readiness(monkeypatch, command):
+    """#3910: the documented interpreter binding must still land only on green checks."""
+    assert _run(monkeypatch, command) == 0
+    assert _run(monkeypatch, command, checks=([], ["CI Gate"], 1)) == 2
+
+
+@pytest.mark.parametrize("suffix", ["--expect-queue", "--expect-queue true --dry-run", "--repository owner/repo"])
+def test_variable_interpreter_cannot_make_malformed_publisher_flags_valid(monkeypatch, suffix):
+    """#3910: missing queue values and unsupported options must fail before lookup."""
+    monkeypatch.setattr(guard, "_pr_snapshot", lambda *a, **kw: pytest.fail("invalid publisher call reached lookup"))
+    command = f'"$PY" -m lu_machinery.publish pr-merge --number 5 --match-head {_HEAD} {suffix}'
+    assert _run(monkeypatch, command) == 2
+
+
+def test_variable_publisher_does_not_clear_a_literal_merges_unreadable_redirect(monkeypatch):
+    command = _pinned_merge().replace("python", '"$PY"') + "; " + _pinned_merge(6) + ' > "$LOG"'
+    assert _run(monkeypatch, command) == 2
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'cmd="gh pr merge"; cd "$REPO" && $cmd "$N"',
+        _pinned_merge() + '; cmd="gh pr merge"; $cmd 6',
+        'verb=merge; gh pr "$verb" 5 --auto',
+        'gh pr "${ACTION:-merge}" 5',
+        'gh pr "${ACTION:-merge}" 5 --squash',
+        'gh pr "${ACTION:-merge}" 5 --admin',
+        'ACTION="${ACTION:-merge}"\ngh pr "$ACTION" 5 --squash',
+        'gh pr "${x-merge}" 5',
+        'gh pr "${1:-merge}" 5',
+        'gh pr "${x:=merge}" 5',
+        'gh pr "${x=merge}" 5',
+        'x=ready; gh pr "${x:+merge}" 5',
+        'x=ready; gh pr "${x+merge}" 5',
+        '"${GH:-gh}" pr "${V:-merge}" 5',
+        'bash -c "gh pr ${x:-merge} 5"',
+        "bash <<'END'\ngh pr ${x:-merge} 5\nEND",
+        'for n in 5 6; do gh pr "${ACTION:-merge}" "$n"; done',
+        'python -m lu_machinery.publish pr-${V:-merge} --number 5',
+        'python3 -m lu_machinery.publish pr-${V:-merge} --number 5',
+        'echo merge 5 | xargs gh pr\necho "${HOME}"',
+        'cli=gh; "$cli" pr merge 5 -R owner/other',
+        '"$cli" --repo owner/other pr merge 5',
+        '"${cli}" pr merge 5',
+        'cli=gh; group=pr; "$cli" "$group" merge 5',
+        "gh pr 2>log merge 5",
+        'cmd="gh pr merge 5"; bash -c "$cmd"',
+        'eval "$CLI pr merge 5 -R owner/other"',
+        'python -c "import os; os.system(\'gh pr merge 5\')"',
+        "printf '%s' 'gh pr merge 5' | sh",
+        r"bash -c $'gh\tpr\tmerge 5'",
+        "python - <<'END'\nimport subprocess\nsubprocess.run(['gh', 'pr', 'merge', '5'])\nEND",
+        'verb=pr-merge; python -m scripts.publish "$verb" --number 5',
+        'module=lu_machinery.publish; python -m "$module" pr-merge --number 5',
+        "python - <<'END'\nimport subprocess\nfor verb in ('ready', 'merge'): "
+        "subprocess.run(f'gh pr {verb} 5 --squash', shell=True, check=True)\nEND",
+        "python - <<'END'\nimport subprocess\nGH = ['gh', 'pr']; subprocess.run(GH + ['merge', '5', '--squash'])\nEND",
+        "python - <<'END'\nimport os\nos.system('gh pr %s 5' % 'merge')\nEND",
+        "python - <<'END'\nimport os\nfor v in ('ready', 'merge'): os.system('gh pr ' + v + ' 5')\nEND",
+        "python - <<'END'\nimport subprocess\nfor v in ('ready', 'merge'): "
+        "subprocess.run('gh pr'.split() + [v, '5'])\nEND",
+        "node <<'END'\nfor (const v of ['ready', 'merge']) require('child_process').execSync('gh pr ' + v + ' 5')\nEND",
+        "python - <<'END'\nimport os\nv = 'merge'\nos.system(f'python -m lu_machinery.publish pr-{v} --number 5')\nEND",
+        "python - <<'END'\nimport os\nv = 'merge'\nos.system('python -m lu_machinery.publish pr-%s --number 5' % v)\nEND",
+        "python - <<'END'\nimport os\nv = 'merge'\nos.system('python -m lu_machinery.publish pr-' + v + ' --number 5')\nEND",
+        "python - <<'END'\nimport os\nv = 'merge'\nos.system('python -m scripts.publish pr-{} --number 5'.format(v))\nEND",
+        "python - <<< \"import os; v='merge'; os.system('gh pr ' + v + ' 5')\"",
+        'echo "$(date)"; echo merge | xargs gh pr',
+        'GH_PR=(gh pr); "${GH_PR[@]}" merge 5 --squash',
+        "gh pr `echo merge` 5",
+        'for a in ready merge; do .venv/bin/python -m lu_machinery.publish "pr-${a}" --number 5; done',
+    ],
+)
+def test_indirect_merge_cannot_change_repo_or_arm_auto_unchecked(monkeypatch, command):
+    """#3910: no green default repository can authorize an unreadable target or action."""
+    monkeypatch.setattr(guard, "_pr_snapshot", lambda *a, **kw: pytest.fail("guessed a merge target"))
+    assert _run(monkeypatch, command) == 2
+
+
+@pytest.mark.parametrize(
+    "draft,checks",
+    [(True, ([], [], 1)), (False, (["optional scan"], [], 2)), (False, ([], ["build"], 1))],
+)
+def test_non_main_direct_landing_still_checks_draft_and_all_checks(monkeypatch, draft, checks):
+    """#3910: a base outside the queue rules must not skip readiness."""
+    meta = {"isDraft": draft, "baseRefName": "release", "body": "", "headRefOid": _HEAD, "number": 5, "url": _URL}
+    command = _pinned_merge().replace("python -m lu_machinery.publish", "python -Im scripts.publish.__main__ --")
+    assert _run(monkeypatch, f"cd /other && {command}", meta=meta, checks=checks) == 2
+
+
 # --- detection (pure, no network) ------------------------------------------
 
 

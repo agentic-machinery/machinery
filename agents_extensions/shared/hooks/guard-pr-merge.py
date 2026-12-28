@@ -24,8 +24,7 @@ refuses `eval` in merge commands because its re-evaluation can change both argv 
 cannot stop an agent that sets out to evade it: `gh api -X PUT repos/{o}/{r}/pulls/{n}/merge`
 never says "gh pr merge" at all, and neither does a Python script hitting the REST API.
 Nothing matching on Bash commands can close that, so the job is to make the CARELESS path
-refuse, not the deliberate path impossible. A shell here-string (`sh <<< '<cmd>'`) is
-likewise unread — a deliberate-only shape, documented rather than papered over.
+refuse, not the deliberate path impossible.
 """
 
 from __future__ import annotations
@@ -46,6 +45,11 @@ _PAYLOAD_MAX_DEPTH = 512
 _PUBLISHER = "lu_machinery.publish"
 _PUBLISHER_PACKAGES = (_PUBLISHER, "scripts.publish")
 _PUBLISHER_MODULES = {name for package in _PUBLISHER_PACKAGES for name in (package, f"{package}.__main__")}
+_PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
+_PROGRAM_VAR = re.compile(r"\$[A-Za-z_]\w*")
+_VARIABLE_MERGE = re.compile(
+    r"(?<!\w)\$(?:[A-Za-z_]\w*|\{\w+\})(?:\s+(?:-R|--repo)\s+\S+|\s+-\S+)*+\s+pr(?:\s+|-)merge\b"
+)
 
 
 def _read_payload() -> dict | None:
@@ -68,12 +72,39 @@ def _command(payload: dict) -> str:
     return ((payload.get("tool_input") or {}).get("command") or "").strip()
 
 
-def _merge_candidate(command: str) -> bool:
-    """Conservative bootstrap/failure probe, never a merge decision."""
+def _merge_candidate(command: str, *, stdin: bool = False) -> bool:
+    """Look for a possible landing verb before attempting to interpret shell syntax."""
     probe = command.replace("\\\n", "").replace("\\", "").replace("'", "").replace('"', "")
-    return "pr" in probe and "merge" in probe and (
-        "gh" in probe or any(package in probe for package in _PUBLISHER_PACKAGES)
-    )
+    if "merge" not in probe or "pr" not in probe:
+        return False
+    if _VARIABLE_MERGE.search(probe):
+        return True
+    publisher = any(package in probe for package in _PUBLISHER_PACKAGES)
+    if "gh" not in probe and not publisher:
+        return False
+    if (
+        "pr-merge" in probe or re.search(r"\bpr\s+merge\b", probe)
+        or probe.rfind("$(") > probe.rfind(")")
+        or probe.rfind("${") > probe.rfind("}")
+        or re.search(r"\beval\b", probe)
+        or re.search(r"\$'[^'\n]*\\", command)
+    ):
+        return True
+    # Keep both spellings because stripping quotes turns f'gh ...' into fgh.
+    words = probe + "\n" + command
+    # The hyphen in `${ACTION:-merge}` starts a default, unlike the one in `--no-merge`.
+    if not re.search(r"(?:(?<![\w-])|\$\{[^{}\s]*-)merge(?![\w-])", words):
+        return False
+    # Only the input can assemble argv in any order, not an earlier PR read.
+    if not stdin and "<<" in command and _merge_candidate(command.partition("<<")[2], stdin=True):
+        return True
+    if publisher and ("pr-" if stdin else "pr-$") in probe:
+        return True
+    if not re.search(r"\bgh\b", words):
+        return False
+    if stdin:
+        return bool(re.search(r"\bpr\b", words))
+    return bool(re.search(r"\bpr\b(?!-|[ \t]+[A-Za-z_])|\bgh\s+\$|=(?:gh|pr)\b", probe))
 
 
 def _plain_pr_read(command: str) -> bool:
@@ -116,7 +147,6 @@ try:
         single_quoted_markers_only,
         skippable_heredoc_delimiters,
         strip_shell_comments,
-        strip_skippable_heredoc_bodies,
     )
 except Exception as exc:
     print(f"guard dependency unavailable: shell_shlex ({exc})", file=sys.stderr)
@@ -215,16 +245,6 @@ def _heredoc_delimiters(line: str) -> list[tuple[str, bool]] | None:
     """Keep only the shared parser's unambiguous here-doc delimiters."""
     parsed = skippable_heredoc_delimiters(line)
     return None if parsed is None else [(delimiter, strip_tabs) for delimiter, strip_tabs, _ in parsed]
-
-
-def _strip_heredoc_bodies(command: str) -> str:
-    """Drop heredoc BODY lines — document text is data, not commands.
-
-    Fail-CLOSED on an unclosed heredoc (#4877): a never-closing / mis-parsed
-    opener must not make a trailing real `gh pr merge` vanish. Only a heredoc
-    that actually closes has its body + closer dropped.
-    """
-    return strip_skippable_heredoc_bodies(command)
 
 
 def _join_line_continuations(text: str) -> str:
@@ -646,9 +666,9 @@ def _quote_after_line(line: str, quote: str) -> str:
     return quote
 
 
-def _publisher_args(argv: list[str], *, literal_stdin: bool = False) -> list[str] | None:
-    """Read the publisher verb and arguments at CPython's module boundary."""
-    if not argv or re.fullmatch(r"python(?:3(?:\.\d+)?)?", Path(argv[0]).name) is None:
+def _python_entry(argv: list[str], *, literal_stdin: bool = False) -> tuple[str, str, list[str]] | None:
+    """Read CPython's code or module operand, stopping before script arguments."""
+    if not argv or not (_PYTHON.fullmatch(Path(argv[0]).name) or _PROGRAM_VAR.fullmatch(argv[0])):
         return None
     args = iter(argv[1:])
     for arg in args:
@@ -656,9 +676,8 @@ def _publisher_args(argv: list[str], *, literal_stdin: bool = False) -> list[str
             if next(args, None) not in {"default", "always", "never"}:
                 return None
             continue
-        # -W, -X and -m can take an attached operand, including after a short option cluster.
-        # Help, version, -c and scripts cannot start a publisher module invocation.
-        option = re.fullmatch(r"-([bBdEiIOPqRsStuvx]*)(?:([WXm])(.*))?", arg, re.DOTALL)
+        # These options can take an attached operand, including after a short option cluster.
+        option = re.fullmatch(r"-([bBdEiIOPqRsStuvx]*)(?:([WXmc])(.*))?", arg, re.DOTALL)
         if not option or arg == "-":
             return None
         flags, takes_value, attached = option.groups()
@@ -666,13 +685,17 @@ def _publisher_args(argv: list[str], *, literal_stdin: bool = False) -> list[str
             return None
         if takes_value:
             value = attached or next(args, None)
-            if takes_value == "m":
-                if value not in _PUBLISHER_MODULES:
-                    return None
-                publisher_args = list(args)
-                # The publisher's top-level argparse parser accepts one option terminator before the verb.
-                return publisher_args[1:] if publisher_args[:1] == ["--"] else publisher_args
+            if takes_value in {"m", "c"} and value is not None:
+                return takes_value, value, list(args)
     return None
+
+
+def _publisher_args(entry: tuple[str, str, list[str]] | None) -> list[str] | None:
+    if not entry or entry[0] != "m" or entry[1] not in _PUBLISHER_MODULES:
+        return None
+    args = entry[2]
+    # The publisher's top-level argparse parser accepts one option terminator before the verb.
+    return args[1:] if args[:1] == ["--"] else args
 
 
 def _literal_heredoc_data_reader(line: str) -> bool:
@@ -728,7 +751,7 @@ def _literal_heredoc_data_reader(line: str) -> bool:
         ["merge"],
     ):
         return stdin_option(argv[3:], {"--body-file", "-F"})
-    publisher = _publisher_args(argv, literal_stdin=True)
+    publisher = _publisher_args(_python_entry(argv, literal_stdin=True))
     if not publisher:
         return False
     return publisher[0] in {
@@ -795,6 +818,12 @@ def _without_quoted_heredoc_data(command: str, *, executable: bool = False) -> s
                 if len(commands) == 1 and _literal_heredoc_data_reader(commands[0]):
                     return visible
             return uncertain()
+        if executable and "<<<" in opener:
+            parts = _split_scopes(opener)
+            reader = parts[0][1] if len(parts) == 3 else opener
+            inputs = (parts[i + 1][1] for i, part in enumerate(parts) if part == ("redirect", "<<<"))
+            if any(_merge_candidate(text, stdin=True) for text in inputs) and not _literal_heredoc_data_reader(reader):
+                return uncertain()
         if not delimiters:
             quote = _quote_after_line(opener, "")
             if opener.strip():
@@ -830,7 +859,7 @@ def _without_quoted_heredoc_data(command: str, *, executable: bool = False) -> s
         prose = re.sub(r"(?<!\S)[A-Za-z][a-z]*gh[a-z]*\b", " ", "\n".join(bodies))
         if not _merge_candidate("\n".join(body_free) + "\n" + prose):
             return "\n".join(body_free if executable else kept)
-    if executable and bodies and any(_merge_candidate(body) for body in bodies):
+    if executable and bodies and any(_merge_candidate(body, stdin=True) for body in bodies):
         # Only the data-reader proof for every pipeline stage can dismiss a body.
         # A shell stdin script uses the same nested-command walk as bash -c.
         # Other readers (including Python) require a parser we do not have.
@@ -967,6 +996,33 @@ def _literal_reads_only(command: str) -> bool:
     return found_read
 
 
+def _indirect_merge(args: list[str], payload: str | None, command: str) -> bool:
+    """A candidate assembled at execution time need not have a literal merge argv."""
+    if not args:
+        return False
+    if args[0] == "gh":
+        verbs = args[1:3] if args[1:2] == ["pr"] else args[1:2]
+        return any("$" in word for word in verbs)
+    executable = Path(args[0]).name
+    if executable in _SHELLS:
+        if payload is None:
+            # A named script reads its code from the file, even beside another pipeline.
+            reads_stdin = len(args) == 1 or args[1].startswith("-")
+            return reads_stdin and ("|" in command or "<<<" in command) and _merge_candidate(command)
+        # _shell_c_payload strips a leading dollar for dollar quotes.
+        return "$" + payload in args[1:]
+    if entry := _python_entry(args):
+        if entry[0] == "c" or "$" in entry[1]:
+            return _merge_candidate(shlex.join(args))
+        publisher = _publisher_args(entry)
+        return bool(publisher and "$" in publisher[0])
+    if "$" in args[0]:
+        if args[1:2] == ["pr"] and any("$" in word for word in args[2:3]):
+            return True
+        return "merge" in args[1:3] or ("pr" in args and bool(_VARIABLE_MERGE.match(" ".join(args))))
+    return False
+
+
 def _may_merge(command: str, depth: int = 0) -> bool:
     """Recognize merge operations before applying cwd or readiness refusals.
 
@@ -1013,17 +1069,31 @@ def _may_merge(command: str, depth: int = 0) -> bool:
     # lines: preprocessing can drop the later lines as heredoc data.
     if _merge_candidate(command) and ("unreadable", []) in events and len(command.splitlines()) > 1:
         raise _SplitQuoting("quoting spans lines")
+    # A readable landing must not hide an indirect one later in the command.
+    found_merge = False
+    assigned_merges: set[str] = set()
     for kind, argv in events:
         if kind != "segment":
             continue
-        if _merge_args(argv) is not None:
-            return True
+        for word in argv:
+            if not _is_env_assignment(word):
+                break
+            name, _, value = word.partition("=")
+            if _merge_candidate(value):
+                assigned_merges.add("$" + name)
         invoked, _ = _invoked_start(argv)
+        if invoked < len(argv) and argv[invoked] in assigned_merges:
+            raise ShellPreprocessLimit("assigned merge command cannot be read safely")
+        if _merge_args(argv) is not None:
+            found_merge = True
+            continue
         is_eval = argv[invoked : invoked + 1] == ["eval"]
         operands = argv[invoked + 1 :]
         if is_eval and operands[:1] == ["--"]:
             operands = operands[1:]
         payload = " ".join(operands) if is_eval else _shell_c_payload(argv)
+        if _indirect_merge(argv[invoked:], payload, command):
+            raise ShellPreprocessLimit("indirect merge command cannot be read safely")
         if is_eval and _plain_pr_read(payload):
             continue
         if is_eval and any(any(char in arg for char in "$`{}[]*?~") or arg == _UNREADABLE_MARKER for arg in operands):
@@ -1034,8 +1104,8 @@ def _may_merge(command: str, depth: int = 0) -> bool:
             if depth >= _MAX_SHELL_DEPTH:
                 return True
             if _may_merge(payload, depth + 1):
-                return True
-    return False
+                found_merge = True
+    return found_merge
 
 
 # Stand-in segment for a shell payload left uninspected at the recursion cap.
@@ -1142,7 +1212,15 @@ def _judged_segments(
     """
     out: list[_JudgedSegment] = []
     stack: list[tuple[str | None, bool]] = []
-    for kind, argv in _scope_events(command):
+    events = _scope_events(command)
+    if "$" in command and any(_UNREADABLE_MARKER in argv for _, argv in events):
+        # A redirect cannot supply a publisher flag. Keep the original strict
+        # redirect policy for literal, nested and mixed invocations.
+        plain = _scope_events(command, mark_redirect_unreadable=False)
+        calls = [a for kind, a in plain if kind == "segment" and (_merge_args(a) or _shell_c_payload(a))]
+        if calls and all(_PROGRAM_VAR.fullmatch(a[0]) for a in calls):
+            events = plain
+    for kind, argv in events:
         if kind == "open":
             stack.append((cwd, cwd_unreadable))
             continue
@@ -1208,7 +1286,10 @@ def _merge_args(seg: list[str]) -> _MergeArgs | None:
         # The prefix scan stopped on a wrapper option it cannot place, so nothing shows
         # where the command begins. A merge mentioned anywhere after it is refused.
         return _MergeArgs([_UNREADABLE_MARKER]) if _merge_candidate(shlex.join(seg[i:])) else None
-    publisher = _publisher_args(seg[i:])
+    publisher = _publisher_args(_python_entry(seg[i:]))
+    # A variable may bind the whole publisher command, including its module options.
+    if seg[i + 1 : i + 2] == ["pr-merge"] and _PROGRAM_VAR.fullmatch(seg[i]):
+        publisher = seg[i + 1 :]
     if publisher and publisher[0] == "pr-merge":
         fields = {}
         rest = publisher[1:]
