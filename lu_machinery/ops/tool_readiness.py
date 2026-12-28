@@ -674,14 +674,19 @@ class PullRequest:
     author: str  # the agent name its branch starts with
 
 
+def _read_github(command: Command, *argv: str) -> Any:
+    """The JSON answer of one ``gh`` read, or None when it failed. Raises ``ValueError`` on text that is no JSON."""
+    found = command(["gh", *argv], 60.0)
+    return json_depth.loads(found.stdout, max_depth=8) if found.returncode == 0 else None
+
+
 def is_green(slug: str, number: int, command: Command) -> bool:
     """Whether the PR is open and the newest run of every check passed. No check yet, or a running one, is not green.
 
     Commit statuses are no check runs and do not count: the dispatcher still judges the PR itself.
     """
-    found = command(["gh", "pr", "view", str(number), "--repo", slug, "--json", "state,statusCheckRollup"], 60.0)
     try:
-        pull = json_depth.loads(found.stdout, max_depth=8) if found.returncode == 0 else {}
+        pull = _read_github(command, "pr", "view", str(number), "--repo", slug, "--json", "state,statusCheckRollup")
         newest = {(row.get("workflowName"), row["name"]): row["conclusion"]
                   for row in sorted(pull["statusCheckRollup"], key=lambda row: str(row.get("startedAt") or ""))
                   if row["__typename"] == "CheckRun"}
@@ -898,10 +903,9 @@ def _publish(recipient: str, body: str, key: str) -> bool:
 
 def open_pull_requests(slug: str, command: Command) -> list[PullRequest]:
     """The open, same-repository PRs that can be reviewed, newest first. An old branch with conflicts cannot. Empty when they cannot be read."""
-    found = command(["gh", "pr", "list", "--repo", slug, "--state", "open", "--limit", "50", "--json",
-                     "number,isDraft,isCrossRepository,headRefName,mergeable"], 60.0)
     try:
-        rows = json_depth.loads(found.stdout, max_depth=8) if found.returncode == 0 else []
+        rows = _read_github(command, "pr", "list", "--repo", slug, "--state", "open", "--limit", "50", "--json",
+                            "number,isDraft,isCrossRepository,headRefName,mergeable") or []
         ready = [PullRequest(row["number"], row["headRefName"].split("/")[0]) for row in rows
                  if not row["isDraft"] and not row["isCrossRepository"] and row["mergeable"] != "CONFLICTING"]
     except (ValueError, KeyError, TypeError, AttributeError):
