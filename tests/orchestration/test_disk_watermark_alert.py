@@ -346,17 +346,18 @@ def test_unfinished_unclassified_walk_is_unknown_even_when_configured_sizes_are_
     assert "unknown for unclassified" in text
 
 
-def test_unmeasured_jump_outranks_logs_since_last_complete_census(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reason", ["unmeasured_over_tolerance", "time_budget_exceeded"])
+def test_unmeasured_jump_outranks_logs_only_after_finished_walks(tmp_path, monkeypatch, reason):
     publish = _Recorder()
     for hour, gap in enumerate((2, 5, 14, 39)):
-        reason = "none" if hour < 2 else "unmeasured_over_tolerance"
         _census(tmp_path, monkeypatch, 1_000_000 + hour * 3600, {"records": 10 + hour}, extra_lines=(
             f'lu_disk_census_filesystem_complete{{filesystem="root",reason="{reason}"}} {int(hour < 2)}\n'
             f'lu_disk_census_filesystem_unmeasured_bytes{{filesystem="root"}} {gap * _GIB}\n'
         ))
         _run(tmp_path, 77 if hour == 3 else 70, publish, "t")
     text = publish.calls[0][0]
-    assert text.index("unmeasured space +34.0 GiB") < text.index("records +3.0 GiB")
+    first = "unmeasured space: no two complete" if reason == "time_budget_exceeded" else "unmeasured space +34.0 GiB"
+    assert (text.index(first) < text.index("records +3.0 GiB")) == (reason == "unmeasured_over_tolerance")
     assert "Deleted files: PID 42" in text
 
 
