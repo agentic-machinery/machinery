@@ -818,7 +818,7 @@ seven-day payload floor (`--min-age-days`, minimum 7) and unheld.
 
 #### Refused starts and idle locks (#3198)
 
-The report previews the rollout. `refused_entries` counts records and locks
+The report previews eligible removals. `refused_entries` counts records and locks
 for refusals stored under a fresh random ID. A record and its eligible lock
 count as two entries. `orphan_locks` counts idle locks with no record in
 either store. Both counts are included in `eligible_entries`. The setting
@@ -835,11 +835,17 @@ refusal even past the normal record age. The sweep checks the locked history,
 removes the record first and keeps fresh, busy, nonempty or linked locks.
 A later pass can finish an interrupted unlink.
 
-Keep `retire_refusals: false` until every host runs the writer that rechecks
-the lock inode after acquiring it and all older writers have exited. A writer
-waiting on a retired inode could otherwise race a writer on its replacement.
-After both checks, the hygiene lead sets `retire_refusals: true` for the
-scheduled sweep. The normal apply switch still controls deletion.
+The packaged `task_log_retention.yaml` sets `retire_refusals: true`. Apply mode
+(`--apply`, or `LU_TASK_RETENTION_APPLY=1` with `--scheduled`) retires eligible
+random-ID refusals and orphan locks. Before installing a release with this
+setting, verify on every host that no process from a release older than
+`0.1.169` still writes to the task store. That release added the lock-inode
+recheck (#3874). An older writer waiting on a retired inode could race a writer
+on its replacement.
+
+To switch retirement off, set `retire_refusals: false` in `task_log_retention.yaml`
+in the [runtime config override directory](runtime-config-layer.md). Verify the
+override with `lu_machinery.config_layer check`.
 
 #### Packing settled task artifacts (#3198)
 
