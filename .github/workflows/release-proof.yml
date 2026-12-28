@@ -185,7 +185,7 @@ jobs:
             cat "$work/runtime-requirements.txt"
           } > "$work/bundle/consumer.lock"
           cp -r "$work/wheelhouse" "$work/bundle/wheelhouse"
-          cp "$work/src/.github/workflows/product-consumer.pin" "$work/bundle/product-consumer.pin"
+          cp "$work/src/.github/product-consumer.pin" "$work/bundle/product-consumer.pin"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
           printf 'Verified candidate wheel lu-machinery %s sha256:%s\n' "$version" "$actual_sha256"
 

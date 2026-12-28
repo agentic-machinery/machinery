@@ -857,7 +857,8 @@ def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment, is_cr
         paths = pr_file_paths(file_rows)
         reading_sources = False
         review = landing_review(
-            classify_pr_files(file_rows, repository=repo_ref), is_cross_repository=is_cross_repository, recorder=recorder,
+            classify_pr_files(file_rows, repository=repo_ref, pr_number=number, expected_head=head),
+            is_cross_repository=is_cross_repository, recorder=recorder,
         )
         tier = review.tier
         # A review run on a Trivial head is held to Low's non-author rule.

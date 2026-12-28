@@ -1384,7 +1384,9 @@ def _base_ci_state(gh: GitHub, base: str) -> tuple[str, str | None, list[int]]:
 
 
 def _landing_tier(row: Mapping[str, Any], files: object, repository: str | None) -> ReviewTier:
-    tier = classify_pr_files(files, repository=repository)
+    tier = classify_pr_files(
+        files, repository=repository, pr_number=row.get("number"), expected_head=row.get("headRefOid"),
+    )
     return landing_review(tier, is_cross_repository=row.get("isCrossRepository")).tier
 
 

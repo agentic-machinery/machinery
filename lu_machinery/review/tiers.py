@@ -8,7 +8,6 @@ of its files takes, so one non-Trivial file makes the whole change non-Trivial.
 
 from __future__ import annotations
 
-import re
 import subprocess
 import threading
 from collections.abc import Mapping
@@ -27,23 +26,11 @@ ReviewTier = Literal["trivial", "low", "medium", "ukrainian-content", "high"]
 _RANK: dict[ReviewTier, int] = {"trivial": 0, "low": 1, "medium": 2, "ukrainian-content": 3, "high": 4}
 _MATCH_ORDER: tuple[ReviewTier, ...] = ("high", "ukrainian-content", "trivial", "low")
 _STATUSES = {"added", "modified", "removed", "renamed", "copied", "changed", "unchanged"}
-_TABLE_KEYS = {"schema_version", "default", "tiers", "release_version_files"}
+_TABLE_KEYS = {"schema_version", "default", "tiers"}
 _DEFAULT_TIERS: frozenset[str] = frozenset({"medium", "high"})
-_KINDS = {"machinery-lock"}
 _TABLE_CACHE_LOCK = threading.Lock()
 _TABLE_CACHE_KEY: tuple[Any, ...] | None = None
 _TABLE_CACHE_VALUE: dict[str, object] | None = None
-
-# The product's lu-machinery lock (pip requirements, line-based, no multiline strings):
-# its first lines are the lu-machinery requirement and its hashes. A patch whose one
-# hunk starts at line 1 and replaces only that block proves, from the file start, that
-# nothing but the lu-machinery release changed. Version files whose scope a patch
-# cannot prove (pyproject.toml's TOML, package.json's JSON) are not exempt.
-_NUMERIC = r"([0-9]+(?:\.[0-9]+){1,3})"
-_FIRST_HUNK = re.compile(r"@@ -1(,[0-9]+)? \+1(,[0-9]+)? @@.*")
-_LOCK_REQUIREMENT = re.compile(rf"lu-machinery=={_NUMERIC} \\")
-_LOCK_HASH = re.compile(r"    --hash=sha256:[0-9a-f]{64}( \\)?")
-
 
 # Verdict states (``integration_sweep.lookup_verdict``) that mean no review is on record at
 # the head. A Trivial head needs none, so it lands on these; a rejection or an unreadable
@@ -71,50 +58,6 @@ def review_satisfied(tier: ReviewTier, state: str) -> bool:
     return state == "APPROVED" or (tier == "trivial" and state in UNREVIEWED_STATES)
 
 
-class _NotTrivial(Exception):
-    """A lock patch whose change is more than the lu-machinery release."""
-
-
-def _version(text: str) -> tuple[int, ...]:
-    return tuple(int(part) for part in text.split("."))
-
-
-def _lock_bump(patch: object) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    """The (old, new) lu-machinery version a lock patch changes, and nothing else.
-
-    One hunk from line 1: the old requirement block, then the new one, then context.
-    Lines GitHub or Git mark ``\\ No newline at end of file`` carry no content.
-    """
-    if not isinstance(patch, str):
-        raise _NotTrivial
-    header, *lines = [line for line in patch.split("\n") if not line.startswith("\\")]
-    if not _FIRST_HUNK.fullmatch(header):
-        raise _NotTrivial
-    removed = [line[1:] for line in lines if line.startswith("-")]
-    added = [line[1:] for line in lines if line.startswith("+")]
-    context = lines[len(removed) + len(added):]
-    if lines[:len(removed)] != ["-" + line for line in removed] or any(
-        not line.startswith(" ") for line in context if line
-    ):
-        raise _NotTrivial  # changes after context, a second hunk, or interleaved lines
-    sides = []
-    for block in (removed, added):
-        head = _LOCK_REQUIREMENT.fullmatch(block[0]) if block else None
-        hashes = block[1:]
-        if (
-            head is None or not hashes
-            or any(_LOCK_HASH.fullmatch(line) is None for line in hashes)
-            or any(not line.endswith(" \\") for line in hashes[:-1])
-            or hashes[-1].endswith(" \\")
-        ):
-            raise _NotTrivial
-        sides.append(_version(head.group(1)))
-    # A hash line left as context would keep an old hash on the new version.
-    if context and _LOCK_HASH.fullmatch(context[0][1:]):
-        raise _NotTrivial
-    return sides[0], sides[1]
-
-
 def clear_table_cache() -> None:
     """Clear the stat-validated in-process cache for ``review_tiers.yaml``."""
     global _TABLE_CACHE_KEY, _TABLE_CACHE_VALUE
@@ -138,12 +81,6 @@ def _validate_loaded_table(table: object) -> dict[str, object] | None:
         not isinstance(patterns, list) or not patterns
         or any(not isinstance(pattern, str) or not pattern for pattern in patterns)
         for patterns in lists
-    ):
-        return None
-    versions = table["release_version_files"]
-    if (
-        not isinstance(versions, dict) or not versions
-        or any(not isinstance(path, str) or kind not in _KINDS for path, kind in versions.items())
     ):
         return None
     return table
@@ -175,14 +112,15 @@ def classify_pr_files(
     *,
     repository: str | None = None,
     table_path: Path | None = None,
+    pr_number: int | None = None,
+    expected_head: str | None = None,
+    squash: tuple[str, str] | None = None,
 ) -> ReviewTier:
     """Classify a complete REST PR-files response; unknown input/table is High.
 
     Use the sweep's validator, including its rename and 3,000-file protections.
-    Patches are read only for the product's lu-machinery lock, which is Trivial
-    when its change is the lu-machinery release, raised (``_lock_bump``); any
-    other change keeps its path's tier. Comment-only source edits keep their
-    file's tier: a line that looks like a comment can sit in a string.
+    A patch alone never proves a release. Only callers with a live PR or queue
+    member can supply the immutable revision pair for a complete replay.
     """
     try:
         paths = pr_file_paths(rows)
@@ -197,10 +135,7 @@ def classify_pr_files(
             return "high"
         tiers: Mapping[str, list[str]] = table["tiers"]  # type: ignore[assignment]
         default_tier: ReviewTier = table["default"]  # type: ignore[assignment]
-        versions: Mapping[str, str] = table["release_version_files"]  # type: ignore[assignment]
         path_tiers: list[ReviewTier] = []
-        # Release version files whose patch changes only their version: (version pair, path tier).
-        bumps: list[tuple[tuple[tuple[int, ...], tuple[int, ...]], ReviewTier]] = []
         from lu_machinery.orchestration.integration_sweep import (
             METADATA_ONLY_RELEASE_MANIFESTS,
             _repository_ukrainian_quorum_applies,
@@ -232,20 +167,13 @@ def classify_pr_files(
                 )
                 if status == "removed" and tier == "medium":
                     tier = "low"
-                if path in versions and status == "modified" and row.get("filename") == path:
-                    try:
-                        bumps.append((_lock_bump(row.get("patch")), tier))
-                        continue
-                    except _NotTrivial:
-                        pass
                 path_tiers.append(tier)
-        pairs = {pair for pair, _tier in bumps}
-        if len(pairs) == 1 and (pair := pairs.pop())[1] > pair[0]:
-            # One version, raised, in every release version file: the release cut's own change.
-            path_tiers.append("trivial")
-        else:
-            path_tiers.extend(tier for _pair, tier in bumps)
         result = max(path_tiers, key=_RANK.__getitem__)
+        if result == "high" and repository and pr_number is not None and not is_security_sensitive_change(paths):
+            from lu_machinery.review.release_proof import proven
+
+            if proven(repository, rows, pr_number, expected_head, squash):
+                result = "trivial"
         if result == "trivial":
             # Security paths and learner content (the product's deploy policy, which can name
             # more than the table) are never Trivial; an unreadable policy is unknown, so High.
@@ -273,7 +201,7 @@ def classify_pr_files(
 
 
 def diff_file_rows(repo_root: Path, base: str, head: str, *, timeout: float = 60) -> list[dict[str, object]]:
-    """REST-shaped file rows for ``base..head`` from local Git, with the patches the classifier reads.
+    """REST-shaped file rows for ``base..head`` from local Git.
 
     Renames are split into a removal and an addition, so both names count. Raises
     ``ValueError`` when Git fails or prints an unexpected status.
@@ -291,18 +219,11 @@ def diff_file_rows(repo_root: Path, base: str, head: str, *, timeout: float = 60
     if parts.pop() != "" or len(parts) % 2:
         raise ValueError("git diff file statuses unavailable")
     statuses = {"A": "added", "D": "removed", "M": "modified", "T": "changed"}
-    table = _load_table(None)
-    versions = table["release_version_files"] if table is not None else {}
     rows: list[dict[str, object]] = []
     for status, path in zip(parts[::2], parts[1::2], strict=True):
         if status not in statuses:
             raise ValueError("git diff file status unexpected")
         row: dict[str, object] = {"filename": path, "status": statuses[status]}
-        if status == "M" and isinstance(versions, dict) and path in versions:
-            text = git("diff", "--no-ext-diff", "--no-color", "-U3", base, head, "--", path).decode("utf-8")
-            hunk = text.find("\n@@")
-            if hunk >= 0:
-                row["patch"] = text[hunk + 1:].removesuffix("\n")
         rows.append(row)
     return rows
 
@@ -365,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
                 rows = None
     except (OSError, ValueError):
         rows = None
-    tier = classify_pr_files(rows, repository=args.repository)
+    tier = classify_pr_files(rows, repository=args.repository, pr_number=args.pr)
     try:
         risk = effective_review_risk(tier, pr_file_paths(rows))
         if args.repository and repository_review_risk(args.repository) == "critical":

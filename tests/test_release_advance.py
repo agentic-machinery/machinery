@@ -1646,7 +1646,7 @@ def test_silent_loss_of_product_consumer_pin_update_in_standalone_advance_post_r
         "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
     )
     adopt_branch = "release/lu-machinery-0.1.134"
-    pin_name = ".github/workflows/product-consumer.pin"
+    pin_name = ".github/product-consumer.pin"
     initial_pin = (
         "# General header.\n"
         "#\n"
