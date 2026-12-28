@@ -36,13 +36,13 @@ Covered write surfaces
   Quote-aware tokenization keeps a
   ``>`` inside a quoted string (e.g. a commit message) from reading as a
   redirect. Literal ``cd``/``pushd`` change the base of following relative
-  targets; uncertain navigation blocks those targets. Common command wrappers,
+  targets; uncertain navigation leaves those targets undecided. Common command wrappers,
   ``find -exec`` writers, and executable substitutions in unquoted heredocs
   feed the same writer parser. Decidable ``eval`` strings are parsed
-  recursively; undecidable ones always block. Literal ``trap`` actions and
+  recursively. Literal ``trap`` actions and
   simple ``coproc`` commands use the same nested writer and Git walks. Trap
   cwd is unknown because execution is deferred; compound coprocess scopes
-  fail closed. ``xargs`` / ``parallel`` writers block when their
+  stay undecided. ``xargs`` / ``parallel`` writers block when their
   generated arguments can supply a primary target.
 * ``Bash`` / Cursor ``Shell`` git-mediated working-tree writes (issues #5396 / #5517) — ``git apply`` /
   ``git am``, ``git add``, ``git stash pop|apply``, ``git mv`` / ``git rm``,
@@ -66,66 +66,36 @@ Covered write surfaces
   ``--suffix`` modify the classified destination; rsync ``--compare-dest`` and
   ``--link-dest`` only read their paths.
 
+Undecided commands (#3910)
+--------------------------
+A write whose target is known is refused exactly when that target is protected. A
+command the guard cannot decide (an unknown shell value, an unmodelled wrapper option,
+ANSI-C quoting, too much nesting, an unreadable Git target) is refused only when it can
+reach a main folder (``_can_reach_main_folder``): its working directory lies in one, or
+its text names one literally, with ``~``, through any environment variable or through
+``git-common-dir``. A worktree is no main folder; ``.venv`` and ``node_modules`` count
+only as the known start of an undecided write target. Every refusal stays in a read-only
+seat, in a session whose own folder is a main folder, and when the environment or the
+working directory cannot be read. A target that comes only from a file or from the
+output of a program is not caught; see ``docs/runbooks/primary-checkout-dirt.md``.
+
 Shell values in Bash paths (issues #5404 / #8500)
 -------------------------------------------------
-Every Bash word is expanded before classification, in command order.
-``$NAME`` / ``${NAME}`` take a value only when the variable is **known**, and
-``~`` / ``$HOME`` expand as the shell would; ``$TMPDIR`` and ``$LU_TASK_SCRATCH`` take the
-hook's own value when it is an absolute path (#2111). Quoted or backslash-escaped ``$``/``~``
-stay literal.
+Every Bash word is expanded before classification, in command order. A variable is KNOWN
+only when its last assignment before the use is an unconditional, top-level, literal one
+without whitespace: it starts a statement and no ``|``/``&`` follows it. The first element
+of an ``&&``/``||`` chain qualifies, and so do ``export``/``declare``/``typeset``/``readonly``.
+``$HOME``, ``~``, ``$TMPDIR`` and ``$LU_TASK_SCRATCH`` take the hook's own value while the
+command never binds them. Everything else is UNKNOWN for the rest of the command and
+shadows the environment. In a loop, function or subshell body a variable is usable only
+if it never became unknown and held one literal value in the whole command. An unknown
+value may be absolute, empty or hold ``..``, so a path with one is undecided
+(``unresolved_shell_variable``); ``git -C`` directories and pathspecs follow the same rule.
 
-A variable is KNOWN only when its last assignment before the use is an
-unconditional, top-level, literal assignment: it starts a statement (after
-start-of-command, ``;`` or a newline — never after ``&&``/``||``/``|``/``&``) and
-no ``|``/``&`` follows it. The first element of an ``&&``/``||`` chain
-(``S=/tmp/x && …``, ``S=/tmp/x || true``) qualifies because it always runs;
-``export``/``declare``/``typeset``/``readonly NAME=literal`` count as assignments.
-A value with whitespace is not known (an unquoted use would word-split).
-
-Everything else makes the variable UNKNOWN for the rest of the command, and
-UNKNOWN shadows the inherited environment (no fallback — ``HOME``, ``TMPDIR`` and
-``LU_TASK_SCRATCH`` included):
-an assignment inside an ``&&``/``||`` branch, ``if``/``case``/loop body, ``{ }``
-group, subshell / ``$(...)``, pipeline stage, background job or function;
-``NAME+=``, ``NAME[i]=``, ``S=x cmd`` prefix assignments, ``${NAME:=x}``; a
-value from ``$(...)``/backticks/another unknown; ``read``, ``for``/``select``,
-``unset``, ``mapfile``/``readarray``, ``getopts``, ``printf -v``, ``let``,
-``(( … ))``, ``declare``/``local`` without a top-level literal value; ``IFS``
-changes, ``source``/``eval``/``trap`` and ``declare -n`` (these reach any
-variable). Inside loop, function or subshell bodies — which can run again or
-later — a variable is usable only if it never became unknown and only ever held
-one literal value in the whole command.
-
-A path containing any unknown expansion is BLOCKED as
-``unresolved_shell_variable``: the unknown value may be absolute, empty or hold
-``..``, so no literal prefix proves it stays out of the primary. ``git -C``
-directories and git pathspecs follow the same rule. Inherited variables that the
-command never assigns (other than ``HOME``, ``TMPDIR`` and ``LU_TASK_SCRATCH``) are
-unknown too.
-
-ANSI-C quoting is refused, not decoded (#10633). This guard does not model how
-Bash expands ``$'...'`` escapes, so a Bash command holding an unquoted marker
-``$'`` — raw, or after backslash-newline removal (Bash joins ``$\\<newline>'``
-into ``$'``) — is blocked before parsing, target inference or any allowlisted
-early return, and so is every nested command string the parser re-reads
-(``eval`` / ``sh -c`` / ``trap`` / ``coproc``). Bash performs ANSI-C quoting
-only for an unquoted
-``$'``: inside single quotes every character is literal and inside double quotes
-``'`` is literal (bash(1), QUOTING), so ``grep -v '^\\s*$'`` and ``"end$'"`` are
-plain text and allowed. A marker inside ordinary single quotes stays literal
-even beside quoted shell punctuation. Active or ambiguous constructs — a backslash-newline, ``#``, ``<<``,
-backticks, ``$(``, ``${`` (Bash's default ``extquote`` decodes ``$'`` inside
-``"${...}"``), ``$[`` or ``((`` — or an open quote keep the conservative marker
-check. Every command string this hook parses has
-passed that check first. Nothing in this module decodes ANSI-C escapes: a direct
-caller of the parser (``bash_write_targets``, ``guard-reviewer-publish.py``)
-gets each ``$'...'`` span as undecoded literal text whose value is unknown (the
-word keeps ``unresolved_at`` set), so a path containing one is
-``unresolved_shell_variable``. A command word is still reduced to its basename:
-a span spelled as a plain path keeps naming that program (``$'/usr/bin/tee'``
-reads as ``tee``), while one holding escapes stays undecoded text that names no
-known program (``$'\\564ee'`` reads as ``$\\564ee``). Because nothing is
-decoded, ``guard-reviewer-publish.py`` applies the same refusal check as well.
+ANSI-C quoting is not decoded (#10633): a command, or a nested command string, with an
+unquoted ``$'`` is undecided before any parse. ``_has_ansi_c_quoting`` says which markers
+count. A direct caller of the parser (``guard-reviewer-publish.py``) gets each span as
+undecoded text with an unknown value and applies the same check itself.
 
 Coverage limitations (documented, by design)
 --------------------------------------------
@@ -158,9 +128,6 @@ direct writes; their contents are not inspected. Unlisted writers and shell
 features not parsed here remain residuals. This is defense-in-depth, not a
 sandbox; physical worktree isolation and the monitor remain necessary.
 
-Unresolved write targets and exhausted parser recursion block. Physical
-worktree isolation remains the repository safety boundary.
-
 Emergency override (explicit operator only): set
 ``LEARN_UK_ALLOW_PRIMARY_GIT_WRITE=1`` to skip the git-mediated primary block
 for one shell invocation. Prefer fixing the cwd / using a worktree instead.
@@ -175,6 +142,7 @@ import re
 import shlex
 import sys
 from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 from typing import NamedTuple, Optional
 
@@ -186,9 +154,7 @@ try:
         normalize_io_descriptors,
         preprocess_shell_command,
         single_quoted_markers_only,
-        skippable_heredoc_delimiters,
         split_operator_run,
-        strip_skippable_heredoc_bodies,
     )
 except Exception as exc:
     print(f"guard dependency unavailable: shell_shlex ({exc})", file=sys.stderr)
@@ -411,99 +377,6 @@ _FILE_REDIRECTS = frozenset({">", ">>", ">|", "&>", "&>>", ">&", "<>"})
 _REDIRECT_OPS = _FILE_REDIRECTS | {"<", "<<", "<<-", "<<<", "<&"}
 
 
-def _heredoc_delimiters(line: str) -> list[tuple[str, bool, bool]] | None:
-    """Keep only the shared parser's unambiguous here-doc delimiters."""
-    return skippable_heredoc_delimiters(line)
-
-
-def _strip_heredoc_bodies(command: str) -> str:
-    """Drop heredoc BODY lines before tokenizing (#4538 / #4855).
-
-    Content between ``<<'MARKER'`` and ``MARKER`` is document DATA, not shell
-    syntax. Without this, body text like ``>15%`` or markdown backtick spans
-    is tokenized as redirects and misread as write targets — the recurring
-    false-positive class. Pattern shared with guard-secret-print.py.
-
-    Fail-CLOSED on an unclosed heredoc (#4877): if a delimiter never appears
-    before EOF, the buffered lines were NOT a real body — a crafted or
-    malformed opener must not make trailing REAL writes vanish from the
-    tokenized view. Those lines are kept; only a heredoc that actually
-    closes has its body + closer dropped.
-    """
-    return strip_skippable_heredoc_bodies(
-        command, opener_transform=_strip_shell_comments, body_substitutions=_heredoc_substitutions
-    )
-
-
-def _heredoc_substitutions(line: str) -> list[str]:
-    """Executable substitutions in one unquoted heredoc body line."""
-    found: list[str] = []
-    i = 0
-    while i < len(line):
-        if line[i] == "\\":
-            i += 2
-            continue
-        if line.startswith("$((", i):
-            i += 3
-            continue
-        if line.startswith("$(", i):
-            start = i
-            depth = 1
-            i += 2
-            while i < len(line) and depth:
-                if line[i] == "\\":
-                    i += 2
-                    continue
-                if line[i] == "(":
-                    depth += 1
-                elif line[i] == ")":
-                    depth -= 1
-                i += 1
-            found.append(line[start:i])
-            continue
-        if line[i] == "`":
-            start = i
-            i += 1
-            while i < len(line) and line[i] != "`":
-                i += 2 if line[i] == "\\" else 1
-            i = min(i + 1, len(line))
-            found.append("$(" + line[start + 1 : i - 1] + ")")
-            continue
-        i += 1
-    return found
-
-
-def _collapse_shell_line_continuations(command: str) -> str:
-    """Remove shell ``\\`` + newline continuations outside single quotes.
-
-    The shell removes these pairs before parsing command boundaries, including
-    inside double quotes. Leaving them in the guard's token stream turns one
-    mutating command into two apparent segments and can hide the target of an
-    in-place editor. Backslash-newline remains literal inside single quotes.
-    """
-    collapsed: list[str] = []
-    in_single = False
-    in_double = False
-    i = 0
-    while i < len(command):
-        char = command[i]
-        if char == "\\" and not in_single and i + 1 < len(command):
-            following = command[i + 1]
-            if following == "\n":
-                i += 2
-                continue
-            collapsed.extend((char, following))
-            i += 2
-            continue
-        if char == "'" and not in_double:
-            in_single = not in_single
-        elif char == '"' and not in_single:
-            in_double = not in_double
-        collapsed.append(char)
-        i += 1
-    return "".join(collapsed)
-
-
 class _AnsiCQuotingRefused(Exception):
     """A nested command string holds ANSI-C ``$'...'`` quoting (#10633)."""
 
@@ -581,66 +454,6 @@ _UNMASK = str.maketrans({**{v: k for k, v in _LITERAL_SENTINELS.items()}, _ANSI_
 # Shared shell_shlex.split_operator_run separates punctuation runs before
 # this guard tracks scopes and redirections.
 _MAX_SHELL_DEPTH = 8
-
-
-def _strip_shell_comments(command: str) -> str:
-    """Remove Bash comments at word boundaries, retaining each newline.
-
-    Keep hashes inside words, quotes, command substitutions, and backticks for
-    the existing tokenizer. Heredoc bodies are removed before this is called
-    on the complete command.
-    """
-    out: list[str] = []
-    quote = ""
-    in_backticks = False
-    substitution_depth = 0
-    substitution_outer_quote = ""
-    word_start = True
-    i = 0
-    while i < len(command):
-        char = command[i]
-        if char == "\\" and quote != "'" and i + 1 < len(command):
-            out.append(command[i : i + 2])
-            if command[i + 1] != "\n":
-                word_start = False
-            i += 2
-            continue
-        if char == "'" and quote != '"' and not in_backticks:
-            quote = "" if quote == "'" else "'"
-            word_start = False
-        elif char == '"' and quote != "'" and not in_backticks:
-            quote = "" if quote == '"' else '"'
-            word_start = False
-        elif char == "`" and quote != "'":
-            in_backticks = not in_backticks
-            word_start = False
-        elif quote != "'" and not in_backticks and command.startswith("$(", i):
-            if not substitution_depth:
-                substitution_outer_quote = quote
-                quote = ""
-            substitution_depth += 1
-            out.append("$(")
-            word_start = False
-            i += 2
-            continue
-        elif substitution_depth and not quote and not in_backticks and char == "(":
-            substitution_depth += 1
-        elif substitution_depth and not quote and not in_backticks and char == ")":
-            substitution_depth -= 1
-            if not substitution_depth:
-                quote = substitution_outer_quote
-        elif not quote and not in_backticks and not substitution_depth:
-            if char == "#" and word_start:
-                end = command.find("\n", i)
-                if end < 0:
-                    break
-                i = end
-                continue
-            # Bash blanks are ASCII; keep # after redirects as a filename for the guard.
-            word_start = char in " \t\n;&|()"
-        out.append(char)
-        i += 1
-    return "".join(out)
 
 
 def _mask_quoted_literals(command: str) -> str:
@@ -3631,6 +3444,153 @@ def _bash_path_decision(word: str, base: str, wc, main_root: Path) -> object:
     return _evaluate_write(target, wc, main_root)
 
 
+# ---------------------------------------------------------------------------
+# an undecided command is refused only when it can reach a main folder (#3910)
+# ---------------------------------------------------------------------------
+
+# Set for every read-only dispatch, for a reviewer with a shell and for a read-only discussion.
+_READ_ONLY_SEAT = {"GIT_ALLOW_PROTOCOL": "file", "LU_CLAUDE_READ_ONLY_GIT_PUSH_BLOCK": "1", "AB_DISCUSS_READONLY": "1"}
+# Variables that move a command without being named in it: these for any value, those only when they
+# point into a main folder.
+_REDIRECTING_ENV = ("UV_WORKING_DIR", "UV_ENV_FILE")
+_IMPLICIT_ENV = {"HOME", "TMPDIR"}
+_EXPANSION_RE = re.compile(r"\$\{(\w+)[^}]*\}|\$(\w+)|\$\(|\$[@*#?$!-]|`")
+_CD_UP_RE = re.compile(r"\b(?:cd|pushd)[ \t]+([^\s;|&<>()]*)")
+# An escape in $'...' that can spell any path.
+_NUMERIC_ESCAPE_RE = re.compile(r"\$'(?:[^'\\]|\\[^0-7xuU])*\\[0-7xuU]")
+_LOOP_RE = re.compile(r"\b(?:for|while|until|select)\b")
+
+
+def _in_main_folder(path: Path, wc, roots: tuple[Path, ...], *, written: bool = False) -> bool:
+    """Whether ``path``, as spelled or behind its symlinks, lies in a main folder.
+
+    A worktree is none; ``.venv`` and ``node_modules`` count only when ``written``.
+    """
+    for spelled in {Path(os.path.normpath(path)), wc.canonicalize(path)}:
+        root = next((parent for parent in (spelled, *spelled.parents) if (parent / ".git").exists()), None)
+        if root is None or not (root / ".git").is_dir() or not (root in roots or wc.is_protected_branch(root)):
+            continue
+        parts = spelled.relative_to(root).parts
+        if parts[:1] != (".worktrees",) and (written or not {".venv", "node_modules"}.intersection(parts)):
+            return True
+    return False
+
+
+def _reaches(path: str, wc, roots: tuple[Path, ...], *, written: bool = False) -> bool:
+    """Whether an absolute path reaches a main folder; NUL stands for text the guard cannot know."""
+    parts = path.split("/")
+    first = next((i for i, part in enumerate(parts) if re.search(r"[\0*?\[{]", part)), None)
+    if first is None:
+        return _in_main_folder(Path(path), wc, roots, written=written)
+    prefix = Path(os.path.normpath("/".join(parts[:first]) or "/"))
+    if _in_main_folder(prefix, wc, roots, written=written):
+        return True
+    pattern = re.sub(r"\0|[\[{].*", "*", parts[first])
+    return (written or prefix != Path("/")) and any(
+        prefix in root.parents and _final_component_matches(pattern, root.relative_to(prefix).parts[0])
+        for root in roots
+    )
+
+
+def _names_main_folder(command: str, cwd: Path, wc, roots: tuple[Path, ...]) -> bool:
+    """Whether the text names a main folder: literally, with ``~`` or through the environment.
+
+    The text is not parsed: quotes go, and every word that could be a path counts, wherever it
+    stands. A relative word is read from the working directory and from every named parent
+    folder of a main folder, so ``cd /home; cd ops/main`` and ``B=/home/ops; rm $B/main/f`` count.
+    """
+    text = re.sub(r"\$\\*(?=['\"])|[\\'\"]", "", command.replace("\\\n", ""))
+    # The shell's own PWD is ``cwd``.
+    names = set(re.findall(r"[A-Za-z_]\w*", text)) - {"PWD"} | _IMPLICIT_ENV
+    values = {name: value for name, value in os.environ.items() if name in names and value.startswith("/")}
+    if "git-common-dir" in text or any(_in_main_folder(Path(value), wc, roots) for value in values.values()):
+        return True
+    text = re.sub(r"\b(cd|pushd)[ \t]*(?=$|[;&|\n)])", r"\1 ~", text)
+    text = _EXPANSION_RE.sub(
+        lambda m: values.get(m[1] or m[2], "\0") + (" " if m[0] in {"$(", "`"} else ""), text
+    )
+    words = re.split(r"[\s;|&<>()=,:]+", text)
+    # How far ``..`` can climb: every ``cd`` adds up, without a limit in a loop, and then one word.
+    climbs = [word.split("/").count("..") for word in _CD_UP_RE.findall(text)]
+    climb = sum(climbs) + max(word.split("/").count("..") for word in words)
+    if any(climbs) and _LOOP_RE.search(text):
+        climb = len(cwd.parents)
+    top = next((parent for parent in (cwd, *cwd.parents) if (parent / ".git").exists()), cwd)
+    if any(_in_main_folder(parent, wc, roots) for parent in (*cwd.parents[:climb], *top.parents[:climb])):
+        return True
+    pieces: set[str] = set()
+    for word in words:
+        *unknown, last = word.split("\0")
+        starts = [piece + "\0" for piece in unknown] + [last]
+        pieces.update([starts[0], *(piece.lstrip("/") for piece in starts[1:])])
+        pieces.update(word[at:] for root in roots if (at := word.find(str(root))) > 0)
+        pieces.update("/" + word[at:] for root in roots if (at := word.find(str(root)[1:])) > 0)
+    # ``cd name`` also looks in every folder of CDPATH.
+    bases = {os.path.join(cwd, folder) for folder in os.environ.get("CDPATH", "").split(":")}
+    seen: set[str] = set()
+    while True:
+        paths = set()
+        for piece in filter(None, pieces):
+            piece = os.path.expanduser(piece)
+            if piece.startswith("/"):
+                paths.add(piece)
+                continue
+            paths.update(f"{base}/{piece}" for base in bases)
+            paths.add("/" + piece.partition("/")[2])  # -C/path, file:///path
+        paths -= seen
+        if any(_reaches(path, wc, roots) for path in paths):
+            return True
+        seen |= paths
+        known = {os.path.normpath(path) for path in paths if not re.search(r"[\0*?\[{]", path)}
+        worktrees = (Path(path) for path in known if climb and "/.worktrees/" in path)
+        if any(_in_main_folder(parent, wc, roots) for path in worktrees for parent in path.parents[:climb]):
+            return True
+        parents = {str(parent) for root in roots for parent in root.parents if parent != Path("/")}
+        if not (added := known & parents - bases):
+            return False
+        bases |= added
+
+
+def _can_reach_main_folder(command: str, payload: dict, cwd: str, wc, roots: tuple[Path, ...]) -> bool:
+    """Whether a command the guard cannot decide may reach a main folder; any doubt says yes.
+
+    A read-only seat keeps every refusal, and so does a session whose own folder is a main folder.
+    """
+    try:
+        if any(os.environ.get(name) == value for name, value in _READ_ONLY_SEAT.items()):
+            return True
+        if any(os.environ.get(name) for name in (*wc.GIT_REDIRECT_ENV_KEYS, *_REDIRECTING_ENV)):
+            return True
+        folders = [cwd, payload.get("cwd"), payload.get("working_directory"), os.environ.get("CLAUDE_PROJECT_DIR")]
+        for folder in filter(None, folders):
+            if not Path(folder).is_absolute() or _in_main_folder(
+                Path(folder).resolve(strict=True), wc, roots, written=True
+            ):
+                return True
+        if _NUMERIC_ESCAPE_RE.search(command.replace("\\\n", "")):
+            return True
+        return _names_main_folder(command, Path(cwd).resolve(strict=True), wc, roots)
+    except Exception:
+        return True
+
+
+def _undecided(decision: object) -> bool:
+    """A refusal without a known target. A glob is refused only where it matches a main folder."""
+    return isinstance(decision, (_UnresolvedWrite, _UndecidableWrite)) and (
+        decision.reason != "undecidable_glob_write_target"
+    )
+
+
+def _known_part_reaches(word: str, base: str | None, wc, roots: tuple[Path, ...]) -> bool:
+    """Whether the known start of an undecided write target lies in a main folder."""
+    at = getattr(word, "unresolved_at", None)
+    known = str(word) if at is None else str(word)[:at] + "\0"
+    base = getattr(word, "base", None) or base
+    return (known.startswith("/") or base is not None) and _reaches(
+        os.path.join(base or "/", known), wc, roots, written=True
+    )
+
+
 def _label(word: str) -> str:
     raw = getattr(word, "raw", word)
     return word if raw == word else f"{raw}→{word}"
@@ -3644,38 +3604,24 @@ def _block_uncertain(reason: str) -> int:
     return 2
 
 
+_REACH_HINT = (
+    "It can reach a main folder: it runs or was started in one, its text names one, or this seat is "
+    "read-only. Run it from a dispatch worktree without naming a main folder, or write "
+)
+
+
 def _block_wrapper_option(word: str) -> int:
     sys.stderr.write(
         "BLOCKED by guard-primary-checkout-write: cannot classify the command behind a wrapper "
-        f"[undecidable_wrapper_option] at {word!r}.\n\n"
-        "This guard reads env, exec, nice, nohup, stdbuf, sudo, time, timeout and uv run only "
-        "through a small set of plain options. Any other option (env -S or --argv0, exec -a, -c "
-        "or -l, time -f, bundled or abbreviated options) or an unknown $expansion between the "
-        "wrapper and its command can change which command runs, where and with which "
-        "environment, so the command is refused wherever it runs.\n\n"
-        "Run the command without that option, or spell its words literally.\n"
-        "Hook source: agents_extensions/shared/hooks/guard-primary-checkout-write.py\n"
+        f"[undecidable_wrapper_option] at {word!r}. {_REACH_HINT}the wrapper's options and words literally.\n"
     )
     return 2
 
 
 def _block_ansi_c_quoting() -> int:
     sys.stderr.write(
-        "BLOCKED by guard-primary-checkout-write: Bash ANSI-C quoting ($'...') is refused "
-        "[ansi_c_quoting] (issue #10633).\n\n"
-        "This guard does not model how Bash decodes $'...' escapes, so it cannot tell which file "
-        "such a command writes. An unquoted $ directly followed by ' is refused, also across a "
-        "backslash-newline and in nested eval / sh -c strings. Inside single or double quotes "
-        "$' is plain text, unless the command also holds a backslash-newline, a comment (#), a "
-        "here-document (<<), a command substitution ($( or backticks), $[, (( or ${...}; then "
-        "any $' is refused.\n\n"
-        "Write command words, options and paths as plain literal text.\n"
-        "Only to generate escape-decoded file CONTENT inside your dispatch worktree, printf %b "
-        "is available there:\n\n"
-        "  cd .worktrees/dispatch/<agent>/<task> && printf '%b' 'a\\tb\\n' > data.txt\n\n"
-        "That is for data only: never use it to build command words, options or paths. "
-        "It does not make protected paths writable.\n"
-        "Hook source: agents_extensions/shared/hooks/guard-primary-checkout-write.py\n"
+        "BLOCKED by guard-primary-checkout-write: Bash ANSI-C quoting ($'...') is not decoded "
+        f"[ansi_c_quoting]. {_REACH_HINT}command words, options and paths as plain text.\n"
     )
     return 2
 
@@ -3832,9 +3778,6 @@ def _main(payload: dict | None) -> int:
         if not isinstance(raw_command, str):
             return _block_uncertain("malformed_hook_command")
         command = raw_command
-        # #10633: refuse ANSI-C quoting before any parse or early return.
-        if _has_ansi_c_quoting(command):
-            return _block_ansi_c_quoting()
         if not command.strip(" \t\n"):
             return 0
         try:
@@ -3845,17 +3788,6 @@ def _main(payload: dict | None) -> int:
     else:
         raw_targets = write_tool_targets(tool_input)
 
-    # Git commands mutate outside shell redirections/write-tool payloads, so
-    # retain their parsed intents for the primary-checkout containment pass.
-    git_intents: list[dict[str, object]] = []
-    if is_shell_tool(tool_name) and command:
-        try:
-            git_intents = bash_git_write_intents(command, cwd=cwd)
-        except _AnsiCQuotingRefused:
-            return _block_ansi_c_quoting()
-        except Exception:
-            return _block_uncertain("undecidable_git_command")
-
     wc = _load_containment()
 
     if wc is None:
@@ -3865,6 +3797,31 @@ def _main(payload: dict | None) -> int:
         protected_roots = _protected_repo_roots(wc)
     except Exception:
         return _block_uncertain("product_root_unavailable")
+
+    @cache
+    def reachable() -> bool:
+        return _can_reach_main_folder(command, payload, cwd, wc, protected_roots)
+
+    def refused(raw: str, decision, base: str | None) -> bool:
+        if decision.allowed or not _undecided(decision):
+            return not decision.allowed
+        return reachable() or _known_part_reaches(raw, base, wc, protected_roots)
+
+    # Git commands mutate outside shell redirections/write-tool payloads, so
+    # retain their parsed intents for the primary-checkout containment pass.
+    git_intents: list[dict[str, object]] = []
+    if is_shell_tool(tool_name) and command:
+        # #10633: ANSI-C quoting is undecided before any parse or early return.
+        if _has_ansi_c_quoting(command) and reachable():
+            return _block_ansi_c_quoting()
+        try:
+            git_intents = bash_git_write_intents(command, cwd=cwd)
+        except _AnsiCQuotingRefused:
+            if reachable():
+                return _block_ansi_c_quoting()
+        except Exception:
+            if reachable():
+                return _block_uncertain("undecidable_git_command")
 
     if is_shell_tool(tool_name) and any(
         words[i : i + 2] == ["-m", _SIBLING_GIT_MODULE] for i in range(len(words) - 1)
@@ -3885,11 +3842,14 @@ def _main(payload: dict | None) -> int:
             for root in parse_roots:
                 raw_targets.extend(bash_write_targets(command, cwd=cwd, main_root=root))
         except ShellPreprocessLimit:
-            return _block_uncertain("nested_shell_command")
+            if reachable():
+                return _block_uncertain("nested_shell_command")
         except _AnsiCQuotingRefused:
-            return _block_ansi_c_quoting()
+            if reachable():
+                return _block_ansi_c_quoting()
         except _UndecidableWrapper as exc:
-            return _block_wrapper_option(str(exc))
+            if reachable():
+                return _block_wrapper_option(str(exc))
 
     # --- #5396: git-mediated mutations against the primary worktree ----------
     allow_primary_git = os.environ.get("LEARN_UK_ALLOW_PRIMARY_GIT_WRITE", "") == "1"
@@ -3902,21 +3862,28 @@ def _main(payload: dict | None) -> int:
                 summary = str(intent.get("summary") or "git write")
                 options = intent.get("git_options") or []
                 environment = intent.get("git_environment") or frozenset()
+                segment_cwd = intent.get("segment_cwd", cwd)
+                doubt = None
                 if (
                     redirects.intersection(environment) or redirects.intersection(os.environ)
                     or any(name.startswith("GIT_CONFIG") for name in environment)
                     or intent.get("git_config_redirected")
                 ):
-                    return _block_uncertain("undecidable_git_environment")
-                if intent.get("kind") == "unparsed_option":
-                    return _block_uncertain("undecidable_git_global_option")
-                if intent.get("unsafe_paths"):
-                    return _block_uncertain("undecidable_git_apply_unsafe_paths")
-                if any(getattr(option, "unresolved_at", None) is not None for option in options):
-                    return _block_git_mediated(summary, protected_roots[0], reason="unresolved_shell_variable")
-                segment_cwd = intent.get("segment_cwd", cwd)
-                if not isinstance(segment_cwd, str):
-                    return _block_uncertain("undecidable_git_cwd_after_cd")
+                    doubt = "undecidable_git_environment"
+                elif intent.get("kind") == "unparsed_option":
+                    doubt = "undecidable_git_global_option"
+                elif intent.get("unsafe_paths"):
+                    doubt = "undecidable_git_apply_unsafe_paths"
+                elif any(getattr(option, "unresolved_at", None) is not None for option in options):
+                    doubt = _UnresolvedWrite.reason
+                elif not isinstance(segment_cwd, str):
+                    doubt = "undecidable_git_cwd_after_cd"
+                if doubt is not None:
+                    if not reachable():
+                        continue
+                    if doubt == _UnresolvedWrite.reason:
+                        return _block_git_mediated(summary, protected_roots[0], reason=doubt)
+                    return _block_uncertain(doubt)
                 if protected_targets is None:
                     # Protected roots are resolved once per command so a linked worktree
                     # of one configured protected root is not misclassified as a foreign
@@ -3935,14 +3902,14 @@ def _main(payload: dict | None) -> int:
                     for raw in output_paths:
                         for base in output_bases:
                             decision = _bash_path_decision(raw, base, wc, intent_root)
-                            if not decision.allowed:
+                            if refused(raw, decision, base):
                                 return _block_git_mediated(summary, intent_root, reason=decision.reason)
                     if not wc.is_protected_branch(intent_root):
                         continue
                     if intent.get("kind") == "worktree_remove":
                         for raw in intent.get("paths") or []:
                             decision = _bash_path_decision(raw, str(git_cwd), wc, intent_root)
-                            if not decision.allowed:
+                            if refused(raw, decision, str(git_cwd)):
                                 return _block_git_mediated(summary, intent_root, reason=decision.reason)
                         continue
                     # Git mutates the work tree, not its cwd: a cwd inside a dispatch
@@ -3958,7 +3925,7 @@ def _main(payload: dict | None) -> int:
                     if target.common_dir != protected.common_dir and not reaches_primary:
                         if target.common_dir in protected_common_dirs:
                             continue
-                        if not _is_plain_foreign_git_write(command):
+                        if not _is_plain_foreign_git_write(command) and reachable():
                             return _block_uncertain("foreign_git_target_requires_plain_git_write")
                         continue
                     # Primary Git metadata stays protected even with a foreign worktree.
@@ -3980,16 +3947,17 @@ def _main(payload: dict | None) -> int:
                         if raw.startswith(":"):
                             return _block_git_mediated(summary, intent_root, reason="git_pathspec_magic")
                         decision = _bash_path_decision(raw, str(git_cwd), wc, intent_root)
-                        if not decision.allowed:
+                        if refused(raw, decision, str(git_cwd)):
                             return _block_git_mediated(summary, intent_root, reason=decision.reason)
         except Exception:
-            return _block_uncertain("undecidable_git_target")
+            if reachable():
+                return _block_uncertain("undecidable_git_target")
 
     if not raw_targets:
         return 0
 
+    decisions: list[tuple[str, object]] = []
     try:
-        decisions: list[tuple[str, object]] = []
         for raw, decision_root in ((raw, root) for raw in raw_targets for root in protected_roots):
             if is_shell_tool(tool_name):
                 # Words were expanded from same-command assignments (#5404 /
@@ -4000,10 +3968,11 @@ def _main(payload: dict | None) -> int:
                 decision = _evaluate_write(target, wc, decision_root)
             decisions.append((raw, decision))
     except Exception:
-        return _block_uncertain("undecidable_write_target")
+        if not is_shell_tool(tool_name) or reachable():
+            return _block_uncertain("undecidable_write_target")
 
     for raw, decision in decisions:
-        if not decision.allowed:
+        if refused(raw, decision, None):
             if isinstance(raw, _AwkOutput):
                 sys.stderr.write(
                     f"BLOCKED by guard-primary-checkout-write: awk redirects output to '{raw}' "

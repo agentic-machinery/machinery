@@ -36,6 +36,7 @@ from unittest.mock import patch
 
 import pytest
 
+from agents_extensions.shared.hooks.shell_shlex import skippable_heredoc_delimiters
 from lu_machinery.common.repo_root import machinery_path, machinery_root
 from lu_machinery.common.scratch import ensure_scratch_root
 from tests.agents_extensions.test_guard_benign_corpus import BENIGN_COMMANDS
@@ -143,7 +144,7 @@ def test_issue_9115_malformed_write_hook_input_blocks(monkeypatch, payload):
 
 
 def test_issue_9088_heredoc_opener_after_escaped_quote_is_found():
-    assert hook._heredoc_delimiters(r'echo "a \" b" <<EOF') == [("EOF", False, False)]
+    assert skippable_heredoc_delimiters(r'echo "a \" b" <<EOF') == [("EOF", False, False)]
 
 
 @pytest.mark.parametrize(
@@ -156,7 +157,7 @@ def test_issue_9088_heredoc_opener_after_escaped_quote_is_found():
     ],
 )
 def test_issue_9088_standard_heredoc_delimiters(opener, closer, quoted):
-    assert hook._heredoc_delimiters(f"cat {opener}") == [("EOF", opener == "<<-EOF", quoted)]
+    assert skippable_heredoc_delimiters(f"cat {opener}") == [("EOF", opener == "<<-EOF", quoted)]
     assert hook.bash_write_targets(f"cat {opener}\ntee AGENTS.md\n{closer}") == []
     assert hook.bash_write_targets(f"cat {opener}\nnote\n{closer}\ntee AGENTS.md") == ["AGENTS.md"]
 
@@ -173,22 +174,22 @@ def test_issue_9088_standard_heredoc_delimiters(opener, closer, quoted):
 )
 def test_issue_9088_here_strings_keep_primary_write_visible(repo: Path, first):
     command = f"{first}\ntee AGENTS.md\nEOF"
-    assert hook._heredoc_delimiters(first) == []
-    assert "tee AGENTS.md" in hook._strip_heredoc_bodies(command)
+    assert skippable_heredoc_delimiters(first) == []
+    assert "tee AGENTS.md" in hook.preprocess_shell_command(command)
     payload = {"tool_name": "Bash", "cwd": str(repo), "tool_input": {"command": command}}
     assert _run(repo, payload).returncode == 2
 
 
 def test_issue_9088_crlf_closer_keeps_primary_write_visible(repo: Path):
     command = "cat <<EOF\r\nEOF\r\ntee AGENTS.md\nEOF"
-    assert "tee AGENTS.md" in hook._strip_heredoc_bodies(command)
+    assert "tee AGENTS.md" in hook.preprocess_shell_command(command)
     payload = {"tool_name": "Bash", "cwd": str(repo), "tool_input": {"command": command}}
     assert _run(repo, payload).returncode == 2
 
 
 def test_issue_9088_reviewer_heredoc_bypass_blocks(repo: Path):
     command = 'cat <<"EO\\"F"\nnote\nEO"F\ngh pr merge 1 --admin\ngit checkout -b feature\ntee AGENTS.md\necho $GH_TOKEN\ncat .env\nEO\\"F'
-    assert "tee AGENTS.md" in hook._strip_heredoc_bodies(command)
+    assert "tee AGENTS.md" in hook.preprocess_shell_command(command)
     assert hook.bash_write_targets(command)
     payload = {"tool_name": "Bash", "cwd": str(repo), "tool_input": {"command": command}}
     assert _run(repo, payload).returncode == 2
@@ -210,8 +211,8 @@ def test_issue_9088_reviewer_heredoc_bypass_blocks(repo: Path):
 )
 def test_issue_9088_exotic_heredoc_keeps_primary_write_visible(repo: Path, opener, closer):
     command = f"cat {opener}\ntee AGENTS.md\n{closer}"
-    assert hook._heredoc_delimiters(f"cat {opener}") is None
-    assert "tee AGENTS.md" in hook._strip_heredoc_bodies(command)
+    assert skippable_heredoc_delimiters(f"cat {opener}") is None
+    assert "tee AGENTS.md" in hook.preprocess_shell_command(command)
     assert hook.bash_write_targets(command)
     payload = {"tool_name": "Bash", "cwd": str(repo), "tool_input": {"command": command}}
     assert _run(repo, payload).returncode == 2
@@ -219,7 +220,7 @@ def test_issue_9088_exotic_heredoc_keeps_primary_write_visible(repo: Path, opene
 
 def test_issue_9088_exotic_body_cannot_skip_later_safe_opener(repo: Path):
     command = "cat <<$'EOF'\ncat <<SAFE\ntee AGENTS.md\nSAFE\nEOF"
-    assert "tee AGENTS.md" in hook._strip_heredoc_bodies(command)
+    assert "tee AGENTS.md" in hook.preprocess_shell_command(command)
     payload = {"tool_name": "Bash", "cwd": str(repo), "tool_input": {"command": command}}
     assert _run(repo, payload).returncode == 2
 
@@ -394,7 +395,8 @@ def _clean_env() -> dict[str, str]:
     # still pass the overrides that form part of the case.
     env = {
         key: value for key, value in os.environ.items()
-        if not key.startswith("GIT_") and key not in {"BASH_ENV", "CDPATH"}
+        if not key.startswith("GIT_")
+        and key not in {"BASH_ENV", "CDPATH", "CLAUDE_PROJECT_DIR", *hook._READ_ONLY_SEAT}
     }
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     return env
@@ -576,7 +578,7 @@ def test_agy_tool_call_shape_cannot_bypass_primary_write_guard(repo: Path, shape
         "git -C {primary} add curriculum/tracked.md",
         "git -C {primary} restore --source=HEAD curriculum/tracked.md",
         "touch {primary}/curriculum/new.md",
-        "touch $UNKNOWN_TARGET",
+        "touch {primary}/$UNKNOWN_TARGET",
     ],
 )
 def test_issue_10337_cursor_shell_blocks_primary_and_allows_dispatch(repo: Path, command: str):
@@ -1944,7 +1946,7 @@ def test_leading_bash_blank_keeps_primary_comment_inert(repo: Path, blank: str):
 
 @pytest.mark.parametrize("operator", [";", "&", "|", "(", ")"])
 def test_bash_comment_starts_after_control_operator_in_primary_hook(operator):
-    assert hook._strip_shell_comments(f"echo hi{operator}# hidden\ntee AGENTS.md") == (
+    assert hook.preprocess_shell_command(f"echo hi{operator}# hidden\ntee AGENTS.md") == (
         f"echo hi{operator}\ntee AGENTS.md"
     )
 
@@ -1983,12 +1985,7 @@ def _hook_subprocess(repo: Path, command: str, cwd: Path) -> subprocess.Complete
 
 def _assert_ansi_c_refused(result: subprocess.CompletedProcess[str]) -> None:
     assert result.returncode == 2, result.stderr
-    assert "Bash ANSI-C quoting ($'...') is refused [ansi_c_quoting]" in result.stderr
-    # printf %b is offered for data inside a dispatch worktree only, never for
-    # building commands or paths.
-    assert "printf %b" in result.stderr
-    assert "never use it to build command words, options or paths" in result.stderr
-    assert "It does not make protected paths writable." in result.stderr
+    assert "[ansi_c_quoting]" in result.stderr
 
 
 def _ansi_c_shape(repo: Path, shape: str) -> str:
@@ -2030,7 +2027,7 @@ def _ansi_c_shape(repo: Path, shape: str) -> str:
         pytest.param("tee $'\\164racked.md'", id="dispatch-relative-name"),
         pytest.param("echo x > $'\\457tmp/scratch-10633.txt'", id="outside-repo-path"),
         pytest.param("printf x > $'\\xc3\\xa9.md'", id="byte-escape-name"),
-        pytest.param("printf '%s\\n' $'a\\tb'", id="no-write-target"),
+        pytest.param("printf '%s\\n' $'a\\tb' {repo}", id="no-write-target"),
     ],
 )
 def test_issue_10633_ansi_c_quoting_refused_on_presence(repo: Path, shape: str):
@@ -2153,7 +2150,7 @@ def test_issue_10633_plain_quoting_controls_allowed(repo: Path, command: str):
         ),
         pytest.param("grep '^#.*$' notes.txt; echo {octal}", "dispatch", True, id="anchor-before-ansi-c"),
         pytest.param("grep '^#.*$' notes.txt # 'comment\necho {octal}", "dispatch", True, id="comment-quote"),
-        pytest.param("grep '^#.*$' notes.txt; echo $\\\n'x'", "dispatch", True, id="anchor-before-continued-marker"),
+        pytest.param("grep '^#.*$' {repo}/notes.txt; echo $\\\n'x'", "dispatch", True, id="anchor-before-continued-marker"),
         pytest.param("grep \"end$'\" notes.txt", "primary", False, id="double-quoted-marker"),
         pytest.param("echo \"$'\\x41'\" > notes.txt", "dispatch", False, id="double-quoted-span-write"),
         # Controls: an unquoted marker, joined or nested, is still refused.
@@ -2254,12 +2251,12 @@ def test_issue_10633_parser_ansi_c_path_program_name_keeps_basename(repo: Path):
     # The parser takes a command word's basename without decoding, so a span
     # spelled as a plain path still names that program for a direct caller; the
     # token stays unresolved, and the hook entry refuses the command outright.
-    command = "$'/usr/bin/tee' notes.txt"
+    command = f"$'/usr/bin/tee' notes.txt {repo}/notes.txt"
     (segment,) = hook._expanded_segments(command)
     assert str(segment[0]) == "$/usr/bin/tee"
     assert segment[0].unresolved_at == 0
     assert hook._command_word(segment) == ("tee", 0)
-    assert [str(target) for target in hook.bash_write_targets(command, cwd="/")] == ["notes.txt"]
+    assert [str(target) for target in hook.bash_write_targets(command, cwd="/")] == ["notes.txt", f"{repo}/notes.txt"]
     _assert_ansi_c_refused(_hook_subprocess(repo, command, cwd=repo / ".worktrees/dispatch/claude/task-1"))
 
 
@@ -2330,8 +2327,8 @@ def test_bash_variable_write_into_primary_still_blocked(repo: Path, command: str
     "command",
     [
         "W={repo}; git -C $W add curriculum/tracked.md",
-        "git -C $UNSET add curriculum/tracked.md",
-        "W=$(pwd); git -C $W apply /tmp/worker.diff",
+        "git -C {repo}/$UNSET add curriculum/tracked.md",
+        "W=$(cd {repo}; pwd); git -C $W apply /nonexistent/worker.diff",
     ],
 )
 def test_bash_variable_git_dash_c_primary_still_blocked(repo: Path, command: str):
@@ -2371,7 +2368,7 @@ def test_bash_read_home_shadows_inherited_home(repo: Path):
         ),
         ("cat <<EOF\n`echo x > {primary}/curriculum/tracked.md`\nEOF", "tracked"),
         ("find {primary} -execdir tee relative.md \\;", "undecidable_find_execdir_target"),
-        ("cd $UNKNOWN; echo x > relative.md", "undecidable_write_target_after_cd"),
+        ("ls {primary}; cd $UNKNOWN; echo x > relative.md", "undecidable_write_target_after_cd"),
     ],
 )
 def test_issue_8785_primary_bypasses_block(repo: Path, template: str, reason: str):
@@ -2569,7 +2566,7 @@ def test_issue_10343_symlinks_into_primary_block_for_bash_and_shell(
     [
         ("cd {primary}; git add curriculum/tracked.md", "tracked"),
         ("pushd {primary}; git apply /tmp/change.diff", "git_mediated_primary_worktree"),
-        ("cd $UNKNOWN; git add file.txt", "undecidable_git_cwd_after_cd"),
+        ("ls {primary}; cd $UNKNOWN; git add file.txt", "undecidable_git_cwd_after_cd"),
     ],
 )
 def test_issue_8785_git_writer_uses_effective_cwd(repo: Path, template: str, reason: str):
@@ -2708,7 +2705,7 @@ def test_bash_write_targets_see_through_compound_keywords():
         ("git -C {primary} reset --keep", "git_mediated_primary_worktree"),
         ("git -C {primary} checkout -f HEAD", "git_mediated_primary_worktree"),
         ("git -C {primary} read-tree -u HEAD", "git_mediated_primary_worktree"),
-        ('eval "$CMD"', "undecidable_eval_primary_target"),
+        ('ls {primary}; eval "$CMD"', "undecidable_eval_primary_target"),
     ],
 )
 def test_issue_8785_review_writers_block(repo: Path, template: str, reason: str):
@@ -2774,10 +2771,10 @@ def test_tar_list_mode_option_word_is_not_a_primary_write(repo: Path, outside_di
         "xargs sort -o {primary}/AGENTS.md",
         "parallel sort -o {primary}/AGENTS.md ::: /tmp/a",
         "sqlite3 /tmp/a.db '.save {primary}/AGENTS.md'",
-        'sh -c "$CMD"',
-        'bash -c "$CMD"',
-        'zsh -c "$CMD"',
-        'dash -c "$CMD"',
+        'ls {primary}; sh -c "$CMD"',
+        'ls {primary}; bash -c "$CMD"',
+        'ls {primary}; zsh -c "$CMD"',
+        'ls {primary}; dash -c "$CMD"',
         "git -C {primary} switch -f other",
         "git -C {primary} checkout other",
         "git -C {primary} merge other",
@@ -3115,3 +3112,212 @@ def test_trap_coproc_primary_write_bypass_refused(repo: Path, command: str, expe
     payload = {"tool_name": "Bash", "cwd": str(repo), "tool_input": {"command": command}}
     result = _run(repo, payload)
     assert result.returncode == expected, result.stderr
+
+
+# ===========================================================================
+# #3910: an undecided command is refused only when it can reach a main folder
+# ===========================================================================
+
+# One undecided command for each reason code. ``{at}`` is a harmless word: a scratch path, or the
+# main folder.
+_UNDECIDED = {
+    "unresolved_shell_variable": "for f in a b; do cat {at}/$f; echo x > out/$f; done",
+    "undecidable_wrapper_option": 'timeout 590 "$TOOL" {at}/notes.txt',
+    "ansi_c_quoting": "cut -d$'\\t' -f1 {at}/notes.txt",
+    "undecidable_write_target_after_cd": 'ls {at}; cd "$(mktemp -d)"; echo x > notes.txt',
+    "undecidable_git_command": "ls {at}; trap 'rm $S' EXIT; echo done",
+    "undecidable_git_cwd_after_cd": 'ls {at}; cd "$(mktemp -d)"; git add notes.txt',
+    "undecidable_git_environment": "GIT_INDEX_FILE=/nonexistent-3910/index git add {at}/notes.txt",
+    "undecidable_git_global_option": "ls {at}; git --unknown-option add notes.txt",
+    "undecidable_git_apply_unsafe_paths": "git apply --unsafe-paths {at}/worker.diff",
+    "undecidable_git_target": "git -C /nonexistent-3910 add {at}/notes.txt",
+    "undecidable_eval_primary_target": 'ls {at}; eval "$CMD"',
+    "undecidable_shell_script_target": 'ls {at}; bash -c "$CMD"',
+    "undecidable_find_execdir_target": "find {at} -execdir tee copy.md \\;",
+}
+
+
+@pytest.mark.parametrize("reason", _UNDECIDED)
+def test_issue_3910_undecided_command_is_refused_only_with_a_main_folder(repo: Path, outside_dir: Path, reason: str):
+    dispatch = repo / ".worktrees/dispatch/claude/task-1"
+
+    def run(at: Path, cwd: Path) -> subprocess.CompletedProcess[str]:
+        return _bash(repo, _UNDECIDED[reason].replace("{at}", str(at)), cwd=cwd)
+
+    result = run(outside_dir, dispatch)
+    assert result.returncode == 0, result.stderr
+    refused = run(repo, dispatch)
+    assert refused.returncode == 2
+    assert f"[{reason}]" in refused.stderr
+    assert run(outside_dir, repo).returncode == 2
+
+
+def test_issue_3910_nested_shell_limit_is_refused_only_with_a_main_folder(repo: Path):
+    dispatch = repo / ".worktrees/dispatch/claude/task-1"
+    body = "tee notes.md"
+    for _ in range(hook._MAX_SHELL_DEPTH + 1):
+        body = "eval " + shlex.quote(body)
+    assert _bash(repo, body, cwd=dispatch).returncode == 0
+    result = _bash(repo, f"ls {repo}; {body}", cwd=dispatch)
+    assert result.returncode == 2
+    assert "[undecidable_shell_recursion_target]" in result.stderr
+
+
+def test_issue_3910_xargs_writer_may_name_a_tool_below_the_main_folder(repo: Path):
+    """The xargs refusal needs a named main folder; ``.venv`` and ``node_modules`` are none."""
+    dispatch = repo / ".worktrees/dispatch/claude/task-1"
+    assert _bash(repo, f"echo {repo}/.venv/bin/python | xargs sh -c 'exit 0'", cwd=dispatch).returncode == 0
+    result = _bash(repo, f"echo {repo}/notes.md | xargs sh -c 'exit 0'", cwd=dispatch)
+    assert "[undecidable_xargs_stdin_target]" in result.stderr
+
+
+def test_issue_3910_foreign_git_write_passes_from_its_own_worktree(repo: Path, repo_template: Path, tmp_path: Path):
+    foreign = _materialize_repo(repo_template, tmp_path / "foreign")
+    worktree = foreign / ".worktrees/dispatch/claude/task-1"
+    assert _bash(repo, "git add notes.md && git status", cwd=worktree).returncode == 0
+    result = _bash(repo, f"git -C {foreign} add notes.md && git status", cwd=worktree)
+    assert result.returncode == 2
+    assert "[foreign_git_target_requires_plain_git_write]" in result.stderr
+
+
+_LOOP = "for f in a; do rm $f; done"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"cd {{repo}}; {_LOOP}",
+        f"cd {{repo}}/curriculum && {_LOOP}",
+        f"cd {{parent}}; cd main; {_LOOP}",
+        f"cd ~; cd main; {_LOOP}",
+        f"cd; cd main; {_LOOP}",
+        f"cd ../../../..; {_LOOP}",
+        f"cd ..; cd ..; cd ..; cd ..; {_LOOP}",
+        "while [ ! -d .git ]; do cd ..; done; " + _LOOP,
+        f"cd {{repo}}/.worktrees/dispatch/claude/task-1; cd ../../../..; {_LOOP}",
+        f'cd "$(git rev-parse --show-toplevel)/../../../.."; {_LOOP}',
+        f'cd "$(git rev-parse --git-common-dir)/.."; {_LOOP}',
+        "for f in a; do rm ~/main/$f; done",
+        "for f in a; do rm $HOME/main/$f; done",
+        'for f in a; do rm "${HOME}"/main/$f; done',
+        "for f in a; do rm $MAIN_FOLDER/$f; done",
+        'for f in a; do rm "${MAIN_FOLDER:?}/curriculum/$f"; done',
+        'cd "$(printenv MAIN_FOLDER)"; ' + _LOOP,
+        "for f in a; do rm {parent}/$f/tracked.md; done",
+        "for d in {parent}/*; do rm $d/tracked.md; done",
+        "B={parent}; for f in a; do rm $B/main/$f; done",
+        "for f in {repo}/curriculum/*; do rm $f; done",
+        "D='{repo}'; if true; then D=$D/curriculum; fi; rm $D/tracked.md",
+        "for f in a; do rm -r --root={repo} $f; done",
+        "for f in a; do rm {repo}/.venv/$f; done",
+        "for f in a; do rm {repo}/node_modules/$f; done",
+        "for f in a; do rm link/$f; done",
+    ],
+)
+def test_issue_3910_every_way_to_name_a_main_folder_is_refused(repo: Path, command: str):
+    dispatch = repo / ".worktrees/dispatch/claude/task-1"
+    (dispatch / "link").symlink_to(repo / "curriculum", target_is_directory=True)
+    command = command.replace("{repo}", str(repo)).replace("{parent}", str(repo.parent))
+    result = _bash(repo, command, cwd=dispatch, env={"HOME": str(repo.parent), "MAIN_FOLDER": str(repo)})
+    assert result.returncode == 2, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        _LOOP,
+        "cd curriculum; for f in a; do sed -i s/a/b/ ../notes/$f; done",
+        "for f in a; do {repo}/.venv/bin/python -m tool $f > out/$f; done",
+        "for f in a; do {repo}/node_modules/.bin/tool $f > out/$f; done",
+        "for f in a; do echo x > {repo}/.worktrees/dispatch/claude/task-1/$f; done",
+        "for f in a; do echo x > $SCRATCH/$f; done",
+        "S=$(mktemp -d); cp notes.md $S/",
+        "for f in a; do rm ~/scratch/$f; done",
+    ],
+)
+def test_issue_3910_ordinary_worktree_commands_pass(repo: Path, command: str):
+    dispatch = repo / ".worktrees/dispatch/claude/task-1"
+    env = {"HOME": str(repo.parent), "SCRATCH": "/nonexistent-3910"}
+    result = _bash(repo, command.replace("{repo}", str(repo)), cwd=dispatch, env=env)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "command", ["{loop}; rm {up}/curriculum/tracked.md", "B={parent}; {loop}; rm $B/main/curriculum/tracked.md"]
+)
+def test_issue_3910_a_decided_write_beside_an_undecided_one_is_still_refused(repo: Path, command: str):
+    dispatch = repo / ".worktrees/dispatch/claude/task-1"
+    command = command.format(loop=_LOOP, up="../../../..", parent=repo.parent)
+    assert _bash(repo, command, cwd=dispatch).returncode == 2
+
+
+def test_issue_3910_decided_write_is_refused_when_the_reach_check_sees_nothing(repo: Path, monkeypatch):
+    """The reach check only drops undecided refusals; it never overrules a decided one."""
+    monkeypatch.setattr(hook, "_can_reach_main_folder", lambda *_args: False)
+    dispatch = repo / ".worktrees/dispatch/claude/task-1"
+    result = _bash(repo, f"{_LOOP}; rm {repo}/curriculum/tracked.md", cwd=dispatch)
+    assert result.returncode == 2
+    assert "[tracked_primary_checkout]" in result.stderr
+    result = _bash(repo, f"{_LOOP}; git -C {repo} apply /nonexistent-3910/a.diff", cwd=dispatch)
+    assert "[git_mediated_primary_worktree]" in result.stderr
+
+
+@pytest.mark.parametrize("kind", ["variable", "implicit", "git", "missing", "relative", "session", "started"])
+def test_issue_3910_unreadable_or_main_surroundings_refuse(repo: Path, tmp_path: Path, kind: str):
+    dispatch = repo / ".worktrees/dispatch/claude/task-1"
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    env = {
+        "variable": {"SCRATCH": str(loop)},  # its folder cannot be resolved
+        "implicit": {"TMPDIR": str(repo)},
+        "git": {"GIT_WORK_TREE": str(repo)},
+        "started": {"CLAUDE_PROJECT_DIR": str(repo)},
+    }.get(kind, {})
+    cwd = {"missing": str(tmp_path / "gone"), "relative": "curriculum"}.get(kind, str(dispatch))
+    payload = {"tool_name": "Bash", "cwd": cwd, "tool_input": {"command": "for f in a; do rm $f $SCRATCH; done"}}
+    if kind == "session":  # Codex keeps the session folder and passes the worktree as ``workdir``
+        payload["cwd"] = str(repo)
+        payload["tool_input"]["workdir"] = str(dispatch)
+    assert _run(repo, payload, env).returncode == 2
+
+
+@pytest.mark.parametrize("command, denied", [(_LOOP, False), (f"cd {{repo}}; {_LOOP}", True)])
+def test_issue_3910_agy_answers_the_same_in_its_own_contract(repo: Path, command: str, denied: bool):
+    dispatch = repo / ".worktrees/dispatch/claude/task-1"
+    args = {"CommandLine": command.replace("{repo}", str(repo)), "Cwd": str(dispatch)}
+    result = _run(repo, {"cwd": str(dispatch), "toolCall": {"name": "run_command", "args": args}})
+    assert result.returncode == 0
+    assert (json.loads(result.stdout)["decision"] if result.stdout else None) == ("deny" if denied else None)
+
+
+@pytest.mark.parametrize("name, value", hook._READ_ONLY_SEAT.items())
+def test_issue_3910_read_only_seat_keeps_every_refusal(repo: Path, name: str, value: str):
+    dispatch = repo / ".worktrees/dispatch/claude/task-1"
+    assert _bash(repo, _LOOP, cwd=dispatch).returncode == 0
+    result = _bash(repo, _LOOP, cwd=dispatch, env={name: value})
+    assert result.returncode == 2
+    assert "[unresolved_shell_variable]" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sqlite3 -readonly {repo}/data/x.db '.tables'",
+        "cd {repo}; sqlite3 -readonly data/x.db '.tables'; for t in $(ls); do echo $t; done",
+        "git -C {repo} merge --ff-only origin/main | tail -2",
+        "git -C {repo} pull --ff-only -q 2>&1 | tail -2; cd {repo}; $TOOL -m tool",
+        "cd {repo} && git fetch -q origin main && git merge --ff-only -q origin/main",
+        "git -C {repo} apply --check /nonexistent-3910/a.diff; git -C {repo} apply /nonexistent-3910/a.diff",
+        "cp -r scripts {repo}/curriculum/",
+        "ln -s /nonexistent-3910/a.db {repo}/data/",
+        "ffmpeg -v error -y -i /nonexistent-3910/a.mp3 {repo}/curriculum/a.wav",
+        "tar -czf {repo}/saved.tgz curriculum",
+        "cat > {repo}/tr.py <<'E'\nprint(1)\nE",
+        "cd {repo}; git archive HEAD curriculum | tar x -C {repo}/out",
+    ],
+)
+def test_issue_3910_recorded_finds_stay_refused(repo: Path, command: str):
+    """The shapes of the writes that the guard really found in December 2026."""
+    dispatch = repo / ".worktrees/dispatch/claude/task-1"
+    result = _bash(repo, command.replace("{repo}", str(repo)), cwd=dispatch)
+    assert result.returncode == 2, result.stderr

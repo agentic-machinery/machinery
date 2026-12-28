@@ -338,7 +338,10 @@ exits 2 and tells the agent to create/`cd` into
   editors (`sed -i` / `perl -i`). A search such as `grep -E '^#.*$' notes`
   can share a command with status reads. The hash and end anchor are literal
   inside ordinary single quotes. Active ANSI-C quoting and uncertain quote
-  boundaries still trigger refusal when the guard sees the ANSI-C marker.
+  boundaries leave the command undecided.
+- An undecided `Bash` command (an unknown variable, a wrapper option the guard does not
+  model, ANSI-C quoting) is refused only when it can reach a main folder (**#3910**). See
+  [what the write guard does not catch](primary-checkout-dirt.md#what-the-write-guard-does-not-catch-3910).
 - `Bash` git-mediated working-tree writes (**#5396**): `git apply` / `git am`,
   `git add`, `git stash pop|apply`, and `git checkout <ref> -- <path>` / `git checkout <ref> <path>` /
   `git mv` / `git rm` / `git restore --source=…` (#5517) when the effective worktree (payload cwd or
