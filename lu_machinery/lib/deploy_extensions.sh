@@ -132,7 +132,18 @@ linked_agent_checkout() {
 }
 
 verify_agent_extensions() {
-    project_python_run "$2" -m "$PROJECT_PACKAGE.agent_deploy" --project-root "$1" --check
+    local -a repair=("$2" -I -m "$PROJECT_PACKAGE.agent_deploy" --project-root "$1")
+    if ! project_python_run "$2" -m "$PROJECT_PACKAGE.agent_deploy" --project-root "$1" --check; then
+        if [ ! -w "$1" ]; then
+            repair=("$2" -I -m "$PROJECT_PACKAGE.hygiene.checkout_lock" run "$1" -- "${repair[@]}")
+        fi
+        {
+            printf 'After reconciling the reported changes, the release owner can deploy with\n'
+            printf ' %q' "${repair[@]}"
+            printf '\n'
+        } >&2
+        return 1
+    fi
 }
 
 # verify_agent_workspace <workspace> <python>

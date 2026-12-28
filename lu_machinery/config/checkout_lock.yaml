@@ -1,0 +1,4 @@
+# Seconds. Keep the foreground ceiling aligned with the scheduled release cut.
+inventory_s: 60
+maintenance_s: 3600
+kill_grace_s: 30

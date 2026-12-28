@@ -482,7 +482,8 @@ launcher_adapter_canary() { :; }
 launcher_bind_drive_epic() { :; }
 launcher_adapter_exec() { """ + executable + """; }
 """)
-    assert launch().returncode != 0
+    missing = launch()
+    assert missing.returncode != 0
     assert not trace.exists()
 
     def deploy():
@@ -512,7 +513,8 @@ launcher_adapter_exec() { """ + executable + """; }
         assert launch().returncode != 0
         hook.write_text("changed")
         hook.chmod(0o555)
-        assert launch().returncode != 0
+        drift = launch()
+        assert drift.returncode != 0
         changed = subprocess.run(
             ["bash", ".claude/hooks/auto-deploy-agent-extensions.sh", "agents_extensions/shared/example"],
             cwd=checkout, env=env, capture_output=True, text=True, timeout=15, check=True,
@@ -520,8 +522,15 @@ launcher_adapter_exec() { """ + executable + """; }
         assert json.loads(changed.stdout)["additionalContext"]
         assert hook.read_text() == "changed"
         assert trace.read_text().splitlines() == executed
-        assert deploy().returncode == 0
+        # A stale primary must give the operator a usable, correctly quoted
+        # recovery command without activating the lock on an open checkout.
+        def recovery(result):
+            return shlex.split(next(line for line in result.stderr.splitlines() if " -m lu_machinery.agent_deploy " in line))
+
+        assert recovery(missing)[1:] == ["-I", "-m", "lu_machinery.agent_deploy", "--project-root", str(checkout)]
+        subprocess.run(recovery(drift), cwd=checkout, env=env, timeout=30, check=True, capture_output=True)
         assert not os.access(hook, os.W_OK)
+        assert launch().returncode == 0
     finally:
         assert checkout_lock(["open", str(checkout)]) == 0
     sources = machinery_path("agents_extensions/shared/skills")

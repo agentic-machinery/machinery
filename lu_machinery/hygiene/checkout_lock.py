@@ -16,9 +16,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from lu_machinery.config_layer import loader
 from lu_machinery.state_paths import BATCH_STATE_DIRNAME
-
-MAINTENANCE_TIMEOUT = "1h"  # Same ceiling as the scheduled release cut.
 
 # Observed runtime writers (#3910). Keep generated agent policy under the
 # lock even where it shares .agent with leases. Never traverse other trees.
@@ -42,12 +41,12 @@ GENERATED = {".agents", ".claude", ".codex", ".cursor", ".gemini", ".deploy-stat
              "site/node_modules", "hramatka/app/node_modules", ".venv"}
 
 
-def inventory(base: int) -> set[str]:
+def inventory(base: int, deadline: int) -> set[str]:
     """Read the index without refreshing it or running a checkout's fsmonitor."""
     result = subprocess.run(
         ["git", "--no-optional-locks", "--git-dir=.git", "--work-tree=.", "-c", "core.fsmonitor=false", "ls-files", "-z"],
         cwd=f"/proc/self/fd/{base}", pass_fds=(base,), env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
-        capture_output=True, check=True, timeout=60,
+        capture_output=True, check=True, timeout=deadline,
     )
     return set(os.fsdecode(result.stdout).split("\0")) - {""}
 
@@ -137,6 +136,10 @@ def sweep(root: Path, base: int, tracked: set[str], *, opening: bool, dry: bool,
 
 
 def execute(roots: list[Path], action: str, command: list[str], dry: bool, verbose: bool) -> int:
+    limits = loader.load_config("checkout_lock.yaml").data
+    if (not isinstance(limits, dict) or set(limits) != {"inventory_s", "maintenance_s", "kill_grace_s"}
+            or any(type(value) is not int or value <= 0 for value in limits.values())):
+        raise ValueError("checkout_lock.yaml requires positive integer deadlines in seconds")
     with contextlib.ExitStack() as stack:
         targets = []
         for root in roots:
@@ -151,7 +154,7 @@ def execute(roots: list[Path], action: str, command: list[str], dry: bool, verbo
             fcntl.flock(git, (fcntl.LOCK_SH if dry else fcntl.LOCK_EX) | fcntl.LOCK_NB)
             if not dry and action != "open" and ROOT_DATABASES.intersection(os.listdir(fd)):
                 raise ValueError("resolve root databases before locking their sidecar directory")
-            targets.append((root, fd, inventory(fd)))
+            targets.append((root, fd, inventory(fd, limits["inventory_s"])))
 
         def apply(opening: bool) -> bool:
             ok = True
@@ -159,7 +162,7 @@ def execute(roots: list[Path], action: str, command: list[str], dry: bool, verbo
                 tracked = original_index
                 if action == "run" and not opening:
                     try:
-                        tracked = inventory(fd)
+                        tracked = inventory(fd, limits["inventory_s"])
                     except (OSError, subprocess.SubprocessError):
                         # Still lock using the pre-command list if a failed sync damaged the index.
                         print(f"{root.name}: index unavailable during relock", file=sys.stderr)
@@ -196,7 +199,8 @@ def execute(roots: list[Path], action: str, command: list[str], dry: bool, verbo
                 # Bound the entire foreground job, including descendants. The
                 # operator supplies argv after --, never a shell expression.
                 child = subprocess.Popen(
-                    ["/usr/bin/timeout", "--kill-after=30s", "--", MAINTENANCE_TIMEOUT, *command],
+                    ["/usr/bin/timeout", f"--kill-after={limits['kill_grace_s']}", "--",
+                     str(limits["maintenance_s"]), *command],
                     start_new_session=True,
                 )
                 if stopped:
@@ -221,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
   .venv/bin/python -m lu_machinery.hygiene.checkout_lock open /work/machinery /work/learn-ukrainian
 Outputs: JSON counts, runtime exceptions and unclassified files (possible writers, not process history).
 Changes permissions unless --dry-run. Provision writable runtime directories before locking.
-Run uses coreutils timeout (one hour, then 30 seconds before a forced stop).
+Run uses coreutils timeout with the deadlines in checkout_lock.yaml.
 Exit codes: 0 success, 1 incomplete operation, 2 usage, 124 timeout, otherwise child status after relocking.
 Related: #3910, primary_write_guard. A killed wrapper or power loss requires running lock again.""")
     parser.add_argument("--dry-run", action="store_true", help="Report only, no command or chmod (default: apply)")

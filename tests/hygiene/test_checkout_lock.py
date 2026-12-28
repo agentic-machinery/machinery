@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tarfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -231,7 +232,8 @@ sys.exit(main())
 def test_stalled_maintenance_cannot_hold_checkout_open_indefinitely(tmp_path, monkeypatch):
     root = tmp_path / "machinery"
     doc = checkout(root)
-    monkeypatch.setattr("lu_machinery.hygiene.checkout_lock.MAINTENANCE_TIMEOUT", "1s")
+    limits = {"inventory_s": 15, "maintenance_s": 1, "kill_grace_s": 2}
+    monkeypatch.setattr("lu_machinery.config_layer.loader.load_config", lambda name: SimpleNamespace(data=limits))
     child = """import signal, sys
 signal.alarm(5)
 with open(sys.argv[1], 'w') as stream:
@@ -243,5 +245,20 @@ signal.pause()
         assert main(["run", str(root), "--", sys.executable, "-c", child, str(doc)]) == 124
         assert doc.read_text() == "partial"
         assert not os.access(root, os.W_OK) and not os.access(doc, os.W_OK)
+    finally:
+        assert main(["open", str(root)]) == 0
+
+
+def test_invalid_deadline_cannot_open_an_unbounded_write_window(tmp_path, monkeypatch):
+    root = tmp_path / "machinery"
+    doc = checkout(root)
+    marker = tmp_path / "ran"
+    assert main(["lock", str(root)]) == 0
+    try:
+        limits = {"inventory_s": 15, "maintenance_s": 0, "kill_grace_s": 2}
+        with monkeypatch.context() as patch:
+            patch.setattr("lu_machinery.config_layer.loader.load_config", lambda name: SimpleNamespace(data=limits))
+            assert main(["run", str(root), "--", "touch", str(marker)]) != 0
+        assert not marker.exists() and not os.access(doc, os.W_OK)
     finally:
         assert main(["open", str(root)]) == 0
