@@ -2102,6 +2102,8 @@ def owner_orders_list(
     """Return a grouped Monitor preview or every unproven item in chronological order."""
     from psycopg import IsolationLevel
 
+    from lu_machinery.api.opsec_scan import scan_text
+
     conn.isolation_level = IsolationLevel.REPEATABLE_READ
     conn.read_only = True
     if as_of is not None:
@@ -2278,18 +2280,6 @@ def owner_orders_list(
             category = "decision" if kind == "decision" else "order"
             tier = 2 if (overdue_target or row["status"] == "blocked") else 3
 
-        summary, withheld = sanitize_public_order_summary(
-            "" if kind == "handoff_note" else stmt, item_id=ident, alias=row.get("alias"), public_keys=public_keys,
-            repo_maps=repo_maps,
-        )
-        safe_alias = row.get("alias") if not withheld and row.get("alias") else None
-        if safe_alias is not None:
-            from lu_machinery.api.opsec_scan import scan_text
-
-            if _QUOTE_MARKS.intersection(safe_alias) or scan_text(safe_alias) or _contains_non_public_repo_ref(
-                safe_alias, public_keys, repo_maps
-            ):
-                safe_alias = None
         if sc_obj and _contains_non_public_repo_ref(sc_obj["check"], public_keys, repo_maps):
             sc_obj["check"] = "check withheld"
         missing_text = _describe_missing(
@@ -2302,7 +2292,7 @@ def owner_orders_list(
         )
         red_candidates[ident] = {
             "id": ident,
-            "alias": safe_alias,
+            "alias": None,  # set below with the summary, for the listed orders only
             "kind": kind,
             "category": category,
             "lane": row["lane"],
@@ -2314,8 +2304,8 @@ def owner_orders_list(
             "age_days": round(age_days, 1),
             "target_utc": _format_utc(target_utc) if target_utc is not None else None,
             "overdue": overdue_target,
-            "summary": summary,
-            "summary_withheld": withheld,
+            "summary": "",
+            "summary_withheld": True,
             "issues": issues,
             "issue_state": "linked" if issues else "missing",
             "red_flags": red_flags,
@@ -2329,6 +2319,8 @@ def owner_orders_list(
             "joined_ids": [],
             "_tier": tier,
             "_fingerprint": _order_fingerprint(stmt),
+            "_statement": "" if kind == "handoff_note" else stmt,
+            "_alias": row.get("alias"),
         }
 
     # Add not-entered owner messages (from private owner-messages/<date>.md, zero owner words).
@@ -2362,6 +2354,16 @@ def owner_orders_list(
         ranked.sort(key=lambda item: (item["_tier"], -item["cost_score"], item["_created_dt"], len(item["id"]), item["id"]))
     groups_total = len(ranked)
     selected = ranked if include_all else ranked[: max(0, limit)]
+    for entry in selected:
+        if "_statement" not in entry:  # a message that was not entered comes without its words
+            continue
+        alias = entry["_alias"]
+        entry["summary"], entry["summary_withheld"] = sanitize_public_order_summary(
+            entry["_statement"], item_id=entry["id"], alias=alias, public_keys=public_keys, repo_maps=repo_maps,
+        )
+        if alias and not (entry["summary_withheld"] or _QUOTE_MARKS.intersection(alias) or scan_text(alias)
+                          or _contains_non_public_repo_ref(alias, public_keys, repo_maps)):
+            entry["alias"] = alias
     cleaned_items = [
         {k: v for k, v in item.items() if not k.startswith("_") and k != "parent_id"}
         for item in selected

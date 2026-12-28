@@ -1655,6 +1655,32 @@ def test_order_listing_reads_the_registry_once_and_still_withholds_every_private
     assert len(reads) == 1
 
 
+def test_order_preview_prepares_public_text_for_the_shown_orders_only(monkeypatch):
+    """Defect class: every open order scanned for text that is never shown, or a shown private alias left uncleared."""
+    monkeypatch.setattr(tracker, "_fleet_repo_maps", lambda: ({"ops", "public"}, {"org/internal": "ops", "org/open": "public"}))
+    monkeypatch.setattr(tracker, "_public_repo_keys", lambda: {"public"})
+    prepared = []
+    prepare = tracker.sanitize_public_order_summary
+    monkeypatch.setattr(tracker, "sanitize_public_order_summary",
+                        lambda *args, **kwargs: prepared.append(kwargs["item_id"]) or prepare(*args, **kwargs))
+    now = datetime(2026, 12, 25, tzinfo=UTC)
+    conn = _OrderFakeConn(now=now)
+    aliases = ("plain-alias", "https://github.com/org/internal", "third-alias")
+    for number, alias in enumerate(aliases, start=1):
+        ident = f"C-{number:04d}"
+        conn.items[ident] = {
+            "id": ident, "alias": alias, "lane": "test", "kind": "operator_order", "parent_id": None,
+            "statement": f"Ship part {number} of the plan", "source_ref": None, "owner": "tester", "target_utc": None,
+            "done_when": "Merged", "status": "open", "created_utc": now - timedelta(days=9 - number), "updated_utc": now,
+        }
+    report = tracker.owner_orders_list(conn, limit=2, scan_owner_messages=False)
+    assert [(item["id"], item["alias"], item["summary_withheld"]) for item in report["items"]] == [
+        ("C-0001", "plain-alias", False), ("C-0002", None, False),
+    ]
+    assert prepared == ["C-0001", "C-0002"]
+    assert report["counts"]["unproven_total"] == 3
+
+
 @pytest.mark.parametrize("kind", ["operator_order", "standing_order"])
 def test_nonlead_order_covers_one_message_but_unattributed_goal_does_not(tmp_path, kind):
     now = datetime(2026, 12, 25, tzinfo=UTC)
