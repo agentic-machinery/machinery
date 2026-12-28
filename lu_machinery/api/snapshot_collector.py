@@ -66,6 +66,7 @@ from lu_machinery.api import (
     owner_orders_router,
     planning,
     pool_burn_attribution,
+    provider_limits,
     runtime_router,
     state_router,
     subscriptions,
@@ -1168,6 +1169,11 @@ class SnapshotCollector:
             # In the background, at startup too: a slow report must not hold back the wave. The next render shows it.
             self._lesson_read = self._spawn_bg(self._run_bounded_sync_job(
                 "prep:lesson-acceptance", partial(lesson_acceptance.refresh_if_due, self.ctx), 20.0))
+        if wave == 1 and "provider-limits:v1" in keys:
+            # In the background as well, for the same reason. The bound is fixed: reading the settings here would let a
+            # refused override stop the whole wave. The schema keeps read_timeout_s below it.
+            self._spawn_bg(self._run_bounded_sync_job(
+                "prep:provider-limits", partial(provider_limits.refresh_if_due, self.ctx), 120.0))
         if not jobs:
             return
         await asyncio.gather(*(self._run_bounded_sync_job(k, fn, t) for k, fn, t in jobs))

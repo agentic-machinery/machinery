@@ -38,6 +38,11 @@
     <p id="usage-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="usage-content">Loading…</div>
   </section>
+  <section class="wide stacked" id="voice-limits">
+    <h2>Daily limits of the voice models <span class="age" id="voice-limits-age">Loading…</span></h2>
+    <p id="voice-limits-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="voice-limits-content">Loading…</div>
+  </section>
 </main>
 <script>
 "use strict";
@@ -541,6 +546,36 @@ async function refreshOwnReports() {
   }
 }
 
+const VOICE_REASONS = {
+  not_configured: "access to the provider's meter is not set up", access_unreadable: "access to the provider's meter does not work",
+  provider_error: "the provider's meter did not answer", not_read_yet: "no reading yet", stale_reading: "the last reading is too old",
+  new_day: "a new day began, waiting for its first reading", clock_changed: "the server's clock was set back, waiting for a new reading",
+};
+
+// The page may outlive its last answer, so it checks the reading's age and the end of the day itself. A reading from
+// the future is the server's to refuse: here it only means that this browser's clock is behind.
+function voiceLimitRow(row, staleAfterS, now) {
+  const states = {ok: ["OK", "ok"], left_over: ["Will be left over", "warn"], used_up: ["Used up", "bad"]};
+  const readAt = toDate(row.read_at), nextDay = toDate(row.next_day_at);
+  const ageS = readAt ? Math.max(0, (now - readAt.getTime()) / 1000) : null;
+  const reason = row.state === "unknown" ? row.reason
+    : !nextDay || nextDay.getTime() <= now ? "new_day" : ageS === null || ageS > staleAfterS ? "stale_reading" : null;
+  const [label, cls] = reason ? [`Unknown: ${VOICE_REASONS[reason] || "no reason given"}`, "muted"]
+    : states[row.state] || ["Unknown", "muted"];
+  const count = value => reason ? text("unknown", "muted") : text(value);
+  return [text(row.model), text(row.account_label), count(row.used_today), count(row.left),
+    text(`${row.limit} (read ${row.limit_read_on})`), text(label, cls), text(plainAge(ageS) || "never read", "muted")];
+}
+
+function renderVoiceLimits(data, now = Date.now()) {
+  if (!Array.isArray(data?.limits)) return unknown("the daily limits did not answer");
+  const nextDay = toDate(data.next_day_at), left = nextDay ? formatResetTimeLeft((nextDay.getTime() - now) / 1000) : "";
+  const day = left ? `The provider's day ends ${formatResetDate(data.next_day_at)}, ${left}.` : "The provider's day has ended.";
+  return `<p class="limits-scope">${escapeHtml(`${day} Recordings still left then are lost.`)}</p>`
+    + table(["Model", "Account", "Used today", "Left", "Limit a day", "State", "Reading"],
+      data.limits.map(row => voiceLimitRow(row, data.stale_after_s, now)), true);
+}
+
 const accounts = accountPanel(["/api/state/pace/v1", "/api/ai-accounts/v1"],
   (pace, reading, now, credits, creditReading) => renderPaceTable(
     pace, reading, now, credits, creditReading, model => renderOwnComputerUsage(model, ownReports)));
@@ -560,6 +595,18 @@ const PANELS = [
     onError: latest => { latest.logins = null; latest.aiAccounts = null; },
     retry: (budget, logins, aiAccounts) => !budget?.subscriptions || !logins || logins.state === "pending" || !aiAccounts,
     onTick: (_panel, _latest, _chips, now) => { tickLimitAges(now); },
+  },
+  {
+    id: "voice-limits",
+    label: "Daily voice limits",
+    urls: ["/api/provider-limits/v1"],
+    sourceLabels: ["Daily limits"],
+    render: data => renderVoiceLimits(data),
+    onTick: (panel, _latest, _chips, now) => {
+      if (!panel.ok) return;
+      const html = renderVoiceLimits(panel.readings[0].data, now), content = document.getElementById("voice-limits-content");
+      if (content && panel.shown !== html) replaceHtmlPreservingFocus(content, panel.shown = html);
+    },
   },
 ];
 

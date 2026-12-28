@@ -1122,6 +1122,8 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
         _spec("state:pace:v1", "/api/state/pace/v1", scope="local_only", aging_kind="pace", wave=1),
         _spec("state:pages:v1", "/api/state/pages/v1", query="view=snapshot", scope="local_only", wave=1),
         _spec("ai-accounts:v1", "/api/ai-accounts/v1", warming_detail="AI account figures warming", wave=1),
+        _spec("provider-limits:v1", "/api/provider-limits/v1", warming_detail="provider limits warming",
+              aging_kind="provider_limits", wave=1),
         _spec("delegate:recent", "/api/delegate/recent", wave=1),
         _spec("delegate:tasks:all:500", "/api/delegate/tasks", query="status=all&limit=500", wave=1),
         _spec("fleet:acp:conversations", "/api/fleet/acp/conversations", wave=1),
@@ -1321,6 +1323,7 @@ def resolve_request_snapshot(
         "/api/cto/retros",
         "/api/delegate/recent",
         "/api/ai-accounts/v1",
+        "/api/provider-limits/v1",
         "/api/runtime/routing",
         "/api/worktrees",
         "/api/state/pace/v1",
@@ -1339,6 +1342,7 @@ def resolve_request_snapshot(
             "/api/cto/retros": "cto:retros",
             "/api/delegate/recent": f"delegate:recent{audience}",
             "/api/ai-accounts/v1": "ai-accounts:v1",
+            "/api/provider-limits/v1": "provider-limits:v1",
             "/api/runtime/routing": "runtime:routing",
             "/api/worktrees": "worktrees",
             "/api/state/pace/v1": "state:pace:v1",
@@ -1951,6 +1955,16 @@ def _apply_dynamic_aging(
             return record.body, record.etag, False
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
         return body, compute_etag(body), True
+
+    if spec.aging_kind == "provider_limits":
+        from lu_machinery.api import provider_limits  # noqa: PLC0415  # lazy-ok: other readers stay light
+
+        data = _load_json_dict(record.body)
+        if data is None:
+            return record.body, record.etag, True
+        withdrawn = provider_limits.expire(data, datetime.fromtimestamp(now, UTC))
+        body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        return body, compute_etag(body), withdrawn
 
     if spec.aging_kind == "pace":
         data = _load_json_dict(record.body)

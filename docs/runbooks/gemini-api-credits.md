@@ -151,3 +151,36 @@ Studio, then re-baseline the entry as above.
 Use Anthropic API credits first, then OpenAI API credits, then these Gemini credits, which last
 longest. Choose this route when AGY Neon quota is low or by choice. Only the reviewer resolver selects it
 automatically, as [above](#reviews-of-record).
+
+## Daily limits of the voice models
+
+`GET /api/provider-limits/v1` and the last section of `/subscriptions` show, for each account and watched voice
+model, today's requests, the limit, what is left and when the day ends. The day is Google's: midnight to midnight in
+America/Los_Angeles. Room that is left then is lost.
+
+The snapshot collector reads Google Cloud Monitoring every 10 minutes and once at the start of a day. Google's meter
+runs up to 150 seconds behind. A row is `unknown`, never zero, when its account could not be read, the reading is
+older than 25 minutes or it belongs to yesterday. The stored answer is judged again each time it is served. A model without use has no series in the meter, so zero is shown
+only after a complete answer. One request can count against several limits, each with its own series; the highest
+series is the number shown.
+
+The access lies outside the repository. Set both variables for the Monitor service, with absolute paths:
+
+| Variable | File |
+| --- | --- |
+| `LU_PROVIDER_LIMITS_KEY_FILE` | The JSON key of a service account with the role Monitoring Viewer on every project |
+| `LU_PROVIDER_LIMITS_PROJECTS_FILE` | `{"a": "<project of account a>", "b": "<project of account b>"}` |
+
+Both files belong to the user of the service and are owner-only (mode 600). The service signs its own requests with
+the key; it needs no other Google package. Without the variables every row says `not_configured`. A file that is
+missing, loose or not in this form gives `access_unreadable`, and a refused or incomplete answer gives `provider_error`.
+
+`lu_machinery/config/provider_limits.yaml` holds the watched models, their limits and the date a person read each limit
+on Google's page. Google may change a limit without notice: read the page again and change both values. A model needs
+its name in the meter as well, which is shorter for preview models. No two models may share a name. After a change of a
+meter name the row is `unknown` until the next reading, within about a minute. A wrong meter name shows zero use, so
+compare a new row with Google's page after the first recording.
+
+Three hours before the day ends, `claude-cto` gets one notice when more than 20 percent of a model is left. The program
+cannot see whether recordings wait. While none do, set `notice: {enabled: false}` in the
+[runtime override](runtime-config-layer.md); it applies at the next reading.

@@ -557,6 +557,7 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
             "/api/runtime/logins",
             "/api/ai-accounts/v1",
             "/api/fleet/seats",
+            "/api/provider-limits/v1",
         },
         "ai-accounts.html": {"/api/ai-accounts/v1"},
         "fleet.html": {

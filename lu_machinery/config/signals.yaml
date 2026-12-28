@@ -832,6 +832,7 @@ signals:
     surfaces:
       - {kind: route, ref: /api/runtime/subscriptions}
       - {kind: route, ref: /api/ai-accounts/v1}
+      - {kind: route, ref: /api/provider-limits/v1}
       - {kind: route, ref: /api/state/routing-budget}
       - {kind: route, ref: /api/state/pace/v1}
       - {kind: route, ref: /api/credits}
@@ -858,6 +859,7 @@ signals:
       - {kind: ui_predicate, ref: "machinery.js:renderAccountSpeedCell"}
       - {kind: ui_predicate, ref: "machinery.js:renderAccountAgentsCell"}
       - {kind: ui_predicate, ref: "machinery.js:renderAccountFiveHourCell"}
+      - {kind: ui_predicate, ref: "subscriptions.html:voiceLimitRow"}
       - {kind: ui_predicate, ref: "machinery.js:renderAccountCreditCell"}
       - {kind: ui_predicate, ref: "machinery.js:renderAccountPlanCell"}
       - {kind: ui_predicate, ref: "machinery.js:renderAccountReadingCell"}
