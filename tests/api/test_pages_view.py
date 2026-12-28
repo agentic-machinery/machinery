@@ -712,3 +712,43 @@ const later = {pages:original,activity:{running:[],pulls:{}}};
 assert.doesNotMatch(visible(renderList(later,none)), /Work in progress|#14892|#19/);
 assert.deepEqual(original.map(isWorking),[false,false]);
 """)
+
+
+def test_open_list_keeps_work_and_its_age_when_activity_fetch_fails(tmp_path: Path) -> None:
+    """Defect class: a missing live response clears the worker from the list or hides the age of the last observation."""
+    _run(tmp_path, r"""
+const elements = new Map(), timers = [];
+const element = id => {
+  if (!elements.has(id)) elements.set(id, {id, innerHTML: '', textContent: '', className: '', value: '', dataset: {},
+    addEventListener() {}});
+  return elements.get(id);
+};
+globalThis.document = {getElementById: element, addEventListener() {}, activeElement: null};
+globalThis.location = {search: '?state=working', pathname: '/pages'};
+globalThis.setInterval = (run, every) => { timers.push([run, every]); };
+globalThis.setTimeout = () => {};
+const live = {head: 'a'.repeat(40), running: ['a1/lesson-05'], pulls: {},
+  activity: {id: 'tasks', state: 'ok', read_at: '2026-12-27T12:15:00Z'}, github: {state: 'ok'}};
+let activity = {...live, head: null, running: [], activity: {id: 'tasks', state: 'reading', read_at: null}};
+Machinery.fetchJson = async url => {
+  if (url === LIVE_URL && activity instanceof Error) throw activity;
+  const data = url === LIVE_URL ? activity : {availability: 'ok', stale: false,
+    pages: [page('lesson-05', {title: 'The fifth lesson', next_action: act({in_progress: true})})]};
+  return {data, ageHeader: '1', boundHeader: '420', state: 'fresh', receivedAt: Date.now(), url};
+};
+boot();
+await new Promise(resolve => setImmediate(resolve));
+assert.match(element('pages-content').innerHTML, /The fifth lesson/);
+const poll = timers.find(([, every]) => every === LIVE_EVERY_MS)[0];
+activity = live;
+await poll();
+assert.match(element('pages-live').textContent, /12:15/);
+activity = new Error('HTTP 503');
+await poll();
+assert.match(element('pages-content').innerHTML, /The fifth lesson/);
+assert.match(element('pages-live').textContent, /12:15/);
+assert.match(element('pages-live').textContent, /could not be refreshed/);
+activity = {...live, running: []};
+await poll();
+assert.doesNotMatch(element('pages-content').innerHTML, /The fifth lesson/);
+""")
