@@ -159,6 +159,7 @@ tests/agent_runtime/test_jsonl_lines.py
 tests/agent_runtime/test_lane_probe.py
 tests/agent_runtime/test_lane_runtime_usage.py
 tests/agent_runtime/test_model_pause.py
+tests/agent_runtime/test_node_release_links.py
 tests/agent_runtime/test_npm_guard.py
 tests/agent_runtime/test_primary_tree_watch.py
 tests/agent_runtime/test_provider_diagnostic_regressions.py
