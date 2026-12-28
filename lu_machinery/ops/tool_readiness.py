@@ -26,6 +26,7 @@ import fcntl
 import hashlib
 import itertools
 import json
+import math
 import os
 import re
 import secrets
@@ -77,8 +78,8 @@ _PEER_FULL = re.compile(r"placement_server_ineligible: [^:]+: (memory_pressure_h
 _ACCOUNT_HELD = re.compile(r"(?<!\w)(MODEL_PAUSED|MODEL_HEADROOM(?:_USAGE_UNKNOWN|_MONITOR_UNAVAILABLE)?|credit_exhausted"
                            r"|CREDIT_PERIOD_MODEL_REFUSED(?!.* is policy_error\b))(?=:|\s*$)")
 # What names the cause of a start deferred by exit status. It never decides whether the start counts as checked.
-_DEFER_CAUSE = re.compile(r"(subscription_meter_defer)=|(release_hold_active|release_hold_unreadable|allowance pacing):"
-                          r"|(rate limited)")
+_DEFER_CAUSE = re.compile(r"((?:subscription_meter|load)_defer=[a-z_]+)|(memory_pressure_high|memory_pressure_unknown"
+                          r"|release_hold_active|release_hold_unreadable|allowance pacing):|(rate limited)")
 # The dispatcher's code for a check that turned red after ``is_green`` read it. Another PR may still do.
 _RED_PR = "REVIEW_REQUIRED_CHECK_FAILED"
 HELD = "not_checked:"  # begins the reason of a cell whose start was only refused for now; the cause's code follows
@@ -478,7 +479,7 @@ def replay(runs: Sequence[Mapping[str, Any]]) -> tuple[dict[str, dict[str, Any]]
     # Each cell's two latest results, each with its run. ``None`` is a run without the cell.
     seen: dict[tuple[str, str, str], list[tuple[Mapping[str, Any], dict[str, Any] | None]]] = {}
     checked: dict[tuple[str, str, str], datetime] = {}  # when a cell was last measured, else first listed
-    told: set[tuple[str, str, str]] = set()
+    told: dict[tuple[str, str, str], datetime] = {}  # the finish time of the run that said a cell is unchecked
 
     def missed(result: Mapping[str, Any]) -> bool:
         return result.get("status") == NOT_RUN and result["reason"] not in DECLARED_REASONS
@@ -500,16 +501,16 @@ def replay(runs: Sequence[Mapping[str, Any]]) -> tuple[dict[str, dict[str, Any]]
             if result is None:
                 if newest:
                     checked.pop(key, None)
-                    told.discard(key)
+                    told.pop(key, None)
             elif result["status"] != NOT_RUN:
                 checked[key] = max(finished, checked.get(key, finished))
-                if newest:
-                    told.discard(key)
+                if finished >= told.get(key, finished):  # a late, older result does not end the time already told
+                    told.pop(key, None)
             else:
                 since = checked.setdefault(key, finished)
                 if held(result):
                     if newest and key not in told and finished - since > UNCHECKED_AFTER:
-                        told.add(key)
+                        told[key] = finished
                         changed.append(event("unchecked", key, result, run))
                     continue
             seen[key] = history = sorted([*history, (run, result)], key=lambda item: finish(item[0]))[-2:]
@@ -643,11 +644,12 @@ def weekly_markdown(rows: Sequence[Mapping[str, Any]], runs: int, until: datetim
 
 # The dispatcher's exit statuses for a launch that certainly did not happen: refused, no room now, no disk.
 _REFUSED, _DEFERRED, _DISK_FULL = 2, 3, 4
+WINDOW_CLOSED = "window_closed"
 UNSETTLED = "task_not_settled"  # the canary may still run, so nothing more is launched
 # A PR with failed checks or a used-up review budget is refused. A reviewer then tries one more PR, so a single bad PR
 # does not read as a seat that cannot be measured.
 MAX_TARGETS = 2
-MAX_LOOKS = 20  # not-a-parameter: reading one PR's checks takes seconds, and older PRs are seldom green
+MAX_LOOKS = 10  # not-a-parameter: with the 20 seconds of one read, a search never holds up the other cells for long
 Command = Callable[[Sequence[str], float], CommandResult]
 
 
@@ -674,29 +676,31 @@ class PullRequest:
     author: str  # the agent name its branch starts with
 
 
-def _read_github(command: Command, *argv: str) -> Any:
+def _read_github(command: Command, timeout: float, *argv: str) -> Any:
     """The JSON answer of one ``gh`` read, or None when it failed. Raises ``ValueError`` on text that is no JSON."""
-    found = command(["gh", *argv], 60.0)
+    found = command(["gh", *argv], timeout)
     return json_depth.loads(found.stdout, max_depth=8) if found.returncode == 0 else None
 
 
-def is_green(slug: str, number: int, command: Command) -> bool:
-    """Whether the PR is open and the newest run of every check passed. No check yet, or a running one, is not green.
+def is_green(slug: str, number: int, command: Command) -> bool | None:
+    """Whether the PR is open and the newest run of every check passed. ``None`` when that cannot be read.
+
+    No check yet, or a running one, is not green.
 
     Commit statuses are no check runs and do not count: the dispatcher still judges the PR itself.
     """
     try:
-        pull = _read_github(command, "pr", "view", str(number), "--repo", slug, "--json", "state,statusCheckRollup")
+        pull = _read_github(command, 20.0, "pr", "view", str(number), "--repo", slug, "--json", "state,statusCheckRollup")
         newest = {(row.get("workflowName"), row["name"]): row["conclusion"]
                   for row in sorted(pull["statusCheckRollup"], key=lambda row: str(row.get("startedAt") or ""))
                   if row["__typename"] == "CheckRun"}
         return pull["state"] == "OPEN" and bool(newest) and set(newest.values()) <= {"SUCCESS", "NEUTRAL", "SKIPPED"}
     except (ValueError, KeyError, TypeError, AttributeError):
-        return False
+        return None
 
 
 def targets_for(config: Config, seat: Seat, pulls: Sequence[PullRequest],
-                green: Callable[[int], bool]) -> Iterator[tuple[int, str | None]]:
+                green: Callable[[int], bool | None]) -> Iterator[tuple[int, str | None]]:
     """The PRs a canary may read, best first, each with the author model to pass beside it for a reviewer.
 
     A reviewer needs a PR by another family, and the dispatcher starts none on a red one. ``green`` is asked only until
@@ -783,11 +787,12 @@ def _refused_before_start(read_record: Callable[[str], Mapping[str, Any]], task_
 
 
 def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *, slug: str,
-             pulls: Sequence[PullRequest], command: Command, read_record: Callable[[str], Mapping[str, Any]],
-             settings: RunSettings) -> dict[str, Any]:
+             pulls: Sequence[PullRequest] | None, command: Command, read_record: Callable[[str], Mapping[str, Any]],
+             settings: RunSettings, launch_by: float = math.inf) -> dict[str, Any]:
     """Dispatch one canary, wait for it and judge every tool its role needs.
 
-    A start that is refused only for now is asked for once. The caller decides when to ask again.
+    A start that is refused only for now is asked for once. The caller decides when to ask again. ``launch_by`` is the
+    clock time from which no canary starts.
     """
     nonce = secrets.token_hex(4)
     cell: dict[str, Any] = {"server": label, "seat": seat.id, "role": seat.role, "family": seat.family, "mode": seat.mode,
@@ -797,10 +802,17 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
         peer = server if server != label else ""
         return {**cell, "tools": {tool: _cell(NOT_RUN, reason, error, peer=peer) for tool in seat.tools}}
 
-    # An empty list can be a list nobody could read, so it stays a miss. A list without a PR for this reviewer is none.
-    result = unmeasured(f"{HELD}no_green_pull_request" if pulls else "no_pull_request")
+    readable = pulls is not None
+
+    def green(number: int) -> bool:
+        nonlocal readable
+        found = is_green(slug, number, command)
+        readable = readable and found is not None
+        return bool(found)
+
+    result = None
     limit = config.hard_timeout_s + settings.settle_margin_s
-    for attempt, target in enumerate(targets_for(config, seat, pulls, lambda number: is_green(slug, number, command))):
+    for attempt, target in enumerate(targets_for(config, seat, pulls or (), green)):
         task_id = cell["task_id"] = f"{run_id}-{label}-{seat.id}" + (f"-{attempt + 1}" if attempt else "")
         values = {"pr": str(target[0]), "slug": slug, "branch": task_id, "task_id": task_id}
         with tempfile.TemporaryDirectory(prefix="tool-readiness-") as folder:
@@ -811,6 +823,8 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
             # Another task can still take the last slot in between. Then that one record stays.
             launched = command([*argv, "--dry-run"], 300.0)
             if not launched.returncode:
+                if settings.clock() >= launch_by:
+                    return result or unmeasured(WINDOW_CLOSED)
                 launched = command(argv, 300.0)
                 if launched.returncode == 1 and (refused := _refused_before_start(read_record, task_id)) is not None:
                     why = str(refused.get("error") or _refusal(launched))
@@ -840,16 +854,18 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
         except (OSError, ValueError, KeyError, TypeError):
             # No log: usually the PR's checkout could not be set up, so the agent never started. The record says why.
             result = unmeasured("no_task_log", str(record.get("error") or ""))
-    return result
+    # Without a PR to read there was no start to give. A failed read can hide one, so it stays a miss.
+    return result or unmeasured(f"{HELD}no_green_pull_request" if readable else "pull_requests_unreadable")
 
 
-def run_check(config: Config, places: Mapping[str, str], *, slug: str, pulls: Sequence[PullRequest],
+def run_check(config: Config, places: Mapping[str, str], *, slug: str, pulls: Callable[[], Sequence[PullRequest] | None],
               read_record: Callable[[str], Mapping[str, Any]], command: Command, only: Sequence[str] = (),
               settings: RunSettings | None = None) -> dict[str, Any]:
     """Every seat (or ``only`` these) on every server, one canary at a time.
 
     Real work comes first: a cell whose start is refused only for now waits, and its pause doubles up to a limit. The
     others go on meanwhile. A cell still without a start when the window closes is stored as ``not_checked:<cause>``.
+    ``pulls`` reads the open PRs. It is asked again once the list is older than the first pause, so a retry sees new ones.
     """
     settings = settings or RunSettings()
     run_id = f"toolcheck-{datetime.now(UTC):%Y%m%d}-{secrets.token_hex(3)}"
@@ -860,22 +876,30 @@ def run_check(config: Config, places: Mapping[str, str], *, slug: str, pulls: Se
 
     started, begin = datetime.now(UTC), settings.clock()
     deadline = begin + settings.window_s
-    # When each cell is asked, the pause if it gets no start then, and how often it was asked before.
-    queue = [(begin, settings.pause_s, 0, label, seat) for label in places for seat in config.seats if not only or seat.id in only]
-    found = {(label, seat.id): unmeasured(label, seat, "window_closed") for *_, label, seat in queue}
-    while queue and (now := settings.clock()) < deadline:
-        ready = [entry for entry in queue if entry[0] <= now]
-        if not ready:
-            settings.sleep(min(entry[0] for entry in queue) - now)
+    waiting = [(label, seat) for label in places for seat in config.seats if not only or seat.id in only]
+    found = {(label, seat.id): unmeasured(label, seat, WINDOW_CLOSED) for label, seat in waiting}
+    # When each cell is asked, the pause if it gets no start then, and how often it was asked before. Only one cell not
+    # asked yet stands in the queue, from the end of the canary before it. So neither it nor a retry waits for long.
+    queue: list[tuple[float, float, int, str, Seat]] = []
+    listed, listed_at = None, begin
+    while (queue or waiting) and (now := settings.clock()) < deadline:
+        if waiting and all(asked for _, _, asked, *_ in queue):
+            queue.append((now, settings.pause_s, 0, *waiting.pop(0)))
+        entry = min(queue, key=lambda item: item[0])
+        if entry[0] > now:
+            settings.sleep(entry[0] - now)
             continue
-        entry = max(ready, key=lambda item: item[2] > 0)  # a cell whose pause is over goes before those not asked yet
         queue.remove(entry)
         _due, pause, asked, label, seat = entry
+        if listed is None or now - listed_at >= settings.pause_s:
+            listed, listed_at = pulls(), now
         # A start refused after its dry run may have used up its task id, so each new try has its own.
-        cell = run_seat(config, seat, label, places[label], f"{run_id}-{asked + 1}" if asked else run_id, slug=slug, pulls=pulls,
-                        command=command, read_record=read_record, settings=settings)
-        found[label, seat.id] = cell
+        cell = run_seat(config, seat, label, places[label], f"{run_id}-{asked + 1}" if asked else run_id, slug=slug, pulls=listed,
+                        command=command, read_record=read_record, settings=settings, launch_by=deadline)
         measured = cell["tools"].values()
+        if any(result["reason"] == WINDOW_CLOSED for result in measured):
+            break  # the cell keeps what an earlier try found
+        found[label, seat.id] = cell
         if any(result["reason"] == UNSETTLED for result in measured):
             break
         # A canary cut short after some steps keeps what it measured.
@@ -901,15 +925,18 @@ def _publish(recipient: str, body: str, key: str) -> bool:
     return True
 
 
-def open_pull_requests(slug: str, command: Command) -> list[PullRequest]:
-    """The open, same-repository PRs that can be reviewed, newest first. An old branch with conflicts cannot. Empty when they cannot be read."""
+def open_pull_requests(slug: str, command: Command) -> list[PullRequest] | None:
+    """The open, same-repository PRs that can be reviewed, newest first, or ``None`` when they cannot be read.
+
+    An old branch with conflicts cannot be reviewed.
+    """
     try:
-        rows = _read_github(command, "pr", "list", "--repo", slug, "--state", "open", "--limit", "50", "--json",
-                            "number,isDraft,isCrossRepository,headRefName,mergeable") or []
+        rows = _read_github(command, 60.0, "pr", "list", "--repo", slug, "--state", "open", "--limit", "50", "--json",
+                            "number,isDraft,isCrossRepository,headRefName,mergeable")
         ready = [PullRequest(row["number"], row["headRefName"].split("/")[0]) for row in rows
                  if not row["isDraft"] and not row["isCrossRepository"] and row["mergeable"] != "CONFLICTING"]
     except (ValueError, KeyError, TypeError, AttributeError):
-        return []
+        return None
     return sorted(ready, key=lambda pull: pull.number, reverse=True)
 
 
@@ -961,7 +988,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     places = {label: name for label, name in places.items() if not args.server or label in args.server}
     slug = resolve_active_fleet_repo(config.repo).active_github
     command = command_in(resolve_fleet_repo(config.repo, primary_root=batch_state_dir().parent)[1])
-    finished = run_check(config, places, slug=slug, pulls=open_pull_requests(slug, command), only=args.seat, command=command,
+    finished = run_check(config, places, slug=slug, pulls=lambda: open_pull_requests(slug, command), only=args.seat, command=command,
                          read_record=lambda task_id: store.read(task_id) or {})
     if args.no_store:
         print(json.dumps(finished, ensure_ascii=False, indent=2))

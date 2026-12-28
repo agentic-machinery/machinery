@@ -27,9 +27,9 @@ The result comes from the tool output the harness recorded, never from the agent
 
 | Cause | Counts as | Case |
 | --- | --- | --- |
-| An account's usage, pause or limit (`MODEL_HEADROOM*`, `MODEL_PAUSED`, `subscription_meter_defer`, `rate_limited`), a full or loaded server, a full disk, any other deferral (exit 3) | not checked | none |
+| An account's usage, pause or limit (`MODEL_HEADROOM*`, `MODEL_PAUSED`, `subscription_meter_defer=*`, `rate_limited`), a full or loaded server, a full disk, any other deferral (exit 3) | not checked | none |
 | No pull request with green checks by another family, or its check turned red (`REVIEW_REQUIRED_CHECK_FAILED`) | not checked | none |
-| Unknown model, bad setting, missing rights, any other refusal; no readable pull request list | not run | after two results in a row |
+| Unknown model, bad setting, missing rights, any other refusal; pull requests or checks that cannot be read (`pull_requests_unreadable`) | not run | after two results in a row |
 | The tool failed or was never called | fail | at once |
 
 A seat under `unmeasured` is listed with its reason and opens no case. The coordinator is one: only the CTO seat may
@@ -37,7 +37,7 @@ start an orchestrator turn. A seat on a helper-only model (Haiku) declares its `
 refuses every start.
 
 A reviewer canary needs an open, ready PR written by another family, with every check green. It looks
-at the 20 newest and reads their checks just before the start. It passes only that family's author model beside
+at the 10 newest and reads their checks just before the start. It passes only that family's author model beside
 the PR, so it uses no review round, and it posts no verdict. When a PR is refused or its checkout
 cannot be set up, for example for an old Node version, it tries one more. A PR with
 conflicts is never chosen. With no such PR its tools are not checked.
@@ -52,9 +52,10 @@ conflicts is never chosen. With no such PR its tools are not checked.
 
 The check runs one canary at a time. It asks for admission with a dry run first, so a server that is already full leaves
 no failed task (a competing launch taking the last slot in between still leaves one refused record; tracked in #3132).
-A cell that is not checked is asked again after 10 minutes, then 20, then every 30, while the other cells go on. It keeps
-its reason if it never gets a start. Nothing is launched later than four hours after the start, or after a canary whose
-end is not proven.
+A cell that is not checked is asked again after 10 minutes, then 20, then every 30, while the other cells go on. New
+cells and retries take turns: between two cells that were not asked yet, every retry that is due gets its try. The list
+of open PRs is read again when it is 10 minutes old. A cell keeps its reason if it never gets a start. Nothing is
+launched later than four hours after the start, or after a canary whose end is not proven.
 
 A partial run needs `--no-store`, because stored runs always cover every seat and server. `weekly` prints the retro's
 table for the last seven days.

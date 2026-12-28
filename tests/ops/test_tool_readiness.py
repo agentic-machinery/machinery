@@ -325,6 +325,10 @@ def test_a_cell_unchecked_for_more_than_a_day_is_said_once_until_it_is_measured(
         tr.record_run(tmp_path, run, notify=notify)
     assert [key for key, _ in sent] == ["r3", "r7"]
     assert sent[0][1] == "UNCHECKED for more than a day 1 cell, MODEL_HEADROOM: ❌ held. Where: reviewer-codex on server-2 (github)"
+    # A pass that is stored late, behind a newer run, also ends the time that was told; one from before it does not.
+    for late, said in ((4, ["r3", "r7"]), (2, ["r3"])):
+        events = tr.replay([_run(1, github=tr.PASS), _held(3), _held(5), _run(late, github=tr.PASS), _held(7)])[1]
+        assert [run_id for run_id, rows in events.items() if rows] == said
 
 
 def test_one_cause_is_one_line_with_its_number_of_cells(tmp_path: Path) -> None:
@@ -429,7 +433,7 @@ def _check(tmp_path: Path, codes: dict[str, list[int]], log: list[str],
         code = codes[kind].pop(0) if codes.get(kind) else 0
         return CommandResult(code, "", f"chatter\n{refusal}" if code else "")
 
-    run = tr.run_check(tr.load_config(), {"server-1": "main"}, slug="o/r", pulls=[tr.PullRequest(7, "claude")],
+    run = tr.run_check(tr.load_config(), {"server-1": "main"}, slug="o/r", pulls=lambda: [tr.PullRequest(7, "claude")],
                        command=command, only=["recon-claude"],
                        read_record=lambda _task: {"status": "done", "log_paths": {"stdout": str(tmp_path / "log")}},
                        settings=tr.RunSettings(window_s=100, pause_s=10, sleep=slept.append, clock=lambda: sum(slept)))
@@ -456,7 +460,7 @@ def test_a_busy_server_is_asked_less_and_less_often_and_never_gets_a_refused_lau
 def test_peer_refusal_shapes_cannot_expose_the_placement_name_in_history(tmp_path: Path, detail: str) -> None:
     """Defect class: hiding only a capacity refusal leaks peer names through other dispatcher failures."""
     run = tr.run_check(tr.load_config(), {"peer-x": "private-peer"}, only=["recon-claude"], slug="o/r",
-                       pulls=[tr.PullRequest(1, "codex")], read_record=lambda _: {},
+                       pulls=lambda: [tr.PullRequest(1, "codex")], read_record=lambda _: {},
                        command=lambda *_: CommandResult(2, "", f"dispatcher: {detail}"))
     tr.record_run(tmp_path, run, notify=lambda *_: True)
     history = tr.read_runs(tmp_path)
@@ -497,7 +501,7 @@ def test_nothing_is_launched_after_a_canary_whose_end_is_not_proven(tmp_path: Pa
         return CommandResult(left[kind].pop(0) if left.get(kind) else 0, "", "")
 
     run = tr.run_check(tr.load_config(), {"main": "main", "peer-1": "peer"}, slug="o/r", command=command,
-                       pulls=[tr.PullRequest(7, "claude"), tr.PullRequest(6, "codex")], read_record=lambda _task: {})
+                       pulls=lambda: [tr.PullRequest(7, "claude"), tr.PullRequest(6, "codex")], read_record=lambda _task: {})
     reasons = [{row["reason"] for row in cell["tools"].values()} for cell in run["cells"] if cell["model"]]
     assert launches == 1 and reasons[0] == {tr.UNSETTLED} and set().union(*reasons[1:]) == {"window_closed"}
 
@@ -523,7 +527,7 @@ def test_pre_start_launch_refusal_continues_to_remaining_seats(tmp_path: Path) -
         return {"task_id": task_id, "status": "done", "log_paths": {"stdout": str(tmp_path / "log")}}
 
     run = tr.run_check(tr.load_config(), {"main": "main", "peer-1": "peer"}, slug="o/r", command=command,
-                       pulls=[tr.PullRequest(7, "claude"), tr.PullRequest(6, "codex")],
+                       pulls=lambda: [tr.PullRequest(7, "claude"), tr.PullRequest(6, "codex")],
                        read_record=read_record, only=["recon-claude"])
     assert len(launched) == 2
     by_server = {cell["server"]: cell["tools"]["fleet"] for cell in run["cells"]}
@@ -594,9 +598,11 @@ def _refusals() -> tuple[dict[str, tuple[int, str]], dict[str, tuple[int, str]]]
         "MODEL_HEADROOM_USAGE_UNKNOWN": (2, used(None)),
         "MODEL_HEADROOM": (2, used(99.0)),
         "CREDIT_PERIOD_MODEL_REFUSED": (2, spent(credit_lane.CREDIT_BALANCE_PRESENT)),
-        "subscription_meter_defer": (3, f"❌ dispatch admission deferred for a workspace-write worker: {meter}. Retry later."),
+        "subscription_meter_defer=cap": (3, f"❌ dispatch admission deferred for a workspace-write worker: {meter}. Retry later."),
         "rate_limited": (3, str(RateLimitedError("codex", "m", "rate_limited 9s ago"))),
-        "start_deferred": (3, "❌ dispatch admission deferred for a read-only worker: load 9.1 per CPU."),
+        "load_defer=above_limit": (3, f"❌ dispatch admission deferred for a read-only worker: load_defer={admission.LoadDefer.ABOVE_LIMIT}: load 9."),
+        "memory_pressure_high": (3, f"❌ dispatch admission deferred for a read-only worker: {admission.MEMORY_PRESSURE_HIGH}: some avg10=9%"),
+        "start_deferred": (3, "❌ dispatch admission deferred for a read-only worker: no slot."),
         "disk_full": (4, "❌ dispatch admission refused for a read-only worker: disk 97% used."),
         "load_above_aim": (2, "dispatcher: placement_server_ineligible: elsewhere: load_above_aim"),
     }
@@ -641,12 +647,74 @@ def test_a_refusal_late_in_the_window_is_still_asked_again_within_the_hour(tmp_p
             now[0] += 60
         return CommandResult(3 if "dispatch" in argv[4:5] else 0, "", "no room")
 
-    tr.run_check(tr.load_config(), {"main": "main"}, slug="o/r", pulls=[tr.PullRequest(7, "claude")], command=command,
+    tr.run_check(tr.load_config(), {"main": "main"}, slug="o/r", pulls=lambda: [tr.PullRequest(7, "claude")], command=command,
                  only=["recon-claude"], read_record=lambda _task: {},
                  settings=tr.RunSettings(sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0]))
     assert max(later - earlier for earlier, later in itertools.pairwise(asked)) <= 3600
     assert 3 * 3600 < asked[-1] < 4 * 3600
     assert len(set(ids)) == len(ids)  # a refused launch can use up its task id
+
+
+def _clocked(tmp_path: Path, answer, only: list[str], pulls, servers: tuple[str, ...] = ("main",)) -> tuple[dict, list[tuple[float, str]]]:
+    """A run on a simulated clock, and when each start was asked for. ``answer`` gives a command's status, seconds and text."""
+    (tmp_path / "log").write_text("", encoding="utf-8")
+    now, starts = [0.0], []
+
+    def command(argv, _timeout):
+        kind = "gh" if argv[0] == "gh" else "wait" if "wait" in argv[4:5] else "dry" if "--dry-run" in argv else "launch"
+        if kind in {"dry", "launch"}:
+            seat = next(seat for seat in only if f"-{seat}" in argv[argv.index("--task-id") + 1])
+            starts.append((now[0], f"{kind} {argv[argv.index('--server') + 1]} {seat}"))
+        code, seconds, text = answer(kind, now[0], starts[-1][1] if starts else "")
+        now[0] += seconds
+        return CommandResult(code, text, "no room")
+
+    run = tr.run_check(tr.load_config(), {name: name for name in servers}, slug="o/r", command=command, only=only,
+                       read_record=lambda _task: {"status": "done", "log_paths": {"stdout": str(tmp_path / "log")}},
+                       settings=tr.RunSettings(sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0]),
+                       pulls=lambda: pulls(now[0]))
+    return run, starts
+
+
+def test_a_retry_sees_a_pr_that_was_opened_after_the_first_try(tmp_path: Path) -> None:
+    """Defect class: the list of PRs is read once, so a reviewer without a PR in the morning stays unchecked all day."""
+    run, starts = _clocked(tmp_path, lambda kind, *_: (0, 1, GREEN_PR.stdout if kind == "gh" else ""), ["reviewer-claude"],
+                           pulls=lambda now: [tr.PullRequest(7, "codex")] if now > 300 else [])
+    assert [name for _, name in starts] == ["dry main reviewer-claude", "launch main reviewer-claude"] and starts[0][0] <= 3600
+    assert {row["reason"] for row in run["cells"][0]["tools"].values()} == {"tool_never_called"}
+
+
+@pytest.mark.parametrize("held_seats", ["all", "writer-claude"])
+def test_new_cells_and_retries_take_turns(tmp_path: Path, held_seats: str) -> None:
+    """Defect class: slow retries keep a seat from its first try, or long canaries keep a waiting cell from its retry."""
+    red = json.dumps({"state": "OPEN", "statusCheckRollup": [_check_run("FAILURE")]})
+
+    def answer(kind: str, _now: float, start: str) -> tuple[int, float, str]:
+        if kind == "gh":
+            return 0, 20, red if held_seats == "all" else GREEN_PR.stdout
+        if held_seats == "all" or start == "dry main writer-claude":
+            return 3, 150, ""
+        return 0, 900 if kind == "wait" else 1, ""
+
+    seats = [seat.id for seat in tr.load_config().seats]
+    pulls = [tr.PullRequest(number, ("claude", "codex")[number % 2]) for number in range(40)]
+    servers = ("main", "peer") if held_seats == "all" else ("main",)
+    run, starts = _clocked(tmp_path, answer, seats, lambda _now: pulls, servers)
+    assert not [cell["seat"] for cell in run["cells"] for row in cell["tools"].values() if row["reason"] == "window_closed"]
+    times = [at for at, start in starts if start == "dry main writer-claude"]
+    assert max(later - earlier for earlier, later in itertools.pairwise(times)) <= 3600
+
+
+def test_no_canary_starts_after_the_window_and_the_earlier_cause_stays(tmp_path: Path) -> None:
+    """Defect class: a slow dry run ends after the window and still starts a canary, or its cell loses the known cause."""
+    end = tr.RunSettings().window_s
+
+    def answer(kind: str, now: float, _start: str) -> tuple[int, float, str]:
+        return (0, end - now + 1, "") if kind == "dry" and now > end - 3600 else (3, 1, "")
+
+    run, starts = _clocked(tmp_path, answer, ["recon-claude"], pulls=lambda _now: [tr.PullRequest(7, "claude")])
+    assert starts[-1][0] < end and not [name for _, name in starts if name.startswith("launch")]
+    assert {row["reason"] for row in run["cells"][0]["tools"].values()} == {"not_checked:start_deferred"}
 
 
 @pytest.mark.parametrize(("record", "reason"), [
@@ -690,7 +758,7 @@ def test_canaries_never_overlap_and_a_waiting_cell_does_not_hold_up_the_others(t
 
     clock = [0.0]
     run = tr.run_check(tr.load_config(), {"server-1": "busy", "server-2": "free"}, slug="o/r", command=command,
-                       pulls=[tr.PullRequest(7, "claude"), tr.PullRequest(6, "codex")],
+                       pulls=lambda: [tr.PullRequest(7, "claude"), tr.PullRequest(6, "codex")],
                        read_record=lambda _task: {"status": "done", "log_paths": {"stdout": str(tmp_path / "log")}},
                        settings=tr.RunSettings(window_s=100, pause_s=60, sleep=lambda s: clock.__setitem__(0, clock[0] + s),
                                                clock=lambda: clock[0]))
@@ -700,12 +768,14 @@ def test_canaries_never_overlap_and_a_waiting_cell_does_not_hold_up_the_others(t
     assert reasons == {"server-1": {"not_checked:start_deferred"}, "server-2": {"tool_never_called"}}
 
 
-def test_a_pr_with_conflicts_is_never_chosen() -> None:
-    """Defect class: the check picks an old branch that cannot be set up and leaves a failed job every day."""
+def test_a_pr_with_conflicts_is_never_chosen_and_an_unreadable_list_is_not_an_empty_one() -> None:
+    """Defect class: the check picks an old branch that cannot be set up, or takes a failed read for a day without PRs."""
     rows = [{"number": number, "isDraft": draft, "isCrossRepository": False, "headRefName": "claude/x", "mergeable": state}
             for number, draft, state in ((9, False, "CONFLICTING"), (8, True, "MERGEABLE"), (7, False, "MERGEABLE"))]
     found = tr.open_pull_requests("o/r", lambda _argv, _timeout: CommandResult(0, json.dumps(rows), ""))
     assert found == [tr.PullRequest(7, "claude")]
+    assert tr.open_pull_requests("o/r", lambda *_: CommandResult(0, "[]", "")) == []
+    assert tr.open_pull_requests("o/r", lambda *_: CommandResult(1, "", "HTTP 403")) is None
 
 
 def _check_run(conclusion: str, started: str = "1", name: str = "tests") -> dict:
@@ -727,23 +797,30 @@ def test_only_a_pr_with_green_checks_is_green(checks: list[dict], green: bool) -
         return tr.is_green("o/r", 7, lambda *_: CommandResult(code, body, ""))
 
     assert read("OPEN") is green
-    assert read("MERGED") is False and read("OPEN", code=1) is False
+    assert read("MERGED") is False and read("OPEN", code=1) is None
 
 
-def test_a_reviewer_without_a_green_pr_is_unchecked_but_an_unreadable_list_is_a_miss() -> None:
-    """Defect class: red PRs open a case for a reviewer's tools, or a list nobody can read hides as "no PR today"."""
+def test_a_reviewer_without_a_green_pr_is_unchecked_but_a_failed_read_is_a_miss() -> None:
+    """Defect class: a day without a green PR opens a case, or a read that GitHub refuses hides as "no PR today"."""
     config = tr.load_config()
     seat = next(seat for seat in config.seats if seat.id == "reviewer-codex")
 
-    def reasons(pulls: list[tr.PullRequest], conclusion: str = "FAILURE", refusal: str = "") -> set[str]:
+    def reasons(pulls: list[tr.PullRequest] | None, conclusion: str = "FAILURE", refusal: str = "", lost: str = "") -> set[str]:
         body = json.dumps({"state": "OPEN", "statusCheckRollup": [_check_run(conclusion)]})
+
+        def command(argv, _timeout):
+            return CommandResult(int(argv[3] == lost), body, "") if argv[0] == "gh" else CommandResult(2, "", refusal)
+
         cell = tr.run_seat(config, seat, "main", "main", "t", slug="o/r", pulls=pulls, read_record=lambda _task: {},
-                           command=lambda argv, _timeout: CommandResult(0, body, "") if argv[0] == "gh" else CommandResult(2, "", refusal),
-                           settings=tr.RunSettings())
+                           command=command, settings=tr.RunSettings())
         return {row["reason"] for row in cell["tools"].values()}
 
     assert reasons([tr.PullRequest(9, "claude")]) == {"not_checked:no_green_pull_request"}
-    assert reasons([]) == {"no_pull_request"}
+    assert reasons([]) == {"not_checked:no_green_pull_request"}
+    assert reasons(None) == {"pull_requests_unreadable"}
+    two = [tr.PullRequest(9, "claude"), tr.PullRequest(8, "claude")]
+    assert reasons(two, lost="9") == {"pull_requests_unreadable"}
+    assert reasons(two, "SUCCESS", "dispatcher: other", lost="9") == {"launch_refused"}  # the next PR still does
     # The check can turn red between this reading and the launch.
     red = "dispatcher: REVIEW_REQUIRED_CHECK_FAILED: o/r#9 head abc has failed required checks: tests"
     assert reasons([tr.PullRequest(9, "claude")], "SUCCESS", red) == {"not_checked:REVIEW_REQUIRED_CHECK_FAILED"}
