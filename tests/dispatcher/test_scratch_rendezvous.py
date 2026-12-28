@@ -665,7 +665,7 @@ def test_wide_sibling_directories_do_not_exhaust_or_leak_file_descriptors(monkey
         (err_tree / "a" / "c").mkdir(parents=True)
         os.chmod(err_tree / "a" / "b", 0o000)
         try:
-            with pytest.raises(OSError):
+            with pytest.raises(PermissionError):
                 tmp_sweep.unbacked_collected_files(err_tree)
             assert len(os.listdir("/proc/self/fd")) == fds_before
         finally:
