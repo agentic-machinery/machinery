@@ -1444,8 +1444,9 @@ def test_owner_orders_list_counts_reduces_joins_and_turns_stale_standing_step_re
     assert "/home/ops/secret" not in c10["summary"]
 
 
-def test_owner_orders_digest_formats_max_10_lines_and_publishes_idempotently(monkeypatch):
-    """Defect class: digest exceeds 10 item lines, omits red flags, or fails to emit Fleet + journal records."""
+@pytest.mark.parametrize(("slot", "rows"), [("morning", 6), ("evening", 7)])
+def test_owner_orders_digest_formats_max_10_lines_and_publishes_idempotently(monkeypatch, slot, rows):
+    """Headings, reminder and full-list command must fit within the ten delivered lines."""
     now = datetime(2026, 12, 25, 6, 30, tzinfo=UTC)
     conn = _OrderFakeConn(now=now)
     monkeypatch.setattr(tracker, "connect", lambda: conn)
@@ -1477,7 +1478,7 @@ def test_owner_orders_digest_formats_max_10_lines_and_publishes_idempotently(mon
 
     monkeypatch.setattr(tracker.subprocess, "run", fake_run)
     monkeypatch.setenv(tracker.OWNER_MESSAGES_DIR_ENV, "/nonexistent-owner-messages-dir")
-    res = tracker.owner_orders_digest(conn, publish=True, sender="devops", slot="morning")
+    res = tracker.owner_orders_digest(conn, publish=True, sender="devops", slot=slot)
     assert res["published"] is True
     assert res["journal_id"] == 1
     assert len(published) == 1
@@ -1485,9 +1486,11 @@ def test_owner_orders_digest_formats_max_10_lines_and_publishes_idempotently(mon
     assert "--recipient" in cmd and "claude-cto" in cmd
     assert "--idempotency-key" in cmd and "owner-orders-digest-2026-12-25" in cmd
     lines = body.splitlines()
-    assert len(lines) <= 25
+    assert len(lines) <= 10
+    assert "14 unproven" in body and "missing issue" in body
+    assert "lu-driver-state owner-orders list --all --json" in body
     assert [line.split()[1] for line in lines if line[0].isdigit()] == [
-        f"C-{n:04d}" for n in range(14, 4, -1)
+        f"C-{n:04d}" for n in range(14, 14 - rows, -1)
     ]
     assert conn.journal[0]["type"] == "escalation"
     assert conn.journal[0]["source_key"] == "owner-orders-digest:2026-12-25"
@@ -1495,7 +1498,7 @@ def test_owner_orders_digest_formats_max_10_lines_and_publishes_idempotently(mon
     # A changed list cannot splice a second version into the day's delivery.
     conn.now = now + timedelta(seconds=60)
     tracker.record_evidence(conn, "C-0014", "checked", "gh run view 123", "success")
-    retry_res = tracker.owner_orders_digest(conn, publish=True, sender="devops", slot="morning")
+    retry_res = tracker.owner_orders_digest(conn, publish=True, sender="devops", slot=slot)
     assert retry_res["published"] is False
     assert len(seen_keys) == 1
     assert retry_res["journal_id"] == 1

@@ -1108,7 +1108,7 @@ def _render_release_review_brief(
         "post-release": (
             "AC-01: `CHANGELOG.md` records the released version section with anchor and compare links while leaving `Unreleased` empty.",
             "AC-02: `pyproject.toml`, `package.json`, `package-lock.json` and `uv.lock` advance consistently to the next patch version.",
-            "AC-03: Any `.github/workflows/product-consumer.pin` update advances the commit pin and refreshes its `# Pinned` provenance comment to the verified merged adoption commit while preserving the consumer test list.",
+            "AC-03: Any `.github/product-consumer.pin` update advances the commit pin and refreshes its `# Pinned` provenance comment to the verified merged adoption commit while preserving the consumer test list.",
         ),
         "rehearsal-pin": (
             "AC-01: Rehearsal inventory pins match the published release wheel, requirements and manifest SHA-256 values.",
@@ -3498,7 +3498,7 @@ class Cut:
             f"Adopts [lu-machinery {self.version}](https://github.com/{self.machinery_repo}/releases/tag/"
             f"v{self.version}). {pin_summary}\n\n"
             "Opened as a draft by the release cut. It is marked ready once the release is promoted to Latest; "
-            "it still needs a review of record and a green CI Gate.\n"
+            "it needs a green CI Gate and a review unless the release replay succeeds.\n"
             f"{issue_line}"
         )
         # Check duplicates before the branch is created or pushed: an open conflict leaves no remote residue.
@@ -4166,7 +4166,7 @@ class Cut:
         from lu_machinery.ci.data_tier import CHILD_SCRATCH_ROOT
 
         self.step = "product key tests"
-        pin = self.work / "src/.github/workflows/product-consumer.pin"
+        pin = self.work / "src/.github/product-consumer.pin"
         tests = _read_product_consumer_tests(pin)
         junit = self.work / "product-key-tests.xml"
         # Product CI starts without a state binding. The collection binding would
@@ -4572,7 +4572,7 @@ class Cut:
                 raise CutError(f"RELEASE_REVIEW_EVIDENCE_REFUSED: missing or invalid digest for {wheel}")
             return (f"- Published wheel: `https://github.com/{repo}/releases/download/{tag}/{wheel}` "
                     f"with GitHub asset digest `{assets[0]['digest']}`.\n")
-        if kind == "post-release" and ".github/workflows/product-consumer.pin" in changed_paths:
+        if kind == "post-release" and ".github/product-consumer.pin" in changed_paths:
             match = re.fullmatch(r"chore\(release\): record (\d+\.\d+\.\d+) and start \d+\.\d+\.\d+", title)
             if not match:
                 raise CutError("RELEASE_REVIEW_EVIDENCE_REFUSED: cannot identify release for product pin")
@@ -5466,7 +5466,7 @@ class Cut:
             f"Records the {self.version} section of `CHANGELOG.md`, generated from the merged PR titles in "
             f"`v{self.baseline}..v{self.version}`, and updates the version files to {upcoming}, "
             "the version the next release cut tags.\n\n"
-            "Opened by the release cut (`docs/release.md`). It needs a review of record and a green CI Gate.\n"
+            "Opened by the release cut (`docs/release.md`). It needs a green CI Gate and a review unless the release replay succeeds.\n"
             f"{issue_line}"
         )
         # Check duplicates before the branch is created or committed: an open conflict leaves no residue.
@@ -5488,7 +5488,7 @@ class Cut:
                             encoding="utf-8")
         version_files = list(VERSION_FILES)
         if product_commit is not None:
-            pin_name = ".github/workflows/product-consumer.pin"
+            pin_name = ".github/product-consumer.pin"
             pin = clone / pin_name
             current = pin.read_text(encoding="utf-8")
             original = self.git(clone, "show", f"{self.head}:{pin_name}")
@@ -5617,7 +5617,7 @@ def update_product_consumer_pin(
     ``commit <40-hex>`` line with one dated line derived from the cut's verified inputs, and
     preserves general header comments and all ``test`` lines unchanged.
     """
-    pin_name = ".github/workflows/product-consumer.pin"
+    pin_name = ".github/product-consumer.pin"
     if not _SHA40.fullmatch(product_commit):
         raise CutError(f"{pin_name} requires a full 40-char commit SHA, got {product_commit!r}")
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
@@ -6160,7 +6160,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "--product-commit",
                 type=_product_commit_value,
                 default=None,
-                help="Verified 40-char product commit SHA to pin in .github/workflows/product-consumer.pin",
+                help="Verified 40-char product commit SHA to pin in .github/product-consumer.pin",
             )
             command.add_argument(
                 "--adopt-pr",

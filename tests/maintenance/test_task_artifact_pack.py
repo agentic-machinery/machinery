@@ -39,12 +39,12 @@ def test_packing_cannot_drop_unique_bytes_or_count_external_links(tmp_path, monk
     (tmp_path / "keep").hardlink_to(source / "external")
     expected = sum(p.stat().st_blocks * 512 for p in (source, source / "a", source / "renamed.png"))
 
-    def run(apply, enabled=True):
+    def run(apply):
         return retention.sweep(tasks, cutoff=now.timestamp()-604800, apply=apply, published_roots=roots,
-                               settings={**retention.load_config_data("task_log_retention.yaml"), "pack_artifacts": enabled})
+                               settings={**retention.load_config_data("task_log_retention.yaml"), "pack_artifacts": True})
 
     archive = tasks / "old.artifacts.zip"
-    run(True, False)
+    retention.sweep(tasks, cutoff=now.timestamp()-604800, apply=True, published_roots=roots)
     assert source.exists() and not archive.exists()
     preview = run(False)
     assert source.exists() and not archive.exists()

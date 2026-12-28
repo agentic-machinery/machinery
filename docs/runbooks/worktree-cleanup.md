@@ -503,8 +503,9 @@ no later than the closing merge commit's committer date. A local-only branch
 is refused, because recovery needs the tip on GitHub. `rescue/` branches can
 use only the patch-id proof. An open pull request, a registered worktree, or a
 task record that has not finished (including `spawning` and `running`) keeps
-the branch. The issue timeline is one REST read; an unreadable read keeps the
-branch. `--apply` appends one receipt line to
+the branch. The issue timeline is read once per run, up to 50 pages; a longer
+one, a failed read or a malformed page keeps the branch and is named in the
+reason. `--apply` appends one receipt line to
 `batch_state/branch-archive/evidence.jsonl` on the control-plane checkout
 before it deletes either ref, then appends a second line after the delete
 attempt with `remote_deleted`, `local_deleted`, and any error. The first line

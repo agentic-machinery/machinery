@@ -595,6 +595,7 @@ tests/orchestration/test_damaged_values.py
 tests/orchestration/test_dead_worker_state.py
 tests/orchestration/test_delegate_readonly_branch_snapshot.py
 tests/orchestration/test_delegate_worktree_add_undo.py
+tests/orchestration/test_deleted_files.py
 tests/orchestration/test_disk_watermark_alert.py
 tests/orchestration/test_dispatch_admission.py
 tests/orchestration/test_dispatch_isolation.py
@@ -628,6 +629,7 @@ tests/orchestration/test_plane_tunnel_gate.py
 tests/orchestration/test_pool_headroom.py
 tests/orchestration/test_postmerge_criteria.py
 tests/orchestration/test_pr_ownership.py
+tests/orchestration/test_pr_wait.py
 tests/orchestration/test_reaper_restore_safe_git.py
 tests/orchestration/test_reconcile_sweep.py
 tests/orchestration/test_red_ci_known_failures.py
@@ -739,6 +741,7 @@ tests/review/test_luna_max_routing_contract.py
 tests/review/test_mixed_review_sets.py
 tests/review/test_model_catalog_roles.py
 tests/review/test_review_cursor_grok_reviewer.py
+tests/review/test_repeat_review_packet.py
 tests/review/test_review_findings_ledger.py
 tests/review/test_review_lineage_supersession.py
 tests/review/test_review_scope_baseline.py
@@ -801,6 +804,7 @@ tests/dispatcher/test_review_attempt.py
 tests/dispatcher/test_review_tools.py
 tests/dispatcher/test_scratch_rendezvous.py
 tests/dispatcher/test_site_deps_node.py
+tests/dispatcher/test_status_many.py
 tests/dispatcher/test_task_inputs.py
 tests/review/test_review_verdict_parser.py
 tests/review/test_routing_amendment_11327.py

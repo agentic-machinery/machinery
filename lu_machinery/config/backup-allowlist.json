@@ -227,6 +227,13 @@
       "reason": "The permanent history of each page; telemetry and messages behind it are deleted after 30 days."
     },
     {
+      "path": "batch_state/page-proof-packets",
+      "kind": "tree",
+      "required": false,
+      "action": "keep",
+      "reason": "Attached orders of source comparisons; without its order a comparison no longer proves its page."
+    },
+    {
       "path": "batch_state/regular-prompts",
       "kind": "tree",
       "required": false,

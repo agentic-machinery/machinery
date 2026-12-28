@@ -1460,7 +1460,7 @@ def run(adapter: GitHubAdapter, repository: str, *, now: datetime | None = None)
             comments = adapter.comments(repository, number)
             files = adapter.pr_file_rows(repository, number)
             content = changes_learner_content(pr_file_paths(files), repository=repository)
-            tier = classify_pr_files(files, repository=repository)
+            tier = classify_pr_files(files, repository=repository, pr_number=number, expected_head=head)
             verdict = lookup_verdict(
                 comments, head, login, learner_content=content, low_tier=tier in {"trivial", "low"},
             )

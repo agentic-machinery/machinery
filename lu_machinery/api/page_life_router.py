@@ -2,8 +2,8 @@
 
 Serves ``GET /api/state/pages/v1`` and ``GET /api/state/page/v1/{kind}/{slug}``
 from a stored snapshot collected out of band (no git or GitHub reads on the HTTP
-request path). ``GET /api/state/page-live/v1/{kind}/{slug}`` collects one page now
-from our own files and never waits for GitHub. The routes are guarded by the shared local Monitor access guard so
+request path). The live routes serve the last observation from a background collection.
+The routes are guarded by the shared local Monitor access guard so
 prompts remain readable only inside the Monitor.
 """
 
@@ -23,7 +23,6 @@ from lu_machinery.api.runtime_router import local_body_read_refusal_response
 from lu_machinery.api.state_helpers import (
     cache_get_or_compute,
     cache_get_stored,
-    cache_set,
     ctx_scoped_ttl_key,
     schedule_cache_refresh,
 )
@@ -41,6 +40,19 @@ def snapshot_cache_key(ctx: MonitorContext) -> str:
     return ctx_scoped_ttl_key(ctx, "page-life", "snapshot", ctx.roots)
 
 
+class _SnapshotUnavailable(RuntimeError):
+    def __init__(self, snapshot: dict[str, Any]) -> None:
+        super().__init__(str(snapshot.get("reason", "snapshot_unavailable")))
+        self.snapshot = snapshot
+
+
+def _collect_for_cache(ctx: MonitorContext) -> dict[str, Any]:
+    snapshot = page_life.collect_page_life_snapshot(ctx)
+    if snapshot.get("availability") != "ok":
+        raise _SnapshotUnavailable(snapshot)
+    return snapshot
+
+
 def stored_snapshot(
     ctx: MonitorContext,
     *,
@@ -49,27 +61,21 @@ def stored_snapshot(
     """Return ``(snapshot, age_s)`` from the context TTL cache, scheduling refresh when stale."""
     key = snapshot_cache_key(ctx)
     entry = cache_get_stored(key)
+    if schedule_refresh and (entry is None or entry[1] >= REFRESH_SECONDS):
+        schedule_cache_refresh(key, REFRESH_SECONDS, lambda: _collect_for_cache(ctx))
     if entry is None:
-        if schedule_refresh:
-            schedule_cache_refresh(key, REFRESH_SECONDS, lambda: page_life.collect_page_life_snapshot(ctx))
         return None
     payload, age_s = entry
-    if schedule_refresh and age_s >= REFRESH_SECONDS:
-        schedule_cache_refresh(key, REFRESH_SECONDS, lambda: page_life.collect_page_life_snapshot(ctx))
     return (payload, age_s) if isinstance(payload, dict) else None
 
 
 def warm_page_life(ctx: MonitorContext, *, force: bool = False) -> dict[str, Any]:
     """Collect and store the page-life snapshot for ``ctx`` (used by the collector and tests)."""
     key = snapshot_cache_key(ctx)
-    if force:
-        fresh = page_life.collect_page_life_snapshot(ctx)
-        cache_set(key, fresh)
-        return fresh
-    result = cache_get_or_compute(key, REFRESH_SECONDS, lambda: page_life.collect_page_life_snapshot(ctx))
-    if not isinstance(result, dict):
-        raise TypeError("page_life snapshot must be a dict")
-    return result
+    try:
+        return cache_get_or_compute(key, REFRESH_SECONDS, lambda: _collect_for_cache(ctx), force=force)
+    except _SnapshotUnavailable as exc:
+        return exc.snapshot
 
 
 @router.get("/pages/v1")
@@ -190,13 +196,10 @@ async def get_page_v1(
 
 @router.get("/page-live/v1")
 async def get_page_activity(request: Request, ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
-    """Activity since the stored list, using the same background GitHub reader as a single page."""
+    """Activity since the stored list, with the time and health of the shared observation."""
     if refusal := local_body_read_refusal_response(request):
         return refusal
-    try:
-        data = await asyncio.to_thread(page_live.live(ctx).overview)
-    except (OSError, RuntimeError, ValueError):
-        return JSONResponse({"detail": "activity unavailable"}, status_code=503, headers=_NO_STORE)
+    data = page_live.live(ctx).overview()
     return JSONResponse(data, headers=_NO_STORE)
 
 
@@ -215,15 +218,17 @@ async def get_page_live(
     if page_life.valid_kind(kind) is None or page_life.valid_slug(slug) is None:
         return JSONResponse(status_code=400, content={"detail": "invalid kind or slug"}, headers=_NO_STORE)
     try:
-        payload = await asyncio.to_thread(page_live.live(ctx).look, f"{kind}/{slug}", known)
+        payload = page_live.live(ctx).look(f"{kind}/{slug}", known)
     except page_live.PageNotFound:
         return JSONResponse(status_code=404, content={"detail": f"page not found: {kind}/{slug}"}, headers=_NO_STORE)
+    except page_live.PageWarming:
+        return JSONResponse(status_code=503, content={"detail": "live page warming", "reason": "snapshot_not_ready"},
+                            headers={"Retry-After": _RETRY_AFTER_HEADER,
+                                     **panel_values.snapshot_headers(None, page_live.STALE_AFTER_S, unavailable=True)})
     except OSError:
         return JSONResponse(status_code=503, content={"detail": "page records unreadable"}, headers=_NO_STORE)
-    read_at = page_life._parse_utc_ts(payload["live"]["sources"][0]["read_at"])
-    age_s = max(0.0, time.time() - read_at.timestamp()) if read_at else None
-    return JSONResponse(content=payload, headers={
-        **_NO_STORE, **panel_values.snapshot_headers(age_s, page_live.STALE_AFTER_S)})
+    return JSONResponse(content=payload, headers=panel_values.snapshot_headers(
+        payload["age_s"], page_live.STALE_AFTER_S, stale=payload["stale"]))
 
 
 def _request_page(ctx: MonitorContext, page: str) -> dict[str, Any]:

@@ -211,7 +211,51 @@ def timeline_pr(
 
 
 def read_timeline(raw: str, issue: int = 1200) -> tuple[sweep.IssueClosure | None, str | None]:
-    return sweep._parse_issue_timeline(raw, issue, origin=("example", "example"))
+    page, error = sweep._parse_timeline_page(raw)
+    if page is None or page[1]:
+        return None, error or "a next page exists"
+    return sweep._parse_issue_timeline(page[0], issue, origin=("example", "example"))
+
+
+CLOSER = timeline_pr(4444, "2026-10-01T00:00:08Z", "land it", "Closes #1200")
+CLOSED = {"event": "closed", "created_at": "2026-10-01T00:00:10Z"}
+
+
+def serve_pages(monkeypatch: pytest.MonkeyPatch, *bodies: object) -> list[int]:
+    """Serve one timeline page per body (``None`` is a failed read); return the pages read."""
+    monkeypatch.setattr(sweep.reaper, "_github_owner_repo", lambda _repo: ("example", "example"))
+    pages: list[int] = []
+
+    def fake(_repo: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+        pages.append(int(args[-1].partition("&page=")[2] or 1))
+        body = bodies[pages[-1] - 1]
+        raw = http(body, link='<https://example.test>; rel="next"' if pages[-1] < len(bodies) else None)
+        return subprocess.CompletedProcess(args, int(body is None), stdout=raw, stderr="HTTP 502")
+
+    monkeypatch.setattr(sweep, "_run_gh", fake)
+    return pages
+
+
+def test_closing_event_on_page_two_is_found_and_the_ticket_read_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defects: later pages ignored; a ticket shared by two branches read twice."""
+    pages = serve_pages(monkeypatch, [CLOSER], [CLOSED])
+    cache = sweep._EvidenceCache()
+    reads = [sweep._issue_once(Path("."), cache, sweep._query_issue_closure, 1200) for _branch in range(2)]
+    assert (reads, pages) == ([(sweep.IssueClosure(4444), None)] * 2, [1, 2])
+
+
+@pytest.mark.parametrize(("later", "reason"), [
+    ([None], "page 2 read failed: HTTP 502"),
+    ([{}], "page 2 malformed"),
+    ([[{}]], "malformed event"),
+    ([[], [], []], "more than 3 pages"),
+])
+def test_unread_later_page_is_not_a_complete_timeline(monkeypatch, later: list[object], reason: str) -> None:
+    """Defects: page 1 taken as the whole timeline after a bad later page; the page bound ignored."""
+    monkeypatch.setattr(sweep, "_MAX_TIMELINE_PAGES", 3)
+    serve_pages(monkeypatch, [CLOSER, CLOSED], *later)
+    closure, error = sweep._query_issue_closure(Path("."), 1200)
+    assert closure is None and reason in (error or "")
 
 
 def test_patch_id_equivalent_branch_is_deleted_after_its_receipt(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:

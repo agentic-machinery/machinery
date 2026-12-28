@@ -23,7 +23,8 @@ dispatched task, so a turn never starts another turn.
 - Dispatch first claims the stream (holder harness `dispatch-turn`). `orchestrator_stream_leased` means a lease, expired
   or not, holds the stream: stop. `orchestrator_lease_unknown` means nothing started and the stream may stay held until
   the recovery runbook proves otherwise. Neither is retried or forced.
-- Settle with `dispatch wait <task-id> --run-nonce <nonce> --timeout 300`, repeated only while it returns 124. Exit 0 is
+- Settle with `dispatch wait <task-id> --run-nonce <nonce> --timeout 540` (or `seat-wait --deliver --watch-parent`
+  on main), repeated only while it returns 124 (never more often than every 8 minutes). Exit 0 is
   `done`; exit 1 is any other terminal status; report any other exit, never retry it. Read the record with
   `dispatch status <task-id> --run-nonce <nonce>`.
 

@@ -25,7 +25,7 @@ def outbox(monkeypatch, tmp_path):
     return conn, sent
 
 
-def test_large_digest_never_fans_out_or_resends_in_the_evening(outbox, capsys):
+def test_large_digest_stays_within_ten_lines_and_sends_once_per_utc_day(outbox, capsys):
     conn, sent = outbox
     for number in range(1, 5001):
         _watch_item(conn, number, age=number)
@@ -40,19 +40,29 @@ def test_large_digest_never_fans_out_or_resends_in_the_evening(outbox, capsys):
     assert len(sent) == 1
     assert result["digest"]["messages"] == sent
     lines = sent[0].splitlines()
-    assert len(lines) <= 25
-    assert "5000" in sent[0] and "100" in sent[0]
+    assert len(lines) <= 10
+    assert "5000 unproven" in sent[0] and "100 awaiting answers" in sent[0]
+    assert "2 overdue" in sent[0] and "overdue target" in sent[0]
     assert "lu-driver-state owner-orders list --all --json" in sent[0]
     assert [line.split()[1] for line in lines if line[0].isdigit()] == [
-        "C-0002", "C-0001", *(f"C-{n}" for n in range(5000, 4992, -1))
+        "C-0002", "C-0001", "C-5000", "C-4999", "C-4998", "C-4997"
     ]
     assert len(conn.journal) == 1 and len(conn.journal[0]["body"]) <= 2000
 
     conn.now += timedelta(hours=12)
     _watch_item(conn, 5101, age=0)
     assert tracker.main(args) == 0
-    assert json.loads(capsys.readouterr().out)["published"] is False
+    retry = json.loads(capsys.readouterr().out)
+    assert retry["published"] is False and retry["journal_id"] == result["journal_id"]
     assert len(sent) == len(conn.journal) == 1
+
+    conn.now += timedelta(days=1)
+    assert tracker.main(args) == 0
+    tomorrow = json.loads(capsys.readouterr().out)
+    assert tomorrow["published"] is True and tomorrow["journal_id"] != result["journal_id"]
+    assert len(sent) == len(conn.journal) == 2
+    assert len(sent[1].splitlines()) <= 10
+    assert "5001 unproven" in sent[1] and "C-4996" in sent[1]
 
 
 def test_previous_digest_cutoff_distinguishes_new_and_newly_overdue(outbox):

@@ -439,7 +439,8 @@ def member_tier(member: Member, *, repository: str | None = None) -> str:
 
         tier = classify_pr_files(
             diff_file_rows(Path.cwd(), member.squash.parent, member.squash.sha),
-            repository=repository,
+            repository=repository, pr_number=member.squash.pr, expected_head=member.head,
+            squash=(member.squash.parent, member.squash.sha),
         )
         return landing_review(tier, is_cross_repository=member.cross_repository).tier
     except ImportError as error:

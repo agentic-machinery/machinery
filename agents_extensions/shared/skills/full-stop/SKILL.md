@@ -6,7 +6,8 @@ argument-hint: "[pr <number> | steward pr <number> | issue <number> | branch <na
 
 # Full stop
 
-Run [full-send](../full-send/SKILL.md) steps 1 to 7, then hand the PR over ready to merge. Anyone may
+Run [full-send](../full-send/SKILL.md) steps 1 to 7 (using one `pr_wait --until ready` wait instead of
+polling GitHub or mail), then hand the PR over ready to merge. Anyone may
 run this, workers included. Record a [release pause](../full-send/references/delivery.md#release-pause)
 with `--terminal ready`.
 

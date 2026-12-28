@@ -752,7 +752,7 @@ does these steps in order:
      The same step already runs on every PR and merge group, so a change that
      breaks it fails before merge. The `Installed wheel` job of CI Gate runs
      `release_cut consumer-collection` with the wheel built from the tested
-     head, against the product commit in `.github/workflows/product-consumer.pin`.
+     head, against the product commit in `.github/product-consumer.pin`.
      Using the job's single checksum-verified `UV_VERSION`, it installs the
      product pin's `.python-version` CPython via `uv python install --no-bin`
      and syncs from that commit's `uv.lock` with the
@@ -784,7 +784,8 @@ does these steps in order:
 11. **Promote.** `release-edit --no-prerelease --latest` writes the final
     Acceptance notes and sets the full release as Latest. The cut marks the
     adopt PR ready for review only after GitHub's `releases/latest` returns
-    the new tag. Adoption and post-release reviews start only after CI Gate
+    the new tag. The [release replay](runbooks/release-advance.md#release-replay) determines
+    whether a review is required. Required reviews start only after CI Gate
     succeeds on the current head. A failed check, an unreadable check result
     or a changed head stops dispatch. A pending or missing gate defers both
     the first attempt and any retry. The review's own pending status cannot
@@ -810,14 +811,14 @@ does these steps in order:
     `release_cut advance` ([runbook](runbooks/release-advance.md)) owns Stage
     1 -> Stage 2 -> Stage 3 progression: it dispatches any deferred review
     once CI succeeds on that head, records the settled adoption
-    review, queues the adoption PR once exact-head approval is recorded and
+    review, queues the adoption PR once any required approval is recorded and
     CI Gate is green, and waits for it to merge. Only after the adoption PR is
     `MERGED` does `release_cut advance` verify the merged adoption commit's
     `uv.lock` against the release digests and invoke
     `release_cut post-release --x-agent <trailer> --product-commit <sha> --adopt-pr <number> --no-alert`.
     That machinery PR (`chore(release): record $V and start <next>`) records
     the changelog section, moves the version files to the next patch version,
-    updates `.github/workflows/product-consumer.pin` to the verified merged
+    updates `.github/product-consumer.pin` to the verified merged
     adoption commit whose `uv.lock` pins the release wheel (unless machinery
     `main` moved the pin since the release tag), refreshes `uv.lock`, records
     `claude-cto` decision custody in `pr_ownership`, and follows the same

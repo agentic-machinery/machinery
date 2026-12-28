@@ -3144,7 +3144,7 @@ def test_interrupted_refresh_waits_for_enough_sends_to_finish(
 def test_planning_recovers_when_its_own_rolling_budget_reopens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: planning retries too early with a single slot or waits an extra hour after both slots reopen."""
     ctx = fixture_context(tmp_path)
-    now = time.monotonic()
+    now = 100.0  # whole seconds add up exactly; a real reading can miss the reopening by its last decimal
     monkeypatch.setattr(time, "monotonic", lambda: now)
     monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: now)
     budget = planning._HourlyBudget(2)

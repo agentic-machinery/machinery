@@ -35,8 +35,24 @@ At each turn end and at session end:
 
 ## The loop — run it every cycle
 
-**Inbox drain** (§0a, §4a, §5a, §8a). The live loop itself, never a detached worker, reads and applies every message marked
-`unread` or `read-but-not-live-consumed`, then acks it:
+**Wait and inbox drain** (§0a, §4a, §5a, §8a). When waiting for mail or live workers on the main server,
+run one `seat-wait` command with `--deliver`: it files and settles routine mail using the same
+`fleet_communications.yaml` rules as the CTO seat, watches your workers, and returns real mail with its
+body and fence token in the same wake (no second receive turn):
+
+```bash
+.venv/bin/python -I -m lu_machinery.fleet_comms seat-wait \
+  --recipient "$SESSION_HANDOFF_AGENT" --worker-id "$SESSION_HANDOFF_AGENT" \
+  --deliver --watch-initiator "$SESSION_HANDOFF_AGENT" --timeout 2700
+```
+
+(In a dispatched orchestrator turn, pass `--watch-parent "$LEARN_UKRAINIAN_DISPATCH_TASK_ID"` instead of
+`--watch-initiator`. For a single PR you own directly, wait with
+`lu_machinery.orchestration.pr_wait` as [pr-watch](../full-send/references/pr-watch.md#waiting) describes.)
+
+For an explicit step-boundary drain (or on a placed lead with `LU_FLEET_COMMS_RELAY`), the live loop
+itself, never a detached worker, reads and applies every message marked `unread` or
+`read-but-not-live-consumed`, then acks it:
 
 ```bash
 .venv/bin/python -I -m lu_machinery.fleet_comms deliveries receive --recipient "$SESSION_HANDOFF_AGENT" --worker-id "$SESSION_HANDOFF_AGENT"
@@ -64,10 +80,13 @@ Record every order, in-flight task (with its full run nonce), blocker, decision 
    substantive prompts ([routing-and-dispatch](references/routing-and-dispatch.md)).
 7. **§4a Inbox drain**, then **§4 Dispatch** only with a green task card and preflight, explicit model, research metadata
    and `--owned-path`.
-8. **§5 Settle.** Arm `.venv/bin/python -m lu_machinery.dispatch wait <task-id> --run-nonce <nonce>` (or Monitor) in the
-   dispatch turn. State a worker's status only after
+8. **§5 Settle.** Arm `seat-wait --deliver` (with `--watch-initiator` or `--watch-parent`) — or
+   `.venv/bin/python -m lu_machinery.dispatch wait <task-id> --run-nonce <nonce>` (at least 540 s per window)
+   when waiting on a single placed worker — in the dispatch turn. State a worker's status only after
    `.venv/bin/python -m lu_machinery.dispatch status <task-id>` this turn, and record task ID, full nonce,
-   status and head in its tracker item. For a worker that did not end `done` or stalled, read
+   status and head in its tracker item. For several tasks, use one `dispatch status alpha:NONCE beta gamma:OTHER_NONCE`
+   call. Append `:NONCE` to each ID whose run you want to check. Read every JSON line in order even on exit 2,
+   which can mean a task was unanswered. For a worker that did not end `done` or stalled, read
    `/api/telemetry/v1/trace/<task-id>` first (`docs/runbooks/agent-telemetry.md`). An empty, partial or unknown telemetry
    answer never shows that nothing failed: then read the task record, failed-job logs or JUnit.
 9. **§5a Inbox drain** after settle.

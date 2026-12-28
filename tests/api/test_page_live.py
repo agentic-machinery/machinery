@@ -7,6 +7,7 @@ import json
 import subprocess
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -122,6 +123,7 @@ class Watch:
         self.github = GitHub(ctx.roots.project_root)
         self.live = page_live.Live(ctx, get=self.github, queue=self._queue, clock=lambda: self.now)
         monkeypatch.setattr(self.live, "_wake", lambda: None)
+        monkeypatch.setattr(self.live, "_wake_local", self.live._refresh_local)
 
     def _queue(self, numbers: list[int]) -> dict[int, dict[str, Any]]:
         return {n: page_live._queue_of(row) for n, row in self.github.places.items() if n in numbers}
@@ -361,18 +363,20 @@ def test_a_silent_source_keeps_its_last_answer_and_its_age(
     tasks_dir, listing = ctx.roots.resolved_tasks_dir, Path.iterdir
     watch.live._github.main = "0" * 40  # not in our copy: the look asks Git
     hang = subprocess.TimeoutExpired("git", 1)
-    for target, name, broken in (
-        (page_life, "collect_git_file_index", lambda *_, **__: (False, {}, {})),
-        (page_life.telemetry_reader, "events", lambda *_, **__: _raise(OSError("busy"))),
-        (Path, "iterdir", lambda self: _raise(OSError("busy")) if self == tasks_dir else listing(self)),
-        (watch.live, "_is_here", lambda sha: _raise(hang)),
+    for source, target, name, broken in (
+        ("files", page_life, "collect_git_file_index", lambda *_, **__: (False, {}, {})),
+        ("tasks", page_life.telemetry_reader, "events", lambda *_, **__: _raise(OSError("busy"))),
+        ("tasks", Path, "iterdir", lambda self: _raise(OSError("busy")) if self == tasks_dir else listing(self)),
+        ("files", watch.live, "_is_here", lambda sha: _raise(hang)),
     ):
         with monkeypatch.context() as patch:
             patch.setattr(target, name, broken)
             watch.live._history = None
-            watch.live._pages[PAGE].marks = None
+            entry = watch.live._pages[PAGE]
+            assert entry.saved is not None
+            entry.saved = replace(entry.saved, marks=None)
             silent = watch.look()
-            assert _source(silent, "files")["state"] == "unreachable" and silent["page"] == before["page"]
+            assert _source(silent, source)["state"] == "unreachable" and silent["page"] == before["page"]
         assert _source(watch.look(), "files")["state"] == "late"
     watch.live._github.main = watch.github.main
 
@@ -392,11 +396,13 @@ def test_a_silent_source_keeps_its_last_answer_and_its_age(
     monkeypatch.setattr(watch.live, "_head", lambda: _raise(OSError("gone")))
     watch.now += 100
     blind = watch.look()
-    for name, state in (("files", "unreachable"), ("tasks", "ok"), ("messages", "ok")):
+    for name, state in (("files", "unreachable"), ("tasks", "late"), ("messages", "late")):
         assert (_source(blind, name)["state"], _source(blind, name)["read_at"]) == (state, _source(before, name)["read_at"])
     assert blind["page"] == before["page"]
     monkeypatch.undo()
     nothing = page_live.Live(replace(ctx, roots=replace(ctx.roots, project_root=ctx.roots.state_root / "none")), get=watch.github)
+    monkeypatch.setattr(nothing, "_wake", lambda: None)
+    monkeypatch.setattr(nothing, "_wake_local", nothing._refresh_local)
     with pytest.raises(OSError, match="files_unreadable"):
         nothing.look(PAGE)
 
@@ -406,24 +412,44 @@ def test_the_call_never_waits_for_github_and_a_click_uses_the_page_that_is_shown
 ) -> None:
     """Defect class: a slow GitHub holds the page back, a stranger reads it, or a request from it is refused as outdated."""
     asked, answer_now = threading.Event(), threading.Event()
+    allow_collection, collected = threading.Event(), threading.Event()
 
     def slow(endpoint: str) -> Any:
         asked.set()
         assert answer_now.wait(30)
         raise OSError("no answer")
 
-    monkeypatch.setattr(page_live, "_github_get", slow)
+    now = datetime.now(UTC).timestamp()
+    observation = page_live.Live(ctx, get=slow, clock=lambda: now)
+    refresh = observation._refresh_local
+
+    def collect() -> None:
+        try:
+            assert allow_collection.wait(30)
+            refresh()
+        finally:
+            collected.set()
+
+    monkeypatch.setattr(observation, "_refresh_local", collect)
+    monkeypatch.setattr(page_live, "live", lambda _: observation)
     app = api_main.create_app(ctx, snapshot_mode="snapshot", collector_mode="external", disable_background_loops=True)
     client = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
     try:
-        answer = client.get(URL)
+        assert client.get(URL).status_code == 503
         assert asked.wait(30)
+        allow_collection.set()
+        assert collected.wait(30)
+        answer = client.get(URL)
         assert answer.status_code == 200 and answer.headers["X-Snapshot-State"] == "fresh"
         body = answer.json()
         assert _source(body, "github")["state"] == "reading"
         quiet = client.get(URL, params={"known": body["live"]["revision"]}).json()
         assert quiet["unchanged"] is True
         assert client.get(URL, headers={"X-Forwarded-For": "203.0.113.5"}).status_code == 403
+        collected.clear()
+        now += 11
+        assert client.get("/api/state/page-live/v1/bio/nobody").status_code in (503, 404)
+        assert collected.wait(30)
         assert client.get("/api/state/page-live/v1/bio/nobody").status_code == 404
         assert client.get("/api/state/page-live/v1/bio/Bad%20Name").status_code == 400
         # No collection of all pages is stored here: only the shown page can vouch for the click.
@@ -431,8 +457,12 @@ def test_the_call_never_waits_for_github_and_a_click_uses_the_page_that_is_shown
         sent = client.post(f"/api/state/page-requests/v1/{PAGE}", json=click)
         assert sent.status_code == 200, sent.text
     finally:
+        allow_collection.set()
         answer_now.set()
-    later = page_live.Live(ctx, get=slow).look(PAGE)
+    observer = page_live.Live(ctx, get=slow)
+    monkeypatch.setattr(observer, "_wake", lambda: None)
+    monkeypatch.setattr(observer, "_wake_local", observer._refresh_local)
+    later = observer.look(PAGE)
     assert later["page"]["history"]["messages_total"] == 1
 
 
@@ -780,6 +810,131 @@ def test_overview_tracks_worker_start_end_and_pull_without_fetching_one_history_
     assert not watch.live._pages
 
 
+def test_parallel_live_routes_serve_saved_rows_during_a_blocked_task_scan(
+    ctx: MonitorContext, watch: Watch, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: five view polls queue behind or repeat a slow scan of the same task store."""
+    _task(ctx, "worker", started_at=page_live._utc(watch.now))
+    watch.look()
+    watch.live.overview()
+    monkeypatch.setattr(page_live, "live", lambda _: watch.live)
+    app = api_main.create_app(ctx, snapshot_mode="snapshot", collector_mode="external", disable_background_loops=True)
+    client = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+    entered, finish, collected = threading.Event(), threading.Event(), threading.Event()
+    original = page_life.collect_task_and_verdict_index
+    refresh = watch.live._refresh_local
+    scans = []
+
+    def blocked(*args: Any, **kwargs: Any) -> Any:
+        scans.append(1)
+        entered.set()
+        assert finish.wait(30)
+        return original(*args, **kwargs)
+
+    def collect() -> None:
+        try:
+            refresh()
+        finally:
+            collected.set()
+
+    monkeypatch.setattr(page_life, "collect_task_and_verdict_index", blocked)
+    monkeypatch.setattr(watch.live, "_refresh_local", collect)
+    monkeypatch.setattr(watch.live, "_wake_local", lambda: page_live.Live._wake_local(watch.live))
+    watch.now += 30
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        try:
+            overview = pool.submit(client.get, "/api/state/page-live/v1")
+            assert entered.wait(30)
+            detail = pool.submit(client.get, URL)
+            repeated = [pool.submit(client.get, "/api/state/page-live/v1") for _ in range(3)]
+            for result in (overview, *repeated):
+                assert PAGE in result.result(timeout=1).json()["running"]
+            assert detail.result(timeout=1).json()["page"]["tasks"][0]["status"] == "running"
+            assert scans == [1]
+        finally:
+            finish.set()
+            assert collected.wait(30)
+
+
+def test_a_failed_overview_scan_preserves_running_workers_and_their_observation_time(
+    watch: Watch, ctx: MonitorContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: an unreadable task store clears the working page flags or renews their age."""
+    _task(ctx, "worker", started_at=page_live._utc(watch.now))
+    before = watch.live.overview()
+    assert PAGE in before["running"]
+    watch.now += 30
+    monkeypatch.setattr(page_life.telemetry_reader, "events", lambda *a, **k: _raise(OSError("unreadable")))
+    later = watch.live.overview()
+    assert later["running"] == before["running"]
+    assert later["activity"]["read_at"] == before["activity"]["read_at"]
+    assert later["activity"]["state"] == "unreachable"
+
+
+def test_an_unreadable_active_task_does_not_disappear_from_live_views(watch: Watch, ctx: MonitorContext) -> None:
+    """Defect class: a partially readable task directory looks like an observed worker settlement."""
+    run = _task(ctx, "worker", started_at=page_live._utc(watch.now))
+    before = watch.look()
+    overview = watch.live.overview()
+    (ctx.roots.resolved_tasks_dir / "worker.json").write_text("{")
+    after = watch.look()
+    latest = watch.live.overview()
+    assert after["page"]["tasks"] == before["page"]["tasks"]
+    assert latest["running"] == overview["running"] == [PAGE]
+    assert latest["activity"]["read_at"] == overview["activity"]["read_at"]
+    assert _source(after, "tasks")["state"] == latest["activity"]["state"] == "unreachable"
+    _settle(ctx, run, datetime.fromtimestamp(watch.now, UTC), status="done")
+    assert watch.look()["page"]["tasks"][0]["status"] == "done"
+    assert watch.live.overview()["running"] == []
+
+
+@pytest.mark.parametrize("silent", ["messages", "history"])
+def test_healthy_task_updates_survive_an_unreadable_history_source(
+    watch: Watch, ctx: MonitorContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, silent: str,
+) -> None:
+    """Defect class: a history fault drops archived step proof or freezes healthy worker updates."""
+    repo = watch.github.repo
+    _write_json(repo / f"plans/teacher-reads/{PAGE}.json", {
+        "page": PAGE, "fingerprint": "e" * 64, "tutor_sha256": "a" * 64,
+        "model": "gemini-4-neon", "date": "2026-12-25", "could_count": 0, "must": [],
+    })
+    watch.github.main = _git_commit_all(repo, "Complete the teacher reading")
+    past = datetime.fromtimestamp(watch.now, UTC) - timedelta(days=5)
+    archived = {
+        "task_id": "archived-review", "run_nonce": "a" * 32, "agent": "agy", "model": "gemini-4-neon-high",
+        "repo": "public", "status": "done", "pr": 14558, "finished_at": past.isoformat(),
+    }
+    verdict = {**archived, "reviewed_sha": watch.github.main, "review_round": 1,
+               "verdict": "APPROVED", "ts": past.isoformat()}
+    page_history.add(ctx.roots.batch_state_dir, PAGE, {
+        "tasks": [page_history.task_row(archived, match_kind="page_label")],
+        "verdicts": [page_history.verdict_row(verdict)],
+    }, now=past)
+    with AuthorityService(root=tmp_path / "plane") as service:
+        service.publish_message(sender="claude-cto", body=f"{PAGE} is ready for work.", created_at=page_live._utc(watch.now))
+    before = watch.look()
+    assert before["page"]["history"]["messages_total"] == 1
+    assert _states(before["page"])["review"] == "done"
+    assert [row["task_id"] for row in before["page"]["tasks"]] == ["archived-review"]
+    name = "message_rows" if silent == "messages" else "read"
+    with monkeypatch.context() as patch:
+        patch.setattr(page_history, name, lambda *a, **k: _raise(page_history.HistoryError(f"{silent}_unreadable")))
+        watch.now += 70
+        run = _task(ctx, "worker", started_at=page_live._utc(watch.now))
+        started = watch.look()
+        assert _states(started["page"])["review"] == "done"
+        assert {row["task_id"]: row["status"] for row in started["page"]["tasks"]} == {
+            "worker": "running", "archived-review": "done",
+        }
+        assert started["page"]["history"]["messages"] == before["page"]["history"]["messages"]
+        assert _source(started, "tasks")["state"] == "ok"
+        assert _source(started, silent)["state"] == "unreachable"
+        assert _source(started, silent)["read_at"] == _source(before, silent)["read_at"]
+        _settle(ctx, run, datetime.fromtimestamp(watch.now, UTC), status="done")
+        assert watch.look()["page"]["tasks"][0]["status"] == "done"
+    assert _source(watch.look(), silent)["state"] == "ok"
+
+
 def test_unpublished_merge_cannot_replace_the_version_shown_on_the_public_page(watch: Watch) -> None:
     """An unrelated main commit must not hide a deployment, or a later edition claim it before it goes live."""
     repo = watch.github.repo
@@ -801,6 +956,49 @@ def test_unpublished_merge_cannot_replace_the_version_shown_on_the_public_page(w
     pending = watch.after_github()["page"]
     assert pending["versions"]["selected"]["version"] == "0.9"
     assert pending["places"]["merged_not_public"]
+
+
+def test_dirty_checkout_cannot_substitute_an_unpublished_lesson_for_its_deployed_edition(watch: Watch) -> None:
+    """Defect class: when current work cannot be bound to a clean commit, the public row shows its version."""
+    repo = watch.github.repo
+    page = "a1/lesson-05"
+    source = "site/src/data/a1/lessons/lesson-05/lesson.ts"
+    (repo / source).parent.mkdir(parents=True, exist_ok=True)
+    _write_json(repo / "plans/workflow/a1.json", _a1_workflow())
+    index = repo / f"site/page-versions/{page}/index.json"
+
+    def select(version: str) -> None:
+        (repo / source).write_text(f"export const lesson = {{ title: 'Lesson {version}' }};")
+        _write_json(index, {"schema": "page-versions.v1", "page": page, "kept": [], "selected": {
+            "version": version, "date": "2026-12-26", "sha256": _edition_digest(repo, page, source), "change": "Edition."}})
+
+    select("0.9")
+    deployed = _git_commit_all(repo, "Deploy the first lesson edition")
+    watch.github.deployments = [{"id": 1, "sha": deployed, "states": [{"state": "success", "created_at": page_live._utc(watch.now)}]}]
+    select("1.0")
+    watch.live.read_github()
+    lesson = watch.live.look(page)["page"]
+    assert lesson["versions"]["selected"]["version"] == "0.9"
+    assert lesson["places"]["public_site"]["public"]
+    assert lesson["release"]["ready"] is False
+
+
+def test_unknown_deployment_comparison_does_not_invent_publication_work(watch: Watch) -> None:
+    """Defect class: an unrelated dirty file makes a deployed edition look like a merge awaiting publication."""
+    repo = watch.github.repo
+    entry = "site/src/data/bio/entries/oleksa-dovbush/entry.json"
+    _write_json(repo / f"site/page-versions/{PAGE}/index.json", {
+        "schema": "page-versions.v1", "page": PAGE, "kept": [], "selected": {
+            "version": "1.0", "date": "2026-12-26", "sha256": _edition_digest(repo, PAGE, entry), "change": "Edition."}})
+    deployed = watch.github.main = _git_commit_all(repo, "Deploy the first edition")
+    watch.github.deployments = [{"id": 1, "sha": deployed, "states": [{"state": "success", "created_at": page_live._utc(watch.now)}]}]
+    (repo / "unrelated.md").write_text("Local notes")
+    answer = watch.after_github()
+    assert answer["page"]["versions"]["selected"]["version"] == "1.0"
+    places = answer["page"]["places"]
+    assert places["public_site"]["state"] == "deployed"
+    assert not places["merged_not_public"]
+    assert not any(row["what"] == "publication" for row in answer["running"])
 
 
 def test_lagging_checkout_does_not_attribute_other_merged_pages_to_a_pull_request(watch: Watch) -> None:

@@ -420,7 +420,6 @@ def _validate_review_size_budget(data: Any, file_path: Path) -> None:
 
 _REVIEW_TIER_LIST_KEYS = frozenset({"high", "ukrainian-content", "trivial", "low"})
 _REVIEW_TIER_DEFAULT_VALUES = frozenset({"medium", "high"})
-_REVIEW_TIER_RELEASE_KINDS = frozenset({"machinery-lock"})
 
 
 def _packaged_review_tiers() -> dict[str, Any] | None:
@@ -440,7 +439,7 @@ def _packaged_review_tiers() -> dict[str, Any] | None:
 
 def _validate_review_tiers(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    table_keys = frozenset({"schema_version", "default", "tiers", "release_version_files"})
+    table_keys = frozenset({"schema_version", "default", "tiers"})
     _check_keys(root, file_path, "", required=table_keys, allowed=table_keys)
     _require_int(root["schema_version"], file_path, "schema_version", min_val=2, max_val=2)
     default_tier = _require_str(root["default"], file_path, "default")
@@ -467,19 +466,6 @@ def _validate_review_tiers(data: Any, file_path: Path) -> None:
             _require_str(pat, file_path, f"tiers.{tier_name}[{idx}]")
             for idx, pat in enumerate(items)
         ]
-    versions = _require_dict(root["release_version_files"], file_path, "release_version_files")
-    if not versions:
-        _fail(file_path, "release_version_files", "must be a non-empty mapping")
-    for rel_path, kind in versions.items():
-        if not rel_path.strip():
-            _fail(file_path, f"release_version_files.{rel_path}", "path key must be non-empty")
-        kind_str = _require_str(kind, file_path, f"release_version_files.{rel_path}")
-        if kind_str not in _REVIEW_TIER_RELEASE_KINDS:
-            _fail(
-                file_path,
-                f"release_version_files.{rel_path}",
-                f"must be one of {sorted(_REVIEW_TIER_RELEASE_KINDS)}, got {kind_str!r}",
-            )
     packaged = _packaged_review_tiers()
     if packaged is not None:
         pkg_tiers = packaged.get("tiers")
@@ -507,13 +493,6 @@ def _validate_review_tiers(data: Any, file_path: Path) -> None:
                             f"runtime override may only narrow review tiers; cannot widen {looser!r} "
                             f"with pattern(s): {added[:3]}",
                         )
-        pkg_versions = packaged.get("release_version_files")
-        if isinstance(pkg_versions, dict) and versions != pkg_versions:
-            _fail(
-                file_path,
-                "release_version_files",
-                "runtime override cannot alter packaged release_version_files",
-            )
 
 
 _REVIEW_PARAM_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
@@ -2200,7 +2179,9 @@ def _validate_task_log_retention(data: Any, file_path: Path) -> None:
         _fail(file_path, "schema_version", "expected task-log-retention.v1")
     compression = _require_dict(root["compression"], file_path, "compression")
     comp_keys = frozenset({"min_age_days", "min_bytes"})
-    _check_keys(compression, file_path, "compression", required=comp_keys, allowed=comp_keys)
+    _check_keys(compression, file_path, "compression", required=comp_keys, allowed=comp_keys | {"compress_tracker_logs"})
+    if "compress_tracker_logs" in compression:
+        _require_bool(compression["compress_tracker_logs"], file_path, "compression.compress_tracker_logs")
     _require_number(compression["min_age_days"], file_path, "compression.min_age_days", min_val=1)
     _require_int(compression["min_bytes"], file_path, "compression.min_bytes", min_val=0)
     task_storage = _require_dict(root["task_storage"], file_path, "task_storage")
