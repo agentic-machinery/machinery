@@ -706,23 +706,15 @@ def test_grok_hook_bridge_primary_checkout_write_guard(agent_runtime_roots, monk
         # An exec or env option the guard does not model hides the writer; it is refused anywhere.
         ("run_terminal_command", {"command": f"exec -c tee {probe}"}, True, "undecidable_wrapper_option"),
         ("run_terminal_command", {"command": f"env --argv0 x tee {probe}"}, True, "undecidable_wrapper_option"),
-        # A builtin named by an expansion, an agent-set UV_ENV_FILE and a ~ value make uv's
-        # directory unknown, so a relative target refuses.
+        # A builtin named by an expansion hides uv's directory; the text names the primary.
         (
             "run_terminal_command",
             {"command": f"E=export; command $E UV_WORKING_DIR={primary}; uv run tee {probe.name}"},
             True,
             f"'{probe.name}'",
         ),
-        (
-            "run_terminal_command",
-            {"command": f"UV_ENV_FILE=/dev/stdin uv run bash -c 'uv run tee {probe.name}'"},
-            True,
-            f"'{probe.name}'",
-        ),
-        ("run_terminal_command", {"command": f"UV_WORKING_DIR=~ uv run tee {probe.name}"}, True, f"'{probe.name}'"),
         # After time, an empty word or a builtin that changes this shell, which only the keyword
-        # runs here; and a dotenv source that unsetting UV_WORKING_DIR does not clear.
+        # runs here.
         ("run_terminal_command", {"command": f"X=; time $X tee {probe}"}, True, "undecidable_wrapper_option"),
         (
             "run_terminal_command",
@@ -730,14 +722,17 @@ def test_grok_hook_bridge_primary_checkout_write_guard(agent_runtime_roots, monk
             True,
             "undecidable_wrapper_option",
         ),
-        (
-            "run_terminal_command",
-            {"command": f"UV_ENV_FILE=/dev/stdin env -u UV_WORKING_DIR uv run bash -c 'uv run tee {probe.name}'"},
-            True,
-            f"'{probe.name}'",
-        ),
         ("write", {"file_path": str(allow), "content": "ok"}, False),
     ]
+    # An agent-set UV_ENV_FILE (which unsetting UV_WORKING_DIR does not clear) and a ~ value make
+    # uv's directory unknown: refused only when the command can reach the primary (#3910).
+    for unknown in (
+        f"UV_ENV_FILE=/dev/stdin uv run bash -c 'uv run tee {probe.name}'",
+        f"UV_WORKING_DIR=~ uv run tee {probe.name}",
+        f"UV_ENV_FILE=/dev/stdin env -u UV_WORKING_DIR uv run bash -c 'uv run tee {probe.name}'",
+    ):
+        cases.append(("run_terminal_command", {"command": unknown}, False))
+        cases.append(("run_terminal_command", {"command": f"cd {primary}; {unknown}"}, True, f"'{probe.name}'"))
     for tool_name, tool_input, blocked, *shown in cases:
         event = {
             "hook_event_name": "PreToolUse",
