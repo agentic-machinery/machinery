@@ -655,6 +655,14 @@ def _read_ahead(batch: _AnalyticsBatch, index: _SnapshotTaskIndex) -> None:
         deque(telemetry_reader.events(state, scope, trusted=True), maxlen=0)
 
 
+def _end_with_parent(parent: int | None) -> None:
+    """Let Linux kill this process when its parent dies, even while it hangs in native code."""
+    if sys.platform == "linux":
+        ctypes.CDLL(None).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    if os.getppid() != parent:  # it died before the request
+        os._exit(1)
+
+
 def _serve_batches(output: Connection) -> None:
     """Hold one audience's task inventory and decoded events, and fork a short-lived process for each batch.
 
@@ -662,6 +670,9 @@ def _serve_batches(output: Connection) -> None:
     cold start. All other memory and every other cache ends with the fork. This process runs no threads.
     """
     os.setpgid(0, 0)  # the collector stops a hung round together with its holder
+    collector = multiprocessing.parent_process()
+    _end_with_parent(collector.pid if collector else None)
+    holder = os.getpid()
     from lu_machinery.api import main  # noqa: F401, PLC0415  # break main <-> collector cycle; forks inherit it
 
     accounted = 0.0
@@ -682,6 +693,7 @@ def _serve_batches(output: Connection) -> None:
             if pid == 0:
                 status = 1
                 try:
+                    _end_with_parent(holder)
                     _analytics_child(batch, index, output, used - accounted)
                     status = 0
                 finally:

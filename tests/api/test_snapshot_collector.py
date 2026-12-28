@@ -2696,6 +2696,46 @@ def test_stopping_an_analytics_holder_also_ends_its_hung_round(
     hung.wait(timeout=10)
 
 
+def _collector_with_a_hung_round(output: Any, batch: Any) -> None:
+    import signal
+
+    snapshot_collector._serve_batches = _child_with_a_hung_round
+    holder = snapshot_collector._AnalyticsHolder.start()
+    holder.pipe.send(batch)
+    output.send((holder.child.pid, holder.pipe.recv()))
+    signal.pause()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux ends a process with its parent")
+def test_a_killed_collector_leaves_no_analytics_holder_and_no_hung_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catch kept readings that stay in memory after a hard kill, held by a process that waits for its hung round."""
+    import multiprocessing
+
+    import psutil
+
+    ctx = _spawnable_context(tmp_path, monkeypatch)
+    spawn = multiprocessing.get_context("spawn")
+    near, far = spawn.Pipe()
+    batch = snapshot_collector._AnalyticsBatch(
+        {"batch_state_dir": ctx.roots.batch_state_dir}, ctx.root, tmp_path / "s.sqlite3", (), None, None)
+    killed = spawn.Process(target=_collector_with_a_hung_round, args=(far, batch))
+    killed.start()
+    try:
+        assert near.poll(90)
+        left = [psutil.Process(pid) for pid in near.recv()]
+    finally:
+        killed.kill()
+        killed.join()
+    try:
+        assert not psutil.wait_procs(left, timeout=10)[1]
+    finally:
+        for process in left:
+            if process.is_running():
+                process.kill()
+
+
 def test_a_killed_analytics_round_closes_the_pipe_that_the_collector_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
