@@ -709,3 +709,152 @@ def test_a_wait_sees_at_its_next_tick_that_its_start_no_longer_waits(tmp_path, m
     shown, returned, ticks = _wait_with_ticks(monkeypatch, on_tick, "job", timeout=5)
     assert (shown["status"], returned, ticks) == (status, code, 5 if change == "relaunched" else 2)
     assert (shown["run_nonce"] != ticket["run_nonce"]) == (change == "relaunched")
+
+
+def test_cadence_deferral_queues_once_joins_repeats_and_keeps_fifo_order(tmp_path, monkeypatch):
+    """Defect class (#3325 AC-02/AC-03): a cadence-only deferral leaves a failed record instead of queueing once,
+    duplicates on repeat, joins a different coordinator turn's ticket, or reorders waiting starts."""
+    from lu_machinery.dispatcher import ownership, store
+    from lu_machinery.orchestration import dispatch_admission as adm
+
+    host = _isolated_queue(tmp_path, monkeypatch)
+    cadence = _capacity_refusal(
+        "subscription",
+        reason=store.RefusalReason.SUBSCRIPTION_CAPACITY,
+        meter="agy:b",
+        meter_defer="cadence",
+        meter_effective_cap=3,
+    )
+
+    first = _queue_submit("agy-cadence-1", brief=b"same-read-only-job", mode="read-only", refusal=cadence)
+    assert isinstance(first, queue.Queued) and not first.joined and not first.again
+    assert first.ticket["limits"] == ["subscription_pace"]
+    assert first.ticket["waits_for"] == ["subscription_pace"]
+    assert first.ticket["holds_turn"] is True
+    assert not (host.tasks / "agy-cadence-1.json").exists()
+
+    # Repeating the exact job joins the single queued entry and creates no failure record.
+    repeat = _queue_submit("agy-cadence-dup", brief=b"same-read-only-job", mode="read-only", refusal=cadence)
+    assert isinstance(repeat, queue.Queued) and repeat.joined
+    assert repeat.ticket["task_id"] == "agy-cadence-1"
+    assert repeat.ticket["run_nonce"] == first.ticket["run_nonce"]
+    assert len(queue.tickets()) == 1
+    assert not list(host.tasks.glob("*.json"))
+
+    # A coordinator turn's queued child is scoped to its own turn nonce so another turn never joins it.
+    turn_a_nonce, turn_b_nonce = "a" * 32, "b" * 32
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "turn-coord")
+    monkeypatch.setenv("LU_INBOX_WORKER", f"turn-coord-{turn_a_nonce}")
+    turn_a = _queue_submit("turn-a-job", brief=b"shared-turn-brief", mode="read-only", refusal=cadence)
+    assert isinstance(turn_a, queue.Queued) and not turn_a.joined
+    assert turn_a.ticket.get("turn") == turn_a_nonce
+    turn_a_dup = _queue_submit("turn-a-dup", brief=b"shared-turn-brief", mode="read-only", refusal=cadence)
+    assert isinstance(turn_a_dup, queue.Queued) and turn_a_dup.joined and turn_a_dup.ticket["task_id"] == "turn-a-job"
+    monkeypatch.setenv("LU_INBOX_WORKER", f"turn-coord-{turn_b_nonce}")
+    turn_b = _queue_submit("turn-b-job", brief=b"shared-turn-brief", mode="read-only", refusal=cadence)
+    assert isinstance(turn_b, queue.Queued) and not turn_b.joined and turn_b.ticket["task_id"] == "turn-b-job"
+    assert turn_b.ticket.get("turn") == turn_b_nonce
+    monkeypatch.delenv(ownership.TASK_ID_ENV)
+    monkeypatch.delenv("LU_INBOX_WORKER")
+
+    # A second distinct job queues behind the earlier entries; priority and FIFO order stay intact.
+    second = _queue_submit("agy-cadence-2", brief=b"second-read-only-job", mode="read-only", refusal=cadence)
+    assert isinstance(second, queue.Queued) and not second.joined
+    assert [t["task_id"] for t in queue.tickets()] == ["agy-cadence-1", "turn-a-job", "turn-b-job", "agy-cadence-2"]
+
+    # The waiter's own retry on cadence updates tries and raises again=True without writing any failed task record.
+    monkeypatch.setenv(queue.TICKET_ENV, f"{first.ticket['file']}:{first.ticket['run_nonce']}")
+    retry = _queue_submit("agy-cadence-1", brief=b"same-read-only-job", mode="read-only", refusal=cadence)
+    assert isinstance(retry, queue.Queued) and retry.again
+    assert queue.waiting("agy-cadence-1")["tries"] == 1
+    assert not list(host.tasks.glob("*.json"))
+
+    # Once cadence clears, the queued start runs once and leaves no failed record.
+    monkeypatch.setenv(queue.TICKET_ENV, f"{first.ticket['file']}:{first.ticket['run_nonce']}")
+    started = _queue_submit("agy-cadence-1", brief=b"same-read-only-job", mode="read-only")
+    assert isinstance(started, queue.Submission)
+    assert store.read("agy-cadence-1")["run_nonce"] == first.ticket["run_nonce"]
+    assert not adm.is_admission_deferred(store.read("agy-cadence-1"))
+
+
+def test_no_queue_cadence_records_deferred_while_controls_still_refuse_as_real_failures(tmp_path, monkeypatch):
+    """Defect class (#3325 AC-03/AC-05): --no-queue cadence is counted as a failed task, or closed/used-up/cap=0/
+    disk/release-hold controls either queue or get misclassified as deferred."""
+    from lu_machinery.dispatcher import host_admission, store
+    from lu_machinery.orchestration import dispatch_admission as adm
+
+    host = _isolated_queue(tmp_path, monkeypatch)
+
+    # Explicit --no-queue on cadence refuses at once (never queues) and records admission_class="deferred".
+    cadence = _capacity_refusal(
+        "subscription",
+        reason=store.RefusalReason.SUBSCRIPTION_CAPACITY,
+        meter="codex:b",
+        meter_defer="cadence",
+        meter_effective_cap=2,
+    )
+    with pytest.raises(host_admission.Refused):
+        _queue_submit("no-queue-cadence", "--no-queue", brief=b"opt-out", refusal=cadence)
+    assert queue.tickets() == []
+    deferred_records = [json.loads(p.read_text()) for p in host.tasks.glob("*.json")]
+    assert len(deferred_records) == 1
+    assert deferred_records[0]["status"] == "failed"
+    assert deferred_records[0]["never_started_reason"] == "admission_capacity"
+    assert deferred_records[0]["admission_class"] == adm.ADMISSION_CLASS_DEFERRED
+    assert adm.is_admission_deferred(deferred_records[0]) is True
+
+    # Controls (AC-03): closed/used-up account (conserve, rate_limited), cap=0, disk, and release_hold
+    # MUST refuse immediately without queueing AND MUST NOT be tagged as deferred.
+    controls = [
+        ("ctrl-conserve", _capacity_refusal("subscription", reason=store.RefusalReason.SUBSCRIPTION_CAPACITY,
+                                            meter="codex:b", meter_defer="conserve")),
+        ("ctrl-ratelimited", _capacity_refusal("subscription", reason=store.RefusalReason.SUBSCRIPTION_CAPACITY,
+                                               meter="codex:b", meter_defer="rate_limited")),
+        ("ctrl-cap0", _capacity_refusal("subscription", reason=store.RefusalReason.SUBSCRIPTION_CAPACITY,
+                                        meter="codex:b", meter_defer="cadence", meter_effective_cap=0)),
+        ("ctrl-disk", _capacity_refusal("disk", reason=store.RefusalReason.DISK_PRESSURE, disk_refused=True)),
+        ("ctrl-hold", _capacity_refusal("release_hold", "subscription",
+                                        reason=store.RefusalReason.SUBSCRIPTION_CAPACITY,
+                                        meter="codex:b", meter_defer="cadence")),
+    ]
+    for task_id, refusal in controls:
+        with pytest.raises(host_admission.Refused):
+            _queue_submit(task_id, brief=task_id.encode(), refusal=refusal)
+    assert queue.tickets() == []
+    by_requested = {
+        rec.get("requested_task_id"): rec
+        for rec in (json.loads(p.read_text()) for p in host.tasks.glob("*.json"))
+    }
+    for task_id, _ in controls:
+        rec = by_requested[task_id]
+        assert rec["status"] == "failed"
+        assert "admission_class" not in rec
+        assert adm.is_admission_deferred(rec) is False
+
+
+def test_coordinator_turn_cannot_duplicate_an_already_prepared_job(tmp_path, monkeypatch):
+    """Defect class (#3325 / PR #3940 F4): scoping queued ticket keys by coordinator turn nonce disables
+    the start_already_prepared duplicate guard for orchestrator turns."""
+    from lu_machinery.dispatcher import ownership, prepared_work
+
+    _isolated_queue(tmp_path, monkeypatch)
+    turn_nonce = "d" * 32
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "turn-coord")
+    monkeypatch.setenv("LU_INBOX_WORKER", f"turn-coord-{turn_nonce}")
+
+    # Compute the unscoped prepared-work key exactly as prepared_work.py does.
+    from lu_machinery.dispatcher import cli, store
+
+    brief = b"prepared-brief-for-turn-guard"
+    args = cli.build_parser().parse_args([
+        "dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "workspace-write",
+        "--task-id", "prep-1", "--prompt", brief.decode(),
+    ])
+    unscoped_key = queue.job_key(args, "codex", "public", store.digest(brief), account=None)
+    monkeypatch.setattr(
+        prepared_work, "list_prepared",
+        lambda: [{"key": unscoped_key, "task_id": "prep-1", "current_task_id": "prep-1"}],
+    )
+
+    with pytest.raises(queue.Conflict, match="start_already_prepared"):
+        _queue_submit("turn-dup-prep", brief=brief)

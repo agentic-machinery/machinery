@@ -3964,6 +3964,93 @@ def classify_never_started_refusal(record: Mapping[str, Any]) -> tuple[bool, str
     return True, None
 
 
+ADMISSION_CLASS_KEY = "admission_class"
+ADMISSION_CLASS_DEFERRED = "deferred"
+ADMISSION_CLASSES = frozenset({ADMISSION_CLASS_DEFERRED})
+_TRANSIENT_HOST_LIMITS = frozenset({
+    "load",
+    "host_memory",
+    "memory_pressure",
+    "worker_memory_pool",
+    "write_workers",
+    "test_slots",
+    "queue_order",
+})
+_NON_DEFERRED_ADMISSION_LIMITS = frozenset({"disk", "release_pause", "release_hold", "host_reading"})
+_TRANSIENT_PEER_CODES = frozenset({
+    "does_not_fit",
+    "below_memory_floor",
+    "memory_pressure_high",
+    "load_above_aim",
+})
+
+
+def is_transient_admission_deferral(
+    *,
+    never_started_reason: object,
+    refusal_reason: object = None,
+    admission: Mapping[str, Any] | None = None,
+    detail: str | None = None,
+) -> bool:
+    """Whether an unqueued pre-launch admission stop is a transient deferral rather than a hard failure (#3325).
+
+    Transient deferrals clear on their own or as live work finishes (subscription cadence, per-meter cap > 0,
+    ahead-of-line pacing, allowance pacing, transient host capacity limits without hard/hold limits, transient
+    peer-full placement limits, or a busy admission lock). Hard refusals (closed/rate-limited account, cap of zero,
+    full disk, release pause or release hold, unreadable host state, quarantined peer, bad config) return False.
+    """
+    if str(never_started_reason or "") != "admission_capacity":
+        return False
+    reason_code = str(refusal_reason) if refusal_reason is not None else None
+    if reason_code in {
+        "disk_pressure",
+        "release_paused",
+        "admission_config",
+        "slot_reservation",
+        "turn_child_cap_unknown",
+        "turn_lease_unknown",
+    }:
+        return False
+    if reason_code == "admission_lock":
+        return True
+    if isinstance(admission, Mapping):
+        if admission.get("disk_refused") is True or admission.get("release_pause_refused") is True:
+            return False
+        raw_limits = admission.get("limits_hit")
+        limits = [item for item in raw_limits if isinstance(item, str)] if isinstance(raw_limits, list) else []
+        if _NON_DEFERRED_ADMISSION_LIMITS.intersection(limits):
+            return False
+        meter_defer = admission.get("meter_defer")
+        meter_paced = meter_defer == MeterDefer.AHEAD_OF_LINE.value or (
+            meter_defer in (MeterDefer.CAP.value, MeterDefer.CADENCE.value)
+            and admission.get("meter_effective_cap") != 0
+        )
+        effective_limits = [
+            "subscription_pace" if meter_paced and name == "subscription" else name for name in limits
+        ]
+        if effective_limits == ["subscription_pace"]:
+            return True
+        if _TRANSIENT_HOST_LIMITS.intersection(effective_limits):
+            return True
+        pacing = admission.get("pacing")
+        if isinstance(pacing, Mapping) and pacing.get("mode") == "enforce" and pacing.get("admit") is False:
+            return True
+        if limits:
+            return False
+    if isinstance(detail, str) and "placement_server_ineligible" in detail:
+        tail = detail.rpartition(": ")[2].strip()
+        return tail in _TRANSIENT_PEER_CODES
+    return False
+
+
+def is_admission_deferred(record: Mapping[str, Any]) -> bool:
+    """Whether ``record`` is a verified pre-launch admission deferral (never counted as a failed task)."""
+    if record.get(ADMISSION_CLASS_KEY) != ADMISSION_CLASS_DEFERRED:
+        return False
+    pre_launch, contradiction = classify_never_started_refusal(record)
+    return pre_launch and contradiction is None
+
+
 _KNOWN_TERMINAL_STATUSES = frozenset({
     "done",
     "failed",

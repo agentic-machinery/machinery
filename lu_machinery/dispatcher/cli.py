@@ -3026,7 +3026,6 @@ def main(
                 raise ValueError(reason)
             own_review = (placed or agy_broker) and (args.pr is not None or args.require_review_verdict)
             if turn_nonce:
-                vars(args).pop("no_queue", None)  # the host never queues a turn's relayed start: nothing to opt out of
                 return peer_relay.turn_dispatch(args, agy_broker)
             if own_review:
                 return _relay_review_dispatch(args, broker=agy_broker)
@@ -3045,9 +3044,9 @@ def main(
 
             # Before admission: every later reader of the AGY binding gets this process's absolute path.
             pin_accounts_override(os.environ)
-            # Any other in-process caller gets the refusal at once and retries by its own rules.
-            submission = (queue.submission(words, writer_run)
-                          if (refusal_out is None or writer_run is not None) and initialize_process else None)
+            # Executable and relayed in-process starts (turns, reviews, helpers) queue through the host queue;
+            # direct in-process callers without initialize_process get the refusal at once.
+            submission = queue.submission(words, writer_run) if initialize_process else None
             dispatch = functools.partial(_dispatch, detached=True) if detached else _dispatch
             if vars(args).pop("worklist_start", False):
                 # Exit codes alone cannot distinguish a refusal from losing the worker's reply.

@@ -334,6 +334,8 @@ def _field_ok(name: str, value: object) -> bool:
         return page_reference(value) is not None
     if name == "never_started_reason":
         return isinstance(value, str) and value in _start_refusals()
+    if name == "admission_class":
+        return isinstance(value, str) and value in ADMISSION_CLASSES
     if name in {"agent", "model", "effort", "mode", "repo"}:
         return isinstance(value, str) and bool(_LABEL_VALUE.match(value))
     if name == "canonical_model":
@@ -504,6 +506,7 @@ DISPATCH_START_TIMES = ("requested_at", "worktree_reserved_at", "provider_starte
 _SETTLEMENT_TIMES = tuple(dict.fromkeys((*STAGE_TIMES, *DISPATCH_START_TIMES)))
 CLAUDE_REQUEST_FIELDS = ("vendor_cost_usd", "claude_model_usage")
 REFUSAL_FIELDS = ("refusal_reason", "refusal_stage", "refusal_retryable")
+ADMISSION_CLASSES = frozenset({"deferred"})
 _CLAUDE_MODEL_FIELDS = {
     "canonical_model": "canonicalModel",
     "vendor_cost_usd": "costUSD",
@@ -554,7 +557,7 @@ def _claude_request_fields(record: Mapping[str, Any]) -> dict[str, Any]:
 # it opened, and ``pr_source`` (``dispatched``, ``merged_delivery`` or ``opened``) says which; ``requested_task_id`` the id an admission refusal's caller asked for; ``delegated_children`` the
 # live children an orchestrator turn handed on, and ``settle_cause`` the typed cause of the settlement (#1780).
 # ``invalid_fields`` stays last.
-_SETTLEMENT_OPTIONAL = ("never_started_reason", "agent", "model", "effort", "mode", "repo", "duration_s", "pr", "ticket",
+_SETTLEMENT_OPTIONAL = ("never_started_reason", "admission_class", "agent", "model", "effort", "mode", "repo", "duration_s", "pr", "ticket",
                         "page", "pinned_head", "trace_id", "span_id", *_SETTLEMENT_TIMES, "parent_task_id", "parent_run_nonce",
                         "delivery_prs", "delivery_merges", "opened_prs", "pr_source", "requested_task_id", "delegated_children",
                         "settle_cause", "timeout_code", "codex_exec_rejection_reasons", "review_author_span_id",
@@ -632,6 +635,10 @@ def validate_event(event: object) -> str | None:
         if (diagnostic is None or event.get("refusal_stage") != diagnostic.stage
                 or event.get("refusal_retryable") is not diagnostic.retryable):
             return "bad_refusal_diagnostic"
+    if event.get("admission_class") is not None and (
+        event.get("never_started_reason") is None or event.get("status") not in ("failed", "rate_limited")
+    ):
+        return "bad_admission_class"
     for name, value in event.items():
         if name in REFUSAL_FIELDS:
             continue  # validated as one consistent diagnostic above
@@ -755,6 +762,12 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
             event[name] = None
             continue
         value = record.get(name)
+        if name == "admission_class":
+            from lu_machinery.orchestration.dispatch_admission import is_admission_deferred  # lazy-ok
+
+            if is_admission_deferred(record):
+                event[name] = "deferred"
+            continue
         if name == "pr":
             value, event["pr_source"] = _settled_pr(record, repos)
         if name == "pr_source":

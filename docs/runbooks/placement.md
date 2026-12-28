@@ -535,12 +535,14 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
   interval, the cap on that subscription's live writers, or an account ahead of its even line (next section).
 - **What does not:** a full disk, a release pause, host state that cannot be read (`host_reading`), any other
   subscription limit or a release hold alone, and a writer cap of zero. If the subscription closes or is used up while a
-  start waits only for its turn, that start ends as refused. Dry runs, orchestrator turns and their relayed dispatches,
-  in-process calls and starts with `--expected-head` never wait; their callers retry by their own rules.
+  start waits only for its turn, that start ends as refused. Dry runs, orchestrator turns, direct in-process calls
+  (without process initialization) and starts with `--expected-head` never wait; their callers retry by their own rules.
+  Relayed coordinator turn dispatches and relayed helper dispatches wait in the host queue unless `--no-queue` is given.
 - **Same job twice:** the key is the brief's SHA-256 with every option that says what runs: agent, model, effort, mode,
   repository, PR, branch, pinned head, pinned account, server, owned paths, time limits and the rest. A second submission
-  joins the queued one and prints the same task id and nonce. Task id, initiator, the reasons for a pin, `--no-queue`
-  and `--force-admission` do not count.
+  joins the queued one and prints the same task id and nonce; a relayed writer or coordinator turn joins only a queued
+  start of that exact run/turn (while still checking unscoped prepared work). Task id, initiator, the reasons for a pin,
+  `--no-queue` and `--force-admission` do not count.
 - **Order:** owner-priority starts (`--priority owner --priority-reason "<reason>"`) first, then reviews, then the oldest,
   among starts that wait for the same capacity on the same server. Load, memory and a peer's room are shared by readers
   and writers; the write cap and test slots concern writers only. A new start that would pass an earlier one waits too

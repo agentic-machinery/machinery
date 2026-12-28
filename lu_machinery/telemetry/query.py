@@ -353,6 +353,8 @@ def _outcome(event: Mapping[str, Any]) -> str:
                 return "delegated"
             if not cause and not event.get("never_started_reason") and not event.get("timeout_code"):
                 return "unknown"
+        if event.get("admission_class") == "deferred" and event.get("never_started_reason"):
+            return "deferred"
         return "ok" if status == "done" else "failed"
     if kind == emit.REVIEW_EVENT:
         return _REVIEW_OUTCOMES.get(event["verdict"], "unrecorded")
@@ -422,7 +424,7 @@ def _unknown_reason(event: Mapping[str, Any]) -> str | None:
     return None
 
 
-_ENTRY_FIELDS = ("status", "never_started_reason", "agent", "model", "repo", "pr", "ticket", "page", "pinned_head", "reviewed_sha",
+_ENTRY_FIELDS = ("status", "never_started_reason", "admission_class", "agent", "model", "repo", "pr", "ticket", "page", "pinned_head", "reviewed_sha",
                  "review_round", "verdict", "pr_head_sha", "tested_sha", "run_id", "run_attempt", "ci_binding",
                  "conclusion", "failed_jobs", "attribution", "blamed_pr", "receipt_state", "trace_id", "span_id",
                  "delivery_prs", "opened_prs", "pr_source", "review_author_span_id",
@@ -1463,6 +1465,7 @@ def errors(read: _Read, *, since: str | None = None, hours: int | None = None,
     unknown_reasons = Counter(entry["unknown_reason"] for entry in entries if entry.get("unknown_reason"))
     reviews = Counter(entry["outcome"] for entry in entries if entry["stage"] == "review")
     delegated = sum(entry["outcome"] == "delegated" for entry in entries)
+    deferred = sum(entry["outcome"] == "deferred" for entry in entries)
     matched = failures
     if stage is not None:
         matched = [entry for entry in matched if entry["stage"] == stage]
@@ -1475,7 +1478,7 @@ def errors(read: _Read, *, since: str | None = None, hours: int | None = None,
               "unknown_by_stage": dict(sorted(unknown.items())),
               "unknown_by_reason": dict(sorted(unknown_reasons.items())),
               "review_outcomes": {key: reviews[key] for key in ("approved", "changes_requested", "unrecorded")},
-              "delegated": delegated, "failures": matched[::-1][:settings.max_items],
+              "delegated": delegated, "deferred": deferred, "failures": matched[::-1][:settings.max_items],
               "failures_total": len(matched),
               "filter": {"stage": stage, "failure_code": failure_code},
               "events_by_host": event_counts_by_host(events),

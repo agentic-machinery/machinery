@@ -6244,3 +6244,54 @@ def test_a_published_hold_is_announced_before_pacing_can_wait(tmp_path, probe, m
         on_published=lambda hold: seen.append(host_admission.store.read("announced", hold["run_nonce"])["status"]),
     ):
         assert seen == ["spawning", "pacing"]
+
+
+def test_is_transient_admission_deferral_separates_deferrals_from_hard_refusals():
+    """Defect class (#3325 AC-03/AC-05): transient deferrals record as failed or hard controls record as deferred."""
+    # Transient deferrals -> True
+    for kwargs in (
+        {"never_started_reason": "admission_capacity", "refusal_reason": "subscription_capacity",
+         "admission": {"limits_hit": ["subscription"], "meter_defer": "cadence", "meter_effective_cap": 8}},
+        {"never_started_reason": "admission_capacity", "refusal_reason": "subscription_capacity",
+         "admission": {"limits_hit": ["subscription"], "meter_defer": "cap", "meter_effective_cap": 2}},
+        {"never_started_reason": "admission_capacity", "refusal_reason": "subscription_capacity",
+         "admission": {"limits_hit": ["subscription"], "meter_defer": "ahead_of_line", "meter_effective_cap": 0}},
+        {"never_started_reason": "admission_capacity", "refusal_reason": "host_capacity",
+         "admission": {"limits_hit": ["load"]}},
+        {"never_started_reason": "admission_capacity", "refusal_reason": "subscription_capacity",
+         "admission": {"limits_hit": [], "pacing": {"mode": "enforce", "admit": False}}},
+        {"never_started_reason": "admission_capacity", "refusal_reason": "admission_lock"},
+        {"never_started_reason": "admission_capacity", "detail": "placement_server_ineligible: peer: load_above_aim"},
+    ):
+        assert adm.is_transient_admission_deferral(**kwargs) is True, kwargs
+
+    # Hard refusals / AC-03 controls -> False
+    for kwargs in (
+        {"never_started_reason": "admission_capacity", "refusal_reason": "subscription_capacity",
+         "admission": {"limits_hit": ["subscription"], "meter_defer": "conserve", "meter_effective_cap": 8}},
+        {"never_started_reason": "admission_capacity", "refusal_reason": "subscription_capacity",
+         "admission": {"limits_hit": ["subscription"], "meter_defer": "rate_limited", "meter_effective_cap": 8}},
+        {"never_started_reason": "admission_capacity", "refusal_reason": "subscription_capacity",
+         "admission": {"limits_hit": ["subscription"], "meter_defer": "cadence", "meter_effective_cap": 0}},
+        {"never_started_reason": "admission_capacity", "refusal_reason": "disk_pressure",
+         "admission": {"limits_hit": ["disk", "load"], "disk_refused": True}},
+        {"never_started_reason": "admission_capacity", "refusal_reason": "host_capacity",
+         "admission": {"limits_hit": ["release_hold", "subscription"], "meter_defer": "cadence", "meter_effective_cap": 8}},
+        {"never_started_reason": "admission_capacity", "refusal_reason": "release_paused",
+         "admission": {"limits_hit": ["release_pause", "load"], "release_pause_refused": True}},
+        {"never_started_reason": "admission_capacity", "refusal_reason": "host_capacity",
+         "admission": {"limits_hit": ["host_reading"]}},
+        {"never_started_reason": "admission_capacity", "detail": "placement_server_ineligible: peer: quarantined"},
+        {"never_started_reason": "route_eligibility", "admission": {"limits_hit": ["load"]}},
+    ):
+        assert adm.is_transient_admission_deferral(**kwargs) is False, kwargs
+
+    # Deferred records keep status='failed' so classify_never_started_refusal never contradicts them.
+    deferred_rec = {
+        "task_id": "d1", "status": "failed", "pid": None,
+        "never_started_reason": "admission_capacity", "admission_class": "deferred",
+    }
+    assert adm.classify_never_started_refusal(deferred_rec) == (True, None)
+    assert adm.is_admission_deferred(deferred_rec) is True
+    assert adm.is_admission_deferred({**deferred_rec, "pid": 999}) is False
+    assert adm.is_admission_deferred({**deferred_rec, "status": "deferred"}) is False

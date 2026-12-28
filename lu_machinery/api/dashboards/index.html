@@ -318,7 +318,12 @@ function renderBriefRunning(section, reading = null, now = Date.now()) {
 }
 
 function endedRow(item) {
-  const state = {failed: {cls: "bad", label: "Failed"}, stopped: {cls: "", label: "Stopped"}, finished: {cls: "ok", label: "Finished"}}[item.result];
+  const state = {
+    failed: {cls: "bad", label: "Failed"},
+    stopped: {cls: "", label: "Stopped"},
+    finished: {cls: "ok", label: "Finished"},
+    deferred: {cls: "", label: "Deferred"},
+  }[item.result] || {cls: "", label: String(item.result || "Ended")};
   const facts = [known(item.project, "project"), known(item.observed_model || item.model, "model"), known(workAccount(item), "account")];
   return `<li class="run-row" data-depth="0"><span class="run-state ${state.cls}">${escapeHtml(state.label)}</span>`
     + `<span class="run-title">${item.code ? `<strong>${escapeHtml(item.code.replaceAll("_", " "))}</strong>: ` : ""}${workName(item)}</span>`
@@ -373,8 +378,10 @@ function renderBriefEnded(section, reading = null, now = Date.now()) {
     return (first.length ? `<ul class="run-list">${first.map(endedRow).join("")}</ul>` : "")
       + (rest.length ? `<details class="brief-subfold" data-subfold-key="${key}"${subfoldOpenAttr(key)}><summary>${rest.length} more</summary><ul class="run-list">${rest.map(endedRow).join("")}</ul></details>` : "");
   };
+  const deferred = typeof section.deferred === "number" ? section.deferred : section.items.filter(item => item.result === "deferred").length;
+  const deferredCount = deferred ? ` · ${short ? "at least " : ""}<strong>${deferred}</strong> deferred` : "";
   const count = `<p class="run-count">Past ${escapeHtml(section.window_hours)} hours: ${short ? "at least " : ""}<strong>${section.total}</strong> finished or stopped · `
-    + `${short ? "at least " : ""}<strong class="${section.failed ? "bad" : ""}">${section.failed}</strong> failed</p>`;
+    + `${short ? "at least " : ""}<strong class="${section.failed ? "bad" : ""}">${section.failed}</strong> failed${deferredCount}</p>`;
   const elsewhere = section.other_servers.length ? `<p class="brief-meta">Without the tasks that ${escapeHtml(section.other_servers.join(" and "))} started itself.</p>` : "";
   return stale + partial + count + list(section.items.filter(item => item.result === "failed"), "ended-failures") + list(section.items.filter(item => item.result !== "failed"), "ended-items")
     + elsewhere + sectionMetaFooter(section, st);

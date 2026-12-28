@@ -1093,3 +1093,42 @@ def test_running_work_keeps_tasks_that_name_each_other_as_starter() -> None:
     row = {"started_at": "2026-12-25T00:00:00Z"}
     ordered = workers_collect._below_their_starter({"a": {**row, "task_id": "a", "parent": "b"}, "b": {**row, "task_id": "b", "parent": "a"}})
     assert sorted(item["task_id"] for item in ordered) == ["a", "b"]
+
+
+@pytest.mark.parametrize("collector", [False, True])
+def test_ended_work_separates_deferred_starts_from_failed_tasks_with_and_without_collector(
+    work_store, collector: bool,
+) -> None:
+    """Defect class (#3325 AC-05): ended_work counts a deferred start as failed or loses its class under CollectorTaskBatch."""
+    from lu_machinery.api import snapshot_collector
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+
+    now = datetime.now(UTC)
+    work_store.add(
+        "deferred-cadence",
+        1,
+        status="failed",
+        pid=None,
+        finished_at=(now - timedelta(hours=1)).isoformat(),
+        never_started_reason="admission_capacity",
+        admission_class="deferred",
+        refusal_reason="subscription_capacity",
+    )
+    work_store.add(
+        "hard-disk-refusal",
+        2,
+        status="failed",
+        pid=None,
+        finished_at=(now - timedelta(hours=2)).isoformat(),
+        never_started_reason="admission_capacity",
+        refusal_reason="disk_pressure",
+    )
+
+    batch = CollectorTaskBatch(CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task))
+    with batch.use() if collector else contextlib.nullcontext():
+        work = workers_collect.ended_work(work_store.ctx)
+
+    assert (work["readable"], work["complete"], work["total"], work["failed"], work["deferred"]) == (True, True, 0, 1, 1)
+    by_id = {row["task_id"]: row for row in work["items"]}
+    assert (by_id["deferred-cadence"]["result"], by_id["deferred-cadence"]["code"]) == ("deferred", "subscription_capacity")
+    assert (by_id["hard-disk-refusal"]["result"], by_id["hard-disk-refusal"]["code"]) == ("failed", "disk_pressure")

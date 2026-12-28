@@ -122,7 +122,7 @@ _HANDOFF_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:#/-]{0,255}")
 _COORDINATOR_DISPATCH_FIELDS = frozenset({
     "idempotency_key", "agent", "model", "mode", "job_kind", "task_id", "effort", "repo", "base", "branch",
     "pinned_head", "expected_head", "pr", "owned_path", "research_owned_path", "sparse_include",
-    "full_checkout", "refuse_on_overlap", "dry_run",
+    "full_checkout", "refuse_on_overlap", "dry_run", "no_queue",
     "hard_timeout", "silence_timeout", "initial_response_timeout",
     *_ACCOUNT_FLAGS, "account_reason", "pace_override", "provider", "data_class", "max_budget_usd", "max_tokens",
     "research_role", "research_task_family", "research_track", "language_lane",
@@ -335,7 +335,7 @@ def _validate_coordinator_fields(request: Mapping[str, Any]) -> None:
                 _token(request[key], _COMMIT_SHA)
         if "pr" in request and (type(request["pr"]) is not int or not 0 < request["pr"] < 2**31):
             raise Refused("relay_request_invalid")
-        for key in ("full_checkout", "refuse_on_overlap", "dry_run", "require_review_verdict"):
+        for key in ("full_checkout", "refuse_on_overlap", "dry_run", "require_review_verdict", "no_queue"):
             if key in request and type(request[key]) is not bool:
                 raise Refused("relay_request_invalid")
         if "hard_timeout" in request:
@@ -919,9 +919,11 @@ _REFUSAL_LEAD = re.compile(r"(?:[a-z_]+: )?(?:dispatcher: )?([a-z]+_[a-z0-9_]+):
 
 
 def _owns_helper_ticket(parent: Mapping[str, Any], ticket: Mapping[str, Any]) -> bool:
+    parent_server = (parent.get("placement") or {}).get("server")
+    same_server = ticket.get("server") == parent_server if parent_server and parent_server != "main" else True
     return (ticket.get("review") is False and ticket.get("mode") == "read-only"
             and ticket.get("submitter") == parent["task_id"] and ticket.get("writer_run") == parent["run_nonce"]
-            and bool(ticket.get("server")) and ticket["server"] == (parent.get("placement") or {}).get("server")
+            and same_server
             and ticket.get("repo") == parent.get("repo"))
 
 
@@ -1404,7 +1406,8 @@ def _print_started(args: argparse.Namespace, code: int, output: str) -> int:
         return code
     reply = json_depth.loads(output, max_depth=8)
     if (not isinstance(reply, dict) or not isinstance(task_id := reply.get("task_id"), str)
-            or not _TASK.fullmatch(task_id) or (args.task_id and task_id != args.task_id)
+            or not _TASK.fullmatch(task_id)
+            or (args.task_id and task_id != args.task_id and not reply.get("joined"))
             or not isinstance(nonce := reply.get("run_nonce"), str) or not _NONCE.fullmatch(nonce)):
         raise ValueError("relay_turn_dispatch_invalid_reply")
     print(task_id, nonce, sep="\n")
@@ -1421,12 +1424,12 @@ def helper_dispatch(args: argparse.Namespace, defaults: Mapping[str, Any], broke
     if (args.prompt is None) == (args.prompt_file is None):
         raise ValueError("provide exactly one of --prompt or --prompt-file")
     given = {key: value for key, value in vars(args).items()
-             if key not in {"command", "prompt", "prompt_file", "no_queue"}  # the local AGY broker never queues
+             if key not in {"command", "prompt", "prompt_file", "no_queue"}
              and (key in {"agent", "model", "mode"} or value != defaults.get(key))
              and not (key == "worktree" and value == "")}
+    if getattr(args, "no_queue", False):
+        given["no_queue"] = True
     if broker is None:
-        if getattr(args, "no_queue", False):
-            given["no_queue"] = True
         code, output = review_call("helper-dispatch", {"fields": given}, _caller_brief(args))
         return _print_started(args, code, output)
     result = write_boundary.broker_call("helper-dispatch", {"fields": given, "body": _caller_brief(args)}, path=broker)
@@ -1651,9 +1654,21 @@ def _coordinator_child(
         child = None
     if (not isinstance(child, dict) or child.get("schema_version") != 2
             or child.get("task_id") != child_task
-            or child.get("parent_task_id") != parent["task_id"]
-            or child.get("parent_run_nonce") != parent["run_nonce"]
             or (child_nonce is not None and child.get("run_nonce") != child_nonce)):
+        raise Refused("relay_child_not_owned")
+    owned_direct = (
+        child.get("parent_task_id") == parent["task_id"]
+        and child.get("parent_run_nonce") == parent["run_nonce"]
+    )
+    aq = child.get("admission_queue") if isinstance(child.get("admission_queue"), dict) else None
+    owned_unstarted = (
+        allow_history
+        and aq is not None
+        and child.get("pid") is None
+        and aq.get("submitter") == parent["task_id"]
+        and aq.get("turn") == parent["run_nonce"]
+    )
+    if not (owned_direct or owned_unstarted):
         raise Refused("relay_child_not_owned")
     return child
 
@@ -1754,7 +1769,7 @@ def _coordinator_dispatch_argv(request: Mapping[str, Any], body: str, *, child_t
     ):
         for item in request.get(key, ()):
             argv.append(f"--{key.replace('_', '-')}={item}")
-    for key in ("full_checkout", "refuse_on_overlap", "require_review_verdict", "dry_run"):
+    for key in ("full_checkout", "refuse_on_overlap", "require_review_verdict", "dry_run", "no_queue"):
         if request.get(key):
             argv.append(f"--{key.replace('_', '-')}")
     return argv
@@ -1795,15 +1810,27 @@ def _coordinator_turn_dispatch(server: str | None, request: Mapping[str, Any], b
         return _placed_coordinator_record(task, nonce, server)[0]
 
     def _cap_and_count() -> tuple[int, int]:
+        from lu_machinery.dispatcher import queue
+
         try:
             limits = dispatch_admission.load_thresholds()
             cap = limits.max_review_children_per_turn if is_review else limits.max_children_per_turn
             if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0:
                 raise ValueError("invalid turn child cap")
             live = dispatch_admission.count_turn_children(store.tasks_dir(), task, nonce, review=is_review)
+            queued = sum(
+                1
+                for ticket in queue.tickets()
+                if ticket.get("submitter") == task
+                and ticket.get("turn") == nonce
+                and bool(ticket.get("review")) is is_review
+                and not ticket.get("cancelling")
+                and queue._own_record(ticket) is None
+                and queue._alive(ticket)
+            )
         except (AttributeError, OSError, ValueError):
             raise Refused("turn_child_cap_unknown") from None
-        return cap, live
+        return cap, live + queued
 
     return _start_relayed_child(
         task, nonce, key, fingerprint, request.get("task_id"),
@@ -1918,12 +1945,33 @@ def _start_relayed_child(
         )
         raise Refused(reason, **details)
     lines = [line.strip() for line in out.getvalue().splitlines() if line.strip()]
-    if len(lines) < 2 or lines[0] != child_task_id or not _NONCE.fullmatch(lines[1]):
+    if len(lines) < 2 or not _NONCE.fullmatch(lines[1]):
         recovered = store.abort_relayed_dispatch(task, nonce, key, child_task_id)
         if recovered is not None:
             return _emit_json_bounded({**recovered, "replayed": False})
         raise Refused("relay_turn_dispatch_invalid_reply")
-    child_nonce = lines[1]
+    actual_task_id, child_nonce = lines[0], lines[1]
+    if actual_task_id != child_task_id:
+        from lu_machinery.dispatcher import queue
+
+        joined_ticket = queue.waiting(actual_task_id, child_nonce)
+        owned_join = (
+            joined_ticket is not None
+            and joined_ticket.get("submitter") == task
+            and (joined_ticket.get("writer_run") == nonce if writer_run else joined_ticket.get("turn") == nonce)
+        )
+        recovered = store.abort_relayed_dispatch(task, nonce, key, child_task_id)
+        if owned_join:
+            return _emit_json_bounded({
+                "task_id": actual_task_id,
+                "run_nonce": child_nonce,
+                "idempotency_key": key,
+                "replayed": True,
+                "joined": True,
+            })
+        if recovered is not None:
+            return _emit_json_bounded({**recovered, "replayed": False})
+        raise Refused("relay_turn_dispatch_invalid_reply")
     committed = store.commit_relayed_dispatch(task, nonce, key, child_task_id, child_nonce)
     return _emit_json_bounded({**committed, "replayed": False})
 
@@ -1985,12 +2033,11 @@ def _helper_cap_and_count(parent: Mapping[str, Any]) -> tuple[int, int]:
     except (OSError, ValueError):
         raise Refused("relay_helper_count_unknown") from None
     runs = {(child["task_id"], child.get("run_nonce")) for child in children}
-    if parent.get("placement"):
-        from lu_machinery.dispatcher import queue
+    from lu_machinery.dispatcher import queue
 
-        # A queued start uses a slot before it has a record. During admission the two can overlap.
-        runs.update((ticket["task_id"], ticket["run_nonce"]) for ticket in queue.tickets()
-                    if ticket.get("writer_run") == nonce and ticket.get("submitter") == task and not ticket.get("review"))
+    # A queued start uses a slot before it has a record. During admission the two can overlap.
+    runs.update((ticket["task_id"], ticket["run_nonce"]) for ticket in queue.tickets()
+                if ticket.get("writer_run") == nonce and ticket.get("submitter") == task and not ticket.get("review"))
     return caps.pop(), len(runs)
 
 
@@ -2027,7 +2074,7 @@ def _helper_dispatch(task: str, nonce: str, fields: object, body: str, *, server
     from lu_machinery.orchestration.fleet_repos import same_repository
 
     no_queue = False
-    if server and isinstance(fields, dict) and "no_queue" in fields:
+    if isinstance(fields, dict) and "no_queue" in fields:
         fields = fields.copy()
         no_queue = fields.pop("no_queue")
         if type(no_queue) is not bool:
@@ -2059,7 +2106,7 @@ def _helper_dispatch(task: str, nonce: str, fields: object, body: str, *, server
         return _start_relayed_child(
             # Without a task ID the request itself is the key: sent again, it answers with the child it started.
             task, nonce, request.get("task_id") or f"helper-{fingerprint}", fingerprint, request.get("task_id"),
-            owner=lambda: _helper_parent(task, nonce, server), writer_run=nonce if server else None,
+            owner=lambda: _helper_parent(task, nonce, server), writer_run=nonce,
             cap_and_count=_helper_cap_and_count, argv_for=argv_for,
             dry_run=bool(request.get("dry_run")), is_review=False,
             cap_code="relay_helper_cap_reached", refused_code="relay_helper_dispatch_refused",
@@ -2109,13 +2156,57 @@ def _helper_control(server: str, request: Mapping[str, Any]) -> int:
                                if key in child})
 
 
-def _coordinator_turn_wait(record: Mapping[str, Any], request: Mapping[str, Any]) -> int:
-    from lu_machinery.dispatcher import store, worker
+def _coordinator_queued_child(
+    child_task: str, child_nonce: str | None, parent: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """An owned queued child of this exact coordinator turn, or None once answered or foreign."""
+    from lu_machinery.dispatcher import queue
 
-    child = _coordinator_child(request["child_task"], request.get("child_nonce"), record, allow_history=True)
-    exact_nonce = request.get("child_nonce") or child.get("run_nonce")
+    try:
+        ticket = queue.waiting(child_task, child_nonce)
+    except (OSError, ValueError):
+        return None
+    if (ticket is None
+            or ticket.get("task_id") != child_task
+            or ticket.get("submitter") != parent["task_id"]
+            or ticket.get("turn") != parent["run_nonce"]
+            or (child_nonce is not None and ticket.get("run_nonce") != child_nonce)):
+        return None
+    return ticket
+
+
+def _queued_child_summary(shown: Mapping[str, Any]) -> dict[str, Any]:
+    fields = ("task_id", "run_nonce", "status", "agent", "model", "mode", "repo", "position", "cancelling", "priority")
+    summary: dict[str, Any] = {key: shown[key] for key in fields if key in shown}
+    summary["limits"] = [
+        code for code in shown.get("limits") or ()
+        if isinstance(code, str) and _SAFE_DEFER_CODE.fullmatch(code)
+    ]
+    return summary
+
+
+def _coordinator_turn_wait(record: Mapping[str, Any], request: Mapping[str, Any]) -> int:
+    from lu_machinery.dispatcher import queue, store, worker
+
     timeout = float(request.get("timeout", 0))
     reply = bool(request.get("reply", False))
+    if (ticket := _coordinator_queued_child(request["child_task"], request.get("child_nonce"), record)) is not None:
+        if timeout == 0.0:
+            return _emit_json_bounded(_queued_child_summary(queue.view(ticket)), code=124)
+        poll_interval = min(1.0, timeout)
+        with _coordinator_env(record):
+            observed, code = worker.wait(
+                ticket["task_id"],
+                ticket["run_nonce"],
+                timeout=timeout,
+                poll_interval=poll_interval,
+                reply=reply,
+            )
+        if observed.get("status") == "queued":
+            return _emit_json_bounded(_queued_child_summary(observed), code=124)
+        return _emit_json_bounded(_child_summary(observed), code=code)
+    child = _coordinator_child(request["child_task"], request.get("child_nonce"), record, allow_history=True)
+    exact_nonce = request.get("child_nonce") or child.get("run_nonce")
     if timeout == 0.0:
         # worker.wait treats timeout=0 as unlimited; a 0s relayed wait is an immediate single probe.
         observed = worker._observe(child)
@@ -2139,16 +2230,30 @@ def _coordinator_turn_wait(record: Mapping[str, Any], request: Mapping[str, Any]
 
 
 def _coordinator_turn_status(record: Mapping[str, Any], request: Mapping[str, Any]) -> int:
-    from lu_machinery.dispatcher import worker
+    from lu_machinery.dispatcher import queue, worker
 
+    if (ticket := _coordinator_queued_child(request["child_task"], request.get("child_nonce"), record)) is not None:
+        return _emit_json_bounded(_queued_child_summary(queue.view(ticket)))
     child = _coordinator_child(request["child_task"], request.get("child_nonce"), record, allow_history=True)
     observed = worker._observe(child)
     return _emit_json_bounded(_child_summary(observed))
 
 
 def _coordinator_turn_cancel(server: str | None, record: Mapping[str, Any], request: Mapping[str, Any]) -> int:
-    from lu_machinery.dispatcher import store, worker
+    from lu_machinery.dispatcher import queue, store, worker
 
+    if (ticket := _coordinator_queued_child(request["child_task"], request.get("child_nonce"), record)) is not None:
+        with store.task_state_lock(store.record_path(record["task_id"])):
+            if server is None:
+                _local_agy_turn(record["task_id"], record["run_nonce"])
+            else:
+                _placed_coordinator_record(record["task_id"], record["run_nonce"], server)
+        cancelled = queue.cancel(ticket["task_id"], ticket["run_nonce"]) or worker.cancel(
+            ticket["task_id"], ticket["run_nonce"],
+        )
+        if cancelled.get("status") == "queued":
+            return _emit_json_bounded(_queued_child_summary(cancelled))
+        return _emit_json_bounded(_child_summary(cancelled))
     child = _coordinator_child(request["child_task"], request.get("child_nonce"), record, allow_history=False)
     child_nonce = child.get("run_nonce")
     if not isinstance(child_nonce, str) or not child_nonce:

@@ -963,6 +963,19 @@ def record_admission_refusal(
         record["admission"] = admission
     elif hold is not None and isinstance(hold.get("admission"), dict):
         record["admission"] = hold["admission"]
+    from lu_machinery.orchestration.dispatch_admission import (
+        ADMISSION_CLASS_DEFERRED,
+        ADMISSION_CLASS_KEY,
+        is_transient_admission_deferral,
+    )
+
+    if is_transient_admission_deferral(
+        never_started_reason=reason,
+        refusal_reason=refusal_reason if refusal_reason is not None and refusal_reason.bucket == reason else None,
+        admission=record.get("admission"),
+        detail=detail,
+    ):
+        record[ADMISSION_CLASS_KEY] = ADMISSION_CLASS_DEFERRED
     if observation is not None:
         observe_job(record, observation, refused=metadata)
     if hold is not None:
@@ -1817,6 +1830,17 @@ def _matching_child_run_nonce(child_task_id: str, parent_task_id: str, parent_ru
             and _RELAY_DISPATCH_NONCE.fullmatch(child["run_nonce"])
             and _is_launched_child_record(child)):
         return str(child["run_nonce"])
+    from lu_machinery.dispatcher import queue
+
+    with suppress(OSError, ValueError):
+        ticket = queue.waiting(child_task_id)
+        if (isinstance(ticket, dict)
+                and ticket.get("task_id") == child_task_id
+                and ticket.get("submitter") == parent_task_id
+                and (ticket.get("turn") == parent_run_nonce or ticket.get("writer_run") == parent_run_nonce)
+                and isinstance(ticket.get("run_nonce"), str)
+                and _RELAY_DISPATCH_NONCE.fullmatch(ticket["run_nonce"])):
+            return str(ticket["run_nonce"])
     return None
 
 

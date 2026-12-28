@@ -767,3 +767,31 @@ def test_ci_and_merge_events_name_the_page_of_the_tasks_that_wrote_the_head() ->
                    [writer, {**writer, "page": "hist/kyiv"}]):
         assert pages(*owners) == {None}
 
+
+def test_settlement_event_emits_admission_class_deferred_and_validates_contract() -> None:
+    """Defect class (#3325 AC-05): telemetry.emit drops admission_class='deferred' or accepts it on a launched task."""
+    deferred = {
+        **_record("def-1"),
+        "status": "failed",
+        "pid": None,
+        "never_started_reason": "admission_capacity",
+        "admission_class": "deferred",
+        "refusal_reason": "subscription_capacity",
+    }
+    ev = emit_mod.settlement_event(deferred, now=NOW, repos=REPOS)
+    assert ev.get("admission_class") == "deferred"
+    assert emit_mod.validate_event(ev) is None
+
+    # A real refusal without admission_class omits the key so older schemas stay unchanged.
+    real_refusal = {**_record("ref-1"), "status": "failed", "pid": None, "never_started_reason": "admission_capacity"}
+    ev_ref = emit_mod.settlement_event(real_refusal, now=NOW, repos=REPOS)
+    assert "admission_class" not in ev_ref
+    assert emit_mod.validate_event(ev_ref) is None
+
+    # A launched task carrying admission_class='deferred' is not emitted as deferred, and raw events with bad combos fail validation.
+    launched = {**deferred, "pid": 4242}
+    assert "admission_class" not in emit_mod.settlement_event(launched, now=NOW, repos=REPOS)
+    done_ev = emit_mod.settlement_event(_record("done-1"), now=NOW, repos=REPOS)
+    assert emit_mod.validate_event({**done_ev, "admission_class": "deferred"}) == "bad_admission_class"
+    assert emit_mod.validate_event({**ev, "admission_class": "other"}) == "bad_admission_class"
+

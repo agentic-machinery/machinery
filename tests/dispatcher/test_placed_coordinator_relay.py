@@ -304,7 +304,7 @@ def test_coordinator_turn_dispatch_configures_host_context_in_bare_ssh_env(
     }))
     observed_product: list[str | None] = []
 
-    def fake_dispatch(args):
+    def fake_dispatch(args, _submission=None):
         observed_product.append(os.environ.get(PRODUCT_ROOT_ENV))
         if not os.environ.get(PRODUCT_ROOT_ENV):
             raise ValueError("no product is configured: LU_PRODUCT_ROOT missing")
@@ -423,7 +423,7 @@ def test_placed_coordinator_full_review_loop_resolves_checks_budget_records_and_
     reply_bytes = b"VERDICT: APPROVE\n"
     reply_sha = hashlib.sha256(reply_bytes).hexdigest()
 
-    def fake_dispatch(args):
+    def fake_dispatch(args, _submission=None):
         (placed_coordinator_env.tasks / f"{review_task}.json").write_text(json.dumps({
             "schema_version": 2,
             "task_id": review_task,
