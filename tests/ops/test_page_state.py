@@ -175,3 +175,99 @@ def test_added_gloss_requires_new_words_absent_from_both_original_texts():
                    {"added_before": None}, {"status": "declined"}):
         with pytest.raises(page_state.Invalid):
             finding(**({"added": "new gloss", "added_before": [0, 0]} | change))
+
+
+def _v2_fp(page: str, lines: list[str]) -> str:
+    import base64
+    import hashlib
+
+    payload = json.dumps({"page": page, "lines": lines}, ensure_ascii=False, separators=(",", ":")).encode()
+    return "sha256-v2-b64:" + base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).decode("ascii").rstrip("=")
+
+
+def test_reading_change_recognises_clean_unchanged_reading_and_refuses_tampered_or_mismatched_answers():
+    """Defect class: a clean reading on an unchanged digest is missed across digest forms, or a changed letter/stress, another page's answer, tampered response hash, or unrepaired finding still qualifies as unchanged."""
+    import base64
+    import hashlib
+
+    page = "a1/lesson-05"
+    clean_lines = ["Урок 5", "ма́ма", "вода́"]
+    fp_clean = _v2_fp(page, clean_lines)
+    fp_changed_letter = _v2_fp(page, ["Урок 5", "ма́мо", "вода́"])
+    fp_changed_stress = _v2_fp(page, ["Урок 5", "ма́ма", "во́да"])
+    fp_other_page = _v2_fp("a1/lesson-04", clean_lines)
+
+    def rec(response: str, **extra):
+        data = {
+            "page": page,
+            "fingerprint": fp_clean,
+            "must": [],
+            "must_count": 0,
+            "response": response,
+            "response_sha256": hashlib.sha256(response.encode()).hexdigest(),
+        }
+        data.update(extra)
+        return data
+
+    clean_reply = json.dumps({"fingerprint": fp_clean, "must": []})
+    assert page_state.reading_change(rec(clean_reply), max_depth=16) == "unchanged"
+
+    # Legacy 64-char hex and sha256-b64 represent the same v1 digest; v1 and v2 stay distinct.
+    hex_fp = "a" * 64
+    b64_fp = "sha256-b64:" + base64.urlsafe_b64encode(bytes.fromhex(hex_fp)).decode("ascii").rstrip("=")
+    hex_reply = json.dumps({"fingerprint": b64_fp, "must": []})
+    assert page_state.reading_change(rec(hex_reply, fingerprint=hex_fp), max_depth=16) == "unchanged"
+    v2_same_bytes = "sha256-v2-b64:" + b64_fp.removeprefix("sha256-b64:")
+    assert page_state.reading_change(rec(hex_reply, fingerprint=v2_same_bytes), max_depth=16) is None
+
+    # Repaired text (before_fingerprint -> fingerprint) returns "repaired", never "unchanged".
+    repaired_resp = f"{json.dumps({'fingerprint': fp_changed_letter, 'must': [{'place': '1', 'issue': 'typo', 'quote': 'ма́мо'}]})}\n{clean_reply}"
+    assert page_state.reading_change(rec(repaired_resp, before_fingerprint=fp_changed_letter), max_depth=16) == "repaired"
+
+    # Planted faults must never qualify as "unchanged".
+    bad_cases = [
+        rec(clean_reply, fingerprint=fp_changed_letter),  # changed letter after reading
+        rec(clean_reply, fingerprint=fp_changed_stress),  # changed stress after reading
+        rec(json.dumps({"page": "a1/lesson-04", "fingerprint": fp_clean, "must": []})),  # other page in reply
+        rec(json.dumps({"fingerprint": fp_other_page, "must": []})),  # other page's digest
+        rec(clean_reply, must=[{"place": "1", "issue": "open", "status": "open"}]),  # finding not repaired
+        rec(json.dumps({"fingerprint": fp_clean, "must": [{"place": "1", "issue": "open", "quote": "вода́"}]})),  # reply MUST
+        rec(clean_reply, must_count=1),  # non-zero must_count
+        rec(clean_reply, response_sha256="0" * 64),  # tampered response digest
+        rec(json.dumps({"fingerprint": "not-a-digest", "must": []}), fingerprint="not-a-digest"),  # malformed digest
+    ]
+    for bad in bad_cases:
+        assert page_state.reading_change(bad, max_depth=16) is None, bad
+
+
+def test_predecessors_allows_ukrainian_check_before_clean_reading_and_keeps_final_read_after_all():
+    """Defect class: a clean unchanged A1 reading still requires ukrainian_check after teacher_read or lets final_read precede teacher_read, or a repaired/unproved reading drops ukrainian_check's teacher_read prerequisite."""
+    steps = {
+        "write": {"id": "write", "needs": ["plan"]},
+        "edit": {"id": "edit", "needs": ["write"]},
+        "auto_checks": {"id": "auto_checks", "needs": ["edit"]},
+        "sound": {"id": "sound", "needs": ["auto_checks"], "redo": {
+            "invalidates": ["teacher_read", "ukrainian_check", "teacher_repairs", "teacher_reread", "final_read"],
+        }},
+        "teacher_read": {"id": "teacher_read", "needs": ["sound"]},
+        "ukrainian_check": {"id": "ukrainian_check", "needs": ["teacher_read"]},
+        "teacher_repairs": {"id": "teacher_repairs", "needs": ["ukrainian_check"]},
+        "teacher_reread": {"id": "teacher_reread", "needs": ["teacher_repairs"]},
+        "final_read": {"id": "final_read", "needs": ["teacher_reread"]},
+    }
+    uk_unchanged = page_state.predecessors("ukrainian_check", ["teacher_read"], "unchanged", steps, a1=True)
+    assert "teacher_read" not in uk_unchanged
+    assert "write" in uk_unchanged
+
+    reread_unchanged = page_state.predecessors("teacher_reread", ["teacher_repairs"], "unchanged", steps, a1=True)
+    assert "teacher_repairs" not in reread_unchanged
+    assert {"teacher_read", "edit"} <= reread_unchanged
+
+    final_unchanged = page_state.predecessors("final_read", ["teacher_reread"], "unchanged", steps, a1=True)
+    assert {"teacher_read", "teacher_repairs", "teacher_reread", "ukrainian_check", "sound"} <= final_unchanged
+
+    for other_change in ("repaired", None):
+        uk_other = page_state.predecessors("ukrainian_check", ["teacher_read"], other_change, steps, a1=True)
+        assert "teacher_read" in uk_other
+        reread_other = page_state.predecessors("teacher_reread", ["teacher_repairs"], other_change, steps, a1=True)
+        assert "teacher_repairs" in reread_other

@@ -12,7 +12,6 @@ explanation), ``outdated``, ``unknown``, ``next``, or ``not yet`` — never gues
 
 from __future__ import annotations
 
-import base64
 import csv
 import hashlib
 import io
@@ -1849,15 +1848,7 @@ def _evaluate_language_check(
     }
 
 
-def _fingerprint(value: object) -> str | None:
-    """Compare teacher_read.py's learner-text digest, including its legacy hex representation."""
-    if isinstance(value, str):
-        if _SHA256_HEX_RE.fullmatch(value):
-            return "sha256-b64:" + base64.urlsafe_b64encode(bytes.fromhex(value)).decode().rstrip("=")
-        # Version 2 hashes other page content, so it never equals a version 1 digest.
-        if re.fullmatch(r"sha256-(?:v2-)?b64:[A-Za-z0-9_-]{43}", value):
-            return value
-    return None
+_fingerprint = page_state.normalize_fingerprint
 
 
 def _receipt_time(value: object) -> datetime | None:
@@ -3057,6 +3048,7 @@ def _bind_receipts(
         if ev.get("linked") or (s["proof"].get("require_settled") is True and (ev.get("points_summary") or {}).get("repaired") == 0)
     }
     before: dict[str, list[str]] = {}
+    teacher_read_when: str | None = None
     for step, ev in zip(steps, evaluations, strict=True):
         sid = step["id"]
         pkind = step["proof"]["kind"]
@@ -3088,6 +3080,13 @@ def _bind_receipts(
             when = None if sid in {"teacher_repairs", "teacher_reread"} else ev.get("recorded_at")
             if sid not in sounds and sid in timestamps:
                 when = timestamps[sid]
+            elif (
+                a1
+                and change == "unchanged"
+                and sid in {"teacher_repairs", "teacher_reread"}
+                and teacher_read_when is not None
+            ):
+                when = teacher_read_when
             moment = _receipt_time(when)
             if moment is not None:
                 ev["when"] = when
@@ -3101,6 +3100,10 @@ def _bind_receipts(
                 moment = committed
                 ev["when"] = ev["proof"]["commit_date"]
         times[sid] = moment
+        if a1 and sid == "teacher_reread" and moment is None:
+            ev.update(proved=False, has_record=True, outdated=True, reason="unverifiable_time",
+                      explanation="The recorded times cannot establish the order of the required steps.")
+            continue
         needs_time = pkind in {"owner_read", "live_check"} or bool(sounds.intersection(needs))
         if needs_time and (moment is None or not needs or any(
             times.get(n) is None and not (n == "final_read" and ev.get("final_order_checked")) for n in needs
@@ -3116,13 +3119,19 @@ def _bind_receipts(
         prior_steps = page_state.predecessors(
             sid, before[sid] if pkind == "teacher_read" else needs, change, by_id, a1=a1,
         )
+        same_allowed = change == "unchanged" and sid in {"teacher_repairs", "teacher_reread"}
         if moment is not None and any(
-            (prior := times.get(n)) is not None and (moment < prior or (moment == prior and (a1 or pkind == "live_check")))
+            (prior := times.get(n)) is not None and (
+                moment < prior
+                or (moment == prior and (a1 or pkind == "live_check") and not (same_allowed and n == "teacher_read"))
+            )
             and not _repeated_after_repair(steps, sid, n, {**recorded, **times})
             for n in [*prior_steps, *(dep for name in needs for dep in approval_needs.get(name, ()))]
         ):
             ev.update(proved=False, has_record=True, outdated=True, reason="outdated",
                       explanation="The check did not follow its required earlier step.")
+        elif sid == "teacher_read" and moment is not None and isinstance(ev.get("when"), str):
+            teacher_read_when = ev["when"]
     return applicable, results
 
 
