@@ -1057,6 +1057,15 @@ empty value, so the block skips npm. A failed or partial installation is
 retained for diagnosis and refuses reuse. Restore it from the retained
 release set before retrying; never run npm against an active prefix.
 
+Installed releases share their Node files. The seal replaces each package file and
+archive that another release in the same `.releases` folder holds (same package
+version, SHA-256, size, mode and owner) with a hard link to it. One stderr line gives
+the files linked, the bytes saved and the first reason for an own copy; a failed link
+never fails the install. **Never change a file of an installed release in place, not
+even its mode: every release that shares it changes too.** Removing a release leaves
+the others complete. Both change a shared file's ctime, so an ACP request that is
+checking that file at that moment can refuse once with `changed during admission`.
+
 The command provisions in its clean environment, with no product checkout,
 ancestor `node_modules`, global ACP packages or npm cache.
 

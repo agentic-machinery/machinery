@@ -1420,6 +1420,7 @@ def seal_node_dependencies(*, cache: Path) -> Path:
 
     This never runs npm or any other dependency. An existing seal is validated,
     never overwritten, including when it is incomplete or tampered.
+    Files that another installed release holds become hard links; stderr gets one line on it.
     """
     prefix = node_prefix()
     _check_node_prefix_contract(prefix)
@@ -1427,15 +1428,82 @@ def seal_node_dependencies(*, cache: Path) -> Path:
     if archives.exists():
         return validate_node_dependencies()
     cache = cache.resolve(strict=True)
-    archives.mkdir(mode=0o755)
+    # "archives" marks a complete seal, so it gets its name last. A retry drops the pending
+    # folder first: its files can be links, and a copy onto one would write into a sibling.
+    pending = prefix / ".archives"
+    shutil.rmtree(pending, ignore_errors=True)
+    pending.mkdir(mode=0o755)
     lock = json_depth.loads((prefix / "package-lock.json").read_bytes(), max_depth=_JSON_MAX_DEPTH)
     for location, package in lock["packages"].items():
         if not location or not (prefix / location).exists():
             continue
         digest = base64.b64decode(package["integrity"].removeprefix("sha512-"), validate=True).hex()
         source = cache / "_cacache" / "content-v2" / "sha512" / digest[:2] / digest[2:4] / digest[4:]
-        shutil.copyfile(source, archives / (digest + ".tgz"))
-    return validate_node_dependencies()
+        shutil.copyfile(source, pending / (digest + ".tgz"))
+    shared = _share_node_files(prefix.resolve(strict=True), lock["packages"])
+    pending.rename(archives)
+    validate_node_dependencies()
+    print(shared, file=sys.stderr)
+    return prefix
+
+
+def _share_node_files(prefix: Path, packages: Mapping[str, Any]) -> str:
+    """Hard-link a new prefix's files to identical ones of other installed releases.
+
+    A file that cannot be shared keeps its own copy. link() moves the ctime of the shared
+    inode, so an admission elsewhere that is reading that file at that moment refuses once.
+    """
+    releases = prefix.parents[3].parent.parent  # <releases>/<kind>/<release>/share/lu-machinery/node/<prefix>
+    found = releases.glob("[!.]*/[!.]*/share/lu-machinery/node/*") if releases.name == ".releases" else ()
+    siblings = sorted(path for path in found if path != prefix)  # no dot names: staging and prune leftovers
+    reason = "" if siblings else "no other installed release"
+    donors: dict[str, list[tuple[Path, str]]] = {}
+    for sibling in siblings:
+        try:
+            lock = json_depth.loads((sibling / "package-lock.json").read_bytes(), max_depth=_JSON_MAX_DEPTH)
+            for location, package in lock["packages"].items():
+                donors.setdefault(package.get("integrity"), []).append((sibling, location))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+            reason = reason or f"unreadable release lock: {exc!r}"
+    files: dict[Path, list[Path]] = {}
+    for location, package in packages.items():
+        if not location or not (prefix / location).exists():
+            continue
+        integrity = package["integrity"]
+        same = donors.get(integrity, [])
+        name = base64.b64decode(integrity.removeprefix("sha512-"), validate=True).hex() + ".tgz"
+        archive = prefix / ".archives" / name
+        files[archive] = [sibling / "archives" / name for sibling, _ in same]
+        for relative in _node_archive_hashes(archive, integrity, _node_file_signature(archive)):
+            files[prefix / location / relative] = [sibling / place / relative for sibling, place in same]
+
+    def identity(path: Path) -> tuple[object, ...]:
+        _check_node_artifact(path)
+        info = path.lstat()
+        return (info.st_mode, info.st_uid, info.st_gid, info.st_size, _node_file_digest(path, _node_file_signature(path)))
+
+    linked = saved = 0
+    temporary = prefix / ".archives" / ".sharing"
+    for target, sources in files.items():
+        for source in sources:
+            try:
+                own = identity(target)
+                if source.resolve(strict=True) != source or not source.is_relative_to(releases) or identity(source) != own:
+                    raise ValueError(f"not the same file: {source}")
+                os.link(source, temporary, follow_symlinks=False)
+                if identity(temporary) != own:  # the path can change after its check, this inode's name cannot
+                    raise ValueError(f"changed while it was linked: {source}")
+                os.replace(temporary, target)
+            except (OSError, ValueError) as exc:
+                reason = reason or str(exc)
+            else:
+                linked, saved = linked + 1, saved + target.lstat().st_size
+                break
+            finally:
+                with contextlib.suppress(OSError):
+                    temporary.unlink(missing_ok=True)
+    own_copies = f"{len(files) - linked} own copies{f' ({reason})' if reason else ''}"
+    return f"Node files shared with other releases: {linked} linked, {saved} bytes saved, {own_copies}"
 
 
 def _required_node_major(*, adapter_label: str = "ACPX") -> int:
