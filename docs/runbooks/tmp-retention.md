@@ -932,7 +932,7 @@ root still withholds the run.
 ## Claude worker transcripts (#3198)
 
 Preview candidate files and decimal GB with `.venv/bin/python -m lu_machinery.maintenance.session_transcripts`. Scheduled cleanup requires apply mode and `LU_SESSION_TRANSCRIPT_COMPRESS=1` (off by default).
-Only settled child sessions identified by a Claude init event and last modified during that run at least two days ago qualify. Open files and files that cannot shrink may count in preview but stay plain.
+The dispatcher must have started the Claude worker, and its own log must identify the session in an init event. The run must have ended at least two days ago, and the transcript's last modification must fall within that run. Workers qualify with or without a parent task. Orchestrator sessions stay plain. Open files and files that cannot shrink may count in preview but stay plain.
 Compression preserves mtime and verifies the archive before unlinking. If interrupted, plain takes precedence. Expiry settings stay unchanged.
 Before resuming, set `archive` to the absolute `.jsonl.gz` path. With no existing plain copy, run `gzip -dk -- "$archive"` and wait for success. This keeps the archive.
 
