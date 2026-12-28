@@ -521,6 +521,56 @@ def test_protection_boundary_change_forces_full_diff_fallback(tmp_path: Path) ->
     assert pkt_explicit["mode"] == "full"
     assert FALLBACK_PROTECTION_BOUNDARY in pkt_explicit["fallback_reasons"]
 
+    # 5) Shell `*)` deny arm edit, Python `*args` unpacking line edit, and mode+comment edit all fail closed (R2 F1).
+    sh_file = "lu_machinery/lib/driver_scope.sh"
+    sh_r1 = (
+        "#!/bin/sh\n"
+        "# scope check\n"
+        "check_scope() {\n"
+        "  case \"$1\" in\n"
+        "    main) return 0 ;;\n"
+        "    *) return 1 ;;\n"
+        "  esac\n"
+        "}\n"
+        + "".join(f"# pad {i}\n" for i in range(15))
+    )
+    py_star_r1 = (
+        "def run_cmd(flags):\n"
+        "    return [\n"
+        "        'git',\n"
+        "        *flags,\n"
+        "    ]\n"
+        + "".join(f"S_{i} = {i}\n" for i in range(15))
+    )
+    r1_sh = _commit_files(repo, {sh_file: sh_r1, sec_file: py_star_r1}, "R1 shell deny arm and python star arg")
+    sh_reply = _findings_reply([_sample_finding("F1", path=sh_file, start_line=6)])
+
+    # 5a) Shell `*) return 1 ;;` flipped to `*) return 0 ;;` must NOT be skipped as a `*` comment.
+    r2_sh_arm = _commit_files(repo, {sh_file: sh_r1.replace("*) return 1 ;;", "*) return 0 ;;")}, "R2 flip shell deny arm")
+    pkt_sh_arm = build_repeat_review_packet(repo, base=base_sha, prev_head=r1_sh, head=r2_sh_arm, prev_reply=sh_reply)
+    assert pkt_sh_arm["mode"] == "full"
+    assert FALLBACK_PROTECTION_BOUNDARY in pkt_sh_arm["fallback_reasons"]
+    assert any(sh_file in item for item in pkt_sh_arm["protection_boundary_evidence"])
+
+    # 5b) Python `*flags,` line removal must NOT be skipped as a `*` comment.
+    _git(repo, "checkout", "-q", "-B", "feature/sec-star", r1_sh)
+    r2_py_star = _commit_files(repo, {sec_file: py_star_r1.replace("        *flags,\n", "")}, "R2 drop star arg")
+    pkt_py_star = build_repeat_review_packet(repo, base=base_sha, prev_head=r1_sh, head=r2_py_star, prev_reply=sh_reply)
+    assert pkt_py_star["mode"] == "full"
+    assert FALLBACK_PROTECTION_BOUNDARY in pkt_py_star["fallback_reasons"]
+
+    # 5c) File mode change (chmod +x) combined with a comment-only edit must still trigger protection_boundary_changed.
+    _git(repo, "checkout", "-q", "-B", "feature/sec-mode", r1_sh)
+    (repo / sh_file).write_text(sh_r1.replace("# scope check", "# clarified scope check"), encoding="utf-8")
+    (repo / sh_file).chmod(0o755)
+    _git(repo, "add", sh_file)
+    _git(repo, "commit", "-q", "-m", "R2 chmod plus comment")
+    r2_sh_mode = _git(repo, "rev-parse", "HEAD")
+    pkt_sh_mode = build_repeat_review_packet(repo, base=base_sha, prev_head=r1_sh, head=r2_sh_mode, prev_reply=sh_reply)
+    assert pkt_sh_mode["mode"] == "full"
+    assert FALLBACK_PROTECTION_BOUNDARY in pkt_sh_mode["fallback_reasons"]
+    assert any(f"{sh_file}:mode(" in item for item in pkt_sh_mode["protection_boundary_evidence"])
+
 
 def test_untouched_contested_finding_includes_full_finding_and_shifted_enclosing_function(tmp_path: Path) -> None:
     """Defect class: losing untouched/rebutted findings or mis-locating them after earlier lines shift."""
@@ -809,7 +859,7 @@ def test_private_helper_cross_module_callers_are_surfaced(tmp_path: Path) -> Non
     assert "pkg/release_cut.py:4" in pkt["brief_section"]
     # Generic private name `_get` stays package-scoped and states its scope explicitly instead of claiming repo-wide none.
     assert by_sym["_get"]["caller_search_scope"] == "pkg"
-    assert "Callers (scoped to `pkg`): none found at HEAD." in pkt["brief_section"]
+    assert "Callers (scoped to `pkg`): no direct call sites found at HEAD." in pkt["brief_section"]
 
 
 def test_local_import_inside_function_surfaces_data_source(tmp_path: Path) -> None:

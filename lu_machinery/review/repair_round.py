@@ -663,8 +663,7 @@ def _fence(text: str, lang: str = "") -> str:
 def _resolve_commit(repo_root: Path, ref: str, *, label: str) -> str:
     if not ref or ref.startswith("-") or any(ord(ch) < 0x20 for ch in ref):
         raise RepairRefused(UNCLASSIFIABLE, f"{label} revision invalid: {ref!r}")
-    _, out = _git(repo_root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
-    sha = out.strip()
+    sha = _git(repo_root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")[1].strip()
     if not is_commit_id(sha):
         raise RepairRefused(UNCLASSIFIABLE, f"{label} did not resolve to a commit id")
     return sha
@@ -674,14 +673,12 @@ def _tree_blobs(repo_root: Path, commit: str) -> dict[str, str]:
     code, listing = _git(repo_root, "ls-tree", "-r", "-z", "--full-tree", commit, ok=(0, 1))
     if code != 0 or not listing:
         return {}
-    blobs: dict[str, str] = {}
-    for entry in listing.split("\x00"):
-        if entry:
-            meta, _, name = entry.partition("\t")
-            parts = meta.split(" ")
-            if len(parts) == 3 and parts[1] == "blob" and parts[0] in {"100644", "100755"}:
-                blobs[name] = parts[2]
-    return blobs
+    return {
+        name: parts[2]
+        for entry in listing.split("\x00") if entry
+        for meta, _, name in (entry.partition("\t"),)
+        if len(parts := meta.split(" ")) == 3 and parts[1] == "blob" and parts[0] in {"100644", "100755"}
+    }
 
 
 def _read_blob_text(
@@ -888,12 +885,11 @@ def _parse_previous_reply(
 def _map_line(prev_line: int, file_hunks: Sequence[tuple[int, int, int, int]]) -> int:
     delta = 0
     for old_s, old_c, new_s, new_c in file_hunks:
-        if old_c == 0:
-            if prev_line > old_s:
-                delta += new_c
-        elif prev_line >= old_s + old_c:
+        if old_c == 0 and prev_line > old_s:
+            delta += new_c
+        elif old_c > 0 and prev_line >= old_s + old_c:
             delta += new_c - old_c
-        elif prev_line >= old_s:
+        elif old_c > 0 and prev_line >= old_s:
             return max(1, new_s)
     return max(1, prev_line + delta)
 
@@ -936,14 +932,10 @@ def _braced_enclosing_span(lines: list[str], line_no: int) -> tuple[str, int, in
     for start_idx in range(idx_target, max(0, idx_target - 350) - 1, -1):
         if (match := _JS_FUNC_RE.match(lines[start_idx])) is None:
             continue
-        name = next(g for g in match.groups() if g)
-        depth, opened = 0, False
+        name, depth, opened = next(g for g in match.groups() if g), 0, False
         for end_idx in range(start_idx, min(len(lines), start_idx + 600)):
-            for ch in lines[end_idx]:
-                if ch == "{":
-                    depth, opened = depth + 1, True
-                elif ch == "}":
-                    depth -= 1
+            depth += lines[end_idx].count("{") - lines[end_idx].count("}")
+            opened = opened or "{" in lines[end_idx]
             if opened and depth <= 0:
                 return (name, start_idx + 1, end_idx + 1) if start_idx <= idx_target <= end_idx else None
     return None
@@ -951,29 +943,22 @@ def _braced_enclosing_span(lines: list[str], line_no: int) -> tuple[str, int, in
 
 def _markdown_enclosing_span(lines: list[str], line_no: int) -> tuple[str, int, int] | None:
     idx_target, heading_re = min(max(line_no, 1), len(lines)) - 1, re.compile(r"^(#{1,6})\s+(.+)$")
-    start_idx = level = None
-    title = ""
-    for idx in range(idx_target, -1, -1):
-        if (m := heading_re.match(lines[idx])):
-            start_idx, level, title = idx, len(m.group(1)), m.group(2).strip()
-            break
-    if start_idx is None or level is None:
+    found = next(((i, len(m.group(1)), m.group(2).strip()) for i in range(idx_target, -1, -1) if (m := heading_re.match(lines[i]))), None)
+    if found is None:
         return None
-    end_idx = min(len(lines) - 1, start_idx + 119)
-    for idx in range(start_idx + 1, end_idx + 1):
-        if (m := heading_re.match(lines[idx])) and len(m.group(1)) <= level:
-            end_idx = idx - 1
-            break
+    start_idx, level, title = found
+    limit = min(len(lines) - 1, start_idx + 119)
+    end_idx = next((i - 1 for i in range(start_idx + 1, limit + 1) if (m := heading_re.match(lines[i])) and len(m.group(1)) <= level), limit)
     return (title, start_idx + 1, end_idx + 1)
 
 
 def _format_code_span(lines: list[str], start_l: int, end_l: int, focus_lines: Sequence[int]) -> tuple[str, bool]:
     if end_l - start_l + 1 <= _MAX_FULL_FUNCTION_LINES:
         return "\n".join(f"{n:4d}: {lines[n - 1]}" for n in range(start_l, end_l + 1)), False
-    intervals = [(start_l, min(end_l, start_l + _MONOLITH_HEADER_LINES - 1))]
-    for focus in focus_lines:
-        clamped = min(max(focus, start_l), end_l)
-        intervals.append((max(start_l, clamped - _MONOLITH_WINDOW_RADIUS), min(end_l, clamped + _MONOLITH_WINDOW_RADIUS)))
+    intervals = [(start_l, min(end_l, start_l + _MONOLITH_HEADER_LINES - 1))] + [
+        (max(start_l, min(max(f, start_l), end_l) - _MONOLITH_WINDOW_RADIUS), min(end_l, min(max(f, start_l), end_l) + _MONOLITH_WINDOW_RADIUS))
+        for f in focus_lines
+    ]
     merged: list[tuple[int, int]] = []
     for lo, hi in sorted(intervals):
         if merged and lo <= merged[-1][1] + 2:
@@ -1015,19 +1000,14 @@ def _extract_enclosing_section(
 
 
 def _resolve_local_module_path(current_path: str, module: str | None, level: int, tree_index: Mapping[str, str]) -> str | None:
-    if level > 0:
-        cur_parts = Path(current_path).parts[:-1]
-        if level - 1 > len(cur_parts):
-            return None
-        parts = list(cur_parts[: len(cur_parts) - (level - 1)]) + (module.split(".") if module else [])
-    else:
-        parts = module.split(".") if module else []
+    cur_parts = Path(current_path).parts[:-1]
+    if level > 0 and level - 1 > len(cur_parts):
+        return None
+    parts = (list(cur_parts[: len(cur_parts) - (level - 1)]) if level > 0 else []) + (module.split(".") if module else [])
     if not parts:
         return None
-    for candidate in ("/".join(parts) + ".py", "/".join(parts) + "/__init__.py"):
-        if candidate in tree_index:
-            return candidate
-    return None
+    joined = "/".join(parts)
+    return next((c for c in (f"{joined}.py", f"{joined}/__init__.py") if c in tree_index), None)
 
 
 def _python_symbol_defs(source: str) -> dict[str, tuple[int, str]]:
@@ -1071,10 +1051,8 @@ def _python_changed_functions(source: str, file_hunks: Sequence[tuple[int, int, 
 
 
 def _annotation_name(ann: ast.AST | None) -> str | None:
-    if isinstance(ann, ast.Name):
-        return ann.id
-    if isinstance(ann, ast.Attribute):
-        return ann.attr
+    if isinstance(ann, (ast.Name, ast.Attribute)):
+        return ann.id if isinstance(ann, ast.Name) else ann.attr
     if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
         return ann.value.split("[", 1)[0].strip().rsplit(".", 1)[-1]
     return None
@@ -1260,20 +1238,38 @@ def _collect_callers_and_sources(
     return items
 
 
+def _is_comment_line(path: str, text: str) -> bool:
+    s, suf = text.strip(), Path(path).suffix.lower()
+    if not s:
+        return True
+    if suf in {".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", ".css"}:
+        return s.startswith("//")
+    if suf in {".html", ".xml", ".md"}:
+        return s.startswith("<!--")
+    return suf in {"", ".py", ".sh", ".bash", ".zsh", ".yaml", ".yml", ".toml", ".ini", ".cfg"} and s.startswith("#") and not s.startswith("#!")
+
+
 def _protection_boundary_changed(
-    fix_changed_files: Sequence[str], fix_changed_lines: Mapping[str, Sequence[tuple[int, str]]], *, explicit: bool = False
+    repo_root: Path, prev_head: str, head: str, fix_changed_files: Sequence[str],
+    fix_changed_lines: Mapping[str, Sequence[tuple[int, str]]], *, explicit: bool = False,
 ) -> tuple[bool, list[str]]:
     if explicit:
         return True, ["explicit --protection-boundary-changed"]
-    hits: list[str] = []
-    for path in sorted(p for p in fix_changed_files if is_security_sensitive_change([p])):
-        raw_lines = fix_changed_lines.get(path, ())
-        hit = path if not raw_lines else next(
-            (f"{path}:{ln}" for ln, txt in raw_lines if txt.strip() and not txt.strip().startswith(("#", "//", "/*", "*", "<!--"))),
-            None,
-        )
-        if hit:
-            hits.append(hit)
+    sec_paths = sorted(p for p in fix_changed_files if is_security_sensitive_change([p]))
+    tokens = _git(repo_root, "diff", "--raw", "-z", *_DIFF_SAFE_FLAGS, prev_head, head, "--", *sec_paths)[1].split("\x00") if sec_paths else []
+    mode_changes = {
+        tokens[i + 1]: f"{parts[0]}->{parts[1]}"
+        for i in range(0, len(tokens) - 1, 2)
+        if len(parts := tokens[i].lstrip(":").split(" ")) >= 2 and parts[0] != parts[1] and tokens[i + 1]
+    }
+    hits = [
+        hit for path in sec_paths
+        if (hit := (
+            f"{path}:mode({mode_changes[path]})" if path in mode_changes
+            else path if not (raw_lines := fix_changed_lines.get(path, ()))
+            else next((f"{path}:{ln}" for ln, txt in raw_lines if not _is_comment_line(path, txt)), None)
+        ))
+    ]
     return bool(hits), hits
 
 
@@ -1344,7 +1340,7 @@ def _render_repeat_brief(packet: Mapping[str, Any]) -> str:
                 extra = f" (+{item['total_callers'] - len(shown)} more)" if item["total_callers"] > len(shown) else ""
                 lines.append(f"  - Callers ({item['total_callers']}{scope_tag}): {caller_refs}{extra}")
             else:
-                lines.append(f"  - Callers{f' (scoped to `{_inert_path(scope)}`)' if scope else ''}: none found at HEAD.")
+                lines.append(f"  - Callers{f' (scoped to `{_inert_path(scope)}`)' if scope else ''}: no direct call sites found at HEAD.")
             if item["data_sources"]:
                 grouped: dict[str, list[str]] = {}
                 for s in item["data_sources"]:
@@ -1394,7 +1390,9 @@ def build_repeat_review_packet(
     fix_hunks, fix_code_lines = _parse_fix_hunks(repo_root, prev_head_sha, head_sha, fix_changed_files)
     grew_over_half = (prev_changed_lines == 0 and fix_changed_lines > 0) or (fix_changed_lines * 2 > prev_changed_lines)
     prev_complete, prev_incomplete_reason, open_findings = _parse_previous_reply(prev_reply, dispositions=dispositions)
-    boundary_hit, boundary_evidence = _protection_boundary_changed(fix_changed_files, fix_code_lines, explicit=protection_boundary_changed)
+    boundary_hit, boundary_evidence = _protection_boundary_changed(
+        repo_root, prev_head_sha, head_sha, fix_changed_files, fix_code_lines, explicit=protection_boundary_changed
+    )
     fallback_reasons = [r for c, r in (
         (not prev_complete, FALLBACK_INCOMPLETE_PREVIOUS), (bool(main_touched), FALLBACK_MAIN_TOUCHED_PR),
         (bool(conflict_commits), FALLBACK_CONFLICT_RESOLUTION), (bool(added_files), FALLBACK_ADDED_FILES),
