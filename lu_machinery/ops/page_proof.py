@@ -887,11 +887,10 @@ def head_review(page, runs, get, path, pr, target_sha, review_data=None, *, reco
     if reason := approval["refused"]:
         return [Step(page, step, 2 if reason in integration_sweep.UNKNOWN_REASONS else 1, "no final approval")]
     rows = []
+    own = {concrete_family(record.get(role), what=role) for role in ("writer", "editor")} if record else set()
+    if all(seat["family"] in own for seat in approval["seats"]):
+        return [Step(page, step, 1, "final reviewer wrote or edited the page")]
     for seat in approval["seats"]:
-        if record and seat["family"] in {
-            concrete_family(record.get(role), what=role) for role in ("writer", "editor")
-        }:
-            return [Step(page, step, 1, "final reviewer wrote or edited the page")]
         for chunk in seat["chunks"]:
             row = runs.find(step, chunk["task"], model=chunk["model"])
             if row.run and (row.run.get("worktree_base_sha") != head or
@@ -906,7 +905,8 @@ def head_review(page, runs, get, path, pr, target_sha, review_data=None, *, reco
                 sound = record.get("sound_check_run")
                 if sound and f"Sound run: {sound['run_id']} {record['sound_sha256']}" not in comment["body"].splitlines():
                     return [Step(page, step, 1, "sound run unconfirmed")]
-                row.approved_at = at
+                if seat["family"] not in own:  # The others are additional and cannot be the final reading.
+                    row.approved_at = at
             rows.append(row)
     return rows or [Step(page, step, 1, "no review run")]
 
@@ -1242,7 +1242,8 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
                     yield Step(page, sid, 1, f"does not follow {dep}")
         if final_on_head:
             for row in reviews:
-                yield Step(page, "final_read", row.code, row.reason)
+                if row.code or row.approved_at:
+                    yield Step(page, "final_read", row.code, row.reason)
         if "owner_read" in required:
             step = "owner_read"
             question = rec.get("owner_question") is True or any(
