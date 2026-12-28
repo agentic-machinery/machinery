@@ -43,6 +43,7 @@ rewrite the receipts, task records or GitHub's records is outside it.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -53,10 +54,12 @@ import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
 from lu_machinery.common import json_depth
+from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.opsec import prepublish
 from lu_machinery.orchestration.fleet_repos import (
     FleetRepoError,
@@ -65,10 +68,18 @@ from lu_machinery.orchestration.fleet_repos import (
     repository_slugs,
     same_repository,
 )
-from lu_machinery.orchestration.integration_sweep import SHA
+from lu_machinery.orchestration.integration_sweep import SHA, parse_marker
 from lu_machinery.review import record_cf_verdict as recorder
 from lu_machinery.review.review_lineage import LineageRefused, check_lineage, lineage_runs, superseded_runs
-from lu_machinery.review.verdict_parser import _structured_explanation
+from lu_machinery.review.security_paths import is_security_sensitive_change
+from lu_machinery.review.target_resolution import is_test_path
+from lu_machinery.review.verdict_parser import (
+    _structured_explanation,
+    _top_level_json_values,
+    declares_incomplete_review,
+    declares_missing_capabilities,
+    load_findings_json,
+)
 
 RECEIPT_DIR = "review-repair-rounds"
 RECEIPT_SCHEMA = "review-repair-round.v1"
@@ -596,3 +607,844 @@ def record_consumption(receipt_root: Path, receipt: Mapping[str, Any], *, commen
             },
             exclusive=False,
         )
+
+
+# Repeat-review packet builder (machinery#3908, point 2 / AC-03)
+
+REPEAT_PACKET_SCHEMA = "repeat-review-packet.v1"
+FALLBACK_INCOMPLETE_PREVIOUS = "previous_round_incomplete"
+FALLBACK_MAIN_TOUCHED_PR = "main_touched_pr_files"
+FALLBACK_CONFLICT_RESOLUTION = "conflict_resolution"
+FALLBACK_ADDED_FILES = "repair_added_files"
+FALLBACK_GREW_OVER_HALF = "repair_grew_over_half"
+FALLBACK_PROTECTION_BOUNDARY = "protection_boundary_changed"
+
+_DETAILS_REPLY_PREFIX = "<details><summary>Reviewer's reply</summary>\n\n"
+_WITHHELD_FINDINGS_RE = re.compile(r"(?m)^Withheld findings:\s*(\d+|unknown)\s*$")
+_RANGE_DIFF_HEADER_RE = re.compile(r"^\s*(?:\d+|-):\s+([0-9a-f]+|-+)\s+([=!<>])\s+(?:\d+|-):\s+([0-9a-f]+|-+)\s*(.*)$")
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_PLAIN_PATH_RE = re.compile(r"[A-Za-z0-9._/@+=,~-]+")
+_JS_FUNC_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:async\s+)?(?:function\s+([A-Za-z_$][\w$]*)\s*\("
+    r"|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*\{"
+    r"|([A-Za-z_$][\w$]*)\s*\(\)\s*\{)"
+)
+_API_ROUTE_RE = re.compile(r"/api/[A-Za-z0-9_./:-]+")
+_GENERIC_ATTR_METHODS = frozenset({
+    "add", "append", "clear", "close", "copy", "count", "decode", "encode", "endswith", "extend",
+    "findall", "format", "fullmatch", "get", "group", "groups", "index", "items", "join", "keys",
+    "lower", "lstrip", "match", "pop", "read", "replace", "rstrip", "search", "setdefault", "sort",
+    "split", "splitlines", "startswith", "strip", "sub", "update", "upper", "values", "write",
+})
+_GENERIC_CALLER_NAMES = frozenset({
+    "add", "check", "close", "delete", "format", "get", "load", "open", "parse",
+    "read", "remove", "render", "run", "save", "set", "start", "stop", "update", "write",
+})
+_OPEN_DISPOSITIONS = frozenset({"wrong", "no_live_trigger", "not_applicable", "contested", "open", "in_scope_blocker"})
+_DIFF_SAFE_FLAGS = ("--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none")
+_MAX_FULL_FUNCTION_LINES, _MONOLITH_HEADER_LINES, _MONOLITH_WINDOW_RADIUS = 260, 25, 50
+
+_PROTECTION_BOUNDARY_PATHS = (
+    ".githooks/**", ".github/workflows/**", "agents_extensions/*/hooks/**", "agents_extensions/*/hooks*.json",
+    "agents_extensions/*/settings*.json", "agents_extensions/*/config.toml", "*/hooks/**", "*/guardrails/**",
+    "*/opsec/**", "*/secret_redactor.py", "*/secret_scan_scope.py", "*/path_grants.yaml", "*/security_paths.py",
+    "scripts/lexical_sandbox.py", "scripts/audit/secret_scan_local.py", "scripts/ocr/_credentials.py",
+    "**/credential_custody.py",
+)
+_BOUNDARY_CHANGE_RE = re.compile(
+    r"\b(?:permission|permissions|allowlist|denylist|whitelist|blacklist|trust_boundary|"
+    r"sandbox|bwrap|nofollow|O_NOFOLLOW|is_relative_to|commonpath|resolve_author_family|"
+    r"SECURITY_VERDICT|security_paths|is_security_sensitive|effective_review_risk|"
+    r"PublishBlocked|RecordError|LineageRefused|RepairRefused|"
+    r"require_no_same_head_rejection|require_no_outside_rejection|"
+    r"owned_paths?|path_grants?|authorize|authorized|authenticate|untrusted|"
+    r"forbid|forbidden|guard|refuse|refused|redact|secret|credential|token|signature|chmod|0o[0-7]{3})\b",
+    re.IGNORECASE,
+)
+
+
+def _inert_path(path: str) -> str:
+    return path if _PLAIN_PATH_RE.fullmatch(path) else json.dumps(path, ensure_ascii=True).replace("`", "\\u0060")
+
+
+def _fence(text: str, lang: str = "") -> str:
+    runs = [len(m.group(0)) for m in re.finditer(r"`+", text)]
+    marker = "`" * max(3, (max(runs) + 1) if runs else 3)
+    return f"{marker}{lang}\n{text if text.endswith(chr(10)) else text + chr(10)}{marker}"
+
+
+def _resolve_commit(repo_root: Path, ref: str, *, label: str) -> str:
+    if not ref or ref.startswith("-") or any(ord(ch) < 0x20 for ch in ref):
+        raise RepairRefused(UNCLASSIFIABLE, f"{label} revision invalid: {ref!r}")
+    _, out = _git(repo_root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+    sha = out.strip()
+    if not is_commit_id(sha):
+        raise RepairRefused(UNCLASSIFIABLE, f"{label} did not resolve to a commit id")
+    return sha
+
+
+def _tree_blobs(repo_root: Path, commit: str) -> dict[str, str]:
+    code, listing = _git(repo_root, "ls-tree", "-r", "-z", "--full-tree", commit, ok=(0, 1))
+    if code != 0 or not listing:
+        return {}
+    blobs: dict[str, str] = {}
+    for entry in listing.split("\x00"):
+        if entry:
+            meta, _, name = entry.partition("\t")
+            parts = meta.split(" ")
+            if len(parts) == 3 and parts[1] == "blob" and parts[0] in {"100644", "100755"}:
+                blobs[name] = parts[2]
+    return blobs
+
+
+def _read_blob_text(
+    repo_root: Path, commit: str, path: str, cache: dict[tuple[str, str], str | None],
+    *, tree_index: Mapping[str, str] | None = None,
+) -> str | None:
+    key = (commit, path)
+    if key in cache:
+        return cache[key]
+    oid = tree_index.get(path) if tree_index is not None else _tree_blobs(repo_root, commit).get(path)
+    if oid is None:
+        cache[key] = None
+        return None
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update({"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull, "GIT_NO_LAZY_FETCH": "1"})
+    _, raw = _run_git(["git", "-C", str(repo_root), "--no-replace-objects", "cat-file", "blob", oid], env, (0,))
+    text = None if b"\x00" in raw[:8192] else raw.decode("utf-8", "replace")
+    cache[key] = text
+    return text
+
+
+def _numstat(
+    repo_root: Path, start: str, end: str, *, paths: Sequence[str] | None = None
+) -> tuple[dict[str, tuple[int, int]], int, int]:
+    if paths is not None and not paths:
+        return {}, 0, 0
+    args = ["diff", "--numstat", "-z", *_DIFF_SAFE_FLAGS, start, end, "--", *(paths or ())]
+    _, out = _git(repo_root, *args)
+    stats: dict[str, tuple[int, int]] = {}
+    ins_total = del_total = 0
+    for entry in out.split("\x00"):
+        parts = entry.split("\t", 2)
+        if len(parts) == 3:
+            ins = int(parts[0]) if parts[0].isdigit() else 0
+            dels = int(parts[1]) if parts[1].isdigit() else 0
+            stats[parts[2]] = (ins, dels)
+            ins_total += ins
+            del_total += dels
+    return stats, ins_total, del_total
+
+
+def _unquote_git_path(raw: str) -> str:
+    if not (raw.startswith('"') and raw.endswith('"') and len(raw) >= 2):
+        return raw
+    out, body, idx = bytearray(), raw[1:-1], 0
+    escapes = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+    while idx < len(body):
+        if body[idx] != "\\":
+            out += body[idx].encode("utf-8")
+            idx += 1
+        elif (nxt := body[idx + 1 : idx + 2]) in escapes:
+            out.append(escapes[nxt])
+            idx += 2
+        elif re.fullmatch(r"[0-7]{3}", body[idx + 1 : idx + 4]):
+            out.append(int(body[idx + 1 : idx + 4], 8))
+            idx += 4
+        else:
+            out.append(ord(nxt or "\\"))
+            idx += 2
+    return out.decode("utf-8", "replace")
+
+
+def _parse_fix_hunks(
+    repo_root: Path, prev_head: str, head: str, paths: Sequence[str]
+) -> tuple[dict[str, list[tuple[int, int, int, int]]], dict[str, list[tuple[int, str]]]]:
+    if not paths:
+        return {}, {}
+    _, patch = _git(
+        repo_root, "-c", "core.quotePath=true", "diff", "--no-color", "--text", *_DIFF_SAFE_FLAGS,
+        "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/", "--inter-hunk-context=0", "-U0",
+        prev_head, head, "--", *paths,
+    )
+    hunks: dict[str, list[tuple[int, int, int, int]]] = {}
+    changed_lines: dict[str, list[tuple[int, str]]] = {}
+    current: str | None = None
+    old_path, old_line, new_line, old_left, new_left = "", 0, 0, 0, 0
+    for line in patch.splitlines():
+        if old_left or new_left:
+            if line.startswith("-") and old_left:
+                if current is not None:
+                    changed_lines.setdefault(current, []).append((old_line, line[1:]))
+                old_line, old_left = old_line + 1, old_left - 1
+            elif line.startswith("+") and new_left:
+                if current is not None:
+                    changed_lines.setdefault(current, []).append((new_line, line[1:]))
+                new_line, new_left = new_line + 1, new_left - 1
+            elif line.startswith(" ") and old_left and new_left:
+                old_line, new_line, old_left, new_left = old_line + 1, new_line + 1, old_left - 1, new_left - 1
+            continue
+        if line.startswith("--- "):
+            old_path = line[4:]
+        elif line.startswith("+++ "):
+            raw = old_path if line[4:] == "/dev/null" else line[4:]
+            name = _unquote_git_path(raw[:-1] if raw.endswith("\t") else raw)
+            current = name[2:] if name.startswith(("a/", "b/")) else name
+        elif line.startswith("@@ ") and current is not None and (match := _HUNK_HEADER_RE.match(line)):
+            old_s, old_c = int(match.group(1)), 1 if match.group(2) is None else int(match.group(2))
+            new_s, new_c = int(match.group(3)), 1 if match.group(4) is None else int(match.group(4))
+            hunks.setdefault(current, []).append((old_s, old_c, new_s, new_c))
+            old_line, new_line, old_left, new_left = old_s, new_s, old_c, new_c
+    return hunks, changed_lines
+
+
+def _conflict_merges(repo_root: Path, mb_curr: str, prev_head: str, head: str) -> list[str]:
+    _, out = _git(repo_root, "rev-list", "--merges", f"{mb_curr}..{head}", f"^{prev_head}")
+    conflicts: list[str] = []
+    for sha in (line.strip() for line in out.splitlines() if line.strip()):
+        parents = _git(repo_root, "rev-list", "--parents", "-n", "1", sha)[1].strip().split()[1:]
+        if len(parents) != 2:
+            conflicts.append(sha)
+            continue
+        tree = _git(repo_root, "rev-parse", f"{sha}^{{tree}}")[1].strip()
+        code, _lines, edited = _merge_tree(repo_root, parents[0], parents[1], compare=tree)
+        if code != 0 or edited:
+            conflicts.append(sha)
+    return conflicts
+
+
+def _range_diff_bundle(repo_root: Path, mb_prev: str, prev_head: str, mb_curr: str, head: str) -> dict[str, Any]:
+    _, raw = _git(repo_root, "range-diff", "--no-color", "--no-dual-color", f"{mb_prev}..{prev_head}", f"{mb_curr}..{head}")
+    entries, added_patches, dropped_commits = [], [], []
+    for line in raw.splitlines():
+        if (match := _RANGE_DIFF_HEADER_RE.match(line)) is None:
+            continue
+        old_sha, op, new_sha, subject = match.groups()
+        entries.append({"old_sha": old_sha, "op": op, "new_sha": new_sha, "subject": subject.strip()})
+        if op == ">" and new_sha.strip("-"):
+            _, patch = _git(
+                repo_root, "show", "--no-color", "--patch", *_DIFF_SAFE_FLAGS, "--submodule=short", "--format=medium", new_sha
+            )
+            added_patches.append({"sha": new_sha, "subject": subject.strip(), "patch": patch.rstrip("\n")})
+        elif op == "<" and old_sha.strip("-"):
+            _, summary = _git(repo_root, "show", "--no-color", "--stat", "--no-renames", "--format=oneline", old_sha)
+            dropped_commits.append({"sha": old_sha, "subject": subject.strip(), "stat": summary.rstrip("\n")})
+    return {"range_diff": raw.rstrip("\n"), "commits": entries, "added_commit_patches": added_patches, "dropped_commits": dropped_commits}
+
+
+def _parse_previous_reply(
+    prev_reply: str | None, *, dispositions: Mapping[str, Mapping[str, Any]] | None = None
+) -> tuple[bool, str | None, list[dict[str, Any]]]:
+    """Parse prior completion status and open/contested findings; fails closed on missing/incomplete/withheld."""
+    if prev_reply is None or not prev_reply.strip():
+        return False, "previous review reply missing", []
+    marker = parse_marker(prev_reply)
+    if _DETAILS_REPLY_PREFIX in prev_reply:
+        tail = prev_reply.partition(_DETAILS_REPLY_PREFIX)[2]
+        inner = (tail.rpartition("\n\n</details>")[0] if "\n\n</details>" in tail else tail).strip()
+    else:
+        inner = prev_reply.strip()
+    withheld = _WITHHELD_FINDINGS_RE.search(prev_reply)
+    if marker and marker.get("verdict") == "APPROVED" and withheld and _DETAILS_REPLY_PREFIX not in prev_reply:
+        return (True, None, []) if withheld.group(1) == "0" else (False, f"previous reply withheld {withheld.group(1)} findings", [])
+    try:
+        payload: Any = load_findings_json(inner)
+    except ValueError:
+        try:
+            cands = [v for v in _top_level_json_values(inner) if isinstance(v, dict) and v.get("schema_version") == "code-review-findings.v1"]
+        except ValueError as exc:
+            return False, f"previous reply is not valid findings JSON: {exc}", []
+        if len(cands) != 1:
+            return False, "previous reply does not contain one valid code-review-findings.v1 object", []
+        payload = cands[0]
+    if not isinstance(payload, dict) or payload.get("schema_version") != "code-review-findings.v1":
+        return False, "previous reply does not match code-review-findings.v1", []
+    overall, raw_findings = payload.get("overall"), payload.get("findings")
+    if not isinstance(overall, dict) or not isinstance(raw_findings, list):
+        return False, "previous reply lacks overall or findings", []
+    if overall.get("review_complete") is not True or overall.get("correctness") == "uncertain":
+        return False, "previous round was incomplete or BLOCKED", []
+    if declares_incomplete_review(inner, findings_payloads=[payload]) or declares_missing_capabilities(inner):
+        return False, "previous round declared incomplete review or missing capabilities", []
+
+    disp_map = dispositions or {}
+    open_findings: list[dict[str, Any]] = []
+    for item in raw_findings:
+        if not isinstance(item, dict):
+            continue
+        fid, priority = str(item.get("id") or ""), str(item.get("priority") or "")
+        disp = disp_map.get(fid)
+        disp_label = str(disp.get("label") or "").strip().lower() if isinstance(disp, Mapping) else ""
+        if disp_label == "already_resolved" or (priority not in {"P0", "P1", "P2"} and disp_label not in _OPEN_DISPOSITIONS):
+            continue
+        raw_loc = item.get("location")
+        loc: Mapping[str, Any] = raw_loc if isinstance(raw_loc, Mapping) else {}
+        entry: dict[str, Any] = {
+            "id": fid, "priority": priority, "category": item.get("category"), "title": item.get("title"),
+            "body": item.get("body"), "why_wrong": item.get("why_wrong"), "verbatim": item.get("verbatim"),
+            "smallest_fix": item.get("smallest_fix"),
+            "location": {"path": loc.get("path"), "start_line": loc.get("start_line"), "end_line": loc.get("end_line")},
+            "trigger": item.get("trigger"), "origin": item.get("origin"),
+        }
+        if isinstance(disp, Mapping):
+            entry["author_disposition"] = {"label": disp.get("label"), "evidence": disp.get("evidence")}
+        open_findings.append(entry)
+    return True, None, open_findings
+
+
+def _map_line(prev_line: int, file_hunks: Sequence[tuple[int, int, int, int]]) -> int:
+    delta = 0
+    for old_s, old_c, new_s, new_c in file_hunks:
+        if old_c == 0:
+            if prev_line > old_s:
+                delta += new_c
+        elif prev_line >= old_s + old_c:
+            delta += new_c - old_c
+        elif prev_line >= old_s:
+            return max(1, new_s)
+    return max(1, prev_line + delta)
+
+
+def _python_enclosing_span(source: str, line_no: int, *, verbatim: str | None = None) -> tuple[str, int, int] | None:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    nodes: list[tuple[str, int, int, bool]] = []
+
+    def _collect(node: ast.AST, prefix: str = "") -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                start = min([child.lineno, *(d.lineno for d in child.decorator_list)])
+                qual = f"{prefix}.{child.name}" if prefix else child.name
+                nodes.append((qual, start, child.end_lineno or child.lineno, not isinstance(child, ast.ClassDef)))
+                _collect(child, qual)
+
+    _collect(tree)
+
+    def _pick(target: int) -> tuple[str, int, int] | None:
+        funcs = [(q, s, e) for q, s, e, is_fn in nodes if is_fn and s <= target <= e]
+        if funcs:
+            return min(funcs, key=lambda x: x[2] - x[1])
+        classes = [(q, s, e) for q, s, e, is_fn in nodes if not is_fn and s <= target <= e and e - s <= 150]
+        return min(classes, key=lambda x: x[2] - x[1]) if classes else None
+
+    if (picked := _pick(line_no)) is not None:
+        return picked
+    if verbatim and (needle := next((p.strip() for p in verbatim.splitlines() if p.strip()), "")):
+        for idx, text in enumerate(source.splitlines(), start=1):
+            if needle in text and (picked := _pick(idx)) is not None:
+                return picked
+    return None
+
+
+def _braced_enclosing_span(lines: list[str], line_no: int) -> tuple[str, int, int] | None:
+    idx_target = min(max(line_no, 1), len(lines)) - 1
+    for start_idx in range(idx_target, max(0, idx_target - 350) - 1, -1):
+        if (match := _JS_FUNC_RE.match(lines[start_idx])) is None:
+            continue
+        name = next(g for g in match.groups() if g)
+        depth, opened = 0, False
+        for end_idx in range(start_idx, min(len(lines), start_idx + 600)):
+            for ch in lines[end_idx]:
+                if ch == "{":
+                    depth, opened = depth + 1, True
+                elif ch == "}":
+                    depth -= 1
+            if opened and depth <= 0:
+                return (name, start_idx + 1, end_idx + 1) if start_idx <= idx_target <= end_idx else None
+    return None
+
+
+def _markdown_enclosing_span(lines: list[str], line_no: int) -> tuple[str, int, int] | None:
+    idx_target, heading_re = min(max(line_no, 1), len(lines)) - 1, re.compile(r"^(#{1,6})\s+(.+)$")
+    start_idx = level = None
+    title = ""
+    for idx in range(idx_target, -1, -1):
+        if (m := heading_re.match(lines[idx])):
+            start_idx, level, title = idx, len(m.group(1)), m.group(2).strip()
+            break
+    if start_idx is None or level is None:
+        return None
+    end_idx = min(len(lines) - 1, start_idx + 119)
+    for idx in range(start_idx + 1, end_idx + 1):
+        if (m := heading_re.match(lines[idx])) and len(m.group(1)) <= level:
+            end_idx = idx - 1
+            break
+    return (title, start_idx + 1, end_idx + 1)
+
+
+def _format_code_span(lines: list[str], start_l: int, end_l: int, focus_lines: Sequence[int]) -> tuple[str, bool]:
+    if end_l - start_l + 1 <= _MAX_FULL_FUNCTION_LINES:
+        return "\n".join(f"{n:4d}: {lines[n - 1]}" for n in range(start_l, end_l + 1)), False
+    intervals = [(start_l, min(end_l, start_l + _MONOLITH_HEADER_LINES - 1))]
+    for focus in focus_lines:
+        clamped = min(max(focus, start_l), end_l)
+        intervals.append((max(start_l, clamped - _MONOLITH_WINDOW_RADIUS), min(end_l, clamped + _MONOLITH_WINDOW_RADIUS)))
+    merged: list[tuple[int, int]] = []
+    for lo, hi in sorted(intervals):
+        if merged and lo <= merged[-1][1] + 2:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    parts: list[str] = []
+    prev_end: int | None = None
+    for lo, hi in merged:
+        if prev_end is not None and lo > prev_end + 1:
+            parts.append(f"... ({lo - prev_end - 1} lines omitted; full function spans {start_l}-{end_l} in checkout) ...")
+        parts.extend(f"{n:4d}: {lines[n - 1]}" for n in range(lo, hi + 1))
+        prev_end = hi
+    if prev_end is not None and prev_end < end_l:
+        parts.append(f"... ({end_l - prev_end} lines omitted; full function spans {start_l}-{end_l} in checkout) ...")
+    return "\n".join(parts), True
+
+
+def _extract_enclosing_section(
+    repo_root: Path, head: str, path: str, prev_line: int, file_hunks: Sequence[tuple[int, int, int, int]],
+    blob_cache: dict[tuple[str, str], str | None], *, tree_index: Mapping[str, str], verbatim: str | None = None,
+) -> dict[str, Any]:
+    mapped = _map_line(prev_line, file_hunks)
+    text = _read_blob_text(repo_root, head, path, blob_cache, tree_index=tree_index)
+    if text is None:
+        return {"path": path, "symbol": None, "start_line": mapped, "end_line": mapped, "mapped_line": mapped, "code": None, "windowed": False, "status": "missing_or_binary_at_head"}
+    lines = text.splitlines()
+    if not lines:
+        return {"path": path, "symbol": None, "start_line": 1, "end_line": 1, "mapped_line": 1, "code": "", "windowed": False, "status": "ok"}
+    suffix = Path(path).suffix.lower()
+    span = (
+        _python_enclosing_span(text, mapped, verbatim=verbatim) if suffix == ".py"
+        else _braced_enclosing_span(lines, mapped) if suffix in {".js", ".ts", ".tsx", ".jsx", ".html", ".sh", ".mjs", ".cjs"}
+        else _markdown_enclosing_span(lines, mapped) if suffix == ".md" else None
+    )
+    symbol, start_l, end_l = span if span is not None else (None, max(1, mapped - 25), min(len(lines), mapped + 25))
+    numbered, windowed = _format_code_span(lines, start_l, end_l, [mapped])
+    return {"path": path, "symbol": symbol, "start_line": start_l, "end_line": end_l, "mapped_line": mapped, "code": numbered, "windowed": windowed, "status": "ok"}
+
+
+def _resolve_local_module_path(current_path: str, module: str | None, level: int, tree_index: Mapping[str, str]) -> str | None:
+    if level > 0:
+        cur_parts = Path(current_path).parts[:-1]
+        if level - 1 > len(cur_parts):
+            return None
+        parts = list(cur_parts[: len(cur_parts) - (level - 1)]) + (module.split(".") if module else [])
+    else:
+        parts = module.split(".") if module else []
+    if not parts:
+        return None
+    for candidate in ("/".join(parts) + ".py", "/".join(parts) + "/__init__.py"):
+        if candidate in tree_index:
+            return candidate
+    return None
+
+
+def _python_symbol_defs(source: str) -> dict[str, tuple[int, str]]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {}
+    lines, defs = source.splitlines(), {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defs[node.name] = (node.lineno, lines[node.lineno - 1].strip())
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        defs[f"{node.name}.{item.name}"] = (item.lineno, lines[item.lineno - 1].strip())
+    return defs
+
+
+def _python_changed_functions(source: str, file_hunks: Sequence[tuple[int, int, int, int]]) -> list[tuple[str, str, int, int, ast.AST]]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    ranges = [(new_s, new_s + max(new_c, 1) - 1) for _, _, new_s, new_c in file_hunks]
+    results: list[tuple[str, str, int, int, ast.AST]] = []
+
+    def _walk(node: ast.AST, prefix: str = "") -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                start = min([child.lineno, *(d.lineno for d in child.decorator_list)])
+                end = child.end_lineno or child.lineno
+                qual = f"{prefix}.{child.name}" if prefix else child.name
+                if any(start <= r_end and end >= r_start for r_start, r_end in ranges):
+                    results.append((child.name, qual, start, end, child))
+                _walk(child, qual)
+            elif isinstance(child, ast.ClassDef):
+                _walk(child, f"{prefix}.{child.name}" if prefix else child.name)
+
+    _walk(tree)
+    return results
+
+
+def _annotation_name(ann: ast.AST | None) -> str | None:
+    if isinstance(ann, ast.Name):
+        return ann.id
+    if isinstance(ann, ast.Attribute):
+        return ann.attr
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        return ann.value.split("[", 1)[0].strip().rsplit(".", 1)[-1]
+    return None
+
+
+def _python_data_sources(
+    repo_root: Path, head: str, path: str, source: str, fn_node: ast.AST,
+    blob_cache: dict[tuple[str, str], str | None], defs_cache: dict[str, dict[str, tuple[int, str]]],
+    *, tree_index: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    imports: dict[str, tuple[str, str | None]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if (mod_file := _resolve_local_module_path(path, alias.name, 0, tree_index)):
+                    imports[alias.asname or alias.name.split(".")[-1]] = (mod_file, None)
+        elif isinstance(node, ast.ImportFrom):
+            base_file = _resolve_local_module_path(path, node.module, node.level, tree_index)
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                sub_file = _resolve_local_module_path(path, f"{node.module}.{alias.name}" if node.module else alias.name, node.level, tree_index)
+                local_name = alias.asname or alias.name
+                if sub_file and (base_file is None or base_file.endswith("/__init__.py")):
+                    imports[local_name] = (sub_file, None)
+                elif base_file:
+                    imports[local_name] = (base_file, alias.name)
+    local_funcs = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+    def _defs_for(target_file: str) -> dict[str, tuple[int, str]]:
+        if target_file not in defs_cache:
+            blob = _read_blob_text(repo_root, head, target_file, blob_cache, tree_index=tree_index)
+            defs_cache[target_file] = _python_symbol_defs(blob) if blob is not None else {}
+        return defs_cache[target_file]
+
+    var_types: dict[str, str] = {}
+    if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        for arg in (*fn_node.args.posonlyargs, *fn_node.args.args, *fn_node.args.kwonlyargs):
+            if (tname := _annotation_name(arg.annotation)):
+                var_types[arg.arg] = tname
+    for sub in ast.walk(fn_node):
+        if isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Call) and isinstance(sub.value.func, ast.Name) and sub.value.func.id in imports:
+            for tgt in sub.targets:
+                if isinstance(tgt, ast.Name):
+                    var_types[tgt.id] = sub.value.func.id
+        elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and (tname := _annotation_name(sub.annotation)):
+            var_types[sub.target.id] = tname
+
+    candidates: set[tuple[str, str]] = set()
+
+    def _scan_calls(root: ast.AST, *, follow_helpers: bool) -> None:
+        for sub in ast.walk(root):
+            if not isinstance(sub, ast.Call):
+                continue
+            func = sub.func
+            if isinstance(func, ast.Name):
+                if func.id in imports:
+                    tfile, tsym = imports[func.id]
+                    candidates.add((tfile, tsym or func.id))
+                elif follow_helpers and func.id in local_funcs and local_funcs[func.id] is not root:
+                    _scan_calls(local_funcs[func.id], follow_helpers=False)
+            elif isinstance(func, ast.Attribute):
+                attr, base = func.attr, func.value
+                if isinstance(base, ast.Name) and (base.id in imports or var_types.get(base.id) in imports):
+                    tfile, tsym = imports[base.id if base.id in imports else var_types[base.id]]
+                    candidates.add((tfile, f"{tsym}.{attr}" if tsym else attr))
+                elif isinstance(base, ast.Call) and isinstance(base.func, ast.Name):
+                    if base.func.id in local_funcs:
+                        helper = local_funcs[base.func.id]
+                        ret = _annotation_name(helper.returns)
+                        if ret and ret in imports:
+                            tfile, tsym = imports[ret]
+                            candidates.add((tfile, f"{tsym}.{attr}" if tsym else attr))
+                        for inner in ast.walk(helper):
+                            if isinstance(inner, ast.Name) and inner.id in imports:
+                                tfile, tsym = imports[inner.id]
+                                if tsym and f"{tsym}.{attr}" in _defs_for(tfile):
+                                    candidates.add((tfile, f"{tsym}.{attr}"))
+                    elif base.func.id in imports:
+                        tfile, tsym = imports[base.func.id]
+                        candidates.add((tfile, f"{tsym}.{attr}" if tsym else attr))
+                elif attr not in _GENERIC_ATTR_METHODS:
+                    for tfile, tsym in imports.values():
+                        if tsym and f"{tsym}.{attr}" in _defs_for(tfile):
+                            candidates.add((tfile, f"{tsym}.{attr}"))
+
+    _scan_calls(fn_node, follow_helpers=True)
+    sources: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for tfile, sym in sorted(candidates):
+        if tfile == path:
+            continue
+        defs = _defs_for(tfile)
+        if sym in defs:
+            resolved_sym, (line_no, sig) = sym, defs[sym]
+        elif "." in sym and (owner := sym.split(".", 1)[0]) in defs:
+            method = sym.split(".", 1)[1]
+            resolved_sym = owner if method in _GENERIC_ATTR_METHODS else sym
+            line_no, sig = defs[owner]
+        else:
+            resolved_sym, line_no, sig = sym, 1, sym
+        if (tfile, resolved_sym) not in seen_keys:
+            seen_keys.add((tfile, resolved_sym))
+            sources.append({"path": tfile, "symbol": resolved_sym, "line": line_no, "signature": sig})
+    return sources
+
+
+def _find_callers(
+    repo_root: Path, head: str, symbol: str, *, def_path: str, def_line: int
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    if len(symbol) < 3 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", symbol):
+        return [], [], 0
+    scope_paths: list[str] = []
+    if symbol.startswith("_") and not symbol.startswith("__"):
+        scope_paths = [def_path]
+    elif symbol in _GENERIC_CALLER_NAMES:
+        parent = str(Path(def_path).parent)
+        scope_paths = [parent] if parent and parent != "." else [def_path]
+    code, out = _git(repo_root, "grep", "-n", "-E", "--no-color", rf"\b{symbol}[[:space:]]*\(", head, "--", *scope_paths, ok=(0, 1))
+    if code != 0 or not out:
+        return [], [], 0
+    prod: list[dict[str, Any]] = []
+    tests: list[dict[str, Any]] = []
+    prefix = f"{head}:"
+    def_re = re.compile(rf"^\s*(?:async\s+)?(?:def|class|function)\s+{re.escape(symbol)}\b")
+    for line in out.splitlines():
+        if not line.startswith(prefix):
+            continue
+        parts = line[len(prefix) :].split(":", 2)
+        if len(parts) != 3 or not parts[1].isdigit():
+            continue
+        cpath, cline, snippet = parts[0], int(parts[1]), parts[2].strip()
+        if (cpath == def_path and cline == def_line) or def_re.match(snippet):
+            continue
+        (tests if is_test_path(cpath) else prod).append({"path": cpath, "line": cline, "snippet": snippet[:140]})
+    return prod[:12], tests[:5], len(prod) + len(tests)
+
+
+def _collect_callers_and_sources(
+    repo_root: Path, head: str, fix_hunks: Mapping[str, list[tuple[int, int, int, int]]],
+    blob_cache: dict[tuple[str, str], str | None], *, tree_index: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    defs_cache: dict[str, dict[str, tuple[int, str]]] = {}
+    items: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for path in sorted(fix_hunks):
+        if is_test_path(path) or (text := _read_blob_text(repo_root, head, path, blob_cache, tree_index=tree_index)) is None:
+            continue
+        suffix = Path(path).suffix.lower()
+        if suffix == ".py":
+            for name, qual, start_l, end_l, fn_node in _python_changed_functions(text, fix_hunks[path]):
+                if (path, qual) not in seen:
+                    seen.add((path, qual))
+                    prod_c, test_c, total_c = _find_callers(repo_root, head, name, def_path=path, def_line=start_l)
+                    srcs = _python_data_sources(repo_root, head, path, text, fn_node, blob_cache, defs_cache, tree_index=tree_index)
+                    items.append({"path": path, "symbol": qual, "start_line": start_l, "end_line": end_l, "callers": prod_c, "test_callers": test_c, "total_callers": total_c, "data_sources": srcs})
+        elif suffix in {".js", ".ts", ".tsx", ".jsx", ".html", ".sh", ".mjs", ".cjs"}:
+            lines = text.splitlines()
+            for _, _, new_s, _ in fix_hunks[path]:
+                if (span := _braced_enclosing_span(lines, new_s)) and (path, span[0]) not in seen:
+                    name, start_l, end_l = span
+                    seen.add((path, name))
+                    prod_c, test_c, total_c = _find_callers(repo_root, head, name, def_path=path, def_line=start_l)
+                    routes = sorted(set(_API_ROUTE_RE.findall("\n".join(lines[start_l - 1 : end_l]))))
+                    srcs = [{"path": r, "symbol": "API endpoint", "line": 0, "signature": r} for r in routes]
+                    items.append({"path": path, "symbol": name, "start_line": start_l, "end_line": end_l, "callers": prod_c, "test_callers": test_c, "total_callers": total_c, "data_sources": srcs})
+    return items
+
+
+def _protection_boundary_changed(
+    fix_changed_files: Sequence[str], fix_changed_lines: Mapping[str, Sequence[tuple[int, str]]], *, explicit: bool = False
+) -> tuple[bool, list[str]]:
+    if explicit:
+        return True, ["explicit --protection-boundary-changed"]
+    hits: list[str] = []
+    for path in sorted(p for p in fix_changed_files if is_security_sensitive_change([p])):
+        code_lines = [(ln, txt) for ln, txt in fix_changed_lines.get(path, ()) if txt.strip() and not txt.strip().startswith(("#", "//", "/*", "*", "<!--"))]
+        if not code_lines:
+            continue
+        if any(fnmatchcase(path, pat) for pat in _PROTECTION_BOUNDARY_PATHS):
+            hits.append(path)
+        elif (hit := next((f"{path}:{ln}" for ln, txt in code_lines if _BOUNDARY_CHANGE_RE.search(txt)), None)):
+            hits.append(hit)
+    return bool(hits), hits
+
+
+def _render_repeat_brief(packet: Mapping[str, Any]) -> str:
+    mode, dg = packet["mode"], packet["diff_growth"]
+    lines = [
+        "## Repeat-review packet", "",
+        f"Review target: {packet['merge_base']}..{packet['head']}",
+        f"Previous reviewed target: {packet['prev_merge_base']}..{packet['prev_head']}",
+        f"Packet mode: `{mode}`",
+    ]
+    if packet["fallback_reasons"]:
+        lines.append(f"Full-diff fallback reasons: {', '.join(f'`{r}`' for r in packet['fallback_reasons'])}")
+    lines += [
+        f"Previous round shortstat: {dg['prev_shortstat']}",
+        f"Current PR shortstat: {dg['curr_shortstat']}",
+        f"Repair lines since previous head (PR files only): {dg['fix_changed_lines']} (+{dg['fix_insertions']} / -{dg['fix_deletions']}; previous round total: {dg['prev_changed_lines']})",
+        "", "### All files of the change", "", _fence(packet["file_manifest"] or "(no changed files)"), "",
+        "PR files also modified on base branch between merge bases: " + (
+            ", ".join(f"`{_inert_path(p)}`" for p in packet["main_touched_pr_files"]) if packet["main_touched_pr_files"] else "none."
+        ), "",
+    ]
+    if mode == "full":
+        lines += ["### Full change required", "", f"The full PR diff is required (`git diff {packet['merge_base']}..{packet['head']}`) because one or more mandatory fallback conditions triggered.", ""]
+    else:
+        rd = packet["range_diff"]
+        lines += ["### Changes since previous reviewed head (git range-diff)", "", _fence(rd["range_diff"] or "(no commit differences)", "diff"), ""]
+        for added in rd["added_commit_patches"]:
+            lines += [f"#### New commit `{added['sha']}` — {added['subject']}", "", _fence(added["patch"], "diff"), ""]
+        for dropped in rd["dropped_commits"]:
+            lines += [f"#### Dropped commit `{dropped['sha']}` — {dropped['subject']}", "", _fence(dropped["stat"]), ""]
+
+    lines += ["### Open and contested findings", ""]
+    if not packet["open_findings"]:
+        lines += ["No open or contested findings carried from the previous round.", ""]
+    else:
+        for f in packet["open_findings"]:
+            loc = f.get("location") or {}
+            lines.append(f"#### {f['id']} [{f['priority']}] {f.get('title') or ''}")
+            lines.append(f"- Location: `{_inert_path(str(loc.get('path') or '<unknown>'))}:{loc.get('start_line')}`")
+            if (disp := f.get("author_disposition")):
+                ev = f" — {disp['evidence']}" if disp.get("evidence") else ""
+                lines.append(f"- Author disposition: `{disp.get('label')}`{ev}")
+            for label, key in (("Finding", "body"), ("Why wrong", "why_wrong"), ("Suggested fix", "smallest_fix")):
+                if f.get(key):
+                    lines.append(f"- {label}: {f[key]}")
+            if f.get("verbatim"):
+                lines += ["- Verbatim cited code:", _fence(str(f["verbatim"]))]
+            lines.append("")
+        if packet["enclosing_sections"]:
+            lines += ["### Current enclosing functions at HEAD for open findings", ""]
+            for sec in packet["enclosing_sections"]:
+                sym = f"`{sec['symbol']}` " if sec.get("symbol") else ""
+                lines.append(f"#### {sym}`{_inert_path(sec['path'])}:{sec['start_line']}-{sec['end_line']}` (for {', '.join(sec['finding_ids'])})")
+                lines += [_fence(sec["code"]) if sec.get("code") is not None else f"File status at HEAD: `{sec.get('status')}`.", ""]
+
+    lines += ["### Callers and data sources of changed functions", ""]
+    if not packet["changed_functions"]:
+        lines += ["No production functions changed in the repair diff.", ""]
+    else:
+        for item in packet["changed_functions"]:
+            lines.append(f"- `{item['symbol']}` (`{_inert_path(item['path'])}:{item['start_line']}-{item['end_line']}`)")
+            shown = item["callers"][:8] + item["test_callers"][:3]
+            if shown:
+                caller_refs = ", ".join(f"`{_inert_path(c['path'])}:{c['line']}`" for c in shown)
+                extra = f" (+{item['total_callers'] - len(shown)} more)" if item["total_callers"] > len(shown) else ""
+                lines.append(f"  - Callers ({item['total_callers']}): {caller_refs}{extra}")
+            else:
+                lines.append("  - Callers: none found at HEAD.")
+            if item["data_sources"]:
+                grouped: dict[str, list[str]] = {}
+                for s in item["data_sources"]:
+                    grouped.setdefault(_inert_path(s["path"]), []).append(f"{s['symbol']}:{s['line']}" if s["line"] else s["symbol"])
+                refs = ", ".join(f"`{p}` ({', '.join(ss[:6])}{f' +{len(ss) - 6}' if len(ss) > 6 else ''})" for p, ss in grouped.items())
+                lines.append(f"  - Data sources: {refs}")
+            else:
+                lines.append("  - Data sources: none outside this module.")
+        lines.append("")
+
+    lines += [
+        "### Review scope and checkout access", "",
+        f"The verdict remains bound to the full head `{packet['head']}` (`Review target: {packet['merge_base']}..{packet['head']}`). "
+        f"The full read-only checkout and all shell/file inspection tools remain available to open any collaborator, caller, or full diff (`git diff {packet['merge_base']}..{packet['head']}`).",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def build_repeat_review_packet(
+    repo_root: Path, *, base: str, prev_head: str, head: str, prev_base: str | None = None,
+    prev_reply: str | None = None, dispositions: Mapping[str, Mapping[str, Any]] | None = None,
+    protection_boundary_changed: bool = False,
+) -> dict[str, Any]:
+    """Assemble a round 2+ repeat-review packet from ``git range-diff``, open findings, and callers/data sources."""
+    base_sha = _resolve_commit(repo_root, base, label="base")
+    prev_head_sha = _resolve_commit(repo_root, prev_head, label="prev_head")
+    head_sha = _resolve_commit(repo_root, head, label="head")
+    if prev_base is not None:
+        mb_prev = _resolve_commit(repo_root, prev_base, label="prev_base")
+        if _git(repo_root, "merge-base", "--is-ancestor", mb_prev, prev_head_sha, ok=(0, 1))[0] != 0:
+            raise RepairRefused(UNCLASSIFIABLE, f"prev_base {mb_prev} is not an ancestor of prev_head {prev_head_sha}")
+    else:
+        mb_prev = _git(repo_root, "merge-base", base_sha, prev_head_sha)[1].strip()
+    mb_curr = _git(repo_root, "merge-base", base_sha, head_sha)[1].strip()
+
+    prev_stats, prev_ins, prev_dels = _numstat(repo_root, mb_prev, prev_head_sha)
+    curr_stats, curr_ins, curr_dels = _numstat(repo_root, mb_curr, head_sha)
+    prev_files, curr_files = set(prev_stats), set(curr_stats)
+    prev_changed_lines, curr_changed_lines = prev_ins + prev_dels, curr_ins + curr_dels
+    main_touched = sorted(
+        {p for p in _git(repo_root, "diff", "--name-only", "-z", *_DIFF_SAFE_FLAGS, mb_prev, mb_curr, "--")[1].split("\x00") if p}
+        & (prev_files | curr_files)
+    ) if mb_prev != mb_curr else []
+    conflict_commits, added_files = _conflict_merges(repo_root, mb_curr, prev_head_sha, head_sha), sorted(curr_files - prev_files)
+    fix_stats, fix_ins, fix_dels = _numstat(repo_root, prev_head_sha, head_sha, paths=sorted(prev_files | curr_files))
+    fix_changed_lines, fix_changed_files = fix_ins + fix_dels, sorted(fix_stats)
+    fix_hunks, fix_code_lines = _parse_fix_hunks(repo_root, prev_head_sha, head_sha, fix_changed_files)
+    grew_over_half = (prev_changed_lines == 0 and fix_changed_lines > 0) or (fix_changed_lines * 2 > prev_changed_lines)
+    prev_complete, prev_incomplete_reason, open_findings = _parse_previous_reply(prev_reply, dispositions=dispositions)
+    boundary_hit, boundary_evidence = _protection_boundary_changed(fix_changed_files, fix_code_lines, explicit=protection_boundary_changed)
+    fallback_reasons = [r for c, r in (
+        (not prev_complete, FALLBACK_INCOMPLETE_PREVIOUS), (bool(main_touched), FALLBACK_MAIN_TOUCHED_PR),
+        (bool(conflict_commits), FALLBACK_CONFLICT_RESOLUTION), (bool(added_files), FALLBACK_ADDED_FILES),
+        (grew_over_half, FALLBACK_GREW_OVER_HALF), (boundary_hit, FALLBACK_PROTECTION_BOUNDARY),
+    ) if c]
+
+    tree_index = _tree_blobs(repo_root, head_sha)
+    blob_cache: dict[tuple[str, str], str | None] = {}
+    section_index: dict[tuple[str, int, int], dict[str, Any]] = {}
+    enclosing_sections: list[dict[str, Any]] = []
+    for finding in open_findings:
+        loc = finding.get("location") or {}
+        fpath, sline = loc.get("path"), loc.get("start_line")
+        if not isinstance(fpath, str) or not fpath or not isinstance(sline, int) or sline < 1:
+            continue
+        sec = _extract_enclosing_section(
+            repo_root, head_sha, fpath, sline, fix_hunks.get(fpath, ()), blob_cache,
+            tree_index=tree_index, verbatim=finding.get("verbatim") if isinstance(finding.get("verbatim"), str) else None,
+        )
+        dedup_key = (sec["path"], sec["start_line"], sec["end_line"])
+        if dedup_key in section_index:
+            existing = section_index[dedup_key]
+            existing["finding_ids"].append(finding["id"])
+            existing["focus_lines"].append(sec["mapped_line"])
+            if existing.get("windowed") and (blob := _read_blob_text(repo_root, head_sha, sec["path"], blob_cache, tree_index=tree_index)):
+                existing["code"], existing["windowed"] = _format_code_span(
+                    blob.splitlines(), existing["start_line"], existing["end_line"], existing["focus_lines"]
+                )
+        else:
+            sec["finding_ids"], sec["focus_lines"] = [finding["id"]], [sec["mapped_line"]]
+            section_index[dedup_key] = sec
+            enclosing_sections.append(sec)
+
+    packet: dict[str, Any] = {
+        "schema_version": REPEAT_PACKET_SCHEMA,
+        "mode": "full" if fallback_reasons else "delta",
+        "fallback_reasons": fallback_reasons,
+        "prev_complete": prev_complete,
+        "prev_incomplete_reason": prev_incomplete_reason,
+        "base": base_sha, "prev_merge_base": mb_prev, "prev_head": prev_head_sha,
+        "merge_base": mb_curr, "head": head_sha,
+        "files": sorted(curr_files), "added_files": added_files,
+        "main_touched_pr_files": main_touched, "conflict_commits": conflict_commits,
+        "protection_boundary_evidence": boundary_evidence,
+        "file_manifest": _git(repo_root, "diff", "--stat=120", "--no-color", *_DIFF_SAFE_FLAGS, mb_curr, head_sha, "--")[1].strip(),
+        "diff_growth": {
+            "prev_shortstat": _git(repo_root, "diff", "--shortstat", *_DIFF_SAFE_FLAGS, mb_prev, prev_head_sha, "--")[1].strip() or "0 files changed",
+            "curr_shortstat": _git(repo_root, "diff", "--shortstat", *_DIFF_SAFE_FLAGS, mb_curr, head_sha, "--")[1].strip() or "0 files changed",
+            "prev_insertions": prev_ins, "prev_deletions": prev_dels, "prev_changed_lines": prev_changed_lines,
+            "curr_insertions": curr_ins, "curr_deletions": curr_dels, "curr_changed_lines": curr_changed_lines,
+            "fix_insertions": fix_ins, "fix_deletions": fix_dels, "fix_changed_lines": fix_changed_lines,
+            "fix_changed_files": fix_changed_files, "grew_over_half": grew_over_half,
+        },
+        "range_diff": _range_diff_bundle(repo_root, mb_prev, prev_head_sha, mb_curr, head_sha),
+        "open_findings": open_findings,
+        "enclosing_sections": enclosing_sections,
+        "changed_functions": _collect_callers_and_sources(repo_root, head_sha, fix_hunks, blob_cache, tree_index=tree_index),
+    }
+    packet["brief_section"] = _render_repeat_brief(packet)
+    return packet

@@ -1981,6 +1981,79 @@ def _cmd_approval_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_pr_prev_reply(repo_root: Path, repository: str | None, pr_number: int, prev_head: str) -> str | None:
+    """Latest trusted verdict comment for *prev_head* on *pr_number*, or None when unavailable."""
+    from lu_machinery.orchestration.integration_sweep import SweepError
+    from lu_machinery.review import record_cf_verdict as recorder
+
+    slug = repository or _lazy("_origin_github_repo")(repo_root)
+    if not slug:
+        return None
+    adapter = recorder.GitHubAdapter(repo_root)
+    try:
+        login = adapter.identity()
+        comments = adapter.comments(slug, pr_number)
+    except (SweepError, OSError, RuntimeError):
+        return None
+    matches = [
+        comments[idx].get("body")
+        for idx, marker in recorder._trusted_markers(comments, login)
+        if marker.get("sha") == prev_head and isinstance(comments[idx].get("body"), str)
+    ]
+    return matches[-1] if matches else None
+
+
+def _cmd_repeat_packet(args: argparse.Namespace) -> int:
+    from lu_machinery.review.repair_round import RepairRefused, build_repeat_review_packet
+
+    target_resolution_error = _lazy("TargetResolutionError")
+    try:
+        repo_root = _lazy("resolve_review_repository")(args.repo_root, args.repo, mode="local")
+        prev_reply: str | None = None
+        if args.prev_reply_file is not None:
+            try:
+                prev_reply = Path(args.prev_reply_file).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise CloseoutStateError(f"prev-reply-file unreadable: {exc}") from exc
+        elif args.pr is not None:
+            resolved_prev = _lazy("rev_parse")(repo_root, args.prev_head)
+            prev_reply = _read_pr_prev_reply(repo_root, args.repository, args.pr, resolved_prev)
+
+        dispositions: dict[str, dict[str, Any]] | None = None
+        if args.dispositions_file is not None:
+            try:
+                raw_disp = _lazy("json_depth").loads(
+                    Path(args.dispositions_file).read_text(encoding="utf-8"), max_depth=128
+                )
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                raise CloseoutStateError(f"dispositions-file unreadable: {exc}") from exc
+            if not isinstance(raw_disp, dict) or not all(
+                isinstance(k, str) and isinstance(v, dict) for k, v in raw_disp.items()
+            ):
+                raise CloseoutStateError("dispositions-file must be a JSON object mapping finding IDs to objects")
+            dispositions = raw_disp
+
+        packet = build_repeat_review_packet(
+            repo_root,
+            base=args.base,
+            prev_head=args.prev_head,
+            head=args.head,
+            prev_base=args.prev_base,
+            prev_reply=prev_reply,
+            dispositions=dispositions,
+            protection_boundary_changed=bool(args.protection_boundary_changed),
+        )
+    except CloseoutStateError:
+        raise
+    except (RepairRefused, target_resolution_error) as exc:
+        raise CloseoutStateError(str(exc)) from exc
+    if args.brief_only:
+        print(packet["brief_section"], end="")
+    else:
+        print(json.dumps(packet, indent=2))
+    return 0
+
+
 # The machinery package's directory name, which its files' checkout paths start with, from this module's
 # unresolved location: a symlinked package keeps its checkout name, and a short import spelling
 # (the package directory on ``sys.path``) cannot shorten it.
@@ -2011,6 +2084,8 @@ Examples:
     resolve-reviewer --author-model claude --subject-seat grok
   .venv/bin/python -P {_ENTRY} --state-file .agent/review.json \\
     checklist --base origin/main --head "$HEAD_SHA" --repo-root .
+  .venv/bin/python -P {_ENTRY} --state-file .agent/review.json \\
+    repeat-packet --base origin/main --prev-head "$PREV_SHA" --head "$HEAD_SHA" --repo-root .
   .venv/bin/python {_ENTRY} --state-file .agent/review.json approval-audit --endpoint grok
 
 NOTE: --state-file is a global argument and must precede the subcommand.
@@ -2018,7 +2093,7 @@ NOTE: --state-file is a global argument and must precede the subcommand.
 Outputs:
   stdout JSON for the subcommand, and the same closeout state JSON file
   (--state-file). resolve-reviewer merges a resolved_reviewer receipt into
-  that file; checklist and approval-audit leave it untouched. Nothing here mutates the git tree.
+  that file; checklist, repeat-packet and approval-audit leave it untouched. Nothing here mutates the git tree.
 
 Exit codes:
   0  the subcommand completed (resolve-reviewer: a reviewer was selected, or
@@ -2475,6 +2550,32 @@ def _build_parser() -> argparse.ArgumentParser:
         "--endpoint", default="grok", help="review_scheduler endpoint to audit. Default: grok. Example: grok"
     )
     p_audit.set_defaults(func=_cmd_approval_audit)
+
+    p_repeat = sub.add_parser(
+        "repeat-packet",
+        help="Build a round 2+ repeat-review packet from git range-diff, open findings, and callers/data sources",
+        allow_abbrev=False,
+        description=(
+            "Build a repeat-review packet (machinery#3908) for round 2+: git range-diff, every open or contested "
+            "finding in full with its enclosing function at HEAD, the full PR file manifest, and callers plus "
+            "data sources of changed functions. Falls back to mode=full when the earlier round was incomplete, "
+            "main touched a PR file or a conflict merge occurred, the repair added files or grew by more than "
+            "half, or a protection boundary changed. Read-only: --state-file is neither read nor written."
+        ),
+    )
+    p_repeat.add_argument("--base", required=True, help="Base ref or SHA. Example: origin/main")
+    p_repeat.add_argument("--prev-head", required=True, help="Previously reviewed head SHA. Example: 03a9df03")
+    p_repeat.add_argument("--head", required=True, help="Current head SHA under review. Example: 021d6432")
+    p_repeat.add_argument("--prev-base", default=None, help="Optional previous merge-base SHA.")
+    p_repeat.add_argument("--prev-reply-file", default=None, help="Path to prior findings JSON or PR verdict comment.")
+    p_repeat.add_argument("--pr", type=_parse_positive_pr_arg, default=None, help="Optional PR number to read prior comment.")
+    p_repeat.add_argument("--repository", default=None, help="Optional GitHub owner/name for --pr.")
+    p_repeat.add_argument("--dispositions-file", default=None, help="Optional JSON mapping finding IDs to {label, evidence}.")
+    p_repeat.add_argument("--protection-boundary-changed", action="store_true", help="Force full-diff fallback for boundary edit.")
+    p_repeat.add_argument("--brief-only", action="store_true", help="Print only the rendered Markdown brief section.")
+    p_repeat.add_argument("--repo-root", type=Path, default=Path("."), help="Repository holding the change. Default: .")
+    p_repeat.add_argument("--repo", help="Optional fleet repository key matching --repo-root. Example: machinery")
+    p_repeat.set_defaults(func=_cmd_repeat_packet)
 
     return parser
 
