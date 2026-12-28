@@ -877,7 +877,7 @@ def test_reader_inventory_has_no_unclassified_or_double_counted_settings() -> No
     from lu_machinery.config_layer.loader import NON_LIVE_CONFIGS
     from lu_machinery.config_layer.schemas import _BUILTIN_SCHEMAS
 
-    strict = ["branch_sweep.yaml", "review_tiers.yaml", "review_budget_policy.yaml", "review_parameters.yaml"]
+    strict = ["branch_sweep.yaml", "checkout_lock.yaml", "review_tiers.yaml", "review_budget_policy.yaml", "review_parameters.yaml"]
     assert sorted([*_operating_readers(), *strict, *NON_LIVE_CONFIGS]) == sorted(_BUILTIN_SCHEMAS)
 
 
