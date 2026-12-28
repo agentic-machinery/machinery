@@ -122,7 +122,8 @@ def test_settlement_keeps_collected_files_until_somebody_moves_them(monkeypatch,
     scratch.settle(record, lambda: True)
     assert record["task_scratch_disposition"] == "retained" and scratch.pending(record), record
     assert "1 collected audio, PDF or e-book" in record["task_scratch_disposition_reason"]
-    assert (tree / "log.txt").exists()
+    assert (tree / "src" / "book.pdf").is_file()
+    assert not (tree / "log.txt").exists()
 
     (tree / "src" / "book.pdf").rename(tmp_path / "book.pdf")
     scratch.settle(record, lambda: True)

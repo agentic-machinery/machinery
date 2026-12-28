@@ -383,6 +383,8 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
         if placed_run is not None and placement_reconcile:
             reconcile_placement(path.parent, placed_run.hands, placed_run.settings,
                                 settled_run=(record["task_id"], record["run_nonce"]))
+            if scratch.pending(record):
+                _settle_placed_task_scratch(path, record, placed_run)
         item_owner.hand_over([record])
         if "orchestrator" not in record and _finished(record):
             _release_parent_stream_if_settled(record)
@@ -2674,6 +2676,137 @@ def _compress_settled_logs(record: dict, *, liveness_kept: bool = False) -> bool
     return _set_log_compression(record, outcomes)
 
 
+_VALID_SCRATCH_DISPOSITIONS = frozenset({"removed", "absent", "retained", "in_use", "failed", "kept", "refused"})
+
+
+def _record_placed_scratch_outcome(
+    path: Path, record: dict, disposition: str, reason: str, found_bytes: int | None
+) -> None:
+    """Persist a placed task's scratch disposition under the task-state lock and mirror it into ``record``."""
+    with store.task_state_lock(path):
+        current = store.read(record["task_id"], record.get("run_nonce"), missing_ok=True)
+        if (
+            isinstance(current, dict)
+            and current.get("task_id") == record["task_id"]
+            and current.get("run_nonce") == record.get("run_nonce")
+            and scratch.settleable(current)
+        ):
+            current.update(
+                task_scratch_disposition=disposition,
+                task_scratch_disposition_reason=reason,
+                task_scratch_bytes=found_bytes,
+            )
+            store.replace(current, path, require_existing=True, settlement_retry=True)
+    record.update(
+        task_scratch_disposition=disposition,
+        task_scratch_disposition_reason=reason,
+        task_scratch_bytes=found_bytes,
+    )
+
+
+def _settle_placed_task_scratch(
+    path: Path, record: dict, placed_run: placement.PlacementRun | None = None
+) -> None:
+    """Settle a placed write task's scratch on its peer server outside the task-state lock (#3198 AC-02).
+
+    Requires declared artifacts to be taken over (``promoted`` or ``none``) before asking the peer to settle,
+    and relies on the peer's own quiet-launch check to prove the process gone. A lost connection or refusal
+    leaves the disposition retried (never ``removed``) for the next hourly pass.
+    """
+    if _placed_server(record) is None or record.get("mode") != "workspace-write" or not scratch.pending(record):
+        return
+    if placed_run is None:
+        try:
+            placed_run = _open_placed_run(path, record)
+        except FileNotFoundError:
+            _record_placed_scratch_outcome(path, record, "absent", "no scratch created by this run", None)
+            return
+        except placement.PlacementError:
+            _record_placed_scratch_outcome(path, record, "retained", "placement configuration unavailable", None)
+            return
+    try:
+        outcome = placed_run.read()
+    except (OSError, ValueError, placement.PlacementError):
+        _record_placed_scratch_outcome(path, record, "retained", "placement record unreadable", None)
+        return
+    raw_launches = outcome.get("launches")
+    launches = raw_launches if isinstance(raw_launches, dict) else {}
+    n = outcome.get("current_launch")
+    if n is None and not launches:
+        _record_placed_scratch_outcome(path, record, "absent", "no scratch created by this run", None)
+        return
+    if type(n) is not int or n < 1:
+        n = max((int(k) for k in launches if isinstance(k, str) and k.isdigit()), default=1)
+    artifacts = outcome.get("artifacts")
+    if not isinstance(artifacts, dict) or artifacts.get("state") not in ("promoted", "none"):
+        _record_placed_scratch_outcome(path, record, "retained", "placed artifacts not yet taken over", None)
+        return
+    h = outcome.get("h")
+    expected_h = placement.run_hash(record["task_id"], str(record.get("run_nonce") or ""))
+    if not isinstance(h, str) or h != expected_h:
+        _record_placed_scratch_outcome(path, record, "refused", "placement run identity mismatch", None)
+        return
+    try:
+        raw = placed_run.hands.get(h, n, "scratch-settle", 0, 4096, timeout=placed_run.settings.import_seconds)
+    except (placement.HandsUnreachable, placement.HandsReplyLost, OSError):
+        _record_placed_scratch_outcome(path, record, "retained", "peer scratch settlement unanswered", None)
+        return
+    except placement.HandsRefused as exc:
+        if exc.code == "not_collected":
+            _record_placed_scratch_outcome(path, record, "retained", "the provider is not proven gone", None)
+        elif exc.code == "not_listed":
+            _record_placed_scratch_outcome(path, record, "retained", "peer does not support scratch settlement", None)
+        elif exc.code == "released":
+            _record_placed_scratch_outcome(path, record, "retained", "peer scratch identity unavailable", None)
+        else:
+            _record_placed_scratch_outcome(path, record, "failed", f"peer_refused:{exc.code}"[:300], None)
+        return
+    try:
+        doc = json_depth.loads(raw.decode("utf-8"), max_depth=4)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        _record_placed_scratch_outcome(path, record, "retained", "peer scratch settlement reply invalid", None)
+        return
+    if (
+        not isinstance(doc, dict)
+        or set(doc) != {"disposition", "reason", "bytes"}
+        or not isinstance(doc["disposition"], str)
+        or doc["disposition"] not in _VALID_SCRATCH_DISPOSITIONS
+        or not isinstance(doc["reason"], str)
+        or not (doc["bytes"] is None or (type(doc["bytes"]) is int and doc["bytes"] >= 0))
+    ):
+        _record_placed_scratch_outcome(path, record, "retained", "peer scratch settlement reply invalid", None)
+        return
+    _record_placed_scratch_outcome(path, record, doc["disposition"], doc["reason"][:300], doc["bytes"])
+
+
+def _retry_placed_task_scratch(path: Path, record: dict) -> None:
+    """Hourly retry for a placed write task's scratch: finish pending artifact/release reconciliation, then settle."""
+    if _placed_server(record) is None or record.get("mode") != "workspace-write" or not scratch.pending(record):
+        return
+    try:
+        placed_run = _open_placed_run(path, record)
+    except FileNotFoundError:
+        _record_placed_scratch_outcome(path, record, "absent", "no scratch created by this run", None)
+        return
+    except placement.PlacementError:
+        _record_placed_scratch_outcome(path, record, "retained", "placement configuration unavailable", None)
+        return
+    with contextlib.suppress(Exception):
+        outcome = placed_run.read()
+        artifacts = outcome.get("artifacts")
+        charge = placement.ChargeIndex(placement.state_directory(path.parent)).lookup(
+            placed_run.hands.server, record["task_id"], str(record.get("run_nonce") or "")
+        )
+        if charge is not None or not isinstance(artifacts, dict) or artifacts.get("state") not in ("promoted", "none"):
+            reconcile_placement(
+                path.parent,
+                placed_run.hands,
+                placed_run.settings,
+                settled_run=(record["task_id"], str(record.get("run_nonce") or "")),
+            )
+    _settle_placed_task_scratch(path, record, placed_run)
+
+
 def _settle_task_scratch(record: dict, *, liveness_kept: bool = False) -> None:
     """Remove the task's scratch, its write worker's TMPDIR, once the provider is proven gone (scratch.settle).
 
@@ -2682,8 +2815,16 @@ def _settle_task_scratch(record: dict, *, liveness_kept: bool = False) -> None:
     A service this task started that is not proven stopped once the provider is gone keeps it too: the scratch
     holds the list of them. Only a scope launch's probe sees every descendant from any process, so only a scope
     launch's scratch is released here. A fallback launch's scratch is kept for good (``kept``) and left to
-    tmp_sweep's settled-task rule.
+    tmp_sweep's settled-task rule. Placed write tasks settle on their peer outside the task-state lock.
     """
+    if _placed_server(record) is not None and record.get("mode") == "workspace-write":
+        if "task_scratch_disposition" not in record:
+            record.update(
+                task_scratch_disposition="retained",
+                task_scratch_disposition_reason="placed scratch awaiting peer settlement",
+                task_scratch_bytes=None,
+            )
+        return
 
     def provider_gone() -> bool:
         return not liveness_kept and _provider_alive(record) is False
@@ -2840,6 +2981,7 @@ def _settle_left(record: dict, salvage: bool, borrower_paths: _BorrowerPaths | N
     """One finished task's retry: its worktree, else its caches and scratch, under its task-state lock."""
     path = store.record_path(record["task_id"])
     reaped: dict | None = None
+    placed_scratch_record: dict | None = None
     # wait() takes this lock before it reports a terminal task, so it never returns mid-removal.
     with store.task_state_lock(path):
         current = json_depth.loads(store.read_regular_bytes(path), max_depth=512)
@@ -2861,6 +3003,10 @@ def _settle_left(record: dict, salvage: bool, borrower_paths: _BorrowerPaths | N
                 _compress_settled_logs(current)
             if current != before:
                 store.replace(current, path, require_existing=True, settlement_retry=True)
+        if _placed_server(current) is not None and scratch.pending(current):
+            placed_scratch_record = dict(current)
+    if placed_scratch_record is not None:
+        _retry_placed_task_scratch(path, placed_scratch_record)
     if reaped is not None and "orchestrator" not in reaped and _finished(reaped):
         _release_parent_stream_if_settled(reaped)
 
@@ -3540,7 +3686,32 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
         _require_placed_sources(spec)
     try:
         if start is not None:
-            scratch.start(record, spec.task_id)  # the provider's TMPDIR, before any provider CLI runs with it
+            prior_scratch: dict | None = None
+            if launch_number > 1:
+                prior_task = run_dir.parent.parent / str(launch_number - 1) / "out" / ".task" / "task.json"
+                with contextlib.suppress(OSError, ValueError, placement.PlacementError):
+                    prior_doc = placement._read_json(prior_task)
+                    cand = prior_doc.get("task_scratch")
+                    if (
+                        isinstance(cand, dict)
+                        and cand.get("path") == str(scratch.environment.task_scratch_path(spec.task_id))
+                        and type(cand.get("dev")) is int
+                        and type(cand.get("ino")) is int
+                    ):
+                        info = os.lstat(cand["path"])
+                        if (
+                            stat.S_ISDIR(info.st_mode)
+                            and (info.st_dev, info.st_ino) == (cand["dev"], cand["ino"])
+                            and info.st_uid == os.geteuid()
+                            and stat.S_IMODE(info.st_mode) == 0o700
+                        ):
+                            prior_scratch = cand
+            if prior_scratch is not None:
+                record["task_scratch"] = prior_scratch
+            else:
+                scratch.start(record, spec.task_id)  # the provider's TMPDIR, before any provider CLI runs with it
+            # Persist task_scratch before launching the provider so even SIGKILL/OOM leaves its identity for settlement.
+            placement._write_json(path, record, root=run_dir)
         invocation = _admit_invocation(spec, _build_invocation(spec, placed_tasks=state_dir), record)
         if start is None:
             if refusal := providers.read_only_refusal(spec.agent, invocation.env):
@@ -3744,18 +3915,17 @@ def _placed_write_start(worktree: Path, *, requires_sources: bool = False) -> st
 
 
 def _finish_placed_write(record: dict, worktree: Path, start: str, run_dir: Path) -> None:
-    """After the provider's process group has ended (``communicate``, ``_end_lingering``): seal its commits for main
-    and remove its scratch."""
-    try:
-        if "orchestrator" in record:
-            # Main checks its own tree separately. Never let a peer turn export a product change.
-            if (git._verification_git(worktree, "rev-parse", "--verify", "HEAD^{commit}") != start
-                    or git._verification_git(worktree, "status", "--porcelain", "--untracked-files=all")):
-                raise placement.PlacementError("orchestrator_product_write")
-        else:
-            _bundle_placed_commits(worktree, start, run_dir / placement.COMMITS_BLOB)
-    finally:
-        scratch.settle(record, lambda: True)
+    """After the provider's process group has ended (``communicate``, ``_end_lingering``): seal its commits for main.
+
+    The task scratch stays until the peer unit is proven quiet and main has taken over declared artifacts (#3198).
+    """
+    if "orchestrator" in record:
+        # Main checks its own tree separately. Never let a peer turn export a product change.
+        if (git._verification_git(worktree, "rev-parse", "--verify", "HEAD^{commit}") != start
+                or git._verification_git(worktree, "status", "--porcelain", "--untracked-files=all")):
+            raise placement.PlacementError("orchestrator_product_write")
+    else:
+        _bundle_placed_commits(worktree, start, run_dir / placement.COMMITS_BLOB)
 
 
 def _bundle_placed_commits(worktree: Path, start: str, bundle: Path) -> None:
@@ -5397,6 +5567,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             if placed_run is not None:
                 reconcile_placement(path.parent, placed_run.hands, placed_run.settings,
                                     settled_run=(record["task_id"], record["run_nonce"]))
+                if scratch.pending(record):
+                    _settle_placed_task_scratch(path, record, placed_run)
             elif not record_lost and not record_damaged and placed_server is None:
                 # Outside task_state_lock, before the final stream release.
                 from lu_machinery.dispatcher import host_admission

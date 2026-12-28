@@ -55,7 +55,7 @@ import sys
 import tarfile
 import time
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -63,13 +63,23 @@ from typing import Any
 
 from lu_machinery import state_paths
 from lu_machinery.common import json_depth
-from lu_machinery.common.repo_root import MachineryConfigError, main_checkout_root, product_root, state_root
+from lu_machinery.common.git_context import sanitized_git_env
+from lu_machinery.common.repo_root import (
+    MachineryConfigError,
+    configured_primary_root,
+    configured_product_root,
+    configured_repos_root,
+    main_checkout_root,
+    product_root,
+    repos_root,
+    state_root,
+)
 from lu_machinery.common.scratch import (
     DEFAULT_SCRATCH_ROOT,
     fallback_scratch_root,
     resolve_scratch_root,
 )
-from lu_machinery.common.task_scratch import TaskScratchError, mount_points
+from lu_machinery.common.task_scratch import TaskScratchError, fd_mount_id, mount_points
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.hygiene import batch_state_retention
 from lu_machinery.hygiene.batch_state_retention import (
@@ -137,6 +147,11 @@ COLLECTED_SUFFIXES = frozenset(
 # A smaller one is a test's stand-in: the smallest real one of 447 on the host had 3,566 bytes, the largest stand-in 919.
 COLLECTED_MIN_BYTES = 1024  # not-a-parameter: tells a real file from a test stand-in
 _PACKAGE_DIRS = frozenset({"site-packages", "node_modules"})
+# Build, package and VCS cache directories skipped when scanning/hashing collected files (#3198 AC-04).
+_COLLECTED_SKIP_DIRS = _PACKAGE_DIRS | frozenset(
+    {".git", ".astro", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".npm", "npm-cache", "pip-cache"}
+)
+_COLLECTED_GIT_TIMEOUT_S = 30  # not-a-parameter: bounded offline cat-file --batch-check per local clone
 QUIET_S = 12 * 3600  # not-a-parameter: the sweep's default age floor, and what the next run's purge needs
 SYSTEM_TEMP_AREAS = (Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"))
 _VAR_TMP, RECOVERY_DIR_NAME, RECOVERY_SCHEMA, RECOVERY_RETENTION_S = SYSTEM_TEMP_AREAS[-1], "cto-scratch-saved", "tmp-sweep-git-recovery.v1", 2 * DEFAULT_QUARANTINE_S
@@ -1320,20 +1335,241 @@ def tree_facts(
     return allocated, newest, changed, reason or ("git_metadata" if has_git else None)
 
 
-def collected_files(path: Path) -> int:
-    """How many collected files (``COLLECTED_SUFFIXES``) the folder holds; a folder that cannot be read raises ``OSError``."""
+def local_git_clones() -> list[Path]:
+    """Local clones of our registered repositories, ordered with the product checkout first, read without network."""
+    candidates: list[Path] = []
+    product: Path | None = None
+    primary: Path | None = None
+    with contextlib.suppress(MachineryConfigError, OSError):
+        product = configured_product_root()
+    if product is not None:
+        candidates.append(product)
+    with contextlib.suppress(MachineryConfigError, OSError):
+        primary = configured_primary_root()
+    if primary is not None:
+        candidates.append(primary)
+    base: Path | None = None
+    with contextlib.suppress(MachineryConfigError, OSError):
+        base = configured_repos_root()
+    if base is None:
+        if primary is not None:
+            base = primary.parent
+        elif product is not None:
+            base = product.parent
+        else:
+            with contextlib.suppress(MachineryConfigError, OSError):
+                base = repos_root()
+    if base is not None:
+        try:
+            from lu_machinery.orchestration import fleet_repos
 
-    def unreadable(error: OSError) -> None:
-        raise error
+            for repo in fleet_repos.load_fleet_repos().values():
+                candidates.append(base / repo.local_name)
+        except (ImportError, OSError, ValueError):
+            pass
+    clones: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if not os.path.lexists(candidate):
+            continue
+        try:
+            key = candidate.resolve()
+        except (OSError, RuntimeError):
+            key = candidate
+        if key not in seen:
+            seen.add(key)
+            clones.append(candidate)
+    return clones
 
-    found = 0
-    for parent, folders, files in os.walk(path, onerror=unreadable):
-        folders[:] = [name for name in folders if name not in _PACKAGE_DIRS]
-        found += sum(
-            os.lstat(os.path.join(parent, name)).st_size >= COLLECTED_MIN_BYTES
-            for name in files if os.path.splitext(name)[1].lower() in COLLECTED_SUFFIXES
+
+def _clone_git_dir(clone: Path) -> Path | None:
+    """Return the local clone's Git directory without walking up ancestors or following symlinks; None if unreadable."""
+    try:
+        info = os.lstat(clone)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    dot_git = clone / ".git"
+    try:
+        git_info = os.lstat(dot_git)
+        if stat.S_ISDIR(git_info.st_mode):
+            return dot_git
+    except OSError:
+        pass
+    try:
+        head_info = os.lstat(clone / "HEAD")
+        obj_info = os.lstat(clone / "objects")
+        if stat.S_ISREG(head_info.st_mode) and stat.S_ISDIR(obj_info.st_mode):
+            return clone
+    except OSError:
+        pass
+    return None
+
+
+def _git_blob_in_clones(oids: set[str], clones: Sequence[Path]) -> set[str]:
+    """Return the subset of SHA-1 ``oids`` proven to exist as blob objects in ``clones``, offline.
+
+    A clone that cannot be read proves nothing (fail closed).
+    """
+    if not oids or not clones:
+        return set()
+    env = {
+        **sanitized_git_env(strip_config_injection=True),
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_GRAFT_FILE": os.devnull,
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ALLOW_PROTOCOL": "",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "LC_ALL": "C",
+    }
+    proven: set[str] = set()
+    remaining = sorted(oids)
+    for clone in clones:
+        if not remaining:
+            break
+        git_dir = _clone_git_dir(clone)
+        if git_dir is None:
+            continue
+        payload = ("\n".join(remaining) + "\n").encode("ascii")
+        try:
+            # Offline, read-only local object lookup with a fixed argv list; no shell.
+            done = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                [
+                    "git",
+                    "--git-dir",
+                    str(git_dir),
+                    "--no-replace-objects",
+                    "--no-lazy-fetch",
+                    "cat-file",
+                    "--batch-check=%(objecttype)",
+                ],
+                input=payload,
+                capture_output=True,
+                check=False,
+                env=env,
+                timeout=_COLLECTED_GIT_TIMEOUT_S,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if done.returncode != 0:
+            continue
+        lines = done.stdout.splitlines()
+        if len(lines) != len(remaining):
+            continue
+        for oid, line in zip(remaining, lines, strict=True):
+            if line == b"blob":
+                proven.add(oid)
+        remaining = [oid for oid in remaining if oid not in proven]
+    return proven
+
+
+def _git_blob_sha1_fd(dir_fd: int, name: str, expected_dev: int) -> str | None:
+    """Compute the Git SHA-1 blob OID of regular file ``name`` under ``dir_fd`` without following symlinks.
+
+    Returns ``None`` on any read failure, non-regular file, device mismatch or size change (unknown stays).
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_dev != expected_dev:
+            return None
+        expected_size = info.st_size
+        # Git blob object ID format (``blob <size>\0<bytes>``) is SHA-1 in our repositories, not a security digest.
+        hasher = hashlib.sha1(  # nosemgrep: python.lang.security.insecure-hash-algorithm-sha1
+            f"blob {expected_size}\0".encode("ascii"), usedforsecurity=False
         )
-    return found
+        total = 0
+        while chunk := os.read(fd, 1 << 20):
+            hasher.update(chunk)
+            total += len(chunk)
+            if total > expected_size:
+                return None
+        return hasher.hexdigest() if total == expected_size else None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def unbacked_collected_files(path: Path, *, clones: Iterable[Path] | None = None) -> list[tuple[str, ...]]:
+    """Relative path tuples of collected files under ``path`` not proven to exist as blobs in local Git clones.
+
+    Skips build and package cache directories (``_COLLECTED_SKIP_DIRS``), never follows symlinks and never
+    crosses device or mount boundaries. An unreadable directory raises ``OSError``; an unreadable collected
+    file or an unreadable Git clone leaves the file unproven so it stays (#3198).
+    """
+    root_fd = os.open(path, _DIR_FLAGS)
+    candidates: list[tuple[tuple[str, ...], str]] = []
+    unbacked: list[tuple[str, ...]] = []
+    try:
+        root_info = os.fstat(root_fd)
+        root_dev = root_info.st_dev
+        root_mount = fd_mount_id(root_fd)
+        if root_mount is None:
+            raise OSError("mount information unavailable for collected-file scan")
+        stack: list[tuple[int, tuple[str, ...], bool]] = [(root_fd, (), False)]
+        while stack:
+            dir_fd, prefix, owned = stack.pop()
+            try:
+                with os.scandir(dir_fd) as entries:
+                    items = [(entry.name, entry.stat(follow_symlinks=False)) for entry in entries]
+                for name, info in items:
+                    if stat.S_ISDIR(info.st_mode):
+                        if name in _COLLECTED_SKIP_DIRS:
+                            continue
+                        if info.st_dev != root_dev:
+                            raise OSError(f"device boundary at {name!r}")
+                        child_fd = os.open(name, _DIR_FLAGS, dir_fd=dir_fd)
+                        try:
+                            held = os.fstat(child_fd)
+                            held_mount = fd_mount_id(child_fd)
+                            if (
+                                (held.st_dev, held.st_ino) != (info.st_dev, info.st_ino)
+                                or held.st_dev != root_dev
+                                or held_mount is None
+                                or held_mount != root_mount
+                            ):
+                                raise OSError(f"mount or identity boundary at {name!r}")
+                        except BaseException:
+                            os.close(child_fd)
+                            raise
+                        stack.append((child_fd, (*prefix, name), True))
+                    elif (
+                        stat.S_ISREG(info.st_mode)
+                        and info.st_size >= COLLECTED_MIN_BYTES
+                        and os.path.splitext(name)[1].lower() in COLLECTED_SUFFIXES
+                    ):
+                            rel = (*prefix, name)
+                            oid = _git_blob_sha1_fd(dir_fd, name, root_dev)
+                            if oid is None:
+                                unbacked.append(rel)
+                            else:
+                                candidates.append((rel, oid))
+            finally:
+                if owned:
+                    os.close(dir_fd)
+    finally:
+        os.close(root_fd)
+    if candidates:
+        clone_list = local_git_clones() if clones is None else [Path(c) for c in clones]
+        proven = _git_blob_in_clones({oid for _, oid in candidates}, clone_list)
+        unbacked.extend(rel for rel, oid in candidates if oid not in proven)
+    return sorted(unbacked)
+
+
+def collected_files(path: Path, *, clones: Iterable[Path] | None = None) -> int:
+    """How many unbacked collected files (``COLLECTED_SUFFIXES`` not proven in local Git clones) ``path`` holds.
+
+    A folder that cannot be read raises ``OSError``.
+    """
+    return len(unbacked_collected_files(path, clones=clones))
 
 
 def protected_roots() -> set[Path]:

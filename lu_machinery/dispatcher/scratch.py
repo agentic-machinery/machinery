@@ -19,8 +19,9 @@ from __future__ import annotations
 import contextlib
 import os
 import stat
+import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -91,6 +92,17 @@ def settleable(record: dict) -> bool:
     return isinstance(disposition, str) and disposition in RETRY
 
 
+def _placed_write(record: dict) -> bool:
+    """Whether ``record`` is a workspace-write run placed on a peer server (its scratch lives there)."""
+    placement = record.get("placement")
+    return (
+        record.get("mode") == "workspace-write"
+        and isinstance(placement, dict)
+        and isinstance(placement.get("server"), str)
+        and placement["server"] not in ("", "main")
+    )
+
+
 def pending(record: dict) -> bool:
     """Whether a terminal task's recorded scratch still waits: never settled (a dead supervisor) or retried.
 
@@ -98,24 +110,29 @@ def pending(record: dict) -> bool:
     unknown one reads as live.
     """
     status = record.get("status")
-    return (isinstance(status, str) and status in store.TERMINAL and isinstance(record.get("task_scratch"), dict)
-            and settleable(record))
+    return (
+        isinstance(status, str)
+        and status in store.TERMINAL
+        and (isinstance(record.get("task_scratch"), dict) or _placed_write(record))
+        and settleable(record)
+    )
 
 
 def settle(record: dict, provider_gone: Callable[[], bool], kept: str | None = None, *, final: bool = False,
-           hold: Callable[[], str | None] | None = None) -> None:
+           hold: Callable[[], str | None] | None = None, clones: Iterable[Path] | None = None) -> None:
     """Remove the recorded scratch once ``provider_gone()`` proves the provider's process tree gone.
 
     The scratch is the worker's temp area, never deliverable state, so a kept worktree does not keep it.
     ``provider_gone`` is asked only when there is a recorded scratch to remove, and anything but ``True`` keeps
     it. ``kept``, a reason the caller has for keeping it, keeps it too: as ``retained`` (retried), or as ``kept``
     (final) with ``final``. ``hold``, asked only after that proof, returns a reason that keeps it as ``retained``.
-    ``task_scratch_bytes`` is what the pass that recorded the disposition found: the allocated bytes of the
-    directories and files whose every name lies in the scratch, measured before removal (None when the pass did
-    not measure). A refusal or failure is recorded and never raised.
+    Collected files whose content is not proven in a local Git clone stay at their path inside the scratch while
+    everything regenerable goes (#3198). ``task_scratch_bytes`` is the allocated bytes measured before removal
+    for ``removed``, ``in_use`` and ``failed``, or the remaining allocated bytes when ``retained`` after pruning
+    regenerable files (None when the pass did not measure). A refusal or failure is recorded and never raised.
     """
     try:
-        disposition, reason, found = _remove(record, provider_gone, kept, final, hold)
+        disposition, reason, found = _remove(record, provider_gone, kept, final, hold, clones=clones)
     except Exception as exc:  # recorded, never raised: settlement must still publish the record
         disposition, reason, found = "failed", f"{type(exc).__name__}: {exc}"[:300], None
     record.update(task_scratch_disposition=disposition, task_scratch_disposition_reason=reason,
@@ -127,7 +144,7 @@ _Outcome = tuple[str, str, int | None]
 
 
 def _remove(record: dict, provider_gone: Callable[[], bool], kept: str | None, final: bool,
-            hold: Callable[[], str | None] | None) -> _Outcome:
+            hold: Callable[[], str | None] | None, *, clones: Iterable[Path] | None = None) -> _Outcome:
     task_id, created = record.get("task_id"), record.get("task_scratch")
     if not isinstance(task_id, str):
         return "refused", "task id missing", None
@@ -154,7 +171,7 @@ def _remove(record: dict, provider_gone: Callable[[], bool], kept: str | None, f
         return "retained", held, None
     base_fd = os.open(path.parent, _DIR_FLAGS)
     try:
-        return _remove_held(base_fd, path.name, (created["dev"], created["ino"]))
+        return _remove_held(base_fd, path.name, (created["dev"], created["ino"]), clones=clones)
     finally:
         os.close(base_fd)
 
@@ -164,7 +181,150 @@ def _census_outcome(exc: task_scratch.ContainmentError) -> str:
     return "failed" if "mount information unavailable" in str(exc) else "refused"
 
 
-def _remove_held(base_fd: int, name: str, identity: tuple[int, int]) -> _Outcome:
+def _prune_fd(
+    dir_fd: int,
+    *,
+    prefix: tuple[str, ...],
+    keep_files: frozenset[tuple[str, ...]],
+    keep_dirs: frozenset[tuple[str, ...]],
+    device: int,
+    mount_id: int,
+) -> None:
+    """Remove every entry below ``dir_fd`` except ``keep_files`` and their ancestor ``keep_dirs``."""
+    with os.scandir(dir_fd) as it:
+        entries = [(entry.name, entry.stat(follow_symlinks=False)) for entry in it]
+    for name, st in entries:
+        rel = (*prefix, name)
+        if rel in keep_files:
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            if st.st_dev != device:
+                raise task_scratch.ContainmentError(f"refusing to cross a mount boundary at {name!r}")
+            try:
+                child_fd = task_scratch._open_dir_at(dir_fd, name)
+            except PermissionError:
+                task_scratch.grant_owner_rwx(dir_fd, name, st, device=device, mount_id=mount_id)
+                child_fd = task_scratch._open_dir_at(dir_fd, name)
+            try:
+                child_st = task_scratch._verify_held_dir(
+                    child_fd,
+                    expected_dev=st.st_dev,
+                    expected_ino=st.st_ino,
+                    device=device,
+                    mount_id=mount_id,
+                    what=f"directory {name!r}",
+                )
+                if stat.S_IMODE(child_st.st_mode) & stat.S_IRWXU != stat.S_IRWXU:
+                    os.fchmod(child_fd, stat.S_IMODE(child_st.st_mode) | stat.S_IRWXU)
+                if rel in keep_dirs:
+                    _prune_fd(
+                        child_fd,
+                        prefix=rel,
+                        keep_files=keep_files,
+                        keep_dirs=keep_dirs,
+                        device=device,
+                        mount_id=mount_id,
+                    )
+                else:
+                    task_scratch._rmtree_fd(child_fd, device=device, mount_id=mount_id)
+                    task_scratch._rmdir_held(dir_fd, name, held_fd=child_fd, held_st=child_st)
+            finally:
+                os.close(child_fd)
+        else:
+            os.unlink(name, dir_fd=dir_fd)
+
+
+def _prune_except(
+    namespace_fd: int,
+    name: str,
+    *,
+    namespace: Path,
+    expected_dev: int,
+    expected_ino: int,
+    keep_files: frozenset[tuple[str, ...]],
+) -> None:
+    """Remove all entries below ``name`` except ``keep_files`` and their ancestors, with full containment checks."""
+    if "/" in name or name in {"", ".", ".."}:
+        raise task_scratch.ContainmentError(f"invalid invocation directory name {name!r}")
+    mounts = task_scratch.mount_points()
+    if mounts is None:
+        raise task_scratch.ContainmentError("mount information unavailable (/proc/self/mountinfo); refusing to prune")
+    below = task_scratch._mounts_below(namespace / name, mounts)
+    if below:
+        raise task_scratch.ContainmentError(f"mount point(s) below {name!r}: {len(below)}")
+    ns_st = os.fstat(namespace_fd)
+    ns_mount = task_scratch.fd_mount_id(namespace_fd)
+    if ns_mount is None:
+        raise task_scratch.ContainmentError("mount information unavailable for the namespace; refusing to prune")
+    st = os.stat(name, dir_fd=namespace_fd, follow_symlinks=False)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise task_scratch.ContainmentError(f"{name!r} is not a plain directory")
+    if (st.st_dev, st.st_ino) != (expected_dev, expected_ino):
+        raise task_scratch.ContainmentError(f"{name!r} no longer matches its recorded device/inode")
+    if st.st_uid != os.geteuid():
+        raise task_scratch.ContainmentError(f"{name!r} is not owned by uid {os.geteuid()}")
+    if st.st_dev != ns_st.st_dev:
+        raise task_scratch.ContainmentError(f"{name!r} sits on a different device than the namespace")
+    keep_dirs = frozenset(rel[:depth] for rel in keep_files for depth in range(1, len(rel)))
+    inv_fd = task_scratch._open_dir_at(namespace_fd, name)
+    try:
+        inv_st = task_scratch._verify_held_dir(
+            inv_fd,
+            expected_dev=expected_dev,
+            expected_ino=expected_ino,
+            device=ns_st.st_dev,
+            mount_id=ns_mount,
+            what=f"invocation directory {name!r}",
+        )
+        task_scratch._walk_stats(inv_fd, device=inv_st.st_dev, mount_id=ns_mount, opaque_locked=True)
+        _prune_fd(
+            inv_fd,
+            prefix=(),
+            keep_files=keep_files,
+            keep_dirs=keep_dirs,
+            device=inv_st.st_dev,
+            mount_id=ns_mount,
+        )
+    finally:
+        os.close(inv_fd)
+
+
+def preview(path: Path, *, clones: Iterable[Path] | None = None) -> dict[str, Any]:
+    """Read-only preview of what the settlement rule would remove and what would stay in ``path`` (#3198)."""
+    from lu_machinery.hygiene.tmp_sweep import unbacked_collected_files
+
+    started = time.monotonic()
+    resolved = path.resolve()
+    census = _StorageCensus(task_scratch.mount_points())
+    census.measure(resolved, "scratch", expect_dir=True)
+    total_bytes = census.totals()["scratch_bytes"]
+    kept_rels = unbacked_collected_files(resolved, clones=clones)
+    kept_files: list[dict[str, Any]] = []
+    kept_bytes = 0
+    for rel in kept_rels:
+        file_path = resolved.joinpath(*rel)
+        try:
+            info = file_path.lstat()
+            alloc = info.st_blocks * 512
+        except OSError:
+            alloc = 0
+        kept_bytes += alloc
+        kept_files.append({"path": "/".join(rel), "bytes": alloc})
+    would_remove_bytes = max(0, total_bytes - kept_bytes)
+    return {
+        "path": str(resolved),
+        "total_bytes": total_bytes,
+        "would_remove_bytes": would_remove_bytes,
+        "would_keep_bytes": kept_bytes,
+        "kept_count": len(kept_files),
+        "kept_files": kept_files,
+        "disposition": "retained" if kept_files else "removed",
+        "elapsed_s": round(time.monotonic() - started, 3),
+    }
+
+
+def _remove_held(base_fd: int, name: str, identity: tuple[int, int], *,
+                 clones: Iterable[Path] | None = None) -> _Outcome:
     try:
         info = os.stat(name, dir_fd=base_fd, follow_symlinks=False)
     except FileNotFoundError:
@@ -189,15 +349,35 @@ def _remove_held(base_fd: int, name: str, identity: tuple[int, int]) -> _Outcome
     if found.rendezvous:
         reason = f"provider gone; kept whole for {found.rendezvous} socket or FIFO"
         return "in_use", reason, found.allocated
-    from lu_machinery.hygiene.tmp_sweep import collected_files  # the temp sweep's own rule for the same folder
-
-    if collected := collected_files(base / name):
-        return "retained", f"provider gone; kept whole for {collected} collected audio, PDF or e-book file(s)", found.allocated
     holders = _holders(found, str(base / name))
     if holders is None:
         return "failed", "the process table cannot be listed", found.allocated
     if holders:
         return "in_use", f"provider gone; kept whole while {holders} live process(es) hold part of it", found.allocated
+    from lu_machinery.hygiene.tmp_sweep import unbacked_collected_files  # the temp sweep's own rule for the same folder
+
+    try:
+        kept_files = unbacked_collected_files(base / name, clones=clones)
+    except OSError as exc:
+        return "failed", f"{type(exc).__name__}: {exc}"[:300], found.allocated
+    if kept_files:
+        try:
+            _prune_except(
+                base_fd,
+                name,
+                namespace=base,
+                expected_dev=info.st_dev,
+                expected_ino=info.st_ino,
+                keep_files=frozenset(kept_files),
+            )
+            remaining = _census(base_fd, name, info, device=device, mount_id=mount_id)
+        except (task_scratch.ContainmentError, OSError) as exc:
+            return "failed", f"{type(exc).__name__}: {exc}"[:300], found.allocated
+        return (
+            "retained",
+            f"provider gone; kept {len(kept_files)} collected audio, PDF or e-book file(s) not in Git",
+            remaining.allocated,
+        )
     try:
         task_scratch._remove_invocation_dir(base_fd, name, namespace=base, expected_dev=info.st_dev,
                                             expected_ino=info.st_ino)
