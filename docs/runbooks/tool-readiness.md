@@ -10,7 +10,7 @@ needs. Steps live in `CHECKS` in `lu_machinery/ops/tool_readiness.py`.
 
 | Tool | Step | Passes when the recorded output shows |
 | --- | --- | --- |
-| `sources` | Sources MCP `verify_word` | the word it asked for |
+| `sources` | Sources MCP `translate_en_uk` for "book" | its Ukrainian translation |
 | `github` | `gh pr view` | exit 0 and a PR number |
 | `tests` | `pytest` on a test the step writes itself, isolated from the checkout, with its `.venv` or else the interpreter the worker was given | exit 0 and that one test passed |
 | `browser` | Playwright opens a built page at 390 and 1440 in the [sandboxed browser](page-browser.md) | exit 0 and the width each page measured |
@@ -21,15 +21,26 @@ The result comes from the tool output the harness recorded, never from the agent
 
 - **pass**: the tool ran and returned the expected content.
 - **fail**: it ran and did not, or the finished task never called it. A connection that is missing looks like that.
-- **not run**: nothing was measured. The launch was refused or deferred, or the task was cut short. It is never a pass.
+- **not run**: nothing was measured. The launch was refused, or the task was cut short. It is never a pass.
+- **not checked**: a "not run" whose reason starts with `not_checked:`. There was only no start to give now. The rest of
+  the reason is the cause, as the dispatcher's own code where it prints one.
+
+| Cause | Counts as | Case |
+| --- | --- | --- |
+| An account's usage, pause or limit (`MODEL_HEADROOM*`, `MODEL_PAUSED`, `subscription_meter_defer=*`, `rate_limited`), a full or loaded server, a full disk, any other deferral (exit 3) | not checked | none |
+| No pull request with green checks by another family, or its check turned red (`REVIEW_REQUIRED_CHECK_FAILED`) | not checked | none |
+| Unknown model, bad setting, missing rights, any other refusal; pull requests or checks that cannot be read (`pull_requests_unreadable`) | not run | after two results in a row |
+| The tool failed or was never called | fail | at once |
 
 A seat under `unmeasured` is listed with its reason and opens no case. The coordinator is one: only the CTO seat may
-start an orchestrator turn.
+start an orchestrator turn. A seat on a helper-only model (Haiku) declares its `task_family`; without one the dispatcher
+refuses every start.
 
-A reviewer canary needs an open, ready PR written by another family. It passes only that family's author model beside
+A reviewer canary needs an open, ready PR written by another family, with every check green. It looks
+at the 20 newest and reads their checks just before the start. It passes only that family's author model beside
 the PR, so it uses no review round, and it posts no verdict. When a PR is refused or its checkout
-cannot be set up, for example for failed checks or an old Node version, it tries one more. A PR with
-conflicts is never chosen. With no such PR its tools are not run.
+cannot be set up, for example for an old Node version, it tries one more. A PR with
+conflicts is never chosen. With no such PR its tools are not checked.
 
 ## Commands
 
@@ -41,9 +52,8 @@ conflicts is never chosen. With no such PR its tools are not run.
 
 The check runs one canary at a time. It asks for admission with a dry run first, so a server that is already full leaves
 no failed task (a competing launch taking the last slot in between still leaves one refused record; tracked in #3132).
-A cell without room waits for the next pass, after a pause that doubles each time, and is stored as not run with the
-reason `admission` if it never gets in. Nothing is launched later than four hours after the start,
-or after a canary whose end is not proven.
+A cell that is not checked is not asked again that day: the next daily run tries it. Nothing is launched later than four
+hours after the start, or after a canary whose end is not proven.
 
 A partial run needs `--no-store`, because stored runs always cover every seat and server. `weekly` prints the retro's
 table for the last seven days.
@@ -63,8 +73,10 @@ job covers every server, because it launches each canary through the dispatcher'
   names the runs whose changes the owner was told.
 - Servers are named `main` and `peer-<id>`. The ID comes from the server's name, so it never moves to another server.
 - A failing cell opens one case, owned by `owner` in the configuration. So does a cell that two runs in a row could not
-  measure. The owner gets one Fleet message when cases open or clear. A message that could not be sent goes out with
-  the next run.
+  measure. A cell that was not checked opens no case, closes none and does not break the count of two.
+- The owner gets one Fleet message for a run that changes something, with one line for each cause: the cause, the number
+  of cells and where. `UNCHECKED` names cells without a result for more than a day. It is said once, until the cell is
+  measured again. A message that could not be sent goes out with the next run.
 - A case closes when the same cell passes again or leaves the check. A returning cell starts a fresh count.
   The two latest complete runs by finish time determine whether a case is open. Ties follow storage order.
   A late run that changes the decision gets its own notice. Earlier notices stay unchanged.

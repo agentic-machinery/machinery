@@ -13,6 +13,8 @@ from lu_machinery.ops import tool_readiness as tr
 from lu_machinery.orchestration.process_identity import CommandResult
 
 NONCE = "ab12cd34"
+GREEN_PR = CommandResult(0, json.dumps({"state": "OPEN", "statusCheckRollup": [
+    {"__typename": "CheckRun", "workflowName": "CI", "name": "tests", "conclusion": "SUCCESS"}]}), "")
 
 
 def test_runtime_override_cannot_redirect_canary_dispatch(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -169,7 +171,8 @@ def test_a_task_that_never_started_tries_the_next_pr_and_keeps_its_reason(tmp_pa
 
     def cell(records: dict[str, dict]) -> dict:
         return tr.run_seat(config, seat, "server-2", "peer", "t", slug="o/r", pulls=[tr.PullRequest(9, "agy"), tr.PullRequest(8, "claude")],
-                           command=lambda _argv, _timeout: CommandResult(0, "", ""), read_record=records.__getitem__,
+                           command=lambda argv, _timeout: GREEN_PR if argv[0] == "gh" else CommandResult(0, "", ""),
+                           read_record=records.__getitem__,
                            settings=tr.RunSettings())["tools"]["fleet"]
 
     first, second = "t-server-2-reviewer-codex", "t-server-2-reviewer-codex-2"
@@ -287,6 +290,61 @@ def test_removal_breaks_the_miss_streak_and_blocks_late_failures(tmp_path: Path,
     assert sent == ["tool-readiness-r5"]
 
 
+def _held(number: int, cause: str = "MODEL_HEADROOM", **tools: str) -> dict:
+    run = _run(number, **{**tools, "github": tr.NOT_RUN})
+    run["cells"][0]["tools"]["github"].update(reason=f"not_checked:{cause}", error="❌ held")
+    return run
+
+
+def test_an_unchecked_cell_opens_and_closes_no_case_and_hides_no_lasting_miss() -> None:
+    """Defect class: a busy account opens a case, clears a real one, or resets the count of a refusal that stays."""
+    def after(*runs: dict) -> list[str]:
+        return list(tr.replay(runs)[0])
+
+    assert after(_held(1), _held(2), _held(3)) == []
+    assert after(_run(1, github=tr.FAIL), _held(2), _held(3)) == [CASE]
+    assert after(_run(1, github=tr.FAIL), _held(2), _run(3, github=tr.PASS)) == []
+    assert after(_run(1, github=tr.NOT_RUN), _held(2), _run(3, github=tr.NOT_RUN)) == [CASE]
+    # Rows stored before this rule keep their case until a clean run.
+    old = [_run(1, github=tr.NOT_RUN), _run(2, github=tr.NOT_RUN)]
+    assert after(*old, _held(3)) == [CASE] and after(*old, _held(3), _run(4, github=tr.PASS)) == []
+
+
+def test_a_cell_unchecked_for_more_than_a_day_is_said_once_until_it_is_measured(tmp_path: Path) -> None:
+    """Defect class: a cell nobody could check stays silent for weeks, or is repeated to its owner every day."""
+    sent: list[tuple[str, str]] = []
+
+    def notify(_to: str, body: str, key: str) -> bool:
+        sent.append((key.removeprefix("tool-readiness-"), body.splitlines()[1]))
+        return True
+
+    same_day = _held(1)
+    same_day.update(run_id="r1b", finished_at="2026-12-01T09:00:00Z")
+    for run in (_run(1, github=tr.PASS), same_day, _held(3), _held(4), _run(5, github=tr.PASS), _held(6), _held(7)):
+        tr.record_run(tmp_path, run, notify=notify)
+    assert [key for key, _ in sent] == ["r3", "r7"]
+    assert sent[0][1] == "UNCHECKED for more than a day 1 cell, MODEL_HEADROOM: ❌ held. Where: reviewer-codex on server-2 (github)"
+    # A pass that is stored late, behind a newer run, also ends the time that was told; one from before it does not.
+    for late, said in ((4, ["r3", "r7"]), (2, ["r3"])):
+        events = tr.replay([_run(1, github=tr.PASS), _held(3), _held(5), _run(late, github=tr.PASS), _held(7)])[1]
+        assert [run_id for run_id, rows in events.items() if rows] == said
+
+
+def test_one_cause_is_one_line_with_its_number_of_cells(tmp_path: Path) -> None:
+    """Defect class: one refusal fills the owner's message with a line for every tool, or two causes read as one."""
+    sent: list[str] = []
+    run = _run(1)
+    tools = ("github", "sources", "tests")
+    run["cells"] = [{**run["cells"][0], "seat": seat, "server": server, "tools": {
+        tool: {"status": tr.FAIL, "reason": "tool_failed", "error": error.format(seat)} for tool in tools}}
+        for seat, error in (("a", "push toolcheck-1-{} denied"), ("b", "push toolcheck-1-{} denied"), ("c", "no module"))
+        for server in ("main", "peer-1")]
+    tr.record_run(tmp_path, run, notify=lambda _to, body, _key: sent.append(body) is None)
+    lines = sent[0].splitlines()[1:-1]
+    assert [line.split(",")[0] for line in lines] == ["OPEN 12 cells", "OPEN 6 cells"]
+    assert "denied" in lines[0] and "b on peer-1 (github, sources, tests)" in lines[0] and "no module" in lines[1]
+
+
 def test_delayed_failure_still_opens_a_case_across_a_single_miss() -> None:
     """Defect class: a later unmeasured run hides the failure that preceded it."""
     failed = _run(1, github=tr.FAIL)
@@ -362,10 +420,9 @@ def test_a_seat_that_is_never_measured_opens_a_case_on_the_second_run(tmp_path: 
 
 
 def _check(tmp_path: Path, codes: dict[str, list[int]], log: list[str],
-           refusal: str = "no room") -> tuple[dict, list[float], list[str]]:
+           refusal: str = "no room") -> tuple[dict, list[str]]:
     """One seat on one server. ``codes`` are the exit codes of its dry runs and launches; then each exits 0."""
     (tmp_path / "log").write_text("\n".join(log), encoding="utf-8")
-    slept: list[float] = []
     asked: list[str] = []
 
     def command(argv, _timeout):
@@ -376,18 +433,17 @@ def _check(tmp_path: Path, codes: dict[str, list[int]], log: list[str],
 
     run = tr.run_check(tr.load_config(), {"server-1": "main"}, slug="o/r", pulls=[tr.PullRequest(7, "claude")],
                        command=command, only=["recon-claude"],
-                       read_record=lambda _task: {"status": "done", "log_paths": {"stdout": str(tmp_path / "log")}},
-                       settings=tr.RunSettings(window_s=100, pause_s=10, sleep=slept.append, clock=lambda: sum(slept)))
-    return run["cells"][0]["tools"], slept, asked
+                       read_record=lambda _task: {"status": "done", "log_paths": {"stdout": str(tmp_path / "log")}})
+    return run["cells"][0]["tools"], asked
 
 
-def test_a_busy_server_is_asked_less_and_less_often_and_never_gets_a_refused_launch(tmp_path: Path) -> None:
-    """Defect class: the check retries against a full server, and every refusal is shown to the owner as a failed job."""
-    tools, slept, asked = _check(tmp_path, {"dry": [3] * 99}, [])
-    assert {(row["status"], row["reason"], row["error"]) for row in tools.values()} == {(tr.NOT_RUN, tr.ADMISSION, "no room")}
-    assert slept == [10, 20, 40] and asked == ["dry"] * 4
-    tools, slept, asked = _check(tmp_path, {"dry": [3]}, _claude("mcp__sources__verify_word", {"word": "x"}, "книга: noun"))
-    assert asked == ["dry", "dry", "launch", "wait"]
+def test_a_busy_server_is_asked_once_and_never_gets_a_refused_launch(tmp_path: Path) -> None:
+    """Defect class: the check launches on a full server, and the owner sees the refusal as a failed job."""
+    tools, asked = _check(tmp_path, {"dry": [3]}, [])
+    assert {(row["status"], row["reason"], row["error"]) for row in tools.values()} == {(tr.NOT_RUN, "not_checked:start_deferred", "no room")}
+    assert asked == ["dry"]
+    tools, asked = _check(tmp_path, {}, _claude("mcp__sources__translate_en_uk", {"query": "book"}, "книга: noun"))
+    assert asked == ["dry", "launch", "wait"]
     assert tools["sources"]["status"] == tr.PASS and tools["github"]["reason"] == "tool_never_called"
 
 
@@ -415,17 +471,15 @@ def test_peer_refusal_shapes_cannot_expose_the_placement_name_in_history(tmp_pat
 
 
 @pytest.mark.parametrize("code", ["does_not_fit", "load_above_aim"])
-def test_a_full_peer_is_waited_for_like_a_full_server(tmp_path: Path, code: str) -> None:
+def test_a_full_peer_is_unchecked_like_a_full_server(tmp_path: Path, code: str) -> None:
     """Defect class: a peer without memory headroom, or above its load aim, is refused with another exit status, so its
-    cells lose the whole day."""
-    full = f"dispatcher: placement_server_ineligible: elsewhere: {code}"
-    tools, slept, asked = _check(tmp_path, {"dry": [2]}, [], full)
-    assert slept == [10] and asked == ["dry", "dry", "launch", "wait"]
+    cells read as refused tools."""
+    tools, _ = _check(tmp_path, {"dry": [2]}, [], f"dispatcher: placement_server_ineligible: elsewhere: {code}")
     # A peer's placement name must not undo the public label on an unmeasured cell.
-    tools, _, _ = _check(tmp_path, {"dry": [2] * 5}, [], full)
-    assert {row["error"] for row in tools.values()} == {f"dispatcher: placement_server_ineligible: <server>: {code}"}
-    tools, slept, _ = _check(tmp_path, {"dry": [2]}, [], "dispatcher: placement_server_ineligible: elsewhere: hello_mismatch")
-    assert slept == [] and {row["reason"] for row in tools.values()} == {"launch_refused"}
+    assert {(row["reason"], row["error"]) for row in tools.values()} == {
+        (f"not_checked:{code}", f"dispatcher: placement_server_ineligible: <server>: {code}")}
+    tools, _ = _check(tmp_path, {"dry": [2]}, [], "dispatcher: placement_server_ineligible: elsewhere: hello_mismatch")
+    assert {row["reason"] for row in tools.values()} == {"launch_refused"}
     assert all("elsewhere" not in row["error"] for row in tools.values())
 
 
@@ -508,20 +562,126 @@ def test_a_hostile_checkout_cannot_supply_the_test_result(tmp_path: Path) -> Non
     assert done.returncode == 0 and tr.CHECKS["tests"].expect.search(done.stdout) and "[100%]" in done.stdout
 
 
-def test_a_refused_launch_is_not_run_and_is_not_repeated(tmp_path: Path) -> None:
-    """Defect class: a release hold or an account limit is reported as broken tools, or retried as failed jobs."""
-    for codes, reason in (({"dry": [2]}, "launch_refused"), ({"launch": [3, 3]}, "launch_deferred")):
-        tools, slept, asked = _check(tmp_path, codes, [])
-        assert {(row["status"], row["reason"]) for row in tools.values()} == {(tr.NOT_RUN, reason)}
-        assert slept == [] and asked.count("launch") <= 1
+def _refusals() -> tuple[dict[str, tuple[int, str]], dict[str, tuple[int, str]]]:
+    """Real refusals by cause, each with the dispatcher's exit status: those that pass by themselves, and lasting ones."""
+    from types import SimpleNamespace
+
+    from lu_machinery.agent_runtime import mechanical_admission, model_pause
+    from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused
+    from lu_machinery.agent_runtime.errors import RateLimitedError
+    from lu_machinery.dispatcher import checks
+    from lu_machinery.fleet import credit_lane
+    from lu_machinery.orchestration import dispatch_admission as admission
+
+    model = "claude-opus-5-6"
+    policy = {"headroom": [{"lane": "claude", "pattern": "claude-*", "max_weekly_used_pct": 85}]}
+    credit = SimpleNamespace(lane_models=lambda _lane: ("m",), path=Path("credit_lanes.yaml"))
+
+    def used(value: float | None) -> str:
+        return f"❌ {model_pause.refusal_reason(model, policy=policy, used_pct=lambda _lane: value)}"
+
+    def spent(state: str) -> str:
+        return "❌ dispatch refused: " + credit_lane.refusal_text("codex", model, {"state": state, "reason": "r"}, credit)
+
+    def raised(names: str, check, *args, **kwargs) -> str:
+        with pytest.raises(ValueError, match=names) as refused:
+            check(*args, **kwargs)
+        return f"dispatcher: {refused.value}"
+
+    limits = admission.load_thresholds()
+    memory = admission.HostProbe(1, None, 4, True)
+    busy = admission.HostProbe(None, 999.0, 4, True)
+
+    def host(probe: admission.HostProbe) -> str:
+        return f"❌ dispatch admission deferred for a workspace-write worker: {admission.host_failures(probe, limits)[0]}. Retry later."
+
+    meter = admission.MeterCheck("agy:gemini", 1, 1, 60.0, defer=admission.MeterDefer.CAP).clause()
+    passing = {
+        "MODEL_HEADROOM_USAGE_UNKNOWN": (2, used(None)),
+        "MODEL_HEADROOM": (2, used(99.0)),
+        "CREDIT_PERIOD_MODEL_REFUSED": (2, spent(credit_lane.CREDIT_BALANCE_PRESENT)),
+        "subscription_meter_defer=cap": (3, f"❌ dispatch admission deferred for a workspace-write worker: {meter}. Retry later."),
+        "rate_limited": (3, str(RateLimitedError("codex", "m", "rate_limited 9s ago"))),
+        "load_defer=above_limit": (3, f"❌ dispatch admission deferred for a read-only worker: load_defer={admission.LoadDefer.ABOVE_LIMIT}: load 9."),
+        "memory_pressure_high": (3, f"❌ dispatch admission deferred for a read-only worker: {admission.MEMORY_PRESSURE_HIGH}: some avg10=9%"),
+        "MemAvailable": (3, host(memory)),
+        "load": (3, host(busy)),
+        "start_deferred": (3, "❌ dispatch admission deferred for a read-only worker: no slot."),
+        "disk_full": (4, "❌ dispatch admission refused for a read-only worker: disk 97% used."),
+        "load_above_aim": (2, "dispatcher: placement_server_ineligible: elsewhere: load_above_aim"),
+    }
+    lasting = {
+        "unknown model": (2, raised("claude-none-9", checks.check_model_admission, "claude", "claude-none-9", "read-only", {}, b"")),
+        "untyped helper": (2, raised("MECHANICAL_TASK_REFUSED", mechanical_admission.refuse_mechanical_task, ["claude-haiku-5-5"],
+                                     mode="read-only")),
+        "bad setting": (2, spent(credit_lane.POLICY_ERROR)),
+        "missing rights": (2, f"dispatcher: {CodexAccountRefused('codex_account_not_logged_in')}"),
+        "wrong peer": (2, "dispatcher: placement_server_ineligible: elsewhere: class_not_placeable"),
+    }
+    return passing, lasting
 
 
-def test_canaries_never_overlap_and_a_waiting_cell_does_not_hold_up_the_others(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stage", ["dry", "launch"])
+def test_a_start_refused_for_now_is_unchecked(tmp_path: Path, stage: str) -> None:
+    """Defect class: an account's limit, a full pool or a busy host is stored as a refused tool, or two causes as one."""
+    for cause, (code, text) in _refusals()[0].items():
+        tools, asked = _check(tmp_path, {stage: [code]}, [], text)
+        assert {(row["status"], row["reason"]) for row in tools.values()} == {(tr.NOT_RUN, f"not_checked:{cause}")}
+        assert asked[-1] == stage
+
+
+def test_a_start_refused_for_a_lasting_reason_stays_a_refusal(tmp_path: Path) -> None:
+    """Defect class: an unknown model, a bad setting or missing rights hides among the starts that only have to wait."""
+    for name, (code, text) in _refusals()[1].items():
+        tools, asked = _check(tmp_path, {"dry": [code]}, [], text)
+        assert {(row["status"], row["reason"]) for row in tools.values()} == {(tr.NOT_RUN, "launch_refused")}, name
+        assert asked == ["dry"]
+
+
+def test_no_canary_starts_after_the_window(tmp_path: Path) -> None:
+    """Defect class: a slow dry run ends after the window and still starts a canary beside the next day's work."""
+    now, asked = [0.0], []
+
+    def command(argv, _timeout):
+        asked.append("dry" if "--dry-run" in argv else "other")
+        now[0] += 60
+        return CommandResult(0, "", "")
+
+    run = tr.run_check(tr.load_config(), {"main": "main", "peer": "peer"}, slug="o/r", pulls=[tr.PullRequest(7, "claude")], command=command,
+                       only=["recon-claude"], read_record=lambda _task: {}, settings=tr.RunSettings(window_s=60, clock=lambda: now[0]))
+    assert asked == ["dry"]
+    assert {row["reason"] for cell in run["cells"] for row in cell["tools"].values()} == {"window_closed"}
+
+
+@pytest.mark.parametrize(("record", "reason"), [
+    ({"status": "failed", "error": "MODEL_HEADROOM: m is held for plan headroom"}, "not_checked:MODEL_HEADROOM"),
+    ({"status": "rate_limited", "error": "codex/m rate limited: r"}, "not_checked:rate_limited"),
+    ({"status": "failed", "error": "MODEL_ROLE_BANNED: m"}, "task_failed"),
+])
+def test_an_account_refused_by_the_worker_itself_is_unchecked(tmp_path: Path, record: dict, reason: str) -> None:
+    """Defect class: the account runs out between the launch and the agent's start, and the tools read as broken."""
+    config = tr.load_config()
+    (tmp_path / "log").write_text("", encoding="utf-8")
+    stored = {**record, "never_started_reason": "headroom", "log_paths": {"stdout": str(tmp_path / "log")}}
+    cell = tr.run_seat(config, config.seats[0], "main", "main", "t", slug="o/r", pulls=[tr.PullRequest(1, "codex")],
+                       command=lambda *_: CommandResult(0, "", ""), read_record=lambda _task: stored, settings=tr.RunSettings())
+    assert {row["reason"] for row in cell["tools"].values()} == {reason}
+
+
+def test_a_canary_cut_short_by_its_account_keeps_what_it_measured() -> None:
+    """Defect class: a limit reached half way reads as broken tools, or hides the tool that did fail."""
+    found = _judge(_codex("gh pr view 1", f"boom\nTR:{NONCE}:github:1"), "github", "fleet", status="rate_limited")
+    assert (found["github"]["status"], found["fleet"]["reason"]) == (tr.FAIL, "not_checked:rate_limited")
+
+
+def test_canaries_never_overlap_and_a_full_server_does_not_hold_up_the_others(tmp_path: Path) -> None:
     """Defect class: canaries crowd out real work, or one full server keeps every other cell from being measured."""
     launched: list[str] = []
     (tmp_path / "log").write_text("", encoding="utf-8")
 
     def command(argv, _timeout):
+        if argv[0] == "gh":
+            return GREEN_PR
         server = argv[argv.index("--server") + 1] if "--server" in argv else ""
         if server == "busy":
             return CommandResult(3, "", "no room")
@@ -532,24 +692,107 @@ def test_canaries_never_overlap_and_a_waiting_cell_does_not_hold_up_the_others(t
             launched.append("end")
         return CommandResult(0, "", "")
 
-    clock = [0.0]
     run = tr.run_check(tr.load_config(), {"server-1": "busy", "server-2": "free"}, slug="o/r", command=command,
                        pulls=[tr.PullRequest(7, "claude"), tr.PullRequest(6, "codex")],
-                       read_record=lambda _task: {"status": "done", "log_paths": {"stdout": str(tmp_path / "log")}},
-                       settings=tr.RunSettings(window_s=100, pause_s=60, sleep=lambda s: clock.__setitem__(0, clock[0] + s),
-                                               clock=lambda: clock[0]))
+                       read_record=lambda _task: {"status": "done", "log_paths": {"stdout": str(tmp_path / "log")}})
     seats = len(tr.load_config().seats)
     assert launched.count("start") == seats
     reasons = {cell["server"]: {row["reason"] for row in cell["tools"].values()} for cell in run["cells"] if cell["model"]}
-    assert reasons == {"server-1": {tr.ADMISSION}, "server-2": {"tool_never_called"}}
+    assert reasons == {"server-1": {"not_checked:start_deferred"}, "server-2": {"tool_never_called"}}
 
 
-def test_a_pr_with_conflicts_is_never_chosen() -> None:
-    """Defect class: the check picks an old branch that cannot be set up and leaves a failed job every day."""
+def test_a_pr_with_conflicts_is_never_chosen_and_an_unreadable_list_is_not_an_empty_one() -> None:
+    """Defect class: the check picks an old branch that cannot be set up, or takes a failed read for a day without PRs."""
     rows = [{"number": number, "isDraft": draft, "isCrossRepository": False, "headRefName": "claude/x", "mergeable": state}
             for number, draft, state in ((9, False, "CONFLICTING"), (8, True, "MERGEABLE"), (7, False, "MERGEABLE"))]
     found = tr.open_pull_requests("o/r", lambda _argv, _timeout: CommandResult(0, json.dumps(rows), ""))
     assert found == [tr.PullRequest(7, "claude")]
+    assert tr.open_pull_requests("o/r", lambda *_: CommandResult(0, "[]", "")) == []
+    assert tr.open_pull_requests("o/r", lambda *_: CommandResult(1, "", "HTTP 403")) is None
+
+
+def _check_run(conclusion: str, started: str = "1", name: str = "tests") -> dict:
+    return {"__typename": "CheckRun", "workflowName": "CI", "name": name, "conclusion": conclusion, "startedAt": started}
+
+
+@pytest.mark.parametrize(("checks", "green"), [
+    ([_check_run("SUCCESS"), _check_run("SKIPPED", name="docs")], True),
+    ([_check_run("SUCCESS"), _check_run("FAILURE", name="docs")], False),
+    ([_check_run("SUCCESS"), _check_run("", name="docs")], False),
+    ([_check_run("SUCCESS", "2"), _check_run("CANCELLED", "1")], True),
+    ([_check_run("SUCCESS"), {"__typename": "StatusContext", "context": "fleet/cross-family-review", "state": "PENDING"}], True),
+    ([], False),
+])
+def test_only_a_pr_with_green_checks_is_green(checks: list[dict], green: bool) -> None:
+    """Defect class: a reviewer canary is sent to a red PR, which the dispatcher refuses, and its tools read as broken."""
+    def read(state: str, code: int = 0) -> bool:
+        body = json.dumps({"state": state, "statusCheckRollup": checks})
+        return tr.is_green("o/r", 7, lambda *_: CommandResult(code, body, ""))
+
+    assert read("OPEN") is green
+    assert read("MERGED") is False and read("OPEN", code=1) is None
+
+
+def test_a_reviewer_without_a_green_pr_is_unchecked_but_a_failed_read_is_a_miss() -> None:
+    """Defect class: a day without a green PR opens a case, or a read that GitHub refuses hides as "no PR today"."""
+    config = tr.load_config()
+    seat = next(seat for seat in config.seats if seat.id == "reviewer-codex")
+
+    def reasons(pulls: list[tr.PullRequest] | None, conclusion: str = "FAILURE", refusal: str = "", lost: str = "") -> set[str]:
+        body = json.dumps({"state": "OPEN", "statusCheckRollup": [_check_run(conclusion)]})
+
+        def command(argv, _timeout):
+            return CommandResult(int(argv[3] == lost), body, "") if argv[0] == "gh" else CommandResult(2, "", refusal)
+
+        cell = tr.run_seat(config, seat, "main", "main", "t", slug="o/r", pulls=pulls, read_record=lambda _task: {},
+                           command=command, settings=tr.RunSettings())
+        return {row["reason"] for row in cell["tools"].values()}
+
+    assert reasons([tr.PullRequest(9, "claude")]) == {"not_checked:no_green_pull_request"}
+    assert reasons([]) == {"not_checked:no_green_pull_request"}
+    assert reasons(None) == {"pull_requests_unreadable"}
+    two = [tr.PullRequest(9, "claude"), tr.PullRequest(8, "claude")]
+    assert reasons(two, lost="9") == {"pull_requests_unreadable"}
+    assert reasons(two, "SUCCESS", "dispatcher: other", lost="9") == {"launch_refused"}  # the next PR still does
+    # The check can turn red between this reading and the launch.
+    red = "dispatcher: REVIEW_REQUIRED_CHECK_FAILED: o/r#9 head abc has failed required checks: tests"
+    assert reasons([tr.PullRequest(9, "claude")], "SUCCESS", red) == {"not_checked:REVIEW_REQUIRED_CHECK_FAILED"}
+
+
+def test_a_reviewer_skips_red_prs_and_reads_no_more_checks_than_it_needs() -> None:
+    """Defect class: a red PR is chosen, or every canary reads the checks of every open PR and the run takes hours."""
+    config, read = tr.load_config(), []
+    seat = next(seat for seat in config.seats if seat.id == "reviewer-codex")
+    pulls = [tr.PullRequest(number, "claude") for number in range(99, 0, -1)]
+    found = tr.targets_for(config, seat, pulls, lambda number: read.append(number) or number in {97, 95, 94})
+    assert next(found)[0] == 97 and read == [99, 98, 97]
+    assert [number for number, _ in found] == [95] and read[-1] == 95
+    read.clear()
+    assert list(tr.targets_for(config, seat, pulls, lambda number: read.append(number) or False)) == []
+    assert len(read) == tr.MAX_LOOKS
+
+
+def test_every_helper_only_seat_is_started_the_way_the_dispatcher_admits(tmp_path: Path) -> None:
+    """Defect class: a seat's launch omits what its model must declare, so that seat is refused every day, unmeasured."""
+    import subprocess
+
+    from lu_machinery.dispatcher import checks, cli
+
+    for args in (("init", "-q"), ("add", "LICENSE"), ("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x")):
+        (tmp_path / "LICENSE").write_text("MIT\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(tmp_path), *args], check=True, timeout=30)
+    head = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True, timeout=30).strip()
+    config = tr.load_config()
+    values = {"pr": "1", "slug": "o/r", "branch": "t", "task_id": "t"}
+    helpers = set()
+    for seat in config.seats:
+        argv = tr._launch_args(config, seat, "main", "t", tmp_path / "brief.md", (1, None))
+        args = cli.build_parser().parse_args(argv[argv.index("dispatch"):])
+        prompt = tr.brief(seat.tools, NONCE, values).encode()
+        checks.check_bounded_advisory(args, seat.model, tmp_path, prompt)  # raises when a seat needs a fuller brief
+        if checks.check_helper_admission(args, seat.model, tmp_path, tmp_path / "absent", head, prompt):
+            helpers.add(seat.id)
+    assert helpers == {"writer-claude", "recon-claude"}
 
 
 def test_weekly_table_counts_the_week_and_never_hides_a_gap(tmp_path: Path) -> None:
@@ -569,13 +812,13 @@ def test_a_reviewer_canary_reads_another_familys_pr_and_spends_no_round() -> Non
     """Defect class: a reviewer seat is refused as its own family's reviewer, or the daily check uses up a PR's rounds."""
     config = tr.load_config()
     pulls = [tr.PullRequest(9, "claude"), tr.PullRequest(8, "codex"), tr.PullRequest(7, "someone")]
-    chosen = {seat.id: tr.targets_for(config, seat, pulls)[0] for seat in config.seats if seat.pr}
+    chosen = {seat.id: next(tr.targets_for(config, seat, pulls, lambda _number: True)) for seat in config.seats if seat.pr}
     assert chosen["reviewer-claude"] == (8, "gpt-6.2-sol")
     assert {chosen[name][0] for name in ("reviewer-codex", "reviewer-agy")} == {9}
     seat = next(seat for seat in config.seats if seat.id == "reviewer-claude")
     argv = tr._launch_args(config, seat, "main", "t", Path("p"), (8, "gpt-6.2-sol"))
     assert [word for word in argv if word.startswith("--review") or word == "--pr"] == ["--pr", "--review-author-model"]
-    assert tr.targets_for(config, seat, pulls[:1]) == []
+    assert list(tr.targets_for(config, seat, pulls[:1], lambda _number: True)) == []
 
 
 def test_a_reviewer_tries_the_next_pr_and_keeps_the_refusal_text(tmp_path: Path) -> None:
@@ -585,8 +828,8 @@ def test_a_reviewer_tries_the_next_pr_and_keeps_the_refusal_text(tmp_path: Path)
     asked: list[str] = []
 
     def command(argv, _timeout):
-        if "dispatch" not in argv[4:5]:
-            return CommandResult(0, "", "")
+        if argv[0] == "gh":
+            return GREEN_PR
         asked.append(argv[argv.index("--pr") + 1])
         return CommandResult(2, "", "admitted: live workers 4\ndispatcher: required checks failed\n")
 
