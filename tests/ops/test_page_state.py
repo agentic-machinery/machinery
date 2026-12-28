@@ -101,6 +101,57 @@ def test_new_acoustic_measurements_do_not_invalidate_or_replace_clip_evidence():
                 page_state.record(kind, {"sound": {"intro.mp3": clip | bad}}, "a1/lesson-02", {})
 
 
+def _cut_proofs():
+    # Lesson 04 at 326743fbf261 and the lesson 10 trial sound run.
+    return {
+        "raw_pauses": {
+            "raw_sha256": "08c266898071aaa0cd84ab5f2d0e470de1c97ab94b1c74c1afc1b836e92ee19f",
+            "trim_ms": 0,
+            "pauses": [
+                {"start_ms": 900, "length_ms": 75, "cut_ms": 900},
+                {"start_ms": 8655, "length_ms": 70, "cut_ms": 8690},
+            ],
+        },
+        "raw_end": {
+            "raw_sha256": "0d29dbb91d2cf5dd2d6872ce5276b233ce5bdd7bd495ec1ca6772df450a18322",
+            "start_ms": 2520, "cut_ms": 2720, "end_ms": 3670,
+        },
+    }
+
+
+@pytest.mark.parametrize("kind", ["a1_receipt", "a1_sound"])
+@pytest.mark.parametrize("field", ["raw_pauses", "raw_end"])
+def test_recording_with_cut_proof_counts_for_both_checks(kind, field):
+    """A shortened pause or cut end used to invalidate the whole lesson receipt."""
+    clip = {"word": "intro", "gap_ms": 75, field: _cut_proofs()[field]}
+    page_state.record(kind, {"sound": {"intro.mp3": clip}}, "a1/lesson-04", {})
+
+
+@pytest.mark.parametrize("kind", ["a1_receipt", "a1_sound"])
+def test_malformed_cut_proof_cannot_count_as_recording_evidence(kind):
+    """Allowing the two names alone would accept incomplete or unrecognised evidence."""
+    proofs = _cut_proofs()
+    pauses = proofs["raw_pauses"]
+    end = proofs["raw_end"]
+    pause = pauses["pauses"][0]
+    invalid = [
+        {"raw_pauses": None}, {"raw_end": 1},
+        {"raw_pauses": dict(pauses, pauses={})}, {"raw_pauses": dict(pauses, pauses=[None])},
+        {"raw_pauses": dict(pauses, pauses=[pause, dict(pause, extra=0)])},
+        {"raw_pauses": dict(pauses, pauses=[pause, dict(pause, cut_ms=-1)])},
+        {"raw_pauses": dict(pauses, pauses=[{"start_ms": 0, "length_ms": 1}])},
+        {"raw_pauses": dict(pauses, trim_ms=True)}, {"raw_end": dict(end, end_ms=1.5)},
+        {"raw_end": dict(end, start_ms=-1)}, {"raw_end": dict(end, extra=0)},
+        {"raw_pauses": dict(pauses, extra=0)}, {"other": {}},
+    ]
+    for field, proof in proofs.items():
+        invalid.append({field: dict(proof, raw_sha256="g" * 64)})
+        invalid.extend({field: {k: v for k, v in proof.items() if k != missing}} for missing in proof)
+    for change in invalid:
+        with pytest.raises(page_state.Invalid):
+            page_state.record(kind, {"sound": {"intro.mp3": proofs | change}}, "a1/lesson-04", {})
+
+
 @pytest.mark.parametrize("kind", ["a1_receipt", "a1_sound"])
 def test_print_only_entries_require_a_sentence_and_a_reason(kind):
     """A malformed exemption or unrelated new field must not count as an A1 receipt."""
