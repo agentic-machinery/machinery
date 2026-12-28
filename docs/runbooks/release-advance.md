@@ -87,7 +87,9 @@ release or the trusted main checkout. Never execute a proposed checker. A succes
 only review dispatch and the approval requirement. CI, rejection checks, custody, merge eligibility
 and the queue's independent replay still apply. The steps below describe review when it is required.
 
-For the first cut after the pin moves, use the transition procedure under
+Merge the pin move only when the latest promoted release already has its post-release PR merged.
+The new reader needs the pin at its new path in the tagged commit, so finish any pending record
+with the old reader first. For the first cut after the pin moves, use the transition procedure under
 [Configuration and kill switch](#configuration-and-kill-switch). Older wheels look under
 `.github/workflows/` and cannot read the new pin. Do not copy it back. A missing pin stops the cut.
 

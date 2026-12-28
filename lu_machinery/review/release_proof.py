@@ -13,14 +13,15 @@ from typing import Any
 import yaml
 
 from lu_machinery import release_cut as cut
-from lu_machinery.common import github_client, json_depth
+from lu_machinery.ci.queue_review_gate import API_TIMEOUT_SECONDS, GIT_TIMEOUT_SECONDS
+from lu_machinery.common import github_client
+from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.orchestration.fleet_repos import canonical_repository
 
 PIN = ".github/product-consumer.pin"
 RECORD = frozenset({"CHANGELOG.md", "package.json", "package-lock.json", "pyproject.toml", "uv.lock"})
 ADOPTION = frozenset({"pyproject.toml", "uv.lock"})
 WORKFLOW = ".github/workflows/ci.yml"
-_SHA = re.compile("[0-9a-f]{40}")
 _VERSION = re.compile(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}")
 
 
@@ -31,10 +32,10 @@ def _require(ok: object) -> None:
 
 def _api(endpoint: str, *args: str) -> dict[str, Any]:
     result = github_client.run(
-        ["gh", "api", endpoint, *args], fresh=True, capture_output=True, text=True, timeout=30,
+        ["gh", "api", endpoint, *args], fresh=True, capture_output=True, text=True, timeout=API_TIMEOUT_SECONDS,
     )
     _require(result.returncode == 0)
-    data = json_depth.loads(result.stdout, max_depth=128)
+    data = github_client.loads_strict_json(result.stdout)
     if not isinstance(data, dict) or "errors" in data:
         raise ValueError("unreadable release evidence")
     return data
@@ -45,7 +46,7 @@ def _blobs(repo: str, revisions: dict[str, set[str]]) -> dict[str, dict[str, str
     owner, name = repo.split("/")
     queries = []
     for i, (sha, paths) in enumerate(revisions.items()):
-        _require(_SHA.fullmatch(sha))
+        _require(is_commit_id(sha))
         fields = " ".join(
             f'f{j}:file(path:"{path}") {{ mode object {{ ... on Blob {{ oid text byteSize isTruncated isBinary }} }} }}'
             for j, path in enumerate(sorted(paths))
@@ -64,7 +65,7 @@ def _blobs(repo: str, revisions: dict[str, set[str]]) -> dict[str, dict[str, str
             _require(entry["mode"] == 0o100644 and blob["isBinary"] is False)
             if blob["isTruncated"] is True:
                 oid = blob["oid"]
-                _require(_SHA.fullmatch(oid))
+                _require(is_commit_id(oid))
                 full = _api(f"repos/{repo}/git/blobs/{oid}")
                 _require(full["sha"] == oid and full["encoding"] == "base64")
                 raw = base64.b64decode(full["content"].replace("\n", ""), validate=True)
@@ -78,10 +79,10 @@ def _blobs(repo: str, revisions: dict[str, set[str]]) -> dict[str, dict[str, str
 
 def _local(sha: str, paths: set[str]) -> dict[str, str]:
     """The queue supplies a local squash and its actual parent, never a PR patch."""
-    _require(_SHA.fullmatch(sha))
+    _require(is_commit_id(sha))
 
     def git(*args: str) -> bytes:
-        return subprocess.check_output(["git", *args], timeout=30, stderr=subprocess.DEVNULL)
+        return subprocess.check_output(["git", *args], timeout=GIT_TIMEOUT_SECONDS, stderr=subprocess.DEVNULL)
 
     files = {}
     for path in paths:
@@ -219,7 +220,7 @@ def proven(repository: str, rows: list, number: int, expected_head: str | None,
         _require(type(number) is int and number > 0)
         pr = _api(f"repos/{repo}/pulls/{number}")
         head, base = pr["head"]["sha"], pr["base"]["sha"]
-        _require(_SHA.fullmatch(head) and _SHA.fullmatch(base) and head != base)
+        _require(is_commit_id(head) and is_commit_id(base) and head != base)
         _require(pr["number"] == number and pr["state"] == "open" and pr["base"]["ref"] == "main")
         _require(pr["base"]["repo"]["full_name"] == repo == pr["head"]["repo"]["full_name"])
         _require(expected_head is None or expected_head == head)
