@@ -110,7 +110,7 @@ pages), and `links` (`old`, `new`, `reason`):
 
 Before running any build, `page_proof` verifies at source level that the input file list is unchanged, no binary
 or non-text input changed, and only receipt-listed outside URLs in link contexts changed (refusing live source
-characters such as `$`, `{`, `}`, or backticks). It then builds both the deployed public page and the candidate
+characters such as `$`, `{`, `}`, `*`, backticks, or `---`). It then builds both the deployed public page and the candidate
 page with the deployed commit's build code, extracts visible text through `scripts/review/teacher_read.py`, and
 compares the built `<main>` DOM, page title and description, local images, audio files, and inside links. Any
 other change, added or removed link, unlisted URL change, or unreadable page fails closed; if a PR also has full

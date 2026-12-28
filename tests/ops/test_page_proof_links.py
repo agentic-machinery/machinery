@@ -191,6 +191,7 @@ def link_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         published_head: bool = True,
         whats_new_changed: bool = False,
         head_src_extra: str = "",
+        comment_wrapped: bool = False,
         extra_base: dict[str, bytes] | None = None,
         extra_head: dict[str, bytes] | None = None,
         receipt_override: dict[str, Any] | bytes | None = None,
@@ -243,14 +244,22 @@ def link_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             head_inputs = {src_path: f'<main><a href="{new_link}">Коврай</a></main>\n{head_src_extra}'.encode()}
         elif kind == "a1":
             src_path = f"site/src/data/a1/lessons/{slug}/lesson.ts"
-            base_inputs = {src_path: f'export const lesson = {{ note: "[Коврай]({OLD_LINK})" }};\n'.encode()}
-            head_inputs = {src_path: f'export const lesson = {{ note: "[Коврай]({new_link})" }};\n{head_src_extra}'.encode()}
+            if comment_wrapped:
+                base_inputs = {src_path: f"/* [Коврай]({OLD_LINK}) */\nexport const lesson = {{}};\n".encode()}
+                head_inputs = {src_path: f"/* [Коврай]({new_link}) */\nexport const lesson = {{}};\n{head_src_extra}".encode()}
+            else:
+                base_inputs = {src_path: f'export const lesson = {{ note: "[Коврай]({OLD_LINK})" }};\n'.encode()}
+                head_inputs = {src_path: f'export const lesson = {{ note: "[Коврай]({new_link})" }};\n{head_src_extra}'.encode()}
         else:
             src_path = f"site/src/content/docs/{page}.mdx"
             fm_base = "published: true\n" if published_base else "draft: true\n"
             fm_head = "published: true\n" if published_head else "draft: true\n"
-            base_inputs = {src_path: f"---\ntitle: Page\n{fm_base}---\n[Коврай]({OLD_LINK})\n".encode()}
-            head_inputs = {src_path: f"---\ntitle: Page\n{fm_head}---\n[Коврай]({new_link})\n{head_src_extra}".encode()}
+            if comment_wrapped:
+                base_inputs = {src_path: f"---\ntitle: Page\n{fm_base}---\n{{/* [Коврай]({OLD_LINK}) */}}\n".encode()}
+                head_inputs = {src_path: f"---\ntitle: Page\n{fm_head}---\n{{/* [Коврай]({new_link}) */}}\n{head_src_extra}".encode()}
+            else:
+                base_inputs = {src_path: f"---\ntitle: Page\n{fm_base}---\n[Коврай]({OLD_LINK})\n".encode()}
+                head_inputs = {src_path: f"---\ntitle: Page\n{fm_head}---\n[Коврай]({new_link})\n{head_src_extra}".encode()}
 
         base_sha = _digest(page, base_inputs)
         head_sha = _digest(page, head_inputs)
@@ -612,21 +621,24 @@ def test_compare_built_pages_refuses_every_ac04_mutation_directly(
 
 
 @pytest.mark.parametrize(
-    ("case", "page", "new_link", "head_src_extra"),
+    ("case", "page", "new_link", "head_src_extra", "comment_wrapped"),
     [
-        ("extra statement in lesson.ts", "a1/lesson-01", NEW_ARCHIVE, 'import fs from "node:fs"; fs.writeFileSync("/tmp/x", "1");\n'),
-        ("extra MDX expression", "b1/lesson-01", NEW_ARCHIVE, "{globalThis.pwned = true}\n"),
-        ("extra script in a1/index.astro", "a1/index", NEW_ARCHIVE, "<script>alert(1)</script>\n"),
-        ("live template chars in new URL", "a1/lesson-01", "https://example.org/${process.exit(1)}", ""),
-        ("backtick in new URL", "a1/lesson-01", "https://example.org/`pwn`", ""),
+        ("extra statement in lesson.ts", "a1/lesson-01", NEW_ARCHIVE, 'import fs from "node:fs"; fs.writeFileSync("/tmp/x", "1");\n', False),
+        ("extra MDX expression", "b1/lesson-01", NEW_ARCHIVE, "{globalThis.pwned = true}\n", False),
+        ("extra script in a1/index.astro", "a1/index", NEW_ARCHIVE, "<script>alert(1)</script>\n", False),
+        ("live template chars in new URL", "a1/lesson-01", "https://example.org/${process.exit(1)}", "", False),
+        ("backtick in new URL", "a1/lesson-01", "https://example.org/`pwn`", "", False),
+        ("block-comment breakout in lesson.ts", "a1/lesson-01", "https://example.org/*/evil();/*", "", True),
+        ("block-comment breakout in mdx", "b1/lesson-01", "https://example.org/*/evil();/*", "", True),
+        ("astro frontmatter fence in new URL", "a1/index", "https://example.org/---/evil", "", False),
     ],
 )
 def test_prebuild_source_gate_blocks_candidate_code_execution_before_astro_build(
-    link_env, monkeypatch: pytest.MonkeyPatch, case: str, page: str, new_link: str, head_src_extra: str,
+    link_env, monkeypatch: pytest.MonkeyPatch, case: str, page: str, new_link: str, head_src_extra: str, comment_wrapped: bool,
 ):
-    """Security defect class: tampered candidate code or live-source URL chars must refuse before any build runs."""
+    """Security defect class: tampered candidate code, comment breakouts, or live-source URL chars refuse before build."""
     make_case, _, _, _ = link_env
-    make_case(page=page, new_link=new_link, head_src_extra=head_src_extra)
+    make_case(page=page, new_link=new_link, head_src_extra=head_src_extra, comment_wrapped=comment_wrapped)
 
     def forbidden_build(*_args, **_kwargs):
         raise AssertionError(f"_build_page_pair must never run for {case}")

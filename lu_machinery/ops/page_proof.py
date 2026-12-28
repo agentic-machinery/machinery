@@ -1031,7 +1031,7 @@ def _site_hosts():
     return frozenset(hosts)
 
 
-_UNSAFE_SOURCE_URL_CHARS = frozenset('${}`\\"\'<>')
+_UNSAFE_SOURCE_URL_CHARS = frozenset('${}`\\"\'<>*')
 _SOURCE_URL_RE = re.compile(r'https?://[^\s"\'<>\\`{}]+')
 _HTML_HREF_CONTEXT_RE = re.compile(r'href\s*=\s*(?:\\?["\'])\s*$', re.IGNORECASE)
 _MD_LINK_CONTEXT_RE = re.compile(r'\]\(\s*$')
@@ -1042,7 +1042,7 @@ def is_outside_url(url: object) -> bool:
     """True only for a plain external http(s) URL outside our own site and private hostnames."""
     if not isinstance(url, str) or not url or url != url.strip() or len(url) > _MAX_LINK_URL_CHARS:
         return False
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() or ch in _UNSAFE_SOURCE_URL_CHARS for ch in url):
+    if "---" in url or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() or ch in _UNSAFE_SOURCE_URL_CHARS for ch in url):
         return False
     try:
         parsed = urlsplit(url)
