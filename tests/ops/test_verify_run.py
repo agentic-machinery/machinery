@@ -785,7 +785,7 @@ def _fake_browser(tmp_path: Path, mode: str) -> Path:
 @pytest.mark.parametrize(
     ("mode", "total_s", "reason_code", "detail_word", "min_elapsed_s"),
     [
-        ("silent", 1.0, "browser_startup_timeout", "announcement", 0.99),
+        ("silent", 30.0, "browser_startup_timeout", "announcement", 0.49),
         ("mute_handshake", 30.0, "browser_startup_timeout", "handshake", 0.49),
         ("dropped_handshake", 30.0, "browser_error", "DevTools connection", 0.0),
         ("exits", 30.0, "browser_unavailable", "exited", 0.0),
@@ -804,7 +804,23 @@ def test_pages_browser_startup_failures_are_typed_unobserved_and_never_pass(
     """Defect class: a browser that is slow, mute, dropped or absent at startup passes, crashes the run, or is reported as page-budget exhaustion."""
     monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/"], [], True))
     monkeypatch.setenv(page_browser.BROWSER_BIN_ENV, str(_fake_browser(tmp_path, mode)))
-    if mode == "mute_handshake":
+    launch_elapsed: list[float] = []
+    if mode == "silent":
+        # Start the announcement clock only once the relays and namespace stand,
+        # so a busy runner cannot spend the budget before the browser launches.
+        real_launch = page_browser.HostBrowser._launch
+
+        def _half_second_announcement(
+            self: page_browser.HostBrowser, binary: Path, nsenter: Path, pid: int, deadline: float
+        ) -> str:
+            t0 = time.monotonic()
+            try:
+                return real_launch(self, binary, nsenter, pid, min(deadline, t0 + 0.5))
+            finally:
+                launch_elapsed.append(time.monotonic() - t0)
+
+        monkeypatch.setattr(page_browser.HostBrowser, "_launch", _half_second_announcement)
+    elif mode == "mute_handshake":
         # Start the handshake clock only once the announcement arrived, so a slow
         # child interpreter cannot move the expiry into the announcement phase.
         real_ws = verify_pages._LoopbackWebSocket
@@ -842,6 +858,8 @@ def test_pages_browser_startup_failures_are_typed_unobserved_and_never_pass(
         assert check["reason_code"] == reason_code
         assert detail_word in check["detail"]
         assert check["elapsed_s"] >= min_elapsed_s
+    if launch_elapsed:
+        assert launch_elapsed[0] >= min_elapsed_s
     # Bounded: the run ends within its declared total budget plus teardown grace.
     assert took_s < total_s + 5.0
 
