@@ -1486,6 +1486,11 @@ def verify(final_file: Path, task_id: str, record: dict) -> tuple[dict, int | No
         "status", "reason", "wrapper_sha256", "argv_sha256", "bwrap", "input", "canary", "sources", "egress",
         "egress_overflow_count", "monitor_reads",
     )}
+    if "session" in receipt:
+        from lu_machinery.dispatcher import session_retention
+
+        if validated := session_retention.validate_session_record(receipt.get("session")):
+            summary["session"] = validated
     if receipt.get("status") != "ran":
         return summary, None, f"agy_read_only_boundary: refused: {receipt.get('reason') or 'unknown'}"
     canary = receipt.get("canary")
@@ -3171,6 +3176,7 @@ class _Boundary:
         self.base = Path(args.scratch)
         self.relay = self.egress = self.process = self.fixture = None
         self.created = False
+        self.run_nonce: str | None = None
         self.confirmed_inputs: list[dict] = []
 
     def _requested_inputs(self) -> list[dict]:
@@ -3336,6 +3342,7 @@ class _Boundary:
             artifacts, run_nonce = write_boundary.grant_task_artifacts(
                 self.args.task_id, record, Path(self.args.receipt), self.receipt, (common, self.worktree),
             )
+            self.run_nonce = run_nonce
             final_delivery = write_boundary._final_delivery(record, self.args.task_id, run_nonce)
         corpus = (repository / "data").resolve()
         reads = [path for path in reads if path != corpus]
@@ -3643,11 +3650,36 @@ class _Boundary:
             except (OSError, ValueError):
                 # Leave the scratch so the worker can still read the files, then discard it.
                 self.receipt["tool_results"] = "export_failed"
+            if self.receipt.get("status") in ("ran", "interrupted"):
+                try:
+                    self._export_session()
+                except (OSError, ValueError, RuntimeError) as exc:
+                    from lu_machinery.dispatcher import session_retention
+
+                    self.receipt["session"] = session_retention.missing_session(
+                        "agy", account=getattr(self.args, "agy_account", None),
+                        reason=f"export_error:{type(exc).__name__}",
+                    )
         if self.created and exported:
             try:
                 _remove(self.base)
             except OSError as exc:  # the worker's discard retries; residue never voids the run's evidence
                 self.receipt["cleanup"] = f"residue: {type(exc).__name__}"
+
+    def _export_session(self) -> None:
+        """Export only AGY conversation and brain transcript files before ``_remove`` deletes the scratch."""
+        from lu_machinery.dispatcher import session_retention
+
+        app = self.base / "runtime" / "home" / ".gemini" / "antigravity-cli"
+        log = self.base / "runtime" / "logs" / "agy.log"
+        self.receipt["session"] = session_retention.export_agy_session(
+            app,
+            task_id=self.args.task_id,
+            run_nonce=self.run_nonce,
+            account=getattr(self.args, "agy_account", None),
+            server="main",
+            log_file=log,
+        )
 
     def _export_tool_results(self) -> None:
         """Copy saved step bodies out with the existing inliner, before ``_remove`` deletes them."""

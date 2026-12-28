@@ -153,6 +153,7 @@ class Outcome:
     trace: list = field(default_factory=list)
     start_refusal: StartRefusal | None = None
     refusal_reason: RefusalReason | None = None
+    session_id: str | None = None
 
 
 def run(spec: Any, record: dict, prompt: str, deadlines: tuple[float, int, int]) -> Outcome:
@@ -326,7 +327,8 @@ def run(spec: Any, record: dict, prompt: str, deadlines: tuple[float, int, int])
         record["changes_report"] = {"files": [], "outside": []}
         record["changes_report_source"] = "bound_review_runtime"
     return Outcome("done" if ok else "failed", error, response_text if ok else None,
-                   _ledger_count(ledger, plan.ledger_path), identity, trace)
+                   _ledger_count(ledger, plan.ledger_path), identity, trace,
+                   session_id=getattr(result, "session_id", None))
 
 
 def _bind_codex_account(spec: Any) -> None:

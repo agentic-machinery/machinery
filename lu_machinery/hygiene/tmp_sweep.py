@@ -2418,6 +2418,7 @@ def sweep(
                 report["errors"] += 1
             report["agy_scratch"] = {"count": count, "gb": size / 1e9, "purged": purged}
         if not batch_state and not settled_task_only:
+            from lu_machinery.dispatcher import session_retention
             from lu_machinery.hygiene.pytest_retention import sweep_pytest_runs
 
             report["pytest_retention"] = sweep_pytest_runs(
@@ -2429,6 +2430,18 @@ def sweep(
                 repo_root=worktree_root,
             )
             report["errors"] += report["pytest_retention"]["errors"]
+            task_inv = load_tasks(tasks)
+            active_places = frozenset(
+                str(sess["place"])
+                for rec in task_inv.records.values()
+                if not (isinstance(status := rec.get("status"), str) and status in REAPABLE_STATES)
+                and isinstance(sess := rec.get("session"), dict)
+                and isinstance(sess.get("place"), str)
+            )
+            report["kept_sessions"] = session_retention.expire_kept_sessions_dir(
+                active_places=active_places, apply=apply and task_inv.complete,
+            )
+            report["errors"] += report["kept_sessions"]["errors"]
         report["digest"] = plan_digest(report)
         return report
 

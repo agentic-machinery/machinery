@@ -689,6 +689,11 @@ def verify(task_file: Path, task_id: str, mode: str = "read-only") -> tuple[dict
     summary["canary_passed"] = isinstance(canary, dict) and canary.get("passed") is True
     if "cli_build" in receipt:  # the cursor-agent or grok build the run started, or was refused for
         summary["cli_build"] = receipt["cli_build"]
+    if "session" in receipt:
+        from lu_machinery.dispatcher import session_retention
+
+        if validated := session_retention.validate_session_record(receipt.get("session")):
+            summary["session"] = validated
     imported = summary["import"]
     if isinstance(imported, dict) and isinstance(imported.get("paths"), list):
         # One row per drafted file: a long list goes, whole and hash-bound, to the task's artifacts (#1927);
@@ -2119,6 +2124,8 @@ class _Boundary:
         self.manifest: dict[str, tuple[str, str, bytes]] | None = {} if args.mode == "workspace-write" else None
         # And the start commit's paths below the read paths that the view left out, sorted.
         self.left_out: list[str] = []
+        # (provider, source_dir, run_nonce, account, log_file) for allowlisted session export on cleanup.
+        self.session_export: tuple[str, Path, str | None, str | None, Path | None] | None = None
 
     def run(self) -> int:
         if reason := unavailable():
@@ -2699,8 +2706,34 @@ class _Boundary:
             # The store is restored at its resolved path (``_toolchain``); a link on pre-commit's lookup path, such
             # as HOME's .cache, is not in the view, so pre-commit is told the directory it resolves on the host.
             env["PRE_COMMIT_HOME"] = str(found)
+        if agy_home is not None:
+            agy_log = None
+            if "--log-file" in command:
+                idx = command.index("--log-file")
+                if idx + 1 < len(command):
+                    agy_log = Path(command[idx + 1])
+            self.session_export = (
+                "agy", agy_home / ".gemini" / "antigravity-cli",
+                record.get("run_nonce") if isinstance(record.get("run_nonce"), str) else None,
+                record.get("agy_account") if isinstance(record.get("agy_account"), str) else None,
+                agy_log,
+            )
+        elif codex_home is not None:
+            self.session_export = (
+                "codex", codex_home,
+                record.get("run_nonce") if isinstance(record.get("run_nonce"), str) else None,
+                record.get("codex_account") if isinstance(record.get("codex_account"), str) else None,
+                None,
+            )
+        elif login is not None:
+            self.session_export = (
+                "claude", login[0],
+                record.get("run_nonce") if isinstance(record.get("run_nonce"), str) else None,
+                record.get("claude_account") if isinstance(record.get("claude_account"), str) else None,
+                None,
+            )
         try:
-            # The argv is the fixed bubblewrap binary and launcher-validated paths; env is the dispatcher's
+            # argv is the fixed bubblewrap binary and launcher-validated paths; env is the dispatcher's
             # provider environment, passed on deliberately (the provider runs inside with it).
             fds = (report_write, go_read, *(() if status_write is None else (status_write,)), *self.config_proj_fds)
             process = subprocess.Popen(argv, env=env, cwd=self.worktree, pass_fds=fds)  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
@@ -3516,10 +3549,31 @@ class _Boundary:
             with contextlib.suppress(OSError):
                 (self.worktree / ".venv").unlink()
         if self.created:
+            if self.session_export is not None and self.receipt.get("status") in ("ran", "interrupted"):
+                self._export_session()
             try:
                 _remove(self.base)
             except OSError as exc:
                 self.receipt["cleanup"] = f"residue: {type(exc).__name__}"
+
+    def _export_session(self) -> None:
+        """Export only allowlisted conversation/transcript files before ``_remove`` deletes the scratch."""
+        from lu_machinery.dispatcher import session_retention
+
+        if self.session_export is None:
+            return
+        provider, source_dir, run_nonce, account, log_file = self.session_export
+        dest_root = Path(self.args.placement_state) if self.args.placement_state else None
+        server = "peer" if self.args.placement_state else "main"
+        try:
+            self.receipt["session"] = session_retention.export_sandbox_session(
+                provider, source_dir, task_id=self.args.task_id, run_nonce=run_nonce,
+                account=account, server=server, log_file=log_file, dest_root=dest_root,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.receipt["session"] = session_retention.missing_session(
+                provider, server=server, account=account, reason=f"export_error:{type(exc).__name__}",
+            )
 
 
 def call_main(argv: list[str]) -> int:
