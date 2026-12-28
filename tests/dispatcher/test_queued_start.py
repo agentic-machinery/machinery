@@ -451,7 +451,7 @@ def test_unauthorized_caller_and_fifth_owner_start_are_refused(tmp_path, monkeyp
         parser.parse_args([*base, "--priority", "owner", "--priority-reason", "person waiting"]), "t1", None,
     ) == ("owner", "person waiting", False)
 
-    # Cap of 4: 2 running + 2 queued top-level owner tasks block a 5th everywhere (early, enqueue, publishing, unclaimed).
+    # Cap of 4: 2 running + 2 queued top-level owner tasks block a 5th on direct/no-queue paths and queue it otherwise.
     for idx in (1, 2):
         store._write(store.record_path(f"live-{idx}"), {
             "schema_version": 2, "task_id": f"live-{idx}", "run_nonce": f"{idx}" * 32, "status": "running",
@@ -464,16 +464,25 @@ def test_unauthorized_caller_and_fifth_owner_start_are_refused(tmp_path, monkeyp
     _queue_submit("q-4", "--priority", "owner", "--priority-reason", "queued 4", brief=b"q-4",
                   refusal=_capacity_refusal("load"), priority="owner", priority_reason="queued 4")
 
-    with pytest.raises(queue.Conflict, match="priority_cap_reached: at most 4 --priority owner tasks"):
+    from lu_machinery.dispatcher import host_admission
+
+    with pytest.raises(host_admission.Refused, match="priority_cap_reached: at most 4 --priority owner tasks"):
         queue.check_owner_cap()
-    with pytest.raises(queue.Conflict, match="priority_cap_reached"):
-        _queue_submit("fifth-q", "--priority", "owner", "--priority-reason", "fifth", brief=b"fifth-q",
-                      refusal=_capacity_refusal("load"), priority="owner", priority_reason="fifth")
-    with pytest.raises(queue.Conflict, match="priority_cap_reached"):
-        _queue_submit("fifth-now", "--priority", "owner", "--priority-reason", "fifth", brief=b"fifth-now",
-                      priority="owner", priority_reason="fifth")
-    with pytest.raises(queue.Conflict, match="priority_cap_reached"), queue.unclaimed("fifth-direct", owner_cap=True):
+    with pytest.raises(host_admission.Refused, match="priority_cap_reached"), queue.unclaimed("fifth-direct", owner_cap=True):
         pytest.fail("published fifth owner start")
+
+    # Without --no-queue, a fifth owner order waits in the queue instead of hard-failing (both on capacity and publish),
+    # without holding back other starts, and cancelling drops it cleanly.
+    fifth_q = _queue_submit("fifth-q", "--priority", "owner", "--priority-reason", "fifth", brief=b"fifth-q",
+                            refusal=_capacity_refusal("load"), priority="owner", priority_reason="fifth")
+    assert isinstance(fifth_q, queue.Queued)
+    assert fifth_q.ticket.get("waiting_owner_cap") is True and fifth_q.ticket["holds_back"] is False
+    fifth_now = _queue_submit("fifth-now", "--priority", "owner", "--priority-reason", "fifth", brief=b"fifth-now",
+                              priority="owner", priority_reason="fifth")
+    assert isinstance(fifth_now, queue.Queued)
+    assert fifth_now.ticket.get("waiting_owner_cap") is True and fifth_now.ticket["holds_back"] is False
+    queue.cancel("fifth-q")
+    queue.cancel("fifth-now")
 
     # A repeat of an already-queued owner job joins it; a retry of q-3 excludes itself and succeeds.
     repeat = _queue_submit("q-3-dup", "--priority", "owner", "--priority-reason", "same", brief=b"q-3",
@@ -500,8 +509,8 @@ def test_owner_priority_passes_the_even_line_while_hard_limits_still_refuse(tmp_
     tasks = tmp_path / "tasks"
     tasks.mkdir()
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
-    for var in (ownership.TASK_ID_ENV, "LU_WRITE_BOUNDARY_BROKER", "SESSION_SEAT", "SESSION_EPIC",
-                "LU_FLEET_COMMS_RELAY", "LU_PLACED_WORKTREE", "LU_PLACED_LAUNCH"):
+    for var in (ownership.TASK_ID_ENV, "LU_WRITE_BOUNDARY_BROKER", "LU_AGY_REVIEW_BROKER", "SESSION_SEAT",
+                "SESSION_EPIC", "LU_FLEET_COMMS_RELAY", "LU_PLACED_WORKTREE", "LU_PLACED_LAUNCH"):
         monkeypatch.delenv(var, raising=False)
 
     start = datetime.now(UTC) - timedelta(hours=42)
@@ -858,3 +867,261 @@ def test_coordinator_turn_cannot_duplicate_an_already_prepared_job(tmp_path, mon
 
     with pytest.raises(queue.Conflict, match="start_already_prepared"):
         _queue_submit("turn-dup-prep", brief=brief)
+
+
+def _write_live_owner_record(task_id: str, *, mode: object = "workspace-write", orchestrator: object = None,
+                             include_mode: bool = True, include_orchestrator: bool = False) -> dict:
+    from lu_machinery.dispatcher import store
+
+    record: dict = {
+        "schema_version": 2, "task_id": task_id, "run_nonce": f"{abs(hash(task_id)):032x}"[:32],
+        "status": "running", "agent": "codex", "pid": os.getpid(),
+        "process_start": worker._identity(os.getpid()), "started_at": store.now(),
+        "priority": queue.OWNER_PRIORITY, "priority_reason": "owner active",
+    }
+    if include_mode:
+        record["mode"] = mode
+    if include_orchestrator:
+        record["orchestrator"] = orchestrator
+    store._write(store.record_path(task_id), record, exclusive=True)
+    return record
+
+
+def test_orchestrator_turns_do_not_consume_or_hit_owner_cap_while_stream_lease_still_refuses(
+    tmp_path, monkeypatch, configured_roots,
+):
+    """Defect class (#3325 / #3170 AC-01/AC-04): live coordinator turns consume the four owner-order places and
+    block a fifth lead, or exempting leads weakens same-stream lease exclusion."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from lu_machinery.dispatcher import cli, environment, git, host_admission, ownership, providers, store
+    from lu_machinery.orchestration import dispatch_isolation
+
+    _isolated_queue(tmp_path, monkeypatch)
+    for var in (ownership.TASK_ID_ENV, "LU_WRITE_BOUNDARY_BROKER", "LU_AGY_REVIEW_BROKER", "SESSION_SEAT",
+                "SESSION_EPIC", "LU_FLEET_COMMS_RELAY", "LU_PLACED_WORKTREE", "LU_PLACED_LAUNCH"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("SESSION_SEAT", "cto")
+
+    # Four owner orders and four coordinator leads are live at once.
+    for idx in range(1, 5):
+        _write_live_owner_record(f"ord-{idx}")
+        _write_live_owner_record(f"turn-lead-{idx}", orchestrator={"stream": f"epic:{100 + idx}"},
+                                 include_orchestrator=True)
+
+    assert queue.active_owner_tasks() == ["ord-1", "ord-2", "ord-3", "ord-4"]
+
+    # A fifth coordinator lead starts through cli.main with --priority owner (not refused by check_owner_cap).
+    monkeypatch.setattr(cli, "_parent_linkage", lambda *_a: {})
+    monkeypatch.setattr(cli, "choose_account", lambda *_a, **_k: None)
+    monkeypatch.setattr(environment, "orchestrator_identity",
+                        lambda stream, **_k: SimpleNamespace(slot=f"lead-{stream}", session_epic=stream))
+    monkeypatch.setattr(host_admission, "check_turn_child_cap", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_admission, "precheck", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_admission, "plan_placement", lambda *_a, **_k: (None, (0, frozenset())))
+    monkeypatch.setattr(host_admission, "check", lambda *_a, **_k: SimpleNamespace(
+        admitted=True, meter=None, thresholds=None, limits_hit=[]))
+    monkeypatch.setattr(providers, "workspace_sources_refusal", lambda *_a, **_k: None)
+    monkeypatch.setattr(git, "worktree_plan", lambda *_a, **_k: (tmp_path / "wt", "codex/turn-lead-5", "0" * 40))
+    monkeypatch.setattr(dispatch_isolation, "probe_isolation", lambda: SimpleNamespace(ready=True, reason=None))
+
+    reserved_turns: list[dict] = []
+    claimed_streams = {"epic:101", "epic:102", "epic:103", "epic:104"}
+
+    @contextmanager
+    def fake_reserve(task_id, mode, _decision, *, orchestrator=None, priority_fields=None, gate=None, **_kwargs):
+        stream = (orchestrator or {}).get("stream")
+        if stream in claimed_streams:
+            raise host_admission.Refused(
+                f"❌ orchestrator_stream_leased: {stream} has an active lease",
+                3,
+                refusal_reason=store.RefusalReason.TURN_STREAM_LEASED,
+            )
+        with gate or contextlib.nullcontext():
+            claimed_streams.add(stream)
+            reserved_turns.append({"task_id": task_id, "orchestrator": orchestrator, "priority_fields": priority_fields})
+        raise host_admission.Refused("reserved_ok_stop", 0)
+
+    import contextlib
+
+    monkeypatch.setattr(host_admission, "reserve", fake_reserve)
+
+    fifth_lead_argv = [
+        "dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "orchestrator",
+        "--stream", "epic:105", "--initiator", "claude-cto", "--repo", "public",
+        "--task-id", "turn-lead-5", "--prompt", "lead fifth stream",
+        "--priority", "owner", "--priority-reason", "lead startup",
+    ]
+    assert cli.main(fifth_lead_argv) == 0
+    assert len(reserved_turns) == 1
+    assert reserved_turns[0]["task_id"] == "turn-lead-5"
+    assert reserved_turns[0]["orchestrator"] == {"stream": "epic:105"}
+    assert reserved_turns[0]["priority_fields"] == {"priority": "owner", "priority_reason": "lead startup"}
+
+    # A second turn on the already-leased stream epic:105 is still refused by its stream lease.
+    dup_refusals: list[cli.DispatchRefusal] = []
+    dup_lead_argv = [
+        "dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "orchestrator",
+        "--stream", "epic:105", "--initiator", "claude-cto", "--repo", "public",
+        "--task-id", "turn-lead-5b", "--prompt", "duplicate stream turn",
+        "--priority", "owner", "--priority-reason", "lead startup",
+    ]
+    assert cli.main(dup_lead_argv, refusal_out=dup_refusals) == 3
+    assert dup_refusals == [cli.DispatchRefusal("turn_stream_leased")]
+
+
+def test_fifth_owner_order_waits_once_joins_repeats_and_starts_when_a_place_frees(tmp_path, monkeypatch):
+    """Defect class (#3325 / #3170 AC-02/AC-03/AC-04): a fifth owner order is dropped with a hard error instead of
+    waiting once in the queue, blocks ordinary starts while waiting, or loses FIFO when a place opens."""
+    from lu_machinery.dispatcher import store
+
+    host = _isolated_queue(tmp_path, monkeypatch)
+    orders = [_write_live_owner_record(f"ord-{idx}") for idx in range(1, 5)]
+    for idx in range(1, 5):
+        _write_live_owner_record(f"turn-lead-{idx}", orchestrator={"stream": f"epic:{200 + idx}"},
+                                 include_orchestrator=True)
+
+    # Fifth order joins the queue once and leaves no failed record.
+    fifth = _queue_submit(
+        "ord-5", "--priority", "owner", "--priority-reason", "fifth urgent order",
+        brief=b"order-5-brief", priority="owner", priority_reason="fifth urgent order",
+    )
+    assert isinstance(fifth, queue.Queued) and not fifth.joined and not fifth.again
+    assert fifth.ticket["limits"] == ["queue_order"]
+    assert fifth.ticket["waiting_owner_cap"] is True
+    assert fifth.ticket["holds_back"] is False
+    assert fifth.ticket["holds_turn"] is False
+    assert not (host.tasks / "ord-5.json").exists()
+
+    # Repeating the exact same fifth order joins the single queued ticket without creating a second one or a failure.
+    repeat = _queue_submit(
+        "ord-5-retry", "--priority", "owner", "--priority-reason", "fifth urgent order",
+        brief=b"order-5-brief", priority="owner", priority_reason="fifth urgent order",
+    )
+    assert isinstance(repeat, queue.Queued) and repeat.joined
+    assert repeat.ticket["task_id"] == "ord-5"
+    assert repeat.ticket["run_nonce"] == fifth.ticket["run_nonce"]
+    assert len(queue.tickets()) == 1
+
+    # Waiting on the owner cap must NOT hold back an ordinary start on free host capacity.
+    ordinary = _queue_submit("ordinary-1", brief=b"ordinary-work")
+    assert isinstance(ordinary, queue.Submission)
+    assert store.read("ordinary-1")["status"] == "spawning"
+
+    # While all four orders are live, active_owner_tasks still lists only the four holding places,
+    # _still_waiting stays True, and a sixth order waits behind the fifth.
+    assert queue.active_owner_tasks() == ["ord-1", "ord-2", "ord-3", "ord-4"]
+    assert queue._still_waiting(fifth.ticket, account_pinned=False) is True
+    sixth = _queue_submit(
+        "ord-6", "--priority", "owner", "--priority-reason", "sixth urgent order",
+        brief=b"order-6-brief", priority="owner", priority_reason="sixth urgent order",
+    )
+    assert isinstance(sixth, queue.Queued) and not sixth.joined
+    assert queue.active_owner_tasks() == ["ord-1", "ord-2", "ord-3", "ord-4"]
+
+    # When one of the four live orders finishes, the sixth cannot jump ahead of the fifth,
+    # while the fifth wakes up and starts.
+    store._write(store.record_path("ord-1"), {**orders[0], "status": "done", "finished_at": store.now()})
+    assert queue._still_waiting(fifth.ticket, account_pinned=False) is False
+    assert queue._still_waiting(sixth.ticket, account_pinned=False) is True
+
+    monkeypatch.setenv(queue.TICKET_ENV, f"{sixth.ticket['file']}:{sixth.ticket['run_nonce']}")
+    sixth_retry = _queue_submit(
+        "ord-6", "--priority", "owner", "--priority-reason", "sixth urgent order",
+        brief=b"order-6-brief", priority="owner", priority_reason="sixth urgent order",
+    )
+    assert isinstance(sixth_retry, queue.Queued) and sixth_retry.again
+
+    monkeypatch.setenv(queue.TICKET_ENV, f"{fifth.ticket['file']}:{fifth.ticket['run_nonce']}")
+    started = _queue_submit(
+        "ord-5", "--priority", "owner", "--priority-reason", "fifth urgent order",
+        brief=b"order-5-brief", priority="owner", priority_reason="fifth urgent order",
+    )
+    assert isinstance(started, queue.Submission)
+    assert store.read("ord-5")["priority"] == "owner"
+
+
+def test_unqueued_fifth_owner_order_refusal_names_the_four_and_uses_deferred_class(
+    tmp_path, monkeypatch, configured_roots, capsys,
+):
+    """Defect class (#3325 / #3170 AC-02/AC-03): an unqueued fifth owner order names leads instead of the four
+    counting orders, exits as a non-retryable failure, or omits the deferred admission class (#3940)."""
+    from lu_machinery.dispatcher import cli, ownership
+    from lu_machinery.orchestration import dispatch_admission as adm
+    from lu_machinery.tools import failure_causes
+
+    host = _isolated_queue(tmp_path, monkeypatch)
+    for var in (ownership.TASK_ID_ENV, "LU_WRITE_BOUNDARY_BROKER", "LU_AGY_REVIEW_BROKER", "SESSION_SEAT",
+                "SESSION_EPIC", "LU_FLEET_COMMS_RELAY", "LU_PLACED_WORKTREE", "LU_PLACED_LAUNCH"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("SESSION_SEAT", "cto")
+    monkeypatch.setattr(cli, "choose_account", lambda *_a, **_k: None)
+
+    for idx in range(1, 5):
+        _write_live_owner_record(f"ord-{idx}")
+        _write_live_owner_record(f"turn-lead-{idx}", orchestrator={"stream": f"epic:{300 + idx}"},
+                                 include_orchestrator=True)
+
+    refusals: list[cli.DispatchRefusal] = []
+    rc = cli.main(
+        [
+            "dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "read-only",
+            "--repo", "public", "--task-id", "ord-5-nq", "--prompt", "fifth order no queue",
+            "--no-queue", "--priority", "owner", "--priority-reason", "urgent order",
+        ],
+        refusal_out=refusals,
+    )
+    stderr = capsys.readouterr().err
+    assert rc == 3
+    assert refusals == [cli.DispatchRefusal("priority_cap_reached")]
+    assert "priority_cap_reached" in stderr
+    assert "(active: ord-1, ord-2, ord-3, ord-4)" in stderr
+    assert "turn-lead-" not in stderr
+    assert queue.tickets() == []
+
+    refusal_records = [
+        json.loads(p.read_text()) for p in host.tasks.glob("*.json")
+        if json.loads(p.read_text()).get("requested_task_id") == "ord-5-nq"
+    ]
+    assert len(refusal_records) == 1
+    rec = refusal_records[0]
+    assert rec["status"] == "failed"
+    assert rec["never_started_reason"] == "admission_capacity"
+    assert rec["refusal_reason"] == "host_capacity"
+    assert rec["admission_class"] == adm.ADMISSION_CLASS_DEFERRED
+    assert adm.is_admission_deferred(rec) is True
+    assert failure_causes.classify_failure_cause(rec) == (None, None)
+
+
+@pytest.mark.parametrize(("label", "kwargs"), [
+    ("missing_mode_with_orchestrator", {"include_mode": False, "include_orchestrator": True,
+                                        "orchestrator": {"stream": "epic:901"}}),
+    ("none_mode_with_orchestrator", {"mode": None, "include_orchestrator": True,
+                                     "orchestrator": {"stream": "epic:902"}}),
+    ("empty_mode", {"mode": "", "include_orchestrator": True, "orchestrator": {"stream": "epic:903"}}),
+    ("non_string_mode", {"mode": 42, "include_orchestrator": True, "orchestrator": {"stream": "epic:904"}}),
+    ("malformed_orchestrator_stream", {"mode": "workspace-write", "include_orchestrator": True,
+                                       "orchestrator": {"stream": "not-an-epic"}}),
+    ("non_dict_orchestrator", {"mode": "workspace-write", "include_orchestrator": True,
+                               "orchestrator": "epic:905"}),
+    ("read_only_with_orchestrator", {"mode": "read-only", "include_orchestrator": True,
+                                     "orchestrator": {"stream": "epic:906"}}),
+])
+def test_unreadable_mode_counts_as_an_owner_order(tmp_path, monkeypatch, label, kwargs):
+    """Defect class (#3325 / #3170 AC-04): an active owner record with an unreadable or inconsistent mode is
+    treated as an exempt coordinator turn instead of failing closed as an order."""
+    from lu_machinery.dispatcher import host_admission
+
+    _isolated_queue(tmp_path, monkeypatch)
+    for idx in range(1, 4):
+        _write_live_owner_record(f"ord-{idx}")
+    for idx in range(1, 5):
+        _write_live_owner_record(f"turn-lead-{idx}", orchestrator={"stream": f"epic:{400 + idx}"},
+                                 include_orchestrator=True)
+    _write_live_owner_record(f"bad-{label}", **kwargs)
+
+    active = queue.active_owner_tasks()
+    assert active == sorted([f"bad-{label}", "ord-1", "ord-2", "ord-3"])
+    with pytest.raises(host_admission.Refused, match=f"bad-{label}"):
+        queue.check_owner_cap()

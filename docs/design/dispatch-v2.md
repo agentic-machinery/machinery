@@ -134,3 +134,24 @@ dispatched itself, and `stage-result` still accepts only those.
 
 See the [orchestrator turn runbook](../../agents_extensions/shared/skills/drive-epic/references/orchestrator-turn.md)
 for how the dispatcher writes and verifies a turn's handoff receipt.
+
+## Owner-priority fast lane and coordinator turns
+
+The four-place limit on `--priority owner` (`queue.MAX_OWNER_TASKS = 4`) covers
+top-level non-orchestrator orders that are live or holding a queued place, and
+never counts inherited children (`priority_inherited=true`) or verified
+coordinator turns (`--mode orchestrator`, stored with a canonical
+`orchestrator: {"stream": "epic:<N>"}` record field). A coordinator turn starts
+with owner priority even when all four order places are full; a second turn on
+the same stream is still refused by its stream lease. Any active owner record
+with a missing, non-string, or unreadable `mode` (or a malformed `orchestrator`
+field) fails closed and counts as an order.
+
+When four counting orders are active, a fifth owner order hits a waitable
+capacity refusal (`priority_cap_reached`, naming the four orders that count,
+exit code 3, `never_started_reason: "admission_capacity"`,
+`refusal_reason: "host_capacity"`). With queuing enabled it joins the admission
+queue once with `waiting_owner_cap: true` and `holds_back: false` so repeated
+submissions join the same ticket without blocking ordinary starts on free host
+capacity; when unqueued (for example `--no-queue`), its refusal record carries
+`admission_class: "deferred"` like other transient waits (#3940).
