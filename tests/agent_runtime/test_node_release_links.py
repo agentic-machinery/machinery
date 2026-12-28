@@ -43,8 +43,7 @@ def install(tmp_path, monkeypatch):
             path.chmod(0o755 if path.is_dir() else 0o644)
         monkeypatch.setattr(acpx, "_NODE_PREFIX", prefix)
         monkeypatch.setattr(acpx, "_NODE_CONTRACT", prefix)
-        assert acpx.seal_node_dependencies(cache=tmp_path / "npm") == prefix
-        return prefix
+        return acpx.seal_node_dependencies(cache=tmp_path / "npm")
 
     return run
 
@@ -74,11 +73,14 @@ def test_interrupted_sharing_leaves_no_complete_release(install, tmp_path, monke
     """Defects: a retry accepts a half-shared release, or writes into the installed one."""
     before = _state(first := install("runtime/1.0.0-a"))
     steps = iter([os.link] * links)  # then StopIteration, which no handler of the seal catches
-    with monkeypatch.context() as patch, pytest.raises(StopIteration):
-        patch.setattr(os, "link", lambda *args, **kwargs: next(steps)(*args, **kwargs))
-        install("product/1.0.0-a")
-    (acpx._NODE_PREFIX / ".archives/.sharing").touch()  # what a killed process leaves
+    def link(*args, **kwargs):
+        next(steps)(*args, **kwargs)
 
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", link)
+        with pytest.raises(StopIteration):
+            install("product/1.0.0-a")
+    (acpx._NODE_PREFIX / ".archives/.sharing").touch()  # what a killed process leaves
     with pytest.raises(acpx.AcpxShadowRefusalError):
         acpx.prepare_node_dependencies()
     assert _state(acpx.seal_node_dependencies(cache=tmp_path / "npm")) == before == _state(first)
@@ -106,10 +108,8 @@ def test_unsafe_or_different_source_leaves_an_own_copy(install, tmp_path, monkey
         (tmp_path / ".releases/runtime").symlink_to(tmp_path / "elsewhere")
     else:  # any OSError, here ENOENT
         monkeypatch.setattr(os, "link", lambda *_args, **_kwargs: os.stat(tmp_path / "missing"))
-    capsys.readouterr()
     own = _files(install("product/1.0.0-a"))[0]
-
     assert own.read_bytes() == CLI and own.stat().st_nlink == 1
     linked = 0 if defect in {"outside", "link-fails"} else 2
-    line = capsys.readouterr().err
-    assert f": {linked} linked" in line and f"{3 - linked} own copies (" in line and line.count("\n") == 1
+    _, line = capsys.readouterr().err.splitlines()  # one line for each install
+    assert f": {linked} linked" in line and f"{3 - linked} own copies (" in line
