@@ -91,3 +91,6 @@ streams:
   kube-dojo:
     title: "kube-dojo lane — coordinating stream for kube-dojo/kube-dojo.github.io#2272"
     epics: [13636]  # Replaces learn-ukrainian #12556, transferred to machinery#14 on 2026-11-08.
+  videos:
+    title: "Our films"
+    epics: [14937]

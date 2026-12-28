@@ -114,6 +114,18 @@ def test_audit_assigns_program_child_to_exactly_one_epic_and_stream():
         }
 
 
+def test_videos_epic_and_its_native_child_resolve_to_one_stream():
+    """Detect an unregistered films epic or an ambiguous membership for its child."""
+    epic, child = 14937, 14926
+    report = _audit_report({epic: [child]}, [epic, child])
+    assert report["effective_membership"][str(child)] == {
+        "epics": [epic],
+        "streams": ["videos"],
+        "via": "native",
+        "unique_stream": True,
+    }
+
+
 def test_membership_and_issue_resolvers_accept_program_child_only_under_its_epic():
     report = _audit_report({LIVE: [PARENT], PARENT: [PROGRAM], PROGRAM: [CHILD]}, [PARENT, PROGRAM, CHILD])
     report["generated_at"] = int(time.time())

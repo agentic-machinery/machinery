@@ -35,6 +35,18 @@ def _client(ctx: MonitorContext | None = None) -> TestClient:
     return TestClient(app)
 
 
+def test_coordinator_roster_enriches_videos_with_its_area_name_and_epic():
+    """Detect a missing films area or a reporting row that fails to join its stream."""
+    roster = coordinators._coordinator_roster()
+    assert roster is not None
+    assert coordinators._expected_coordinators(roster)
+    stream = f"epic:{coordinators.load_registry(repo='public')['videos'][0]}"
+    films = roster[stream]
+    assert films["name"] == "Our films"
+    assert films["repository"] == "public"
+    assert films["milestone_stream"] == stream
+
+
 def test_coordinator_status_joins_only_the_current_run_and_orders_missing_and_overdue_first(monkeypatch, tmp_path):
     """Defect class: the dashboard loses empty seats, mixes workers from a reused task, or serves lease identity."""
     now = datetime.now(UTC)
