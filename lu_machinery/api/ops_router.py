@@ -149,6 +149,9 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "CleanupJobStale": (
         "Cleanup job has not succeeded", "A scheduled cleanup job has not completed successfully in time.",
         "The infrastructure lane reads the job's log and fixes the first error.", None),
+    "CleanupOutputMissing": (
+        "Cleanup result is missing", "A cleanup job was due but has not recorded a successful run.",
+        "The infrastructure lane checks why the job did not finish and runs it again.", None),
     "CliHealthBehind": (
         "Command-line tool is out of date", "An installed agent tool is older than the latest release.",
         "The tool is updated at the next maintenance pass.", "cli"),
@@ -182,6 +185,12 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "ControlPlanePgWalArchiveLagging": (
         "Database change log archive delayed", "Database change logs are taking too long to archive.",
         "The infrastructure lane finds the delay and checks that archiving catches up.", None),
+    "CtoCoordinatorUnresponsive": (
+        "Coordinator is not responding", "The coordinating agent has left a question unanswered or shown no activity for too long.",
+        "The infrastructure lane checks its session and wakes or restarts it.", None),
+    "CtoCriticalIncident": (
+        "Critical alert is not clearing", "Another critical alert has kept firing for over ten minutes.",
+        "The CTO opens that alert in this list and makes sure its next step is being done.", None),
     "CtoNoLiveCli": (
         "No live coordinator session", "The coordinating agent has no running session.",
         "The launcher restarts it; the infrastructure lane checks if it does not return.", None),
@@ -191,6 +200,9 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "CtoWatchDown": (
         "Coordinator checks have stopped", "The job that runs the coordinator's scheduled checks is not running.",
         "The infrastructure lane restores the job.", None),
+    "DatasetCopyMissing": (
+        "Dataset copy is missing", "The scheduled copy of the datasets did not finish or is incomplete.",
+        "The infrastructure lane checks what the last run left out and repeats the copy.", None),
     "DiskAlmostFull": (
         "Storage is almost full", "Free storage is running low.",
         "The infrastructure lane clears old data before it fills.", None),
@@ -287,6 +299,9 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "HostOomKill": (
         "Out of memory: process killed", "The machine ran out of memory and stopped a process.",
         "The infrastructure lane finds which job caused it and limits it.", None),
+    "JobScheduleUnavailable": (
+        "Job schedule cannot be read", "The record of when reports and cleanup jobs are due is incomplete or stale, so a missed run could go unnoticed.",
+        "The infrastructure lane restores the record and checks for missed runs.", None),
     "ListenerEvidenceUnavailable": (
         "Cannot check open network ports", "The check for unexpected open network ports could not run.",
         "The infrastructure lane restores the check.", None),
@@ -329,6 +344,9 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "MergeQueueStalled": (
         "Merge queue is stuck", "Changes sit in the merge queue without progress.",
         "The CTO finds the blocking change and clears or ejects it.", None),
+    "ModelStatisticsMissing": (
+        "Model statistics are missing", "The model statistics are missing or have not been refreshed in time.",
+        "The infrastructure lane checks the refresh job and restores the statistics.", None),
     "MonitorApiErrors": (
         "Monitor API is returning errors", "Some Monitor API routes are answering with errors.",
         "The infrastructure lane reads the logs and fixes the failing route.", None),
@@ -371,6 +389,12 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "PROpenOver60m": (
         "Change open over an hour", "A change has stayed open for over an hour without landing.",
         "Its owner pushes it through review or reports the blocker.", None),
+    "PageListMissing": (
+        "Page list is missing", "The Monitor's list of pages is missing, empty or out of date.",
+        "The infrastructure lane checks the job that collects the list and restores it.", None),
+    "ProcessReportMissing": (
+        "Daily process report is missing", "The daily report on how work is flowing was not produced on time.",
+        "The infrastructure lane checks the last run and produces the report.", None),
     "PublicTelemetryEmitOrDropActive": (
         "Public telemetry emission or drops detected", "The telemetry counters show events being emitted or dropped.",
         "The infrastructure lane checks whether the event activity is expected.", None),
@@ -534,6 +558,9 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "TempoScrapeDown": (
         "Trace storage metrics missing", "The trace storage metrics cannot be read.",
         "The infrastructure lane checks the service and restores the reading.", None),
+    "ThroughputReportMissing": (
+        "Throughput report is missing", "The scheduled throughput report did not run or produced no result.",
+        "The infrastructure lane checks the last run and produces the report.", None),
     "ThroughputReportTimerMissed": (
         "Throughput report did not run", "The scheduled throughput report missed its run.",
         "The infrastructure lane runs it and fixes the schedule.", None),
@@ -543,6 +570,9 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "TokenWasteShareHigh": (
         "Token waste is high", "A larger than expected share of tokens is counted as waste.",
         "The CTO checks which work is driving the waste and addresses the cause.", None),
+    "ToolReadinessMissing": (
+        "Tool readiness result is missing", "The daily check that agent tools are ready for work has no current result.",
+        "The infrastructure lane checks the last run and repeats the check.", None),
     "TraceArrivalStalled": (
         "Traces have stopped arriving", "No trace arrived for an hour while agents were working.",
         "The infrastructure lane checks the collector and the sender.", None),

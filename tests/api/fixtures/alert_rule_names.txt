@@ -10,6 +10,7 @@ CfRunnerStuck
 CgroupCapOomKill
 CiRecoveriesOver3PerDay
 CleanupJobStale
+CleanupOutputMissing
 CliHealthBehind
 CliHealthCheckFailed
 CliHealthSignedOut
@@ -21,9 +22,12 @@ ControlPlanePgRepoArchiveBehind
 ControlPlanePgRepoUnhealthy
 ControlPlanePgWalArchiveFailing
 ControlPlanePgWalArchiveLagging
+CtoCoordinatorUnresponsive
+CtoCriticalIncident
 CtoNoLiveCli
 CtoWatchCheckFailing
 CtoWatchDown
+DatasetCopyMissing
 DiskAlmostFull
 DiskCensusCategoryGrowth
 DiskCensusCategoryOverLimit
@@ -56,6 +60,7 @@ GoatCounterSourceDown
 HostCpuPressure
 HostMemoryPressure
 HostOomKill
+JobScheduleUnavailable
 ListenerEvidenceUnavailable
 LitestreamReplicaLag
 LitestreamRestoreUnproven
@@ -70,6 +75,7 @@ LuApiProbeSlow
 LuFleetRepositoryGrowth
 LuPaceStale
 MergeQueueStalled
+ModelStatisticsMissing
 MonitorApiErrors
 MonitorApiSlowRoute
 NonLoopbackListener
@@ -83,6 +89,8 @@ OomEvidenceUnavailable
 OomKillUnclassified
 PRBacklogRising3Days
 PRNeedsOwner
+PageListMissing
+ProcessReportMissing
 PublicTelemetryEmitOrDropActive
 PublicTelemetryEventsMissing
 PublicTelemetryEventsStale
@@ -135,9 +143,11 @@ TempHygieneUnreadable
 TempRootBytesHigh
 TempoDiskUsageOverBudget
 TempoScrapeDown
+ThroughputReportMissing
 ThroughputReportTimerMissed
 TokenDataStale
 TokenWasteShareHigh
+ToolReadinessMissing
 TraceArrivalStalled
 UsageCacheStale
 UsageFleetAvailabilityLow
