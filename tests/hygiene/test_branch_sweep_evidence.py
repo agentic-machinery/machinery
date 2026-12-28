@@ -212,7 +212,9 @@ def timeline_pr(
 
 def read_timeline(raw: str, issue: int = 1200) -> tuple[sweep.IssueClosure | None, str | None]:
     page, error = sweep._parse_timeline_page(raw)
-    return (None, error) if page is None else sweep._parse_issue_timeline(page[0], issue, origin=("example", "example"))
+    if page is None or page[1]:
+        return None, error or "a next page exists"
+    return sweep._parse_issue_timeline(page[0], issue, origin=("example", "example"))
 
 
 CLOSER = timeline_pr(4444, "2026-10-01T00:00:08Z", "land it", "Closes #1200")
@@ -239,20 +241,15 @@ def test_closing_event_on_page_two_is_found_and_the_ticket_read_once(monkeypatch
     pages = serve_pages(monkeypatch, [CLOSER], [CLOSED])
     cache = sweep._EvidenceCache()
     reads = [sweep._issue_once(Path("."), cache, sweep._query_issue_closure, 1200) for _branch in range(2)]
-    assert reads == [(sweep.IssueClosure(4444), None)] * 2
-    assert pages == [1, 2]
+    assert (reads, pages) == ([(sweep.IssueClosure(4444), None)] * 2, [1, 2])
 
 
-@pytest.mark.parametrize(
-    ("later", "reason"),
-    [
-        ([None], "page 2 read failed: HTTP 502"),
-        ([{}], "page 2 malformed"),
-        ([[7]], "malformed event"),
-        ([[], [], []], "more than 3 pages"),
-    ],
-    ids=["error", "malformed-page", "malformed-event", "above-bound"],
-)
+@pytest.mark.parametrize(("later", "reason"), [
+    ([None], "page 2 read failed: HTTP 502"),
+    ([{}], "page 2 malformed"),
+    ([[{}]], "malformed event"),
+    ([[], [], []], "more than 3 pages"),
+])
 def test_unread_later_page_is_not_a_complete_timeline(monkeypatch, later: list[object], reason: str) -> None:
     """Defects: page 1 taken as the whole timeline after a bad later page; the page bound ignored."""
     monkeypatch.setattr(sweep, "_MAX_TIMELINE_PAGES", 3)
@@ -794,6 +791,7 @@ def test_timeline_parser_refuses_unreadable_payloads() -> None:
     body = [{"event": "closed", "created_at": "2026-10-01T00:00:00Z"}]
     for raw in (
         http(body, status="503 Service Unavailable"),
+        http(body, link='<https://example.test?page=2>; rel="next"'),
         "HTTP/2.0 200 OK\r\n\r\nnot-json",
         "not an http response",
     ):

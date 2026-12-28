@@ -75,8 +75,7 @@ _MERGE_SUBJECT_RE = re.compile(r"^Merge pull request #([0-9]+)(?!\w)")
 _SQUASH_SUBJECT_RE = re.compile(r"\(#([0-9]+)\)[ \t\r\n]*$")
 _HTTP_STATUS_RE = re.compile(r"HTTP/\d+(?:\.\d+)?\s+(\d+)")
 _CLOCK_SKEW = timedelta(seconds=10)
-# 100 events a page. The longest ticket seen behind a branch had 26 pages (kube-dojo, 2026-12-28).
-_MAX_TIMELINE_PAGES = 50
+_MAX_TIMELINE_PAGES = 50  # not-a-parameter: read bound, twice the longest ticket seen (26 pages of 100 events)
 LEDGER_PATH = state_paths.BRANCH_ARCHIVE_LEDGER_REL
 ARCHIVE_DIR = state_paths.BRANCH_ARCHIVE_REL
 RECEIPT_PATH = state_paths.BRANCH_ARCHIVE_RECEIPT_REL
@@ -719,8 +718,8 @@ def _parse_issue_timeline(
     keyword: list[tuple[datetime, int]] = []
     titled: list[tuple[datetime, int]] = []
     for event in events:
-        if not isinstance(event, dict):
-            return None, "issue timeline row is not an object"
+        if not isinstance(event, dict) or not isinstance(event.get("event"), str):
+            return None, "issue timeline row is not an event"
         kind = event.get("event")
         if kind in {"closed", "reopened"}:
             moment = _parse_github_time(event.get("created_at"))
