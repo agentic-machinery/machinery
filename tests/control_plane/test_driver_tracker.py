@@ -157,3 +157,32 @@ def test_failed_fleet_send_does_not_consume_the_day(outbox, monkeypatch, timeout
     monkeypatch.setattr(tracker.subprocess, "run", capture)
     tracker.owner_orders_digest(conn, publish=True)
     assert len(sent) == len(conn.journal) == 1
+
+
+def test_monitor_line_and_daily_summary_report_the_same_order_message_and_legacy_done_numbers(outbox, tmp_path):
+    """Defect class: Monitor's owner_line and the daily summary diverge on open orders, unreviewed messages, or pre-#3536 done count (#3539)."""
+    conn, _sent = outbox
+    conn.now = datetime(2026, 12, 28, 6, 30, tzinfo=UTC)
+    (tmp_path / "2026-12-19.md").write_text("07:00Z Check the export button.\n", encoding="utf-8")
+    (tmp_path / "2026-12-21.md").write_text("08:00Z Check another button.\n", encoding="utf-8")
+    _watch_item(conn, 1, age=5, statement="Open order one")
+    _watch_item(conn, 2, age=4, statement="Open order two")
+    legacy = _watch_item(conn, 3, age=10, status="done", statement="Legacy finished order")
+    conn.events.append({
+        "item_id": legacy, "what": "status", "to_value": "done", "reason": "legacy",
+        "utc": tracker.ORDER_PROOF_RULE_MERGED_UTC - timedelta(days=1),
+    })
+
+    listing = tracker.owner_orders_list(conn, owner_messages_dir=tmp_path)
+    digest = tracker.owner_orders_digest(conn, slot="morning")
+    monitor_line = listing["counts"]["owner_line"]
+    body = digest["digest"]["fleet_body"]
+    headline = digest["digest"]["headline"]
+
+    assert "2 open orders" in monitor_line
+    assert "messages not looked at for orders: 2, oldest 2026-12-19" in monitor_line
+    assert "finished without the later proof: 1" in monitor_line
+    assert f"For the owner — {monitor_line}" == body.splitlines()[0]
+    assert "2 unproven" in headline
+    assert "messages not looked at for orders: 2, oldest 2026-12-19" in headline
+    assert "finished without the later proof: 1" in headline
