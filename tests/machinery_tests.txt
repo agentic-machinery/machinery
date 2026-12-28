@@ -595,6 +595,7 @@ tests/orchestration/test_damaged_values.py
 tests/orchestration/test_dead_worker_state.py
 tests/orchestration/test_delegate_readonly_branch_snapshot.py
 tests/orchestration/test_delegate_worktree_add_undo.py
+tests/orchestration/test_deleted_files.py
 tests/orchestration/test_disk_watermark_alert.py
 tests/orchestration/test_dispatch_admission.py
 tests/orchestration/test_dispatch_isolation.py
