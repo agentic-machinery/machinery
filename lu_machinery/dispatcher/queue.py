@@ -60,7 +60,9 @@ from lu_machinery.orchestration.task_record_store import task_state_lock
 TICKET_ENV = "LU_ADMISSION_TICKET"
 DIRECTORY = "admission-queue"
 OWNER_PRIORITY = "owner"
-MAX_OWNER_TASKS = 4  # not-a-parameter: fixed four-task fast-lane invariant from #3622 AC-03
+# Top-level non-orchestrator --priority owner orders that may be live or holding a queued place at once;
+# coordinator turns (mode orchestrator) and inherited children do not count, while an unreadable mode counts as an order.
+MAX_OWNER_TASKS = 4  # not-a-parameter: fixed four-order fast-lane invariant (#3622 AC-03, #3325, #3170)
 _PRIORITY_RANK = {OWNER_PRIORITY: 0, "review": 1, "ordinary": 2}
 # Additional non-worker seats permitted to grant ``--priority owner`` (e.g. add ``"family"`` once it uses dispatch).
 _EXTRA_OWNER_PRIORITY_SEATS: frozenset[str] = frozenset()
@@ -213,16 +215,47 @@ def owner_priority_allowed(environment: Mapping[str, str], initiator: str | None
     return any(name == seat or name.startswith(f"{seat}-") for seat in _EXTRA_OWNER_PRIORITY_SEATS)
 
 
+def _is_orchestrator_turn(entry: Mapping[str, Any]) -> bool:
+    """Whether an active record or queued ticket is a verified coordinator turn (mode orchestrator).
+
+    Coordinator turns run as ``mode="workspace-write"`` with a canonical ``orchestrator={"stream": "epic:<N>"}``
+    field, or carry literal ``mode="orchestrator"`` before mode normalization. Any missing, non-string, or
+    unreadable ``mode`` or malformed ``orchestrator`` field fails closed and returns False so it counts as an order.
+    """
+    from lu_machinery.orchestration import dispatch_admission
+
+    mode = entry.get("mode")
+    if not isinstance(mode, str) or not mode:
+        return False
+    if dispatch_admission.ORCHESTRATOR_KEY in entry:
+        if mode not in {"workspace-write", "orchestrator"}:
+            return False
+        try:
+            return dispatch_admission.orchestrator_stream(entry) is not None
+        except ValueError:
+            return False
+    return mode == "orchestrator"
+
+
+def _is_owner_cap_refusal(exc: BaseException) -> bool:
+    """Whether ``exc`` is a ``check_owner_cap`` refusal naming the active orders holding the four places."""
+    record = getattr(exc, "admission_record", None)
+    return isinstance(record, Mapping) and isinstance(record.get("owner_cap_active"), list)
+
+
 def active_owner_tasks(
     *,
     tasks: Path | None = None,
     exclude_task_id: str | None = None,
     exclude_file: str | None = None,
+    before: Ticket | None = None,
 ) -> list[str]:
-    """Top-level ``--priority owner`` tasks that are currently live or queued.
+    """Top-level non-orchestrator ``--priority owner`` orders that are currently live or holding a queued place.
 
-    Inherited children (reviews and helpers started by an owner task) carry ``priority_inherited=True`` and do not
-    consume a separate slot of the four-task fast lane.
+    Coordinator turns (mode orchestrator), inherited children (``priority_inherited=True``), and queued starts
+    waiting on the owner cap itself (``waiting_owner_cap=True``) do not consume one of the four places; an
+    unreadable or malformed mode fails closed and counts as an order. When fewer than ``MAX_OWNER_TASKS`` places
+    are held, earlier ``waiting_owner_cap`` tickets claim open places in FIFO order ahead of ``before``.
     """
     from lu_machinery.orchestration import dispatch_admission
     from lu_machinery.orchestration.dead_worker_state import worker_liveness
@@ -244,7 +277,8 @@ def active_owner_tasks(
         for record in active_records:
             tid = record.get("task_id")
             if (not isinstance(tid, str) or not tid or tid == exclude_task_id
-                    or record.get("priority") != OWNER_PRIORITY or record.get("priority_inherited")):
+                    or record.get("priority") != OWNER_PRIORITY or record.get("priority_inherited")
+                    or _is_orchestrator_turn(record)):
                 continue
             if dispatch_admission.is_placed(record):
                 found.add(tid)
@@ -253,15 +287,26 @@ def active_owner_tasks(
                     found.add(tid)
             elif not dispatch_admission.is_orphaned_pidless_record(record):
                 found.add(tid)
+    waiting: list[Ticket] = []
     for ticket in tickets(root):
         tid = ticket.get("task_id")
         if (not isinstance(tid, str) or not tid or tid == exclude_task_id
                 or (exclude_file is not None and ticket.get("file") == exclude_file)
                 or _priority(ticket) != OWNER_PRIORITY or ticket.get("priority_inherited")
+                or _is_orchestrator_turn(ticket)
                 or ticket.get("cancelling")):
             continue
         if _own_record(ticket, root) is None and _alive(ticket):
-            found.add(tid)
+            if ticket.get("waiting_owner_cap"):
+                waiting.append(ticket)
+            else:
+                found.add(tid)
+    if len(found) < MAX_OWNER_TASKS:
+        for ticket in waiting:
+            if before is None or _precedes(ticket, before):
+                found.add(ticket["task_id"])
+                if len(found) >= MAX_OWNER_TASKS:
+                    break
     return sorted(found)
 
 
@@ -270,13 +315,25 @@ def check_owner_cap(
     tasks: Path | None = None,
     exclude_task_id: str | None = None,
     exclude_file: str | None = None,
+    before: Ticket | None = None,
 ) -> None:
-    """Refuse a fifth simultaneous top-level ``--priority owner`` start."""
-    active = active_owner_tasks(tasks=tasks, exclude_task_id=exclude_task_id, exclude_file=exclude_file)
+    """Refuse a fifth simultaneous top-level non-orchestrator ``--priority owner`` order.
+
+    Raises a retryable capacity refusal (``host_admission.Refused``, exit 3, ``limits_hit=["queue_order"]``) so
+    queuing callers join the admission queue once and unqueued callers record ``admission_class="deferred"`` (#3940).
+    """
+    from lu_machinery.dispatcher import host_admission
+
+    active = active_owner_tasks(
+        tasks=tasks, exclude_task_id=exclude_task_id, exclude_file=exclude_file, before=before,
+    )
     if len(active) >= MAX_OWNER_TASKS:
-        raise Conflict(
+        raise host_admission.Refused(
             f"priority_cap_reached: at most {MAX_OWNER_TASKS} --priority owner tasks may be live or queued at once "
-            f"(active: {', '.join(active)})"
+            f"(active: {', '.join(active)})",
+            3,
+            admission_record={"admitted": False, "limits_hit": ["queue_order"], "owner_cap_active": active},
+            refusal_reason=store.RefusalReason.HOST_CAPACITY,
         )
 
 
@@ -892,8 +949,9 @@ class Submission:
                 self._join(request)
             else:
                 self._own()
-            if _priority(request) == OWNER_PRIORITY and not request.get("priority_inherited"):
-                check_owner_cap(exclude_task_id=request["task_id"], exclude_file=request["file"])
+            if (_priority(request) == OWNER_PRIORITY and not request.get("priority_inherited")
+                    and not _is_orchestrator_turn(request)):
+                check_owner_cap(exclude_task_id=request["task_id"], exclude_file=request["file"], before=request)
             self._in_order(target)
             self._in_turn(meter)
             yield
@@ -941,13 +999,23 @@ class Submission:
         learned_nothing = (reason in (store.RefusalReason.RELEASE_PAUSED, store.RefusalReason.ADMISSION_LOCK)
                            or _bad_settings(exc))
         is_prepared = bool(before.get("prepared_file"))
-        holds_back = (not is_prepared) and (full or (learned_nothing and bool(waits_for))) and _FREED_BY_JOBS.issuperset(waits_for)
+        owner_cap_wait = _is_owner_cap_refusal(exc)
+        waiting_owner_cap = owner_cap_wait or (learned_nothing and bool(before.get("waiting_owner_cap")))
+        holds_back = (
+            (not is_prepared) and (not waiting_owner_cap)
+            and (full or (learned_nothing and bool(waits_for)))
+            and _FREED_BY_JOBS.issuperset(waits_for)
+        )
         # The same for the subscription: a try that ended anywhere else, as at its turn's child cap, could not use it.
-        holds_turn = (not is_prepared) and waits_for == [_PACE] and (limits == [_PACE] or (learned_nothing and bool(before.get("holds_turn"))))
+        holds_turn = (
+            (not is_prepared) and (not waiting_owner_cap) and waits_for == [_PACE]
+            and (limits == [_PACE] or (learned_nothing and bool(before.get("holds_turn"))))
+        )
         if self.ticket is None:
             try:
                 ticket = self._enqueue({**cast("Ticket", self.request), "limits": limits, "waits_for": waits_for,
-                                         "holds_back": holds_back, "holds_turn": holds_turn, "meter": meter,
+                                         "holds_back": holds_back, "holds_turn": holds_turn,
+                                         "waiting_owner_cap": waiting_owner_cap, "meter": meter,
                                          "for_turn": limits == [_PACE], "line": line})
             except Conflict:
                 raise
@@ -961,7 +1029,8 @@ class Submission:
                             if "review_main_account" in self.ticket else {})
                 _save({**held, **fallback,
                        "limits": limits, "waits_for": waits_for, "holds_back": holds_back,
-                       "holds_turn": holds_turn, "meter": meter, "line": line,
+                       "holds_turn": holds_turn, "waiting_owner_cap": waiting_owner_cap,
+                       "meter": meter, "line": line,
                        "keeps_line": before.get("keeps_line", True), "servers": self.ticket["servers"], "unfit": self.ticket["unfit"],
                        "tries": held["tries"] + 1, "never_started_reason": str(bucket),
                        "refusal_reason": None if reason is None else str(reason)})
@@ -990,8 +1059,16 @@ class Submission:
                 raise Conflict(str(exc)) from None
         with _locked():
             self._join(ticket)
-            if _priority(ticket) == OWNER_PRIORITY and not ticket.get("priority_inherited"):
-                check_owner_cap(exclude_task_id=ticket["task_id"], exclude_file=ticket["file"])
+            if (_priority(ticket) == OWNER_PRIORITY and not ticket.get("priority_inherited")
+                    and not _is_orchestrator_turn(ticket) and not ticket.get("waiting_owner_cap")):
+                try:
+                    check_owner_cap(exclude_task_id=ticket["task_id"], exclude_file=ticket["file"], before=ticket)
+                except ValueError as exc:
+                    if _is_owner_cap_refusal(exc):
+                        ticket.update(waiting_owner_cap=True, holds_back=False, holds_turn=False,
+                                      for_turn=False, waits_for=[], limits=["queue_order"])
+                    else:
+                        raise
             ticket["queued_at"] = store.now()  # its place in line, given under the lock
             if store.read(ticket["task_id"], missing_ok=True) is not None:
                 raise Conflict(_ID_SPENT)
@@ -1138,6 +1215,10 @@ def _still_waiting(ticket: Ticket, *, account_pinned: bool) -> bool:
     """A hint to skip this tick only. Never grant capacity, edit a ticket or rely on yesterday's peer list."""
     if ticket.get("writer_run") or ticket.get("prepared_file") or _own_record(ticket) is not None:
         return False
+    if ticket.get("waiting_owner_cap"):
+        return len(active_owner_tasks(
+            exclude_task_id=ticket["task_id"], exclude_file=ticket["file"], before=ticket,
+        )) >= MAX_OWNER_TASKS
     if _needs_later_checks(ticket):
         if account_pinned and ticket.get("holds_turn") and ticket.get("meter") and not ticket["unfit"]:
             return _waiting_for_turn(ticket, ticket["meter"])

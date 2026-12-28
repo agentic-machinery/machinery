@@ -323,7 +323,8 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument(
         "--priority", choices=("owner",), default=argparse.SUPPRESS,
         help="Queue priority above reviews for an order of the owner; requires --priority-reason, only the CTO seat "
-             "may give it, at most 4 live or queued at once, passes the even-line pace hold (hard limits stay), "
+             "may give it, at most 4 non-orchestrator orders live or holding a place at once (additional orders wait "
+             "in the queue; coordinator turns do not count), passes the even-line pace hold (hard limits stay), "
              "and is inherited by children it dispatches (default: ordinary, or review for a read-only review)",
     )
     dispatch.add_argument(
@@ -1409,11 +1410,13 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             args, agent, info["key"], task_id, brief.encode(), pin,
             priority=priority, priority_reason=priority_reason, priority_inherited=priority_inherited,
         )
-    if priority == queue.OWNER_PRIORITY and not priority_inherited and not args.print_advisory_binding:
-        with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
+    if (priority == queue.OWNER_PRIORITY and not priority_inherited
+            and orchestrator is None and not args.print_advisory_binding):
+        with record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_CAPACITY):
             queue.check_owner_cap(
                 exclude_task_id=task_id,
                 exclude_file=submission.request["file"] if submission is not None and submission.request is not None else None,
+                before=submission.request if submission is not None else None,
             )
     raw_owned_paths = list(args.owned_path or ())
     if info.get("external") and args.mode == "workspace-write" and not raw_owned_paths:
@@ -2215,7 +2218,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     with contextlib.ExitStack() as stack:
         lock_start(stack)
         # A queued start (never a turn) keeps the run nonce its submitter was given.
-        owner_cap = priority == queue.OWNER_PRIORITY and not priority_inherited
+        owner_cap = priority == queue.OWNER_PRIORITY and not priority_inherited and orchestrator is None
         launch_limits: dict = {}
         if submission is not None and submission.run_nonce is not None:
             # Read before anything is reserved: malformed limits then end this try, and after it they end the start.
@@ -2754,6 +2757,8 @@ def _classify_host_refusal(exc: BaseException) -> DispatchRefusal | None:
     record = raw_record if isinstance(raw_record, dict) else {}
     reason = getattr(exc, "refusal_reason", None)
     code = getattr(exc, "code", None)
+    if record.get("owner_cap_active") is not None or str(exc).startswith("priority_cap_reached:"):
+        return DispatchRefusal("priority_cap_reached")
     if code == 4 or reason is RefusalReason.DISK_PRESSURE or record.get("disk_refused") is True:
         return DispatchRefusal(RefusalReason.DISK_PRESSURE.value)
     if reason is RefusalReason.RELEASE_PAUSED or record.get("release_pause_refused") is True:
