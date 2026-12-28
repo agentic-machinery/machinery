@@ -1508,55 +1508,73 @@ def unbacked_collected_files(path: Path, *, clones: Iterable[Path] | None = None
     root_fd = os.open(path, _DIR_FLAGS)
     candidates: list[tuple[tuple[str, ...], str]] = []
     unbacked: list[tuple[str, ...]] = []
+    stack: list[tuple[int, tuple[str, ...], list[tuple[str, os.stat_result]]]] = []
     try:
         root_info = os.fstat(root_fd)
         root_dev = root_info.st_dev
         root_mount = fd_mount_id(root_fd)
         if root_mount is None:
             raise OSError("mount information unavailable for collected-file scan")
-        stack: list[tuple[int, tuple[str, ...], bool]] = [(root_fd, (), False)]
+
+        def scan_dir(dir_fd: int, prefix: tuple[str, ...]) -> list[tuple[str, os.stat_result]]:
+            subdirs: list[tuple[str, os.stat_result]] = []
+            with os.scandir(dir_fd) as entries:
+                items = [(entry.name, entry.stat(follow_symlinks=False)) for entry in entries]
+            for name, info in items:
+                if stat.S_ISDIR(info.st_mode):
+                    if name in _COLLECTED_SKIP_DIRS:
+                        continue
+                    if info.st_dev != root_dev:
+                        raise OSError(f"device boundary at {name!r}")
+                    subdirs.append((name, info))
+                elif (
+                    stat.S_ISREG(info.st_mode)
+                    and info.st_size >= COLLECTED_MIN_BYTES
+                    and os.path.splitext(name)[1].lower() in COLLECTED_SUFFIXES
+                ):
+                    rel = (*prefix, name)
+                    oid = _git_blob_sha1_fd(dir_fd, name, root_dev)
+                    if oid is None:
+                        unbacked.append(rel)
+                    else:
+                        candidates.append((rel, oid))
+            return subdirs
+
+        root_subdirs = scan_dir(root_fd, ())
+        if root_subdirs:
+            stack.append((root_fd, (), root_subdirs))
+            root_fd = -1
         while stack:
-            dir_fd, prefix, owned = stack.pop()
+            parent_fd, prefix, pending = stack[-1]
+            if not pending:
+                os.close(stack.pop()[0])
+                continue
+            name, info = pending.pop()
+            child_fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+            child_owned = True
             try:
-                with os.scandir(dir_fd) as entries:
-                    items = [(entry.name, entry.stat(follow_symlinks=False)) for entry in entries]
-                for name, info in items:
-                    if stat.S_ISDIR(info.st_mode):
-                        if name in _COLLECTED_SKIP_DIRS:
-                            continue
-                        if info.st_dev != root_dev:
-                            raise OSError(f"device boundary at {name!r}")
-                        child_fd = os.open(name, _DIR_FLAGS, dir_fd=dir_fd)
-                        try:
-                            held = os.fstat(child_fd)
-                            held_mount = fd_mount_id(child_fd)
-                            if (
-                                (held.st_dev, held.st_ino) != (info.st_dev, info.st_ino)
-                                or held.st_dev != root_dev
-                                or held_mount is None
-                                or held_mount != root_mount
-                            ):
-                                raise OSError(f"mount or identity boundary at {name!r}")
-                        except BaseException:
-                            os.close(child_fd)
-                            raise
-                        stack.append((child_fd, (*prefix, name), True))
-                    elif (
-                        stat.S_ISREG(info.st_mode)
-                        and info.st_size >= COLLECTED_MIN_BYTES
-                        and os.path.splitext(name)[1].lower() in COLLECTED_SUFFIXES
-                    ):
-                            rel = (*prefix, name)
-                            oid = _git_blob_sha1_fd(dir_fd, name, root_dev)
-                            if oid is None:
-                                unbacked.append(rel)
-                            else:
-                                candidates.append((rel, oid))
+                held = os.fstat(child_fd)
+                held_mount = fd_mount_id(child_fd)
+                if (
+                    (held.st_dev, held.st_ino) != (info.st_dev, info.st_ino)
+                    or held.st_dev != root_dev
+                    or held_mount is None
+                    or held_mount != root_mount
+                ):
+                    raise OSError(f"mount or identity boundary at {name!r}")
+                child_prefix = (*prefix, name)
+                child_subdirs = scan_dir(child_fd, child_prefix)
+                if child_subdirs:
+                    stack.append((child_fd, child_prefix, child_subdirs))
+                    child_owned = False
             finally:
-                if owned:
-                    os.close(dir_fd)
+                if child_owned:
+                    os.close(child_fd)
     finally:
-        os.close(root_fd)
+        if root_fd >= 0:
+            os.close(root_fd)
+        while stack:
+            os.close(stack.pop()[0])
     if candidates:
         clone_list = local_git_clones() if clones is None else [Path(c) for c in clones]
         proven = _git_blob_in_clones({oid for _, oid in candidates}, clone_list)

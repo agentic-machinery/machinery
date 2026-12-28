@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import resource
 import shutil
 import socket
 import subprocess
@@ -631,3 +632,43 @@ def test_ac02_placed_write_scratch_settled_on_peer_and_retries_after_lost_connec
     assert persisted2_after is not None
     assert persisted2_after["task_scratch_disposition"] == "removed", persisted2_after
     assert not tree2.exists()
+
+
+def test_wide_sibling_directories_do_not_exhaust_or_leak_file_descriptors(monkeypatch, tmp_path):
+    """Defect class (#3198 F1-scan-fd-exhaustion): opening every sibling directory simultaneously exhausts
+    RLIMIT_NOFILE on wide scratch folders and leaks pending descriptors on error, breaking later settlements.
+    """
+    base = _setup_scratch_base(monkeypatch, tmp_path)
+    monkeypatch.setattr(tmp_sweep, "local_git_clones", lambda: [])
+
+    record = {"task_id": "wide-dir", "status": "done", "task_scratch": scratch.create("wide-dir")}
+    tree = base / "wide-dir"
+    # More sibling directories than the lowered soft RLIMIT_NOFILE below.
+    for i in range(600):
+        sub = tree / f"dir_{i:04d}"
+        sub.mkdir()
+        (sub / "note.txt").write_bytes(b"x")
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    limit = min(soft, 256)
+    fds_before = len(os.listdir("/proc/self/fd"))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+    try:
+        scratch.settle(record, lambda: True)
+        assert record["task_scratch_disposition"] == "removed", record
+        assert not tree.exists()
+        assert len(os.listdir("/proc/self/fd")) == fds_before
+
+        # Also verify an error mid-scan closes every ancestor descriptor and leaks nothing.
+        err_tree = tmp_path / "err-tree"
+        (err_tree / "a" / "b").mkdir(parents=True)
+        (err_tree / "a" / "c").mkdir(parents=True)
+        os.chmod(err_tree / "a" / "b", 0o000)
+        try:
+            with pytest.raises(OSError):
+                tmp_sweep.unbacked_collected_files(err_tree)
+            assert len(os.listdir("/proc/self/fd")) == fds_before
+        finally:
+            os.chmod(err_tree / "a" / "b", 0o700)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))

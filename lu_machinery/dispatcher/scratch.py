@@ -9,9 +9,9 @@ and records ``task_scratch_disposition``, ``task_scratch_disposition_reason`` an
 
 A tree that holds a FIFO or a socket some process may have bound (including one in a ``tmux-*`` or ``ssh-*``
 directory), or any part of which a live process holds, is kept whole and retried. A socket file its process left
-behind keeps nothing. A tree that holds collected files (audio, PDFs, e-books) is kept whole too, and retried
-until somebody moved them to their store. A removal that fails partway records ``failed``, and the next pass
-judges what remains.
+behind keeps nothing. Collected files (audio, PDFs, e-books) whose content is not proven in a local Git clone stay
+at their path inside the folder while everything else goes, and the folder is retried until those files are moved
+or committed. A removal that fails partway records ``failed``, and the next pass judges what remains.
 """
 
 from __future__ import annotations

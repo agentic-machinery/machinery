@@ -2762,7 +2762,7 @@ def _settle_placed_task_scratch(
             _record_placed_scratch_outcome(path, record, "failed", f"peer_refused:{exc.code}"[:300], None)
         return
     try:
-        doc = json_depth.loads(raw.decode("utf-8"), max_depth=4)
+        doc = json_depth.loads(raw.decode("utf-8"), max_depth=4)  # not-a-parameter: fixed three-field scratch-outcome reply depth
     except (UnicodeDecodeError, ValueError, RecursionError):
         _record_placed_scratch_outcome(path, record, "retained", "peer scratch settlement reply invalid", None)
         return
@@ -3710,7 +3710,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                             stat.S_ISDIR(info.st_mode)
                             and (info.st_dev, info.st_ino) == (cand["dev"], cand["ino"])
                             and info.st_uid == os.geteuid()
-                            and stat.S_IMODE(info.st_mode) == 0o700
+                            and stat.S_IMODE(info.st_mode) == 0o700  # not-a-parameter: private owner-only mode set by scratch.create
                         ):
                             prior_scratch = cand
             if prior_scratch is not None:
