@@ -4448,3 +4448,74 @@ def test_placed_takeover_squash_merged_then_moved_to_new_main_settles_done(
     assert (record["status"], record["error"]) == ("done", None)
     assert record["delivery_pr"] == f"{slug}#12"
     assert record["delivery_merge_sha"] == pr_info["merge"]
+
+
+@pytest.mark.parametrize(
+    ("brief", "peer_action", "expected_status", "expected_error"),
+    [
+        ("Card: #3494\nDelivery: report\n\nInspect the code.", "clean", "done", None),
+        ("Card: #3494\nDelivery: report-only\n\nInspect the code.", "clean", "done", None),
+        ("Card: #3494\nDelivery: full-send\n\nChange the code.", "clean", "no_deliverable", "placement_commits_missing"),
+        ("Card: #3494\nDelivery: report\n\nInspect the code.", "dirty", "no_deliverable", "placement_commits_missing"),
+        ("Card: #3494\nDelivery: report\n\nInspect the code.", "unpushed_commit", "failed", "placement_landing_refused:unpublished_commit"),
+    ],
+)
+def test_placed_report_only_delivery_follows_same_settlement_rule(
+    world, local_origin, tmp_path, monkeypatch, brief, peer_action, expected_status, expected_error,
+):
+    """Defect class (#3494 AC-04): placed report-only runs settle no_deliverable on clean exit, or accept dirty/unpublished peer state."""
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+
+    remote = local_origin
+    identity = ("-c", "user.name=Peer", "-c", "user.email=peer@example.invalid")
+    monkeypatch.setattr(git, "_repo_and_base", lambda record: ("agentic-machinery/machinery", "main"))
+    monkeypatch.setattr(git, "_accepted_prs", lambda *_: [])
+    monkeypatch.setattr(git, "merged_delivery", lambda *_a, **_kw: None)
+    monkeypatch.setattr(git, "open_scoped_pr_delivery", lambda *_a, **_kw: None)
+    monkeypatch.setattr(git, "_require_public_push", lambda *_: None)
+    monkeypatch.setattr(git, "_gh", lambda *_a, **_kw: "[[]]")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    (tmp_path / "var-tmp").mkdir(exist_ok=True)
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    monkeypatch.delenv("LU_AGY_REVIEW_BROKER", raising=False)
+    monkeypatch.delenv("LU_PLACED_LAUNCH", raising=False)
+    for name in (host_context.CONTEXT_ENV, PRODUCT_ROOT_ENV):
+        if name in os.environ:
+            monkeypatch.setenv(name, os.environ[name])
+        else:
+            monkeypatch.delenv(name, raising=False)
+
+    real_popen = subprocess.Popen
+    answer = "Placed report findings."
+
+    def provider(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return real_popen(argv, **kwargs)
+        cwd, stdout = kwargs["cwd"], kwargs["stdout"]
+        if peer_action == "dirty":
+            (cwd / "placed.txt").write_text("uncommitted edit\n")
+        elif peer_action == "unpushed_commit":
+            (cwd / "placed.txt").write_text("local commit\n")
+            run_git(cwd, "add", "placed.txt")
+            run_git(cwd, *identity, "commit", "-qm", f"Unpublished\n\nX-Agent: codex/{TASK}")
+        Path(argv[1]).write_text(answer + '\nchanges: "none"')
+        stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n')
+        return SimpleNamespace(returncode=0)
+
+    world.hands.write = provider
+    world.hands.commits = peer_action == "unpushed_commit"
+    world.enable(("codex:workspace-write",))
+    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
+                                  "--owned-path", "placed.txt", "--prompt", brief)
+    assert code == 0, output.err
+    record = world.supervise()
+    assert (record["status"], record["error"]) == (expected_status, expected_error)
+    if expected_status == "done":
+        assert record.get("no_deliverable_reason") is None
+        assert Path(record["result_file"]).read_text(encoding="utf-8") == answer
+        assert record["worktree_dirty_on_exit"] is False
+        assert record["commits_ahead"] == 0
+    if peer_action == "unpushed_commit":
+        # Main must never auto-push an unpublished commit from a report-only run.
+        assert not run_git(remote, "branch", "--list", record["worktree_branch"])

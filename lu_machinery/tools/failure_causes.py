@@ -21,6 +21,7 @@ from typing import Any
 
 from lu_machinery.dispatcher.store import TERMINAL, tasks_dir
 from lu_machinery.orchestration.dispatch_admission import is_admission_deferred, iter_strict_task_inventory
+from lu_machinery.orchestration.task_record_causes import counts_as_lost_work
 
 SCHEMA_VERSION = "failure-causes.v1"
 
@@ -254,6 +255,8 @@ def classify_failure_cause(record: Mapping[str, Any]) -> tuple[str | None, str |
     if status == "crashed":
         return "crashed", _crash_reason(record, error)
     if status == "no_deliverable":
+        if not counts_as_lost_work(record):
+            return None, None
         ndr = str(record.get("no_deliverable_reason") or "")
         if (
             record.get("mode") == "read-only"

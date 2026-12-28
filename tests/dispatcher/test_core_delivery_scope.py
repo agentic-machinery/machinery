@@ -748,4 +748,55 @@ def test_deep_tool_events_do_not_hide_a_later_completed_edit(tmp_path):
     assert change_capture.tool_writes("codex", stream, tmp_path / "task") == {change_capture.outside_id(str(path))}
 
 
+@pytest.mark.parametrize(
+    ("brief", "report", "dirty", "ahead", "push_state", "commit_reason", "expected_status", "expected_reason"),
+    [
+        # AC-01: ordered report-only with non-empty report, clean tree, no unpublished commits -> done.
+        ("Card: #3494\nDelivery: report\n\nWrite the audit.", "Audit findings.\n", False, 0, "unpushed", None, "done", None),
+        ("Card: #3494\nDelivery: report-only\n\nWrite the audit.", "Audit findings.\n", False, 0, "unpushed", None, "done", None),
+        ("Card: #3494\nDelivery: report only\n\nWrite the audit.", "Audit findings.\n", False, 0, "unpushed", None, "done", None),
+        # AC-01 negative: empty/whitespace report, dirty/unknown tree, unknown/unpublished commit, unreadable order.
+        ("Delivery: report\n", "   \n", False, 0, "unpushed", None, "no_deliverable", "no_commits_no_changes"),
+        ("Delivery: report\n", "Audit findings.\n", True, 0, "unpushed", None, "no_deliverable", "worktree_dirty_or_unknown"),
+        ("Delivery: report\n", "Audit findings.\n", None, 0, "unpushed", None, "no_deliverable", "worktree_dirty_or_unknown"),
+        ("Delivery: report\n", "Audit findings.\n", False, None, "unknown", "git_timeout", "no_deliverable", "commit_count_unknown: git_timeout"),
+        ("Delivery: report\n", "Audit findings.\n", False, None, "unknown", None, "no_deliverable", "commit_count_unknown: count_missing"),
+        ("Delivery: report\n", "Audit findings.\n", False, 1, "unpushed", None, "no_deliverable", "work_not_pushed_or_unknown"),
+        (None, "Audit findings.\n", False, 0, "unpushed", None, "no_deliverable", "no_commits_no_changes"),
+        # AC-02: change orders stay no_deliverable even with a long report or fenced Delivery: report example.
+        ("Card: #3494\nDelivery: full-send\n\nFix it.", "Long report.\n" * 200, False, 0, "unpushed", None, "no_deliverable", "no_commits_no_changes"),
+        ("Card: #3494\nDelivery: full-stop\n\nFix it.", "Long report.\n" * 200, False, 0, "unpushed", None, "no_deliverable", "no_commits_no_changes"),
+        ("Card: #3494\nDelivery: full-send\n```text\nDelivery: report\n```\n", "Long report.\n" * 50, False, 0, "unpushed", None, "no_deliverable", "no_commits_no_changes"),
+        ("Card: #3494\nDelivery: report\nDelivery: full-send\n", "Audit findings.\n", False, 0, "unpushed", None, "no_deliverable", "no_commits_no_changes"),
+    ],
+)
+def test_report_only_delivery_settles_done_only_when_clean_and_nonempty(
+    tmp_path, monkeypatch, brief, report, dirty, ahead, push_state, commit_reason, expected_status, expected_reason,
+):
+    """Defect class (#3494 AC-01, AC-02): workspace-write report-only runs settle no_deliverable, or change/unreadable runs become done."""
+    monkeypatch.setattr(git, "merged_delivery", lambda *_a, **_kw: None)
+    monkeypatch.setattr(git, "open_scoped_pr_delivery", lambda *_a, **_kw: None)
+    prompt_path = tmp_path / "task.prompt"
+    if brief is not None:
+        prompt_path.write_text(brief, encoding="utf-8")
+    result_path = tmp_path / "task.result"
+    result_path.write_text(report, encoding="utf-8")
+    record = {
+        "task_id": "report-check",
+        "mode": "workspace-write",
+        "status": "done",
+        "error": None,
+        "prompt_file": str(prompt_path),
+        "result_file": str(result_path),
+        "result_sha256": worker.store.digest(result_path.read_bytes()),
+        "worktree_dirty_on_exit": dirty,
+        "commits_ahead": ahead,
+        "commit_count_reason": commit_reason,
+        "push_state": push_state,
+    }
+    worker._enforce_delivery(record)
+    assert record["status"] == expected_status
+    assert record.get("no_deliverable_reason") == expected_reason
+
+
 pytestmark = pytest.mark.usefixtures("configured_roots")

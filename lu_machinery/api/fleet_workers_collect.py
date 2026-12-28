@@ -62,6 +62,7 @@ from lu_machinery.orchestration.dispatch_admission import _ACTIVE_STATUS_MARKERS
 from lu_machinery.orchestration.dispatch_admission import (
     ACTIVE_STATUSES as _DELEGATE_ACTIVE_STATUSES,
 )
+from lu_machinery.orchestration.task_record_causes import counts_as_lost_work
 from lu_machinery.orchestration.task_record_store import (
     TaskInventory,
     iter_indexed_task_records,
@@ -1140,7 +1141,7 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     shown, titled = _work_rows(), _titled(ctx)
     seen: set[tuple[str, str]] = set()
-    for _path, record, changed in found or ():
+    for path, record, changed in found or ():
         status, run = record["status"], (str(record.get("task_id")), str(record.get("run_nonce")))
         if run in seen or status in {*delegate_router.ACTIVE_TASK_STATUSES, "dry_run"}:
             continue
@@ -1154,8 +1155,7 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
                 ended = at.timestamp()
             if ended < since:
                 continue
-            handed_over = status == "no_deliverable" and str(record.get("no_deliverable_reason")).partition(":")[0] == "orchestrator_handoff"
-            if status == "done" or handed_over:
+            if status == "done" or (status == "no_deliverable" and not counts_as_lost_work(record, record_path=path)):
                 result, code = "finished", None
             elif status == "cancelled":
                 result, code = "stopped", None

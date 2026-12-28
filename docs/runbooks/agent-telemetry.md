@@ -350,7 +350,7 @@ The end status alone does not say that. Each failed run falls in one group:
 
 | Group | Runs | Where it shows |
 | --- | --- | --- |
-| Used | A commit trailer, a verified delivery, a published verdict or a merged pull request it opened shows the work was used. Also a planned handover (`orchestrator_handoff`), and a coordinator turn with a child that finished. | its ordinary work type |
+| Used | A commit trailer, a verified delivery, a published verdict or a merged pull request it opened shows the work was used. Also a planned handover (`orchestrator_handoff`), an ordered and delivered report (`counts_as_lost: false` from `task_record_causes.counts_as_lost_work`), and a coordinator turn with a child that finished. | its ordinary work type |
 | Undecided | A pull request that has not merged, a reply without a commit of its own, a coordinator turn whose children are unknown, or no retained public settlement event. | `by_work.undecided`, `work_type="undecided"`; never waste, never zero |
 | Lost | Everything else, by `waste_class`: `not_pushed`, `commits_missing` (on the second server), `landing_refused`, `stopped` (timeout, cancel, crash, rate limit), `other`. | `lost_by_cause`, `lu_tokens_waste` |
 

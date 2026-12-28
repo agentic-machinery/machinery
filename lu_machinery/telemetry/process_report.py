@@ -42,6 +42,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from lu_machinery.orchestration.task_record_causes import counts_as_lost_work
 from lu_machinery.telemetry import emit, query, reader
 
 if TYPE_CHECKING:
@@ -690,16 +691,21 @@ def _worker_outcomes(rows: Sequence[Mapping[str, Any]], counts: Mapping[str, int
     from lu_machinery.api.model_stats_rows import NEVER_STARTED  # lazy-ok: trusted callers only
 
     writes = [row for row in rows if row.get("role") == "write"]
-    statuses = Counter(str(row.get("status")) for row in writes if _in(_ts(row.get("finished_at")), window))
+    in_window = [row for row in writes if _in(_ts(row.get("finished_at")), window)]
+    statuses = Counter(str(row.get("status")) for row in in_window)
     never_started = statuses.pop(NEVER_STARTED, 0)
     denominator = sum(statuses.values())
     known = sum(statuses[name] for name in WORKER_STATUSES)
+    not_lost = sum(
+        1 for row in in_window
+        if row.get("status") in WORKER_STATUSES and not counts_as_lost_work(row)
+    )
     detail = {name: statuses[name] for name in WORKER_STATUSES}
     detail.update(never_started=never_started, unknown_status=denominator - known,
                   malformed_ledger_lines=counts.get("malformed_lines", 0),
                   # A settled write task with no readable finish time belongs to no week: counted here, never dropped.
                   rows_without_finish_time=sum(1 for row in writes if _ts(row.get("finished_at")) is None))
-    return _block(_rate(statuses["done"], known), denominator, known, detail=detail)
+    return _block(_rate(not_lost, known), denominator, known, detail=detail)
 
 
 # --- comparison and bottleneck -------------------------------------------------------------------------------------

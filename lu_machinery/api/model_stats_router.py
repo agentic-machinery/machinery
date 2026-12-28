@@ -65,6 +65,7 @@ from lu_machinery.common.task_store_paths import bind_collector_batch, collector
 from lu_machinery.dispatcher.types import NEVER_STARTED, StartRefusal
 from lu_machinery.orchestration.agent_ledger import TASK_FAMILIES
 from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, load_fleet_repos, resolve_fleet_repo
+from lu_machinery.orchestration.task_record_causes import counts_as_lost_work
 from lu_machinery.review.findings import (
     FINDING_OUTCOME_LABELS,
     PRECISION_DENOMINATOR_LABELS,
@@ -1546,12 +1547,14 @@ def _failed_work(row: _Row, event: Mapping[str, Any] | None, merged: Container[t
         return None
     if row.status == NEVER_STARTED:
         return "other"  # it recorded no tokens
+    if not counts_as_lost_work(row.raw, event=event):
+        return None
     if event is None:
         return "undecided"
     cause = event.get("settle_cause")
     if not isinstance(cause, str):
         cause = None
-    if cause == "orchestrator_handoff" or event.get("delivery_prs"):
+    if event.get("delivery_prs"):
         return None
     if cause == "orchestrator_orphaned_children":
         children = [by_task.get(task) for task in event.get("delegated_children") or ()]

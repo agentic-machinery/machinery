@@ -2701,7 +2701,8 @@ def bundle_placed_work(
 
 
 def land_placed_commits(record: dict, tree: Path, bundle: Path,
-                        refuse_paths: Callable[[list[str]], str | None]) -> str:
+                        refuse_paths: Callable[[list[str]], str | None], *,
+                        allow_push: bool = True) -> str:
     """Land a placed write run's commits on its task branch, then fast-forward its worktree; return the commit.
 
     The worker publishes its own work from the peer: it pushes the task branch and opens its pull request. When
@@ -2827,6 +2828,8 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
             if given_work and not published:
                 raise refuse("given_pr_differs")
         if held != tip and not published:
+            if not allow_push:
+                raise refuse("unpublished_commit")
             from lu_machinery.fleet_comms.authority import stop_refusal
 
             if reason := stop_refusal(record["task_id"], landing=True):

@@ -17,6 +17,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.fleet_comms.efficiency_metrics import _parse_timestamp, _read_task_record, _task_record_paths
 from lu_machinery.model_families import canonical_cursor_model
+from lu_machinery.orchestration.task_record_causes import counts_as_lost_work
 from lu_machinery.review.model_catalog import ModelCatalogError, load_model_catalog, model_aliases
 from lu_machinery.review.record_cf_verdict import RecordError, normalize_verdict
 from lu_machinery.review.verdict_parser import _commonmark_lines, _without_code_fences, review_score
@@ -303,11 +304,12 @@ def _summary(rows: list[dict]) -> dict:
     for row in rows:
         record, status = row["record"], row["status"]
         roles["review" if row["review"] else "authoring" if record.get("mode") == "workspace-write" else "other"] += 1
-        if status == "no_deliverable":
+        lost = counts_as_lost_work(record, record_path=row.get("path"))
+        if status == "no_deliverable" and lost:
             raw = record.get("no_deliverable_reason")
             reason = raw.split(":", 1)[0] if isinstance(raw, str) else None
             reasons[reason if reason in REASONS else "unknown"] += 1
-        if status in TERMINAL - {"done"}:
+        if status in TERMINAL - {"done"} and lost:
             errors[_failure(record, status)] += 1
     terminal = sum(statuses[s] for s in TERMINAL)
     durations = []
@@ -463,6 +465,7 @@ def collect_agent_success(
             author = _label(aliases.get(author.casefold(), author)) if available else "unknown"
             rows.append(
                 {
+                    "path": path,
                     "record": record,
                     "agent": _label(record.get("agent")),
                     "model": model,

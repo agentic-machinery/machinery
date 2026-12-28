@@ -31,7 +31,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import collector_task_batch, read_monitor_task
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher.admission import review_typed
-from lu_machinery.dispatcher.store import HANDOFF_RECEIPT_KEY, TERMINAL
+from lu_machinery.dispatcher.store import TERMINAL
 from lu_machinery.fleet_comms.artifacts import ArtifactStore, ArtifactStoreError
 from lu_machinery.model_families import Family, normalize_family
 from lu_machinery.orchestration.dispatch_admission import (
@@ -39,6 +39,7 @@ from lu_machinery.orchestration.dispatch_admission import (
     WRITE_CAPABLE_MODES,
     orchestrator_stream,
 )
+from lu_machinery.orchestration.task_record_causes import counts_as_lost_work
 from lu_machinery.orchestration.task_record_store import (
     ARCHIVE_DIR_NAME,
     iter_task_records,
@@ -468,14 +469,6 @@ def _anchor_timestamp(record: Mapping[str, Any]) -> datetime | None:
     return None
 
 
-def _is_clean_orchestrator_handoff(record: Mapping[str, Any]) -> bool:
-    reason = record.get("no_deliverable_reason")
-    if isinstance(reason, str) and reason.startswith("orchestrator_handoff:"):
-        return True
-    receipt = record.get(HANDOFF_RECEIPT_KEY)
-    return isinstance(receipt, Mapping) and receipt.get("outcome") == "handoff" and reason is None
-
-
 def _classify_receipt_state(record: Mapping[str, Any], *, stream_valid: bool, identity_valid: bool) -> tuple[str, str | None]:
     if not identity_valid:
         return "ambiguous", "missing_identity"
@@ -489,7 +482,7 @@ def _classify_receipt_state(record: Mapping[str, Any], *, stream_valid: bool, id
     if status == "done":
         return "final", None
     if status == "no_deliverable":
-        if _is_clean_orchestrator_handoff(record):
+        if not counts_as_lost_work(record):
             return "final", None
         return "failed", None
     if status in _FAILED_TERMINAL_STATUSES:

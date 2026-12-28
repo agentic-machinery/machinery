@@ -412,3 +412,38 @@ def test_structured_resolved_flag_decides_agreement(tmp_path):
     assert _agreement(tmp_path, result, findings=closed)["numerator"] == 1
     still_open = [{"priority": "P1", "resolved": False}]
     assert _agreement(tmp_path, result, findings=still_open)["numerator"] == 0
+
+
+def test_agent_success_excludes_handoff_and_delivered_reports_from_loss(tmp_path):
+    """Defect class (#3494 AC-03, AC-05): agent_success_metrics counts lead handoffs and old delivered reports as failures."""
+    now = _now()
+    started = _iso(now - timedelta(hours=2))
+    _write(tmp_path, {
+        "task_id": "turn-handover", "agent": "claude", "model": "claude-opus-5-6",
+        "status": "no_deliverable", "started_at": started, "duration_s": 120,
+        "no_deliverable_reason": "orchestrator_handoff: turn handed off (handoff_ref=note-1)",
+    })
+    report_prompt = tmp_path / "old-report.prompt"
+    report_prompt.write_text("Card: #3494\nDelivery: report\n\nAudit.\n", encoding="utf-8")
+    _write(tmp_path, {
+        "task_id": "old-report", "agent": "claude", "model": "claude-opus-5-6",
+        "status": "no_deliverable", "started_at": started, "duration_s": 90,
+        "no_deliverable_reason": "no_commits_or_unknown",
+        "worktree_dirty_on_exit": False, "commits_ahead": 0,
+        "prompt_file": str(report_prompt), "result": "Findings.\n",
+    })
+    change_prompt = tmp_path / "old-change.prompt"
+    change_prompt.write_text("Card: #3494\nDelivery: full-send\n\nFix.\n", encoding="utf-8")
+    _write(tmp_path, {
+        "task_id": "old-change", "agent": "claude", "model": "claude-opus-5-6",
+        "status": "no_deliverable", "started_at": started, "duration_s": 90,
+        "no_deliverable_reason": "no_commits_no_changes",
+        "worktree_dirty_on_exit": False, "commits_ahead": 0,
+        "prompt_file": str(change_prompt), "result": "Long report.\n" * 50,
+    })
+    summary = collect_agent_success(tasks_dir=tmp_path, until=now)["by_model"]["claude-opus-5-6"]
+    assert summary["status"]["no_deliverable"] == 3
+    assert summary["no_deliverable_reasons"]["no_commits_no_changes"] == 1
+    assert summary["no_deliverable_reasons"]["no_commits_or_unknown"] == 0
+    assert summary["no_deliverable_reasons"]["unknown"] == 0
+    assert summary["failure_classes"]["no_deliverable"] == 1

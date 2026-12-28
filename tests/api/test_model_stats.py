@@ -7430,3 +7430,67 @@ def test_collector_reconsiders_rejected_samples_when_visibility_changes(tmp_path
         assert (expected[1]["lines"] == 2) is admitted
         with index.use():
             assert rows.read_rows(state) == expected
+
+
+def test_model_stats_row_counts_as_lost_excludes_handoff_and_old_delivered_reports(tmp_path):
+    """Defect class (#3494 AC-03, AC-05): model-stats rows omit counts_as_lost or mark handoffs and old delivered reports as lost."""
+    batch_state, tasks = _state(tmp_path)
+
+    # 1. Verified lead handoff keeps status=no_deliverable, counts_as_lost=False.
+    handoff_rec = _record(
+        tasks, "turn-handoff", run_nonce="1" * 32, status="no_deliverable", mode="workspace-write",
+        no_deliverable_reason="orchestrator_handoff: turn handed off (handoff_ref=note-1)",
+        usage={"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 0},
+    )
+    # 2. Broken handoff counts as lost.
+    bad_handoff = _record(
+        tasks, "turn-handoff-bad", run_nonce="2" * 32, status="no_deliverable", mode="workspace-write",
+        no_deliverable_reason="orchestrator_handoff_receipt_missing",
+        usage={"input_tokens": 2000, "cached_input_tokens": 0, "output_tokens": 0},
+    )
+    # 3. Old unchanged record with Delivery: report + non-empty report + clean tree + 0 commits -> counts_as_lost=False.
+    report_prompt = tasks / "old-report.prompt"
+    report_prompt.write_text("Card: #3494\nDelivery: report\n\nAudit.\n", encoding="utf-8")
+    report_result = tasks / "old-report.result"
+    report_result.write_text("Audit complete.\n", encoding="utf-8")
+    report_rec = _record(
+        tasks, "old-report", run_nonce="3" * 32, status="no_deliverable", mode="workspace-write",
+        no_deliverable_reason="no_commits_or_unknown",
+        worktree_dirty_on_exit=False, commits_ahead=0,
+        prompt_file=str(report_prompt), result_file=str(report_result),
+        result_sha256=hashlib.sha256(report_result.read_bytes()).hexdigest(),
+        usage={"input_tokens": 4000, "cached_input_tokens": 0, "output_tokens": 0},
+    )
+    # 4. Old unchanged record with Delivery: full-send + long report -> counts_as_lost=True.
+    change_prompt = tasks / "old-change.prompt"
+    change_prompt.write_text("Card: #3494\nDelivery: full-send\n\nChange.\n", encoding="utf-8")
+    change_result = tasks / "old-change.result"
+    change_result.write_text("Long report.\n" * 100, encoding="utf-8")
+    change_rec = _record(
+        tasks, "old-change", run_nonce="4" * 32, status="no_deliverable", mode="workspace-write",
+        no_deliverable_reason="no_commits_no_changes",
+        worktree_dirty_on_exit=False, commits_ahead=0,
+        prompt_file=str(change_prompt), result_file=str(change_result),
+        result_sha256=hashlib.sha256(change_result.read_bytes()).hexdigest(),
+        usage={"input_tokens": 8000, "cached_input_tokens": 0, "output_tokens": 0},
+    )
+    assert handoff_rec["status"] == "no_deliverable"
+    assert bad_handoff["status"] == "no_deliverable"
+    assert report_rec["status"] == "no_deliverable"
+    assert change_rec["status"] == "no_deliverable"
+
+    rows.backfill(tasks, batch_state)
+    stored = {r["task_id"]: r for r in rows.read_rows(batch_state)[0]}
+    assert stored["turn-handoff"]["status"] == "no_deliverable"
+    assert stored["turn-handoff"]["counts_as_lost"] is False
+    assert stored["turn-handoff-bad"]["counts_as_lost"] is True
+    assert stored["old-report"]["status"] == "no_deliverable"
+    assert stored["old-report"]["counts_as_lost"] is False
+    assert stored["old-change"]["counts_as_lost"] is True
+
+    # Even with no retained telemetry events, model-stats token_use excludes counts_as_lost=False runs from waste and undecided.
+    snapshot = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+    use = snapshot["windows"]["7d"]["token_use"]
+    assert use["by_work"]["unclassified_work"]["tokens"] == 5000  # turn-handoff (1000) + old-report (4000)
+    assert use["by_work"]["undecided"]["tokens"] == 10000  # turn-handoff-bad (2000) + old-change (8000)
+    assert use["waste"]["failed_or_empty"]["tokens"] is None

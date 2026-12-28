@@ -1680,3 +1680,19 @@ def test_delivered_findings_counts_carried_approval_once(
     assert counts["later_findings"] == 1
     assert counts["known_prs"] == 2
     assert counts["prs_without_counts"] == 0
+
+
+def test_worker_outcomes_excludes_non_lost_no_deliverable_from_loss() -> None:
+    """Defect class (#3494 AC-03, AC-05): worker_done_rate counts verified handoffs and delivered old reports as lost."""
+    window = (THIS_WEEK - timedelta(days=1), NOW)
+    finished = THIS_WEEK.isoformat()
+    sample_rows = [
+        {"role": "write", "status": "done", "finished_at": finished, "counts_as_lost": False},
+        {"role": "write", "status": "no_deliverable", "finished_at": finished, "counts_as_lost": False},
+        {"role": "write", "status": "no_deliverable", "finished_at": finished, "counts_as_lost": True},
+        {"role": "write", "status": "failed", "finished_at": finished, "counts_as_lost": True},
+    ]
+    block = process_report._worker_outcomes(sample_rows, {"lines": 4}, window)
+    assert block["denominator"] == 4 and block["known"] == 4
+    assert block["value"] == 0.5
+    assert block["detail"]["no_deliverable"] == 2
