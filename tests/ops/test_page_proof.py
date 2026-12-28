@@ -5,6 +5,9 @@ import hashlib
 import json
 import os
 import subprocess
+import threading
+from collections import Counter
+from contextvars import ContextVar
 from datetime import UTC, datetime
 
 import pytest
@@ -2033,6 +2036,39 @@ def test_release_receipt_loses_no_required_file_steps_and_cannot_use_a_local_dra
     receipt = page_history.read(root, PERSON)["publication"]
     assert receipt["head"] == HEAD and receipt["verdict"] == "proved"
     assert all(receipt["steps"][step["id"]] == "proved" for step in workflow["steps"])
+
+
+def test_pages_wait_for_github_side_by_side_and_keep_their_order_and_the_callers_context(monkeypatch):
+    """Defect class: pages wait for GitHub one after the other, change places, or read outside the caller's budget and landing class."""
+    both, caller = threading.Barrier(2, timeout=20), ContextVar("caller", default="lost")
+
+    def prove(page, *_):
+        both.wait()  # Breaks when the second page starts only after the first.
+        yield proof.Step(page, caller.get(), 0, "")
+
+    monkeypatch.setattr(proof, "prove", prove)
+    caller.set("landing")
+    rows = list(proof.target(lambda _: None, HEAD, ["b2/second", "b1/first"]))
+    assert [(row.page, row.step) for row in rows] == [("b2/second", "landing"), ("b1/first", "landing")]
+
+
+def test_pages_of_one_check_share_the_search_and_the_next_check_searches_again(life, publish, capsys, monkeypatch):
+    """Defect class: every page searches the whole task store again, or a later check trusts what an earlier one has read."""
+    root, _, api, *_, prove = life
+    assert prove(capsys)[0] == 0
+    tree_api(api, LIFE)
+    assert publish({path: (root / path).read_text() for path in (
+        LIFE, SOURCES, f"plans/teacher-reads/{PERSON}.json", f"site/page-versions/{PERSON}/index.json", "plans/workflow/life.json")}, [LIFE]) is None
+    reads, read = Counter(), proof.store.read_regular_bytes
+    monkeypatch.setattr(proof.store, "read_regular_bytes", lambda path: reads.update([path.name]) or read(path))
+
+    def check():
+        return [(row.step, row.code) for row in proof.target(api.get, HEAD, [PERSON, PERSON]) if row.step == "source_check"]
+
+    assert check() == [("source_check", 0)] * 4
+    assert reads["source-neon.prompt"] == reads["source-sol.prompt"] == 1
+    (root / "tasks/source-sol.result").write_text("changed later")
+    assert check() == [("source_check", 1)] * 2
 
 
 def restored_life(api):
