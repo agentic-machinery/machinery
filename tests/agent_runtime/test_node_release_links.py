@@ -20,8 +20,7 @@ CLI = b"#!/usr/bin/env node\nconsole.log('one');\n"
 @pytest.fixture
 def install(tmp_path, monkeypatch):
     """Install one release as docs/release.md does: npm's tree and cache first, then the seal."""
-    source = tmp_path / "package"
-    source.mkdir()
+    (source := tmp_path / "package").mkdir()
     (source / "package.json").write_text('{"name":"tool","version":"1.0.0"}')
     (source / "cli.js").write_bytes(CLI)
     archive = tmp_path / "tool.tgz"
@@ -54,23 +53,35 @@ def _files(prefix: Path, location: str = "node_modules/tool") -> list[Path]:
     return [prefix / location / "cli.js", prefix / location / "package.json", *(prefix / "archives").iterdir()]
 
 
+def _state(*release) -> list[tuple[int, int, bytes]]:
+    return [(path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes()) for path in _files(*release)]
+
+
 def test_linked_release_survives_the_removal_of_the_other(install, tmp_path, capsys):
     """Defects: files stored twice, the installed release altered, or a prune that breaks the release left."""
-    first = install("runtime/1.0.0-a")
+    before = _state(first := install("runtime/1.0.0-a"))
     assert "0 linked, 0 bytes saved, 3 own copies (no other installed release)" in capsys.readouterr().err
-    before = [(os.lstat(path).st_ino, os.lstat(path).st_mtime_ns, path.read_bytes()) for path in _files(first)]
-
     second = install("product/1.0.0-a", "node_modules/moved")
-
     saved = sum(path.stat().st_size for path in _files(first))
     assert f"3 linked, {saved} bytes saved, 0 own copies\n" in capsys.readouterr().err
-    assert [(os.lstat(path).st_ino, os.lstat(path).st_mtime_ns, path.read_bytes()) for path in _files(first)] == before
-    for old, new in zip(_files(first), _files(second, "node_modules/moved"), strict=True):
-        assert old.samefile(new)
+    assert _state(first) == before == _state(second, "node_modules/moved")
     shutil.rmtree(tmp_path / ".releases/runtime")
-    acpx._node_file_digest.cache_clear()
-    acpx._node_archive_hashes.cache_clear()
     assert acpx.validate_node_dependencies() == second
+
+
+@pytest.mark.parametrize("links", [0, 1])
+def test_interrupted_sharing_leaves_no_complete_release(install, tmp_path, monkeypatch, links):
+    """Defects: a retry accepts a half-shared release, or writes into the installed one."""
+    before = _state(first := install("runtime/1.0.0-a"))
+    steps = iter([os.link] * links)  # then StopIteration, which no handler of the seal catches
+    with monkeypatch.context() as patch, pytest.raises(StopIteration):
+        patch.setattr(os, "link", lambda *args, **kwargs: next(steps)(*args, **kwargs))
+        install("product/1.0.0-a")
+    (acpx._NODE_PREFIX / ".archives/.sharing").touch()  # what a killed process leaves
+
+    with pytest.raises(acpx.AcpxShadowRefusalError):
+        acpx.prepare_node_dependencies()
+    assert _state(acpx.seal_node_dependencies(cache=tmp_path / "npm")) == before == _state(first)
 
 
 @pytest.mark.parametrize("defect", ["content", "mode", "writable", "owner", "symlink", "outside", "link-fails"])
@@ -79,17 +90,13 @@ def test_unsafe_or_different_source_leaves_an_own_copy(install, tmp_path, monkey
     source = _files(install("runtime/1.0.0-a"))[0]
     if defect == "content":
         source.write_bytes(CLI.replace(b"one", b"two"))
-    elif defect == "mode":
-        source.chmod(0o755)
-    elif defect == "writable":
-        source.chmod(0o646)
+    elif defect in {"mode", "writable"}:
+        source.chmod(0o755 if defect == "mode" else 0o646)
     elif defect == "owner":
         real = Path.lstat
-
         def foreign(path: Path) -> os.stat_result:
             info = real(path)
             return os.stat_result((*info[:4], info.st_uid + 1, *info[5:])) if path == source else info
-
         monkeypatch.setattr(Path, "lstat", foreign)
     elif defect == "symlink":
         source.rename(tmp_path / "outside.js")
@@ -97,15 +104,12 @@ def test_unsafe_or_different_source_leaves_an_own_copy(install, tmp_path, monkey
     elif defect == "outside":
         (tmp_path / ".releases/runtime").rename(tmp_path / "elsewhere")
         (tmp_path / ".releases/runtime").symlink_to(tmp_path / "elsewhere")
-        source = tmp_path / "elsewhere" / source.relative_to(tmp_path / ".releases/runtime")
     else:  # any OSError, here ENOENT
         monkeypatch.setattr(os, "link", lambda *_args, **_kwargs: os.stat(tmp_path / "missing"))
     capsys.readouterr()
-
     own = _files(install("product/1.0.0-a"))[0]
 
     assert own.read_bytes() == CLI and own.stat().st_nlink == 1
-    assert not own.samefile(source)
     linked = 0 if defect in {"outside", "link-fails"} else 2
     line = capsys.readouterr().err
     assert f": {linked} linked" in line and f"{3 - linked} own copies (" in line and line.count("\n") == 1
