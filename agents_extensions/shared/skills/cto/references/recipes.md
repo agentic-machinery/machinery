@@ -237,7 +237,9 @@ review budget and any remaining infrastructure rerun.
 You are the sole writer of the infra checkout's `docs/cto/retros/<date>/decisions.yaml` (read it at
 `/api/cto/retros`). Each Sunday land one infra PR with the documents and one cited row per change. Give every due
 row a disposition (`status`, `status_reason`, `evidence`, `updated`) or a supported new `review_by`; CI refuses
-overdue open rows. At the first Monday UTC cycle, check that the infra checkout is at remote main and run
+overdue open rows. A new retro takes at most five changes, and never more than were finished (`done`) since the last
+one, so with nothing finished it takes none. At the first Monday UTC cycle, check that the infra checkout is at
+remote main and run
 `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.retro_ledger validate docs/cto/retros --as-of <today>`. On
 `retro_missed` (exit 1) or exit 2, add one CTO blocker with the typed reason and carry it until a clean run.
 

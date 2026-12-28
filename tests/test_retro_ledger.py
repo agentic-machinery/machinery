@@ -235,3 +235,55 @@ def test_v2_field_rules_give_typed_reasons(tmp_path: Path, change: dict[str, Any
     assert _failures(retro_ledger.validate(tmp_path, require_schema="v2")[1]) == [
         "invalid schema_mismatch 2026-12-06/decisions.yaml: schema must be retro-decisions.v2"
     ]
+
+
+def _intake(base: Path, *, taken: int, finished: int) -> tuple[int, list[str]]:
+    """Validate a retro of 2027-01-05 with ``taken`` new rows, ``finished`` rows done since 2026-12-29."""
+    since = {"updated": date(2027, 1, 4)}
+    # None of these three was finished since the last retro: too early, dropped, or still open.
+    others = [
+        _row("R20261219-1", "done", updated=date(2026, 12, 29)),
+        _row("R20261219-2", "rejected", **since),
+        _row("R20261219-3", review_by=date(2027, 1, 12), **since),
+    ]
+    _ledger(base, "2026-12-19", others + [_row(f"R20261219-{n + 4}", "done", **since) for n in range(finished)])
+    _ledger(base, "2026-12-29", [])
+    new = {"evidence": [], "updated": date(2027, 1, 5), "review_by": date(2027, 1, 12)}
+    _ledger(base, "2027-01-05", [_row(f"R20270105-{n + 1}", "not_started", **new) for n in range(taken)])
+    return retro_ledger.validate(base, require_schema="v2")
+
+
+def test_new_retro_with_more_than_five_changes_is_refused(tmp_path: Path) -> None:
+    """Defect class: a retro after a productive week takes more changes than can be followed (rule V8)."""
+    code, lines = _intake(tmp_path, taken=6, finished=7)
+
+    assert code == 2
+    [failure] = _failures(lines)
+    assert failure.startswith("invalid too_many_changes 2027-01-05/decisions.yaml decisions: takes 6 change(s), but 7 ")
+    assert _intake(tmp_path, taken=5, finished=7)[0] == 0
+
+
+def test_new_retro_with_more_changes_than_finished_is_refused(tmp_path: Path) -> None:
+    """Defect class: the open list grows faster than decisions are finished (rule V8)."""
+    code, lines = _intake(tmp_path, taken=3, finished=2)
+
+    assert code == 2
+    [failure] = _failures(lines)
+    assert failure.startswith("invalid too_many_changes 2027-01-05/decisions.yaml decisions: takes 3 change(s), but 2 ")
+    assert _intake(tmp_path, taken=2, finished=2)[0] == 0
+    assert _intake(tmp_path, taken=1, finished=0)[0] == 2
+    assert _intake(tmp_path, taken=0, finished=0)[0] == 0
+
+
+def test_retro_up_to_the_merge_day_keeps_its_changes(tmp_path: Path) -> None:
+    """Defect class: a new rule turns the recorded ledgers invalid, so the due list is never read again."""
+    open_row = {"updated": date(2026, 12, 23), "review_by": date(2027, 1, 5)}
+    rows = [_row(f"R20261228-{n}", **open_row) for n in range(1, 11)]
+    _ledger(tmp_path, "2026-12-28", rows)
+    assert retro_ledger.validate(tmp_path, require_schema="v2")[0] == 0
+
+    for row in rows:
+        row["id"] = row["id"].replace("20261228", "20261229")
+    _ledger(tmp_path, "2026-12-28", [])
+    _ledger(tmp_path, "2026-12-29", rows)
+    assert retro_ledger.validate(tmp_path, require_schema="v2")[0] == 2

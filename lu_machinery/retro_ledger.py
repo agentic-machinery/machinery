@@ -11,9 +11,10 @@ documents and ``decisions.yaml``. Two schemas parse:
 
 The API (``lu_machinery.api.cto_retros_router``) serves the ten v1 keys for both schemas. The
 ``validate`` command adds the cross-ledger rules: V3 (each successor exists in a strictly later
-retro), V7 (every open v2 row's ``review_by`` is after the newest retro) and, with ``--as-of``,
-the due list and the missed-retro check. V6 (ids unique across ledgers) holds by construction:
-every id must name its own folder's date, and folder names are unique dates.
+retro), V7 (every open v2 row's ``review_by`` is after the newest retro), V8 (the newest retro
+takes at most five changes, and no more than were finished since the one before it) and, with
+``--as-of``, the due list and the missed-retro check. V6 (ids unique across ledgers) holds by
+construction: every id must name its own folder's date, and folder names are unique dates.
 
 Reads fail closed. A missing, unreadable or invalid ``decisions.yaml`` is a typed reason,
 never an empty or all-done list. A reason names the file, decision index and field, never the
@@ -47,6 +48,9 @@ REDACTED = "[redacted]"
 # V1: an open row is reviewed again at most four weekly retros after its last update.
 REVIEW_WINDOW_DAYS = 28
 DEFAULT_MAX_RETRO_AGE_DAYS = 7
+# V8 (machinery#3335) binds retros after this day; the ledgers up to it were written without the rule.
+INTAKE_RULE_AFTER = date(2026, 12, 28)
+MAX_NEW_CHANGES = 5  # not-a-parameter: part of ledger rule V8, the same on every host
 
 _MAX_DECISIONS_BYTES = 512 * 1024
 _MAX_DECISIONS = 500
@@ -360,6 +364,30 @@ def _id_date(decision_id: str) -> date | None:
         return None
 
 
+def _intake_failure(ledgers: dict[date, tuple[str, list[dict[str, Any]]]]) -> str | None:
+    """V8: why the newest retro takes too many changes, else ``None``.
+
+    A change is a row of that ledger. Finished means ``done`` and updated after the previous ledger's
+    date; a dropped or carried row is not finished. There is no upper date, so evidence added to a
+    done row after the retro does not turn a landed ledger invalid.
+    """
+    if not ledgers or (newest := max(ledgers)) <= INTAKE_RULE_AFTER:
+        return None
+    previous = max((retro for retro in ledgers if retro < newest), default=date.min)
+    finished = sum(
+        row["status"] == "done" and date.fromisoformat(row["updated"]) > previous
+        for _schema, rows in ledgers.values()
+        for row in rows
+    )
+    taken = len(ledgers[newest][1])
+    if taken <= min(MAX_NEW_CHANGES, finished):
+        return None
+    return (
+        f"invalid too_many_changes {newest.isoformat()}/{DECISIONS_FILE} decisions: takes {taken} change(s), "
+        f"but {finished} finished since the last retro; take no more than were finished, and at most {MAX_NEW_CHANGES}"
+    )
+
+
 def validate(
     base: Path,
     *,
@@ -405,6 +433,9 @@ def validate(
     cutoff = max(retro for retro, _folder in folders) if folders else None
     # The missed-retro check counts only ledgers: a retro folder without one is a missed ledger.
     newest = max(present) if present else None
+    # An unreadable ledger may hold finished rows, so V8 waits until every ledger parses.
+    if not broken and (intake := _intake_failure(ledgers)) is not None:
+        failures.append(intake)
     known = {row["id"] for _schema, rows in ledgers.values() for row in rows}
     open_rows: list[tuple[date | None, str, str]] = []
     due = 0
@@ -503,7 +534,7 @@ def _parser() -> argparse.ArgumentParser:
     check = commands.add_parser(
         "validate",
         help="check every ledger under a retros folder and list the open decisions",
-        description="Check every ledger under RETROS_DIR (rules V1-V7) and list the open decisions.",
+        description="Check every ledger under RETROS_DIR (rules V1-V8) and list the open decisions.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=_EPILOG,
     )
