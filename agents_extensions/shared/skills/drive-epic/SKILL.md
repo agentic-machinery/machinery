@@ -67,7 +67,9 @@ Record every order, in-flight task (with its full run nonce), blocker, decision 
 8. **§5 Settle.** Arm `.venv/bin/python -m lu_machinery.dispatch wait <task-id> --run-nonce <nonce>` (or Monitor) in the
    dispatch turn. State a worker's status only after
    `.venv/bin/python -m lu_machinery.dispatch status <task-id>` this turn, and record task ID, full nonce,
-   status and head in its tracker item. For a worker that did not end `done` or stalled, read
+   status and head in its tracker item. For several tasks, use one `dispatch status alpha:NONCE beta gamma:OTHER_NONCE`
+   call. Append `:NONCE` to each ID whose run you want to check. Read every JSON line in order even on exit 2,
+   which can mean a task was unanswered. For a worker that did not end `done` or stalled, read
    `/api/telemetry/v1/trace/<task-id>` first (`docs/runbooks/agent-telemetry.md`). An empty, partial or unknown telemetry
    answer never shows that nothing failed: then read the task record, failed-job logs or JUnit.
 9. **§5a Inbox drain** after settle.
