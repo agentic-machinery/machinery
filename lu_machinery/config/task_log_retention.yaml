@@ -1,8 +1,8 @@
 # Compression, refused starts and live task storage defaults (#3169, #3198).
 # Scheduled compression stays off by default (LU_TASK_LOG_COMPRESS=0) until all consumers are deployed.
 schema_version: task-log-retention.v1
-# Preview only until every host has the inode recheck and older writers have exited (#3198).
-retire_refusals: false
+# Retire eligible random-ID refusals and orphan locks in apply mode (#3198).
+retire_refusals: true
 pack_artifacts: false
 artifact_index_bytes: 33554432
 refused_age_days: 1

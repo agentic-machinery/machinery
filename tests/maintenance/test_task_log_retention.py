@@ -17,6 +17,7 @@ import pytest
 
 from lu_machinery.api import delegate_router, model_stats_rows
 from lu_machinery.common import task_log_io
+from lu_machinery.config_layer import CONFIG_DIR_ENV
 from lu_machinery.control_plane import driver_tracker
 from lu_machinery.dispatcher import cli, store, worker
 from lu_machinery.fleet_comms import peer_relay
@@ -41,6 +42,9 @@ def _setup_store(
     archive.mkdir(parents=True)
     logs.mkdir()
     monkeypatch.delenv("LU_HOST_CONTEXT", raising=False)
+    empty_config = tmp_path / "empty-config"
+    empty_config.mkdir(mode=0o700, exist_ok=True)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(empty_config))
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
     # CLI reads in these fixtures belong to the isolated store, even on a placed worker.
     monkeypatch.delenv("LU_AGY_REVIEW_BROKER", raising=False)
@@ -519,14 +523,13 @@ def test_inputs_age_setting_and_strict_boundary(
 def test_random_id_refusals_expire_but_own_id_and_started_runs_keep_normal_age(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Defect class: named refusals accumulate or a queued task with a UUID-like name expires early."""
-    from lu_machinery.config_layer import CONFIG_DIR_ENV
+    """Defect class: defaults leave eligible refusals, delete held refusals, or expire real tasks early."""
     from lu_machinery.dispatcher import queue
     from lu_machinery.dispatcher.types import StartRefusal
 
-    tasks, _, logs, _, now, _ = _setup_store(tmp_path, monkeypatch)
+    tasks, _, logs, hold_list, now, _ = _setup_store(tmp_path, monkeypatch)
     paths = {}
-    for label in ("expired", "named", "fresh", "referenced", "result", "log", "artifacts", "launched", "started",
+    for label in ("expired", "named", "fresh", "held", "referenced", "result", "log", "artifacts", "launched", "started",
                   "legacy", "fresh_lock"):
         when = now - timedelta(hours=12 if label == "fresh" else 25)
         monkeypatch.setattr(store, "now", when.isoformat)
@@ -555,25 +558,27 @@ def test_random_id_refusals_expire_but_own_id_and_started_runs_keep_normal_age(
     }, "failed", "capacity")
     paths["own"] = tasks / f"{own}.json"
     os.utime(paths["own"].with_suffix(".json.lock"), (when.timestamp(),) * 2)
+    hold_list.write_text(json.dumps({"schema": "batch-state-retention.v1", "holds": [
+        {"path": f"batch_state/tasks/{paths['held'].name}", "reason": "evidence"},
+    ]}), encoding="utf-8")
     monkeypatch.setattr(task_log_retention, "_tracker_refs", lambda: {paths["referenced"].stem})
     _seed_stats(tasks)
     assert task_log_retention.main([]) == 0
     assert _summary(capsys)["refused_entries"] == "5"
     assert all(path.exists() for path in paths.values())
+    override = Path(os.environ[CONFIG_DIR_ENV]) / "task_log_retention.yaml"
+    override.write_text("retire_refusals: false\n", encoding="utf-8")
     assert task_log_retention.main(["--apply"]) == 0
     assert _summary(capsys)["deleted_entries"] == "0"
-    config = tmp_path / "overrides"
-    config.mkdir()
-    monkeypatch.setenv(CONFIG_DIR_ENV, str(config))
-    override = config / "task_log_retention.yaml"
-    override.write_text("retire_refusals: true\nrefused_age_days: 2\n")
+    override.write_text("refused_age_days: 2\n", encoding="utf-8")
     assert task_log_retention.main(["--apply"]) == 0
     assert _summary(capsys)["deleted_entries"] == "0"
-    override.write_text("refused_age_days: 0\n")
+    override.write_text("refused_age_days: 0\n", encoding="utf-8")
     assert task_log_retention.main(["--apply"]) == 1
     assert _summary(capsys)["withheld_source"] == "settings"
-    override.write_text("retire_refusals: true\n")
+    override.unlink()
     assert task_log_retention.main(["--apply"]) == 0
+    assert _summary(capsys)["deleted_entries"] == "5"
     for label, path in paths.items():
         assert path.exists() == (label not in {"expired", "named", "fresh_lock"})
         assert path.with_suffix(".json.lock").exists() == (label not in {"expired", "named"})
@@ -583,12 +588,9 @@ def test_requested_name_holds_protect_refusal_and_lock_even_past_normal_expiry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Defect class: either expiry path drops a refusal whose requested name is still held."""
-    from lu_machinery.config_layer import CONFIG_DIR_ENV
     from lu_machinery.dispatcher.types import StartRefusal
 
     tasks, archive, _, hold_list, now, old = _setup_store(tmp_path, monkeypatch)
-    monkeypatch.setenv(CONFIG_DIR_ENV, str(tmp_path))
-    (tmp_path / "task_log_retention.yaml").write_text("retire_refusals: true\n")
     for days in (2, 31):
         when = now - timedelta(days=days)
         monkeypatch.setattr(store, "now", when.isoformat)
@@ -617,16 +619,14 @@ def test_orphan_lock_expires_only_after_other_process_releases_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Defect class: an idle orphan lock leaks or a fresh or held inode is unlinked."""
-    from lu_machinery.config_layer import CONFIG_DIR_ENV
-
-    tasks, _, _, _, _, old = _setup_store(tmp_path, monkeypatch)
-    config = tmp_path / "overrides"
-    config.mkdir()
-    (config / "task_log_retention.yaml").write_text("retire_refusals: true\n")
-    monkeypatch.setenv(CONFIG_DIR_ENV, str(config))
+    tasks, _, _, hold_list, _, old = _setup_store(tmp_path, monkeypatch)
     idle = _write_log(tasks, "idle.json.lock", 0, mtime=old)
     (tasks / "idle.prompt").touch()
     busy = _write_log(tasks, "busy.json.lock", 0, mtime=old)
+    held = _write_log(tasks, "held.json.lock", 0, mtime=old)
+    hold_list.write_text(json.dumps({"schema": "batch-state-retention.v1", "holds": [
+        {"path": f"batch_state/tasks/{held.name}", "reason": "evidence"},
+    ]}), encoding="utf-8")
     fresh = tasks / "fresh.json.lock"
     fresh.touch()
     script = """import fcntl, sys
@@ -642,9 +642,9 @@ with open(sys.argv[1], "rb") as lock:
         assert _summary(capsys)["orphan_locks"] == "1"
         assert idle.exists()
         assert task_log_retention.main(["--apply"]) == 0
-        assert not idle.exists() and busy.exists() and fresh.exists()
+        assert not idle.exists() and busy.exists() and fresh.exists() and held.exists()
     assert task_log_retention.main(["--apply"]) == 0
-    assert not busy.exists() and fresh.exists()
+    assert not busy.exists() and fresh.exists() and held.exists()
 
 
 def test_waiting_writer_rechecks_retired_lock_inode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
