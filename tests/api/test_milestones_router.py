@@ -77,6 +77,7 @@ repos:
     response = client.get(url)
     data = response.json()
     assert response.headers["x-snapshot-state"] == "fresh"
+    assert response.headers["x-snapshot-served-at"] >= data["project_status"]["generated_at"]
     assert data["repositories"] == [
         {**visible, "key": "nv", "name": "North View", "monitor_key": "nv", "project_key": "nv"},
     ]
@@ -844,7 +845,8 @@ def test_planning_monitor_view_adds_public_titles_and_repo_coverage_without_leak
 def test_projects_page_acceptance_a_to_f_and_2526_replay() -> None:
     """Defect class: Projects page orders blockers ahead of named projects, repeats dependency gaps
     per goal, loses the keys on blocked and ready links, withholds ready issues when workers are unknown,
-    collapses the five gap states into one text, misattributes counts after repository reorder/omission, or ignores UTC day rollover."""
+    denies using milestone or planning data shown on a card, collapses the five gap states into one text,
+    misattributes counts after repository reorder/omission, or ignores UTC day rollover."""
     node_code = r"""
 const now = Date.parse("2030-01-15T23:59:30Z");
 const makeDays = (closed, merged, covered = true) => Array.from({length: 14}, (_, i) => ({
@@ -977,6 +979,8 @@ assert.match(readyHtml, /Colliding KD task/);
 assert.match(overview, /Covered — no activity/);
 assert.match(overview, /Not read \(github unavailable\)/);
 assert.match(overview, /Source not selected for this project/);
+assert.doesNotMatch(overview, /(?:Milestones|Planning)[^<]*Source not selected/);
+assert.match(overview, /Owner waits: Source not selected/);
 assert.match(overview, /Incomplete repository coverage \(history page limit\)/);
 // All 8 current milestone counts remain usable despite 2 interrupted histories.
 assert.match(overview, /4 of 10 issues closed\./); // gap-repo: 6 open + 4 closed
@@ -1395,7 +1399,7 @@ function msPayload(rev) {
       ],
     },
     repositories: [
-      {key: "kd", monitor_key: "kd", name: "KubeDojo", repository: "ex/kd", private: false, status: "ok", stale: false, age_seconds: 30,
+      {key: "kd", project_key: "kd", monitor_key: "kd", name: "KubeDojo", repository: "ex/kd", private: false, status: "ok", stale: false, age_seconds: 30,
         milestones: [{number: 1, title: "KD Goal", due_on: null, open_issues: 1, closed_issues: 2, issues_status: "ok",
           issues: [{number: 10, title: "KD item", url: "https://github.com/ex/kd/issues/10", labels: []}]}]},
       {key: "lu", monitor_key: "lu", name: "Learn Ukrainian", repository: "ex/lu", private: false, status: "ok", stale: false, age_seconds: 30,
@@ -1406,7 +1410,8 @@ function msPayload(rev) {
   };
 }
 
-const planningPayload = {issues: {status: "ok", workers: "ok", age_s: 20, coverage: {dependency_unknown: 0}, blockers: [], ready: [], ready_now: [], blocked: []}};
+const planningPayload = {issues: {status: "ok", workers: "ok", age_s: 20, covered_project_keys: ["kd"],
+  coverage: {dependency_unknown: 0}, blockers: [], ready: [], ready_now: [], blocked: []}};
 
 async function flushMicrotasks() {
   for (let i = 0; i < 12; i += 1) await Promise.resolve();
@@ -1546,6 +1551,9 @@ async function runOrder(order) {
   btn.click();
   assert.equal(doc.getElementById("project-sources").open, true);
   assert.equal(doc.activeElement?.id, "project-sources-label");
+  const readings = doc.getElementById("project-source-readings").textContent;
+  assert.match(readings, /MilestonesReading stale/);
+  assert.match(readings, /Planning0 blocked issues/);
   assert.equal(win.location.hash, "#project-kd");
 }
 
@@ -1978,13 +1986,13 @@ def test_goal_status_expires_on_the_server_and_on_an_open_page(goal_fleet) -> No
     page = _run_projects_node(
         f"const data = {json.dumps(payload)};\n"
         "const status = goalStatusFor(data, 'kd');\n"
-        # Another repository's failed read makes the snapshot's age unknown; the server's Date still moves the clock.
+        # A partial response has no snapshot age. The HTTP Date can lag even when both browser clocks agree.
         "const reading = {state: 'unavailable', ageHeader: null, boundHeader: '210', requestedAt: 5e6, receivedAt: 5e6,\n"
-        "  dateHeader: new Date(data.project_status.generated_at).toUTCString()};\n"
+        "  servedAt: data.project_status.generated_at, dateHeader: new Date(data.project_status.generated_at).toUTCString()};\n"
         "const freshAt = ageS => milestoneFreshness(data, {...reading}, 5e6 + ageS * 1000);\n"
         "const at = ageS => renderGoalStatus(status, freshAt(ageS).serverNow);\n"
         "const text = html => html.replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ');\n"
-        "const fresh = text(at(14)), aged = text(at(16)), old = at(211);\n"
+        "const fresh = text(at(14)), aged = text(at(21)), old = at(211);\n"
         "assert.match(fresh, /Ship the routes/); assert.match(fresh, /2 of 4 issues closed/);\n"
         "assert.match(fresh, /Whole project, not only this goal/); assert.match(fresh, /Live workers: 0/);\n"
         "assert.match(fresh, /0 open goal issues blocked/); assert.match(fresh, /0 goal issues closed in 14 days: 0 in the last 7, 0 in the 7 before/);\n"
@@ -1992,9 +2000,12 @@ def test_goal_status_expires_on_the_server_and_on_an_open_page(goal_fleet) -> No
         "assert.doesNotMatch(old, /class=\"ok\"/); assert.doesNotMatch(text(old), /2 of 4|0 open goal|Ship the routes/);\n"
         "assert.equal((text(old).match(/Unknown \\(stale\\)/g) || []).length, 6);\n"
         "assert.notDeepEqual(goalStatusTimeKey(data, freshAt(14)), goalStatusTimeKey(data, freshAt(211)));\n"
-        "assert.equal(milestoneFreshness(data, {...reading, dateHeader: null}, 5e6).serverNow, null);\n"
-        # A response that took 16 s to arrive is already past the 20 s deadline: transit and the Date lag count.
-        "const slow = milestoneFreshness(data, {...reading, receivedAt: 5e6 + 16e3}, 5e6 + 16e3).serverNow;\n"
+        "assert.equal(milestoneFreshness(data, {...reading, servedAt: null}, 5e6).serverNow, null);\n"
+        "assert.equal(serverClock({...reading, servedAt: 'bad'}, 5e6), null);\n"
+        "const delayed = {...reading, servedAt: new Date(Date.parse(status.in_progress.live_workers.expires_at) + 1).toISOString()};\n"
+        "assert.match(text(renderGoalStatus(status, serverClock(delayed, 5e6))), /Live workers: Unknown \\(stale\\)/);\n"
+        # The request took 21 s to arrive, already past the 20 s deadline.
+        "const slow = milestoneFreshness(data, {...reading, receivedAt: 5e6 + 21e3}, 5e6 + 21e3).serverNow;\n"
         "assert.match(text(renderGoalStatus(status, slow)), /Live workers: Unknown \\(stale\\)/);\n"
         # Sleep pauses the monotonic clock, and a correction can also move the wall clock back: then the age is unknown.
         "let mono = 100; Object.defineProperty(global, 'performance', {configurable: true, value: {now: () => mono}});\n"

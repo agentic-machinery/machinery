@@ -405,11 +405,12 @@ class ReplayPorts:
         if self.on_start_post_release is not None:
             self.on_start_post_release(x_agent, product_commit, adopt_pr)
 
-    def notify(self, body: str, idempotency_key: str) -> None:
+    def notify(self, body: str, idempotency_key: str) -> bool:
         if self.fail_notify:
             raise release_advance.AdvanceProbeError("transient Fleet Comms error")
         self.events.append(("notify", idempotency_key))
         self.messages.append((idempotency_key, body))
+        return True
 
 
 _DEFAULT_MERGE_SHA = object()
@@ -1529,7 +1530,7 @@ def test_repeated_identical_stop_after_resume_uses_new_idempotency_key_while_ret
             self.by_key: dict[str, str] = {}
             self.delivered: list[tuple[str, str]] = []
 
-        def notify(self, body: str, idempotency_key: str) -> None:
+        def notify(self, body: str, idempotency_key: str) -> bool:
             if idempotency_key in self.by_key:
                 assert self.by_key[idempotency_key] == body, "idempotency_key_reused_with_different_payload"
             else:
@@ -1538,6 +1539,7 @@ def test_repeated_identical_stop_after_resume_uses_new_idempotency_key_while_ret
             self.events.append(("notify", idempotency_key))
             if self.fail_after_accept:
                 raise release_advance.AdvanceProbeError("transient timeout after Fleet Comms persisted message")
+            return True
 
     env = {release_advance.CONFIG_ENV: str(tmp_path / "missing-config.json")}
     rel = _make_release(
@@ -2756,6 +2758,11 @@ def test_scheduled_cut_uses_the_admitted_window_and_records_skips_and_timeouts(
     assert (unsent.status, unsent.notified) == ("stopped", False)
     stranded.fail_notify = False
     after_window = dt.datetime(2026, 12, 19, 7, 0, tzinfo=dt.UTC)
+    # A manual --no-alert tick prints the stranded notice. The next timer still owes the delivery.
+    with monkeypatch.context() as manual:
+        manual.setattr(stranded, "notify", ports.notify)
+        release_advance.advance_release(stranded, state_dir=state_stranded, environ=env, now=after_window)
+    assert not stranded.messages
     for _ in range(2):
         release_advance.advance_release(stranded, state_dir=state_stranded, environ=env, now=after_window)
     assert len(stranded.messages) == 1 and "step: scheduled_cut_start" in stranded.messages[0][1]

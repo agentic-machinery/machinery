@@ -104,6 +104,10 @@ const {
 
 const PLANNING_URL = "/api/fleet/model-stats/planning?view=monitor";
 const ALL_PROJECT_SOURCES = ["milestones", "planning", "pull_requests", "owner_waits", "journal"];
+// Every card uses these two readings. The registry selects the additional sources.
+function cardSources(sources) {
+  return new Set([...sources, "milestones", "planning"]);
+}
 const PROJECT_SOURCE_LABELS = {
   pull_requests: "Pull requests", journal: "Journal", milestones: "Milestones",
   owner_waits: "Owner waits", planning: "Planning",
@@ -423,15 +427,12 @@ function repoAgeSeconds(repo, fresh) {
 
 const EXPIRED_JOIN_PLAN = Object.freeze({...analyzePlanning(null), status: "milestones-stale"});
 
-// The server's clock at this moment: the snapshot's own observation time plus its age on this page.
-// HTTP Date has whole seconds and the server renews it on a timer, so it can lag the real time by this much.
-const SERVER_DATE_LAG_MS = 5000; // not-a-parameter: the lag the web server's own Date timer allows
 const CLOCK_SLACK_MS = 2000; // not-a-parameter: rounding between the browser's two clocks
 
-// The latest the server's clock can be now: the response's Date and its lag, plus the time since the request
-// started, so a slow response never keeps a number past its deadline. Null when either is unknown.
+// The response carries the time of the server's expiry check. Include the whole request duration
+// so a slow response cannot keep a number past its deadline. A cached HTTP Date can lag indefinitely.
 function serverClock(reading, now) {
-  const sent = Date.parse(reading?.dateHeader);
+  const sent = Date.parse(reading?.servedAt);
   if (!Number.isFinite(sent) || typeof reading.requestedAt !== "number") return null;
   // Sleep can pause the monotonic clock and a correction can move the wall clock. Once they disagree, or the wall
   // clock runs back, the age of this response is unknown until the next one; NaN keeps it so.
@@ -439,7 +440,7 @@ function serverClock(reading, now) {
   const mono = typeof reading.requestedMono === "number" ? snapshotClockStamp() - reading.requestedMono : null;
   const reliable = wall >= held - CLOCK_SLACK_MS && (mono === null || Math.abs(wall - mono) <= CLOCK_SLACK_MS);
   reading._elapsedMs = reliable ? Math.max(held, wall, mono ?? 0) : NaN;
-  return reliable ? sent + SERVER_DATE_LAG_MS + reading._elapsedMs : null;
+  return reliable ? sent + reading._elapsedMs : null;
 }
 
 function goalStatusFor(data, projectKey) {
@@ -1185,7 +1186,8 @@ function renderProjectCard(project, plan, history, histFresh, titleMap, metadata
   }
 
   if (metadata && Array.isArray(metadata.sources)) {
-    const unselected = ALL_PROJECT_SOURCES.filter(s => !metadata.sources.includes(s));
+    const selected = cardSources(metadata.sources);
+    const unselected = ALL_PROJECT_SOURCES.filter(s => !selected.has(s));
     if (unselected.length) {
       const names = unselected.map(s => PROJECT_SOURCE_LABELS[s] || s).join(", ");
       const guide = isSelected
@@ -1759,8 +1761,8 @@ function readProjectSources() {
   }
 }
 
-function projectSourceValue(source, key, now, selectedSources = null) {
-  if (Array.isArray(selectedSources) && !selectedSources.includes(source)) {
+function projectSourceValue(source, key, now, selectedSources) {
+  if (!selectedSources.has(source)) {
     return '<span class="muted">Source not selected for this project</span>';
   }
   const unknown = '<span class="warn">Reading unknown</span>';
@@ -1815,13 +1817,14 @@ function paintProjectSources(now = Date.now()) {
   const box = document.getElementById("project-source-readings");
   if (!box) return;
   const {key, sources} = projectSourceSelection;
+  const selected = cardSources(sources);
   const ordered = [
-    ...sources.filter(s => ALL_PROJECT_SOURCES.includes(s)),
-    ...ALL_PROJECT_SOURCES.filter(s => !sources.includes(s)),
+    ...Array.from(selected).filter(s => ALL_PROJECT_SOURCES.includes(s)),
+    ...ALL_PROJECT_SOURCES.filter(s => !selected.has(s)),
   ];
   const html = '<div class="source-reading-list">'
     + ordered.map(source => `<div class="source-reading-row"><h3>${escapeHtml(PROJECT_SOURCE_LABELS[source] || source)}</h3>`
-      + projectSourceValue(source, key, now, sources) + "</div>").join("")
+      + projectSourceValue(source, key, now, selected) + "</div>").join("")
     + "</div>";
   if (lastWrittenHtml.get(box) !== html && !box.contains(document.activeElement)) writeHtml(box, html);
 }

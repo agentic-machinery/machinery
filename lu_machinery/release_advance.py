@@ -328,7 +328,8 @@ class AdvancePorts(Protocol):
     ) -> tuple[dict[str, Any], Callable[[str], object]]: ...
     def queue_pr(self, repository: str, pr_number: int, head_sha: str, *, expect_queue: bool) -> None: ...
     def start_post_release(self, x_agent: str, *, product_commit: str, adopt_pr: int) -> None: ...
-    def notify(self, body: str, idempotency_key: str) -> None: ...
+    # False means the operator requested print-only output. Delivery is still due.
+    def notify(self, body: str, idempotency_key: str) -> bool: ...
 
 
 def _single_line(text: str, limit: int = 300) -> str:
@@ -985,10 +986,10 @@ def _halt_and_notify(
     _save_state(state_dir, state)
     notified = False
     try:
-        ports.notify(body, key)
-        rel_state["halted"]["notified"] = True
-        _save_state(state_dir, state)
-        notified = True
+        notified = ports.notify(body, key)
+        if notified:
+            rel_state["halted"]["notified"] = True
+            _save_state(state_dir, state)
     except AdvanceError:
         # Leave halted.notified=False so the next tick retries ONLY the notice without redoing steps.
         notified = False
@@ -1201,7 +1202,8 @@ def _retry_stranded_window_alerts(
         ):
             continue
         try:
-            ports.notify(record["body"], record["key"])
+            if not ports.notify(record["body"], record["key"]):
+                continue
         except AdvanceError:
             return
         record["notified"] = True
@@ -1272,10 +1274,10 @@ def _maybe_trigger_scheduled_cut(
             notified = False
             if not prior.get("notified") and isinstance(prior.get("body"), str) and isinstance(prior.get("key"), str):
                 try:
-                    ports.notify(prior["body"], prior["key"])
-                    prior["notified"] = True
-                    _save_state(state_dir, state)
-                    notified = True
+                    notified = ports.notify(prior["body"], prior["key"])
+                    if notified:
+                        prior["notified"] = True
+                        _save_state(state_dir, state)
                 except AdvanceError:
                     notified = False
             return AdvanceReport(
@@ -1460,10 +1462,10 @@ def _halt_window_and_notify(
     _save_state(state_dir, state)
     notified = False
     try:
-        ports.notify(body, key)
-        windows_state[window_slot]["notified"] = True
-        _save_state(state_dir, state)
-        notified = True
+        notified = ports.notify(body, key)
+        if notified:
+            windows_state[window_slot]["notified"] = True
+            _save_state(state_dir, state)
     except AdvanceError:
         notified = False
     return AdvanceReport(
@@ -2119,10 +2121,10 @@ def advance_release(
                 notified = False
                 if not halted.get("notified") and isinstance(halted.get("body"), str) and isinstance(halted.get("key"), str):
                     try:
-                        ports.notify(halted["body"], halted["key"])
-                        halted["notified"] = True
-                        _save_state(resolved_state_dir, state)
-                        notified = True
+                        notified = ports.notify(halted["body"], halted["key"])
+                        if notified:
+                            halted["notified"] = True
+                            _save_state(resolved_state_dir, state)
                     except AdvanceError:
                         notified = False
                 return AdvanceReport(
@@ -2301,15 +2303,15 @@ def advance_release(
                     post_pr=post_pr.number,
                 )
                 key = _message_idempotency_key(version, "rolled-out", body)
-                ports.notify(body, key)
-                rel_state["ready_notified"] = True
+                notified = ports.notify(body, key)
+                rel_state["ready_notified"] = notified
                 _save_state(resolved_state_dir, state)
                 return AdvanceReport(
                     status="ready",
                     step="rollout_complete",
                     detail=detail,
                     version=version,
-                    notified=True,
+                    notified=notified,
                 )
 
             body = _ready_message(
@@ -2320,15 +2322,15 @@ def advance_release(
                 post_pr=post_pr.number,
             )
             key = _message_idempotency_key(version, "ready", body)
-            ports.notify(body, key)
-            rel_state["ready_notified"] = True
+            notified = ports.notify(body, key)
+            rel_state["ready_notified"] = notified
             _save_state(resolved_state_dir, state)
             return AdvanceReport(
                 status="ready",
                 step="ready_to_install",
                 detail=f"ready to install lu-machinery {version}",
                 version=version,
-                notified=True,
+                notified=notified,
             )
         except AdvanceStopError as exc:
             reason = exc.reason
@@ -3043,10 +3045,10 @@ class LiveAdvancePorts:
         skipped = _CUT_SKIP_LINE_RE.search(proc.stdout or "")
         return skipped.group(1) if skipped else None
 
-    def notify(self, body: str, idempotency_key: str) -> None:
+    def notify(self, body: str, idempotency_key: str) -> bool:
         if not self.alert:
             print(f"alert suppressed (--no-alert): {body.splitlines()[0]}")
-            return
+            return False
         proc = self._run(
             [
                 self.runtime_python, "-I", "-m", "lu_machinery.fleet_comms",
@@ -3062,6 +3064,7 @@ class LiveAdvancePorts:
             raise AdvanceProbeError(
                 f"Fleet Comms publish failed: {_single_line(proc.stderr or proc.stdout)}"
             )
+        return True
 
 
 def _build_live_ports(*, alert: bool, rollout_config: RolloutConfig = _DISABLED_ROLLOUT) -> LiveAdvancePorts:

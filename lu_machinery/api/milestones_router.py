@@ -22,7 +22,7 @@ from lu_machinery.orchestration.fleet_repos import (
 from .git_hygiene_router import confirmed_public_by_key
 from .monitor_context import MonitorContext, get_ctx
 from .opsec_sanitize import sanitize_text
-from .panel_values import snapshot_headers, timestamp
+from .panel_values import isoformat_z, snapshot_headers, timestamp
 from .project_status import project_status
 from .snapshot_store import MILESTONES_STALE_AFTER_S
 from .state_helpers import cache_get_stored, ctx_scoped_ttl_key, schedule_cache_refresh
@@ -693,7 +693,10 @@ def milestones(ctx: MonitorContext = Depends(get_ctx), view: str | None = None) 
             payload,
             headers={**snapshot_headers(None, FRESHNESS_BOUND_SECONDS, unavailable=True), "Retry-After": "3"},
         )
-    return JSONResponse(payload, headers=snapshot_headers(
+    headers = snapshot_headers(
         payload["age_seconds"], FRESHNESS_BOUND_SECONDS,
         stale=payload["stale"], unavailable=payload["status"] != "ok",
-    ))
+    )
+    if view == "monitor":
+        headers["X-Snapshot-Served-At"] = isoformat_z(_utc_now())
+    return JSONResponse(payload, headers=headers)
