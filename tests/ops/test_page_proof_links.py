@@ -735,7 +735,7 @@ def test_prove_falls_back_to_full_proof_when_undeployed_link_repair_precedes_pro
     assert rows and all(r.code == 0 for r in rows)
 
     # Without a valid full proof (text changed, no teacher record), prove() still refuses with link_repair.
-    tampered_files = {**head_files, doc_path: "---\ntitle: B1\npublished: true\n---\nChanged.\n".encode()}
+    tampered_files = {**head_files, doc_path: b"---\ntitle: B1\npublished: true\n---\nChanged.\n"}
     tampered_reader = proof.Reader(tampered_files.get, commit="3" * 40)
     refused = list(proof.prove(page, tampered_reader, lambda _e: None, target_sha="3" * 40, public=base_reader))
     assert len(refused) == 1 and refused[0].code == 1 and refused[0].step == "link_repair"
