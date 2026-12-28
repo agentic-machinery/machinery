@@ -209,18 +209,20 @@ def _last_report(ctx: MonitorContext, turn: dict[str, Any], now: datetime) -> tu
             if conn is None:
                 return "unknown", None
             # The publisher stamps both rows with the same UTC second. Seek in
-            # (state, recipient, created_at) with slack for fractional timestamps.
+            # (state, recipient, created_at) with slack for fractional timestamps, and stop at the turn's end:
+            # otherwise each ended turn reads all mail that came after it.
             candidates = conn.execute(
                 """SELECT m.body_artifact_id, m.created_at, m.kind FROM comms_messages m
                    JOIN authority_deliveries d ON d.message_id = m.message_id
                    JOIN artifacts a ON a.artifact_id = m.body_artifact_id
                    WHERE m.sender = ? AND m.kind IN ('message', 'status', 'report', 'question') AND d.recipient = 'claude-cto'
                      AND d.state IN (SELECT value FROM json_each(?))
-                     AND d.created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', ?, '-1 second')
+                     AND d.created_at BETWEEN strftime('%Y-%m-%dT%H:%M:%SZ', ?, '-1 second')
+                                          AND strftime('%Y-%m-%dT%H:%M:%SZ', ?, '+1 second')
                      AND a.bytes <= 4096 AND julianday(m.created_at) BETWEEN julianday(?) AND julianday(?)
                    ORDER BY m.created_at DESC, m.message_id DESC""",
                 (turn["task_id"], json.dumps(sorted(_DELIVERY_STATES)), started.isoformat(timespec="seconds"),
-                 started.isoformat(), min(now, finished or now).isoformat()),
+                 min(now, finished or now).isoformat(), started.isoformat(), min(now, finished or now).isoformat()),
             ).fetchall()
         if not candidates:
             return None, None
