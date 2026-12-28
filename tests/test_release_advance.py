@@ -3312,3 +3312,60 @@ def test_trailing_output_after_placed_review_receipt_does_not_stop_advance(
     monkeypatch.setattr(live, "_run", lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, wrong_head, ""))
     with pytest.raises(release_advance.AdvanceStopError, match="missing or mismatched release review receipt"):
         live.dispatch_review("public", 14041, "adopt", REL_134_ADOPT_HEAD)
+
+
+def test_post_release_queue_ejection_is_detected_even_after_release_is_installed(tmp_path: Path) -> None:
+    """Defect class (#3593): once the cut wheel is installed on the host, advance_release short-circuits to
+    already_installed and misses an ejected post-release PR whose queued_head is still in state.json."""
+    import datetime as dt
+
+    payload = _rollout_config_payload(enabled=True)
+    payload.update({"scheduled_cut": True, "x_agent": "claude/claude-opus-5-5"})
+    cfg = tmp_path / "release_advance.json"
+    cfg.write_text(json.dumps(payload), encoding="utf-8")
+    env = {release_advance.CONFIG_ENV: str(cfg)}
+    state_dir = tmp_path / "state"
+    before_window = dt.datetime(2026, 12, 28, 17, 21, tzinfo=dt.UTC)
+    in_window = dt.datetime(2026, 12, 28, 17, 27, tzinfo=dt.UTC)
+
+    rel = _make_release(
+        "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+    )
+    post_branch = "release/start-0.1.135"
+    ports = _merged_rollout_ports(tmp_path, "post-eject")
+    ports.release = rel
+    ports.prs[(MACHINERY_REPO, post_branch)] = [_post_pr("0.1.134", 2904, REL_134_POST_HEAD, state="OPEN")]
+    ports.qstatus[(MACHINERY_REPO, 2904)] = _qstatus(REL_134_POST_HEAD, in_queue=False)
+    ports.comments[(MACHINERY_REPO, 2904)] = [_approved_comment(sha=REL_134_POST_HEAD, task="rev-post")]
+    ports.rollups[(MACHINERY_REPO, 2904)] = _green_rollup(REL_134_POST_HEAD)
+
+    # 1. Enqueue the post-release PR; state.json now holds post_release.queued_head.
+    queued = release_advance.advance_release(ports, state_dir=state_dir, environ=env, now=before_window)
+    assert (queued.status, queued.step) == ("advanced", "post_release_queue")
+
+    # 2. The wheel is installed on the host before the post-release PR merges, and the PR is then ejected.
+    ports.installed = "0.1.134"
+    ports.qstatus[(MACHINERY_REPO, 2904)] = _qstatus(REL_134_POST_HEAD, in_queue=False)
+    ejected = release_advance.advance_release(ports, state_dir=state_dir, environ=env, now=in_window)
+    assert (ejected.status, ejected.step, ejected.notified) == ("stopped", "post_release_merge_queue", True)
+    assert "ejected" in ejected.detail
+    assert len(ports.messages) == 1
+    assert all(kind != "start_scheduled_cut" for kind, _ in ports.events)
+
+    # 3. Subsequent ticks stay stopped with no duplicate alert and no scheduled cut on top of the unfinished release.
+    again = release_advance.advance_release(ports, state_dir=state_dir, environ=env, now=in_window)
+    assert (again.status, again.step, again.notified) == ("stopped", "post_release_merge_queue", False)
+    assert len(ports.messages) == 1
+    assert all(kind != "start_scheduled_cut" for kind, _ in ports.events)
+
+    # 4. Once the post-release PR merges, --resume verifies the pin and settles as already_installed without
+    #    running rollout_preflight against the already-installed version or sending a duplicate ready message.
+    ports.prs[(MACHINERY_REPO, post_branch)] = [_post_pr("0.1.134", 2904, REL_134_POST_HEAD, state="MERGED")]
+    ports.qstatus[(MACHINERY_REPO, 2904)] = _qstatus(REL_134_POST_HEAD, state="MERGED", merged=True, in_queue=False)
+    resumed = release_advance.advance_release(ports, state_dir=state_dir, environ=env, resume=True, now=in_window)
+    assert (resumed.status, resumed.step, resumed.notified) == ("idle", "already_installed", False)
+    assert len(ports.messages) == 1
+
+    # 5. Now settled, the next window tick may trigger the next scheduled cut.
+    next_cut = release_advance.advance_release(ports, state_dir=state_dir, environ=env, now=in_window)
+    assert (next_cut.status, next_cut.step) == ("advanced", "scheduled_cut_start")
