@@ -3792,3 +3792,223 @@ def test_a_failed_comparison_of_commits_is_asked_again(tmp_path: Path, monkeypat
     assert page_life._commits_agree(repo, *question)
     with pytest.raises(subprocess.SubprocessError):
         page_life._commits_agree(repo, "merge-base", "--is-ancestor", "0" * 40, first)
+
+
+def test_outside_link_repair_keeps_proved_steps_version_and_shows_history_with_date(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC-03: an outside-link repair keeps proved steps valid, preserves the version, and shows the change in history."""
+    from lu_machinery.api import page_history
+
+    ctx = fixture_context(tmp_path)
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    wf["kind"] = "life"
+    wf["url_template"] = "/bio/{slug}/"
+    wf["steps"] = [
+        {
+            "id": "teacher_read",
+            "title": "Teacher reading",
+            "required_for_publish": True,
+            "needs": [],
+            "proof": {
+                "kind": "teacher_read",
+                "path": "plans/teacher-reads/bio/{slug}.json",
+                "require_exact_fingerprint": True,
+            },
+        },
+        {
+            "id": "final_read",
+            "title": "Final reading",
+            "required_for_publish": True,
+            "needs": ["teacher_read"],
+            "proof": {"kind": "github_verdict", "profile": "ukrainian"},
+        },
+    ]
+    _write_json(repo / "plans/workflow/life.json", wf)
+    old_url = "https://pmu.in.ua/old-page"
+    new_url = "https://web.archive.org/web/20240501120000/https://pmu.in.ua/old-page"
+    entry_rel = "site/src/data/bio/entries/skovoroda/entry.json"
+    _write_json(repo / entry_rel, {
+        "published": True,
+        "title": "Григорій Сковорода",
+        "sources": [{"body": [f'<a href="{old_url}">Коврай</a> · <a href="#a1">абзац 1</a>']}],
+    })
+    _write_json(repo / "plans/teacher-reads/bio/skovoroda.json", {
+        "page": "bio/skovoroda",
+        "fingerprint": "a" * 64,
+        "tutor_sha256": "b" * 64,
+        "model": "gemini-4-neon",
+        "date": "2026-12-26",
+        "could_count": 0,
+        "must": [],
+    })
+    before_sha = _edition_digest(repo, "bio/skovoroda", entry_rel)
+    _write_json(repo / "site/page-versions/bio/skovoroda/index.json", {
+        "schema": "page-versions.v1",
+        "page": "bio/skovoroda",
+        "selected": {
+            "version": "1.0",
+            "date": "2026-12-26",
+            "change": "First release.",
+            "sha256": before_sha,
+            "proof": {"head": "a" * 40, "sha256": "b" * 64, "inputs_sha256": "c" * 64},
+        },
+        "kept": [],
+    })
+    first_sha = _git_commit_all(repo, "Release skovoroda (#100)")
+    page_history.add(
+        ctx.roots.batch_state_dir,
+        "life/skovoroda",
+        {
+            "verdicts": [{
+                "pr": 100,
+                "reviewed_sha": first_sha,
+                "task_id": "rev-1",
+                "review_round": 1,
+                "repo": "public",
+                "verdict": "APPROVED",
+                "reviewer_model": "claude-opus-5-6",
+                "review_profile": "ukrainian",
+                "recorded_at": "2026-12-26T12:00:00Z",
+            }],
+        },
+    )
+
+    monkeypatch.setenv("GIT_AUTHOR_DATE", _LATER)
+    monkeypatch.setenv("GIT_COMMITTER_DATE", _LATER)
+    _write_json(repo / entry_rel, {
+        "published": True,
+        "title": "Григорій Сковорода",
+        "sources": [{"body": [f'<a href="{new_url}">Коврай</a> · <a href="#a1">абзац 1</a>']}],
+    })
+    after_sha = _edition_digest(repo, "bio/skovoroda", entry_rel)
+    _write_json(repo / "site/page-versions/bio/skovoroda/index.json", {
+        "schema": "page-versions.v1",
+        "page": "bio/skovoroda",
+        "selected": {
+            "version": "1.0",
+            "date": "2026-12-28",
+            "change": "Replaced hijacked link.",
+            "sha256": after_sha,
+            "proof": {"head": "a" * 40, "sha256": "b" * 64, "inputs_sha256": "c" * 64},
+        },
+        "kept": [],
+    })
+    _write_json(repo / "plans/link-repairs/bio/skovoroda.json", {
+        "schema": "link-repairs.v1",
+        "page": "bio/skovoroda",
+        "repairs": [{
+            "date": "2026-12-28",
+            "before_sha256": before_sha,
+            "after_sha256": after_sha,
+            "links": [{"old": old_url, "new": new_url, "reason": "Hijacked by gambling spam."}],
+        }],
+    })
+    second_sha = _git_commit_all(repo, "Repair Kovrai link (#101)")
+    page_history.add(
+        ctx.roots.batch_state_dir,
+        "bio/skovoroda",
+        {},
+        publication=page_history.publication_result(
+            second_sha, [("teacher_read", "proved"), ("final_read", "proved"), ("link_repair", "proved")]
+        ),
+    )
+
+    snapshot = page_life.collect_page_life_snapshot(ctx, repo_root=repo)
+    page = snapshot["pages"]["life/skovoroda"]
+    assert page["versions"]["selected"]["version"] == "1.0"
+    assert {s["id"]: s["status"] for s in page["steps"]} == {"teacher_read": "done", "final_read": "done"}
+    assert page["history"]["link_repairs"] == [{
+        "date": "2026-12-28",
+        "before_sha256": before_sha,
+        "after_sha256": after_sha,
+        "links": [{"old": old_url, "new": new_url, "reason": "Hijacked by gambling spam."}],
+    }]
+    detail = page_life.project_detail_response(page_life.packed_snapshot(snapshot), kind="life", slug="skovoroda")
+    assert detail is not None
+    assert detail["page"]["history"]["link_repairs"] == page["history"]["link_repairs"]
+
+
+@pytest.mark.parametrize("tamper", ["letter", "link_text", "inside_link", "picture", "bad_receipt"])
+def test_non_link_edit_with_link_repair_receipt_still_marks_steps_outdated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper: str,
+) -> None:
+    """Fail closed: any non-link edit or damaged receipt still marks earlier proofs outdated in page_life."""
+    ctx = fixture_context(tmp_path)
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    wf["kind"] = "life"
+    wf["url_template"] = "/bio/{slug}/"
+    wf["steps"] = [{
+        "id": "teacher_read",
+        "title": "Teacher reading",
+        "required_for_publish": True,
+        "needs": [],
+        "proof": {
+            "kind": "teacher_read",
+            "path": "plans/teacher-reads/bio/{slug}.json",
+            "require_exact_fingerprint": True,
+        },
+    }]
+    _write_json(repo / "plans/workflow/life.json", wf)
+    old_url = "https://pmu.in.ua/old-page"
+    new_url = "https://web.archive.org/web/20240501120000/https://pmu.in.ua/old-page"
+    entry_rel = "site/src/data/bio/entries/skovoroda/entry.json"
+    pic_rel = "site/src/data/bio/entries/skovoroda/monument.webp"
+    (repo / pic_rel).parent.mkdir(parents=True, exist_ok=True)
+    (repo / pic_rel).write_bytes(b"WEBP-1")
+    _write_json(repo / entry_rel, {
+        "published": True,
+        "title": "Григорій Сковорода",
+        "sources": [{"body": [f'<a href="{old_url}">Коврай</a> · <a href="#a1">абзац 1</a>']}],
+    })
+    _write_json(repo / "plans/teacher-reads/bio/skovoroda.json", {
+        "page": "bio/skovoroda",
+        "fingerprint": "a" * 64,
+        "tutor_sha256": "b" * 64,
+        "model": "gemini-4-neon",
+        "date": "2026-12-26",
+        "could_count": 0,
+        "must": [],
+    })
+    before_sha = page_life.page_state.fingerprint(
+        "bio/skovoroda", [entry_rel, pic_rel], lambda rel: (repo / rel).read_bytes()
+    )
+    _git_commit_all(repo, "Original")
+
+    monkeypatch.setenv("GIT_AUTHOR_DATE", _LATER)
+    monkeypatch.setenv("GIT_COMMITTER_DATE", _LATER)
+    link_text = "Коврай!" if tamper == "link_text" else "Коврай"
+    inside = "#a2" if tamper == "inside_link" else "#a1"
+    title = "Григорій Сковорода!" if tamper == "letter" else "Григорій Сковорода"
+    if tamper == "picture":
+        (repo / pic_rel).write_bytes(b"WEBP-2")
+    _write_json(repo / entry_rel, {
+        "published": True,
+        "title": title,
+        "sources": [{"body": [f'<a href="{new_url}">{link_text}</a> · <a href="{inside}">абзац 1</a>']}],
+    })
+    after_sha = page_life.page_state.fingerprint(
+        "bio/skovoroda", [entry_rel, pic_rel], lambda rel: (repo / rel).read_bytes()
+    )
+    receipt_path = repo / "plans/link-repairs/bio/skovoroda.json"
+    if tamper == "bad_receipt":
+        receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        receipt_path.write_text("{damaged")
+    else:
+        _write_json(receipt_path, {
+            "schema": "link-repairs.v1",
+            "page": "bio/skovoroda",
+            "repairs": [{
+                "date": "2026-12-28",
+                "before_sha256": before_sha,
+                "after_sha256": after_sha,
+                "links": [{"old": old_url, "new": new_url, "reason": "Hijacked."}],
+            }],
+        })
+    _git_commit_all(repo, "Tampered edit")
+    snapshot = page_life.collect_page_life_snapshot(ctx, repo_root=repo)
+    assert snapshot["pages"]["life/skovoroda"]["steps"][0]["reason"] == "outdated", tamper

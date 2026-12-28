@@ -5,21 +5,28 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.client
+import ipaddress
 import json
 import os
 import re
+import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from contextvars import copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from html.parser import HTMLParser
 from itertools import groupby
 from pathlib import Path
 from typing import Any, NamedTuple
+from urllib.parse import unquote, urljoin, urlsplit
 
 import yaml
 
@@ -27,7 +34,9 @@ from lu_machinery.api import page_history, page_life
 from lu_machinery.api.page_life import _sha256_bytes as digest
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.git_context import sanitized_git_env
-from lu_machinery.common.repo_root import product_root
+from lu_machinery.common.repo_root import product_root, project_interpreter
+from lu_machinery.guardrails.worktree_containment import resolve_main_root_without_git
+from lu_machinery.intake import http_safe
 from lu_machinery.ops import page_state
 from lu_machinery.orchestration import integration_sweep
 from lu_machinery.orchestration import task_record_store as store
@@ -43,6 +52,54 @@ UNKNOWN = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, Lookup
 RECORD = "plans/teacher-reads/{kind}/{slug}.json"
 BEFORE_CHECK = "plans/teacher-reads/before-check.json"
 SOURCES = "site/src/data/source-checks/{kind}/{slug}.json"
+LINK_REPAIRS = "plans/link-repairs/{kind}/{slug}.json"
+LINK_REPAIRS_SCHEMA = "link-repairs.v1"
+_MAX_LINK_URL_CHARS = 2048  # not-a-parameter: structural URL length guard
+_MAX_LINK_REASON_CHARS = 300  # not-a-parameter: structural receipt reason length guard
+_LINK_PROBE_TIMEOUT_S = 10.0  # not-a-parameter: bounded network probe timeout for replacement links
+_LINK_PROBE_MAX_REDIRECTS = 5  # not-a-parameter: bounded redirect hop cap for replacement link probes
+_LINK_PROBE_MAX_BYTES = 1024  # not-a-parameter: bounded preview read when falling back from HEAD to GET
+_LINK_BUILD_TIMEOUT_S = 180.0  # not-a-parameter: bounded single-page Astro build timeout for link comparison
+_VOID_HTML_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+})
+_REDIRECT_META_RE = re.compile(r'http-equiv\s*=\s*["\']?refresh', re.IGNORECASE)
+_ARCHIVE_WAYBACK_RE = re.compile(r"^/web/[0-9]{4,14}(?:[a-z]{2}_)?/https?://\S+$")
+_ARCHIVE_ITEM_RE = re.compile(r"^/(?:details|download|stream)/[^/]+(?:/.*)?$")
+_ARCHIVE_TODAY_HOSTS = frozenset({
+    "archive.today", "archive.ph", "archive.is", "archive.md", "archive.vn", "archive.li", "archive.fo",
+})
+_ARCHIVE_TODAY_PATH_RE = re.compile(r"^/(?:[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9]{6}/https?://\S+|[A-Za-z0-9]{4,16}/?)$")
+_ARCHIVE_TODAY_NON_SNAPSHOT = frozenset({"submit", "newest", "oldest", "faq", "about"})
+_PERMA_PATH_RE = re.compile(r"^/[A-Z0-9]{4}-[A-Z0-9]{4}(?:/.*)?$")
+_TEACHER_EXTRACT_CODE = (
+    "import json, sys; from pathlib import Path; "
+    "from lu_machinery.ops.product_entry import load_configured_module; "
+    "t = load_configured_module('scripts.review.teacher_read', product_root=Path.cwd()); "
+    "page = sys.argv[1]; "
+    "out = [list(t._extract_html_main(t.built_html_path(page, Path(d)), Path(d), "
+    "normalize_a1_index=(page == 'a1/index'), force_dom=True)) for d in sys.argv[2:4]]; "
+    "print(json.dumps(out, ensure_ascii=False))"
+)
+_SINGLE_PAGE_ASTRO_CONFIG = (
+    "import { fileURLToPath } from 'node:url';\n"
+    "import { realpathSync } from 'node:fs';\n"
+    "import { defineConfig } from 'astro/config';\n"
+    "import mdx from '@astrojs/mdx';\n"
+    "import react from '@astrojs/react';\n"
+    "import { siteMarkdown } from './plugins/mdx-compile-cache.mjs';\n"
+    "const root = fileURLToPath(new URL('.', import.meta.url));\n"
+    "const nm = realpathSync(fileURLToPath(new URL('./node_modules', import.meta.url)));\n"
+    "export default defineConfig({\n"
+    "  site: 'https://learn-ukrainian.github.io',\n"
+    "  trailingSlash: 'always',\n"
+    "  markdown: { processor: siteMarkdown() },\n"
+    "  vite: { server: { fs: { allow: [root, nm] } }, resolve: { alias: { '@site': root, "
+    "'@astrojs/starlight/components': fileURLToPath(new URL('./src/starlight-compat/index.ts', import.meta.url)) }, "
+    "dedupe: ['react', 'react-dom'] } },\n"
+    "  integrations: [mdx(), react()],\n"
+    "});\n"
+)
 NEW_WORKFLOWS = frozenset({"a1", "bio", "hist"})
 # Lives and lessons with a "published" switch. The lesson site builds nothing from one that says false.
 SWITCH = {"bio": "site/src/data/bio/entries/{}/entry.json", "hist": "site/src/data/history/lessons/{}/lesson.json"}
@@ -960,6 +1017,676 @@ def doc_source(page, read):
     return found[0] if len(found) == 1 else (None, None)
 
 
+def _site_hosts():
+    hosts = {
+        "learn-ukrainian.github.io",
+        "www.learn-ukrainian.github.io",
+        "localhost",  # not-a-parameter: loopback hostname treated as internal
+        "localhost.localdomain",  # not-a-parameter: loopback hostname treated as internal
+    }
+    if "/" in SITE:
+        site_host = SITE.split("/", 1)[1].strip().lower().rstrip(".")
+        if "." in site_host:
+            hosts.update({site_host, f"www.{site_host}"})
+    return frozenset(hosts)
+
+
+def is_outside_url(url: object) -> bool:
+    """True only for a plain external http(s) URL outside our own site and private hostnames."""
+    if not isinstance(url, str) or not url or url != url.strip() or len(url) > _MAX_LINK_URL_CHARS:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or parsed.username is not None or parsed.password is not None:
+        return False
+    default_port = 443 if scheme == "https" else 80  # not-a-parameter: RFC 9110 standard HTTP/HTTPS ports
+    if port is not None and port != default_port:
+        return False
+    if not parsed.hostname:
+        return False
+    host = parsed.hostname.lower().rstrip(".")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return False
+    if "." not in host or host.endswith((".local", ".localhost", ".internal")):
+        return False
+    own = _site_hosts()
+    return not any(host == h or host.endswith(f".{h}") for h in own)
+
+
+def is_archive_copy(url: object) -> bool:
+    """True only for a dated snapshot or item permalink on a recognized public web archive."""
+    if not isinstance(url, str) or not is_outside_url(url):
+        return False
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower().rstrip(".")
+    path = parsed.path or ""
+    if host == "web.archive.org":
+        return bool(_ARCHIVE_WAYBACK_RE.fullmatch(path))
+    if host == "archive.org":
+        return bool(_ARCHIVE_ITEM_RE.fullmatch(path))
+    if host in _ARCHIVE_TODAY_HOSTS:
+        slug = path.strip("/").lower()
+        return bool(_ARCHIVE_TODAY_PATH_RE.fullmatch(path)) and slug not in _ARCHIVE_TODAY_NON_SNAPSHOT
+    if host == "perma.cc":
+        return bool(_PERMA_PATH_RE.fullmatch(path))
+    return False
+
+
+def _connect_pinned_http(host: str, port: int, resolved_ip: str, *, timeout: float) -> http.client.HTTPConnection:
+    class _PinnedHTTPConnection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            self.sock = socket.create_connection((resolved_ip, self.port), self.timeout)
+
+    return _PinnedHTTPConnection(host, port, timeout=timeout)
+
+
+def _check_link_answers(url: str, *, timeout: float = _LINK_PROBE_TIMEOUT_S) -> tuple[bool, str]:
+    """Probe an external replacement URL with SSRF-safe public-IP pinning. Raises OSError when unknown."""
+    current = url
+    headers = {"User-Agent": "lu-machinery-page-proof/1", "Accept": "*/*"}
+    for _ in range(_LINK_PROBE_MAX_REDIRECTS + 1):
+        if not is_outside_url(current):
+            raise page_state.Invalid("new link is not a valid outside address")
+        parsed = urlsplit(current)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port or (443 if scheme == "https" else 80)  # not-a-parameter: RFC 9110 standard HTTP/HTTPS ports
+        target = f"{parsed.path or '/'}?{parsed.query}" if parsed.query else (parsed.path or "/")
+        try:
+            resolved_ips = http_safe._default_dns_resolver(host, port)
+        except http_safe.UnsafeFetchError as exc:
+            raise OSError(f"cannot resolve link host ({exc.reason})") from None
+        if not resolved_ips or any(not http_safe._is_public_ip(ip) for ip in resolved_ips):
+            raise page_state.Invalid("new link resolves to non-public address")
+        ip = resolved_ips[0]
+        for method, extra in (("HEAD", {}), ("GET", {"Range": "bytes=0-0"})):
+            conn = (
+                http_safe._connect_pinned_https(host, port, ip, timeout=timeout)
+                if scheme == "https"
+                else _connect_pinned_http(host, port, ip, timeout=timeout)
+            )
+            try:
+                conn.request(method, target, headers={**headers, **extra})
+                resp = conn.getresponse()
+                status = resp.status
+                location = resp.getheader("Location")
+                resp.read(_LINK_PROBE_MAX_BYTES)
+            except (TimeoutError, http.client.HTTPException, OSError) as exc:
+                raise OSError(f"link probe failed ({type(exc).__name__})") from None
+            finally:
+                conn.close()
+            if status in (301, 302, 303, 307, 308):
+                if not location:
+                    return False, f"HTTP {status} without Location"
+                current = urljoin(current, location.strip())
+                break
+            if 200 <= status < 300:
+                return True, f"HTTP {status}"
+            if method == "HEAD" and status in (403, 405, 501):
+                continue
+            return False, f"HTTP {status}"
+    return False, "too many redirects"
+
+
+def parse_link_repairs(page: str, raw: bytes | None) -> list[dict[str, Any]] | None:
+    """Validate plans/link-repairs/<kind>/<slug>.json strictly; returns None when absent."""
+    if raw is None:
+        return None
+    data = page_state.decode(raw, max_depth=page_life._MAX_JSON_DEPTH)
+    if not isinstance(data, dict) or set(data) != {"schema", "page", "repairs"}:
+        raise page_state.Invalid("invalid link repair receipt fields")
+    if data["schema"] != LINK_REPAIRS_SCHEMA or data["page"] != page:
+        raise page_state.Invalid("wrong link repair schema or page")
+    repairs = data["repairs"]
+    if not isinstance(repairs, list) or not repairs:
+        raise page_state.Invalid("empty link repair receipt")
+    prev_day = None
+    prev_after = None
+    for row in repairs:
+        if not isinstance(row, dict) or set(row) != {"date", "before_sha256", "after_sha256", "links"}:
+            raise page_state.Invalid("invalid link repair entry fields")
+        entry_day = page_state.day(row["date"])
+        if prev_day is not None and entry_day < prev_day:
+            raise page_state.Invalid("link repair dates out of order")
+        before_sha, after_sha = row["before_sha256"], row["after_sha256"]
+        if (
+            not isinstance(before_sha, str)
+            or not isinstance(after_sha, str)
+            or not page_state.DIGEST.fullmatch(before_sha)
+            or not page_state.DIGEST.fullmatch(after_sha)
+            or before_sha == after_sha
+        ):
+            raise page_state.Invalid("invalid link repair digest")
+        if prev_after is not None and before_sha != prev_after:
+            raise page_state.Invalid("broken link repair chain")
+        links = row["links"]
+        if not isinstance(links, list) or not links:
+            raise page_state.Invalid("empty link repair list")
+        seen_pairs: set[tuple[str, str]] = set()
+        for item in links:
+            if not isinstance(item, dict) or set(item) != {"old", "new", "reason"}:
+                raise page_state.Invalid("invalid link repair item")
+            old_url, new_url, reason = item["old"], item["new"], item["reason"]
+            if not is_outside_url(old_url) or not is_outside_url(new_url) or old_url == new_url:
+                raise page_state.Invalid("invalid outside link in receipt")
+            if (
+                not isinstance(reason, str)
+                or not reason.strip()
+                or len(reason.strip()) > _MAX_LINK_REASON_CHARS
+                or not reason.isprintable()
+                or page_life._has_control_or_bidi(reason)
+                or "<" in reason
+                or ">" in reason
+            ):
+                raise page_state.Invalid("invalid link repair reason")
+            pair = (old_url, new_url)
+            if pair in seen_pairs:
+                raise page_state.Invalid("duplicate link repair item")
+            seen_pairs.add(pair)
+        prev_day = entry_day
+        prev_after = after_sha
+    return repairs
+
+
+def _composed_link_changes(entries: list[dict[str, Any]]) -> set[tuple[str, str]]:
+    """Compose one or more chained link-repair entries into net (old, new) pairs."""
+    if len(entries) == 1:
+        return {(item["old"], item["new"]) for item in entries[0]["links"]}
+    pairs: set[tuple[str, str]] = set()
+    for entry in entries:
+        step_links = [(item["old"], item["new"]) for item in entry["links"]]
+        used_step: set[tuple[str, str]] = set()
+        next_pairs: set[tuple[str, str]] = set()
+        for orig, cur in pairs:
+            advanced = [new for old, new in step_links if old == cur]
+            if advanced:
+                for new in advanced:
+                    used_step.add((cur, new))
+                    if orig != new:
+                        next_pairs.add((orig, new))
+            else:
+                next_pairs.add((orig, cur))
+        for old, new in step_links:
+            if (old, new) not in used_step:
+                next_pairs.add((old, new))
+        pairs = next_pairs
+    return pairs
+
+
+@dataclass
+class _DomNode:
+    tag: str
+    attrs: dict[str, str | None]
+    children: list[_DomNode | str] = field(default_factory=list)
+
+
+class _HtmlTreeBuilder(HTMLParser):
+    """Minimal strict HTML tree builder preserving tags, attributes and exact text nodes."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.root = _DomNode("#document", {})
+        self._stack: list[_DomNode] = [self.root]
+
+    def _make_node(self, tag: str, attrs: list[tuple[str, str | None]]) -> _DomNode:
+        attr_map: dict[str, str | None] = {}
+        for key, value in attrs:
+            low = key.lower()
+            if low in attr_map and attr_map[low] != value:
+                raise page_state.Invalid(f"ambiguous duplicate attribute {low!r} on <{tag}>")
+            attr_map[low] = value
+        return _DomNode(tag.lower(), attr_map)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        node = self._make_node(tag, attrs)
+        self._stack[-1].children.append(node)
+        if node.tag not in _VOID_HTML_TAGS:
+            self._stack.append(node)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._stack[-1].children.append(self._make_node(tag, attrs))
+
+    def handle_endtag(self, tag: str) -> None:
+        low = tag.lower()
+        for idx in range(len(self._stack) - 1, 0, -1):
+            if self._stack[idx].tag == low:
+                del self._stack[idx:]
+                return
+
+    def handle_data(self, data: str) -> None:
+        if not data:
+            return
+        parent = self._stack[-1]
+        if parent.children and isinstance(parent.children[-1], str):
+            parent.children[-1] += data
+        else:
+            parent.children.append(data)
+
+
+def _parse_built_html(raw_html: str) -> _DomNode:
+    if _REDIRECT_META_RE.search(raw_html[:1024]):
+        raise page_state.Invalid("built page is a redirect stub")
+    parser = _HtmlTreeBuilder()
+    parser.feed(raw_html)
+    parser.close()
+    return parser.root
+
+
+def _find_tags(node: _DomNode, name: str) -> list[_DomNode]:
+    found: list[_DomNode] = []
+    for child in node.children:
+        if isinstance(child, _DomNode):
+            if child.tag == name:
+                found.append(child)
+            found.extend(_find_tags(child, name))
+    return found
+
+
+def _head_metadata(doc: _DomNode) -> tuple[list[str], list[str]]:
+    titles = ["".join(c for c in node.children if isinstance(c, str)) for node in _find_tags(doc, "title")]
+    descs = [
+        str(node.attrs.get("content") or "")
+        for node in _find_tags(doc, "meta")
+        if (node.attrs.get("name") or "").lower() == "description"
+    ]
+    return titles, descs
+
+
+def _diff_dom(node_a: _DomNode | str, node_b: _DomNode | str, changed_links: list[tuple[str, str]]) -> None:
+    if isinstance(node_a, str) or isinstance(node_b, str):
+        if node_a != node_b:
+            raise page_state.Invalid("built page text or structure differs")
+        return
+    if node_a.tag != node_b.tag:
+        raise page_state.Invalid("built page structure differs")
+    if node_a.tag == "a":
+        other_a = {k: v for k, v in node_a.attrs.items() if k != "href"}
+        other_b = {k: v for k, v in node_b.attrs.items() if k != "href"}
+        if other_a != other_b:
+            raise page_state.Invalid("link attributes differ")
+        old_href, new_href = node_a.attrs.get("href"), node_b.attrs.get("href")
+        if old_href != new_href:
+            if not (is_outside_url(old_href) and is_outside_url(new_href)):
+                raise page_state.Invalid("inside link or invalid address differs")
+            assert isinstance(old_href, str) and isinstance(new_href, str)
+            changed_links.append((old_href, new_href))
+    elif node_a.attrs != node_b.attrs:
+        raise page_state.Invalid(f"built page differs on <{node_a.tag}>")
+    if len(node_a.children) != len(node_b.children):
+        raise page_state.Invalid("built page structure differs")
+    for child_a, child_b in zip(node_a.children, node_b.children, strict=True):
+        _diff_dom(child_a, child_b, changed_links)
+
+
+def _srcset_urls(srcset: str) -> list[str]:
+    urls: list[str] = []
+    for candidate in srcset.split(","):
+        parts = candidate.strip().split()
+        if parts:
+            urls.append(parts[0])
+    return urls
+
+
+def _local_asset_hashes(main_node: _DomNode, html_path: Path, dist: Path) -> dict[str, str]:
+    """Hash every local picture, audio, video or embedded asset referenced inside <main>."""
+    refs: list[str] = []
+
+    def walk(node: _DomNode) -> None:
+        tag, attrs = node.tag, node.attrs
+        if tag in {"img", "source", "audio", "video", "embed"} and attrs.get("src"):
+            refs.append(str(attrs["src"]))
+        if tag in {"img", "source"} and attrs.get("srcset"):
+            refs.extend(_srcset_urls(str(attrs["srcset"])))
+        if tag == "video" and attrs.get("poster"):
+            refs.append(str(attrs["poster"]))
+        if tag == "button" and attrs.get("data-say"):
+            refs.append(str(attrs["data-say"]))
+        if tag == "object" and attrs.get("data"):
+            refs.append(str(attrs["data"]))
+        if tag in {"image", "use"}:
+            for key in ("href", "xlink:href"):
+                if attrs.get(key):
+                    refs.append(str(attrs[key]))
+        for child in node.children:
+            if isinstance(child, _DomNode):
+                walk(child)
+
+    walk(main_node)
+    resolved_dist = dist.resolve()
+    hashes: dict[str, str] = {}
+    for raw_ref in refs:
+        ref = raw_ref.strip()
+        if not ref or ref.startswith(("#", "data:")):
+            continue
+        parsed = urlsplit(ref)
+        if parsed.scheme or parsed.netloc:
+            continue
+        rel_part = unquote(parsed.path)
+        if not rel_part:
+            continue
+        candidate = (resolved_dist / rel_part.lstrip("/")) if rel_part.startswith("/") else (html_path.parent / rel_part)
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(resolved_dist):
+            raise page_state.Invalid("built asset escapes dist")
+        key = resolved.relative_to(resolved_dist).as_posix()
+        if key not in hashes:
+            try:
+                hashes[key] = digest(store.read_regular_bytes(resolved))
+            except (OSError, ValueError) as exc:
+                raise page_state.Invalid(f"missing or unreadable built asset: {key}") from exc
+    return hashes
+
+
+def _built_html_path(page: str, dist: Path) -> Path:
+    resolved_dist = dist.resolve()
+    if page.endswith("/index"):
+        candidate = resolved_dist / f"{page}.html"
+    else:
+        candidate = resolved_dist / page / "index.html"
+        if not candidate.is_file():
+            direct = resolved_dist / f"{page}.html"
+            if direct.is_file():
+                candidate = direct
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(resolved_dist) or not resolved.is_file():
+        raise page_state.Invalid(f"missing built page for {page}")
+    return resolved
+
+
+def _extract_built_pages(
+    page: str, public_dist: Path, new_dist: Path,
+) -> tuple[tuple[list[str], list[list[str]]], tuple[list[str], list[list[str]]]]:
+    """Run scripts/review/teacher_read.py's existing HTML text/media extraction on both built pages."""
+    root = resolve_main_root_without_git(product_root())
+    result = github_client.run(
+        [str(project_interpreter(root, env={})), "-I", "-B", "-c", _TEACHER_EXTRACT_CODE,
+         page, str(public_dist), str(new_dist)],
+        cwd=root, text=True, capture_output=True, timeout=page_life._GIT_TIMEOUT_S, check=False,
+    )
+    if result.returncode:
+        raise OSError("teacher_read extraction failed")
+    parsed = json_depth.loads(result.stdout, max_depth=page_life._MAX_JSON_DEPTH)
+    if (
+        not isinstance(parsed, list)
+        or len(parsed) != 2
+        or any(not isinstance(item, list) or len(item) != 2 for item in parsed)
+    ):
+        raise ValueError("invalid teacher_read extraction output")
+    return (parsed[0][0], parsed[0][1]), (parsed[1][0], parsed[1][1])
+
+
+def compare_built_pages(page: str, public_dist: Path, new_dist: Path) -> list[tuple[str, str]]:
+    """Prove two built pages differ only in outside <a href> targets using teacher_read and exact DOM comparison."""
+    pub_html_path = _built_html_path(page, public_dist)
+    new_html_path = _built_html_path(page, new_dist)
+    pub_raw = store.read_regular_bytes(pub_html_path).decode("utf-8")
+    new_raw = store.read_regular_bytes(new_html_path).decode("utf-8")
+
+    pub_doc = _parse_built_html(pub_raw)
+    new_doc = _parse_built_html(new_raw)
+    if _head_metadata(pub_doc) != _head_metadata(new_doc):
+        raise page_state.Invalid("page title or description differs")
+    pub_mains = _find_tags(pub_doc, "main")
+    new_mains = _find_tags(new_doc, "main")
+    if len(pub_mains) != 1 or len(new_mains) != 1:
+        raise page_state.Invalid("built page lacks a single <main> element")
+
+    (pub_lines, pub_recs), (new_lines, new_recs) = _extract_built_pages(page, public_dist, new_dist)
+    if pub_lines != new_lines:
+        raise page_state.Invalid("visible words, labels or pictures differ")
+    if pub_recs != new_recs:
+        raise page_state.Invalid("page recordings differ")
+
+    changed_links: list[tuple[str, str]] = []
+    _diff_dom(pub_mains[0], new_mains[0], changed_links)
+    if not changed_links:
+        raise page_state.Invalid("no outside link changed on the built page")
+
+    if _local_asset_hashes(pub_mains[0], pub_html_path, public_dist) != _local_asset_hashes(
+        new_mains[0], new_html_path, new_dist
+    ):
+        raise page_state.Invalid("built picture or sound file changed")
+    return changed_links
+
+
+def _page_inputs_list(page: str, read: Reader, get, head: str | None) -> list[str]:
+    if page_state.VERSIONED.fullmatch(page):
+        if head:
+            inputs = list(commit_inputs(page, head, get))
+            fetch_ahead(read, inputs)
+            return inputs
+        return list(page_state.local_inputs(product_root(), page, timeout=page_life._GIT_TIMEOUT_S))
+    if page == "a1/index":
+        return ["site/src/pages/a1/index.astro"]
+    suffix, _ = doc_source(page, read)
+    if not suffix:
+        raise page_state.Invalid("missing page source")
+    return [f"site/src/content/docs/{page}{suffix}"]
+
+
+def _page_inputs_digest(page: str, read: Reader, get, head: str | None) -> str:
+    return page_state.fingerprint(page, _page_inputs_list(page, read, get, head), read.raw)
+
+
+def _prune_single_page_site(site: Path, page: str) -> None:
+    kind, slug = page.split("/")
+    pages_dir = site / "src/pages"
+    if kind == "bio":
+        keep_pages = {"bio/[person].astro", "bio/[person]"}
+        entries = site / "src/data/bio/entries"
+        for child in list(entries.iterdir()):
+            if child.name != slug:
+                shutil.rmtree(child)
+    elif kind == "hist":
+        keep_pages = {"hist/[lesson].astro", "hist/[lesson]"}
+        lessons = site / "src/data/history/lessons"
+        for child in list(lessons.iterdir()):
+            if child.name != slug:
+                shutil.rmtree(child)
+    elif kind == "a1":
+        keep_pages = {"a1/index.astro"} if slug == "index" else {"a1/lesson-[number].astro"}
+        if slug != "index":
+            lessons = site / "src/data/a1/lessons"
+            for child in list(lessons.iterdir()):
+                if child.name != slug:
+                    shutil.rmtree(child)
+    else:
+        keep_pages = {"[...slug].astro"}
+        docs = site / "src/content/docs"
+        keep_doc = next((docs / f"{page}{ext}" for ext in (".mdx", ".md") if (docs / f"{page}{ext}").is_file()), None)
+        for item in list(docs.rglob("*")):
+            if item.is_file() and item != keep_doc:
+                item.unlink()
+    for item in list(pages_dir.rglob("*")):
+        if item.is_file():
+            rel = item.relative_to(pages_dir).as_posix()
+            if not any(rel == kept or rel.startswith(kept + "/") for kept in keep_pages):
+                item.unlink()
+    if kind in {"bio", "hist"}:
+        (site / "astro.config.mjs").unlink(missing_ok=True)
+        covers = site / "src/pages/covers/[...story].webp.ts"
+        covers.parent.mkdir(parents=True, exist_ok=True)
+        covers.write_text("export { getStaticPaths, GET } from '../../trail-post/entrance/cover';\n", encoding="utf-8")
+    else:
+        (site / "astro.config.mjs").write_text(_SINGLE_PAGE_ASTRO_CONFIG, encoding="utf-8")
+
+
+@contextmanager
+def _build_page_pair(page: str, base: Reader, read: Reader, get, head: str | None):
+    """Build the public and candidate copies of one page using only the trusted public commit's build code."""
+    root = resolve_main_root_without_git(product_root())
+    base_commit = base.commit
+    if not base_commit or not SHA.fullmatch(base_commit):
+        raise ValueError("missing deployed commit for built-page comparison")
+    git_env = sanitized_git_env()
+    has_base = subprocess.run(
+        ["git", "cat-file", "-e", f"{base_commit}^{{commit}}"], cwd=root, env=git_env,
+        timeout=page_life._GIT_TIMEOUT_S, capture_output=True, check=False,
+    )
+    if has_base.returncode != 0:
+        subprocess.run(
+            ["git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", "refs/heads/main"],
+            cwd=root, env=git_env, timeout=_LINK_BUILD_TIMEOUT_S, capture_output=True, check=True,
+        )
+    astro = root / "site/node_modules/.bin/astro"
+    if not astro.is_file():
+        raise FileNotFoundError("astro binary unavailable")
+    with tempfile.TemporaryDirectory(prefix="page-proof-links-") as tmp:
+        work = Path(tmp)
+        tar = work / "base.tar"
+        pub_tree, new_tree, home = work / "public", work / "new", work / "home"
+        pub_tree.mkdir()
+        home.mkdir()
+        subprocess.run(
+            ["git", "archive", f"--output={tar}", base_commit, "--", "site", "plans/a1-course", "packages"],
+            cwd=root, env=git_env, timeout=page_life._GIT_TIMEOUT_S, capture_output=True, check=True,
+        )
+        subprocess.run(["tar", "-xf", str(tar), "-C", str(pub_tree)], cwd=work, env=git_env,
+                       timeout=page_life._GIT_TIMEOUT_S, capture_output=True, check=True)
+        shutil.copytree(pub_tree, new_tree, symlinks=True)
+
+        # Overlay ONLY this page's files (and version index) from the candidate commit onto the trusted base tree.
+        if page_state.VERSIONED.fullmatch(page):
+            for folder in page_state.directories(page):
+                target_dir = new_tree / folder
+                if target_dir.exists():
+                    shutil.rmtree(target_dir)
+        target_inputs = _page_inputs_list(page, read, get, head)
+        overlay_paths = list(target_inputs)
+        if page_state.VERSIONED.fullmatch(page):
+            overlay_paths.append(f"site/page-versions/{page}/index.json")
+        for rel in overlay_paths:
+            raw = read.raw(rel)
+            if raw is None:
+                raise page_state.Invalid(f"missing candidate page file: {rel}")
+            dest = (new_tree / rel).resolve()
+            if not dest.is_relative_to(new_tree.resolve()):
+                raise page_state.Invalid("candidate page path escapes build tree")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(raw)
+
+        build_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(home),
+            "TMPDIR": str(work),
+            "LANG": "C.UTF-8",
+            "ASTRO_TELEMETRY_DISABLED": "1",
+        }
+        for tree in (pub_tree, new_tree):
+            site_dir = tree / "site"
+            _prune_single_page_site(site_dir, page)
+            (site_dir / "node_modules").symlink_to(root / "site/node_modules")
+            res = http_safe.run_checked_command(
+                str(astro), ["build"], cwd=site_dir, env=build_env, timeout=_LINK_BUILD_TIMEOUT_S,
+            )
+            if res.returncode != 0:
+                raise OSError("single-page Astro build failed")
+        yield pub_tree / "site/dist", new_tree / "site/dist"
+
+
+def link_only_repair(page: str, read: Reader, base: Reader, get, head: str | None) -> list[Step]:
+    """Prove a public page changed only in outside link targets, with a valid receipt and unchanged version."""
+    kind, slug = page.split("/")
+    receipt_path = LINK_REPAIRS.format(kind=kind, slug=slug)
+    base_repairs = parse_link_repairs(page, base.raw(receipt_path)) or []
+    new_repairs = parse_link_repairs(page, read.raw(receipt_path))
+    if not new_repairs or len(new_repairs) <= len(base_repairs) or new_repairs[:len(base_repairs)] != base_repairs:
+        raise page_state.Invalid("link repair receipt must append new repair entries")
+    added = new_repairs[len(base_repairs):]
+
+    # Page must already be public on base and stay public on read, with no hidden metadata changes.
+    if kind in SWITCH:
+        story_path = SWITCH[kind].format(slug)
+        base_story, new_story = base(story_path), read(story_path)
+        if not (isinstance(base_story, dict) and base_story.get("published") is True
+                and isinstance(new_story, dict) and new_story.get("published") is True):
+            raise page_state.Invalid("link repair requires an already public page")
+        if base_story.get("whats_new") != new_story.get("whats_new"):
+            raise page_state.Invalid("announcement metadata changed")
+    elif kind == "a1":
+        check_path = "site/src/pages/a1/index.astro" if slug == "index" else f"site/src/data/a1/lessons/{slug}/lesson.ts"
+        if base.raw(check_path) is None or read.raw(check_path) is None:
+            raise page_state.Invalid("link repair requires an already public page")
+    else:
+        base_suffix, base_raw = doc_source(page, base)
+        new_suffix, new_raw = doc_source(page, read)
+        if not base_suffix or base_suffix != new_suffix or base_raw is None or new_raw is None:
+            raise page_state.Invalid("link repair requires an already public page")
+        before_doc, after_doc = base_raw.decode("utf-8"), new_raw.decode("utf-8")
+        if not (mdx_published(before_doc) and mdx_published(after_doc)):
+            raise page_state.Invalid("link repair requires an already public page")
+        base_fm = FRONTMATTER.match(before_doc)
+        new_fm = FRONTMATTER.match(after_doc)
+        if not base_fm or not new_fm or yaml.safe_load(base_fm.group(1)) != yaml.safe_load(new_fm.group(1)):
+            raise page_state.Invalid("page frontmatter changed")
+
+    # No other proof record for this page may change in a link-only repair.
+    untouched = [
+        RECORD.format(kind=kind, slug=slug),
+        f"plans/teacher-reads/owner-reads/{page}.json",
+        SOURCES.format(kind=kind, slug=slug),
+        f"site/src/data/language-checks/{page}.json",
+    ]
+    if kind == "a1" and slug != "index":
+        untouched.append(f"plans/a1-course/lessons/{slug}/receipt.json")
+    for proof_path in untouched:
+        if read.raw(proof_path) != base.raw(proof_path):
+            raise page_state.Invalid("proof record changed alongside link repair")
+
+    base_digest = _page_inputs_digest(page, base, get, base.commit)
+    head_digest = _page_inputs_digest(page, read, get, head)
+    if base_digest == head_digest:
+        raise page_state.Invalid("page inputs did not change")
+    if added[0]["before_sha256"] != base_digest or added[-1]["after_sha256"] != head_digest:
+        raise page_state.Invalid("link repair receipt digest does not match page change")
+
+    version_step: Step | None = None
+    if page_state.VERSIONED.fullmatch(page):
+        base_ed = edition_at(page, base, get, base.commit)
+        new_ed = edition_at(page, read, get, head)
+        base_sel, new_sel = base_ed["selected"], new_ed["selected"]
+        if new_sel["version"].startswith("draft of ") or new_sel["version"] != base_sel["version"]:
+            raise page_state.Invalid("link repair must keep the page version")
+        if new_sel.get("proof") != base_sel.get("proof") or new_ed["kept"] != base_ed["kept"]:
+            raise page_state.Invalid("link repair cannot alter edition proof or kept history")
+        if new_sel["date"] < base_sel["date"] or new_sel["date"] != added[-1]["date"]:
+            raise page_state.Invalid("edition date must match the link repair date")
+        version_step = Step(page, "version", 0, new_sel["version"])
+
+    expected_pairs = _composed_link_changes(added)
+    if not expected_pairs:
+        raise page_state.Invalid("link repair receipt lists no net link changes")
+
+    with _build_page_pair(page, base, read, get, head) as (public_dist, new_dist):
+        observed_pairs = set(compare_built_pages(page, public_dist, new_dist))
+    if observed_pairs != expected_pairs:
+        raise page_state.Invalid("built link changes do not match receipt")
+
+    for new_url in sorted({new for _, new in expected_pairs}):
+        if is_archive_copy(new_url):
+            continue
+        ok, detail = _check_link_answers(new_url)
+        if not ok:
+            raise page_state.Invalid(f"replacement link did not answer ({detail})")
+
+    rows = [Step(page, "link_repair", 0, f"{len(expected_pairs)} outside link(s) repaired on {added[-1]['date']}")]
+    if version_step is not None:
+        rows.append(version_step)
+    return rows
+
+
 def form_only_repair(page, workflow_path, read, base):
     """Prove a pre-check docs page changed only in exercise form since the live deployment."""
     waiting = base(BEFORE_CHECK)
@@ -1151,6 +1878,12 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
         workflow_path = _workflow_path(kind)
         workflow = read(workflow_path)
         base = public if public is not None else public_reader(get)
+        receipt_path = LINK_REPAIRS.format(kind=kind, slug=slug)
+        new_receipt_raw = read.raw(receipt_path)
+        if new_receipt_raw is not None and new_receipt_raw != base.raw(receipt_path):
+            step = "link_repair"
+            yield from link_only_repair(page, read, base, get, target_sha)
+            return
         if read.raw(workflow_path) is None and kind not in NEW_WORKFLOWS and read.raw(RECORD.format(kind=kind, slug=slug)) is None:
             step = "before_check"
             if form_only_repair(page, workflow_path, read, base):
@@ -1299,9 +2032,11 @@ def changed(files, metadata=None):
 
 
 def recorded(files):
-    """Pages whose record of readings changes, also when their text does not. Readers see no record."""
-    found = (re.fullmatch(r"(?:plans/teacher-reads(?:/owner-reads)?|site/src/data/source-checks)/([^/]+/[^/]+)\.json", f["filename"])
-             for f in files)
+    """Pages whose record of readings or link repairs changes, also when their text does not. Readers see no record."""
+    found = (re.fullmatch(
+        r"(?:plans/(?:teacher-reads(?:/owner-reads)?|link-repairs)|site/src/data/source-checks)/([^/]+/[^/]+)\.json",
+        f["filename"],
+    ) for f in files)
     return {match[1] for match in found if match and page_life.parse_page_ref(match[1])}
 
 
@@ -1738,6 +2473,14 @@ def publication(reader, cwd, env) -> tuple[str | None, str | None]:
                 if tracked:
                     page_history.add(batch_state_dir(), page, {}, publication=result)
                 continue
+            if tracked and "link_repair" in result["steps"] and "teacher_read" not in result["steps"]:
+                saved_pub = page_history.read(batch_state_dir(), page).get("publication")
+                if (
+                    isinstance(saved_pub, dict)
+                    and saved_pub.get("verdict") == "proved"
+                    and isinstance(saved_pub.get("steps"), dict)
+                ):
+                    result = page_history.publication_result(head, {**saved_pub["steps"], **result["steps"]}.items())
             if any(row.step == "version" and row.reason.startswith("draft of ") for row in rows):
                 refusals.append(f"{page}  version  unpromoted draft, keep the live edition")
             tasks = []

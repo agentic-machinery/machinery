@@ -1,0 +1,607 @@
+"""Outside-link-only repair gate on built public pages (#15042)."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from lu_machinery.api import page_history
+from lu_machinery.ops import page_proof as proof
+from lu_machinery.ops import page_state
+
+BASE = "1" * 40
+HEAD = "2" * 40
+OLD_LINK = "https://pmu.in.ua/museum_pedagogics/school_museums/%D1%81chysty_chetver/"
+NEW_LIVE = "https://museum.example.org/kovrai"
+NEW_ARCHIVE = (
+    "https://web.archive.org/web/20240501120000/"
+    "https://pmu.in.ua/museum_pedagogics/school_museums/%D1%81chysty_chetver/"
+)
+REASON = "Original domain was hijacked by gambling spam."
+
+
+def _sha(data: bytes | str) -> str:
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _b64(data: bytes | str) -> dict[str, Any]:
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    return {"content": base64.b64encode(raw).decode("ascii"), "encoding": "base64", "size": len(raw)}
+
+
+def _digest(page: str, files: dict[str, bytes]) -> str:
+    hashes = {path: _sha(raw) for path, raw in sorted(files.items(), key=lambda pair: Path(pair[0]))}
+    return _sha(json.dumps([page, hashes], separators=(",", ":")))
+
+
+def _built_html(
+    *,
+    title: str = "Григорій Сковорода",
+    description: str = "Життєпис філософа",
+    href: str = OLD_LINK,
+    link_text: str = "Коврай",
+    prose: str = "У Ковраї Сковорода вчив Василя Томару.",
+    inside_href: str = "#a1",
+    img_src: str = "monument.webp",
+    img_alt: str = "Пам’ятник Сковороді",
+    audio_src: str | None = None,
+    extra_main: str = "",
+    unwrap_link: bool = False,
+    wrap_extra_link: bool = False,
+) -> str:
+    link_html = link_text if unwrap_link else f'<a href="{href}">{link_text}</a>'
+    body_text = f'<a href="https://extra.example.org/x">{prose}</a>' if wrap_extra_link else prose
+    audio_html = f'<audio src="{audio_src}"></audio>' if audio_src else ""
+    return (
+        "<!doctype html><html><head>"
+        f"<title>{title}</title>"
+        f'<meta name="description" content="{description}">'
+        "</head><body>"
+        f'<main><p>{body_text}</p><p>Місця — {link_html}, <a href="{inside_href}">абзац 1</a>.</p>'
+        f'<img src="{img_src}" alt="{img_alt}">{audio_html}{extra_main}</main>'
+        "<footer><small data-page-version>Версія 0.9</small></footer>"
+        "</body></html>"
+    )
+
+
+def _write_dist(
+    dist: Path,
+    page: str,
+    html_text: str,
+    *,
+    img_name: str = "monument.webp",
+    img_bytes: bytes = b"WEBP-ORIG",
+    audio_rel: str | None = None,
+    audio_bytes: bytes = b"MP3-ORIG",
+) -> Path:
+    html_file = dist / (f"{page}.html" if page.endswith("/index") else f"{page}/index.html")
+    html_file.parent.mkdir(parents=True, exist_ok=True)
+    html_file.write_text(html_text, encoding="utf-8")
+    (html_file.parent / img_name).write_bytes(img_bytes)
+    if audio_rel:
+        audio_file = dist / audio_rel.lstrip("/")
+        audio_file.parent.mkdir(parents=True, exist_ok=True)
+        audio_file.write_bytes(audio_bytes)
+    return dist
+
+
+def _simple_extractor(page: str, public_dist: Path, new_dist: Path):
+    """Pure-Python stand-in for teacher_read._extract_html_main when running outside the product checkout."""
+    def extract_one(dist: Path):
+        html_file = proof._built_html_path(page, dist)
+        doc = proof._parse_built_html(html_file.read_text(encoding="utf-8"))
+        mains = proof._find_tags(doc, "main")
+        if len(mains) != 1:
+            raise page_state.Invalid("built page lacks a single <main> element")
+        lines: list[str] = []
+        recs: list[list[str]] = []
+
+        def walk(node):
+            if isinstance(node, str):
+                text = " ".join(node.split())
+                if text:
+                    lines.append(text)
+                return
+            for attr in ("alt", "aria-label", "title", "placeholder"):
+                if node.attrs.get(attr):
+                    lines.append(str(node.attrs[attr]))
+            if node.tag == "img" and node.attrs.get("src"):
+                lines.append(f"img:{node.attrs['src']}")
+            if node.tag == "audio" and node.attrs.get("src"):
+                src = str(node.attrs["src"])
+                recs.append([src, _sha((dist / src.lstrip("/")).read_bytes())])
+            for child in node.children:
+                walk(child)
+
+        walk(mains[0])
+        return lines, sorted(recs)
+
+    return extract_one(public_dist), extract_one(new_dist)
+
+
+def _setup_tree(api: dict[str, Any], commit: str, files: dict[str, bytes]) -> None:
+    """Populate GitHub tree + contents API endpoints for a commit."""
+    by_folder: dict[str, list[dict[str, str]]] = {}
+    for path, raw in files.items():
+        api[f"contents/{path}?ref={commit}"] = _b64(raw)
+        parts = path.split("/")
+        for depth in range(len(parts) - 1):
+            parent = "/".join(parts[:depth])
+            name = parts[depth]
+            full = f"{parent}/{name}" if parent else name
+            sha = _sha(f"{commit}:{full}")[:40]
+            by_folder.setdefault(parent, [])
+            if not any(item["path"] == name for item in by_folder[parent]):
+                by_folder[parent].append({"path": name, "type": "tree", "sha": sha})
+        folder = "/".join(parts[:-1])
+        by_folder.setdefault(folder, []).append({"path": parts[-1], "type": "blob", "mode": "100644"})
+
+    api[f"git/trees/{commit}"] = {"truncated": False, "tree": by_folder.get("", [])}
+    for folder, entries in by_folder.items():
+        if not folder:
+            continue
+        folder_sha = _sha(f"{commit}:{folder}")[:40]
+        api[f"git/trees/{folder_sha}"] = {"truncated": False, "tree": entries}
+        recursive = [
+            {"path": path[len(folder) + 1 :], "type": "blob", "mode": "100644"}
+            for path in sorted(files)
+            if path.startswith(folder + "/")
+        ]
+        api[f"git/trees/{folder_sha}?recursive=1"] = {"truncated": False, "tree": recursive}
+
+
+@pytest.fixture
+def link_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(proof, "batch_state_dir", lambda: tmp_path)
+    monkeypatch.setattr(proof, "product_root", lambda: tmp_path)
+    monkeypatch.setattr(proof, "SITE", "learn-ukrainian/learn-ukrainian.github.io")
+    monkeypatch.setattr(proof, "_extract_built_pages", _simple_extractor)
+    probed: list[str] = []
+    probe_result: dict[str, tuple[bool, str] | Exception] = {}
+
+    def fake_probe(url: str, *, timeout: float = 10.0) -> tuple[bool, str]:
+        probed.append(url)
+        outcome = probe_result.get(url, (True, "HTTP 200"))
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(proof, "_check_link_answers", fake_probe)
+
+    def make_case(
+        *,
+        page: str = "bio/hryhorii-skovoroda",
+        version: str = "0.9",
+        new_version: str | None = None,
+        new_link: str = NEW_ARCHIVE,
+        pub_html: str | None = None,
+        new_html: str | None = None,
+        pub_img: bytes = b"WEBP-ORIG",
+        new_img: bytes = b"WEBP-ORIG",
+        pub_audio: tuple[str, bytes] | None = None,
+        new_audio: tuple[str, bytes] | None = None,
+        published_base: bool = True,
+        published_head: bool = True,
+        whats_new_changed: bool = False,
+        extra_base: dict[str, bytes] | None = None,
+        extra_head: dict[str, bytes] | None = None,
+        receipt_override: dict[str, Any] | bytes | None = None,
+        index_override: dict[str, Any] | None = None,
+        prior_repairs: list[dict[str, Any]] | None = None,
+    ):
+        kind, slug = page.split("/")
+        pub_dist = tmp_path / "dist_pub"
+        new_dist = tmp_path / "dist_new"
+        _write_dist(
+            pub_dist,
+            page,
+            pub_html or _built_html(href=OLD_LINK, audio_src=pub_audio[0] if pub_audio else None),
+            img_bytes=pub_img,
+            audio_rel=pub_audio[0] if pub_audio else None,
+            audio_bytes=pub_audio[1] if pub_audio else b"MP3-ORIG",
+        )
+        _write_dist(
+            new_dist,
+            page,
+            new_html or _built_html(href=new_link, audio_src=new_audio[0] if new_audio else None),
+            img_bytes=new_img,
+            audio_rel=new_audio[0] if new_audio else None,
+            audio_bytes=new_audio[1] if new_audio else b"MP3-ORIG",
+        )
+
+        @contextmanager
+        def fake_build(*_args, **_kwargs):
+            yield pub_dist, new_dist
+
+        monkeypatch.setattr(proof, "_build_page_pair", fake_build)
+
+        if kind in proof.SWITCH:
+            src_path = proof.SWITCH[kind].format(slug)
+            base_story = {
+                "published": published_base,
+                "whats_new": {"published": "2026-12-20T09:54:43Z", "uk": "Сковорода"},
+                "sources": [{"body": [f'<a href="{OLD_LINK}">Коврай</a>']}],
+            }
+            new_story = {
+                "published": published_head,
+                "whats_new": {"published": "2026-12-20T09:54:43Z", "uk": "Інше" if whats_new_changed else "Сковорода"},
+                "sources": [{"body": [f'<a href="{new_link}">Коврай</a>']}],
+            }
+            base_inputs = {src_path: json.dumps(base_story).encode("utf-8")}
+            head_inputs = {src_path: json.dumps(new_story).encode("utf-8")}
+        elif kind == "a1":
+            src_path = f"site/src/data/a1/lessons/{slug}/lesson.ts"
+            base_inputs = {src_path: f'export const lesson = {{ note: "[Коврай]({OLD_LINK})" }};\n'.encode()}
+            head_inputs = {src_path: f'export const lesson = {{ note: "[Коврай]({new_link})" }};\n'.encode()}
+        else:
+            src_path = f"site/src/content/docs/{page}.mdx"
+            fm_base = "published: true\n" if published_base else "draft: true\n"
+            fm_head = "published: true\n" if published_head else "draft: true\n"
+            base_inputs = {src_path: f"---\ntitle: Page\n{fm_base}---\n[Коврай]({OLD_LINK})\n".encode()}
+            head_inputs = {src_path: f"---\ntitle: Page\n{fm_head}---\n[Коврай]({new_link})\n".encode()}
+
+        base_sha = _digest(page, base_inputs)
+        head_sha = _digest(page, head_inputs)
+        base_files = dict(base_inputs)
+        head_files = dict(head_inputs)
+
+        if page_state.VERSIONED.fullmatch(page):
+            proof_block = (
+                {"head": "a" * 40, "sha256": "b" * 64, "inputs_sha256": "c" * 64}
+                if version != "0.9"
+                else None
+            )
+            base_selected: dict[str, Any] = {
+                "version": version,
+                "date": "2026-12-26",
+                "change": "Initial release.",
+                "sha256": base_sha,
+            }
+            new_selected: dict[str, Any] = {
+                "version": new_version if new_version is not None else version,
+                "date": "2026-12-28",
+                "change": "Replaced hijacked external link.",
+                "sha256": head_sha,
+            }
+            if proof_block:
+                base_selected["proof"] = proof_block
+                if not new_selected["version"].startswith(("0.9", "draft of ")):
+                    new_selected["proof"] = proof_block
+            idx_path = f"site/page-versions/{page}/index.json"
+            base_files[idx_path] = json.dumps(
+                {"schema": "page-versions.v1", "page": page, "selected": base_selected, "kept": []}
+            ).encode()
+            head_idx = index_override or {
+                "schema": "page-versions.v1",
+                "page": page,
+                "selected": new_selected,
+                "kept": [],
+            }
+            head_files[idx_path] = json.dumps(head_idx).encode()
+
+        receipt_path = proof.LINK_REPAIRS.format(kind=kind, slug=slug)
+        if prior_repairs is not None:
+            base_files[receipt_path] = json.dumps(
+                {"schema": "link-repairs.v1", "page": page, "repairs": prior_repairs}
+            ).encode()
+        if isinstance(receipt_override, bytes):
+            head_files[receipt_path] = receipt_override
+        else:
+            repairs = [
+                *(prior_repairs or []),
+                {
+                    "date": "2026-12-28",
+                    "before_sha256": base_sha,
+                    "after_sha256": head_sha,
+                    "links": [{"old": OLD_LINK, "new": new_link, "reason": REASON}],
+                },
+            ]
+            receipt_obj = receipt_override if receipt_override is not None else {
+                "schema": "link-repairs.v1",
+                "page": page,
+                "repairs": repairs,
+            }
+            head_files[receipt_path] = json.dumps(receipt_obj).encode()
+
+        if extra_base:
+            base_files.update(extra_base)
+        if extra_head:
+            head_files.update(extra_head)
+
+        api: dict[str, Any] = {
+            "commits/main": {"sha": HEAD},
+            "deployments?environment=github-pages&per_page=100": [{"id": 1, "sha": BASE}],
+            "deployments/1/statuses?per_page=100": [{"state": "success"}],
+        }
+        _setup_tree(api, BASE, base_files)
+        _setup_tree(api, HEAD, head_files)
+        changed = [
+            {"filename": path, "status": "modified" if path in base_files else "added"}
+            for path in sorted(head_files)
+            if base_files.get(path) != head_files[path]
+        ]
+        api[f"compare/{BASE}...{HEAD}?per_page=1"] = {"status": "ahead", "files": changed}
+        api["pulls/50"] = {"number": 50, "head": {"sha": HEAD}, "changed_files": len(changed)}
+        api["pulls/50/files?per_page=100&page=1"] = changed
+        monkeypatch.setattr(proof, "github", lambda *_: api.get)
+        return api, base_sha, head_sha
+
+    return make_case, probed, probe_result, tmp_path
+
+
+@pytest.mark.parametrize(
+    ("page", "version", "new_link", "expect_probe"),
+    [
+        ("bio/hryhorii-skovoroda", "0.9", NEW_ARCHIVE, False),
+        ("bio/hryhorii-skovoroda", "0.9", NEW_LIVE, True),
+        ("bio/ivan-franko", "1.0", NEW_ARCHIVE, False),
+        ("a1/lesson-01", "1.1", NEW_LIVE, True),
+        ("b1/adjectives-comparative", "0.9", NEW_ARCHIVE, False),
+    ],
+)
+def test_outside_link_only_repair_passes_without_teacher_reading_and_keeps_version(
+    link_env, capsys, page, version, new_link, expect_probe,
+):
+    """AC-01, AC-02, AC-03: pre-check, versioned 1.0+, and docs pages pass without a new teacher reading."""
+    make_case, probed, _, root = link_env
+    if version != "0.9" and page.split("/")[0] in proof.NEW_WORKFLOWS:
+        page_history.add(
+            root,
+            page,
+            {},
+            publication=page_history.publication_result(
+                BASE, [("teacher_read", "proved"), ("final_read", "proved"), ("version", "proved")]
+            ),
+        )
+    make_case(page=page, version=version, new_link=new_link)
+    assert proof.main(["--pr", "50"]) == 0
+    out = capsys.readouterr().out
+    assert f"{page}  link_repair  proved" in out
+    if page_state.VERSIONED.fullmatch(page):
+        assert f"{page}  version  proved  {version}" in out
+    assert bool(probed) is expect_probe
+
+    head, refusal = proof.publication(None, root, {})
+    assert refusal is None and head == HEAD
+    if version != "0.9" and page.split("/")[0] in proof.NEW_WORKFLOWS:
+        saved = page_history.read(root, page)["publication"]
+        assert saved["head"] == HEAD
+        assert saved["verdict"] == "proved"
+        assert saved["steps"]["teacher_read"] == "proved"
+        assert saved["steps"]["final_read"] == "proved"
+        assert saved["steps"]["link_repair"] == "proved"
+
+
+@pytest.mark.parametrize(
+    ("case", "kwargs"),
+    [
+        ("changed letter", {"new_html": _built_html(href=NEW_ARCHIVE, prose="У Ковраї Сковорода вчив Василя Томару!")}),
+        ("changed link text", {"new_html": _built_html(href=NEW_ARCHIVE, link_text="Коврай (архів)")}),
+        ("new link", {"new_html": _built_html(href=NEW_ARCHIVE, wrap_extra_link=True)}),
+        ("removed link", {"new_html": _built_html(href=NEW_ARCHIVE, unwrap_link=True)}),
+        ("changed picture src", {"new_html": _built_html(href=NEW_ARCHIVE, img_src="other.webp")}),
+        ("changed picture alt", {"new_html": _built_html(href=NEW_ARCHIVE, img_alt="Інший підпис")}),
+        ("changed picture bytes", {"new_img": b"WEBP-TAMPERED"}),
+        ("changed inside fragment link", {"new_html": _built_html(href=NEW_ARCHIVE, inside_href="#a2")}),
+        ("changed inside relative link", {
+            "pub_html": _built_html(href=OLD_LINK, inside_href="/bio/ivan-franko/"),
+            "new_html": _built_html(href=NEW_ARCHIVE, inside_href="/bio/lesya-ukrainka/"),
+        }),
+        ("inside link turned outside", {
+            "pub_html": _built_html(href=OLD_LINK, inside_href="/bio/ivan-franko/"),
+            "new_html": _built_html(href=NEW_ARCHIVE, inside_href="https://example.org/other"),
+        }),
+        ("same-origin link treated as inside", {
+            "pub_html": _built_html(href=OLD_LINK, inside_href="https://learn-ukrainian.github.io/bio/a/"),
+            "new_html": _built_html(href=NEW_ARCHIVE, inside_href="https://example.org/b"),
+        }),
+        ("outside link turned inside", {"new_html": _built_html(href="/bio/ivan-franko/")}),
+        ("changed sound bytes", {
+            "pub_audio": ("/audio/a1/lesson-01/word.mp3", b"MP3-A"),
+            "new_audio": ("/audio/a1/lesson-01/word.mp3", b"MP3-B"),
+        }),
+        ("changed title", {"new_html": _built_html(href=NEW_ARCHIVE, title="Інший заголовок")}),
+        ("changed announcement metadata", {"whats_new_changed": True}),
+        ("hidden on base", {"published_base": False}),
+        ("redirect stub", {"new_html": '<meta http-equiv="refresh" content="0;url=/bio/">'}),
+        ("missing main element", {"new_html": "<html><body><p>No main</p></body></html>"}),
+    ],
+)
+def test_ac04_any_non_outside_link_difference_is_refused(link_env, case, kwargs):
+    """AC-04: changed letter, link text, new/removed link, changed picture, inside link or sound is refused."""
+    make_case, _, _, root = link_env
+    make_case(**kwargs)
+    assert proof.main(["--pr", "50"]) == 1, case
+    head, refusal = proof.publication(None, root, {})
+    assert head is None and refusal is not None, case
+
+
+def test_receipt_validation_reachability_and_archive_rules(link_env):
+    """AC-02: receipt requires old/new/reason, exact match to built diff, and answering or archive new URL."""
+    make_case, _, probe_result, _ = link_env
+
+    # 1. Non-archive link returning 404 is refused (code 1).
+    probe_result[NEW_LIVE] = (False, "HTTP 404")
+    make_case(new_link=NEW_LIVE)
+    assert proof.main(["--pr", "50"]) == 1
+
+    # 2. Network error probing non-archive link fails closed as unknown (code 2).
+    probe_result[NEW_LIVE] = OSError("timeout")
+    make_case(new_link=NEW_LIVE)
+    assert proof.main(["--pr", "50"]) == 2
+
+    # 3. Missing reason in receipt is refused (code 1).
+    _, base_sha, head_sha = make_case(
+        receipt_override={
+            "schema": "link-repairs.v1",
+            "page": "bio/hryhorii-skovoroda",
+            "repairs": [{
+                "date": "2026-12-28",
+                "before_sha256": "0" * 64,
+                "after_sha256": "f" * 64,
+                "links": [{"old": OLD_LINK, "new": NEW_ARCHIVE, "reason": "   "}],
+            }],
+        }
+    )
+    assert proof.main(["--pr", "50"]) == 1
+
+    # 4. Unlisted extra link change on built page is refused (code 1).
+    make_case(
+        pub_html=_built_html(
+            href=OLD_LINK,
+            extra_main='<p><a href="https://extra-old.example.org/1">Джерело</a></p>',
+        ),
+        new_html=_built_html(
+            href=NEW_ARCHIVE,
+            extra_main='<p><a href="https://extra-new.example.org/2">Джерело</a></p>',
+        ),
+    )
+    assert proof.main(["--pr", "50"]) == 1
+
+    # 5. Wildcard Wayback URL is NOT an archive copy and must answer.
+    wildcard = "https://web.archive.org/web/*/https://pmu.in.ua/page"
+    assert not proof.is_archive_copy(wildcard)
+    assert proof.is_archive_copy("https://web.archive.org/web/2023id_/https://shron1.chtyvo.org.ua/doc.pdf")
+    assert proof.is_archive_copy("https://perma.cc/AB12-CD34")
+    assert not proof.is_archive_copy("https://archive.ph/submit")
+    assert not proof.is_outside_url("https://learn-ukrainian.github.io/bio/hryhorii-skovoroda/")
+    assert not proof.is_outside_url("javascript:alert(1)")
+    assert not proof.is_outside_url("http://127.0.0.1/internal")
+    assert base_sha != head_sha
+
+
+@pytest.mark.parametrize(
+    ("case", "kwargs"),
+    [
+        ("draft of 1.1 refused", {"version": "1.0", "new_version": "draft of 1.1"}),
+        ("version bump refused", {"version": "1.0", "new_version": "1.1"}),
+        ("version promotion refused", {"version": "0.9", "new_version": "1.0"}),
+        ("proof file edited alongside", {
+            "extra_head": {"plans/teacher-reads/bio/hryhorii-skovoroda.json": b'{"page":"bio/hryhorii-skovoroda"}'},
+        }),
+    ],
+)
+def test_ac03_version_invariants_and_proof_file_isolation(link_env, case, kwargs):
+    """AC-03: link-only repair must keep the version intact and never alter other proofs."""
+    make_case, _, _, _ = link_env
+    make_case(**kwargs)
+    assert proof.main(["--pr", "50"]) == 1, case
+
+
+def test_chained_link_repairs_and_append_only_history(link_env):
+    """Two link-repair PRs merged before one deploy compose cleanly; rewriting prior history is refused."""
+    make_case, _, _, _ = link_env
+    mid_link = "https://museum.example.org/mid"
+    mid_sha = "9" * 64
+    _, base_sha, head_sha = make_case(new_link=NEW_ARCHIVE)
+    # Two chained entries: base_sha -> mid_sha (OLD -> mid), mid_sha -> head_sha (mid -> NEW_ARCHIVE).
+    make_case(
+        new_link=NEW_ARCHIVE,
+        receipt_override={
+            "schema": "link-repairs.v1",
+            "page": "bio/hryhorii-skovoroda",
+            "repairs": [
+                {
+                    "date": "2026-12-27",
+                    "before_sha256": base_sha,
+                    "after_sha256": mid_sha,
+                    "links": [{"old": OLD_LINK, "new": mid_link, "reason": "First replacement."}],
+                },
+                {
+                    "date": "2026-12-28",
+                    "before_sha256": mid_sha,
+                    "after_sha256": head_sha,
+                    "links": [{"old": mid_link, "new": NEW_ARCHIVE, "reason": "Moved to archive."}],
+                },
+            ],
+        },
+    )
+    assert proof.main(["--pr", "50"]) == 0
+
+    # Mutating an earlier base repair entry is refused.
+    prior = [{
+        "date": "2026-12-26",
+        "before_sha256": "8" * 64,
+        "after_sha256": base_sha,
+        "links": [{"old": "https://old-zero.example.org/a", "new": OLD_LINK, "reason": "Earlier fix."}],
+    }]
+    make_case(
+        new_link=NEW_ARCHIVE,
+        prior_repairs=prior,
+        receipt_override={
+            "schema": "link-repairs.v1",
+            "page": "bio/hryhorii-skovoroda",
+            "repairs": [
+                {**prior[0], "links": [{"old": "https://old-zero.example.org/a", "new": OLD_LINK, "reason": "Altered."}]},
+                {
+                    "date": "2026-12-28",
+                    "before_sha256": base_sha,
+                    "after_sha256": head_sha,
+                    "links": [{"old": OLD_LINK, "new": NEW_ARCHIVE, "reason": REASON}],
+                },
+            ],
+        },
+    )
+    assert proof.main(["--pr", "50"]) == 1
+
+
+def test_teacher_read_extraction_failure_fails_closed_as_unknown(link_env, monkeypatch):
+    """When scripts/review/teacher_read.py cannot be executed, the gate stays closed (exit 2)."""
+    make_case, _, _, _ = link_env
+    make_case()
+
+    def broken_extract(*_args, **_kwargs):
+        raise OSError("product checkout unavailable")
+
+    monkeypatch.setattr(proof, "_extract_built_pages", broken_extract)
+    assert proof.main(["--pr", "50"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("case", "pub_kwargs", "new_kwargs", "new_img", "pub_audio", "new_audio"),
+    [
+        ("changed letter", {}, {"href": NEW_ARCHIVE, "prose": "У Ковраї Сковорода вчив Василя Томару!"}, b"WEBP-ORIG", None, None),
+        ("changed link text", {}, {"href": NEW_ARCHIVE, "link_text": "Коврай (архів)"}, b"WEBP-ORIG", None, None),
+        ("new link", {}, {"href": NEW_ARCHIVE, "wrap_extra_link": True}, b"WEBP-ORIG", None, None),
+        ("removed link", {}, {"href": NEW_ARCHIVE, "unwrap_link": True}, b"WEBP-ORIG", None, None),
+        ("changed picture src", {}, {"href": NEW_ARCHIVE, "img_src": "other.webp"}, b"WEBP-ORIG", None, None),
+        ("changed picture bytes", {}, {"href": NEW_ARCHIVE}, b"WEBP-TAMPERED", None, None),
+        ("changed inside link", {"inside_href": "/bio/a/"}, {"href": NEW_ARCHIVE, "inside_href": "/bio/b/"}, b"WEBP-ORIG", None, None),
+        ("changed same-origin link", {"inside_href": "https://learn-ukrainian.github.io/bio/a/"}, {"href": NEW_ARCHIVE, "inside_href": "https://example.org/b"}, b"WEBP-ORIG", None, None),
+        ("changed sound bytes", {}, {"href": NEW_ARCHIVE}, b"WEBP-ORIG", ("/audio/a1/lesson-01/w.mp3", b"A"), ("/audio/a1/lesson-01/w.mp3", b"B")),
+    ],
+)
+def test_compare_built_pages_refuses_every_ac04_mutation_directly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, pub_kwargs: dict[str, Any], new_kwargs: dict[str, Any],
+    new_img: bytes, pub_audio: tuple[str, bytes] | None, new_audio: tuple[str, bytes] | None,
+):
+    """AC-04 direct contract: loosening any check inside compare_built_pages fails this test immediately."""
+    monkeypatch.setattr(proof, "SITE", "learn-ukrainian/learn-ukrainian.github.io")
+    monkeypatch.setattr(proof, "_extract_built_pages", _simple_extractor)
+    page = "bio/hryhorii-skovoroda"
+    pub_dist = _write_dist(
+        tmp_path / "pub",
+        page,
+        _built_html(audio_src=pub_audio[0] if pub_audio else None, **pub_kwargs),
+        img_bytes=b"WEBP-ORIG",
+        audio_rel=pub_audio[0] if pub_audio else None,
+        audio_bytes=pub_audio[1] if pub_audio else b"MP3-ORIG",
+    )
+    new_dist = _write_dist(
+        tmp_path / "new",
+        page,
+        _built_html(audio_src=new_audio[0] if new_audio else None, **new_kwargs),
+        img_bytes=new_img,
+        audio_rel=new_audio[0] if new_audio else None,
+        audio_bytes=new_audio[1] if new_audio else b"MP3-ORIG",
+    )
+    with pytest.raises(page_state.Invalid):
+        proof.compare_built_pages(page, pub_dist, new_dist)
+
