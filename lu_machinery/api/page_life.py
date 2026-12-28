@@ -27,7 +27,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from functools import cache, lru_cache
+from functools import cache, lru_cache, partial
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -1276,6 +1276,8 @@ def collect_task_and_verdict_index(
     out_private_active_paths: set[str] | None = None,
     out_private_page_tasks: list[dict[str, Any]] | None = None,
     since: datetime | None = None,
+    previously_active: frozenset[str] = frozenset(),
+    out_active: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
     """Read local telemetry events and task records once per collector cycle (zero GitHub calls).
 
@@ -1427,27 +1429,33 @@ def collect_task_and_verdict_index(
                 version = files[path]
                 rec = version.data if version.info.st_size <= _MAX_WORKFLOW_BYTES else None
             else:
-                if path.is_symlink():
-                    continue
-                rec = _read_json_file(path, max_bytes=_MAX_WORKFLOW_BYTES)
-            if not isinstance(rec, dict):
-                continue
-            tid = rec.get("task_id")
-            if not isinstance(tid, str) or not tid:
+                rec = None if path.is_symlink() else _read_json_file(path, max_bytes=_MAX_WORKFLOW_BYTES)
+            tid = path.stem
+            if not isinstance(rec, dict) or rec.get("task_id") != tid:
+                if tid in previously_active:
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        continue  # archived between the directory scan and the read
+                    raise OSError("active page task record unreadable")
                 continue
             # Superseded or non-canonical task files never overwrite the live <task_id>.json state.
-            if path.name != f"{tid}.json" or tid in seen_live_tids:
+            if tid in seen_live_tids:
                 continue
             seen_live_tids.add(tid)
+            rec_status = rec.get("status")
+            rec_repo = rec.get("repo") or rec.get("repository")
+            if out_active is not None and rec_status in _ACTIVE_TASK_STATUSES and (
+                parse_page_ref(rec.get("page")) or (isinstance(rec_repo, str) and rec_repo in allowed_repos)
+            ):
+                out_active.add(tid)
             if _is_private_task(rec, fleet_repos):
                 # Fail closed: private-classified tasks never expose metadata or prompts here.
                 # Retain only anonymous active page/path flags so the duplicate-start guard still blocks.
-                rec_status = rec.get("status")
                 if isinstance(rec_status, str) and rec_status in _ACTIVE_TASK_STATUSES:
                     priv_page = rec.get("page")
                     if out_private_active_pages is not None and isinstance(priv_page, str) and parse_page_ref(priv_page):
                         out_private_active_pages.add(priv_page.strip())
-                    rec_repo = rec.get("repo") or rec.get("repository")
                     if (
                         out_private_active_paths is not None
                         and isinstance(rec_repo, str)
@@ -4071,6 +4079,41 @@ def _add_kubedojo(
 
 
 @dataclass(frozen=True)
+class TaskIndex:
+    tasks: list[dict[str, Any]]
+    verdicts_by_pr: dict[int, list[dict[str, Any]]]
+    verdicts_by_page: dict[str, list[dict[str, Any]]]
+    private_active_pages: set[str]
+    private_active_paths: set[str]
+    private_page_tasks: list[dict[str, Any]]
+    fleet_repos: Mapping[str, Any]
+    content_repos: frozenset[str]
+    active_task_ids: frozenset[str]
+
+
+def collect_task_index(ctx: MonitorContext, root: Path, now: datetime, since: datetime | None,
+                       *, previously_active: frozenset[str] = frozenset()) -> TaskIndex:
+    """One observation of tasks and verdicts, including anonymous private work for duplicate-start checks."""
+    try:
+        fleet_repos = telemetry_emit.load_fleet_repos()
+    except (OSError, ValueError):
+        fleet_repos = {}
+    content_repos = _content_repo_keys(root, fleet_repos)
+    private_active_pages: set[str] = set()
+    private_active_paths: set[str] = set()
+    private_page_tasks: list[dict[str, Any]] = []
+    active_task_ids: set[str] = set()
+    tasks, verdicts_by_pr, verdicts_by_page = collect_task_and_verdict_index(
+        ctx, now=now, content_repos=content_repos, fleet_repos=fleet_repos,
+        out_private_active_pages=private_active_pages, out_private_active_paths=private_active_paths,
+        out_private_page_tasks=private_page_tasks, since=since, previously_active=previously_active,
+        out_active=active_task_ids if since is not None else None,
+    )
+    return TaskIndex(tasks, verdicts_by_pr, verdicts_by_page, private_active_pages, private_active_paths,
+                     private_page_tasks, fleet_repos, content_repos, frozenset(active_task_ids))
+
+
+@dataclass(frozen=True)
 class Look:
     """One page, the files' history (it changes only with ``head``) and, for the version in work, its pull request.
 
@@ -4084,6 +4127,8 @@ class Look:
     since: datetime
     proposal: Proposal | None = None
     deployed: str | None = None
+    task_index: TaskIndex | None = None
+    read_history: Callable[[str], tuple[dict[str, Any], str | None]] | None = None
 
 
 def file_history(ctx: MonitorContext) -> tuple[Path, tuple[bool, dict[str, Any], dict[str, list[int]], dict[str, Any]]]:
@@ -4157,7 +4202,7 @@ def collect_page_life_snapshot(
     deployed_head = look.deployed if look else None
     if ctx.root is None and root == configured_product_root():
         lesson_footer = _lesson_footer
-    if look is None and ctx.root is None and head and root == configured_product_root():
+    if look is None and ctx.root is None and root == configured_product_root():
         from lu_machinery.api import page_live  # noqa: PLC0415  # lazy-ok: the live reader uses this collector
         from lu_machinery.ops import page_proof  # noqa: PLC0415  # lazy-ok: the publisher uses workflow readers
 
@@ -4172,26 +4217,12 @@ def collect_page_life_snapshot(
         head = None
         file_commits = {**file_commits, **proposal.commits}
         file_prs = {**file_prs, **{path: [proposal.number, *file_prs.get(path, [])] for path in proposal.commits}}
-    try:
-        fleet_repos = telemetry_emit.load_fleet_repos()
-    except (OSError, ValueError):
-        fleet_repos = {}
-    content_repos = _content_repo_keys(root, fleet_repos)
-    private_active_pages: set[str] = set()
-    private_active_paths: set[str] = set()
-    private_page_tasks: list[dict[str, Any]] = []
+    task_index = (look.task_index if look else None) or collect_task_index(ctx, root, clock, look.since if look else None)
+    content_repos = task_index.content_repos
+    all_tasks, verdicts_by_pr, verdicts_by_page = task_index.tasks, task_index.verdicts_by_pr, task_index.verdicts_by_page
     histories: dict[str, tuple[dict[str, Any], str | None]] = {}
+    read_history = look.read_history if look and look.read_history else partial(_load_history, ctx.roots.batch_state_dir)
     history_rows: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    all_tasks, verdicts_by_pr, verdicts_by_page = collect_task_and_verdict_index(
-        ctx,
-        now=clock,
-        content_repos=content_repos,
-        fleet_repos=fleet_repos,
-        out_private_active_pages=private_active_pages,
-        out_private_active_paths=private_active_paths,
-        out_private_page_tasks=private_page_tasks,
-        since=look.since if look else None,
-    )
 
     # Load shared language-checks accepted words if present ({"words": {...}} or flat mapping).
     accepted_words: set[str] = set()
@@ -4494,16 +4525,19 @@ def collect_page_life_snapshot(
                 if str(task.get("status")) in settled_statuses:
                     history_rows.setdefault(page_key, {}).setdefault("tasks", []).append(page_history.task_row(
                         task, match_kind=task["match_kind"], matched_by=task["matched_by"], prompt_private=prompt_private))
-            histories[page_key] = _load_history(ctx.roots.batch_state_dir, page_key)
-            record = histories[page_key][0]
+            record, record_fault = read_history(page_key)
             public_key = _public_page(wf, slug)
             versions = _page_versions(root, public_key)
             # The publisher keys a life by bio/slug and a history lesson by hist/slug.
-            gate_record = record if public_key == page_key else _load_history(ctx.roots.batch_state_dir, public_key)[0]
-            waiting = bool(pending and public_key in pending and page_state.VERSIONED.fullmatch(public_key))
+            gate_record, gate_fault = (record, record_fault) if public_key == page_key else read_history(public_key)
+            histories[page_key] = record, record_fault or (gate_fault if look else None)
+            versioned = bool(page_state.VERSIONED.fullmatch(public_key))
+            waiting = bool(versioned and pending is not None and public_key in pending)
+            uncompared = bool(versioned and proposal is None and deployed_head and pending is None)
+            use_deployed = waiting or uncompared
             deployed = bool(pending is not None and not waiting and published and versions)
-            publication = _publication(gate_record, deployed_head if waiting else head, root, public_key,
-                                       page_exact_paths, deployed=deployed or waiting)
+            publication = _publication(gate_record, deployed_head if use_deployed else head, root, public_key,
+                                       page_exact_paths, deployed=deployed or use_deployed)
             checked = {**publication, "steps": dict(publication["steps"])}
             # The A1 plan calls the publisher's final Ukrainian head review "review_of_record".
             if "review_of_record" in missing_by_step and "ukrainian_review" in checked["steps"]:
@@ -4664,11 +4698,11 @@ def collect_page_life_snapshot(
                 None,
             )
             page_private_in_progress = (
-                page_key in private_active_pages
-                or bool(private_active_paths & page_exact_paths)
+                page_key in task_index.private_active_pages
+                or bool(task_index.private_active_paths & page_exact_paths)
                 or any(
                     pp.startswith(pref)
-                    for pp in private_active_paths
+                    for pp in task_index.private_active_paths
                     for pref in page_dir_prefixes
                 )
             )
@@ -5025,17 +5059,20 @@ def collect_page_life_snapshot(
                 default_url=url,
             )
 
-            if waiting and deployed_head:
+            if use_deployed and deployed_head:
                 versions = _deployed_versions(root, public_key, deployed_head)
-                places["public_site"].update(state="stale" if versions else "not_confirmed", public=bool(versions),
-                                             source="deployment", note="The latest merge is not deployed.")
-                places.update(merged_not_public=True, difference="The latest merge is not deployed.")
+                difference = ("The version in our files could not be compared to the deployment." if uncompared
+                              else "The latest merge is not deployed.")
+                site_state = ("stale" if waiting else "deployed") if versions else "not_confirmed"
+                places["public_site"].update(state=site_state, public=bool(versions),
+                                             source="deployment", note=difference)
+                places.update(merged_not_public=waiting, difference=difference)
             if deployed and places["public_site"]["state"] != "public":
                 places["public_site"].update(state="deployed", public=True, source="deployment",
                                              note="The published commit contains this edition.")
                 places.update(merged_not_public=False, difference="This edition is deployed.")
             if (versions and lesson_footer and public_key.startswith("a1/") and proposal is None
-                    and (deployed or waiting or places["public_site"]["state"] == "public")):
+                    and (deployed or use_deployed or places["public_site"]["state"] == "public")):
                 try:
                     selected = versions["selected"]
                     number = _lesson_number(public_key, deployed_head or head or "", selected["date"], selected["change"], lesson_footer)
@@ -5171,7 +5208,7 @@ def collect_page_life_snapshot(
                 "published_at": published_at if announcement and places["public_site"]["public"] else None,
                 "versions": versions,
                 "publication": publication,
-                "release": page_state.release(None if waiting else versions, checked, evaluated_steps),
+                "release": page_state.release(None if use_deployed else versions, checked, evaluated_steps),
                 "workflow_file": wf["workflow_file"],
                 "workflow_sha256": wf_sha256,
                 "workflow_version": wf_version or wf_sha256[:12],
@@ -5241,8 +5278,8 @@ def collect_page_life_snapshot(
 
     _update_histories(
         ctx, pages_by_key, histories, history_rows,
-        all_tasks=all_tasks, private_tasks=private_page_tasks, verdicts_by_page=verdicts_by_page,
-        fleet_repos=fleet_repos, now=clock, since=look.since if look else None,
+        all_tasks=all_tasks, private_tasks=task_index.private_page_tasks, verdicts_by_page=verdicts_by_page,
+        fleet_repos=task_index.fleet_repos, now=clock, since=look.since if look else None,
     )
     pages_by_key.update(coverage)
     return {

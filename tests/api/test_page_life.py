@@ -18,7 +18,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from lu_machinery.api import main as api_main
-from lu_machinery.api import opsec_sanitize, page_life, page_life_router
+from lu_machinery.api import opsec_sanitize, page_life, page_life_router, state_helpers
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.snapshot_collector import SnapshotCollector
 from lu_machinery.api.snapshot_store import SNAPSHOT_SPECS_BY_KEY, snapshot_db_path
@@ -586,6 +586,27 @@ def test_legacy_mode_cold_request_warms_without_blocking_and_serves_after_warm(
     warm_detail = client.get("/api/state/page/v1/bio/oleksa-dovbush")
     assert warm_detail.status_code == 200
     assert warm_detail.json()["availability"] == "ok"
+
+
+def test_legacy_snapshot_refresh_refusal_keeps_the_previous_list_and_detail(tmp_path: Path) -> None:
+    """Defect class: a failed workflow collection replaces the last good legacy cache entry."""
+    repo = tmp_path / "content"
+    _populate_sample_repo(repo)
+    ctx = fixture_context(tmp_path).with_roots(project_root=repo)
+    app = api_main.create_app(ctx, snapshot_mode="legacy", disable_background_loops=True)
+    client = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+    list_url = "/api/state/pages/v1"
+    detail_url = "/api/state/page/v1/bio/oleksa-dovbush"
+    page_life_router.warm_page_life(ctx, force=True)
+    previous_list, previous_detail = client.get(list_url), client.get(detail_url)
+    assert previous_list.json()["availability"] == previous_detail.json()["availability"] == "ok"
+    (repo / "plans/workflow").rename(repo / "plans/offline-workflow")
+    failed = client.get(list_url, params={"view": "snapshot"})
+    assert failed.json()["availability"] == "unavailable"
+    after_list, after_detail = client.get(list_url), client.get(detail_url)
+    assert after_list.json()["pages"] == previous_list.json()["pages"]
+    assert after_detail.json()["page"] == previous_detail.json()["page"]
+    assert float(after_list.headers["X-Snapshot-Age-S"]) >= float(previous_list.headers["X-Snapshot-Age-S"])
 
 
 def test_telemetry_review_verdict_and_nested_accepted_words_drive_step_proof(tmp_path: Path) -> None:
@@ -3543,7 +3564,7 @@ def test_page_of_the_old_courses_never_comes_back_into_the_page_history(tmp_path
     listing = page_life.project_dashboard_list(snapshot)
     assert [(page["kind"], page["slug"]) for page in listing["pages"]] == [("a1", "lesson-01")]
     assert [(kind["kind"], kind["total_pages"]) for kind in snapshot["kinds"]] == [("a1", 1)]
-    page_life_router.cache_set(page_life_router.snapshot_cache_key(ctx), snapshot)
+    state_helpers.cache_set(page_life_router.snapshot_cache_key(ctx), snapshot)
     app = FastAPI()
     app.state.ctx = ctx
     app.include_router(page_life_router.router, prefix="/api/state")

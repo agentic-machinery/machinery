@@ -134,7 +134,7 @@ const {
 const LIST_URL = "/api/state/pages/v1";
 const DETAIL_URL = "/api/state/page/v1";
 const LIVE_URL = "/api/state/page-live/v1";
-const LIVE_EVERY_MS = 5000; // not-a-parameter: an open page shows a change within 10 seconds
+const LIVE_EVERY_MS = 5000; // not-a-parameter: how often an open page requests the latest observation
 const REQUESTS_URL = "/api/state/page-requests/v1";
 // Where the content lives: its files and pull requests, and the public site. The server fills in the repository's name.
 const content = {files: null, site: null};
@@ -1006,7 +1006,7 @@ function renderChanges(data) {
     + (rows.length > recent ? fold("changes", `${count(rows.length - recent, "earlier change", "earlier changes")}`, `<ul class="pl-changes">${rows.slice(recent).join("")}</ul>`) : "");
 }
 
-const OWN_SOURCES = {files: "Our own files", tasks: "The list of tasks", messages: "The messages"};
+const OWN_SOURCES = {files: "Our own files", tasks: "The list of tasks", messages: "The messages", history: "The page history"};
 const SOURCE_REASONS = {
   github_rate_limited: "The limit of calls is reached.",
 };
@@ -1015,11 +1015,12 @@ const SOURCE_REASONS = {
 function sourceText(source, now) {
   const read = toDate(source.read_at);
   const from = read ? `What you see from there is from ${clockUtc(read)} (${plainAge((now - read) / 1000) || "age not known"}).` : "Nothing from there is shown.";
-  if (source.id === "files" && source.state === "late") {
+  if (source.id === "files" && source.state === "late" && source.reason === "files_behind_github") {
     const since = toDate(source.since);
     return `Our copy of the merged files is behind GitHub. The change of ${day(source.since) || "a time that is not known"}`
       + ` (${(since && plainAge((now - since) / 1000)) || "age not known"}) is not here yet.${read ? ` Our copy was read at ${clockUtc(read)}.` : ""}`;
   }
+  if (Object.hasOwn(OWN_SOURCES, source.id) && source.state === "late") return `${OWN_SOURCES[source.id]} was not read in time. ${from}`;
   if (Object.hasOwn(OWN_SOURCES, source.id)) return `${OWN_SOURCES[source.id]} cannot be read at the moment. ${from}`;
   if (source.state === "reading") return "GitHub is being read. A new version in work can be missing here.";
   if (source.state === "late") return `GitHub was not read in time. ${from}`;
@@ -1032,7 +1033,8 @@ function liveHtml(live, silent = null, now = Date.now()) {
   const looked = toDate(live.looked_at);
   const warnings = list(live.sources).filter(source => source?.state !== "ok").map(source => sourceText(source, now));
   if (silent) warnings.unshift(`${silent} Newer changes can be missing here.`);
-  return `<p>Last change: <b>${escapeHtml(day(live.changed_at) || "not known")}</b> · Last look: <b>${looked ? clockUtc(looked) : "not known"}</b></p>`
+  const age = looked ? plainAge((now - looked) / 1000) : null;
+  return `<p>Last change: <b>${escapeHtml(day(live.changed_at) || "not known")}</b> · Last look: <b>${looked ? clockUtc(looked) : "not known"}</b>${age ? ` (${escapeHtml(age)})` : ""}</p>`
     + warnings.map(line => `<p class="warn">${escapeHtml(line)}</p>`).join("");
 }
 
@@ -1173,8 +1175,8 @@ function render(address, data, reading, opened, failure = null) {
   if (data.availability !== "ok") return notice;
   // The runner can retain a once-fresh answer after its age limit or a failed refresh.
   if (failure || data.stale || panelFreshness(reading).state !== "fresh") {
-    const unverified = page => page?.release?.ready
-      ? {...page, release: {...page.release, ready: false, verdict: "unknown"}} : page;
+    const unverified = page => page && {...page, canRequest: false,
+      release: page.release?.ready ? {...page.release, ready: false, verdict: "unknown"} : page.release};
     data = {...data, stale: true, page: unverified(data.page), pages: list(data.pages).map(unverified)};
   }
   const body = address.view === "page" ? renderPage(data) : address.view === "steps" ? renderSteps(data)
@@ -1271,11 +1273,13 @@ function boot() {
       }
       const reading = await Machinery.fetchJson(`${sourceUrl(address, LIVE_URL)}?known=${encodeURIComponent(shown.revision)}`);
       if (last.data.live !== shown) return;   // the page was painted again in the meantime
-      if (reading.data.unchanged === true && !failure) {
-        last = Object.assign(last, reading, {data: {...last.data, live: reading.data.live}});
+      const unchanged = reading.data.unchanged === true;
+      const data = unchanged ? {...last.data, ...reading.data} : reading.data;
+      if (unchanged && !failure && data.stale === last.data.stale) {
+        last = {...reading, data};
         paintLive();
       } else {
-        taken = reading.data.unchanged === true ? {...reading, data: {...last.data, live: reading.data.live}} : reading;
+        taken = {...reading, data};
         await runner.loadPanel(runner.panels[0]);
       }
     } catch (error) {
@@ -1371,22 +1375,30 @@ function boot() {
     document.addEventListener("visibilitychange", lookAgain);
   } else if (address.view === "all") {
     const box = element("pages-live");
+    const paintActivity = (data, failed = false) => {
+      const now = Date.now(), observed = toDate(data?.activity?.read_at);
+      const age = observed && plainAge((now - observed) / 1000);
+      const warning = failed || ["unreachable", "late"].includes(data?.activity?.state)
+        ? "Live activity could not be refreshed." : !data?.head ? "Collecting live activity." : null;
+      const gitWarning = data?.head && data.github && data.github.state !== "ok" ? sourceText(data.github, now) : null;
+      box.textContent = [observed && `Activity as of ${clockUtc(observed)}${age ? ` (${age})` : ""}`,
+        data?.head && "Merged revision " + data.head.slice(0, 10),
+        data?.head && (data.deployed ? "Published revision " + data.deployed.slice(0, 10) : "Publication unknown"),
+        warning, gitWarning].filter(Boolean).join(" · ");
+    };
     const refresh = async () => {
       if (looking || document.visibilityState === "hidden") return;
       looking = true;
       box.hidden = false;
       try {
         const {data} = await Machinery.fetchJson(LIVE_URL);
-        const warning = data.github?.state === "ok" ? "" : sourceText(data.github, Date.now());
-        box.textContent = ["Merged revision " + data.head.slice(0, 10),
-          data.deployed ? "Published revision " + data.deployed.slice(0, 10) : "Publication unknown", warning].filter(Boolean).join(" · ");
+        paintActivity(data.head ? data : activity || data, !data.head && data.activity?.state === "unreachable");
+        if (!data.head) return;
         const changed = !activity || JSON.stringify([activity.running, activity.pulls]) !== JSON.stringify([data.running, data.pulls]);
         activity = data;
         if (last && changed) { last.data.activity = activity; repaint(); }
       } catch {
-        box.textContent = "Live activity unavailable. Showing stored records.";
-        activity = null;
-        if (last?.data.activity) { last.data.activity = null; repaint(); }
+        paintActivity(activity, true);
       } finally { looking = false; }
     };
     refresh();
