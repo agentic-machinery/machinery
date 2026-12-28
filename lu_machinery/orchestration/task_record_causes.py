@@ -660,7 +660,7 @@ _ACTIVE_STATUSES = frozenset({"spawning", "running", "dry_run"})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-_REPORT_CHUNK_BYTES = 65536
+_REPORT_CHUNK_BYTES = 65536  # not-a-parameter: streaming I/O read chunk size
 
 
 def _cause_code(mapping: Mapping[str, Any]) -> str | None:

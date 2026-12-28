@@ -304,7 +304,8 @@ def _summary(rows: list[dict]) -> dict:
     for row in rows:
         record, status = row["record"], row["status"]
         roles["review" if row["review"] else "authoring" if record.get("mode") == "workspace-write" else "other"] += 1
-        lost = counts_as_lost_work(record, record_path=row.get("path"))
+        raw_path = row.get("path")
+        lost = counts_as_lost_work(record, record_path=Path(raw_path) if isinstance(raw_path, str) else None)
         if status == "no_deliverable" and lost:
             raw = record.get("no_deliverable_reason")
             reason = raw.split(":", 1)[0] if isinstance(raw, str) else None
@@ -465,7 +466,7 @@ def collect_agent_success(
             author = _label(aliases.get(author.casefold(), author)) if available else "unknown"
             rows.append(
                 {
-                    "path": path,
+                    "path": str(path),
                     "record": record,
                     "agent": _label(record.get("agent")),
                     "model": model,

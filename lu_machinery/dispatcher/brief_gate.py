@@ -33,7 +33,7 @@ _HEADER = re.compile(
 )
 _FULL = re.compile(r"(?im)^[ \t]*/?full[- ](?:send|stop)\b")
 _REPORT_DELIVERY = re.compile(r"^report(?:[\s-]+only)?\.?$", re.I)
-_MAX_BRIEF_BYTES = 4 * 1024 * 1024
+_MAX_BRIEF_BYTES = 4 * 1024 * 1024  # not-a-parameter: bounded file-read safety cap matching result sidecar reader
 # Match the requested object, not evidence such as "findings with file:line references".
 _FILE_REQUEST = re.compile(
     r"^\s*(?:[-*] )?deliver(?:ables?:| )\s*(?:(?:the|a|an|one|two|\d+) +)?"
