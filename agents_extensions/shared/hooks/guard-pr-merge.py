@@ -47,6 +47,9 @@ _PUBLISHER_PACKAGES = (_PUBLISHER, "scripts.publish")
 _PUBLISHER_MODULES = {name for package in _PUBLISHER_PACKAGES for name in (package, f"{package}.__main__")}
 _PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
 _PROGRAM_VAR = re.compile(r"\$[A-Za-z_]\w*")
+_VARIABLE_MERGE = re.compile(
+    r"(?<!\w)\$(?:[A-Za-z_]\w*|\{\w+\})(?:\s+(?:-R|--repo)\s+\S+|\s+-\S+)*+\s+pr(?:\s+|-)merge\b"
+)
 
 
 def _read_payload() -> dict | None:
@@ -69,39 +72,38 @@ def _command(payload: dict) -> str:
     return ((payload.get("tool_input") or {}).get("command") or "").strip()
 
 
-def _merge_candidate(command: str) -> bool:
+def _merge_candidate(command: str, *, stdin: bool = False) -> bool:
     """Look for a possible landing verb before attempting to interpret shell syntax."""
     probe = command.replace("\\\n", "").replace("\\", "").replace("'", "").replace('"', "")
     if "merge" not in probe or "pr" not in probe:
         return False
-    # The executable can itself be a variable. Keep literal verbs visible
-    # even when the program or module name is supplied at run time.
-    if "$" in probe and re.search(r"\bpr\s+merge\b|\$\w+\s+pr-merge\b", probe):
+    if _VARIABLE_MERGE.search(probe):
         return True
-    if "gh" not in probe and not any(package in probe for package in _PUBLISHER_PACKAGES):
+    publisher = any(package in probe for package in _PUBLISHER_PACKAGES)
+    if "gh" not in probe and not publisher:
         return False
-    # A substitution can span lines. Keep the conservative check when
-    # there is no closer, or re-evaluation can change word boundaries.
     if (
-        probe.rfind("$(") > probe.rfind(")")
+        "pr-merge" in probe or re.search(r"\bpr\s+merge\b", probe)
+        or probe.rfind("$(") > probe.rfind(")")
         or probe.rfind("${") > probe.rfind("}")
         or re.search(r"\beval\b", probe)
         or re.search(r"\$'[^'\n]*\\", command)
     ):
         return True
-    if "pr-merge" in probe or re.search(r"\bpr\s+merge\b", probe):
-        return True
-    # In a split invocation, require evidence of the command as well as
-    # the verb. Allow for redirections, script argv and dynamic words.
-    if not re.search(r"\bmerge(?![\w-])", probe):
+    # Keep both spellings because stripping quotes turns f'gh ...' into fgh.
+    words = probe + "\n" + command
+    if not re.search(r"(?<![\w-])merge(?![\w-])", words):
         return False
-    if "pr-$" in probe and any(package in probe for package in _PUBLISHER_PACKAGES):
+    # Only the input can assemble argv in any order, not an earlier PR read.
+    if not stdin and "<<" in command and _merge_candidate(command.partition("<<")[2], stdin=True):
         return True
-    # Removing quotes joins a string prefix to the executable (f'gh ...' becomes fgh).
-    return bool(
-        (re.search(r"\bgh\b", probe) or re.search(r"\bgh\b", command))
-        and re.search(r"\bpr\b(?:\s+--?\w|\s*(?:[$,{`%)\]]|(?:\d+|&|\{\w+\})?[<>]))|\bgh\s+\$|=(?:gh|pr)\b", probe)
-    )
+    if publisher and ("pr-" if stdin else "pr-$") in probe:
+        return True
+    if not re.search(r"\bgh\b", words):
+        return False
+    if stdin:
+        return bool(re.search(r"\bpr\b", words))
+    return bool(re.search(r"\bpr\b(?!-|\s+[A-Za-z_])|\bgh\s+\$|=(?:gh|pr)\b", probe))
 
 
 def _plain_pr_read(command: str) -> bool:
@@ -144,7 +146,6 @@ try:
         single_quoted_markers_only,
         skippable_heredoc_delimiters,
         strip_shell_comments,
-        strip_skippable_heredoc_bodies,
     )
 except Exception as exc:
     print(f"guard dependency unavailable: shell_shlex ({exc})", file=sys.stderr)
@@ -243,16 +244,6 @@ def _heredoc_delimiters(line: str) -> list[tuple[str, bool]] | None:
     """Keep only the shared parser's unambiguous here-doc delimiters."""
     parsed = skippable_heredoc_delimiters(line)
     return None if parsed is None else [(delimiter, strip_tabs) for delimiter, strip_tabs, _ in parsed]
-
-
-def _strip_heredoc_bodies(command: str) -> str:
-    """Drop heredoc BODY lines — document text is data, not commands.
-
-    Fail-CLOSED on an unclosed heredoc (#4877): a never-closing / mis-parsed
-    opener must not make a trailing real `gh pr merge` vanish. Only a heredoc
-    that actually closes has its body + closer dropped.
-    """
-    return strip_skippable_heredoc_bodies(command)
 
 
 def _join_line_continuations(text: str) -> str:
@@ -826,6 +817,12 @@ def _without_quoted_heredoc_data(command: str, *, executable: bool = False) -> s
                 if len(commands) == 1 and _literal_heredoc_data_reader(commands[0]):
                     return visible
             return uncertain()
+        if executable and "<<<" in opener:
+            parts = _split_scopes(opener)
+            reader = parts[0][1] if len(parts) == 3 else opener
+            inputs = (parts[i + 1][1] for i, part in enumerate(parts) if part == ("redirect", "<<<"))
+            if any(_merge_candidate(text, stdin=True) for text in inputs) and not _literal_heredoc_data_reader(reader):
+                return uncertain()
         if not delimiters:
             quote = _quote_after_line(opener, "")
             if opener.strip():
@@ -861,7 +858,7 @@ def _without_quoted_heredoc_data(command: str, *, executable: bool = False) -> s
         prose = re.sub(r"(?<!\S)[A-Za-z][a-z]*gh[a-z]*\b", " ", "\n".join(bodies))
         if not _merge_candidate("\n".join(body_free) + "\n" + prose):
             return "\n".join(body_free if executable else kept)
-    if executable and bodies and any(_merge_candidate(body) for body in bodies):
+    if executable and bodies and any(_merge_candidate(body, stdin=True) for body in bodies):
         # Only the data-reader proof for every pipeline stage can dismiss a body.
         # A shell stdin script uses the same nested-command walk as bash -c.
         # Other readers (including Python) require a parser we do not have.
@@ -1019,9 +1016,9 @@ def _indirect_merge(args: list[str], payload: str | None, command: str) -> bool:
         publisher = _publisher_args(entry)
         return bool(publisher and "$" in publisher[0])
     if "$" in args[0]:
-        return "merge" in args[1:3] or (
-            args[1:2] == ["pr"] and any("$" in word for word in args[2:3])
-        )
+        if args[1:2] == ["pr"] and any("$" in word for word in args[2:3]):
+            return True
+        return "merge" in args[1:3] or ("pr" in args and bool(_VARIABLE_MERGE.match(" ".join(args))))
     return False
 
 
