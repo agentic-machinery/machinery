@@ -2467,7 +2467,8 @@ def format_owner_orders_digest(
     lines.append(_digest_changes(items, since, standing_proofs or {}) if since else "First digest — no previous snapshot.")
     ranked = sorted(items, key=lambda item: (not _digest_overdue(item), timestamp(item["created_utc"]), item["id"]))
     public_keys = _public_repo_keys() or set()
-    for idx, item in enumerate(ranked[:OWNER_ORDERS_MAX_LINES], start=1):
+    row_limit = OWNER_ORDERS_MAX_LINES - len(lines) - 1  # Reserve the full-list command.
+    for idx, item in enumerate(ranked[:row_limit], start=1):
         issues = item["issues"]
         issue = next((ref for ref in issues if ref.partition("#")[0] in public_keys), "")
         label = issue or ("private issue" if issues else item["category"].replace("_", " "))
