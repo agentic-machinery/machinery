@@ -79,6 +79,50 @@ on a later tick, even after its window has closed.
 may authorize and run a manual cut directly (`release_cut cut --x-agent <trailer>`, without
 `--scheduled`).
 
+## Release replay
+
+The [review policy](../../agents_extensions/shared/skills/review-loop/references/policy.md#release-replay-and-audit-3908)
+defines the release exceptions, sampling and rollback. Use the classifier from the installed trusted
+release or the trusted main checkout. Never execute a proposed checker. A successful replay skips
+only review dispatch and the approval requirement. CI, rejection checks, custody, merge eligibility
+and the queue's independent replay still apply. The steps below describe review when it is required.
+
+Merge the pin move only when the latest promoted release already has its post-release PR merged.
+The new reader needs the pin at its new path in the tagged commit, so finish any pending record
+with the old reader first. For the first cut after the pin moves, use the transition procedure under
+[Configuration and kill switch](#configuration-and-kill-switch). Older wheels look under
+`.github/workflows/` and cannot read the new pin. Do not copy it back. A missing pin stops the cut.
+
+Product adoption remains reviewed until a separate reviewed product change installs the gate and
+its dependencies (including PyYAML and packaging) from trusted main in an isolated environment,
+keeps the candidate as data only, and sets `LU_REVIEW_RUNTIME: trusted-main` on the step running
+`-m lu_machinery.ci.queue_review_gate` in the `ci-gate` job in `.github/workflows/ci.yml`. Both the
+PR and queue check this declaration on main. The queue also requires the live step setting.
+The first adoption that installs support for this protocol still needs a review.
+
+### Before activation
+
+The last 14 complete UTC days before the change were 2026-12-14 through 2026-12-27 inclusive.
+Compare the same measures after 14 days of operation. Refresh this table before activation if
+the release window moves.
+
+| Repository | Merged PRs | Reviewed heads | Heads per PR | Repaired PRs | Reverted PRs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Machinery | 805 | 1,484 | 1.843 | 4 | 0 |
+| Product | 507 | 914 | 1.803 | 0 | 0 |
+
+Count distinct heads per PR in cross-family and red-team verdict comments. Use the GitHub merged
+PR list, then match named repairs and reverts in subsequent main commit messages within the same
+window using `telemetry.process_report._links`. Count each affected PR once per measure. Machinery
+repairs named #3499, #3501, #3505 and #3519. This window misses unlinked repairs and later events.
+
+For replay, filter each merged change by its complete file count, names and statuses, then apply
+the structural checks to whole before/after blobs and published release metadata. Five machinery
+changes passed unchanged. Replaying the historical pin under its new name admitted 26 more.
+The other 17 of 48 records lacked the current provenance or a reproducible release. Of 46 product
+adoptions, 29 passed the file and wheel checks and 17 included other files. None qualified for
+activation on the old product workflow. No page index qualifies.
+
 ## What one run does
 
 `release_cut cut` releases `release-cut.lock` as soon as the release is promoted, the adoption PR
@@ -113,7 +157,7 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
    - Records a settled, attested review of the exact present head through
      `lu_machinery.review.record_cf_verdict` from a real Git checkout (anchoring to the target
      repository checkout even if `primary_root` is a non-repo working directory).
-   - Once exact-head approval is recorded and CI checks are green on that same head, queues the PR
+   - Once any required approval is recorded and CI checks are green on that same head, queues the PR
      through `lu_machinery.publish pr-merge --match-head <sha> --expect-queue <bool>`.
    - Waits while the PR is in the merge queue.
    - Never starts or touches the post-release PR until the adoption PR is `MERGED`.
@@ -126,7 +170,7 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
      from the same trusted package that runs `advance` once when no post-release PR exists yet,
      taking the `X-Agent` trailer from `--x-agent`, configuration, or the merged adoption PR
      commit. Passing `--product-commit` and `--adopt-pr` updates
-     `.github/workflows/product-consumer.pin` to the merged adoption commit whose `uv.lock` was
+     `.github/product-consumer.pin` to the merged adoption commit whose `uv.lock` was
      verified against the release (while still retaining any concurrent pin update merged to
      machinery `main` after the release tag). Standalone `post-release` enforces the same
      merged-adoption and `uv.lock` proof before writing a promoted release's post-release PR.
@@ -184,7 +228,7 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
 
 ## When a whole-wheel guard stops the cut
 
-The "Whole-wheel consumer invariants" in `.github/workflows/product-consumer.pin` are product guards
+The "Whole-wheel consumer invariants" in `.github/product-consumer.pin` are product guards
 that walk the installed `lu_machinery` package. A new or changed module can fail one without any
 product test importing it. The cut runs them as product key tests before the tag. A failing node
 stops the cut by node ID. Nothing is published and no version is consumed. The next window retries.
@@ -197,7 +241,7 @@ new module), clear it in this order:
    files with the candidate wheel from the failing cut's `dist/` as well, and record both runs in the
    product PR (learn-ukrainian #13695 shows the pattern).
 2. **Then advance the pin.** Open a machinery PR that moves `commit` in
-   `.github/workflows/product-consumer.pin` to the green product `main` commit holding that change.
+   `.github/product-consumer.pin` to the green product `main` commit holding that change.
    Its `Installed wheel` CI job runs the pinned files with the wheel built from the PR merge
    candidate. That proves the guard passes with the candidate.
 

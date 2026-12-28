@@ -620,3 +620,81 @@ def test_merge_group_entry_point_fails_unreviewed_and_passes_reviewed(
         assert "::error::queue review gate: #2 " in out and "no fleet/cross-family-review status" in out
     else:
         assert f"every PR in candidate {candidate.s2} has an approved current head" in out
+
+
+def test_queue_replays_release_against_squash_parent_and_refuses_extra_edits(candidate, monkeypatch):
+    """A valid PR replay must not cover an extra lock edit, a different pin or stale release evidence."""
+    from lu_machinery import release_cut
+    from lu_machinery.review import release_proof as proof
+
+    repo = "agentic-machinery/machinery"
+    product = "learn-ukrainian/learn-ukrainian.github.io"
+    day = "2026-12-27"
+    title = "chore(release): record 0.1.2 and start 0.1.3"
+    npm = {"name": "lu-machinery-acp", "version": "0.1.2"}
+    old = {
+        "pyproject.toml": '[project]\nname = "lu-machinery"\nversion = "0.1.2"\n',
+        "package.json": json.dumps(npm, indent=2) + "\n",
+        "package-lock.json": json.dumps({**npm, "packages": {"": npm}}, indent=2) + "\n",
+        "uv.lock": '[[package]]\nname = "lu-machinery"\nversion = "0.1.2"\nsource = { editable = "." }\n',
+        "CHANGELOG.md": f"## [Unreleased]\n\n## [0.1.1] - 2026-12-26\n\n[Unreleased]: https://github.com/{repo}/compare/v0.1.1...HEAD\n",
+        proof.PIN: "commit " + "1" * 40 + "\ntest tests/test_guard.py\n",
+    }
+    new = {name: content.replace("0.1.2", "0.1.3") for name, content in old.items()}
+    new["CHANGELOG.md"] = release_cut.record_changelog(
+        old["CHANGELOG.md"], version="0.1.2", previous="0.1.1", date=day, notes="### Fixed\n\n- One", repo=repo,
+    )
+    new[proof.PIN] = release_cut.update_product_consumer_pin(
+        old[proof.PIN], product_commit="2" * 40, version="0.1.2", product_repo=product,
+        date=day, adopt_pr=4, commit_kind="merged_adoption",
+    )
+    (candidate.repo / ".github").mkdir()
+    parent = candidate.commit(candidate.tip, old, "prior queue entry")
+    head = candidate.commit(parent, new, title)
+    wheel = "lu_machinery-0.1.2-py3-none-any.whl"
+    api: dict[str, dict] = {
+        f"repos/{repo}/pulls/1": {
+            "number": 1, "state": "open", "base": {"sha": parent, "ref": "main", "repo": {"full_name": repo}},
+            "head": {"sha": head, "repo": {"full_name": repo}}, "title": title, "changed_files": len(new),
+            "created_at": day + "T19:00:00Z",
+        },
+        f"repos/{repo}/releases/tags/v0.1.2": {
+            "tag_name": "v0.1.2", "draft": False, "prerelease": False, "published_at": day,
+            "body": "### Fixed\n\n- One\n\n## Build\n...",
+            "assets": [{"name": wheel, "state": "uploaded", "digest": "sha256:" + "a" * 64,
+                        "browser_download_url": f"https://github.com/{repo}/releases/download/v0.1.2/{wheel}"}],
+        },
+        f"repos/{product}/pulls/4": {
+            "number": 4, "merged": True, "base": {"ref": "main", "repo": {"full_name": product}},
+            "head": {"ref": "release/lu-machinery-0.1.2", "repo": {"full_name": product}},
+            "merge_commit_sha": "2" * 40, "title": "chore(deps): adopt lu-machinery 0.1.2",
+        },
+    }
+    monkeypatch.setattr(proof, "_api", api.__getitem__)
+
+    url = f"https://github.com/{repo}/releases/download/v0.1.2/{wheel}"
+    product_lock = (
+        f'[[package]]\nname = "lu-machinery"\nversion = "0.1.2"\nsource = {{ url = "{url}" }}\n'
+        f'wheels = [{{ url = "{url}", hash = "sha256:{"a" * 64}" }}]\n'
+    )
+    pins = {"2" * 40: {"uv.lock": product_lock}}
+    monkeypatch.setattr(proof, "_blobs", lambda *_: pins)
+
+    def tier(changes):
+        sha = candidate.commit(parent, {**new, **changes}, title + " (#1)")
+        member = gate.Member(gate.Squash(sha, parent, 1), 1, head, gate._timestamp(ENQUEUED_AT), False)
+        return gate.member_tier(member, repository=repo)
+
+    assert tier({}) == "trivial"
+    pins["2" * 40]["uv.lock"] = product_lock.replace("a" * 64, "b" * 64)
+    assert tier({}) == "high"
+    pins["2" * 40]["uv.lock"] = product_lock
+    for path, addition in [
+        ("pyproject.toml", "dependencies = []\n"), ("uv.lock", "# extra\n"), ("package.json", " "),
+        ("CHANGELOG.md", "manual\n"), (proof.PIN, "test tests/extra.py\n"), ("extra.txt", "extra\n"),
+    ]:
+        assert tier({path: new.get(path, "") + addition}) == "high"
+    api[f"repos/{product}/pulls/4"]["merged"] = False
+    assert tier({}) == "high"
+    api.clear()
+    assert tier({}) == "high"

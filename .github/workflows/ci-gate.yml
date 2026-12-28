@@ -1295,7 +1295,7 @@ jobs:
         if: matrix.part != 'wheel'
         run: |
           set -euo pipefail
-          pin=.github/workflows/product-consumer.pin
+          pin=.github/product-consumer.pin
           commits="$(grep -c '^commit ' "$pin" || true)"
           commit="$(sed -nE 's/^commit ([0-9a-f]{40})$/\1/p' "$pin")"
           if [ "$commits" -ne 1 ] || [ -z "$commit" ]; then

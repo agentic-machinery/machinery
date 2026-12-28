@@ -429,11 +429,11 @@ def _seed_stray_machinery_repo(tmp_path: Path) -> tuple[Path, str]:
         json.dumps({"name": "lu-machinery-acp", "version": "0.1.22", "packages": {"": {"version": "0.1.22"}}}, indent=2) + "\n",
         encoding="utf-8",
     )
-    pin = machinery_seed / ".github/workflows/product-consumer.pin"
+    pin = machinery_seed / ".github/product-consumer.pin"
     pin.parent.mkdir(parents=True)
     pin.write_text(f"commit {'c' * 40}\n", encoding="utf-8")
     _git(machinery_seed, "add", "CHANGELOG.md", "pyproject.toml", "package.json", "package-lock.json",
-         ".github/workflows/product-consumer.pin")
+         ".github/product-consumer.pin")
     _git(machinery_seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "v0.1.21 base")
     _git(machinery_seed, "tag", "v0.1.21")
     (machinery_seed / "README.md").write_text("change\n", encoding="utf-8")
@@ -743,7 +743,7 @@ def test_created_commit_message_declares_x_agent_and_x_verified(tmp_path, monkey
         json.dumps({"name": "lu-machinery-acp", "version": "0.1.22", "packages": {"": {"version": "0.1.22"}}}, indent=2) + "\n",
         encoding="utf-8",
     )
-    pin_name = ".github/workflows/product-consumer.pin"
+    pin_name = ".github/product-consumer.pin"
     pin = machinery_seed / pin_name
     pin.parent.mkdir(parents=True)
     pin.write_text(f"commit {HEAD}\ntest tests/test_hooks.py\n", encoding="utf-8")
@@ -1623,7 +1623,7 @@ with tempfile.TemporaryFile() as scratch:
     assert scratch.read() == b"npm child\\n"
 Path("deployed").write_text("npm child")
 """)
-    pin = work / "src/.github/workflows/product-consumer.pin"
+    pin = work / "src/.github/product-consumer.pin"
     pin.parent.mkdir(parents=True)
     pin.write_text("test tests/test_boundary.py\n")
     interpreter = Path(sys.executable)
@@ -1864,7 +1864,7 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
         state["initial_product_head"] = _git(product_seed, "rev-parse", "HEAD")
         _git(tmp_path, "clone", "--quiet", str(product_seed), str(product))
         cut.product_remote = str(product_seed)
-        pin = work / "src/.github/workflows/product-consumer.pin"
+        pin = work / "src/.github/product-consumer.pin"
         pin.parent.mkdir(parents=True)
         pin.write_text(f"commit {HEAD}\ntest {hook_test}\n")
         cut.version = "0.1.22"
@@ -2693,7 +2693,7 @@ def test_pretag_consumer_checks_use_fresh_disposable_overlay_and_match_adopt_com
     remote = tmp_path / "product.git"
     _git(tmp_path, "clone", "--bare", str(product), str(remote))
 
-    pin = work / "src/.github/workflows/product-consumer.pin"
+    pin = work / "src/.github/product-consumer.pin"
     pin.parent.mkdir(parents=True)
     pin.write_text(f"commit {HEAD}\ntest tests/test_key.py\n", encoding="utf-8")
     wheel_bytes = b"verified candidate and published wheel"
@@ -4484,7 +4484,7 @@ def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypat
         title="chore(release): record 0.1.98 and start 0.1.99",
         branch="release/start-0.1.99", base_branch="main", base_sha="a" * 40, head_sha=head_sha,
         tier="high", risk="critical", review_profile="infra", author_model="claude-opus-5-5",
-        changed_paths=["CHANGELOG.md", ".github/workflows/product-consumer.pin"],
+        changed_paths=["CHANGELOG.md", ".github/workflows/ci-gate.yml"],
         round_number=1, budget=3, final_round=False,
     )
     assert "grants no landing authority" in brief_text
@@ -6177,7 +6177,7 @@ def test_post_release_refreshes_product_pin_provenance_and_retains_unchanged_or_
 ):
     """Defect class (#2528): post-release pin advancement leaves stale dated provenance comments above the new commit,
     or fails to preserve existing pin/provenance on no-product-commit and concurrent-edit paths."""
-    pin_name = ".github/workflows/product-consumer.pin"
+    pin_name = ".github/product-consumer.pin"
     initial_pin_text = (
         "# General header describing CI Gate consumer checks.\n"
         "#\n"
@@ -6357,7 +6357,7 @@ def test_consumer_checks_names_failing_whole_wheel_guard_node_and_blocks_publish
         json.dumps({"name": "lu-machinery-acp", "version": "0.1.22", "packages": {"": {"version": "0.1.22"}}}, indent=2) + "\n",
         encoding="utf-8",
     )
-    seed_pin = machinery_seed / ".github/workflows/product-consumer.pin"
+    seed_pin = machinery_seed / ".github/product-consumer.pin"
     seed_pin.parent.mkdir(parents=True)
     seed_pin.write_text(f"commit {HEAD}\ntest tests/test_red_team_consumer_trace.py\n", encoding="utf-8")
     (machinery_seed / "lu_machinery").mkdir()
@@ -6439,7 +6439,7 @@ def test_consumer_checks_names_failing_whole_wheel_guard_node_and_blocks_publish
         else:
             assert (selected, imports, reads) == ([], 0, 0)
 
-        pin = work / "src/.github/workflows/product-consumer.pin"
+        pin = work / "src/.github/product-consumer.pin"
         pin.parent.mkdir(parents=True)
         pin.write_text(f"commit {HEAD}\ntest {guard_rel}\n", encoding="utf-8")
 
@@ -6511,7 +6511,7 @@ def test_consumer_checks_refuses_missing_empty_or_corrupt_junit_and_invalid_pin(
     assert release_cut._read_product_consumer_tests(pin) == ["tests/test_a.py", "tests/test_b.py"]
 
     # The committed product-consumer.pin parses cleanly, includes the whole-wheel guards, and survives pin advancement.
-    committed_pin = Path(__file__).resolve().parents[1] / ".github/workflows/product-consumer.pin"
+    committed_pin = Path(__file__).resolve().parents[1] / ".github/product-consumer.pin"
     committed_tests = release_cut._read_product_consumer_tests(committed_pin)
     for required in (
         "tests/test_red_team_consumer_trace.py",
@@ -6534,7 +6534,7 @@ def test_consumer_checks_refuses_missing_empty_or_corrupt_junit_and_invalid_pin(
     # Fail-closed JUnit handling in consumer_checks: missing, empty, and corrupt XML all raise CutError.
     work = tmp_path / "work"
     (work / "src/.github/workflows").mkdir(parents=True)
-    (work / "src/.github/workflows/product-consumer.pin").write_text("test tests/test_a.py\n", encoding="utf-8")
+    (work / "src/.github/product-consumer.pin").write_text("test tests/test_a.py\n", encoding="utf-8")
     product = work / "product"
     product.mkdir()
     cut = Cut(
@@ -6585,7 +6585,7 @@ def test_consumer_checks_names_skipped_pinned_guard_node_hidden_by_a_passing_sib
     """Defect class (#1705, #2927 F1): a skipped pinned invariant node hides behind a passing sibling with no node-level evidence."""
     work = tmp_path / "work"
     (work / "src/.github/workflows").mkdir(parents=True)
-    (work / "src/.github/workflows/product-consumer.pin").write_text(
+    (work / "src/.github/product-consumer.pin").write_text(
         f"commit {HEAD}\ntest tests/test_a.py\n", encoding="utf-8",
     )
     product = work / "product"
@@ -7176,7 +7176,7 @@ def test_open_post_release_preserves_product_consumer_pin_update_and_rejects_inv
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Defect class: silent loss of product-consumer.pin update or premature post-release before adoption merges."""
-    pin_name = ".github/workflows/product-consumer.pin"
+    pin_name = ".github/product-consumer.pin"
     initial_pin = (
         "# General header describing CI Gate consumer checks.\n"
         "#\n"
@@ -7521,7 +7521,7 @@ def test_scheduled_release_windows_admit_0400_and_1700_utc_and_reject_retired_06
         (("docs/release.md", "docs/runbooks/release-advance.md"), "skip"),
         (("README.md", "CHANGELOG.md"), "skip"),
         (("tests/test_release_advance.py", "drill/clean-machine/README.md"), "skip"),
-        ((".github/workflows/ci-gate.yml", ".github/workflows/product-consumer.pin"), "skip"),
+        ((".github/workflows/ci-gate.yml", ".github/product-consumer.pin"), "skip"),
         (("lu_machinery/lint/mypy_baseline.json", "lu_machinery/ci/history-tests.txt"), "skip"),
         (("lu_machinery/release_advance.py",), "cut"),
         (("docs/release.md", "lu_machinery/release_cut.py"), "cut"),
@@ -7922,7 +7922,7 @@ def test_release_brief_rejects_unverified_artifacts_and_identifies_merged_pin(tm
         cut._release_review_evidence("adopt", branch, "", ["uv.lock"])
     with pytest.raises(CutError, match="invalid adoption version"):
         cut._release_review_evidence("adopt", "release/unknown", "", ["uv.lock"])
-    pin = [".github/workflows/product-consumer.pin"]
+    pin = [".github/product-consumer.pin"]
     with pytest.raises(CutError, match="cannot identify release"):
         cut._release_review_evidence("post-release", "release/start-0.1.142", "", pin)
     evidence = cut._release_review_evidence(

@@ -488,14 +488,14 @@ def test_agents_extensions_and_model_facing_docs_are_not_trivial(path):
 
 
 @pytest.mark.usefixtures("configured_roots")
-def test_release_adoption_lock_bump_is_trivial():
-    """Defect class: the product's adoption of an accepted release still needs a review."""
+def test_obsolete_lock_bump_cannot_bypass_review():
+    """Defect class: a retired lock still grants a review exemption."""
     repo = "learn-ukrainian/learn-ukrainian.github.io"
-    assert classify_pr_files([_modified("requirements-machinery.lock", LOCK_BUMP)], repository=repo) == "trivial"
-    # The adoption PR that also fixes product tests takes the tests' tier.
+    assert classify_pr_files([_modified("requirements-machinery.lock", LOCK_BUMP)], repository=repo) == "medium"
+    # The adoption PR that also fixes product tests keeps the lock’s tier.
     assert classify_pr_files([
         _modified("requirements-machinery.lock", LOCK_BUMP), _modified("tests/test_orient_api.py"),
-    ]) == "low"
+    ]) == "medium"
     # Machinery's post-release bump keeps its review: a patch cannot prove TOML or JSON scope.
     assert classify_pr_files(_release_cut()) == "high"
 
@@ -693,3 +693,69 @@ def test_ukrainian_code_review_prose_and_decision_records_pass_while_invented_gl
         )
         assert bad_result.claims_unsupported == 1, bad_summary
         assert bad_result.dropped_claims[0]["reason"] == "claim_not_in_captured_output"
+
+
+@pytest.mark.usefixtures("configured_roots")
+def test_adoption_requires_published_wheel_and_trusted_product_gate(monkeypatch):
+    """A two-file adoption must not pass on an untrusted runtime, wrong digest, edit or moved head."""
+    from lu_machinery.review import release_proof as proof
+
+    repo = "learn-ukrainian/learn-ukrainian.github.io"
+    source = "agentic-machinery/machinery"
+    base, head = "b" * 40, "a" * 40
+    rows = [_modified("uv.lock"), _modified("pyproject.toml")]
+
+    def files(version, digest):
+        url = f"https://github.com/{source}/releases/download/v{version}/lu_machinery-{version}-py3-none-any.whl"
+        return {
+            "pyproject.toml": (
+                f'[project]\ndependencies = ["lu-machinery=={version}"]\n[tool.uv.sources]\n'
+                f'lu-machinery = {{ url = "{url}" }}\n[tool.uv.exclude-newer-package]\nlu-machinery = false\n'
+            ),
+            "uv.lock": (
+                f'[[package]]\nname = "lu-machinery"\nversion = "{version}"\nsource = {{ url = "{url}" }}\n'
+                f'wheels = [{{ url = "{url}", hash = "sha256:{digest}" }}]\n'
+            ),
+        }
+
+    wheel = "lu_machinery-0.1.3-py3-none-any.whl"
+    api = {
+        f"repos/{repo}/pulls/7": {
+            "number": 7, "state": "open", "base": {"sha": base, "ref": "main", "repo": {"full_name": repo}},
+            "head": {"sha": head, "repo": {"full_name": repo}}, "title": "chore(deps): adopt lu-machinery 0.1.3",
+            "changed_files": 2,
+        },
+        f"repos/{repo}/compare/{base}...{head}": {"files": rows, "merge_base_commit": {"sha": base}},
+        f"repos/{source}/releases/tags/v0.1.3": {
+            "tag_name": "v0.1.3", "draft": False, "prerelease": False, "published_at": "2026-12-27",
+            "assets": [{"name": wheel, "state": "uploaded", "digest": "sha256:" + "3" * 64,
+                        "browser_download_url": f"https://github.com/{source}/releases/download/v0.1.3/{wheel}"}],
+        },
+    }
+    blobs = {base: files("0.1.2", "2" * 64), head: files("0.1.3", "3" * 64)}
+    monkeypatch.setattr(proof, "_api", api.__getitem__)
+    monkeypatch.setattr(proof, "_blobs", lambda *_: blobs)
+
+    def tier():
+        return classify_pr_files(rows, repository=repo, pr_number=7, expected_head=head)
+
+    blobs[base][proof.WORKFLOW] = "jobs: {ci-gate: {steps: []}}"
+    assert tier() == "high"
+    blobs[base][proof.WORKFLOW] = (
+        "jobs:\n  ci-gate:\n    steps:\n      - run: python -m lu_machinery.ci.queue_review_gate\n"
+        "        env: {LU_REVIEW_RUNTIME: trusted-main}\n"
+    )
+    assert tier() == "trivial"
+    assert classify_pr_files(rows, repository=repo) == "high"
+    assert classify_pr_files(rows, repository=repo, pr_number=7, expected_head="c" * 40) == "high"
+    assert classify_pr_files([*rows, _modified("tests/extra.py")], repository=repo, pr_number=7) == "high"
+    for version, digest in [("0.1.1", "3" * 64), ("0.1.3", "4" * 64)]:
+        blobs[head] = files(version, digest)
+        assert tier() == "high"
+    for path, extra in [("uv.lock", '[[package]]\nname = "other"\n'), ("pyproject.toml", "# edit\n")]:
+        blobs[head] = files("0.1.3", "3" * 64)
+        blobs[head][path] += extra
+        assert tier() == "high"
+    blobs[head] = files("0.1.3", "3" * 64)
+    blobs[head]["pyproject.toml"] = blobs[head]["pyproject.toml"].replace("github.com", "example.org")
+    assert tier() == "high"

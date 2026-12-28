@@ -10,7 +10,7 @@ If the operator would not miss it, do not dispatch it. A simple manual procedure
 
 | Tier | Changes | Review before merge, besides green required CI |
 | --- | --- | --- |
-| Trivial | Root documentation for people; the product's `lu-machinery` lock bump | None |
+| Trivial | Root documentation for people and reproduced release changes | None |
 | Low | Deleted unused code, test-only, data, `docs/**` | One quick red-team pass: an exact-head APPROVE from any qualified non-author, any family, `--risk low`, reporting only break-it findings that meet §3 and rule 6 test findings |
 | Medium | Ordinary code | One exact-head cross-family review |
 | High | CI workflows, launchers, publishing and merge gates, credentials, security tooling, installers, dependency files, code that deletes or renames durable data | One exact-head cross-family review at `--risk high` |
@@ -19,13 +19,36 @@ If the operator would not miss it, do not dispatch it. A simple manual procedure
 - The files set the tier, never the author, and the highest tier touched wins
   (`lu_machinery/config/review_tiers.yaml`, applied at every gate). Deleting a High-tier path, learner content or
   a Trivial document keeps that path's tier.
-- **Trivial is exact**: a root `README`, `CHANGELOG.md`, `LICENSE` or `SECURITY.md`, or a one-hunk
-  `requirements-machinery.lock` patch that only raises the `lu-machinery==` line and its hashes. Agents read
-  everything else, `docs/` and code comments included. Security-sensitive paths and learner content are never
-  Trivial, and a recorded rejection still blocks a Trivial head.
+- **Trivial** covers a root `README`, `CHANGELOG.md`, `LICENSE` or `SECURITY.md`. The only release
+  exceptions are the exact machinery post-release record and product adoption described below.
+  Security-sensitive paths and learner content always require review. A recorded rejection still blocks.
 - **Security floor:** a code or infra change touching a `lu_machinery/review/security_paths.py` path
   (renames and deletions included) is reviewed at `critical`, whatever risk was passed. Nothing lowers it.
 - The resolver seats reviewers under [model-assignment](../../../rules/model-assignment.md).
+
+### Release replay and audit (#3908)
+
+Use the installed trusted classifier with `--repository owner/name --pr N`. A patch, title, label or
+saved tier cannot establish a release exemption. Require a same-repository PR against `main`, green CI
+and a fresh replay on the queue parent and squash. Any missing proof leaves the normal review in place.
+
+- Machinery `chore(release)` advances the package versions by one patch, replays the changelog from
+  published notes and optionally advances `.github/product-consumer.pin` to the verified merged
+  adoption. Only the dated provenance and commit may change in that pin.
+- Product `chore(deps): adopt lu-machinery` changes only `pyproject.toml` and `uv.lock` to a higher
+  published machinery wheel with its exact address and SHA-256. This requires the product's trusted
+  main runtime described in the [release runbook](../../../../../docs/runbooks/release-advance.md#release-replay).
+- Page indexes, extra files, renames, formatting, generated data, baselines, allowlists, dependency
+  updates outside the machinery pin and the old requirements lock receive no release exemption.
+
+Starting at activation, the integration owner orders exempt merges by UTC merge time, repository and
+PR number. In each successive group of ten, audit the first, including the first of a partial group.
+Within 24 hours of merge, the owner assigns a qualified reviewer from another family to read the
+merged diff against its first parent, compare it with the original release, and record findings on
+the PR. If an audit is overdue, proof cannot be reconstructed, or a material fault is found, stop
+using the exemption, require normal reviews and notify the CTO immediately. The CTO owns a reviewed
+revert of the exemption and any necessary repair before resumption. At 14 days compare both cohorts
+with the runbook baseline. Any increase in either repair or revert rate also restores normal review.
 
 ## 3. Findings
 
