@@ -114,10 +114,19 @@ verifier identity and round checks in the consumer.
 
 ## Adopting a predecessor's live children
 
-The same `Successor-of:` line lets a successor turn start while its predecessor's
-workers still run. At launch the dispatcher checks that the named turn ran on this
-stream and settled with exactly that receipt. If so, the predecessor's live children
-no longer hold the stream claim, and the new turn takes them over:
+The CTO can start the next turn while the previous turn's workers still run.
+Copy the exact `Successor-of:` line from the dispatch refusal to the first line
+of the new brief. A verified handoff uses the receipt ID shown above.
+
+If the turn ended without a receipt, changed its tree, settled with orphaned
+children, ran out of allowance or timed out, the last field is the digest of
+the held lease. The dispatcher matches the terminal run and stream to Monitor's
+conflict, repeats the process, service, placement and child checks, then releases
+that exact lease. Only the launch that wins the immediately following lease
+generation can use that digest. The fault stays on the old record. A lease
+digest cannot prove a finished batch's lineage.
+
+The successor takes over the live children in both cases.
 
 - Its record lists the exact runs in `adopted_children`. They count as its own
   children when it settles.
@@ -126,9 +135,9 @@ no longer hold the stream claim, and the new turn takes them over:
 - It can read an adopted ordinary read-only child's reply with `dispatch wait --reply`.
   A turn placed on a peer cannot do that yet.
 
-An unknown or unreadable child still holds the claim. A line that does not verify
-adopts nothing: the dispatcher prints the reason and the launch follows the usual
-claim rules. A dry run does not read the line, so it still reports the stream as
+An unknown or unreadable child still holds the claim. The dispatcher refuses
+an invalid `Successor-of:` first line and prints the reason. A dry run does
+not read the line, so it still reports the stream as
 leased. The turn's limit on concurrent children counts only the ones it
 dispatched itself, and `stage-result` still accepts only those.
 

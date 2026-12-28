@@ -72,9 +72,11 @@ nonce is `run_nonce` in your record; `action` is `continue` or `handoff`):
   --task-id "$LEARN_UKRAINIAN_DISPATCH_TASK_ID" --run-nonce <nonce>
 ```
 
-Enforcement starts no successor and changes no lease. The CTO dispatches the successor, which must win the stream claim
-first. A running child keeps your claim held, except from a successor whose brief carries your verified `Successor-of`
-line: it starts at once and adopts your live children.
+Enforcement starts no successor and changes no lease. The CTO dispatches the successor. If live children hold
+the claim, copy the exact `Successor-of` line from the refusal to the first line of the new brief. This also
+works after a missing receipt, a changed tree, orphaned children, an allowance limit or a timeout. Dispatch
+must prove the previous turn's processes are gone and win the next claim on that stream. The successor then
+adopts the live children. The previous turn keeps its recorded outcome.
 
 ## What a turn may do
 

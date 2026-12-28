@@ -23,7 +23,7 @@ from typing import Any, TypeGuard
 
 from lu_machinery.common import admission_memory, json_depth, test_slots
 from lu_machinery.common.task_store_paths import tasks_dir
-from lu_machinery.dispatcher import placement, store
+from lu_machinery.dispatcher import lineage, placement, store
 from lu_machinery.dispatcher.store import RefusalReason
 from lu_machinery.orchestration import dispatch_admission as legacy
 from lu_machinery.orchestration import worktree_prep
@@ -781,7 +781,7 @@ def _claimed_lease(response, stream: str, holder: dict, session_id: str, lease_i
 
 
 def claim_turn(stream: str, task_id: str, run_nonce: str, *, agent: str, ttl_s: int,
-               prompt: bytes = b"", _released_predecessor: bool = False) -> dict:
+               prompt: bytes = b"", launch: dict | None = None, _released_predecessor: bool = False) -> dict:
     """Claim ``stream``'s Monitor lease for this turn: the envelope to keep, or a typed Refused (exit 3).
 
     ``orchestrator_stream_leased`` only for a verified conflict (Monitor's turn-conflict detail); every other
@@ -811,7 +811,7 @@ def claim_turn(stream: str, task_id: str, run_nonce: str, *, agent: str, ttl_s: 
     except RemoteClaimConflictError as exc:
         if exc.detail.startswith(f"{TURN_CONFLICT_PREFIX}:"):
             detail = exc.detail[len(TURN_CONFLICT_PREFIX) + 1:].strip()
-            if not _released_predecessor and _release_cleared_predecessor(stream, detail, prompt):
+            if not _released_predecessor and _release_cleared_predecessor(stream, detail, prompt, launch=launch):
                 return claim_turn(stream, task_id, run_nonce, agent=agent, ttl_s=ttl_s, _released_predecessor=True)
             match = _LEASE_DIGEST_RE.search(detail)
             note = _held_turn_lease_note(stream, lease_digest=match.group(1), prompt=prompt) if match else None
@@ -1097,10 +1097,10 @@ def _held_turn_lease_note(
             return f"holder_task={tid} status={status}"
         held = _held_turn_lease_reason(matched)
         base = f"holder_task={tid} status={status} held_reason={held}" if held else f"holder_task={tid} status={status}"
-        from lu_machinery.dispatcher import lineage, worker
+        from lu_machinery.dispatcher import worker
 
         if worker._children_hold_may_rerelease(matched) and (
-            hint := lineage.successor_adoption_hint(prompt, stream, matched)
+            hint := lineage.successor_adoption_hint(prompt, stream, matched, lease_digest=lease_digest)
         ):
             return f"{base}; {hint}"
         return base
@@ -1108,12 +1108,14 @@ def _held_turn_lease_note(
         return None
 
 
-def _release_cleared_predecessor(stream: str, detail: str, prompt: bytes = b"") -> bool:
+def _release_cleared_predecessor(
+    stream: str, detail: str, prompt: bytes = b"", *, launch: dict | None = None,
+) -> bool:
     """Release the settled turn that holds ``stream`` when a fresh proof says nothing of it still blocks.
 
     Matches only the lease digest in this conflict's detail, then runs the turn's own release proof
     when that turn's settlement recorded a children_unsettled hold. Live children do not block when
-    ``prompt`` proves the claimant continues that turn (``lineage.continues``). A running turn, a child that
+    ``prompt`` proves the claimant continues that turn (``lineage.handed_off_by``). A running turn, a child that
     still blocks, lost evidence, a stranded supervisor, or any unreadable state stays held. One attempt.
     Never raises.
     """
@@ -1124,16 +1126,27 @@ def _release_cleared_predecessor(stream: str, detail: str, prompt: bytes = b"") 
     try:
         from lu_machinery.dispatcher import worker
 
-        holders = store.list_tasks(match_record=lambda held: _record_matches_turn_lease(held, stream, digest))
-        matched = next(iter(holders), None)
+        matched = lineage.handed_off_by(prompt, stream, lease_digest=digest)
+        adopted = matched is not None
+        if matched is None:
+            holders = store.list_tasks(match_record=lambda held: _record_matches_turn_lease(held, stream, digest))
+            matched = next(iter(holders), None)
+        elif launch is None:
+            raise lineage.LineageRefusal("successor_launch_missing")
         if not isinstance(matched, dict) or matched.get("status") in store.ACTIVE:
             return False
         if not worker._children_hold_may_rerelease(matched):
             return False
-        from lu_machinery.dispatcher import lineage
-
-        adopted = lineage.continues(prompt, stream, matched)
-        return worker._release_stream(matched, evidence_lost=False, adopted=adopted) is True
+        if worker._release_stream(matched, evidence_lost=False, adopted=adopted) is not True:
+            return False
+        if adopted and launch is not None:
+            # Only this launcher may use the conflict's digest after the release, never a later free claim.
+            launch["predecessor_lease_digest"] = digest
+            launch["predecessor_generation"] = matched[TURN_LEASE_KEY]["lease"]["generation"]
+        return True
+    except lineage.LineageRefusal as exc:
+        print(f"dispatcher: the brief's Successor-of line adopts no children: {exc}", file=sys.stderr)
+        return False
     except Exception:
         return False
 
@@ -1377,8 +1390,19 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
     meter, budget, budget_error = _meter_budget(spec, placed=placed, keeps_line=keeps_line)
     try:
         if orchestrator is not None:
+            prompt = spec.prompt_file.read_bytes() if spec is not None else b""
             turn_lease = claim_turn(orchestrator["stream"], task_id, run_nonce, agent=agent, ttl_s=turn_ttl_s,
-                                    prompt=spec.prompt_file.read_bytes() if spec is not None else b"")
+                                    prompt=prompt, launch=launch)
+            if launch is not None and "predecessor_lease_digest" in launch:
+                # A contender could have both claimed and released between our release and retry.
+                if turn_lease["lease"]["generation"] != launch["predecessor_generation"] + 1:
+                    raise _lease_refused("predecessor_not_last_holder")
+            elif launch is not None:
+                # A free stream proves no failed predecessor. Only an ordinary handoff may name one here.
+                try:
+                    lineage.handed_off_by(prompt, orchestrator["stream"])
+                except lineage.LineageRefusal as exc:
+                    raise _lease_refused(f"invalid Successor-of first line ({exc})") from None
         refusal = None
         locked = None
         locked_eval = None
