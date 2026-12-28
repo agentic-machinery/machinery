@@ -537,7 +537,7 @@ the parameters and `/docs` is the interactive explorer. The primary routes:
 | Open PRs with CI, review and queue state | `GET /api/git/pull-requests` |
 | Issue stream hygiene, daily upkeep | `GET /api/issues/streams`, `GET /api/issues/upkeep` |
 | Which worktrees exist and which branches are they on? | `GET /api/worktrees` |
-| Subscription usage, pace and limits | `GET /api/runtime/subscriptions`, `GET /api/state/pace/v1`, `GET /api/ai-accounts/v1` |
+| Subscription usage, pace and limits | `GET /api/runtime/subscriptions`, `GET /api/state/pace/v1`, `GET /api/ai-accounts/v1`; daily room of the voice models: `GET /api/provider-limits/v1` |
 | Routing budget and recent routing decisions | `GET /api/state/routing-budget`, `GET /api/runtime/routing` |
 | Account sign-ins | `GET /api/runtime/logins` |
 | Disk per server; server load and memory | `GET /api/ops/v1/disk`, `GET /api/telemetry/v1/servers` |
