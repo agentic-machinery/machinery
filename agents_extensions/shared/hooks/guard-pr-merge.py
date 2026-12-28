@@ -92,7 +92,8 @@ def _merge_candidate(command: str, *, stdin: bool = False) -> bool:
         return True
     # Keep both spellings because stripping quotes turns f'gh ...' into fgh.
     words = probe + "\n" + command
-    if not re.search(r"(?<![\w-])merge(?![\w-])", words):
+    # The hyphen in `${ACTION:-merge}` starts a default, unlike the one in `--no-merge`.
+    if not re.search(r"(?:(?<![\w-])|\$\{[^{}\s]*-)merge(?![\w-])", words):
         return False
     # Only the input can assemble argv in any order, not an earlier PR read.
     if not stdin and "<<" in command and _merge_candidate(command.partition("<<")[2], stdin=True):
@@ -103,7 +104,7 @@ def _merge_candidate(command: str, *, stdin: bool = False) -> bool:
         return False
     if stdin:
         return bool(re.search(r"\bpr\b", words))
-    return bool(re.search(r"\bpr\b(?!-|\s+[A-Za-z_])|\bgh\s+\$|=(?:gh|pr)\b", probe))
+    return bool(re.search(r"\bpr\b(?!-|[ \t]+[A-Za-z_])|\bgh\s+\$|=(?:gh|pr)\b", probe))
 
 
 def _plain_pr_read(command: str) -> bool:
