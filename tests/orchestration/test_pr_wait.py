@@ -985,3 +985,184 @@ def test_ejected_between_waits_and_trivial_tier_reporting() -> None:
     assert triv_payload["event"] == "ready"
     assert triv_payload["verdict"]["state"] == "not_required"
     assert triv_payload["verdict"]["recorded_on_github"] is False
+
+
+def _gql_pr_node(
+    number: int,
+    *,
+    state: str = "OPEN",
+    merged: bool = False,
+    head: str = HEAD,
+    head_ref: str = "agy/test-branch",
+    check_runs: list[dict[str, Any]] | None = None,
+    comments: list[dict[str, Any]] | None = None,
+    files: list[dict[str, str]] | None = None,
+    in_queue: bool = False,
+    queue_pos: int | None = None,
+    queue_state: str | None = None,
+    timeline: list[dict[str, Any]] | None = None,
+    merge_sha: str | None = None,
+    checks_truncated: bool = False,
+    comments_truncated: bool = False,
+) -> dict[str, Any]:
+    runs = check_runs if check_runs is not None else [
+        {
+            "__typename": "CheckRun",
+            "name": "CI Gate",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2026-12-28T00:00:00Z",
+            "completedAt": "2026-12-28T00:01:00Z",
+            "detailsUrl": f"https://github.com/{REPO}/actions/runs/5001/job/101",
+            "checkSuite": {
+                "app": {"slug": "github-actions", "databaseId": 15368},
+                "workflowRun": {"databaseId": 5001, "workflow": {"databaseId": 77, "name": "CI"}},
+            },
+        }
+    ]
+    file_nodes = files if files is not None else [{"path": "lu_machinery/fleet_comms/seat_wait.py", "changeType": "MODIFIED"}]
+    return {
+        "number": number,
+        "state": state,
+        "merged": merged,
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRefName": head_ref,
+        "headRefOid": head,
+        "baseRefName": "main",
+        "mergeStateStatus": "CLEAN",
+        "isInMergeQueue": in_queue,
+        "isMergeQueueEnabled": True,
+        "mergeCommit": {"oid": merge_sha} if merge_sha else None,
+        "mergeQueueEntry": {"position": queue_pos, "state": queue_state} if in_queue else None,
+        "labels": {"totalCount": 0, "nodes": []},
+        "files": {"totalCount": len(file_nodes), "nodes": file_nodes},
+        "timelineItems": {"nodes": timeline or []},
+        "commits": {
+            "nodes": [
+                {
+                    "commit": {
+                        "oid": head,
+                        "statusCheckRollup": {
+                            "state": "SUCCESS",
+                            "contexts": {
+                                "totalCount": len(runs),
+                                "pageInfo": {"hasNextPage": checks_truncated},
+                                "nodes": runs,
+                            },
+                        },
+                    }
+                }
+            ]
+        },
+        "comments": {
+            "totalCount": len(comments or []),
+            "pageInfo": {"hasPreviousPage": comments_truncated},
+            "nodes": comments or [],
+        },
+    }
+
+
+def _gql_verdict_comment(verdict: str, *, head: str = HEAD, task: str = "rev-1") -> dict[str, Any]:
+    rest_comment = _verdict_comment(verdict, head=head, task=task)
+    return {
+        "databaseId": rest_comment["id"],
+        "body": rest_comment["body"],
+        "author": {"login": RECORDER_LOGIN},
+        "authorAssociation": "OWNER",
+        "createdAt": rest_comment["created_at"],
+        "updatedAt": rest_comment["updated_at"],
+    }
+
+
+def test_read_repo_pull_requests_single_graphql_call_evaluates_all_states_and_fails_closed() -> None:
+    """Defect class: batch repo PR reader makes multiple calls per repo, misreads verdicts/ejections, or reports green on truncation/errors."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_graphql(query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        calls.append((query, variables))
+        return {
+            "data": {
+                "viewer": {"login": RECORDER_LOGIN},
+                "repository": {
+                    "pullRequests": {
+                        "totalCount": 3,
+                        "pageInfo": {"hasNextPage": False},
+                        "nodes": [
+                            _gql_pr_node(
+                                101,
+                                head_ref="agy/w1",
+                                comments=[_gql_verdict_comment("APPROVED", task="rev-101")],
+                            ),
+                            _gql_pr_node(
+                                102,
+                                head_ref="agy/w2",
+                                check_runs=[
+                                    {
+                                        "__typename": "CheckRun",
+                                        "name": "Ruff",
+                                        "status": "COMPLETED",
+                                        "conclusion": "FAILURE",
+                                        "startedAt": "2026-12-28T00:00:00Z",
+                                        "completedAt": "2026-12-28T00:01:00Z",
+                                        "detailsUrl": f"https://github.com/{REPO}/actions/runs/5002/job/102",
+                                        "checkSuite": {
+                                            "app": {"slug": "github-actions", "databaseId": 15368},
+                                            "workflowRun": {"databaseId": 5002, "workflow": {"databaseId": 77, "name": "CI"}},
+                                        },
+                                    }
+                                ],
+                                timeline=[
+                                    {
+                                        "__typename": "RemovedFromMergeQueueEvent",
+                                        "beforeCommit": {"oid": HEAD},
+                                        "createdAt": "2026-12-28T00:02:00Z",
+                                        "reason": "MERGE_CONFLICT",
+                                    }
+                                ],
+                            ),
+                            _gql_pr_node(103, head_ref="agy/w3", checks_truncated=True, comments_truncated=True),
+                        ],
+                    },
+                    "p_200": _gql_pr_node(200, state="MERGED", merged=True, merge_sha=MERGE_SHA),
+                    "p_201": None,
+                },
+            },
+            "errors": [{"type": "NOT_FOUND", "path": ["repository", "p_201"], "message": "not found"}],
+        }
+
+    batch = pr_wait.read_repo_pull_requests(
+        REPO,
+        pr_numbers=(200, 201),
+        include_open=True,
+        graphql_fn=fake_graphql,
+    )
+    assert len(calls) == 1
+    assert batch.ok is True
+    assert batch.by_number[101].checks_state == "green"
+    assert batch.by_number[101].verdict_state == "APPROVED"
+    assert batch.by_number[102].checks_state == "red"
+    assert batch.by_number[102].failed_checks == ("Ruff",)
+    assert batch.by_number[102].queue_ejected_token == "2026-12-28T00:02:00Z:MERGE_CONFLICT"
+    # Truncated check/comment pages must fail closed as unknown, never green.
+    assert batch.by_number[103].checks_state == "unknown"
+    assert batch.by_number[103].verdict_state == "unknown"
+    assert batch.by_number[200].state == "MERGED"
+    assert batch.by_number[200].merge_commit == MERGE_SHA
+    assert batch.by_number[201].state == "unknown"
+    assert batch.by_number[201].reason == "pr_not_found"
+
+    # Non-NOT_FOUND GraphQL failure fails closed for the repository.
+    failed_batch = pr_wait.read_repo_pull_requests(
+        REPO,
+        pr_numbers=(101,),
+        include_open=False,
+        graphql_fn=lambda _q, _v: {"errors": [{"type": "INTERNAL", "message": "boom"}]},
+    )
+    assert failed_batch.ok is False
+    assert failed_batch.reason == "github_graphql_error"
+
+    # parse_pr_ref accepts OWNER/NAME#N and rejects malformed strings.
+    assert pr_wait.parse_pr_ref("agentic-machinery/machinery#3909") == ("agentic-machinery/machinery", 3909)
+    with pytest.raises(ValueError, match="invalid PR reference"):
+        pr_wait.parse_pr_ref("3909")

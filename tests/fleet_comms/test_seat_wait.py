@@ -229,6 +229,7 @@ def test_ac02_worker_started_after_wait_began_is_discovered_and_reported(
 ) -> None:
     """Defect class: seat-wait only watches tasks present at startup and misses tasks started later (AC-02)."""
     plane, tasks, _ = isolated_env
+    _write_worker_task(tasks, "lead-cheap", status="running", run_nonce="6" * 32, orchestrator_stream_id="epic:6943", repo=None)
     clock = FakeClock()
     tick = 0
 
@@ -2682,6 +2683,7 @@ def test_lead_seat_files_routine_mail_and_delivers_real_mail_in_same_wake(
 ) -> None:
     """Defect class: lead seats lack routine-mail filing or still need a second receive turn for real mail (#3909)."""
     plane, tasks, _ = isolated_env
+    _write_worker_task(tasks, "lead-cheap", status="running", run_nonce="6" * 32, orchestrator_stream_id="epic:6943", repo=None)
     clock = FakeClock()
     journal_entries: list[JournalRecord] = []
 
@@ -2769,6 +2771,7 @@ def test_seat_wait_deliver_requires_worker_id_and_leaves_unreadable_body_unclaim
 ) -> None:
     """Defect class: --deliver claims without a consumer identity or attaches a fence to an unreadable delivery."""
     plane, tasks, _ = isolated_env
+    _write_worker_task(tasks, "lead-cheap", status="running", run_nonce="6" * 32, orchestrator_stream_id="epic:6943", repo=None)
     clock = FakeClock()
 
     missing_id_payload, ok_missing = run_seat_wait(
@@ -2816,6 +2819,7 @@ def test_lead_seat_watches_own_initiator_and_parent_workers_via_cli(
 ) -> None:
     """Defect class: lead seat-wait watches CTO tasks instead of its own initiated or child workers."""
     plane, tasks, _ = isolated_env
+    _write_worker_task(tasks, "lead-cheap", status="running", run_nonce="6" * 32, orchestrator_stream_id="epic:6943", repo=None)
     clock = FakeClock()
     _write_task(tasks, "cto-other", status="done", run_nonce="1" * 32, initiator="claude-cto")
     _write_task(tasks, "infra-live", status="running", run_nonce="2" * 32, initiator="claude-infra-sess1")
@@ -2900,4 +2904,547 @@ def test_lead_seat_watches_own_initiator_and_parent_workers_via_cli(
     assert rc == 0
     cli_out = json.loads(capsys.readouterr().out)
     assert cli_out["event"] == "timeout"
+
+
+def _write_worker_task(
+    tasks_dir: Path,
+    task_id: str,
+    *,
+    status: str = "running",
+    run_nonce: str,
+    parent_task_id: str | None = None,
+    parent_run_nonce: str | None = None,
+    repo: str | None = "agentic-machinery/machinery",
+    worktree_branch: str | None = None,
+    head_sha: str | None = None,
+    delivery_pr: str | None = None,
+    delivery_merge_sha: str | None = None,
+    orchestrator_stream_id: str | None = None,
+) -> Path:
+    record: dict[str, Any] = {
+        "schema_version": 2,
+        "task_id": task_id,
+        "run_nonce": run_nonce,
+        "status": status,
+        "initiator": "claude-cto",
+        "mode": "workspace-write",
+        "started_at": "2026-12-28T12:00:00+00:00",
+    }
+    if parent_task_id is not None:
+        record["parent_task_id"] = parent_task_id
+    if parent_run_nonce is not None:
+        record["parent_run_nonce"] = parent_run_nonce
+    if repo is not None:
+        record["repository"] = repo
+    if worktree_branch is not None:
+        record["worktree_branch"] = worktree_branch
+    if head_sha is not None:
+        record["head_sha"] = head_sha
+    if delivery_pr is not None:
+        record["delivery_pr"] = delivery_pr
+    if delivery_merge_sha is not None:
+        record["delivery_merge_sha"] = delivery_merge_sha
+    if orchestrator_stream_id is not None:
+        record["orchestrator"] = {"stream": orchestrator_stream_id}
+    path = tasks_dir / f"{task_id}.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    return path
+
+
+def _record_takeover(tasks_dir: Path, pred_id: str, pred_nonce: str, succ_id: str, succ_nonce: str) -> None:
+    artifacts = tasks_dir / f"{pred_id}.artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    (artifacts / f"adopted-by-{pred_nonce}").write_text(f"{succ_id} {succ_nonce}\n", encoding="utf-8")
+
+
+def test_ac01_no_flags_resolves_turn_env_and_harness_timeout(
+    isolated_env: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: lead turn must pass four flags and explicit timeout instead of running seat-wait with no flags (AC-01)."""
+    plane, tasks, _ = isolated_env
+    lead_id = "turn-debt-lead8"
+    lead_nonce = "a" * 32
+    _write_worker_task(tasks, lead_id, status="running", run_nonce=lead_nonce, orchestrator_stream_id="epic:6943")
+
+    parser = seat_wait.build_parser()
+    opts_agy = seat_wait.resolve_cli_options(
+        parser.parse_args([]),
+        environ={
+            "LEARN_UKRAINIAN_DISPATCH_TASK_ID": lead_id,
+            "LU_INBOX_WORKER": f"{lead_id}-{lead_nonce}",
+            "LEARN_UKRAINIAN_DISPATCH_AGENT": "agy",
+        },
+    )
+    assert opts_agy["recipient"] == lead_id
+    assert opts_agy["worker_id"] == f"{lead_id}-{lead_nonce}"
+    assert opts_agy["watch_parent_task_id"] == lead_id
+    assert opts_agy["deliver_mail"] is True
+    assert opts_agy["timeout"] == 900.0
+
+    opts_claude = seat_wait.resolve_cli_options(
+        parser.parse_args(["--pr", "agentic-machinery/machinery#3909", "--pr", "agentic-machinery/machinery#3910"]),
+        environ={
+            "SESSION_HANDOFF_AGENT": "claude-infra",
+            "LEARN_UKRAINIAN_DISPATCH_AGENT": "claude",
+        },
+    )
+    assert opts_claude["recipient"] == "claude-infra"
+    assert opts_claude["worker_id"] == "claude-infra"
+    assert opts_claude["watch_initiator"] == "claude-infra"
+    assert opts_claude["deliver_mail"] is True
+    assert opts_claude["timeout"] == 540.0
+    assert opts_claude["prs"] == (("agentic-machinery/machinery", 3909), ("agentic-machinery/machinery", 3910))
+
+    with pytest.raises(ValueError, match="--recipient is required"):
+        seat_wait.resolve_cli_options(parser.parse_args([]), environ={})
+
+    # Real end-to-end `fleet_comms seat-wait` with zero flags wakes on real mail with body and fence token.
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", lead_id)
+    monkeypatch.setenv("LU_INBOX_WORKER", f"{lead_id}-{lead_nonce}")
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_AGENT", "agy")
+    _publish(plane, sender="worker-a", recipient=lead_id, kind="question", body="question: approve route?")
+
+    rc = cli.main(["seat-wait"])
+    assert rc == cli.EXIT_OK
+    out = json.loads(capsys.readouterr().out)
+    assert out["event"] == "mail"
+    assert out["content_included"] is True
+    assert out["mail"]["body"] == "question: approve route?"
+    assert out["mail"]["fence_token"] == 1
+
+
+def test_ac02_adopted_workers_chain_of_two_takeovers_and_foreign_isolation(
+    isolated_env: tuple[Path, Path, Path],
+) -> None:
+    """Defect class: lead after two take-overs misses predecessor workers, or an unrelated lead sees foreign workers (AC-02)."""
+    plane, tasks, _ = isolated_env
+    n1, n2, n3, nf = "1" * 32, "2" * 32, "3" * 32, "f" * 32
+    _write_worker_task(tasks, "turn-lead-1", status="no_deliverable", run_nonce=n1, orchestrator_stream_id="epic:6943")
+    _write_worker_task(tasks, "turn-lead-2", status="no_deliverable", run_nonce=n2, orchestrator_stream_id="epic:6943")
+    _write_worker_task(tasks, "turn-lead-3", status="running", run_nonce=n3, orchestrator_stream_id="epic:6943")
+    _write_worker_task(tasks, "turn-foreign", status="running", run_nonce=nf, orchestrator_stream_id="epic:7994")
+
+    _record_takeover(tasks, "turn-lead-1", n1, "turn-lead-2", n2)
+    _record_takeover(tasks, "turn-lead-2", n2, "turn-lead-3", n3)
+
+    _write_worker_task(tasks, "w1-from-lead1", status="running", run_nonce="a" * 32, parent_task_id="turn-lead-1", parent_run_nonce=n1, repo=None)
+    _write_worker_task(tasks, "w2-from-lead2", status="running", run_nonce="b" * 32, parent_task_id="turn-lead-2", parent_run_nonce=n2, repo=None)
+    _write_worker_task(tasks, "w3-from-lead3", status="running", run_nonce="c" * 32, parent_task_id="turn-lead-3", parent_run_nonce=n3, repo=None)
+    _write_worker_task(tasks, "w-foreign", status="running", run_nonce="d" * 32, parent_task_id="turn-foreign", parent_run_nonce=nf, repo=None)
+
+    clock = FakeClock()
+    ticks = {"n": 0}
+
+    def finish_w1_and_w2(seconds: float) -> None:
+        clock.sleep(seconds)
+        ticks["n"] += 1
+        if ticks["n"] == 1:
+            _write_worker_task(
+                tasks, "w1-from-lead1", status="done", run_nonce="a" * 32,
+                parent_task_id="turn-lead-1", parent_run_nonce=n1, repo=None,
+            )
+
+    payload_3, ok_3 = run_seat_wait(
+        recipient="turn-lead-3",
+        timeout=5.0,
+        watch_parent_task_id="turn-lead-3",
+        deliver_mail=True,
+        root=plane,
+        tasks_dir=tasks,
+        worker_id=f"turn-lead-3-{n3}",
+        clock=clock.monotonic,
+        sleep_fn=finish_w1_and_w2,
+        utc_now=clock.utc_now,
+    )
+    assert ok_3 is True
+    assert payload_3["event"] == "workers"
+    assert [w["task_id"] for w in payload_3["workers"]] == ["w1-from-lead1"]
+    watched_ids = {w["task_id"] for w in payload_3["watched_workers"]}
+    assert watched_ids == {"w1-from-lead1", "w2-from-lead2", "w3-from-lead3"}
+    assert "w-foreign" not in watched_ids
+
+    # Lead 3 also wakes when Lead 2's worker ends.
+    _write_worker_task(
+        tasks, "w2-from-lead2", status="failed", run_nonce="b" * 32,
+        parent_task_id="turn-lead-2", parent_run_nonce=n2, repo=None,
+    )
+    payload_3b, ok_3b = run_seat_wait(
+        recipient="turn-lead-3",
+        timeout=0.0,
+        watch_parent_task_id="turn-lead-3",
+        deliver_mail=True,
+        root=plane,
+        tasks_dir=tasks,
+        worker_id=f"turn-lead-3-{n3}",
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+        utc_now=clock.utc_now,
+    )
+    assert ok_3b is True
+    assert payload_3b["event"] == "workers"
+    assert [w["task_id"] for w in payload_3b["workers"]] == ["w2-from-lead2"]
+
+    # Foreign lead that adopted nothing sees only its own worker, never Lead 1/2/3's workers.
+    payload_f, ok_f = run_seat_wait(
+        recipient="turn-foreign",
+        timeout=0.0,
+        watch_parent_task_id="turn-foreign",
+        deliver_mail=True,
+        root=plane,
+        tasks_dir=tasks,
+        worker_id=f"turn-foreign-{nf}",
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+        utc_now=clock.utc_now,
+    )
+    assert ok_f is True
+    assert payload_f["event"] == "timeout"
+    assert [w["task_id"] for w in payload_f["watched_workers"]] == ["w-foreign"]
+
+
+def test_ac03_two_workers_two_prs_red_check_and_all_pr_events(
+    isolated_env: tuple[Path, Path, Path],
+) -> None:
+    """Defect class: lead seat-wait ignores PR events across multiple workers or omits watched workers/PRs from its answer lines (AC-03)."""
+    from lu_machinery.orchestration import pr_wait
+
+    plane, tasks, _ = isolated_env
+    repo = "agentic-machinery/machinery"
+    h1, h2, msha = "1" * 40, "2" * 40, "9" * 40
+    lead_id, lead_nonce = "turn-lead-pr", "e" * 32
+    _write_worker_task(tasks, lead_id, status="running", run_nonce=lead_nonce, orchestrator_stream_id="epic:6943")
+    _write_worker_task(tasks, "w1", status="running", run_nonce="a" * 32, parent_task_id=lead_id, parent_run_nonce=lead_nonce, repo=repo, worktree_branch="agy/w1", head_sha=h1)
+    _write_worker_task(tasks, "w2", status="running", run_nonce="b" * 32, parent_task_id=lead_id, parent_run_nonce=lead_nonce, repo=repo, worktree_branch="agy/w2", head_sha=h2)
+
+    current_prs: dict[int, pr_wait.ObservedPR] = {
+        101: pr_wait.ObservedPR(
+            repo=repo, number=101, state="OPEN", head_sha=h1, head_ref="agy/w1",
+            checks_state="pending", pending_checks=("CI Gate",), verdict_state="needs-CF", in_merge_queue=False,
+        ),
+        102: pr_wait.ObservedPR(
+            repo=repo, number=102, state="OPEN", head_sha=h2, head_ref="agy/w2",
+            checks_state="red", failed_checks=("Ruff",), verdict_state="needs-CF", in_merge_queue=False,
+        ),
+    }
+
+    def fake_reader(r: str, *, pr_numbers: Any = (), include_open: bool = True, **_kw: Any) -> pr_wait.RepoPRBatch:
+        open_list = tuple(p for p in current_prs.values() if p.state == "OPEN") if include_open else ()
+        return pr_wait.RepoPRBatch(repo=r, ok=True, open_prs=open_list, by_number=dict(current_prs))
+
+    clock = FakeClock()
+    payload, ok = run_seat_wait(
+        recipient=lead_id,
+        timeout=5.0,
+        watch_parent_task_id=lead_id,
+        deliver_mail=True,
+        root=plane,
+        tasks_dir=tasks,
+        worker_id=f"{lead_id}-{lead_nonce}",
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+        utc_now=clock.utc_now,
+        repo_pr_reader=fake_reader,
+    )
+    assert ok is True
+    assert payload["event"] == "pr"
+    assert payload["pr_event"] == "ci_red"
+    assert payload["pr_events"][0]["number"] == 102
+    # Answer must include one line for EVERY watched worker and EVERY watched PR.
+    lines = payload["lines"]
+    assert any(line.startswith("worker w1 ") and "status=running" in line for line in lines)
+    assert any(line.startswith("worker w2 ") and "status=running" in line for line in lines)
+    assert any(line.startswith(f"pr {repo}#101 ") and f"head={h1}" in line and "checks=pending(CI Gate)" in line for line in lines)
+    assert any(line.startswith(f"pr {repo}#102 ") and f"head={h2}" in line and "checks=red(Ruff)" in line for line in lines)
+
+    # Now cover ready, verdict_rejected, ejected, merged, and closed via explicit --pr without a worker.
+    _write_worker_task(tasks, "lead-explicit", status="running", run_nonce="9" * 32, orchestrator_stream_id="epic:6943", repo=None)
+    extra_repo = "owner/extra"
+    scenarios = [
+        (
+            "ready",
+            pr_wait.ObservedPR(repo=extra_repo, number=501, state="OPEN", head_sha=h1, checks_state="green", verdict_state="APPROVED", in_merge_queue=False),
+        ),
+        (
+            "verdict_rejected",
+            pr_wait.ObservedPR(repo=extra_repo, number=501, state="OPEN", head_sha=h1, checks_state="green", verdict_state="CHANGES_REQUESTED", verdict_task="r1", in_merge_queue=False),
+        ),
+        (
+            "ejected",
+            pr_wait.ObservedPR(repo=extra_repo, number=501, state="OPEN", head_sha=h1, checks_state="green", verdict_state="APPROVED", in_merge_queue=False, queue_ejected_token="2026-12-28T01:00:00Z:CONFLICT"),
+        ),
+        (
+            "merged",
+            pr_wait.ObservedPR(repo=extra_repo, number=501, state="MERGED", head_sha=h1, checks_state="none", verdict_state="none", in_merge_queue=False, merge_commit=msha),
+        ),
+        (
+            "closed",
+            pr_wait.ObservedPR(repo=extra_repo, number=502, state="CLOSED", head_sha=h2, checks_state="none", verdict_state="none", in_merge_queue=False),
+        ),
+    ]
+    for expected_event, obs in scenarios:
+        p_ev, ok_ev = run_seat_wait(
+            recipient="lead-explicit",
+            timeout=0.0,
+            prs=((extra_repo, obs.number),),
+            root=plane,
+            tasks_dir=tasks,
+            worker_id="lead-explicit-1",
+            clock=clock.monotonic,
+            sleep_fn=clock.sleep,
+            utc_now=clock.utc_now,
+            repo_pr_reader=lambda r, *, pr_numbers=(), include_open=True, _o=obs, **_kw: pr_wait.RepoPRBatch(
+                repo=r, ok=True, by_number={_o.number: _o}
+            ),
+        )
+        assert ok_ev is True, expected_event
+        assert p_ev["event"] == "pr", expected_event
+        assert p_ev["pr_event"] == expected_event
+        if expected_event == "merged":
+            assert any(f"merge={msha}" in ln for ln in p_ev["lines"])
+
+
+def test_ac04_github_or_task_store_unreadable_shows_unknown_and_mail_workers_keep_waking(
+    isolated_env: tuple[Path, Path, Path],
+) -> None:
+    """Defect class: unreadable GitHub stops mail/worker wakes or shows PRs as green; unreadable task store omits unknown line (AC-04)."""
+    from lu_machinery.orchestration import pr_wait
+
+    plane, tasks, _ = isolated_env
+    repo = "agentic-machinery/machinery"
+    lead_id, lead_nonce = "turn-lead-err", "7" * 32
+    _write_worker_task(tasks, lead_id, status="running", run_nonce=lead_nonce, orchestrator_stream_id="epic:6943")
+    _write_worker_task(tasks, "w-live", status="running", run_nonce="a" * 32, parent_task_id=lead_id, parent_run_nonce=lead_nonce, repo=repo, worktree_branch="agy/w-live")
+
+    def broken_github(r: str, **_kw: Any) -> pr_wait.RepoPRBatch:
+        return pr_wait.RepoPRBatch(repo=r, ok=False, reason="github_rate_limited")
+
+    clock = FakeClock()
+    # 1. Mail keeps waking while GitHub is unreadable, and PR line says unknown (never green).
+    sent = {"done": False}
+
+    def deliver_mail_on_tick(seconds: float) -> None:
+        clock.sleep(seconds)
+        if not sent["done"]:
+            sent["done"] = True
+            _publish(plane, sender="w-live", recipient=lead_id, kind="question", body="question: need grant")
+
+    p_mail, ok_mail = run_seat_wait(
+        recipient=lead_id,
+        timeout=5.0,
+        watch_parent_task_id=lead_id,
+        deliver_mail=True,
+        prs=((repo, 3909),),
+        root=plane,
+        tasks_dir=tasks,
+        worker_id=f"{lead_id}-{lead_nonce}",
+        clock=clock.monotonic,
+        sleep_fn=deliver_mail_on_tick,
+        utc_now=clock.utc_now,
+        repo_pr_reader=broken_github,
+    )
+    assert ok_mail is True
+    assert p_mail["event"] == "mail"
+    assert any(f"pr {repo}#3909 state=unknown" in ln and "checks=unknown" in ln and "verdict=unknown" in ln for ln in p_mail["lines"])
+    assert not any("checks=green" in ln for ln in p_mail["lines"])
+
+    # Ack the mail, then confirm worker completion ALSO keeps waking while GitHub is unreadable.
+    with AuthorityService(root=plane) as svc:
+        svc.acknowledge_delivery(
+            p_mail["mail"]["delivery_id"], worker_id=f"{lead_id}-{lead_nonce}", fence_token=p_mail["mail"]["fence_token"]
+        )
+
+    w_tick = {"n": 0}
+
+    def end_worker_on_tick(seconds: float) -> None:
+        clock.sleep(seconds)
+        w_tick["n"] += 1
+        if w_tick["n"] == 1:
+            _write_worker_task(tasks, "w-live", status="done", run_nonce="a" * 32, parent_task_id=lead_id, parent_run_nonce=lead_nonce, repo=repo, worktree_branch="agy/w-live")
+
+    p_worker, ok_worker = run_seat_wait(
+        recipient=lead_id,
+        timeout=5.0,
+        watch_parent_task_id=lead_id,
+        deliver_mail=True,
+        prs=((repo, 3909),),
+        root=plane,
+        tasks_dir=tasks,
+        worker_id=f"{lead_id}-{lead_nonce}",
+        clock=clock.monotonic,
+        sleep_fn=end_worker_on_tick,
+        utc_now=clock.utc_now,
+        repo_pr_reader=broken_github,
+    )
+    assert ok_worker is True
+    assert p_worker["event"] == "workers"
+    assert any(f"pr {repo}#3909 state=unknown" in ln for ln in p_worker["lines"])
+
+    # 2. Task store unreadable shows as unknown in its line and never ended/green.
+    p_missing, ok_missing = run_seat_wait(
+        recipient=lead_id,
+        timeout=0.0,
+        watch_parent_task_id=lead_id,
+        deliver_mail=True,
+        root=plane,
+        tasks_dir=tasks / "does-not-exist",
+        worker_id=f"{lead_id}-{lead_nonce}",
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+        utc_now=clock.utc_now,
+    )
+    assert ok_missing is False
+    assert p_missing["event"] == "unknown"
+    assert any("workers unknown reason=task_store_missing" in ln for ln in p_missing["lines"])
+
+
+def test_ac05_already_true_at_start_wakes_once_and_new_fact_wakes_again(
+    isolated_env: tuple[Path, Path, Path],
+) -> None:
+    """Defect class: pre-existing event is swallowed at startup, or an already-reported event wakes repeatedly (AC-05)."""
+    from lu_machinery.orchestration import pr_wait
+
+    plane, tasks, _ = isolated_env
+    repo = "agentic-machinery/machinery"
+    h1, h2, msha = "1" * 40, "2" * 40, "3" * 40
+    lead_id, lead_nonce = "turn-lead-ac05", "8" * 32
+    _write_worker_task(tasks, lead_id, status="running", run_nonce=lead_nonce, orchestrator_stream_id="epic:6943")
+    # Worker already ended BEFORE seat-wait starts.
+    _write_worker_task(tasks, "w-already-done", status="done", run_nonce="a" * 32, parent_task_id=lead_id, parent_run_nonce=lead_nonce, repo=repo, delivery_pr=f"{repo}#701")
+
+    state_box = {
+        "pr": pr_wait.ObservedPR(
+            repo=repo, number=701, state="OPEN", head_sha=h1, checks_state="red", failed_checks=("pytest",), verdict_state="needs-CF", in_merge_queue=False,
+        )
+    }
+
+    def reader(r: str, **_kw: Any) -> pr_wait.RepoPRBatch:
+        p = state_box["pr"]
+        return pr_wait.RepoPRBatch(repo=r, ok=True, open_prs=(p,) if p.state == "OPEN" else (), by_number={p.number: p})
+
+    clock = FakeClock()
+    # Run 1: already-ended worker wakes once.
+    p1, ok1 = run_seat_wait(
+        recipient=lead_id, timeout=0.0, watch_parent_task_id=lead_id, deliver_mail=True,
+        root=plane, tasks_dir=tasks, worker_id=f"{lead_id}-{lead_nonce}",
+        clock=clock.monotonic, sleep_fn=clock.sleep, utc_now=clock.utc_now, repo_pr_reader=reader,
+    )
+    assert ok1 is True and p1["event"] == "workers" and p1["workers"][0]["task_id"] == "w-already-done"
+
+    # Run 2: already-red PR wakes once; worker does NOT wake again.
+    p2, ok2 = run_seat_wait(
+        recipient=lead_id, timeout=0.0, watch_parent_task_id=lead_id, deliver_mail=True,
+        root=plane, tasks_dir=tasks, worker_id=f"{lead_id}-{lead_nonce}",
+        clock=clock.monotonic, sleep_fn=clock.sleep, utc_now=clock.utc_now, repo_pr_reader=reader,
+    )
+    assert ok2 is True and p2["event"] == "pr" and p2["pr_event"] == "ci_red"
+
+    # Run 3: nothing changed -> timeout (no duplicate wake for worker or PR!).
+    p3, ok3 = run_seat_wait(
+        recipient=lead_id, timeout=0.0, watch_parent_task_id=lead_id, deliver_mail=True,
+        root=plane, tasks_dir=tasks, worker_id=f"{lead_id}-{lead_nonce}",
+        clock=clock.monotonic, sleep_fn=clock.sleep, utc_now=clock.utc_now, repo_pr_reader=reader,
+    )
+    assert ok3 is True and p3["event"] == "timeout"
+
+    # Run 4: new fact (new head green + APPROVED -> ready) wakes once.
+    state_box["pr"] = pr_wait.ObservedPR(
+        repo=repo, number=701, state="OPEN", head_sha=h2, checks_state="green", verdict_state="APPROVED", verdict_task="rev-2", in_merge_queue=False,
+    )
+    p4, ok4 = run_seat_wait(
+        recipient=lead_id, timeout=0.0, watch_parent_task_id=lead_id, deliver_mail=True,
+        root=plane, tasks_dir=tasks, worker_id=f"{lead_id}-{lead_nonce}",
+        clock=clock.monotonic, sleep_fn=clock.sleep, utc_now=clock.utc_now, repo_pr_reader=reader,
+    )
+    assert ok4 is True and p4["event"] == "pr" and p4["pr_event"] == "ready"
+
+    # Run 5: same ready state -> timeout; then merged -> wakes once.
+    p5, ok5 = run_seat_wait(
+        recipient=lead_id, timeout=0.0, watch_parent_task_id=lead_id, deliver_mail=True,
+        root=plane, tasks_dir=tasks, worker_id=f"{lead_id}-{lead_nonce}",
+        clock=clock.monotonic, sleep_fn=clock.sleep, utc_now=clock.utc_now, repo_pr_reader=reader,
+    )
+    assert ok5 is True and p5["event"] == "timeout"
+
+    state_box["pr"] = pr_wait.ObservedPR(
+        repo=repo, number=701, state="MERGED", head_sha=h2, checks_state="none", verdict_state="none", in_merge_queue=False, merge_commit=msha,
+    )
+    p6, ok6 = run_seat_wait(
+        recipient=lead_id, timeout=0.0, watch_parent_task_id=lead_id, deliver_mail=True,
+        root=plane, tasks_dir=tasks, worker_id=f"{lead_id}-{lead_nonce}",
+        clock=clock.monotonic, sleep_fn=clock.sleep, utc_now=clock.utc_now, repo_pr_reader=reader,
+    )
+    assert ok6 is True and p6["event"] == "pr" and p6["pr_event"] == "merged"
+
+
+def test_ac06_at_most_one_github_read_per_repo_in_45s_and_silent_while_waiting(
+    isolated_env: tuple[Path, Path, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: seat-wait polls GitHub more than once per repo per 45s or prints intermediate output while waiting (AC-06)."""
+    from lu_machinery.orchestration import pr_wait
+
+    plane, tasks, _ = isolated_env
+    _write_worker_task(tasks, "lead-cheap", status="running", run_nonce="6" * 32, orchestrator_stream_id="epic:6943", repo=None)
+    clock = FakeClock()
+    call_times: dict[str, list[float]] = {"owner/repo-a": [], "owner/repo-b": []}
+
+    def counting_reader(repo: str, *, pr_numbers: Any = (), **_kw: Any) -> pr_wait.RepoPRBatch:
+        call_times[repo].append(clock.monotonic())
+        by_num = {
+            n: pr_wait.ObservedPR(
+                repo=repo, number=n, state="OPEN", head_sha="a" * 40, checks_state="pending", verdict_state="needs-CF", in_merge_queue=False
+            )
+            for n in pr_numbers
+        }
+        return pr_wait.RepoPRBatch(repo=repo, ok=True, open_prs=tuple(by_num.values()), by_number=by_num)
+
+    # 3 PRs in repo-a + 2 PRs in repo-b over an 89-second wait (with 1-second local ticks).
+    payload, ok = run_seat_wait(
+        recipient="lead-cheap",
+        timeout=89.0,
+        prs=(
+            ("owner/repo-a", 1),
+            ("owner/repo-a", 2),
+            ("owner/repo-a", 3),
+            ("owner/repo-b", 10),
+            ("owner/repo-b", 11),
+        ),
+        root=plane,
+        tasks_dir=tasks,
+        worker_id="lead-cheap-1",
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+        utc_now=clock.utc_now,
+        repo_pr_reader=counting_reader,
+    )
+    assert ok is True
+    assert payload["event"] == "timeout"
+    # Zero stdout/stderr emitted during the wait.
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+    # At most 1 read per repo per 45s regardless of PR count (t=1000 and t=1045 -> 2 reads each in 89s).
+    for repo, times in call_times.items():
+        assert len(times) == 2, (repo, times)
+        assert times[1] - times[0] >= 45.0, (repo, times)
+
+
+def test_ac07_skills_name_flagless_seat_wait_for_leads_and_keep_pr_wait_for_workers() -> None:
+    """Defect class: lead skills still advertise old multi-flag seat-wait recipes or drop pr_wait for single-PR workers (AC-07)."""
+    drive_epic = machinery_path("agents_extensions/shared/skills/drive-epic/SKILL.md").read_text(encoding="utf-8")
+    orch_turn = machinery_path("agents_extensions/shared/skills/drive-epic/references/orchestrator-turn.md").read_text(encoding="utf-8")
+    pr_watch = machinery_path("agents_extensions/shared/skills/full-send/references/pr-watch.md").read_text(encoding="utf-8")
+
+    assert '"$LU_PYTHON" -I -m lu_machinery.fleet_comms seat-wait' in drive_epic
+    assert "--watch-initiator" not in drive_epic
+    assert "--watch-parent" not in drive_epic
+    assert "--timeout 2700" not in drive_epic
+
+    assert '"$LU_PYTHON" -I -m lu_machinery.fleet_comms seat-wait' in orch_turn
+    assert "--watch-parent" not in orch_turn
+
+    assert "lu_machinery.orchestration.pr_wait" in pr_watch
+    assert "lu_machinery.fleet_comms seat-wait" in pr_watch
 

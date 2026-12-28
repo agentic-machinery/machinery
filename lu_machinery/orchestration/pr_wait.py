@@ -72,6 +72,8 @@ _REVIEW_DONE_UNRECORDED_GRACE_POLLS = 2  # not-a-parameter: polls to let dispatc
 _JSON_MAX_DEPTH = 512  # not-a-parameter: matches github/verdict json_depth ceiling
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+_PR_REF_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)$", re.ASCII)
+_REPO_SLUG_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$", re.ASCII)
 _FAILED_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "CANCELLED"})
 _PASSING_CONCLUSIONS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
 _HIGH_SIGNAL_RE = re.compile(
@@ -581,7 +583,7 @@ def _extract_trusted_verdict_comment(
     """Read display metadata (model, family, task, body) from a trusted exact-head comment."""
     head_line = f"head: {head}"
     for comment in reversed(comments):
-        user = comment.get("user")
+        user = comment.get("user") or comment.get("author")
         author = user.get("login") if isinstance(user, Mapping) else None
         if author != login:
             continue
@@ -691,6 +693,514 @@ def _normalize_slurped_list(data: Any, *, reason: str) -> list[dict[str, Any]]:
         if all(isinstance(item, dict) for item in flattened):
             return flattened
     raise ProbeError(reason, "expected JSON list of objects")
+
+
+def parse_pr_ref(raw: str) -> tuple[str, int]:
+    """Parse ``OWNER/NAME#N`` into ``(repo_slug, pr_number)``."""
+    text = raw.strip() if isinstance(raw, str) else ""
+    match = _PR_REF_RE.fullmatch(text)
+    if not match:
+        raise ValueError(f"invalid PR reference {raw!r}; expected OWNER/NAME#N")
+    return match.group(1), int(match.group(2))
+
+
+@dataclass(frozen=True)
+class ObservedPR:
+    """Single-query exact-head observation of one pull request."""
+
+    repo: str
+    number: int
+    state: str  # "OPEN" | "MERGED" | "CLOSED" | "unknown"
+    head_sha: str | None = None
+    head_ref: str | None = None
+    base_ref: str | None = None
+    draft: bool = False
+    cross_repository: bool = False
+    checks_state: str = "unknown"  # "green" | "pending" | "red" | "unknown"
+    failed_checks: tuple[str, ...] = ()
+    pending_checks: tuple[str, ...] = ()
+    passed_count: int = 0
+    verdict_state: str = "unknown"
+    verdict_model: str | None = None
+    verdict_family: str | None = None
+    verdict_task: str | None = None
+    in_merge_queue: bool | None = None
+    merge_queue_enabled: bool | None = None
+    queue_position: int | None = None
+    queue_state: str | None = None
+    queue_ejected_token: str | None = None
+    merge_commit: str | None = None
+    on_hold: bool = False
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class RepoPRBatch:
+    """Result of one single-call GitHub read for a repository."""
+
+    repo: str
+    ok: bool
+    open_prs: tuple[ObservedPR, ...] = ()
+    by_number: Mapping[int, ObservedPR] = field(default_factory=dict)
+    open_truncated: bool = False
+    reason: str | None = None
+
+
+GraphQLFn = Callable[[str, dict[str, Any]], Mapping[str, Any]]
+
+_PR_WAIT_GQL_FRAGMENT = """
+fragment PrWaitFields on PullRequest {
+  number
+  state
+  merged
+  isDraft
+  isCrossRepository
+  headRefName
+  headRefOid
+  baseRefName
+  mergeStateStatus
+  isInMergeQueue
+  isMergeQueueEnabled
+  mergeCommit { oid }
+  mergeQueueEntry { position state }
+  labels(first: 20) { totalCount nodes { name } }
+  files(first: 100) { totalCount nodes { path changeType } }
+  timelineItems(last: 5, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT, ADDED_TO_MERGE_QUEUE_EVENT]) {
+    nodes {
+      __typename
+      ... on RemovedFromMergeQueueEvent { beforeCommit { oid } createdAt reason }
+      ... on AddedToMergeQueueEvent { createdAt }
+    }
+  }
+  commits(last: 1) {
+    nodes {
+      commit {
+        oid
+        statusCheckRollup {
+          state
+          contexts(first: 100) {
+            totalCount
+            pageInfo { hasNextPage }
+            nodes {
+              __typename
+              ... on CheckRun {
+                name
+                status
+                conclusion
+                startedAt
+                completedAt
+                detailsUrl
+                checkSuite {
+                  app { slug databaseId }
+                  workflowRun { databaseId workflow { databaseId name } }
+                }
+              }
+              ... on StatusContext {
+                context
+                state
+                createdAt
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  comments(last: 100) {
+    totalCount
+    pageInfo { hasPreviousPage }
+    nodes {
+      databaseId
+      body
+      author { login }
+      authorAssociation
+      createdAt
+      updatedAt
+    }
+  }
+}
+"""
+
+
+def _build_repo_prs_query(*, pr_numbers: Sequence[int], include_open: bool) -> str:
+    repo_fields: list[str] = []
+    if include_open:
+        repo_fields.append(
+            "pullRequests(states: OPEN, first: 100) { totalCount pageInfo { hasNextPage } nodes { ...PrWaitFields } }"
+        )
+    for num in sorted(set(pr_numbers)):
+        repo_fields.append(f"p_{num}: pullRequest(number: {num}) {{ ...PrWaitFields }}")
+    body = "\n    ".join(repo_fields)
+    return (
+        "query($owner: String!, $name: String!) {\n"
+        "  viewer { login }\n"
+        "  repository(owner: $owner, name: $name) {\n"
+        f"    {body}\n"
+        "  }\n"
+        "}\n"
+        + _PR_WAIT_GQL_FRAGMENT
+    )
+
+
+def _graphql_ejection_token(node: Mapping[str, Any], *, head_sha: str, in_merge_queue: bool | None) -> str | None:
+    if in_merge_queue is True:
+        return None
+    timeline = node.get("timelineItems")
+    items = timeline.get("nodes") if isinstance(timeline, Mapping) else None
+    if not isinstance(items, list):
+        return None
+    ejected: str | None = None
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        typename = item.get("__typename")
+        if typename == "RemovedFromMergeQueueEvent":
+            before = item.get("beforeCommit")
+            before_oid = before.get("oid") if isinstance(before, Mapping) else None
+            if before_oid == head_sha:
+                created_at = str(item.get("createdAt") or "")
+                reason = str(item.get("reason") or "")
+                ejected = f"{created_at}:{reason}".strip(":") or "removed"
+        elif typename == "AddedToMergeQueueEvent":
+            ejected = None
+    return ejected
+
+
+def _graphql_check_rows(
+    node: Mapping[str, Any],
+    *,
+    head_sha: str,
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    commits = node.get("commits")
+    commit_nodes = commits.get("nodes") if isinstance(commits, Mapping) else None
+    if not isinstance(commit_nodes, list) or not commit_nodes:
+        return None, "head_commit_missing"
+    commit_wrap = commit_nodes[-1]
+    commit = commit_wrap.get("commit") if isinstance(commit_wrap, Mapping) else None
+    if not isinstance(commit, Mapping) or commit.get("oid") != head_sha:
+        return None, "head_commit_mismatch"
+    rollup = commit.get("statusCheckRollup")
+    if rollup is None:
+        return [], None
+    if not isinstance(rollup, Mapping):
+        return None, "check_rollup_malformed"
+    contexts = rollup.get("contexts")
+    if not isinstance(contexts, Mapping):
+        return None, "check_contexts_malformed"
+    page_info = contexts.get("pageInfo")
+    if isinstance(page_info, Mapping) and page_info.get("hasNextPage") is True:
+        return None, "check_contexts_truncated"
+    ctx_nodes = contexts.get("nodes")
+    if not isinstance(ctx_nodes, list):
+        return None, "check_contexts_malformed"
+    rows: list[dict[str, Any]] = []
+    for ctx in ctx_nodes:
+        if not isinstance(ctx, Mapping):
+            return None, "check_context_malformed"
+        if ctx.get("__typename") != "CheckRun":
+            continue
+        raw_suite = ctx.get("checkSuite")
+        suite: Mapping[str, Any] = raw_suite if isinstance(raw_suite, Mapping) else {}
+        raw_app = suite.get("app")
+        app: Mapping[str, Any] = raw_app if isinstance(raw_app, Mapping) else {}
+        raw_wrun = suite.get("workflowRun")
+        wrun: Mapping[str, Any] = raw_wrun if isinstance(raw_wrun, Mapping) else {}
+        raw_wf = wrun.get("workflow")
+        wf: Mapping[str, Any] = raw_wf if isinstance(raw_wf, Mapping) else {}
+        row: dict[str, Any] = {
+            "name": ctx.get("name"),
+            "head_sha": head_sha,
+            "status": str(ctx.get("status") or "").lower(),
+            "conclusion": str(ctx.get("conclusion") or "").lower() if ctx.get("conclusion") else None,
+            "started_at": ctx.get("startedAt"),
+            "completed_at": ctx.get("completedAt"),
+            "details_url": ctx.get("detailsUrl"),
+            "app": {"slug": app.get("slug"), "id": app.get("databaseId")} if app else {},
+        }
+        wf_id = wf.get("databaseId")
+        if type(wf_id) is int and wf_id > 0:
+            row["workflowId"] = wf_id
+        wf_name = wf.get("name")
+        if isinstance(wf_name, str) and wf_name:
+            row["workflowName"] = wf_name
+        rows.append(row)
+    return rows, None
+
+
+def _parse_graphql_pr_node(
+    repo: str,
+    node: Mapping[str, Any],
+    *,
+    login: str | None,
+    required_checks: Sequence[str],
+) -> ObservedPR:
+    number = node.get("number")
+    if type(number) is not int or number <= 0:
+        return ObservedPR(repo=repo, number=0, state="unknown", reason="pr_number_invalid")
+    head_sha = node.get("headRefOid")
+    base_ref = node.get("baseRefName")
+    state_raw = node.get("state")
+    if (
+        not isinstance(head_sha, str)
+        or not _SHA_RE.fullmatch(head_sha)
+        or not isinstance(base_ref, str)
+        or not base_ref.strip()
+        or not isinstance(state_raw, str)
+    ):
+        return ObservedPR(repo=repo, number=number, state="unknown", reason="pr_payload_malformed")
+
+    merged = bool(node.get("merged")) or state_raw.upper() == "MERGED"
+    state = "MERGED" if merged else state_raw.upper()
+    merge_commit_obj = node.get("mergeCommit")
+    merge_sha_raw = merge_commit_obj.get("oid") if isinstance(merge_commit_obj, Mapping) else None
+    merge_commit = merge_sha_raw if merged and isinstance(merge_sha_raw, str) and _SHA_RE.fullmatch(merge_sha_raw) else None
+    head_ref = str(node["headRefName"]) if isinstance(node.get("headRefName"), str) else None
+    draft = bool(node.get("isDraft"))
+    is_cross_repo = bool(node.get("isCrossRepository"))
+    in_merge_queue = node.get("isInMergeQueue") if isinstance(node.get("isInMergeQueue"), bool) else None
+    mq_enabled = node.get("isMergeQueueEnabled") if isinstance(node.get("isMergeQueueEnabled"), bool) else None
+    mq_entry = node.get("mergeQueueEntry")
+    queue_position = (
+        mq_entry.get("position")
+        if isinstance(mq_entry, Mapping) and type(mq_entry.get("position")) is int
+        else None
+    )
+    queue_state = (
+        str(mq_entry["state"])
+        if isinstance(mq_entry, Mapping) and isinstance(mq_entry.get("state"), str)
+        else None
+    )
+    labels_obj = node.get("labels")
+    label_nodes = labels_obj.get("nodes") if isinstance(labels_obj, Mapping) else []
+    on_hold = bool(_pr_on_hold({"labels": label_nodes if isinstance(label_nodes, list) else []}))
+    ejected_token = _graphql_ejection_token(node, head_sha=head_sha, in_merge_queue=in_merge_queue)
+
+    if state != "OPEN":
+        return ObservedPR(
+            repo=repo,
+            number=number,
+            state=state,
+            head_sha=head_sha,
+            head_ref=head_ref,
+            base_ref=base_ref,
+            draft=draft,
+            cross_repository=is_cross_repo,
+            checks_state="none",
+            verdict_state="none",
+            in_merge_queue=False,
+            merge_queue_enabled=mq_enabled,
+            merge_commit=merge_commit,
+            on_hold=on_hold,
+        )
+
+    check_rows, check_err = _graphql_check_rows(node, head_sha=head_sha)
+    if check_err is not None or check_rows is None:
+        check_summary = CheckSummary(
+            state="unknown",
+            required=tuple(required_checks),
+            passed_count=0,
+            reason=check_err or "checks_unavailable",
+        )
+    else:
+        check_summary = evaluate_checks(check_rows, head_sha, required_checks=required_checks)
+
+    verdict_summary: VerdictSummary
+    comments_obj = node.get("comments")
+    comments_page = comments_obj.get("pageInfo") if isinstance(comments_obj, Mapping) else None
+    comments_nodes = comments_obj.get("nodes") if isinstance(comments_obj, Mapping) else None
+    if (
+        not login
+        or not isinstance(comments_nodes, list)
+        or (isinstance(comments_page, Mapping) and comments_page.get("hasPreviousPage") is True)
+    ):
+        verdict_summary = VerdictSummary(state="unknown", reason="verdict_comments_unavailable")
+    else:
+        files_obj = node.get("files")
+        files_nodes = files_obj.get("nodes") if isinstance(files_obj, Mapping) else None
+        files_total = files_obj.get("totalCount") if isinstance(files_obj, Mapping) else None
+        files_truncated = (
+            isinstance(files_nodes, list) and type(files_total) is int and files_total > len(files_nodes)
+        )
+        has_rename = isinstance(files_nodes, list) and any(
+            isinstance(item, Mapping) and str(item.get("changeType") or "").upper() == "RENAMED"
+            for item in files_nodes
+        )
+        ukrainian_repo = integration_sweep._repository_ukrainian_quorum_applies(repo)
+        if (files_truncated or has_rename) and ukrainian_repo is not False:
+            verdict_summary = VerdictSummary(state="unknown", reason="pr_files_incomplete")
+        else:
+            file_rows: list[dict[str, Any]] = []
+            if isinstance(files_nodes, list):
+                for item in files_nodes:
+                    if isinstance(item, Mapping) and isinstance(item.get("path"), str) and item["path"]:
+                        file_rows.append({"filename": item["path"], "status": "modified"})
+            if not file_rows or files_truncated:
+                file_rows.append({"filename": "lu_machinery/orchestration/pr_wait.py", "status": "modified"})
+            verdict_summary = _evaluate_verdict(
+                repo=repo,
+                pr=number,
+                head=head_sha,
+                base_ref=base_ref,
+                login=login,
+                comments=comments_nodes,
+                file_rows=file_rows,
+            )
+
+    reason = check_summary.reason or (verdict_summary.reason if verdict_summary.state == "unknown" else None)
+    return ObservedPR(
+        repo=repo,
+        number=number,
+        state=state,
+        head_sha=head_sha,
+        head_ref=head_ref,
+        base_ref=base_ref,
+        draft=draft,
+        cross_repository=is_cross_repo,
+        checks_state=check_summary.state,
+        failed_checks=tuple(str(r.get("name") or "") for r in check_summary.failed_rows if r.get("name")),
+        pending_checks=check_summary.pending,
+        passed_count=check_summary.passed_count,
+        verdict_state=verdict_summary.state,
+        verdict_model=verdict_summary.model,
+        verdict_family=verdict_summary.family,
+        verdict_task=verdict_summary.task,
+        in_merge_queue=in_merge_queue,
+        merge_queue_enabled=mq_enabled,
+        queue_position=queue_position,
+        queue_state=queue_state,
+        queue_ejected_token=ejected_token,
+        merge_commit=merge_commit,
+        on_hold=on_hold,
+        reason=reason,
+    )
+
+
+def _default_graphql(query: str, variables: dict[str, Any], *, cwd: Path | None = None) -> Mapping[str, Any]:
+    result = github_client.GitHubClient(cwd=cwd).request(
+        "POST",
+        "graphql",
+        payload={"query": query, "variables": variables},
+        fresh=True,
+        timeout=_SUBPROCESS_TIMEOUT_S,
+    )
+    errors = (
+        result.value.get("errors")
+        if isinstance(result.value, Mapping) and result.reason == "graphql_errors"
+        else None
+    )
+    absent_only = (
+        isinstance(errors, list)
+        and bool(errors)
+        and all(isinstance(row, Mapping) and row.get("type") == "NOT_FOUND" for row in errors)
+    )
+    if absent_only and isinstance(result.value, Mapping):
+        return result.value
+    try:
+        document = result.require_fresh()
+    except github_client.GitHubRateLimited as exc:
+        raise ProbeError("github_rate_limited", _safe_text(str(exc))) from exc
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise ProbeError("github_unavailable", _safe_text(str(exc))) from exc
+    if not isinstance(document, Mapping):
+        raise ProbeError("github_unavailable", "GraphQL document is not an object")
+    return document
+
+
+def read_repo_pull_requests(
+    repo: str,
+    *,
+    pr_numbers: Sequence[int] = (),
+    include_open: bool = True,
+    verdict_login: str | None = None,
+    required_checks: Sequence[str] | None = None,
+    cwd: Path | None = None,
+    graphql_fn: GraphQLFn | None = None,
+) -> RepoPRBatch:
+    """Read open PRs and/or named PR numbers for one repository in a single GraphQL call."""
+    slug = repo.removeprefix("github.com/").strip()
+    match = _REPO_SLUG_RE.fullmatch(slug)
+    if not match:
+        return RepoPRBatch(repo=repo, ok=False, reason="invalid_repository")
+    numbers = sorted({num for num in pr_numbers if type(num) is int and num > 0})
+    if not include_open and not numbers:
+        return RepoPRBatch(repo=slug, ok=True)
+
+    owner, name = match.group(1), match.group(2)
+    query = _build_repo_prs_query(pr_numbers=numbers, include_open=include_open)
+    variables = {"owner": owner, "name": name}
+    try:
+        document = (
+            graphql_fn(query, variables)
+            if graphql_fn is not None
+            else _default_graphql(query, variables, cwd=cwd)
+        )
+    except ProbeError as exc:
+        return RepoPRBatch(repo=slug, ok=False, reason=exc.reason)
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+        return RepoPRBatch(repo=slug, ok=False, reason=f"github_unavailable:{type(exc).__name__}")
+
+    if not isinstance(document, Mapping):
+        return RepoPRBatch(repo=slug, ok=False, reason="github_malformed_response")
+    errors = document.get("errors")
+    if isinstance(errors, list) and errors:
+        absent_only = all(isinstance(row, Mapping) and row.get("type") == "NOT_FOUND" for row in errors)
+        if not absent_only:
+            return RepoPRBatch(repo=slug, ok=False, reason="github_graphql_error")
+    data = document.get("data")
+    repo_node = data.get("repository") if isinstance(data, Mapping) else None
+    if not isinstance(repo_node, Mapping):
+        return RepoPRBatch(repo=slug, ok=False, reason="github_repository_unavailable")
+
+    viewer = data.get("viewer") if isinstance(data, Mapping) else None
+    resolved_login = verdict_login or (
+        str(viewer["login"]).strip()
+        if isinstance(viewer, Mapping) and isinstance(viewer.get("login"), str) and viewer["login"].strip()
+        else None
+    )
+    resolved_required = tuple(required_checks) if required_checks is not None else default_required_checks(slug)
+
+    by_number: dict[int, ObservedPR] = {}
+    open_list: list[ObservedPR] = []
+    open_truncated = False
+
+    if include_open:
+        open_conn = repo_node.get("pullRequests")
+        if not isinstance(open_conn, Mapping) or not isinstance(open_conn.get("nodes"), list):
+            return RepoPRBatch(repo=slug, ok=False, reason="github_open_prs_malformed")
+        page_info = open_conn.get("pageInfo")
+        total = open_conn.get("totalCount")
+        nodes = open_conn["nodes"]
+        if (isinstance(page_info, Mapping) and page_info.get("hasNextPage") is True) or (
+            type(total) is int and total > len(nodes)
+        ):
+            open_truncated = True
+        for raw_node in nodes:
+            if not isinstance(raw_node, Mapping):
+                continue
+            obs = _parse_graphql_pr_node(slug, raw_node, login=resolved_login, required_checks=resolved_required)
+            if obs.number > 0:
+                by_number[obs.number] = obs
+                if obs.state == "OPEN":
+                    open_list.append(obs)
+
+    for num in numbers:
+        raw_node = repo_node.get(f"p_{num}")
+        if raw_node is None:
+            by_number.setdefault(num, ObservedPR(repo=slug, number=num, state="unknown", reason="pr_not_found"))
+            continue
+        if not isinstance(raw_node, Mapping):
+            by_number[num] = ObservedPR(repo=slug, number=num, state="unknown", reason="pr_payload_malformed")
+            continue
+        obs = _parse_graphql_pr_node(slug, raw_node, login=resolved_login, required_checks=resolved_required)
+        by_number[num] = obs
+
+    return RepoPRBatch(
+        repo=slug,
+        ok=True,
+        open_prs=tuple(open_list),
+        by_number=by_number,
+        open_truncated=open_truncated,
+    )
 
 
 class _LiveGitHubAdapter:

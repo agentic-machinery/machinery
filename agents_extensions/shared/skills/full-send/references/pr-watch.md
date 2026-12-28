@@ -5,7 +5,8 @@
 ## Waiting
 
 - Never poll GitHub or write a `sleep` loop: all readers share one limit, and every waiting turn rereads
-  your full history. Start **one** silent `pr_wait` command and sleep until an event wakes you.
+  your full history. A worker watching one PR starts **one** silent `pr_wait` command; a lead watching mail,
+  workers and several PRs runs `"$PY" -I -m lu_machinery.fleet_comms seat-wait` (no flags).
 - **After push and review launch (checks + verdict + mail in one wait):**
 
   ```bash
@@ -24,17 +25,15 @@
     --until merged
   ```
 
-- `pr_wait` prints nothing while waiting and exits with one compact JSON summary:
+- `pr_wait` prints nothing while waiting and exits with one JSON summary:
   - Exit `0`: actionable event (`ready`, `merged` with `merge_sha`, `ci_red` with failing checks, pytest
-    node IDs and failed log lines, `verdict_rejected` with open findings, `ejected` with merge-group
-    failure lines, `closed`, `head_moved`, `review_failed`, `review_done_unrecorded`, or `mail` with the
-    claimed `body`, `delivery_id` and `fence_token`).
-  - Exit `124` (`event: "still_waiting"`): reached this harness's command ceiling (900 s on AGY, 540 s on
-    Claude and Codex — never more often than every 8 minutes). Start the same command again.
-  - Exit `3` (`event: "unknown"`): GitHub, mail or the review task could not be read. Never treat it as
-    green; inspect the printed `reason` and recover or report.
-- When GitHub budget is spent, wait for its reset; do not switch from GraphQL to REST.
-- While you wait, start independent ready work if you have any; otherwise sleep in `pr_wait`.
+    node IDs and log lines, `verdict_rejected` with findings, `ejected` with merge-group lines, `closed`,
+    `head_moved`, `review_failed`, `review_done_unrecorded`, or `mail` with claimed `body`, `delivery_id`,
+    `fence_token`).
+  - Exit `124` (`still_waiting`): harness ceiling reached (900 s AGY, 540 s Claude/Codex); start again.
+  - Exit `3` (`unknown`): GitHub, mail or review unreadable — never treat as green; inspect `reason`.
+- When GitHub budget is spent, wait for its reset; do not switch from GraphQL to REST. Start independent
+  ready work if any; otherwise sleep in `pr_wait`.
 
 ## Triage order
 

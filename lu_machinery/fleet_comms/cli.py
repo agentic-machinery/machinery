@@ -698,22 +698,28 @@ def _wait_for_delivery(recipient: str, root: Path | None, timeout: float) -> dic
 
 
 def cmd_seat_wait(args: argparse.Namespace) -> int:
-    """Wait for seat-waking mail or watched worker completion, filing routine reports."""
-    from lu_machinery.fleet_comms.seat_wait import run_seat_wait
+    """Wait for seat-waking mail, watched workers (including adopted ones), and their open PRs."""
+    from lu_machinery.fleet_comms.seat_wait import resolve_cli_options, run_seat_wait
 
     if os.environ.get("LU_WRITE_BOUNDARY_BROKER"):
         raise FleetCommsCliError("read-only workers may only receive and ack their own deliveries without --root")
+    try:
+        opts = resolve_cli_options(args)
+    except ValueError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return EXIT_USAGE
     tasks_dir = Path(args.tasks_dir).expanduser() if args.tasks_dir else None
     payload, ok = run_seat_wait(
-        recipient=args.recipient,
-        timeout=args.timeout,
-        watch_cto_tasks=bool(args.watch_cto_tasks),
-        watch_initiator=args.watch_initiator,
-        watch_parent_task_id=args.watch_parent,
-        deliver_mail=bool(args.deliver),
+        recipient=opts["recipient"],
+        timeout=opts["timeout"],
+        watch_cto_tasks=opts["watch_cto_tasks"],
+        watch_initiator=opts["watch_initiator"],
+        watch_parent_task_id=opts["watch_parent_task_id"],
+        deliver_mail=opts["deliver_mail"],
+        prs=opts["prs"],
         root=_authority_root(args),
         tasks_dir=tasks_dir,
-        worker_id=args.worker_id,
+        worker_id=opts["worker_id"],
     )
     sys.stdout.write(_json_dump(payload))
     return EXIT_OK if ok else EXIT_ERROR
@@ -1805,26 +1811,30 @@ def build_parser() -> argparse.ArgumentParser:
 
     seat_wait = sub.add_parser(
         "seat-wait",
-        help="Wait for seat-waking mail and watched workers while filing configured routine mail",
+        help="Wait for seat-waking mail, watched workers (including adopted ones), and their open PRs",
         description=(
-            "Watch durable inbox mail and optionally live workers in the task store.\n"
-            "Files configured routine mail (from fleet_communications.yaml) to the project journal\n"
-            "and acknowledges it with its effect digest after the claim delay. Leaves held deliveries\n"
-            "alone and wakes on the first mail that needs a decision (delivering body and fence when\n"
-            "--deliver is set), the first ended worker, or timeout."
+            "Watch durable inbox mail, live workers (including transitively adopted workers), and their open PRs.\n"
+            "In a lead's turn, run with no flags: identity, worker ID, scope, --deliver, and harness timeout\n"
+            "come from the environment. Files configured routine mail (from fleet_communications.yaml) to the\n"
+            "project journal and wakes on the first real mail, ended worker, PR event, or timeout."
         ),
         epilog=(
             "Examples:\n"
+            f"  <project python> -I -m {_PACKAGE} seat-wait\n"
+            f"  <project python> -I -m {_PACKAGE} seat-wait --pr OWNER/NAME#3909\n"
             f"  <project python> -I -m {_PACKAGE} seat-wait --recipient claude-cto --watch-cto-tasks --timeout 2700\n"
-            f"  <project python> -I -m {_PACKAGE} seat-wait --recipient <seat-slot> --worker-id <seat-worker-id> --deliver --watch-initiator <seat-slot> --timeout 2700\n"
-            "Outputs: JSON with event (mail, workers, timeout, or unknown), filed_count, and either\n"
-            "  mail metadata (or claimed real deliveries with --deliver) or ended workers (task_id, run_nonce, status).\n"
-            "Exit codes: 0 mail/workers/timeout, 2 usage error, 3 unknown store/config or operation refused.\n"
+            "Outputs: JSON with event (mail, workers, pr, timeout, or unknown), filed_count, summary, and one line\n"
+            "  per watched worker and PR (status; head, checks, verdict, queue, merge commit).\n"
+            "Exit codes: 0 mail/workers/pr/timeout, 2 usage error, 3 unknown store/config or operation refused.\n"
             f"Related: {_PACKAGE}.seat_wait; lu_machinery.orchestration.pr_wait; deliveries wait; deliveries receive."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    seat_wait.add_argument("--recipient", required=True, help="Exact recipient identity, e.g. claude-cto")
+    seat_wait.add_argument(
+        "--recipient",
+        default=None,
+        help="Exact recipient identity (default: LEARN_UKRAINIAN_DISPATCH_TASK_ID or SESSION_HANDOFF_AGENT)",
+    )
     seat_wait_watch = seat_wait.add_mutually_exclusive_group()
     seat_wait_watch.add_argument(
         "--watch-cto-tasks",
@@ -1839,23 +1849,29 @@ def build_parser() -> argparse.ArgumentParser:
     seat_wait_watch.add_argument(
         "--watch-parent",
         default=None,
-        help="Also watch child tasks of this orchestrator turn task ID",
+        help="Also watch child tasks of this orchestrator turn task ID (including adopted predecessors)",
     )
     seat_wait.add_argument(
         "--deliver",
         action="store_true",
-        help="Claim and return real (non-routine) mail with body and fence token in the same wake",
+        help="Claim and return real (non-routine) mail with body and fence token (default: true when --recipient is omitted)",
+    )
+    seat_wait.add_argument(
+        "--pr",
+        action="append",
+        default=None,
+        help="Watch an extra pull request OWNER/NAME#N without a worker (repeatable)",
     )
     seat_wait.add_argument(
         "--timeout",
         type=_wait_timeout,
-        required=True,
-        help="Seconds to wait, e.g. 2700 (0 probes once)",
+        default=None,
+        help="Seconds to wait (default: harness ceiling, 0 probes once)",
     )
     seat_wait.add_argument(
         "--worker-id",
         default=None,
-        help="Current seat consumer identity (default: LU_INBOX_WORKER env var)",
+        help="Current seat consumer identity (default: LU_INBOX_WORKER or recipient in lead mode)",
     )
     seat_wait.add_argument(
         "--root",
