@@ -365,6 +365,27 @@ def test_coordinator_report_uses_delivery_time_range_in_every_schema_state(monke
         ]
 
 
+def test_an_ended_turn_reads_no_mail_from_after_its_end(monkeypatch, tmp_path):
+    """Catch each ended turn reading all later mail again, or losing a report from the second in which it ended."""
+    ctx = fixture_context(tmp_path)
+    plane = tmp_path / "comms"
+    monkeypatch.setattr(coordinators, "_plane_root", lambda ctx: plane)
+    turn = {"task_id": "turn-fixture", "started_at": "2026-01-02T00:00:00.250000Z", "finished_at": "2026-01-02T01:00:00.750000Z"}
+    fields = {"landed": "", "moving": "Handing over.", "stuck": "", "need": ""}
+    with AuthorityService(root=plane) as service:
+        for sent, moving in (("01:00:00", fields["moving"]), ("01:00:01", "Mail of the next turn.")):
+            service.publish_message(sender=turn["task_id"], recipients=["claude-cto"], kind="status",
+                                    body=json.dumps({"schema": "coordinator-report.v1", **fields, "moving": moving}),
+                                    created_at=f"2026-01-02T{sent}Z")
+        conn, queries = service._conn, []
+        monkeypatch.setattr(coordinators, "_read_connection", lambda ctx: nullcontext((conn, "available")))
+        conn.set_trace_callback(queries.append)
+        assert coordinators._last_report(ctx, turn, datetime(2026, 1, 9, tzinfo=UTC)) == ("2026-01-02T01:00:00Z", fields)
+        conn.set_trace_callback(None)
+        plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + queries[0])]
+    assert any("idx_authority_delivery_order" in step and "created_at>? AND created_at<?" in step for step in plan), plan
+
+
 def test_coordinator_context_requires_a_fresh_exact_session_record(tmp_path):
     """Defect class: coordinator context is borrowed from a different session or treats stale usage as current."""
     ctx = fixture_context(tmp_path)
