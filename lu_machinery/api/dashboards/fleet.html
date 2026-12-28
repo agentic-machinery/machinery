@@ -633,14 +633,48 @@ function renderCloudSessions(cloud) {
 }
 
 const OWNERS_URL = "/api/session-streams/v1/coordinators";
+const PLANNED_START_GRACE_MS = 15 * 60 * 1000;
+const MONTHS_UTC = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const ISO_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|([+-])(\d{2}):(\d{2}))$/;
 const OWNER_STATE_META = {
   external: ["External", "muted"],
-  works: ["Works", "ok"], waits: ["Waits", "ok"], silent: ["Silent (overdue)", "bad"],
+  works: ["Works", "ok"], waits: ["Waits", "ok"], planned: ["Planned", "muted"], silent: ["Silent (overdue)", "bad"],
   ended_without_successor: ["Ended without a successor", "bad"], missing: ["Not running", "bad"],
   unowned: ["No owner", "warn"], resting: ["Resting", "muted"], unknown: ["Unknown", "warn"],
 };
 const GITHUB_ITEM_RE = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|pull)\/[1-9]\d*$/;
 let selectedOwnerId = null, ownerLedgerSeq = 0, activeOwnerLedgerCtrl = null;
+
+function parsePlannedStartMs(value) {
+  if (typeof value !== "string") return null;
+  const m = ISO_UTC_RE.exec(value.trim());
+  if (!m) return null;
+  const year = Number(m[1]), month = Number(m[2]), day = Number(m[3]);
+  const hour = Number(m[4]), minute = Number(m[5]), second = m[6] ? Number(m[6]) : 0;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  if (m[8] && (Number(m[9]) > 23 || Number(m[10]) > 59)) return null;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return null;
+  const ms = Date.parse(value.trim());
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function activePlannedStartMs(row, now = Date.now()) {
+  if (!row || ["running", "waiting"].includes(row.state)) return null;
+  if (row.attention_reason === "supervisor_dead" || row.attention_reason === "missing") return null;
+  const ms = parsePlannedStartMs(row.next_start);
+  if (ms === null) return null;
+  const endedMs = typeof row.ended_at === "string" ? Date.parse(row.ended_at) : NaN;
+  if (Number.isFinite(endedMs) && ms <= endedMs) return null;
+  return (now - ms) <= PLANNED_START_GRACE_MS ? ms : null;
+}
+
+function formatNextStart(ms) {
+  const d = new Date(ms);
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mm = String(d.getUTCMinutes()).padStart(2, "0");
+  return `Next start ${d.getUTCDate()} ${MONTHS_UTC[d.getUTCMonth()]}, ${hh}:${mm} UTC`;
+}
 
 function ownerGitHubLink(item, kind, fallback) {
   if (!item) return escapeHtml(fallback);
@@ -649,7 +683,10 @@ function ownerGitHubLink(item, kind, fallback) {
   return m && m[1] === kind ? `<a href="${escapeHtml(item.url)}">${label}</a>` : label;
 }
 
-function ownerStateOf(row) {
+function ownerStateOf(row, now = Date.now()) {
+  const plannedMs = activePlannedStartMs(row, now);
+  if (plannedMs !== null && (row?.owner_state === "planned" || row?.owner_state === "ended_without_successor" || row?.attention_reason === "ended_without_successor")) return "planned";
+  if (row?.owner_state === "planned") return "ended_without_successor";
   if (typeof row?.owner_state === "string" && Object.hasOwn(OWNER_STATE_META, row.owner_state)) return row.owner_state;
   if (row?.attention_reason === "report_overdue") return "silent";
   if (row?.attention_reason === "ended_without_successor") return "ended_without_successor";
@@ -657,6 +694,13 @@ function ownerStateOf(row) {
   if (row?.state === "waiting") return "waits";
   if (row?.state === "missing") return row?.attention ? "missing" : row?.resting ? "resting" : "unowned";
   return "unknown";
+}
+
+function ownerAttention(row, now = Date.now()) {
+  const st = ownerStateOf(row, now);
+  if (st === "planned") return false;
+  if (row?.owner_state === "planned" && st === "ended_without_successor") return true;
+  return row?.attention === true;
 }
 
 function ownerLandedCell(row) {
@@ -682,7 +726,7 @@ function ownerLandedCell(row) {
   return parts.length ? td(parts.join(" ")) : text(null);
 }
 
-function ownerNeedsCell(row) {
+function ownerNeedsCell(row, now = Date.now()) {
   const asks = (Array.isArray(row.waits) ? row.waits : []).filter(w => w?.source === "owner_wait" && !w.resolved_at);
   if (row.id === "cto") {
     const pending = asks.sort((a, b) => Date.parse(b.since) - Date.parse(a.since)).slice(0, 5);
@@ -691,7 +735,7 @@ function ownerNeedsCell(row) {
   }
   const needs = [row.need, row.blocker && row.blocker.toLowerCase() !== "none reported" ? row.blocker : null,
     ...asks.map(w => w.summary)].filter((v, i, a) => v && a.indexOf(v) === i);
-  return needs.length ? td(needs.map(escapeHtml).join("<br>"), row.attention ? "warn" : "")
+  return needs.length ? td(needs.map(escapeHtml).join("<br>"), ownerAttention(row, now) ? "warn" : "")
     : text(row.blocker ? "None" : row.owner_kind === "turn" ? "Not reported" : null, "muted");
 }
 
@@ -706,8 +750,10 @@ function ownerWorkersCell(row) {
   return td(`<details data-details-key="workers-${escapeHtml(row.id)}"><summary aria-label="${escapeHtml(label)}">${count}</summary>${lines.join("<br>")}</details>`);
 }
 
-function ownerRowCells(row) {
-  const st = ownerStateOf(row), [stLabel, stTone] = OWNER_STATE_META[st], id = typeof row.id === "string" ? row.id : "";
+function ownerRowCells(row, now = Date.now()) {
+  const st = ownerStateOf(row, now), plannedMs = st === "planned" ? activePlannedStartMs(row, now) : null;
+  const [stLabel, stTone] = plannedMs !== null ? [formatNextStart(plannedMs), "muted"] : OWNER_STATE_META[st];
+  const id = typeof row.id === "string" ? row.id : "";
   const titleHtml = id ? `<button type="button" class="owner-ledger-btn" data-owner-id="${escapeHtml(id)}" aria-expanded="${String(selectedOwnerId === id)}">${escapeHtml(row.name || "Unknown")}</button>` : `<strong>${escapeHtml(row.name || "Unknown")}</strong>`;
   const url = row.goal?.url || row.milestone?.url;
   const issue = typeof url === "string" && url.match(GITHUB_ITEM_RE)?.[1] === "issues"
@@ -725,23 +771,24 @@ function ownerRowCells(row) {
   return [
     td(`<span data-entry-id="owner:${escapeHtml(id || row.name || "")}">${titleHtml} ${issue}</span> <span class="owner-state is-${escapeHtml(st)} ${stTone}">${escapeHtml(stLabel)}</span>${reportNote ? `<div class="owner-sub muted">${escapeHtml(reportNote + contact)}</div>` : ""}`),
     td(`${who}${model}<div class="owner-times muted owner-sub">${times.map(escapeHtml).join("<br>")}</div>`),
-    ownerWorkersCell(row), ownerLandedCell(row), text(next, row.next ? "" : "muted"), ownerNeedsCell(row),
+    ownerWorkersCell(row), ownerLandedCell(row), text(next, row.next ? "" : "muted"), ownerNeedsCell(row, now),
   ];
 }
 
 function renderOwners(view) {
   if (!Array.isArray(view?.coordinators)) return unknown("owners data unavailable");
+  const now = Date.now();
   const noticeHtml = view.registry_available !== true ? '<p class="warn">Area roster unavailable.</p>' : view.reporting_policy_available !== true ? '<p class="warn">Reporting policy unavailable.</p>' : "";
-  const attn = view.coordinators.filter(r => r?.attention === true);
+  const attn = view.coordinators.filter(r => ownerAttention(r, now));
   const attnHtml = attn.length ? `<p class="bad">Needs attention (${attn.length})</p>` : "";
-  const isResting = r => r?.attention !== true && (r?.resting === true || ownerStateOf(r) === "resting");
-  const rank = r => (r.attention ? 0 : ownerStateOf(r) === "unowned" ? 2 : 1);
+  const isResting = r => !ownerAttention(r, now) && ownerStateOf(r, now) !== "planned" && (r?.resting === true || ownerStateOf(r, now) === "resting");
+  const rank = r => (ownerAttention(r, now) ? 0 : ownerStateOf(r, now) === "unowned" ? 2 : 1);
   const active = view.coordinators.filter(r => !isResting(r)).sort((a, b) => rank(a) - rank(b) || String(a.name || "").localeCompare(String(b.name || "")));
   const resting = view.coordinators.filter(isResting).sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
-  const mainTable = active.length ? table(["Area", "Lead", "Workers", "Finished today", "Next", "Stuck"], active.map(ownerRowCells), true) : '<p class="muted">No active area owners recorded.</p>';
+  const mainTable = active.length ? table(["Area", "Lead", "Workers", "Finished today", "Next", "Stuck"], active.map(r => ownerRowCells(r, now)), true) : '<p class="muted">No active area owners recorded.</p>';
   const restingBlock = resting.length ? collapsed("owners", `${resting.length} resting ${resting.length === 1 ? "area" : "areas"}`, table(["Area", "What it answers for", "Last state", "Last report"], resting.map(r => [
     td(r.id ? `<button type="button" class="owner-ledger-btn" data-owner-id="${escapeHtml(r.id)}">${escapeHtml(r.name || r.id)}</button>` : escapeHtml(r.name || "Unknown")),
-    text(r.answers_for || r.milestone?.name || null), text(OWNER_STATE_META[ownerStateOf(r)]?.[0] || "Resting", "muted"), text(r.last_report_at ? relative(r.last_report_at) : null, "muted"),
+    text(r.answers_for || r.milestone?.name || null), text(OWNER_STATE_META[ownerStateOf(r, now)]?.[0] || "Resting", "muted"), text(r.last_report_at ? relative(r.last_report_at) : null, "muted"),
   ]), true)) : "";
   return noticeHtml + attnHtml + mainTable + restingBlock;
 }
@@ -815,8 +862,9 @@ function bindOwnersPanel() {
 function renderChips(latest) {
   const out = [];
   if (Array.isArray(latest.owners?.coordinators)) {
-    const attn = latest.owners.coordinators.filter(r => r?.attention === true).length;
-    const liveOwners = latest.owners.coordinators.filter(r => ["works", "waits"].includes(ownerStateOf(r))).length;
+    const now = Date.now();
+    const attn = latest.owners.coordinators.filter(r => ownerAttention(r, now)).length;
+    const liveOwners = latest.owners.coordinators.filter(r => ["works", "waits"].includes(ownerStateOf(r, now))).length;
     out.push(attn > 0
       ? chip("#owners", attn, attn === 1 ? "owner needs attention" : "owners need attention", "bad")
       : chip("#owners", liveOwners, liveOwners === 1 ? "active owner" : "active owners"));

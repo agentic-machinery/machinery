@@ -1490,3 +1490,162 @@ def test_area_label_does_not_rename_the_watch_stream(monkeypatch):
     assert coordinators._expected_coordinators(roster)
     assert roster["epic:1"]["name"] == "Maintenance"
     assert stream["name"] == "Infrastructure"
+
+
+def test_owners_roster_assigns_hygiene_to_tech_debt_renames_5703_and_lists_monitor(monkeypatch, tmp_path: Path) -> None:
+    """Defect class (#3195 AC-01): hygiene still sits under epic:5703 instead of epic:6943, or epic:5703/epic:7919 show stale names."""
+    now = datetime(2026, 12, 28, 22, 50, tzinfo=UTC)
+    monkeypatch.setattr(coordinators, "datetime", type("Clock", (datetime,), {"now": staticmethod(lambda _tz: now)}))
+    started = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    expires = (now + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    mach_repo = "agentic-machinery/machinery"
+    turns = {
+        ("turn-debt-lead8", "nd8"): {"task_id": "turn-debt-lead8", "run_nonce": "nd8", "orchestrator": {"stream": "epic:6943"}, "status": "running", "agent": "codex", "model": "gpt-6.3-astra", "started_at": started, "repository": mach_repo, "liveness": "alive"},
+        ("turn-ops-lead1", "no1"): {"task_id": "turn-ops-lead1", "run_nonce": "no1", "orchestrator": {"stream": "epic:5703"}, "status": "running", "agent": "claude", "model": "claude-opus-5-6", "started_at": started, "repository": mach_repo, "liveness": "alive"},
+        ("turn-monitor-lead1", "nm1"): {"task_id": "turn-monitor-lead1", "run_nonce": "nm1", "orchestrator": {"stream": "epic:7919"}, "status": "running", "agent": "agy", "model": "gemini-4-neon-high", "started_at": started, "repository": mach_repo, "liveness": "alive"},
+    }
+    leases = [
+        {"stream_id": "epic:6943", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "turn-debt-lead8", "holder_instance_id": "nd8", "expires_at": expires, "state": "active"},
+        {"stream_id": "epic:5703", "holder_harness": "dispatch-turn", "holder_agent": "claude", "holder_task_id": "turn-ops-lead1", "holder_instance_id": "no1", "expires_at": expires, "state": "active"},
+        {"stream_id": "epic:7919", "holder_harness": "dispatch-turn", "holder_agent": "agy", "holder_task_id": "turn-monitor-lead1", "holder_instance_id": "nm1", "expires_at": expires, "state": "active"},
+    ]
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(coordinators, "_store", lambda _c: SimpleNamespace(list_remote_projections=lambda: leases))
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda _s, _c: {"cto": "epic:10453"})
+    monkeypatch.setattr(coordinators, "active_snapshot", lambda _c: SimpleNamespace(read_stored=lambda wake=False: ({"live_by_repository": {mach_repo: 3}, "tasks": [], "coordinator_active": list(turns.values()), "coordinator_incomplete": False, "coordinator_unreadable": 0}, 1.0)))
+    monkeypatch.setattr(coordinators, "recent_snapshot", lambda _c: SimpleNamespace(read_stored=lambda wake=False: ({"coordinator_inventory": {"records": list(turns.values()), "incomplete": False, "unreadable": 0}}, 1.0)))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda _c: ({"public": "learn-ukrainian/learn-ukrainian.github.io", "machinery": mach_repo}, [], True))
+    monkeypatch.setattr(coordinators, "_last_report", lambda _c, _t, _n: (started, {"landed": "", "moving": "Working.", "stuck": "", "need": ""}))
+    monkeypatch.setattr(coordinators.task_store, "read", lambda tid, nonce=None, **kw: turns.get((tid, nonce)))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda _c: {"availability": "available", "items": []})
+
+    local = TestClient(_client(ctx).app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    payload = local.get("/api/session-streams/v1/coordinators").json()
+    assert payload["reporting_policy_available"] is True
+    rows = {row["id"]: row for row in payload["coordinators"]}
+
+    debt = rows["epic:6943"]
+    assert debt["owner_label"] == "codex" and debt["attention"] is False
+    assert "hygiene" in debt["name"].casefold() and "technical debt" in debt["name"].casefold()
+    assert "disk" in debt["answers_for"].casefold() and "git" in debt["answers_for"].casefold()
+
+    ops = rows["epic:5703"]
+    assert ops["name"] == "Servers and security" and ops["owner_label"] == "claude" and ops["attention"] is False
+    assert "hygiene" not in ops["answers_for"].casefold()
+
+    mon = rows["epic:7919"]
+    assert mon["name"] == "Monitor: API and pages" and mon["owner_label"] == "agy" and mon["attention"] is False
+    assert not any(row["name"] == "Disk, Git and GitHub hygiene" for row in payload["coordinators"])
+
+
+def test_ended_lead_with_planned_next_start_shows_time_without_warning(monkeypatch, tmp_path: Path) -> None:
+    """Defect class (#3195 AC-02): an ended owner with a planned future (or <=15m past) next_start still warns as ended without a successor."""
+    clock = [datetime(2026, 12, 28, 22, 50, tzinfo=UTC)]
+    monkeypatch.setattr(coordinators, "datetime", type("Clock", (datetime,), {"now": staticmethod(lambda _tz: clock[0])}))
+    old_start = "2026-12-28T17:50:00Z"
+    old_end = "2026-12-28T20:50:00Z"
+    pub_repo = "learn-ukrainian/learn-ukrainian.github.io"
+    a1_turn = {
+        "task_id": "turn-a1-lead4", "run_nonce": "na4", "orchestrator": {"stream": "epic:7994"},
+        "status": "done", "agent": "codex", "model": "gpt-6.3-astra",
+        "started_at": old_start, "finished_at": old_end, "repository": pub_repo,
+        "orchestrator_handoff_receipt": {"outcome": "handoff", "next_start": "2026-12-29T08:05:00Z"},
+    }
+    films_turn = {
+        "task_id": "turn-films-lead1", "run_nonce": "nf1", "orchestrator": {"stream": "epic:14937"},
+        "status": "done", "agent": "claude", "model": "claude-opus-5-6",
+        "started_at": old_start, "finished_at": old_end, "repository": pub_repo,
+        "next_start": "2026-12-29T09:02:00+01:00",
+    }
+    turns = {(a1_turn["task_id"], a1_turn["run_nonce"]): a1_turn, (films_turn["task_id"], films_turn["run_nonce"]): films_turn}
+    leases = [
+        {"stream_id": "epic:7994", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "turn-a1-lead4", "holder_instance_id": "na4", "expires_at": old_end, "state": "released"},
+        {"stream_id": "epic:14937", "holder_harness": "dispatch-turn", "holder_agent": "claude", "holder_task_id": "turn-films-lead1", "holder_instance_id": "nf1", "expires_at": old_end, "state": "released"},
+    ]
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: {
+        "epic:7994": {"name": "A1 lessons", "milestone": "A1", "answers_for": "A1", "repository": "public", "stream_ids": ["epic:7994"], "silence_minutes": 180},
+        "epic:14937": {"name": "Our films", "milestone": "Films", "answers_for": "Films", "repository": "public", "stream_ids": ["epic:14937"], "silence_minutes": 60},
+    })
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store", lambda _c: SimpleNamespace(list_remote_projections=lambda: leases))
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda _s, _c: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "active_snapshot", lambda _c: SimpleNamespace(read_stored=lambda wake=False: ({"live_by_repository": {}, "tasks": [], "coordinator_active": [], "coordinator_incomplete": False, "coordinator_unreadable": 0}, 1.0)))
+    monkeypatch.setattr(coordinators, "recent_snapshot", lambda _c: SimpleNamespace(read_stored=lambda wake=False: ({"coordinator_inventory": {"records": list(turns.values()), "incomplete": False, "unreadable": 0}}, 1.0)))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda _c: ({"public": pub_repo}, [], True))
+    monkeypatch.setattr(coordinators, "_last_report", lambda _c, _t, _n: (None, None))
+    monkeypatch.setattr(coordinators.task_store, "read", lambda tid, nonce=None, **kw: turns.get((tid, nonce)))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda _c: {"availability": "available", "items": []})
+
+    local = TestClient(_client(ctx).app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    rows = {row["id"]: row for row in local.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+    assert rows["epic:7994"]["next_start"] == "2026-12-29T08:05:00Z"
+    assert rows["epic:7994"]["owner_state"] == "planned"
+    assert rows["epic:7994"]["attention"] is False and rows["epic:7994"]["attention_reason"] is None
+    assert rows["epic:14937"]["next_start"] == "2026-12-29T08:02:00Z"
+    assert rows["epic:14937"]["owner_state"] == "planned"
+    assert rows["epic:14937"]["attention"] is False
+    # Public surface remains strictly two-field (name + live/resting).
+    pub_rows = _client(ctx).get("/api/session-streams/v1/coordinators").json()["coordinators"]
+    assert all(set(r) == {"name", "state"} for r in pub_rows)
+
+    # Exactly 15 minutes past the planned start still counts as planned (no warning yet).
+    clock[0] = datetime(2026, 12, 29, 8, 20, 0, tzinfo=UTC)
+    boundary = {row["id"]: row for row in local.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+    assert boundary["epic:7994"]["owner_state"] == "planned" and boundary["epic:7994"]["attention"] is False
+    # 18 minutes past 08:02 -> Our films now warns.
+    assert boundary["epic:14937"]["owner_state"] == "ended_without_successor" and boundary["epic:14937"]["attention"] is True
+    assert boundary["epic:14937"]["next_start"] is None
+
+
+@pytest.mark.parametrize("bad_plan", [
+    None,
+    "",
+    "tomorrow at 08:05",
+    "2026-12-29",
+    "2026-12-29T08:05:00",
+    "2026-02-30T08:05:00Z",
+    12345,
+    True,
+    "2026-12-28T20:00:00Z",
+    "2026-12-29T08:05:00Z",
+])
+def test_ended_lead_warns_when_plan_is_missing_unreadable_or_more_than_15_minutes_past(
+    monkeypatch, tmp_path: Path, bad_plan: object,
+) -> None:
+    """Defect class (#3195 AC-03): an ended lead with no plan, an unreadable plan, or a plan >15 minutes overdue fails to warn."""
+    # For the 08:05Z case we advance clock to 08:20:01Z (15m 1s past); for all others clock is 22:50Z on 28 Dec.
+    now = datetime(2026, 12, 29, 8, 20, 1, tzinfo=UTC) if bad_plan == "2026-12-29T08:05:00Z" else datetime(2026, 12, 28, 22, 50, tzinfo=UTC)
+    monkeypatch.setattr(coordinators, "datetime", type("Clock", (datetime,), {"now": staticmethod(lambda _tz: now)}))
+    old_start = "2026-12-28T17:50:00Z"
+    old_end = "2026-12-28T20:50:00Z"
+    pub_repo = "learn-ukrainian/learn-ukrainian.github.io"
+    receipt = {"outcome": "handoff"} if bad_plan is None else {"outcome": "handoff", "next_start": bad_plan}
+    ended = {
+        "task_id": "turn-a1-lead4", "run_nonce": "na4", "orchestrator": {"stream": "epic:7994"},
+        "status": "done", "agent": "codex", "model": "gpt-6.3-astra",
+        "started_at": old_start, "finished_at": old_end, "repository": pub_repo,
+        "orchestrator_handoff_receipt": receipt,
+    }
+    leases = [
+        {"stream_id": "epic:7994", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "turn-a1-lead4", "holder_instance_id": "na4", "expires_at": old_end, "state": "released"},
+    ]
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: {
+        "epic:7994": {"name": "A1 lessons", "milestone": "A1", "answers_for": "A1", "repository": "public", "stream_ids": ["epic:7994"], "silence_minutes": 180},
+    })
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store", lambda _c: SimpleNamespace(list_remote_projections=lambda: leases))
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda _s, _c: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "active_snapshot", lambda _c: SimpleNamespace(read_stored=lambda wake=False: ({"live_by_repository": {}, "tasks": [], "coordinator_active": [], "coordinator_incomplete": False, "coordinator_unreadable": 0}, 1.0)))
+    monkeypatch.setattr(coordinators, "recent_snapshot", lambda _c: SimpleNamespace(read_stored=lambda wake=False: ({"coordinator_inventory": {"records": [ended], "incomplete": False, "unreadable": 0}}, 1.0)))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda _c: ({"public": pub_repo}, [], True))
+    monkeypatch.setattr(coordinators, "_last_report", lambda _c, _t, _n: (None, None))
+    monkeypatch.setattr(coordinators.task_store, "read", lambda tid, nonce=None, **kw: ended if (tid, nonce) == ("turn-a1-lead4", "na4") else None)
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda _c: {"availability": "available", "items": []})
+
+    local = TestClient(_client(ctx).app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    row = next(r for r in local.get("/api/session-streams/v1/coordinators").json()["coordinators"] if r["id"] == "epic:7994")
+    assert row["owner_state"] == "ended_without_successor"
+    assert row["attention"] is True and row["attention_reason"] == "ended_without_successor"
+    assert row["next_start"] is None
