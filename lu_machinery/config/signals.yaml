@@ -423,6 +423,7 @@ signals:
       - {kind: alert, ref: ControlPlanePgRepoUnhealthy}
       - {kind: alert, ref: ControlPlanePgWalArchiveFailing}
       - {kind: alert, ref: ControlPlanePgWalArchiveLagging}
+      - {kind: alert, ref: DatasetCopyMissing}
       - {kind: alert, ref: EvidenceStoreCheckFailed}
       - {kind: alert, ref: EvidenceStoreCheckStale}
       - {kind: alert, ref: EvidenceStoreCopyFailed}
@@ -501,6 +502,7 @@ signals:
       - {kind: alert, ref: CappedScopeOomKill}
       - {kind: alert, ref: CgroupCapOomKill}
       - {kind: alert, ref: CleanupJobStale}
+      - {kind: alert, ref: CleanupOutputMissing}
       - {kind: alert, ref: DiskAlmostFull}
       - {kind: alert, ref: DiskCensusCategoryGrowth}
       - {kind: alert, ref: DiskCensusCategoryOverLimit}
@@ -562,6 +564,8 @@ signals:
       - {kind: alert, ref: GoatCounterSourceDown}
       - {kind: alert, ref: LokiRulerEvaluationFailed}
       - {kind: alert, ref: LokiScrapeDown}
+      - {kind: alert, ref: ModelStatisticsMissing}
+      - {kind: alert, ref: PageListMissing}
       - {kind: alert, ref: RemoteHostLogHeartbeatProbeFailed}
       - {kind: alert, ref: RemoteHostLogShippingStopped}
       - {kind: alert, ref: RemoteHostPatchingTelemetryStale}
@@ -603,10 +607,14 @@ signals:
     surfaces:
       - {kind: route, ref: /api/news}
       - {kind: route, ref: /api/releases/v1}
+      - {kind: alert, ref: JobScheduleUnavailable}
+      - {kind: alert, ref: ProcessReportMissing}
       - {kind: alert, ref: ReleaseRehearsalFailed}
       - {kind: alert, ref: ReleaseRehearsalMissed}
       - {kind: alert, ref: SreWatchTimerMissed}
+      - {kind: alert, ref: ThroughputReportMissing}
       - {kind: alert, ref: ThroughputReportTimerMissed}
+      - {kind: alert, ref: ToolReadinessMissing}
       - {kind: timer, ref: "learn-ukrainian-account-watch:missed"}
       - {kind: timer, ref: "learn-ukrainian-account-watch:outcome"}
       - {kind: timer, ref: "learn-ukrainian-context-guard:missed"}
@@ -674,6 +682,8 @@ signals:
       - {kind: alert, ref: CliHealthBehind}
       - {kind: alert, ref: CliHealthCheckFailed}
       - {kind: alert, ref: CliHealthTextfileStale}
+      - {kind: alert, ref: CtoCoordinatorUnresponsive}
+      - {kind: alert, ref: CtoCriticalIncident}
       - {kind: alert, ref: CtoNoLiveCli}
       - {kind: alert, ref: DriverKeeperCollectErrors}
       - {kind: alert, ref: DriverKeeperCtoInboxWait}
