@@ -770,7 +770,7 @@ def worktree_is_dirty(worktree: Path) -> bool | None:
     return bool((proc.stdout or "").strip())
 
 
-STALE_INDEX_LOCK_AGE_S = 24 * 3600
+STALE_INDEX_LOCK_AGE_S = 24 * 3600  # not-a-parameter: fixed 24h safety floor for abandoned index.lock (AC-2)
 
 
 def _reraise_os_error(exc: OSError) -> None:
@@ -792,7 +792,7 @@ def stale_index_lock_refusal(admin: Path, repo_root: Path, *, now: float | None 
             info = index_lock.lstat()
         except FileNotFoundError:
             return False, None
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         return False, f"index.lock unreadable ({type(exc).__name__})"
     if not stat.S_ISREG(info.st_mode) or info.st_size != 0:
         return True, "index.lock is not an empty regular file"
