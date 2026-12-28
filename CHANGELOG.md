@@ -9,6 +9,53 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.171"></a>
+## [0.1.171] - 2026-12-28
+
+### Added
+
+- Register private repositories and withhold designated paths ([#3890](https://github.com/agentic-machinery/machinery/pull/3890))
+- Register the Our films stream ([#3912](https://github.com/agentic-machinery/machinery/pull/3912))
+- Add one-command PR/mail waiter and inline lead seat-wait ([#3914](https://github.com/agentic-machinery/machinery/pull/3914))
+- Require exact replay for release review exemptions ([#3917](https://github.com/agentic-machinery/machinery/pull/3917))
+- Read multiple task statuses in one command ([#3924](https://github.com/agentic-machinery/machinery/pull/3924))
+- Grant the document tied to an owned file without the coordinator ([#3928](https://github.com/agentic-machinery/machinery/pull/3928))
+- Build range-diff repeat-review packets with open findings and data sources ([#3920](https://github.com/agentic-machinery/machinery/pull/3920))
+- Share identical Node files between installed releases ([#3927](https://github.com/agentic-machinery/machinery/pull/3927))
+
+### Changed
+
+- Record the 27 December 20:00 UTC observation ([#3899](https://github.com/agentic-machinery/machinery/pull/3899))
+- Separate wait costs from weekly allowance savings ([#3913](https://github.com/agentic-machinery/machinery/pull/3913))
+- Start the planning clock at a whole second ([#3932](https://github.com/agentic-machinery/machinery/pull/3932))
+- Read a deployed edition from Git once ([#3931](https://github.com/agentic-machinery/machinery/pull/3931))
+- Read the repository registry once for an order listing ([#3929](https://github.com/agentic-machinery/machinery/pull/3929))
+- Check a stored model row once, not in every round ([#3934](https://github.com/agentic-machinery/machinery/pull/3934))
+- Keep the reports' readings between rounds ([#3933](https://github.com/agentic-machinery/machinery/pull/3933))
+- Stop a turn's report search at the end of the turn ([#3935](https://github.com/agentic-machinery/machinery/pull/3935))
+- Look up a repository once for each review report ([#3937](https://github.com/agentic-machinery/machinery/pull/3937))
+- Give the supervisor's exit its own limit in settle() ([#3939](https://github.com/agentic-machinery/machinery/pull/3939))
+- Prepare public text only for the orders that are shown ([#3938](https://github.com/agentic-machinery/machinery/pull/3938))
+
+### Fixed
+
+- Show daily results, next steps and blockers by area ([#3894](https://github.com/agentic-machinery/machinery/pull/3894))
+- Retry retained worker results and report overdue runs ([#3898](https://github.com/agentic-machinery/machinery/pull/3898))
+- Reserve core requests for the release page ([#3901](https://github.com/agentic-machinery/machinery/pull/3901))
+- Renew publication proof after a source-only correction ([#3900](https://github.com/agentic-machinery/machinery/pull/3900))
+- Preserve full SHA-256 worker heads through closeout ([#3903](https://github.com/agentic-machinery/machinery/pull/3903))
+- Wait for green CI before both release PR reviews ([#3905](https://github.com/agentic-machinery/machinery/pull/3905))
+- Let AGY workers commit with a verified registry projection ([#3906](https://github.com/agentic-machinery/machinery/pull/3906))
+- Retire refused starts and orphan locks by default ([#3911](https://github.com/agentic-machinery/machinery/pull/3911))
+- Include settled Claude workers without a parent task ([#3916](https://github.com/agentic-machinery/machinery/pull/3916))
+- Fit the full daily owner-order summary in ten lines ([#3919](https://github.com/agentic-machinery/machinery/pull/3919))
+- Rank unmeasured disk growth and identify deleted-file holders ([#3922](https://github.com/agentic-machinery/machinery/pull/3922))
+- Compress settled logs held only by the tracker ([#3925](https://github.com/agentic-machinery/machinery/pull/3925))
+- Count a source comparison whose questions came in an attached file ([#3926](https://github.com/agentic-machinery/machinery/pull/3926))
+- Keep live page history responsive ([#3921](https://github.com/agentic-machinery/machinery/pull/3921))
+- Read every page of a ticket's timeline in the branch sweep ([#3930](https://github.com/agentic-machinery/machinery/pull/3930))
+- Let workers and leads start on locked primary trees ([#3923](https://github.com/agentic-machinery/machinery/pull/3923))
+
 <a id="v0.1.170"></a>
 ## [0.1.170] - 2026-12-27
 
@@ -4213,7 +4260,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.170...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.171...HEAD
+[0.1.171]: https://github.com/agentic-machinery/machinery/compare/v0.1.170...v0.1.171
 [0.1.170]: https://github.com/agentic-machinery/machinery/compare/v0.1.169...v0.1.170
 [0.1.169]: https://github.com/agentic-machinery/machinery/compare/v0.1.168...v0.1.169
 [0.1.168]: https://github.com/agentic-machinery/machinery/compare/v0.1.167...v0.1.168
