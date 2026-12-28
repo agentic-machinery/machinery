@@ -459,3 +459,81 @@ def test_monitor_router_validates_apart_message_and_legacy_done_counts_and_recom
     # Non-zero message count with missing oldest is rejected fail-closed.
     counts["messages_not_looked_at"] = {"count": 3, "oldest": None}
     assert owner_orders_router._parse_cli_payload(json.dumps(raw), _repos(), None) is None
+
+
+def test_home_page_shows_three_owner_order_numbers_with_list_or_command_for_each() -> None:
+    """Defect class: home page hides one of the three order/message/legacy counts, omits its list/command, or drops apart counts at zero open orders (#3539 AC-04)."""
+    index_html_path = machinery_path("api/dashboards/index.html")
+    node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const start = html.indexOf('function renderBriefOwnerOrders(');
+const end = html.indexOf('function renderBriefBlocked(');
+if (start < 0 || end < 0) throw new Error('renderBriefOwnerOrders not found');
+const ctx = {
+  briefSectionState: (sec) => ({state: sec?.state || 'unknown', ageS: sec?.age_s ?? null, boundS: sec?.bound_s ?? 90, reason: sec?.reason || null}),
+  escapeHtml: (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),
+  plainReason: (r) => r ? String(r).replaceAll('_', ' ') : '',
+  safeHref: (u) => (typeof u === 'string' && u.startsWith('https://')) ? u : null,
+  sectionMetaFooter: (_sec, _st, more = '') => `<div class="foot">${more}</div>`,
+};
+vm.runInNewContext(html.slice(start, end), ctx);
+
+// 1. Populated section shows open orders first and primary, then messages not looked at, then finished without the later proof.
+const populated = ctx.renderBriefOwnerOrders({
+  state: 'fresh', age_s: 10, bound_s: 90, total_unproven: 14, groups_total: 11, overflow: 8,
+  counts: {
+    messages_not_looked_at: {count: 382, oldest: {id: 'MSG-20261212-0800', since: '2026-12-12T08:00:00Z'}},
+    dispositions: {red_standing_steps: 1, finished_without_later_proof: 240, not_entered_owner_messages: 0},
+    owner_line: '14 open orders · oldest C-0108 since 2026-12-10',
+  },
+  items: [{
+    id: 'C-0108', category: 'order', owner: 'lead', age_days: 5, overdue: false,
+    summary: 'Synthetic order', issues: {public: [], private_count: 0}, issue_state: 'missing', missing: 'proof', joined_ids: [],
+  }],
+});
+const iOpen = populated.indexOf('orders-stat-primary');
+const iMsgs = populated.indexOf('Messages not looked at');
+const iLegacy = populated.indexOf('Finished without the later proof');
+if (!(iOpen >= 0 && iMsgs > iOpen && iLegacy > iMsgs)) {
+  throw new Error('three-number ordering wrong: ' + populated);
+}
+for (const expected of [
+  '>14<', '>382<', '>240<',
+  'href="#brief-owner-orders-list"', 'id="brief-owner-orders-list"',
+  'lu-driver-state owner-orders list --all --json',
+  'lu-driver-state owner-orders messages --json',
+  'lu-driver-state owner-orders list --legacy-done --json',
+  'oldest 2026-12-12',
+]) {
+  if (!populated.includes(expected)) throw new Error('missing ' + expected + ' in: ' + populated);
+}
+
+// 2. Zero open orders still shows apart message and legacy counts (nothing hidden).
+const zeroOpen = ctx.renderBriefOwnerOrders({
+  state: 'fresh', age_s: 10, bound_s: 90, total_unproven: 0, groups_total: 0, overflow: 0,
+  counts: {
+    messages_not_looked_at: {count: 7, oldest: {id: 'MSG-20261220-0900', since: '2026-12-20T09:00:00Z'}},
+    dispositions: {finished_without_later_proof: 19},
+    owner_line: '0 open orders',
+  },
+  items: [],
+});
+for (const expected of ['>0<', '>7<', '>19<', 'lu-driver-state owner-orders messages --json', 'lu-driver-state owner-orders list --legacy-done --json']) {
+  if (!zeroOpen.includes(expected)) throw new Error('zero-open missing ' + expected + ' in: ' + zeroOpen);
+}
+
+// 3. Missing apart counts render em-dash instead of faking zero.
+const minimal = ctx.renderBriefOwnerOrders({state: 'fresh', age_s: 10, bound_s: 90, total_unproven: 2, items: []});
+if ((minimal.match(/>—</g) || []).length !== 2) {
+  throw new Error('expected two em-dash placeholders when apart counts absent: ' + minimal);
+}
+console.log('OK');
+"""
+    proc = subprocess.run(
+        ["node", "-e", node_script, str(index_html_path)],
+        capture_output=True, text=True, check=False, timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "OK"
