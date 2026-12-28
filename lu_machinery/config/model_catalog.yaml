@@ -581,8 +581,11 @@ models:
     notes: >-
       Scoped routine non-security coder and Codex home default, including
       Codex multi_agent_v2 children, at high effort. Use Sol 6.2 for everyday Codex worker dispatches,
-      driving, security tooling and destructive cleanup. Use GPT-6.3 Astra for
+      driving and destructive cleanup. Use GPT-6.3 Astra for
       complex or accountable non-security coding and content writing (#2630).
+      In Machinery, only gpt-6.3-astra at high writes concurrency, launcher and
+      security code (#2699). For security tooling in other repositories, use
+      Opus 5.6, Sol 6.2 or Neon High.
       Terra has no review-of-record, critique,
       designated approval or Ukrainian-content judgment role. The codex formal-review
       endpoint and authority seats remain Sol; this entry adds no reviewer candidate.
