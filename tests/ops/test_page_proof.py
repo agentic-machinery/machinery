@@ -1281,18 +1281,19 @@ def test_text_of_the_last_publication_stays_accepted_and_only_new_text_needs_a_r
     assert f"{PERSON}  source_check  {'missing' if code else 'proved'}" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("fault", [None, "redated", "absent"])
+@pytest.mark.parametrize("fault", [None, "redated", "absent", "at the final reading"])
 def test_owner_approval_counts_only_at_the_time_of_its_comment(site, capsys, fault):
-    """Defect class: the record gives the owner's approval an invented time or an invented link."""
+    """Defect class: the owner's approval has an invented time or link, or the time of the final reading it must follow."""
     root, _, api = site
     workflow = root / "plans/workflow/a1.json"
     steps = json.loads(workflow.read_text())["steps"]
     write(workflow, {"steps": [*steps, {"id": "owner_read", "required_for_publish": True, "proof": {}}]})
+    said = 8 if fault == "at the final reading" else 12
     url = "https://github.com/unit/public/issues/7#issuecomment-70"
     if fault != "absent":
-        api["issues/comments/70"] = dict(created_at=stamp(12), html_url=url, body="Approved", author_association="OWNER")
+        api["issues/comments/70"] = dict(created_at=stamp(said), html_url=url, body="Approved", author_association="OWNER")
     write(root / f"plans/teacher-reads/owner-reads/{PAGE}.json", {"page": PAGE, "approved_by": "owner",
-          "fingerprint": NEW, "source": url, "recorded_at": stamp(13 if fault == "redated" else 12)})
+          "fingerprint": NEW, "source": url, "recorded_at": stamp(13 if fault == "redated" else said)})
     assert proof.main(["--page", PAGE]) == bool(fault)
     assert ("owner_read  missing" if fault else "owner_read  proved") in capsys.readouterr().out
 
@@ -1463,6 +1464,53 @@ def test_exercise_repair_never_applies_to_new_workflows_or_hidden_pages(
     repair[2](page, before, after, extra_base=extra_base, extra_head=extra_head)
     refusal = publication_refusal()
     assert refusal is not None and page in refusal, case
+    assert proof.main(["--pr", "77"]) == 1
+
+
+@pytest.fixture
+def corrected(repair):
+    """A docs page with a changed answer, its teacher record and the review of its pull request, but no workflow file."""
+    root, api, setup = repair
+    record = json.loads((root / RECORD).read_text())
+    for key in ("writer", "editor", "reviewer", "verdicts", "step_timestamps", "sound_check_run", "sound_sha256"):
+        del record[key]
+
+    def correct(page, **kwargs):
+        for name in ("first", "last"):
+            task = root / "tasks" / f"{name}.json"
+            write(task, dict(json.loads(task.read_text()), page=page))
+        teacher = f"plans/teacher-reads/{page}.json"
+        write(root / teacher, dict(record, page=page))
+        extra = {teacher: json.dumps(dict(record, page=page)), **kwargs.pop("extra_head", {})}
+        return setup(page, REPAIRED_MARK, REPAIRED_MARK.replace('["писав"]', '["звіт"]'), extra_head=extra, **kwargs)
+
+    return api, correct
+
+
+@pytest.mark.parametrize("page", ["b1/restaurant", "b2/numerals"])
+@pytest.mark.parametrize("again", [False, True])
+def test_correction_of_an_old_public_page_without_a_plan_can_be_published(corrected, capsys, page, again):
+    """Defect class: a corrected B1 or B2 page that readers already have closes the whole site, the first or a later time."""
+    earlier = {"public_waiting": {}, "extra_base": {f"plans/teacher-reads/{page}.json": json.dumps({"page": page})}}
+    corrected[1](page, **(earlier if again else {}))
+    assert publication_refusal() is None
+    assert proof.main(["--pr", "77"]) == 0
+    assert f"{page}  teacher_read  proved" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("case", ["new", "listed by itself", "hidden until now", "plan taken away", "empty plan"])
+def test_new_page_without_a_plan_stays_refused(corrected, case):
+    """Defect class: a B1 page that no reader has yet, or whose plan was removed, goes public on a teacher record alone."""
+    api, correct = corrected
+    page, plan = "b1/restaurant", "plans/workflow/b1.json"
+    doc = correct(page, public_waiting={}, target_waiting={page: WAITING_FP} if case == "listed by itself" else None,
+                  extra_base={plan: '{"steps": []}'} if case == "plan taken away" else None,
+                  extra_head={plan: "null"} if case == "empty plan" else {})
+    if case in {"new", "listed by itself"}:
+        del api[f"contents/{doc}?ref={BASE}"]
+    elif case == "hidden until now":
+        api[f"contents/{doc}?ref={BASE}"] = _b64(REPAIRED_MARK.replace("title: Aspect\n", "title: Aspect\ndraft: true\n"))
+    assert publication_refusal() == f"{page}  workflow  missing  no plan"
     assert proof.main(["--pr", "77"]) == 1
 
 
@@ -1707,6 +1755,29 @@ def test_a_repair_recorded_after_its_rereading_cannot_release_changed_text(site,
     write(root / RECORD, record)
     assert proof.main(["--page", PAGE]) == 1
     assert "teacher_reread  missing" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("step", "minute", "dep"), [
+    (None, None, None), ("scenes", 0, "sources"), ("language_check", 1, "hidden_page"), ("source_check", 2, "language_check"),
+    ("teacher_repairs", 3, "teacher_read"), ("teacher_reread", 6, "teacher_repairs"), ("publish", 8, "final_read"),
+])
+def test_only_writing_steps_may_share_the_time_of_their_commit(life, capsys, step, minute, dep):
+    """Defect class: files written in one commit are refused, or a check, repair or publication counts at the time of the step before it."""
+    root, record, *_, prove = life
+    writing = ["sources", "scenes", "draft", "fact_check", "edit", "additions", "render", "hidden_page"]
+    chain = [*writing, "language_check", "source_check", "teacher_read", "teacher_repairs", "teacher_reread", "final_read", "publish"]
+    plan = root / "plans/workflow/life.json"
+    known = {item["id"]: item for item in json.loads(plan.read_text())["steps"]}
+    file = {"required_for_publish": True, "proof": {"kind": "file", "path": LIFE}}
+    write(plan, {"steps": [dict(known.get(sid, file), id=sid, needs=chain[max(n - 1, 0):n]) for n, sid in enumerate(chain)]})
+    times = dict.fromkeys(writing, 1) | dict(language_check=2, teacher_read=3, teacher_repairs=6, teacher_reread=7, publish=9)
+    record["step_timestamps"].update({sid: stamp(n) for sid, n in times.items()})
+    if step:
+        record["step_timestamps"][step] = stamp(minute)
+    code, out = prove(capsys)
+    assert (code, "does not follow" in out) == (int(step is not None), step is not None), out
+    if step:
+        assert f"{PERSON}  {step}  missing  does not follow {dep}" in out
 
 
 def test_owner_approval_for_the_same_recordings_survives_the_stored_base64_digest(site):
