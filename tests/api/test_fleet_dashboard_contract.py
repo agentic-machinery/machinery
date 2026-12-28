@@ -67,7 +67,8 @@ process.stdout.write(input.own ? renderOwnComputers(input.payload, null, Date.no
 
 
 def test_cloud_sessions_show_state_and_result() -> None:
-    """Defect class: a missing session list reads as no sessions, or a run without a result reads as passed."""
+    """Defect class: a missing session list reads as no sessions, or a run without a result reads as passed,
+    or the page hides that it cannot see cloud sessions started by hand (#3388)."""
     row = {"repository": "owner/repo", "commit": "a" * 9, "shard": 1, "shards": 8, "started_at": "2026-12-23T10:00:00Z",
            "state": "finished", "result": "failed", "counts": {"passed": 5, "failed": 1}}
     lost, running = {**row, "state": "unknown", "result": "no result", "counts": {}}, {**row, "state": "running", "result": None, "counts": {}}
@@ -77,6 +78,9 @@ def test_cloud_sessions_show_state_and_result() -> None:
     assert '<td data-label="State" class="ok">running</td>' in html and 'class="warn">unknown</td>' in html
     assert "unavailable" in _render_outside({"cloud_sessions": {"availability": "unavailable", "sessions": []}})
     assert "unavailable" in _render_outside({})
+    page = machinery_path("api/dashboards/fleet.html").read_text(encoding="utf-8")
+    outside = page.split('id="outside"')[1].split("</section>")[0]
+    assert "Sessions that a person starts by hand in the cloud do not report here" in outside
 
 
 def _cells(html: str) -> dict[str, list[tuple[str, str]]]:
