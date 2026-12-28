@@ -1104,7 +1104,7 @@ class Host:
         def services_running() -> str | None:
             try:
                 dispatch_isolation.stop_task_services(rec)
-            except Exception:
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 return "task services not proven stopped"
             stops = rec.get("task_service_stops")
             unstopped = stops is not None and (not isinstance(stops, list) or any(

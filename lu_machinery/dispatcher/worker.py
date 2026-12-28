@@ -2791,7 +2791,14 @@ def _retry_placed_task_scratch(path: Path, record: dict) -> None:
     except placement.PlacementError:
         _record_placed_scratch_outcome(path, record, "retained", "placement configuration unavailable", None)
         return
-    with contextlib.suppress(Exception):
+    with contextlib.suppress(
+        OSError,
+        ValueError,
+        placement.PlacementError,
+        placement.HandsUnreachable,
+        placement.HandsReplyLost,
+        placement.HandsRefused,
+    ):
         outcome = placed_run.read()
         artifacts = outcome.get("artifacts")
         charge = placement.ChargeIndex(placement.state_directory(path.parent)).lookup(
