@@ -134,17 +134,18 @@ def clean_text(text: str) -> tuple[str | None, str | None]:
     return cleaned, None
 
 
-def task_prs(record: Mapping[str, Any]) -> list[int]:
+def task_prs(record: Mapping[str, Any], repos: Mapping[str, Any] | None = None) -> list[int]:
     """The pull requests a task record or event names: the one it was started for, those it opened or delivered.
 
     An event names them by number, a record as ``owner/name#N``; one of another repository is left out.
+    A reader of many records passes the fleet registry as ``repos``; otherwise it is read for each record.
     """
     scope = record.get("pr_scope")
     named = [record.get("pr"), scope.get("number") if isinstance(scope, Mapping) else None]
     for field in ("prs", "delivery_prs", "opened_prs"):
         refs = record.get(field)
         if isinstance(refs, list) and any(isinstance(ref, str) for ref in refs):
-            refs = emit._delivery_numbers(refs, record.get("repo"), None)
+            refs = emit._delivery_numbers(refs, record.get("repo"), repos)
         named += refs if isinstance(refs, list) else []
     return list(dict.fromkeys(number for ref in named if (number := _count(ref)) is not None))
 

@@ -3709,3 +3709,86 @@ def test_a_deployed_edition_is_read_from_git_once_and_a_failed_reading_is_retrie
     assert look(first) == "First edition."
     assert len(started) == begun
     assert look(second) == "Second edition."
+
+
+def test_a_second_round_reads_nothing_again_that_did_not_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catch a round that parses, scans or compares unchanged records again, or that hides a change from the pages."""
+    from dataclasses import replace
+
+    from lu_machinery.api import page_history, snapshot_collector, snapshot_store
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch
+    from lu_machinery.orchestration import task_record_store
+
+    repo, ctx = tmp_path / "content", fixture_context(tmp_path)
+    ctx = replace(ctx, roots=replace(ctx.roots, project_root=repo))
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    wf.update(kind="life", steps=wf["steps"][:1])
+    _write_json(repo / "plans/workflow/life.json", wf)
+    entries = {slug: wf["pages"]["page_file"].format(slug=slug) for slug in ("first", "second")}
+    for slug, entry in entries.items():
+        _write_json(repo / entry, {"published": True})
+        _write_json(repo / f"site/page-versions/bio/{slug}/index.json", {
+            "schema": "page-versions.v1", "page": f"bio/{slug}", "kept": [], "selected": {
+                "version": "1.0", "date": "2026-12-26", "change": "First release.",
+                "sha256": _edition_digest(repo, f"bio/{slug}", entry)}})
+    checked = _git_commit_all(repo, "Checked pages")
+    (repo / "notes.md").write_text("Another file.")
+    _git_commit_all(repo, "An unrelated change")
+    tasks, state = ctx.roots.resolved_tasks_dir, ctx.roots.batch_state_dir
+    prompt, message = "Read the first story of this test.", "A message about the first story of this test."
+    _write_json(tasks / "reader.json", {"task_id": "reader", "status": "done", "repo": "public", "page": "life/first",
+                                        "finished_at": "2026-12-26T10:00:00Z"})
+    (tasks / "reader.prompt").write_text(prompt)
+    page_history.add(state, "life/first", {"fleet_messages": [{"message_id": "one", "text": message}]})
+    for slug in entries:
+        page_history.add(state, f"bio/{slug}", {}, publication=page_history.publication_result(checked, [("sources", "proved")]))
+
+    work: list[str] = []
+    run, scan, parse = subprocess.run, page_life.opsec_scan.scan_text, task_record_store.parse_task_record
+    monkeypatch.setattr(page_life, "_SCANNED", {})
+    monkeypatch.setattr(subprocess, "run", lambda args, **k: work.append(
+        next((word for word in args if word in {"ls-files", "merge-base", "diff"}), "other git")) or run(args, **k))
+    monkeypatch.setattr(page_life.opsec_scan, "scan_text", lambda text, **k: (
+        work.append("scan") if text in (prompt, message) else None) or scan(text, **k))
+    monkeypatch.setattr(task_record_store, "parse_task_record", lambda *a, **k: work.append("task record") or parse(*a, **k))
+    index = snapshot_collector._SnapshotTaskIndex(tasks)
+
+    def one_round() -> tuple[dict[str, Any], list[str]]:
+        work.clear()
+        with CollectorTaskBatch(index).use():
+            views = {name: json.loads(body) for name, _, body, _ in snapshot_store.collect_page_batch(ctx).views}
+        return {slug: views[f"life/{slug}"]["page"] for slug in entries}, [item for item in work if item != "other git"]
+
+    pages, did = one_round()
+    assert sorted(did) == ["diff", "diff", "ls-files", "merge-base", "scan", "scan", "task record"]
+    assert [page["publication"]["verdict"] for page in pages.values()] == ["proved", "proved"]
+    assert pages["first"]["tasks"][0]["prompt_text"] == prompt
+    assert pages["first"]["history"]["messages"][0]["text"] == message
+    again, did = one_round()
+    assert did == ["ls-files"]
+    assert again == pages
+
+    _write_json(repo / entries["second"], {"published": True, "text": "Edited after the check."})
+    _git_commit_all(repo, "Edit the second story")
+    changed, _ = one_round()
+    assert changed["first"]["versions"] == pages["first"]["versions"]
+    assert changed["first"]["publication"]["verdict"] == "proved"
+    assert changed["second"]["versions"] is None
+    assert changed["second"]["publication"]["verdict"] == "unknown"
+
+
+def test_a_failed_comparison_of_commits_is_asked_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catch a kept failure of Git, which would hide a good receipt until the next commit."""
+    repo = tmp_path / "site-repo"
+    _init_git_repo(repo)
+    (repo / "a.md").write_text("One.")
+    first = _git_commit_all(repo, "One")
+    question = ("merge-base", "--is-ancestor", first, "HEAD")
+    with monkeypatch.context() as broken:
+        broken.setattr(page_life, "_GIT_TIMEOUT_S", 0)
+        with pytest.raises(subprocess.SubprocessError):
+            page_life._commits_agree(repo, *question)
+    assert page_life._commits_agree(repo, *question)
+    with pytest.raises(subprocess.SubprocessError):
+        page_life._commits_agree(repo, "merge-base", "--is-ancestor", "0" * 40, first)

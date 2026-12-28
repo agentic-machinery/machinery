@@ -182,6 +182,8 @@ def _has_control_or_bidi(text: str) -> bool:
 
 
 def _strip_control_or_bidi(text: str) -> str:
+    if text.isprintable():
+        return text
     return "".join(" " if unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"} else ch for ch in text)
 
 
@@ -1327,7 +1329,7 @@ def collect_task_and_verdict_index(
             rp = ev.get("review_profile")
             if isinstance(rp, str) and rp:
                 task_profiles[tid] = rp
-            prs = page_history.task_prs(ev)
+            prs = page_history.task_prs(ev, fleet_repos)
             page_label = telemetry_emit.page_reference(ev.get("page")) if hasattr(telemetry_emit, "page_reference") else None
             if page_label is None and isinstance(ev.get("page"), str) and parse_page_ref(ev.get("page")):
                 page_label = ev["page"].strip()
@@ -1467,7 +1469,7 @@ def collect_task_and_verdict_index(
                 tasks_by_key.pop(tid, None)
                 continue
             owned_paths = page_history.task_paths(rec)
-            prs = page_history.task_prs(rec)
+            prs = page_history.task_prs(rec, fleet_repos)
             page_val = rec.get("page")
             page_label = page_val.strip() if isinstance(page_val, str) and parse_page_ref(page_val) else None
             model = rec.get("resolved_model") or rec.get("model")
@@ -2836,12 +2838,6 @@ def _update_histories(
         found, messages_reason = {}, exc.code
     except (OSError, RuntimeError, ValueError):  # no message store is configured here
         found, messages_reason = {}, "messages_unreadable"
-    # The same message can be shown on many pages. Recheck each distinct text
-    # (including the portion beyond the preview) against today's rules once per refresh.
-    @cache
-    def withhold(text: str) -> bool:
-        return bool(opsec_scan.scan_text(text))
-
     for key, (record, read_fault) in histories.items():
         fault = read_fault
         new = {**rows.get(key, {}), "fleet_messages": found.get(key, [])}
@@ -2854,12 +2850,30 @@ def _update_histories(
         if fault is not None:
             logging.getLogger(__name__).warning("page history of %s not read or written: %s", key, fault)
         if key in pages:
-            pages[key]["history"] = _shown_history(complete, fault, messages_reason, withhold)
+            pages[key]["history"] = _shown_history(complete, fault, messages_reason)
 
 
-def _shown_history(
-    record: Mapping[str, Any], fault: str | None, messages_reason: str | None, withhold: Callable[[str], bool],
-) -> dict[str, Any]:
+_SCANNED: dict[bytes, bool] = {}
+_MAX_SCANNED = 65_536  # not-a-parameter: fingerprints kept in memory, some 100 bytes each
+
+
+def _names_server(text: str) -> bool:
+    """Whether a text holds server details. The rules are code, so one answer holds for the life of the process.
+
+    Only the text's fingerprint is kept. A message and a prompt stay on their pages for weeks; scanning all of them
+    again took most of each refresh.
+    """
+    key = hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+    found = _SCANNED.get(key)
+    if found is None:
+        found = bool(opsec_scan.scan_text(text))
+        if len(_SCANNED) >= _MAX_SCANNED:
+            _SCANNED.clear()
+        _SCANNED[key] = found
+    return found
+
+
+def _shown_history(record: Mapping[str, Any], fault: str | None, messages_reason: str | None) -> dict[str, Any]:
     """The record as the calls show it; its public tasks stand in the page's ``tasks``."""
     messages = record["fleet_messages"]
     shown = []
@@ -2867,7 +2881,7 @@ def _shown_history(
         message = page_history.public_view(row)
         text = message.get("text")
         if isinstance(text, str):
-            if withhold(text):
+            if _names_server(text):  # the whole text, also beyond the preview
                 message.update(text=None, text_withheld="server_details")
             elif len(text) > _MAX_SHOWN_MESSAGE_CHARS:
                 message.update(text=text[:_MAX_SHOWN_MESSAGE_CHARS], text_truncated=True)
@@ -3789,13 +3803,13 @@ def _evaluate_places(
     }
 
 
-def _page_versions(root: Path, page: str) -> dict[str, Any] | None:
+def _page_versions(root: Path, page: str, listed: Callable[[], list[str]] | None = None) -> dict[str, Any] | None:
     path = _resolve_under(root, f"site/page-versions/{page}/index.json")
     try:
         raw = _read_regular_bytes(path) if path else None
         proposal = _PROPOSAL.get()
         if proposal is None:
-            return page_state.local_versions(root, page, raw, timeout=_GIT_TIMEOUT_S, max_depth=_MAX_JSON_DEPTH)
+            return page_state.local_versions(root, page, raw, timeout=_GIT_TIMEOUT_S, max_depth=_MAX_JSON_DEPTH, listed=listed)
 
         def proposed_digest() -> str:
             paths = set(page_state.local_inputs(root, page, timeout=_GIT_TIMEOUT_S))
@@ -3896,6 +3910,16 @@ def _lesson_number(page: str, deployment: str, issued: str, change: str, read: C
     return page_state.public_number(issued, change, read(page, deployment))
 
 
+@lru_cache(maxsize=1024)
+def _commits_agree(root: Path, *args: str) -> bool:
+    """Git's yes or no about named commits. They never change, so an answer stays right. A failure raises and is not kept."""
+    code = subprocess.run(["git", "--no-optional-locks", *args], cwd=root, env=sanitized_git_env(),
+                          timeout=_GIT_TIMEOUT_S, capture_output=True, check=False).returncode
+    if code not in (0, 1):
+        raise subprocess.SubprocessError("git could not compare the commits")
+    return code == 0
+
+
 def _publication(record: Mapping[str, Any], head: str | None, root: Path, page: str,
                  paths: set[str], *, deployed: bool) -> dict[str, Any]:
     """The publisher checks changed editions only. Unrelated commits do not retire their receipts."""
@@ -3916,11 +3940,9 @@ def _publication(record: Mapping[str, Any], head: str | None, root: Path, page: 
             inputs = {*page_state.directories(page), f"site/page-versions/{page}/index.json"}
             if not deployed:
                 inputs.update(path for path in paths if not path.startswith("plans/teacher-reads/live-checks/"))
-            for args in (["merge-base", "--is-ancestor", checked, head],
-                         ["diff", "--quiet", checked, head, "--", *sorted(inputs)]):
-                if subprocess.run(["git", "--no-optional-locks", *args], cwd=root, env=sanitized_git_env(),
-                                  timeout=_GIT_TIMEOUT_S, capture_output=True, check=False).returncode:
-                    return unknown
+            if not (_commits_agree(root, "merge-base", "--is-ancestor", checked, head)
+                    and _commits_agree(root, "diff", "--quiet", checked, head, "--", *sorted(inputs))):
+                return unknown
         return result
     except (ValueError, OSError, subprocess.SubprocessError):
         return unknown
@@ -4316,6 +4338,8 @@ def collect_page_life_snapshot(
                 if isinstance(pr_val, int):
                     tasks_by_pr_idx.setdefault(pr_val, []).append(task_item)
 
+    # One Git process lists the files of all pages. A look needs those of one page alone.
+    listed = None if look else cache(partial(page_state.listed_files, root, page_state.FOLDERS, timeout=_GIT_TIMEOUT_S))
     settled_statuses = telemetry_emit._terminal_statuses()
     pages_by_key: dict[str, dict[str, Any]] = {}
 
@@ -4532,7 +4556,7 @@ def collect_page_life_snapshot(
                         task, match_kind=task["match_kind"], matched_by=task["matched_by"], prompt_private=prompt_private))
             record, record_fault = read_history(page_key)
             public_key = _public_page(wf, slug)
-            versions = _page_versions(root, public_key)
+            versions = _page_versions(root, public_key, listed)
             # The publisher keys a life by bio/slug and a history lesson by hist/slug.
             gate_record, gate_fault = (record, record_fault) if public_key == page_key else read_history(public_key)
             histories[page_key] = record, record_fault or (gate_fault if look else None)
@@ -5587,7 +5611,6 @@ def project_detail_response(
     stale: bool = False,
     stale_after_s: float = DEFAULT_STALE_AFTER_S,
     include_prompts: bool = True,
-    prompt_checks: dict[str, bool] | None = None,
 ) -> dict[str, Any] | None:
     """Project one page's full workflow detail for ``GET /api/state/page/v1/{kind}/{slug}``."""
     pages_map = snapshot.get("pages")
@@ -5601,16 +5624,12 @@ def project_detail_response(
     raw_prompts = snapshot.get("prompts")
     prompt_store: Mapping[str, Any] = raw_prompts if isinstance(raw_prompts, Mapping) else {}
 
-    checked = {} if prompt_checks is None else prompt_checks
-
     def _hydrate_task(task: Mapping[str, Any]) -> dict[str, Any]:
         copy = dict(task)
         psha = copy.get("prompt_sha256")
         if include_prompts and copy.get("prompt_readable") and isinstance(psha, str) and psha in prompt_store:
             text = prompt_store[psha]
-            if text not in checked:
-                checked[text] = bool(opsec_scan.scan_text(text))
-            copy["prompt_text"] = None if checked[text] else text
+            copy["prompt_text"] = None if _names_server(text) else text
         else:
             copy["prompt_text"] = None
         return copy
