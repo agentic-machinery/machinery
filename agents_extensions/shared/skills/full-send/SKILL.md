@@ -52,8 +52,10 @@ At every step boundary, and while you wait, drain your inbox for a
    is not green CI. Put the author task's `owned_path_grants` and `owned_path_grants_used` in the
    brief: the reviewer checks each grant's paths against its reason and approval. A fix that moves the
    head returns to step 4.
-6. **[Watch it](references/pr-watch.md)**: fix real findings and CI failures, and never rerun a failing
-   test.
+6. **[Watch it](references/pr-watch.md)** with one `pr_wait --until ready` command (passing `--review-task`
+   and `--review-nonce` when a review is running): sleep silently until CI is green and the verdict is
+   recorded, or wake at once on a red check, rejection, or mail. Fix real findings and CI failures, and
+   never rerun a failing test.
 7. **Check [the gate](references/delivery.md#the-gate) on the live head**:
 
    ```bash
@@ -73,8 +75,10 @@ At every step boundary, and while you wait, drain your inbox for a
    ```
 
    Without a merge queue it squash-merges. On `QUEUE_MODE_CHANGED`, return to step 7. Never use `--auto`, `--delete-branch` or `--admin`, and never apply `merge-priority`.
-9. **Confirm `MERGED`** and the merge SHA (`gh pr view "$PR" --json state,mergeCommit`). Queued is not
-   merged: watch for a [queue kick](references/pr-watch.md#merge-queue-kicks), or hand the wait over under
+9. **Wait for `MERGED`** with one `pr_wait --until merged` command
+   ([pr-watch](references/pr-watch.md#waiting)) and confirm the returned `merge_sha`. Queued is not
+   merged: it wakes on `merged`, `ejected` ([queue kick](references/pr-watch.md#merge-queue-kicks)),
+   `ci_red`, `closed` or mail; or hand the wait over under
    [custody](references/pr-watch.md#queue-custody).
 10. **Close out.**
     - *A dispatched worker* checks that `git status --porcelain` is empty, reports the merge SHA and
@@ -143,25 +147,30 @@ printf '%s\n' "question: <one decision, the options, your recommendation>; reply
 ```
 
 `--kind question` puts it before all other mail of the CTO; never set it on a report. Go on with independent
-work. When none remains, wait for the answer for up to 30 minutes. Before each interval set
-`WAIT_SECONDS` to the smaller of 60 and the seconds left. Keep the same deadline across drains and retries.
-
-Only workers with direct access to the local Fleet authority and support for `deliveries wait` use
-this read-only wake-up. On placed, relayed or brokered routes (`LU_PLACED_LAUNCH`, `LU_FLEET_COMMS_RELAY`
-or `LU_WRITE_BOUNDARY_BROKER`), or if support is missing or uncertain, keep `sleep "$WAIT_SECONDS"`
-then receive instead.
+work. When none remains, wait for the answer with one silent command (works on both local Fleet authority
+and relayed or brokered routes):
 
 ```bash
-"$PY" -I -m lu_machinery.fleet_comms deliveries wait \
-  --recipient "$LEARN_UKRAINIAN_DISPATCH_TASK_ID" --timeout "$WAIT_SECONDS"
+"$PY" -I -m lu_machinery.orchestration.pr_wait \
+  --task-id "$LEARN_UKRAINIAN_DISPATCH_TASK_ID"
 ```
 
-On `pending` or `timeout`, immediately drain with `receive` below, even at the deadline. Only `receive`
-supplies the body and fence. If the first receive after `pending` is empty, sleep out the rest of the
-interval before receiving again to avoid spinning on leased mail. On `unknown` or a failed wait,
-keep the output and exit code, report the reason and stop dependent work. Resume the sleep/receive
-schedule for the remaining time. Always drain for stops and [release pauses](references/delivery.md#release-pause)
-using your bare task ID.
+Never sleep in 60-second loops or poll `deliveries wait` repeatedly. `pr_wait` sleeps up to the active
+harness's command limit (900 s on AGY, 540 s on Claude and Codex — never re-arming more often than every
+8 minutes), prints nothing in between, and exits with one JSON object:
+
+- Exit `0` with `event: "mail"`: the reply is already claimed in `mail` (`sender`, `kind`, `delivery_id`,
+  `fence_token`, `body`). Apply `mail.body`, then acknowledge it with `deliveries ack` below — no second
+  `deliveries receive` turn is needed.
+- Exit `124` with `event: "still_waiting"`: no reply yet at the harness command limit; start the same
+  command again, up to 30 minutes total.
+- Exit `3` with `event: "unknown"` (or `mail.kind: "delivery-error"`): mail could not be read or returned a
+  delivery error. Keep the whole output and exit code, acknowledge a delivered error if present, report the
+  reason, and stop dependent work.
+
+For an explicit step-boundary inbox drain (before commit, push, review or enqueue, and for
+[release pauses](references/delivery.md#release-pause)) and for acknowledging any claimed delivery, use
+your bare task ID:
 
 ```bash
 "$PY" -I -m lu_machinery.fleet_comms deliveries receive \
@@ -173,9 +182,9 @@ using your bare task ID.
 - Exit 0 with `"delivery": null` means no reply yet. Exit 3, or `delivery.kind: delivery-error`, is an error:
   report its ID and `reason_code`, acknowledge a delivered one, and stop dependent work. Keep the whole
   output, unfiltered, and the exit code.
-- Apply `delivery.body`, then acknowledge with the ID and fence of that same output and confirm
-  `state: acknowledged`. After an expired lease, receive again and acknowledge the new fence without applying it
-  twice. `claim` returns no body.
+- Apply `delivery.body` (or `mail.body` from `pr_wait`), then acknowledge with the ID and fence of that same
+  output and confirm `state: acknowledged`. After an expired lease, receive again and acknowledge the new
+  fence without applying it twice. `claim` returns no body.
 - **A path grant** is a record, not a reply: the coordinator runs `dispatch grant-paths`. Check that the grant ID,
   task ID and nonce are in your task record before you commit the path. If it is refused, ask for a successor;
   never widen the record or bypass a hook.

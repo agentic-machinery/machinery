@@ -1,0 +1,748 @@
+"""Tests for unified PR, CI, review, merge, and worker-mail waiting (#3909)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from lu_machinery.fleet_comms.authority import AuthorityService
+from lu_machinery.orchestration import pr_wait
+from lu_machinery.orchestration.pr_wait import (
+    EXIT_EVENT,
+    EXIT_STILL_WAITING,
+    EXIT_UNKNOWN,
+    MailPollResult,
+    ProbeError,
+    PRSnapshot,
+    ReviewPollResult,
+    WaitBackend,
+    evaluate_checks,
+    extract_failed_log_lines,
+    extract_failed_test_nodes,
+    extract_open_findings,
+    harness_default_timeout,
+    run_pr_wait,
+)
+
+HEAD = "a" * 40
+OTHER_HEAD = "b" * 40
+MERGE_SHA = "c" * 40
+REPO = "unit/public"
+RECORDER_LOGIN = "recorder-bot"
+
+
+def _register_live_task(tasks_dir: Path, task_id: str) -> None:
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+    (tasks_dir / f"{task_id}.json").write_text(
+        json.dumps({
+            "schema_version": 2,
+            "task_id": task_id,
+            "run_nonce": "a" * 32,
+            "status": "running",
+            "mode": "workspace-write",
+            "started_at": "2026-12-28T00:00:00+00:00",
+        }),
+        encoding="utf-8",
+    )
+
+
+class FakeClock:
+    """Deterministic monotonic clock for wait-loop tests without wall-clock sleeps."""
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def _check_row(
+    name: str,
+    *,
+    head: str = HEAD,
+    status: str = "completed",
+    conclusion: str | None = "success",
+    check_id: int = 101,
+    run_id: int = 5001,
+    workflow_id: int = 77,
+) -> dict[str, Any]:
+    return {
+        "id": check_id,
+        "name": name,
+        "head_sha": head,
+        "status": status,
+        "conclusion": conclusion,
+        "started_at": "2026-12-28T00:00:00Z",
+        "completed_at": "2026-12-28T00:01:00Z" if status == "completed" else None,
+        "app": {"id": 15368, "slug": "github-actions"},
+        "details_url": f"https://github.com/{REPO}/actions/runs/{run_id}/job/{check_id}",
+        "workflowId": workflow_id,
+        "workflowName": "CI",
+    }
+
+
+def _verdict_comment(
+    verdict: str,
+    *,
+    head: str = HEAD,
+    task: str = "cto-test-r1",
+    model: str = "gpt-6.2-sol",
+    family: str = "openai",
+    extra_body: str = "Findings are held privately.",
+    login: str = RECORDER_LOGIN,
+    edited: bool = False,
+) -> dict[str, Any]:
+    if extra_body == "Findings are held privately.":
+        section = "Withheld findings: 0\nFindings are held privately."
+    else:
+        section = f"<details><summary>Reviewer's reply</summary>\n\n{extra_body}\n\n</details>"
+    body = (
+        f"### Cross-family review\n"
+        f"head: {head}\n"
+        f"Reviewer family: {family}\n"
+        f"VERDICT: {verdict}\n"
+        f"Reviewer model: {model}\n"
+        f"Reviewer effort: high\n"
+        f"Task id: {task}\n\n"
+        f"{section}\n\n"
+        f"<!-- cf-verdict v1 sha={head} task={task} started=2026-12-28T00:00:00.000000+00:00 "
+        f"verdict={verdict} model={model} family={family} effort=high -->\n"
+    )
+    created = "2026-12-28T00:01:00Z"
+    return {
+        "id": 9001,
+        "body": body,
+        "user": {"login": login},
+        "author_association": "OWNER",
+        "created_at": created,
+        "updated_at": "2026-12-28T00:02:00Z" if edited else created,
+    }
+
+
+def _open_pr(
+    *,
+    head: str = HEAD,
+    state: str = "OPEN",
+    merged: bool = False,
+    merge_sha: str | None = None,
+    in_queue: bool | None = None,
+    suites: tuple[dict[str, Any], ...] = (),
+) -> PRSnapshot:
+    return PRSnapshot(
+        number=3909,
+        repo=REPO,
+        state=state,
+        merged=merged,
+        merge_sha=merge_sha,
+        head_sha=head,
+        base_ref="main",
+        draft=False,
+        merge_state_status="CLEAN",
+        in_merge_queue=in_queue,
+        merge_queue_enabled=True if in_queue is not None else None,
+        queue_position=1 if in_queue else None,
+        queue_state="AWAITING_CHECKS" if in_queue else None,
+        merge_group_suites=suites,
+    )
+
+
+def _backend(
+    *,
+    read_pr=None,
+    read_checks=None,
+    read_comments=None,
+    read_identity=None,
+    read_failure_detail=None,
+    read_merge_group_failure=None,
+    poll_mail=None,
+    poll_review=None,
+    mail_is_local: bool = False,
+) -> WaitBackend:
+    return WaitBackend(
+        read_pr=read_pr or (lambda _repo, _pr, _base, _q: _open_pr()),
+        read_checks=read_checks or (lambda _repo, _head: [_check_row("CI Gate")]),
+        read_comments=read_comments or (lambda _repo, _pr: []),
+        read_identity=read_identity or (lambda: RECORDER_LOGIN),
+        read_failure_detail=read_failure_detail
+        or (
+            lambda _repo, row: {
+                "name": row["name"],
+                "conclusion": str(row.get("conclusion") or "").upper(),
+                "run_id": 5001,
+                "check_run_id": row.get("id"),
+                "failed_tests": ["tests/orchestration/test_pr_wait.py::test_example"],
+                "log_lines": ["FAILED tests/orchestration/test_pr_wait.py::test_example - AssertionError"],
+            }
+        ),
+        read_merge_group_failure=read_merge_group_failure or (lambda _repo, _pr, _snap: []),
+        poll_mail=poll_mail or (lambda _tid: MailPollResult(ok=True, delivery=None)),
+        poll_review=poll_review or (lambda _tid, _nonce: ReviewPollResult(ok=True, status="running")),
+        mail_is_local=mail_is_local,
+    )
+
+
+def test_normal_pr_ready_then_merged_in_two_wait_turns() -> None:
+    """Defect class: pr_wait wakes early on partial progress or needs more than two wait turns from push to merge (AC-01)."""
+    clock = FakeClock()
+    pr_polls = {"n": 0}
+
+    def checks_fn(_repo: str, _head: str) -> list[dict[str, Any]]:
+        pr_polls["n"] += 1
+        if pr_polls["n"] <= 2:
+            return [_check_row("CI Gate", status="in_progress", conclusion=None)]
+        return [_check_row("CI Gate", status="completed", conclusion="success")]
+
+    def comments_fn(_repo: str, _pr: int) -> list[dict[str, Any]]:
+        # Verdict lands on poll 2 while CI is still pending: --until ready must stay asleep until poll 3.
+        if pr_polls["n"] >= 2:
+            return [_verdict_comment("APPROVED")]
+        return []
+
+    payload_ready, rc_ready = run_pr_wait(
+        pr=3909,
+        repo=REPO,
+        expected_head=HEAD,
+        until="ready",
+        required_checks=("CI Gate",),
+        task_id="cto-waitone1",
+        timeout=540.0,
+        poll_interval=45.0,
+        backend=_backend(read_checks=checks_fn, read_comments=comments_fn),
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert rc_ready == EXIT_EVENT
+    assert payload_ready["event"] == "ready"
+    assert payload_ready["polls"] == 3
+    assert payload_ready["checks"]["state"] == "green"
+    assert payload_ready["verdict"]["state"] == "APPROVED"
+    assert payload_ready["verdict"]["model"] == "gpt-6.2-sol"
+
+    # Turn 2: wait in merge queue until MERGED.
+    mq_polls = {"n": 0}
+
+    def mq_pr(_repo: str, _pr: int, _base: str | None, include_queue: bool) -> PRSnapshot:
+        assert include_queue is True
+        mq_polls["n"] += 1
+        if mq_polls["n"] == 1:
+            return _open_pr(in_queue=True)
+        return _open_pr(state="MERGED", merged=True, merge_sha=MERGE_SHA, in_queue=False)
+
+    payload_merged, rc_merged = run_pr_wait(
+        pr=3909,
+        repo=REPO,
+        expected_head=HEAD,
+        until="merged",
+        task_id="cto-waitone1",
+        timeout=540.0,
+        poll_interval=45.0,
+        backend=_backend(read_pr=mq_pr),
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert rc_merged == EXIT_EVENT
+    assert payload_merged["event"] == "merged"
+    assert payload_merged["merge_sha"] == MERGE_SHA
+
+
+@pytest.mark.parametrize("trigger", ["red_check", "verdict_rejected", "urgent_mail"])
+def test_red_check_rejection_and_urgent_mail_wake_within_two_minutes(
+    trigger: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: a red check, rejection, or urgent mail fails to wake within two minutes or omits triage details (AC-02)."""
+    clock = FakeClock()
+    plane = tmp_path / "plane"
+    tasks = tmp_path / "tasks"
+    _register_live_task(tasks, "cto-waitone1")
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(plane))
+    monkeypatch.delenv("LU_FLEET_COMMS_RELAY", raising=False)
+    monkeypatch.delenv("LU_WRITE_BOUNDARY_BROKER", raising=False)
+    with AuthorityService(root=plane):
+        pass
+    tick = {"n": 0}
+    gh_calls = {"n": 0}
+
+    def checks_fn(_repo: str, _head: str) -> list[dict[str, Any]]:
+        gh_calls["n"] += 1
+        tick["n"] += 1
+        if trigger == "red_check" and tick["n"] >= 2:
+            return [_check_row("Ruff", status="completed", conclusion="failure")]
+        return [_check_row("CI Gate", status="in_progress", conclusion=None)]
+
+    def comments_fn(_repo: str, _pr: int) -> list[dict[str, Any]]:
+        if trigger == "verdict_rejected" and tick["n"] >= 2:
+            return [
+                _verdict_comment(
+                    "CHANGES_REQUESTED",
+                    extra_body="- F1 [blocker]: handle missing head SHA in pr_wait.py",
+                )
+            ]
+        return []
+
+    def sleep_with_mail(seconds: float) -> None:
+        clock.sleep(seconds)
+        if trigger == "urgent_mail" and len(clock.sleeps) == 1:
+            with AuthorityService(root=plane) as service:
+                service.publish_message(
+                    sender="claude-cto",
+                    body="RELEASE-PAUSE pause_id=p1 token=t1",
+                    recipients=("cto-waitone1",),
+                    kind="stop",
+                )
+
+    mail_fn = (
+        (lambda tid: pr_wait._poll_mail_local(tid, plane_root=plane))
+        if trigger == "urgent_mail"
+        else (lambda _tid: MailPollResult(ok=True, delivery=None))
+    )
+
+    payload, rc = run_pr_wait(
+        pr=3909,
+        repo=REPO,
+        expected_head=HEAD,
+        until="ready",
+        required_checks=("CI Gate",),
+        task_id="cto-waitone1",
+        timeout=540.0,
+        poll_interval=45.0,
+        local_mail_slice_s=5.0,
+        backend=_backend(
+            read_checks=checks_fn,
+            read_comments=comments_fn,
+            poll_mail=mail_fn,
+            mail_is_local=(trigger == "urgent_mail"),
+        ),
+        clock=clock.monotonic,
+        sleep_fn=sleep_with_mail,
+    )
+    assert rc == EXIT_EVENT
+    assert payload["elapsed_seconds"] <= 120.0
+
+    if trigger == "red_check":
+        assert payload["event"] == "ci_red"
+        failed = payload["checks"]["failed"]
+        assert failed and failed[0]["name"] == "Ruff"
+        assert failed[0]["failed_tests"]
+        assert failed[0]["log_lines"]
+    elif trigger == "verdict_rejected":
+        assert payload["event"] == "verdict_rejected"
+        assert payload["verdict"]["state"] == "CHANGES_REQUESTED"
+        assert any("F1" in item["summary"] for item in payload["verdict"]["open_findings"])
+    else:
+        assert payload["event"] == "mail"
+        assert payload["content_included"] is True
+        assert payload["mail"]["sender"] == "claude-cto"
+        assert payload["mail"]["kind"] == "stop"
+        assert payload["mail"]["fence_token"] == 1
+        assert "RELEASE-PAUSE" in payload["mail"]["body"]
+        # Woke on the 5-second local mail slice without triggering a second GitHub poll.
+        assert payload["elapsed_seconds"] <= 10.0
+        assert gh_calls["n"] == 1
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "github_pr_error",
+        "github_checks_error",
+        "check_row_wrong_head",
+        "verdict_unreadable",
+        "verdict_malformed_marker",
+        "mail_store_unavailable",
+        "mail_delivery_error",
+        "review_probe_failed",
+    ],
+)
+def test_unreadable_github_or_mail_fails_closed_and_never_reports_green(fault: str) -> None:
+    """Defect class: unreadable GitHub, mail, or review state is ignored or misreported as green (AC-03)."""
+    clock = FakeClock()
+
+    def read_pr(_repo: str, _pr: int, _base: str | None, _q: bool) -> PRSnapshot:
+        if fault == "github_pr_error":
+            raise ProbeError("github_pr_unavailable", "502 Bad Gateway")
+        return _open_pr()
+
+    def read_checks(_repo: str, _head: str) -> list[dict[str, Any]]:
+        if fault == "github_checks_error":
+            raise ProbeError("github_checks_unavailable", "rate limit exceeded")
+        if fault == "check_row_wrong_head":
+            return [_check_row("CI Gate", head=OTHER_HEAD)]
+        return [_check_row("CI Gate")]
+
+    def read_comments(_repo: str, _pr: int) -> list[dict[str, Any]]:
+        if fault == "verdict_unreadable":
+            raise ProbeError("github_verdict_unavailable", "connection reset")
+        if fault == "verdict_malformed_marker":
+            return [_verdict_comment("APPROVED", edited=True)]
+        return [_verdict_comment("APPROVED")]
+
+    def poll_mail(_tid: str) -> MailPollResult:
+        if fault == "mail_store_unavailable":
+            return MailPollResult(ok=False, reason="mail_store_unavailable", detail="sqlite locked")
+        if fault == "mail_delivery_error":
+            return MailPollResult(
+                ok=False,
+                delivery={"delivery_id": "d1", "kind": "delivery-error", "reason_code": "corrupt"},
+                reason="mail_delivery_error",
+                detail="corrupt",
+            )
+        return MailPollResult(ok=True, delivery=None)
+
+    def poll_review(_tid: str, _nonce: str) -> ReviewPollResult:
+        if fault == "review_probe_failed":
+            return ReviewPollResult(ok=False, status="unknown", reason="review_probe_failed", detail="relay down")
+        return ReviewPollResult(ok=True, status="running")
+
+    payload, rc = run_pr_wait(
+        pr=3909,
+        repo=REPO,
+        expected_head=HEAD,
+        until="ready",
+        required_checks=("CI Gate",),
+        task_id="cto-waitone1",
+        review_task="cto-waitone1-r1" if fault == "review_probe_failed" else None,
+        review_nonce="f" * 32 if fault == "review_probe_failed" else None,
+        timeout=60.0,
+        poll_interval=10.0,
+        backend=_backend(
+            read_pr=read_pr,
+            read_checks=read_checks,
+            read_comments=read_comments,
+            poll_mail=poll_mail,
+            poll_review=poll_review,
+        ),
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert rc == EXIT_UNKNOWN
+    assert payload["event"] == "unknown"
+    assert payload["reason"]
+
+
+def test_queue_ejection_head_move_closed_and_review_failure_wake_immediately() -> None:
+    """Defect class: ejection, head movement, closure, or review failure is missed so the worker sleeps to timeout."""
+    clock = FakeClock()
+
+    # 1. Queue ejection wakes with merge-group failure details.
+    mq_n = {"n": 0}
+
+    def mq_ejected(_repo: str, _pr: int, _base: str | None, _q: bool) -> PRSnapshot:
+        mq_n["n"] += 1
+        return _open_pr(in_queue=(mq_n["n"] == 1))
+
+    ejected_payload, ejected_rc = run_pr_wait(
+        pr=3909,
+        repo=REPO,
+        expected_head=HEAD,
+        until="merged",
+        timeout=540.0,
+        poll_interval=45.0,
+        backend=_backend(
+            read_pr=mq_ejected,
+            read_merge_group_failure=lambda _r, _p, _s: [
+                {"name": "pytest shard 2", "conclusion": "FAILURE", "log_lines": ["FAILED tests/x.py::test_y"]}
+            ],
+        ),
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert ejected_rc == EXIT_EVENT
+    assert ejected_payload["event"] == "ejected"
+    assert ejected_payload["checks"]["failed"][0]["name"] == "pytest shard 2"
+
+    # 2. Head moved wakes immediately.
+    moved_payload, moved_rc = run_pr_wait(
+        pr=3909,
+        repo=REPO,
+        expected_head=HEAD,
+        timeout=60.0,
+        backend=_backend(read_pr=lambda _r, _p, _b, _q: _open_pr(head=OTHER_HEAD)),
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert moved_rc == EXIT_EVENT
+    assert moved_payload["event"] == "head_moved"
+    assert moved_payload["head_sha"] == OTHER_HEAD
+
+    # 3. Closed unmerged PR wakes immediately.
+    closed_payload, closed_rc = run_pr_wait(
+        pr=3909,
+        repo=REPO,
+        expected_head=HEAD,
+        timeout=60.0,
+        backend=_backend(read_pr=lambda _r, _p, _b, _q: _open_pr(state="CLOSED", merged=False)),
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert closed_rc == EXIT_EVENT
+    assert closed_payload["event"] == "closed"
+
+    # 4. Watched review task terminal failure wakes immediately.
+    rf_payload, rf_rc = run_pr_wait(
+        pr=3909,
+        repo=REPO,
+        expected_head=HEAD,
+        review_task="cto-waitone1-r1",
+        review_nonce="e" * 32,
+        timeout=60.0,
+        backend=_backend(
+            poll_review=lambda _t, _n: ReviewPollResult(ok=True, status="timeout", record={"status": "timeout"})
+        ),
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert rf_rc == EXIT_EVENT
+    assert rf_payload["event"] == "review_failed"
+    assert rf_payload["review_task"]["status"] == "timeout"
+
+    # 5. Watched review task ending with structured REQUEST_CHANGES reply wakes with open findings.
+    reply_json = json.dumps({
+        "schema_version": 1,
+        "overall": "REQUEST_CHANGES",
+        "findings": [
+            {"id": "F1", "severity": "P1", "disposition": "in_scope_blocker", "location": "pr_wait.py:42", "summary": "Missing fail-closed check"},
+            {"id": "F2", "severity": "P2", "disposition": "fixed", "location": "pr_wait.py:90", "summary": "Already fixed"},
+        ],
+    })
+    rej_payload, rej_rc = run_pr_wait(
+        pr=3909,
+        repo=REPO,
+        expected_head=HEAD,
+        review_task="cto-waitone1-r1",
+        review_nonce="e" * 32,
+        timeout=60.0,
+        backend=_backend(
+            poll_review=lambda _t, _n: ReviewPollResult(
+                ok=True, status="done", reply=f"VERDICT: REQUEST_CHANGES\n```json\n{reply_json}\n```\n"
+            )
+        ),
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert rej_rc == EXIT_EVENT
+    assert rej_payload["event"] == "verdict_rejected"
+    assert len(rej_payload["verdict"]["open_findings"]) == 1
+    assert rej_payload["verdict"]["open_findings"][0]["id"] == "F1"
+
+    # 6. Review task done with failed publication_marker wakes with review_done_unrecorded.
+    unrec_payload, unrec_rc = run_pr_wait(
+        pr=3909,
+        repo=REPO,
+        expected_head=HEAD,
+        review_task="cto-waitone1-r1",
+        review_nonce="e" * 32,
+        timeout=60.0,
+        backend=_backend(
+            read_checks=lambda _r, _h: [_check_row("CI Gate", status="in_progress", conclusion=None)],
+            poll_review=lambda _t, _n: ReviewPollResult(
+                ok=True,
+                status="done",
+                reply="VERDICT: APPROVE\n",
+                record={"status": "done", "publication_marker": "failed:github_502"},
+            ),
+        ),
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert unrec_rc == EXIT_EVENT
+    assert unrec_payload["event"] == "review_done_unrecorded"
+
+
+def test_harness_timeout_caps_and_still_waiting_exit_124() -> None:
+    """Defect class: harness command timeout drops below the 8-minute re-arm floor or fails to report still waiting."""
+    for harness in ("agy", "claude", "codex", "auto"):
+        cap = harness_default_timeout(harness, environ={"LEARN_UKRAINIAN_DISPATCH_AGENT": harness})
+        assert cap >= 480.0, (harness, cap)
+    assert harness_default_timeout("agy") > harness_default_timeout("claude")
+
+    clock = FakeClock()
+    payload, rc = run_pr_wait(
+        pr=3909,
+        repo=REPO,
+        expected_head=HEAD,
+        until="ready",
+        required_checks=("CI Gate",),
+        timeout=90.0,
+        poll_interval=45.0,
+        backend=_backend(
+            read_checks=lambda _r, _h: [_check_row("CI Gate", status="in_progress", conclusion=None)],
+        ),
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert rc == EXIT_STILL_WAITING
+    assert payload["event"] == "still_waiting"
+    assert payload["status"] == "still waiting"
+    assert "CI Gate" in payload["checks"]["pending"]
+    assert clock.sleeps == [45.0, 45.0]
+
+
+def test_local_and_relayed_mail_only_wait_delivers_body_and_handles_leased_mail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: mail-only wait spins on leased mail, omits fence/body, or misses relayed mail errors."""
+    plane = tmp_path / "plane"
+    tasks = tmp_path / "tasks"
+    _register_live_task(tasks, "cto-waitone1")
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(plane))
+    monkeypatch.delenv("LU_FLEET_COMMS_RELAY", raising=False)
+    monkeypatch.delenv("LU_WRITE_BOUNDARY_BROKER", raising=False)
+    with AuthorityService(root=plane):
+        pass
+    clock = FakeClock()
+
+    # Empty inbox -> still_waiting (exit 124).
+    empty_payload, empty_rc = run_pr_wait(
+        task_id="cto-waitone1",
+        timeout=10.0,
+        poll_interval=5.0,
+        local_mail_slice_s=5.0,
+        plane_root=plane,
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert empty_rc == EXIT_STILL_WAITING
+    assert empty_payload["event"] == "still_waiting"
+
+    # Message leased to another consumer does not spin or crash; expires cleanly to still_waiting.
+    with AuthorityService(root=plane) as service:
+        service.publish_message(
+            sender="claude-cto", body="held elsewhere", recipients=("cto-waitone1",), kind="message"
+        )
+        service.claim_next_delivery("cto-waitone1", "other-consumer", lease_seconds=300)
+
+    clock_leased = FakeClock()
+    leased_payload, leased_rc = run_pr_wait(
+        task_id="cto-waitone1",
+        timeout=10.0,
+        poll_interval=5.0,
+        local_mail_slice_s=5.0,
+        plane_root=plane,
+        clock=clock_leased.monotonic,
+        sleep_fn=clock_leased.sleep,
+    )
+    assert leased_rc == EXIT_STILL_WAITING
+    assert leased_payload["event"] == "still_waiting"
+
+    # Real reply arrives -> claimed with body + fence token and can be acknowledged directly.
+    with AuthorityService(root=plane) as service:
+        service.publish_message(
+            sender="claude-cto", body="Granted path X.", recipients=("cto-waitone1",), kind="message"
+        )
+    mail_payload, mail_rc = run_pr_wait(
+        task_id="cto-waitone1",
+        timeout=10.0,
+        plane_root=plane,
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert mail_rc == EXIT_EVENT
+    assert mail_payload["event"] == "mail"
+    assert mail_payload["mail"]["body"] == "Granted path X."
+    with AuthorityService(root=plane) as service:
+        acked = service.acknowledge_delivery(
+            mail_payload["mail"]["delivery_id"],
+            worker_id="cto-waitone1",
+            fence_token=mail_payload["mail"]["fence_token"],
+        )
+    assert acked.state == "acknowledged"
+
+    # Relayed mail helper handles empty, delivered, delivery-error, and nonzero exit.
+    def fake_run(responses):
+        it = iter(responses)
+        monkeypatch.setattr(pr_wait.subprocess, "run", lambda *a, **k: next(it))
+
+    fake_run([
+        subprocess.CompletedProcess(["x"], 0, json.dumps({"delivery": None, "content_included": False}), ""),
+        subprocess.CompletedProcess(
+            ["x"],
+            0,
+            json.dumps({
+                "delivery": {
+                    "delivery_id": "d2",
+                    "sender": "claude-cto",
+                    "kind": "message",
+                    "fence_token": 1,
+                    "body": "Go ahead.",
+                },
+                "waiting": 0,
+            }),
+            "",
+        ),
+        subprocess.CompletedProcess(
+            ["x"], 0, json.dumps({"delivery": {"delivery_id": "d3", "kind": "delivery-error", "reason_code": "bad"}}), ""
+        ),
+        subprocess.CompletedProcess(["x"], 3, "", "ssh relay refused"),
+    ])
+    r_empty = pr_wait._poll_mail_relayed("cto-waitone1")
+    assert r_empty.ok is True and r_empty.delivery is None
+    r_msg = pr_wait._poll_mail_relayed("cto-waitone1")
+    assert r_msg.ok is True and r_msg.delivery is not None and r_msg.delivery["body"] == "Go ahead."
+    r_err = pr_wait._poll_mail_relayed("cto-waitone1")
+    assert r_err.ok is False and r_err.reason == "mail_delivery_error"
+    r_fail = pr_wait._poll_mail_relayed("cto-waitone1")
+    assert r_fail.ok is False and r_fail.reason == "mail_unavailable"
+
+
+def test_log_and_findings_extractors_handle_actions_logs_and_private_verdicts() -> None:
+    """Defect class: failed log or findings extractors drop pytest nodes, leak raw noise, or misread private verdicts."""
+    raw_log = (
+        "PR Tests\tRun pytest\t2026-12-28T00:01:02.123456Z collecting ... collected 5 items\n"
+        "PR Tests\tRun pytest\t2026-12-28T00:01:03.123456Z FAILED tests/orchestration/test_pr_wait.py::test_x - AssertionError: boom\n"
+        "PR Tests\tRun pytest\t2026-12-28T00:01:03.223456Z ##[error]Process completed with exit code 1.\n"
+    )
+    assert extract_failed_test_nodes(raw_log) == ["tests/orchestration/test_pr_wait.py::test_x"]
+    lines = extract_failed_log_lines(raw_log, max_lines=5)
+    assert any("FAILED tests/orchestration/test_pr_wait.py::test_x" in line for line in lines)
+    assert all("PR Tests\tRun pytest" not in line for line in lines)
+
+    private_findings, is_private = extract_open_findings(
+        comment_body="### Cross-family review\nVERDICT: CHANGES_REQUESTED\n\nFindings are held privately.\n"
+    )
+    assert private_findings == []
+    assert is_private is True
+
+    # evaluate_checks fails pending on empty list (never green when checks have not appeared yet).
+    empty_checks = evaluate_checks([], HEAD, required_checks=("CI Gate",))
+    assert empty_checks.state == "pending"
+    assert empty_checks.pending == ("CI Gate",)
+
+
+def test_cli_argument_validation_and_write_boundary_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: malformed CLI arguments or --root inside a write boundary bypass validation."""
+    monkeypatch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+    monkeypatch.delenv("LU_WRITE_BOUNDARY_BROKER", raising=False)
+
+    with pytest.raises(SystemExit) as no_target:
+        pr_wait.main([])
+    assert no_target.value.code == 2
+
+    with pytest.raises(SystemExit) as half_review:
+        pr_wait.main(["--task-id", "t1", "--review-task", "r1"])
+    assert half_review.value.code == 2
+
+    with pytest.raises(SystemExit) as bad_head:
+        pr_wait.main(["--task-id", "t1", "--head", "not-a-sha"])
+    assert bad_head.value.code == 2
+
+    monkeypatch.setenv("LU_WRITE_BOUNDARY_BROKER", "/tmp/unused.sock")
+    rc = pr_wait.main(["--task-id", "t1", "--root", "/tmp/plane"])
+    assert rc == EXIT_UNKNOWN
+    assert "forbidden inside a read-only write boundary" in capsys.readouterr().err

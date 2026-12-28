@@ -85,13 +85,22 @@ Before each round and after each wait, drain the inbox for a
    review flags. Check its findings and put model, effort, verdict,
    [score](../drive-epic/references/decision-report.md#council-optional-independent-panel) and dispositions in
    the PR body. It has no landing authority.
-4. **Wait in 5-minute windows**, and never dispatch again:
+4. **Wait with one `pr_wait` command**, and never dispatch again:
 
    ```bash
-   "$PY" -m lu_machinery.dispatch wait "$REVIEW_TASK" --run-nonce "$REVIEW_NONCE" --timeout 300
+   "$PY" -I -m lu_machinery.orchestration.pr_wait \
+     --pr "$PR" --repo "$REPO" --head "$HEAD_SHA" \
+     --review-task "$REVIEW_TASK" --review-nonce "$REVIEW_NONCE" \
+     --until ready
    ```
 
-   Exit 0 is done, 124 still running (wait again), 1 a failure, 2 a refused request: report it.
+   `pr_wait` watches the review task, recorded GitHub verdict, PR checks and worker mail together, prints
+   nothing in between, and exits `0` on an actionable event (`ready`, `verdict_rejected` with open findings,
+   `ci_red` with failed log lines, `review_failed`, `review_done_unrecorded`, `merged`, `closed`, `head_moved`
+   or `mail`), `124` (`still_waiting` at the harness ceiling — 900 s AGY, 540 s Claude/Codex; start again,
+   never more often than every 8 minutes), or `3` (`unknown`: report it). When waiting on a standalone review
+   task without a PR, run `"$PY" -m lu_machinery.dispatch wait "$REVIEW_TASK" --run-nonce "$REVIEW_NONCE" --timeout 540`
+   (exit `0` done, `124` still running, `1` failure, `2` refused).
 5. **Settle.** The record must show `done`, the attested model and family, and a head equal to the pushed tip.
    Verify each finding against the code, not only the verdict line, and give it a disposition. Fix through the
    authoring lane with the smallest change that resolves it. Compare `git diff --shortstat` with round 1: if

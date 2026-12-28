@@ -698,7 +698,7 @@ def _wait_for_delivery(recipient: str, root: Path | None, timeout: float) -> dic
 
 
 def cmd_seat_wait(args: argparse.Namespace) -> int:
-    """Wait for seat-waking mail or CTO worker completion, filing routine reports."""
+    """Wait for seat-waking mail or watched worker completion, filing routine reports."""
     from lu_machinery.fleet_comms.seat_wait import run_seat_wait
 
     if os.environ.get("LU_WRITE_BOUNDARY_BROKER"):
@@ -708,6 +708,9 @@ def cmd_seat_wait(args: argparse.Namespace) -> int:
         recipient=args.recipient,
         timeout=args.timeout,
         watch_cto_tasks=bool(args.watch_cto_tasks),
+        watch_initiator=args.watch_initiator,
+        watch_parent_task_id=args.watch_parent,
+        deliver_mail=bool(args.deliver),
         root=_authority_root(args),
         tasks_dir=tasks_dir,
         worker_id=args.worker_id,
@@ -1802,29 +1805,46 @@ def build_parser() -> argparse.ArgumentParser:
 
     seat_wait = sub.add_parser(
         "seat-wait",
-        help="Wait for seat-waking mail and CTO workers while filing configured routine mail",
+        help="Wait for seat-waking mail and watched workers while filing configured routine mail",
         description=(
-            "Watch durable inbox mail and optionally all live CTO tasks in the task store.\n"
+            "Watch durable inbox mail and optionally live workers in the task store.\n"
             "Files configured routine mail (from fleet_communications.yaml) to the project journal\n"
             "and acknowledges it with its effect digest after the claim delay. Leaves held deliveries\n"
-            "alone and wakes on the first mail that needs a decision, the first ended worker, or timeout."
+            "alone and wakes on the first mail that needs a decision (delivering body and fence when\n"
+            "--deliver is set), the first ended worker, or timeout."
         ),
         epilog=(
             "Examples:\n"
             f"  <project python> -I -m {_PACKAGE} seat-wait --recipient claude-cto --watch-cto-tasks --timeout 2700\n"
-            f"  <project python> -I -m {_PACKAGE} seat-wait --recipient claude-cto --timeout 60\n"
-            "Outputs: small body-free JSON with event (mail, workers, timeout, or unknown), filed_count,\n"
-            "  and either mail (sender, kind, message_id, delivery_id) or workers (task_id, run_nonce, status).\n"
+            f"  <project python> -I -m {_PACKAGE} seat-wait --recipient <seat-slot> --worker-id <seat-worker-id> --deliver --watch-initiator <seat-slot> --timeout 2700\n"
+            "Outputs: JSON with event (mail, workers, timeout, or unknown), filed_count, and either\n"
+            "  mail metadata (or claimed real deliveries with --deliver) or ended workers (task_id, run_nonce, status).\n"
             "Exit codes: 0 mail/workers/timeout, 2 usage error, 3 unknown store/config or operation refused.\n"
-            f"Related: {_PACKAGE}.seat_wait; deliveries wait; deliveries receive."
+            f"Related: {_PACKAGE}.seat_wait; lu_machinery.orchestration.pr_wait; deliveries wait; deliveries receive."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     seat_wait.add_argument("--recipient", required=True, help="Exact recipient identity, e.g. claude-cto")
-    seat_wait.add_argument(
+    seat_wait_watch = seat_wait.add_mutually_exclusive_group()
+    seat_wait_watch.add_argument(
         "--watch-cto-tasks",
         action="store_true",
         help="Also discover and watch live CTO workers in the task store, including those started later",
+    )
+    seat_wait_watch.add_argument(
+        "--watch-initiator",
+        default=None,
+        help="Also watch direct tasks launched by this lead seat initiator",
+    )
+    seat_wait_watch.add_argument(
+        "--watch-parent",
+        default=None,
+        help="Also watch child tasks of this orchestrator turn task ID",
+    )
+    seat_wait.add_argument(
+        "--deliver",
+        action="store_true",
+        help="Claim and return real (non-routine) mail with body and fence token in the same wake",
     )
     seat_wait.add_argument(
         "--timeout",

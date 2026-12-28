@@ -24,17 +24,21 @@ ends, however it ends, so a record can never outlive its wait.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import errno
 import fcntl
+import functools
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import weakref
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
@@ -735,13 +739,41 @@ def _is_seat_worker(record: dict[str, Any]) -> bool:
     return cto_safe_mode.is_cto_caller({}, record.get("initiator"))
 
 
-def _worker_state_path(plane_root: Path, recipient: str, tasks_dir: Path) -> Path:
+def _is_initiator_worker(record: dict[str, Any], initiator: str) -> bool:
+    """Match direct tasks launched by a lead seat (exact initiator or ``<seat>-<session>``)."""
+    if record.get("status") == "spawning" and is_admission_hold_record(record):
+        return False
+    if record.get("parent_task_id"):
+        return False
+    rec_init = record.get("initiator")
+    if not isinstance(rec_init, str) or not rec_init:
+        return False
+    return rec_init == initiator or rec_init.startswith(f"{initiator}-")
+
+
+def _is_child_worker(record: dict[str, Any], parent_task_id: str) -> bool:
+    """Match direct child tasks of a dispatched orchestrator turn."""
+    if record.get("status") == "spawning" and is_admission_hold_record(record):
+        return False
+    return record.get("parent_task_id") == parent_task_id
+
+
+def _worker_state_path(
+    plane_root: Path,
+    recipient: str,
+    tasks_dir: Path,
+    *,
+    scope: str | None = None,
+) -> Path:
     safe_recipient = re.sub(r"[^A-Za-z0-9._-]", "_", recipient)[:64] or "seat"
     try:
         resolved_tasks = str(tasks_dir.resolve())
     except (OSError, RuntimeError) as exc:
         raise WorkerWatcherError("task_store_io_error") from exc
     tasks_digest = hashlib.sha256(resolved_tasks.encode("utf-8")).hexdigest()[:16]
+    if scope:
+        scope_digest = hashlib.sha256(scope.encode("utf-8")).hexdigest()[:12]
+        return plane_root / _WORKER_STATE_DIRNAME / f"{safe_recipient}-{tasks_digest}-{scope_digest}.json"
     return plane_root / _WORKER_STATE_DIRNAME / f"{safe_recipient}-{tasks_digest}.json"
 
 
@@ -864,11 +896,13 @@ class _WorkerWatcher:
         *,
         state_path: Path,
         lock_timeout_seconds: float = _WATCHER_LOCK_TIMEOUT_S,
+        record_matcher: Callable[[dict[str, Any]], bool] = _is_seat_worker,
     ) -> None:
         self._tasks_dir = tasks_dir
         self._state_path = state_path
         self._lock_path = state_path.with_suffix(".lock")
         self._lock_timeout_s = max(0.01, float(lock_timeout_seconds))
+        self._record_matcher = record_matcher
         self._reported: list[tuple[str, str]] = []
         self._reported_set: set[tuple[str, str]] = set()
         self._watched: set[tuple[str, str]] = set()
@@ -1000,7 +1034,7 @@ class _WorkerWatcher:
                     if not existed:
                         present_files.discard(name)
                         continue
-                    if parsed is None or not _is_seat_worker(parsed):
+                    if parsed is None or not self._record_matcher(parsed):
                         next_settled[name] = fp
                         continue
                     seat_records.append((name, fp, parsed))
@@ -1462,6 +1496,181 @@ def _claim_exact_routine_delivery(
         return new_fence
 
 
+def _claim_exact_seat_delivery(
+    *,
+    plane_root: Path,
+    recipient: str,
+    candidate: CandidateDelivery,
+    seat_worker_id: str,
+    lease_seconds: int,
+    now_dt: datetime,
+) -> dict[str, Any] | None:
+    """Atomically claim ONLY ``candidate.delivery_id`` for the live seat and return its body and fence.
+
+    Never touches any other delivery (held leases or routine mail leased to seat-wait).
+    Verifies body SHA-256 before mutating the delivery row so any corruption rolls back cleanly.
+    """
+    now_iso = _iso_utc(now_dt)
+    lease_until = _iso_utc(now_dt + timedelta(seconds=lease_seconds))
+    with AuthorityService(root=plane_root) as service, service._write_transaction():
+        row = service._conn.execute(
+            "SELECT * FROM authority_deliveries WHERE delivery_id = ?",
+            (candidate.delivery_id,),
+        ).fetchone()
+        if row is None or str(row["recipient"]) != recipient:
+            return None
+        if service._stored_kimi_delivery(row):
+            return None
+        if candidate.kind != "stop":
+            if int(row["attempt_count"]) >= _DEFAULT_MAX_ATTEMPTS:
+                return None
+            if row["deadline_at"] is not None and str(row["deadline_at"]) <= now_iso:
+                return None
+        current_state = str(row["state"])
+        current_fence = int(row["fence_token"])
+        if current_fence != candidate.fence_token:
+            return None
+        if current_state == "queued":
+            pass
+        elif (
+            current_state == "running"
+            and candidate.state == "running"
+            and str(row["lease_owner"] or "") == (candidate.lease_owner or "")
+            and row["lease_expires_at"] is not None
+            and str(row["lease_expires_at"]) <= now_iso
+        ):
+            service._conn.execute(
+                """UPDATE authority_delivery_attempts
+                   SET state = 'expired', finished_at = ?
+                   WHERE delivery_id = ? AND fence_token = ? AND state = 'running'""",
+                (now_iso, candidate.delivery_id, current_fence),
+            )
+        else:
+            return None
+
+        body = service.read_message_body(str(row["message_id"]))
+        if hashlib.sha256(body.encode("utf-8")).hexdigest() != candidate.content_sha256:
+            raise AuthorityServiceError("seat_delivery_body_digest_mismatch")
+
+        new_fence = current_fence + 1
+        cursor = service._conn.execute(
+            """UPDATE authority_deliveries
+               SET state = 'running', lease_owner = ?, lease_expires_at = ?,
+                   fence_token = ?, attempt_count = attempt_count + 1, updated_at = ?
+               WHERE delivery_id = ? AND state = ? AND fence_token = ?""",
+            (
+                seat_worker_id,
+                lease_until,
+                new_fence,
+                now_iso,
+                candidate.delivery_id,
+                current_state,
+                current_fence,
+            ),
+        )
+        if cursor.rowcount != 1:
+            return None
+        service._conn.execute(
+            """INSERT INTO authority_delivery_attempts(
+                attempt_id, delivery_id, fence_token, state, started_at
+            ) VALUES (?, ?, ?, 'running', ?)""",
+            (new_id("authority-delivery-attempt"), candidate.delivery_id, new_fence, now_iso),
+        )
+        service._record_wake_receipt_tx(
+            candidate.delivery_id, recipient, new_fence, state="received", now=now_iso,
+        )
+        delivered: dict[str, Any] = {
+            "delivery_id": candidate.delivery_id,
+            "message_id": candidate.message_id,
+            "sender": candidate.sender,
+            "kind": candidate.kind,
+            "fence_token": new_fence,
+            "lease_expires_at": lease_until,
+            "body": body,
+        }
+        if recipient == DURABLE_CTO_RECIPIENT and candidate.cto_effect_sha256:
+            delivered["effect_sha256"] = candidate.cto_effect_sha256
+        return delivered
+
+
+def _delivered_mail_payload(
+    *,
+    recipient: str,
+    plane_root: Path,
+    seat_worker_id: str,
+    cfg: SeatWaitConfig,
+    wake_candidates: list[tuple[CandidateDelivery, bool, str | None]],
+    filed_count: int,
+    utc_now: UtcNowFn,
+) -> dict[str, Any] | None:
+    """Claim readable wake candidates under ``seat_worker_id`` and build one combined mail payload."""
+    deliveries: list[dict[str, Any]] = []
+    first_filing_error: str | None = None
+    for candidate, body_readable, filing_error in wake_candidates:
+        if first_filing_error is None and filing_error is not None:
+            first_filing_error = filing_error
+        if not body_readable:
+            deliveries.append({
+                "delivery_id": candidate.delivery_id,
+                "message_id": candidate.message_id,
+                "sender": candidate.sender,
+                "kind": candidate.kind,
+                "error": "delivery_body_unavailable",
+            })
+            continue
+        try:
+            claimed = _claim_exact_seat_delivery(
+                plane_root=plane_root,
+                recipient=recipient,
+                candidate=candidate,
+                seat_worker_id=seat_worker_id,
+                lease_seconds=cfg.lease_seconds,
+                now_dt=utc_now(),
+            )
+        except (AuthorityServiceError, ArtifactStoreError, OSError, sqlite3.Error):
+            entry: dict[str, Any] = {
+                "delivery_id": candidate.delivery_id,
+                "message_id": candidate.message_id,
+                "sender": candidate.sender,
+                "kind": candidate.kind,
+                "error": "delivery_claim_failed",
+            }
+            if filing_error is not None:
+                entry["filing_error"] = filing_error
+            deliveries.append(entry)
+            continue
+        if claimed is None:
+            continue
+        if filing_error is not None:
+            claimed["filing_error"] = filing_error
+        deliveries.append(claimed)
+
+    if not deliveries:
+        return None
+    first = deliveries[0]
+    mail_summary: dict[str, Any] = {
+        "delivery_id": first["delivery_id"],
+        "kind": first["kind"],
+        "message_id": first["message_id"],
+        "sender": first["sender"],
+    }
+    if "fence_token" in first:
+        mail_summary["fence_token"] = first["fence_token"]
+    if "body" in first:
+        mail_summary["body"] = first["body"]
+    payload: dict[str, Any] = {
+        "content_included": any("body" in item for item in deliveries),
+        "event": "mail",
+        "filed_count": filed_count,
+        "mail": mail_summary,
+        "deliveries": deliveries,
+        "recipient": recipient,
+    }
+    if first_filing_error is not None:
+        payload["filing_error"] = first_filing_error
+    return payload
+
+
 def _process_inbox_tick(
     *,
     recipient: str,
@@ -1475,6 +1684,7 @@ def _process_inbox_tick(
     journal_writer: JournalWriter,
     clock: ClockFn,
     utc_now: UtcNowFn,
+    deliver_mail: bool = False,
 ) -> tuple[dict[str, Any] | None, int]:
     """Check inbox once, file eligible routine mail, flush due acks, or return a wake/unknown payload."""
     snapshot = pending_delivery_snapshot(recipient, root=plane_root, limit=1)
@@ -1536,18 +1746,29 @@ def _process_inbox_tick(
         elif row.state == "queued" and (row.kind == "stop" or row.attempt_count < _DEFAULT_MAX_ATTEMPTS):
             eligible.append(row)
 
+    wake_candidates: list[tuple[CandidateDelivery, bool, str | None]] = []
     for candidate in eligible:
         if not cfg.file_routine_mail:
+            if deliver_mail:
+                readable = _read_candidate_body(plane_root, candidate, max_body_bytes=cfg.max_body_bytes) is not None
+                wake_candidates.append((candidate, readable, None))
+                continue
             filed_count += _flush_pending_acks(pending_acks, plane_root=plane_root, clock=clock)
             return _mail_event_payload(recipient, candidate, filed_count=filed_count), filed_count
 
         body_text = _read_candidate_body(plane_root, candidate, max_body_bytes=cfg.max_body_bytes)
         if body_text is None:
+            if deliver_mail:
+                wake_candidates.append((candidate, False, None))
+                continue
             filed_count += _flush_pending_acks(pending_acks, plane_root=plane_root, clock=clock)
             return _mail_event_payload(recipient, candidate, filed_count=filed_count), filed_count
 
         matched = _match_routine_rule(candidate, body_text, cfg.routine_mail_rules, tasks_dir=tasks_dir)
         if matched is None:
+            if deliver_mail:
+                wake_candidates.append((candidate, True, None))
+                continue
             filed_count += _flush_pending_acks(pending_acks, plane_root=plane_root, clock=clock)
             return _mail_event_payload(recipient, candidate, filed_count=filed_count), filed_count
 
@@ -1566,6 +1787,9 @@ def _process_inbox_tick(
                 raise JournalWriteError("journal_write_invalid_entry_id")
         except Exception as exc:
             # Never claim or acknowledge when the journal write failed (AC-04).
+            if deliver_mail:
+                wake_candidates.append((candidate, True, _safe_journal_filing_error(exc)))
+                continue
             filed_count += _flush_pending_acks(pending_acks, plane_root=plane_root, clock=clock)
             return (
                 _mail_event_payload(
@@ -1594,6 +1818,9 @@ def _process_inbox_tick(
                 now_dt=utc_now(),
             )
         except (AuthorityServiceError, ArtifactStoreError, OSError, sqlite3.Error):
+            if deliver_mail:
+                wake_candidates.append((candidate, True, "delivery_claim_or_effect_failed"))
+                continue
             filed_count += _flush_pending_acks(pending_acks, plane_root=plane_root, clock=clock)
             return (
                 _mail_event_payload(
@@ -1625,6 +1852,18 @@ def _process_inbox_tick(
 
     # Flush immediately if min_ack_delay_seconds == 0 (or any ack became due during processing).
     filed_count += _flush_pending_acks(pending_acks, plane_root=plane_root, clock=clock)
+    if deliver_mail and wake_candidates and seat_worker_id is not None:
+        delivered_payload = _delivered_mail_payload(
+            recipient=recipient,
+            plane_root=plane_root,
+            seat_worker_id=seat_worker_id,
+            cfg=cfg,
+            wake_candidates=wake_candidates,
+            filed_count=filed_count,
+            utc_now=utc_now,
+        )
+        if delivered_payload is not None:
+            return delivered_payload, filed_count
     return None, filed_count
 
 
@@ -1855,6 +2094,9 @@ def run_seat_wait(
     recipient: str,
     timeout: float,
     watch_cto_tasks: bool = False,
+    watch_initiator: str | None = None,
+    watch_parent_task_id: str | None = None,
+    deliver_mail: bool = False,
     root: Path | None = None,
     tasks_dir: Path | None = None,
     worker_id: str | None = None,
@@ -1865,7 +2107,11 @@ def run_seat_wait(
     utc_now: UtcNowFn = _utc_now,
     watcher_lock_timeout: float = _WATCHER_LOCK_TIMEOUT_S,
 ) -> tuple[dict[str, Any], bool]:
-    """Wait until seat-waking mail arrives, a watched CTO worker ends, or timeout expires.
+    """Wait until seat-waking mail arrives, a watched worker ends, or timeout expires.
+
+    When ``deliver_mail`` is True, real (non-routine) deliveries are claimed under
+    ``worker_id`` and returned with their body and fence token in the same wake while
+    routine deliveries are filed and settled silently.
 
     Returns ``(payload, ok)`` where ``ok`` is True for ``mail``, ``workers``, and ``timeout``,
     and False for ``unknown``.
@@ -1902,6 +2148,33 @@ def run_seat_wait(
     seat_worker_id = (worker_id or os.environ.get("LU_INBOX_WORKER") or "").strip() or None
     seat_wait_worker_id = f"{recipient}-seat-wait"
 
+    if deliver_mail and seat_worker_id is None:
+        return (
+            {
+                "content_included": False,
+                "event": "unknown",
+                "filed_count": 0,
+                "reason": "worker_id_required",
+                "recipient": recipient,
+            },
+            False,
+        )
+
+    watch_modes = sum(
+        bool(flag) for flag in (watch_cto_tasks, watch_initiator, watch_parent_task_id)
+    )
+    if watch_modes > 1:
+        return (
+            {
+                "content_included": False,
+                "event": "unknown",
+                "filed_count": 0,
+                "reason": "ambiguous_worker_watch_scope",
+                "recipient": recipient,
+            },
+            False,
+        )
+
     # Verify the plane store read-only before creating any worker-watcher state directory.
     initial_probe = pending_delivery_snapshot(recipient, root=plane_root, limit=1)
     if initial_probe["probe"] != "ok":
@@ -1917,12 +2190,24 @@ def run_seat_wait(
         )
 
     watcher: _WorkerWatcher | None = None
-    if watch_cto_tasks:
+    if watch_modes == 1:
+        if watch_cto_tasks:
+            scope: str | None = None
+            matcher: Callable[[dict[str, Any]], bool] = _is_seat_worker
+        elif watch_initiator:
+            init_name = watch_initiator.strip()
+            scope = f"initiator:{init_name}"
+            matcher = functools.partial(_is_initiator_worker, initiator=init_name)
+        else:
+            parent_id = (watch_parent_task_id or "").strip()
+            scope = f"parent:{parent_id}"
+            matcher = functools.partial(_is_child_worker, parent_task_id=parent_id)
         try:
             watcher = _WorkerWatcher(
                 resolved_tasks_dir,
-                state_path=_worker_state_path(plane_root, recipient, resolved_tasks_dir),
+                state_path=_worker_state_path(plane_root, recipient, resolved_tasks_dir, scope=scope),
                 lock_timeout_seconds=watcher_lock_timeout,
+                record_matcher=matcher,
             )
         except WorkerWatcherError as exc:
             return (
@@ -1970,6 +2255,7 @@ def run_seat_wait(
                 journal_writer=journal_writer,
                 clock=clock,
                 utc_now=utc_now,
+                deliver_mail=deliver_mail,
             )
             if event_payload is not None:
                 return event_payload, event_payload["event"] != "unknown"
@@ -2019,3 +2305,109 @@ def run_seat_wait(
                 if next_ack > now_mono:
                     sleep_s = min(sleep_s, next_ack - now_mono)
             sleep_fn(max(0.0, sleep_s))
+
+
+def _cli_wait_timeout(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid timeout: {value!r}") from exc
+    if not math.isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError("timeout must be a non-negative finite number")
+    return seconds
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the CLI parser for ``python -I -m lu_machinery.fleet_comms.seat_wait``."""
+    parser = argparse.ArgumentParser(
+        prog="python -I -m lu_machinery.fleet_comms.seat_wait",
+        description=(
+            "Wait for seat-waking mail and watched workers while filing routine mail to the project journal.\n"
+            "Use for CTO and lead seats (with --deliver to receive real mail with body and fence in the same wake). "
+            "Not for PR/CI waits (use lu_machinery.orchestration.pr_wait)."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  .venv/bin/python -I -m lu_machinery.fleet_comms.seat_wait --recipient <seat-slot> "
+            "--worker-id <seat-worker-id> --deliver --watch-initiator <seat-slot> --timeout 2700\n"
+            "  .venv/bin/python -I -m lu_machinery.fleet_comms.seat_wait --recipient <seat-slot> "
+            "--worker-id <seat-worker-id> --deliver --watch-parent <turn-task-id> --timeout 2700\n"
+            "Outputs: JSON with event (mail, workers, timeout, or unknown), filed_count, and either "
+            "claimed real deliveries (with --deliver) or body-free mail metadata, or ended workers.\n"
+            "Exit codes: 0 mail/workers/timeout; 2 usage error; 3 unknown store/config or refused.\n"
+            "Related: lu_machinery.fleet_comms seat-wait; lu_machinery.orchestration.pr_wait; #3909."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--recipient", required=True, help="Exact recipient identity, e.g. <seat-slot>")
+    parser.add_argument(
+        "--timeout",
+        type=_cli_wait_timeout,
+        required=True,
+        help="Seconds to wait before returning timeout, e.g. 2700 (0 probes once)",
+    )
+    parser.add_argument(
+        "--worker-id",
+        default=None,
+        help="Live seat consumer identity (default: LU_INBOX_WORKER env var; required with --deliver)",
+    )
+    parser.add_argument(
+        "--deliver",
+        action="store_true",
+        help="Claim and return real (non-routine) mail with body and fence token in the same wake (default: false)",
+    )
+    watch_group = parser.add_mutually_exclusive_group()
+    watch_group.add_argument(
+        "--watch-cto-tasks",
+        action="store_true",
+        help="Watch all direct CTO tasks in the task store",
+    )
+    watch_group.add_argument(
+        "--watch-initiator",
+        default=None,
+        help="Watch direct tasks launched by this lead seat initiator, e.g. <seat-slot>",
+    )
+    watch_group.add_argument(
+        "--watch-parent",
+        default=None,
+        help="Watch child tasks of this orchestrator turn task ID, e.g. turn-lane-1",
+    )
+    parser.add_argument(
+        "--root",
+        default=None,
+        help="Absolute local Fleet authority directory (default: configured Fleet store)",
+    )
+    parser.add_argument(
+        "--tasks-dir",
+        default=None,
+        help="Task-state directory override (default: configured batch_state/tasks)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for ``python -I -m lu_machinery.fleet_comms.seat_wait``."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if os.environ.get("LU_WRITE_BOUNDARY_BROKER"):
+        sys.stderr.write("Error: read-only workers may only receive and ack their own deliveries without --root\n")
+        return 3
+    root = Path(args.root).expanduser() if args.root else None
+    tasks_dir = Path(args.tasks_dir).expanduser() if args.tasks_dir else None
+    payload, ok = run_seat_wait(
+        recipient=args.recipient,
+        timeout=args.timeout,
+        watch_cto_tasks=bool(args.watch_cto_tasks),
+        watch_initiator=args.watch_initiator,
+        watch_parent_task_id=args.watch_parent,
+        deliver_mail=bool(args.deliver),
+        root=root,
+        tasks_dir=tasks_dir,
+        worker_id=args.worker_id,
+    )
+    sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    return 0 if ok else 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -628,6 +628,7 @@ tests/orchestration/test_plane_tunnel_gate.py
 tests/orchestration/test_pool_headroom.py
 tests/orchestration/test_postmerge_criteria.py
 tests/orchestration/test_pr_ownership.py
+tests/orchestration/test_pr_wait.py
 tests/orchestration/test_reaper_restore_safe_git.py
 tests/orchestration/test_reconcile_sweep.py
 tests/orchestration/test_red_ci_known_failures.py
