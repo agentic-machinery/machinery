@@ -1,0 +1,28 @@
+# Daily request limits of the provider models we watch, and how the Monitor reads their use (#3948).
+# The use comes from the provider's own meter. The limits do not: the provider shows them on a page only,
+# so a person reads them there and writes the date beside them.
+# Add a model here and the Monitor shows it at its next reading. No code change is needed.
+# Keep this file free of project names, addresses and keys: docs/runbooks/gemini-api-credits.md says where those live.
+schema_version: provider-limits.v1
+
+refresh_s: 600        # how often the collector reads the meter
+stale_after_s: 1500   # an older reading counts as unknown: two missed readings
+read_timeout_s: 60    # for one reading of all accounts
+
+# One notice a day to the recipient, this many hours before the day ends, when more than this share is left.
+# The program cannot see whether recordings wait. Set enabled to false while nothing is waiting.
+notice: {enabled: true, recipient: claude-cto, hours_before_end: 3, left_over_pct: 20}
+
+# The accounts, by the names in the private project file, and the neutral label that people see.
+accounts:
+  a: Gemini account a
+  b: Gemini account b
+
+# model: the name in the provider's API and on its limits page. meter_name: the name in its meter, which is shorter
+# for preview models. limit_read_on: the day a person read the limit on the provider's page.
+models:
+  - {model: gemini-3.8-flash-tts, meter_name: gemini-3.8-flash-tts, requests_per_day: 100, limit_read_on: "2026-12-27"}
+  - {model: gemini-3.8-flash-lite-tts, meter_name: gemini-3.8-flash-lite-tts, requests_per_day: 100, limit_read_on: "2026-12-27"}
+  - {model: gemini-3.1-flash-tts-preview, meter_name: gemini-3.1-flash-tts, requests_per_day: 100, limit_read_on: "2026-12-27"}
+  - {model: gemini-2.5-flash-preview-tts, meter_name: gemini-2.5-flash-tts, requests_per_day: 100, limit_read_on: "2026-12-27"}
+  - {model: gemini-2.5-pro-preview-tts, meter_name: gemini-2.5-pro-tts, requests_per_day: 50, limit_read_on: "2026-12-27"}

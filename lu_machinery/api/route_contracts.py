@@ -497,6 +497,22 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         response_schema_version="ai-accounts.v1",
     ),
     RouteContract(
+        "/api/provider-limits/v1",
+        "exact",
+        "http",
+        "Every watched provider model with a daily request limit, one row per account and model: used today, limit, left, "
+        "when the next day starts, age of the reading and state (ok, left_over, used_up, unknown).",
+        "The provider's own usage meter for the use; provider_limits.yaml for the models, the limits and the date a "
+        "person read them.",
+        "The snapshot collector reads the meter every 10 minutes and at the start of a day; a request never does. The "
+        "meter itself runs up to 150 seconds behind. A failed read keeps the last one until 25 minutes, then the row is unknown.",
+        ("subscriptions.html", "operators", "agents"),
+        "/api/ai-accounts/v1 has prepaid credit and subscription windows; this has free daily room that is lost at the end of the day.",
+        "medium if an unknown row is read as zero use",
+        "use to plan recordings within the free daily room",
+        response_schema_version="provider-limits.v1",
+    ),
+    RouteContract(
         "/api/runtime/acp/conversations/{conversation_id}/transcript",
         "exact",
         "http",
@@ -1227,10 +1243,11 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "subscriptions.html",
         "/subscriptions",
         "Subscriptions: the same open account table as the brief, with weekly and 5-hour windows, credit, plan and sign-in. "
-        "Other limits, pool usage and folded Cursor and API details follow it.",
+        "Other limits, pool usage and folded Cursor and API details follow it, then the daily limits of the voice models.",
         "GET /api/state/pace/v1 and /api/ai-accounts/v1 for the table. GET /api/state/routing-budget?include_subscriptions=true "
         "and /api/runtime/logins for the summary, diagnostics and details. "
-        "GET /api/fleet/seats?view=own-computers for the computer-reported tokens beside each account.",
+        "GET /api/fleet/seats?view=own-computers for the computer-reported tokens beside each account. "
+        "GET /api/provider-limits/v1 for the daily voice limits.",
         "HTTP reads every 30 seconds with a local one-second age clock; stale, lower-bound or unverified readings stay unknown with their reason.",
         ("humans", "operators"),
         "Primary limits view; /ai-accounts links here for subscription quota and keeps prepaid API credits.",

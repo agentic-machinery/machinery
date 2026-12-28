@@ -74,6 +74,7 @@ _PAGE_READ_URLS: tuple[str, ...] = (
     "/api/state/routing-budget",
     "/api/state/routing-budget?include_subscriptions=true",
     "/api/ai-accounts/v1",
+    "/api/provider-limits/v1",
     "/api/telemetry/v1/tasks",
     "/api/telemetry/v1/tasks?hours=24",
     "/api/telemetry/v1/errors",

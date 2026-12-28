@@ -617,7 +617,7 @@ def test_write_boundary_mounts_explicit_override_dir_read_only_with_erofs_canary
 def _operating_readers():
     """Exercise the values consumed by each decision, including warm in-process caches."""
     from lu_machinery.agent_runtime import failover, target_admission
-    from lu_machinery.api import config, lesson_acceptance, state_router, subscriptions
+    from lu_machinery.api import config, lesson_acceptance, provider_limits, state_router, subscriptions
     from lu_machinery.api.session_streams_router import _coordinator_roster, _expected_coordinators
     from lu_machinery.ci.stack_currency_report import load_pin_rows
     from lu_machinery.config_layer import packaged_config_path
@@ -669,6 +669,7 @@ def _operating_readers():
             cost_report.load_cost_rates()["gpt-6.2-sol"]["input"],
         ),
         "monitor_schedule.yaml": lambda: lesson_acceptance.settings()["port"],
+        "provider_limits.yaml": lambda: provider_limits.settings()["notice"]["enabled"],
         "routing_defaults.yaml": lambda: routing_policy.resolve_job("implement")["handoff"],
         "agent_budgets.yaml": lambda: (
             prepaid_status.load_prepaid_budgets()["deepseek"]["warm_usd"],
@@ -713,6 +714,9 @@ def _operating_readers():
         ("model_prices.yaml", "models: {'gpt-6.2-sol': {input: 99}}", (99.0, 99.0),
          "models: {'gpt-6.2-sol': {input: -1}}", "models.gpt-6.2-sol.input"),
         ("monitor_schedule.yaml", "lesson_report: {port: 4321}", 4321, "lesson_report: {port: closed}", "lesson_report.port"),
+        ("provider_limits.yaml", "notice: {enabled: false}", False,
+         """models: [{model: a, meter_name: 'a" OR', requests_per_day: 1, limit_read_on: '2026-12-27'}]""",
+         "models[0].meter_name"),
         ("routing_defaults.yaml", "handoff: {default: [codex, claude]}", ["codex", "claude"], "handoff: []", "handoff"),
         ("agent_budgets.yaml", "deepseek: {warm_usd: 39}", (39, 39, 39), "deepseek: {warm_usd: -1}", "deepseek.warm_usd"),
         ("pool_pace.yaml", "unspent_headroom: {urgent_reset_hours: 65}", 65,

@@ -28,10 +28,10 @@ GROUPS: tuple[tuple[str, str, frozenset[str]], ...] = (
               "hosts, workers and model statistics.", frozenset({"comms", "fleet", "occupancy"})),
     ("github", "Pull requests, branch cleanup, issues, milestones, worktrees and releases.",
      frozenset({"git", "issues", "milestones", "worktrees", "releases"})),
-    ("runtime", "Agent runtime and ACP conversations, subscription usage, pace, routing budget and "
+    ("runtime", "Agent runtime and ACP conversations, subscription usage, pace, daily provider limits, routing budget and "
                 "decisions, sign-ins, auth, credits, owner waits, the cold-start manifest and, on a product "
                 "Monitor, curriculum module state.",
-     frozenset({"runtime", "ai-accounts", "credits", "state"})),
+     frozenset({"runtime", "ai-accounts", "provider-limits", "credits", "state"})),
     ("ops", "Host disk, load, alerts, test slots, retention, cluster readiness and telemetry "
             "(tasks, traces, errors, CI tests, servers).", frozenset({"ops", "cluster", "telemetry"})),
     ("knowledge", "Research and document lookup, the project journal, news and CTO retros.",

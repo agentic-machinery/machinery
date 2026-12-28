@@ -133,6 +133,7 @@ from .product_contribution import (
 )
 from .project_state_router import router as project_state_router
 from .prompts_router import router as prompts_router
+from .provider_limits import router as provider_limits_router
 from .releases_router import router as releases_router
 from .repository_authority import build_repository_authority, cwd_role
 from .resilience import get_resilience_snapshot, resilience_middleware, route_template
@@ -2873,6 +2874,7 @@ def create_app(
     factory_app.include_router(credits_router, prefix="/api/credits", tags=["credits"])
     factory_app.include_router(cto_retros_router, prefix="/api/cto/retros", tags=["cto"])
     factory_app.include_router(ai_accounts_router, tags=["ai-accounts"])
+    factory_app.include_router(provider_limits_router, tags=["provider-limits"])
     factory_app.include_router(cluster_router, prefix="/api/cluster", tags=["cluster"])
     factory_app.include_router(delegate_router, prefix="/api/delegate")
     factory_app.include_router(docs_router, prefix="/artifacts")

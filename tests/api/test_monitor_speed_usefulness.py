@@ -570,7 +570,7 @@ def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
     assert (dashboards / "projects.html").read_text().count('aria-live="polite"') == 1
     subs_page = (dashboards / "subscriptions.html").read_text()
     assert {key for key, value in live_regions(subs_page).items() if value == "polite"} == {
-        "brief-pace-status", "usage-status",
+        "brief-pace-status", "usage-status", "voice-limits-status",
     }
     assert "Which allowance or credit runs out first, what will be left unspent, and whether work can still be sent there now." in subs_page
     live = live_regions((dashboards / "fleet.html").read_text())

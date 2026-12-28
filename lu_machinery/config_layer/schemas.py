@@ -2107,6 +2107,38 @@ def _validate_monitor_schedule(data: Any, file_path: Path) -> None:
         _fail(file_path, "lesson_report.port", "expected a TCP port")
 
 
+def _validate_provider_limits(data: Any, file_path: Path) -> None:
+    root = _require_dict(data, file_path, "<root>")
+    names = frozenset({"schema_version", "refresh_s", "stale_after_s", "read_timeout_s", "notice", "accounts", "models"})
+    _check_keys(root, file_path, "", required=names, allowed=names)
+    if root["schema_version"] != "provider-limits.v1":
+        _fail(file_path, "schema_version", "expected provider-limits.v1")
+    refresh = _require_number(root["refresh_s"], file_path, "refresh_s", exclusive_min=0)
+    if _require_number(root["stale_after_s"], file_path, "stale_after_s") <= refresh:
+        _fail(file_path, "stale_after_s", f"must be greater than refresh_s, {refresh}")
+    _require_number(root["read_timeout_s"], file_path, "read_timeout_s", exclusive_min=0)
+    notice = _require_dict(root["notice"], file_path, "notice")
+    keys = frozenset({"enabled", "recipient", "hours_before_end", "left_over_pct"})
+    _check_keys(notice, file_path, "notice", required=keys, allowed=keys)
+    _require_bool(notice["enabled"], file_path, "notice.enabled")
+    _require_str(notice["recipient"], file_path, "notice.recipient")
+    _require_number(notice["hours_before_end"], file_path, "notice.hours_before_end", exclusive_min=0)
+    _require_number(notice["left_over_pct"], file_path, "notice.left_over_pct", min_val=0, max_val=100)  # not-a-parameter: a percentage
+    for name, label in _require_dict(root["accounts"], file_path, "accounts").items():
+        _require_str(label, file_path, f"accounts.{name}")
+    keys = frozenset({"model", "meter_name", "requests_per_day", "limit_read_on"})
+    for index, value in enumerate(_require_list(root["models"], file_path, "models")):
+        prefix = f"models[{index}]"
+        row = _require_dict(value, file_path, prefix)
+        _check_keys(row, file_path, prefix, required=keys, allowed=keys)
+        for key in ("model", "meter_name"):
+            # The names go into the filter of the provider's meter.
+            if not re.fullmatch(r"[a-z0-9.-]+", _require_str(row[key], file_path, f"{prefix}.{key}")):
+                _fail(file_path, f"{prefix}.{key}", "expected a model name")
+        _require_int(row["requests_per_day"], file_path, f"{prefix}.requests_per_day", min_val=1)
+        _require_iso_date(row["limit_read_on"], file_path, f"{prefix}.limit_read_on")
+
+
 def _validate_health_round(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     hours = ("min_hours_last_day", "min_hours_before")
@@ -2229,6 +2261,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "path_grants.yaml": _validate_path_grants,
     "pip-audit-ignore.yaml": _validate_audit_ignore,
     "pool_pace.yaml": _validate_pool_pace,
+    "provider_limits.yaml": _validate_provider_limits,
     "red-ci-known-failures.yaml": _validate_red_ci_known_failures,
     "reliability_checklist.yaml": _validate_reliability_checklist,
     "review_budget_policy.yaml": _validate_review_budget_policy,
