@@ -186,3 +186,31 @@ def test_monitor_line_and_daily_summary_report_the_same_order_message_and_legacy
     assert "2 unproven" in headline
     assert "messages not looked at for orders: 2, oldest 2026-12-19" in headline
     assert "finished without the later proof: 1" in headline
+
+
+def test_message_verdict_and_retraction_update_monitor_line_and_daily_digest_together(outbox, tmp_path):
+    """Defect class: Monitor's owner_line and daily digest diverge or ignore NO_ORDER verdicts and retractions (#3539 AC-01/AC-02)."""
+    conn, _sent = outbox
+    conn.now = datetime(2026, 12, 28, 6, 30, tzinfo=UTC)
+    (tmp_path / "2026-12-19.md").write_text("07:00Z Should we keep synthetic draft one?\n", encoding="utf-8")
+    (tmp_path / "2026-12-21.md").write_text("08:00Z Check synthetic draft two.\n", encoding="utf-8")
+    _watch_item(conn, 1, age=5, statement="Open order one")
+
+    tsv = tmp_path / "verdicts.tsv"
+    tsv.write_text("MSG-20261219-0700\tNO_ORDER\tShort chat reply\n", encoding="utf-8")
+    tracker.owner_orders_apply(
+        conn, tsv, apply=True, operator_ref="yes of 2026-12-28 06:00Z", owner_messages_dir=tmp_path
+    )
+
+    listing = tracker.owner_orders_list(conn, owner_messages_dir=tmp_path)
+    digest = tracker.owner_orders_digest(conn, slot="morning")
+    assert "messages not looked at for orders: 1, oldest 2026-12-21" in listing["counts"]["owner_line"]
+    assert f"For the owner — {listing['counts']['owner_line']}" == digest["digest"]["fleet_body"].splitlines()[0]
+    assert "messages not looked at for orders: 1, oldest 2026-12-21" in digest["digest"]["headline"]
+
+    conn.now += timedelta(minutes=1)
+    tracker.owner_orders_retract_verdict(conn, "MSG-20261219-0700", "Needs second look")
+    after_retract = tracker.owner_orders_list(conn, owner_messages_dir=tmp_path)
+    digest_after = tracker.owner_orders_digest(conn, slot="morning")
+    assert "messages not looked at for orders: 2, oldest 2026-12-19" in after_retract["counts"]["owner_line"]
+    assert f"For the owner — {after_retract['counts']['owner_line']}" == digest_after["digest"]["fleet_body"].splitlines()[0]

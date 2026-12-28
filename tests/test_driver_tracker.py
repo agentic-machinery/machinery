@@ -1087,6 +1087,7 @@ class _OrderFakeConn:
         self.seq = 0
         self.isolation_level = None
         self.read_only = False
+        self.actor = "test-actor"
 
     def __enter__(self):
         return self
@@ -1097,12 +1098,20 @@ class _OrderFakeConn:
     def execute(self, query, params=None):
         q = " ".join(query.split())
         params = tuple(params or ())
-        if q.startswith("SELECT set_config") or q.startswith("SELECT pg_advisory_xact_lock"):
+        if q.startswith("SELECT set_config"):
+            if "'driver_state.actor'" in q and params:
+                self.actor = str(params[0])
+            return _OrderFakeCursor()
+        if q.startswith("SELECT pg_advisory_xact_lock"):
             return _OrderFakeCursor()
         if q == "SELECT now() AS now":
             return _OrderFakeCursor({"now": self.now})
         if q == "SELECT now() AS as_of":
             return _OrderFakeCursor({"as_of": self.now})
+        if q == "SELECT id FROM driver_state.item WHERE alias = %s":
+            alias = params[0]
+            matches = [{"id": row["id"]} for row in self.items.values() if row.get("alias") == alias]
+            return _OrderFakeCursor(matches[0] if matches else None, rows=matches)
         if "FROM driver_state.item WHERE id = %s OR alias = %s" in q or "FROM driver_state.item WHERE id=%s OR alias=%s" in q:
             ident = params[0]
             matches = [row for row in self.items.values() if row["id"] == ident or row["alias"] == ident]
@@ -1138,9 +1147,33 @@ class _OrderFakeConn:
         if q.startswith("INSERT INTO driver_state.event"):
             item_id, what, to_value, reason = params
             self.events.append({
-                "item_id": item_id, "what": what, "to_value": to_value, "reason": reason, "utc": self.now,
+                "item_id": item_id,
+                "actor": self.actor,
+                "what": what,
+                "to_value": to_value,
+                "reason": reason,
+                "utc": self.now,
             })
             return _OrderFakeCursor()
+        if q.startswith("SELECT * FROM driver_state.item WHERE id=%s"):
+            row = self.items.get(params[0])
+            return _OrderFakeCursor(dict(row) if row is not None else None)
+        if q.startswith("SELECT * FROM driver_state.link WHERE item_id=%s"):
+            rows = [dict(l) for l in self.links if l["item_id"] == params[0]]
+            return _OrderFakeCursor(rows[0] if rows else None, rows=rows)
+        if q.startswith("SELECT * FROM driver_state.evidence WHERE item_id=%s"):
+            rows = sorted([dict(e) for e in self.evidence if e["item_id"] == params[0]], key=lambda r: r["utc"])
+            return _OrderFakeCursor(rows[0] if rows else None, rows=rows)
+        if q.startswith("SELECT * FROM driver_state.event WHERE item_id=%s"):
+            rows = sorted([dict(e) for e in self.events if e["item_id"] == params[0]], key=lambda r: r["utc"])
+            return _OrderFakeCursor(rows[0] if rows else None, rows=rows)
+        if q.startswith("SELECT item_id, actor, to_value, reason, utc FROM driver_state.event WHERE what = %s"):
+            what = params[0]
+            rows = sorted(
+                [e for e in self.events if e["what"] == what],
+                key=lambda r: r["utc"],
+            )
+            return _OrderFakeCursor(rows=rows)
         if q.startswith("SELECT kind, statement, done_when, lane, source_ref, alias FROM driver_state.item WHERE id=%s"):
             row = self.items.get(params[0])
             return _OrderFakeCursor(row)
@@ -1163,13 +1196,18 @@ class _OrderFakeConn:
                 return _OrderFakeCursor(rowcount=1)
             return _OrderFakeCursor(rowcount=0)
         if q.startswith("UPDATE driver_state.item SET status=%s WHERE id=%s"):
-            status, ident = params
+            status, ident = params[0], params[1]
             if ident in self.items:
-                old_status = self.items[ident]["status"]
-                self.items[ident]["status"] = status
+                item = self.items[ident]
+                if "COALESCE(alias, '') <> %s" in q and item.get("alias") == params[2]:
+                    return _OrderFakeCursor(rowcount=0)
+                if "kind='owner_wait' AND status IN ('done','dropped')" in q and item["kind"] == "owner_wait" and item["status"] in {"done", "dropped"}:
+                    return _OrderFakeCursor(rowcount=0)
+                old_status = item["status"]
+                item["status"] = status
                 if old_status != status:
                     self.events.append({
-                        "item_id": ident, "what": "status", "to_value": status, "reason": "", "utc": self.now,
+                        "item_id": ident, "actor": self.actor, "what": "status", "to_value": status, "reason": "", "utc": self.now,
                     })
                 return _OrderFakeCursor(rowcount=1)
             return _OrderFakeCursor(rowcount=0)
@@ -2080,3 +2118,381 @@ def test_owner_orders_apply_trial_writes_nothing_apply_sets_each_verdict_and_reo
     reopened = tracker.owner_orders_list(conn, include_all=True, scan_owner_messages=False)
     assert {item["id"] for item in reopened["items"]} == {"C-0001", "C-0004", "C-0005", "C-0006", "C-0007"}
     assert reopened["counts"]["dispositions"]["standing_rules_apart"] == 0
+
+
+def test_message_no_order_verdict_removes_message_without_modifying_file_or_echoing_text(
+    tmp_path, monkeypatch, capsys,
+):
+    """Defect class: NO_ORDER fails to remove message from count, writes in trial mode, edits message file, or leaks message words (#3539 AC-01/AC-02/AC-03)."""
+    conn = _OrderFakeConn(now=datetime(2026, 12, 28, 16, 0, tzinfo=UTC))
+    monkeypatch.setattr(tracker, "connect", lambda: conn)
+    monkeypatch.setattr(tracker, "_fleet_repo_maps", lambda: ({"machinery"}, {"agentic-machinery/machinery": "machinery"}))
+
+    msg_dir = tmp_path / "owner-messages"
+    msg_dir.mkdir()
+    secret_phrase = "invented-canary-blue-lantern-7419"
+    msg_file = msg_dir / "2026-12-20.md"
+    original_bytes = (
+        f"09:10Z Should we keep {secret_phrase} in the fixture?\n"
+        "10:25Z Check the second synthetic fixture.\n"
+    ).encode()
+    msg_file.write_bytes(original_bytes)
+
+    before = tracker.owner_orders_list(conn, owner_messages_dir=msg_dir, include_all=True)
+    assert before["counts"]["messages_not_looked_at"] == {
+        "count": 2,
+        "oldest": {"id": "MSG-20261220-0910", "since": "2026-12-20T09:10:00Z"},
+    }
+
+    tsv = tmp_path / "msg_verdicts.tsv"
+    tsv.write_text("MSG-20261220-0910\tNO_ORDER\tShort answer in chat\n", encoding="utf-8")
+
+    # Trial mode validates without creating the anchor item or recording any event.
+    assert tracker.main([
+        "owner-orders", "apply", str(tsv),
+        "--operator-ref", "yes of 2026-12-28 16:09Z",
+        "--owner-messages-dir", str(msg_dir),
+    ]) == 0
+    trial_raw = capsys.readouterr().out
+    assert secret_phrase not in trial_raw
+    trial = json.loads(trial_raw)
+    assert trial["mode"] == "trial"
+    assert trial["applied"] is False
+    assert trial["changed"] == 1
+    assert trial["counts"]["NO_ORDER"] == 1
+    assert conn.items == {}
+    assert conn.events == []
+
+    # Apply records NO_ORDER via tracker event on dropped anchor without editing the message file.
+    assert tracker.main([
+        "owner-orders", "apply", str(tsv),
+        "--operator-ref", "yes of 2026-12-28 16:09Z",
+        "--owner-messages-dir", str(msg_dir),
+        "--apply",
+    ]) == 0
+    apply_raw = capsys.readouterr().out
+    assert secret_phrase not in apply_raw
+    applied = json.loads(apply_raw)
+    assert applied["mode"] == "apply"
+    assert applied["applied"] is True
+    assert applied["changed"] == 1
+    assert applied["entries"][0]["id"] == "MSG-20261220-0910"
+    assert applied["entries"][0]["verdict"] == "NO_ORDER"
+    assert applied["entries"][0]["entry_id"] is None
+    assert msg_file.read_bytes() == original_bytes
+    assert secret_phrase not in json.dumps(conn.events, default=str)
+    assert secret_phrase not in json.dumps(conn.items, default=str)
+
+    # Anchor item stays dropped so it never enters active orders or tracker counts.
+    anchor = next(item for item in conn.items.values() if item.get("alias") == tracker.OWNER_MESSAGE_VERDICTS_ALIAS)
+    assert anchor["status"] == "dropped"
+    assert tracker.main(["status", tracker.OWNER_MESSAGE_VERDICTS_ALIAS, "open", "--reason", "try reopen"]) == 2
+    capsys.readouterr()
+
+    after = tracker.owner_orders_list(conn, owner_messages_dir=msg_dir, include_all=True)
+    assert after["counts"]["unproven_total"] == 0
+    assert after["counts"]["messages_not_looked_at"] == {
+        "count": 1,
+        "oldest": {"id": "MSG-20261220-1025", "since": "2026-12-20T10:25:00Z"},
+    }
+
+    # Unreviewed messages command lists only the remaining message ID and never owner words.
+    assert tracker.main(["owner-orders", "messages", "--json", "--owner-messages-dir", str(msg_dir)]) == 0
+    msgs_raw = capsys.readouterr().out
+    assert secret_phrase not in msgs_raw
+    msgs_out = json.loads(msgs_raw)
+    assert [m["id"] for m in msgs_out["messages"]] == ["MSG-20261220-1025"]
+
+    # Re-applying the same file is idempotent.
+    ev_count = len(conn.events)
+    assert tracker.main([
+        "owner-orders", "apply", str(tsv),
+        "--operator-ref", "yes of 2026-12-28 16:09Z",
+        "--owner-messages-dir", str(msg_dir),
+        "--apply",
+    ]) == 0
+    repeat = json.loads(capsys.readouterr().out)
+    assert repeat["changed"] == 0
+    assert repeat["unchanged"] == 1
+    assert len(conn.events) == ev_count
+
+
+def test_message_entered_verdict_removes_message_and_links_to_existing_entry(
+    tmp_path, monkeypatch, capsys,
+):
+    """Defect class: ENTERED verdict fails to exclude message or link it to the existing tracker entry (#3539 AC-01/AC-02/AC-03)."""
+    conn = _OrderFakeConn(now=datetime(2026, 12, 28, 16, 0, tzinfo=UTC))
+    monkeypatch.setattr(tracker, "connect", lambda: conn)
+    monkeypatch.setattr(tracker, "_fleet_repo_maps", lambda: ({"machinery"}, {"agentic-machinery/machinery": "machinery"}))
+    entry_id = _watch_item(conn, 1, statement="Synthetic tracked widget order")
+
+    msg_dir = tmp_path / "owner-messages"
+    msg_dir.mkdir()
+    secret_phrase = "invented-canary-amber-bridge-3321"
+    msg_file = msg_dir / "2026-12-20.md"
+    original_bytes = (
+        f"09:10Z Fix {secret_phrase} in the sample page.\n"
+        "09:10Z Please check the second message in the same minute.\n"
+    ).encode()
+    msg_file.write_bytes(original_bytes)
+
+    tsv = tmp_path / "entered.tsv"
+    tsv.write_text("MSG-20261220-0910-2\tENTERED\tAlready tracked as C-1\tC-1\n", encoding="utf-8")
+
+    # ENTERED links to an existing entry (and works without --operator-ref, like OPEN/HOLDS).
+    assert tracker.main(["owner-orders", "apply", str(tsv), "--owner-messages-dir", str(msg_dir), "--apply"]) == 0
+    raw = capsys.readouterr().out
+    assert secret_phrase not in raw
+    out = json.loads(raw)
+    assert out["applied"] is True
+    assert out["changed"] == 1
+    assert out["entries"][0]["id"] == "MSG-20261220-0910-2"
+    assert out["entries"][0]["verdict"] == "ENTERED"
+    assert out["entries"][0]["entry_id"] == entry_id
+    assert msg_file.read_bytes() == original_bytes
+
+    # The verdict event is recorded directly on the linked tracker entry and visible in `show`.
+    assert tracker.main(["show", entry_id]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    verdict_events = [e for e in shown["event"] if e["what"] == tracker.OWNER_MESSAGE_VERDICT_EVENT]
+    assert len(verdict_events) == 1
+    payload = json.loads(verdict_events[0]["to_value"])
+    assert payload["message_id"] == "MSG-20261220-0910-2"
+    assert payload["verdict"] == "ENTERED"
+    assert payload["entry_id"] == entry_id
+    assert secret_phrase not in json.dumps(shown, default=str)
+
+    # Message is out of messages_not_looked_at while the other message in the same minute remains.
+    after = tracker.owner_orders_list(conn, owner_messages_dir=msg_dir, include_all=True)
+    assert after["counts"]["messages_not_looked_at"] == {
+        "count": 1,
+        "oldest": {"id": "MSG-20261220-0910", "since": "2026-12-20T09:10:00Z"},
+    }
+
+
+def test_message_counts_again_when_text_changes_after_verdict(tmp_path, monkeypatch, capsys):
+    """Defect class: message whose text changed after NO_ORDER or ENTERED stays hidden instead of counting again (#3539 AC-02)."""
+    conn = _OrderFakeConn(now=datetime(2026, 12, 28, 16, 0, tzinfo=UTC))
+    monkeypatch.setattr(tracker, "connect", lambda: conn)
+    monkeypatch.setattr(tracker, "_fleet_repo_maps", lambda: ({"machinery"}, {"agentic-machinery/machinery": "machinery"}))
+    _watch_item(conn, 1, statement="Synthetic tracked entry")
+
+    msg_dir = tmp_path / "owner-messages"
+    msg_dir.mkdir()
+    msg_file = msg_dir / "2026-12-20.md"
+    msg_file.write_text(
+        "09:00Z Should we keep synthetic draft alpha?\n"
+        "10:00Z Fix synthetic draft beta.\n",
+        encoding="utf-8",
+    )
+
+    tsv = tmp_path / "both.tsv"
+    tsv.write_text(
+        "MSG-20261220-0900\tNO_ORDER\tShort question only\n"
+        "MSG-20261220-1000\tENTERED\tTracked in C-1\tC-1\n",
+        encoding="utf-8",
+    )
+    assert tracker.main([
+        "owner-orders", "apply", str(tsv),
+        "--operator-ref", "yes of 2026-12-28 16:09Z",
+        "--owner-messages-dir", str(msg_dir),
+        "--apply",
+    ]) == 0
+    capsys.readouterr()
+
+    # Both messages are excluded while unchanged.
+    clean = tracker.owner_orders_list(conn, owner_messages_dir=msg_dir, include_all=True)
+    assert clean["counts"]["messages_not_looked_at"] == {"count": 0, "oldest": None}
+
+    # Edit BOTH messages' text in the file: checksum mismatch makes both count again!
+    edited_phrase = "invented-canary-edited-crimson-9091"
+    msg_file.write_text(
+        f"09:00Z Must fix {edited_phrase} before release.\n"
+        "10:00Z Fix synthetic draft beta and also add header tests.\n",
+        encoding="utf-8",
+    )
+    changed = tracker.owner_orders_list(conn, owner_messages_dir=msg_dir, include_all=True)
+    assert changed["counts"]["messages_not_looked_at"] == {
+        "count": 2,
+        "oldest": {"id": "MSG-20261220-0900", "since": "2026-12-20T09:00:00Z"},
+    }
+
+    assert tracker.main(["owner-orders", "verdicts", "--json", "--owner-messages-dir", str(msg_dir)]) == 0
+    verdicts_raw = capsys.readouterr().out
+    assert edited_phrase not in verdicts_raw
+    verdicts = json.loads(verdicts_raw)
+    assert verdicts["total"] == 2
+    assert {v["message_id"]: v["state"] for v in verdicts["verdicts"]} == {
+        "MSG-20261220-0900": "text_changed",
+        "MSG-20261220-1000": "text_changed",
+    }
+
+
+def test_message_verdicts_can_be_listed_and_taken_back_in_one_command(tmp_path, monkeypatch, capsys):
+    """Defect class: message verdicts cannot be listed or taken back in one command so the message counts again (#3539 AC-02)."""
+    conn = _OrderFakeConn(now=datetime(2026, 12, 28, 16, 0, tzinfo=UTC))
+    monkeypatch.setattr(tracker, "connect", lambda: conn)
+    monkeypatch.setattr(tracker, "_fleet_repo_maps", lambda: ({"machinery"}, {"agentic-machinery/machinery": "machinery"}))
+    _watch_item(conn, 1, statement="Synthetic tracked entry")
+
+    msg_dir = tmp_path / "owner-messages"
+    msg_dir.mkdir()
+    secret_phrase = "invented-canary-silver-compass-5512"
+    (msg_dir / "2026-12-20.md").write_text(
+        f"09:00Z Should we skip {secret_phrase}?\n"
+        "10:00Z Check synthetic panel width.\n",
+        encoding="utf-8",
+    )
+
+    tsv = tmp_path / "triage.tsv"
+    tsv.write_text(
+        "MSG-20261220-0900\tNO_ORDER\tShort reply\n"
+        "MSG-20261220-1000\tENTERED\tLinked to C-1\tC-1\n",
+        encoding="utf-8",
+    )
+    assert tracker.main([
+        "owner-orders", "apply", str(tsv),
+        "--operator-ref", "yes of 2026-12-28 16:09Z",
+        "--owner-messages-dir", str(msg_dir),
+        "--apply",
+    ]) == 0
+    capsys.readouterr()
+
+    # List verdicts (both text and JSON).
+    assert tracker.main(["owner-orders", "verdicts", "--owner-messages-dir", str(msg_dir)]) == 0
+    text_out = capsys.readouterr().out
+    assert "MSG-20261220-0900 NO_ORDER active" in text_out
+    assert "MSG-20261220-1000 ENTERED C-0001 active" in text_out
+    assert secret_phrase not in text_out
+
+    assert tracker.main(["owner-orders", "verdicts", "--json", "--owner-messages-dir", str(msg_dir)]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["schema"] == tracker.OWNER_MESSAGE_VERDICTS_SCHEMA_VERSION
+    assert listed["total"] == 2
+
+    # Take back NO_ORDER in one command -> message immediately counts again.
+    conn.now += timedelta(minutes=1)
+    assert tracker.main([
+        "owner-orders", "retract-verdict", "MSG-20261220-0900",
+        "--reason", "Re-read as a real order",
+    ]) == 0
+    retracted_no = json.loads(capsys.readouterr().out)
+    assert retracted_no["retracted"] is True
+    assert retracted_no["previous_verdict"] == "NO_ORDER"
+    assert retracted_no["previous_entry_id"] is None
+
+    mid = tracker.owner_orders_list(conn, owner_messages_dir=msg_dir, include_all=True)
+    assert mid["counts"]["messages_not_looked_at"] == {
+        "count": 1,
+        "oldest": {"id": "MSG-20261220-0900", "since": "2026-12-20T09:00:00Z"},
+    }
+
+    # Take back ENTERED in one command -> both messages count again.
+    conn.now += timedelta(minutes=1)
+    assert tracker.main([
+        "owner-orders", "retract-verdict", "MSG-20261220-1000",
+        "--reason", "Wrong entry link",
+    ]) == 0
+    retracted_ent = json.loads(capsys.readouterr().out)
+    assert retracted_ent["retracted"] is True
+    assert retracted_ent["previous_verdict"] == "ENTERED"
+    assert retracted_ent["previous_entry_id"] == "C-0001"
+
+    restored = tracker.owner_orders_list(conn, owner_messages_dir=msg_dir, include_all=True)
+    assert restored["counts"]["messages_not_looked_at"]["count"] == 2
+
+    # Default verdicts list is now empty; --all includes the retracted history.
+    assert tracker.main(["owner-orders", "verdicts", "--json", "--owner-messages-dir", str(msg_dir)]) == 0
+    assert json.loads(capsys.readouterr().out)["verdicts"] == []
+    assert tracker.main(["owner-orders", "verdicts", "--all", "--json", "--owner-messages-dir", str(msg_dir)]) == 0
+    all_v = json.loads(capsys.readouterr().out)["verdicts"]
+    assert {v["message_id"]: v["state"] for v in all_v} == {
+        "MSG-20261220-0900": "retracted",
+        "MSG-20261220-1000": "retracted",
+    }
+
+    # Retracting a message with no active verdict fails cleanly with exit 2.
+    assert tracker.main(["owner-orders", "retract-verdict", "MSG-20261220-0900", "--reason", "Already undone"]) == 2
+    assert "no active verdict" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("bad_line", "operator_ref", "err_match"),
+    [
+        ("MSG-20261220-2359\tNO_ORDER\tUnknown message id", "yes of 2026-12-28 16:09Z", "unknown message id"),
+        ("MSG-20261220-0900\tENTERED\tMissing entry column\t", "yes of 2026-12-28 16:09Z", "ENTERED requires an existing tracker entry id"),
+        ("MSG-20261220-0900\tENTERED\tMissing entry\tC-9999", "yes of 2026-12-28 16:09Z", "unknown entry id"),
+        ("MSG-20261220-0900\tNO_ORDER\tMissing operator ref", None, "--operator-ref"),
+        ("MSG-20261220-0900\tNO_ORDER\tnone", "yes of 2026-12-28 16:09Z", "reason must explain"),
+        ("MSG-20261220-0900\tNO_ORDER\tUnexpected col4\tC-1", "yes of 2026-12-28 16:09Z", "entry id is only allowed for ENTERED"),
+        ("MSG-20261220-0900\tNO_ORDER\tUnexpected issue\t\tmachinery#3539", "yes of 2026-12-28 16:09Z", "issue column is not used"),
+        ("MSG-20261220-0900\tPAST\tWrong verdict for message", "yes of 2026-12-28 16:09Z", "invalid verdict for message id"),
+        ("C-1\tNO_ORDER\tWrong verdict for item", "yes of 2026-12-28 16:09Z", "invalid verdict"),
+        ("MSG-20261220-1000\tNO_ORDER\tDuplicate message line", "yes of 2026-12-28 16:09Z", "duplicate message id"),
+    ],
+)
+def test_owner_orders_apply_refuses_bad_message_lines_atomically(
+    tmp_path, monkeypatch, capsys, bad_line, operator_ref, err_match,
+):
+    """Defect class: a batch file with one bad message line writes earlier valid order or message lines in part (#3539 AC-01/AC-05)."""
+    conn = _OrderFakeConn(now=datetime(2026, 12, 28, 16, 0, tzinfo=UTC))
+    monkeypatch.setattr(tracker, "connect", lambda: conn)
+    monkeypatch.setattr(tracker, "_fleet_repo_maps", lambda: ({"machinery"}, {"agentic-machinery/machinery": "machinery"}))
+    _watch_item(conn, 1, statement="First valid order")
+    _watch_item(conn, 2, statement="Second valid order")
+
+    msg_dir = tmp_path / "owner-messages"
+    msg_dir.mkdir()
+    secret_phrase = "invented-canary-cobalt-ridge-8841"
+    (msg_dir / "2026-12-20.md").write_text(
+        f"09:00Z Check {secret_phrase}.\n"
+        "10:00Z Check synthetic footer alignment.\n",
+        encoding="utf-8",
+    )
+
+    tsv = tmp_path / "mixed_bad.tsv"
+    tsv.write_text(
+        "C-2\tHOLDS\tValid standing policy\n"
+        "MSG-20261220-1000\tENTERED\tValid entered message\tC-1\n"
+        f"{bad_line}\n",
+        encoding="utf-8",
+    )
+    argv = ["owner-orders", "apply", str(tsv), "--owner-messages-dir", str(msg_dir), "--apply"]
+    if operator_ref is not None:
+        argv.extend(["--operator-ref", operator_ref])
+    assert tracker.main(argv) == 2
+    err = capsys.readouterr().err
+    assert err_match in err
+    assert secret_phrase not in err
+    # Whole file refused: neither C-0002 nor MSG-20261220-1000 was modified and no anchor was created.
+    assert conn.items["C-0002"]["kind"] == "operator_order"
+    assert conn.items["C-0002"]["status"] == "open"
+    assert set(conn.items) == {"C-0001", "C-0002"}
+    assert conn.events == []
+    assert conn.links == []
+
+
+def test_owner_orders_list_legacy_done_returns_exact_pre_3536_finished_entries(monkeypatch, capsys):
+    """Defect class: --legacy-done fails to list the exact pre-#3536 finished entries behind finished_without_later_proof (#3539 AC-04)."""
+    now = datetime(2026, 12, 28, 16, 0, tzinfo=UTC)
+    conn = _OrderFakeConn(now=now)
+    monkeypatch.setattr(tracker, "connect", lambda: conn)
+    _watch_item(conn, 1, age=5, statement="Open synthetic order")
+    pre_id = _watch_item(conn, 2, age=10, status="done", statement="Pre-rule synthetic done order")
+    conn.events.append({
+        "item_id": pre_id, "actor": "a", "what": "status", "to_value": "done", "reason": "legacy",
+        "utc": tracker.ORDER_PROOF_RULE_MERGED_UTC - timedelta(hours=2),
+    })
+    post_id = _watch_item(conn, 3, age=2, status="done", statement="Post-rule synthetic done order")
+    conn.events.append({
+        "item_id": post_id, "actor": "a", "what": "status", "to_value": "done", "reason": "recent",
+        "utc": tracker.ORDER_PROOF_RULE_MERGED_UTC + timedelta(hours=2),
+    })
+
+    assert tracker.main(["owner-orders", "list", "--legacy-done", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert [item["id"] for item in out["items"]] == [pre_id]
+    assert out["counts"]["dispositions"]["finished_without_later_proof"] == 1
+    assert out["counts"]["unproven_total"] == 2
+    assert out["counts"]["shown"] == 1
+    assert out["counts"]["overflow"] == 0
