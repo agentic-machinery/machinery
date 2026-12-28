@@ -46,6 +46,8 @@ remains required where the workflow calls for it.
   minutes after its end. A refusal names the real end. Correct the time in the record. The time of a verdict or an
   owner reading is the creation time of its GitHub comment. An owner reading requires the owner’s own comment,
   matching page and text, and the same recordings when the approval names them.
+  Writing steps (`sources` to `hidden_page`) take the time of their commit, so two of them may have the same time. Every
+  check, repair, publication and owner reading must be later than the step it needs.
 - **Source readings of lives and history lessons.** Send the output of the site's `source:order` as the brief, unchanged. The
   page line and sentence numbers in it bind the run to the page and its text. Record the answer on the day the run ends
   or the next. Every sentence of the page needs an answer from a finished run by the named model. Each whole reading needs one too.
@@ -74,6 +76,9 @@ complete order for the recorded whole source readings: all 31 public lives and 1
 2. Have the changed sentences compared with their sources and record the answer. The older readings need no repetition.
    A page without a source record needs none for this publication.
 3. Get the final review of the present text.
+
+A corrected B1 or B2 page needs a teacher record and the final review, but no workflow file, if the deployed site already
+shows the page. A new B1 or B2 page is refused with `no plan`.
 
 A page that was never public gets no exception. If a recorded source reading has no finished run, print the whole page with
 `source:order -- <page> --all`, have it read and record the answer. The earlier entry can stay. It neither counts nor blocks.

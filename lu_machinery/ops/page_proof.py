@@ -45,6 +45,8 @@ NEW_WORKFLOWS = frozenset({"a1", "bio", "hist"})
 # Lives and lessons with a "published" switch. The lesson site builds nothing from one that says false.
 SWITCH = {"bio": "site/src/data/bio/entries/{}/entry.json", "hist": "site/src/data/history/lessons/{}/lesson.json"}
 HIDDEN = "hidden, not checked"
+# Same set as WRITING_STEPS in learn-ukrainian's scripts/review/teacher_read.py: steps that one commit may hold together.
+WRITING_STEPS = frozenset({"sources", "scenes", "draft", "fact_check", "edit", "additions", "render", "hidden_page"})
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 SHA = re.compile(r"[a-f0-9]{40}")
 FINGERPRINT = re.compile(r"sha256-(?:v2-)?b64:[\w-]{43}|[a-f0-9]{64}", re.ASCII)
@@ -1046,6 +1048,15 @@ def _workflow_path(kind):
     return f"{page_life.WORKFLOW_DIR_REL}/{alias}.json"
 
 
+def public_without_plan(page, read, base):
+    """An old B1 or B2 page: its kind never had a workflow file, and readers already have the page."""
+    kind = page.split("/")[0]
+    if kind not in {"b1", "b2"} or any(reader.raw(_workflow_path(kind)) is not None for reader in (read, base)):
+        return False
+    _, raw = doc_source(page, base)
+    return raw is not None and mdx_published(raw.decode("utf-8"))
+
+
 def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=None):
     step = "teacher_read"
     try:
@@ -1059,7 +1070,7 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
                 yield Step(page, step, 0, "exercise form only")
                 return
             step = "teacher_read"
-        if not workflow and kind not in {"bio", "hist", "a2"}:
+        if not workflow and kind not in {"bio", "hist", "a2"} and not public_without_plan(page, read, base):
             yield Step(page, "workflow", 1, "no plan")
             return
         steps = {s["id"]: s for s in (workflow or {}).get("steps", []) if s["required_for_publish"]}
@@ -1131,7 +1142,8 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
             if sid not in required or sid not in times or sid == "owner_read":
                 continue
             for dep in page_state.predecessors(sid, spec.get("needs", []), change, steps, a1=a1):
-                if (dep in times and times[sid] <= times[dep]
+                if (dep in times and (times[sid] < times[dep] or (
+                        times[sid] == times[dep] and not {sid, dep} <= WRITING_STEPS))
                         and not page_state.repeated_after_repair(list(steps.values()), sid, dep, times)):
                     yield Step(page, sid, 1, f"does not follow {dep}")
         if final_on_head:
