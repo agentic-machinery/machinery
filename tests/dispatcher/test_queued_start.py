@@ -830,3 +830,31 @@ def test_no_queue_cadence_records_deferred_while_controls_still_refuse_as_real_f
         assert rec["status"] == "failed"
         assert "admission_class" not in rec
         assert adm.is_admission_deferred(rec) is False
+
+
+def test_coordinator_turn_cannot_duplicate_an_already_prepared_job(tmp_path, monkeypatch):
+    """Defect class (#3325 / PR #3940 F4): scoping queued ticket keys by coordinator turn nonce disables
+    the start_already_prepared duplicate guard for orchestrator turns."""
+    from lu_machinery.dispatcher import ownership, prepared_work
+
+    _isolated_queue(tmp_path, monkeypatch)
+    turn_nonce = "d" * 32
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "turn-coord")
+    monkeypatch.setenv("LU_INBOX_WORKER", f"turn-coord-{turn_nonce}")
+
+    # Compute the unscoped prepared-work key exactly as prepared_work.py does.
+    from lu_machinery.dispatcher import cli, store
+
+    brief = b"prepared-brief-for-turn-guard"
+    args = cli.build_parser().parse_args([
+        "dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "workspace-write",
+        "--task-id", "prep-1", "--prompt", brief.decode(),
+    ])
+    unscoped_key = queue.job_key(args, "codex", "public", store.digest(brief), account=None)
+    monkeypatch.setattr(
+        prepared_work, "list_prepared",
+        lambda: [{"key": unscoped_key, "task_id": "prep-1", "current_task_id": "prep-1"}],
+    )
+
+    with pytest.raises(queue.Conflict, match="start_already_prepared"):
+        _queue_submit("turn-dup-prep", brief=brief)

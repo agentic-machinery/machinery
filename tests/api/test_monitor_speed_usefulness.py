@@ -2270,6 +2270,32 @@ for (const old of [renderBriefEnded(section({...short, state: 'partial'}), {ageH
 """)
 
 
+def test_home_renders_deferred_starts_without_crashing_and_separates_their_count():
+    """Defect class (#3325 / PR #3940 F1): endedRow throws TypeError on result='deferred', stopping the home page
+    from painting, or counts deferred starts in the 'finished or stopped' total."""
+    _node(_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nconst FOLD_PANELS = {") + r"""
+const now = Date.now();
+const row = extra => ({task_id: 'job', agent: 'agy', model: 'gemini-4-neon-high', project: 'Machinery', agy_account: 'b',
+  title: 'Queue cadence work', private: false, result: 'finished', code: null, ended_at: new Date(now - 600e3).toISOString(), ...extra});
+const section = {
+  source: 'task_store', state: 'fresh', age_s: 5, bound_s: 90, reason: null, window_hours: 12, other_servers: [],
+  total: 1, failed: 1, deferred: 1,
+  items: [
+    row({task_id: 'def-1', result: 'deferred', code: 'subscription_capacity'}),
+    row({task_id: 'fail-1', result: 'failed', code: 'disk_pressure'}),
+    row({task_id: 'ok-1', result: 'finished', code: null}),
+  ],
+};
+const html = renderBriefEnded(section);
+assert.match(html, /Past 12 hours: <strong>1<\/strong> finished or stopped · <strong class="bad">1<\/strong> failed · <strong>1<\/strong> deferred/);
+assert.match(html, /<span class="run-state ">Deferred<\/span><span class="run-title"><strong>subscription capacity<\/strong>: Queue cadence work/);
+// Backward compatibility: older API snapshots without a top-level `deferred` count still derive it from items.
+const withoutTopCount = {...section};
+delete withoutTopCount.deferred;
+assert.match(renderBriefEnded(withoutTopCount), /· <strong>1<\/strong> deferred/);
+""")
+
+
 def test_home_page_tells_the_last_sign_of_a_cloud_agent_and_never_that_it_runs():
     """Defect class: the first page calls a cloud agent running, hides one that is past its time, or shows no
     group although its records could not be read."""

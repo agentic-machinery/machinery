@@ -453,9 +453,9 @@ def _record_unstarted(ticket: Ticket, status: str, error: str) -> None:
         **emit.mint_trace(), "schema_version": 2, "requested_task_id": ticket["task_id"], "status": status,
         "requested_at": ticket["queued_at"], "started_at": when, "finished_at": when, "duration_s": 0, "pid": None,
         "provider_pgid": None, "usage": None, "error": error,
-        "admission_queue": {name: ticket.get(name) for name in ("queued_at", "limits", "tries", "writer_run")},
+        "admission_queue": {name: ticket.get(name) for name in ("queued_at", "limits", "tries", "writer_run", "turn")},
     }
-    if ticket.get("writer_run"):
+    if ticket.get("writer_run") or ticket.get("turn"):
         record["admission_queue"]["submitter"] = ticket["submitter"]
     if _priority(ticket) == OWNER_PRIORITY:
         record["priority"] = OWNER_PRIORITY
@@ -661,6 +661,7 @@ class Submission:
         self.argv = list(argv)
         self.writer_run = writer_run  # the run of the writer requesting the relayed start
         self.request: Ticket | None = None  # None: this dispatch never waits
+        self.prepared_key: str | None = None  # unscoped job key for prepared-work duplicate detection
         self.brief = b""
         self.at_once = False  # refused instead of queued
         self.ticket: Ticket | None = None
@@ -726,6 +727,10 @@ class Submission:
                 os.environ.get(TASK_ID_ENV, ""), os.environ.get("LU_INBOX_WORKER", ""),
             )
         key = job_key(args, agent, repo, brief_sha256, account=account, writer_run=self.writer_run, turn_run=turn_run)
+        self.prepared_key = (
+            key if turn_run is None
+            else job_key(args, agent, repo, brief_sha256, account=account, writer_run=self.writer_run)
+        )
         server = getattr(args, "server", None)  # absent unless given
         self.request = self.ticket or {
             **route, "file": f"{key}.json", "task_id": task_id, "brief_sha256": brief_sha256,
@@ -764,7 +769,7 @@ class Submission:
                 raise Queued(ticket, joined=True)
             if ticket["task_id"] == request["task_id"]:
                 raise Conflict(_ID_TAKEN)
-        key = str(request["file"]).removesuffix(".json")
+        key = self.prepared_key or str(request["file"]).removesuffix(".json")
         for prep in prepared_work.list_prepared():
             if prep["key"] == key:
                 raise Conflict(f"start_already_prepared: cancel {prep['task_id']} before starting the same job at once")

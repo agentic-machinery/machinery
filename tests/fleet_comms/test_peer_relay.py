@@ -2504,3 +2504,93 @@ def test_local_agy_broker_helper_dispatch_queues_cadence_and_supports_no_queue(t
         if p.name != "agy-writer.json" and json.loads(p.read_text()).get("never_started_reason") == "admission_capacity"
     ]
     assert len(deferred) == 1 and dispatch_admission.is_admission_deferred(deferred[0]) is True
+
+
+def test_relayed_turn_reads_status_and_wait_after_queued_child_ends_unstarted(tasks, tmp_path, monkeypatch):
+    """Defect class (#3325 / PR #3940 F3): once a queued turn child settles unstarted (e.g. lost waiter),
+    turn-status and turn-wait refuse the owning turn with relay_child_not_owned instead of reporting the failure."""
+    import io
+
+    from lu_machinery.dispatcher import admission, cli, host_admission, queue, store
+    from lu_machinery.dispatcher.types import StartRefusal
+    from lu_machinery.orchestration import dead_worker_state, dispatch_admission, dispatch_isolation
+
+    _write_coordinator(tasks)
+    tasks_root = tmp_path / "tasks"
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks_root))
+    monkeypatch.delenv(queue.TICKET_ENV, raising=False)
+    monkeypatch.setattr(queue, "enabled", lambda: True)
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    monkeypatch.setattr(dead_worker_state, "INITIAL_PID_NAMESPACE", dead_worker_state._pid_namespace())
+    monkeypatch.setattr(
+        dispatch_admission, "load_thresholds",
+        lambda: SimpleNamespace(max_children_per_turn=4, max_review_children_per_turn=2),
+    )
+
+    class _Pipe(io.BytesIO):
+        def close(self) -> None:
+            super().close()
+
+    monkeypatch.setattr(
+        dispatch_isolation, "spawn_detached_worker",
+        lambda _cmd, **_kw: (SimpleNamespace(pid=os.getpid(), stdin=_Pipe()), None),
+    )
+    cadence_exc = host_admission.Refused(
+        "❌ dispatch admission deferred: limit hit: subscription (cadence)", 3,
+        refusal_reason=store.RefusalReason.SUBSCRIPTION_CAPACITY,
+        admission_record={
+            "admitted": False, "limits_hit": ["subscription"],
+            "meter": "agy:b", "meter_defer": "cadence", "meter_effective_cap": 3,
+        },
+    )
+
+    def fake_dispatch(args, submission=None, **_kwargs):
+        assert submission is not None
+        submission.bind(args, args.agent, args.repo or "machinery", args.task_id, (args.prompt or "").encode())
+        submission.ordered_by({"parent_stream": "infra", "parent_run_nonce": COORD_NONCE})
+        with admission.record_refusal(
+            args, args.agent, StartRefusal.CAPACITY,
+            submission=submission, refusal_reason=store.RefusalReason.SUBSCRIPTION_CAPACITY,
+        ):
+            raise cadence_exc
+
+    monkeypatch.setattr(cli, "_dispatch", fake_dispatch)
+
+    code, out, _ = serve(json.dumps({
+        "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
+        "idempotency_key": "k-lost-waiter", "agent": "agy",
+        "model": "gemini-4-neon-high", "mode": "read-only", "repo": "machinery",
+    }), b"Check lost waiter")
+    assert code == EXIT_OK, out
+    child = json.loads(out)
+
+    # Simulate the waiter dying so queue._sweep settles it into an unstarted failed record.
+    [ticket] = queue.tickets()
+    queue._save({**ticket, "process_start": "dead-waiter"})
+    assert queue._sweep() == []
+    assert queue.tickets() == []
+
+    # Owning turn still gets the terminal unstarted status and error code from turn-status and turn-wait.
+    st_code, st_out, _ = serve(json.dumps({
+        "verb": "turn-status", "task": COORD_TASK, "nonce": COORD_NONCE,
+        "child_task": child["task_id"], "child_nonce": child["run_nonce"],
+    }))
+    assert st_code == EXIT_OK, st_out
+    st = json.loads(st_out)
+    assert (st["status"], st["error"], st["never_started_reason"]) == ("failed", "admission_capacity", "admission_capacity")
+
+    wt_code, wt_out, _ = serve(json.dumps({
+        "verb": "turn-wait", "task": COORD_TASK, "nonce": COORD_NONCE,
+        "child_task": child["task_id"], "child_nonce": child["run_nonce"], "timeout": 0,
+    }))
+    assert wt_code == 1, wt_out
+    assert json.loads(wt_out)["status"] == "failed"
+
+    # A different coordinator turn must still be refused as relay_child_not_owned.
+    foreign_nonce = "9" * 32
+    _write_coordinator(tasks, task_id="turn-foreign", nonce=foreign_nonce)
+    f_code, f_out, _ = serve(json.dumps({
+        "verb": "turn-status", "task": "turn-foreign", "nonce": foreign_nonce,
+        "child_task": child["task_id"], "child_nonce": child["run_nonce"],
+    }))
+    assert (f_code, json.loads(f_out)) == (EXIT_ERROR, {"error": "relay_child_not_owned", "content_included": False})

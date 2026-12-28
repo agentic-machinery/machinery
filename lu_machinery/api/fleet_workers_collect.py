@@ -1170,9 +1170,10 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
         except (TypeError, ValueError, AttributeError, OverflowError):  # a damaged field costs this task, not the others
             complete = False
     failed = sum(item["result"] == "failed" for item in items)
+    deferred = sum(item["result"] == "deferred" for item in items)
     return {
         "readable": found is not None, "complete": complete, "read_at": read_at.isoformat(), "window_hours": round(_ENDED_WINDOW.total_seconds() / 3600),
-        "other_servers": _other_servers(), "total": len(items) - failed, "failed": failed,
+        "other_servers": _other_servers(), "total": len(items) - failed - deferred, "failed": failed, "deferred": deferred,
         "items": sorted(items, key=lambda item: (item["ended_at"], item["task_id"] or ""), reverse=True),
     }
 

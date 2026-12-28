@@ -548,7 +548,7 @@ def test_writer_starts_a_helper_on_the_host_and_reads_its_answer(helper, author,
     assert cli.main([*command, "--no-queue"]) == 0
     assert capsys.readouterr().out.splitlines() == [HELPER, CHILD_NONCE]
     direct = cli.build_parser().parse_args(
-        [*HELPER_COMMAND, "--task-id", HELPER, "--repo", "machinery", "--prompt", BRIEF.decode()])
+        [*HELPER_COMMAND, "--task-id", HELPER, "--repo", "machinery", "--prompt", BRIEF.decode(), "--no-queue"])
     assert [vars(args) for args in helper.starts] == [vars(direct)]
     assert cli.main(["wait", HELPER, "--run-nonce", CHILD_NONCE, "--reply"]) == 0
     answer = json.loads(capsys.readouterr().out)

@@ -1654,9 +1654,21 @@ def _coordinator_child(
         child = None
     if (not isinstance(child, dict) or child.get("schema_version") != 2
             or child.get("task_id") != child_task
-            or child.get("parent_task_id") != parent["task_id"]
-            or child.get("parent_run_nonce") != parent["run_nonce"]
             or (child_nonce is not None and child.get("run_nonce") != child_nonce)):
+        raise Refused("relay_child_not_owned")
+    owned_direct = (
+        child.get("parent_task_id") == parent["task_id"]
+        and child.get("parent_run_nonce") == parent["run_nonce"]
+    )
+    aq = child.get("admission_queue") if isinstance(child.get("admission_queue"), dict) else None
+    owned_unstarted = (
+        allow_history
+        and aq is not None
+        and child.get("pid") is None
+        and aq.get("submitter") == parent["task_id"]
+        and aq.get("turn") == parent["run_nonce"]
+    )
+    if not (owned_direct or owned_unstarted):
         raise Refused("relay_child_not_owned")
     return child
 

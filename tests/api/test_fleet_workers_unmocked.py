@@ -1128,7 +1128,7 @@ def test_ended_work_separates_deferred_starts_from_failed_tasks_with_and_without
     with batch.use() if collector else contextlib.nullcontext():
         work = workers_collect.ended_work(work_store.ctx)
 
-    assert (work["readable"], work["complete"], work["total"], work["failed"]) == (True, True, 1, 1)
+    assert (work["readable"], work["complete"], work["total"], work["failed"], work["deferred"]) == (True, True, 0, 1, 1)
     by_id = {row["task_id"]: row for row in work["items"]}
     assert (by_id["deferred-cadence"]["result"], by_id["deferred-cadence"]["code"]) == ("deferred", "subscription_capacity")
     assert (by_id["hard-disk-refusal"]["result"], by_id["hard-disk-refusal"]["code"]) == ("failed", "disk_pressure")
