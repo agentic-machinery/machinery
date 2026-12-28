@@ -203,6 +203,30 @@ def excerpt_counts(value: Any) -> bool:
     )
 
 
+def _milliseconds(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _raw_proof(proof: Any, names: set[str]) -> bool:
+    """A cut names the raw take and gives exactly the measurements for that cut."""
+    return (
+        isinstance(proof, dict) and proof.keys() == names | {"raw_sha256"}
+        and isinstance(proof["raw_sha256"], str) and bool(DIGEST.fullmatch(proof["raw_sha256"]))
+        and all(_milliseconds(proof[name]) for name in names - {"pauses"})
+    )
+
+
+def _raw_pauses(proof: Any) -> bool:
+    return (
+        _raw_proof(proof, {"trim_ms", "pauses"}) and isinstance(proof["pauses"], list)
+        and all(
+            isinstance(pause, dict) and pause.keys() == {"start_ms", "length_ms", "cut_ms"}
+            and all(_milliseconds(n) for n in pause.values())
+            for pause in proof["pauses"]
+        )
+    )
+
+
 def timestamp(value: Any) -> datetime:
     if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|\+00:00)", value):
         raise Invalid("expected UTC timestamp")
@@ -315,7 +339,11 @@ def record(kind: str, data: Any, page: str, spec: Mapping[str, Any]) -> None:
             fields({k: v for k, v in clip.items() if not (
                 type(v) is int or (type(v) is float and math.isfinite(v))
             )}, "away by edge heard instead listened listened_by listener listener_mode loudness "
-                "said seconds sha256 stress text vowels wait word")
+                "raw_end raw_pauses said seconds sha256 stress text vowels wait word")
+            if "raw_pauses" in clip and not _raw_pauses(clip["raw_pauses"]):
+                raise Invalid("invalid recording pause proof")
+            if "raw_end" in clip and not _raw_proof(clip["raw_end"], {"start_ms", "cut_ms", "end_ms"}):
+                raise Invalid("invalid recording end proof")
         if "sound_recorded_at" in data:
             timestamp(data["sound_recorded_at"])
         if "sound_check_run" in data:
