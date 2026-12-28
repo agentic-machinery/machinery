@@ -83,6 +83,45 @@ shows the page. A new B1 or B2 page is refused with `no plan`.
 A page that was never public gets no exception. If a recorded source reading has no finished run, print the whole page with
 `source:order -- <page> --all`, have it read and record the answer. The earlier entry can stay. It neither counts nor blocks.
 
+## Outside-link-only repairs
+
+A dead or hijacked outside link on an already-public page can be repaired without a new teacher reading or a new
+version by appending an entry to `plans/link-repairs/<kind>/<slug>.json` (`link-repairs.v1`). Each entry records
+`date` (`YYYY-MM-DD`), `before_sha256` and `after_sha256` (the `selected.sha256` input digests from
+`site/page-versions/<page>/index.json` before and after the edit, or the page input fingerprint for unversioned
+pages), and `links` (`old`, `new`, `reason`):
+
+```json
+{
+  "schema": "link-repairs.v1",
+  "page": "bio/hryhorii-skovoroda",
+  "repairs": [
+    {
+      "date": "2026-12-28",
+      "before_sha256": "<64-hex digest before edit>",
+      "after_sha256": "<64-hex digest after edit>",
+      "links": [
+        {"old": "https://old.example.org/a", "new": "https://web.archive.org/web/20230501120000/https://old.example.org/a", "reason": "Original domain hijacked; archived snapshot."}
+      ]
+    }
+  ]
+}
+```
+
+Before running any build, `page_proof` verifies at source level that the input file list is unchanged, no binary
+or non-text input changed, and only receipt-listed outside URLs in link contexts changed (refusing live source
+characters such as `$`, `{`, `}`, `*`, backticks, or `---`). It then builds both the deployed public page and the candidate
+page with the deployed commit's build code, extracts visible text through `scripts/review/teacher_read.py`, and
+compares the built `<main>` DOM, page title and description, local images, audio files, and inside links. Any
+other change, added or removed link, unlisted URL change, or unreadable page fails closed; if a PR also has full
+readings and review for a text edit, `prove()` falls back to normal full proof instead of blocking on an earlier
+undeployed link repair.
+
+Each `new` URL must either answer an HTTP check over a public address or be a recognized archive copy (a dated
+Wayback Machine snapshot, `archive.org` item, `archive.today` mirror, or `perma.cc` snapshot). When the check
+passes, the page keeps its version number, previously proved steps remain valid in `page_life` and `page_history`,
+and the Monitor history shows the repair entry with its date.
+
 ## Reading the result
 
 The Monitor and publisher check the version index against all inputs to the selected edition, including audio.

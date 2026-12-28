@@ -96,6 +96,7 @@ _OWNER_IDENTITIES = page_state.OWNERS
 _ACTIVE_TASK_STATUSES = (*sorted(dispatch_admission.ACTIVE_STATUSES), "queued", "needs_finalize")
 _PLAN_FP_KEYS = page_state.PLAN_FIELDS
 _DEFAULT_PUBLIC_BASELINE_PATH = "plans/teacher-reads/before-check.json"
+_LINK_REPAIRS_DIR = "plans/link-repairs"
 _DEFAULT_PLANNED_LISTS: dict[str, dict[str, Any]] = {
     "a1": {
         "path": "plans/a1-course/lessons.tsv",
@@ -1131,6 +1132,7 @@ def _workflow_git_prefixes(workflows: Sequence[Mapping[str, Any]]) -> list[str]:
         elif isinstance(pub_cfg, Mapping):
             _add_template(pub_cfg.get("path"), kind)
         _add_template(_DEFAULT_PUBLIC_BASELINE_PATH, kind)
+        prefixes.add(_LINK_REPAIRS_DIR)
         for step in wf["steps"]:
             proof = step["proof"]
             _add_template(proof.get("path"), kind)
@@ -2337,6 +2339,7 @@ def _evaluate_github_verdict(
     verdicts_by_page: Mapping[str, list[dict[str, Any]]],
     file_commits: Mapping[str, dict[str, Any]],
     linked: tuple[int, str] | None = None,
+    link_only_since: Callable[[str | None], bool] | None = None,
 ) -> dict[str, Any]:
     """With ``linked`` the page's own record names the approval of this step, and no other one is looked for."""
     # Finding 1: an owner step is done ONLY by a record of the owner's yes, never by an agent review verdict.
@@ -2472,7 +2475,14 @@ def _evaluate_github_verdict(
         verdict_ts = _parse_utc_ts(best.get("ts"))
         same_pr = best.get("pr") is not None and page_commit.get("pr_number") == best.get("pr")
         same_sha = best.get("reviewed_sha") is not None and page_commit.get("sha") == best.get("reviewed_sha")
-        if page_ts is not None and verdict_ts is not None and page_ts > verdict_ts and not same_pr and not same_sha:
+        if (
+            page_ts is not None
+            and verdict_ts is not None
+            and page_ts > verdict_ts
+            and not same_pr
+            and not same_sha
+            and not (link_only_since is not None and link_only_since(best.get("reviewed_sha")))
+        ):
             return {
                 "proved": False,
                 "has_record": True,
@@ -2787,6 +2797,7 @@ def _update_histories(
     fleet_repos: Mapping[str, Any],
     now: datetime,
     since: datetime | None = None,
+    link_repairs_by_page: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> None:
     """Complete each page's permanent record from what this refresh found and put its state on the page.
 
@@ -2850,7 +2861,8 @@ def _update_histories(
         if fault is not None:
             logging.getLogger(__name__).warning("page history of %s not read or written: %s", key, fault)
         if key in pages:
-            pages[key]["history"] = _shown_history(complete, fault, messages_reason)
+            repairs = (link_repairs_by_page or {}).get(key, ())
+            pages[key]["history"] = _shown_history(complete, fault, messages_reason, repairs)
 
 
 _SCANNED: dict[bytes, bool] = {}
@@ -2873,7 +2885,12 @@ def _names_server(text: str) -> bool:
     return found
 
 
-def _shown_history(record: Mapping[str, Any], fault: str | None, messages_reason: str | None) -> dict[str, Any]:
+def _shown_history(
+    record: Mapping[str, Any],
+    fault: str | None,
+    messages_reason: str | None,
+    link_repairs: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
     """The record as the calls show it; its public tasks stand in the page's ``tasks``."""
     messages = record["fleet_messages"]
     shown = []
@@ -2896,6 +2913,7 @@ def _shown_history(record: Mapping[str, Any], fault: str | None, messages_reason
         "messages": shown,
         "messages_total": len(messages),
         "messages_reason": messages_reason,
+        "link_repairs": [dict(row) for row in reversed(link_repairs)],
     }
 
 
@@ -3803,6 +3821,134 @@ def _evaluate_places(
     }
 
 
+def _page_link_repairs(root: Path, public_key: str) -> list[dict[str, Any]] | None:
+    """Read and validate plans/link-repairs/<page>.json. Returns [] when absent, None when invalid."""
+    path = _resolve_under(root, f"{_LINK_REPAIRS_DIR}/{public_key}.json")
+    if path is None or not path.exists():
+        return []
+    raw = _read_regular_bytes(path, max_bytes=_MAX_WORKFLOW_BYTES)
+    if raw is None:
+        return None
+    from lu_machinery.ops import page_proof  # noqa: PLC0415  # lazy-ok: the publisher imports this reader
+
+    try:
+        return page_proof.parse_link_repairs(public_key, raw) or []
+    except (page_state.Invalid, ValueError):
+        return None
+
+
+@lru_cache(maxsize=1024)
+def _inputs_at_commit(root: Path, page: str, page_rel: str | None, commit: str) -> tuple[str, dict[str, str], bytes | None]:
+    """Compute a page's input digest, per-file hashes and page-file bytes at an immutable commit."""
+    def git(*args: str) -> bytes:
+        return subprocess.check_output(
+            ["git", "--no-optional-locks", *args], cwd=root, env=sanitized_git_env(),
+            timeout=_GIT_TIMEOUT_S, stderr=subprocess.DEVNULL,
+        )
+
+    def read_blob(rel: str) -> bytes:
+        return git("cat-file", "blob", f"{commit}:{rel}")
+
+    if page_state.VERSIONED.fullmatch(page):
+        paths: list[str] = []
+        for entry in git("ls-tree", "-r", "-z", commit, "--", *page_state.directories(page)).split(b"\0"):
+            if entry:
+                meta, name = entry.split(b"\t", 1)
+                if meta.split()[0] not in (b"100644", b"100755"):
+                    raise ValueError("a page input is not a regular file")
+                paths.append(name.decode())
+    elif page_rel:
+        paths = [page_rel]
+    else:
+        raise ValueError("missing page source")
+    blobs = {rel: read_blob(rel) for rel in sorted(paths, key=Path)}
+    hashes = {rel: _sha256_bytes(data) for rel, data in blobs.items()}
+    digest_val = page_state.fingerprint(page, blobs.keys(), blobs.get)
+    return digest_val, hashes, blobs.get(page_rel) if page_rel else None
+
+
+def _current_page_inputs(
+    root: Path, page: str, page_rel: str | None, listed: Callable[[], list[str]] | None,
+) -> tuple[str, dict[str, str], bytes | None] | None:
+    try:
+        proposal = _PROPOSAL.get()
+        if page_state.VERSIONED.fullmatch(page):
+            paths = set(page_state.local_inputs(root, page, timeout=_GIT_TIMEOUT_S, listed=None if proposal else listed))
+            if proposal is not None:
+                folders = tuple(d + "/" for d in page_state.directories(page))
+                paths.update(name for name in proposal.commits if name.startswith(folders))
+                paths.difference_update(proposal.removed)
+        elif page_rel:
+            paths = {page_rel}
+        else:
+            return None
+        blobs: dict[str, bytes] = {}
+        for rel in sorted(paths, key=Path):
+            resolved = _resolve_under(root, rel)
+            raw = _read_regular_bytes(resolved) if resolved else None
+            if raw is None:
+                return None
+            blobs[rel] = raw
+        hashes = {rel: _sha256_bytes(data) for rel, data in blobs.items()}
+        digest_val = page_state.fingerprint(page, blobs.keys(), blobs.get)
+        return digest_val, hashes, blobs.get(page_rel) if page_rel else None
+    except (OSError, ValueError, page_state.Invalid, subprocess.SubprocessError):
+        return None
+
+
+def _only_listed_outside_links_changed(prior_text: str, current_text: str, expected_pairs: set[tuple[str, str]]) -> bool:
+    """Fail-closed check that only listed outside URLs inside link contexts changed between two source texts."""
+    from lu_machinery.ops import page_proof  # noqa: PLC0415  # lazy-ok: the publisher imports this reader
+
+    return page_proof.only_listed_outside_links_changed(prior_text, current_text, expected_pairs)
+
+
+def _link_repair_only_since(
+    root: Path,
+    public_key: str,
+    page_rel: str | None,
+    prior_commit: str | None,
+    link_repairs: Sequence[Mapping[str, Any]] | None,
+    current_inputs: tuple[str, dict[str, str], bytes | None] | None,
+) -> bool:
+    """True only when every change since prior_commit is a valid, receipt-matched outside-link repair."""
+    if (
+        not link_repairs
+        or not prior_commit
+        or not re.fullmatch("[0-9a-f]{40}", prior_commit)
+        or not page_rel
+        or current_inputs is None
+    ):
+        return False
+    current_digest, current_hashes, current_bytes = current_inputs
+    if current_bytes is None or link_repairs[-1].get("after_sha256") != current_digest:
+        return False
+    from lu_machinery.ops import page_proof  # noqa: PLC0415  # lazy-ok: the publisher imports this reader
+
+    try:
+        prior_digest, prior_hashes, prior_bytes = _inputs_at_commit(root, public_key, page_rel, prior_commit)
+    except (OSError, ValueError, page_state.Invalid, subprocess.SubprocessError):
+        return False
+    if prior_bytes is None or prior_digest == current_digest:
+        return False
+    start_idx = next((i for i, row in enumerate(link_repairs) if row.get("before_sha256") == prior_digest), None)
+    if start_idx is None:
+        return False
+    if {k: v for k, v in prior_hashes.items() if k != page_rel} != {
+        k: v for k, v in current_hashes.items() if k != page_rel
+    }:
+        return False
+    expected_pairs = page_proof._composed_link_changes([dict(row) for row in link_repairs[start_idx:]])
+    if not expected_pairs:
+        return False
+    try:
+        return _only_listed_outside_links_changed(
+            prior_bytes.decode("utf-8"), current_bytes.decode("utf-8"), expected_pairs,
+        )
+    except UnicodeDecodeError:
+        return False
+
+
 def _page_versions(root: Path, page: str, listed: Callable[[], list[str]] | None = None) -> dict[str, Any] | None:
     path = _resolve_under(root, f"site/page-versions/{page}/index.json")
     try:
@@ -4176,6 +4322,7 @@ def page_paths(root: Path, kind: str, slug: str) -> tuple[set[str], set[str]] | 
             if page_state.VERSIONED.fullmatch(page):
                 exact.add(f"site/page-versions/{page}/index.json")
                 folders.update(folder + "/" for folder in page_state.directories(page))
+            exact.add(f"{_LINK_REPAIRS_DIR}/{page}.json")
             return exact, folders
     return None
 
@@ -4248,6 +4395,7 @@ def collect_page_life_snapshot(
     content_repos = task_index.content_repos
     all_tasks, verdicts_by_pr, verdicts_by_page = task_index.tasks, task_index.verdicts_by_pr, task_index.verdicts_by_page
     histories: dict[str, tuple[dict[str, Any], str | None]] = {}
+    link_repairs_by_page: dict[str, list[dict[str, Any]]] = {}
     read_history = look.read_history if look and look.read_history else partial(_load_history, ctx.roots.batch_state_dir)
     history_rows: dict[str, dict[str, list[dict[str, Any]]]] = {}
 
@@ -4471,6 +4619,7 @@ def collect_page_life_snapshot(
             page_exact_paths, page_dir_prefixes = _collect_page_paths_and_dirs(
                 {**wf, "steps": steps}, kind=kind, slug=slug,
             )
+            page_exact_paths.add(f"{_LINK_REPAIRS_DIR}/{_public_page(wf, slug)}.json")
             page_pr_set: set[int] = set()
             page_commits_by_pr: dict[int, list[dict[str, Any]]] = {}
             for rel_p in page_exact_paths:
@@ -4557,6 +4706,22 @@ def collect_page_life_snapshot(
             record, record_fault = read_history(page_key)
             public_key = _public_page(wf, slug)
             versions = _page_versions(root, public_key, listed)
+            page_link_repairs = _page_link_repairs(root, public_key)
+            if page_link_repairs:
+                link_repairs_by_page[page_key] = page_link_repairs
+            current_page_inputs = (
+                _current_page_inputs(root, public_key, page_rel, listed) if page_link_repairs else None
+            )
+
+            def _is_link_only_since(
+                prior_sha: str | None,
+                *,
+                _public_key: str = public_key,
+                _page_rel: str | None = page_rel,
+                _repairs: list[dict[str, Any]] | None = page_link_repairs,
+                _inputs: tuple[str, dict[str, str], bytes | None] | None = current_page_inputs,
+            ) -> bool:
+                return _link_repair_only_since(root, _public_key, _page_rel, prior_sha, _repairs, _inputs)
             # The publisher keys a life by bio/slug and a history lesson by hist/slug.
             gate_record, gate_fault = (record, record_fault) if public_key == page_key else read_history(public_key)
             histories[page_key] = record, record_fault or (gate_fault if look else None)
@@ -4644,6 +4809,7 @@ def collect_page_life_snapshot(
                         verdicts_by_page={page_key: page_verdicts},
                         file_commits=file_commits,
                         linked=linked,
+                        link_only_since=_is_link_only_since,
                     )
                     if linked and checked["steps"].get(step["id"]) == "proved":
                         ev.update(when=linked[1], linked=True)
@@ -4664,7 +4830,9 @@ def collect_page_life_snapshot(
                                 "reason": "fingerprint_unverifiable",
                                 "explanation": "Cannot confirm this check against the current page and its commit history.",
                             }
-                        elif _page_changed_after_proof(page_commit, proof_commit):
+                        elif _page_changed_after_proof(page_commit, proof_commit) and not _is_link_only_since(
+                            proof_commit.get("sha")
+                        ):
                             ev = {
                                 **ev,
                                 "proved": False,
@@ -4681,6 +4849,7 @@ def collect_page_life_snapshot(
                             "explanation": "Cannot confirm whether the page file changed after this check because git history is unavailable.",
                         }
                     elif (page_commit is not None and _page_changed_after_proof(page_commit, proof_commit)
+                          and not (proof_commit and _is_link_only_since(proof_commit.get("sha")))
                           and not (pkind == "language_check" and page_rel and proof_commit
                                    and page_state.unchanged_words(
                                        root, page_rel, proof_commit["sha"], _resolve_under(root, page_rel),
@@ -5309,6 +5478,7 @@ def collect_page_life_snapshot(
         ctx, pages_by_key, histories, history_rows,
         all_tasks=all_tasks, private_tasks=task_index.private_page_tasks, verdicts_by_page=verdicts_by_page,
         fleet_repos=task_index.fleet_repos, now=clock, since=look.since if look else None,
+        link_repairs_by_page=link_repairs_by_page,
     )
     pages_by_key.update(coverage)
     return {
