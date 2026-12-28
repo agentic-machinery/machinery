@@ -137,9 +137,6 @@ def sweep(root: Path, base: int, tracked: set[str], *, opening: bool, dry: bool,
 
 def execute(roots: list[Path], action: str, command: list[str], dry: bool, verbose: bool) -> int:
     limits = loader.load_config("checkout_lock.yaml").data
-    if (not isinstance(limits, dict) or set(limits) != {"inventory_s", "maintenance_s", "kill_grace_s"}
-            or any(type(value) is not int or value <= 0 for value in limits.values())):
-        raise ValueError("checkout_lock.yaml requires positive integer deadlines in seconds")
     with contextlib.ExitStack() as stack:
         targets = []
         for root in roots:

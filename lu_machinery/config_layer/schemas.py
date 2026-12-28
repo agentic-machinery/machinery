@@ -202,6 +202,14 @@ def _validate_coordinator_reporting(data: Any, file_path: Path) -> None:
         _check_common(row, path, ("name", "lead"))
 
 
+def _validate_checkout_lock(data: Any, file_path: Path) -> None:
+    root = _require_dict(data, file_path, "<root>")
+    keys = frozenset({"inventory_s", "maintenance_s", "kill_grace_s"})
+    _check_keys(root, file_path, "", required=keys, allowed=keys)
+    for key in keys:
+        _require_int(root[key], file_path, key, min_val=1)
+
+
 def _validate_advisory_watch(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     limits = ("task_hard_timeout_s", "task_ended_after_hours", "command_timeout_s", "github_timeout_s")
@@ -2200,6 +2208,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "backup-allowlist.json": _validate_backup_allowlist,
     "branch_sweep.yaml": _validate_branch_sweep,
     "brief_clauses.yaml": _validate_brief_clauses,
+    "checkout_lock.yaml": _validate_checkout_lock,
     "code_owners.yaml": _validate_code_owners,
     "context_profiles.yaml": _validate_context_profiles,
     "contract_canary_accounts.yaml": _validate_contract_canary_accounts,

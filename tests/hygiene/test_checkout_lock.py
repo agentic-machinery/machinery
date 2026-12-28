@@ -6,10 +6,10 @@ import os
 import subprocess
 import sys
 import tarfile
-from types import SimpleNamespace
 
 import pytest
 
+from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigOverrideError, load_config
 from lu_machinery.hygiene.checkout_lock import main
 
 
@@ -232,8 +232,10 @@ sys.exit(main())
 def test_stalled_maintenance_cannot_hold_checkout_open_indefinitely(tmp_path, monkeypatch):
     root = tmp_path / "machinery"
     doc = checkout(root)
-    limits = {"inventory_s": 15, "maintenance_s": 1, "kill_grace_s": 2}
-    monkeypatch.setattr("lu_machinery.config_layer.loader.load_config", lambda name: SimpleNamespace(data=limits))
+    overrides = tmp_path / "overrides"
+    overrides.mkdir()
+    (overrides / "checkout_lock.yaml").write_text("maintenance_s: 1\n")
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(overrides))
     child = """import signal, sys
 signal.alarm(5)
 with open(sys.argv[1], 'w') as stream:
@@ -255,9 +257,13 @@ def test_invalid_deadline_cannot_open_an_unbounded_write_window(tmp_path, monkey
     marker = tmp_path / "ran"
     assert main(["lock", str(root)]) == 0
     try:
-        limits = {"inventory_s": 15, "maintenance_s": 0, "kill_grace_s": 2}
+        overrides = tmp_path / "overrides"
+        overrides.mkdir()
+        (overrides / "checkout_lock.yaml").write_text("maintenance_s: 0\n")
         with monkeypatch.context() as patch:
-            patch.setattr("lu_machinery.config_layer.loader.load_config", lambda name: SimpleNamespace(data=limits))
+            patch.setenv(CONFIG_DIR_ENV, str(overrides))
+            with pytest.raises(ConfigOverrideError):
+                load_config("checkout_lock.yaml")
             assert main(["run", str(root), "--", "touch", str(marker)]) != 0
         assert not marker.exists() and not os.access(doc, os.W_OK)
     finally:
