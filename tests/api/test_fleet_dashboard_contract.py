@@ -791,3 +791,68 @@ process.stdout.write(renderOwners({registry_available: true, reporting_policy_av
     # F8: CTO row shows a plain dash rather than spurious incomplete-data warnings.
     cto_row = partial_html.split('data-owner-id="cto"')[1].split("</tr>")[0]
     assert "24h results incomplete" not in cto_row and "Open PRs: unknown" not in cto_row
+
+
+def test_fleet_owners_planned_start_and_real_gap_rendering() -> None:
+    """Defect class (#3195 AC-02/AC-03): planned starts warn or fold away, or expired/unreadable plans fail to warn on /fleet#owners."""
+    out = subprocess.run(
+        ["node", "-e", """
+const fs = require("node:fs");
+const machinery = require("./machinery.js");
+const html = fs.readFileSync("fleet.html", "utf8");
+const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("\\nconst runner =")[0];
+const api = new Function("Machinery", script + "\\nreturn {renderOwners, renderChips};")(machinery);
+const base = {
+  registry_available: true, reporting_policy_available: true,
+  coordinators: [
+    {
+      id: "epic:7994", name: "A1 lessons", owner_state: "planned", resting: true, state: "finished",
+      roster_state: "ended", owner_label: "codex", attention: false,
+      ended_at: "2026-12-28T20:50:00Z", next_start: "2026-12-29T08:05:00Z",
+    },
+    {
+      id: "epic:14937", name: "Our films", owner_state: "planned", resting: true, state: "finished",
+      roster_state: "ended", owner_label: "claude", attention: false,
+      ended_at: "2026-12-28T20:50:00Z", next_start: "2026-12-29T08:02:00Z",
+    },
+    {
+      id: "epic:5703", name: "Servers and security", owner_state: "ended_without_successor", state: "finished",
+      roster_state: "ended", owner_label: "claude", attention: true, attention_reason: "ended_without_successor",
+      ended_at: "2026-12-28T20:50:00Z", next_start: null,
+    },
+    {
+      id: "epic:7919", name: "Monitor: API and pages", owner_state: "planned", resting: true, state: "finished",
+      roster_state: "ended", owner_label: "agy", attention: false,
+      ended_at: "2026-12-28T20:50:00Z", next_start: "2026-02-30T08:05:00Z",
+    },
+  ],
+};
+const origNow = Date.now;
+Date.now = () => Date.parse("2026-12-28T22:50:00Z");
+const beforeStart = {html: api.renderOwners(base), chips: api.renderChips({owners: base})};
+Date.now = () => Date.parse("2026-12-29T08:20:01Z");
+const afterGrace = {html: api.renderOwners(base), chips: api.renderChips({owners: base})};
+Date.now = origNow;
+process.stdout.write(JSON.stringify({beforeStart, afterGrace}));
+"""],
+        cwd=machinery_path("api/dashboards"), check=True, capture_output=True, text=True, timeout=10,
+    ).stdout
+    data = json.loads(out)
+    visible, _, resting = data["beforeStart"]["html"].partition("</table>")
+    # Valid future plans appear in the visible table (not folded into resting) with formatted UTC time and no warning.
+    assert "A1 lessons" in visible and "Next start 29 December, 08:05 UTC" in visible
+    assert "Our films" in visible and "Next start 29 December, 08:02 UTC" in visible
+    assert "A1 lessons" not in resting and "Our films" not in resting
+    a1_row = visible.split('data-owner-id="epic:7994"')[1].split("</tr>")[0]
+    assert "Ended without a successor" not in a1_row and "bad" not in a1_row
+    # Missing plan (epic:5703) and unreadable calendar date (epic:7919) both warn -> Needs attention (2).
+    assert "Needs attention (2)" in visible
+    assert ">2<" in data["beforeStart"]["chips"] and "owners need attention" in data["beforeStart"]["chips"]
+    mon_row = visible.split('data-owner-id="epic:7919"')[1].split("</tr>")[0]
+    assert "Ended without a successor" in mon_row and "bad" in mon_row
+
+    # Once >15 minutes pass after 08:05 UTC without a start, all four warn even on a cached payload.
+    after_vis = data["afterGrace"]["html"].partition("</table>")[0]
+    assert "Needs attention (4)" in after_vis
+    assert "Next start 29 December" not in after_vis
+    assert ">4<" in data["afterGrace"]["chips"]

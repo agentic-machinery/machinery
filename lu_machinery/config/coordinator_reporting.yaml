@@ -4,9 +4,9 @@ context_unknown_alert_seconds: 300
 streams:
   - epic: 11254
     name: Machinery
-    area_name: Technical debt
-    milestone: Reliable CTO handoffs
-    answers_for: Maintenance of dispatch, Monitor and fleet tooling
+    area_name: Technical debt and hygiene
+    milestone: Reliable CTO handoffs and disk, Git and GitHub clean-up
+    answers_for: Technical debt, fleet tooling, and disk, Git and GitHub clean-up
     silence_minutes: 180
   - epic: 7994
     name: A1 lessons
@@ -14,9 +14,14 @@ streams:
     answers_for: A1 lesson builds, reviews and quality gates
     silence_minutes: 180
   - epic: 5703
-    name: Disk, Git and GitHub hygiene
-    milestone: Disk space, stale branches, worktrees and GitHub cleanup
-    answers_for: Disk space, Git branches, worktrees and GitHub cleanup
+    name: Servers and security
+    milestone: Server reliability, host operations and security
+    answers_for: Server reliability, host operations and security
+    silence_minutes: 180
+  - epic: 7919
+    name: "Monitor: API and pages"
+    milestone: Monitor API and dashboard pages
+    answers_for: Monitor API endpoints, snapshots and dashboard pages
     silence_minutes: 180
   - epic: 2836
     name: Folk stories

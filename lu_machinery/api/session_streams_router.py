@@ -68,6 +68,7 @@ _TEXT_LINK_OR_PATH = re.compile(r"[/\\%@]|\b[a-zA-Z0-9._-]+\.[a-zA-Z]{2,}\b")
 _CONTROL_ID = re.compile(r"\b(?:[a-f0-9]{32,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\b", re.IGNORECASE)
 _ACTIVE_STATES = {"spawning", "running"}
 _COORDINATOR_STALE_AFTER_S = 60.0
+_PLANNED_START_GRACE = timedelta(minutes=15)
 _SHA40 = re.compile(r"^[0-9a-f]{40}$")
 _PR_REF = re.compile(r"^(?:([\w.-]+/[\w.-]+))?#([1-9][0-9]*)$", re.ASCII)
 _FAILED_JOB_STATUSES = RELEASED_TASK_STATUSES - {"done", "dry_run"}
@@ -120,7 +121,7 @@ def _expected_coordinators(roster: dict[str, dict[str, Any]]) -> bool:
             answers_for, next_text = (_report_text(row["answers_for"]) if "answers_for" in row else milestone), (_report_text(row["next"]) if "next" in row else None)
             if not (name and milestone and answers_for) or anchor in overrides or not isinstance(resting, bool) or ("next" in row and next_text is None) or (cfg_owner is not None and cfg_owner not in _CONFIGURED_OWNERS):
                 return False
-            overrides[anchor] = {"name": name, "milestone": milestone, "answers_for": answers_for, "milestone_stream": stream, "silence_minutes": row.get("silence_minutes", _DEFAULT_SILENCE_MINUTES), "resting": resting, **({"configured_owner": cfg_owner} if cfg_owner is not None else {}), **({"configured_next": next_text} if next_text else {})}
+            overrides[anchor] = {"name": name, "milestone": milestone, "answers_for": answers_for, "milestone_stream": stream, "silence_minutes": row.get("silence_minutes", _DEFAULT_SILENCE_MINUTES), "resting": resting, **({"configured_owner": cfg_owner} if cfg_owner is not None else {}), **({"configured_next": next_text} if next_text else {}), **({"next_start": row["next_start"]} if "next_start" in row else {})}
         for row in policy.get("areas") or ():
             slug, repo, ticket, owner, resting = row["id"], row["repository"], row["ticket"], row.get("owner", "none"), row.get("resting", False)
             area_id = f"area:{slug}" if isinstance(slug, str) and _AREA_SLUG_RE.fullmatch(slug) else ""
@@ -520,8 +521,29 @@ def _read_full_turn(ctx: MonitorContext, turn: Mapping[str, Any]) -> Mapping[str
     return turn
 
 
-def _turn_meta(ctx: MonitorContext, turn: Mapping[str, Any], lease: Mapping[str, Any], *, state: str, live: bool, report: Mapping[str, str] | None, spec: Mapping[str, Any]) -> tuple[str | None, str | None, str | None]:
-    full = _read_full_turn(ctx, turn)
+def _planned_start(value: object, now: datetime, *, ended_at: str | None = None) -> str | None:
+    """Return normalized UTC ISO time for a valid planned start not more than 15 minutes past, else None."""
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if len(raw) <= 10 or len(raw) > 40:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            return None
+        utc_dt = parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+    if (ended_dt := panel_values.parse_iso_datetime(ended_at)) is not None and utc_dt <= ended_dt:
+        return None
+    if now - utc_dt > _PLANNED_START_GRACE:
+        return None
+    return panel_values.isoformat_z(utc_dt)
+
+
+def _turn_meta(ctx: MonitorContext, turn: Mapping[str, Any], lease: Mapping[str, Any], *, state: str, live: bool, report: Mapping[str, str] | None, spec: Mapping[str, Any], full: Mapping[str, Any] | None = None) -> tuple[str | None, str | None, str | None]:
+    full = full if full is not None else _read_full_turn(ctx, turn)
     since_at, until_at = panel_values.timestamp(full.get("started_at")), None
     if state in {"running", "waiting"}:
         ht, sd = full.get("hard_timeout"), panel_values.parse_iso_datetime(full.get("started_at"))
@@ -844,9 +866,28 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool, include_ledger
             roster_state = "ended"
         succ_known = history_records is not None and history_complete and not malformed_turns
         ended_turn = bool(expected and not is_resting_cfg and not cto and ((turn is not None and status in (RELEASED_TASK_STATUSES - {"dry_run"})) or ended_native) and not has_succ)
-        ended_no_succ = ended_turn and succ_known
+        full_turn = _read_full_turn(ctx, turn) if turn else None
+        ended_at = panel_values.timestamp(turn.get("finished_at")) if turn and status in RELEASED_TASK_STATUSES else None
+        raw_next_start: object = None
+        if full_turn is not None:
+            handoff_receipt = full_turn.get("orchestrator_handoff_receipt")
+            if isinstance(handoff_receipt, Mapping) and "next_start" in handoff_receipt:
+                raw_next_start = handoff_receipt.get("next_start")
+            elif "next_start" in full_turn:
+                raw_next_start = full_turn.get("next_start")
+            elif "next_start" in spec:
+                raw_next_start = spec.get("next_start")
+        elif "next_start" in spec:
+            raw_next_start = spec.get("next_start")
+        planned_next_start = (
+            _planned_start(raw_next_start, now, ended_at=ended_at)
+            if expected and not is_resting_cfg and not cto and state not in {"running", "waiting"} and not lost and obs != "dead" and not has_succ and roster_state != "unreadable"
+            else None
+        )
+        ended_no_succ = ended_turn and succ_known and planned_next_start is None
         attention_reason = "supervisor_dead" if obs == "dead" else "missing" if lost else "report_overdue" if overdue else "ended_without_successor" if ended_no_succ else None
-        owner_state = "ended_without_successor" if (obs == "dead" or ended_no_succ or (lost and not cto)) else "missing" if (lost and cto) else "unknown" if (roster_state == "unreadable" or (ended_turn and not succ_known)) else ("silent" if overdue else "waits" if state == "waiting" else "works") if state in {"running", "waiting"} else "unowned" if (expected and not is_resting_cfg and not cto and roster_state == "resting") else "resting"
+        owner_state = "ended_without_successor" if (obs == "dead" or ended_no_succ or (lost and not cto)) else "missing" if (lost and cto) else "unknown" if (roster_state == "unreadable" or (ended_turn and not succ_known)) else ("silent" if overdue else "waits" if state == "waiting" else "works") if state in {"running", "waiting"} else "planned" if planned_next_start is not None else "unowned" if (expected and not is_resting_cfg and not cto and roster_state == "resting") else "resting"
+        planned_out = planned_next_start if owner_state == "planned" else None
         stream_workers = [] if cto else [item for sid in spec["stream_ids"] if sid for item in live_by_stream.get(sid, ())]
         worker_rows = _worker_rows_for(stream_workers, slugs, now)
         pr_links = list({item.get("_dedupe") or item.get("url"): {"name": item["name"], "url": item["url"]} for item in ([] if cto else [i for sid in spec["stream_ids"] if sid for i in open_prs_by_stream.get(sid, ())])}.values())
@@ -860,10 +901,9 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool, include_ledger
         session_model, context_percent = _context_for_session(ctx, context_session, now)
         if turn:
             context_percent = _context_for_turn(ctx, turn, now)
-            since_at, until_at, next_text = _turn_meta(ctx, turn, lease, state=state, live=live, report=report, spec=spec)
-            ended_at = panel_values.timestamp(turn.get("finished_at")) if status in RELEASED_TASK_STATUSES else None
+            since_at, until_at, next_text = _turn_meta(ctx, turn, lease, state=state, live=live, report=report, spec=spec, full=full_turn)
         else:
-            since_at, until_at, ended_at, next_text = None, (panel_values.timestamp(lease.get("expires_at")) if live else None), None, spec.get("configured_next")
+            since_at, until_at, next_text = None, (panel_values.timestamp(lease.get("expires_at")) if live else None), spec.get("configured_next")
         coord_agent = panel_values.choice(lease.get("holder_agent"), panel_values.AGENTS) if live or turn else None
         epics = {int(s[5:]) for s in spec["stream_ids"] if isinstance(s, str) and s.startswith("epic:") and s[5:].isdigit()}
         waits = [{"on": "owner", "since": panel_values.timestamp(i.get("since")), "source": "owner_wait", "summary": i.get("what")} for i in ((owner_waits.get("items") or ()) if waits_avail and isinstance(owner_waits, Mapping) else ()) if isinstance(i, Mapping) and ((cto and i.get("lane") in {"cto", "claude-cto"}) or (isinstance(repository, str) and any(isinstance(b, Mapping) and b.get("repo") == repository and b.get("number") in epics for b in ((i.get("blocks") or {}).get("public") if isinstance(i.get("blocks"), Mapping) else ()) or ())))]
@@ -882,7 +922,7 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool, include_ledger
             "state": state,
             "attention": attention_reason is not None,
             "answers_for": spec.get("answers_for") or spec.get("milestone") or spec["name"], "owner_label": "CTO" if cto else (coord_agent if state in {"running", "waiting"} or turn else None), "owner_kind": "cto" if cto else ("turn" if turn else "driver" if live else "none"),
-            "owner_state": owner_state, "resting": owner_state == "resting", "since_at": since_at, "until_at": until_at, "ended_at": ended_at, "next": next_text,
+            "owner_state": owner_state, "resting": owner_state in {"resting", "planned"}, "since_at": since_at, "until_at": until_at, "ended_at": ended_at, "next": next_text, "next_start": planned_out,
             "milestone": {"name": spec["milestone"], "url": f"https://github.com/{public_repo}/issues/{milestone_stream[5:]}" if public_repo and milestone_stream else None} if "milestone" in spec else None,
             "task": report["moving"] if report and owner_view else None,
             "blocker": (report["stuck"] or "None reported") if report and owner_view else None,
