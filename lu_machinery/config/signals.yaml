@@ -562,6 +562,8 @@ signals:
       - {kind: alert, ref: GoatCounterHistoryStale}
       - {kind: alert, ref: GoatCounterSiteZeroVisits}
       - {kind: alert, ref: GoatCounterSourceDown}
+      - {kind: alert, ref: HostCheckFailed}
+      - {kind: alert, ref: HostSettingUnconfirmed}
       - {kind: alert, ref: LokiRulerEvaluationFailed}
       - {kind: alert, ref: LokiScrapeDown}
       - {kind: alert, ref: ModelStatisticsMissing}
@@ -574,6 +576,7 @@ signals:
       - {kind: alert, ref: RemoteHostSystemdUnitFailed}
       - {kind: alert, ref: RemoteHostTargetDown}
       - {kind: alert, ref: RemoteHostUnattendedUpgradeFailed}
+      - {kind: alert, ref: RequiredServiceInactive}
       - {kind: alert, ref: ScorecardSourceDown}
       - {kind: alert, ref: ServiceLogErrorBurst}
       - {kind: alert, ref: SystemdUnitCrashLooping}
@@ -607,6 +610,8 @@ signals:
     surfaces:
       - {kind: route, ref: /api/news}
       - {kind: route, ref: /api/releases/v1}
+      - {kind: alert, ref: HelperCheckOverdue}
+      - {kind: alert, ref: HostCheckOverdue}
       - {kind: alert, ref: JobScheduleUnavailable}
       - {kind: alert, ref: ProcessReportMissing}
       - {kind: alert, ref: ReleaseRehearsalFailed}
@@ -698,6 +703,8 @@ signals:
       - {kind: alert, ref: FleetCommsNewFailedDeliveries}
       - {kind: alert, ref: FleetCommsNewFailedJobs}
       - {kind: alert, ref: GitHubActionsRunQueuedTooLong}
+      - {kind: alert, ref: HelperProjectsFailed}
+      - {kind: alert, ref: HelperRequestWaiting}
       - {kind: alert, ref: LuFleetRepositoryGrowth}
       - {kind: alert, ref: LuPaceStale}
       - {kind: alert, ref: MergeQueueStalled}
