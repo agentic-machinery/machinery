@@ -290,6 +290,21 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "GoatCounterSourceDown": (
         "Visit metrics source unavailable", "The collector cannot read the source of the website visit metrics.",
         "The infrastructure lane checks the source and restores the readings.", None),
+    "HelperCheckOverdue": (
+        "Helper check is overdue", "The regular round of the helper has not finished in time.",
+        "The CTO checks the helper's timer and its last run.", None),
+    "HelperProjectsFailed": (
+        "Helper projects not saved", "Some helper projects could not be fetched, created or saved.",
+        "The CTO finds the project that fails and repairs it.", None),
+    "HelperRequestWaiting": (
+        "Helper request is waiting", "A question, a request or finished work has waited too long.",
+        "The CTO answers it or clears what blocks it.", None),
+    "HostCheckFailed": (
+        "Daily server check failed", "The last daily check of a server found a fault or could not read something.",
+        "The infrastructure lane reads the result of the check and repairs what failed.", None),
+    "HostCheckOverdue": (
+        "Daily server check has not run", "The daily check of a server has not reported in time.",
+        "The infrastructure lane checks the timer and the last run of the check.", None),
     "HostCpuPressure": (
         "Processor under pressure", "Work is waiting too long for processor time.",
         "The infrastructure lane finds the work using the most processor time.", None),
@@ -299,6 +314,9 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "HostOomKill": (
         "Out of memory: process killed", "The machine ran out of memory and stopped a process.",
         "The infrastructure lane finds which job caused it and limits it.", None),
+    "HostSettingUnconfirmed": (
+        "Server setting not confirmed", "A required setting on a server could not be confirmed.",
+        "The CTO checks the setting on that server.", None),
     "JobScheduleUnavailable": (
         "Job schedule cannot be read", "The record of when reports and cleanup jobs are due is incomplete or stale, so a missed run could go unnoticed.",
         "The infrastructure lane restores the record and checks for missed runs.", None),
@@ -449,6 +467,9 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "RemoteHostUnattendedUpgradeFailed": (
         "Automatic remote update failed", "An automatic system update on a remote machine failed.",
         "The operator checks the failed update and schedules a retry.", None),
+    "RequiredServiceInactive": (
+        "Required service is not running", "A service that must run on every server is stopped or missing on one of them.",
+        "The infrastructure lane starts it again and finds out why it stopped.", None),
     "ReviewRoundsOver2": (
         "Change needs more than two review rounds", "A change has needed more than two review rounds.",
         "The CTO checks whether the brief or the change should be reshaped.", None),
