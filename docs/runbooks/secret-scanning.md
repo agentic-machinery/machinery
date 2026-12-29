@@ -490,10 +490,14 @@ triage merge. Analysis-local indexes are resolved before comparison.
 If the triage merge on `main` has no matching scan, use the same command.
 The publisher walks back from the pinned head of `main` along first parents.
 Of the successful matching scans of commits after the merge, it selects the
-one that finished first. The alert file must have the same Git blob at the
-merge and the scanned commit. A failed merge scan, incomplete history,
+one that finished first. The alert file and every file named in the scan
+result, including intermediate flow steps, must each have the same Git blob
+at the merge and the scanned commit. A failed merge scan, incomplete history,
 ambiguous first scan or unreadable file stops the command. The publisher
-never tries a newer scan to get past a mismatch.
+never tries a newer scan to get past a mismatch. It reads at most 2,000 scan
+records and requires a complete comparison in one response.
+[GitHub limits that response to 250 commits](https://docs.github.com/en/rest/commits/commits#compare-two-commits).
+If the comparison is truncated, seek fresh triage.
 
 A changed alert location or flow requires fresh reviewed triage. A final
 read rejects changes to the alert, instances or current triage head during

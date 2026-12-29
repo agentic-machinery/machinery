@@ -969,6 +969,7 @@ def test_dismissal_current_triage_requires_the_exact_branch_commit_reference(dis
 @pytest.mark.parametrize(("fault", "refusal"), [
     (None, None),
     ("changed-blob", "file changed"),
+    ("changed-flow-blob", "file changed"),
     ("unreadable-tree", "file.*unreadable"),
     ("truncated-tree", "file.*unreadable"),
     ("broken-history", "history"),
@@ -1005,6 +1006,16 @@ def test_dismissal_binds_first_finished_main_scan_to_reviewed_blob(dismissal_tra
     tree = f"git/trees/{first}?recursive=1"
     if fault == "changed-blob":
         documents[tree]["tree"][0]["sha"] = "e" * 40
+    elif fault == "changed-flow-blob":
+        # Identical scan results can describe a flow introduced after triage.
+        for aid, sha, blob in ((2, merge, "d" * 40), (3, first, "e" * 40)):
+            run = documents[f"code-scanning/analyses/{aid}"]["runs"][0]
+            run["artifacts"] = [{"location": {"uri": "helper.py"}}]
+            step = run["results"][0]["codeFlows"][0]["threadFlows"][0]["locations"][0]["location"]
+            step["physicalLocation"] = {"artifactLocation": {"index": 0}}
+            documents[f"git/trees/{sha}?recursive=1"]["tree"].append(
+                {"path": "helper.py", "type": "blob", "mode": "100644", "sha": blob}
+            )
     elif fault == "unreadable-tree":
         documents[tree] = "private malformed reply"
     elif fault == "truncated-tree":

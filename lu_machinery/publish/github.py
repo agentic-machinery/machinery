@@ -5245,7 +5245,9 @@ def _dismiss_sarif_result(document, number):
             if rule["id"] != result["ruleId"]:
                 raise ValueError("unknown rule")
 
-            def resolve(value, run=run):
+            paths = set()
+
+            def resolve(value, run=run, paths=paths):
                 if isinstance(value, list):
                     return [resolve(item) for item in value]
                 if not isinstance(value, dict):
@@ -5254,6 +5256,9 @@ def _dismiss_sarif_result(document, number):
                     artifact = value["artifactLocation"]
                     uri = artifact.get("uri") or run["artifacts"][artifact["index"]]["location"]["uri"]
                     # Never follow URLs or paths from SARIF. They are evidence only.
+                    if not isinstance(uri, str) or not uri:
+                        raise _DismissalRefused("scan file identity is unreadable")
+                    paths.add(uri)
                     value = {**value, "artifactLocation": {key: item for key, item in artifact.items() if key != "index"}}
                     value["artifactLocation"]["uri"] = uri
                 return {key: resolve(item) for key, item in value.items()}
@@ -5264,7 +5269,7 @@ def _dismiss_sarif_result(document, number):
             if not evidence.get("message") or not evidence.get("locations"):
                 raise ValueError("unknown location or flow")
             matches.append({
-                "result": evidence, "rule": rule,
+                "result": evidence, "rule": rule, "paths": paths,
                 "tool": {key: driver.get(key) for key in ("name", "version", "semanticVersion")},
                 "rule_component": {key: rule_component.get(key) for key in ("name", "version", "semanticVersion")},
             })
@@ -5310,16 +5315,24 @@ def _dismiss_main_commits(get, merge, head):
         return later
 
 
-def _dismiss_blob(get, sha, path):
+def _dismiss_blobs(get, sha, paths):
     # Never construct a request from a reported file path or follow symlinks.
     with _dismiss_reading(f"alert file at commit {sha}"):
         tree = get(f"git/trees/{sha}?recursive=1")
         if tree["sha"] != sha or tree["truncated"] is not False or not isinstance(tree["tree"], list):
             raise _DismissalRefused(f"alert file at commit {sha} is unreadable")
-        entry, = (item for item in tree["tree"] if item["path"] == path)
-        if entry["type"] != "blob" or entry["mode"] not in {"100644", "100755"} or not COMMIT_ID.fullmatch(entry["sha"]):
+        blobs = {}
+        for item in tree["tree"]:
+            path = item["path"]
+            if path not in paths:
+                continue
+            if (path in blobs or item["type"] != "blob" or item["mode"] not in {"100644", "100755"}
+                    or not COMMIT_ID.fullmatch(item["sha"])):
+                raise _DismissalRefused(f"alert file at commit {sha} is unreadable")
+            blobs[path] = item["sha"]
+        if blobs.keys() != paths:
             raise _DismissalRefused(f"alert file at commit {sha} is unreadable")
-        return entry["sha"]
+        return blobs
 
 
 def _same_scan(analysis, instance):
@@ -5345,9 +5358,6 @@ def _dismiss_later_scan(get, rows, merge, head, instance):
     earliest, first = min(candidates, key=lambda pair: pair[0])
     if sum(created == earliest for created, _ in candidates) != 1:
         raise _DismissalRefused("first finished scan on main is ambiguous")
-    path = instance["location"]["path"]
-    if _dismiss_blob(get, merge, path) != _dismiss_blob(get, first["commit_sha"], path):
-        raise _DismissalRefused("alert file changed between triage and the first finished scan on main")
     return first
 
 
@@ -5809,6 +5819,7 @@ def _dismiss_preflight(fields, gh_repo, dest, runner, cwd, environment, *, temp=
             if not state["exhausted"] and (not_before is None or oldest is None or oldest >= not_before):
                 raise _DismissalRefused(f"scan history for commit {sha} is incomplete")
             analysis = _dismiss_later_scan(get, state["rows"], sha, baseline_head, instance)
+        requested_sha = sha
         sha = analysis["commit_sha"]
         aid = analysis.get("id")
         if type(aid) is not int or aid <= 0 or analysis.get("ref", ref) != ref:
@@ -5818,6 +5829,11 @@ def _dismiss_preflight(fields, gh_repo, dest, runner, cwd, environment, *, temp=
         if aid not in results:
             with _dismiss_reading(f"scan result for commit {sha}"):
                 results[aid] = _dismiss_sarif_result(get(f"code-scanning/analyses/{aid}", sarif=True), number)
+        if sha != requested_sha:
+            # The fallback must also bind files referenced by intermediate flow steps.
+            paths = results[aid]["paths"] | {instance["location"]["path"]}
+            if _dismiss_blobs(get, requested_sha, paths) != _dismiss_blobs(get, sha, paths):
+                raise _DismissalRefused("alert or flow file changed between triage and the first finished scan on main")
         return results[aid]
 
     @_dismiss_reading("PR state for an alert instance")
