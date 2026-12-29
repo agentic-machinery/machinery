@@ -3046,6 +3046,58 @@ def test_per_task_burn_series_reach_only_the_loopback_scrape(monkeypatch: pytest
     assert b'task="turn-private"' in local and b'kind="uncached_input"' in local and b'kind="output"' not in local
 
 
+def test_seat_keeps_every_outcome_when_the_brief_omits_its_rows(tmp_path, monkeypatch):
+    """The serving process must see the same seat history, including reasons and withheld titles."""
+    ctx = fixture_context(tmp_path)
+    now = datetime.now(UTC)
+    items = [
+        {"task_id": f"{seat}-{i}", "result": result, "code": code, "ended_at": (now - timedelta(minutes=i)).isoformat(),
+         "agent": "codex", "model": "gpt-6.2-sol", "title": "Check the queue", "repository": "pub",
+         "project": "Public", "title_withheld": False, "private": False}
+        for i, (seat, result, code) in enumerate([
+            ("codex-infra", "not_started", "route_eligibility"), ("codex-infra", "deferred", "admission_capacity"),
+            ("codex-infra", "failed", "timeout"), ("codex-other", "not_started", "headroom"),
+            *[("codex-other", "finished", None)] * 20, ("codex-infra", "stopped", None),
+        ])
+    ]
+    work = {"readable": True, "complete": True, "read_at": now.isoformat(), "window_hours": 12,
+            "other_servers": [], "total": 21, "failed": 1, "deferred": 1, "not_started": 2, "items": items}
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (
+        (work, 0.0) if which == fleet_workers_router.ENDED_WORK else None
+    ))
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
+    spec = SNAPSHOT_SPECS_BY_KEY["monitor:brief:v1"]
+    collector = SnapshotCollector(ctx, specs=(spec,), include_metrics=False)
+    try:
+        def write_old(ended):
+            collector.writer.write_snapshot(key=spec.key, status_code=200, content_type="application/json",
+                                            body=json.dumps({"ended": ended}).encode(), collected_at=now.timestamp(),
+                                            stale_after_s=spec.stale_after_s)
+
+        write_old({"state": "fresh", "age_s": 0, "window_hours": 12, "items": items})
+        app = create_app(fixture_context(tmp_path), snapshot_mode="snapshot", collector_mode="external", disable_background_loops=True)
+        local = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+
+        def tasks():
+            return local.get("/api/state/seat/v1?seat=codex-infra").json()["tasks"]
+
+        before = tasks()
+        assert [row["code"] for row in before["just_ended"]] == ["route_eligibility", "admission_capacity", "timeout", None]
+        assert all(row["title"] is None for row in before["just_ended"])
+        assert asyncio.run(collector.collect_one(spec))
+        ended = local.get(spec.request_target).json()["ended"]
+        assert [row["result"] for row in ended["items"]] == ["failed"] + ["finished"] * 20
+        after = tasks()
+        assert after["just_ended"] == before["just_ended"]
+        assert after["counts"] == before["counts"]
+
+        # A compact brief without its matching seat rows has an unknown history.
+        write_old(ended)
+        assert tasks()["counts"]["just_ended"] is None
+    finally:
+        collector.close()
+
+
 def test_snapshot_collector_preserves_owner_wait_links_across_feed_and_brief(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

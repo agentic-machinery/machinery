@@ -64,6 +64,7 @@ VISIBILITY_FRESHNESS_BOUND_S = float(_SCHEDULE["visibility"]["stale_after_s"])
 # This is the age of the data only: the visibility gate keeps its own bound.
 MILESTONES_STALE_AFTER_S = float(_SCHEDULE["milestones"]["stale_after_s"])
 _PAGES_KEY = "state:pages:v1"
+SEAT_ENDED_KEY = "monitor:brief:v1:seat-ended"  # Internal only, with the brief's collection time.
 _VISIBILITY_KEY = "visibility:current"
 _CONFIRMED_PAIRS = "confirmed-public-pairs"
 VISIBILITY_DIGEST_HEADER = "x-snapshot-visibility-digest"
@@ -541,6 +542,7 @@ class SnapshotStoreWriter:
         visibility_digest: str | None = None,
         visibility_observed_at: float | None = None,
         page_batch: PageBatch | None = None,
+        seat_ended: list[dict[str, Any]] | None = None,
     ) -> str:
         """Atomically store one pre-rendered snapshot and return its ETag."""
         etag = compute_etag(body)
@@ -558,34 +560,41 @@ class SnapshotStoreWriter:
         if visibility_observed_at is not None and math.isfinite(float(visibility_observed_at)):
             merged_headers[VISIBILITY_OBSERVED_AT_HEADER] = f"{float(visibility_observed_at):.6f}"
         headers_json = json.dumps(merged_headers, separators=(",", ":"), sort_keys=True)
+        entries = [(key, body, etag)]
+        if key == "monitor:brief:v1" and seat_ended is not None:
+            history = json.dumps({"items": seat_ended}, ensure_ascii=False, separators=(",", ":")).encode()
+            entries.append((SEAT_ENDED_KEY, history, compute_etag(history)))
         with self._lock:
             conn = self._ensure_open()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO snapshots (
-                        key, schema_version, status_code, content_type, body,
-                        etag, collected_at, observed_at, stale_after_s, unavailable,
-                        headers_json, payload_bytes, collect_ms
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        key,
-                        schema_version,
-                        int(status_code),
-                        content_type,
-                        sqlite3.Binary(body),
-                        etag,
-                        float(collected_at),
-                        float(observed_at) if observed_at is not None else None,
-                        float(stale_after_s),
-                        1 if unavailable else 0,
-                        headers_json,
-                        len(body),
-                        float(collect_ms),
-                    ),
-                )
+                for name, payload, digest in entries:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO snapshots (
+                            key, schema_version, status_code, content_type, body,
+                            etag, collected_at, observed_at, stale_after_s, unavailable,
+                            headers_json, payload_bytes, collect_ms
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            name,
+                            schema_version,
+                            int(status_code),
+                            content_type,
+                            sqlite3.Binary(payload),
+                            digest,
+                            float(collected_at),
+                            float(observed_at) if observed_at is not None else None,
+                            float(stale_after_s),
+                            1 if unavailable else 0,
+                            headers_json,
+                            len(payload),
+                            float(collect_ms),
+                        ),
+                    )
+                if key == "monitor:brief:v1" and seat_ended is None:
+                    conn.execute("DELETE FROM snapshots WHERE key = ?", (SEAT_ENDED_KEY,))
                 if key == _PAGES_KEY:
                     conn.execute("DELETE FROM page_views")
                     conn.executemany("INSERT INTO page_views (name, source_etag, body, etag) VALUES (?, ?, ?, ?)", views)

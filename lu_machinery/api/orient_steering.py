@@ -24,6 +24,7 @@ import math
 import os
 import re
 import sys
+from collections import Counter
 from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
@@ -584,8 +585,8 @@ def _brief_running(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]]
             "server_reports": [{**r, "age_s": round(r["age_s"])} for r in reports]}
 
 
-def _brief_ended(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
-    """What finished and what failed in the past hours, one row for each task."""
+def _brief_ended(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], now: datetime, request: Any) -> dict[str, Any]:
+    """Keep all failures and enough other rows for Fleet's latest 20, in the collector's order."""
     bound = int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S)
     stored = readers.workers.stored_work(ctx, readers.workers.ENDED_WORK)
     if stored is None or not stored[0]["readable"]:
@@ -594,8 +595,30 @@ def _brief_ended(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], 
     work = stored[0]
     state, gap = (None, None) if work["complete"] else ("partial", "some_task_records_unreadable")
     meta = _brief_src("task_store", work["read_at"], bound, now, state=state, reason=gap)
-    return {**meta, **{name: work[name] for name in ("window_hours", "other_servers", "total", "failed")},
-            "items": [_confirmed_title(item, confirmed, readers) for item in work["items"]]}
+    reasons: dict[str, Counter[str]] = {result: Counter() for result in ("deferred", "not_started")}
+    items = []
+    stopped = completed = 0
+    # Only the in-process snapshot collector supplies this list. It never goes into the HTTP response.
+    seat_rows = request.scope.get("seat_ended") if request is not None else None
+    for item in work["items"]:
+        result = item["result"]
+        if result in ("finished", "stopped"):
+            completed += 1
+            stopped += result == "stopped"
+        visible = result == "failed" or (result in ("finished", "stopped") and completed <= 20)
+        if result in reasons:
+            reasons[result][item["code"] or "other"] += 1
+        if not visible and seat_rows is None:
+            continue
+        row = _confirmed_title(item, confirmed, readers)
+        if visible:
+            items.append(row)
+        if seat_rows is not None:
+            seat_rows.append({k: row.get(k) for k in ("task_id", "result", "code", "agent", "model", "repository", "title", "ended_at")})
+    return {**meta, "window_hours": work["window_hours"], "other_servers": work["other_servers"],
+            "total": work["total"], "stopped": stopped, "failed": work["failed"],
+            "deferred": sum(reasons["deferred"].values()), "not_started": sum(reasons["not_started"].values()),
+            "start_reasons": reasons, "items": items}
 
 
 _NOTHING_ENDED: dict[str, Any] = {"window_hours": None, "other_servers": [], "total": None, "failed": None, "items": []}
@@ -1230,7 +1253,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
             if isinstance(r.get("url"), str) and (m := re.match(r"^https://github\.com/([^/]+/[^/]+)/(?:issues|pull)/(\d+)$", r["url"])):
                 wait_refs.add(f"{m.group(1)}#{m.group(2)}".lower())
     running = safe("task_store", lambda: _brief_running(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "total": None, "waiting": None, "unseen_servers": [], "server_reports": [], "items": []})
-    ended = safe("task_store", lambda: _brief_ended(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), **_NOTHING_ENDED})
+    ended = safe("task_store", lambda: _brief_ended(ctx, readers, confirmed, now, request), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), **_NOTHING_ENDED})
     cloud = safe("cloud_agents", lambda: _brief_cloud(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "branches_age_s": None, "items": []})
     coord_meta, coord_items, coord_prob = safe("coordinators", lambda: _brief_coordinators(ctx, readers, now, request, wait_whats), lambda r: (_brief_src("coordinators", None, 60, now, reason=r), [], True))
     pr_meta, pr_items, pr_priv, repo_status, pr_unread = safe("pull_requests", lambda: _brief_prs_and_repos(ctx, readers, monitor, now, wait_refs), lambda r: (_brief_src("pull_requests", None, 210, now, reason=r), [], 0, {"repositories": [], "unattributed_workers": None, "main_ci_problem": False}, []))

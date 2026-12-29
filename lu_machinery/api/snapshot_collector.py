@@ -414,6 +414,7 @@ async def invoke_asgi_get(
     *,
     trusted: bool = True,
     timeout_s: float | None = None,
+    seat_ended: list[dict[str, Any]] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     """Execute one GET request directly against an ASGI app without network I/O."""
     path, _, query = target.partition("?")
@@ -438,6 +439,8 @@ async def invoke_asgi_get(
     }
     if timeout_s is not None:
         scope["snapshot_timeout_s"] = timeout_s
+    if seat_ended is not None:
+        scope["seat_ended"] = seat_ended
     status_code = 500
     raw_headers: list[tuple[bytes, bytes]] = []
     chunks: list[bytes] = []
@@ -1325,7 +1328,9 @@ class SnapshotCollector:
             return True
         return self._github_core_refusal() is not None
 
-    async def _execute_spec(self, spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
+    async def _execute_spec(
+        self, spec: SnapshotSpec, seat_ended: list[dict[str, Any]] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
         if self._job_runner is not None:
             return await self._job_runner(spec)
         if spec.key == "milestones:monitor" or (spec.key.startswith("milestones:") and self._spec_github_yielded(spec)):
@@ -1336,7 +1341,7 @@ class SnapshotCollector:
         trusted = not spec.key.endswith(":public")
         budget = self._release_budget if spec.key == "releases:v1:p1" else self.github_caller_budget
         with github_client.caller_budget_scope(budget):
-            return await invoke_asgi_get(app, spec.request_target, trusted=trusted, timeout_s=spec.timeout_s)
+            return await invoke_asgi_get(app, spec.request_target, trusted=trusted, timeout_s=spec.timeout_s, seat_ended=seat_ended)
 
     def _task_observed_at(self, started_epoch: float) -> float:
         """Charge task-backed views for time since the shared scan, even across startup waves."""
@@ -1384,12 +1389,15 @@ class SnapshotCollector:
                 self._in_flight.discard(spec.key)
                 return False
             page_batch = None
+            seat_ended: list[dict[str, Any]] | None = [] if spec.key == "monitor:brief:v1" else None
             if rendered is not None:
                 status_code, headers, body = rendered
             else:
                 with telemetry_reader.public_visibility(proof.confirmed) if proof else nullcontext():
                     if spec.key == "state:pages:v1" and self._job_runner is None:
                         task: asyncio.Task[Any] = asyncio.create_task(asyncio.to_thread(collect_page_batch, self.ctx))
+                    elif seat_ended is not None:
+                        task = asyncio.create_task(self._execute_spec(spec, seat_ended))
                     else:
                         task = asyncio.create_task(self._execute_spec(spec))
                 try:
@@ -1480,6 +1488,7 @@ class SnapshotCollector:
                 visibility_digest=proof.digest if proof else None,
                 visibility_observed_at=proof.observed_at if proof else None,
                 page_batch=page_batch,
+                seat_ended=seat_ended,
             )
             self._last_write_error = None
             self._record_status_safe(

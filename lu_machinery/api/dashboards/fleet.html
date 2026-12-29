@@ -318,9 +318,9 @@ function recentState(brief, reading, now) {
 function renderRecent(brief, [reading] = [], now = Date.now()) {
   const section = brief?.ended;
   const st = recentState(brief, reading, now);
-  const summary = endedSummary(section, st);
-  if (st.state === "unknown" || !section?.items?.length) return summary;
-  const recent = section.items.slice(0, 20);
+  const recent = Array.isArray(section?.items) ? section.items.slice(0, 20) : [];
+  const summary = endedSummary(section, st, recent.length);
+  if (st.state === "unknown" || !recent.length) return summary;
   const rows = recent.map(task => {
     const [label, cls] = ENDED_LABELS[task.result] || ["Unknown", "warn"];
     return [
@@ -331,7 +331,8 @@ function renderRecent(brief, [reading] = [], now = Date.now()) {
       text(task.delivery_pr || null, task.delivery_pr ? "" : "muted"),
     ];
   });
-  const limit = section.items.length > recent.length ? `<p class="muted">Showing the latest ${recent.length} of ${section.items.length} tasks.</p>` : "";
+  const count = section.start_reasons ? section.total + section.failed : section.items.length;
+  const limit = count > recent.length ? `<p class="muted">Showing the latest ${recent.length} of ${count} tasks.</p>` : "";
   return summary + limit + table(["Task", "Project", "Model", "Outcome", "Changes", "Ended", "Took", "PR"], rows, true);
 }
 

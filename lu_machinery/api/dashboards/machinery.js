@@ -2389,28 +2389,46 @@
     deferred: ["Deferred", ""], not_started: ["Not started", ""],
   };
 
-  function endedSummary(section, st) {
+  function endedSummary(section, st, shown = section?.items?.length) {
     if (st.state === "unknown" || !Array.isArray(section?.items) || !Number.isInteger(section.failed)) {
       return `<p class="warn">Unknown what finished or failed: ${escapeHtml(String(st.reason || "the task store was not read").replaceAll("_", " "))}.</p>`;
     }
     const short = section.state === "partial" || section.reason === "some_task_records_unreadable";
     const stale = st.state === "stale" ? '<p class="warn">Old reading: newer results are not known.</p>' : "";
     const partial = short ? '<p class="warn">Not complete: some task records could not be read.</p>' : "";
-    // The local brief forwards every row but only the combined finished/stopped and failed totals.
-    const counts = {finished: 0, stopped: 0, failed: section.failed, deferred: 0, not_started: 0};
-    const reasons = new Map();
-    for (const item of section.items) {
-      if (item.result !== "failed" && Object.hasOwn(counts, item.result)) counts[item.result]++;
-      if (item.result === "not_started" && item.code) reasons.set(item.code, (reasons.get(item.code) || 0) + 1);
+    const compact = section.start_reasons;
+    const counts = {finished: section.total - section.stopped, stopped: section.stopped, failed: section.failed,
+      deferred: section.deferred, not_started: section.not_started};
+    let detail = "";
+    if (compact) {
+      for (const result of ["deferred", "not_started"]) {
+        const reasons = Object.entries(compact[result]).sort(([a, x], [b, y]) => y - x || a.localeCompare(b));
+        if (!reasons.length) continue;
+        const lines = reasons.map(([code, count]) => `${escapeHtml(code.replaceAll("_", " "))} ${escapeHtml(count)}`);
+        detail += `<p class="brief-meta">${ENDED_LABELS[result][0]} · ${lines.join(" · ")}</p>`;
+      }
+    } else {
+      // Older briefs contain every row and only the combined finished/stopped and failed totals.
+      const reasons = new Map();
+      for (const result of ["finished", "stopped", "deferred", "not_started"]) counts[result] = 0;
+      for (const item of section.items) {
+        if (item.result !== "failed" && Object.hasOwn(counts, item.result)) counts[item.result]++;
+        if (item.result === "not_started" && item.code) reasons.set(item.code, (reasons.get(item.code) || 0) + 1);
+      }
+      const top = [...reasons].sort(([a, x], [b, y]) => y - x || a.localeCompare(b))[0];
+      if (top) detail = ` (most common: ${escapeHtml(top[0].replaceAll("_", " "))}, ${top[1]})`;
     }
-    const top = [...reasons].sort(([a, x], [b, y]) => y - x || a.localeCompare(b))[0];
-    const reason = top ? ` (most common: ${escapeHtml(top[0].replaceAll("_", " "))}, ${top[1]})` : "";
+    const omitted = compact ? section.total + section.failed - shown : 0;
+    if (omitted > 0) {
+      const outcomes = shown === section.items.length ? "finished or stopped tasks" : "tasks";
+      detail += `<p class="brief-meta">${escapeHtml(omitted)} more ${outcomes}.</p>`;
+    }
     const totals = Object.entries(counts).map(([result, count]) => {
       const cls = result === "failed" ? ` class="${count ? "bad" : ""}"` : "";
       return `${short ? "at least " : ""}<strong${cls}>${escapeHtml(count)}</strong> ${ENDED_LABELS[result][0].toLowerCase()}`;
     });
     const elsewhere = section.other_servers?.length ? `<p class="brief-meta">Without the tasks that ${escapeHtml(section.other_servers.join(" and "))} started itself.</p>` : "";
-    return stale + partial + `<p class="run-count">Past ${escapeHtml(section.window_hours)} hours: ${totals.join(" · ")}${reason}</p>` + elsewhere;
+    return stale + partial + `<p class="run-count">Past ${escapeHtml(section.window_hours)} hours: ${totals.join(" · ")}</p>` + detail + elsewhere;
   }
 
   function sourceFreshness(section, elapsedS) {
