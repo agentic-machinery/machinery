@@ -538,6 +538,20 @@ def build_parser() -> argparse.ArgumentParser:
                                   "result_unavailable. Placed authors use this for their own exact-head PR reviews "
                                   "through the main dispatcher "
                                   "(needs --run-nonce; default: the record only)")
+    session = subs.add_parser(
+        "session",
+        help="Inspect an ended task's recorded steps without showing sign-in data",
+        description="Show the actions and outcomes recorded for an ended Gemini, Codex or Claude task.\n"
+        "Run on the dispatcher that holds the task record, including for tasks placed on a peer.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"Examples:\n  .venv/bin/python {_DISPATCH} session audit-42\n"
+        f"  .venv/bin/python {_DISPATCH} session audit-42 --run-nonce NONCE\n"
+        "Outputs: numbered steps from the saved provider stream. No files written.\n"
+        "Exit codes: 0 printed, 2 invalid request, unfinished task or unavailable activity.\n"
+        "Related: status, docs/runbooks/continue-session.md.",
+    )
+    session.add_argument("task_id", help="Ended task ID, e.g. audit-42")
+    session.add_argument("--run-nonce", help="Expected run identity (default: current record)")
     sof = subs.add_parser(
         "status-or-fail",
         help="Exit 0 only for a confirmed running task",
@@ -3020,6 +3034,11 @@ def main(
             )
         if placed and args.command == "status" and not turn_nonce:
             print(json.dumps(_writer_scope(task, args.run_nonce), indent=2))
+            return 0
+        if args.command == "session":
+            from lu_machinery.dispatcher.session_steps import timeline
+
+            print(timeline(args.task_id, args.run_nonce))
             return 0
         if args.command == "status-or-fail":
             return _status_or_fail(args)
