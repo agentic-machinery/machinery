@@ -676,9 +676,10 @@ _SAFE_REPO_FALLBACKS = frozenset({
     _UNCONFIRMED_REPO_SUBJECT,
     _UNLISTED_SUBJECT["repo"],
 })
-_UNIT_EXACT_MATCHER = re.compile(r'\b(name|unit)\s*=\s*"([^"]+)"')
-_UNIT_REGEX_MATCHER = re.compile(r'\b(name|unit)\s*=~\s*"([^"]+)"')
-_UNIT_LITERAL_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@_-]{0,119}$")
+_UNIT_PROMQL_MATCHER = re.compile(
+    r"""\b(name|unit)\s*(=~|=)\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`)"""
+)
+_REGEX_UNESCAPED_META = re.compile(r"(?<!\\)[.*+?\[\]{}()^$]")
 
 
 def _confirmed_public(ctx: MonitorContext | None) -> frozenset[tuple[str, str]]:
@@ -747,7 +748,7 @@ def _unit_stem(name: str) -> str:
 
 
 def _packaged_systemd_units() -> dict[str, str]:
-    """Unit stems shipped inside ``lu_machinery/packaging/systemd/`` (unit files and loopback Requires=)."""
+    """Unit names shipped inside ``lu_machinery/packaging/systemd/`` (unit files and loopback Requires=)."""
     units: dict[str, str] = {}
     try:
         unit_dir = machinery_path("packaging/systemd")
@@ -759,6 +760,8 @@ def _packaged_systemd_units() -> dict[str, str]:
         for path in sorted(unit_dir.glob(pattern)):
             if stem := _unit_stem(path.name):
                 units[stem] = stem
+    for path in sorted(unit_dir.glob("*.target")):
+        units[path.name] = path.name
     target = unit_dir / "learn-ukrainian-loopback.target"
     if target.is_file():
         with contextlib.suppress(OSError):
@@ -786,27 +789,47 @@ def _is_single_group(pattern: str) -> bool:
     return depth == 0
 
 
-def _extract_rule_units(rule: Mapping[str, Any]) -> set[str]:
-    """Extract literal unit stems named in one Prometheus alert rule's labels or PromQL expression."""
+def _decode_promql_matcher(match: re.Match[str]) -> tuple[str, str, str]:
+    label, op = match.group(1), match.group(2)
+    if (double := match.group(3)) is not None:
+        return label, op, double.replace(r"\"", '"').replace("\\\\", "\\")
+    if (single := match.group(4)) is not None:
+        return label, op, single.replace(r"\'", "'").replace("\\\\", "\\")
+    return label, op, match.group(5)
+
+
+def _extract_rule_units(rule: Mapping[str, Any], *, context: str) -> tuple[set[str], list[str]]:
+    """Extract unit names from one Prometheus alert rule; ignore recording rules and report malformed fields."""
     found: set[str] = set()
+    errors: list[str] = []
+    if "alert" not in rule:
+        if "record" in rule:
+            return found, errors
+        return found, [f"{context}: missing 'alert' or 'record'"]
+    if not isinstance(rule["alert"], str) or not rule["alert"].strip():
+        errors.append(f"{context}: 'alert' must be a non-empty string")
     labels = rule.get("labels")
-    if isinstance(labels, Mapping) and isinstance(raw_unit := labels.get("unit"), str):
-        cleaned = raw_unit.strip()
-        if cleaned and "{{" not in cleaned:
-            stem = _unit_stem(cleaned)
-            if _UNIT_LITERAL_TOKEN.fullmatch(stem):
-                found.add(stem)
+    if labels is not None:
+        if not isinstance(labels, Mapping):
+            errors.append(f"{context}: 'labels' must be a mapping")
+        elif "unit" in labels:
+            raw_unit = labels["unit"]
+            if not isinstance(raw_unit, str) or not raw_unit.strip():
+                errors.append(f"{context}: 'labels.unit' must be a non-empty string")
+            elif "{{" not in raw_unit:
+                found.add(_unit_stem(raw_unit.strip()))
     expr = rule.get("expr")
-    if not isinstance(expr, str):
-        return found
-    for match in _UNIT_EXACT_MATCHER.finditer(expr):
-        label, raw = match.group(1), match.group(2).strip()
-        if label == "unit" or raw.endswith((".service", ".timer")):
-            stem = _unit_stem(raw)
-            if _UNIT_LITERAL_TOKEN.fullmatch(stem):
-                found.add(stem)
-    for match in _UNIT_REGEX_MATCHER.finditer(expr):
-        label, pat = match.group(1), match.group(2).strip().replace("\\\\", "\\")
+    if not isinstance(expr, str) or not expr.strip():
+        errors.append(f"{context}: 'expr' must be a non-empty string")
+        return found, errors
+    for match in _UNIT_PROMQL_MATCHER.finditer(expr):
+        label, op, raw = _decode_promql_matcher(match)
+        if op == "=":
+            cleaned = raw.strip()
+            if cleaned and (label == "unit" or cleaned.endswith((".service", ".timer", ".target"))):
+                found.add(_unit_stem(cleaned))
+            continue
+        pat = raw.strip()
         if pat.startswith("^"):
             pat = pat[1:]
         if pat.endswith("$"):
@@ -815,7 +838,7 @@ def _extract_rule_units(rule: Mapping[str, Any]) -> set[str]:
         for suffix in (
             r"\.(service|timer)", r"\.(?:service|timer)",
             r"\.(timer|service)", r"\.(?:timer|service)",
-            r"\.service", r"\.timer",
+            r"\.service", r"\.timer", r"\.target",
         ):
             if pat.endswith(suffix) and _is_single_group(pat[: -len(suffix)]):
                 pat = pat[: -len(suffix)]
@@ -826,13 +849,15 @@ def _extract_rule_units(rule: Mapping[str, Any]) -> set[str]:
         elif pat.startswith("(") and pat.endswith(")") and _is_single_group(pat):
             pat = pat[1:-1]
         for branch in pat.split("|"):
-            token = branch.replace(r"\.", ".").strip()
-            if label == "name" and not has_unit_suffix and not token.endswith((".service", ".timer")):
+            raw_branch = branch.strip()
+            if not raw_branch or _REGEX_UNESCAPED_META.search(raw_branch):
                 continue
-            stem = _unit_stem(token)
-            if _UNIT_LITERAL_TOKEN.fullmatch(stem):
+            token = raw_branch.replace(r"\.", ".")
+            if label == "name" and not has_unit_suffix and not token.endswith((".service", ".timer", ".target")):
+                continue
+            if stem := _unit_stem(token):
                 found.add(stem)
-    return found
+    return found, errors
 
 
 def missing_alert_units(
@@ -841,7 +866,7 @@ def missing_alert_units(
     systemd_dirs: Sequence[Path] = (),
     cfg: Mapping[str, Any] | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Return ``(missing_units, unreadable_inputs)`` for units named in systemd dirs or Prometheus rule files."""
+    """Return ``(missing_units, unreadable_inputs)`` for units named in systemd dirs or Prometheus alert rule files."""
     allowed = set(_alert_subject_tables(load_config_data("alert_owners.yaml") if cfg is None else cfg)[0]["unit"])
     referenced: set[str] = set()
     unreadable: list[str] = []
@@ -854,12 +879,14 @@ def missing_alert_units(
                 for path in sorted(unit_dir.glob(pattern)):
                     if stem := _unit_stem(path.name):
                         referenced.add(stem)
+            for path in sorted(unit_dir.glob("*.target")):
+                referenced.add(path.name)
         except OSError as exc:
             unreadable.append(f"systemd_dir:{unit_dir}: {exc}")
     for rule_file in rule_files:
         try:
             doc = yaml.safe_load(rule_file.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError) as exc:
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
             unreadable.append(f"rule_file:{rule_file.name}: {exc}")
             continue
         if not isinstance(doc, Mapping) or not isinstance(doc.get("groups"), list):
@@ -869,9 +896,14 @@ def missing_alert_units(
             if not isinstance(group, Mapping) or not isinstance(group.get("rules"), list):
                 unreadable.append(f"rule_file:{rule_file.name}: groups[{idx}] missing 'rules' list")
                 continue
-            for rule in group["rules"]:
-                if isinstance(rule, Mapping):
-                    referenced.update(_extract_rule_units(rule))
+            for r_idx, rule in enumerate(group["rules"]):
+                context = f"rule_file:{rule_file.name}: groups[{idx}].rules[{r_idx}]"
+                if not isinstance(rule, Mapping):
+                    unreadable.append(f"{context}: rule entry must be a mapping")
+                    continue
+                units, rule_errors = _extract_rule_units(rule, context=context)
+                referenced.update(units)
+                unreadable.extend(rule_errors)
     return sorted(referenced - allowed), unreadable
 
 
