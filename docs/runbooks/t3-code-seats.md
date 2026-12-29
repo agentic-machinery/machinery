@@ -66,7 +66,20 @@ The store records `open` before Claude starts and `rolling` after the proved end
 
 ## Hand-over and recovery
 
-Use `t3 thread send <thread> --fresh <message>` for a hand-over in the same conversation. The claim never lapses in between.
+A coordinator hands over to a fresh session of its own conversation before its context is full. The [waker](t3-code-waker.md) runs this. Nobody clears its holder file or starts it again.
+
+1. By itself: the waker counts the compactions of the running session in Claude's own record, once a minute. The limit is the one of the dispatcher's supervisor, `coordinator_handoff_compactions` in `context_profiles.yaml`, today 4.
+2. By itself: at the limit the seat gets one mail with the request and the exact command.
+3. **The coordinator** settles that mail, starts no new workers and writes its note: open work, running workers with run nonces, promises, next actions.
+4. **The coordinator** runs `python -I -m lu_machinery.session_streams.t3_handover ready /path/of/note.md` and ends its turn. A note that is missing, empty or older than the request is refused with one sentence.
+5. By itself: after that turn the first message goes to the same conversation with a fresh context and names the note. The claim passes on in one step. Its number goes up by one, as with every fresh session.
+6. By itself: mail that arrives meanwhile waits until the first turn of the fresh session has ended. Workers go on and report to the same mailbox.
+7. No answer: a second request after 30 minutes (`quiet_seconds`), and after 30 more one mail to claude-cto. The seat is never stopped for this and its mail goes on.
+8. Stuck after `ready`: claude-cto gets one mail with the reason and the note's path, and the mail of the seat waits. An owner's Stop holds the hand-over too.
+9. To go on by hand, repair the reason and send the note with `t3 thread send <thread> --fresh <message>`. The waker sees the new session and lets the mail through.
+10. If the waker cannot read the claim or the record, claude-cto hears of it once a day. It looks in the store of this host, or in the one given to it with `--database`.
+
+The state is in `handover.json` in the seat's folder. Each step is written there first, so the waker can be stopped at any point. Do not edit the file. A damaged one holds the mail and is reported to claude-cto. When no first message of the hand-over is under way, remove it, and the waker counts again.
 
 When a start fails, T3 Code shows only that Claude ended. The launcher prints the reason to its standard error, also when the seat ran out of memory. If the end of the last Claude cannot be proved, the start is refused and claude-cto gets one message. Find the reason first:
 
