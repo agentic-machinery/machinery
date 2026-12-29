@@ -249,6 +249,32 @@ def test_after_a_failed_turn_the_mail_wakes_again_until_one_works(seat):
     assert alerts(waker) == []
 
 
+def test_after_a_failed_turn_two_empty_wakes_are_still_one_fault(seat):
+    """The count began again after the first empty wake, and the mail got a third."""
+    waker, server = seat
+    mail(waker)
+    server.turn("user")
+    server.fail(minutes_ago=31)
+    for _ in range(2):
+        assert replace(waker).tick(timeout=0) == "sent"
+        server.finish()
+    for _ in range(2):
+        assert replace(waker).tick(timeout=0) == "fault"
+    assert server.calls.count("t3_thread_send") == 2
+    assert len(alerts(waker)) == 1
+
+
+def test_a_working_turn_after_a_failed_one_ends_the_wait(seat):
+    """The owner's own message works again, so the limit is over and the mail need not wait."""
+    waker, server = seat
+    mail(waker)
+    server.turn("user")
+    server.fail(minutes_ago=5)
+    assert waker.tick(timeout=0) == "failed"
+    server.turn("user")
+    assert replace(waker).tick(timeout=0) == "sent"
+
+
 def test_a_wake_in_the_queue_after_a_failed_turn_is_not_sent_twice(seat):
     """A queued wake is the newest run. Taking it for the last turn gave the same mail a second wake."""
     waker, server = seat

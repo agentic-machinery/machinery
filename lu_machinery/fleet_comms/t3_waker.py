@@ -147,15 +147,17 @@ class Waker:
         runs = {run["runId"]: run["status"] for run in page["recentRuns"]}
         if self.stopped(page):
             return "stopped"
-        # A wake that waits in the queue or was cancelled there is no turn yet. Its key must stay the same.
-        turns = [run for run in page["recentRuns"] if run["status"] not in {"queued", "cancelled"}]
-        latest = max(turns, key=lambda run: run["ordinal"], default=None)
-        if latest is not None and latest["status"] == "failed":
-            # At a usage limit each wake fails at once. Try again now and then, each time with a new key.
-            ended = parse_timestamp(latest["completedAt"] or latest["requestedAt"])
-            if (seat_wait._utc_now() - ended).total_seconds() < load_config_data("t3_seats.yaml")["retry_seconds"]:
+        # At a usage limit each wake fails at once. Try again now and then, each time with a new key.
+        # The key keeps the last failure, so that a queued, cancelled or empty wake after it is counted as before.
+        order = sorted(page["recentRuns"], key=lambda run: run["ordinal"])
+        failed = next((run for run in reversed(order) if run["status"] == "failed"), None)
+        if failed is not None:
+            begun = [run for run in order if run["status"] not in {"queued", "cancelled"}]
+            ended = parse_timestamp(failed["completedAt"] or failed["requestedAt"])
+            age = (seat_wait._utc_now() - ended).total_seconds()
+            if begun[-1] is failed and age < load_config_data("t3_seats.yaml")["retry_seconds"]:
                 return "failed"
-            key = _digest(key, latest["runId"])
+            key = _digest(key, failed["runId"])
         # Queue entries have no visible user_message until started. Keep only
         # their run receipts so cancellation survives a lost response/restart.
         for attempt in range(2):

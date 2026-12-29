@@ -388,23 +388,25 @@ def test_a_long_silent_turn_is_reported_once_and_not_stopped(seat):
 
 
 @pytest.mark.parametrize(
-    ("error", "kind"),
+    ("errors", "report"),
     [
-        ("You’ve hit your limit. Your usage limit resets later.", "usage limit is reached (resets later)"),
-        ("You've hit your limit · resets 3pm (Europe/Kyiv)", "usage limit is reached (resets 3pm (Europe/Kyiv))"),
-        ("Failed to authenticate: OAuth session expired", "sign-in was refused"),
-        ("cannot read /home/private/key", "see its conversation"),
-        ({"message": "new shape"}, "see its conversation"),
-        ("", "see its conversation"),
+        (["You’ve hit your limit. Your usage limit resets later."] * 2, "a usage limit is reached (resets later)"),
+        (["You've hit your weekly limit · resets Jan 3, 9am (Europe/Kyiv)"] * 2, "(resets Jan 3, 9am (Europe/Kyiv))"),
+        # The time that is left changes with each try of the waker. It is the same limit.
+        (["Usage limit reached, resets in 2h 45m", "Usage limit reached, resets in 2h 15m"], "(resets in 2h 15m)"),
+        (["Usage limit reached. To reset /home/private/key ask private"] * 2, "a usage limit is reached. The"),
+        (["Failed to authenticate: OAuth session expired"] * 2, "sign-in was refused. The"),
+        (["cannot open /home/private/logging, assigning a limit"] * 2, "see its conversation"),
+        ([{"message": "new shape"}] * 2, "see its conversation"),
+        ([""] * 2, "see its conversation"),
     ],
 )
-def test_a_failed_turn_is_reported_once_and_keeps_the_seat(seat, error, kind):
+def test_a_failed_turn_is_reported_once_and_keeps_the_seat(seat, errors, report):
     """A coordinator at its usage limit stood still and nobody heard of it."""
     gate, native = seat
     lease = gate.start(THREAD, str(uuid4()))
-    native.error = error
     keys = set()
-    for ordinal in (1, 2):
+    for ordinal, native.error in enumerate(errors, 1):
         native.turn(THREAD, ordinal)
         native.rows[THREAD].update(status="failed", activeRunId=None)
         native.alerts.clear()
@@ -416,10 +418,11 @@ def test_a_failed_turn_is_reported_once_and_keeps_the_seat(seat, error, kind):
         # T3 can still repair a short failure by itself. Fleet keeps one message for each key.
         assert seen == [0, 0, 1, 2]
         ((key, text),) = set(native.alerts)
-        assert kind in text and "private" not in text
+        assert "private" not in text
         keys.add(key)
     # The waker's next try at the same limit is no new event. An unknown failure may be another one.
-    assert len(keys) == (2 if "conversation" in kind else 1)
+    assert report in text
+    assert len(keys) == (2 if "conversation" in report else 1)
     native.turn(THREAD, 3)
     native.now += timedelta(minutes=10)
     native.alerts.clear()

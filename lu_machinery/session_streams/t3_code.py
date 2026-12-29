@@ -96,7 +96,7 @@ class Snapshot:
     terminal: bool
     running: bool
     questions: object = None
-    failure: str | None = None
+    failure: tuple[str, str] | None = None
 
     def prove(
         self, lease: Lease, operation: str, *, rollover: str | None = None, replaced: bool = False
@@ -217,15 +217,21 @@ class T3Code:
         )
 
 
-def _failure(error: object) -> str:
-    """The kind of a failed turn. T3's text can quote private values, so only a named reset is taken from it."""
+# Only words of time. T3's text can quote private values, so nothing else of it is passed on.
+_RESET = re.compile(
+    r"\bresets?(?: (?:at|in|on|and|later|tomorrow|hours?|minutes?|days?|[A-Z][a-z]{2,8}|\d[\w:,]{0,5}|\([A-Z][\w/]+\))(?!\w))+"
+)
+
+
+def _failure(error: object) -> tuple[str, str]:
+    """The kind of a failed turn and the reset, if T3 names it."""
     text = error if isinstance(error, str) else ""
-    if re.search(r"\blimit\b", text, re.IGNORECASE):
-        reset = re.search(r"\bresets?\b[\w ,:+()/-]{1,60}", text)
-        return "a usage limit is reached" + (f" ({reset[0].strip()})" if reset else "")
-    if re.search(r"authenticat|oauth|sign.?in|log.?in", text, re.IGNORECASE):
-        return "the Claude sign-in was refused"
-    return UNKNOWN
+    if re.search(r"\b(?:hit your|usage|rate|weekly|session) (?:[\w'-]+ ){0,3}limits?\b", text, re.IGNORECASE):
+        reset = _RESET.search(text)
+        return LIMIT, f" ({reset[0]})" if reset else ""
+    if re.search(r"\b(?:authenticat\w*|oauth|sign[ -]?in|log[ -]?in)\b", text, re.IGNORECASE):
+        return SIGN_IN, ""
+    return UNKNOWN, ""
 
 
 def _first_run(lease: Lease) -> int:
@@ -234,6 +240,8 @@ def _first_run(lease: Lease) -> int:
 
 
 DRAIN = "needs a check before hand-over. The previous turn or its commands may still be running."
+LIMIT = "a usage limit is reached"
+SIGN_IN = "the Claude sign-in was refused"
 UNKNOWN = "see its conversation for the reason"
 FAILED = "stands still. Its last turn failed: {}. The seat stays held."
 QUIET = "has shown no new sign for a long time in a running turn, without an open question. Nothing was stopped."
@@ -418,10 +426,10 @@ class Seat:
             # A long test looks the same, so nobody stops it. Fleet keeps one message for each key.
             self.alert(f"quiet-{lease.lease_id}-{snapshot.ordinal}", QUIET)
         if snapshot.failure and quiet.total_seconds() >= timing()["failed_seconds"]:
+            kind, reset = snapshot.failure
             # The waker tries again now and then. At a limit each try fails and is still the same event.
-            known = snapshot.failure != UNKNOWN
-            event = f"{snapshot.updated:%Y%m%d}-{sha256_text(snapshot.failure)[-8:]}" if known else snapshot.ordinal
-            self.alert(f"failed-{lease.lease_id}-{event}", FAILED.format(snapshot.failure))
+            event = snapshot.ordinal if kind == UNKNOWN else f"{snapshot.updated:%Y%m%d}-{sha256_text(kind)[-8:]}"
+            self.alert(f"failed-{lease.lease_id}-{event}", FAILED.format(kind + reset))
         return True
 
 
