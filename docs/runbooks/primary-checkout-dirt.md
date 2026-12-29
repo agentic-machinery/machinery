@@ -6,6 +6,23 @@ guard `guard-primary-checkout-write.py` blocks the writes it can read in a
 shell command, but not what a launched script does: a script that `cd`s into
 the primary checkout and then redirects to a relative path writes there unseen.
 
+## What the write guard does not catch (#3910)
+
+The guard refuses a command that it cannot decide only when the command can reach a
+main folder. It can when it runs in one, or when its text names one: literally, with `~`,
+through an environment variable or through `git-common-dir`. The folders between a main
+folder and its worktrees count when the command uses Git, which works on the main folder
+there. A read-only seat, and a session whose own folder is a main folder, keep every
+refusal. So a write target that
+comes only from a file or from the output of a program is no longer caught:
+`for f in $(cat list); do rm "$f"; done`, run in a dispatch worktree, passes even when
+`list` names a file of a main folder. In a driver session the audit hook below
+(`audit-primary-checkout-dirt.py`) still reports such a write afterwards, if that main
+folder is one it samples and Git does not ignore the path. It does not run in a dispatched
+Claude worker; a write from there shows only as a dirty path in the main folder's
+`git status`. The file rights of #3910 (main folders without write permission) close
+this gap for good. They are merged but not switched on yet.
+
 ## Check status without writing
 
 Run `git --no-optional-locks status --porcelain=v1 --untracked-files=all`.
