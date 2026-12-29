@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import subprocess
@@ -21,7 +22,9 @@ from lu_machinery.api import (
     delegate_router,
     pool_burn_attribution,
     runtime_router,
+    snapshot_collector,
     snapshot_store,
+    state_helpers,
     state_router,
     subscription_usage,
     subscriptions,
@@ -972,6 +975,89 @@ def test_pace_headroom_workers_withdrawn_on_stale_or_missing_pool_burn(tmp_path,
         assert by_pool["agy:gemini"]["headroom_workers"] is None
         assert by_pool["codex:a"]["headroom_pp_per_h"] is not None and by_pool["codex:a"]["headroom_pp_per_h"] < 0
         assert by_pool["codex:a"]["headroom_workers"] is None
+
+
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize("last", ["delegate:active", "routing-budget:dispatch:subs"])
+@pytest.mark.parametrize("fails", [False, True])
+def test_restart_keeps_pace_until_both_cache_attempts_end(tmp_path, monkeypatch, last, fails):
+    """A fast pace request must not replace real numbers while either source is still cold."""
+    _write_multi_account_fixture(tmp_path, monkeypatch, now=datetime.now(UTC))
+    ctx = fixture_context(tmp_path)
+    app = api_main.create_app(ctx, snapshot_mode="legacy", collector_mode="off", disable_background_loops=True)
+    pace = snapshot_store.SNAPSHOT_SPECS_BY_KEY["state:pace:v1"]
+    sources = {"delegate:active", "routing-budget:dispatch:subs"}
+    (first,) = sources - {last}
+    release = asyncio.Event()
+    finished = {key: asyncio.Event() for key in (*sources, pace.key)}
+    pending_at_render = set()
+    old = time.time() - 10
+    previous = b'{"accounts":[{"pool":"codex:a","in_flight":4,"recent_burn_pp_per_h":1.5}]}'
+
+    async def render(spec):
+        if spec == pace:
+            pending_at_render.update(k for k in sources if not finished[k].is_set())
+            return await snapshot_collector.invoke_asgi_get(app, pace.path)
+        if spec.key == last:
+            await release.wait()
+            if fails:
+                return 503, {}, b""
+        if spec.key == "delegate:active":
+            active = delegate_router.active_snapshot(ctx)
+            monkeypatch.setattr(active, "compute", lambda: {
+                "live_by_server": {"main": 1}, "tasks": [{"agent": "codex", "codex_account": "sub"}],
+            })
+            active.refresh()
+        else:
+            state_helpers.cache_set(
+                state_router._ctx_cache_key(ctx, "routing-budget", "dispatch", 0),
+                (SimpleNamespace(started_at=state_helpers._ttl_clock()),
+                 {"pool_burn": _pool_burn_fixture({"codex:a": (0.6, 2.0)})}),
+            )
+        return 200, {}, b"{}"
+
+    collector = snapshot_collector.SnapshotCollector(
+        ctx, specs=[pace, *(snapshot_store.SNAPSHOT_SPECS_BY_KEY[k] for k in (last, first))],
+        concurrency=3, job_runner=render, include_metrics=False,
+    )
+    collector.writer.write_snapshot(key=pace.key, status_code=200, content_type="application/json",
+                                    body=previous, collected_at=old, stale_after_s=pace.stale_after_s)
+    reader = snapshot_store.SnapshotStoreReader(collector.db_path)
+    collect = collector.collect_one
+
+    async def observe(spec):
+        ok = await collect(spec)
+        finished[spec.key].set()
+        return ok
+
+    monkeypatch.setattr(collector, "collect_one", observe)
+
+    async def restart():
+        stop = asyncio.Event()
+        loop = asyncio.create_task(collector.run_forever(stop_event=stop))
+        try:
+            await finished[first].wait()
+            stored = reader.read_snapshot(pace.key)
+            assert stored and (stored.collected_at, stored.body) == (old, previous)
+            release.set()
+            await finished[pace.key].wait()
+            assert not pending_at_render
+            stored = reader.read_snapshot(pace.key)
+            assert stored and stored.collected_at > old and not stored.unavailable
+            row = next(a for a in json.loads(stored.body)["accounts"] if a["pool"] == "codex:a")
+            assert row["in_flight"] == (None if fails and last == "delegate:active" else 1)
+            missing_burn = fails and last == "routing-budget:dispatch:subs"
+            assert row["recent_burn_pp_per_h"] == (None if missing_burn else 0.6)
+            assert row["recent_avg_workers"] == (None if missing_burn else 2.0)
+        finally:
+            stop.set()
+            await loop
+
+    try:
+        asyncio.run(asyncio.wait_for(restart(), timeout=10))
+    finally:
+        reader.close()
+        collector.close()
 
 
 def test_pace_and_brief_wire_cached_in_flight_without_waking_active_snapshot(tmp_path, monkeypatch):
