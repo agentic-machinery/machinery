@@ -1121,7 +1121,7 @@ def _infrastructure_failure_proofs(repository, number, head_sha, failing_rows, g
     )
 
 
-def check_review_required_checks(repository: str, number: int, head_sha: str) -> None:
+def check_review_required_checks(repository: str, number: int, head_sha: str, *, private: bool = False) -> list[dict]:
     """Refuse a PR review dispatch when the target head already has a failed required check (#1943).
 
     Pending checks and a head whose checks have not yet reported are allowed so review can
@@ -1129,6 +1129,7 @@ def check_review_required_checks(repository: str, number: int, head_sha: str) ->
     An incoherent success can admit review only when the rest of the rollup passes (#2251).
     A failed check admits review only when the rerun gate's recorded evidence proves it CI
     infrastructure at this exact head (#2408); the rerun itself still needs the exact-head APPROVE.
+    Return the original head-bound rows, including review statuses excluded from the gate.
     """
     from lu_machinery.fleet_comms.review_publication import DEFAULT_STATUS_CONTEXT
     from lu_machinery.opsec.prepublish import PublishBlocked
@@ -1143,12 +1144,15 @@ def check_review_required_checks(repository: str, number: int, head_sha: str) ->
     except (RecordError, OSError, subprocess.SubprocessError) as exc:
         raise RefusalError(
             RefusalReason.REVIEW_CI_UNAVAILABLE,
-            f"REVIEW_REQUIRED_CHECK_UNVERIFIABLE: could not read checks for {repository}#{number}: {exc}"
+            f"REVIEW_REQUIRED_CHECK_UNVERIFIABLE: could not read checks for {repository}#{number}"
+            + ("" if private else f": {exc}")
         ) from None
 
+    snapshot: list[dict] = []
     if isinstance(bound, dict) and isinstance(bound.get("statusCheckRollup"), list):
+        snapshot = bound["statusCheckRollup"]
         rows = [
-            row for row in bound["statusCheckRollup"]
+            row for row in snapshot
             if not (
                 isinstance(row, dict)
                 and row.get("__typename") != "CheckRun"
@@ -1178,14 +1182,14 @@ def check_review_required_checks(repository: str, number: int, head_sha: str) ->
         )
     failing, pending, _count = judged
     if failing:
-        names = ", ".join(sorted(set(failing)))
+        names = "private checks" if private else ", ".join(sorted(set(failing)))
         try:
             proofs = _infrastructure_failure_proofs(repository, number, head_sha, failing_rows, get_json)
         except PublishBlocked as exc:
             raise RefusalError(
                 RefusalReason.REVIEW_CI_FAILED,
                 f"REVIEW_REQUIRED_CHECK_FAILED: {repository}#{number} head {head_sha[:12]} "
-                f"has failed required checks: {names}; not proven CI infrastructure ({exc}); "
+                f"has failed required checks: {names}; not proven CI infrastructure ({'unverified' if private else exc}); "
                 "fix the failure and push a new head before review"
             ) from None
         runs = ", ".join(str(proof["run_id"]) for proof in proofs)
@@ -1195,7 +1199,7 @@ def check_review_required_checks(repository: str, number: int, head_sha: str) ->
             file=sys.stderr,
         )
     if incoherent:
-        names = ", ".join(repr(name) for name in sorted(incoherent))
+        names = "private checks" if private else ", ".join(repr(name) for name in sorted(incoherent))
         detail = (
             f"{repository}#{number} head {head_sha[:12]} has incoherent check rows "
             f"(IN_PROGRESS with SUCCESS and completedAt): {names}"
@@ -1203,6 +1207,7 @@ def check_review_required_checks(repository: str, number: int, head_sha: str) ->
         if pending:
             raise RefusalError(RefusalReason.REVIEW_CI_INCOHERENT, f"REVIEW_REQUIRED_CHECK_UNVERIFIABLE: {detail}; other checks still running")
         print(f"dispatcher: REVIEW_CHECK_INCOHERENT: {detail}; admitting review only", file=sys.stderr)
+    return snapshot
 
 
 _SPENT_BUDGET_ADVICE = ("continue the work in a fresh PR that supersedes this one, on the CTO's order, or ask the CTO "
