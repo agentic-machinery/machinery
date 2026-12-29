@@ -1195,3 +1195,81 @@ def test_recorded_task_scratch_reclaims_fixture_git_and_hardlinks_while_preservi
         assert outside_link.read_bytes() == b"x" * 8192
     finally:
         shutil.rmtree(outside_dir, ignore_errors=True)
+
+
+def test_alternates_walk_skips_file_stats_but_reads_nested_borrowers(tmp_path, monkeypatch):
+    objects = tmp_path / "nested" / ".git" / "objects"
+    (objects / "info").mkdir(parents=True)
+    target = tmp_path / "donor"
+    alt = objects / "info" / "alternates"
+    alt.write_text(f"{target}\n")
+    payload = tmp_path / "nested" / "payload"
+    payload.touch()
+    original = os.DirEntry.stat
+    stats = []
+
+    def observe(entry, **kwargs):
+        stats.append(entry.name)
+        return original(entry, **kwargs)
+
+    monkeypatch.setattr(os.DirEntry, "stat", observe)
+    assert sweep.borrowed_object_targets(tmp_path) == ([(alt, target)], True)
+    assert payload.name not in stats
+    alt.unlink()
+    alt.symlink_to(payload)
+    assert sweep.borrowed_object_targets(tmp_path) == ([], False)
+
+
+def test_process_snapshot_collapses_repeated_mappings_per_holder(tmp_path):
+    held = tmp_path / "mapped"
+    for pid in (11, 12):
+        proc = tmp_path / str(pid)
+        (proc / "fd").mkdir(parents=True)
+        (proc / "stat").write_text(f"{pid} (fixture) S 0")
+        (proc / "cwd").symlink_to(tmp_path)
+        (proc / "fd" / "3").symlink_to(held)
+        (proc / "maps").write_text(f"7f00-7f01 r--s 00000000 08:01 42 {held}\n" * 10)
+    refs, complete = sweep.process_snapshot(tmp_path)
+    assert complete
+    assert sorted(pid for pid, path in refs if path == held) == [11, 12]
+
+
+def test_purge_preview_shares_one_alternates_walk_but_apply_refreshes(inventory, monkeypatch):
+    inventory.make()
+    assert inventory.run(apply=True)["quarantined_entries"] == 1
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 8 * 86400))
+    scans = []
+    original = sweep.borrowed_object_targets
+
+    def observe(root, extra_roots):
+        scans.append(root)
+        return original(root, extra_roots)
+
+    monkeypatch.setattr(sweep, "borrowed_object_targets", observe)
+    assert inventory.run()["purgeable_entries"] == 1
+    assert scans == [inventory.root]
+    scans.clear()
+    assert inventory.run(apply=True)["purged_entries"] == 1
+    assert scans == [inventory.root, inventory.root]
+
+
+def test_scheduled_sweep_keeps_all_four_results_after_failure(monkeypatch, capsys):
+    calls = []
+
+    def run(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise OSError("private name")
+        return {"process_probe_complete": True, "task_inventory_complete": True, "errors": 0}
+
+    monkeypatch.setattr(sweep, "sweep", run)
+    monkeypatch.setattr(sweep, "summarize", lambda report: report)
+    assert sweep.main(["scheduled", "--apply"]) == 1
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [row["part"] for row in rows] == ["temp", "worker-scratch", "worker-scratch-preview", "batch-scratch"]
+    assert [row["process_probe_complete"] and row["task_inventory_complete"] for row in rows] == [False, True, True, True]
+    assert [call["apply"] for call in calls] == [True, True, False, True]
+    assert calls[0]["agy"] and calls[0]["scratch"] == sweep.ScratchPolicy()
+    assert calls[1]["settled_task_only"] and calls[1]["temp_root"] == calls[2]["temp_root"] == Path("/var/tmp")
+    assert calls[2]["scratch"] == sweep.ScratchPolicy(7 * 86400, 7 * 86400)
+    assert calls[3]["batch_state"]

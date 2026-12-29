@@ -312,7 +312,7 @@ def _review_checkout_pr_number(branch: str) -> int | None:
     return parse_ascii_positive_int(match.group(1))
 
 
-def _gone_local_branches(repo_root: Path) -> list[tuple[str, str]]:
+def _gone_local_branches(repo_root: Path) -> list[tuple[str, str, str]]:
     proc = _run_git(
         repo_root,
         "for-each-ref",
@@ -321,7 +321,11 @@ def _gone_local_branches(repo_root: Path) -> list[tuple[str, str]]:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"cannot list local branches: {_failure(proc)}")
-    gone: list[tuple[str, str]] = []
+    tracking = _run_git(repo_root, "for-each-ref", "refs/remotes/origin", "--format=%(refname)")
+    if tracking.returncode or tracking.stderr:
+        raise RuntimeError(f"cannot list upstream refs: {_failure(tracking)}")
+    present = set(tracking.stdout.splitlines())
+    gone: list[tuple[str, str, str]] = []
     for line in (proc.stdout or "").splitlines():
         parts = line.split("\t")
         if len(parts) != 3:
@@ -329,11 +333,8 @@ def _gone_local_branches(repo_root: Path) -> list[tuple[str, str]]:
         branch, head_sha, upstream = parts
         if _is_protected_local_branch(branch) or not upstream.startswith("refs/remotes/origin/"):
             continue
-        exists = _run_git(repo_root, "show-ref", "--verify", "--quiet", upstream)
-        if exists.returncode == 1:
-            gone.append((branch, head_sha))
-        elif exists.returncode != 0:
-            raise RuntimeError(f"cannot verify upstream for {branch}: {_failure(exists)}")
+        if upstream not in present:
+            gone.append((branch, head_sha, upstream))
     return gone
 
 
@@ -508,7 +509,7 @@ def _stale_ref_delete_reason(
     head_sha: str,
     kind: str,
     fetch_ok: bool = True,
-    closed_gate: Callable[[int], tuple[str | None, str]],
+    closed_gate: Callable[[int], tuple[str | None, str] | None],
 ) -> tuple[str | None, str | None]:
     """Return ``(delete_reason, skip_reason)`` for a candidate stale ref.
 
@@ -547,8 +548,9 @@ def _stale_ref_delete_reason(
     closed_not_durable = False
     closed_kept: str | None = None
     if exact_closed is not None and exact_closed.number is not None:
-        if _closed_pr_head_is_durable(repo_root, exact_closed.number, head_sha):
-            settled, kept = closed_gate(exact_closed.number)
+        gate = closed_gate(exact_closed.number)
+        if gate is not None:
+            settled, kept = gate
             if settled is not None:
                 return f"{kind}; exact head of CLOSED PR #{exact_closed.number}, {settled}", None
             closed_kept = f"{kind} but exact head of CLOSED PR #{exact_closed.number} kept: {kept}"
@@ -649,10 +651,11 @@ def _head_sha_reason(
         return f"{kind}; head SHA of MERGED PR #{merged.number}", None, None
     kept: list[str] = []
     for closed in (pull for pull in pulls if pull.state == "CLOSED"):
-        if not _closed_pr_head_is_durable(repo_root, closed.number, head_sha):
+        gate = github.closed_gate(repo_root, index, closed.number, head_sha)
+        if gate is None:
             kept.append(f"head SHA of CLOSED PR #{closed.number} is not durably on refs/pull/{closed.number}/head")
             continue
-        settled, why = _closed_disposition(index, closed.number)
+        settled, why = gate
         if settled is not None:
             return f"{kind}; head SHA of CLOSED PR #{closed.number}, {settled}", None, closed.number
         kept.append(f"head SHA of CLOSED PR #{closed.number} kept: {why}")
@@ -678,7 +681,7 @@ def _ref_delete_reason(
     index, _error = github.pull_index(repo_root)
     reason, skip_reason = _stale_ref_delete_reason(
         repo_root, branch=branch, prs=prs, head_sha=head_sha, kind=kind, fetch_ok=fetch_ok,
-        closed_gate=lambda number: _closed_disposition(index, number),
+        closed_gate=lambda number: github.closed_gate(repo_root, index, number, head_sha),
     )
     if reason is not None or any(pr.state == "OPEN" for pr in prs):
         return reason, skip_reason, None
@@ -1134,11 +1137,48 @@ class GitHubReads:
 
     def __init__(self) -> None:
         self.kept_branches: dict[Path, set[str]] = {}
+        self.host_sweeps_done: set[bool] = set()
         self.refusal: str | None = None
         self._seen = github_client._LAST_REFUSAL.get()
+        self._keys: dict[Path, str] = {}
+        self._kept_heads: dict[Path, dict[str, str] | None] = {}
         self._indexes: dict[str, tuple[PullIndex | None, str | None]] = {}
         self._protected: dict[str, tuple[frozenset[str] | None, str | None]] = {}
         self._running: dict[str, tuple[frozenset[str] | None, str | None]] = {}
+
+    def _key(self, repo: Path) -> str:
+        if repo not in self._keys:
+            self._keys[repo] = _repository_key(repo)
+        return self._keys[repo]
+
+    def check_origin(self, repo: Path) -> None:
+        """A screening key must never transfer evidence to a different origin."""
+        if repo in self._keys and self._keys[repo] != _repository_key(repo):
+            raise RuntimeError("origin changed during cleanup")
+
+    def closed_gate(
+        self, repo: Path, index: PullIndex | None, number: int, sha: str,
+    ) -> tuple[str | None, str] | None:
+        """Batch only the diagnostic reads for heads the issue gate already keeps."""
+        disposition = _closed_disposition(index, number)
+        if disposition[0] is None:
+            if repo not in self._kept_heads:
+                self._kept_heads[repo] = None
+                try:
+                    result = _run_git(repo, "ls-remote", "origin", "refs/pull/*/head")
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                else:
+                    if result.returncode == 0:
+                        self._kept_heads[repo] = {
+                            fields[1]: fields[0] for line in result.stdout.splitlines()
+                            if len(fields := line.split()) == 2
+                        }
+            heads = self._kept_heads[repo]
+            if heads is not None:
+                return disposition if heads.get(f"refs/pull/{number}/head") == sha else None
+        # A failed batch proves nothing. Always read any possible deletion proof individually.
+        return disposition if _closed_pr_head_is_durable(repo, number, sha) else None
 
     def degraded(self, error: str | None = None) -> bool:
         """Whether the run is degraded, entering it on a refusal recorded since the start or named in ``error``."""
@@ -1165,7 +1205,7 @@ class GitHubReads:
         A failed read is kept for the run too: it authorizes nothing, and repeating a whole walk
         for every branch would spend the read budget the bulk read exists to save.
         """
-        key = _repository_key(repo_root)
+        key = self._key(repo_root)
         if key not in self._indexes:
             index, error = self._read(lambda: _read_pull_index(repo_root))
             if error == GITHUB_DEFERRED:
@@ -1217,7 +1257,7 @@ class GitHubReads:
 
     def protected_branches(self, repo_root: Path) -> tuple[frozenset[str] | None, str | None]:
         """Protected branch names for the head-SHA rule, read once per repository per run."""
-        key = _repository_key(repo_root)
+        key = self._key(repo_root)
         if key not in self._protected:
             names, error = self._read(lambda: _query_protected_branches(repo_root))
             if error == GITHUB_DEFERRED:
@@ -1227,7 +1267,7 @@ class GitHubReads:
 
     def running_task_branches(self, repo_root: Path) -> tuple[frozenset[str] | None, str | None]:
         """Branches unreleased dispatch tasks name, read once per repository per run (no GitHub read)."""
-        key = _repository_key(repo_root)
+        key = self._key(repo_root)
         if key not in self._running:
             self._running[key] = _running_task_branches(repo_root)
         return self._running[key]
@@ -1466,6 +1506,7 @@ def cleanup_stale_origin_branches(
                     }
                 )
                 continue
+        github.check_origin(repo_root)
         error = _delete_origin_branch(
             repo_root,
             branch=branch,
@@ -1558,7 +1599,7 @@ def cleanup_gone_local_branches(
     github = github or GitHubReads()
     checked_out = _checked_out_branches(repo_root) | github.kept_branches.get(repo_root, set())
     results: list[dict[str, Any]] = []
-    for branch, head_sha in _gone_local_branches(repo_root):
+    for branch, head_sha, upstream in _gone_local_branches(repo_root):
         if branch in checked_out:
             results.append(
                 {
@@ -1616,6 +1657,15 @@ def cleanup_gone_local_branches(
             )
             continue
 
+        # A missing ref in the discovery list is never proof for a deletion.
+        exists = _run_git(repo_root, "show-ref", "--verify", "--quiet", upstream)
+        if exists.returncode == 0:
+            results.append({"action": "skipped", "branch": branch, "head_sha": head_sha,
+                            "reason": "upstream returned during cleanup"})
+            continue
+        if exists.returncode != 1:
+            raise RuntimeError(f"cannot verify upstream for {branch}: {_failure(exists)}")
+        github.check_origin(repo_root)
         error = _delete_local_branch(
             repo_root,
             branch=branch,
@@ -1796,6 +1846,7 @@ def cleanup_untracked_local_branches(
                 }
             )
             continue
+        github.check_origin(repo_root)
         error = _delete_local_branch(
             repo_root,
             branch=branch,
@@ -1995,6 +2046,8 @@ def archive_expired_branches(repo_root: Path, *, apply: bool, github: GitHubRead
     whose tip is any pull request's head counts as having that pull request, so it is never
     archived as a no-PR branch. Issue-timeline evidence reads stop once the run is degraded.
     """
+    if apply:
+        github.check_origin(repo_root)
     index, error = github.pull_index(repo_root)
     try:
         tips = _ref_tips(repo_root) if index is not None else {}
@@ -2193,6 +2246,11 @@ def _repo_result_unlocked(repo_root: Path, *, apply: bool, github: GitHubReads |
         )
         result["orphans"] = find_orphaned_worktree_directories(repo_root)
         result["maintenance"] = {"action": "scheduled_separately", "ok": True, "detail": None}
+        # These three scans have host roots, independent of the checkout. Record
+        # one successful pass per run and mode. On error the next repo retries.
+        if apply in github.host_sweeps_done:
+            return result
+        prior_errors = len(result["errors"])
         if apply:
             try:
                 sweep_res = sweep_review_temp_orphans()
@@ -2242,6 +2300,8 @@ def _repo_result_unlocked(repo_root: Path, *, apply: bool, github: GitHubReads |
                 result["errors"].append(f"task scratch recovery encountered {totals['errors']} error(s)")
         except Exception as exc:
             result["errors"].append(f"task scratch recovery failed: {exc}")
+        if len(result["errors"]) == prior_errors:
+            github.host_sweeps_done.add(apply)
     except github_client.GitHubRateLimited:
         raise
     except RuntimeError as exc:

@@ -139,6 +139,7 @@ IssueLookup = Callable[[Path, int], tuple[IssueClosure | None, str | None]]
 class _EvidenceCache:
     """Patch-ids and the one issue read, reused when ``--apply`` rechecks a branch."""
 
+    comparisons: dict[tuple[str, str], tuple[str, bool]] = field(default_factory=dict)
     patch_ids: dict[str, str | None] = field(default_factory=dict)
     issues: dict[int, tuple[IssueClosure | None, str | None]] = field(default_factory=dict)
     pr_commits: dict[int, list[str]] | None = None
@@ -355,7 +356,10 @@ def _valid(name: str, repo: Path) -> bool:
         return False
 
 
-def _task_records(repo: Path, *, salvage: set[str] | None = None) -> list[tuple[Path, dict[str, object]]]:
+_TaskRecords = list[tuple[Path, dict[str, object]]]
+
+
+def _task_records(repo: Path, *, salvage: set[str] | None = None) -> _TaskRecords:
     def refuse(_path: Path, error: OSError) -> None:
         raise error
 
@@ -419,9 +423,9 @@ def _task_finished_at(state: dict[str, object], path: Path) -> datetime | None:
         return None
 
 
-def _active_tasks(repo: Path) -> set[str]:
+def _active_tasks(source: Path | _TaskRecords) -> set[str]:
     active: set[str] = set()
-    for _path, state in _task_records(repo):
+    for _path, state in _task_records(source) if isinstance(source, Path) else source:
         status = state.get("status")
         if isinstance(status, str) and status in RELEASED_TASK_STATUSES:
             continue
@@ -429,7 +433,7 @@ def _active_tasks(repo: Path) -> set[str]:
     return active
 
 
-def _recent_released_tasks(repo: Path, *, now: datetime | None = None) -> set[str]:
+def _recent_released_tasks(source: Path | _TaskRecords, *, now: datetime | None = None) -> set[str]:
     """Branches named by a released task that finished inside the recent window.
 
     An unreadable finish time protects the branch. This set blocks archival only.
@@ -437,7 +441,7 @@ def _recent_released_tasks(repo: Path, *, now: datetime | None = None) -> set[st
     moment = now or datetime.now(UTC)
     window = timedelta(days=RECENT_RELEASED_TASK_DAYS)
     recent: set[str] = set()
-    for path, state in _task_records(repo):
+    for path, state in _task_records(source) if isinstance(source, Path) else source:
         status = state.get("status")
         if not isinstance(status, str) or status not in RELEASED_TASK_STATUSES:
             continue
@@ -543,12 +547,14 @@ def _load_patch_ids(repo: Path, cache: dict[str, str | None], shas: list[str]) -
             cache[sha] = found.get(sha)
 
 
-def _patch_equivalent(repo: Path, cache: _EvidenceCache, base: str, tip: str) -> bool:
+def _patch_equivalent(
+    repo: Path, cache: _EvidenceCache, base: str, tip: str, main: str = "refs/remotes/origin/main",
+) -> bool:
     """True when every commit since ``base`` has a stable patch-id on ``origin/main`` since ``base``."""
     unique = _rev_list(repo, f"{base}..{tip}")
     if not unique:
         return False
-    on_main = _rev_list(repo, f"{base}..refs/remotes/origin/main")
+    on_main = _rev_list(repo, f"{base}..{main}")
     _load_patch_ids(repo, cache.patch_ids, unique + on_main)
     main_ids = {cache.patch_ids[sha] for sha in on_main if cache.patch_ids.get(sha)}
     return all(cache.patch_ids.get(sha) in main_ids for sha in unique)
@@ -845,6 +851,7 @@ def _try_evidence(
     *,
     issue_lookup: IssueLookup,
     cache: _EvidenceCache,
+    screen_main: str | None = None,
 ) -> Decision | None:
     """Accept unique commits only by patch-id, or by a closed issue's merged pull request.
 
@@ -867,10 +874,20 @@ def _try_evidence(
         )
 
     try:
-        base = _checked(repo, "merge-base", "refs/remotes/origin/main", tip).strip()
-        if not SHA_RE.fullmatch(base):
-            return decided("report-only", "evidence check failed: merge-base is not a SHA")
-        equivalent = _patch_equivalent(repo, cache, base, tip)
+        # During discovery two names at one tip have the same history. A merge base
+        # equal to the tip also answers the ancestry question. Apply passes no snapshot.
+        main = screen_main or "refs/remotes/origin/main"
+        comparison = cache.comparisons.get((main, tip)) if screen_main else None
+        if comparison is None:
+            base = _checked(repo, "merge-base", main, tip).strip()
+            if not SHA_RE.fullmatch(base):
+                return decided("report-only", "evidence check failed: merge-base is not a SHA")
+            comparison = base, base != tip and _patch_equivalent(repo, cache, base, tip, main)
+            if screen_main:
+                cache.comparisons[main, tip] = comparison
+        base, equivalent = comparison
+        if screen_main and base == tip:
+            return decided("delete-ancestor", "branch tip is an ancestor of origin/main", evidence_kind="ancestor")
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         return decided("report-only", f"evidence check failed: {exc}")
     if equivalent:
@@ -1071,6 +1088,7 @@ def _classify(
     evidence_cache: _EvidenceCache | None = None,
     archive_after_days: int | None = None,
     recent_tasks: set[str] | None = None,
+    screen_main: str | None = None,
 ) -> Decision:
     name = branch.name
 
@@ -1129,19 +1147,20 @@ def _classify(
         )
     if any(pr.state == "CLOSED" for pr in prs):
         return decision("report-only", "closed PR head does not match branch tip")
-    main = _git(repo, "rev-parse", "--verify", "refs/remotes/origin/main")
-    if main.returncode:
-        return decision("report-only", "origin/main is unavailable")
-    ancestor = _git(repo, "merge-base", "--is-ancestor", tip, main.stdout.strip())
-    if ancestor.returncode == 0:
-        return decision(
-            "delete-ancestor",
-            "branch tip is an ancestor of origin/main",
-            evidence_kind="ancestor",
-            evidence_detail="branch tip is an ancestor of origin/main",
-        )
-    if ancestor.returncode != 1:
-        return decision("report-only", "ancestry check failed")
+    if screen_main is None:
+        main = _git(repo, "rev-parse", "--verify", "refs/remotes/origin/main")
+        if main.returncode:
+            return decision("report-only", "origin/main is unavailable")
+        ancestor = _git(repo, "merge-base", "--is-ancestor", tip, main.stdout.strip())
+        if ancestor.returncode == 0:
+            return decision(
+                "delete-ancestor",
+                "branch tip is an ancestor of origin/main",
+                evidence_kind="ancestor",
+                evidence_detail="branch tip is an ancestor of origin/main",
+            )
+        if ancestor.returncode != 1:
+            return decision("report-only", "ancestry check failed")
     recent = _recent_released_tasks(repo) if recent_tasks is None else recent_tasks
     evidence = _try_evidence(
         repo,
@@ -1149,6 +1168,7 @@ def _classify(
         tip,
         issue_lookup=issue_lookup or _query_issue_closure,
         cache=evidence_cache if evidence_cache is not None else _EvidenceCache(),
+        screen_main=screen_main,
     )
     if evidence is not None:
         return _consider_archive(
@@ -1359,7 +1379,6 @@ def sweep(
         raise RuntimeError("--archive-after-days must be zero or greater")
     try:
         branches = _refs(repo)
-        recent = _recent_released_tasks(repo)
         try:
             protected = PROTECTED | protected_lookup(repo)
             protection_error = None
@@ -1369,8 +1388,13 @@ def sweep(
         worktrees = _occupied_worktrees(repo)
         worktree_branches = {item.branch for item in worktrees if item.branch}
         detached_heads = {item.head for item in worktrees if item.detached and item.head}
-        active = _active_tasks(repo)
-        archive_snapshot = _archive_local_snapshot(repo, branches=branches, worktrees=worktrees)
+        # One consistent discovery read. Every apply-time check below still opens the store anew.
+        records = _task_records(repo)
+        active = _active_tasks(records)
+        recent = _recent_released_tasks(records)
+        archive_snapshot = _archive_local_snapshot(repo, branches=branches, worktrees=worktrees, records=records)
+        del records
+        screen_main = next((b.remote_sha for b in branches if b.name == "main"), None) if archive_only else None
         for branch in branches:
             if protection_error and _candidate(branch.name) and branch.name not in PROTECTED:
                 decisions.append(
@@ -1396,6 +1420,7 @@ def sweep(
                 evidence_cache=evidence_cache,
                 archive_after_days=days,
                 recent_tasks=recent,
+                screen_main=screen_main,
             )
             if apply and not archive_only and verdict.classification.startswith("delete-"):
                 # Recheck all volatile guards before each destructive call. In particular,
@@ -1887,16 +1912,20 @@ def _archive_local_snapshot(
     *,
     branches: list[Branch] | None = None,
     worktrees: list[reaper.WorktreeInfo] | None = None,
+    records: _TaskRecords | None = None,
 ) -> dict[str, tuple[Branch, tuple[reaper.WorktreeInfo, ...], tuple[str, ...]]]:
     """Freeze ref, worktree registration and complete task-record state per branch."""
     refs = _refs(repo) if branches is None else branches
     trees = _occupied_worktrees(repo) if worktrees is None else worktrees
-    records = _task_records(repo)
+    names = {branch.name for branch in refs}
     tasks: dict[str, list[str]] = {}
-    for path, state in records:
+    for path, state in _task_records(repo) if records is None else records:
+        matched = _task_branch_names(state) & names
+        if not matched:
+            continue
         finished = _task_finished_at(state, path)
         signature = json.dumps([path.name, state, finished.isoformat() if finished else None], sort_keys=True)
-        for name in _task_branch_names(state):
+        for name in matched:
             tasks.setdefault(name, []).append(signature)
     return {
         branch.name: (

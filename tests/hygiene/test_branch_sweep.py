@@ -687,3 +687,80 @@ def test_closed_pr_lease_and_bundle_verification_prevent_loss(repo, closed_branc
     result = archive.by_name(archive.run(repo, states=states, apply=True))[name]
     assert hits == [archive.remote_sha(repo, name)] and not result.remote_deleted
     assert bool(archive.receipt_rows(repo)) == race
+
+
+def test_archive_screen_reads_each_task_once_and_refreshes_next_run(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "local"
+    repo.mkdir()
+    monkeypatch.setenv("LU_STATE_ROOT", str(repo))
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "config", "user.email", "test@example.invalid")
+    git(repo, "commit", "--allow-empty", "-m", "base")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    name = "codex/worker"
+    branch(repo, name, remote=False)
+    tasks = repo / "batch_state" / "tasks"
+    tasks.mkdir(parents=True)
+    record = tasks / "worker.json"
+    record.write_text(json.dumps({"worktree_branch": name, "status": "running"}))
+    reads = []
+    read = sweep.read_task_record_bytes
+
+    def observe(path, **kwargs):
+        reads.append(path)
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(sweep, "read_task_record_bytes", observe)
+
+    def classify():
+        decisions = sweep.sweep(repo, archive_only=True, pr_lookup=lookup(), protected_lookup=lambda _: set())
+        return next(item.classification for item in decisions if item.branch == name)
+
+    assert classify() == "skipped-live-task"
+    assert reads == [record]
+    record.write_text(json.dumps({"worktree_branch": name, "status": "done"}))
+    assert classify() == "delete-ancestor"
+    assert reads == [record, record]
+    record.write_text("{")
+    with pytest.raises(sweep.SweepError, match="cannot inspect task state"):
+        classify()
+
+
+def test_archive_scan_compares_shared_tips_once_and_rechecks_before_bundling(tmp_path, monkeypatch):
+    repo = tmp_path / "local"
+    repo.mkdir()
+    monkeypatch.setenv("LU_STATE_ROOT", str(repo))
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "config", "user.email", "test@example.invalid")
+    git(repo, "commit", "--allow-empty", "-m", "base")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(repo, "branch", "codex/ancestor")
+    tip = branch(repo, "codex/one", unique=True, remote=False)
+    git(repo, "branch", "codex/two", tip)
+    probes = []
+    original = sweep._git
+
+    def observe(root, *args, **kwargs):
+        if args[0] == "merge-base":
+            probes.append(args)
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(sweep, "_git", observe)
+    options = dict(archive_only=True, archive_after_days=0, protected_lookup=lambda _: set(), pr_lookup=lookup())
+    rows = sweep.sweep(repo, **options)
+    assert {row.branch: row.classification for row in rows if row.branch.startswith("codex/")} == {
+        "codex/ancestor": "delete-ancestor", "codex/one": "archive-expired", "codex/two": "archive-expired",
+    }
+    assert len(probes) == 2
+
+    apply_archive = sweep._apply_archive
+
+    def move_main(root, *args, **kwargs):
+        git(root, "update-ref", "refs/remotes/origin/main", tip)
+        return apply_archive(root, *args, **kwargs)
+
+    monkeypatch.setattr(sweep, "_apply_archive", move_main)
+    sweep.sweep(repo, apply=True, **options)
+    assert all(git(repo, "rev-parse", name) == tip for name in ("codex/one", "codex/two"))

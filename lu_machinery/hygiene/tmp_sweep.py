@@ -96,6 +96,7 @@ from lu_machinery.hygiene.tmp_sweep_ledger import (
     Entry,
     Ledger,
     LedgerError,
+    LedgerPrefix,
     _read_digest,
     build_manifest,
     default_state_dir,
@@ -859,7 +860,8 @@ def process_snapshot(proc_root: Path = Path("/proc")) -> tuple[list[tuple[int, P
         except OSError:
             if not _process_vanished(entry):
                 complete = False
-        for target in targets:
+        # Multiple mappings and descriptors for the same path are one holder.
+        for target in dict.fromkeys(targets):
             if target.startswith("/"):
                 references.append((int(entry.name), Path(target.removesuffix(" (deleted)"))))
     return references, complete
@@ -1032,15 +1034,20 @@ def borrowed_object_targets(root: Path, extra_roots: tuple[Path, ...] = ()) -> t
     complete, owner = True, os.geteuid()
     for scan_root in (root, *extra_roots):
         try:
-            dev, pending = scan_root.lstat().st_dev, [scan_root]
+            dev, pending = scan_root.lstat().st_dev, [os.fspath(scan_root)]
             while pending:
                 try:
                     with os.scandir(pending.pop()) as entries:
                         for e in entries:
                             try:
-                                if stat.S_ISDIR((st := e.stat(follow_symlinks=False)).st_mode) and st.st_dev == dev and st.st_uid == owner:
+                                # Use the directory entry type to skip ordinary files. Only
+                                # directories can lead to an objects/info/alternates file.
+                                if not e.is_dir(follow_symlinks=False):
+                                    continue
+                                st = e.stat(follow_symlinks=False)
+                                if stat.S_ISDIR(st.st_mode) and st.st_dev == dev and st.st_uid == owner:
                                     if e.name != "objects":
-                                        pending.append(Path(e.path))
+                                        pending.append(e.path)
                                     elif os.path.lexists(alt := Path(e.path) / "info" / "alternates"):
                                         if not stat.S_ISREG(alt.lstat().st_mode):
                                             raise OSError("non-regular alternates")
@@ -1289,7 +1296,8 @@ def tree_facts(
         owner = os.geteuid()
         device = path.lstat().st_dev
         seen = set()
-        pending = [str(path)]  # names, not Path objects: a scratch tree can hold 100,000 files
+        root = str(path)
+        pending = [root]  # names, not Path objects: a scratch tree can hold 100,000 files
         while pending:
             node = pending.pop()
             info = os.lstat(node)
@@ -1299,7 +1307,7 @@ def tree_facts(
             if identity not in seen:
                 allocated += info.st_blocks * 512
                 seen.add(identity)
-            if not allow_scratch_artifacts and node == str(path) and stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            if not allow_scratch_artifacts and node == root and stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
                 reason = reason or "hardlinked_content"
             if not run_contents and not (
                 stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
@@ -2397,7 +2405,7 @@ def purge_problem(entry: Entry, task_root: Path, *, alternates: tuple[list[tuple
                 return "purge_session_busy"
         except OSError:
             return "purge_session_unknown"
-    if any(ref == location or location in ref.parents for _, ref in references):
+    if any(ref.is_relative_to(location) for _, ref in references):
         return "purge_live_process"
     if not complete:
         return "purge_liveness_unknown"
@@ -2593,6 +2601,7 @@ def sweep(
     settled_task_only: bool = False,
     recovery_dir: Path | None = None,
     agy: bool = False,
+    _prefix: LedgerPrefix | None = None,
 ) -> dict[str, Any]:
     """Inventory top-level unmanaged entries; on ``apply``, purge expired quarantine, then quarantine proven ones.
 
@@ -2636,7 +2645,8 @@ def sweep(
     resolved_recovery = None if batch_state else (recovery_dir or state_paths.batch_state_path(RECOVERY_DIR_NAME, root=repo_root)).expanduser().resolve()
     if resolved_recovery is not None and (resolved_recovery == root or root in resolved_recovery.parents):
         raise ValueError("recovery directory must not lie under the temp root")
-    ledger = Ledger(validate_state_dir(state_dir or default_state_dir(), forbidden=(root, repo_root)))
+    ledger = Ledger(validate_state_dir(state_dir or default_state_dir(), forbidden=(root, repo_root)),
+                    prefix=_prefix or LedgerPrefix())
     tasks = task_root if task_root is not None else tasks_dir()
     run_id = new_run_id(time.time())
     with ledger.exclusive(wait=True) if apply else contextlib.nullcontext():
@@ -2745,7 +2755,7 @@ def _sweep_locked(
         inventory = load_tasks(tasks)
         references, complete, probe = liveness_snapshot(root)
         managed = protected_roots()
-        if not batch_state and purged:
+        if apply and not batch_state and purged:
             alternates = borrowed_object_targets(root, extra_alt)
         candidates: list[tuple[int, Path, dict[str, Any]]] = []
         for path in sorted(agy_scratch_paths(root) if agy else root.iterdir()):
@@ -3181,7 +3191,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Attribute unmanaged top-level temp entries; quarantine proven ones recoverably and purge expired ones.\n"
-            "Use for legacy task residue and, with --unattributed-scratch, quiet hand-made scratch and AGY session scratch (default temp root only); "
+            "Use scheduled --help for the combined hourly passes. Use for legacy task residue and, with --unattributed-scratch, quiet hand-made scratch and AGY session scratch (default temp root only); "
             "also deletes pytest run folders idle for over two hours that no live process holds, "
             "preserving held and unknown ones. Other managed scratch and harness state are excluded. Subcommands ledger, quarantine and restore "
             "inspect and undo removals (see `tmp_sweep ledger --help`)."
@@ -3281,8 +3291,51 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _scheduled_summary(part: str, **options: Any) -> dict[str, Any]:
+    """Expose the exception class to the unit without private paths or entry names."""
+    try:
+        if part == "batch-scratch":
+            options["temp_root"] = state_paths.batch_state_dir(state_root())
+        return summarize(sweep(**options))
+    except Exception as exc:
+        raise RuntimeError(type(exc).__name__) from exc
+
+
+def _scheduled(argv: list[str]) -> int:
+    """Run the unit's four temp passes, sharing only verified ledger lines and the watched task store."""
+    parser = argparse.ArgumentParser(
+        description="Use for the hourly temp passes. Prints a JSON summary for each pass, even after an error.",
+        epilog=(f"Example: python -m {_mod('hygiene', 'tmp_sweep')} scheduled --apply. "
+                "Exit codes: 0 complete, 1 any pass failed, 2 invalid arguments. Related: docs/runbooks/tmp-retention.md."),
+    )
+    parser.add_argument("--apply", action="store_true", help="Apply eligible cleanups. The week-old preview stays read-only.")
+    args = parser.parse_args(argv)
+    prefix = LedgerPrefix()
+    failed = False
+    week = 7 * 86400
+    passes: dict[str, dict[str, Any]] = {
+        "temp": dict(scratch=ScratchPolicy(), agy=True),
+        "worker-scratch": dict(temp_root=_VAR_TMP, settled_task_only=True),
+        "worker-scratch-preview": dict(temp_root=_VAR_TMP, scratch=ScratchPolicy(week, week)),
+        "batch-scratch": dict(batch_state=True),
+    }
+    for part, options in passes.items():
+        apply = args.apply and part != "worker-scratch-preview"
+        try:
+            summary = _scheduled_summary(part, **options, apply=apply, _prefix=prefix)
+        except RuntimeError as exc:
+            # Separate ExecStart lines used to isolate failures. A failed pass cannot earn a mark.
+            summary = {"errors": 1, "error": str(exc), "process_probe_complete": False,
+                       "task_inventory_complete": False}
+        failed |= bool(summary["errors"])
+        print(json.dumps({"part": part, **summary}, sort_keys=True), flush=True)
+    return int(failed)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["scheduled"]:
+        return _scheduled(argv[1:])
     if argv and argv[0] in SUBCOMMANDS:
         return ledger_main(argv)
     parser = build_parser()
