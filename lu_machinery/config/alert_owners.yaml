@@ -1,0 +1,360 @@
+schema_version: alert-owners.v1
+# Every known alert maps to the Fleet page area that owns it (coordinator_reporting.yaml).
+# An alert without an entry here returns owner: null and shows "nobody yet" as a problem.
+owners:
+  AccessEndsNow: CTO
+  AccessEndsSoon: CTO
+  AlloyScrapeDown: Servers and security
+  ApprovedNotLanded30m: CTO
+  BackupSuccessOverdue: Servers and security
+  BotGatewayDeliveryUnwaked: Servers and security
+  BotGatewayWakeProbeFailed: Servers and security
+  CappedScopeOomKill: Servers and security
+  CertExpirySoon: Servers and security
+  CfRunnerStuck: Technical debt and hygiene
+  CgroupCapOomKill: Servers and security
+  CiRecoveriesOver3PerDay: CTO
+  CleanupJobStale: Technical debt and hygiene
+  CleanupOutputMissing: Technical debt and hygiene
+  CliHealthBehind: Technical debt and hygiene
+  CliHealthCheckFailed: Technical debt and hygiene
+  CliHealthSignedOut: Technical debt and hygiene
+  CliHealthTextfileStale: Technical debt and hygiene
+  ControlPlanePgBackupTelemetryStale: Servers and security
+  ControlPlanePgRepo2BackupOverdue: Servers and security
+  ControlPlanePgRepo2FullBackupOverdue: Servers and security
+  ControlPlanePgRepoArchiveBehind: Servers and security
+  ControlPlanePgRepoUnhealthy: Servers and security
+  ControlPlanePgWalArchiveFailing: Servers and security
+  ControlPlanePgWalArchiveLagging: Servers and security
+  CtoCoordinatorUnresponsive: CTO
+  CtoCriticalIncident: CTO
+  CtoNoLiveCli: CTO
+  CtoWatchCheckFailing: Technical debt and hygiene
+  CtoWatchDown: Technical debt and hygiene
+  DatasetCopyMissing: Servers and security
+  DiskAlmostFull: Servers and security
+  DiskCensusCategoryGrowth: Technical debt and hygiene
+  DiskCensusCategoryOverLimit: Technical debt and hygiene
+  DiskCensusIncomplete: Technical debt and hygiene
+  DiskCensusStale: Technical debt and hygiene
+  DiskCritical: Servers and security
+  DriverKeeperCollectErrors: Technical debt and hygiene
+  DriverKeeperCtoInboxWait: CTO
+  DriverKeeperCtoInboxWaitLong: CTO
+  DriverKeeperHealthStale: Technical debt and hygiene
+  DriverKeeperLaneAlert: CTO
+  DriverKeeperStale: Technical debt and hygiene
+  DriverPaneNoLiveCli: Technical debt and hygiene
+  DriverTextfileStale: Technical debt and hygiene
+  EvidenceStoreCheckFailed: Servers and security
+  EvidenceStoreCheckStale: Servers and security
+  EvidenceStoreCopyFailed: Servers and security
+  EvidenceStoreUnexpectedBucket: Servers and security
+  EvidenceStoreUsageJump: Servers and security
+  FleetCommsCollectionFailed: Technical debt and hygiene
+  FleetCommsNewDeadLetters: CTO
+  FleetCommsNewFailedDeliveries: Technical debt and hygiene
+  FleetCommsNewFailedJobs: Technical debt and hygiene
+  GitHubActionsRunQueuedTooLong: Technical debt and hygiene
+  GoatCounterExporterStale: Servers and security
+  GoatCounterHistoryDown: Servers and security
+  GoatCounterHistoryStale: Servers and security
+  GoatCounterSiteZeroVisits: Servers and security
+  GoatCounterSourceDown: Servers and security
+  HelperCheckOverdue: Regular prompts
+  HelperProjectsFailed: Regular prompts
+  HelperRequestWaiting: Regular prompts
+  HostCheckFailed: Servers and security
+  HostCheckOverdue: Servers and security
+  HostCpuPressure: Servers and security
+  HostMemoryPressure: Servers and security
+  HostOomKill: Servers and security
+  HostSettingUnconfirmed: Servers and security
+  JobScheduleUnavailable: Technical debt and hygiene
+  ListenerEvidenceUnavailable: Servers and security
+  LitestreamReplicaLag: Servers and security
+  LitestreamRestoreUnproven: Servers and security
+  LokiDailyIntakeNearCap: Servers and security
+  LokiDiskUsageOverBudget: Servers and security
+  LokiDiskUsageTelemetryStale: Servers and security
+  LokiIngestionRateLimited: Servers and security
+  LokiRulerEvaluationFailed: Servers and security
+  LokiScrapeDown: Servers and security
+  LuApiProbeDown: "Monitor: API and pages"
+  LuApiProbeSlow: "Monitor: API and pages"
+  LuFleetRepositoryGrowth: Technical debt and hygiene
+  LuPaceStale: "Model, account and server routing"
+  MergeQueueStalled: CTO
+  ModelStatisticsMissing: "Monitor: API and pages"
+  MonitorApiErrors: "Monitor: API and pages"
+  MonitorApiSlowRoute: "Monitor: API and pages"
+  NonLoopbackListener: Servers and security
+  OffsiteBackupFreshnessUnknown: Servers and security
+  OffsiteBackupOverdue: Servers and security
+  OffsiteBackupRunFailed: Servers and security
+  OffsitePrimaryCapacityCritical: Servers and security
+  OffsitePrimaryCapacityWarning: Servers and security
+  OffsiteSecondaryCoverageStale: Servers and security
+  OomEvidenceUnavailable: Servers and security
+  OomKillUnclassified: Servers and security
+  PRBacklogRising3Days: CTO
+  PRNeedsOwner: CTO
+  PROpenOver60m: CTO
+  PageListMissing: "Monitor: API and pages"
+  ProcessReportMissing: Technical debt and hygiene
+  PublicTelemetryEmitOrDropActive: "Monitor: API and pages"
+  PublicTelemetryEventsMissing: "Monitor: API and pages"
+  PublicTelemetryEventsStale: "Monitor: API and pages"
+  PublicTelemetryScrapeDown: "Monitor: API and pages"
+  ReleaseRehearsalFailed: Servers and security
+  ReleaseRehearsalMissed: Servers and security
+  RemoteHostDiskAlmostFull: Servers and security
+  RemoteHostDiskCritical: Servers and security
+  RemoteHostListenerEvidenceUnavailable: Servers and security
+  RemoteHostLogHeartbeatProbeFailed: Servers and security
+  RemoteHostLogShippingStopped: Servers and security
+  RemoteHostMemoryPressure: Servers and security
+  RemoteHostPatchingTelemetryStale: Servers and security
+  RemoteHostRebootRequired: Servers and security
+  RemoteHostSystemdUnitCrashLooping: Servers and security
+  RemoteHostSystemdUnitFailed: Servers and security
+  RemoteHostTargetDown: Servers and security
+  RemoteHostUnattendedUpgradeFailed: Servers and security
+  RequiredServiceInactive: Servers and security
+  ReviewRoundsOver2: CTO
+  ScorecardSourceDown: "Monitor: API and pages"
+  SecretAgeUnknown: Servers and security
+  SecretFileUnsafe: Servers and security
+  SecretInventoryUntrackedFile: Servers and security
+  SecretRetiredStillPresent: Servers and security
+  SecretRotationDue: Servers and security
+  SecretRotationOverdue: Servers and security
+  SecretStalenessSourceDown: Servers and security
+  SecretStalenessTextfileStale: Servers and security
+  SecurityAlertsOpen: Servers and security
+  SecurityAlertsSourceDown: Servers and security
+  SecurityAlertsTextfileStale: Servers and security
+  ServiceLogErrorBurst: Servers and security
+  ShutDownUnitBecameActive: Servers and security
+  SourcesSelectionVerificationFailed: Servers and security
+  SourcesSelectionVerificationMissing: Servers and security
+  SourcesSelectionVerificationStale: Servers and security
+  SreWatchTimerMissed: Servers and security
+  StalePRsIdleOver24h: CTO
+  StateRootDiskGrowth: Servers and security
+  StateRootUsageCollectionDown: Servers and security
+  StateRootUsageTelemetryStale: Servers and security
+  SubscriptionPoolDrainPlanStale: "Model, account and server routing"
+  SubscriptionPoolMetricsMissing: "Model, account and server routing"
+  SubscriptionPoolRunsOutBeforeReset: "Model, account and server routing"
+  SubscriptionPoolStatusUnknown: "Model, account and server routing"
+  SystemdUnitCrashLooping: Servers and security
+  SystemdUnitFailed: Servers and security
+  TeacherApiProbeDown: Servers and security
+  TeacherApiScrapeDown: Servers and security
+  TempHygieneStale: Technical debt and hygiene
+  TempHygieneUnreadable: Technical debt and hygiene
+  TempRootBytesHigh: Technical debt and hygiene
+  TempoDiskUsageOverBudget: Servers and security
+  TempoScrapeDown: Servers and security
+  ThroughputReportMissing: Technical debt and hygiene
+  ThroughputReportTimerMissed: Technical debt and hygiene
+  TokenDataStale: "Monitor: API and pages"
+  TokenWasteShareHigh: CTO
+  ToolReadinessMissing: Technical debt and hygiene
+  TraceArrivalStalled: Servers and security
+  UsageCacheStale: "Model, account and server routing"
+  UsageFleetAvailabilityLow: "Model, account and server routing"
+  UsagePoolExpiringUnspent: "Model, account and server routing"
+  UsagePoolLowBeforeReset: "Model, account and server routing"
+  UsagePoolReadingStale: "Model, account and server routing"
+  UsagePoolRestored: "Model, account and server routing"
+
+# Fixed/configured label allow-lists for alert subjects.
+# Only listed values pass; anything outside its set is dropped, never echoed.
+# Host values must map to neutral server names (opaque_host_id); private hostnames live only in host overrides.
+subjects:
+  host:
+    main: main
+    host-teacher: host-teacher
+    server-1: server-1
+    server-2: server-2
+  source:
+    accounts: Accounts
+    backup: Backup
+    backups: Backups
+    ci: CI
+    cli_health: CLI health
+    credits: Credits
+    disk_census: Disk census
+    dispatch: Dispatch
+    driver_state: Driver state
+    fleet-comms: Fleet Comms
+    fleet_comms: Fleet Comms
+    github: GitHub
+    goatcounter: GoatCounter
+    host_check: Host check
+    incidents: Incidents
+    issues: Issues
+    journal: Journal
+    loki: Loki
+    milestones: Milestones
+    model_stats: Model statistics
+    monitor: Monitor
+    offsite: Off-site backup
+    owner_orders: Owner orders
+    owner_waits: Owner waits
+    pace: Usage pace
+    planning: Planning
+    prometheus: Prometheus
+    pull_requests: Pull requests
+    quota: Quota
+    quota_history: Quota history
+    review: Review
+    reviews: Reviews
+    scorecard: Scorecard
+    secret_staleness: Secret staleness
+    security_alerts: Security alerts
+    session_streams: Session streams
+    sources: Sources
+    subscriptions: Subscriptions
+    tasks: Task store
+    telemetry: Telemetry
+    tempo: Tempo
+    tool_readiness: Tool readiness
+    usage: Usage
+  unit:
+    alloy.service: alloy.service
+    alertmanager.service: alertmanager.service
+    caddy.service: caddy.service
+    goatcounter.service: goatcounter.service
+    learn-ukrainian-account-watch.service: learn-ukrainian-account-watch.service
+    learn-ukrainian-account-watch.timer: learn-ukrainian-account-watch.timer
+    learn-ukrainian-api.service: learn-ukrainian-api.service
+    learn-ukrainian-context-guard.service: learn-ukrainian-context-guard.service
+    learn-ukrainian-context-guard.timer: learn-ukrainian-context-guard.timer
+    learn-ukrainian-git-maintenance.service: learn-ukrainian-git-maintenance.service
+    learn-ukrainian-git-maintenance.timer: learn-ukrainian-git-maintenance.timer
+    learn-ukrainian-lane-relaunch.service: learn-ukrainian-lane-relaunch.service
+    learn-ukrainian-merge-queue-keeper.service: learn-ukrainian-merge-queue-keeper.service
+    learn-ukrainian-merge-queue-keeper.timer: learn-ukrainian-merge-queue-keeper.timer
+    learn-ukrainian-opencode-retention.service: learn-ukrainian-opencode-retention.service
+    learn-ukrainian-opencode-retention.timer: learn-ukrainian-opencode-retention.timer
+    learn-ukrainian-project-state-reporter.service: learn-ukrainian-project-state-reporter.service
+    learn-ukrainian-project-state-reporter.timer: learn-ukrainian-project-state-reporter.timer
+    learn-ukrainian-quota-history.service: learn-ukrainian-quota-history.service
+    learn-ukrainian-quota-history.timer: learn-ukrainian-quota-history.timer
+    learn-ukrainian-reconcile.service: learn-ukrainian-reconcile.service
+    learn-ukrainian-reconcile.timer: learn-ukrainian-reconcile.timer
+    learn-ukrainian-work.service: learn-ukrainian-work.service
+    learn-ukrainian-worktree-gc.service: learn-ukrainian-worktree-gc.service
+    learn-ukrainian-worktree-gc.timer: learn-ukrainian-worktree-gc.timer
+    litestream.service: litestream.service
+    loki.service: loki.service
+    lu-backup.service: lu-backup.service
+    lu-bot-gateway.service: lu-bot-gateway.service
+    lu-cli-health.service: lu-cli-health.service
+    lu-cto-watch.service: lu-cto-watch.service
+    lu-disk-census.service: lu-disk-census.service
+    lu-driver-keeper.service: lu-driver-keeper.service
+    lu-host-check.service: lu-host-check.service
+    lu-monitor-collector.service: lu-monitor-collector.service
+    lu-offsite-backup.service: lu-offsite-backup.service
+    lu-process-report.service: lu-process-report.service
+    lu-scorecard.service: lu-scorecard.service
+    lu-security-alerts.service: lu-security-alerts.service
+    lu-sre-watch.service: lu-sre-watch.service
+    lu-stale-pr-watch.service: lu-stale-pr-watch.service
+    lu-temp-hygiene.service: lu-temp-hygiene.service
+    lu-throughput-report.service: lu-throughput-report.service
+    lu-tool-readiness.service: lu-tool-readiness.service
+    nginx.service: nginx.service
+    postgresql.service: postgresql.service
+    prometheus.service: prometheus.service
+    tempo.service: tempo.service
+  category:
+    artifacts: artifacts
+    audio: audio
+    backups: backups
+    batch_state: batch_state
+    blobs: blobs
+    build: build
+    caches: caches
+    checkouts: checkouts
+    datasets: datasets
+    db: db
+    dist: dist
+    docker: docker
+    fleet_comms: fleet_comms
+    huggingface_cache: huggingface_cache
+    journal: journal
+    logs: logs
+    loki: loki
+    media: media
+    metrics: metrics
+    models: models
+    npm_cache: npm_cache
+    packages: packages
+    pip_cache: pip_cache
+    postgres: postgres
+    prometheus: prometheus
+    recordings: recordings
+    releases: releases
+    repos: repos
+    root_tmp: root_tmp
+    snapshots: snapshots
+    state: state
+    task_logs: task_logs
+    task_scratch: task_scratch
+    temp: temp
+    tempo: tempo
+    tmp: tmp
+    traces: traces
+    transcripts: transcripts
+    unclassified: unclassified
+    uv_cache: uv_cache
+    var_tmp: var_tmp
+    venvs: venvs
+    video: video
+    wal: wal
+    whisper_cache: whisper_cache
+    work_records: work_records
+    worker_scratch: worker_scratch
+    worktrees: worktrees
+  reason:
+    auth_failed: auth failed
+    budget_exceeded: budget exceeded
+    categories_exceed_used: categories exceed used
+    category_path_off_filesystem: category path off filesystem
+    checksum_mismatch: checksum mismatch
+    crash_loop: crash loop
+    disk_full: disk full
+    dropped: dropped
+    exit_nonzero: exited non-zero
+    failing: failing
+    filesystem_root_unreadable: filesystem root unreadable
+    http_error: HTTP error
+    incomplete: incomplete
+    invalid_response: invalid response
+    lagging: lagging
+    missing: missing
+    mount_table_unreadable: mount table unreadable
+    not_running: not running
+    oom: out of memory
+    overdue: overdue
+    parse_error: parse error
+    permission_denied: permission denied
+    quota_exceeded: quota exceeded
+    rate_limited: rate limited
+    signed_out: signed out
+    stale: stale
+    statvfs_failed: statvfs failed
+    time_budget_exceeded: time budget exceeded
+    timeout: timeout
+    unhealthy: unhealthy
+    unmeasured_over_tolerance: unmeasured over tolerance
+    unreachable: unreachable
+    unreadable: unreadable
+    verification_failed: verification failed
+    walk_failed: walk failed

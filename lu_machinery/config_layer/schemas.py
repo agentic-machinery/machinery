@@ -2237,6 +2237,28 @@ def _validate_task_log_retention(data: Any, file_path: Path) -> None:
     _require_int(task_storage["limit_bytes"], file_path, "task_storage.limit_bytes", min_val=1)
 
 
+def _validate_alert_owners(data: Any, file_path: Path) -> None:
+    from lu_machinery.api.occupancy_sanitize import opaque_host_id
+
+    root = _require_dict(data, file_path, "<root>")
+    keys = frozenset({"schema_version", "owners", "subjects"})
+    _check_keys(root, file_path, "", required=keys, allowed=keys)
+    if root["schema_version"] != "alert-owners.v1":
+        _fail(file_path, "schema_version", "expected alert-owners.v1")
+    for alertname, owner in _require_dict(root["owners"], file_path, "owners").items():
+        _require_str(alertname, file_path, f"owners.{alertname}")
+        _require_str(owner, file_path, f"owners.{alertname}")
+    subjects = _require_dict(root["subjects"], file_path, "subjects")
+    kinds = frozenset({"host", "source", "unit", "category", "reason"})
+    _check_keys(subjects, file_path, "subjects", required=kinds, allowed=kinds)
+    for kind in sorted(kinds):
+        for raw, display in _require_dict(subjects[kind], file_path, f"subjects.{kind}").items():
+            _require_str(raw, file_path, f"subjects.{kind}.{raw}")
+            value = _require_str(display, file_path, f"subjects.{kind}.{raw}")
+            if kind == "host" and not opaque_host_id(value):
+                _fail(file_path, f"subjects.host.{raw}", "expected a neutral opaque host id")
+
+
 _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "admission_limits.json": _validate_admission_limits,
     "advisory_watch.yaml": _validate_advisory_watch,
@@ -2244,6 +2266,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "agent_defaults.yaml": _validate_agent_defaults,
     "agent_fallback_substitutions.yaml": _validate_agent_fallback_substitutions,
     "agent_runtime_failover.yaml": _validate_agent_runtime_failover,
+    "alert_owners.yaml": _validate_alert_owners,
     "area_assignments.yaml": _validate_area_assignments,
     "backup-allowlist.json": _validate_backup_allowlist,
     "branch_sweep.yaml": _validate_branch_sweep,

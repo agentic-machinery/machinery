@@ -861,8 +861,8 @@ function renderRepoStatus(repoStatus, reading = null, now = Date.now()) {
 
 // ---- Folded detail panels: Alerts, Coordinators, Disk (kept below; no dedicated page) ----
 
-const ALERT_HEAD = ["Alert", "What it means", "What happens next", "Since"];
-const INFO_HEAD = ["Information", "What it means", "What happens next", "Since"];
+const ALERT_HEAD = ["Alert", "Owner", "What it means", "What happens next", "Since"];
+const INFO_HEAD = ["Information", "Owner", "What it means", "What happens next", "Since"];
 const SEVERITY_RANK = {critical: 3, warning: 2};
 
 function alertLabel(group) {
@@ -888,11 +888,11 @@ function alertGroups(items) {
 function alertRow(group) {
   const label = alertLabel(group) + (group.count > 1 ? ` (${group.count} firing)` : "");
   const severity = group.severity === "critical" ? "bad" : group.severity === "warning" ? "warn" : "";
+  const owner = group.owner ? text(group.owner) : text("nobody yet", "bad");
   const since = toDate(group.oldest) ? `${utc(group.oldest)} (${ageSpan(group.oldest)} ago)` : "—";
-  return [text(group.severity === "critical" ? `Critical: ${label}` : label, severity), text(group.meaning), text(group.next_step), text(since)];
+  return [text(group.severity === "critical" ? `Critical: ${label}` : label, severity), owner, text(group.meaning), text(group.next_step), text(since)];
 }
 
-const MAX_FOLD_ALERTS = 5;
 const manualSubfoldState = new Map();
 
 function subfoldOpenAttr(key) {
@@ -908,11 +908,7 @@ function renderAlerts(alerts) {
   const info = alertGroups(items.filter(a => a.severity === "info"));
   const beat = alerts.heartbeat ? '<p class="ok">Alertmanager heartbeat present.</p>' : '<p class="bad">Alertmanager heartbeat (Watchdog) missing: alerting may be down.</p>';
   if (!items.length && alerts.heartbeat) return '<p class="ok">Nothing firing. Alertmanager heartbeat present.</p>';
-  const head = problems.slice(0, MAX_FOLD_ALERTS);
-  const rest = problems.slice(MAX_FOLD_ALERTS);
-  const restBlock = rest.length
-    ? `<details class="brief-subfold" data-subfold-key="alerts-more"${subfoldOpenAttr("alerts-more")}><summary>and ${rest.length} more</summary>${table(ALERT_HEAD, rest.map(alertRow), true)}</details>` : "";
-  return (head.length ? table(ALERT_HEAD, head.map(alertRow), true) + restBlock : `<p class="ok">${info.length ? "No problems firing." : "Nothing firing."}</p>`)
+  return (problems.length ? table(ALERT_HEAD, problems.map(alertRow), true) : `<p class="ok">${info.length ? "No problems firing." : "Nothing firing."}</p>`)
     + (info.length ? `<h3>Recent information</h3>${table(INFO_HEAD, info.map(alertRow), true)}` : "") + beat;
 }
 

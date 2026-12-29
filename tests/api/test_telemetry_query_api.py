@@ -2481,9 +2481,9 @@ def test_monitor_errors_view_separates_work_failures_token_staleness_project_mis
         mon_s = tr_stale["result"]["monitor"]
         assert mon_s["token_freshness"]["state"] == "stale"
         assert mon_s["token_freshness"]["cost_state"] == "unknown"
-        assert mon_s["token_freshness"]["alert_copy"]["owner"] == "Infrastructure lane"
+        assert mon_s["token_freshness"]["alert_copy"]["owner"] == "Monitor: API and pages"
         assert mon_s["reporting_alerts"]["causal_link_to_work_failures"] is False
-        assert mon_s["reporting_alerts"]["alerts"][0]["owner"] == "Infrastructure lane"
+        assert mon_s["reporting_alerts"]["alerts"][0]["owner"] == "Technical debt and hygiene"
 
         # Case C: Fresh token snapshot (age 400s <= 420s) so browser live-aging test can advance clock past 420s!
         monkeypatch.setattr(telemetry_router, "_CACHED_TOKEN_SNAPSHOT", lambda _ctx, **_kw: ({"metrics": {}}, 400.0))
@@ -2521,7 +2521,8 @@ assert.match(firstView, /Public Course/);
 assert.match(firstView, /Machinery coordinator/);
 assert.match(firstView, /https:\/\/github\.com\/example-org\/pub\/issues\/501/);
 assert.doesNotMatch(firstView, /Open the attempt timeline to check details/);
-assert.match(firstView, /Infrastructure lane/);
+assert.match(firstView, /Monitor: API and pages/);
+assert.match(firstView, /Technical debt and hygiene/);
 assert.match(firstView, /Project mismatch/);
 assert.match(firstView, /Work not started \(refused before running\)/);
 assert.match(firstView, /3 tries/);

@@ -151,9 +151,24 @@ def _inputs(monkeypatch, ctx, dirty):
     monkeypatch.setattr(git_hygiene_router.github_client, "run", lambda *_args, **_kwargs: SimpleNamespace(
         returncode=0, stdout=json.dumps({"data": {f"r{i}": {"nameWithOwner": f"example-owner/{key}", "isPrivate": False,
                    "pullRequests": {"totalCount": 1, "nodes": [node]}} for i, key in enumerate(catalog)}})))
-    raw_alerts = [{"labels": {"alertname": dirty, "severity": dirty, "owner_lane": dirty, "repo": dirty,
-                              "instance": dirty, "job": dirty}, "annotations": {"summary": dirty, "action": dirty},
-                   "startsAt": dirty, "status": {"state": "active"}, "generatorURL": dirty}]
+    raw_alerts = [
+        {"labels": {"alertname": dirty, "severity": dirty, "owner_lane": dirty, "repo": dirty,
+                    "host": dirty, "server": dirty, "source": dirty, "unit": dirty, "category": dirty, "reason": dirty,
+                    "instance": dirty, "job": dirty}, "annotations": {"summary": dirty, "action": dirty},
+         "startsAt": dirty, "status": {"state": "active"}, "generatorURL": dirty},
+        {"labels": {"alertname": "SecurityAlertsOpen", "severity": "warning", "repo": dirty},
+         "annotations": {}, "startsAt": STAMP, "status": {"state": "active"}},
+        {"labels": {"alertname": "TempRootBytesHigh", "severity": "warning", "host": dirty, "server": dirty},
+         "annotations": {}, "startsAt": STAMP, "status": {"state": "active"}},
+        {"labels": {"alertname": "ScorecardSourceDown", "severity": "warning", "source": dirty},
+         "annotations": {}, "startsAt": STAMP, "status": {"state": "active"}},
+        {"labels": {"alertname": "CtoWatchCheckFailing", "severity": "warning", "unit": dirty, "source": dirty, "category": dirty, "reason": dirty},
+         "annotations": {}, "startsAt": STAMP, "status": {"state": "active"}},
+        {"labels": {"alertname": "DiskCensusCategoryOverLimit", "severity": "warning", "category": dirty, "host": dirty},
+         "annotations": {}, "startsAt": STAMP, "status": {"state": "active"}},
+        {"labels": {"alertname": "DiskCensusIncomplete", "severity": "warning", "reason": dirty, "host": dirty},
+         "annotations": {}, "startsAt": STAMP, "status": {"state": "active"}},
+    ]
     connection = SimpleNamespace(request=lambda *_args, **_kwargs: None, close=lambda: None,
                                  getresponse=lambda: SimpleNamespace(status=200, read=lambda _limit: json.dumps(raw_alerts).encode()))
     monkeypatch.setattr(ops_router.http.client, "HTTPConnection", lambda *_args, **_kwargs: connection)
@@ -239,8 +254,9 @@ def test_panel_response_never_echoes_unvetted_provider_values(panel_client, monk
         assert data["repositories"][0]["pull_requests"][0]["number"] == 7
         assert data["repositories"][0]["pull_requests"][0]["url"] == "https://github.com/example-owner/first/pull/7"
     elif route.endswith("alerts"):
-        assert data["status"] == "ok" and len(data["alerts"]) == 1
-        assert data["alerts"][0]["alertname"] == "UnrecognizedAlert"
+        assert data["status"] == "ok" and len(data["alerts"]) == 7
+        assert any(row["alertname"] == "UnrecognizedAlert" for row in data["alerts"])
+        assert all(row["subject"] is None for row in data["alerts"])
     else:
         assert data["deliveries"] == {"queued": 2, "unknown": 3}
         dl_window = data["failure_windows"]["24h"]["dead_letters"]

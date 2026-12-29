@@ -148,13 +148,18 @@ def test_alerts_route_emits_only_allowlisted_fields(client: TestClient, monkeypa
         "MonitorApiSlowRoute", "UsagePoolReadingStale", "CertExpirySoon", "DiskCritical", "DiskAlmostFull", "LuPaceStale",
         "UsagePoolRestored",
     ]
-    assert all(set(row) == {"alertname", "title", "meaning", "next_step", "subject", "severity", "starts_at"}
+    assert all(set(row) == {"alertname", "title", "meaning", "next_step", "subject", "owner", "severity", "starts_at"}
                for row in body["alerts"])
     by_name = {}
     for row in body["alerts"]:
         by_name.setdefault(row["alertname"], []).append(row)
     unknown = by_name["UnrecognizedAlert"][0]
-    assert (unknown["title"], unknown["meaning"], unknown["next_step"], unknown["subject"]) == (None, None, None, None)
+    assert (unknown["title"], unknown["meaning"], unknown["next_step"], unknown["subject"], unknown["owner"]) == (
+        None, None, None, None, None
+    )
+    # Without PR visibility confirmation, a public repo label stays fail-closed as a private repository.
+    assert by_name["ApprovedNotLanded30m"][0]["subject"] == "a private repository"
+    assert by_name["ApprovedNotLanded30m"][0]["owner"] == "CTO"
     # A pool or tool subject is the fixed label; a value outside its set or of the wrong type is dropped.
     assert [row["subject"] for row in by_name["SubscriptionPoolRunsOutBeforeReset"]] == ["Claude b", None]
     assert by_name["CliHealthBehind"][0]["subject"] == "AGY"
@@ -208,22 +213,153 @@ def test_alerts_route_emits_only_allowlisted_fields(client: TestClient, monkeypa
     cache_invalidate()
 
 
-def test_alert_copy_and_owner_role_reuse_token_data_stale_text() -> None:
-    """Defect class: TokenDataStale copy or responsible role drifts from ops_router._ALERT_TEXT
-    or fabricates an owner role for an unrecognized alert."""
-    from lu_machinery.api import ops_router
+def test_alert_copy_and_owners_map_to_fleet_areas_from_config() -> None:
+    """Defect class: alert owners drift from Fleet page area names, stay parsed from prose,
+    or fabricate an owner for an unrecognized alert."""
+    from lu_machinery.api import ops_router, session_streams_router
+
+    assert not hasattr(ops_router, "alert_owner_role")
+    assert not hasattr(ops_router, "_ALERT_OWNERS")
+
+    roster = session_streams_router._coordinator_roster()
+    assert roster is not None and session_streams_router._expected_coordinators(roster)
+    fleet_areas = {"CTO", *(spec["name"] for spec in roster.values())}
 
     copy = ops_router.alert_copy("TokenDataStale")
     assert copy is not None
     title, meaning, next_step, _subject = ops_router._ALERT_TEXT["TokenDataStale"]
-    assert copy["title"] == title
-    assert copy["meaning"] == meaning
-    assert copy["next_step"] == next_step
-    assert copy["owner"] == "Infrastructure lane"
-    assert ops_router.alert_owner_role("PRNeedsOwner") == "CTO"
-    assert ops_router.alert_owner_role("SecretAgeUnknown") == "Operator"
+    assert (copy["title"], copy["meaning"], copy["next_step"]) == (title, meaning, next_step)
+    assert copy["owner"] == "Monitor: API and pages"
+    assert ops_router.alert_owner("PRNeedsOwner") == "CTO"
+    assert ops_router.alert_owner("SecretAgeUnknown") == "Servers and security"
     assert ops_router.alert_copy("NotARealAlert") is None
-    assert ops_router.alert_owner_role("UnrecognizedAlert") is None
+    assert ops_router.alert_owner("UnrecognizedAlert") is None
+
+    for name in ops_router._ALERT_TEXT:
+        owner = ops_router.alert_owner(name)
+        assert owner in fleet_areas, f"{name} owner {owner!r} is not a Fleet area"
+
+
+def test_alerts_fifteen_warnings_show_subject_owner_next_step_age_and_dedup(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class (AC-01): firing warnings omit subjects/owners or double-count one fact from two exporters."""
+    from datetime import UTC, datetime
+
+    from lu_machinery.api import git_hygiene_router, ops_router
+    from lu_machinery.api.state_helpers import cache_invalidate, cache_set
+
+    ctx = client.app.state.ctx
+    now = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    cache_invalidate()
+    cache_set(git_hygiene_router._pull_requests_cache_key(ctx), {
+        "observed_at": now,
+        "repositories": [
+            {"key": "public", "repository": "learn-ukrainian/learn-ukrainian.github.io", "status": "ok", "private": False, "pull_requests": []},
+            {"key": "kubedojo-labs", "repository": "kube-dojo/kubedojo-labs", "status": "ok", "private": False, "pull_requests": []},
+            {"key": "kube-dojo", "repository": "kube-dojo/kube-dojo.github.io", "status": "ok", "private": False, "pull_requests": []},
+            {"key": "infra-private", "repository": "agentic-machinery/machinery-infra", "status": "ok", "private": True, "pull_requests": []},
+        ],
+    })
+    raw_alerts = [
+        {"labels": {"alertname": "SecurityAlertsOpen", "severity": "warning", "repo": "kubedojo-labs"}, "annotations": {}, "startsAt": "2030-01-06T00:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SecurityAlertsOpen", "severity": "warning", "repo": "public"}, "annotations": {}, "startsAt": "2030-01-07T00:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SecurityAlertsOpen", "severity": "warning", "repo": "infra-private"}, "annotations": {}, "startsAt": "2030-01-08T00:00:00Z", "status": {"state": "active"}},
+        # Same TempRootBytesHigh fact measured by two different exporters -> must count once, keeping earliest start & highest severity.
+        {"labels": {"alertname": "TempRootBytesHigh", "severity": "critical", "host": "server-1", "job": "exp-a", "instance": "10.0.0.1:9100"}, "annotations": {}, "startsAt": "2030-01-08T02:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "TempRootBytesHigh", "severity": "warning", "host": "server-1", "job": "exp-b", "instance": "10.0.0.1:9101"}, "annotations": {}, "startsAt": "2030-01-08T01:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "ScorecardSourceDown", "severity": "warning", "source": "github"}, "annotations": {}, "startsAt": "2030-01-08T03:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "CtoWatchCheckFailing", "severity": "warning", "unit": "lu-cto-watch.service"}, "annotations": {}, "startsAt": "2030-01-08T04:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "DiskCensusCategoryOverLimit", "severity": "warning", "category": "worktrees", "host": "server-1"}, "annotations": {}, "startsAt": "2030-01-08T05:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "DiskCensusIncomplete", "severity": "warning", "reason": "unmeasured_over_tolerance", "host": "server-2"}, "annotations": {}, "startsAt": "2030-01-08T06:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "HostCheckFailed", "severity": "warning", "host": "server-2"}, "annotations": {}, "startsAt": "2030-01-08T07:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "CleanupJobStale", "severity": "warning", "unit": "learn-ukrainian-git-maintenance.timer", "host": "server-1"}, "annotations": {}, "startsAt": "2030-01-08T08:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SystemdUnitFailed", "severity": "warning", "unit": "learn-ukrainian-worktree-gc.service", "host": "server-1"}, "annotations": {}, "startsAt": "2030-01-08T09:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "BackupSuccessOverdue", "severity": "warning", "host": "server-1"}, "annotations": {}, "startsAt": "2030-01-08T10:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "PRBacklogRising3Days", "severity": "warning", "repo": "kube-dojo"}, "annotations": {}, "startsAt": "2030-01-08T11:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "TokenDataStale", "severity": "warning"}, "annotations": {}, "startsAt": "2030-01-08T12:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "Watchdog", "severity": "none"}, "annotations": {}, "startsAt": "2030-01-01T00:00:00Z", "status": {"state": "active"}},
+    ]
+    conn = SimpleNamespace(request=lambda *_a, **_kw: None, close=lambda: None,
+                           getresponse=lambda: SimpleNamespace(status=200, read=lambda _n: json.dumps(raw_alerts).encode()))
+    monkeypatch.setattr(ops_router.http.client, "HTTPConnection", lambda *_a, **_kw: conn)
+    ops_router._ALERTS_VISIBILITY.clear()
+
+    resp = client.get("/api/ops/v1/alerts")
+    cache_invalidate()
+    assert resp.status_code == 200
+    rows = resp.json()["alerts"]
+    # 15 firing warnings -> 14 unique facts (duplicate TempRootBytesHigh counted once).
+    assert len(rows) == 14
+    assert all(r["owner"] and r["next_step"] and r["starts_at"] for r in rows)
+    by_name: dict[str, list[dict]] = {}
+    for row in rows:
+        by_name.setdefault(row["alertname"], []).append(row)
+    assert [r["subject"] for r in by_name["SecurityAlertsOpen"]] == ["kubedojo-labs", "Learn Ukrainian", "a private repository"]
+    assert "infra-private" not in resp.text and "machinery-infra" not in resp.text
+    assert len(by_name["TempRootBytesHigh"]) == 1
+    assert by_name["TempRootBytesHigh"][0]["subject"] == "server-1"
+    assert by_name["TempRootBytesHigh"][0]["severity"] == "critical"
+    assert by_name["TempRootBytesHigh"][0]["starts_at"] == "2030-01-08T01:00:00Z"
+    assert by_name["ScorecardSourceDown"][0]["subject"] == "GitHub"
+    assert by_name["CtoWatchCheckFailing"][0]["subject"] == "lu-cto-watch.service"
+    assert by_name["DiskCensusCategoryOverLimit"][0]["subject"] == "worktrees on server-1"
+    assert by_name["DiskCensusIncomplete"][0]["subject"] == "unmeasured over tolerance on server-2"
+    assert by_name["HostCheckFailed"][0]["subject"] == "server-2"
+    assert by_name["CleanupJobStale"][0]["subject"] == "learn-ukrainian-git-maintenance.timer on server-1"
+    assert by_name["SystemdUnitFailed"][0]["subject"] == "learn-ukrainian-worktree-gc.service on server-1"
+    assert by_name["BackupSuccessOverdue"][0]["subject"] == "server-1"
+    assert by_name["PRBacklogRising3Days"][0]["subject"] == "KubeDojo"
+    assert by_name["TokenDataStale"][0]["subject"] is None
+
+
+def test_alerts_drop_out_of_set_labels_and_hide_private_repo_from_public_reader(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class (AC-02): out-of-set label values echo, or a private repository name leaks to a public reader."""
+    from lu_machinery.api import ops_router
+    from lu_machinery.api.state_helpers import cache_invalidate
+    from lu_machinery.telemetry import reader as telemetry_reader
+
+    raw_alerts = [
+        {"labels": {"alertname": "SecurityAlertsOpen", "severity": "warning", "repo": "hramatka"}, "annotations": {}, "startsAt": "2030-01-08T00:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SecurityAlertsOpen", "severity": "warning", "repo": "secret-unknown-repo"}, "annotations": {}, "startsAt": "2030-01-08T01:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "TempRootBytesHigh", "severity": "warning", "host": "prod-01.internal.example"}, "annotations": {}, "startsAt": "2030-01-08T02:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "ScorecardSourceDown", "severity": "warning", "source": "secret-source"}, "annotations": {}, "startsAt": "2030-01-08T03:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "CtoWatchCheckFailing", "severity": "warning", "unit": "secret-unit.service"}, "annotations": {}, "startsAt": "2030-01-08T04:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "DiskCensusCategoryOverLimit", "severity": "warning", "category": "/etc/secret", "host": "10.0.0.9"}, "annotations": {}, "startsAt": "2030-01-08T05:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "DiskCensusIncomplete", "severity": "warning", "reason": "secret-reason"}, "annotations": {}, "startsAt": "2030-01-08T06:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SecretAgeUnknown", "severity": "warning", "credential": "api-secret-key", "host": "server-1"}, "annotations": {}, "startsAt": "2030-01-08T07:00:00Z", "status": {"state": "active"}},
+    ]
+    conn = SimpleNamespace(request=lambda *_a, **_kw: None, close=lambda: None,
+                           getresponse=lambda: SimpleNamespace(status=200, read=lambda _n: json.dumps(raw_alerts).encode()))
+    monkeypatch.setattr(ops_router.http.client, "HTTPConnection", lambda *_a, **_kw: conn)
+    cache_invalidate()
+    ops_router._ALERTS_VISIBILITY.clear()
+
+    with telemetry_reader.public_visibility(frozenset({("machinery", "agentic-machinery/machinery")})):
+        resp = client.get("/api/ops/v1/alerts")
+    cache_invalidate()
+    assert resp.status_code == 200
+    for forbidden in ("hramatka", "secret-unknown-repo", "prod-01.internal.example", "secret-source",
+                      "secret-unit.service", "/etc/secret", "10.0.0.9", "secret-reason", "api-secret-key"):
+        assert forbidden not in resp.text
+    rows = resp.json()["alerts"]
+    sec_subjects = [r["subject"] for r in rows if r["alertname"] == "SecurityAlertsOpen"]
+    assert sec_subjects == ["a private repository", None]
+    for name in ("TempRootBytesHigh", "ScorecardSourceDown", "CtoWatchCheckFailing",
+                 "DiskCensusCategoryOverLimit", "DiskCensusIncomplete", "SecretAgeUnknown"):
+        assert next(r["subject"] for r in rows if r["alertname"] == name) is None
+
+    # Unreachable Alertmanager still reads as unknown, never as "nothing firing".
+    def boom(*_a, **_kw):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(ops_router.http.client, "HTTPConnection", boom)
+    cache_invalidate()
+    ops_router._ALERTS_VISIBILITY.clear()
+    down = client.get("/api/ops/v1/alerts").json()
+    assert (down["status"], down["reason_code"], down["alerts"]) == ("unknown", "alertmanager_unreachable", [])
 
 
 @pytest.mark.parametrize(("unpublishable", "status"), [(None, "ok"), ("Peer_1", "incomplete")])

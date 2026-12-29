@@ -3,6 +3,8 @@ open journal incidents and the daily tool readiness check."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import http.client
 import logging
 import math
@@ -22,12 +24,21 @@ from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher import placement
 from lu_machinery.hygiene import disk_census
 from lu_machinery.ops import tool_readiness
+from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, load_fleet_repos
+from lu_machinery.telemetry import reader as telemetry_reader
 
-from . import load_samples, panel_values
+from . import config as api_config
+from . import git_hygiene_router, load_samples, panel_values
 from .monitor_context import MonitorContext, get_ctx
-from .occupancy import PRODUCTION_LINUX_HOST_ID
+from .occupancy import PRODUCTION_LINUX_HOST_ID, parse_host_id_map
 from .occupancy_sanitize import opaque_host_id
-from .state_helpers import cache_get_or_compute, cache_get_or_compute_async, cache_get_stored, ctx_scoped_ttl_key
+from .state_helpers import (
+    cache_get_or_compute,
+    cache_get_or_compute_async,
+    cache_get_stored,
+    cache_set,
+    ctx_scoped_ttl_key,
+)
 from .subscriptions import POOL_IDS
 
 logger = logging.getLogger(__name__)
@@ -104,12 +115,12 @@ HEARTBEAT_ALERTNAMES = frozenset({"Watchdog"})
 # Alertmanager v2 alert states; anything else is a malformed reading.
 ALERT_STATES = frozenset({"active", "suppressed", "unprocessed"})
 _STATE_ROOT_DISK_GROWTH = "StateRootDiskGrowth"
-# Public names and copy for firing alert rows: (title, meaning, next step, subject kind).
+# Public names and copy for firing alert rows: (title, meaning, next step, subject kind(s)).
 # The disk growth family uses one public name so its per-root suffixes stay server-side.
 # Unlisted names become UnrecognizedAlert. Rule annotations stay server-side.
-# Subject kind "pool" or "cli" names the one fixed-set label that identifies what the
-# alert is about; any other label stays server-side.
-_ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
+# Subject kinds name the fixed/configured-set label(s) that identify what the alert is about;
+# any value outside its set and any unlisted label stay server-side.
+_ALERT_TEXT: dict[str, tuple[str, str, str, str | tuple[str, ...] | None]] = {
     "AccessEndsNow": (
         "Access or plan is ending", "A plan, key or certificate ends within three days or has already ended.",
         "The CTO gets the owner's decision today: renew it, or remove its end date once it is meant to be over.", None),
@@ -121,10 +132,10 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "The infrastructure lane checks the collector and restores metrics collection.", None),
     "ApprovedNotLanded30m": (
         "Approved change not merged", "A change has had its approval for over 30 minutes but has not merged.",
-        "The owning worker or the CTO lands it, or says why it is held.", None),
+        "The owning worker or the CTO lands it, or says why it is held.", "repo"),
     "BackupSuccessOverdue": (
         "Scheduled data copy overdue", "The regular data copy has not completed successfully in time.",
-        "The infrastructure lane checks the last run and repeats it.", None),
+        "The infrastructure lane checks the last run and repeats it.", "host"),
     "BotGatewayDeliveryUnwaked": (
         "Bot message is waiting", "A message for a bot has waited over five minutes without waking it.",
         "The infrastructure lane checks the recovery job and its failed wakes.", None),
@@ -133,25 +144,25 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "The infrastructure lane restores the reading.", None),
     "CappedScopeOomKill": (
         "Limited task hit its memory cap", "A task running under a memory limit was stopped for using too much memory.",
-        "Informational: the limit did its job. The task owner may rerun it or raise the limit.", None),
+        "Informational: the limit did its job. The task owner may rerun it or raise the limit.", ("unit", "host")),
     "CertExpirySoon": (
         "Certificate expires soon", "A security certificate is close to its end date.",
         "The infrastructure lane renews it before it expires.", None),
     "CfRunnerStuck": (
         "Check runner is stuck", "A continuous-integration job has stopped making progress.",
-        "The infrastructure lane cancels and reruns it.", None),
+        "The infrastructure lane cancels and reruns it.", "repo"),
     "CgroupCapOomKill": (
         "Task hit its memory cap", "A task was stopped for using more memory than its limit allows.",
-        "The task owner reduces its memory use or raises the limit.", None),
+        "The task owner reduces its memory use or raises the limit.", ("unit", "host")),
     "CiRecoveriesOver3PerDay": (
         "Too many CI recoveries today", "More than three infrastructure recoveries of checks happened in one day.",
-        "The CTO looks for the common cause before more reruns.", None),
+        "The CTO looks for the common cause before more reruns.", "repo"),
     "CleanupJobStale": (
         "Cleanup job has not succeeded", "A scheduled cleanup job has not completed successfully in time.",
-        "The infrastructure lane reads the job's log and fixes the first error.", None),
+        "The infrastructure lane reads the job's log and fixes the first error.", ("unit", "host")),
     "CleanupOutputMissing": (
         "Cleanup result is missing", "A cleanup job was due but has not recorded a successful run.",
-        "The infrastructure lane checks why the job did not finish and runs it again.", None),
+        "The infrastructure lane checks why the job did not finish and runs it again.", ("unit", "host")),
     "CliHealthBehind": (
         "Command-line tool is out of date", "An installed agent tool is older than the latest release.",
         "The tool is updated at the next maintenance pass.", "cli"),
@@ -196,31 +207,31 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "The launcher restarts it; the infrastructure lane checks if it does not return.", None),
     "CtoWatchCheckFailing": (
         "Coordinator check keeps failing", "One of the coordinator's scheduled checks has not succeeded for three runs.",
-        "The infrastructure lane reads its log and repairs it.", None),
+        "The infrastructure lane reads its log and repairs it.", ("unit", "source", "category", "reason")),
     "CtoWatchDown": (
         "Coordinator checks have stopped", "The job that runs the coordinator's scheduled checks is not running.",
         "The infrastructure lane restores the job.", None),
     "DatasetCopyMissing": (
         "Dataset copy is missing", "The scheduled copy of the datasets did not finish or is incomplete.",
-        "The infrastructure lane checks what the last run left out and repeats the copy.", None),
+        "The infrastructure lane checks what the last run left out and repeats the copy.", "host"),
     "DiskAlmostFull": (
         "Storage is almost full", "Free storage is running low.",
-        "The infrastructure lane clears old data before it fills.", None),
+        "The infrastructure lane clears old data before it fills.", "host"),
     "DiskCritical": (
         "Storage is critically full", "Free storage is nearly gone and work may start failing.",
-        "The infrastructure lane clears space now.", None),
+        "The infrastructure lane clears space now.", "host"),
     "DiskCensusCategoryGrowth": (
         "Storage category growing fast", "One kind of stored data grew much faster than usual over the last day.",
-        "The infrastructure lane finds what is writing it and whether retention should catch it.", None),
+        "The infrastructure lane finds what is writing it and whether retention should catch it.", ("category", "host")),
     "DiskCensusCategoryOverLimit": (
         "Stored data past its retention limit", "One kind of stored data holds items older than its agreed limit.",
-        "The retention job or its owner removes the expired items.", None),
+        "The retention job or its owner removes the expired items.", ("category", "host")),
     "DiskCensusIncomplete": (
         "Disk census is incomplete", "The disk census could not account for all used space within its tolerance.",
-        "The infrastructure lane reads the census reason and fixes access or the time budget.", None),
+        "The infrastructure lane reads the census reason and fixes access or the time budget.", ("reason", "host")),
     "DiskCensusStale": (
         "Disk census has not run", "The hourly disk census has not reported for several hours.",
-        "The infrastructure lane checks the census timer and its last run.", None),
+        "The infrastructure lane checks the census timer and its last run.", "host"),
     "DriverKeeperCollectErrors": (
         "Driver keeper cannot collect state", "The service that watches drivers failed to collect their state.",
         "The infrastructure lane reads its log and repairs it.", None),
@@ -247,19 +258,19 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "The infrastructure lane restarts the report job.", None),
     "EvidenceStoreCheckFailed": (
         "Evidence storage check failed", "A check of stored evidence returned an error.",
-        "The infrastructure lane reads the failed check and fixes the cause.", None),
+        "The infrastructure lane reads the failed check and fixes the cause.", ("reason", "source")),
     "EvidenceStoreCheckStale": (
         "Evidence storage check is stale", "The evidence storage check has not reported in time.",
         "The infrastructure lane checks the scheduled run and restores reporting.", None),
     "EvidenceStoreCopyFailed": (
         "Evidence copy failed", "A copy of stored evidence did not complete successfully.",
-        "The infrastructure lane checks the failed run and retries the copy.", None),
+        "The infrastructure lane checks the failed run and retries the copy.", ("reason", "source")),
     "EvidenceStoreUnexpectedBucket": (
         "Unexpected evidence storage container", "The evidence check detected a storage container it did not expect.",
-        "The infrastructure lane checks whether the container belongs in the inventory.", None),
+        "The infrastructure lane checks whether the container belongs in the inventory.", ("reason", "source")),
     "EvidenceStoreUsageJump": (
         "Evidence storage use rose quickly", "Evidence storage use increased much faster than expected.",
-        "The infrastructure lane checks what caused the increase.", None),
+        "The infrastructure lane checks what caused the increase.", ("reason", "source")),
     "FleetCommsCollectionFailed": (
         "Messaging status unavailable", "The agent messaging status could not be collected.",
         "The infrastructure lane checks the messaging service.", None),
@@ -274,10 +285,10 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "The infrastructure lane reads the job errors and repairs them.", None),
     "GitHubActionsRunQueuedTooLong": (
         "A CI run has waited too long", "A GitHub Actions run has been queued far longer than usual.",
-        "It starts when a runner frees up; the infrastructure lane checks runner capacity.", None),
+        "It starts when a runner frees up; the infrastructure lane checks runner capacity.", "repo"),
     "GoatCounterExporterStale": (
         "Visit metrics are stale", "The collector has not refreshed the website visit metrics in time.",
-        "The infrastructure lane checks the collector and restores the readings.", None),
+        "The infrastructure lane checks the collector and restores the readings.", "source"),
     "GoatCounterHistoryDown": (
         "Visitor history unavailable", "The store of past visitor numbers is not answering.",
         "The infrastructure lane restarts it and restores the missing days.", None),
@@ -289,7 +300,7 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "The infrastructure lane checks whether visits are being recorded.", None),
     "GoatCounterSourceDown": (
         "Visit metrics source unavailable", "The collector cannot read the source of the website visit metrics.",
-        "The infrastructure lane checks the source and restores the readings.", None),
+        "The infrastructure lane checks the source and restores the readings.", "source"),
     "HelperCheckOverdue": (
         "Helper check is overdue", "The regular round of the helper has not finished in time.",
         "The CTO checks the helper's timer and its last run.", None),
@@ -301,28 +312,28 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "The CTO answers it or clears what blocks it.", None),
     "HostCheckFailed": (
         "Daily server check failed", "The last daily check of a server found a fault or could not read something.",
-        "The infrastructure lane reads the result of the check and repairs what failed.", None),
+        "The infrastructure lane reads the result of the check and repairs what failed.", "host"),
     "HostCheckOverdue": (
         "Daily server check has not run", "The daily check of a server has not reported in time.",
-        "The infrastructure lane checks the timer and the last run of the check.", None),
+        "The infrastructure lane checks the timer and the last run of the check.", "host"),
     "HostCpuPressure": (
         "Processor under pressure", "Work is waiting too long for processor time.",
-        "The infrastructure lane finds the work using the most processor time.", None),
+        "The infrastructure lane finds the work using the most processor time.", "host"),
     "HostMemoryPressure": (
         "Memory is running low", "The machine is short of free memory.",
-        "Heavy jobs finish or are stopped; the infrastructure lane finds the cause.", None),
+        "Heavy jobs finish or are stopped; the infrastructure lane finds the cause.", "host"),
     "HostOomKill": (
         "Out of memory: process killed", "The machine ran out of memory and stopped a process.",
-        "The infrastructure lane finds which job caused it and limits it.", None),
+        "The infrastructure lane finds which job caused it and limits it.", "host"),
     "HostSettingUnconfirmed": (
         "Server setting not confirmed", "A required setting on a server could not be confirmed.",
-        "The CTO checks the setting on that server.", None),
+        "The CTO checks the setting on that server.", "host"),
     "JobScheduleUnavailable": (
         "Job schedule cannot be read", "The record of when reports and cleanup jobs are due is incomplete or stale, so a missed run could go unnoticed.",
         "The infrastructure lane restores the record and checks for missed runs.", None),
     "ListenerEvidenceUnavailable": (
         "Cannot check open network ports", "The check for unexpected open network ports could not run.",
-        "The infrastructure lane restores the check.", None),
+        "The infrastructure lane restores the check.", "host"),
     "LitestreamReplicaLag": (
         "Database copy is behind", "A replica has fallen behind the latest database changes.",
         "The infrastructure lane checks replication and confirms the copy catches up.", None),
@@ -355,13 +366,13 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "The infrastructure lane finds the slow route.", None),
     "LuFleetRepositoryGrowth": (
         "Repository storage is growing", "A Fleet repository is using more storage than expected.",
-        "The infrastructure lane checks what is driving the growth.", None),
+        "The infrastructure lane checks what is driving the growth.", "repo"),
     "LuPaceStale": (
         "Usage pace reading is stale", "The subscription pace reading has not been refreshed recently.",
         "The infrastructure lane restarts the usage reader.", None),
     "MergeQueueStalled": (
         "Merge queue is stuck", "Changes sit in the merge queue without progress.",
-        "The CTO finds the blocking change and clears or ejects it.", None),
+        "The CTO finds the blocking change and clears or ejects it.", "repo"),
     "ModelStatisticsMissing": (
         "Model statistics are missing", "The model statistics are missing or have not been refreshed in time.",
         "The infrastructure lane checks the refresh job and restores the statistics.", None),
@@ -373,16 +384,16 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "The infrastructure lane profiles and speeds up that route.", None),
     "NonLoopbackListener": (
         "Unexpected open network port", "A service is listening on a network address it should not.",
-        "The infrastructure lane stops it and finds out why.", None),
+        "The infrastructure lane stops it and finds out why.", "host"),
     "OffsiteBackupFreshnessUnknown": (
         "Off-site copy age unknown", "The age of the latest off-site copy cannot be determined.",
-        "The infrastructure lane restores the check.", None),
+        "The infrastructure lane restores the check.", ("reason", "host")),
     "OffsiteBackupOverdue": (
         "Off-site copy overdue", "The latest off-site copy of the data is older than allowed.",
-        "The infrastructure lane runs the copy and finds the cause.", None),
+        "The infrastructure lane runs the copy and finds the cause.", ("reason", "host")),
     "OffsiteBackupRunFailed": (
         "Off-site copy failed", "The last off-site copy run did not finish.",
-        "The infrastructure lane reads its log and repeats it.", None),
+        "The infrastructure lane reads its log and repeats it.", ("reason", "host")),
     "OffsitePrimaryCapacityCritical": (
         "Off-site storage is critically full", "The main off-site storage is nearly full.",
         "The operator frees or adds space.", None),
@@ -394,19 +405,19 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "The infrastructure lane refreshes it.", None),
     "OomEvidenceUnavailable": (
         "Cannot check for memory kills", "The check for out-of-memory kills could not run.",
-        "The infrastructure lane restores the check.", None),
+        "The infrastructure lane restores the check.", "host"),
     "OomKillUnclassified": (
         "Unexplained out-of-memory kill", "A process was stopped for lack of memory and the cause is not yet known.",
-        "The infrastructure lane classifies it.", None),
+        "The infrastructure lane classifies it.", ("unit", "host")),
     "PRBacklogRising3Days": (
         "Open changes keep piling up", "The number of open changes in a repository has risen for three days.",
-        "The CTO reviews what is blocking merges.", None),
+        "The CTO reviews what is blocking merges.", "repo"),
     "PRNeedsOwner": (
         "Open change needs an owner", "An open change has no recorded owner.",
-        "The CTO assigns someone to take it through review and landing.", None),
+        "The CTO assigns someone to take it through review and landing.", "repo"),
     "PROpenOver60m": (
         "Change open over an hour", "A change has stayed open for over an hour without landing.",
-        "Its owner pushes it through review or reports the blocker.", None),
+        "Its owner pushes it through review or reports the blocker.", "repo"),
     "PageListMissing": (
         "Page list is missing", "The Monitor's list of pages is missing, empty or out of date.",
         "The infrastructure lane checks the job that collects the list and restores it.", None),
@@ -433,49 +444,49 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "The release owner checks the schedule and runs the rehearsal.", None),
     "RemoteHostDiskAlmostFull": (
         "Remote storage is almost full", "Free storage on a remote machine is running low.",
-        "The infrastructure lane checks usage and plans cleanup before it fills.", None),
+        "The infrastructure lane checks usage and plans cleanup before it fills.", "host"),
     "RemoteHostDiskCritical": (
         "Remote storage is critically full", "A remote machine is nearly out of free storage.",
-        "The infrastructure lane checks what can be cleared safely and frees space.", None),
+        "The infrastructure lane checks what can be cleared safely and frees space.", "host"),
     "RemoteHostListenerEvidenceUnavailable": (
         "Remote port check unavailable", "The remote check for unexpected open network ports produced no result.",
-        "The infrastructure lane restores the check.", None),
+        "The infrastructure lane restores the check.", "host"),
     "RemoteHostLogHeartbeatProbeFailed": (
         "Remote log heartbeat check failed", "The check for a remote logging heartbeat failed.",
-        "The infrastructure lane checks the heartbeat probe and its result.", None),
+        "The infrastructure lane checks the heartbeat probe and its result.", "host"),
     "RemoteHostLogShippingStopped": (
         "Remote log delivery stopped", "Logs from a remote machine are no longer arriving.",
-        "The infrastructure lane checks the log sender and restores delivery.", None),
+        "The infrastructure lane checks the log sender and restores delivery.", "host"),
     "RemoteHostMemoryPressure": (
         "Remote machine is low on memory", "A remote machine is short of available memory.",
-        "The infrastructure lane checks which workloads are using the memory.", None),
+        "The infrastructure lane checks which workloads are using the memory.", "host"),
     "RemoteHostPatchingTelemetryStale": (
         "Remote update report is stale", "The status of remote system updates has not been refreshed in time.",
-        "The infrastructure lane checks the update report job and restores it.", None),
+        "The infrastructure lane checks the update report job and restores it.", "host"),
     "RemoteHostRebootRequired": (
         "Remote machine needs a restart", "A remote machine reports that it needs a restart.",
-        "The operator schedules the restart and checks that the machine returns.", None),
+        "The operator schedules the restart and checks that the machine returns.", "host"),
     "RemoteHostSystemdUnitCrashLooping": (
         "Remote service keeps crashing", "A service on a remote machine is repeatedly restarting.",
-        "The infrastructure lane checks the service errors and fixes the cause.", None),
+        "The infrastructure lane checks the service errors and fixes the cause.", ("unit", "host")),
     "RemoteHostSystemdUnitFailed": (
         "Remote service has failed", "A service on a remote machine stopped with an error.",
-        "The infrastructure lane finds the cause and restores the service.", None),
+        "The infrastructure lane finds the cause and restores the service.", ("unit", "host")),
     "RemoteHostTargetDown": (
         "Remote monitoring target unavailable", "The monitoring system cannot read metrics from a remote target.",
-        "The infrastructure lane checks the target and restores the reading.", None),
+        "The infrastructure lane checks the target and restores the reading.", "host"),
     "RemoteHostUnattendedUpgradeFailed": (
         "Automatic remote update failed", "An automatic system update on a remote machine failed.",
-        "The operator checks the failed update and schedules a retry.", None),
+        "The operator checks the failed update and schedules a retry.", "host"),
     "RequiredServiceInactive": (
         "Required service is not running", "A service that must run on every server is stopped or missing on one of them.",
-        "The infrastructure lane starts it again and finds out why it stopped.", None),
+        "The infrastructure lane starts it again and finds out why it stopped.", ("unit", "host")),
     "ReviewRoundsOver2": (
         "Change needs more than two review rounds", "A change has needed more than two review rounds.",
-        "The CTO checks whether the brief or the change should be reshaped.", None),
+        "The CTO checks whether the brief or the change should be reshaped.", "repo"),
     "ScorecardSourceDown": (
         "Scorecard data unavailable", "The data behind the scorecard cannot be read.",
-        "The infrastructure lane restores the source.", None),
+        "The infrastructure lane restores the source.", "source"),
     "SecretAgeUnknown": (
         "Secret age unknown", "The age of a secret cannot be determined.",
         "The operator checks and restores the secret age record.", None),
@@ -496,49 +507,49 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "The operator rotates the secret and updates the record.", None),
     "SecretStalenessSourceDown": (
         "Secret age readings unavailable", "The monitoring system cannot read the secret age reports.",
-        "The infrastructure lane restores reporting.", None),
+        "The infrastructure lane restores reporting.", "source"),
     "SecretStalenessTextfileStale": (
         "Secret age report is stale", "The secret age report has not been refreshed in time.",
         "The infrastructure lane checks the report job and restores it.", None),
     "SecurityAlertsOpen": (
         "Security alerts are open", "A repository has open security alerts.",
-        "The owning lane fixes or dismisses each with a reason.", None),
+        "The owning lane fixes or dismisses each with a reason.", "repo"),
     "SecurityAlertsSourceDown": (
         "Security alert data unavailable", "The security alert source could not be read.",
-        "The infrastructure lane restores the source.", None),
+        "The infrastructure lane restores the source.", "repo"),
     "SecurityAlertsTextfileStale": (
         "Security alert report is stale", "The security alert report has not been refreshed recently.",
         "The infrastructure lane restarts the report job.", None),
     "ServiceLogErrorBurst": (
         "Service errors increased suddenly", "A service logged an unusually large number of errors.",
-        "The service owner checks the errors and fixes the cause.", None),
+        "The service owner checks the errors and fixes the cause.", ("unit", "host")),
     "ShutDownUnitBecameActive": (
         "A shut-down service restarted", "A service that was turned off on purpose is running again.",
-        "The infrastructure lane stops it again and finds what restarted it.", None),
+        "The infrastructure lane stops it again and finds what restarted it.", ("unit", "host")),
     "SourcesSelectionVerificationFailed": (
         "Sources data selection check failed", "The selected Sources data failed verification.",
-        "The infrastructure lane checks the reported failure and corrects the selection.", None),
+        "The infrastructure lane checks the reported failure and corrects the selection.", ("reason", "source")),
     "SourcesSelectionVerificationMissing": (
         "Sources data selection check missing", "There is no result for the Sources data selection check.",
-        "The infrastructure lane runs the selection check and restores reporting.", None),
+        "The infrastructure lane runs the selection check and restores reporting.", ("reason", "source")),
     "SourcesSelectionVerificationStale": (
         "Sources data selection check is stale", "The Sources data selection check has not reported in time.",
-        "The infrastructure lane checks its schedule and runs it again.", None),
+        "The infrastructure lane checks its schedule and runs it again.", ("reason", "source")),
     "SreWatchTimerMissed": (
         "Reliability check did not run", "The scheduled reliability check missed its run.",
         "The infrastructure lane runs it and fixes the schedule.", None),
     "StalePRsIdleOver24h": (
         "Changes idle for over a day", "Open changes in a repository have seen no activity for over 24 hours.",
-        "Their owners continue or close them.", None),
+        "Their owners continue or close them.", "repo"),
     _STATE_ROOT_DISK_GROWTH: (
         "Stored state is growing quickly", "An area used to keep application state is growing faster than expected.",
-        "The infrastructure lane checks what is writing the data and whether retention is working.", None),
+        "The infrastructure lane checks what is writing the data and whether retention is working.", "host"),
     "StateRootUsageCollectionDown": (
         "State storage readings unavailable", "The monitoring system cannot collect state storage usage.",
-        "The infrastructure lane restores usage collection.", None),
+        "The infrastructure lane restores usage collection.", "host"),
     "StateRootUsageTelemetryStale": (
         "State storage readings are stale", "State storage usage has not been measured in time.",
-        "The infrastructure lane checks the usage collector and restores fresh readings.", None),
+        "The infrastructure lane checks the usage collector and restores fresh readings.", "host"),
     "SubscriptionPoolDrainPlanStale": (
         "Pool drain plan no longer applies",
         "This pool's drain plan entry is bound to a different reset than the meter shows, is unreadable or past its deadline, or the reset tolerance setting is invalid, so the entry does not steer the pool.",
@@ -554,10 +565,10 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "The infrastructure lane restores the reading.", "pool"),
     "SystemdUnitCrashLooping": (
         "A service keeps crashing", "A background service restarts again and again.",
-        "The infrastructure lane reads its log and fixes the cause.", None),
+        "The infrastructure lane reads its log and fixes the cause.", ("unit", "host")),
     "SystemdUnitFailed": (
         "A service has failed", "A background service stopped with an error.",
-        "The infrastructure lane restarts it and finds the cause.", None),
+        "The infrastructure lane restarts it and finds the cause.", ("unit", "host")),
     "TeacherApiProbeDown": (
         "Teacher API is not answering", "The teacher API failed its health probe.",
         "The infrastructure lane restarts it.", None),
@@ -566,13 +577,13 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "The infrastructure lane restores the reading.", None),
     "TempHygieneStale": (
         "Temporary storage check is stale", "The temporary storage check has not reported in time.",
-        "The infrastructure lane checks the cleanup job and restores reporting.", None),
+        "The infrastructure lane checks the cleanup job and restores reporting.", "host"),
     "TempHygieneUnreadable": (
         "Temporary storage check unreadable", "The temporary storage check could not be read.",
-        "The infrastructure lane checks the report and restores access to it.", None),
+        "The infrastructure lane checks the report and restores access to it.", "host"),
     "TempRootBytesHigh": (
         "Temporary storage use is high", "Temporary data is taking up more space than allowed.",
-        "The infrastructure lane finds what is using the space and clears expired temporary data.", None),
+        "The infrastructure lane finds what is using the space and clears expired temporary data.", "host"),
     "TempoDiskUsageOverBudget": (
         "Trace storage over budget", "Stored traces take up more space than planned.",
         "The infrastructure lane finds the largest sender and checks that old traces are removed.", None),
@@ -617,32 +628,24 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "Informational: no action needed; it is available for work again.", "pool"),
 }
 
-_ALERT_OWNERS: tuple[tuple[str, str], ...] = (
-    ("The owning worker or the CTO ", "Owning worker or CTO"), ("infrastructure lane ", "Infrastructure lane"),
-    ("The CTO ", "CTO"), ("The operator ", "Operator"), ("The coordinator ", "Coordinator"),
-    ("The lane's driver ", "Lane driver"), ("The owning lane ", "Owning lane"), ("The release owner ", "Release owner"),
-    ("The service owner ", "Service owner"), ("The task owner ", "Task owner"),
-    ("The retention job or its owner ", "Retention owner"), ("The launcher ", "Launcher"),
-)
 
-
-def alert_owner_role(alertname: str) -> str | None:
-    """Return the responsible role named in ``_ALERT_TEXT`` for ``alertname``, or ``None``."""
-    entry = _ALERT_TEXT.get(alertname)
-    return next((role for marker, role in _ALERT_OWNERS if marker in entry[2]), None) if entry else None
+def alert_owner(alertname: str) -> str | None:
+    """Return the Fleet area that owns ``alertname`` from ``alert_owners.yaml``, or ``None``."""
+    owners = load_config_data("alert_owners.yaml").get("owners")
+    owner = owners.get(alertname) if isinstance(owners, Mapping) else None
+    return owner if isinstance(owner, str) and owner else None
 
 
 def alert_copy(alertname: str) -> dict[str, str | None] | None:
-    """Return public title, meaning, next_step, and owner role for a known alert."""
+    """Return public title, meaning, next_step, and owner area for a known alert."""
     entry = _ALERT_TEXT.get(alertname)
     if entry is None:
         return None
     return {"alertname": alertname, "title": entry[0], "meaning": entry[1], "next_step": entry[2],
-            "owner": alert_owner_role(alertname)}
+            "owner": alert_owner(alertname)}
 
 
-# Fixed sets for the one subject label an alert may pass through. A value outside its set
-# is dropped, never echoed. Pools carry two id schemes (routing ids and usage-series ids).
+# Fixed sets for pool and cli subjects; host, source, unit, category and reason come from alert_owners.yaml.
 _POOL_LABELS = {
     **{pool_id: name for name, pool_id in POOL_IDS.items()},
     "claude-a": "Claude a", "claude-b": "Claude b", "codex-a": "Codex a", "codex-b": "Codex b",
@@ -652,6 +655,75 @@ _CLI_LABELS = {
     "agy": "AGY", "claude": "Claude", "codex": "Codex", "codexbar": "CodexBar",
     "cursor-agent": "Cursor agent", "grok": "Grok", "opencode": "OpenCode",
 }
+_SEVERITY_RANK = {"critical": 4, "warning": 3, "info": 2, "none": 1, "unknown": 0}
+_ALERTS_VISIBILITY: dict[str, frozenset[tuple[str, str]]] = {}
+
+
+def _confirmed_public(ctx: MonitorContext | None) -> frozenset[tuple[str, str]]:
+    """Reuse the existing public-visibility authority; without context nothing is confirmed."""
+    if (pairs := telemetry_reader.confirmed_public_pairs()) is not None:
+        return pairs
+    return frozenset() if ctx is None else git_hygiene_router.confirmed_public_by_key(ctx)
+
+
+def _alert_subject_tables(cfg: Mapping[str, Any]) -> tuple[dict[str, dict[str, str]], dict[str, FleetRepo], api_config.MonitorProjects]:
+    raw = cfg.get("subjects")
+    subjects: dict[str, dict[str, str]] = {
+        "pool": _POOL_LABELS, "cli": _CLI_LABELS,
+        **{k: dict(raw.get(k) or {}) if isinstance(raw, Mapping) else {} for k in ("host", "source", "unit", "category", "reason")},
+    }
+    host_map = {k: v for k, v in subjects["host"].items() if isinstance(v, str) and opaque_host_id(v)}
+    host_map.update({k: v for alias, v in parse_host_id_map().items() for k in (alias, v)})
+    host_map.update({name: name for name in (PRODUCTION_LINUX_HOST_ID, *_INCIDENT_SERVERS, placement.MAIN)})
+    with contextlib.suppress(placement.PlacementError):
+        host_map.update({s: s for s in placement.PlacementConfiguration.load().servers if opaque_host_id(s)})
+    subjects["host"] = host_map
+    for reason in disk_census.REASONS:
+        if reason != disk_census.REASON_NONE:
+            subjects["reason"].setdefault(reason, reason.replace("_", " "))
+    repo_index: dict[str, FleetRepo] = {}
+    with contextlib.suppress(FleetRepoError):
+        for repo in load_fleet_repos().values():
+            for alias in (repo.key, repo.local_name, *repo.slugs):
+                repo_index[alias] = repo
+    return subjects, repo_index, api_config.monitor_projects()
+
+
+def _resolve_subject(
+    labels: Mapping[str, Any], subject_kind: str | tuple[str, ...] | None, *,
+    subjects: Mapping[str, Mapping[str, str]], repo_index: Mapping[str, FleetRepo],
+    projects: api_config.MonitorProjects, confirmed_keys: frozenset[str],
+) -> tuple[str | None, tuple[tuple[str, str], ...]]:
+    """Extract allow-listed subject text and canonical dedup key parts from untrusted alert labels."""
+    if subject_kind is None:
+        return None, ()
+    primary: tuple[str, str, str] | None = None
+    host_part: tuple[str, str] | None = None
+    for kind in ((subject_kind,) if isinstance(subject_kind, str) else subject_kind):
+        raw = labels.get("host") if kind == "host" and "host" in labels else labels.get("server" if kind == "host" else kind)
+        if not isinstance(raw, str):
+            continue
+        key: str | None
+        val: str | None
+        if kind == "repo":
+            if (repo := repo_index.get(raw)) is None:
+                continue
+            key = repo.key
+            val = (projects.named[repo.key].name if repo.key in projects.named else repo.local_name) if (
+                repo.key in confirmed_keys and repo.key not in projects.hidden) else "a private repository"
+        else:
+            key = val = subjects.get(kind, {}).get(raw)
+        if val is None or key is None:
+            continue
+        if kind == "host":
+            host_part = (key, val)
+        elif primary is None:
+            primary = (kind, key, val)
+    if primary is not None and host_part is not None:
+        return f"{primary[2]} on {host_part[1]}", ((primary[0], primary[1]), ("host", host_part[0]))
+    if primary is not None:
+        return primary[2], ((primary[0], primary[1]),)
+    return (host_part[1], (("host", host_part[0]),)) if host_part is not None else (None, ())
 
 
 def _start_key(starts_at: str | None) -> datetime:
@@ -667,7 +739,7 @@ def _start_key(starts_at: str | None) -> datetime:
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
 
 
-def _alerts_reading() -> dict:
+def _alerts_reading(ctx: MonitorContext | None = None, *, confirmed: frozenset[tuple[str, str]] | None = None) -> dict:
     """Read firing alerts from the loopback Alertmanager and keep only allow-listed fields.
 
     Labels such as ``instance`` and ``job`` and the generator URL name hosts and
@@ -691,7 +763,11 @@ def _alerts_reading() -> dict:
     if not isinstance(raw, list):
         return {"status": "unknown", "reason_code": "alertmanager_invalid_response", "observed_at": observed_at,
                 "heartbeat": None, "alerts": []}
-    alerts: list[dict] = []
+    confirmed_keys = frozenset(k for k, _ in (_confirmed_public(ctx) if confirmed is None else confirmed))
+    cfg = load_config_data("alert_owners.yaml")
+    subjects, repo_index, projects = _alert_subject_tables(cfg)
+    owners = cfg.get("owners") if isinstance(cfg.get("owners"), Mapping) else {}
+    deduped: dict[tuple[str, tuple[tuple[str, str], ...]], dict] = {}
     heartbeat = False
     for item in raw:
         labels = item.get("labels") if isinstance(item, dict) else None
@@ -711,31 +787,53 @@ def _alerts_reading() -> dict:
                     "heartbeat": None, "alerts": []}
         if state != "active":
             continue
-        alertname = labels["alertname"]
-        if alertname in HEARTBEAT_ALERTNAMES:
+        raw_alertname = labels["alertname"]
+        if raw_alertname in HEARTBEAT_ALERTNAMES:
             heartbeat = True
             continue
-        if alertname.startswith(_STATE_ROOT_DISK_GROWTH):
-            alertname = _STATE_ROOT_DISK_GROWTH
-        alertname = panel_values.choice(alertname, _ALERT_TEXT, "UnrecognizedAlert")
+        normalized = _STATE_ROOT_DISK_GROWTH if raw_alertname.startswith(_STATE_ROOT_DISK_GROWTH) else raw_alertname
+        alertname = panel_values.choice(normalized, _ALERT_TEXT, "UnrecognizedAlert")
         title, meaning, next_step, subject_kind = _ALERT_TEXT.get(alertname, (None, None, None, None))
-        # Only the label the table names for this alert is read, and only as a fixed-set value.
-        subject = None
-        if subject_kind is not None and isinstance(labels.get(subject_kind), str):
-            subject = {"pool": _POOL_LABELS, "cli": _CLI_LABELS}[subject_kind].get(labels[subject_kind])
-        row = {
+        subject, subject_keys = _resolve_subject(
+            labels, subject_kind, subjects=subjects, repo_index=repo_index,
+            projects=projects, confirmed_keys=confirmed_keys,
+        )
+        raw_owner = owners.get(alertname)
+        owner = raw_owner if isinstance(raw_owner, str) and raw_owner else None
+        severity = panel_values.choice(labels.get("severity"), {"critical", "warning", "info", "none"}, "unknown")
+        starts_at = panel_values.timestamp(item.get("startsAt"))
+        dedup_key = (raw_alertname, subject_keys)
+        existing = deduped.get(dedup_key)
+        if existing is not None:
+            if _SEVERITY_RANK[severity] > _SEVERITY_RANK[existing["severity"]]:
+                existing["severity"] = severity
+            if _start_key(starts_at) < _start_key(existing["starts_at"]):
+                existing["starts_at"] = starts_at
+            continue
+        deduped[dedup_key] = {
             "alertname": alertname,
             "title": title,
             "meaning": meaning,
             "next_step": next_step,
             "subject": subject,
-            "severity": panel_values.choice(labels.get("severity"), {"critical", "warning", "info", "none"}, "unknown"),
-            "starts_at": panel_values.timestamp(item.get("startsAt")),
+            "owner": owner,
+            "severity": severity,
+            "starts_at": starts_at,
         }
-        alerts.append(row)
+    alerts = list(deduped.values())
     # Problems first (critical, then the rest), then information; oldest first within each.
     alerts.sort(key=lambda row: (row["severity"] == "info", row["severity"] != "critical", _start_key(row["starts_at"])))
     return {"status": "ok", "reason_code": None, "observed_at": observed_at, "heartbeat": heartbeat, "alerts": alerts}
+
+
+def _alerts_cache_read(ctx: MonitorContext, confirmed: frozenset[tuple[str, str]]) -> dict:
+    key = ctx_scoped_ttl_key(ctx, "ops", "alerts")
+    if _ALERTS_VISIBILITY.get(key) != confirmed:
+        reading = _alerts_reading(ctx, confirmed=confirmed)
+        cache_set(key, reading)
+        _ALERTS_VISIBILITY[key] = confirmed
+        return reading
+    return cache_get_or_compute(key, ALERTS_TTL_S, lambda: _alerts_reading(ctx, confirmed=confirmed))
 
 
 @router.get("/v1/alerts")
@@ -745,10 +843,11 @@ async def firing_alerts(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     ``status`` is ``unknown`` with a ``reason`` when Alertmanager cannot be read,
     so an outage never reads as "nothing firing".
     """
-    key = ctx_scoped_ttl_key(ctx, "ops", "alerts")
-    # This loopback read is cheap. Waiting for it on expiry avoids serving the
-    # previous page refresh's reading on every 30-second UI cycle.
-    reading = await cache_get_or_compute_async(key, ALERTS_TTL_S, _alerts_reading)
+    confirmed = _confirmed_public(ctx)
+    if telemetry_reader.confirmed_public_pairs() is not None:
+        reading = await asyncio.to_thread(_alerts_reading, ctx, confirmed=confirmed)
+    else:
+        reading = await asyncio.to_thread(_alerts_cache_read, ctx, confirmed)
     # The bound travels in the body too, so a reader that loses the headers still judges the age.
     payload = {**reading, "stale_after_s": ALERTS_STALE_AFTER_S}
     return JSONResponse(content=payload, headers=panel_values.snapshot_headers(
@@ -759,7 +858,7 @@ async def firing_alerts(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
 
 def warm_alerts(ctx: MonitorContext) -> None:
     """Keep the alerts reading current without a page open: one loopback read per TTL at most."""
-    cache_get_or_compute(ctx_scoped_ttl_key(ctx, "ops", "alerts"), ALERTS_TTL_S, _alerts_reading)
+    _alerts_cache_read(ctx, _confirmed_public(ctx))
 
 
 def stored_alerts(ctx: MonitorContext) -> dict | None:
