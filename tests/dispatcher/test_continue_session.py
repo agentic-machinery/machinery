@@ -538,6 +538,7 @@ def test_boundary_cleanup_exports_sessions_before_removing_sandbox_scratch(tmp_p
     )
     wb_b = object.__new__(write_boundary._Boundary)
     wb_b.args = wb_args
+    wb_b.base = wb_base
     wb_b.receipt = wb_receipt
     wb_b.session_export = ("claude", claude_dir, "rn-c", "b", None)
     wb_b._export_session()
@@ -546,3 +547,258 @@ def test_boundary_cleanup_exports_sessions_before_removing_sandbox_scratch(tmp_p
     assert wb_place.parent == peer_state / session_retention.KEPT_DIR_NAME
     assert not (wb_place / ".credentials.json").exists()
     assert (wb_place / "projects" / "-repo" / f"{_SID}.jsonl").is_file()
+
+
+def test_agy_parent_symlink_escape_refused_with_and_without_trusted_root(tmp_path):
+    """Defect class: a sandboxed Gemini run replaces runtime/home/.gemini or runtime/logs with a symlink to host data (F3)."""
+    host_gemini = tmp_path / "host-gemini"
+    host_app = host_gemini / "antigravity-cli"
+    (host_app / "conversations").mkdir(parents=True)
+    (host_app / "conversations" / f"{_CID}.db").write_bytes(b"HOST-SECRET-DB")
+    host_logs = tmp_path / "host-logs"
+    host_logs.mkdir()
+    (host_logs / "agy.log").write_text(f"conversation={_CID}\n", encoding="utf-8")
+
+    sandbox_base = tmp_path / "sandbox"
+    home = sandbox_base / "runtime" / "home"
+    home.mkdir(parents=True)
+    (home / ".gemini").symlink_to(host_gemini)
+    (sandbox_base / "runtime" / "logs").symlink_to(host_logs)
+
+    dest_root = tmp_path / "dest"
+    app_via_link = home / ".gemini" / "antigravity-cli"
+    log_via_link = sandbox_base / "runtime" / "logs" / "agy.log"
+
+    # Both trusted_root-anchored and unanchored calls must refuse parent symlink traversal.
+    for trusted in (sandbox_base, None):
+        res = session_retention.export_agy_session(
+            app_via_link, task_id="escape-test", run_nonce="rn-esc",
+            log_file=log_via_link, dest_root=dest_root, trusted_root=trusted,
+        )
+        assert res["status"] == "missing"
+        assert res["reason"] == "sandbox_app_dir_unavailable"
+    assert not (dest_root / session_retention.KEPT_DIR_NAME).exists() or list(
+        (dest_root / session_retention.KEPT_DIR_NAME).iterdir()
+    ) == []
+
+    # Even with a real app_dir, a symlinked runtime/logs directory cannot supply a conversation ID.
+    assert session_retention.extract_agy_session_id(log_file=log_via_link, trusted_root=sandbox_base) is None
+
+
+def test_truncated_export_after_partial_copy_aborts_and_leaves_no_kept_session(tmp_path, monkeypatch):
+    """Defect class: hitting byte/file limits after copying the first file finalizes a truncated session as available (F4)."""
+    monkeypatch.setattr(session_retention, "MAX_SESSION_BYTES", 64)
+    dest_root = tmp_path / "dest"
+
+    # 1. AGY: conversations/<id>.db fits (10 bytes), brain/<id>/huge.jsonl exceeds 64 bytes.
+    agy_base = tmp_path / "agy-trunc"
+    app = agy_base / "runtime" / "home" / ".gemini" / "antigravity-cli"
+    (app / "conversations").mkdir(parents=True)
+    (app / "brain" / _CID).mkdir(parents=True)
+    (app / "conversations" / f"{_CID}.db").write_bytes(b"0123456789")
+    (app / "brain" / _CID / "huge.jsonl").write_bytes(b"X" * 200)
+    agy_res = session_retention.export_agy_session(
+        app, task_id="agy-trunc", run_nonce="rn-1", dest_root=dest_root, trusted_root=agy_base,
+    )
+    assert agy_res["status"] == "missing"
+    assert agy_res["reason"] == "session_size_limit_exceeded"
+    assert agy_res["id"] == _CID
+
+    # 2. Claude: <sid>.jsonl fits (10 bytes), subagents/agent-1.jsonl exceeds 64 bytes.
+    cl_base = tmp_path / "cl-trunc"
+    cl_dir = cl_base / "claude-login"
+    sub_dir = cl_dir / "projects" / "-repo" / _SID / "subagents"
+    sub_dir.mkdir(parents=True)
+    (cl_dir / "projects" / "-repo" / f"{_SID}.jsonl").write_bytes(b"0123456789")
+    (sub_dir / "agent-1.jsonl").write_bytes(b"Y" * 200)
+    cl_res = session_retention.export_claude_session(
+        cl_dir, task_id="cl-trunc", run_nonce="rn-2", dest_root=dest_root, trusted_root=cl_base,
+    )
+    assert cl_res["status"] == "missing"
+    assert cl_res["reason"] == "session_size_limit_exceeded"
+    assert list((dest_root / session_retention.KEPT_DIR_NAME).iterdir()) == []
+
+
+def test_project_placement_preserves_boundary_memory_audit_and_handles_missing_launch():
+    """Defect class: _project_placement drops boundary/memory/audit when launch exists or crashes with TypeError when launch is absent (F1)."""
+    # 1. Present launch projects boundary, memory, change_capture AND session.
+    record: dict = {
+        "agent": "agy",
+        "agy_account": "b",
+        "server": "peer-1",
+        "placement": {"server": "peer-1"},
+    }
+    outcome = {
+        "status": "done",
+        "error": None,
+        "current_launch": 1,
+        "launches": {
+            "1": {
+                "exit_status": 0,
+                "memory": {"memory_peak_bytes": 12345, "memory_max_bytes": 99999},
+                "change_capture": {"protected": {}},
+                "boundary": {
+                    "canary_passed": True,
+                    "session": {
+                        "schema": session_retention.SCHEMA,
+                        "provider": "agy",
+                        "id": _CID,
+                        "status": "available",
+                        "kind": "kept",
+                        "place": "/var/tmp/peer/kept-sessions/t1.rn",
+                    },
+                },
+            },
+        },
+    }
+    worker._project_placement(record, outcome)
+    assert record["returncode"] == 0
+    assert record["worker_memory_peak_bytes"] == 12345
+    assert record["audit_peer"] == {"protected": {}}
+    assert record["write_boundary"]["canary_passed"] is True
+    assert record["session"]["status"] == "available" and record["session"]["id"] == _CID
+    assert record["session"]["server"] == "peer-1" and record["session"]["account"] == "b"
+
+    # 2. Missing launch does not raise TypeError and records explicit missing session.
+    record_missing: dict = {
+        "agent": "codex",
+        "codex_account": "sub",
+        "server": "peer-1",
+        "placement": {"server": "peer-1"},
+    }
+    worker._project_placement(record_missing, {
+        "status": "failed", "error": "prepare_refused", "current_launch": 1, "launches": {},
+    })
+    assert record_missing["session"]["status"] == "missing"
+    assert record_missing["session"]["reason"] == "placed_launch_not_imported"
+
+
+def test_dead_supervisor_observe_exports_local_sandbox_session_before_discard(tmp_path, monkeypatch):
+    """Defect class: a task whose supervisor died crashes in _observe() without exporting or recording its session (F5)."""
+    from lu_machinery.dispatcher import change_audit, git, item_owner, store
+
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    scratch_root = tmp_path / "scratch-root"
+    scratch_root.mkdir()
+    monkeypatch.setenv("LU_SCRATCH_ROOT", str(scratch_root))
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks_dir))
+    monkeypatch.setattr(worker, "_reap_settled", lambda *_a, **_kw: None)
+    monkeypatch.setattr(item_owner, "hand_over", lambda *_a, **_kw: None)
+    monkeypatch.setattr(git, "snapshot_delivery", lambda *_a, **_kw: {})
+    monkeypatch.setattr(change_audit, "settle", lambda *_a, **_kw: None)
+    monkeypatch.setattr("lu_machinery.orchestration.dead_worker_state.worker_liveness", lambda *_a, **_kw: False)
+
+    # Seed surviving AGY read-only sandbox scratch as left behind by a SIGKILLed supervisor.
+    task_id = "crashed-agy-1"
+    run_nonce = "rn-crash"
+    base = agy_sandbox.scratch(task_id)
+    app = base / "runtime" / "home" / ".gemini" / "antigravity-cli"
+    (app / "conversations").mkdir(parents=True)
+    (app / "conversations" / f"{_CID}.db").write_bytes(b"survived-crash")
+    log = base / "runtime" / "logs" / "agy.log"
+    log.parent.mkdir(parents=True)
+    log.write_text(f"conversation={_CID}\n", encoding="utf-8")
+
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    rec = {
+        "schema_version": 2,
+        "task_id": task_id,
+        "run_nonce": run_nonce,
+        "status": "running",
+        "pid": 999999,
+        "process_start": "dead:1",
+        "started_at": "2026-12-28T20:00:00+00:00",
+        "agent": "agy",
+        "model": "gemini-4-neon-high",
+        "effort": "high",
+        "mode": "read-only",
+        "worktree_path": str(wt),
+        "prompt_file": str(tasks_dir / f"{task_id}.prompt"),
+        "result_file": str(tasks_dir / f"{task_id}.result"),
+        "claude_account": None,
+        "agy_account": "b",
+        "provider": None,
+        "options": {},
+        "read_only_scratch": str(base),
+    }
+    store.replace(rec, tasks_dir / f"{task_id}.json")
+    settled = worker._observe(dict(rec), placement_reconcile=False)
+    assert settled["status"] == "crashed"
+    assert settled["session"]["status"] == "available"
+    assert settled["session"]["id"] == _CID
+    assert settled["session"]["kind"] == "kept"
+    assert (Path(settled["session"]["place"]) / "conversations" / f"{_CID}.db").read_bytes() == b"survived-crash"
+
+
+def test_bound_review_attempt_boundary_exports_allowlisted_session_before_temp_cleanup(tmp_path, monkeypatch):
+    """Defect class: bound formal review attempts delete their temp home without retaining the session (F6)."""
+    import tempfile
+
+    from lu_machinery.agent_runtime.attempt_boundary import AttemptBoundary
+
+    scratch_root = tmp_path / "scratch-root"
+    scratch_root.mkdir()
+    monkeypatch.setenv("LU_SCRATCH_ROOT", str(scratch_root))
+
+    # 1. AttemptBoundary.cleanup() exports allowlisted AGY session, drops OAuth token, deletes temp home.
+    temp_dir = tempfile.TemporaryDirectory(dir=tmp_path)
+    write_root = Path(temp_dir.name) / "runtime"
+    home = write_root / "home"
+    app = home / ".gemini" / "antigravity-cli"
+    (app / "conversations").mkdir(parents=True)
+    (app / "brain" / _CID / ".system_generated" / "logs").mkdir(parents=True)
+    (app / "conversations" / f"{_CID}.db").write_bytes(b"bound-review-db")
+    (app / "brain" / _CID / ".system_generated" / "logs" / "transcript.jsonl").write_text("{}\n", encoding="utf-8")
+    (app / "antigravity-oauth-token").write_text("SECRET-REVIEW-TOKEN", encoding="utf-8")
+
+    boundary = object.__new__(AttemptBoundary)
+    boundary.temp = temp_dir
+    boundary.egress = None
+    boundary.connection = None
+    boundary.egress_evidence = {}
+    boundary.created_interpreter = False
+    boundary.agent = "agy"
+    boundary.write_root = write_root
+    boundary._session_trusted_root = write_root
+    boundary._session_home = home
+    boundary._session_task_id = "review-bound-1"
+    boundary._session_run_nonce = "rn-rev"
+    boundary._session_account = "b"
+
+    evidence = boundary.cleanup()
+    assert not write_root.exists()
+    sess = evidence["session"]
+    assert sess["status"] == "available" and sess["id"] == _CID and sess["kind"] == "kept"
+    place = Path(sess["place"])
+    assert not (place / "antigravity-oauth-token").exists()
+    assert (place / "conversations" / f"{_CID}.db").read_bytes() == b"bound-review-db"
+
+    # 2. worker._finalize_local_session preserves the bound attempt session rather than overwriting it with missing.
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    spec = TaskSpec(
+        "review-bound-1", "agy", "gemini-4-neon-high", "high", "read-only",
+        wt, tmp_path / "p", tmp_path / "r", None, None, {}, agy_account="b",
+    )
+    record = {"agent": "agy", "agy_account": "b", "run_nonce": "rn-rev", "review_attempt": {"review_id": "r1"}, "session": sess}
+    finalized = worker._finalize_local_session(
+        record, spec, tmp_path / "review-bound-1.json",
+        stdout_path=tmp_path / "out.log", invocation_env=None, start_refusal=None,
+    )
+    assert finalized is not None and finalized["status"] == "available" and finalized["id"] == _CID
+
+    # 3. Export timeout budget aborts without failing cleanup and records explicit missing reason.
+    temp_to = tempfile.TemporaryDirectory(dir=tmp_path)
+    wr_to = Path(temp_to.name) / "runtime"
+    home_to = wr_to / "home"
+    codex_rollout = home_to / ".codex" / "sessions" / "2026" / "12" / "28" / f"rollout-2026-12-28-{_TID}.jsonl"
+    codex_rollout.parent.mkdir(parents=True)
+    codex_rollout.write_text('{"type":"session_meta"}\n', encoding="utf-8")
+    res_to = session_retention.export_attempt_home_session(
+        "codex", home_to, trusted_root=wr_to, task_id="review-to", run_nonce="rn-to",
+        dest_root=scratch_root, max_duration_s=-1.0,
+    )
+    temp_to.cleanup()
+    assert res_to["status"] == "missing" and res_to["reason"] == "session_export_timeout"

@@ -1330,6 +1330,22 @@ class AttemptBoundary:
         self.egress = None
         self.egress_evidence: dict = {}
         self.agent = agent
+        self._session_task_id = (
+            tool_config.get("session_task_id") if isinstance(tool_config.get("session_task_id"), str) else None
+        )
+        self._session_run_nonce = (
+            tool_config.get("run_nonce") if isinstance(tool_config.get("run_nonce"), str) else None
+        )
+        self._session_account = next(
+            (
+                tool_config[key]
+                for key in (AGY_ACCOUNT_KEY, CODEX_ACCOUNT_KEY, CLAUDE_ACCOUNT_KEY)
+                if isinstance(tool_config.get(key), str) and tool_config[key]
+            ),
+            None,
+        )
+        self._session_home: Path | None = None
+        self._session_trusted_root: Path | None = None
         try:
             if platform.system() != "Linux":
                 raise ReviewIsolationError(
@@ -1345,6 +1361,7 @@ class AttemptBoundary:
                 self.workspace.mkdir(mode=0o700)
             self.write_root = base / "runtime"
             self.write_root.mkdir(mode=0o700)
+            self._session_trusted_root = self.write_root
             for name, content in closure.items():
                 destination = self.workspace / name
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1353,6 +1370,7 @@ class AttemptBoundary:
             (self.write_root / "tmp").mkdir()
             self.env = {"LANG": "C.UTF-8"} if self.consumer else build_agent_env(provider=agent)
             home.mkdir()
+            self._session_home = home
             if agent == "codex":
                 self.env.update(stage_codex_account_auth(tool_config.get(CODEX_ACCOUNT_KEY), home))
             elif agent != "agy":
@@ -1610,6 +1628,34 @@ class AttemptBoundary:
                 boundary=self,
             )
 
+    def _export_session(self) -> dict | None:
+        """Export only allowlisted session files from the attempt's private home before temp removal (#3975)."""
+        if not self._session_task_id or self._session_home is None or self._session_trusted_root is None:
+            return None
+        from lu_machinery.dispatcher import session_retention
+
+        if self.agent not in session_retention.SUPPORTED_PROVIDERS:
+            return None
+        max_export_s = 5.0  # not-a-parameter: bounded best-effort session export before temporary home removal
+        try:
+            return session_retention.export_attempt_home_session(
+                self.agent,
+                self._session_home,
+                trusted_root=self._session_trusted_root,
+                task_id=self._session_task_id,
+                run_nonce=self._session_run_nonce,
+                account=self._session_account,
+                server="main",
+                max_duration_s=max_export_s,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            return session_retention.missing_session(
+                self.agent,
+                server="main",
+                account=self._session_account,
+                reason=f"export_error:{type(exc).__name__}",
+            )
+
     def cleanup(self) -> dict:
         try:
             if self.egress is not None:
@@ -1629,7 +1675,12 @@ class AttemptBoundary:
                     if self.created_interpreter:
                         (self.workspace / ".venv").unlink(missing_ok=True)
                 finally:
-                    self.temp.cleanup()
+                    try:
+                        exported = self._export_session()
+                        if exported is not None:
+                            self.egress_evidence["session"] = exported
+                    finally:
+                        self.temp.cleanup()
         return self.egress_evidence
 
 

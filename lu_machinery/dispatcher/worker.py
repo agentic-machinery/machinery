@@ -366,6 +366,25 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                     verdict_record.mark(current)
                 if _placed_server(current):
                     current["provider_pgid"] = None  # there was never a local provider process
+                if current.get("session") is None and current.get("agent") in session_retention.SUPPORTED_PROVIDERS:
+                    if placed_srv := _placed_server(current):
+                        current["session"] = session_retention.missing_session(
+                            str(current["agent"]),
+                            server=str(placed_srv),
+                            account=_session_account(current),
+                            reason="supervisor_crashed_before_placement_recovery",
+                        )
+                    else:
+                        crashed_logs = current.get("log_paths")
+                        raw_stdout = crashed_logs.get("stdout") if isinstance(crashed_logs, dict) else None
+                        crashed_stdout = (
+                            Path(raw_stdout) if isinstance(raw_stdout, str) and raw_stdout
+                            else path.parent / "logs" / f"{current['task_id']}.stdout.log"
+                        )
+                        current["session"] = _finalize_local_session(
+                            current, _spec(current, {}), path,
+                            stdout_path=crashed_stdout, invocation_env=None, start_refusal=None,
+                        )
                 _discard_read_only_scratch(current)  # a killed supervisor never reached its own cleanup
                 current["duration_s"] = (
                     datetime.fromisoformat(current["finished_at"]) - datetime.fromisoformat(current["started_at"])
@@ -3641,10 +3660,11 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                     worktree=worktree,
                     server=str(record.get("server") or "peer"),
                 )
-                agy_sandbox._write_private(
-                    run_dir / placement.SESSION_BLOB,
-                    json.dumps(placed_session, sort_keys=True).encode("utf-8"),
-                )
+                if placed_session.get("status") == "available":
+                    agy_sandbox._write_private(
+                        run_dir / placement.SESSION_BLOB,
+                        json.dumps(placed_session, sort_keys=True).encode("utf-8"),
+                    )
         if record.get("read_only_scratch"):
             _discard_read_only_scratch(record)
         if start is not None:
@@ -3994,20 +4014,24 @@ def _finalize_local_session(
             spec.agent, server="main", account=account, reason=f"never_started:{start_refusal}",
         )
     if record.get("review_attempt"):
+        validated = session_retention.validate_session_record(record.get("session"))
+        if validated is not None:
+            return {**validated, "server": "main", "account": account}
         return session_retention.missing_session(
             spec.agent, server="main", account=account, session_id=review_attempt_session_id,
-            reason="bound_review_attempt_ephemeral",
+            reason="bound_review_attempt_no_session",
         )
     if spec.agent == "agy" and spec.mode == "read-only":
         exported = _read_receipt_session(agy_sandbox.receipt_file(spec.final_file))
         if exported is None:
             # Launcher may have been killed before cleanup exported the session; export before discard.
             base = agy_sandbox.scratch(spec.task_id)
-            app = base / "runtime" / "home" / ".gemini" / "antigravity-cli"
-            if app.is_dir() and not app.is_symlink():
+            if base.is_dir() and not base.is_symlink():
+                app = base / "runtime" / "home" / ".gemini" / "antigravity-cli"
                 exported = session_retention.export_agy_session(
                     app, task_id=spec.task_id, run_nonce=run_nonce, account=account,
-                    server="main", log_file=base / "runtime" / "logs" / "agy.log", stdout_path=stdout_path,
+                    server="main", log_file=base / "runtime" / "logs" / "agy.log",
+                    stdout_path=stdout_path, trusted_root=base,
                 )
         if exported is not None:
             return {**exported, "server": "main", "account": account}
@@ -4020,16 +4044,17 @@ def _finalize_local_session(
         exported = _read_receipt_session(write_boundary.receipt_file(path))
         if exported is None:
             base = write_boundary.scratch(spec.task_id)
-            if spec.agent == "codex" and (base / write_boundary._CODEX_HOME).is_dir():
-                exported = session_retention.export_codex_session(
-                    base / write_boundary._CODEX_HOME, task_id=spec.task_id, run_nonce=run_nonce,
-                    account=account, server="main", stdout_path=stdout_path,
-                )
-            elif spec.agent == "claude" and (base / "claude-login").is_dir():
-                exported = session_retention.export_claude_session(
-                    base / "claude-login", task_id=spec.task_id, run_nonce=run_nonce,
-                    account=account, server="main", stdout_path=stdout_path,
-                )
+            if base.is_dir() and not base.is_symlink():
+                if spec.agent == "codex":
+                    exported = session_retention.export_codex_session(
+                        base / write_boundary._CODEX_HOME, task_id=spec.task_id, run_nonce=run_nonce,
+                        account=account, server="main", stdout_path=stdout_path, trusted_root=base,
+                    )
+                elif spec.agent == "claude":
+                    exported = session_retention.export_claude_session(
+                        base / "claude-login", task_id=spec.task_id, run_nonce=run_nonce,
+                        account=account, server="main", stdout_path=stdout_path, trusted_root=base,
+                    )
         if exported is not None:
             return {**exported, "server": "main", "account": account}
         extracted = (session_retention.extract_codex_session_id(stdout_path) if spec.agent == "codex"
@@ -4091,12 +4116,6 @@ def _project_placement(record: dict, outcome: dict) -> None:
                 record["session"] = session_retention.missing_session(
                     agent, server=server, account=account, reason="placed_session_not_reported",
                 )
-    elif isinstance(agent, str) and agent in session_retention.SUPPORTED_PROVIDERS and "session" not in record:
-        server = str((record.get("placement") or {}).get("server") or record.get("server") or "peer")
-        record["session"] = session_retention.missing_session(
-            agent, server=server, account=_session_account(record),
-            reason="placed_launch_not_imported",
-        )
         if "memory" in launch:
             mem = launch["memory"]
             record["placement"]["memory"] = mem
@@ -4112,6 +4131,12 @@ def _project_placement(record: dict, outcome: dict) -> None:
             record["write_boundary"] = boundary
             if (count := _verified_sources_count(boundary)) is not None:
                 record["sources_mcp_call_count"] = count
+    elif isinstance(agent, str) and agent in session_retention.SUPPORTED_PROVIDERS and "session" not in record:
+        server = str((record.get("placement") or {}).get("server") or record.get("server") or "peer")
+        record["session"] = session_retention.missing_session(
+            agent, server=server, account=_session_account(record),
+            reason="placed_launch_not_imported",
+        )
 
 
 def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement.PlacementSettings, *,

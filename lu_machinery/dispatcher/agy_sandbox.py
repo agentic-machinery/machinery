@@ -3679,6 +3679,7 @@ class _Boundary:
             account=getattr(self.args, "agy_account", None),
             server="main",
             log_file=log,
+            trusted_root=self.base,
         )
 
     def _export_tool_results(self) -> None:

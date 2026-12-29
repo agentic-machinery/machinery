@@ -276,7 +276,10 @@ def run(spec: Any, record: dict, prompt: str, deadlines: tuple[float, int, int])
     finally:
         # Cancellation unwinds past Outcome. The supervisor still settles this
         # same record, so preserve cleanup's evidence here on every exit.
+        exported_session = egress_evidence.pop("session", None)
         record["review_attempt_egress"] = egress_evidence
+        if isinstance(exported_session, dict):
+            record["session"] = exported_session
     # Only an identity the runtime observed from the provider is attested; a requested model never is.
     known = result.identity_state == "observed"
     identity = dict(
@@ -369,7 +372,7 @@ def _route(spec: Any, record: dict) -> dict:
     from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_ACCOUNT_KEY, resolve_claude_account_label
     from lu_machinery.dispatcher import admission
 
-    route: dict = {"run_nonce": record["run_nonce"]}
+    route: dict = {"run_nonce": record["run_nonce"], "session_task_id": record["task_id"]}
     if spec.agent == "codex":
         from lu_machinery.agent_runtime.attempt_boundary import CODEX_ACCOUNT_KEY
         from lu_machinery.agent_runtime.codex_accounts import resolve_codex_account_label

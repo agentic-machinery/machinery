@@ -3569,6 +3569,7 @@ class _Boundary:
             self.receipt["session"] = session_retention.export_sandbox_session(
                 provider, source_dir, task_id=self.args.task_id, run_nonce=run_nonce,
                 account=account, server=server, log_file=log_file, dest_root=dest_root,
+                trusted_root=self.base,
             )
         except (OSError, ValueError, RuntimeError) as exc:
             self.receipt["session"] = session_retention.missing_session(

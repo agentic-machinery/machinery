@@ -111,12 +111,19 @@ class _Budget:
     max_files: int
     bytes_used: int = 0
     files_used: int = 0
+    deadline: float | None = None
 
     @classmethod
-    def default(cls) -> _Budget:
-        return cls(max_bytes=MAX_SESSION_BYTES, max_files=MAX_SESSION_FILES)
+    def default(cls, *, max_duration_s: float | None = None) -> _Budget:
+        deadline = (time.monotonic() + max_duration_s) if max_duration_s is not None else None
+        return cls(max_bytes=MAX_SESSION_BYTES, max_files=MAX_SESSION_FILES, deadline=deadline)
+
+    def _check_deadline(self) -> None:
+        if self.deadline is not None and time.monotonic() > self.deadline:
+            raise _ExportAborted("session_export_timeout")
 
     def reserve_file(self, expected_size: int) -> None:
+        self._check_deadline()
         if self.files_used + 1 > self.max_files:
             raise _ExportAborted("session_file_limit_exceeded")
         if expected_size < 0 or self.bytes_used + expected_size > self.max_bytes:
@@ -124,6 +131,7 @@ class _Budget:
         self.files_used += 1
 
     def charge_bytes(self, count: int) -> None:
+        self._check_deadline()
         if count < 0 or self.bytes_used + count > self.max_bytes:
             raise _ExportAborted("session_size_limit_exceeded")
         self.bytes_used += count
@@ -232,6 +240,93 @@ def _open_dir_strict(
     except BaseException:
         os.close(fd)
         raise
+
+
+def _open_dir_chain(
+    target: Path,
+    *,
+    trusted_root: Path | None,
+    uid: int,
+    min_tail_hops: int = 1,
+) -> tuple[int, os.stat_result, int]:
+    """Open ``target`` walking every untrusted hop with ``O_NOFOLLOW | O_DIRECTORY`` and mount/uid checks."""
+    if trusted_root is not None:
+        try:
+            rel = target.relative_to(trusted_root)
+        except ValueError:
+            raise _ExportAborted("session_dir_outside_trusted_root") from None
+        anchor = trusted_root
+        hops = rel.parts
+    else:
+        parts = target.parts
+        tail = min(max(min_tail_hops, 1), max(len(parts) - 1, 0))
+        if tail == 0:
+            return _open_dir_strict(str(target), uid=uid)
+        anchor = Path(*parts[:-tail])
+        hops = parts[-tail:]
+    cur_fd, cur_info, cur_mount = _open_dir_strict(str(anchor), uid=uid)
+    if not hops:
+        return cur_fd, cur_info, cur_mount
+    root_dev, root_mount = cur_info.st_dev, cur_mount
+    try:
+        for part in hops:
+            if part in ("", ".", ".."):
+                raise _ExportAborted("unsafe_session_path_component")
+            next_fd, next_info, next_mount = _open_dir_strict(
+                part, cur_fd, expected_dev=root_dev, expected_mount=root_mount, uid=uid,
+            )
+            os.close(cur_fd)
+            cur_fd, cur_info, cur_mount = next_fd, next_info, next_mount
+        return cur_fd, cur_info, cur_mount
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+_LOG_READ_MAX_BYTES = 1024 * 1024  # not-a-parameter: safety cap on reading a provider log for UUID extraction
+_AGY_MIN_TAIL_HOPS = 2  # not-a-parameter: fixed .gemini/antigravity-cli suffix depth
+
+
+def _read_text_strict(
+    target: Path,
+    *,
+    trusted_root: Path | None = None,
+    uid: int | None = None,
+    max_bytes: int = _LOG_READ_MAX_BYTES,
+) -> str | None:
+    """Read an owned single-link regular text file without following symlinks on untrusted hops."""
+    owner = os.geteuid() if uid is None else uid
+    scoped_root = trusted_root if (trusted_root is not None and target.is_relative_to(trusted_root)) else None
+    try:
+        dir_fd, dir_info, _ = _open_dir_chain(
+            target.parent, trusted_root=scoped_root, uid=owner, min_tail_hops=1,
+        )
+    except (OSError, _ExportAborted):
+        return None
+    try:
+        fd = os.open(target.name, _FILE_READ_FLAGS, dir_fd=dir_fd)
+    except OSError:
+        return None
+    finally:
+        os.close(dir_fd)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner
+                or info.st_dev != dir_info.st_dev or info.st_nlink != 1):
+            return None
+        chunks: list[bytes] = []
+        remaining = max_bytes
+        while remaining > 0:
+            chunk = os.read(fd, min(_COPY_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 def _mkdir_and_open(parent_fd: int, name: str) -> int:
@@ -464,20 +559,33 @@ def _read_meta(directory: Path) -> dict[str, Any] | None:
 # --- Session ID extraction from provider streams and logs ---
 
 
-def extract_agy_session_id(*, log_file: Path | None = None, stdout_path: Path | None = None) -> str | None:
+def extract_agy_session_id(
+    *,
+    log_file: Path | None = None,
+    stdout_path: Path | None = None,
+    trusted_root: Path | None = None,
+) -> str | None:
     """Resolve an AGY conversation UUID from its diagnostic log or stream-json stdout."""
-    from lu_machinery.dispatcher.providers.agy import conversation_id as log_conversation_id
+    from lu_machinery.agent_runtime.adapters.agy import _AGY_CONVERSATION_RE
     from lu_machinery.dispatcher.providers.agy import stream_conversation_id
 
-    if log_file is not None and log_file.is_file() and not log_file.is_symlink():
-        found = log_conversation_id(log_file)
-        if isinstance(found, str) and _UUID_RE.fullmatch(found):
-            return found
-    if stdout_path is not None and stdout_path.is_file() and not stdout_path.is_symlink():
-        with contextlib.suppress(OSError):
-            found = stream_conversation_id(stdout_path.read_text(encoding="utf-8", errors="replace"))
+    if log_file is not None:
+        text = _read_text_strict(log_file, trusted_root=trusted_root)
+        if text:
+            latest: str | None = None
+            for line in text.splitlines():
+                match = _AGY_CONVERSATION_RE.search(line)
+                if match:
+                    latest = match.group("id")
+            if isinstance(latest, str) and _UUID_RE.fullmatch(latest):
+                return latest
+    if stdout_path is not None:
+        text = _read_text_strict(stdout_path)
+        if text:
+            found = stream_conversation_id(text)
             if isinstance(found, str) and _UUID_RE.fullmatch(found):
                 return found
+    return None
     return None
 
 
@@ -572,6 +680,42 @@ def _default_account(provider: str, account: str | None) -> str | None:
     return None
 
 
+def export_attempt_home_session(
+    provider: str,
+    home_dir: Path,
+    *,
+    trusted_root: Path,
+    task_id: str,
+    run_nonce: str | None = None,
+    account: str | None = None,
+    server: str = "main",
+    dest_root: Path | None = None,
+    max_duration_s: float | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Export allowlisted session files from a bound formal review attempt's private ``HOME``."""
+    if provider == _AGY_FORMAT:
+        source_dir = home_dir / ".gemini" / "antigravity-cli"
+    elif provider == _CODEX_FORMAT:
+        source_dir = home_dir / ".codex"
+    elif provider == _CLAUDE_FORMAT:
+        source_dir = home_dir / ".claude"
+    else:
+        return missing_session(provider, server=server, account=account, reason="provider_has_no_session_store")
+    return export_sandbox_session(
+        provider,
+        source_dir,
+        task_id=task_id,
+        run_nonce=run_nonce,
+        account=account,
+        server=server,
+        dest_root=dest_root,
+        trusted_root=trusted_root,
+        max_duration_s=max_duration_s,
+        now=now,
+    )
+
+
 def export_sandbox_session(
     provider: str,
     source_dir: Path,
@@ -583,23 +727,28 @@ def export_sandbox_session(
     log_file: Path | None = None,
     stdout_path: Path | None = None,
     dest_root: Path | None = None,
+    trusted_root: Path | None = None,
+    max_duration_s: float | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Dispatch sandbox session export by CLI session format."""
     if provider == _AGY_FORMAT:
         return export_agy_session(
             source_dir, task_id=task_id, run_nonce=run_nonce, account=account,
-            server=server, log_file=log_file, stdout_path=stdout_path, dest_root=dest_root, now=now,
+            server=server, log_file=log_file, stdout_path=stdout_path,
+            dest_root=dest_root, trusted_root=trusted_root, max_duration_s=max_duration_s, now=now,
         )
     if provider == _CODEX_FORMAT:
         return export_codex_session(
             source_dir, task_id=task_id, run_nonce=run_nonce, account=account,
-            server=server, stdout_path=stdout_path, dest_root=dest_root, now=now,
+            server=server, stdout_path=stdout_path, dest_root=dest_root,
+            trusted_root=trusted_root, max_duration_s=max_duration_s, now=now,
         )
     if provider == _CLAUDE_FORMAT:
         return export_claude_session(
             source_dir, task_id=task_id, run_nonce=run_nonce, account=account,
-            server=server, stdout_path=stdout_path, dest_root=dest_root, now=now,
+            server=server, stdout_path=stdout_path, dest_root=dest_root,
+            trusted_root=trusted_root, max_duration_s=max_duration_s, now=now,
         )
     return missing_session(provider, server=server, account=account, reason="provider_has_no_session_store")
 
@@ -614,18 +763,25 @@ def export_agy_session(
     log_file: Path | None = None,
     stdout_path: Path | None = None,
     dest_root: Path | None = None,
+    trusted_root: Path | None = None,
+    max_duration_s: float | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Export only AGY's conversation file(s) and brain/<id>/ (excluding scratch) from a sandbox home."""
     resolved_account = _default_account(_AGY_FORMAT, account)
     try:
         uid = os.geteuid()
-        app_fd, app_info, app_mount = _open_dir_strict(str(app_dir), uid=uid)
+        app_fd, app_info, app_mount = _open_dir_chain(
+            app_dir, trusted_root=trusted_root, uid=uid, min_tail_hops=_AGY_MIN_TAIL_HOPS,
+        )
     except (OSError, _ExportAborted):
         return missing_session(_AGY_FORMAT, server=server, account=resolved_account, reason="sandbox_app_dir_unavailable")
     staging: Path | None = None
+    conv_id: str | None = None
     try:
-        conv_id = extract_agy_session_id(log_file=log_file, stdout_path=stdout_path)
+        conv_id = extract_agy_session_id(
+            log_file=log_file, stdout_path=stdout_path, trusted_root=trusted_root,
+        )
         if conv_id is None:
             conv_id = _sole_agy_conversation_in_dir(
                 app_fd, expected_dev=app_info.st_dev, expected_mount=app_mount, uid=uid,
@@ -640,15 +796,18 @@ def export_agy_session(
             )
         staging = root / f".staging-{task_id}-{uuid.uuid4().hex}"
         staging.mkdir(mode=0o700)
-        budget = _Budget.default()
+        budget = _Budget.default(max_duration_s=max_duration_s)
         stage_fd = os.open(staging, _DIR_FLAGS)
         try:
             # 1. conversations/<conv_id>.db* / <conv_id>.pb
             conv_pattern = re.compile(re.escape(conv_id) + r"\.(?:db(?:-wal|-shm)?|pb)")
-            with contextlib.suppress(OSError, _ExportAborted):
+            try:
                 src_convs, _, _ = _open_dir_strict(
                     "conversations", app_fd, expected_dev=app_info.st_dev, expected_mount=app_mount, uid=uid,
                 )
+            except FileNotFoundError:
+                src_convs = None
+            if src_convs is not None:
                 try:
                     with os.scandir(src_convs) as entries:
                         matched = sorted(entry.name for entry in entries if conv_pattern.fullmatch(entry.name))
@@ -665,30 +824,37 @@ def export_agy_session(
                 finally:
                     os.close(src_convs)
             # 2. brain/<conv_id>/ excluding scratch/
-            with contextlib.suppress(OSError, _ExportAborted):
+            try:
                 src_brain, _, _ = _open_dir_strict(
                     "brain", app_fd, expected_dev=app_info.st_dev, expected_mount=app_mount, uid=uid,
                 )
+            except FileNotFoundError:
+                src_brain = None
+            if src_brain is not None:
                 try:
-                    src_conv_brain, _, _ = _open_dir_strict(
-                        conv_id, src_brain, expected_dev=app_info.st_dev, expected_mount=app_mount, uid=uid,
-                    )
                     try:
-                        dst_brain = _mkdir_and_open(stage_fd, "brain")
+                        src_conv_brain, _, _ = _open_dir_strict(
+                            conv_id, src_brain, expected_dev=app_info.st_dev, expected_mount=app_mount, uid=uid,
+                        )
+                    except FileNotFoundError:
+                        src_conv_brain = None
+                    if src_conv_brain is not None:
                         try:
-                            dst_conv_brain = _mkdir_and_open(dst_brain, conv_id)
+                            dst_brain = _mkdir_and_open(stage_fd, "brain")
                             try:
-                                _copy_tree_strict(
-                                    src_conv_brain, dst_conv_brain, expected_dev=app_info.st_dev,
-                                    expected_mount=app_mount, uid=uid, budget=budget,
-                                    skip_dirs=frozenset({"scratch"}),
-                                )
+                                dst_conv_brain = _mkdir_and_open(dst_brain, conv_id)
+                                try:
+                                    _copy_tree_strict(
+                                        src_conv_brain, dst_conv_brain, expected_dev=app_info.st_dev,
+                                        expected_mount=app_mount, uid=uid, budget=budget,
+                                        skip_dirs=frozenset({"scratch"}),
+                                    )
+                                finally:
+                                    os.close(dst_conv_brain)
                             finally:
-                                os.close(dst_conv_brain)
+                                os.close(dst_brain)
                         finally:
-                            os.close(dst_brain)
-                    finally:
-                        os.close(src_conv_brain)
+                            os.close(src_conv_brain)
                 finally:
                     os.close(src_brain)
         finally:
@@ -706,9 +872,14 @@ def export_agy_session(
         staging = None
         return record
     except _ExportAborted as exc:
-        return missing_session(_AGY_FORMAT, server=server, account=resolved_account, reason=exc.reason)
+        return missing_session(
+            _AGY_FORMAT, server=server, account=resolved_account, session_id=conv_id, reason=exc.reason,
+        )
     except (OSError, ValueError) as exc:
-        return missing_session(_AGY_FORMAT, server=server, account=resolved_account, reason=f"export_error:{type(exc).__name__}")
+        return missing_session(
+            _AGY_FORMAT, server=server, account=resolved_account, session_id=conv_id,
+            reason=f"export_error:{type(exc).__name__}",
+        )
     finally:
         os.close(app_fd)
         if staging is not None and os.path.lexists(staging):
@@ -725,6 +896,8 @@ def export_codex_session(
     server: str = "main",
     stdout_path: Path | None = None,
     dest_root: Path | None = None,
+    trusted_root: Path | None = None,
+    max_duration_s: float | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Export only Codex rollout JSONL file(s) from a sandbox task-local ``CODEX_HOME``."""
@@ -732,7 +905,9 @@ def export_codex_session(
     expected_tid = extract_codex_session_id(stdout_path)
     try:
         uid = os.geteuid()
-        home_fd, home_info, home_mount = _open_dir_strict(str(codex_home), uid=uid)
+        home_fd, home_info, home_mount = _open_dir_chain(
+            codex_home, trusted_root=trusted_root, uid=uid, min_tail_hops=1,
+        )
     except (OSError, _ExportAborted):
         return missing_session(
             _CODEX_FORMAT, server=server, account=resolved_account, session_id=expected_tid,
@@ -803,7 +978,7 @@ def export_codex_session(
             )
         staging = root / f".staging-{task_id}-{uuid.uuid4().hex}"
         staging.mkdir(mode=0o700)
-        budget = _Budget.default()
+        budget = _Budget.default(max_duration_s=max_duration_s)
         stage_fd = os.open(staging, _DIR_FLAGS)
         try:
             sessions_src, _, _ = _open_dir_strict(
@@ -882,6 +1057,8 @@ def export_claude_session(
     server: str = "main",
     stdout_path: Path | None = None,
     dest_root: Path | None = None,
+    trusted_root: Path | None = None,
+    max_duration_s: float | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Export only Claude transcript JSONL file(s) from a sandbox ``claude-login`` projection."""
@@ -889,7 +1066,9 @@ def export_claude_session(
     expected_sid = extract_claude_session_id(stdout_path)
     try:
         uid = os.geteuid()
-        dir_fd, dir_info, dir_mount = _open_dir_strict(str(claude_dir), uid=uid)
+        dir_fd, dir_info, dir_mount = _open_dir_chain(
+            claude_dir, trusted_root=trusted_root, uid=uid, min_tail_hops=1,
+        )
     except (OSError, _ExportAborted):
         return missing_session(
             _CLAUDE_FORMAT, server=server, account=resolved_account, session_id=expected_sid,
@@ -947,7 +1126,7 @@ def export_claude_session(
             )
         staging = root / f".staging-{task_id}-{uuid.uuid4().hex}"
         staging.mkdir(mode=0o700)
-        budget = _Budget.default()
+        budget = _Budget.default(max_duration_s=max_duration_s)
         stage_fd = os.open(staging, _DIR_FLAGS)
         try:
             proj_src, _, _ = _open_dir_strict(
@@ -968,37 +1147,44 @@ def export_claude_session(
                                     expected_dev=dir_info.st_dev, uid=uid, budget=budget,
                                 )
                                 # Optional subagent transcripts under projects/<slug>/<sid>/subagents/*.jsonl
-                                with contextlib.suppress(OSError, _ExportAborted):
+                                try:
                                     s_sid, _, _ = _open_dir_strict(
                                         sid, s_slug, expected_dev=dir_info.st_dev, expected_mount=dir_mount, uid=uid,
                                     )
+                                except FileNotFoundError:
+                                    s_sid = None
+                                if s_sid is not None:
                                     try:
-                                        s_sub, _, _ = _open_dir_strict(
-                                            "subagents", s_sid, expected_dev=dir_info.st_dev,
-                                            expected_mount=dir_mount, uid=uid,
-                                        )
                                         try:
-                                            with os.scandir(s_sub) as sub_entries:
-                                                sub_files = sorted(
-                                                    e.name for e in sub_entries
-                                                    if _CLAUDE_SUBAGENT_FILE_RE.fullmatch(e.name)
-                                                )
-                                            if sub_files:
-                                                d_sid = _mkdir_and_open(d_slug, sid)
-                                                try:
-                                                    d_sub = _mkdir_and_open(d_sid, "subagents")
+                                            s_sub, _, _ = _open_dir_strict(
+                                                "subagents", s_sid, expected_dev=dir_info.st_dev,
+                                                expected_mount=dir_mount, uid=uid,
+                                            )
+                                        except FileNotFoundError:
+                                            s_sub = None
+                                        if s_sub is not None:
+                                            try:
+                                                with os.scandir(s_sub) as sub_entries:
+                                                    sub_files = sorted(
+                                                        e.name for e in sub_entries
+                                                        if _CLAUDE_SUBAGENT_FILE_RE.fullmatch(e.name)
+                                                    )
+                                                if sub_files:
+                                                    d_sid = _mkdir_and_open(d_slug, sid)
                                                     try:
-                                                        for sub_name in sub_files:
-                                                            _copy_file_strict(
-                                                                s_sub, sub_name, d_sub, sub_name,
-                                                                expected_dev=dir_info.st_dev, uid=uid, budget=budget,
-                                                            )
+                                                        d_sub = _mkdir_and_open(d_sid, "subagents")
+                                                        try:
+                                                            for sub_name in sub_files:
+                                                                _copy_file_strict(
+                                                                    s_sub, sub_name, d_sub, sub_name,
+                                                                    expected_dev=dir_info.st_dev, uid=uid, budget=budget,
+                                                                )
+                                                        finally:
+                                                            os.close(d_sub)
                                                     finally:
-                                                        os.close(d_sub)
-                                                finally:
-                                                    os.close(d_sid)
-                                        finally:
-                                            os.close(s_sub)
+                                                        os.close(d_sid)
+                                            finally:
+                                                os.close(s_sub)
                                     finally:
                                         os.close(s_sid)
                             finally:
