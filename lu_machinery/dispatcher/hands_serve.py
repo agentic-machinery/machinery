@@ -319,6 +319,10 @@ def _is_optional_branch(value: object) -> bool:
     return value is None or _is_branch(value)
 
 
+def _is_optional_commit(value: object) -> bool:
+    return value is None or (isinstance(value, str) and bool(_COMMIT.fullmatch(value)))
+
+
 def _is_spec(value: object) -> bool:
     return (isinstance(value, dict) and set(value) == {"branch", "origin_url", "head", "base"}
             and all(isinstance(item, str) for item in value.values())
@@ -336,8 +340,7 @@ _FIELD: dict[str, Callable[[object], bool]] = {
     "name": _matches(placement_base._BLOB), "sha256": _matches(placement_base._SHA256),
     "launch_digest": _matches(placement_base._SHA256), "total": _is_size, "offset": _is_size, "length": _is_size,
     "limit": _is_size, "n": _is_launch, "linger": _is_bool, "spec": _is_spec,
-    "origin_url": _matches(_URL), "head": _matches(_COMMIT),
-    "base": lambda value: value is None or _matches(_COMMIT)(value),
+    "origin_url": _matches(_URL), "head": _matches(_COMMIT), "base": _is_optional_commit,
     "source_task_id": _matches(placement_base._ID), "source_nonce": _matches(placement_base._NONCE),
     "mode": _is_mode, "push_gate": _is_push_gate, "branch": _is_optional_branch,
 }
