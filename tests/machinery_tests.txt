@@ -405,6 +405,7 @@ tests/common/test_epic_selector.py
 tests/common/test_fleet_comms_metrics_merge_cache.py
 tests/common/test_github_cache_isolation.py
 tests/common/test_github_client_native_buckets.py
+tests/common/test_github_https.py
 tests/common/test_github_request_normalizer.py
 tests/common/test_github_slice1_landing_guard.py
 tests/common/test_hramatka_scope_gate.py
