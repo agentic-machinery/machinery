@@ -16,17 +16,20 @@ file fails with `placement_settings_invalid`.
 
 After the first `check` sees a live cgroup, supervisors sharing a placement directory and
 SSH destination use one `follow` session. A nonblocking file lock elects the supervisor
-that opens it. The others read live unit names and optional output and silence timestamps from the same
-private `.follow-*` file. When the holder exits, another supervisor can take over. Each session
+that opens it. The holder atomically replaces a private `.follow-*.snapshot` file with
+live unit names and optional output and silence timestamps. Readers wake on writes or
+closes of the companion lock file. When the holder exits, another supervisor can take over. Each session
 ends after `systemd_timeout_s` (default 60 seconds) and renews while needed. This uses
 one SSH session slot and one waiting Python process on the peer, regardless of worker count.
 
-The peer checks cgroup directories every 50 ms. It refreshes the list on a disappearance,
+The peer checks cgroup directories every 50 ms without taking the host lock. It refreshes the list on a disappearance,
 when a start updates the host lock timestamp, and every three seconds even if no change
-was detected. Main uses inotify to wake readers on a write or close.
+was detected. Main uses inotify for local wakeups.
 A missing unit wakes its supervisor for an immediate ordinary `check`. At each `settings.retry_interval_s`
-(default 15 seconds), only a fresh observation of that launch can save a check. A silent
-stream times out after six seconds. Lost or invalid hints leave regular checks in charge.
+(default 15 seconds), only a fresh observation of that launch can save a check. After
+the first frame, six seconds of silence ends the stream. The ordinary SSH deadline
+applies throughout. After a lost stream or premature exit hint, a supervisor retries
+on a scheduled check while the worker remains active.
 An older peer refuses `follow`, so main uses the per-launch `watch` and regular checks.
 An older main still uses both unchanged. A stop or cancel makes a check due immediately
 and limits subsequent delays to `settings.stop_check_interval_s` (default 1 second).

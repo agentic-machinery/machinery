@@ -2698,7 +2698,7 @@ def test_follow_reports_exit_without_holding_stop_lock(peer: PeerHost) -> None:
 
 
 def test_thirty_supervisors_share_one_session_and_take_over_on_cancel(tmp_path, monkeypatch) -> None:
-    """Each independent client opening a watch would exceed MaxSessions and keep thirty interpreters resident."""
+    """Readers must see a complete snapshot even when the shared session publishes a concurrent update."""
     workers = [pl.run_hash(f"task-{i}", NONCE) for i in range(30)]
     requests = []
     connected = threading.Event()
@@ -2728,8 +2728,11 @@ def test_thirty_supervisors_share_one_session_and_take_over_on_cancel(tmp_path, 
         send.set()
         wait_until(lambda: all(w.observation is not None for w in watches), timeout=5)
         assert requests == [{"v": 1, "verb": "follow"}]
-        drop.set()
-        assert watches[-1].wake.wait(5)
+        snapshot = next(path for path in tmp_path.glob(".follow-*") if path.read_bytes().startswith(b"{"))
+        with snapshot.open("rb") as reader:
+            drop.set()
+            assert watches[-1].wake.wait(5)
+            assert pl.unit_name(workers[-1], 1) in json.load(reader)["live"]
         assert not any(w.wake.is_set() for w in watches[:-1])
         watches[0].cancel.set()
         assert takeover.wait(5)
@@ -2756,9 +2759,9 @@ def test_old_peer_keeps_early_exit_watch(tmp_path, monkeypatch) -> None:
     assert requests == [{"v": 1, "verb": "follow"}, {"v": 1, "verb": "watch", "h": H, "n": 1}]
 
 
-@pytest.mark.parametrize("event", ["exit", "cancel", "lost", "missing"])
+@pytest.mark.parametrize("event", ["exit", "cancel", "lost", "missing", "early_absence"])
 def test_shared_liveness_never_replaces_terminal_check(tmp_path, monkeypatch, event) -> None:
-    """Fresh liveness saves a check. A lost stream cannot mask a missing unit or reset unreachable grace."""
+    """A missing unit needs confirmation. A stale absence must allow a retry without immediate reconnects."""
     from tests.dispatcher.test_placement_faults import FakeClock
 
     clock = FakeClock()
@@ -2782,6 +2785,17 @@ def test_shared_liveness_never_replaces_terminal_check(tmp_path, monkeypatch, ev
     tick()
     assert samples == [(1, *times)]
     assert world.hands.count("check") == 1 and not world.hands.count("get")
+    if event == "early_absence":
+        replacement = pl.LaunchWatch()
+        monkeypatch.setattr(world.hands, "watch_shared", lambda *args: replacement)
+        watch.cancel.set()
+        watch.wake.set()
+        tick()
+        assert child._watch is not replacement and world.hands.count("check") == 2
+        clock.t += settings.retry_interval_s
+        tick()
+        assert child._watch is replacement
+        return
     if event == "cancel":
         assert world.run.cancel("request") == "cancel_marked"
         assert child.wait(timeout=0) == -15 and not world.hands.count("get")
@@ -2806,18 +2820,27 @@ def test_shared_liveness_never_replaces_terminal_check(tmp_path, monkeypatch, ev
     assert watch.cancel.is_set() and world.hands.count("check") <= 2
 
 
-def test_stalled_stream_kills_the_process_even_after_a_live_frame(tmp_path) -> None:
+def test_stalled_stream_kills_the_process_even_after_a_live_frame(tmp_path, monkeypatch) -> None:
     """A silent forced command can outlive SSH keepalives. Bound even an authenticated, half-finished stream."""
     script = tmp_path / "fake"
     script.write_text(f"#!{sys.executable}\nimport signal\nprint('live', flush=True)\nsignal.pause()\n")
     script.chmod(0o700)
     lines = []
-    result = hands_ssh._run([str(script)], b"", 2, 1024, threading.Event(), on_line=lines.append)
-    assert lines == [b"live"] and result[0] is None
+    elapsed = 0
+
+    def now():
+        nonlocal elapsed
+        if lines:
+            elapsed += 1
+        return elapsed
+
+    monkeypatch.setattr(hands_ssh, "time", SimpleNamespace(monotonic=now))
+    result = hands_ssh._run([str(script)], b"", 60, 1024, threading.Event(), on_line=lines.append)
+    assert lines == [b"live"] and result[0] is None and elapsed < 60
 
 
 def test_follow_renews_on_expiry_and_discards_liveness_on_a_broken_stream(tmp_path, monkeypatch) -> None:
-    """A normal expiry must renew once. A cut replacement must wake a full check and cannot defer it."""
+    """A cut replacement must allow a later retry without deferring or immediately waking a check."""
     calls = []
 
     def transport(argv, stdin, timeout, limit, cancel, *, on_line):
@@ -2831,7 +2854,7 @@ def test_follow_renews_on_expiry_and_discards_liveness_on_a_broken_stream(tmp_pa
 
     monkeypatch.setattr(hands_ssh, "_run", transport)
     watch = _watch_client().watch_shared(H, 1, tmp_path)
-    assert watch.wake.wait(3)
+    assert watch.expired.wait(3) and not watch.wake.is_set()
     assert watch.observation is None and calls == ["follow", "follow"]
 
 
@@ -2861,7 +2884,7 @@ def test_follow_picks_up_a_new_launch_before_the_next_heartbeat(peer, monkeypatc
 
 
 def test_follow_keeps_output_times_and_never_alerts_on_a_collected_unit(peer, tmp_path, monkeypatch) -> None:
-    """A saved check must still report activity, with silence evidence only while the unit is active."""
+    """Even during a long prepare, report activity with silence evidence only while the unit is active."""
     assert peer.launch(1, inputs={"prompt": b"p"})["ok"]
     directory = peer.host.launch_dir(H, 1) / "out" / ".task"
     directory.mkdir()
@@ -2882,9 +2905,14 @@ def test_follow_keeps_output_times_and_never_alerts_on_a_collected_unit(peer, tm
             active.clear()
 
     monkeypatch.setattr(peer.host, "unit_active", lambda unit: bool(active))
-    ticks = iter((0, 0, 0, 0, 5, 5, 5, 5))
-    monkeypatch.setattr(hs, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
-    with pytest.raises(StopIteration):
+
+    def sleep(delay):
+        assert frames, "follow blocked on the host lock"
+        clock.now += delay
+
+    clock = SimpleNamespace(now=0.0, monotonic=lambda: clock.now, sleep=sleep)
+    monkeypatch.setattr(hs, "time", clock)
+    with peer.host.locked(), pytest.raises(StopIteration):
         peer.host.follow(Stream())
     unit = pl.unit_name(H, 1)
     assert frames == [{"live": {unit: [at, checked]}}, {"live": {unit: [at, None]}}]

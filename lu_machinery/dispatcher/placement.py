@@ -2760,6 +2760,9 @@ class RemoteChild:
                     self._watch = shared(record["h"], self.n, self.run.path.parent)
                 elif legacy is not None:
                     self._watch = legacy(record["h"], self.n)
+            elif self._watch is not None and self._watch.cancel.is_set():
+                # An in-flight frame can predate start. Retry on the next scheduled check.
+                self._watch = None
             return None
         self._cancel_watch()
         # A quiet launch of a cancelled or settled run ends through ``_close`` below: the fenced-stop exit and the

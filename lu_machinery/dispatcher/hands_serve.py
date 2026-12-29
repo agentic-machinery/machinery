@@ -428,16 +428,14 @@ class Host:
     def launch_dir(self, h: str, n: int) -> Path:
         return self.run_dir(h) / "launches" / str(n)
 
-    def launches(self, h: str) -> list[int]:
-        """The run's launch numbers, their names synced first (an interrupted start may have left one unsynced)."""
+    def launches(self, h: str, *, sync: bool = True) -> list[int]:
+        """The run's launch numbers, by default synced first (an interrupted start may have left one unsynced)."""
         names = _names(self.run_dir(h) / "launches")
-        if names:
+        if sync and names:
             placement_base._fsync_dir(self.run_dir(h) / "launches")
         return sorted(int(name) for name in names if name.isdigit() and str(int(name)) == name)
 
-    @contextmanager
-    def locked(self) -> Iterator[None]:
-        """The host lock, bounded: a holder that never lets go makes the next request ``busy``, never a hang."""
+    def _open_lock(self) -> int:
         try:
             info = os.lstat(self.root)
         except FileNotFoundError:
@@ -445,7 +443,12 @@ class Host:
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
                 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
             raise Refusal("state_root_unsafe")
-        fd = os.open(self.root / "lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        return os.open(self.root / "lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        """The host lock, bounded: a holder that never lets go makes the next request ``busy``, never a hang."""
+        fd = self._open_lock()
         try:
             deadline = time.monotonic() + self.settings.lock_timeout_s
             while True:
@@ -892,30 +895,31 @@ class Host:
 
     def follow(self, stdout: BinaryIO) -> None:
         """One bounded watch for every live launch. Only check can establish quiet or authorize import."""
+        # Check the root and ensure the start marker exists. Advisory reads can race a release
+        # (missing entries just wake check) and must never queue behind prepare or stop.
+        os.close(self._open_lock())
+        marker = self.root / "lock"
         end = time.monotonic() + self.settings.systemd_timeout_s
         while time.monotonic() < end:
-            # Rediscover new launches and missing gates on each heartbeat. Never sleep or write under the lock.
             live: dict[str, tuple[str, str | None] | None] = {}
             paths = []
-            marker = self.root / "lock"
-            with self.locked():
-                last_start = marker.stat().st_mtime_ns
-                for h in _names(self.root / "runs"):
-                    if not _H.fullmatch(h) or self._fenced(h) or self._tombstoned(h):
-                        continue
-                    for n in self.launches(h):
-                        path = self._launch_cgroup(h, n)
-                        if path is not None and path.exists():
-                            paths.append(path)
-                            unit = placement_base.unit_name(h, n)
-                            launch = self.launch_dir(h, n)
-                            sample = _output_sample(launch, h)
-                            if sample and sample[1] is not None:
-                                # Keep check's stronger requirements for a silence notification.
-                                gate = _read_doc(launch / "gate.json") or {}
-                                if gate.get("gate") != "passed" or not self.unit_active(unit) or _synced(launch / "seal"):
-                                    sample = (sample[0], None)
-                            live[unit] = sample
+            last_start = marker.stat().st_mtime_ns
+            for h in _names(self.root / "runs"):
+                if not _H.fullmatch(h) or (self.run_dir(h) / "fence").exists() or self.tombstone(h).exists():
+                    continue
+                for n in self.launches(h, sync=False):
+                    path = self._launch_cgroup(h, n)
+                    if path is not None and path.exists():
+                        paths.append(path)
+                        unit = placement_base.unit_name(h, n)
+                        launch = self.launch_dir(h, n)
+                        sample = _output_sample(launch, h)
+                        if sample and sample[1] is not None:
+                            # Keep check's stronger requirements for a silence notification.
+                            gate = _read_doc(launch / "gate.json") or {}
+                            if gate.get("gate") != "passed" or not self.unit_active(unit) or (launch / "seal").exists():
+                                sample = (sample[0], None)
+                        live[unit] = sample
             stdout.write(json.dumps({"live": live}, separators=(",", ":")).encode() + b"\n")
             stdout.flush()
             if not live:

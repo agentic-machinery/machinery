@@ -414,7 +414,7 @@ class SshHands:
                 except (HandsReplyLost, HandsUnreachable, OSError, ValueError, RecursionError):
                     if not signal.cancel.is_set():
                         signal.observation = None
-                        signal.wake.set()
+                        signal.expired.set()  # retry on the next scheduled check, never spin on a lost peer
                     return
             try:
                 reply, _ = self._call("watch", {"h": h, "n": n}, cancel=signal.cancel)
@@ -460,18 +460,17 @@ class SshHands:
                 return
             live = _live_units(frame)
             at = time.monotonic()
-            # One local regular file, one writer under flock. A short write or a torn line is no evidence.
-            data = json.dumps({"at": at, "live": live}, separators=(",", ":")).encode() + b"\n"
-            if os.pwrite(fd, data, 0) != len(data):
-                raise HandsReplyLost("follow")
+            # Publish a whole inode before waking readers. They can finish reading the old one.
+            placement_base._write_json(directory / snapshot, {"at": at, "live": live}, root=directory)
+            os.pwrite(fd, b".", 0)
             observe(at, live)
 
-        parent = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
+        snapshot = name + ".snapshot"
+        with contextlib.ExitStack() as files:
+            parent = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+            files.callback(os.close, parent)
             fd = safe_open_below(parent, name, os.O_CREAT | os.O_RDWR)
-        finally:
-            os.close(parent)
-        try:
+            files.callback(os.close, fd)
             with contextlib.ExitStack() as stack:
                 updates = None
                 while not watch.cancel.is_set():
@@ -483,13 +482,12 @@ class SshHands:
                     if updates is None:
                         updates = stack.enter_context(_updates(fd))
                         continue  # recheck ownership after subscribing
-                    # Ignore the previous writer's tail after the newline and any snapshot from before joining.
-                    raw = os.pread(fd, self.reply_max_bytes, 0)
-                    if raw:
-                        line, sep, _ = raw.partition(b"\n")
-                        if not sep:
+                    with contextlib.suppress(FileNotFoundError):
+                        with os.fdopen(safe_open_below(parent, snapshot, os.O_RDONLY), "rb") as stream:
+                            raw = stream.read(self.reply_max_bytes + 1)
+                        if len(raw) > self.reply_max_bytes:
                             raise HandsReplyLost("follow")
-                        row = json_depth.loads(line.decode(), max_depth=_FOLLOW_DEPTH, object_pairs_hook=_unique_fields)
+                        row = json_depth.loads(raw.decode(), max_depth=_FOLLOW_DEPTH, object_pairs_hook=_unique_fields)
                         at = row.pop("at", None) if isinstance(row, dict) else None
                         if type(at) is float and seen < at <= time.monotonic():
                             observe(at, _live_units(row))
@@ -503,8 +501,6 @@ class SshHands:
                     return
                 if code != 0 or seen == before or not finished or not out.endswith(b"\n"):
                     raise HandsReplyLost("follow")
-        finally:
-            os.close(fd)
 
     def stop(self, h: str, *, linger: bool = False) -> None:
         self._call("stop", {"h": h, "linger": linger})
@@ -595,7 +591,7 @@ def _run(argv: list[str], stdin: bytes, timeout: float, limit: int,
     passes or stdout exceeds ``limit``), its stdout, and whether it logged a completed authentication. The process
     group is killed before it is reaped on every path."""
     deadline = time.monotonic() + timeout
-    idle = deadline if on_line is None else time.monotonic() + 2 * FOLLOW_INTERVAL_S
+    idle = deadline  # allow the full connection timeout before the first frame
     offset = 0
     try:
         # A fixed argv list built by ``SshHands.argv``; no shell. A minimal environment: no agent socket, no config.
