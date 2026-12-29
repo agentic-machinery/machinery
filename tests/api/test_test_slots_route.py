@@ -787,11 +787,13 @@ def test_alerts_unlisted_private_names_never_appear_anywhere_in_answer(
 
 def test_packaged_systemd_units_and_alert_rule_unit_check_prevent_drift(tmp_path: Path) -> None:
     """Defect class: a packaged systemd unit or a unit named in an alert rule is missing from ops_router."""
+    from lu_machinery.common.repo_root import machinery_path
+
     repo_root = Path(__file__).resolve().parents[2]
     missing, unreadable = ops_router.missing_alert_units(
         systemd_dirs=[
             repo_root / "packaging" / "systemd",
-            repo_root / "lu_machinery" / "packaging" / "systemd",
+            machinery_path("packaging/systemd"),
         ],
     )
     assert unreadable == []
