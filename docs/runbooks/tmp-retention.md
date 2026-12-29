@@ -925,8 +925,11 @@ to preserve the folder. Use the full path relative to the artifact root.
 The task record's `test_artifacts` counts outermost folders and logical bytes
 of their files and links. Nested matches count once. Missing counts mean no
 receipt was recorded. The retention preview above reports `test_folders`,
-`test_bytes`, `test_by_kind` and `test_deferred`. The private dry-run receipt
-also lists bytes by kind and the ten largest affected tasks. Keep it private.
+`test_bytes`, `test_by_kind` and `test_deferred`. The field
+`test_deferred_by_reason` breaks down deferrals by the check that stopped
+cleanup, including missing or invalid answers and pending worktree cleanup.
+The private dry-run receipt also lists bytes by kind and the ten largest
+affected tasks. Keep it private.
 These totals are separate from whole-entry expiry. Apply uses the existing
 retention switch and also runs normal expiry. Removed test folders have no
 recovery copy.

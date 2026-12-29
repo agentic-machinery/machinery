@@ -2512,6 +2512,7 @@ def test_backfill_counts_exact_roots_without_following_links_or_touching_live_hi
     for summary in (preview, applied):
         assert summary["test_folders"] == "6" and int(summary["test_bytes"]) == size
         assert summary["test_by_kind"] == "__pycache__:1,node_modules:2,pytest:1,site-packages:1,virtualenv:1"
+        assert summary["test_deferred_by_reason"] == "answer_invalid:1,answer_missing:1"
     assert json.loads((archive / "ok.json").read_bytes())["test_artifacts"] == {"folders": 6, "bytes": size}
     assert task_log_retention.main(["--apply"]) == 0
     assert _summary(capsys)["test_folders"] == "0"
@@ -2535,6 +2536,7 @@ def test_artifact_preview_excludes_handoffs_and_unsettled_retries_from_private_t
     details = json.loads(receipt.read_bytes())["test_artifacts"]
     assert details["bytes_by_kind"] == {"node_modules": 4}
     assert details["largest"] == [["free", 4]]
+    assert details["deferred_by_reason"] == {"worktree_pending": 1}
     assert task_log_retention.main(["--apply"]) == 0
     assert not (tasks / "free.artifacts/run/node_modules").exists()
     assert all((tasks / f"{task}.artifacts/run/node_modules/notes").is_file() for task in ("handoff", "quoted", "retry"))

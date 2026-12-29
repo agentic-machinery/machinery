@@ -804,7 +804,7 @@ def artifact_reference(fd: int, name: str, *, digest: str | None = None, limit: 
         info = os.fstat(source)
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise ValueError("unsafe artifact reference")
-        data = stream.read(limit + 1)
+        data = stream.read(info.st_size + 1)
         if len(data) != info.st_size or (digest is not None and store.digest(data) != digest):
             raise ValueError("stale artifact reference")
         return data.decode()
@@ -838,7 +838,9 @@ class TestArtifacts:
             end = r"(?![\w-]|\.[\w.-])" if depth == len(parts) else r"/?(?![\w/-]|\.[\w.-])"
             if re.search(r"(?<![\w.-])" + re.escape(candidate) + end, self.references):
                 return True
-        return bool(re.search(r"(?<![\w./-])" + re.escape(parts[-1]) + r"(?![\w-]|\.[\w.-])", self.references))
+        return parts[-1] in self.references and bool(
+            re.search(r"(?<![\w./-])" + re.escape(parts[-1]) + r"(?![\w-]|\.[\w.-])", self.references)
+        )
 
     def exclude(self, path: str, info: os.stat_result, child: int | None, *, mount: int, apply_at: int | None = None) -> bool:
         """A missing child descriptor denotes a link, never inspect its target."""
