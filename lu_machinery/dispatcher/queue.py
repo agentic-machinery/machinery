@@ -1048,7 +1048,8 @@ class Submission:
             if deadline is None:
                 deadline = now + _PEER_GRACE_S
             full = now < deadline
-        elif self.decides or (_PEER_WAIT.intersection(limits) and "queue_order" not in limits):
+        elif self.decides or self.asked != placement.MAIN or (_PEER_WAIT.intersection(limits) and "queue_order" not in limits):
+            # A peer selected by arrive() already answered, even if an earlier order takes the slot.
             deadline = None
         known = set(before["waits_for"])
         # Only its turn put it in the queue, and now the subscription is closed or used up: refused, as a new start is.
@@ -1395,6 +1396,8 @@ def _still_waiting(ticket: Ticket, *, account_pinned: bool, closed: Mapping[str,
         return ticket.get("peer_retry_until") is None
     if "server_closed" in ticket.get("limits", ()) and (ticket["server"] or placement.MAIN) not in closed:
         return False  # refresh the reason once on reopening, even for a start behind another waiter
+    if ticket.get("peer_retry_until") is not None:
+        return False  # only a full try can see a reply or enforce the outage deadline
     if ticket.get("waiting_owner_cap"):
         return len(active_owner_tasks(
             exclude_task_id=ticket["task_id"], exclude_file=ticket["file"], before=ticket,

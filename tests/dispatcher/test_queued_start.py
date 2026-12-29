@@ -1671,8 +1671,11 @@ def test_closure_during_a_cheap_wait_replaces_the_old_warning_and_resets_its_age
     assert len(w.messages) == 1 and "snapshot_stale" in w.messages[0]["body"]
 
 
-def test_reopening_refreshes_the_reason_and_hour_notice_even_behind_an_earlier_waiter(tmp_path, monkeypatch):
-    """A later ticket sleeps behind the first with an expired closure and never gets its notice."""
+@pytest.mark.parametrize("silent_first", [False, True])
+def test_reopening_refreshes_the_reason_and_hour_notice_even_behind_an_earlier_waiter(tmp_path, monkeypatch, silent_first):
+    """A later ticket keeps an expired closure or outage deadline and loses its notice or its next grace."""
+    from types import SimpleNamespace
+
     from lu_machinery.dispatcher import placement, store
 
     _isolated_queue(tmp_path, monkeypatch)
@@ -1680,6 +1683,17 @@ def test_reopening_refreshes_the_reason_and_hour_notice_even_behind_an_earlier_w
 
     def clock():
         return now.isoformat()
+
+    def monotonic():
+        return now.timestamp()
+
+    def missed_hello(ticket):
+        task = ticket["task_id"]
+        monkeypatch.setenv(queue.TICKET_ENV, f"{ticket['file']}:{ticket['run_nonce']}")
+        lost = placement.PlacementError("placement_unreachable")
+        with monkeypatch.context() as tick:
+            tick.setattr(queue, "time", SimpleNamespace(monotonic=monotonic))
+            assert _queue_submit(task, "--server", "peer", brief=task.encode(), refusal=lost).report() == os.EX_TEMPFAIL
 
     monkeypatch.setattr(store, "now", clock)
     closed = {"peer": (now + timedelta(minutes=5)).isoformat()}
@@ -1692,6 +1706,11 @@ def test_reopening_refreshes_the_reason_and_hour_notice_even_behind_an_earlier_w
     closed.clear()
     now += timedelta(minutes=5)
     _busy_peer(monkeypatch)
+    if silent_first:
+        for ticket in queue.tickets():
+            assert not queue._still_waiting(ticket, account_pinned=False)
+            missed_hello(ticket)
+        now += timedelta(seconds=30)
     for ticket in queue.tickets():
         if not queue._still_waiting(ticket, account_pinned=False):
             task = ticket["task_id"]
@@ -1705,6 +1724,8 @@ def test_reopening_refreshes_the_reason_and_hour_notice_even_behind_an_earlier_w
             assert queue._still_waiting(ticket, account_pinned=False)
             queue._warn_if_due(ticket, closed)
     assert notices == [("first", "load_above_aim"), ("later", "queue_order")]
+    queue.cancel("first")
+    missed_hello(queue.waiting("later"))
 
 
 @pytest.mark.parametrize("reason", ["can_run_unknown", "can_run_timeout", "git_timeout", "commit_fetch_failed"])
