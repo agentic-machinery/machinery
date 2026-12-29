@@ -59,6 +59,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from lu_machinery import state_paths
@@ -163,6 +164,7 @@ QUARANTINE_PREFIX = ".lu-tmp-sweep-quarantine-"
 # Entries that share one process scan, and the content they may hold together: both bound how long
 # an entry waits between the scan and its rename. A larger entry gets a batch of its own.
 BATCH_ENTRIES = 64  # not-a-parameter: 1,258 files due at once need 20 batches
+PURGE_BATCH_S = 10 * 60  # not-a-parameter: maximum lifetime of a purge batch within one locked pass
 BATCH_BYTES = 64 << 20  # not-a-parameter: hashed in well under a second
 _RENAME_NOREPLACE = 1
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -2405,25 +2407,38 @@ def _batches(
         yield batch
 
 
-def purge_problem(entry: Entry, task_root: Path, *, alternates: _BorrowerCheck = None) -> str | None:
-    """Re-check a retained entry past its window; return a keep reason, or ``None`` when deletion is safe.
+@dataclass
+class _PurgeBatch:
+    """One pass only. Start the holder scan after the first candidate's manifest."""
 
-    The same predicates as the quarantine boundary, against the quarantined
-    location: a complete task inventory naming neither path, a complete
-    process scan with no holder, the tree's safety facts, then the write
-    check: every node still there equals its record, and none changed after
-    the entry was confirmed. The system's own temp cleaner also ages files
-    out of the quarantine: it deletes them and puts their directory's mtime
-    back, which moves only that directory's ctime. So a missing node is not a
-    write, and neither is a later ctime on a directory that lost a child and
-    still equals its record; reading them as one kept such entries forever
-    (#3080). A file whose bytes still hash to its record was not written
-    either: linking or unlinking another name of it, as uv does with its
-    cache, moves its ctime (#3169). An interrupted purge (``purging``) is retried only
-    when ``purge_retry_problem`` proves its tree untouched.
-    """
+    discover: _BorrowerCheck
+    targets: _Alternates | None = None
+    holders: tuple[list[tuple[int, Path]], bool, HolderProbe] | None = None
+    started: float | None = None
+    covered: bool = False
+
+    def expired(self) -> bool:
+        return self.started is None or monotonic() - self.started >= PURGE_BATCH_S
+
+    def borrower_problem(self, entry: Entry) -> str | None:
+        location = entry.location
+        covered = _probe_covers(location)
+        if self.expired() or self.covered != covered:
+            self.targets = self.discover() if callable(self.discover) else self.discover
+            self.started = monotonic()
+            self.holders = None
+            self.covered = covered
+        if entry.intent.get("git_checked") is True and self.targets and not self.targets[1]:
+            return "purge_borrowed_objects_unknown"
+        if _is_borrowed(location.resolve(), self.targets) or _is_borrowed(entry.original.resolve(), self.targets):
+            return "purge_borrowed_git_objects"
+        return None
+
+
+def _purge_screen(entry: Entry, task_root: Path) -> str | None:
+    """Find independent holds before starting the batch's costly live probes."""
     location = entry.location
-    if problem := _purge_live_problem(entry, task_root):
+    if problem := _purge_task_problem(entry, task_root):
         return problem
     confirmed = entry.confirmed_at
     if confirmed is None:
@@ -2457,22 +2472,57 @@ def purge_problem(entry: Entry, task_root: Path, *, alternates: _BorrowerCheck =
                 return "purge_collected_files"
         except OSError:
             return "purge_tree_unknown"
+    return None
+
+
+def purge_problem(
+    entry: Entry, task_root: Path, *, alternates: _BorrowerCheck = None, batch: _PurgeBatch | None = None,
+) -> str | None:
+    """Re-check a retained entry past its window; return a keep reason, or ``None`` when deletion is safe.
+
+    The same predicates as the quarantine boundary, against the quarantined
+    location: a complete task inventory naming neither path, a complete
+    process scan with no holder, the tree's safety facts, then the write
+    check: every node still there equals its record, and none changed after
+    the entry was confirmed. The system's own temp cleaner also ages files
+    out of the quarantine: it deletes them and puts their directory's mtime
+    back, which moves only that directory's ctime. So a missing node is not a
+    write, and neither is a later ctime on a directory that lost a child and
+    still equals its record; reading them as one kept such entries forever
+    (#3080). A file whose bytes still hash to its record was not written
+    either: linking or unlinking another name of it, as uv does with its
+    cache, moves its ctime (#3169). An interrupted purge (``purging``) is retried only
+    when ``purge_retry_problem`` proves its tree untouched.
+    """
+    if batch is None:
+        if reason := _purge_screen(entry, task_root):
+            return reason
+        batch = _PurgeBatch(alternates)
+    confirmed = entry.confirmed_at
+    if confirmed is None:
+        return "purge_recent_write"
+    if reason := batch.borrower_problem(entry):
+        return reason
     if entry.intent.get("recovery_path") and not _verify_recovery_bundle(
         Path(entry.intent["recovery_path"]), str(entry.intent.get("recovery_manifest_sha256", ""))
     ):
         return "purge_recovery_incomplete"
-    if callable(alternates):
-        alternates = alternates()
-    if git_checked and alternates and not alternates[1]:
-        return "purge_borrowed_objects_unknown"
-    if _is_borrowed(location.resolve(), alternates) or _is_borrowed(entry.original.resolve(), alternates):
-        return "purge_borrowed_git_objects"
-    if entry.state == "purging":
-        return purge_retry_problem(entry, confirmed)
-    return _purge_manifest_problem(entry, confirmed)
+    reason = purge_retry_problem(entry, confirmed) if entry.state == "purging" else _purge_manifest_problem(entry, confirmed)
+    if reason:
+        return reason
+    # A large manifest can outlast the batch. Refresh both probes in that case.
+    if batch.expired() and (reason := batch.borrower_problem(entry)):
+        return reason
+    # The separate pytest caller has no borrower pass and keeps its
+    # per-entry holder checks.
+    if batch.holders is None or batch.discover is None:
+        batch.holders = liveness_snapshot(entry.location)
+    return _purge_task_problem(entry, task_root, batch.holders)
 
 
-def _purge_live_problem(entry: Entry, task_root: Path) -> str | None:
+def _purge_task_problem(
+    entry: Entry, task_root: Path, holders: tuple[list[tuple[int, Path]], bool, HolderProbe] | None = None,
+) -> str | None:
     location = entry.location
     inventory = load_tasks(task_root)
     if not inventory.complete:
@@ -2487,7 +2537,9 @@ def _purge_live_problem(entry: Entry, task_root: Path) -> str | None:
         if (record != entry.intent.get("task_record") or record is None
                 or record["status"] not in REAPABLE_STATES):
             return "purge_task_owner_changed"
-    references, complete, _probe = liveness_snapshot(location)
+    if holders is None:
+        return None
+    references, complete, _probe = holders
     if entry.intent.get("agy_session"):
         try:
             if attribution_changed(entry.intent, inventory.records) or _session_busy(entry.original.parent, references, entry.intent["session_quiet"]):
@@ -2593,10 +2645,14 @@ def purge_quarantine(
     a ``purge_kept_ambiguous`` record and is never purged automatically; it
     stays in quarantine and counts as an error every run until a person
     restores or removes it. Entries inside the window get no row; an entry
-    recorded with ``purge_next_run`` has no window.
+    recorded with ``purge_next_run`` has no window. Screen all due entries
+    before starting a batch. A batch spans at most ten minutes from the
+    borrower walk and never leaves this call. Recheck manifests and task
+    references individually before the reaper verifies each identity.
     """
     rows: list[dict[str, Any]] = []
     errors = 0
+    due: list[tuple[Entry, str | None]] = []
     for entry in sorted(entries.values(), key=lambda item: item.quarantined_at):
         if entry.state not in {"quarantined", "purging", "purge_kept_ambiguous"}:
             continue
@@ -2608,13 +2664,15 @@ def purge_quarantine(
                 continue  # reconciliation reports it
         except OSError:
             continue
-        if entry.state == "purge_kept_ambiguous":
-            rows.append(_entry_row(entry, "preserve", "purge_kept_ambiguous"))
-            errors += 1
-            continue
-        reason = purge_problem(entry, task_root, alternates=alternates)
+        reason = "purge_kept_ambiguous" if entry.state == "purge_kept_ambiguous" else _purge_screen(entry, task_root)
+        due.append((entry, reason))
+
+    batch = _PurgeBatch(alternates)
+    for entry, hold in due:
+        identity = entry.intent["identity"]
+        reason = hold or purge_problem(entry, task_root, batch=batch)
         if reason == "purge_kept_ambiguous":
-            if apply:
+            if apply and entry.state != "purge_kept_ambiguous":
                 ledger.append(_event(entry.ledger_id, run_id, "purge_kept_ambiguous"))
             rows.append(_entry_row(entry, "preserve", reason))
             errors += 1
@@ -2624,11 +2682,6 @@ def purge_quarantine(
             continue
         if not apply:
             rows.append(_entry_row(entry, "would_purge", "quarantine_expired"))
-            continue
-        # Borrower discovery can take minutes. Refresh holders and task
-        # references after it, including on an interrupted purge retry.
-        if problem := _purge_live_problem(entry, task_root):
-            rows.append(_entry_row(entry, "preserve", problem))
             continue
         ledger.append(_event(entry.ledger_id, run_id, "purge"))
         try:

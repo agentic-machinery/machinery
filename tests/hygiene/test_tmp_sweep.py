@@ -1389,3 +1389,51 @@ def test_purge_rechecks_holder_after_borrower_scan(inventory, monkeypatch):
     monkeypatch.setattr(sweep, "build_manifest", start_using)
     result = inventory.run(apply=True)
     assert held.is_dir() and result["rows"][0]["reason"] == "purge_live_process"
+
+
+@pytest.mark.parametrize("event", ["one_batch", "late_borrower", "expired_batch"])
+def test_due_purges_share_only_a_fresh_batch_of_borrower_and_holder_proofs(inventory, monkeypatch, event):
+    for index in range(20):
+        inventory.make(f"impl-8755-{index:02}")
+    assert inventory.run(apply=True)["quarantined_entries"] == 20
+    directory = next(inventory.root.glob(sweep.QUARANTINE_PREFIX + "*"))
+    held = sorted(directory.iterdir())
+    clock = [0]
+    monkeypatch.setattr(sweep, "monotonic", lambda: clock[0], raising=False)
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 8 * 86400))
+    facts, reap = sweep.tree_facts, sweep.reap_attributed_temp
+    visits, walks, probes = [], [], []
+
+    def observe_tree(path, **kwargs):
+        if path.parent == directory:
+            visits.append(path)
+        return facts(path, **kwargs)
+
+    def borrowers(*args):
+        walks.append(clock[0])
+        if event == "late_borrower" and len(visits) == len(held):
+            return [(inventory.root / "borrower", visits[0])], True
+        return [], True
+
+    def snapshot(path):
+        if path.parent == directory:
+            probes.append(clock[0])
+        holders = [(42, held[-1])] if clock[0] > 600 else []
+        return holders, True, sweep.HolderProbe("unset")
+
+    def delete(path, **kwargs):
+        reap(path, **kwargs)
+        if event == "expired_batch":
+            clock[0] = 599 if not clock[0] else 601
+
+    monkeypatch.setattr(sweep, "tree_facts", observe_tree)
+    monkeypatch.setattr(sweep, "borrowed_object_targets", borrowers)
+    monkeypatch.setattr(sweep, "liveness_snapshot", snapshot)
+    monkeypatch.setattr(sweep, "reap_attributed_temp", delete)
+    report = inventory.run(apply=True)
+    if event == "late_borrower":
+        assert visits[0].is_dir() and report["rows"][0]["reason"] == "purge_borrowed_git_objects"
+    if event == "expired_batch":
+        assert held[-1].is_dir() and report["rows"][-1]["reason"] == "purge_live_process"
+    assert report["purged_entries"] == (20 if event == "one_batch" else 19)
+    assert walks == probes == ([0, 601] if event == "expired_batch" else [0])
