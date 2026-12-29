@@ -230,23 +230,10 @@ of the base commit, so a pull request cannot change its own limit.
 
 ## Run the machinery Semgrep baseline check locally
 
-CI runs Semgrep on every pull request. Run it locally only to reproduce a failed
-Semgrep job. In a clean machinery worktree, check out the merge commit that CI
-tested and replace `origin/main` below with its first parent’s SHA.
-
-```bash
-bash .github/workflows/semgrep-check.sh origin/main --pull-request
-```
-
-With `--pull-request`, the script scans only files changed between the base and
-`HEAD`. It scans the whole worktree if the diff changes scan inputs such as
-the workflow, dependency pins or ignore files.
-
-The command requires Bash, Git, jq, uv, and access to the locked Python packages
-and the public Semgrep rules repository. It installs the locked Semgrep group
-in a temporary virtual environment under `RUNNER_TEMP` or `TMPDIR` and removes
-the scratch directory on exit. An exit code of zero means the baseline check
-passed.
+GitHub runs Semgrep on every pull request; outside CI, `.github/workflows/semgrep-check.sh` refuses plain calls.
+To reproduce a failed `SAST (Semgrep CE)` job, pass the failed run number:
+`bash .github/workflows/semgrep-check.sh origin/main --failed-run <run-id>` (replace `origin/main` with the tested merge's first parent if needed).
+Local runs verify via GitHub that the run's scan job failed, scan only changed files (never the whole tree), and allow one scan at a time per server.
 
 ## Gate inventory
 
