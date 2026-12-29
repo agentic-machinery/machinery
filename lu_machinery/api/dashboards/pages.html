@@ -173,6 +173,7 @@ const LIST_URL = "/api/state/pages/v1";
 const DETAIL_URL = "/api/state/page/v1";
 const LIVE_URL = "/api/state/page-live/v1";
 const LIVE_EVERY_MS = 5000; // not-a-parameter: how often an open page requests the latest observation
+const LIVE_WAKE_MS = 1500; // not-a-parameter: short follow-up while waking an idle live reader
 const REQUESTS_URL = "/api/state/page-requests/v1";
 // Where the content lives: its files and pull requests, and the public site. The server fills in the repository's name.
 const content = {files: null, site: null};
@@ -574,6 +575,8 @@ function kdUnknownSourcesNote(sources) {
   const missing = [];
   if (sources?.deployment !== "ok") missing.push("live status");
   if (sources?.reviews !== "ok" && sources?.sweep !== "ok") missing.push("checked counts");
+  if (sources?.coverage !== "ok") missing.push("acceptance coverage");
+  if (sources?.lab && sources.lab !== "ok") missing.push("lab CI runs");
   if (sources?.sweep !== "ok") missing.push("dangerous findings");
   if (sources?.navigation !== "ok") missing.push("site navigation order");
   if (!missing.length) return "";
@@ -640,12 +643,15 @@ function renderKubeDojoBar(kd, data) {
   const segs = kdSegmentsFor(totals.segments, data.stale);
   const lessonsTotal = Number(totals.lessons || 0);
   const pubTotal = totals.public;
+  const goodUnknown = sources.coverage !== "ok" && segs.ready === 0;
+  const goodBit = goodUnknown
+    ? "Good count is not known."
+    : `${segs.ready || "None"} ${segs.ready > 1 ? "are" : "is"} good.`;
   const headline = Number.isSafeInteger(pubTotal)
-    ? `${pubTotal === lessonsTotal ? count(pubTotal, "lesson is", "lessons are") : `${pubTotal} of ${count(lessonsTotal, "lesson", "lessons")} ${pubTotal === 1 ? "is" : "are"}`} live. `
-      + `${segs.ready || "None"} ${segs.ready > 1 ? "are" : "is"} good.`
+    ? `${pubTotal === lessonsTotal ? count(pubTotal, "lesson is", "lessons are") : `${pubTotal} of ${count(lessonsTotal, "lesson", "lessons")} ${pubTotal === 1 ? "is" : "are"}`} live. ${goodBit}`
     : `${count(lessonsTotal, "lesson", "lessons")}. Live count is not known.`;
   const legend = KD_PARTS.map(([key, cls, label, info]) => {
-    const val = key === "dangerous_open" && sources.sweep !== "ok" ? "—" : segs[key];
+    const val = (key === "dangerous_open" && sources.sweep !== "ok") || (key === "ready" && goodUnknown) ? "—" : segs[key];
     return `<li class="${cls}"><div>${label} <b>${val}</b><small>${info}</small></div></li>`;
   }).join("");
   const allTracks = list(kd.tracks).filter(object);
@@ -1622,6 +1628,7 @@ function boot() {
         data?.head && (data.deployed ? "Published revision " + data.deployed.slice(0, 10) : "Publication unknown"),
         warning, gitWarning].filter(Boolean).join(" · ");
     };
+    let wakeTimer = null, wakeRetries = 0;
     const refresh = async () => {
       if (looking || document.visibilityState === "hidden") return;
       looking = true;
@@ -1629,6 +1636,16 @@ function boot() {
       try {
         const {data} = await Machinery.fetchJson(LIVE_URL);
         paintActivity(data.head ? data : activity || data, !data.head && data.activity?.state === "unreachable");
+        const warming = !data.head
+          || data.activity?.state === "late"
+          || data.github?.state === "reading"
+          || data.github?.state === "late";
+        if (warming && wakeRetries < 2 && !wakeTimer) {
+          wakeRetries += 1;
+          wakeTimer = setTimeout(() => { wakeTimer = null; refresh(); }, LIVE_WAKE_MS);
+        } else if (!warming) {
+          wakeRetries = 0;
+        }
         if (!data.head) return;
         const changed = !activity || JSON.stringify([activity.running, activity.pulls]) !== JSON.stringify([data.running, data.pulls]);
         activity = data;
@@ -1639,7 +1656,7 @@ function boot() {
     };
     refresh();
     setInterval(refresh, LIVE_EVERY_MS);
-    document.addEventListener("visibilitychange", refresh);
+    document.addEventListener("visibilitychange", () => { wakeRetries = 0; refresh(); });
   }
 }
 
