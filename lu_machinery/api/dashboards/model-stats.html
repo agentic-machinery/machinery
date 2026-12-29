@@ -1892,7 +1892,7 @@ function paintModelAge(records, label, reading) {
   const snapshotAge = Machinery.panelAgeSeconds(reading);
   const bound = typeof Machinery.panelBoundSeconds === "function" ? Machinery.panelBoundSeconds(reading) : null;
   const age = Machinery.plainAge(snapshotAge);
-  const stale = snapshotAge !== null && bound !== null && snapshotAge > bound;
+  const stale = reading.stale || (snapshotAge !== null && bound !== null && snapshotAge > bound);
   const boundText = bound !== null ? ` (stale; older than ${Math.round(bound / 60)} min)` : "";
   const collected = age === null ? "Snapshot age unknown." : `The snapshot is ${age}${stale ? boundText : ""}.`;
   const el = $("age");
@@ -2080,16 +2080,24 @@ async function loadSamples(name) {
     return emptySamples();
   }
 }
-async function load() {
+async function load(background = false) {
   stopPendingTimer();
   const generation = ++loadGeneration;
   const name = $("window").value;
+  const poll = stale => { pendingTimer = setTimeout(() => load(true), stale ? 3000 : 60000); };
+  function keepReading() {
+    if (background !== true || !current) return false;
+    $("last-refresh").textContent = "Refresh failed. Retrying…";
+    poll(false);
+    return true;
+  }
   const samplesPromise = loadSamples(name);
   let data, retry = 1, snapshotReading = null;
   try {
     const response = await fetch(`/api/fleet/model-stats?window=${encodeURIComponent(name)}&view=page`, {cache: "no-store"});
     const receivedAt = Date.now();
     const receivedMono = Machinery.snapshotClockStamp();
+    retry = Math.max(1, Number(response.headers.get("Retry-After")) || 1);
     if (response.status === 401 || response.status === 403) {
       if (generation !== loadGeneration) return;
       retireDisplayedAge();
@@ -2098,33 +2106,38 @@ async function load() {
     }
     if (!response.ok) {
       if (generation !== loadGeneration) return;
+      const warming = response.headers.get("X-Snapshot-Source") === "store-empty";
+      if (!warming && response.status >= 500 && keepReading()) return;
       retireDisplayedAge();
       setUnavailableState(`Unavailable (HTTP ${response.status}): model statistics could not be loaded.`, `HTTP ${response.status}`);
+      if (warming) pendingTimer = setTimeout(load, retry * 1000);
       return;
     }
     try {
       data = await response.json();
     } catch {
-      if (generation !== loadGeneration) return;
+      if (generation !== loadGeneration || keepReading()) return;
       retireDisplayedAge();
       setUnavailableState("Malformed response: model statistics returned unreadable JSON.", "malformed response");
       return;
     }
     snapshotReading = {
+      fromStore: response.headers.get("X-Snapshot-Source") === "store",
+      stale: response.headers.get("X-Snapshot-State") === "stale",
       ageHeader: response.headers.get("X-Snapshot-Age-S"),
       boundHeader: response.headers.get("X-Snapshot-Stale-After-S"),
       receivedAt,
       ...(receivedMono === null ? {} : {receivedMono}),
     };
-    retry = Math.max(1, Number(response.headers.get("Retry-After")) || 1);
   } catch (err) {
-    if (generation !== loadGeneration) return;
+    if (generation !== loadGeneration || keepReading()) return;
     retireDisplayedAge();
     setUnavailableState(`Unavailable: ${err.message}`, "source unavailable");
     return;
   }
   if (generation !== loadGeneration) return;
   if (!data || typeof data !== "object") {
+    if (keepReading()) return;
     retireDisplayedAge();
     setUnavailableState("Malformed response: model statistics returned an empty payload.", "malformed response");
     return;
@@ -2136,6 +2149,7 @@ async function load() {
     return;
   }
   if (data.status !== "ok" || !data.window || typeof data.window.since !== "string" || !Array.isArray(data.models)) {
+    if (keepReading()) return;
     retireDisplayedAge();
     setUnavailableState("Malformed response: model statistics payload is incomplete.", "malformed response");
     return;
@@ -2143,6 +2157,7 @@ async function load() {
   const since = data.window.since.slice(0, 16).replace("T", " ");
   const label = `${name === "all" ? "all history" : name} from ${since} UTC`;
   const painted = snapshotReading;
+  if (painted.fromStore) poll(painted.stale);
   const epoch = displayedEpoch + 1;
   displayedEpoch = epoch;
   stopSnapshotClock();
@@ -2170,7 +2185,7 @@ async function load() {
   const refreshStatus = document.getElementById("last-refresh");
   if (refreshStatus) {
     const stamp = typeof Machinery.clockUtc === "function" ? Machinery.clockUtc() : "";
-    refreshStatus.textContent = stamp ? `Updated ${stamp}` : "Updated";
+    refreshStatus.textContent = painted.stale ? "Refreshing stale data…" : (stamp ? `Checked ${stamp}` : "Checked");
   }
   const retryBtn = document.getElementById("refresh-retry");
   if (retryBtn) retryBtn.hidden = true;

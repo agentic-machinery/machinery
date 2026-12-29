@@ -978,6 +978,10 @@ def test_cold_start_slow_later_wave_counts_early_wave_next_due_from_wave_start(
         nonlocal now_mono, metrics_calls
         metrics_calls += 1
         if metrics_calls == 1:
+            from lu_machinery.api import snapshot_store
+
+            for spec in specs:
+                snapshot_store._note_read(snapshot_db_path(ctx), spec.key)
             now_mono += 10.0
         return b"", b""
 
@@ -3867,3 +3871,65 @@ def test_analytics_children_skip_only_superseded_rows_in_their_own_scope(tmp_pat
                 rows.append_row(state, json.loads(line("third", 4)))
     finally:
         collector.close()
+
+
+def test_idle_views_wake_once_and_regular_reads_keep_their_interval(tmp_path, monkeypatch):
+    """Unopened views sleep, but the first dispatch after a quiet day must still have a usable budget."""
+    from lu_machinery.api import snapshot_store
+
+    ctx = fixture_context(tmp_path)
+    now = 1000.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now, perf_counter=time.perf_counter)
+    monkeypatch.setattr(snapshot_collector, "time", clock)
+    monkeypatch.setattr(snapshot_store, "time", clock)
+    specs = [SNAPSHOT_SPECS_BY_KEY[f"telemetry:{name}:trusted"] for name in ("tasks", "capacity")]
+    opened, idle = specs
+    warm = SNAPSHOT_SPECS_BY_KEY["fleet:seats"]
+    budgets = [SNAPSHOT_SPECS_BY_KEY[f"routing-budget:{kind}"] for kind in ("dispatch", "acp")]
+    specs.extend([warm, *budgets])
+    calls = []
+
+    async def render(spec):
+        calls.append((spec.key, now))
+        if spec in budgets:
+            return 200, {"content-type": "application/json"}, b'{"agents":{"example":{"eligible":true}}}'
+        return 200, {"content-type": "application/json"}, b'{"ok":true}'
+
+    async def exercise():
+        nonlocal now
+        collector = SnapshotCollector(ctx, specs=specs, include_metrics=False, job_runner=render)
+        stop = asyncio.Event()
+        client = TestClient(create_app(ctx, snapshot_mode="snapshot", collector_mode="external"),
+                            base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+        ticks = iter([(86400, False), (1, True), (60, True), (60, True), (120, True), (600, False), (600, False)])
+
+        async def tick():
+            nonlocal now
+            if collector._bg_tasks:
+                await asyncio.gather(*collector._bg_tasks)
+            step = next(ticks, None)
+            if step is None:
+                stop.set()
+                return
+            delta, read = step
+            if now == 87400:
+                for spec in budgets:
+                    response = client.get(spec.request_target)
+                    assert response.headers["X-Snapshot-State"] == "fresh"
+                    assert response.json()["agents"]["example"]["eligible"] is True
+            now += delta
+            if read:
+                assert client.get(opened.path).status_code == 200
+
+        monkeypatch.setattr(stop, "wait", tick)
+        monkeypatch.setattr(collector, "_heartbeat_loop", lambda _: asyncio.Event().wait())
+        try:
+            with client:
+                await collector.run_forever(stop_event=stop)
+        finally:
+            collector.close()
+
+    asyncio.run(exercise())
+    assert [t for key, t in calls if key == idle.key] == [1000]
+    assert (warm.key, 87400) in calls
+    assert [t for key, t in calls if key == opened.key] == [1000, 87401, 87521, 87641]

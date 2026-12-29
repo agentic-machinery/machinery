@@ -1833,6 +1833,37 @@ let windowController = null, errorsFilterController = null, traceController = nu
 
 function abortError() { return Object.assign(new Error("aborted"), {name: "AbortError"}); }
 
+// Keep the receipt with the exact document on screen, even during overlapping requests.
+const snapshotReadings = new WeakMap();
+function snapshotAgeLabel(docs, nowMs) {
+  let oldest = null, stale = false, failed = false;
+  for (const doc of docs) {
+    const reading = snapshotReadings.get(doc);
+    if (!reading) continue;
+    const age = Machinery.panelAgeSeconds(reading, nowMs), bound = Machinery.panelBoundSeconds(reading);
+    if (age === null || bound === null) return "Snapshot age unknown";
+    stale ||= reading.stale || age > bound;
+    failed ||= reading.failed;
+    oldest = Math.max(oldest || 0, age);
+  }
+  return oldest === null ? null : `${failed ? "Refresh failed · " : ""}${stale ? "Stale · " : ""}Snapshot ${plainAge(oldest)}`;
+}
+
+function keepReading(doc, error) {
+  const reading = snapshotReadings.get(doc);
+  if (!reading || !error || error.retryAfter || error.reason === "visibility_unconfirmed"
+      || (error.status >= 400 && error.status < 500)) return false;
+  reading.failed = true;
+  return true;
+}
+
+function pollSnapshot(doc, error, signal, reload) {
+  const reading = snapshotReadings.get(doc);
+  if (!reading && !error?.retryAfter) return; // Filtered queries scan the log. Never repeat those automatically.
+  const delay = reading ? (reading.stale && !reading.failed ? 3000 : 60000) : error.retryAfter * 1000;
+  setTimeout(() => { if (!signal.aborted) reload(); }, delay);
+}
+
 async function fetchTelemetry(url, signal, timeoutMs = API_TIMEOUT_MS) {
   if (signal?.aborted) throw abortError();
   const ac = new AbortController();
@@ -1857,9 +1888,18 @@ async function fetchTelemetry(url, signal, timeoutMs = API_TIMEOUT_MS) {
   if (rawText) { try { body = JSON.parse(rawText); } catch { body = null; } }
   if (response.ok) {
     if (!body || typeof body !== "object" || Array.isArray(body)) throw Object.assign(new Error("Invalid JSON payload"), {status: response.status});
+    if (response.headers?.get("X-Snapshot-Source") === "store") {
+      snapshotReadings.set(body, {
+        ageHeader: response.headers.get("X-Snapshot-Age-S"), boundHeader: response.headers.get("X-Snapshot-Stale-After-S"),
+        receivedAt: Date.now(), receivedMono: Machinery.snapshotClockStamp(), stale: response.headers.get("X-Snapshot-State") === "stale",
+      });
+    }
     return body;
   }
-  throw Object.assign(new Error(body?.detail || `HTTP ${response.status}`), {status: response.status, detail: body?.detail || null, reason: body?.reason || null});
+  throw Object.assign(new Error(body?.detail || `HTTP ${response.status}`), {
+    status: response.status, detail: body?.detail || null, reason: body?.reason || null,
+    retryAfter: response.headers?.get("X-Snapshot-Source") === "store-empty" ? Number(response.headers.get("Retry-After")) : null,
+  });
 }
 
 function setStatusText(message) { const el = document.getElementById("telemetry-status"); if (el) el.textContent = message; }
@@ -1889,6 +1929,10 @@ function syncProjectOptions() {
 function updateLiveAges(nowMs = Date.now()) {
   if (typeof document !== "object" || !document) return;
   const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+  const age = snapshotAgeLabel([state.tasksDoc, state.errorsDoc, state.capacityDoc, state.serversDoc], nowMs);
+  if (age || state.lastRefreshAt) setTxt("last-refresh", age || `Checked ${clockUtc(state.lastRefreshAt)}`);
+  const processAge = snapshotAgeLabel([state.processDoc], nowMs);
+  if (processAge) setTxt("process-age", processAge);
   setTxt("errors-age", state.errorsError ? "Unavailable" : sectionAgeLabel(state.errorsDoc, "Loading…", nowMs));
   const srvList = Array.isArray(state.serversDoc?.result?.servers) ? state.serversDoc.result.servers : [];
   const latestSrvTs = srvList.map(s => s?.observed_at).filter(Boolean).sort().pop() || null;
@@ -1932,8 +1976,6 @@ function paintAll(nowMs = Date.now()) {
   setHtml("process-content", renderProcessReport(state.processDoc, state.processError, state.tasksDoc?.result?.observability ?? null));
   setHtml("chips", renderChips(nowMs));
   updateLiveAges(nowMs);
-  const refreshEl = document.getElementById("last-refresh");
-  if (refreshEl && state.lastRefreshAt) refreshEl.textContent = `Updated ${clockUtc(state.lastRefreshAt)}`;
 }
 
 async function loadMoreTasks() {
@@ -1945,7 +1987,9 @@ async function loadMoreTasks() {
     const page = await fetchTelemetry(serverFilteredUrl(API_TASKS, {hours: state.hours, offset: cur.next_offset, until: cur.page_until}), signal);
     if (signal.aborted) return;
     const tasks = [...cur.tasks, ...page.result.tasks];
+    const first = snapshotReadings.get(state.tasksDoc);
     state.tasksDoc = {...page, result: {...page.result, tasks, tasks_truncated: tasks.length < page.result.total_tasks}};
+    if (first) snapshotReadings.set(state.tasksDoc, first);
   } catch (err) {
     if (err?.name !== "AbortError" && !signal.aborted) state.tasksPageError = err;
   } finally {
@@ -1970,8 +2014,15 @@ async function loadFilteredErrors(nextStage = state.requestedFailureStage, nextC
     if (signal.aborted) return;
     state.errorsDoc = doc; state.failureStage = reqStage; state.failureCode = reqCode;
     state.errorsError = null; state.errorsFilterError = null;
+    pollSnapshot(doc, null, signal, loadFilteredErrors);
   } catch (err) {
     if (err?.name === "AbortError" || signal.aborted) return;
+    if (!reqStage && !reqCode && keepReading(state.errorsDoc, err)) {
+      pollSnapshot(state.errorsDoc, null, signal, loadFilteredErrors);
+    } else {
+      if (err.retryAfter || err.status === 401 || err.status === 403) state.errorsDoc = null;
+      pollSnapshot(null, err, signal, loadFilteredErrors);
+    }
     if (state.errorsDoc) state.errorsFilterError = err; else state.errorsError = err;
   } finally {
     if (!signal.aborted) { state.errorsFilterLoading = false; state.lastRefreshAt = Date.now(); paintAll(); }
@@ -1986,13 +2037,21 @@ async function loadWindow() {
     failureStage: "", failureCode: "", requestedFailureStage: "", requestedFailureCode: "",
     tasksDoc: null, errorsDoc: null, capacityDoc: null, serversDoc: null});
   setStatusText(`Loading telemetry for the last ${hours} hours.`);
-  const load = async (url, docKey, errKey, after = null) => {
+  const load = async (url, docKey, errKey, after = null, current = () => true) => {
     await after;
     let doc = null, error = null;
     try { doc = await fetchTelemetry(url, signal); } catch (err) { error = err; }
     if (signal.aborted) return;
+    if (!current()) return;
+    if (keepReading(state[docKey], error)) { doc = state[docKey]; error = null; }
     state[docKey] = doc; state[errKey] = error;
     state.lastRefreshAt = Date.now(); paintAll();
+    pollSnapshot(doc, error, signal, () => {
+      const unchanged = () => state[docKey] === doc && state[errKey] === error
+        && !(docKey === "errorsDoc" && (state.requestedFailureStage || state.requestedFailureCode))
+        && !(docKey === "tasksDoc" && state.tasksLoadingMore);
+      if (unchanged()) load(url, docKey, errKey, null, unchanged);
+    });
   };
   // The server prepares the default window. Any other one scans the event log, and scans at once slow each other down.
   const inTurn = hours !== DEFAULT_HOURS || Boolean(state.hostId);
@@ -2140,12 +2199,15 @@ async function loadProcessReport() {
   try {
     state.processDoc = await fetchTelemetry(serverFilteredUrl(API_PROCESS_REPORT), signal, PROCESS_TIMEOUT_MS);
     if (signal.aborted) return;
-    state.processError = null; if (ageEl) ageEl.textContent = `Built ${clockUtc()}`;
+    state.processError = null; if (ageEl) ageEl.textContent = `Checked ${clockUtc()}`;
   } catch (err) {
     if (err?.name === "AbortError" || signal.aborted) return;
-    state.processDoc = null; state.processError = err; if (ageEl) ageEl.textContent = "Build failed";
+    if (!keepReading(state.processDoc, err)) {
+      state.processDoc = null; state.processError = err; if (ageEl) ageEl.textContent = "Build failed";
+    }
   }
   paintAll();
+  pollSnapshot(state.processDoc, state.processError, signal, loadProcessReport);
 }
 
 function bindTelemetryPage() {

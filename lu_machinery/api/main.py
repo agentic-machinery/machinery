@@ -2585,6 +2585,13 @@ class PrometheusMetricsMiddleware:
                 stored = None
         if stored is not None:
             stored_body = _filter_prometheus_text(stored.body, names) if names else stored.body
+            # A stopped collector must not freeze the two age alerts at their last healthy values.
+            elapsed = max(0.0, now - (stored.observed_at or stored.collected_at))
+            stored_body = re.sub(
+                rb"^(lu_(?:model_stats_snapshot|token_data)_age_seconds )([0-9]+(?:\.[0-9]+)?)$",
+                lambda match: match[1] + f"{float(match[2]) + elapsed:.3f}".encode(),
+                stored_body, flags=re.MULTILINE,
+            )
             body = stored_body + live_body
             age_header = f"{max(0.0, now - stored.collected_at):.3f}"
         else:

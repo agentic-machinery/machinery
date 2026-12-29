@@ -7153,7 +7153,7 @@ assert.doesNotMatch(api.renderQualityContent(contentZero), /Top content/);
 
 def test_model_stats_period_failure_and_missing_tokens_clear_every_period_figure():
     """Defect class (#2597 F2): keeping stale previous-period figures or Loading placeholders in detail groups,
-    drawer titles, or section answers when loading a period fails or returns missing token/work counts."""
+    drawer titles, or answers after failed, incomplete or stale period reads, including a transient error that stops automatic retries."""
     node_code = r"""
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -7273,6 +7273,35 @@ function okPayload(withTokens = true) {
   assert.match(getEl("part-work-meta").textContent, /^Tokens unknown/);
   assert.doesNotMatch(getEl("part-work-meta").textContent, /40B/);
   assert.equal(getEl("part-work-categories-meta").textContent, "Work categories unknown");
+
+  // A stale but usable snapshot stays visible until its automatic replacement.
+  const retries = [];
+  globalThis.setTimeout = (fn, ms) => retries.push({fn, ms});
+  globalThis.fetch = async () => ({ok: false, status: 503,
+    headers: new Headers({"X-Snapshot-Source": "store-empty", "Retry-After": "9"})});
+  await api.load();
+  assert.equal(retries.shift()?.ms, 9000, "warming retry must respect the server's delay");
+  let stale = true;
+  globalThis.fetch = async () => ({ok: true, status: 200, headers: new Headers({
+    "X-Snapshot-Source": "store", "X-Snapshot-State": stale ? "stale" : "fresh",
+  }), json: async () => ({...okPayload(), records: stale ? 42 : 43})});
+  await api.load();
+  assert.match(getEl("age").textContent, /42 settled tasks.*stale/);
+  assert.ok(retries[0]?.ms < 60000);
+  const good = globalThis.fetch;
+  globalThis.fetch = async () => ({ok: false, status: 502, headers: new Headers()});
+  await retries.shift().fn();
+  assert.match(getEl("age").textContent, /42 settled tasks.*stale/);
+  assert.match(getEl("last-refresh").textContent, /failed/i);
+  globalThis.fetch = good;
+  stale = false;
+  await retries.shift().fn();
+  assert.match(getEl("age").textContent, /43 settled tasks/);
+  assert.doesNotMatch(getEl("age").textContent, /stale/);
+  globalThis.fetch = async () => ({ok: false, status: 503,
+    headers: new Headers({"X-Snapshot-Source": "store-empty", "Retry-After": "9"})});
+  await retries.shift().fn();
+  assert.match(getEl("tokens-answer").innerHTML, /Unknown/, "a withdrawn view must be cleared");
 
   // 5. Pending collection clears previous-period figures too.
   getEl("window").value = "30d";
@@ -7494,3 +7523,33 @@ def test_model_stats_row_counts_as_lost_excludes_handoff_and_old_delivered_repor
     assert use["by_work"]["unclassified_work"]["tokens"] == 5000  # turn-handoff (1000) + old-report (4000)
     assert use["by_work"]["undecided"]["tokens"] == 10000  # turn-handoff-bad (2000) + old-change (8000)
     assert use["waste"]["failed_or_empty"]["tokens"] is None
+
+
+def test_collector_without_a_page_keeps_public_metrics_and_private_allowance(tmp_path, monkeypatch):
+    """Idle dashboards must neither drop the gauges nor build unused dashboard summaries."""
+    state, tasks = _state(tmp_path)
+    registry = {
+        "open": FleetRepo("open", "org/open", "open", "public-product"),
+        "closed": FleetRepo("closed", "org/closed", "closed", "private-product"),
+    }
+    monkeypatch.setattr(stats, "fleet_catalog", lambda: registry)
+    for repo in registry:
+        record = _record(tasks, repo, repo=repo, repository=f"org/{repo}", duration_s=3600,
+                         usage={"input_tokens": 10, "cached_input_tokens": 1, "output_tokens": 2})
+        row = rows.summary_row(tasks / f"{repo}.json", record)
+        assert row
+        rows.append_row(state, {**row, "repo": repo, "repository": f"org/{repo}", "visibility": "public",
+                                "allowance": {"pool": "codex:a", "start": {"remaining_pct": 90},
+                                              "finish": {"remaining_pct": 80}}})
+
+    def collect(public):
+        return stats.collect(state, tmp_path, NOW, landing=stats.Landing(), public_only=public)
+
+    metrics = collect(True)["metrics"]
+    assert metrics["token_windows"]["7d"]["rows"]
+    allowance = collect(False)["worker_allowance"]
+    assert allowance
+    monkeypatch.setattr(stats, "summarize", lambda *a, **kw: pytest.fail("rendered a dashboard"))
+    for public, expected in ((True, {"metrics": metrics}), (False, {"worker_allowance": allowance})):
+        assert stats.collect(state, tmp_path, NOW, landing=stats.Landing(), public_only=public,
+                             summary_only=True) == expected

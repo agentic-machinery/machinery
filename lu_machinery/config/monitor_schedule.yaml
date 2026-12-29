@@ -55,6 +55,8 @@ collector:
   model_batch_timeout_s: 100
 
 # One row per snapshot, by its key in lu_machinery/api/snapshot_store.py.
+# After startup an interval is the minimum time between reads of the source. Owner page inputs and
+# shared visibility proofs stay warm. Other views wait until a reader asks for another observation.
 snapshots:
   ops:alerts: {interval_s: 30, stale_after_s: 120, timeout_s: 20}
   ops:disk: {interval_s: 90, stale_after_s: 300, timeout_s: 20}
