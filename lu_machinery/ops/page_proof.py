@@ -17,7 +17,7 @@ import sys
 import tempfile
 import threading
 from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
 from contextvars import copy_context
 from dataclasses import dataclass, field
@@ -25,6 +25,7 @@ from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
 from itertools import groupby
 from pathlib import Path
+from time import monotonic
 from typing import Any, NamedTuple
 from urllib.parse import unquote, urljoin, urlsplit
 
@@ -106,6 +107,7 @@ SWITCH = {"bio": "site/src/data/bio/entries/{}/entry.json", "hist": "site/src/da
 HIDDEN = "hidden, not checked"
 # not-a-parameter: together far below the 100 requests that GitHub serves one account at a time
 PAGES_AT_ONCE, FILES_AT_ONCE = 8, 4
+RENEWAL_TIMEOUT_S = 60.0  # not-a-parameter: one minute of the publisher's ten for all optional proofs
 # Same set as WRITING_STEPS in learn-ukrainian's scripts/review/teacher_read.py: steps that one commit may hold together.
 WRITING_STEPS = frozenset({"sources", "scenes", "draft", "fact_check", "edit", "additions", "render", "hidden_page"})
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
@@ -2293,6 +2295,35 @@ def public_reader(get):
     return public
 
 
+def _story_paths(kind, slug, read):
+    """The same page-specific and shared proof paths as the site's page_versions._proofs."""
+    plan = _workflow_path(kind)
+    files = set()
+    shared = {plan, "site/src/trail-post/shell/TrailPostShell.astro", "site/src/trail-post/shell/StoryReader.astro"}
+    if kind == "bio":
+        shared.update(f"site/src/data/bio/{name}.json" for name in ("series", "people", "timeline"))
+    else:
+        shared.add("site/src/data/history/eras.json")
+    workflow = read(plan)
+    if not isinstance(workflow, dict) or not isinstance(workflow.get("steps"), list) or not workflow["steps"]:
+        raise page_state.Invalid("invalid archived workflow")
+    for step in workflow["steps"]:
+        if not isinstance(step, dict) or not isinstance(step.get("id"), str):
+            raise page_state.Invalid("invalid archived step")
+        if step["id"] == "version":
+            continue
+        spec = step.get("proof")
+        if not isinstance(spec, dict) or not isinstance(spec.get("paths", []), list):
+            raise page_state.Invalid("invalid archive proof")
+        for template in (spec.get("path"), *spec.get("paths", [])):
+            if template is not None:
+                name = page_life._expand_template(template, kind=kind, slug=slug)
+                if not name:
+                    raise page_state.Invalid("invalid archive path")
+                (files if "{slug}" in template else shared).add(name)
+    return files, shared
+
+
 def restored_version(page, read, base, get, head):
     """Only a former edition in the deployed index can stand in for fresh readings."""
     kind, slug = page.split("/")
@@ -2336,33 +2367,12 @@ def restored_version(page, read, base, get, head):
         raise page_state.Invalid("wrong public archive")
 
     # Include absent proof paths too. A new receipt alongside old text is not an exact switch.
-    plan = f"{page_life.WORKFLOW_DIR_REL}/{'life' if kind == 'bio' else 'history'}.json"
-    files = set(commit_inputs(page, head, get))
-    shared = {plan, "site/src/trail-post/shell/TrailPostShell.astro", "site/src/trail-post/shell/StoryReader.astro"}
-    if kind == "bio":
-        shared.update(f"site/src/data/bio/{name}.json" for name in ("series", "people", "timeline"))
-    else:
-        shared.add("site/src/data/history/eras.json")
+    plan = _workflow_path(kind)
     plan_raw = read.raw(plan)
     if not plan_raw or meta["shared"].get(plan) != digest(plan_raw):
         raise page_state.Invalid("workflow changed since publication")
-    workflow = read(plan)
-    if not isinstance(workflow, dict) or not isinstance(workflow.get("steps"), list) or not workflow["steps"]:
-        raise page_state.Invalid("invalid archived workflow")
-    for step in workflow["steps"]:
-        if not isinstance(step, dict) or not isinstance(step.get("id"), str):
-            raise page_state.Invalid("invalid archived step")
-        if step["id"] == "version":
-            continue
-        spec = step.get("proof")
-        if not isinstance(spec, dict) or not isinstance(spec.get("paths", []), list):
-            raise page_state.Invalid("invalid archive proof")
-        for template in (spec.get("path"), *spec.get("paths", [])):
-            if template is not None:
-                name = page_life._expand_template(template, kind=kind, slug=slug)
-                if not name:
-                    raise page_state.Invalid("invalid archive path")
-                (files if "{slug}" in template else shared).add(name)
+    files, shared = _story_paths(kind, slug, read)
+    files.update(commit_inputs(page, head, get))
     for group, names in (("files", files), ("shared", shared)):
         if {p: digest(data) for p in names if (data := read.raw(p)) is not None} != meta[group]:
             raise page_state.Invalid("restored files differ from public archive")
@@ -2379,7 +2389,10 @@ def restored_version(page, read, base, get, head):
 
 def side_by_side(work, items, at_once):
     """Yield ``work(item)`` in the order of the items. The context carries the caller's GitHub budget into the threads."""
-    if items := list(items):
+    items = list(items)
+    if len(items) == 1:
+        yield work(items[0])
+    elif items:
         with ThreadPoolExecutor(min(len(items), at_once)) as pool:
             for done in [pool.submit(copy_context().run, work, item) for item in items]:
                 yield done.result()
@@ -2398,11 +2411,11 @@ def fetch_ahead(read, paths):
     deque(side_by_side(fetch, paths, FILES_AT_ONCE), maxlen=0)
 
 
-def judged(get, head, pages, pr=None, public=None, metadata=(), *, read=None, review_data=None):
+def judged(get, head, pages, pr=None, public=None, metadata=(), *, read=None, review_data=None, files=None):
     """Yield all steps of one page after the other. Nearly all the time goes into single reads from GitHub, so pages do not wait in line."""
     read = read or contents(get, head)
     base = public or public_reader(get)
-    files = TaskFiles()
+    files = files or TaskFiles()
     yield from side_by_side(lambda page: list(_judge(page, read, base, get, head, pr, metadata, review_data, files)), pages, PAGES_AT_ONCE)
 
 
@@ -2505,51 +2518,142 @@ def _changed_inputs(get, previous, head):
         return set(integration_sweep.pr_file_paths(files))
 
 
-def _refresh_corrections(get, public, head, pages):
-    """Late proof-only edits do not gate publication. Replace a previous verdict only on full proof.
-
-    Include already deployed corrections: a previous publisher may not have considered them,
-    or the evidence may have been unavailable. Never stamp an old verdict with a new SHA.
-    """
+def _older_receipts(head, pages, kinds, compare):
+    """Compare each receipt head once, even if its changes have already been deployed."""
     state = batch_state_dir()
-    read = contents(get, head)
     differences = {}
-    for kind in sorted(NEW_WORKFLOWS):
+    for kind in sorted(kinds):
         for path in (state / page_history.DIR_NAME / kind).glob("*.json"):
             page = f"{kind}/{path.stem}"
             if page in pages or not page_state.VERSIONED.fullmatch(page):
                 continue
             try:
-                saved = page_history.read(state, page).get("publication") or {}
+                saved = page_history.read(state, page).get("publication")
                 previous = saved.get("head") if isinstance(saved, dict) else None
                 if not isinstance(previous, str) or not SHA.fullmatch(previous) or previous == head:
                     continue
                 if previous not in differences:
                     try:
-                        differences[previous] = _changed_inputs(get, previous, head)
-                    except github_client.GitHubRateLimited:
-                        raise
+                        differences[previous] = compare(previous)
                     except UNKNOWN:
                         differences[previous] = None  # Do not retry an unreadable comparison for each page.
                         raise
-                changed_files = differences[previous]
-                if not changed_files or _proof_inputs(page, read).isdisjoint(changed_files):
-                    continue
-                # Deployment alone cannot establish that the correction was checked. Compare with
-                # the last proved receipt, even when the new evidence is already public.
-                base = public if public.commit == previous else contents(get, previous)
-                if saved.get("verdict") != "proved":
-                    base = Reader(lambda _: None)
-                rows = list(target(get, head, [page], public=base, read=read))
-                if any(row.step == HIDDEN or (row.step == "version" and row.reason.startswith("draft of ")) for row in rows):
-                    continue
-                result = page_history.publication_result(head, ((row.step, row.outcome) for row in rows))
-                if result["verdict"] == "proved" and "teacher_read" in result["steps"] and "version" in result["steps"]:
-                    page_history.add(state, page, {}, publication=result)
+                if changed_files := differences[previous]:
+                    yield page, saved, changed_files
             except github_client.GitHubRateLimited:
                 raise
             except UNKNOWN:
-                print(f"{page}: late publication evidence unavailable. Keeping earlier receipt.", file=sys.stderr)
+                print(f"{page}  history  unknown  cannot compare earlier receipt", file=sys.stderr)
+
+
+def _needs_recheck(page, read, changed_files, *, corrections=False):
+    """Late corrections are separate from shared changes. Neither can stand in for proving changed text."""
+    kind, slug = page.split("/")
+    if kind in SWITCH:
+        # The story itself is also the workflow's publish proof, never a proof-only correction.
+        folder = page_state.directories(page)[0] + "/"
+        if any(path.startswith(folder) for path in changed_files):
+            return False
+    if corrections and not _proof_inputs(page, read).isdisjoint(changed_files):
+        return True
+    if kind not in SWITCH:
+        return False
+    _, shared = _story_paths(kind, slug, read)
+    if shared.isdisjoint(changed_files):
+        return False
+    index = read(f"site/page-versions/{page}/index.json")
+    if not index or index["selected"]["version"] != "0.9":
+        return False
+    story = read(SWITCH[kind].format(slug))
+    return story["published"] is True and read.raw(RECORD.format(kind=kind, slug=slug)) is not None
+
+
+def renewal_pages():
+    """Name unchanged stories due for proof on main. Never judge a page or write history."""
+    from lu_machinery.publish.github import merge_readiness_runner
+
+    get = github(merge_readiness_runner(), Path.cwd(), os.environ.copy())
+    head = get("commits/main")["sha"]
+    read = contents(get, head)
+    metadata = set()
+    pages = set(comparison(get, deployment(get), head, metadata)) - metadata
+    names = []
+    for page, _, changed_files in _older_receipts(head, pages, SWITCH, lambda sha: _changed_inputs(get, sha, head)):
+        try:
+            if _needs_recheck(page, read, changed_files):
+                names.append(page)
+        except UNKNOWN:
+            print(f"{page}  version  unknown  cannot read renewal inputs", file=sys.stderr)
+    return sorted(names)
+
+
+def _refresh_corrections(get, public, head, pages):
+    """Stage full proofs for shared changes and late corrections. Only the publisher writes, after rechecking main."""
+    deadline = monotonic() + RENEWAL_TIMEOUT_S
+
+    def bounded_get(endpoint):
+        if monotonic() >= deadline:
+            raise TimeoutError
+        return get(endpoint)
+
+    read, files = contents(bounded_get, head), TaskFiles()
+
+    def check(page, saved, comparison_job):
+        step = "history"
+        try:
+            changed_files = comparison_job.result()
+            if not changed_files or monotonic() >= deadline:
+                return None
+            step = "version"
+            if not _needs_recheck(page, read, changed_files, corrections=True):
+                return None
+            # A deployed correction cannot prove itself. Compare to the last proved edition.
+            previous = saved["head"]
+            base = public if public.commit == previous else contents(bounded_get, previous)
+            if saved.get("verdict") != "proved":
+                base = Reader(lambda _: None)
+            step = "proof"
+            rows = list(target(bounded_get, head, [page], public=base, read=read, files=files))
+            if any(row.step == HIDDEN or (row.step == "version" and row.reason.startswith("draft of ")) for row in rows):
+                return None
+            if failed := next((row for row in rows if row.code), None):
+                return failed
+            result = page_history.publication_result(head, ((row.step, row.outcome) for row in rows))
+            if result["verdict"] == "proved" and {"teacher_read", "version"} <= result["steps"].keys():
+                return result
+            return Step(page, "proof", 1, "incomplete publication proof")
+        except UNKNOWN:
+            return Step(page, step, 2, "cannot read renewal inputs")
+
+    pool = ThreadPoolExecutor(PAGES_AT_ONCE)
+
+    def compare(previous):
+        # Queue the comparison before any page that waits for it, even with one worker.
+        return pool.submit(copy_context().run, _changed_inputs, bounded_get, previous, head)
+
+    def timed_check(*args):
+        result = check(*args)
+        return result if monotonic() < deadline else None
+
+    pending = {}
+    try:
+        for page, saved, job in _older_receipts(head, pages, NEW_WORKFLOWS, compare):
+            if monotonic() >= deadline:
+                break
+            pending[pool.submit(copy_context().run, timed_check, page, saved, job)] = page
+        done, unfinished = wait(pending, timeout=max(0, deadline - monotonic()))
+        if unfinished or monotonic() >= deadline:
+            print("Renewal time limit reached. Remaining pages wait for the next publication.", file=sys.stderr)
+        results = {}
+        for job in done:
+            result = job.result()
+            if isinstance(result, Step):
+                print(result, file=sys.stderr)
+            elif result is not None:
+                results[pending[job]] = result
+        return results
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def publication(reader, cwd, env) -> tuple[str | None, str | None]:
@@ -2597,13 +2701,21 @@ def publication(reader, cwd, env) -> tuple[str | None, str | None]:
                     tasks.append(task)
             if tasks or tracked:
                 page_history.add(batch_state_dir(), page, {"tasks": tasks}, publication=result if tracked else None)
+        renewals = {}
         if not refusals:
             try:
-                _refresh_corrections(get, public, head, pages)
+                renewals = _refresh_corrections(get, public, head, set(pages) - metadata)
             except UNKNOWN:
                 print("Late publication evidence unavailable. Keeping earlier receipts.", file=sys.stderr)
         if head != get("commits/main")["sha"]:
             refusals.append("Page proof unknown because main moved")
+        else:
+            for page, result in renewals.items():
+                try:
+                    # A busy history lock must not add another wait for each optional proof.
+                    page_history.add(batch_state_dir(), page, {}, publication=result, wait_s=0)
+                except UNKNOWN:
+                    print(f"{page}  history  unknown  cannot write renewed receipt", file=sys.stderr)
     except UNKNOWN:
         refusals.append("Page proof unknown because the publication difference or history is unreadable")
     if refusals:
