@@ -153,6 +153,7 @@ class Outcome:
     trace: list = field(default_factory=list)
     start_refusal: StartRefusal | None = None
     refusal_reason: RefusalReason | None = None
+    session_id: str | None = None
 
 
 def run(spec: Any, record: dict, prompt: str, deadlines: tuple[float, int, int]) -> Outcome:
@@ -275,7 +276,10 @@ def run(spec: Any, record: dict, prompt: str, deadlines: tuple[float, int, int])
     finally:
         # Cancellation unwinds past Outcome. The supervisor still settles this
         # same record, so preserve cleanup's evidence here on every exit.
+        exported_session = egress_evidence.pop("session", None)
         record["review_attempt_egress"] = egress_evidence
+        if isinstance(exported_session, dict):
+            record["session"] = exported_session
     # Only an identity the runtime observed from the provider is attested; a requested model never is.
     known = result.identity_state == "observed"
     identity = dict(
@@ -326,7 +330,8 @@ def run(spec: Any, record: dict, prompt: str, deadlines: tuple[float, int, int])
         record["changes_report"] = {"files": [], "outside": []}
         record["changes_report_source"] = "bound_review_runtime"
     return Outcome("done" if ok else "failed", error, response_text if ok else None,
-                   _ledger_count(ledger, plan.ledger_path), identity, trace)
+                   _ledger_count(ledger, plan.ledger_path), identity, trace,
+                   session_id=getattr(result, "session_id", None))
 
 
 def _bind_codex_account(spec: Any) -> None:
@@ -368,6 +373,9 @@ def _route(spec: Any, record: dict) -> dict:
     from lu_machinery.dispatcher import admission
 
     route: dict = {"run_nonce": record["run_nonce"]}
+    task_id = record.get("task_id") if isinstance(record.get("task_id"), str) else getattr(spec, "task_id", None)
+    if isinstance(task_id, str) and task_id:
+        route["session_task_id"] = task_id
     if spec.agent == "codex":
         from lu_machinery.agent_runtime.attempt_boundary import CODEX_ACCOUNT_KEY
         from lu_machinery.agent_runtime.codex_accounts import resolve_codex_account_label

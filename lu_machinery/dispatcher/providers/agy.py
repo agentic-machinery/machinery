@@ -28,6 +28,7 @@ _LOG = logging.getLogger(__name__)
 
 MODEL_SOURCE = "agy-stream-json"
 
+_AGY_UUID_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _BACKGROUND_TERMINATED_RE = re.compile(r"terminating (?P<count>\d+) background task\(s\)")
 _PRINT_TIMEOUT_PARTIAL_RE = re.compile(r"print timeout after \S+ with turn in progress")
 # The model RPC is logged before it returns any conversation stream events.
@@ -429,6 +430,31 @@ def conversation_id(log_file: Path) -> str | None:
         return None
 
 
+def stream_conversation_id(stdout: str) -> str | None:
+    """Extract the conversation UUID from an AGY stream-json transcript, if present."""
+    for line in jsonl_lines(stdout):
+        if not line.strip():
+            continue
+        try:
+            event = json_depth.loads(line, max_depth=json_depth.MAX_DEPTH_CEILING)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("event")
+        candidates = []
+        if kind == "init":
+            candidates.append(event.get("conversation_id"))
+            if isinstance(event.get("init"), dict):
+                candidates.append(event["init"].get("conversation_id"))
+        elif kind == "result" and isinstance(event.get("result"), dict):
+            candidates.append(event["result"].get("conversation_id"))
+        for value in candidates:
+            if isinstance(value, str) and _AGY_UUID_RE.fullmatch(value):
+                return value
+    return None
+
+
 def continuation(invocation: Invocation, conversation: str) -> Invocation:
     """The same launch, continued on the conversation the adapter already resumes."""
     argv = list(invocation.argv)
@@ -479,7 +505,7 @@ def parse(
         if not line.strip():
             continue
         try:
-            event = json_depth.loads(line, max_depth=512)
+            event = json_depth.loads(line, max_depth=json_depth.MAX_DEPTH_CEILING)
         except ValueError:
             error = error or "agy: invalid JSON stream"
             stream_clean = False

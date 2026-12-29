@@ -80,6 +80,7 @@ RECEIPT_BLOB = "receipt"
 AUDIT_BLOB = "change-audit"
 SOURCES_BLOB = "sources-capture"
 DELIVERY_BLOB = "final-delivery"
+SESSION_BLOB = "session"
 ARTIFACT_MANIFEST = "artifact-manifest"
 MAX_ARTIFACT_FILES = 2048  # not-a-parameter: shared wire limit for numbered artifact blobs
 _MAX_ARTIFACT_DIRS = 1024  # not-a-parameter: shared tree limit for peer export and main validation
@@ -2440,7 +2441,7 @@ class PlacementRun:
                 raise PlacementImportRefused("parser_input_too_large", name)
             if name == ARTIFACT_MANIFEST and entry["size"] > self.settings.artifact_manifest_bytes:
                 raise PlacementImportRefused("control_doc_too_large", name)
-            if name in (RECEIPT_BLOB, DELIVERY_BLOB, AUDIT_BLOB) and entry["size"] > self.settings.control_doc_bytes:
+            if name in (RECEIPT_BLOB, DELIVERY_BLOB, AUDIT_BLOB, SESSION_BLOB) and entry["size"] > self.settings.control_doc_bytes:
                 raise PlacementImportRefused("control_doc_too_large", name)
             total += entry["size"]
         # Main's own budget, checked before the first blob byte is written.
@@ -2462,6 +2463,12 @@ class PlacementRun:
             self._get_all(h, n, name, entry, entry["size"], deadline, staged=staged)
         capture = (_load_json((staged / AUDIT_BLOB).read_bytes(), "change_audit_invalid")
                    if AUDIT_BLOB in files else None)
+        session_doc = None
+        if SESSION_BLOB in files:
+            from lu_machinery.dispatcher import session_retention
+
+            raw_session = _load_json((staged / SESSION_BLOB).read_bytes(), "session_invalid")
+            session_doc = session_retention.validate_session_record(raw_session)
         boundary = self._verify_receipt(record, launch, staged) if bounded else None
         _artifact_paths(files, staged, bounded=bounded)
         if DELIVERY_BLOB in files:
@@ -2476,6 +2483,7 @@ class PlacementRun:
             current["launches"][str(n)].update(
                 state="imported", exit_status=exit_status, boundary=boundary, memory=memory, tasks=tasks,
                 change_capture=capture,
+                **({"session": session_doc} if session_doc is not None else {}),
                 files={name: {"size": entry["size"], "sha256": entry["sha256"]}
                        for name, entry in files.items()
                        if name in (*PARSER_INPUTS, DELIVERY_BLOB, COMMITS_BLOB, SOURCES_BLOB)

@@ -64,6 +64,7 @@ from lu_machinery.dispatcher import (
     queue,
     runtime_context,
     scratch,
+    session_retention,
     store,
     verdict_record,
     write_boundary,
@@ -367,6 +368,34 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                     verdict_record.mark(current)
                 if _placed_server(current):
                     current["provider_pgid"] = None  # there was never a local provider process
+                crashed_agent = current.get("agent")
+                if current.get("session") is None and isinstance(crashed_agent, str) and crashed_agent in session_retention.SUPPORTED_PROVIDERS:
+                    if placed_srv := _placed_server(current):
+                        current["session"] = session_retention.missing_session(
+                            crashed_agent,
+                            server=str(placed_srv),
+                            account=_session_account(current),
+                            reason="supervisor_crashed_before_placement_recovery",
+                        )
+                    else:
+                        crashed_logs = current.get("log_paths")
+                        raw_stdout = crashed_logs.get("stdout") if isinstance(crashed_logs, dict) else None
+                        crashed_stdout = (
+                            Path(raw_stdout) if isinstance(raw_stdout, str) and raw_stdout
+                            else path.parent / "logs" / f"{current['task_id']}.stdout.log"
+                        )
+                        try:
+                            current["session"] = _finalize_local_session(
+                                current, _spec(current, {}), path,
+                                stdout_path=crashed_stdout, invocation_env=None, start_refusal=None,
+                            )
+                        except (OSError, ValueError, RuntimeError) as exc:
+                            current["session"] = session_retention.missing_session(
+                                crashed_agent,
+                                server="main",
+                                account=_session_account(current),
+                                reason=f"observe_session_error:{type(exc).__name__}",
+                            )
                 _discard_read_only_scratch(current)  # a killed supervisor never reached its own cleanup
                 current["duration_s"] = (
                     datetime.fromisoformat(current["finished_at"]) - datetime.fromisoformat(current["started_at"])
@@ -2968,12 +2997,17 @@ def settle_left_worktrees(salvage: bool = False) -> None:
     housekeeping: list[dict] = []
     owned: list[dict] = []
     unrecorded: list[dict] = []
+    active_session_places: set[str] = set()
     for record in store.list_tasks():
         if record.get("schema_version") != 2:
             continue
         with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
             if _text(record.get("status")) in store.ACTIVE:
                 record = _observe(record)
+            if _text(record.get("status")) in store.ACTIVE:
+                sess = record.get("session")
+                if isinstance(sess, dict) and isinstance(sess.get("place"), str):
+                    active_session_places.add(sess["place"])
             if "owner" in record and _finished(record):
                 owned.append(record)
             if verdict_record.due(record):
@@ -2981,7 +3015,8 @@ def settle_left_worktrees(salvage: bool = False) -> None:
             if _tree_needs_retry(record):
                 queue = undisposed if record.get("worktree_disposition") is None else retained
                 queue.append(record)
-            elif _holds_task_caches(record) or scratch.pending(record) or _logs_need_compression(record):
+            elif (_holds_task_caches(record) or scratch.pending(record) or _logs_need_compression(record)
+                  or session_retention.session_expired(record)):
                 housekeeping.append(record)
 
     # Give every new terminal tree a disposition before attempting salvage on old retained trees or
@@ -2991,6 +3026,8 @@ def settle_left_worktrees(salvage: bool = False) -> None:
         # A damaged record is skipped, never allowed to end the sweep for the records after it.
         with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
             _settle_left(record, salvage, borrower_paths)
+    with contextlib.suppress(OSError, ValueError):
+        session_retention.expire_kept_sessions_dir(active_places=frozenset(active_session_places), apply=True)
     item_owner.hand_over(owned)
     for record in unrecorded:
         verdict_record.settle(record)
@@ -3020,6 +3057,8 @@ def _settle_left(record: dict, salvage: bool, borrower_paths: _BorrowerPaths | N
                 _settle_task_scratch(current)
             if _logs_need_compression(current):
                 _compress_settled_logs(current)
+            if session_retention.session_expired(current):
+                session_retention.expire_record_session(current)
             if current != before:
                 store.replace(current, path, require_existing=True, settlement_retry=True)
         if _placed_server(current) is not None and scratch.pending(current):
@@ -3712,6 +3751,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
         raise placement.PlacementError(refusal)
     if needs_sources:
         _require_placed_sources(spec)
+    launch_env: Mapping[str, str] | None = None
     try:
         if start is not None:
             prior_scratch: dict | None = None
@@ -3741,6 +3781,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             # Persist task_scratch before launching the provider so even SIGKILL/OOM leaves its identity for settlement.
             placement._write_json(path, record, root=run_dir)
         invocation = _admit_invocation(spec, _build_invocation(spec, placed_tasks=state_dir), record)
+        launch_env = dict(invocation.env)
         if start is None:
             if refusal := providers.read_only_refusal(spec.agent, invocation.env):
                 raise placement.PlacementError("placement_provider_boundary_refused", refusal)
@@ -3841,6 +3882,22 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                              (spec.final_file, "final")):
             if source.is_file():
                 os.replace(source, run_dir / name)
+        if start is not None and spec.agent in session_retention.SUPPORTED_PROVIDERS:
+            with contextlib.suppress(OSError, ValueError):
+                placed_session = session_retention.inspect_native_session(
+                    spec.agent,
+                    account=_session_account(record),
+                    env=launch_env,
+                    stdout_path=run_dir / "stdout",
+                    log_file=spec.final_file.with_suffix(".log") if spec.agent == "agy" else None,
+                    worktree=worktree,
+                    server=str(record.get("server") or "peer"),
+                )
+                if placed_session.get("status") == "available":
+                    agy_sandbox._write_private(
+                        run_dir / placement.SESSION_BLOB,
+                        json.dumps(placed_session, sort_keys=True).encode("utf-8"),
+                    )
         if record.get("read_only_scratch"):
             _discard_read_only_scratch(record)
         if start is not None:
@@ -4151,6 +4208,133 @@ def _verified_sources_count(boundary: dict) -> int | None:
     return count if type(count) is int and count >= 0 else None
 
 
+def _session_account(record: Mapping) -> str | None:
+    agent = record.get("agent")
+    if agent == "agy":
+        return str(record.get("agy_account") or "a")
+    if agent == "codex":
+        return str(record.get("codex_account") or "sub")
+    if agent == "claude":
+        return str(record.get("claude_account") or "a")
+    return None
+
+
+def _read_receipt_session(receipt_path: Path) -> dict | None:
+    with contextlib.suppress(OSError, ValueError):
+        loaded = json_depth.loads(receipt_path.read_text(encoding="utf-8"), max_depth=json_depth.MAX_DEPTH_CEILING)
+        if isinstance(loaded, dict):
+            return session_retention.validate_session_record(loaded.get("session"))
+    return None
+
+
+def _finalize_local_session(
+    record: dict,
+    spec: object,
+    path: Path,
+    *,
+    stdout_path: Path,
+    invocation_env: Mapping[str, str] | None,
+    start_refusal: StartRefusal | None,
+    review_attempt_session_id: str | None = None,
+) -> dict | None:
+    """Record session metadata for every ended local AGY, Codex or Claude task (available or missing)."""
+    raw_agent = getattr(spec, "agent", None)
+    agent = raw_agent if isinstance(raw_agent, str) else record.get("agent")
+    if not isinstance(agent, str) or agent not in session_retention.SUPPORTED_PROVIDERS:
+        return None
+    raw_mode = getattr(spec, "mode", None)
+    mode = raw_mode if isinstance(raw_mode, str) else record.get("mode")
+    raw_task_id = getattr(spec, "task_id", None)
+    task_id = raw_task_id if isinstance(raw_task_id, str) else record.get("task_id")
+    raw_final = getattr(spec, "final_file", None)
+    if isinstance(raw_final, Path):
+        final_file: Path | None = raw_final
+    elif isinstance(record.get("result_file"), str):
+        final_file = Path(record["result_file"])
+    else:
+        final_file = None
+    worktree = getattr(spec, "worktree", None)
+    if not isinstance(worktree, Path):
+        worktree = Path(record["worktree_path"]) if isinstance(record.get("worktree_path"), str) else None
+    account = _session_account(record)
+    run_nonce = record.get("run_nonce") if isinstance(record.get("run_nonce"), str) else None
+    if start_refusal is not None:
+        return session_retention.missing_session(
+            agent, server="main", account=account, reason=f"never_started:{start_refusal}",
+        )
+    if record.get("review_attempt"):
+        validated = session_retention.validate_session_record(record.get("session"))
+        if validated is not None:
+            return {**validated, "server": "main", "account": account}
+        return session_retention.missing_session(
+            agent, server="main", account=account, session_id=review_attempt_session_id,
+            reason="bound_review_attempt_no_session",
+        )
+    if agent == "agy" and mode == "read-only":
+        agy_receipt_fn = getattr(agy_sandbox, "receipt_file", None)
+        exported = (
+            _read_receipt_session(agy_receipt_fn(final_file))
+            if callable(agy_receipt_fn) and final_file is not None else None
+        )
+        if exported is None and isinstance(task_id, str):
+            # Launcher may have been killed before cleanup exported the session; export before discard.
+            agy_scratch_fn = getattr(agy_sandbox, "scratch", None)
+            base = agy_scratch_fn(task_id) if callable(agy_scratch_fn) else None
+            if isinstance(base, Path) and base.is_dir() and not base.is_symlink():
+                app = base / "runtime" / "home" / ".gemini" / "antigravity-cli"
+                exported = session_retention.export_agy_session(
+                    app, task_id=task_id, run_nonce=run_nonce, account=account,
+                    server="main", log_file=base / "runtime" / "logs" / "agy.log",
+                    stdout_path=stdout_path, trusted_root=base,
+                )
+        if exported is not None:
+            return {**exported, "server": "main", "account": account}
+        return session_retention.missing_session(
+            "agy", server="main", account=account,
+            session_id=session_retention.extract_agy_session_id(stdout_path=stdout_path),
+            reason="sandbox_session_not_exported",
+        )
+    in_boundary = (
+        _in_boundary(spec) if isinstance(spec, TaskSpec)
+        else (mode == "read-only" and agent not in {"agy", "muse"})
+    )
+    if in_boundary:
+        wb_receipt_fn = getattr(write_boundary, "receipt_file", None)
+        exported = _read_receipt_session(wb_receipt_fn(path)) if callable(wb_receipt_fn) else None
+        if exported is None and isinstance(task_id, str):
+            wb_scratch_fn = getattr(write_boundary, "scratch", None)
+            base = wb_scratch_fn(task_id) if callable(wb_scratch_fn) else None
+            if isinstance(base, Path) and base.is_dir() and not base.is_symlink():
+                if agent == "codex":
+                    codex_home_dir = getattr(write_boundary, "_CODEX_HOME", "codex-home")
+                    exported = session_retention.export_codex_session(
+                        base / codex_home_dir, task_id=task_id, run_nonce=run_nonce,
+                        account=account, server="main", stdout_path=stdout_path, trusted_root=base,
+                    )
+                elif agent == "claude":
+                    exported = session_retention.export_claude_session(
+                        base / "claude-login", task_id=task_id, run_nonce=run_nonce,
+                        account=account, server="main", stdout_path=stdout_path, trusted_root=base,
+                    )
+        if exported is not None:
+            return {**exported, "server": "main", "account": account}
+        extracted = (session_retention.extract_codex_session_id(stdout_path) if agent == "codex"
+                     else session_retention.extract_claude_session_id(stdout_path))
+        return session_retention.missing_session(
+            agent, server="main", account=account, session_id=extracted,
+            reason="sandbox_session_not_exported",
+        )
+    return session_retention.inspect_native_session(
+        agent,
+        account=account,
+        env=invocation_env,
+        stdout_path=stdout_path,
+        log_file=final_file.with_suffix(".log") if agent == "agy" and final_file is not None else None,
+        worktree=worktree,
+        server="main",
+    )
+
+
 def _project_placement(record: dict, outcome: dict) -> None:
     record.update(status=outcome["status"], error=outcome["error"])
     if outcome["status"] == "no_deliverable":
@@ -4177,8 +4361,22 @@ def _project_placement(record: dict, outcome: dict) -> None:
         record["result_sha256"] = result.get("sha256")
         if (outcome.get("commit") or {}).get("no_changes") is True:
             record["placement"]["no_changes"] = True
+    agent = record.get("agent")
     if launch := outcome.get("launches", {}).get(str(outcome.get("current_launch"))):
         record["returncode"] = launch.get("exit_status")
+        if isinstance(agent, str) and agent in session_retention.SUPPORTED_PROVIDERS:
+            server = str((record.get("placement") or {}).get("server") or record.get("server") or "peer")
+            account = _session_account(record)
+            raw_session = (launch.get("boundary") or {}).get("session") if isinstance(launch.get("boundary"), dict) else None
+            if raw_session is None:
+                raw_session = launch.get("session")
+            validated = session_retention.validate_session_record(raw_session)
+            if validated is not None:
+                record["session"] = {**validated, "server": server, "account": account}
+            else:
+                record["session"] = session_retention.missing_session(
+                    agent, server=server, account=account, reason="placed_session_not_reported",
+                )
         if "memory" in launch:
             mem = launch["memory"]
             record["placement"]["memory"] = mem
@@ -4194,6 +4392,12 @@ def _project_placement(record: dict, outcome: dict) -> None:
             record["write_boundary"] = boundary
             if (count := _verified_sources_count(boundary)) is not None:
                 record["sources_mcp_call_count"] = count
+    elif isinstance(agent, str) and agent in session_retention.SUPPORTED_PROVIDERS and "session" not in record:
+        server = str((record.get("placement") or {}).get("server") or record.get("server") or "peer")
+        record["session"] = session_retention.missing_session(
+            agent, server=server, account=_session_account(record),
+            reason="placed_launch_not_imported",
+        )
 
 
 def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement.PlacementSettings, *,
@@ -4799,6 +5003,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
     started = time.monotonic()
     placed_server = _placed_server(record)
     placed_run = None
+    invocation_env: Mapping[str, str] | None = None
+    review_attempt_session_id: str | None = None
     cancel_requested = interruptible = False
     cancel_signal: int | None = None
     scope_runtime_timeout: bool | None = None
@@ -4947,6 +5153,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                 record["provider_exited_at"] = store.now()  # the runtime has stopped the seat, however it ended
             status, error, text, sources_calls = outcome.status, outcome.error, outcome.text, outcome.sources_calls
             start_refusal, refusal_reason = outcome.start_refusal, outcome.refusal_reason
+            review_attempt_session_id = outcome.session_id
             record.update(outcome.identity)
             if outcome.trace:
                 # The runtime keeps the seat's stream to itself; its redacted tool-call trace takes the stream's
@@ -5021,6 +5228,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                 except ValueError as exc:
                     status, error, start_refusal = "failed", str(exc), StartRefusal.ACCOUNT
                     return
+                invocation_env = dict(invocation.env)
                 if invocation.env == pre_env:
                     refusal = policy_fut.result()
                 else:
@@ -5035,6 +5243,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             except ValueError as exc:
                 status, error, start_refusal = "failed", str(exc), StartRefusal.ACCOUNT
                 return
+            invocation_env = dict(invocation.env)
             # The launch's own environment can contain a managed policy that appeared after dispatch.
             if spec.mode == "read-only" and (refusal := providers.read_only_refusal(spec.agent, invocation.env)):
                 status, error, start_refusal = "failed", refusal, StartRefusal.BOUNDARY
@@ -5499,6 +5708,20 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                 except store.TaskRecordError as exc:
                     status, error, record_damaged = "crashed", exc.code, True
                     start_refusal = None
+            # Export/record the ended session BEFORE discarding any sandbox scratch (fallback if SIGKILLed).
+            if placed_server is None:
+                with contextlib.suppress(Exception):
+                    settled_session = _finalize_local_session(
+                        record, spec, path, stdout_path=stdout_path, invocation_env=invocation_env,
+                        start_refusal=start_refusal, review_attempt_session_id=review_attempt_session_id,
+                    )
+                    if settled_session is not None:
+                        record["session"] = settled_session
+            elif spec.agent in session_retention.SUPPORTED_PROVIDERS and "session" not in record:
+                record["session"] = session_retention.missing_session(
+                    spec.agent, server=placed_server, account=_session_account(record),
+                    reason=f"never_started:{start_refusal}" if start_refusal is not None else "placed_session_unavailable",
+                )
             # A killed launcher leaves its scratch; residue is recorded, never raised.
             if placed_server is None and _in_boundary(spec) and (residue := write_boundary.discard(spec.task_id)):
                 record["write_boundary_cleanup"] = residue

@@ -1273,11 +1273,21 @@ class Host:
         except OSError as exc:
             print(f"hands_serve: tombstone expiry stopped: {type(exc).__name__}", file=sys.stderr)
 
+    def _expire_kept_sessions(self) -> None:
+        """Best effort: remove peer kept-sessions directories past their 48-hour expiry window (#3975)."""
+        try:
+            from lu_machinery.dispatcher import session_retention
+
+            session_retention.expire_kept_sessions_dir(self.root, apply=True)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"hands_serve: kept-sessions expiry stopped: {type(exc).__name__}", file=sys.stderr)
+
     def list(self) -> dict[str, Any]:
         """Every run in ``runs/``, that directory synced first. Main lists on every reconcile pass, so this is also
-        where expired tombstones go."""
+        where expired tombstones and expired kept sessions go."""
         with self.locked():
             self._expire_tombstones()
+            self._expire_kept_sessions()
             names = _names(self.root / "runs")
             if names:
                 placement_base._fsync_dir(self.root / "runs")  # an interrupted prepare may have moved a run in, unsynced
