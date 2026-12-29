@@ -485,11 +485,34 @@ also count when padded with whitespace or written without optional outer table
 pipes. Except for the closed-PR merge-ref rule above, the publisher checks the
 alert (`state == "open"`) and every open branch instance, and compares their
 SARIF rule, location, messages and flow evidence with the analysis at the
-triage merge. Analysis-local indexes are resolved before comparison. Missing
-analysis, unknown evidence or drift refuses the write. If a later change moves
-a location or changes a flow, the alert needs fresh reviewed triage. A final
-preflight re-read rejects alert, instance or current-triage-head changes during
+triage merge. Analysis-local indexes are resolved before comparison.
+
+If the triage merge on `main` has no matching scan, use the same command.
+The publisher walks back from the pinned head of `main` along first parents.
+Of the successful matching scans of commits after the merge, it selects the
+one that finished first. The alert file must have the same Git blob at the
+merge and the scanned commit. A failed merge scan, incomplete history,
+ambiguous first scan or unreadable file stops the command. The publisher
+never tries a newer scan to get past a mismatch.
+
+A changed alert location or flow requires fresh reviewed triage. A final
+read rejects changes to the alert, instances or current triage head during
 validation.
+
+The read-only check on 29 December 2026 passed for alert 91 against #3956.
+Only the interactive operator should run the dismissal.
+
+```sh
+"$LU_PYTHON" -m lu_machinery.publish code-scanning-dismiss --repo agentic-machinery/machinery --number 91 --reason "won't fix" --comment 'Alert #91 The reviewed risk remains accepted. https://github.com/agentic-machinery/machinery/pull/3956'
+```
+
+**Alert 106 requires fresh triage.** The read-only check refused the following
+command against #3956 because the flow changed. Do not retry it with this
+link. Use the new review link and its disposition after fresh triage.
+
+```sh
+"$LU_PYTHON" -m lu_machinery.publish code-scanning-dismiss --repo agentic-machinery/machinery --number 106 --reason 'false positive' --comment 'Alert #106 The reviewed finding does not apply. https://github.com/agentic-machinery/machinery/pull/3956'
+```
 
 For an **open-PR-only alert** (open PR path), the linked PR must be explicitly
 open, unmerged, non-draft (`draft: false`), and same-repository (both `head.repo`
