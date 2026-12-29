@@ -121,7 +121,7 @@ The owner's rules for the CTO seat. Lanes follow them where they apply.
 - The reader-facing outcome, the expected changed code lines and files, and the split into small PRs above the limits
   in `lu_machinery/config/review_size_budget.yaml`.
 - Tell lesson workers to put every downloaded file they quote in their private artifact folder `sources/` before finishing.
-  Record the file's relative path and exact cited URL in `sources/sources.jsonl`, with the archive URL if used.
+  In `sources/sources.jsonl`, record the path relative to `sources/` (such as `book.pdf`), exact cited URL and archive URL if used.
   Keep the files and citation manifest out of Git, pull requests, logs and sites.
 - The open issue card. The publisher refuses a PR without one, unless it is Trivial tier, or Low tier with a top-level
   `## Card` section (`workflow.md` § Merge policy, Issue link).

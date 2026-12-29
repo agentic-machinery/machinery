@@ -80,6 +80,8 @@ input files in place.
 An optional `sources.jsonl` in the input folder has one row per citation.
 Use `path` relative to the input folder, `url` exactly as cited,
 `archive_url` if used, and `pages` as a list of objects with `kind` and `slug`.
+When importing a whole folder, a citation row with no matching source counts
+as refused. A nested citation manifest also counts as refused.
 The private `index.jsonl` records one row per SHA-256 with its byte count, media
 type, first import day in UTC, text-layer status and citations with original
 paths. It records unavailable values as `"unknown"`. Known copies can add

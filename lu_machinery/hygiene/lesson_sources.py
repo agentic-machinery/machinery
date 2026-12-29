@@ -34,6 +34,7 @@ CITATION_KEYS = ("url", "archive_url", "pages")
 FILE_BUFFER = 1024 * 1024
 SNIFF_BYTES = 64 * 1024  # not-a-parameter: fixed prefix supplied to the file signature reader.
 METADATA_DEPTH = 8  # not-a-parameter: nesting bound for the fixed index and citation schemas.
+GEOJSON_DEPTH = 64  # not-a-parameter: fixed nesting bound for the geographic JSON parser.
 SNIFF_TIMEOUT_SECONDS = 10  # not-a-parameter: watchdog for classifying the fixed-size byte prefix.
 TEXT_LAYER_TIMEOUT_SECONDS = 30  # not-a-parameter: fixed effort for advisory text extraction before recording unknown.
 SUFFIXES = {
@@ -139,15 +140,28 @@ def _input_file(parent: int, name: str, device: int) -> Iterator[io.BufferedRead
 
 
 def _geojson(stream: io.BufferedReader) -> bool:
+    depth = 0
+    key = None
     kind = None
     fields = set()
-    for path, event, value in ijson.parse(stream):
-        if path == "type" and event == "string":
-            kind = value
-        if (path in {"features", "geometries", "coordinates"} and event == "start_array") or (
-            path == "geometry" and event in {"null", "start_map"}
-        ):
-            fields.add(path)
+    for event, value in ijson.basic_parse(stream):
+        if depth == 1 and event == "map_key":
+            key = value
+            continue
+        if depth == 1 and key is not None:
+            if key == "type" and event == "string":
+                kind = value
+            if (key in {"features", "geometries", "coordinates"} and event == "start_array") or (
+                key == "geometry" and event in {"null", "start_map"}
+            ):
+                fields.add(key)
+            key = None
+        if event in {"start_map", "start_array"}:
+            depth += 1
+            if depth > GEOJSON_DEPTH:
+                raise Refused
+        elif event in {"end_map", "end_array"}:
+            depth -= 1
     if kind == "Feature":
         return "geometry" in fields
     return kind is not None and GEOJSON_FIELDS.get(kind) in fields
@@ -181,7 +195,7 @@ def _media_type(stream: io.BufferedReader) -> str:
     return media_type
 
 
-def _text_layer(stream: io.BufferedRandom, media_type: str) -> bool | str:
+def _text_layer(stream: io.BufferedReader | io.BufferedRandom, media_type: str) -> bool | str:
     if media_type not in {"application/pdf", "image/vnd.djvu"}:
         return False if media_type.startswith("image/") and media_type != "image/svg+xml" else UNKNOWN
     fd = stream.fileno()
@@ -293,15 +307,15 @@ def _vault_ignore(directory: int) -> None:
                 raise Refused
 
 
-def _object_matches(directory: int, name: str, digest: str) -> bool:
+def _check_object(directory: int, name: str, digest: str, probe_type: str | None) -> tuple[bool, bool | str]:
     try:
         fd = safe_open_below(directory, name, os.O_RDONLY)
     except FileNotFoundError:
-        return False
+        return False, UNKNOWN
     with os.fdopen(fd, "rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
             raise Refused
-    return True
+        return True, _text_layer(stream, probe_type) if probe_type is not None else UNKNOWN
 
 
 def _visit(
@@ -318,7 +332,9 @@ def _visit(
                 if (held.st_dev, held.st_ino) == vault:
                     raise Refused
                 for name in sorted(os.listdir(child)):
-                    if name != MANIFEST:
+                    if name == MANIFEST:
+                        yield None
+                    else:
                         for item in _visit(child, Path(name), device, vault):
                             yield None if item is None else (item[0], relative / item[1])
     except (OSError, ComponentOpenError, Refused):
@@ -355,7 +371,11 @@ def _store(
             size = os.fstat(source.fileno()).st_size
             text_layer: bool | str = UNKNOWN
             temp = None
-            if vault is not None and not _object_matches(vault, name, digest) and not dry:
+            stored = False
+            if vault is not None:
+                probe_type = media_type if not dry and (row is None or row.get("text_layer") == UNKNOWN) else None
+                stored, text_layer = _check_object(vault, name, digest, probe_type)
+            if vault is not None and not stored and not dry:
                 temp, target = stack.enter_context(_staged(vault))
                 source.seek(0)
                 shutil.copyfileobj(source, target, FILE_BUFFER)
@@ -409,13 +429,14 @@ def _vault(project: Path, dry: bool) -> Iterator[int | None]:
 
 
 def _import_selected(
-    base: int, root: Path, selected: list[str], vault: int | None, dry: bool,
+    base: int, root: Path, selected: list[str], vault: int | None, dry: bool, *, scan_all: bool = False,
 ) -> tuple[int, int, int]:
     info = os.fstat(base)
     if vault is not None and os.path.samestat(info, os.fstat(vault)):
         raise Refused
     entries = _read_index(vault)
     manifest = _citation_manifest(base, info.st_dev)
+    unmatched = set(manifest) if scan_all else set()
     new = known = refused = 0
     changed = False
     for candidate in _selection(base, root, selected, info.st_dev, vault):
@@ -423,7 +444,9 @@ def _import_selected(
             refused += 1
             continue
         parent, relative = candidate
-        details = manifest.get(relative.as_posix()) or [dict.fromkeys(CITATION_KEYS, UNKNOWN)]
+        relative_name = relative.as_posix()
+        unmatched.discard(relative_name)
+        details = manifest.get(relative_name) or [dict.fromkeys(CITATION_KEYS, UNKNOWN)]
         citations = [dict(detail, original_path=str(root / relative)) for detail in details]
         try:
             is_new, updated = _store(parent, relative, info.st_dev, vault, dry, entries, citations)
@@ -435,6 +458,7 @@ def _import_selected(
             changed |= updated
     if changed and vault is not None and not dry:
         _write_index(vault, entries)
+    refused += sum(len(manifest[path]) for path in unmatched)
     return new, known, refused
 
 
@@ -450,7 +474,7 @@ def _run(args: argparse.Namespace) -> tuple[int, int, int]:
             return _import_selected(parent, incoming.parent, selected, vault, args.dry_run)
         with _directories(parent, (incoming.name,)) as base:
             selected = args.files or [name for name in sorted(os.listdir(base)) if name != MANIFEST]
-            return _import_selected(base, incoming, selected, vault, args.dry_run)
+            return _import_selected(base, incoming, selected, vault, args.dry_run, scan_all=not args.files)
 
 
 def main(argv: list[str] | None = None) -> int:

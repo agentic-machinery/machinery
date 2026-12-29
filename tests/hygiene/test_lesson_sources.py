@@ -8,6 +8,7 @@ import pytest
 from lu_machinery.hygiene import lesson_sources as sources
 
 PDF = b"%PDF-1.6\nsynthetic lesson source\n"
+GIF = b"GIF89a\x01\x00\x01\x00"
 
 
 @pytest.fixture
@@ -153,7 +154,7 @@ def test_stores_supported_types_by_content_and_records_missing_metadata(intake, 
     project, incoming, vault = intake
     cases = {
         "djvu": (b"AT&TFORM\x00\x00\x00\x0aDJVU", "image/vnd.djvu"),
-        "gif": (b"GIF89a\x01\x00\x01\x00", "image/gif"),
+        "gif": (GIF, "image/gif"),
         "wav": (
             b"RIFF" + struct.pack("<I", 38) + b"WAVEfmt "
             + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 8000, 1, 8)
@@ -177,3 +178,46 @@ def test_stores_supported_types_by_content_and_records_missing_metadata(intake, 
         assert rows[digest]["type"] == media_type
         [citation] = rows[digest]["citations"]
         assert citation["url"] == citation["archive_url"] == citation["pages"] == "unknown"
+
+
+def test_geojson_beyond_the_nesting_limit_is_refused(intake, capsys):
+    project, incoming, vault = intake
+    bracket_pairs = 70
+    (incoming / "map.raw").write_text(
+        '{"type":"FeatureCollection","features":[],"extra":'
+        + "[" * bracket_pairs + "0" + "]" * bracket_pairs + "}"
+    )
+
+    assert run(project, incoming, "--dry-run") == 1
+    assert capsys.readouterr().out == "new=0 known=0 refused=1\n"
+    assert not vault.parent.exists()
+
+
+@pytest.mark.parametrize("from_parent", [False, True], ids=["unmatched-row", "nested-manifest"])
+def test_citation_metadata_without_a_matching_input_is_counted(intake, capsys, from_parent):
+    project, incoming, vault = intake
+    downloads = incoming / "sources"
+    downloads.mkdir()
+    (downloads / "book.raw").write_bytes(PDF)
+    (downloads / "sources.jsonl").write_text(json.dumps({
+        "path": "book.raw" if from_parent else "sources/book.raw",
+        "url": "https://example.test/Book",
+    }) + "\n")
+
+    assert run(project, incoming if from_parent else downloads) == 1
+    assert capsys.readouterr().out == "new=1 known=0 refused=1\n"
+    [line] = (vault / "index.jsonl").read_text().splitlines()
+    assert json.loads(line)["citations"][0]["url"] == "unknown"
+
+
+def test_retry_recovers_the_text_status_of_an_object_without_an_index(intake):
+    project, incoming, vault = intake
+    (incoming / "picture.raw").write_bytes(GIF)
+    assert run(project, incoming) == 0
+    index = vault / "index.jsonl"
+    assert json.loads(index.read_text())["text_layer"] is False
+    index.unlink()
+
+    assert run(project, incoming) == 0
+    assert json.loads(index.read_text())["text_layer"] is False
+    assert len(list(vault.glob("*.gif"))) == 1
