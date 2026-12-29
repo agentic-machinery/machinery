@@ -6,7 +6,7 @@ Keep the old launcher available. Start with a test seat and move the CTO last.
 ## Before the trial
 
 The server role must give only the guard and timer access to the private, durable
-`/var/lib/lu-seat-move/$seat` directory. Put the new, nonempty `handover.md` there.
+`seat-move/$seat` directory under the configured state root. Put the new, nonempty `handover.md` there.
 Use synchronized UTC. Require all of the following before granting access.
 
 - A boot-enabled `lu-seat-move@.timer` per seat, with a persistent calendar tick

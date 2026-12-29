@@ -163,7 +163,7 @@ class Host:
 @pytest.fixture(params=["cto", "turn"])
 def host(request, tmp_path, monkeypatch):
     machine = Host(tmp_path, request.param)
-    monkeypatch.setattr(seat_move, "ROOT", tmp_path)
+    monkeypatch.setattr(seat_move, "seat_directory", lambda seat: tmp_path / seat)
     monkeypatch.setattr(seat_move, "time", lambda: machine.now)
     monkeypatch.setattr(seat_move, "command", machine.command)
     return machine

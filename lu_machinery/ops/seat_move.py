@@ -23,11 +23,12 @@ from time import time
 from typing import Any
 
 from lu_machinery.common import json_depth
+from lu_machinery.common.repo_root import state_root
+from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT
+from lu_machinery.ops.cto_service import PROBE_SECONDS, START_SECONDS
 from lu_machinery.orchestration.task_family.storage import advisory_lock, atomic_write_json
 
-ROOT = Path("/var/lib/lu-seat-move")
 CONTROL = "/usr/libexec/lu-seat-control"
-LIMIT = 600
 PHASES = {"checked", "refused", "stopping", "finding", "trial", "moved", "returning", "notifying", "returned"}
 
 
@@ -40,7 +41,13 @@ def require(ok: bool, reason: str) -> None:
         raise Refused(reason)
 
 
-def command(executable: str, *args: str, payload: str = "", timeout: float = 5) -> str:
+def seat_directory(seat: str) -> Path:
+    return state_root() / "seat-move" / seat
+
+
+# Both launchers get the coordinator service's startup window. Each local
+# request is bounded by one probe interval or the remaining trial, if shorter.
+def command(executable: str, *args: str, payload: str = "", timeout: float = PROBE_SECONDS) -> str:
     require(timeout > 0, "deadline reached")
     try:
         if executable == CONTROL and not args:
@@ -99,7 +106,7 @@ class Move:
 
     def save(self, phase: str) -> None:
         self.phase = phase
-        atomic_write_json(ROOT / self.seat / "move.json", asdict(self))
+        atomic_write_json(seat_directory(self.seat) / "move.json", asdict(self))
 
     def call(self, operation: str, **fields: str) -> dict[str, Any]:
         """One JSON request on stdin, one flat reply on stdout.
@@ -115,7 +122,7 @@ class Move:
         # A reply is evidence for one operation of one trial only. In
         # particular, never put the expected answer in a proof request.
         key = {"seat": self.seat, "number": self.number, "operation": operation}
-        timeout = 5.0
+        timeout = float(PROBE_SECONDS)
         if self.phase in ("stopping", "finding", "trial"):
             timeout = min(timeout, self.deadline - time())
         raw = command(CONTROL, payload=json.dumps({**key, "kind": self.kind, **fields}), timeout=timeout)
@@ -128,11 +135,11 @@ class Move:
         return reply
 
     def inspect(self, *, report: bool) -> bool:
-        path = ROOT / self.seat / "handover.md"
+        path = seat_directory(self.seat) / "handover.md"
         try:
             with path.open("rb") as handle:
                 body = handle.read()
-                fresh = bool(body.strip()) and 0 <= time() - fstat(handle.fileno()).st_mtime <= LIMIT
+                fresh = bool(body.strip()) and 0 <= time() - fstat(handle.fileno()).st_mtime <= START_SECONDS
                 self.note = hashlib.sha256(body).hexdigest()
         except OSError:
             fresh = False
@@ -162,7 +169,7 @@ class Move:
         self.save("refused")  # consume go even on a failed recheck
         require(self.inspect(report=False) and checked == (self.kind, self.lease, self.note), "check changed")
         arm(self.seat)
-        self.deadline = time() + LIMIT
+        self.deadline = time() + START_SECONDS
         self.save("stopping")
         try:
             self.call("stop-old", lease=self.lease, note=self.note)
@@ -237,14 +244,14 @@ class Move:
             except Refused:
                 self.call(
                     "alarm",
-                    recipient="claude-cto",
+                    recipient=DURABLE_CTO_RECIPIENT,
                     message=f"Recovery of {self.seat} is unconfirmed and will retry automatically.",
                 )
                 raise
             self.save("notifying")
         self.call(
             "notice",
-            recipient="claude-cto",
+            recipient=DURABLE_CTO_RECIPIENT,
             message=f"The original coordinator holds {self.seat} again.\nOwner: The trial ended and the seat is back.",
         )
         self.save("returned")
@@ -266,9 +273,9 @@ def main(argv: list[str] | None = None) -> int:
     seat = args.seat
     if not re.fullmatch(r"epic:[1-9][0-9]{0,17}", seat):
         parser.error("invalid seat")
-    directory = ROOT / seat
-    path = directory / "move.json"
     try:
+        directory = seat_directory(seat)
+        path = directory / "move.json"
         require(directory.is_dir(), "seat not provisioned")
         with advisory_lock(directory / "lock"):
             try:
