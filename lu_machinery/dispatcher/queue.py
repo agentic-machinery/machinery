@@ -1684,7 +1684,7 @@ def _watch(group: str) -> int:
                     return 0
                 running = {key: p for key, p in running.items() if p.poll() is None}
                 now = time.monotonic()
-                due = {t["run_nonce"]: due.get(t["run_nonce"], t.get("first_check", 0.0)) for t in line}
+                due = {t["run_nonce"]: due.get(t["run_nonce"], float(t.get("first_check", 0.0))) for t in line}
                 checking = {k: f for k, f in checking.items() if k in due}
                 queues, closed = _setting(), placement.closed_servers()
                 for ticket in line:
