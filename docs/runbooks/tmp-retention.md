@@ -87,10 +87,18 @@ A change, a lost watch or an unavailable watch restores full verification.
 Every apply run checks the SHA-256 of the entire previous prefix on each
 open, including under the writer lock. A mismatch forces a fresh parse.
 
-An hourly pass can stop hashing collected files after proving a single
-hold. It checks Git metadata and registered worktrees first. A symbolic
-HEAD covers an unborn branch. A detached HEAD still needs revision
-verification. Settlement and inspection still enumerate all collected files.
+The hourly pass checks a first collected file per tree in one offline
+batch per root. An unproven file keeps the tree. A proven file triggers a
+full scan of that folder, including its other files. Settlement, purge
+and inspection still enumerate all collected files.
+
+For a provisional hold the pass can recognize ordinary Git directories
+from HEAD, config and the local objects and refs directories. A linked
+worktree, shared metadata or an unfamiliar layout still needs Git.
+A symbolic HEAD covers an unborn branch. A detached HEAD still needs
+revision verification. Every eligible Git tree gets the full Git and
+worktree checks before a positive preview or rename. Discovering
+borrowers still checks alternates even outside recognizable repositories.
 
 When `held_trees_skipped` is true the command stops at the first sufficient
 reason to keep a directory. Its `bytes_by_reason` counts only measured

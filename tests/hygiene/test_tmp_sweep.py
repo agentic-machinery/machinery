@@ -1663,3 +1663,61 @@ def test_unborn_git_fixture_needs_one_head_probe_and_still_checks_worktrees(tmp_
     assert calls.count("worktree") == 1 and len(calls) == 2
     (tmp_path / ".git" / "HEAD").write_text("invalid\n")
     assert sweep._find_git_repos(tmp_path) == ([], "git_metadata")
+
+
+def test_scheduled_holds_batch_git_blob_checks_without_probing_each_fixture(inventory, monkeypatch):
+    paths = [inventory.make(name=f"impl-8755-{i}") for i in range(3)]
+    for i, path in enumerate(paths):
+        subprocess.run(["git", "init", "-q", "--template=", str(path)], check=True)
+        (path / "media").mkdir()
+        (path / "media" / "collected.pdf").write_bytes(bytes([i]) * 2048)
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 3 * 86400))
+    monkeypatch.setattr(sweep, "local_git_clones", lambda: [])
+    queries, commands = [], []
+    run = sweep._git_run
+
+    def observe(path, *args):
+        commands.append(path)
+        return run(path, *args)
+
+    monkeypatch.setattr(sweep, "_git_run", observe)
+    monkeypatch.setattr(sweep, "_git_blob_in_clones", lambda oids, clones: queries.append(set(oids)) or set())
+    reference = [(row["decision"], row["reason"]) for row in inventory.run()["rows"]]
+    queries.clear()
+    commands.clear()
+    result = inventory.run(_skip_held_trees=True)
+    assert [(row["decision"], row["reason"]) for row in result["rows"]] == reference == [
+        ("preserve", "collected_files")
+    ] * 3
+    assert len(queries) == 1 and len(queries[0]) == 3 and not commands
+    config = paths[0] / ".git" / "config"
+    original = config.read_bytes()
+    config.write_bytes(original + b"bad config line!\n")
+    assert inventory.run(_skip_held_trees=True)["rows"][0]["reason"] == "git_metadata"
+    config.write_bytes(original)
+    commands.clear()
+    for path in paths:
+        (path / "media" / "collected.pdf").unlink()
+    allowed = inventory.run(_skip_held_trees=True)
+    assert all(row["decision"] == "would_reap" for row in allowed["rows"])
+    assert set(commands) == set(paths)
+
+
+def test_incomplete_borrower_scan_holds_plain_bare_repos_without_git(inventory, monkeypatch):
+    path = inventory.make()
+    bare = path / "nested.git"
+    subprocess.run(["git", "init", "-q", "--bare", "--template=", str(bare)], check=True)
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 3 * 86400))
+    monkeypatch.setattr(sweep, "borrowed_object_targets", lambda *args: ([], False))
+    calls = []
+    run = sweep._git_run
+
+    def observe(path, *args):
+        calls.append(path)
+        return run(path, *args)
+
+    monkeypatch.setattr(sweep, "_git_run", observe)
+    for apply in (False, True):
+        held = inventory.run(_skip_held_trees=True, apply=apply)["rows"][0]
+        assert (held["decision"], held["reason"]) == ("preserve", "borrowed_objects_unknown")
+        assert not calls and bare.is_dir()

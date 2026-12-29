@@ -1075,7 +1075,49 @@ def _is_borrowed(resolved: Path, alternates: tuple[list[tuple[Path, Path]], bool
     return alternates is not None and any(not _path_under(a, resolved) and (_path_under(t, resolved) or _path_under(resolved, t)) for a, t in alternates[0])
 def _git_run(cwd: Path, *args: str, binary: bool = False) -> subprocess.CompletedProcess[Any]:
     return run_git(list(args), cwd=cwd, capture_output=True, text=not binary, errors=None if binary else "surrogateescape", check=False, timeout=_GIT_TIMEOUT_S, integrity=True)
-def _find_git_repos(path: Path, *, allow_stub: bool = False) -> tuple[list[Path], str | None]:
+
+
+def _plain_git(directory: Path, *, bare: bool) -> bool:
+    """Recognize ordinary local Git layouts for a provisional hold only. Defer anything else to Git."""
+    def read(name: str) -> bytes:
+        fd = os.open(directory / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+                return b""
+            data = os.read(fd, 4096)
+            return data if len(data) == info.st_size else b""
+        finally:
+            os.close(fd)
+
+    try:
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            return False
+        for name in ("commondir", "worktrees", "config.worktree"):
+            try:
+                (directory / name).lstat()
+            except FileNotFoundError:
+                continue
+            return False
+        if not all(stat.S_ISDIR((directory / name).lstat().st_mode) for name in ("objects", "refs")):
+            return False
+        # Accept the simple config that init writes and plain identity,
+        # remote and branch settings. Even a malformed trailing line must
+        # defer to Git, which can veto the tree before a collected-file hold.
+        config = re.fullmatch(
+            rb"\[core\]\n\trepositoryformatversion = 0\n\tfilemode = (?:true|false)\n"
+            rb"\tbare = (true|false)\n(?:\tlogallrefupdates = true\n)?"
+            rb'(?:\[(?:user|(?:remote|branch) "[\w./-]+")\]\n'
+            rb'(?:\t(?:name|email|url|fetch|remote|merge) = [\w .+/@:*=\-]+\n)*)*',
+            read("config"),
+        )
+        return (config is not None and (config[1] == b"true") == bare
+                and re.fullmatch(rb"(?:ref: refs/heads/[a-zA-Z0-9_/-]+|[0-9a-f]{40})\n", read("HEAD")) is not None)
+    except OSError:
+        return False
+
+
+def _find_git_repos(path: Path, *, allow_stub: bool = False, screen: bool = False) -> tuple[list[Path], str | None]:
     """Locate Git repos below ``path``; refuse external worktrees (both directions) and invalid ``.git``."""
     resolved_root, repos = path.resolve(), []
     try:
@@ -1093,10 +1135,16 @@ def _find_git_repos(path: Path, *, allow_stub: bool = False) -> tuple[list[Path]
                     cand = cur if (target and target.exists()) else None
                 elif not stat.S_ISDIR(st.st_mode):
                     return [], "git_metadata"
+                elif screen and _plain_git(ge, bare=False):
+                    repos.append(cur)
                 else:
                     cand = cur
-            elif (cur / "HEAD").is_file() and not (cur / "HEAD").is_symlink() and (cur / "objects").is_dir() and (cur / "refs").is_dir() and _git_run(cur, "rev-parse", "--is-bare-repository").stdout.strip() == "true":
-                cand = cur
+            elif (cur / "HEAD").is_file() and not (cur / "HEAD").is_symlink() and (cur / "objects").is_dir() and (cur / "refs").is_dir():
+                if screen and _plain_git(cur, bare=True):
+                    repos.append(cur)
+                    continue
+                if _git_run(cur, "rev-parse", "--is-bare-repository").stdout.strip() == "true":
+                    cand = cur
             if cand is not None:
                 # Fixture repositories often have an unborn branch. Check that first,
                 # retaining the existing detached-HEAD fallback and worktree veto.
@@ -1530,10 +1578,10 @@ def unbacked_collected_files(path: Path, *, clones: Iterable[Path] | None = None
     crosses device or mount boundaries. An unreadable directory raises ``OSError``; an unreadable collected
     file or an unreadable Git clone leaves the file unproven so it stays (#3198).
     """
-    return _scan_collected(path, clones=clones, first_only=False)
+    return _scan_collected(path, clones=clones, pending=None)
 
 
-def _scan_collected(path: Path, *, clones: Iterable[Path] | None, first_only: bool) -> list[tuple[str, ...]]:
+def _scan_collected(path: Path, *, clones: Iterable[Path] | None, pending: dict[Path, str] | None) -> list[tuple[str, ...]]:
     root_fd = os.open(path, _DIR_FLAGS)
     candidates: list[tuple[tuple[str, ...], str]] = []
     unbacked: list[tuple[str, ...]] = []
@@ -1563,11 +1611,11 @@ def _scan_collected(path: Path, *, clones: Iterable[Path] | None, first_only: bo
                 ):
                     rel = (*prefix, name)
                     oid = _git_blob_sha1_fd(dir_fd, name, root_dev)
-                    # A single unbacked file vetoes the hourly sweep. Try one
-                    # witness, then keep the ordinary batch for a backed tree.
-                    if first_only and not candidates and (
-                        oid is None or oid not in _git_blob_in_clones({oid}, local_git_clones())
-                    ):
+                    # Keep this tree provisionally. A backed first file earns
+                    # another scan, never permission to discard other files.
+                    if pending is not None:
+                        if oid is not None:
+                            pending[path] = oid
                         unbacked.append(rel)
                         return []
                     if oid is None:
@@ -1580,12 +1628,12 @@ def _scan_collected(path: Path, *, clones: Iterable[Path] | None, first_only: bo
         if root_subdirs:
             stack.append((root_fd, (), root_subdirs))
             root_fd = -1
-        while stack and not (first_only and unbacked):
-            parent_fd, prefix, pending = stack[-1]
-            if not pending:
+        while stack and not (pending is not None and unbacked):
+            parent_fd, prefix, subdirs = stack[-1]
+            if not subdirs:
                 os.close(stack.pop()[0])
                 continue
-            name, info = pending.pop()
+            name, info = subdirs.pop()
             child_fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
             child_owned = True
             try:
@@ -1684,6 +1732,7 @@ def classify_path(
     alternates: _BorrowerCheck = None,
     agy: bool = False,
     skip_held_trees: bool = False,
+    _pending: dict[Path, str] | None = None,
 ) -> dict[str, Any]:
     """Return a privacy-safe inventory row and the proof used by the apply recheck.
 
@@ -1773,7 +1822,7 @@ def classify_path(
     if not batch_state and row["kind"] == "directory" and (
         tree_reason == "git_metadata" or (recorded_scratch and tree_reason is None)
     ):
-        git_repos, tree_reason = _find_git_repos(path, allow_stub=recorded_scratch)
+        git_repos, tree_reason = _find_git_repos(path, allow_stub=recorded_scratch, screen=_pending is not None)
         if git_repos:
             row["git_repos"] = [repo.relative_to(path).as_posix() for repo in git_repos]
     row["newest_mtime"] = newest
@@ -1801,8 +1850,8 @@ def classify_path(
     row["live_pids"] = _pid_index_for(references).pids_under(resolved)
 
     def has_collected_files() -> bool:
-        if skip_held_trees:
-            return bool(_scan_collected(path, clones=None, first_only=True))
+        if _pending is not None:
+            return bool(_scan_collected(path, clones=None, pending=_pending))
         return bool(collected_files(path))
 
     # Conservatively protect ancestors and descendants of registrations.
@@ -2961,32 +3010,46 @@ def _sweep_locked(
         references, complete, probe = liveness_snapshot(root)
         managed = protected_roots()
         candidates: list[tuple[int, Path, dict[str, Any]]] = []
+        pending: dict[Path, str] | None = {} if skip_held_trees and not (agy or batch_state) else None
+
+        def classify(path: Path, queued: dict[Path, str] | None) -> dict[str, Any]:
+            return classify_path(
+                path, tasks=inventory, references=references, process_complete=complete,
+                worktrees=worktrees, managed=managed, now=time.time(), min_age_s=min_age_s,
+                scratch=scratch, agy=agy, batch_state=batch_state,
+                alternates=None if apply else check_borrowers,
+                skip_held_trees=skip_held_trees, _pending=queued,
+            )
+
+        inspected = []
         for path in sorted(agy_scratch_paths(root) if agy else root.iterdir()):
             if path.name.startswith(QUARANTINE_PREFIX):
                 continue
             try:
                 if not (path.is_symlink() or path.is_dir() or (scratch is not None and path.is_file())):
                     continue
-                row = classify_path(
-                    path,
-                    tasks=inventory,
-                    references=references,
-                    process_complete=complete,
-                    worktrees=worktrees,
-                    managed=managed,
-                    now=time.time(),
-                    min_age_s=min_age_s,
-                    scratch=scratch, agy=agy,
-                    batch_state=batch_state,
-                    alternates=None if apply else check_borrowers,
-                    skip_held_trees=skip_held_trees,
-                )
-                if apply and row["decision"] == "would_reap":
-                    candidates.append((len(rows), path, row))
+                row = classify(path, pending)
+                inspected.append((len(rows), path))
                 rows.append(row)
             except (OSError, ValueError, TaskScratchError):
                 errors += 1
                 rows.append(_bare_row(path.name, "scan_or_reap_error"))
+        proven = _git_blob_in_clones(set(pending.values()), local_git_clones()) if pending else set()
+        for index, path in inspected:
+            row = rows[index]
+            # Complete a backed tree's file inventory. Preview candidates
+            # require actual Git discovery too. Apply always repeats it below.
+            if pending is not None and (
+                pending.get(path) in proven or (not apply and row.get("git_repos") and row["decision"] == "would_reap")
+            ):
+                try:
+                    row = rows[index] = classify(path, None)
+                except (OSError, ValueError, TaskScratchError):
+                    errors += 1
+                    rows[index] = _bare_row(path.name, "scan_or_reap_error")
+                    continue
+            if apply and row["decision"] == "would_reap":
+                candidates.append((index, path, row))
         for batch in _batches(candidates):
             # Every pre-rename fingerprint of the batch is taken before its fresh proof, so
             # any write after it differs at the post-rename comparison.
@@ -2995,6 +3058,9 @@ def _sweep_locked(
             fresh_worktrees, _ = _host_worktrees(worktree_root, include_host_repos=include_host_repos)
             moved: list[tuple[int, Path, dict[str, tuple[Any, ...]], str | None]] = []
             for index, path, row, before in batch:
+                if pending is not None and row.get("git_repos") and fresh_alt and not fresh_alt[1]:
+                    rows[index] = row | {"decision": "preserve", "reason": "borrowed_objects_unknown"}
+                    continue
                 try:
                     fresh = classify_path(
                         path,
