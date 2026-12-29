@@ -524,6 +524,8 @@ signals:
       - {kind: alert, ref: StateRootDiskGrowth*}
       - {kind: alert, ref: StateRootUsageCollectionDown}
       - {kind: alert, ref: StateRootUsageTelemetryStale}
+      - {kind: alert, ref: T3CentreMemoryHigh}
+      - {kind: alert, ref: T3CentreWorktreesOverBudget}
       - {kind: alert, ref: TempHygieneStale}
       - {kind: alert, ref: TempHygieneUnreadable}
       - {kind: alert, ref: TempRootBytesHigh}
@@ -582,6 +584,11 @@ signals:
       - {kind: alert, ref: StartStandstillProbeFailed}
       - {kind: alert, ref: SystemdUnitCrashLooping}
       - {kind: alert, ref: SystemdUnitFailed}
+      - {kind: alert, ref: T3CentreAlarmsProbeFailed}
+      - {kind: alert, ref: T3CentreBindingMismatch}
+      - {kind: alert, ref: T3CentreConnectDown}
+      - {kind: alert, ref: T3CentreFrequentRestarts}
+      - {kind: alert, ref: T3CentreUnresponsive}
       - {kind: alert, ref: TeacherApiProbeDown}
       - {kind: alert, ref: TeacherApiScrapeDown}
       - {kind: alert, ref: TempoScrapeDown}

@@ -153,6 +153,13 @@ owners:
   SubscriptionPoolStatusUnknown: "Model, account and server routing"
   SystemdUnitCrashLooping: Servers and security
   SystemdUnitFailed: Servers and security
+  T3CentreAlarmsProbeFailed: CTO
+  T3CentreBindingMismatch: CTO
+  T3CentreConnectDown: CTO
+  T3CentreFrequentRestarts: CTO
+  T3CentreMemoryHigh: CTO
+  T3CentreUnresponsive: CTO
+  T3CentreWorktreesOverBudget: CTO
   TeacherApiProbeDown: Servers and security
   TeacherApiScrapeDown: Servers and security
   TempHygieneStale: Technical debt and hygiene
