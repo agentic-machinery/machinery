@@ -604,14 +604,16 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
   interval, the cap on that subscription's live writers, or an account ahead of its even line (next section).
 - **What does not:** a full disk, a release pause, host state that cannot be read (`host_reading`), any other
   subscription limit or a release hold alone, and a writer cap of zero. If the subscription closes or is used up while a
-  start waits only for its turn, that start ends as refused. Dry runs, orchestrator turns, direct in-process calls
-  (without process initialization) and starts with `--expected-head` never wait; their callers retry by their own rules.
+  start waits only for its turn, that start ends as refused. Dry runs, orchestrator turns and direct in-process calls
+  without process initialization never wait. The orchestrator launcher retries a refused turn.
   Relayed coordinator turn dispatches and relayed helper dispatches wait in the host queue unless `--no-queue` is given.
+- **Continuing a branch** with `--expected-head <SHA>` follows the same order. When the start gets its turn, dispatch
+  checks the remote branch tip again. If it moved, the start ends with `expected_head_mismatch` before a worker runs.
 - **Same job twice:** the key is the brief's SHA-256 with every option that says what runs: agent, model, effort, mode,
-  repository, PR, branch, pinned head, pinned account, server, owned paths, time limits and the rest. A second submission
-  joins the queued one and prints the same task id and nonce; a relayed writer or coordinator turn joins only a queued
-  start of that exact run/turn (while still checking unscoped prepared work). Task id, initiator, the reasons for a pin,
-  `--no-queue` and `--force-admission` do not count.
+  repository, PR, branch, expected or pinned head, pinned account, server, owned paths, time limits and the rest.
+  A second submission joins the queued one and prints the same task id and nonce. A relayed writer or coordinator turn
+  joins only a queued start of that exact run/turn (while still checking unscoped prepared work). Task id, initiator,
+  the reasons for a pin, `--no-queue` and `--force-admission` do not count.
 - **Order:** owner-priority starts (`--priority owner --priority-reason "<reason>"`) first, then reviews, then the oldest,
   among starts that wait for the same capacity on the same server. Load, memory and a peer's room are shared by readers
   and writers; the write cap and test slots concern writers only. A new start that would pass an earlier one waits too
@@ -640,6 +642,9 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
   not those that wait for the launch interval or the cap.
 - **At once or not at all:** `--no-queue` and `--force-admission` refuse instead of waiting, also while the same job is
   queued: cancel that one first. `--no-queue` keeps the order; `--force-admission` passes it.
+  A release-pause resume uses `--no-queue` because it checks the started task's record immediately.
+  Only a resume that matches a reserved takeover receipt for the active pause may pass waiting orders this way.
+  It continues work interrupted by the release. If there is no room, it gets an immediate refusal.
 
 ### Waiting for the account's even line
 
