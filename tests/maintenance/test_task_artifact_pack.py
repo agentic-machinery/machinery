@@ -176,7 +176,7 @@ def test_pack_preserves_loose_files_needed_by_old_readers(reader, tmp_path, monk
     if reader in {"history", "damaged_history"}:
         page = "a1/lesson-01"
         history = page_history.read(tasks.parent, page)
-        history["fleet_messages"] = [{"text": "open source.artifacts/order.md"}]
+        history["fleet_messages"] = [{"text": "open\nsource.artifacts/order.md"}]
         path = tasks.parent / page_history.DIR_NAME / (page + ".json")
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps(history) if reader == "history" else "{")
@@ -200,12 +200,16 @@ def test_page_lookup_keeps_record_prompt_and_result_at_their_original_paths(tmp_
     page = "a1/lesson-01"
     history = page_history.read(tasks.parent, page)
     history["tasks"] = [{"task_id": "reader", "status": "done"}]
+    _write_record(tasks, "cited", old=old - timedelta(days=40))
+    (tasks / "cited.result").write_text("extra evidence")
+    history["fleet_messages"] = [{"text": "another answer\tcited.result"}]
     path = tasks.parent / page_history.DIR_NAME / (page + ".json")
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps(history))
     _seed_stats(tasks)
     retention.sweep(tasks, cutoff=now.timestamp()-604800, apply=True,
                     settings={**retention.load_config_data("task_log_retention.yaml"), "pack_artifacts": True})
+    assert (tasks / "cited.result").read_text() == "extra evidence"
     assert (tasks / "reader.json").exists()
     assert (tasks / "reader.prompt").read_text() == "assignment"
     assert (tasks / "reader.result").read_text() == "answer"

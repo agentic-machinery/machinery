@@ -605,9 +605,13 @@ class _Handoffs:
                     page = page_history.read(batch, f"{folder.name}/{path.stem}")
                     self.pages += 1
                     self.page_tasks.update(row["task_id"] for row in page["tasks"] if _task_id(row.get("task_id")))
-                    text = json.dumps(page, ensure_ascii=False)
-                    self.page_tasks.update(re.findall(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\.result\b", text))
-                    self.page_refs.update(re.findall(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\.artifacts/", text))
+                    # Scan decoded fields. JSON escapes can join a newline or tab to the task ID.
+                    for token in _json_references(page):
+                        stem, _, suffix = token.rpartition(".")
+                        if suffix == "result" and _task_id(stem):
+                            self.page_tasks.add(stem)
+                        elif suffix == "artifacts" and _task_id(stem):
+                            self.page_refs.add(stem)
 
     def add(self, text: str, owner: str) -> None:
         text = scratch.reference_text(text)
