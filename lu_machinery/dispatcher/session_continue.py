@@ -51,7 +51,7 @@ def account_home(agent: str, account: str) -> Path:
 
 
 def selector(raw: str) -> dict:
-    item = json_depth.loads(raw, max_depth=2)
+    item = json_depth.loads(raw, max_depth=2)  # not-a-parameter: flat selector with string values only
     if (not isinstance(item, dict) or set(item) != {"task_id", "run_nonce", "provider", "account", "id", "kind", "location"}
             or not all(isinstance(v, str) and v for v in item.values())
             or item["provider"] not in kept.SUPPORTED_PROVIDERS or item["kind"] not in ("native", "kept")
@@ -272,12 +272,12 @@ def prepare(raw: str, tree: Path, destination: Path | None, base: Path | None = 
         raise ValueError(GONE)
     try:
         root, files = _files(item, base)
-        if destination is None and item["provider"] != "claude":
+        if destination is None and item["provider"] != kept._CLAUDE_FORMAT:
             return
         uid, budget = os.geteuid(), kept._Budget.default()
         for path in files:
             parts = path.relative_to(root).parts[:-1]
-            if item["provider"] == "claude":
+            if item["provider"] == kept._CLAUDE_FORMAT:
                 parts = ("projects", _claude_project_dir_name(tree))
             with ExitStack() as stack:
                 src, info, _ = kept._open_dir_chain(path.parent, trusted_root=root, uid=uid)

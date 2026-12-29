@@ -172,7 +172,7 @@ if previous:
     answer = file.read_text()
     pathlib.Path("delivered.txt").write_text(answer)
     for args in (["add", "delivered.txt"], ["commit", "-qm", "deliver"], ["push", "-q", "origin", "HEAD"]):
-        subprocess.run(["git", *args], check=True)
+        subprocess.run(["git", *args], check=True, timeout=10)
 else:
     file.write_text("violet")
     answer = "recorded"

@@ -347,7 +347,7 @@ _FIELD: dict[str, Callable[[object], bool]] = {
     "limit": _is_size, "n": _is_launch, "linger": _is_bool, "spec": _is_spec,
     "origin_url": _matches(_URL), "head": _matches(_COMMIT), "base": _is_optional_commit,
     "source_task_id": _matches(placement_base._ID), "source_nonce": _matches(placement_base._NONCE),
-    "continuation": lambda value: isinstance(value, str),
+    "continuation": _matches(re.compile(r"\{[^{}]+\}")),
     "mode": _is_mode, "push_gate": _is_push_gate, "branch": _is_optional_branch,
 }
 SCHEMA: dict[str, frozenset[str]] = {
