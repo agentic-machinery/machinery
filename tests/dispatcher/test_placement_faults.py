@@ -510,8 +510,8 @@ def test_sol11_4_run_admitted_after_the_scan_is_not_stopped_as_a_stray(world: Wo
     index = world.index
     original = index.entries
 
-    def entries_then_admit(server: str) -> list[pl.Charge]:
-        scanned = original(server)  # the scan sees nothing; admission lands right after it
+    def entries_then_admit(server: str, **kwargs) -> list[pl.Charge]:
+        scanned = original(server, **kwargs)  # the scan sees nothing; admission lands right after it
         index.open(pl.Charge(SERVER, TASK, NONCE, world.h, os.getpid(), "live"))
         return scanned
 
@@ -1607,8 +1607,8 @@ def test_r1_f10_weights_rank_only_servers_that_fit_and_explicit_choices_hold(
 def test_r1_f13_charge_scan_skips_an_entry_released_mid_scan(world: World,
                                                             monkeypatch: pytest.MonkeyPatch) -> None:
     """r1 F13: a charge released between the listing and its read must not abort the scan of the others."""
-    world.index.open(pl.Charge(SERVER, "a-task", NONCE, "h1", 1, "x"))
-    world.index.open(pl.Charge(SERVER, "b-task", NONCE, "h2", 1, "x"))
+    for task in ("a-task", "b-task"):
+        world.index.open(pl.Charge(SERVER, task, NONCE, pl.run_hash(task, NONCE), 1, "x"))
     real = pl._read_json
 
     def read(path: Path) -> dict:

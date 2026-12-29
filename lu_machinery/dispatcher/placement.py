@@ -1247,6 +1247,13 @@ class Charge:
     creator_start: str
 
 
+def _read_placement_record(path: Path) -> dict[str, Any]:
+    """A dangling link is not a missing record, and a pipe must not stall the pass."""
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise PlacementError("placement_record_invalid")
+    return _read_json(path)
+
+
 class ChargeIndex:
     """``<root>/placement_charges/<server>/<task>.<nonce>.json``: the only record of an open placement charge."""
 
@@ -1272,7 +1279,7 @@ class ChargeIndex:
         """A fresh read of one exact entry (never a cached scan)."""
         path = self._path(server, task_id, nonce)
         try:
-            doc = _read_json(path)
+            doc = _read_placement_record(path)
         except FileNotFoundError:
             return None
         return self._charge(server, doc, path)
@@ -1285,17 +1292,19 @@ class ChargeIndex:
         except FileNotFoundError:
             return frozenset()
 
-    def entries(self, server: str) -> list[Charge]:
-        """Every open charge. An entry released between the listing and its read is skipped; an unreadable or
-        corrupt one raises, so it can never be counted as free capacity."""
+    def entries(self, server: str, *, damaged: list[str] | None = None) -> list[Charge]:
+        """Read open charges strictly unless the caller accounts for unreadable files separately."""
         charges = []
         for name in sorted(self.names(server)):
             path = self.root / server / name
             try:
-                doc = _read_json(path)
+                charges.append(self._charge(server, _read_placement_record(path), path))
             except FileNotFoundError:
-                continue
-            charges.append(self._charge(server, doc, path))
+                continue  # released since the listing
+            except (OSError, ValueError):
+                if damaged is None:
+                    raise
+                damaged.append(path.stem)
         return charges
 
     def servers(self) -> list[str]:
@@ -1305,7 +1314,7 @@ class ChargeIndex:
             return []
 
     def count(self, server: str) -> int:
-        return len(self.entries(server))
+        return len(self.names(server))
 
     def remove(self, server: str, task_id: str, nonce: str) -> None:
         _unlink_durable(self._path(server, task_id, nonce))
@@ -1353,10 +1362,13 @@ class ChargeIndex:
     @staticmethod
     def _charge(server: str, doc: Mapping[str, Any], path: Path) -> Charge:
         creator = doc.get("creator")
-        if not isinstance(creator, dict) or not isinstance(creator.get("pid"), int):
+        task, _, nonce = path.stem.rpartition(".")
+        _check_identity(task, nonce)
+        if ((doc.get("task_id"), doc.get("nonce"), doc.get("h")) != (task, nonce, run_hash(task, nonce))
+                or not isinstance(creator, dict) or type(creator.get("pid")) is not int
+                or not isinstance(creator.get("start"), str) or not creator["start"]):
             raise PlacementError("placement_charge_invalid", str(path))
-        return Charge(server, str(doc["task_id"]), str(doc["nonce"]), str(doc["h"]), creator["pid"],
-                      str(creator.get("start")))
+        return Charge(server, task, nonce, doc["h"], creator["pid"], creator["start"])
 
 
 def reserve_charge(index: ChargeIndex, charge: Charge, hold: Callable[[], None]) -> None:
@@ -1386,8 +1398,7 @@ def reserve_slot(tasks: Path, server: str, room: int, task_id: str, nonce: str, 
     index = ChargeIndex(state_directory(tasks))
     if index.quarantined(server):
         raise PlacementError("placement_server_ineligible", f"{server}: quarantined")
-    opened = {index._path(server, charge.task_id, charge.nonce).name for charge in index.entries(server)}
-    if len(opened - covered) >= room:
+    if len(index.names(server) - covered) >= room:
         raise PeerSlotLost("placement_server_ineligible", f"{server}: does_not_fit")
     pid = os.getpid()
     start = _identity(pid)
@@ -3375,6 +3386,15 @@ def _reconcile_charge(
     record = read_record(charge.task_id, charge.nonce)
     if record is not None and record.get("status") not in TERMINAL and supervisor_alive(record):
         return "kept"
+    # Check before fencing or retaining. A missing sidecar can mean the creator died before prepare.
+    sidecar = PlacementRun.record_path(index.durable_root, charge.task_id, charge.nonce)
+    with suppress(FileNotFoundError):
+        placed = _read_placement_record(sidecar)
+        if ((placed.get("server"), placed.get("task_id"), placed.get("nonce"), placed.get("h"))
+                != (charge.server, charge.task_id, charge.nonce, charge.h)
+                or not isinstance(placed.get("launches"), dict)
+                or (placed.get("current_launch") is None and placed["launches"])):
+            raise PlacementError("placement_record_invalid")
     pending = index._path(charge.server, charge.task_id, charge.nonce).with_suffix(".kept")
     try:
         if start and (not collect(charge) or pending.exists()):
@@ -3416,6 +3436,7 @@ def reconcile(
     supervisor_alive: Callable[[Mapping[str, Any]], bool],
     collect: Callable[[Charge], bool],
     start: bool = False,
+    on_damage: Callable[[str, str, str], None] | None = None,
 ) -> ReconcileReport:
     """Index first, then remote inventory. Records are read without locks; no lock is held during a remote call.
 
@@ -3428,12 +3449,18 @@ def reconcile(
     report = ReconcileReport()
     for server in sorted(set(index.servers()) | set(hands_by_server)):
         hands = hands_by_server.get(server)
-        scanned = index.entries(server)
+        damaged: list[str] = []
+        scanned = index.entries(server, damaged=damaged)
+        for stem in damaged:
+            report.kept.append(f"{server}/{stem}")
+            task, _, nonce = stem.rpartition(".")
+            if hands is not None and on_damage and _ID.fullmatch(task) and _NONCE.fullmatch(nonce):
+                on_damage(task, nonce, "placement_charge_invalid")
         if hands is None:
             report.kept.extend(f"{server}/{charge.task_id}" for charge in scanned)
             continue
         observed = index.quarantine_marker(server)
-        complete = True
+        complete = not damaged
         pending = [f"{server}/{charge.task_id}.{charge.nonce}" for charge in scanned]
         try:
             if not start:
@@ -3444,15 +3471,24 @@ def reconcile(
                                                 collect, start)
                 except CopyPending:
                     outcome = "kept"
+                except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                    if on_damage:
+                        reason = exc.code if isinstance(exc, PlacementError) else "placement_record_invalid"
+                        on_damage(charge.task_id, charge.nonce, reason)
+                    outcome = "incomplete"
                 label = pending.pop(0)
                 complete = complete and outcome != "incomplete"
                 (report.released if outcome == "released" else report.kept).append(label)
-            known = {charge.h for charge in scanned}
+            known = set(damaged) | {f"{charge.task_id}.{charge.nonce}" for charge in scanned}
             for h, inventory in sorted(_inventory(hands).items()):
-                if h in known:
+                if f"{inventory.task_id}.{inventory.nonce}" in known:
                     continue
-                if index.lookup(server, inventory.task_id, inventory.nonce) is not None:
-                    continue  # admitted after the scan: a live run, not a stray
+                try:
+                    if index.lookup(server, inventory.task_id, inventory.nonce) is not None:
+                        continue  # admitted after the scan
+                except (OSError, ValueError):
+                    complete = False  # an unreadable new charge rules out a stray too
+                    continue
                 # The stray is established here; its record and quarantine never wait on the stop's reply.
                 report.strays.append(f"{server}/{h}")
                 index.quarantine(server, "stray")

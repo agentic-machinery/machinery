@@ -358,7 +358,7 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
     return decision
 
 
-_RECENT_START_JSON_MAX_DEPTH = 8  # not-a-parameter: task/charge JSON depth bound (#3584)
+_RECENT_START_JSON_MAX_DEPTH = 8  # not-a-parameter: task JSON depth bound (#3584)
 _ACTIVE_START_STATUSES = frozenset({"spawning", "running", "starting"})
 
 
@@ -405,11 +405,12 @@ def _recent_starts_by_server(
                 try:
                     if path.lstat().st_mtime < cutoff:
                         continue
-                    charge = json_depth.loads(read_regular_bytes(path), max_depth=_RECENT_START_JSON_MAX_DEPTH)
-                except (OSError, ValueError, RecursionError):
+                except OSError:
                     continue
-                if isinstance(charge, dict) and isinstance(charge.get("task_id"), str):
-                    seen.setdefault(server_dir.name, set()).add(charge["task_id"])
+                # A charge counts by its filename even when its contents cannot be read.
+                task, _, nonce = path.stem.rpartition(".")
+                if placement._ID.fullmatch(task) and placement._NONCE.fullmatch(nonce):
+                    seen.setdefault(server_dir.name, set()).add(task)
     except OSError:
         pass
     return {name: len(ids) for name, ids in seen.items()}
