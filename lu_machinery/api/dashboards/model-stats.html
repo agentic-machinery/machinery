@@ -2090,6 +2090,7 @@ async function load() {
     const response = await fetch(`/api/fleet/model-stats?window=${encodeURIComponent(name)}&view=page`, {cache: "no-store"});
     const receivedAt = Date.now();
     const receivedMono = Machinery.snapshotClockStamp();
+    retry = Math.max(1, Number(response.headers.get("Retry-After")) || 1);
     if (response.status === 401 || response.status === 403) {
       if (generation !== loadGeneration) return;
       retireDisplayedAge();
@@ -2100,7 +2101,7 @@ async function load() {
       if (generation !== loadGeneration) return;
       retireDisplayedAge();
       setUnavailableState(`Unavailable (HTTP ${response.status}): model statistics could not be loaded.`, `HTTP ${response.status}`);
-      if (response.headers.get("X-Snapshot-Source") === "store-empty") pendingTimer = setTimeout(load, 3000);
+      if (response.headers.get("X-Snapshot-Source") === "store-empty") pendingTimer = setTimeout(load, retry * 1000);
       return;
     }
     try {
@@ -2119,7 +2120,6 @@ async function load() {
       receivedAt,
       ...(receivedMono === null ? {} : {receivedMono}),
     };
-    retry = Math.max(1, Number(response.headers.get("Retry-After")) || 1);
   } catch (err) {
     if (generation !== loadGeneration) return;
     retireDisplayedAge();

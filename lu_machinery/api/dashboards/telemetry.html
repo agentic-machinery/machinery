@@ -1850,8 +1850,9 @@ function snapshotAgeLabel(docs, nowMs) {
 
 function pollSnapshot(doc, error, signal, reload) {
   const reading = snapshotReadings.get(doc);
-  if (!reading && !error?.warming) return; // Filtered queries scan the log. Never repeat those automatically.
-  setTimeout(() => { if (!signal.aborted) reload(); }, reading && !reading.stale ? 60000 : 3000);
+  if (!reading && !error?.retryAfter) return; // Filtered queries scan the log. Never repeat those automatically.
+  const delay = reading ? (reading.stale ? 3000 : 60000) : error.retryAfter * 1000;
+  setTimeout(() => { if (!signal.aborted) reload(); }, delay);
 }
 
 async function fetchTelemetry(url, signal, timeoutMs = API_TIMEOUT_MS) {
@@ -1888,7 +1889,7 @@ async function fetchTelemetry(url, signal, timeoutMs = API_TIMEOUT_MS) {
   }
   throw Object.assign(new Error(body?.detail || `HTTP ${response.status}`), {
     status: response.status, detail: body?.detail || null, reason: body?.reason || null,
-    warming: response.headers?.get("X-Snapshot-Source") === "store-empty",
+    retryAfter: response.headers?.get("X-Snapshot-Source") === "store-empty" ? Number(response.headers.get("Retry-After")) : null,
   });
 }
 

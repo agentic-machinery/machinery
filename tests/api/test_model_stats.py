@@ -7277,6 +7277,10 @@ function okPayload(withTokens = true) {
   // A stale but usable snapshot stays visible until its automatic replacement.
   const retries = [];
   globalThis.setTimeout = (fn, ms) => retries.push({fn, ms});
+  globalThis.fetch = async () => ({ok: false, status: 503,
+    headers: new Headers({"X-Snapshot-Source": "store-empty", "Retry-After": "9"})});
+  await api.load();
+  assert.equal(retries.shift()?.ms, 9000, "warming retry must respect the server's delay");
   let stale = true;
   globalThis.fetch = async () => ({ok: true, status: 200, headers: new Headers({
     "X-Snapshot-Source": "store", "X-Snapshot-State": stale ? "stale" : "fresh",
