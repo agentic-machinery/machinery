@@ -171,7 +171,7 @@ def test_lab_pilot_refuses_input_or_choice_absent_from_main(lab_pilot, extended,
 
 
 @pytest.mark.parametrize("target", [
-    {"target": "agentic-machinery/machinery"},
+    {"target": "kube-dojo/kubedojo-labs"},
     {"ref": "feature/lab-pilot"},
 ], ids=["other-repository", "other-ref"])
 def test_lab_pilot_refuses_other_repo_or_ref_before_reading_or_dispatching(lab_pilot, target):
