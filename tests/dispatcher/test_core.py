@@ -2022,31 +2022,55 @@ def test_silence_requires_live_observed_output_and_child_free_window(tmp_path, m
     send.assert_not_called()
 
 
-def test_waiting_child_blocks_real_silent_provider_notice(tmp_path, monkeypatch):
-    """Exercise a real provider which writes once and waits, first with a waiting child and then alone."""
+@pytest.mark.parametrize("boundary", ["direct", "forwarder", "sources"])
+def test_waiting_child_blocks_real_silent_provider_notice(tmp_path, monkeypatch, boundary, request):
+    """A waiting command blocks the alert. The resident sandbox forwarder and Sources relay do not."""
+    import socket
     from datetime import UTC, datetime, timedelta
 
     from lu_machinery import dispatch_settle as silence
+    from lu_machinery.agent_runtime import attempt_forwarder, attempt_proxy
     from lu_machinery.dispatcher.types import Invocation
     from lu_machinery.signals.notify import DeliveryReceipt, FleetCommsNotifier
 
     monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
     send = Mock(return_value=DeliveryReceipt(True, "fleet-comms", "orderer", "sent"))
     monkeypatch.setattr(FleetCommsNotifier, "send", send)
+    monkeypatch.chdir(tmp_path)
+    wrapped = boundary != "direct"
     code = """
-import subprocess, sys
+import socket, subprocess, sys
+if len(sys.argv) > 1:
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind("sources.sock")
+    listener.listen()
+    relay = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE)
+    connection, _ = listener.accept()
 child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
 print("one", flush=True)
 input()
 child.communicate(b"go\\n")
 print("two", flush=True)
 input()
+if len(sys.argv) > 1:
+    connection.close()
+    relay.wait(timeout=5)
 """
     rec = _silent_run(tmp_path, "real", None)
-    watch = silence.SilenceWatch("real", rec["run_nonce"], "codex")
+    watch = silence.SilenceWatch("real", rec["run_nonce"], "codex", wrapped=wrapped)
     stream = Path(rec["log_paths"]["stdout"])
     stream.parent.mkdir()
     cmd = [sys.executable, "-c", code]
+    if wrapped:
+        egress = socket.socket(socket.AF_UNIX)
+        request.addfinalizer(egress.close)
+        egress.bind("egress.sock")
+        egress.listen()
+        (tmp_path / "forwarder.py").write_bytes(Path(attempt_forwarder.__file__).read_bytes())
+        cmd = [sys.executable, "-I", str(tmp_path / "forwarder.py"), str(tmp_path / "egress.sock"), *cmd]
+        if boundary == "sources":
+            (tmp_path / "stdio.py").write_bytes(Path(attempt_proxy.__file__).read_bytes())
+            cmd.extend([sys.executable, "-I", str(tmp_path / "stdio.py"), str(tmp_path / "sources.sock")])
     with stream.open("wb") as out, subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=out) as provider:
         seen = []
 
@@ -2058,14 +2082,14 @@ input()
 
         def sample():
             if len(seen) == 1 and not send.called:
-                assert not silence.provider_idle(provider.pid, "codex")
+                assert not silence.provider_idle(provider.pid, "codex", wrapped)
                 watch.check(provider.pid, seen[-1], datetime.now(UTC) + timedelta(minutes=16))
                 send.assert_not_called()
                 provider.stdin.write(b"go\n")
                 provider.stdin.flush()
                 seen.append(None)
             elif len(seen) == 3:
-                assert silence.provider_idle(provider.pid, "codex")
+                assert silence.provider_idle(provider.pid, "codex", wrapped)
                 watch.check(provider.pid, seen[-1], datetime.now(UTC) + timedelta(minutes=32))
                 send.assert_called_once()
                 assert provider.poll() is None

@@ -46,15 +46,35 @@ def provider_idle(pid: int, agent: str, wrapped: bool = False) -> bool:
                 return False
             pid = children[0]
             children = _children(pid)
+        relays: tuple[list[bytes], ...] = ()
+        if wrapped:
+            argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0", 4)
+            if len(argv) == 5 and argv[1] == b"-I" and argv[2].endswith(b"/forwarder.py"):
+                from lu_machinery.dispatcher.write_boundary import sources_command
+
+                root = os.path.dirname(argv[2])
+                if (not os.path.basename(argv[0]).startswith(b"python") or not os.path.isabs(root)
+                        or argv[3] != root + b"/egress.sock" or len(children) != 1):
+                    return False
+                # Bound and AGY launches project stdio.py beside the forwarder. The write
+                # boundary exposes the same relay under a fixed mount inside the namespace.
+                relays = ([*argv[:2], root + b"/stdio.py", root + b"/sources.sock"],
+                          [os.fsencode(arg) for arg in sources_command()])
+                pid = children[0]
+                if _process_stat(Path(f"/proc/{pid}/stat")).state in {b"Z", b"X"}:
+                    return False
+                children = _children(pid)
         for child in children:
             proc = Path(f"/proc/{child}")
             if _process_stat(proc / "stat").state in {b"Z", b"X"}:
                 continue
             if agent == "codex" and (proc / "comm").read_bytes().strip() == b"codex-code-mode" and not _children(child):
                 continue
+            if relays and (proc / "cmdline").read_bytes().removesuffix(b"\0").split(b"\0") in relays and not _children(child):
+                continue
             return False
         return True
-    except (OSError, ValueError, IndexError):
+    except (ImportError, OSError, ValueError, IndexError):
         return False  # a disappearing thread or unreadable child cannot prove idleness
 
 
