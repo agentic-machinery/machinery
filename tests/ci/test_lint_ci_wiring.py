@@ -472,3 +472,21 @@ def test_read_psutil_mounts_fails_closed_on_psutil_and_os_errors(monkeypatch) ->
         monkeypatch.setattr(psutil, "disk_partitions", _boom)
         assert topology._read_psutil_mounts() is None
 
+
+def test_before_push_covers_every_quick_workflow_step() -> None:
+    """A new PR check must either run locally or be identified as runner setup."""
+    from lu_machinery.ci.before_push import commands
+
+    workflow = _load_yaml(CI_GATE.with_name("tests.yml"))
+    jobs = {**_load_yaml(CI_GATE)["jobs"], **workflow["jobs"]}
+    setup = {
+        "Install selector dependencies (uv.lock)", "Fetch origin/main for the shrink check",
+        "Install Ruff (uv.lock lint group)", "Install mypy and the lu_machinery import closure (uv.lock)",
+    }
+    for job in ("plan-pr", "ruff", "mypy"):
+        steps = [step for step in jobs[job]["steps"] if "run" in step and step.get("name") not in setup]
+        local = commands(job, "base", "head", workflow["env"])
+        assert [step["name"] for step in steps] == list(local)
+        for step, argv in zip(steps, local.values(), strict=True):
+            if "-m" in argv:
+                assert argv[argv.index("-m") + 1] in step["run"]
