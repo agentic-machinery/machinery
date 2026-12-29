@@ -156,7 +156,7 @@ OWNER_PAGE_READS = frozenset({
 })
 
 # These projections can return HTTP 200 with gaps if their process-local caches
-# are still empty. Wait only for producers actually due on the first tick.
+# are still empty. Wait only for producers whose first attempt is pending.
 _STARTUP_INPUTS = {
     "state:pace:v1": ("delegate:active", "routing-budget:dispatch:subs"),
     "git:pull-requests": ("delegate:active",),
@@ -1444,9 +1444,11 @@ class SnapshotCollector:
                 raise VisibilityUnconfirmed
             unavailable, parsed = _is_response_unavailable(status_code, headers, body)
             # The meter runs in the background. Retry a cold placeholder like a pending login.
-            if (spec.key == "provider-limits:v1" and isinstance(parsed, dict) and (limits := parsed.get("limits"))
-                    and all(row.get("reason") == "not_read_yet" for row in limits)):
-                unavailable = True
+            if spec.key == "provider-limits:v1" and isinstance(parsed, dict) and (limits := parsed.get("limits")):
+                unavailable = (
+                    unavailable or not isinstance(limits, list) or not all(isinstance(row, dict) for row in limits)
+                    or all(row.get("reason") == "not_read_yet" for row in limits)
+                )
             if spec.key == "milestones:monitor" and isinstance(parsed, dict) and parsed.get("status") == "partial":
                 # One repository's failed read: every row states its own gap, so the view is stored with its real age.
                 unavailable = False
@@ -1888,19 +1890,20 @@ class SnapshotCollector:
             _model_window(s.key) or s.key.startswith("telemetry:process-report:") for s in self.specs
         )
 
-        # One event per producer on the first tick. Pop it on success or failure.
-        first_attempt: dict[str, asyncio.Event] = {}
+        # Absent until first due, then pending until success or failure, then None.
+        first_attempt: dict[str, asyncio.Event | None] = {}
         wave4_prereqs: set[str] = set()
         metrics_scheduled = False
 
         async def _wait_first(keys: Iterable[str]) -> None:
-            # All producers are already scheduled. Never hold a slot while waiting.
+            # Never hold a slot while waiting, including for a queued analytics batch.
             for key in keys:
                 if (event := first_attempt.get(key)) is not None:
                     await event.wait()
 
         def _finished(key: str) -> None:
-            if (event := first_attempt.pop(key, None)) is not None:
+            if (event := first_attempt.get(key)) is not None:
+                first_attempt[key] = None
                 event.set()
             scheduled.discard(key)
 
@@ -1946,7 +1949,6 @@ class SnapshotCollector:
 
         async def _run_local_spec(spec: SnapshotSpec, tick_prep: dict[str, asyncio.Task[bool]]) -> None:
             try:
-                first = spec.key in first_attempt
                 if spec.wave == 4:
                     await _wait_first(wave4_prereqs)
                 if spec.visibility_gated and spec.key != pr_owner:
@@ -1956,12 +1958,13 @@ class SnapshotCollector:
                         spec.wave, {spec.key}, blocking_history=False,
                         run_job=lambda k, fn, t: _ensure_prep(k, fn, t, tick_prep), load_reports=False,
                     )
-                if first:
-                    # Local projections also use the PR cache to filter projects and links.
-                    if spec.key in {"journal:monitor", "journal:monitor:24h:100", "owner-waits:monitor",
-                                    "coordinators:trusted", "coordinators:details:trusted", "ops:alerts"}:
-                        await _wait_pr_if_needed(tick_prep)
-                    await _wait_first(_STARTUP_INPUTS.get(spec.key, ()))
+                # Local projections also use the PR cache to filter projects and links.
+                if pr_owner and first_attempt.get(pr_owner) and spec.key in {
+                    "journal:monitor", "journal:monitor:24h:100", "owner-waits:monitor",
+                    "coordinators:trusted", "coordinators:details:trusted", "ops:alerts",
+                }:
+                    await _wait_pr_if_needed(tick_prep)
+                await _wait_first(_STARTUP_INPUTS.get(spec.key, ()))
                 async with sem:
                     ok = await self.collect_one(spec)
                 _record_outcome(spec, ok, time.monotonic())
@@ -1972,7 +1975,7 @@ class SnapshotCollector:
             try:
                 if public:
                     await _wait_pr_if_needed(tick_prep)
-                if any(":monitor:" in s.key and s.key in first_attempt for s in batch):
+                if any(":monitor:" in s.key for s in batch):
                     # The error projection captures the parent's titles and alerts before the batch.
                     await _wait_first(("ops:alerts", "milestones:default", "model-stats:planning:monitor"))
                 async with analytics_sem:
@@ -2028,9 +2031,12 @@ class SnapshotCollector:
                 due = [s for s in schedule if s.key in awake and self._next_due[s.key] <= now and s.key not in self._in_flight and s.key not in scheduled]
                 due_local = sorted((s for s in due if not _is_analytics(s.key)), key=lambda s: (s.key not in required, s.wave, s.key != pr_owner, s.interval_s))
                 due_analytics = [s for s in due if _is_analytics(s.key) and s.visibility_gated not in analytics_in_flight]
+                # Demand can first wake a producer on any tick. Include analytics still
+                # wanted behind a busy batch, so steering waits even across that tick.
+                for spec in due:
+                    if spec.key not in first_attempt:
+                        first_attempt[spec.key] = asyncio.Event()
                 if initial is not None:
-                    # Use the actual first tick, including demand hints. A sleeping view has no event.
-                    first_attempt = {s.key: asyncio.Event() for s in due}
                     earlier = {s.key for s in due_local if s.wave < 4}
                     wave4_prereqs = earlier & (OWNER_PAGE_READS | {"milestones:default"}) or earlier
                     if self._job_runner is None and self._next_repo_leftovers_due <= now:

@@ -4466,7 +4466,8 @@ def test_pending_meter_cannot_erase_stored_daily_counts(tmp_path):
 
 @pytest.mark.timeout(20)
 @pytest.mark.usefixtures("public_registry")
-def test_first_pass_never_replaces_complete_views_with_cold_cache_gaps(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fifo", [False, True])
+def test_first_pass_never_replaces_complete_views_with_cold_cache_gaps(tmp_path, monkeypatch, fifo):
     """Exercise the full registry with spare slots so incidental queue order cannot warm a reader's inputs."""
     ctx = fixture_context(tmp_path)
     state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(ctx), _public_reading())
@@ -4474,9 +4475,12 @@ def test_first_pass_never_replaces_complete_views_with_cold_cache_gaps(tmp_path,
     reader = SnapshotStoreReader(snapshot_db_path(ctx))
     old = time.time() - 10
     started = set()
+    release = asyncio.Event()
 
     async def render(spec):
         started.add(spec.key)
+        if fifo and spec.key in {"model-stats:planning:monitor", "telemetry:tasks:public"}:
+            await release.wait()
         # Model the cache-only parts of the HTTP projections, independently of collector waves.
         inputs = set()
         if spec.path in {"/api/state/pace/v1", "/api/git/pull-requests", "/api/fleet/model-stats/planning"}:
@@ -4499,20 +4503,37 @@ def test_first_pass_never_replaces_complete_views_with_cold_cache_gaps(tmp_path,
         return 200, {"content-type": "application/json"}, json.dumps({"missing": missing}).encode()
 
     collector = SnapshotCollector(ctx, concurrency=len(specs), include_metrics=False, job_runner=render)
-    # The supported no-FIFO fallback starts even quiet views with good rows.
-    monkeypatch.setattr(collector, "_open_reads", lambda: None)
     stop = asyncio.Event()
+    first_jobs = None
 
-    async def finish_first_tick():
+    async def tick():
+        nonlocal first_jobs
+        if fifo and first_jobs is None:
+            first_jobs = list(collector._bg_tasks)
+            # Wake quiet views while planning and the first public batch are busy.
+            # Steering itself requests public errors, which must wait for the next batch.
+            for spec in specs:
+                if spec.key != "telemetry:errors:6h:public":
+                    reader.read_snapshot(spec.key)
+            return
+        if fifo and not release.is_set():
+            release.set()
+            await asyncio.gather(*first_jobs)
+            return
         await _drain_bg(collector, per_round_s=5)
         stop.set()
 
-    monkeypatch.setattr(stop, "wait", finish_first_tick)
+    monkeypatch.setattr(stop, "wait", tick)
     monkeypatch.setattr(collector, "_heartbeat_loop", lambda _: asyncio.Event().wait())
     try:
         for spec in specs:
             collector.writer.write_snapshot(key=spec.key, status_code=200, content_type="application/json",
                                             body=b'{"missing":[]}', collected_at=old, stale_after_s=spec.stale_after_s)
+        reads = collector._open_reads() if fifo else None
+        monkeypatch.setattr(collector, "_open_reads", lambda: reads)
+        if fifo:
+            assert reads is not None
+            reader.read_snapshot("telemetry:tasks:public")
         asyncio.run(asyncio.wait_for(collector.run_forever(stop_event=stop), timeout=10))
         assert started == set(SNAPSHOT_SPECS_BY_KEY)
         gaps = {}
