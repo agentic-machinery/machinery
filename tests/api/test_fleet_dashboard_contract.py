@@ -39,7 +39,7 @@ const fs = require("node:fs");
 const machinery = require("./machinery.js");
 const html = fs.readFileSync("fleet.html", "utf8");
 const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1];
-const render = new Function("Machinery", script.split("const OUTCOME_CLASS")[0] + "return renderWorkers;");
+const render = new Function("Machinery", script.split("function renderRecent")[0] + "return renderWorkers;");
 const {hosts, snapshotState} = JSON.parse(fs.readFileSync(0, "utf8"));
 process.stdout.write(render(machinery)({hosts}, null, snapshotState));
 """],
@@ -238,7 +238,9 @@ const active = {tasks: [{
 ]};
 const workersHtml = api.renderWorkers(fleet, active, "fresh");
 const missingOnlyHtml = api.renderWorkers({hosts: [{host_id: "host-b", freshness: "unknown", workers_status: "unreported", reason: "worker_report_missing", workers: []}]}, null, "fresh");
-const hiddenRecentHtml = api.renderRecent({tasks: [{task_id: "t-hidden", status: "done", project: null, repo: "hidden-secret-repo", agent: "codex"}]});
+const hiddenRecentHtml = api.renderRecent({ended: {state: "fresh", age_s: 1, bound_s: 90, window_hours: 12, total: 1, failed: 0,
+  items: [{task_id: "t-hidden", private: true, title: "hidden-secret-repo", result: "finished", project: null, agent: "codex"}]}});
+require("node:assert/strict").match(hiddenRecentHtml, /Private work/);
 const decisionsEmpty = api.renderDecisions({needs_attention: {total: 0, tasks: []}});
 const decisionsUnknown = api.renderDecisions({needs_attention: {total: null}});
 const commsHealthy = api.renderComms({

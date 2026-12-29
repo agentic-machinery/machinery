@@ -2352,7 +2352,75 @@
     }
   }
 
+  const ROLE_WORDS = {
+    author: "Writing code", implementer: "Writing code", reviewer: "Reviewing",
+    driver: "Leading stream", orchestrator: "Leading stream", recon: "Researching",
+    researcher: "Researching", quality: "Checking quality",
+  };
+  const MODE_WORDS = {"read-only": "Read-only task", "workspace-write": "Editing workspace", orchestrator: "Leading stream"};
+  const RUN_ID = /^[a-f0-9]{32}$/i;
+
+  function taskName(item) {
+    return item.task_id && !RUN_ID.test(item.task_id) ? item.task_id : null;
+  }
+
+  function workLabel(item) {
+    if (item.private) return "Private work";
+    if (item.title && !RUN_ID.test(item.title)) return item.title;
+    if (item.title_withheld) return "Title withheld until its repository is confirmed public";
+    const role = Object.hasOwn(ROLE_WORDS, item.research_role) ? ROLE_WORDS[item.research_role] : null;
+    const mode = Object.hasOwn(MODE_WORDS, item.mode) ? MODE_WORDS[item.mode] : null;
+    const kind = role || mode;
+    const name = taskName(item);
+    if (name) return kind ? `${kind} · ${name}` : name;
+    return kind || (item.agent ? `${displayAgent(item.agent)} task` : "Agent task");
+  }
+
+  const ENDED_LABELS = {
+    finished: ["Finished", "ok"], stopped: ["Stopped", ""], failed: ["Failed", "bad"],
+    deferred: ["Deferred", ""], not_started: ["Not started", ""],
+  };
+
+  function endedSummary(section, st) {
+    if (st.state === "unknown" || !Array.isArray(section?.items) || !Number.isInteger(section.failed)) {
+      return `<p class="warn">Unknown what finished or failed: ${escapeHtml(String(st.reason || "the task store was not read").replaceAll("_", " "))}.</p>`;
+    }
+    const short = section.state === "partial" || section.reason === "some_task_records_unreadable";
+    const stale = st.state === "stale" ? '<p class="warn">Old reading: newer results are not known.</p>' : "";
+    const partial = short ? '<p class="warn">Not complete: some task records could not be read.</p>' : "";
+    // The local brief forwards every row but only the combined finished/stopped and failed totals.
+    const counts = {finished: 0, stopped: 0, failed: section.failed, deferred: 0, not_started: 0};
+    const reasons = new Map();
+    for (const item of section.items) {
+      if (item.result !== "failed" && Object.hasOwn(counts, item.result)) counts[item.result]++;
+      if (item.result === "not_started" && item.code) reasons.set(item.code, (reasons.get(item.code) || 0) + 1);
+    }
+    const top = [...reasons].sort(([a, x], [b, y]) => y - x || a.localeCompare(b))[0];
+    const reason = top ? ` (most common: ${escapeHtml(top[0].replaceAll("_", " "))}, ${top[1]})` : "";
+    const totals = Object.entries(counts).map(([result, count]) => {
+      const cls = result === "failed" ? ` class="${count ? "bad" : ""}"` : "";
+      return `${short ? "at least " : ""}<strong${cls}>${escapeHtml(count)}</strong> ${ENDED_LABELS[result][0].toLowerCase()}`;
+    });
+    const elsewhere = section.other_servers?.length ? `<p class="brief-meta">Without the tasks that ${escapeHtml(section.other_servers.join(" and "))} started itself.</p>` : "";
+    return stale + partial + `<p class="run-count">Past ${escapeHtml(section.window_hours)} hours: ${totals.join(" · ")}${reason}</p>` + elsewhere;
+  }
+
+  function sourceFreshness(section, elapsedS) {
+    if (!section || typeof section !== "object") return {state: "unknown", ageS: null, boundS: null, reason: "missing"};
+    const boundS = typeof section.bound_s === "number" && Number.isFinite(section.bound_s) && section.bound_s > 0 ? section.bound_s : null;
+    const baseAge = typeof section.age_s === "number" && Number.isFinite(section.age_s) && section.age_s >= 0 ? section.age_s : null;
+    if (section.state === "unknown" || baseAge === null || elapsedS === null) {
+      return {state: "unknown", ageS: null, boundS, reason: section.reason || "age_unknown"};
+    }
+    const ageS = baseAge + elapsedS;
+    if (section.state === "stale" || (boundS !== null && ageS > boundS)) {
+      return {state: "stale", ageS, boundS, reason: section.reason || `${section.source || "reading"}_stale`};
+    }
+    return {state: section.state === "partial" ? "partial" : "fresh", ageS, boundS, reason: section.reason || null};
+  }
+
   const Machinery = {
+    sourceFreshness, workLabel, taskName, ROLE_WORDS, ENDED_LABELS, endedSummary,
     API_TIMEOUT_MS,
     REFRESH_MS,
     DISPLAY_CLOCK_MS,

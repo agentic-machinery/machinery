@@ -561,6 +561,7 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
         },
         "ai-accounts.html": {"/api/ai-accounts/v1"},
         "fleet.html": {
+            "/api/monitor/brief/v1",
             "/api/session-streams/v1/coordinators",
             "/api/fleet/workers/v1",
             "/api/delegate/active",
@@ -757,9 +758,10 @@ void staleReading;
   const fleetBody = extractScript('fleet.html', '\nrunner.start();');
   const {runner: fleetRunner, prSnapshotFresh, renderRecent} = new Function('Machinery', fleetBody + '\nreturn {runner, prSnapshotFresh, renderRecent};')(M);
   // A finished task's audit alert must be visible even when the outcome is successful.
-  const row = {task_id: 'changed', status: 'done', change_audit_alert: true};
-  assert.match(renderRecent({tasks: [row]}), /Audit alert/);
-  assert.doesNotMatch(renderRecent({tasks: [{...row, change_audit_alert: false}]}), /Audit alert/);
+  const row = {task_id: 'changed', result: 'finished', change_audit_alert: true};
+  const brief = item => ({ended: {state: 'fresh', age_s: 1, bound_s: 90, window_hours: 12, total: 1, failed: 0, items: [item]}});
+  assert.match(renderRecent(brief(row)), /Audit alert/);
+  assert.doesNotMatch(renderRecent(brief({...row, change_audit_alert: false})), /Audit alert/);
   await fleetRunner.refreshAll();
   await new Promise(resolve => setImmediate(resolve));
   const partialHtml = document.getElementById('workers-content').innerHTML;

@@ -682,15 +682,14 @@ def test_ended_work_has_one_row_for_each_task_with_the_recorded_code(work_store,
         orchestrator={"stream": "epic:1"}, orphaned_child_tasks=["busy"])
     end("again", 2, "failed", "Second try", error="claude: exited with status 1: vault_key")
     end("again-old", 3, "failed", "First try", error="claude: exited with status 1: vault_key")
-    end("refused", 4, "failed", never_started_reason="admission_capacity", refusal_reason="disk_pressure")
-    end("not-eligible", 5, "failed", never_started_reason="route_eligibility", error="route_eligibility: vault_key")
+    end("refused", 4, "failed", pid=None, never_started_reason="admission_capacity", refusal_reason="disk_pressure")
+    end("not-eligible", 5, "failed", pid=None, never_started_reason="route_eligibility", error="route_eligibility: vault_key")
     end("late", 6, "timeout", kill_reason="hard_timeout", error="vault_key")
     end("no-start", 6.2, "failed", timeout_code="startup_gate_timeout", error="vault_key")
     end("late-other", 6.5, "timeout", error="vault_key")
     end("outside", 7, "no_deliverable", no_deliverable_reason="outside_owned_paths: docs/vault_key.md")
     end("not-landed", 8, "failed", error="placement_landing_refused: vault_key")
     end("spent", 9, "rate_limited", error="codex: vault_key")
-    end("damaged", 9.5, "failed", never_started_reason=["vault_key"])
     end("words", 10, "no_deliverable", no_deliverable_reason="Words of vault_key: more")
     end("yesterday", 30, "failed", error="old news")
     work_store.add("busy", 1, "Still at work")
@@ -700,7 +699,7 @@ def test_ended_work_has_one_row_for_each_task_with_the_recorded_code(work_store,
     batch = CollectorTaskBatch(CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task))
     with batch.use() if collector else contextlib.nullcontext():
         work = workers_collect.ended_work(work_store.ctx)
-    assert (work["readable"], work["complete"], work["total"], work["failed"], work["other_servers"]) == (True, True, 4, 12, ["host-peer"])
+    assert (work["readable"], work["complete"], work["total"], work["failed"], work["other_servers"]) == (True, True, 4, 9, ["host-peer"])
     assert [(row["task_id"], row["title"], row["result"], row["code"]) for row in work["items"]] == [
         ("good", "Repair the queue", "finished", None),
         ("halted", "Sort the shelves", "stopped", None),
@@ -708,15 +707,14 @@ def test_ended_work_has_one_row_for_each_task_with_the_recorded_code(work_store,
         ("handed-over", "Lead the work", "finished", None),
         ("again", "Second try", "failed", "other"),
         ("again-old", "First try", "failed", "other"),
-        ("refused", None, "failed", "disk_pressure"),
-        ("not-eligible", None, "failed", "route_eligibility"),
+        ("refused", None, "not_started", "disk_pressure"),
+        ("not-eligible", None, "not_started", "route_eligibility"),
         ("late", None, "failed", "process_deadline_timeout"),
         ("no-start", None, "failed", "startup_gate_timeout"),
         ("late-other", None, "failed", "timeout"),
         ("outside", None, "failed", "outside_owned_paths"),
         ("not-landed", None, "failed", "placement_landing_refused"),
         ("spent", None, "failed", "rate_limited"),
-        ("damaged", None, "failed", "other"),
         ("words", None, "failed", "no_deliverable"),
     ]
     assert work["items"][2]["private"] is True and "vault" not in json.dumps(work)
@@ -1096,14 +1094,24 @@ def test_running_work_keeps_tasks_that_name_each_other_as_starter() -> None:
 
 
 @pytest.mark.parametrize("collector", [False, True])
-def test_ended_work_separates_deferred_starts_from_failed_tasks_with_and_without_collector(
+def test_ended_work_partitions_readable_runs_and_excludes_unreadable_records(
     work_store, collector: bool,
 ) -> None:
-    """Defect class (#3325 AC-05): ended_work counts a deferred start as failed or loses its class under CollectorTaskBatch."""
+    """A refusal inflates failures, launch evidence is lost, or an unreadable record counts as finished."""
     from lu_machinery.api import snapshot_collector
     from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
 
     now = datetime.now(UTC)
+    work_store.add("done", 1, status="done")
+    work_store.add("handoff", 1, status="no_deliverable", no_deliverable_reason="orchestrator_handoff: successor")
+    work_store.add("stopped", 1, status="cancelled")
+    work_store.add("failed", 1, status="failed", returncode=1, duration_s=60)
+    work_store.add("launched", 1, status="failed", never_started_reason="setup_refusal", duration_s=10)
+    work_store.add("crashed", 1, status="crashed", pid=None)
+    work_store.add("route", 1, status="failed", pid=None, never_started_reason="route_eligibility")
+    work_store.add("memory", 1, status="rate_limited", pid=None, never_started_reason="headroom")
+    work_store.add("damaged", 1, status="failed", never_started_reason=["vault_key"])
+    (work_store.tasks / "truncated.json").write_text('{"status":"done"', encoding="utf-8")
     work_store.add(
         "deferred-cadence",
         1,
@@ -1128,7 +1136,15 @@ def test_ended_work_separates_deferred_starts_from_failed_tasks_with_and_without
     with batch.use() if collector else contextlib.nullcontext():
         work = workers_collect.ended_work(work_store.ctx)
 
-    assert (work["readable"], work["complete"], work["total"], work["failed"], work["deferred"]) == (True, True, 0, 1, 1)
+    assert work["readable"] and not work["complete"]
     by_id = {row["task_id"]: row for row in work["items"]}
+    assert {name: row["result"] for name, row in by_id.items()} == {
+        "done": "finished", "handoff": "finished", "stopped": "stopped", "failed": "failed",
+        "launched": "failed", "crashed": "failed",
+        "route": "not_started", "memory": "not_started", "hard-disk-refusal": "not_started",
+        "deferred-cadence": "deferred",
+    }
+    assert (work["total"], work["failed"], work["deferred"], work["not_started"]) == (3, 3, 1, 3)
+    assert sum(work[key] for key in ("total", "failed", "deferred", "not_started")) == len(work["items"])
     assert (by_id["deferred-cadence"]["result"], by_id["deferred-cadence"]["code"]) == ("deferred", "subscription_capacity")
-    assert (by_id["hard-disk-refusal"]["result"], by_id["hard-disk-refusal"]["code"]) == ("failed", "disk_pressure")
+    assert by_id["hard-disk-refusal"]["code"] == "disk_pressure"
