@@ -537,3 +537,49 @@ console.log('OK');
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "OK"
+
+
+@pytest.mark.parametrize("orders", [True, False], ids=["orders", "waits"])
+def test_warmer_and_http_share_one_cli_read_and_retry_faults(tmp_path, monkeypatch, orders):
+    """The warmer, both projections and stored readers must see the same observation."""
+    from lu_machinery.api import journal_router
+
+    ctx = fixture_context(tmp_path)
+    cli = _make_cli(tmp_path)
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(cli))
+    tick = [0.0]
+    monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: tick[0])
+    warm = owner_orders_router.warm_owner_orders if orders else journal_router.warm_owner_waits
+    stored = owner_orders_router.stored_owner_orders if orders else journal_router.stored_owner_waits
+    url = "/api/state/owner-orders/v1" if orders else "/api/state/owner-waits/v1"
+    result = _sample_cli_payload([]) if orders else json.dumps(
+        {"schema": "owner_wait.v1", "as_of": "2026-12-25T10:00:00Z", "items": []}
+    )
+    client = TestClient(api_main.create_app(ctx, product=EMPTY), base_url="http://127.0.0.1:8765",
+                        client=("127.0.0.1", 50000))
+    calls = tmp_path / "starts"
+    cli.write_text(f"#!/bin/sh\necho start >> '{calls}'\necho '{result}'\n")
+    warm(ctx)
+    tick[0] += 4
+    response = client.get(url)
+    assert response.json() == stored(ctx)
+    assert response.json()["availability"] == "available"
+    assert client.get(url + "?view=monitor").json()["availability"] == "available"
+    assert calls.read_text().splitlines() == ["start"]
+    assert float(response.headers["x-snapshot-age-s"]) == 4
+
+    tick[0] += 12
+    assert client.get(url).json() == stored(ctx)
+    warm(ctx)
+    assert len(calls.read_text().splitlines()) == 2
+
+    key = owner_orders_router._owner_orders_key(ctx) if orders else journal_router._owner_waits_key(ctx)
+    state_helpers.cache_set(key, ["invalid"])
+    assert client.get(url).json()["availability"] == "available"
+    assert len(calls.read_text().splitlines()) == 3
+
+    cli.write_text(f"#!/bin/sh\necho retry >> '{calls}'\nexit 3\n")
+    warm(ctx)
+    assert stored(ctx)["availability"] == "db_unavailable"
+    assert client.get(url).json()["availability"] == "db_unavailable"
+    assert calls.read_text().splitlines()[-2:] == ["retry", "retry"]

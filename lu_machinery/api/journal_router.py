@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import unicodedata
 from collections import OrderedDict
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 from typing import Any, TypeGuard
@@ -49,14 +50,6 @@ _JOURNAL_HTTP_CACHE_LOCK = Lock()
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
 
-class _UnstorablePayload(Exception):
-    """Typed non-available payload returned directly without storing in the TTL cache."""
-
-    def __init__(self, payload: dict[str, Any]) -> None:
-        super().__init__("payload unavailable")
-        self.payload = payload
-
-
 def _cli_stamp(cli: str) -> str:
     """Identity + metadata stamp for a resolved CLI executable so swaps invalidate cached reads."""
     try:
@@ -66,14 +59,6 @@ def _cli_stamp(cli: str) -> str:
     return f"{cli}:{st.st_mtime_ns}:{st.st_size}:{st.st_ino}"
 
 
-def _owner_waits_http_cache_key(request: Request, cli: str) -> tuple[str, str]:
-    ctx = getattr(getattr(request.app, "state", None), "ctx", None)
-    stamp = _cli_stamp(cli)
-    if ctx is not None and hasattr(ctx, "roots"):
-        prefix = ctx_scoped_ttl_key(ctx, "journal", "owner-waits-http")
-    else:
-        prefix = "journal:owner-waits-http"
-    return f"{prefix}:", f"{prefix}:{stamp}"
 _JSON_MAX_DEPTH = 32
 _INT64_MAX = (1 << 63) - 1
 _MAX_OFFSET = 2_147_483_647
@@ -877,6 +862,31 @@ def _monitor_owner_waits(
     }
 
 
+def owner_reading_key(ctx: Any, cli: str | None, *parts: str, retain: bool = True) -> str:
+    """One generation per context and CLI executable for both sync and async readers."""
+    prefix = ctx_scoped_ttl_key(ctx, *parts) if hasattr(ctx, "roots") else ":".join(parts)
+    key = f"{prefix}:{_cli_stamp(cli)}" if cli else prefix
+    if retain:
+        cache_retain(f"{prefix}:", key)
+    return key
+
+
+async def owner_http_reading(
+    key: str, ttl: float, read: Callable[[], dict[str, Any]],
+) -> tuple[dict[str, Any], float]:
+    """Share the warmer's flight and observation time. A fault is visible to stored readers but never a hit."""
+    cached = cache_get_with_age(key, ttl)
+    if cached is not None and isinstance(cached[0], dict) and cached[0].get("availability") == "available":
+        return cached[0], cached[1]
+    payload = await cache_get_or_compute_async(key, ttl, read, force=cached is not None)
+    stored = cache_get_stored(key)
+    return payload, stored[1] if stored is not None else 0.0
+
+
+def _owner_waits_key(ctx: Any, *, retain: bool = True) -> str:
+    return owner_reading_key(ctx, _resolve_cli(), "journal", "owner-waits", retain=retain)
+
+
 @owner_waits_router.get("")
 async def get_owner_waits(request: Request, view: str | None = None) -> JSONResponse:
     """Read open owner waits on every lane, oldest first, via the configured driver-state CLI."""
@@ -894,44 +904,22 @@ async def get_owner_waits(request: Request, view: str | None = None) -> JSONResp
             None if unavailable else age, JOURNAL_FRESHNESS_BOUND_S, unavailable=unavailable,
         ))
 
-    cli = _resolve_cli()
-    if cli is None or subprocess.run is not _ORIG_SUBPROCESS_RUN:
-        return await respond(owner_waits_reading(), 0.0)
-    prefix, cache_key = _owner_waits_http_cache_key(request, cli)
-    cache_retain(prefix, cache_key)
-    cached = cache_get_with_age(cache_key, OWNER_WAITS_HTTP_TTL_S)
-    if cached is not None:
-        cached_payload, age = cached
-        assert isinstance(cached_payload, dict)
-        return await respond(cached_payload, age)
-
-    def _compute() -> dict[str, Any]:
-        result = owner_waits_reading()
-        if result["availability"] != "available":
-            raise _UnstorablePayload(result)
-        return result
-
-    try:
-        payload = await cache_get_or_compute_async(cache_key, OWNER_WAITS_HTTP_TTL_S, _compute)
-        stored = cache_get_stored(cache_key)
-        age = 0.0 if stored is None else stored[1]
-        return await respond(payload, age)
-    except _UnstorablePayload as failed:
-        return await respond(failed.payload, None)
+    ctx = getattr(request.app.state, "ctx", None)
+    payload, age = await owner_http_reading(_owner_waits_key(ctx), OWNER_WAITS_HTTP_TTL_S, owner_waits_reading)
+    return await respond(payload, age)
 
 
-# The steering warmer keeps this reading current; the HTTP route caches available reads for OWNER_WAITS_HTTP_TTL_S.
 OWNER_WAITS_TTL_S = 30.0
 
 
 def warm_owner_waits(ctx: Any) -> None:
     """Keep the owner-wait reading current without a page open: one CLI read per TTL at most."""
-    cache_get_or_compute(ctx_scoped_ttl_key(ctx, "journal", "owner-waits"), OWNER_WAITS_TTL_S, owner_waits_reading)
+    cache_get_or_compute(_owner_waits_key(ctx), OWNER_WAITS_TTL_S, owner_waits_reading)
 
 
 def stored_owner_waits(ctx: Any) -> dict[str, Any] | None:
     """The last owner-wait reading, never a new one; None before the first."""
-    stored = cache_get_stored(ctx_scoped_ttl_key(ctx, "journal", "owner-waits"))
+    stored = cache_get_stored(_owner_waits_key(ctx, retain=False))
     return stored[0] if stored is not None and isinstance(stored[0], dict) else None
 
 

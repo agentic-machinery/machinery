@@ -1288,13 +1288,6 @@
     },
     {
       "path": "lu_machinery/api/journal_router.py",
-      "code": "S101",
-      "scope": "get_owner_waits",
-      "line_fingerprint": "f6f4940e3743872333c15bc074302e377387ae4ff7dfc131e35875841ab2541f",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/api/journal_router.py",
       "code": "S108",
       "scope": "<module>",
       "line_fingerprint": "50f5927d6114b6c3db54f70bb61068dfd94692452ba74b8cb3d67f071b8ba19f",

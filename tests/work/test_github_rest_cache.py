@@ -1093,3 +1093,126 @@ def test_rest_cache_with_caller_budget_reuses_304_without_charging(make_cache):
         assert res.status == 304 and res.not_modified is True and res.body == {"number": 7, "mergeable_state": "clean"}
     assert budget2.charged_count(1000.0) == 0
     assert seen == [None, '"pr7-v1"', '"pr7-v1"', '"pr7-v1"']
+
+
+def test_idle_refresh_reuses_only_unchanged_pr_details(make_cache, monkeypatch):
+    """Unchanged list fields cannot hide new conflicts or failed checks. Failed reads must retry."""
+    resources = _scripted_repo()
+    listed = next(path for path in resources if "/pulls?" in path)
+    pr = resources[listed][1][0]
+    pr["base"] = {"sha": "b" * 40}
+    comments = f"repos/{REPO}/issues/77/comments?per_page=100"
+    reviews = f"repos/{REPO}/pulls/77/reviews?per_page=100"
+    pull = f"repos/{REPO}/pulls/77"
+    checks = next(path for path in resources if "/check-runs?" in path)
+    sent = {}
+    failed = None
+
+    def transport(path, headers, timeout):
+        sent[path] = headers.get("If-None-Match")
+        if path == failed:
+            return 503, {}, b"{}"
+        etag, body = resources[path]
+        if path != listed and sent[path] == etag:
+            return 304, {"etag": etag}, b""
+        return 200, {"etag": etag}, json.dumps(body).encode()
+
+    monkeypatch.setattr(api_main, "learn_ukrainian_slug", lambda: REPO)
+    monkeypatch.setattr(github_rest, "shared_cache", lambda: make_cache(transport))
+
+    def refresh():
+        sent.clear()
+        return api_main._collect_idle_prs_orient_data()["idle_prs"]
+
+    assert refresh() == [] and comments in sent
+    assert refresh() == [] and set(sent) == {listed}
+
+    pr["updated_at"] = "2026-08-02T00:00:00Z"
+    failed = comments
+    with pytest.raises(RuntimeError):
+        refresh()
+    assert sent[comments] == '"comments"'
+    failed = None
+    resources[comments] = ('"pass"', [{"body": f"### Cross-family review\nhead: {SHA}\nVERDICT: APPROVED"}])
+    first = refresh()
+    assert [row["number"] for row in first] == [77]
+    assert {comments, reviews, pull} <= sent.keys()
+    resources[pull] = ('"conflict"', {"mergeable_state": "dirty", "requested_reviewers": []})
+    assert refresh() == [] and sent[pull] == '"pull"'
+    assert not {comments, reviews} & sent.keys()
+    resources[pull] = ('"clean"', {"mergeable_state": "clean", "requested_reviewers": []})
+    assert [row["number"] for row in refresh()] == [77]
+    assert checks in sent and any(path.endswith("/status") for path in sent)
+
+    resources[checks][1]["check_runs"][-1]["conclusion"] = "failure"
+    resources[checks] = ('"red"', resources[checks][1])
+    assert refresh() == [] and checks in sent
+
+    pr["updated_at"] = "2026-08-03T00:00:00Z"
+    resources[reviews] = ('"new"', [{"state": "CHANGES_REQUESTED", "user": {"login": "r"}}])
+    assert refresh() == [] and sent[reviews] == '"reviews"'
+    projected = github_rest.list_open_prs(REPO, limit=10, timeout=2, include_comments=True, reuse_unchanged=True)
+    assert projected[0]["reviews"][0]["state"] == "CHANGES_REQUESTED"
+    assert refresh() == [] and pull in sent
+    assert not {comments, reviews} & sent.keys()
+
+
+def test_idle_comment_reuse_needs_account_etag_and_readable_version(make_cache, monkeypatch):
+    resources = _scripted_repo()
+    listed = next(path for path in resources if "/pulls?" in path)
+    comments = f"repos/{REPO}/issues/77/comments?per_page=100"
+    pr = resources[listed][1][0]
+    calls = []
+
+    def transport(path, headers, timeout):
+        calls.append(path)
+        etag, body = resources[path]
+        return 200, {"etag": etag} if etag else {}, json.dumps(body).encode()
+
+    monkeypatch.setattr(api_main, "learn_ukrainian_slug", lambda: REPO)
+
+    def reads(account):
+        monkeypatch.setattr(github_rest, "shared_cache", lambda: make_cache(transport, credential=account))
+        calls.clear()
+        assert api_main._collect_idle_prs_orient_data() == {"idle_prs": []}
+        return comments in calls
+
+    assert reads("one") and not reads("one")
+    assert reads("two")
+    pr["head"]["sha"] = "b" * 40
+    assert reads("two")
+    pr["updated_at"] = "invalid"
+    assert reads("two") and reads("two")
+    pr["updated_at"] = "2026-08-01T00:00:00Z"
+    resources[comments] = (None, [])
+    assert reads("two") and reads("two")
+
+
+def test_monitor_cache_cannot_skip_default_or_fresh_reads_or_keep_corruption(make_cache):
+    """Old entries need validation, ordinary callers keep sending, damaged rows need a full response."""
+    path = f"repos/{REPO}/issues/77/comments?per_page=100"
+    sent = []
+
+    def transport(path, headers, timeout):
+        sent.append(headers.get("If-None-Match"))
+        return (304, {}, b"") if sent[-1] else (200, {"etag": '"v"'}, b"[]")
+
+    client = make_cache(transport)._client
+    assert client.request("GET", path).value == []
+
+    def monitor(**options):
+        result = client.request("GET", path, monitor_pr_version="listed", **options)
+        assert result.value == [] and result.headers == {"etag": '"v"'}
+
+    monitor()
+    monitor()
+    assert sent == [None, '"v"']
+    monitor(fresh=True)
+    assert len(sent) == 3
+    monitor()
+    assert client.request("GET", path).status == 304
+    monitor()
+    with client._db() as db:
+        db.execute("UPDATE cache SET body=?", (b"unreadable",))
+    monitor()
+    assert sent[-1] is None
