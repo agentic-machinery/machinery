@@ -288,6 +288,56 @@ def test_prometheus_output_omits_unknown_values_and_the_cli_answers(
     assert process_report.main(["--batch-state", str(batch_state), "--until", "2026-11-01T00:00:00+00:00"]) == 2
 
 
+def test_daily_report_counts_only_recent_review_filters_and_the_first_completed_follow_up(
+    batch_state: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Two refused attempts across midnight can lead to just one completed review on the same head."""
+    monkeypatch.setattr(health_round, "section", lambda: "Decisions due")
+    monkeypatch.setattr(query, "_now", lambda: NOW)
+    tasks = batch_state / "tasks"
+    tasks.mkdir()
+    (tasks / "archive").mkdir()
+
+    def write(task: str, finished: datetime, **fields: Any) -> None:
+        record = {
+            "task_id": task, "schema_version": 2, "repository": "example-org/pub", "pr": 17,
+            "pinned_head": "a" * 40, "mode": "read-only", "require_review_verdict": True,
+            "agent": "codex", "status": "failed", "error": "codex: provider_policy_refusal (cyber_policy)",
+            "finished_at": finished.isoformat(), "started_at": (finished - timedelta(minutes=1)).isoformat(),
+            **fields,
+        }
+        directory = tasks / "archive" if task == "first" else tasks
+        (directory / f"{task}.json").write_text(json.dumps(record), encoding="utf-8")
+
+    def lines(*args: str) -> list[str]:
+        assert process_report.main(["--batch-state", str(batch_state), *args]) == 0
+        return [line for line in capsys.readouterr().out.splitlines() if "Safety filters ended" in line]
+
+    write("old", NOW - timedelta(days=1, minutes=1))
+    write("author", NOW - timedelta(hours=2), mode="workspace-write", require_review_verdict=False)
+    write("probe", NOW - timedelta(hours=1), advisory_role="consult")
+    assert lines("--scope", "all") == []
+
+    midnight = NOW.replace(hour=0)
+    write("first", midnight - timedelta(minutes=1))
+    write("second", midnight + timedelta(minutes=4),
+          provider_safety_refusal={"cause": "provider_policy_refusal", "provider": "openai"})
+    write("google", midnight + timedelta(minutes=35), agent="agy", status="done")
+    write("later", midnight + timedelta(hours=1), agent="claude", status="done")
+    [line] = lines("--scope", "all")
+    assert "2 reviews" in line and "openai 2" in line
+    assert "Claude 0" in line and "google 1" in line
+    assert lines() == []
+    assert lines("--scope", "all", "--host-id", "unknown") == []
+
+    write("output", NOW - timedelta(minutes=20), pr=18, agent="agy", error="agy: output_content_filter (copyright)")
+    write("other", NOW - timedelta(minutes=15), pr=19, agent="claude", status="done")
+    write("claude", NOW - timedelta(minutes=10), pr=18, agent="claude", status="done")
+    [line] = lines("--scope", "all")
+    assert "3 reviews" in line and "google 1" in line and "openai 2" in line
+    assert "Claude 1" in line
+
+
 def test_monitor_route_serves_the_report_without_private_ledgers_to_public_callers(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: the Monitor view reads private model-stats ledgers for a public caller."""

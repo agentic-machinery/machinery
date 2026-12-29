@@ -10,6 +10,50 @@ from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.review import closeout_cli
 
 
+@pytest.mark.parametrize("filename", ["damaged.json", "archive"])
+def test_unreadable_review_record_names_the_file_and_repair_in_local_and_placed_resolution(
+    tmp_path, monkeypatch, capsys, filename,
+):
+    """A broken record must stop resolution before seat selection and survive the relay as a repairable refusal."""
+    from lu_machinery.fleet import credit_lane
+
+    monkeypatch.delenv("LU_PLACED_WORKTREE", raising=False)
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    damaged = tasks / filename
+    damaged.write_text('{"schema_version":2,', encoding="utf-8")
+    head = "b" * 40
+    target = closeout_cli.ReviewTarget("pr", "a" * 40, head, ("runtime.py",), 1, True, "PR 17", "main")
+    monkeypatch.setattr(git, "resolve_repo", lambda key: (tmp_path, {}))
+    monkeypatch.setattr(closeout_cli, "resolve_review_target", lambda *a, **k: target)
+    monkeypatch.setattr(closeout_cli, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(credit_lane, "read_routing_budget", lambda **kwargs: None)
+    monkeypatch.setattr(closeout_cli, "git_changed_paths", lambda *a: ("runtime.py",))
+    monkeypatch.setattr(closeout_cli, "authorship_exclude_sha", lambda *a, **k: None)
+    monkeypatch.setattr(closeout_cli, "collect_branch_review_facts", lambda **kw: object())
+    monkeypatch.setattr(closeout_cli, "refuse_excluded_only_range", lambda *a, **k: None)
+    state = tmp_path / "review.json"
+    state.write_text(json.dumps({
+        "target": vars(target),
+        "target_args": {"mode": "pr", "repo_root": str(tmp_path), "pr": 17},
+    }), encoding="utf-8")
+    assert closeout_cli.main([
+        "--state-file", str(state), "resolve-reviewer", "--author-model", "gpt-6.2-sol",
+        "--repository", "example/machinery", "--task-root", str(tasks),
+    ]) == 1
+    local = json.loads(capsys.readouterr().out)
+    assert json.loads(state.read_text(encoding="utf-8"))["resolved_reviewer"] == local
+    code, placed = closeout_cli.resolve_placed_pr("machinery", "example/machinery", 17, head, "gpt-6.2-sol", {})
+    assert code == 1
+    assert placed == local
+    assert local["selected"] is None
+    assert local["reason_code"] == "REVIEW_RECORDS_UNREADABLE"
+    message = local["fail_closed_reason"]
+    assert damaged.name in message and "cannot read" in message and "restore" in message.lower() and "retry" in message
+    assert str(tmp_path) not in message and "\n" not in message
+    assert "no other qualified reviewer family" not in message
+
+
 @pytest.mark.parametrize(("profile", "browser", "first"), [
     ("infra", False, None), ("infra", True, None), ("code", False, None),
     ("ukrainian", False, None), ("ukrainian", False, "gemini-4-neon-high"),

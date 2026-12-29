@@ -89,7 +89,7 @@ def _load_review_symbol(name: str) -> Any:
         from lu_machinery.review import record_cf_verdict
 
         return getattr(record_cf_verdict, name)
-    if name in {"LineageRefused", "pr_safety_refused_families"}:
+    if name in {"LineageRefused", "ReviewRecordsUnreadable", "pr_safety_refused_families"}:
         from lu_machinery.review import review_lineage
 
         return getattr(review_lineage, name)
@@ -142,6 +142,7 @@ _LAZY_LOADERS: dict[str, Callable[[str], Any]] = {
             "collect_branch_review_facts",
             "refuse_excluded_only_range",
             "LineageRefused",
+            "ReviewRecordsUnreadable",
             "pr_safety_refused_families",
             "REVIEW_CANDIDATES",
             "RedTeamResolution",
@@ -736,6 +737,10 @@ def resolve_placed_pr(
         return 1, {"selected": None, "reason_code": "relay_review_resolution_unavailable"}
     snapshot = result.get("routing_snapshot")
     if not isinstance(snapshot, dict):  # pre-routing failure may contain the location of main's task store
+        if result.get("reason_code") == _lazy("ReviewRecordsUnreadable").reason_code:
+            return 1, {
+                "selected": None, "reason_code": result["reason_code"], "fail_closed_reason": result["fail_closed_reason"],
+            }
         return code or 1, {
             "selected": None, "reason_code": result.get("reason_code") or "relay_review_resolution_unavailable",
         }
@@ -873,10 +878,11 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
                     branch=target_branch,
                 )
             except (branch_facts_error, CloseoutStateError, lineage_refused, machinery_config_error) as exc:
-                failed: dict[str, Any] = {
-                    "selected": None,
-                    "fail_closed_reason": f"branch review facts unavailable: {exc}",
-                }
+                failed: dict[str, Any] = {"selected": None}
+                if isinstance(exc, _lazy("ReviewRecordsUnreadable")):
+                    failed.update(reason_code=exc.reason_code, fail_closed_reason=exc.message)
+                else:
+                    failed["fail_closed_reason"] = f"branch review facts unavailable: {exc}"
                 state["resolved_reviewer"] = failed
                 _save_state(args.state_file, state)
                 print(json.dumps(failed, indent=2))

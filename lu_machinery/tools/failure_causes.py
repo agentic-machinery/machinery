@@ -20,10 +20,12 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery.dispatcher.store import TERMINAL, tasks_dir
+from lu_machinery.identity import resolve_family
 from lu_machinery.orchestration import task_record_store
 from lu_machinery.orchestration.dispatch_admission import (
     _is_valid_run_identity,
     is_admission_deferred,
+    is_read_only_review,
     is_safe_identical_copy,
     read_regular_task_record_bytes,
     scan_record_candidates,
@@ -380,6 +382,55 @@ def _iter_strict_task_records(
             if not _is_valid_run_identity(parsed.get("task_id")):
                 raise ValueError(f"unreadable task record {listed.name}")
             yield listed, parsed
+
+
+def review_safety_line(tasks_root: Path, *, until: datetime) -> str | None:
+    """Count refused attempts in the last 24 hours and the first completed retry per review target."""
+    from lu_machinery.review.record_cf_verdict import review_role_excluded
+
+    since = until - timedelta(days=1)  # not-a-parameter: rolling 24-hour report window
+    providers: Counter[str] = Counter()
+    follow_ups: Counter[str] = Counter({"Claude": 0})
+    pending: dict[tuple[str, int | str, str | None], datetime] = {}
+    reviews = []
+    for path, record in _iter_strict_task_records(tasks_root, not_before=min(since.timestamp(), time.time())):
+        if record.get("status") not in ("failed", "done") or not is_read_only_review(record):
+            continue
+        finished = task_record_store.parse_utc_timestamp(record.get("finished_at"))
+        if finished is None or not since <= finished < until or review_role_excluded(record):
+            continue
+        reviews.append((finished, path, record))
+
+    for finished, path, record in sorted(reviews, key=lambda item: item[0]):
+        repo = record.get("repository") or record.get("repo")
+        target = record.get("pr") or record.get("review_branch")
+        head = record.get("pinned_head") or record.get("worktree_base_sha")
+        key = (repo, target, head) if (
+            isinstance(repo, str) and isinstance(target, (str, int)) and not isinstance(target, bool)
+            and (head is None or isinstance(head, str))
+        ) else None
+        cause, reason = classify_failure_cause(record, record_path=path)
+        if cause == "provider_safety_refusal" and reason:
+            providers[reason.partition(":")[0]] += 1
+            if key is not None:
+                pending[key] = finished
+        elif record["status"] == "done" and key in pending:
+            started = task_record_store.parse_utc_timestamp(record.get("started_at"))
+            if started is not None and started >= pending[key]:
+                model = record.get("resolved_model") or record.get("model") or record.get("agent")
+                family = resolve_family(model) if isinstance(model, str) else "unknown"
+                follow_ups["Claude" if family == "anthropic" else family] += 1
+                del pending[key]
+
+    if not providers:
+        return None
+    by_provider = ", ".join(f"{name} {count}" for name, count in sorted(providers.items()))
+    completed = ", ".join(f"{name} {count}" for name, count in sorted(follow_ups.items()))
+    total = sum(providers.values())
+    return (
+        f"Safety filters ended {total} review{'s' if total != 1 else ''} in the last 24 hours ({by_provider}). "
+        f"Completed follow-ups ({completed})."
+    )
 
 
 def count_failure_causes(

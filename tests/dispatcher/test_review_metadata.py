@@ -1130,9 +1130,9 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
     assert record["review_attempt"]["attempt_id"] == "a1-live"
 
 
-def test_review_dispatch_refuses_safety_refused_family_on_same_pr(dispatch, tmp_path, monkeypatch, capsys):
-    """Defect class (#3170 AC-02): direct dispatch admission re-asks a reviewer family whose safety filter already
-    refused the pull request, even after a new head is pushed."""
+@pytest.mark.parametrize("damaged", [False, True], ids=["refused-family", "unreadable-record"])
+def test_review_dispatch_refuses_safety_refused_family_on_same_pr(dispatch, tmp_path, monkeypatch, capsys, damaged):
+    """Direct admission must distinguish a damaged record from a prior family refusal across heads."""
     def _git(*args: str, cwd: Path | None = None) -> str:
         proc = subprocess.run(
             ["git", *args],
@@ -1196,6 +1196,18 @@ def test_review_dispatch_refuses_safety_refused_family_on_same_pr(dispatch, tmp_
     monkeypatch.setattr(git, "review_branch_start", lambda *a, **k: head2)
     monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path / "planned", "codex/review", head2))
     monkeypatch.setattr(checks, "check_branch_author_families", BRANCH_AUTHOR_FAMILIES)
+
+    if damaged:
+        (tasks_dir / "broken.json").write_text("{", encoding="utf-8")
+        dispatch(
+            "--mode", "read-only", "--repo", "machinery", "--branch", "claude/debt28-guard-reads",
+            "--pinned-head", head2, "--review-profile", "infra", "--risk", "high", "--require-review-verdict",
+            "--dry-run", expected=2,
+        )
+        error = capsys.readouterr().err
+        assert "REVIEW_RECORDS_UNREADABLE" in error and "broken.json" in error and "restore" in error.lower()
+        assert "provider safety filter already refused" not in error
+        return
 
     dispatch(
         "--mode", "read-only", "--repo", "machinery", "--branch", "claude/debt28-guard-reads",
