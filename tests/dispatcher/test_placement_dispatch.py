@@ -636,15 +636,30 @@ def test_closed_server_queues_new_pin_but_flexible_work_runs_elsewhere(world, qu
     assert world.hands.hello_calls == world.index.count(PEER) == 0
 
 
-def test_closed_main_never_takes_fallback_or_overrides_a_peer(world, queued_peer):
-    """Automatic placement falls back to a closed main, even when a peer can do the work."""
+@pytest.mark.parametrize("later_server", [None, PEER])
+def test_closed_main_never_takes_fallback_or_loses_peer_order(world, queued_peer, later_server):
+    """A closed main takes a fallback or lets a later job take the peer the first is waiting for."""
     _close(world, "main")
     world.hands.capabilities["load_per_cpu"] = 100.0
     assert queued_peer("fallback", server=None) == 0
     assert queue.find("fallback") and queue.find("fallback")["limits"] == ["server_closed"]
     world.hands.capabilities.clear()
+    assert queued_peer("later", server=later_server) == 0
+    assert queue.find("later") and store.read("later", missing_ok=True) is None
     assert queued_peer("fallback", server=None, retry=True) == 0
     assert store.read("fallback")["server"] == PEER
+
+
+@pytest.mark.parametrize("later_server", [None, PEER])
+def test_closed_main_releases_peer_that_refused_the_waiting_commit(world, queued_peer, later_server):
+    """A fallback waiting on closed main holds back work on a peer that cannot run the first job."""
+    _close(world, "main")
+    world.hands.cannot_run = "placed_site_deps_invalid"
+    assert queued_peer("fallback", server=None) == 0
+    assert queued_peer("fallback", server=None, retry=True) == os.EX_TEMPFAIL
+    world.hands.cannot_run = None
+    assert queued_peer("later", server=later_server) == 0
+    assert queue.find("fallback") and store.read("later")["server"] == PEER
 
 
 def test_unreadable_closure_warns_and_leaves_peer_open(world, queued_peer, caplog):
@@ -688,9 +703,9 @@ def test_closed_peer_keeps_waiters_in_order_until_expiry(world, queued_peer, mon
 
 @pytest.mark.parametrize("cancel", [True, False])
 def test_closing_after_prepare_holds_first_launch_without_blocking_cancel(world, monkeypatch, cancel):
-    """A closure during setup still lets a prepared worker start, or makes cancellation wait for reopening."""
+    """A closure during setup lets a worker start, blocks cancellation or spends its publication deadline."""
     world.enable()
-    assert world.dispatch("--server", PEER)[0] == 0
+    assert world.dispatch("--server", PEER, "--hard-timeout", "3600")[0] == 0
     start = placement.PlacementRun.start
     ticks = []
 
@@ -705,7 +720,12 @@ def test_closing_after_prepare_holds_first_launch_without_blocking_cancel(world,
             else:
                 _close(world, expired=True)
 
-        run.clock = placement.Clock(sleep=reopen)
+        # A long restart exceeds both the run and import allowances before the first launch.
+        def elapsed():
+            return len(ticks) * 10800
+
+        run.clock = placement.Clock(now=lambda: time.monotonic() + elapsed(), wall=lambda: time.time() + elapsed(),
+                                    sleep=reopen)
         return start(run, n, digest)
 
     monkeypatch.setattr(placement.PlacementRun, "start", launch)

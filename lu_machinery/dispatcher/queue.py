@@ -990,6 +990,11 @@ class Submission:
         full = _host_full(exc)
         if self.ticket is None and (self.request is None or self.at_once or not full):
             return False
+        if isinstance(exc, placement.MainClosed):
+            if exc.head is None:
+                self._can_use(exc.decision)
+            else:
+                self.confirmed(exc.decision, exc.head)
         limits = _limits(exc) or [str(reason or bucket)]
         before = cast("Ticket", self.ticket or self.request)
         unreachable = isinstance(exc, placement.PlacementError) and (

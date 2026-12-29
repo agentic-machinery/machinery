@@ -964,6 +964,15 @@ def require_open(server: str, closed: Collection[str]) -> None:
         raise PlacementError("server_closed", server)
 
 
+class MainClosed(PlacementError):
+    """A closed fallback must still tell the queue which peers could run this job."""
+
+    def __init__(self, decision: Decision, head: str | None = None) -> None:
+        super().__init__("server_closed", MAIN)
+        self.decision = decision
+        self.head = head
+
+
 def place(
     settings: PlacementSettings,
     *,
@@ -1141,8 +1150,10 @@ def place(
         if main_eff is not None and peer_eff is not None and peer_eff > main_eff + SERVER_BALANCE_MARGIN:
             return Decision(MAIN, "main has more room", scores, refused)
         return Decision(best_peer, "peer preferred", scores, refused)
-    require_open(MAIN, closed)
-    return Decision(MAIN, "main fallback" if refused else "no peers configured", scores, refused)
+    fallback = Decision(MAIN, "main fallback" if refused else "no peers configured", scores, refused)
+    if MAIN in closed:
+        raise MainClosed(fallback)
+    return fallback
 
 
 # ------------------------------------------------------------------------------------------------ charges
@@ -1837,10 +1848,19 @@ class PlacementRun:
 
     def _wait_until_open(self) -> None:
         """A supervisor admitted just before closure already owns its run. Wait outside all locks."""
+        began = None
         while self.hands.server in closed_servers():
+            if began is None:
+                began = self.clock.now()
             if _over(self.read()):
                 return  # the normal locked check below handles cancellation and settlement
             self.clock.sleep(self.settings.retry_interval_s)
+        if began is not None:
+            # The provider still gets its full timeout. Keep the publication window in step.
+            waited = self.clock.now() - began
+            with self._locked() as record:
+                if not _over(record) and record["hard_deadline"] is not None:
+                    record["hard_deadline"] += waited
 
     def prepare(self, spec: Mapping[str, str]) -> bool:
         """Ask the server for the run's checkout and refuse it before any start unless the boundary would accept it.

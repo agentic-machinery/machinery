@@ -603,10 +603,12 @@ def confirm_placement(
     if server is not None:
         placement.require_open(server, placement.closed_servers())
         raise placement.PlacementError("placement_server_ineligible", f"{decision.server}: {reason}")
-    placement.require_open(placement.MAIN, placement.closed_servers())
-    return placement.Decision(
+    fallback = placement.Decision(
         placement.MAIN, "main fallback", {name: score for name, score in decision.scores.items() if name != decision.server},
         {**decision.refused, decision.server: reason})
+    if placement.MAIN in placement.closed_servers():
+        raise placement.MainClosed(fallback, head)
+    return fallback
 
 
 def _runs_on(agent: str, model: str | None, account: str | None) -> tuple[str, str | None]:
