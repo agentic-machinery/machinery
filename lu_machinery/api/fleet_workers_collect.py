@@ -13,7 +13,6 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import closing
-from contextvars import Context
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import cache, lru_cache
@@ -1046,11 +1045,12 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
     batch = collector_task_batch(tasks_dir)
     pinned_at = batch.started_at if batch is not None else None
     scan = delegate_router._active_snapshot_tasks(ctx)
-    if pinned_at is not None and (
+    if batch is not None and pinned_at is not None and (
         _changed_at(tasks_dir / queue.DIRECTORY) >= pinned_at - _CLOCK_SLACK_S
         or answered - {str(record.get("task_id")) for _path, record in scan["active_records"] or ()}
     ):
-        scan = Context().run(delegate_router._active_snapshot_tasks, ctx)
+        with batch.recheck_hot():
+            scan = delegate_router._active_snapshot_tasks(ctx)
     active: list[tuple[Path, dict[str, Any]]] | None = scan["active_records"]
     items, complete, queue_readable = _store_work(active or (), queued)
     reports, unseen = _peer_reports(ctx)
