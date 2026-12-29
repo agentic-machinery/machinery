@@ -413,9 +413,60 @@ class Checks:
     digest: str
 
 
-def claude_args(args: list[str], database: Path, stream: str, checks: Checks) -> list[str]:
+# What T3 says about rights, in both spellings. Without a prompt tool no question reaches T3's page.
+_T3_RIGHTS = (
+    "--permission-mode",
+    "--allow-dangerously-skip-permissions",
+    "--dangerously-skip-permissions",
+    "--tools",
+    "--allowedTools",
+    "--allowed-tools",
+    "--disallowedTools",
+    "--disallowed-tools",
+    "--strict-mcp-config",
+    "--permission-prompt-tool",
+)
+_OUR_RIGHTS = ("--permission-mode", "--allowedTools", "--disallowedTools", "--mcp-config")
+
+
+def coordinator_rights(sign_in: str, product: str) -> list[str]:
+    """The options that the dispatcher gives to an orchestrator turn, taken from its own command."""
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+    from lu_machinery.dispatcher.providers import claude
+    from lu_machinery.dispatcher.types import TaskSpec
+
+    # A dry run writes nothing. Its model, prompt and files are not used.
+    options = {"orchestrator_stream": "t3", "dry_run": "True"}
+    nothing = Path(os.devnull)
+    spec = TaskSpec("t3", "claude", "t3", None, "workspace-write", nothing, nothing, nothing, sign_in, options=options)
+    os.environ[PRODUCT_ROOT_ENV] = product
+    try:
+        argv = claude.build(spec, {}).argv
+    except _FAILURES as exc:
+        reason = "a coordinator's rights cannot be read. Name the product with --env LU_PRODUCT_ROOT=<folder>"
+        raise UnitError(reason) from exc
+    taken = [f"{flag}={argv[argv.index(flag) + 1]}" for flag in _OUR_RIGHTS]
+    # A sign-in whose personal settings the dispatcher leaves out brings none here either.
+    return [*taken, "--strict-mcp-config", "--setting-sources=" + ("" if "--setting-sources" in argv else "user")]
+
+
+def _without_t3_rights(args: list[str]) -> list[str]:
+    kept, dropping = [], False
+    for arg in args:
+        if arg.startswith("--"):
+            name, equals, _ = arg.partition("=")
+            dropping = name in _T3_RIGHTS and not equals
+            if name in _T3_RIGHTS:
+                continue
+        elif dropping:
+            continue
+        kept.append(arg)
+    return kept
+
+
+def claude_args(args: list[str], database: Path, stream: str, checks: Checks, rights: list[str]) -> list[str]:
     """Merge into the SDK's flag settings so the checks and the gate travel with this provider only."""
-    args = args.copy()
+    args = _without_t3_rights(args)
     # Project and local settings are writable by Claude. Neither may disable the gate.
     sources = [i for i, arg in enumerate(args) if arg.partition("=")[0] == "--setting-sources"]
     if len(sources) > 1:
@@ -426,7 +477,7 @@ def claude_args(args: list[str], database: Path, stream: str, checks: Checks) ->
         if end > len(args) or (end == start + 2 and args[end - 1].startswith("--")):
             raise T3ReadError("missing Claude settings sources")
         del args[start:end]
-    args.extend(["--setting-sources", "user"])
+    args.extend(rights)
     if args.count("--settings") > 1 or any(arg.startswith("--settings=") for arg in args):
         raise T3ReadError("ambiguous Claude settings")
     if "--settings" not in args:
@@ -630,7 +681,8 @@ def _launch(
         unit.refuse_barred()  # the seat can be ended between the last question and the lock
         settle(seat, unit)
         checks = Checks(*t3_hooks.read(project, unit.folder / "hooks"))
-        command = [str(claude), *claude_args(args, seat.store.database.path, seat.stream, checks)]
+        rights = coordinator_rights(sign_in, own.get("LU_PRODUCT_ROOT", ""))
+        command = [str(claude), *claude_args(args, seat.store.database.path, seat.stream, checks, rights)]
         lease = seat.start(thread, native, resume=flag == "--resume", asked=asked)
         try:
             return unit.run(
