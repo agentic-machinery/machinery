@@ -25,9 +25,9 @@ def test_happy_path_real_files() -> None:
     """Validate real fleet_taxonomy.yaml and area_assignments.yaml."""
     res = validate_fleet_taxonomy()
     assert res["ok"] is True
-    assert res["areas_count"] == 13
-    assert res["epics_count"] == 24
-    assert res["assignments_count"] == 13
+    assert res["areas_count"] == 14
+    assert res["epics_count"] == 25
+    assert res["assignments_count"] == 14
 
 
 def test_negative_duplicate_alias_across_areas(tmp_path: Any) -> None:
