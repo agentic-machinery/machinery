@@ -9,6 +9,26 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.179"></a>
+## [0.1.179] - 2026-12-29
+
+### Added
+
+- Show dispatcher workers and relay T3 composer messages ([#4088](https://github.com/agentic-machinery/machinery/pull/4088))
+- Run a T3 Code coordinator as its own service with its repository's checks ([#4086](https://github.com/agentic-machinery/machinery/pull/4086))
+- Explain seven T3 Code alarms ([#4097](https://github.com/agentic-machinery/machinery/pull/4097))
+- End a T3 Code seat with proof and pause waking after a Stop ([#4090](https://github.com/agentic-machinery/machinery/pull/4090))
+
+### Changed
+
+- Update rollout plan to revision 7 ([#4089](https://github.com/agentic-machinery/machinery/pull/4089))
+
+### Fixed
+
+- Read stable branch and open PR inventories ([#4037](https://github.com/agentic-machinery/machinery/pull/4037))
+- Wait for and land pull requests with over 100 checks ([#4092](https://github.com/agentic-machinery/machinery/pull/4092))
+- Resume PR history reads and refresh saved rows on restart ([#4093](https://github.com/agentic-machinery/machinery/pull/4093))
+
 <a id="v0.1.178"></a>
 ## [0.1.178] - 2026-12-29
 
@@ -4469,7 +4489,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.178...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.179...HEAD
+[0.1.179]: https://github.com/agentic-machinery/machinery/compare/v0.1.178...v0.1.179
 [0.1.178]: https://github.com/agentic-machinery/machinery/compare/v0.1.177...v0.1.178
 [0.1.177]: https://github.com/agentic-machinery/machinery/compare/v0.1.176...v0.1.177
 [0.1.176]: https://github.com/agentic-machinery/machinery/compare/v0.1.175...v0.1.176
