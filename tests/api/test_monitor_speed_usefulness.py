@@ -755,6 +755,14 @@ assert.match(limitsHtml, /Pool Unknown \(Weekly\): <span class="brief-who">unkno
 assert.doesNotMatch(limitsHtml, /Pool Sixth/);
 assert.match(limitsHtml, /and 1 more · 1 unknown/);
 
+// Forecast gaps belong beside the account, even when every reading is fresh.
+const noExpiry = renderBriefLimits({
+  state: 'fresh', age_s: 5, bound_s: 900, items: [], unknown_count: 1,
+  unknown_items: [{account: 'Example', window: 'credit', balance: 20, unit: 'USD', reason: 'no_expiry'}],
+});
+assert.match(noExpiry, /Example.*20 USD.*no renewal or expiry date/);
+assert.doesNotMatch(noExpiry, /class="warn"/);
+
 // Machinery one-line summary: healthy vs trouble links.
 const healthyMach = renderBriefMachinery({
   ok: true,
@@ -2225,11 +2233,11 @@ assert.match(unread, /Unknown who is working: task store unreadable/);
 assert.doesNotMatch(unread, /0<\/strong> agents/);
 assert.match(renderBriefRunning(undefined), /Unknown who is working/);
 assert.match(renderBriefRunning(section({state: 'partial', reason: 'some_task_records_unreadable'})), /Not complete: some task records unreadable[\s\S]*At least <strong>4/);
-assert.match(renderBriefRunning(section({state: 'partial', reason: 'other_servers_own_tasks_unknown', unseen_servers: ['host-peer']})),
-  /Not complete: tasks that host-peer started itself are not known/);
+assert.match(renderBriefRunning(section({state: 'partial', reason: 'peer_task_report_missing', unseen_servers: ['host-peer']})),
+  /Missing task report from host-peer/);
 assert.match(renderBriefRunning(section({server_reports: [{server: 'host-<peer>', age_s: 100, complete: true}]})), /What host-&lt;peer&gt; started itself is as it reported 1m/);
 const both = renderBriefRunning(section({state: 'partial', reason: 'some_task_records_unreadable', unseen_servers: ['host-c'], server_reports: [{server: 'host-b', age_s: 100, complete: false}]}));
-assert.match(both, /Not complete: some task records unreadable[\s\S]*Not complete: tasks that host-c started itself are not known[\s\S]*At least[\s\S]*class="warn">What host-b started itself is only partly known, as it reported 1m/);
+assert.match(both, /Not complete: some task records unreadable[\s\S]*Missing task report from host-c[\s\S]*At least[\s\S]*class="warn">What host-b started itself is only partly known, as it reported 1m/);
 assert.match(renderBriefRunning(section({waiting: null})), /queue unknown/);
 assert.match(renderBriefRunning(section({age_s: 200})), /Unknown who is working now. Last seen:<\/span> <strong>4/);
 const servedAgain = () => ({ageHeader: '240', receivedAt: Date.now()});
