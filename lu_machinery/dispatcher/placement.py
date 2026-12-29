@@ -104,6 +104,7 @@ RECENT_START_WINDOW_S = 60.0  # not-a-parameter: 1-minute kernel loadavg lag win
 RECENT_START_LOAD_STEP = 0.30  # not-a-parameter: immediate per-start load credit before loadavg rises (#3584)
 SERVER_BALANCE_MARGIN = 0.25  # not-a-parameter: anti-flapping margin preferring peer near equal load (#3584)
 PLACED_AGENTS = frozenset({"agy", "claude", "codex", "cursor", "grok", "opencode"})
+PLACED_DEADLINES = ("hard_timeout", "silence_timeout", "initial_response_timeout")
 # Agents whose workspace-write run may be placed: the peer runs them as main runs a write worker, in a checkout of
 # the start head, and main lands their commits (``worker._land_placed_commits``).
 PLACED_WRITE_AGENTS = frozenset({"agy", "claude", "codex"})
@@ -1342,13 +1343,20 @@ def launch_blobs(spec, record: Mapping[str, Any], *,
     return pack_launch(spec, record, staged, budget)
 
 
+def _check_deadlines(record: Mapping[str, Any]) -> None:
+    for name in PLACED_DEADLINES:
+        if not _number(record.get(name)):
+            raise PlacementError(f"placement_invalid_{name}")
+
+
 def pack_launch(spec, record: Mapping[str, Any], staged: dict[str, bytes], budget: int) -> dict[str, bytes]:
     """Use the same wire representation to price the upload at admission and to launch it."""
     target = write_boundary._final_delivery(dict(record), spec.task_id, record["run_nonce"])
     request = {name: getattr(spec, name) for name in (
         "task_id", "mode", "agent", "model", "effort", "provider", "claude_account", "codex_account",
     )}
-    request.update({name: record[name] for name in ("run_nonce", "hard_timeout", "silence_timeout", "initial_response_timeout")})
+    _check_deadlines(record)
+    request.update({name: record[name] for name in ("run_nonce", *PLACED_DEADLINES)})
     options = {name: value for name, value in spec.options.items() if name in PLACED_OPTIONS}
     # Legacy peers enforce an exact option allowlist. Keep their wire format for ordinary work.
     if "rules" in options or "rules_sha256" in options:
@@ -1440,8 +1448,9 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
         raise PlacementError("placement_request_invalid", "invalid input document") from exc
     if not isinstance(request, dict):
         raise PlacementError("placement_request_invalid")
+    _check_deadlines(request)
     required = {"version", "task_id", "run_nonce", "mode", "agent", "model", "effort", "provider", "claude_account",
-                "codex_account", "recipient", "options", "hard_timeout", "silence_timeout", "initial_response_timeout"}
+                "codex_account", "recipient", "options", *PLACED_DEADLINES}
     extra = set(blobs) - {"spec", "prompt", "output-schema"}
     required.update(request.keys() & {"owned_paths", "staged_inputs", "orchestrator"})
     _owned_paths(request)
@@ -1473,8 +1482,7 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
                    for name in ("effort", "provider", "claude_account", "codex_account", "recipient"))
             or not isinstance(request["options"], dict) or not set(request["options"]) <= PLACED_OPTIONS
             or any(not isinstance(value, str) for value in request["options"].values())
-            or not request["options"].get("placement_github_networks")
-            or not all(_number(request[name]) for name in ("hard_timeout", "silence_timeout", "initial_response_timeout"))):
+            or not request["options"].get("placement_github_networks")):
         raise PlacementError("placement_request_invalid")
     if request["recipient"] is not None and (not _ID.fullmatch(request["recipient"]) or request["recipient"] == task_id):
         raise PlacementError("placement_request_invalid", "invalid recipient")

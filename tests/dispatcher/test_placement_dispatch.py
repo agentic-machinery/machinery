@@ -3192,7 +3192,7 @@ def test_codex_turn_is_never_placed_on_a_peer(world, monkeypatch):
 def test_agy_peer_preserves_account_and_delivers(
     world, local_origin, account_b, tmp_path, monkeypatch, mode, account, dispatch_slice_probe,
 ):
-    """Defect class: placement-dependent artifact loss, double sandboxing, wrong login or missing inputs."""
+    """Defect class: placement loses the ordered AGY deadline, account, inputs or artifacts."""
     from lu_machinery.agent_runtime import agy_accounts
     from lu_machinery.orchestration import dispatch_isolation
     from lu_machinery.orchestration.issue_stream_audit import load_registry
@@ -3236,6 +3236,10 @@ def test_agy_peer_preserves_account_and_delivers(
     provider = tools / "agy"
     provider.write_text(f"""#!/bin/sh
 set -eu
+case " $* " in
+    *" --print-timeout {"660s" if turn else "21660s"} "*) ;;
+    *) echo "wrong AGY deadline: $*" >&2; exit 1 ;;
+esac
 test "$(cat "$HOME/.gemini/antigravity-cli/antigravity-oauth-token")" = fixture-login-{account}
 request=$(cat)
 echo "$request" | grep -q 'Review this public checkout'
@@ -3331,9 +3335,10 @@ printf '%s\\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"Pla
     if mode == "read-only":
         world.bind_state()
     world.enable(("agy:workspace-write" if turn else f"agy:{mode}",))
-    extra = ["--hard-timeout", "600"] if turn else ["--owned-path", "example.py"]
+    extra = ["--hard-timeout", "600" if turn else "21600"]
+    if mode == "workspace-write":
+        extra.extend(("--owned-path", "example.py"))
     if mode == "read-only":
-        extra = []
         for name in ("first", "second"):
             (tmp_path / name).write_text(name)
             extra.extend(("--input", str(tmp_path / name)))

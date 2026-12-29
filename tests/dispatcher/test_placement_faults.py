@@ -43,6 +43,69 @@ def launch(tmp_path, monkeypatch):
     return spec, record
 
 
+@pytest.mark.parametrize("agent", sorted(pl.PLACED_AGENTS))
+def test_placed_build_receives_all_ordered_deadlines(launch, tmp_path, monkeypatch, agent):
+    """The peer used to give the watchdog the order but send providers their defaults."""
+    from lu_machinery.dispatcher import checks, worker
+
+    spec, record = launch
+    spec = replace(spec, mode="read-only", agent=agent)
+    record.update(hard_timeout=90.5, silence_timeout=0, initial_response_timeout=17)
+    blobs = pl.launch_blobs(spec, record)
+    out = tmp_path / "out"
+    out.mkdir()
+    monkeypatch.setattr(checks, "check_model_admission", lambda *_: None)
+    monkeypatch.setattr(worker.os, "umask", lambda _: 0o077)
+
+    def build(spec, **kwargs):
+        assert worker.deadlines(spec.options) == (90.5, 0, 17)
+        raise pl.PlacementError("reached_provider_build")
+
+    monkeypatch.setattr(worker, "_build_invocation", build)
+    with pytest.raises(pl.PlacementError, match="reached_provider_build"):
+        worker.run_placed_provider(task_id=TASK, run_nonce=NONCE, launch_number=1, worktree=tmp_path / "repo",
+                                   run_dir=out, peer_state=tmp_path, blobs=blobs)
+
+
+@pytest.mark.parametrize("field", ["hard_timeout", "silence_timeout", "initial_response_timeout"])
+@pytest.mark.parametrize("loss", ["record", "wire", "provider"])
+def test_placed_deadline_loss_refused_before_build(launch, tmp_path, monkeypatch, field, loss):
+    """Even a missing option whose default matches the order must prevent provider startup."""
+    from lu_machinery.dispatcher import checks, worker
+
+    spec, record = launch
+    spec = replace(spec, mode="read-only")
+    record.update(hard_timeout=7200, silence_timeout=3600, initial_response_timeout=600)
+    if loss == "record":
+        del record[field]
+        with pytest.raises(pl.PlacementError, match=f"placement_invalid_{field}"):
+            pl.launch_blobs(spec, record)
+        return
+    blobs = pl.launch_blobs(spec, record)
+    if loss == "wire":
+        request = json.loads(blobs["spec"])
+        del request[field]
+        blobs["spec"] = json.dumps(request).encode()
+    else:
+        original = worker._spec
+
+        def drop_limit(*args):
+            rebuilt = original(*args)
+            rebuilt.options.pop(field, None)
+            return rebuilt
+
+        monkeypatch.setattr(worker, "_spec", drop_limit)
+    monkeypatch.setattr(checks, "check_model_admission", lambda *_: None)
+    monkeypatch.setattr(worker.os, "umask", lambda _: 0o077)
+    monkeypatch.setattr(worker, "_build_invocation", lambda *a, **kw: pytest.fail("unbounded launch"))
+    out = tmp_path / "out"
+    out.mkdir()
+    reason = f"placement_invalid_{field}" if loss == "wire" else f"placement_provider_{field}_mismatch"
+    with pytest.raises(pl.PlacementError, match=reason):
+        worker.run_placed_provider(task_id=TASK, run_nonce=NONCE, launch_number=1, worktree=tmp_path / "repo",
+                                   run_dir=out, peer_state=tmp_path, blobs=blobs)
+
+
 def test_empty_launch_keeps_original_wire_fields_and_budget_charges_all_blobs(launch):
     spec, record = launch
     spec.options.update(research_task_family="code", research_track="ordinary", language_lane="False")

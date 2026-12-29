@@ -82,6 +82,23 @@ to verify that the peer is eligible.
 A successful plan shows the peer in `placement.server`. The dry run creates no task or
 worker reservation.
 
+**Provider time limits.** The version 1 launch request carries `hard_timeout`,
+`silence_timeout` and `initial_response_timeout` in seconds at the top level. The peer
+copies all three into the provider options and uses the same values for its watchdog.
+Zero disables that limit. The peer refuses a missing or invalid value with
+`placement_invalid_<field>` and a lost or changed provider option with
+`placement_provider_<field>_mismatch` before starting the provider.
+
+| Provider | Before the repair | After the repair |
+| --- | --- | --- |
+| AGY | Watchdog enforced all three. AGY used a 7,260 s print deadline for every order. | Watchdog enforces all three. AGY uses the hard limit rounded up plus 60 s, or `0s` when disabled. |
+| Claude, Codex, Cursor, Grok, OpenCode | Watchdog enforced all three. Provider options omitted all three. | Watchdog enforces all three. Each provider receives all three options and needs no additional CLI flag. |
+
+For a six-hour order, check for `--print-timeout 21660s` in the AGY arguments.
+If AGY reaches its own print deadline, the task records `status=timeout` and
+`kill_reason=print_timeout`. A message about terminating background tasks alone
+does not establish that the deadline expired.
+
 A lead's turn runs on the main server because it needs main's records, disk and sign-ins and uses little CPU.
 The workers it starts run on both servers.
 The dispatcher can place a Gemini lead's turn using sign-in `b` on the second server as an exception.
