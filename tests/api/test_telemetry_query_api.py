@@ -1641,11 +1641,14 @@ def test_telemetry_servers_endpoint_and_ui_isolate_fixtures_redact_instances_and
         # Primary root mount plus a smaller overlay alias with a higher avail value:
         # size and avail must stay paired per (device, fstype), never mixed across mounts.
         {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "/dev/sda1", "fstype": "ext4"}, "value": [eval_ts, str(300 * 1024**3)]},
+        {"metric": {"__name__": "node_filesystem_free_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "/dev/sda1", "fstype": "ext4"}, "value": [eval_ts, str(75 * 1024**3)]},
         {"metric": {"__name__": "node_filesystem_avail_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "/dev/sda1", "fstype": "ext4"}, "value": [eval_ts, str(75 * 1024**3)]},
         {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "overlay-secret", "fstype": "overlay"}, "value": [eval_ts, str(200 * 1024**3)]},
+        {"metric": {"__name__": "node_filesystem_free_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "overlay-secret", "fstype": "overlay"}, "value": [eval_ts, str(180 * 1024**3)]},
         {"metric": {"__name__": "node_filesystem_avail_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "overlay-secret", "fstype": "overlay"}, "value": [eval_ts, str(180 * 1024**3)]},
         # Second server missing avail -> disk_root stays None (unknown), never 0.
         {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node_remote", "instance": "10.99.88.77:9100", "mountpoint": "/", "device": "/dev/vda1", "fstype": "ext4"}, "value": [eval_ts, str(300 * 1024**3)]},
+        {"metric": {"__name__": "node_filesystem_free_bytes", "job": "node_remote", "instance": "10.99.88.77:9100", "mountpoint": "/", "device": "/dev/vda1", "fstype": "ext4"}, "value": [eval_ts, str(75 * 1024**3)]},
     ]
     sample_cpus = [
         {"metric": {"job": "node", "instance": "secret-main.internal:9100"}, "value": [eval_ts, "16"]},
@@ -1853,6 +1856,87 @@ process.stdout.write(ui.renderServers(serversDoc, null, scopedTasksDoc, scopedCa
     )
     assert task_cell is not None
     assert task_cell.text() == "unknown"
+
+
+def test_telemetry_servers_root_disk_matches_df_with_reserved_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: /api/telemetry/v1/servers counts filesystem reserved blocks as used (size - avail instead of
+    size - free), computes used_pct against total instead of df's used / (used + available), silently falls back
+    when node_filesystem_free_bytes is missing, or adds a separate Prometheus query for free blocks."""
+    gib = 1024**3
+    eval_ts = 1796985600.0
+    queries: list[str] = []
+
+    sample_metrics = [
+        {"metric": {"__name__": "up", "job": "node", "instance": "main:9100"}, "value": [eval_ts, "1"]},
+        {"metric": {"__name__": "node_memory_MemTotal_bytes", "job": "node", "instance": "main:9100"}, "value": [eval_ts, str(32 * gib)]},
+        {"metric": {"__name__": "node_memory_MemAvailable_bytes", "job": "node", "instance": "main:9100"}, "value": [eval_ts, str(24 * gib)]},
+        {"metric": {"__name__": "up", "job": "node_remote", "instance": "peer1:9100"}, "value": [eval_ts, "1"]},
+        {"metric": {"__name__": "up", "job": "node_remote", "instance": "peer2:9100"}, "value": [eval_ts, "1"]},
+        {"metric": {"__name__": "up", "job": "node_remote", "instance": "peer3:9100"}, "value": [eval_ts, "1"]},
+    ]
+    # Main: 300 GiB size, 90 GiB free, 75 GiB avail -> 15 GiB reserved; df used = 210 GiB, pct = 210 / 285 = 73.7%.
+    # peer1: root wrote into reserved space (avail=0, free=2 GiB) -> df used = 98 GiB, avail = 0, pct = 100.0%.
+    # peer2: missing node_filesystem_free_bytes -> disk_root must stay None (no fallback to avail).
+    # peer3: contradictory avail > free -> disk_root must stay None.
+    sample_fs = [
+        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node", "instance": "main:9100", "mountpoint": "/", "device": "/dev/sda1", "fstype": "ext4"}, "value": [eval_ts, str(300 * gib)]},
+        {"metric": {"__name__": "node_filesystem_free_bytes", "job": "node", "instance": "main:9100", "mountpoint": "/", "device": "/dev/sda1", "fstype": "ext4"}, "value": [eval_ts, str(90 * gib)]},
+        {"metric": {"__name__": "node_filesystem_avail_bytes", "job": "node", "instance": "main:9100", "mountpoint": "/", "device": "/dev/sda1", "fstype": "ext4"}, "value": [eval_ts, str(75 * gib)]},
+        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node_remote", "instance": "peer1:9100", "mountpoint": "/", "device": "/dev/vda1", "fstype": "ext4"}, "value": [eval_ts, str(100 * gib)]},
+        {"metric": {"__name__": "node_filesystem_free_bytes", "job": "node_remote", "instance": "peer1:9100", "mountpoint": "/", "device": "/dev/vda1", "fstype": "ext4"}, "value": [eval_ts, str(2 * gib)]},
+        {"metric": {"__name__": "node_filesystem_avail_bytes", "job": "node_remote", "instance": "peer1:9100", "mountpoint": "/", "device": "/dev/vda1", "fstype": "ext4"}, "value": [eval_ts, "0"]},
+        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node_remote", "instance": "peer2:9100", "mountpoint": "/", "device": "/dev/vda1", "fstype": "ext4"}, "value": [eval_ts, str(300 * gib)]},
+        {"metric": {"__name__": "node_filesystem_avail_bytes", "job": "node_remote", "instance": "peer2:9100", "mountpoint": "/", "device": "/dev/vda1", "fstype": "ext4"}, "value": [eval_ts, str(75 * gib)]},
+        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node_remote", "instance": "peer3:9100", "mountpoint": "/", "device": "/dev/vda1", "fstype": "ext4"}, "value": [eval_ts, str(300 * gib)]},
+        {"metric": {"__name__": "node_filesystem_free_bytes", "job": "node_remote", "instance": "peer3:9100", "mountpoint": "/", "device": "/dev/vda1", "fstype": "ext4"}, "value": [eval_ts, str(70 * gib)]},
+        {"metric": {"__name__": "node_filesystem_avail_bytes", "job": "node_remote", "instance": "peer3:9100", "mountpoint": "/", "device": "/dev/vda1", "fstype": "ext4"}, "value": [eval_ts, str(75 * gib)]},
+    ]
+
+    def fake_prom(query: str) -> list[dict[str, object]]:
+        queries.append(query)
+        if query.startswith("timestamp(") or "node_cpu_seconds_total" in query:
+            return []
+        if "node_filesystem_" in query:
+            # Respect the PromQL metric selector so a query omitting free_bytes returns no free_bytes samples.
+            return [row for row in sample_fs if row["metric"]["__name__"] in query]
+        return sample_metrics
+
+    monkeypatch.setattr(telemetry_router, "_prometheus_vector", fake_prom)
+    monkeypatch.setattr(telemetry_router, "_server_host_ids", lambda: ("host-main", ()))
+    app = create_app(fixture_context(tmp_path), lifespan=_no_lifespan, product=ProductContribution())
+    with _client(app) as client:
+        resp = client.get("/api/telemetry/v1/servers")
+        assert resp.status_code == 200
+        servers = resp.json()["result"]["servers"]
+
+    main_s, peer1_s, peer2_s, peer3_s = servers
+    assert main_s["disk_root"] == {
+        "total_bytes": 300 * gib,
+        "available_bytes": 75 * gib,
+        "used_bytes": 210 * gib,
+        "used_pct": 73.7,
+    }
+    fs_queries = [q for q in queries if "node_filesystem_" in q]
+    assert len(fs_queries) == 1
+    assert "node_filesystem_free_bytes" in fs_queries[0]
+    assert main_s["memory"] == {
+        "total_bytes": 32 * gib,
+        "available_bytes": 24 * gib,
+        "used_bytes": 8 * gib,
+        "used_pct": 25.0,
+    }
+    assert peer1_s["disk_root"] == {
+        "total_bytes": 100 * gib,
+        "available_bytes": 0,
+        "used_bytes": 98 * gib,
+        "used_pct": 100.0,
+    }
+    assert peer2_s["disk_root"] is None
+    assert peer3_s["disk_root"] is None
+    # Degenerate 100%-reserved empty filesystem (used == 0 and available == 0) stays unknown, not ZeroDivisionError.
+    assert telemetry_router._capacity_pair(100.0, 0.0, 100.0) is None
 
 
 def test_telemetry_dataset_freshness_isolation_and_filter_error_recovery(
