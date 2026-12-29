@@ -976,6 +976,33 @@ def _gzip_text(value: bytes) -> str:
         return value.decode("latin-1")
 
 
+def _check_zip_payload(source: IO[bytes], info: zipfile.ZipInfo) -> None:
+    """Verify the exact compressed extent after extraction has enforced the byte budget."""
+    refusal = "OPSEC: inconsistent or unsupported ZIP member; write refused."
+    if info.compress_type == zipfile.ZIP_STORED:
+        if info.compress_size != info.file_size:
+            raise PublishBlocked(refusal)
+        return
+    if info.compress_type != zipfile.ZIP_DEFLATED:
+        raise PublishBlocked(refusal)
+    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+    remaining = info.compress_size
+    expected = info.file_size
+    while remaining:
+        chunk = source.read(min(remaining, _ARCHIVE_READ_CHUNK))
+        if not chunk or decoder.eof:
+            raise PublishBlocked(refusal)
+        remaining -= len(chunk)
+        while chunk:
+            decoded = decoder.decompress(chunk, min(expected + 1, _ARCHIVE_READ_CHUNK))
+            expected -= len(decoded)
+            if expected < 0 or decoder.unused_data:
+                raise PublishBlocked(refusal)
+            chunk = decoder.unconsumed_tail
+    if expected or not decoder.eof:
+        raise PublishBlocked(refusal)
+
+
 def _check_zip_layout(path: Path, archive: zipfile.ZipFile) -> None:
     """Require contiguous local records, central records and a single end record.
 
@@ -1005,6 +1032,7 @@ def _check_zip_layout(path: Path, archive: zipfile.ZipFile) -> None:
             ):
                 raise PublishBlocked(refusal)
             offset = source.tell() + info.compress_size
+            _check_zip_payload(source, info)
             if info.flag_bits & 8:  # Size and CRC follow streamed member data.
                 source.seek(offset)
                 descriptor = struct.pack("<III", info.CRC, info.compress_size, info.file_size)
@@ -1143,6 +1171,56 @@ class _BoundedGzipReader(io.RawIOBase):
 
 
 _TAR_EOF_HEADER_ERROR: type[BaseException] = getattr(tarfile, "EOFHeaderError", tarfile.HeaderError)
+
+
+class _TarRecordReader(_BoundedMemberReader):
+    """Check physical records before tarfile merges extension headers or skips padding."""
+
+    def __init__(self, stream: IO[bytes], budget: _ArchiveBudget, scan: Callable[[str], None]) -> None:
+        super().__init__(stream, budget, charge=False)
+        self._scan = scan
+        self._pending = bytearray()
+        self._remaining = 0
+        self._metadata: bytearray | None = None
+
+    def readinto(self, buffer) -> int:
+        count = super().readinto(buffer)
+        self._pending.extend(buffer[:count])
+        end = len(self._pending) // tarfile.BLOCKSIZE * tarfile.BLOCKSIZE
+        for start in range(0, end, tarfile.BLOCKSIZE):
+            self._check_block(bytes(self._pending[start:start + tarfile.BLOCKSIZE]))
+        del self._pending[:end]
+        if not count and (self._remaining or any(self._pending)):
+            raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.")
+        return count
+
+    def _check_block(self, block: bytes) -> None:
+        if self._remaining:
+            used = min(self._remaining, len(block))
+            self._remaining -= used
+            if any(block[used:]):
+                raise PublishBlocked("OPSEC: nonzero tar padding; write refused.")
+            if self._metadata is not None:
+                self._metadata.extend(block[:used])
+                if not self._remaining:
+                    self._scan(self._metadata.rstrip(b"\0").decode("utf-8"))
+                    self._metadata = None
+            return
+        if not any(block):
+            return
+        try:
+            header = tarfile.TarInfo.frombuf(block, "utf-8", "strict")
+        except (tarfile.HeaderError, ValueError):
+            raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.") from None
+        if header.linkname or header.size < 0 or (header.isdir() and header.size):
+            raise PublishBlocked("OPSEC: unsupported tar record; write refused.")
+        self._remaining = header.size
+        if header.type in (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE, tarfile.GNUTYPE_LONGNAME):
+            if not 0 < header.size <= _ARCHIVE_READ_CHUNK:
+                raise PublishBlocked("OPSEC: unsupported tar metadata size; write refused.")
+            self._metadata = bytearray()
+        elif header.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+            raise PublishBlocked("OPSEC: unsupported tar record; write refused.")
 
 
 class _StrictTarInfo(tarfile.TarInfo):
@@ -1301,7 +1379,6 @@ class _ReleaseAssetInspector:
                     while chunk := rest.read(_ARCHIVE_READ_CHUNK):
                         staged.write(chunk)
             with zipfile.ZipFile(zip_path, "r") as archive:
-                _check_zip_layout(zip_path, archive)
                 if archive.comment:
                     try:
                         comment_text = archive.comment.decode("utf-8")
@@ -1347,6 +1424,7 @@ class _ReleaseAssetInspector:
                             field_base=f"asset[{asset_index}].member[{member_num}].content",
                             depth=depth + 1,
                         )
+                _check_zip_layout(zip_path, archive)
         except PublishBlocked:
             raise
         except (OSError, EOFError, ValueError, RuntimeError, NotImplementedError, struct.error, zlib.error, zipfile.BadZipFile):
@@ -1365,7 +1443,9 @@ class _ReleaseAssetInspector:
     ) -> None:
         # bufsize=BLOCKSIZE ensures tarfile reads one 512-byte header/data block at a time so
         # no trailing non-zero bytes hide inside tarfile's internal record buffer.
-        counted = _BoundedMemberReader(stream, self.budget, charge=False)
+        counted = _TarRecordReader(
+            stream, self.budget, lambda text: self.session.scan_text(text, field_name=f"asset[{asset_index}].meta")
+        )
         try:
             with tarfile.open(
                 fileobj=counted, mode="r|", tarinfo=_StrictTarInfo, bufsize=tarfile.BLOCKSIZE

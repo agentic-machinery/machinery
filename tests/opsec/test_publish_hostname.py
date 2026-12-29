@@ -2489,3 +2489,45 @@ def test_release_nested_tar_reports_exceeded_byte_limit_instead_of_damage(tmp_pa
     limits = gate.ArchiveLimits(max_unpacked_bytes=500000, max_members=20, max_depth=4)
     with pytest.raises(gate.PublishBlocked, match="500000"):
         gate.check_release_publish("unit/public", [], [(0, path.name, path)], stage_dir=tmp_path, environment={}, limits=limits)
+
+
+@pytest.mark.parametrize("method", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED])
+def test_zip_layout_rejects_inconsistent_member_sizes(tmp_path, method):
+    """Directory sizes must agree with the stored or inflated member, even before extraction."""
+    path = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(path, "w", compression=method) as archive:
+        archive.writestr("note.txt", b"fixture")
+    with zipfile.ZipFile(path) as archive:
+        archive.infolist()[0].file_size += 1
+        with pytest.raises(gate.PublishBlocked):
+            gate._check_zip_layout(path, archive)
+
+
+@pytest.mark.usefixtures("catalog", "synthetic_opsec")
+@pytest.mark.parametrize("part", ["linkname", "member-padding", "pax-padding", "gnu-padding", "prior-pax"])
+def test_tar_rejects_ignored_fields_and_nonzero_padding(part, tmp_path):
+    """The release gate must inspect tar records before the reader discards padding or replaces attributes."""
+    import tarfile
+
+    from tests.opsec_fixtures import TOKEN
+
+    path = tmp_path / "sample.tar"
+    info = tarfile.TarInfo("note.txt")
+    info.size = 2
+    if part == "linkname":
+        info.linkname = "unused"
+    if part == "pax-padding":
+        info.pax_headers = {"comment": "fixture"}
+    if part == "gnu-padding":
+        info.name = "a" * 120
+    with tarfile.open(path, "w", format=tarfile.GNU_FORMAT if part == "gnu-padding" else tarfile.PAX_FORMAT) as archive:
+        archive.addfile(info, io.BytesIO(b"ok"))
+    if part.endswith("-padding"):
+        with path.open("r+b") as output:
+            output.seek(2 * tarfile.BLOCKSIZE - 1)
+            output.write(b"x")
+    if part == "prior-pax":
+        records = [tarfile.TarInfo.create_pax_global_header({"comment": value}) for value in (TOKEN, "fixture")]
+        path.write_bytes(b"".join(records) + path.read_bytes())
+    with pytest.raises(gate.PublishBlocked):
+        gate.check_release_publish("unit/public", [], [(0, path.name, path)], stage_dir=tmp_path, environment={})
