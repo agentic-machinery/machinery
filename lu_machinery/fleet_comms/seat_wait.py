@@ -316,7 +316,7 @@ def load_seat_wait_config() -> SeatWaitConfig:
     return SeatWaitConfig(
         file_routine_mail=bool(section["file_routine_mail"]),
         min_ack_delay_seconds=float(section["min_ack_delay_seconds"]),
-        poll_interval_seconds=float(section.get("poll_interval_seconds", 1.0)),
+        poll_interval_seconds=float(section.get("poll_interval_seconds", 4.0)),
         max_body_bytes=int(section.get("max_body_bytes", 16384)),
         lease_seconds=int(section.get("lease_seconds", 300)),
         journal_project=default_project,
@@ -3484,7 +3484,8 @@ def run_seat_wait(
                         )
                     )
                 return timeout_payload, True
-            sleep_s = min(cfg.poll_interval_seconds, remaining)
+            # Leave time for the next local probe even with a long runtime override.
+            sleep_s = min(cfg.poll_interval_seconds, 8.0, remaining)
             if pr_watcher is not None and include_status_lines:
                 next_pr = pr_watcher.next_due_in(now_mono)
                 if next_pr is not None and next_pr > 0:

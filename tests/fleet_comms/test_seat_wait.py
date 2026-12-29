@@ -3125,6 +3125,62 @@ def test_ac02_adopted_workers_chain_of_two_takeovers_and_foreign_isolation(
     assert [w["task_id"] for w in payload_f["watched_workers"]] == ["w-foreign"]
 
 
+@pytest.mark.parametrize(("event", "override"), [("mail", None), ("workers", None), ("pr", None), ("mail", 60)])
+def test_lead_wakes_within_ten_seconds_of_new_information(
+    isolated_env: tuple[Path, Path, Path], event: str, override: int | None,
+) -> None:
+    """A lead must wake within ten seconds of local news or a changed GitHub response."""
+    from lu_machinery.orchestration import pr_wait
+
+    plane, tasks, config_dir = isolated_env
+    if override is not None:
+        (config_dir / "fleet_communications.yaml").write_text(
+            f"seat_wait:\n  poll_interval_seconds: {override}\n", encoding="utf-8",
+        )
+    lead = "turn-lead-latency"
+    repo = "owner/repo"
+    _write_worker_task(tasks, lead, run_nonce="a" * 32, orchestrator_stream_id="epic:1")
+    worker = _write_worker_task(
+        tasks, "worker", run_nonce="b" * 32, parent_task_id=lead, repo=repo, delivery_pr=f"{repo}#1",
+    )
+    clock = FakeClock()
+    arrived: float | None = None
+
+    def publish_after_poll(seconds: float) -> None:
+        nonlocal arrived
+        if arrived is None and event != "pr":
+            arrived = clock.monotonic()
+            if event == "mail":
+                _publish(plane, sender="worker", recipient=lead, body="question: review?")
+            else:
+                record = json.loads(worker.read_text())
+                worker.write_text(json.dumps({**record, "status": "done"}))
+        clock.sleep(seconds)
+
+    def read_pr(repo: str, **_kw: Any) -> pr_wait.RepoPRBatch:
+        nonlocal arrived
+        # The first response is pending. Time the wake from the next response.
+        red = event == "pr" and bool(clock.sleeps)
+        if red:
+            arrived = clock.monotonic()
+        pr = pr_wait.ObservedPR(
+            repo=repo, number=1, state="OPEN", head_sha="c" * 40,
+            checks_state="red" if red else "pending", failed_checks=("CI",) if red else (),
+            verdict_state="needs-CF", in_merge_queue=False,
+        )
+        return pr_wait.RepoPRBatch(repo=repo, ok=True, by_number={1: pr})
+
+    payload, ok = run_seat_wait(
+        recipient=lead, timeout=60, watch_parent_task_id=lead, deliver_mail=True,
+        root=plane, tasks_dir=tasks, worker_id=lead, clock=clock.monotonic,
+        sleep_fn=publish_after_poll, utc_now=clock.utc_now, repo_pr_reader=read_pr,
+    )
+    assert ok and payload["event"] == event
+    assert arrived is not None and clock.monotonic() - arrived <= 10
+    if event == "pr":
+        assert payload["pr_event"] == "ci_red"
+
+
 def test_ac03_two_workers_two_prs_red_check_and_all_pr_events(
     isolated_env: tuple[Path, Path, Path],
 ) -> None:
