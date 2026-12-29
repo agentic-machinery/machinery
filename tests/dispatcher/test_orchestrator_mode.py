@@ -4166,7 +4166,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
 
 _COORD_HARNESSES = [
     ("codex", "gpt-6.2-sol", 200_000, 260_000),
-    ("claude", "claude-opus-5-5", 400_000, 460_000),
+    ("claude", "claude-opus-5-5", 600_000, 660_000),
     ("agy", "gemini-4-neon-high", 400_000, 460_000),
 ]
 _HANDOFF_THREAD = "019b2f00-1111-7222-8333-444455556666"
@@ -4337,7 +4337,7 @@ def test_watchdog_proactively_enforces_profile_handoff_and_backstop_without_touc
     plane_root = tmp_path / "plane-wd"
     plane_root.mkdir()
     parent_id, parent_nonce = "turn-watchdog-2952", "f" * 32
-    stdout = _write_harness_session(task_store, home_dir, parent_id, "claude", "claude-opus-5-5", 405_000)
+    stdout = _write_harness_session(task_store, home_dir, parent_id, "claude", "claude-opus-5-5", 605_000)
     _write(_orchestrator_record(
         parent_id, run_nonce=parent_nonce, agent="claude", model="claude-opus-5-5",
         log_paths={"stdout": str(stdout)},
@@ -4361,7 +4361,7 @@ def test_watchdog_proactively_enforces_profile_handoff_and_backstop_without_touc
 
     def on_context_check() -> None:
         ticks["count"] += 1
-        # Tick 1 crosses 400K (publishes + notifies); tick 2 advances past 600s grace without a receipt.
+        # Tick 1 crosses 600K (publishes + notifies); tick 2 advances past 600s grace without a receipt.
         now = base_now if ticks["count"] == 1 else base_now + 601.0
         decision = coordinator_handoff.enforce_running_turn(
             parent_id, parent_nonce, now=now, plane_root=plane_root,
@@ -4472,7 +4472,7 @@ def test_coordinator_watch_proactively_publishes_and_notifies_profile_crossing_o
 def test_cli_child_dispatch_still_refused_at_profile_boundary_when_existing_child_is_spawning(
     task_store, tmp_path, monkeypatch, capsys
 ):
-    """Defect class (F2): a spawning child lets a 405K coordinator bypass the CLI child-dispatch gate (#2952)."""
+    """Defect class (F2): a spawning child lets a 605K coordinator bypass the CLI child-dispatch gate (#2952)."""
     from lu_machinery.dispatcher import agy_sandbox, checks, cli, headroom, providers
     from lu_machinery.orchestration import coordinator_handoff
 
@@ -4480,7 +4480,7 @@ def test_cli_child_dispatch_still_refused_at_profile_boundary_when_existing_chil
     home_dir.mkdir()
     monkeypatch.setenv("HOME", str(home_dir))
     parent_id, parent_nonce = "turn-spawning-gate", "e" * 32
-    stdout = _write_harness_session(task_store, home_dir, parent_id, "claude", "claude-opus-5-5", 405_000)
+    stdout = _write_harness_session(task_store, home_dir, parent_id, "claude", "claude-opus-5-5", 605_000)
     _write(_orchestrator_record(
         parent_id, run_nonce=parent_nonce, agent="claude", model="claude-opus-5-5",
         session_handoff_agent="claude-infra",
