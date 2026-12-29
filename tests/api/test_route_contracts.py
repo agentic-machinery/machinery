@@ -1530,3 +1530,24 @@ def test_index_never_publishes_a_docstring_line_the_opsec_scanner_flags(tmp_path
     product_routes = next(group["routes"] for group in index["groups"] if group["name"] == PRODUCT_GROUP)
     assert product_routes == [{"method": "GET", "path": "/api/builds/build-stats", "summary": "Build Stats"}]
     assert opsec_scan.scan_body(index, operation="GET /api") == []
+
+
+def test_owner_page_reads_stay_warm_without_waking_analytics():
+    """The first visit after a quiet night must not depend on a previous visitor to these four pages."""
+    from lu_machinery.api import snapshot_collector, snapshot_store
+
+    dashboards = Path(snapshot_store.__file__).parent / "dashboards"
+    # Coordinator detail appends an id at runtime. All other stored URLs are literals.
+    targets = {"/api/session-streams/v1/coordinators/cto"}
+    for file in ("index.html", "fleet.html", "projects.html", "subscriptions.html", "machinery.js"):
+        source = (dashboards / file).read_text(encoding="utf-8")
+        source = re.sub(r"const DEFAULT_OPTIONAL = .*", "", source)  # Optional URL policy is not a request.
+        targets.update(re.findall(r"""["'`](/api/[^"'`$ ]+)["'`]""", source))
+    reads = set()
+    for url in targets:
+        path, _, query = url.partition("?")
+        request = Request({"type": "http", "path": path, "query_string": query.encode(), "headers": []})
+        if matched := snapshot_store.resolve_request_snapshot(request):
+            reads.add(matched[0].key)
+    assert reads == snapshot_collector.OWNER_PAGE_READS
+    assert not any(snapshot_collector._event_window(key) or snapshot_collector._model_window(key) for key in reads)

@@ -1892,7 +1892,7 @@ function paintModelAge(records, label, reading) {
   const snapshotAge = Machinery.panelAgeSeconds(reading);
   const bound = typeof Machinery.panelBoundSeconds === "function" ? Machinery.panelBoundSeconds(reading) : null;
   const age = Machinery.plainAge(snapshotAge);
-  const stale = snapshotAge !== null && bound !== null && snapshotAge > bound;
+  const stale = reading.stale || (snapshotAge !== null && bound !== null && snapshotAge > bound);
   const boundText = bound !== null ? ` (stale; older than ${Math.round(bound / 60)} min)` : "";
   const collected = age === null ? "Snapshot age unknown." : `The snapshot is ${age}${stale ? boundText : ""}.`;
   const el = $("age");
@@ -2100,6 +2100,7 @@ async function load() {
       if (generation !== loadGeneration) return;
       retireDisplayedAge();
       setUnavailableState(`Unavailable (HTTP ${response.status}): model statistics could not be loaded.`, `HTTP ${response.status}`);
+      if (response.headers.get("X-Snapshot-Source") === "store-empty") pendingTimer = setTimeout(load, 3000);
       return;
     }
     try {
@@ -2111,6 +2112,8 @@ async function load() {
       return;
     }
     snapshotReading = {
+      fromStore: response.headers.get("X-Snapshot-Source") === "store",
+      stale: response.headers.get("X-Snapshot-State") === "stale",
       ageHeader: response.headers.get("X-Snapshot-Age-S"),
       boundHeader: response.headers.get("X-Snapshot-Stale-After-S"),
       receivedAt,
@@ -2143,6 +2146,7 @@ async function load() {
   const since = data.window.since.slice(0, 16).replace("T", " ");
   const label = `${name === "all" ? "all history" : name} from ${since} UTC`;
   const painted = snapshotReading;
+  if (painted.fromStore) pendingTimer = setTimeout(load, painted.stale ? 3000 : 60000);
   const epoch = displayedEpoch + 1;
   displayedEpoch = epoch;
   stopSnapshotClock();
@@ -2170,7 +2174,7 @@ async function load() {
   const refreshStatus = document.getElementById("last-refresh");
   if (refreshStatus) {
     const stamp = typeof Machinery.clockUtc === "function" ? Machinery.clockUtc() : "";
-    refreshStatus.textContent = stamp ? `Updated ${stamp}` : "Updated";
+    refreshStatus.textContent = painted.stale ? "Refreshing stale data…" : (stamp ? `Checked ${stamp}` : "Checked");
   }
   const retryBtn = document.getElementById("refresh-retry");
   if (retryBtn) retryBtn.hidden = true;

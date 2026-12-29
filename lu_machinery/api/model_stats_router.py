@@ -2800,7 +2800,7 @@ def _weeks(groups: _Weeks) -> list[dict[str, Any]]:
 
 
 def collect(batch_state_dir: Path, primary_root: Path, now: datetime | None = None, *,
-            landing: Landing | None = None, public_only: bool = False) -> dict[str, Any]:
+            landing: Landing | None = None, public_only: bool = False, summary_only: bool = False) -> dict[str, Any]:
     """One snapshot: every window and the ISO-week buckets, from the summary rows, the publication ledger, one landing
     scan and one read of the files changed between blocked and approved review heads.
 
@@ -2811,16 +2811,23 @@ def collect(batch_state_dir: Path, primary_root: Path, now: datetime | None = No
     """
     refresh_fleet_readings()
     with pinned_catalog_reading(fresh=True):
-        return _collect_pinned(batch_state_dir, primary_root, now=now, landing=landing, public_only=public_only)
+        return _collect_pinned(batch_state_dir, primary_root, now=now, landing=landing,
+                               public_only=public_only, summary_only=summary_only)
 
 
 def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | None = None, *,
-                    landing: Landing | None = None, public_only: bool = False) -> dict[str, Any]:
+                    landing: Landing | None = None, public_only: bool = False, summary_only: bool = False) -> dict[str, Any]:
     until = now or datetime.now(UTC)
     if public_only and collector_task_batch(batch_state_dir / "tasks") is not None:
         raw_rows, row_counts = read_rows(batch_state_dir, independent=True)
     else:
         raw_rows, row_counts = read_rows(batch_state_dir)
+    if summary_only and not public_only:
+        # Planning needs only the last week's worker allowance. No landing scan or review joins.
+        since = until - timedelta(days=7)
+        recent = [row for row in _rows(raw_rows, Landing(), alias_resolver(raw_rows))
+                  if since <= row.moment < until and not retired_subscription_model(row.model)]
+        return {"worker_allowance": _worker_allowance(_clusters(recent))}
     catalog = fleet_catalog()
     confirmed = telemetry_reader.confirmed_public_pairs() if public_only else None
     if confirmed is not None:
@@ -2884,15 +2891,15 @@ def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | N
     rows = [replace(row, author=None, review_author=None)
             if row.review_author and retired_subscription_model(row.review_author) else row
             for row in rows if not retired_subscription_model(row.model)]
-    merge_outcomes = _merge_outcomes(landing, rows, all_record_prs, until)
-    code_merge_outcomes = _merge_outcomes(
+    merge_outcomes = [] if summary_only else _merge_outcomes(landing, rows, all_record_prs, until)
+    code_merge_outcomes = [] if summary_only else _merge_outcomes(
         landing, rows, all_record_prs, until,
         code_only=True, published_ukrainian_prs=published_ukrainian_prs,
     )
-    pairs = head_pairs(rows)
+    pairs = set() if summary_only else head_pairs(rows)
     touched = scan_touched(primary_root, pairs, catalog)
     # Group on page labels so tables and charts have one row per bucket. The raw repository remains the PR join key.
-    page_rows = [replace(row, model=_page_model(row.model),
+    page_rows = [] if summary_only else [replace(row, model=_page_model(row.model),
                          task_class=_page_class(row.task_class)) for row in rows]
     windows, metric_windows, page_windows, sample_windows, token_windows = {}, {}, {}, {}, {}
     history = _review_history(rows)
@@ -2912,11 +2919,21 @@ def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | N
         window = {"name": name, "since": since.isoformat(), "until": until.isoformat(), "days": days,
                   "cohort": "finished_at, else started_at, in [since, until)"}
         merged_prs = sum(since <= at for at in merge_times) if complete_landing else None
+        # /metrics labels come from a finite set: a model outside the catalog's known values is "other".
+        # 24h stays off this label set.
+        if name in METRIC_WINDOWS:
+            metric_models = _models(_bounded(fine), include_samples=False)
+            _stamp_allowance(metric_models, selected, allowance, model_of=metric_model)
+            metric_windows[name] = {"models": metric_models, "authors": _authors(prs, metric_model)}
+        if summary_only and name not in TOKEN_METRIC_WINDOWS:
+            continue
         token_use, token_metrics, waste_metrics = _token_use(
             [row for row in token_rows if since <= row.moment], token_work, merged_prs,
             include_metrics=name in TOKEN_METRIC_WINDOWS)
         if name in TOKEN_METRIC_WINDOWS:
             token_windows[name] = {"rows": token_metrics, "waste": waste_metrics, "merged_prs": merged_prs}
+        if summary_only:
+            continue
         rework = _post_merge_rework(merge_outcomes, rework_since)
         code_rework = _post_merge_rework(code_merge_outcomes, rework_since)
         windows[name] = {"window": window, **summarize(
@@ -2944,18 +2961,15 @@ def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | N
         page_windows[name] = {"window": window, **page_window(page_summary),
                               "token_use": token_use,
                               "post_merge_rework_proxy": page_rework}
-        # /metrics labels come from a finite set: a model outside the catalog's known values is "other".
-        # 24h stays off this label set.
-        if name in METRIC_WINDOWS:
-            metric_models = _models(_bounded(fine), include_samples=False)
-            _stamp_allowance(metric_models, selected, allowance, model_of=metric_model)
-            metric_windows[name] = {"models": metric_models, "authors": _authors(prs, metric_model)}
         del allowance  # Release the previous window before building the next set of clusters.
     del history
     weeks = _week_groups(rows)
     bounded_weeks: _Weeks = defaultdict(_Group)
     for (week, model, effort, role), group in weeks.items():
         bounded_weeks[(week, metric_model(model), effort, role)].merge(group)
+    metrics = {"windows": metric_windows, "weeks": _weeks(bounded_weeks), "token_windows": token_windows}
+    if summary_only:
+        return {"metrics": metrics}
     return {
         "schema_version": SCHEMA_VERSION,
         "observed_at": datetime.now(UTC).isoformat(),
@@ -2966,7 +2980,7 @@ def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | N
         "page_windows": page_windows,
         "sample_windows": sample_windows,
         "weeks": _weeks(weeks),
-        "metrics": {"windows": metric_windows, "weeks": _weeks(bounded_weeks), "token_windows": token_windows},
+        "metrics": metrics,
         "worker_allowance": worker_allowance,
         "coverage": {"rows": dict(sorted(row_counts.items())), "landing": landing.to_dict(),
                      "publications": dict(sorted(publication_counts.items())),

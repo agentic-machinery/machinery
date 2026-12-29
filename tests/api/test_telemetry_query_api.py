@@ -2179,18 +2179,49 @@ globalThis.document = {
 globalThis.fetch = url => new Promise(resolve => open.push({url: String(url), resolve}));
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const pending = part => open.filter(r => r.url.includes(part));
-async function answer(part, result) {
+async function answer(part, result, headers) {
   const at = open.findIndex(r => r.url.includes(part));
   assert.notEqual(at, -1, `no open request for ${part}: ${open.map(r => r.url)}`);
   const [request] = open.splice(at, 1);
-  request.resolve({ok: true, status: 200, text: async () => JSON.stringify({caller_scope: 'trusted', denominators: {events_considered: 1, log_complete: true}, result})});
+  request.resolve({ok: true, status: 200, headers, text: async () => JSON.stringify({caller_scope: 'trusted', denominators: {events_considered: 1, log_complete: true}, result})});
   await settle();
 }
 const tasks = id => ({tasks: [{task_id: id, stages: {run: 'ok'}}], host_ids: [], total_tasks: 1});
 const errors = code => ({failures_by_stage: {run: 1}, failures_by_code: {[code]: 1}, failures: [], failures_total: 1});
-const ui = new Function('Machinery', body + '\nreturn {state, loadWindow, loadFilteredErrors, loadSelectedTask, loadProcessReport};')(M);
+const ui = new Function('Machinery', body + '\nreturn {state, loadWindow, loadFilteredErrors, loadSelectedTask, loadProcessReport, loadMoreTasks};')(M);
 
 const cases = {
+  async stale_page() {
+    ui.loadWindow(); await settle();
+    const timers = [];
+    globalThis.setTimeout = fn => timers.push(fn);
+    await answer('/tasks', {...tasks('first-row'), next_offset: 1, total_tasks: 2}, new Headers({
+      'X-Snapshot-Source': 'store', 'X-Snapshot-State': 'stale',
+      'X-Snapshot-Age-S': '86400', 'X-Snapshot-Stale-After-S': '360',
+    }));
+    ui.loadMoreTasks(); await settle();
+    await answer('offset=1', {...tasks('second-row'), total_tasks: 2});
+    assert.match(els['last-refresh'].textContent, /stale/i, 'yesterday’s first page must still count');
+    timers[0](); await settle();
+    assert.equal(pending('/tasks').length, 0, 'a retry must not replace a paginated list');
+    assert.match(els['tasks-content'].innerHTML, /second-row/);
+  },
+  async stale_snapshot() {
+    ui.loadWindow(); await settle();
+    const timers = [];
+    globalThis.setTimeout = (fn, delay) => timers.push({fn, delay});
+    await answer('/tasks', tasks('yesterday'), new Headers({
+      'X-Snapshot-Source': 'store', 'X-Snapshot-State': 'stale',
+      'X-Snapshot-Age-S': '86400', 'X-Snapshot-Stale-After-S': '360',
+    }));
+    assert.match(els['tasks-content'].innerHTML, /yesterday/);
+    assert.match(els['last-refresh'].textContent, /stale/i);
+    assert.ok(timers[0]?.delay < 60000);
+    timers[0].fn(); await settle();
+    await answer('/tasks', tasks('today'));
+    assert.match(els['tasks-content'].innerHTML, /today/);
+    assert.equal(pending('/errors').length, 1, 'a retry must leave other queries alone');
+  },
   async hanging_source() {
     ui.loadWindow(); await settle();
     await answer('/tasks', tasks('t-shown'));
@@ -2249,11 +2280,11 @@ cases[process.argv[2]]().then(() => { finished = true; process.exit(0); }, err =
 """
 
 
-@pytest.mark.parametrize("case", ["hanging_source", "hanging_report", "live_scans", "late_reply", "filter_during_load"])
+@pytest.mark.parametrize("case", ["hanging_source", "hanging_report", "live_scans", "late_reply", "filter_during_load", "stale_snapshot", "stale_page"])
 def test_telemetry_page_requests_do_not_wait_for_or_overwrite_each_other(case: str) -> None:
     """Defect classes: one source that hangs keeps the other tables empty; a hanging process report holds a click on a
     task; a window that is not prepared starts several event-log scans at once; a late reply for the old window is
-    painted; the reply for the whole window replaces the filtered list that was asked for after it."""
+    painted; a retry fails to replace stale data, loses stale status on pagination or displaces a filtered list."""
     script = str(machinery_path("api/dashboards") / "machinery.js")
     ran = subprocess.run(["node", "-e", _PAGE_REQUESTS_SCRIPT, script, case], capture_output=True, text=True,
                          check=False, timeout=30)

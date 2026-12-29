@@ -27,6 +27,7 @@ import multiprocessing
 import os
 import resource
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -94,6 +95,7 @@ from lu_machinery.api.snapshot_store import (
     SnapshotStoreWriter,
     VisibilityProof,
     collect_page_batch,
+    demand_path,
     load_pushed_reports,
     parse_observed_at_epoch,
     registry_public_pairs,
@@ -141,6 +143,18 @@ _MILESTONES_HISTORY_TIMEOUT_S = milestones_router.HISTORY_REPOSITORY_TIMEOUT_SEC
 _STALE_HEARTBEAT_S = float(_COLLECTOR["heartbeat_stale_after_s"])
 _CHILD_POLL_S = float(_COLLECTOR["child_poll_s"])
 _CHECKPOINT_EVERY_CYCLES = 10
+
+# Trusted reads of the four owner pages and their shared navigation. The route-contract
+# test derives this set from their URLs so the collector need not parse JavaScript at startup.
+OWNER_PAGE_READS = frozenset({
+    "monitor:brief:v1", "journal:monitor:24h:100", "ops:alerts", "ops:disk", "ops:tool-readiness",
+    "state:pace:v1", "ai-accounts:v1", "owner-waits:monitor",
+    "fleet:seats", "fleet:workers", "fleet:acp:conversations", "comms:metrics", "delegate:active", "delegate:recent",
+    "coordinators:trusted", "coordinators:details:trusted", "git:pull-requests",
+    "milestones:monitor", "git:pull-requests:monitor", "model-stats:planning:monitor",
+    "routing-budget:dispatch:subs", "runtime:logins", "provider-limits:v1",
+})
+
 _EMBEDDED_BACKOFF_S: tuple[float, ...] = tuple(map(float, _COLLECTOR["restart_backoff_s"]))
 
 SNAPSHOT_COLLECTOR_CORE_BUDGET_ENV = "LU_SNAPSHOT_COLLECTOR_CORE_BUDGET_PER_HOUR"
@@ -503,8 +517,8 @@ def _collect_prometheus_metrics(ctx: MonitorContext) -> tuple[bytes, bytes]:
         fleet_git: FleetGitCollector(ctx, scope="all"), pool_burn: PoolBurnCollector(ctx, scope="all"),
     }
     collectors: list[tuple[Any, bool]] = [
-        (CommsCollector(ctx), False),
         (model_stats_router.ModelStatsCollector(ctx), False),
+        (CommsCollector(ctx), False),
         (PublicTelemetryCollector(ctx), False),
         (subscriptions.PoolPaceCollector(tasks=ctx.roots.batch_state_dir / "tasks"), False),
         (pool_burn, False),
@@ -532,6 +546,15 @@ def _model_window(key: str) -> bool:
     return key.startswith("model-stats:") and not key.startswith("model-stats:planning")
 
 
+# The metrics and planning collectors read summaries even when nobody reads a dashboard.
+# Put those reads on the same clock, without manufacturing an HTTP request for a page.
+_SUMMARIES = {
+    key: SnapshotSpec(key, "", model_stats_router.REFRESH_SECONDS, model_stats_router.FRESHNESS_BOUND_SECONDS,
+                      90.0, wave=wave, visibility_gated=wave == 3)
+    for key, wave in (("model-stats:metrics:public", 3), ("model-stats:allowance", 2))
+}
+
+
 @dataclass(frozen=True)
 class _AnalyticsBatch:
     roots: dict[str, Any]
@@ -545,7 +568,7 @@ class _AnalyticsBatch:
 
     def check(self, reader: SnapshotStoreReader) -> None:
         for key in self.keys:
-            spec = SNAPSHOT_SPECS_BY_KEY[key]
+            spec = _SUMMARIES.get(key) or SNAPSHOT_SPECS_BY_KEY[key]
             if not (_event_window(key) or _model_window(key)) or spec.visibility_gated != (self.proof is not None):
                 raise VisibilityUnconfirmed
         if self.proof is not None and (not visibility_epoch_is_current(self.proof.observed_at, time.time())
@@ -584,12 +607,13 @@ async def _render_analytics(batch: _AnalyticsBatch, output: Connection) -> None:
             with wave:
                 started = time.time()
                 prep = "prep:process-report:public" if proof else "prep:process-report"
+                report = "telemetry:process-report:public" if proof else "telemetry:process-report:trusted"
                 try:
                     prepare = (partial(telemetry_router.prepare_public_report, ctx) if proof
                                else telemetry_router._process_report_snapshot(ctx).refresh)
-                    report = "telemetry:process-report:public" if proof else "telemetry:process-report:trusted"
-                    await asyncio.wait_for(asyncio.to_thread(prepare), SNAPSHOT_SPECS_BY_KEY[report].timeout_s)
-                    output.send((prep, started, None))
+                    if report in events:
+                        await asyncio.wait_for(asyncio.to_thread(prepare), SNAPSHOT_SPECS_BY_KEY[report].timeout_s)
+                        output.send((prep, started, None))
                 except Exception as exc:
                     output.send((prep, started, type(exc).__name__))
                     for key in events:
@@ -609,11 +633,13 @@ async def _render_analytics(batch: _AnalyticsBatch, output: Connection) -> None:
             model_stats_router.landed_size_by_sha.update(batch.landed_sizes)
             with telemetry_reader.public_visibility(proof.confirmed) if proof else nullcontext():
                 try:
-                    compute = model_stats_router._compute(ctx, public_only=proof is not None)
+                    compute = partial(model_stats_router.collect, ctx.roots.batch_state_dir, ctx.roots.live_repo_root,
+                                      public_only=proof is not None, summary_only=all(k in _SUMMARIES for k in models))
                     stats = await asyncio.wait_for(asyncio.to_thread(compute), 90.0)
                     cache_key = (model_stats_router.confirmed_cache_key(ctx, proof.confirmed) if proof
                                  else model_stats_router._cache_key(ctx))
-                    cache_set(cache_key, stats)
+                    if any(k not in _SUMMARIES for k in models):
+                        cache_set(cache_key, stats)
                     field = "metrics" if proof else "worker_allowance"
                     output.send((prep, started, {field: stats[field]}))
                     output.send(("landed-sizes", started, model_stats_router.landed_size_by_sha))
@@ -623,7 +649,8 @@ async def _render_analytics(batch: _AnalyticsBatch, output: Connection) -> None:
                         output.send((key, started, type(exc).__name__))
                     return
                 for key in models:
-                    await render(key, started)
+                    if key not in _SUMMARIES:
+                        await render(key, started)
     finally:
         reader.close()
         await ctx.runtime.close_resources()
@@ -649,6 +676,8 @@ def _analytics_child(batch: _AnalyticsBatch, index: _SnapshotTaskIndex, output: 
 
 def _read_ahead(batch: _AnalyticsBatch, index: _SnapshotTaskIndex) -> None:
     """Bring the readings that every round needs up to date. A public holder never reads a task or a private event."""
+    if batch.keys and all(key in _SUMMARIES for key in batch.keys):
+        return
     state = batch.roots["batch_state_dir"]
     if batch.proof is None:
         index.refresh()
@@ -1517,6 +1546,7 @@ class SnapshotCollector:
                     content_type=CONTENT_TYPE_PLAIN_0_0_4,
                     body=body,
                     collected_at=self._task_observed_at(started_epoch),
+                    observed_at=started_epoch,  # age gauges were sampled now, after any shared task scan
                     stale_after_s=METRICS_SNAPSHOT_STALE_AFTER_S,
                     unavailable=False,
                     headers={"Cache-Control": "no-store"},
@@ -1650,6 +1680,9 @@ class SnapshotCollector:
                         elif not failed and key.startswith("prep:model-stats"):
                             with telemetry_reader.public_visibility(proof.confirmed) if proof else nullcontext():
                                 model_stats_router.store_collector_summary(self.ctx, public, value, observed)
+                            for summary in pending.keys() & _SUMMARIES.keys():
+                                results[summary] = True
+                                del pending[summary]
                     else:
                         results[key] = await self._collect_response(
                             pending.pop(key), rendered=value, rendered_proof=proof, loaded_at=observed,
@@ -1669,7 +1702,7 @@ class SnapshotCollector:
         """Same grouping for startup and subsequent refreshes, including partial waves."""
         results: dict[str, bool] = {}
         heavy = self._job_runner is None and any(
-            _model_window(s.key) or s.key.startswith("telemetry:process-report:") for s in specs
+            _model_window(s.key) or s.key.startswith("telemetry:process-report:") for s in self.specs
         )
         analytics = [s for s in specs if heavy and (_event_window(s.key) or _model_window(s.key))]
         local = [s for s in specs if s not in analytics]
@@ -1699,21 +1732,21 @@ class SnapshotCollector:
             github_client.caller_budget_scope(self.github_caller_budget, process_wide=True),
             CollectorTaskBatch(self._task_index).use(),
         ):
-            results = await self._run_pass()
+            results = await self._run_pass(self.specs)
             if self._lesson_read is not None:
                 # No later tick shows a lesson report that arrived after this pass rendered.
                 await self._lesson_read
                 results["milestones:monitor"] = await self.collect_one(SNAPSHOT_SPECS_BY_KEY["milestones:monitor"])
             return results
 
-    async def _run_pass(self) -> dict[str, bool]:
+    async def _run_pass(self, specs: Sequence[SnapshotSpec]) -> dict[str, bool]:
         self.writer.open()
         self._emit_heartbeat(force=True)
         results: dict[str, bool] = {}
         sem = asyncio.Semaphore(self.concurrency)
 
-        for wave in sorted({s.wave for s in self.specs}):
-            wave_specs = [s for s in self.specs if s.wave == wave]
+        for wave in sorted({s.wave for s in specs}):
+            wave_specs = [s for s in specs if s.wave == wave]
             wave_started = time.monotonic()
             for spec in wave_specs:
                 self._next_due[spec.key] = wave_started + spec.interval_s
@@ -1737,6 +1770,19 @@ class SnapshotCollector:
         _trim_heap()
         return results
 
+    def _open_reads(self) -> int | None:
+        path = demand_path(self.db_path)
+        try:
+            with suppress(FileExistsError):
+                os.mkfifo(path, 0o600)
+            fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
+            if stat.S_ISFIFO(os.fstat(fd).st_mode):
+                return fd
+            os.close(fd)
+        except OSError:
+            logger.warning("Cannot receive snapshot reads", exc_info=True)
+        return None  # Keep the original schedule if the store cannot support hints.
+
     async def run_forever(self, *, stop_event: asyncio.Event | None = None) -> None:
         """Run the collector loop continuously until ``stop_event`` is set."""
         with github_client.caller_budget_scope(self.github_caller_budget, process_wide=True):
@@ -1745,6 +1791,19 @@ class SnapshotCollector:
     async def _run_forever_loop(self, *, stop_event: asyncio.Event | None = None) -> None:
         self.writer.open()
         self._emit_heartbeat(force=True)
+        reads = self._open_reads()
+        pending = b""
+        # Shared visibility-gated URLs have no ungated loopback copy. Their proof must
+        # stay current even for the first local GET. Metrics also read the PR proof.
+        required = {s.key for s in self.specs
+                    if s.key in OWNER_PAGE_READS or (s.visibility_gated and s.scope == "public" and not s.query)}
+        schedule = list(self.specs)
+        if self._job_runner is None:
+            for summary in _SUMMARIES.values():
+                if (self.include_metrics if summary.visibility_gated else "model-stats:planning" in required):
+                    required.add(summary.key)
+                    schedule.append(summary)
+        wanted: set[str] = set()
         hb_task = asyncio.create_task(self._heartbeat_loop(stop_event), name="snapshot-collector-heartbeat")
         started_periodic = False
         initial = CollectorTaskBatch(self._task_index)
@@ -1756,7 +1815,9 @@ class SnapshotCollector:
             # First pass runs waves in order so composite views see warm prerequisites,
             # and seeds each phase's next-due deadline from its own monotonic start.
             with initial.use():
-                await self._run_pass()
+                seeded = await self._run_pass(schedule)
+            # Retry a missing first observation. Once seeded a quiet view can sleep.
+            wanted.update(s.key for s in self.specs if not seeded.get(s.key) and not self.writer.has_good_snapshot(s.key))
             del initial
 
             sem = asyncio.Semaphore(self.concurrency)
@@ -1766,7 +1827,9 @@ class SnapshotCollector:
                 try:
                     await self._run_prep_wave(wave, {s.key for s in batch}, blocking_history=False)
 
-                    await self._collect_wave(wave, batch, sem)
+                    results = await self._collect_wave(wave, batch, sem)
+                    wanted.update(s.key for s in batch
+                                  if not results.get(s.key) and not self.writer.has_good_snapshot(s.key))
                     finished = time.monotonic()
                     for spec in batch:
                         if self._next_due.get(spec.key, 0.0) <= finished:
@@ -1780,9 +1843,21 @@ class SnapshotCollector:
 
             while stop_event is None or not stop_event.is_set():
                 now = time.monotonic()
+                if reads is not None:
+                    with suppress(BlockingIOError):
+                        lines = (pending + os.read(reads, 65536)).split(b"\n")
+                        pending = lines.pop()
+                        wanted.update(key for line in lines if (key := line.decode(errors="replace")) in self._next_due)
+                # Steering reads the six-hour public failure cache. The home brief has
+                # its own 24-hour query and does not need a public analytics wave.
+                if "orient:steering" in wanted:
+                    wanted.add("telemetry:errors:6h:public")
+                # A read buys one refresh at the next eligible tick. Coalesce bursts,
+                # and never let a poll pull the normal interval forward.
+                awake = required | wanted if reads is not None else set(self._next_due)
                 due_specs = [
-                    spec for spec in self.specs
-                    if self._next_due.get(spec.key, 0.0) <= now
+                    spec for spec in schedule
+                    if spec.key in awake and self._next_due[spec.key] <= now
                     and spec.key not in self._in_flight
                     and spec.wave not in wave_in_flight
                 ]
@@ -1791,6 +1866,7 @@ class SnapshotCollector:
                         for wave in sorted({spec.wave for spec in due_specs}):
                             batch = [spec for spec in due_specs if spec.wave == wave]
                             for spec in batch:
+                                wanted.discard(spec.key)
                                 self._next_due[spec.key] = now + spec.interval_s
                             wave_in_flight.add(wave)
                             self._spawn_bg(_run_wave_batch(wave, batch))
@@ -1805,7 +1881,8 @@ class SnapshotCollector:
                         self._spawn_bg(self.collect_metrics())
 
                 # Sleep until the earliest due job (bounded to 1 s so shutdown stays snappy).
-                next_times = [t for k, t in self._next_due.items() if k not in self._in_flight]
+                next_times = [self._next_due[s.key] for s in schedule
+                              if s.key in awake and s.key not in self._in_flight and s.wave not in wave_in_flight]
                 if self.include_metrics:
                     next_times.append(self._next_metrics_due)
                 if self._job_runner is None:
@@ -1820,6 +1897,8 @@ class SnapshotCollector:
                 else:
                     await asyncio.sleep(wait_s)
         finally:
+            if reads is not None:
+                os.close(reads)
             hb_task.cancel()
             with suppress(asyncio.CancelledError):
                 await hb_task

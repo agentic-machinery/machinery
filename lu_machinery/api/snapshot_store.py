@@ -699,6 +699,21 @@ class SnapshotStoreWriter:
                 self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
 
 
+def demand_path(db_path: Path) -> Path:
+    return db_path.with_name(db_path.name + ".reads")
+
+
+def _note_read(db_path: Path, key: str) -> None:
+    """One atomic hint. Never wait for a collector, a free slot or a database lock."""
+    with suppress(OSError):
+        fd = os.open(demand_path(db_path), os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            if stat.S_ISFIFO(os.fstat(fd).st_mode):
+                os.write(fd, key.encode() + b"\n")
+        finally:
+            os.close(fd)
+
+
 class SnapshotStoreReader:
     """Strictly read-only SQLite WAL reader with per-thread connection reuse.
 
@@ -764,6 +779,8 @@ class SnapshotStoreReader:
         *,
         schema_version: int = SNAPSHOT_SCHEMA_VERSION,
     ) -> SnapshotRecord | None:
+        if key in SNAPSHOT_SPECS_BY_KEY:
+            _note_read(self.db_path, key)
         conn = self._connection()
         if conn is None:
             return None
@@ -789,6 +806,7 @@ class SnapshotStoreReader:
 
     def read_page_view(self, name: str) -> SnapshotRecord | None:
         """Read a projection and its canonical metadata in a single WAL snapshot."""
+        _note_read(self.db_path, _PAGES_KEY)
         conn = self._connection()
         if conn is None:
             return None
@@ -2126,14 +2144,12 @@ def _apply_dynamic_aging(
         return body, compute_etag(body), stale
 
     if spec.aging_kind == "model_stats":
-        if age_s <= spec.stale_after_s:
-            return record.body, record.etag, False
         data = _load_json_dict(record.body)
         if data is not None and "age_seconds" in data:
             data["age_seconds"] = round(age_s, 1)
             body = json.dumps(data, separators=(",", ":")).encode("utf-8")
-            return body, compute_etag(body), True
-        return record.body, record.etag, True
+            return body, compute_etag(body), age_s > spec.stale_after_s
+        return record.body, record.etag, age_s > spec.stale_after_s
 
     if spec.aging_kind == "orient":
         is_stale = age_s > spec.stale_after_s

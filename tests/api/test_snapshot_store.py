@@ -1396,3 +1396,25 @@ def test_page_reader_falls_back_on_wrong_generation_missing_view_and_pre_upgrade
             sql.commit()
             assert client.get(path).json()["page"]["slug"] == "current"
             assert client.get("/api/state/pages/v1").json()["total_pages"] == 1
+
+
+def test_stored_statistics_age_between_collections_even_with_no_hint_reader(tmp_path):
+    """Elapsed store time must reach the JSON age and both age alerts, even if nobody drains the FIFO."""
+    ctx = fixture_context(tmp_path)
+    db = snapshot_db_path(ctx)
+    old = time.time() - 150
+    writer = SnapshotStoreWriter(db)
+    writer.write_snapshot(key="model-stats:7d:page", status_code=200, content_type="application/json",
+                          body=b'{"age_seconds":0,"status":"ok"}', collected_at=old, stale_after_s=900)
+    gauges = ("lu_token_data_age_seconds", "lu_model_stats_snapshot_age_seconds")
+    writer.write_snapshot(key=snapshot_store.METRICS_LOCAL_KEY, status_code=200, content_type="text/plain",
+                          body="".join(f"{name} 300.0\n" for name in gauges).encode(),
+                          collected_at=old, stale_after_s=180)
+    writer.close()
+    os.mkfifo(snapshot_store.demand_path(db))
+    with _snapshot_client(ctx) as client:
+        response = client.get("/api/fleet/model-stats?view=page")
+        assert response.status_code == 200 and response.json()["age_seconds"] >= 150
+        for gauge in gauges:
+            text = client.get("/metrics", params={"name[]": gauge}).text
+            assert float(text.split(f"{gauge} ")[1].splitlines()[0]) >= 450
