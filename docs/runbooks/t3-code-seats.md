@@ -67,4 +67,24 @@ systemctl --user status lu-t3-seat-491.service
 python -I -m lu_machinery.session_streams --db /srv/machinery/streams.sqlite3 handoff-status --stream epic:491
 ```
 
-To end a seat by hand, stop the keeper and `lu-t3-seat-491.service`. The next start or the keeper then records the end. A killed keeper lets the lease expire. Expiry alone supplies no evidence that the commands ended. The operator's force-release is available after a recorded end. To disable the integration, have the operator release the ended seat, confirm the release and restore the provider executable before the next start.
+A killed keeper lets the lease expire. Expiry alone supplies no evidence that the commands ended.
+
+## End a seat and go back to tmux
+
+One command ends the seat, proves it, releases its claim and prints the start in tmux from the coordinator's note. Run it as the seat's user on the server. `--lane` is the tmux session of the coordinator in `driver_lanes.json`.
+
+```sh
+python -I -m lu_machinery.session_streams.t3_end epic:491 --lane kube-dojo
+```
+
+It asks neither T3 Code nor a model, so it works when both are away. It closes the seat first, so T3 Code cannot start Claude there again, also after a reboot. It then stops the service and repeats the proof. It gives up early enough to report within ten minutes (`end_seconds`), also when the user manager hangs. A repeat after success is harmless.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Ended and released. Stop the keeper and the waker, then run the printed start |
+| 2 | Wrong arguments, a lane that `driver_lanes.json` does not name, or a store that never had a claim of this seat. Nothing done |
+| 3 | Not proved in time. The claim is kept and claude-cto got one message. Start this coordinator nowhere else |
+
+Any other code is a failure of the command itself, for example unreadable settings. It proves nothing. Repeat the command after the repair. Give it the wrapper's `--database` and `--env` options if the wrapper has them. If the user manager does not answer, the command ends with 3.
+
+To use the seat in T3 Code again, first end the coordinator in tmux. Then run the command with `--open` in place of `--lane`, start the keeper, send a message with `--fresh` and start the waker last. A conversation from before the end is refused, because it does not know what happened since. After a crash of T3 Code a new message can wait some minutes, until T3 Code has given up its own attempts to continue the interrupted turn.

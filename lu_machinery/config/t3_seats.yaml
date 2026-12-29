@@ -8,3 +8,4 @@ json_depth: 64
 seat_memory_mb: 6144
 stop_seconds: 90
 quiet_seconds: 1800
+end_seconds: 600

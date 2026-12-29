@@ -254,7 +254,7 @@ class Seat:
             raise T3ReadError("no fresh Claude turn")
         if resume:
             if active is None or active.holder != candidate:
-                raise LeaseConflictError("resume lost its seat")
+                raise LeaseConflictError("this session no longer holds the seat. Begin a fresh one from the note")
             if snapshot.ordinal < _first_run(active):
                 raise LeaseConflictError("resume of an earlier turn")
             if parse_timestamp(active.expires_at) <= self.adapter.now():
@@ -333,12 +333,12 @@ class Seat:
             self.alert(active.lease_id, DRAIN)
             raise
 
-    def drained(self, lease: Lease) -> None:
+    def _ended(self, lease: Lease, operation: str) -> VerifiedAppLifecycleProof:
         # A fresh turn can already be visible in T3 by the time the last child exits.
         # Call only after SeatUnit.end(). This proof authorizes no work.
         now = self.adapter.now()
         receipt = make_receipt(
-            operation="transition",
+            operation=operation,
             provider=HARNESS,
             adapter_version="0.1.18",
             holder=lease.holder,
@@ -354,13 +354,27 @@ class Seat:
             generation=lease.generation,
             fencing_token=lease.fencing_token,
         )
+        return VerifiedAppLifecycleProof(receipt, "systemd-user-service")
+
+    def drained(self, lease: Lease) -> None:
         self.store.transition_session(
             lease,
             to_state=SessionState.ROLLING,
             reason="T3 Claude and descendants exited",
-            app_proof=VerifiedAppLifecycleProof(receipt, "systemd-user-service"),
+            app_proof=self._ended(lease, "transition"),
             now=self.adapter.now(),
         )
+
+    def release(self) -> None:
+        """Give up exactly the T3 claim that is there. T3 Code is not asked. Call only after SeatUnit.end()."""
+        projection = self.store.lease_projection(self.stream)
+        if projection and projection[1] == "active" and projection[0].holder.harness == HARNESS:
+            self.store.close_session(
+                projection[0],
+                app_proof=self._ended(projection[0], "close"),
+                now=self.adapter.now(),
+                reason="T3 seat ended by hand",
+            )
 
     def renew(self, lease: Lease) -> bool:
         projection = self.store.lease_projection(self.stream)
@@ -482,19 +496,15 @@ def seat_environment(own: Mapping[str, str]) -> dict[str, str]:
     return {**{k: v for k, v in os.environ.items() if k != "PATH" and not k.startswith("LU_")}, **own}
 
 
-def _alert(stream: str, own: Mapping[str, str], key: str, text: str) -> None:
-    # The mail settings are hidden from the T3 Code service, so this runs beside it.
+def _alert(stream: str, own: Mapping[str, str], key: str, text: str, *, beside: bool = True) -> None:
+    # The mail settings are hidden from the T3 Code service, so its launcher mails from beside it.
+    outside = ["systemd-run", "--user", "--pipe", "--wait", "--collect", "--quiet"]
+    outside += [*(f"--setenv={name}" for name in own), "--"]
     try:
-        subprocess.run(
+        # No shell. Every word is ours or an option of this seat's operator.
+        subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             [
-                "systemd-run",
-                "--user",
-                "--pipe",
-                "--wait",
-                "--collect",
-                "--quiet",
-                *(f"--setenv={name}" for name in own),
-                "--",
+                *(outside if beside else ()),
                 sys.executable,
                 "-I",
                 "-m",
@@ -609,9 +619,15 @@ def _launch(
     thread = os.environ["T3CODE_THREAD_ID"]
     # From here a stop waits until it can end the service. None is lost between two steps.
     signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS | {signal.SIGCHLD})
+
     # T3 starts the next Claude when this process ends, so a predecessor is on its way out or in charge.
     # Another conversation can win the claim meanwhile, so that is asked again on the way.
-    with unit.admission(policy["stop_seconds"] + policy["command_seconds"], lambda: seat.admits(thread)):
+    def allowed() -> None:
+        unit.refuse_barred()
+        seat.admits(thread)
+
+    with unit.admission(policy["stop_seconds"] + policy["command_seconds"], allowed):
+        unit.refuse_barred()  # the seat can be ended between the last question and the lock
         settle(seat, unit)
         checks = Checks(*t3_hooks.read(project, unit.folder / "hooks"))
         command = [str(claude), *claude_args(args, seat.store.database.path, seat.stream, checks)]
