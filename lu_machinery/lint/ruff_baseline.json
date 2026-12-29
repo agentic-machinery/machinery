@@ -1709,13 +1709,6 @@
     {
       "path": "lu_machinery/api/orient_steering.py",
       "code": "LU001",
-      "scope": "_brief_delivered",
-      "line_fingerprint": "694b0787c28cb0aea7279ddf6e65cdab29a2e6e6c4e1e4ef958e7abc4990bb83",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/api/orient_steering.py",
-      "code": "LU001",
       "scope": "_brief_lead",
       "line_fingerprint": "44be68178754b3be157e7b79246a7cb79b05e362a51eaf04b873b30cec2f524d",
       "occurrence": 0

@@ -239,6 +239,9 @@ class ReviewTarget:
     # The PR base ref name. Closeout stores it so a later resolve-reviewer can
     # exclude the default branch. Absent for local, commit, and branch targets.
     base_ref_name: str | None = None
+    # The PR head branch name. Closeout stores it so PR-mode safety-refusal
+    # lookups still match branch-only review records.
+    head_ref_name: str | None = None
 
 
 def is_test_path(path: str) -> bool:
@@ -521,8 +524,9 @@ def resolve_pr_target(repo_root: Path, pr_number: int, *, expected_head_sha: str
     base_ref_name = raw_base_name.strip()
     if not _FULL_SHA.fullmatch(base_tip_sha) or not _FULL_SHA.fullmatch(head_sha):
         raise TargetResolutionError(f"PR #{pr_number} payload missing base/head SHA")
-    if not isinstance(head_ref_name, str) or not head_ref_name:
+    if not isinstance(head_ref_name, str) or not head_ref_name.strip():
         raise TargetResolutionError(f"PR #{pr_number} payload missing head branch")
+    head_ref_name = head_ref_name.strip()
     pr_state = payload.get("state")
     if pr_state == "CLOSED":
         raise TargetResolutionError("PR_CLOSED_UNMERGED: closed PR has no merged review target")
@@ -560,6 +564,7 @@ def resolve_pr_target(repo_root: Path, pr_number: int, *, expected_head_sha: str
             + (" [MERGED PR]" if pr_state == "MERGED" else "")
         ),
         base_ref_name=base_ref_name,
+        head_ref_name=head_ref_name,
     )
 
 

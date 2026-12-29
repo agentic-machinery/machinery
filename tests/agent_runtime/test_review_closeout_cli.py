@@ -1902,3 +1902,251 @@ def test_closeout_cli_and_resolver_defer_heavy_imports_until_needed() -> None:
     from lu_machinery.review import closeout_cli, model_catalog
 
     assert tuple(sorted(model_catalog.VALID_RISKS)) == closeout_cli._CLI_RISKS
+
+
+def test_resolve_reviewer_excludes_safety_refused_family_across_new_head(tmp_path, monkeypatch):
+    """Defect class (#3170 AC-02): closeout_cli resolve-reviewer re-selects a family whose safety filter already
+    refused the PR (including after a new head is pushed), or fails to refuse in one line when no alternate is free."""
+    from lu_machinery.review import reviewer_resolver
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "remote", "add", "origin", "https://github.com/agentic-machinery/machinery.git")
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "base")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "checkout", "-b", "claude/debt28-guard-reads")
+    (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "head 1\n\nX-Agent: claude/debt28-guard-reads")
+    head1 = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    (repo / "app.py").write_text("x = 3\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "head 2\n\nX-Agent: claude/debt28-guard-reads")
+
+    task_root = tmp_path / "tasks"
+    task_root.mkdir()
+    # Author task record for commit attribution.
+    (task_root / "debt28-guard-reads.json").write_text(
+        json.dumps({
+            "schema_version": 2,
+            "task_id": "debt28-guard-reads",
+            "agent": "claude",
+            "model": "claude-opus-5-6",
+            "mode": "workspace-write",
+            "status": "done",
+            "repository": "agentic-machinery/machinery",
+        }),
+        encoding="utf-8",
+    )
+    # Prior OpenAI safety-filter refusal on head1 for this PR/branch.
+    (task_root / "debt28-guard-reads-r1b.json").write_text(
+        json.dumps({
+            "schema_version": 2,
+            "task_id": "debt28-guard-reads-r1b",
+            "repository": "agentic-machinery/machinery",
+            "pr": 3985,
+            "review_branch": "claude/debt28-guard-reads",
+            "worktree_base_sha": head1,
+            "pinned_head": head1,
+            "run_nonce": "a" * 32,
+            "mode": "read-only",
+            "agent": "codex",
+            "model": CURRENT_SOL,
+            "require_review_verdict": True,
+            "review_profile": "infra",
+            "started_at": "2026-12-28T22:00:00+00:00",
+            "finished_at": "2026-12-28T22:01:00+00:00",
+            "status": "failed",
+            "returncode": 1,
+            "result_sha256": None,
+            "error": "codex: provider_policy_refusal (cyber_policy)",
+            "provider_safety_refusal": {"cause": "provider_policy_refusal", "provider": "openai"},
+        }),
+        encoding="utf-8",
+    )
+    # Google output-only copyright filter on head1 must NOT exclude Google.
+    (task_root / "debt28-guard-reads-r1g.json").write_text(
+        json.dumps({
+            "schema_version": 2,
+            "task_id": "debt28-guard-reads-r1g",
+            "repository": "agentic-machinery/machinery",
+            "pr": 3985,
+            "review_branch": "claude/debt28-guard-reads",
+            "worktree_base_sha": head1,
+            "pinned_head": head1,
+            "run_nonce": "b" * 32,
+            "mode": "read-only",
+            "agent": "agy",
+            "model": "gemini-4-neon-high",
+            "require_review_verdict": True,
+            "review_profile": "infra",
+            "started_at": "2026-12-28T22:02:00+00:00",
+            "finished_at": "2026-12-28T22:03:00+00:00",
+            "status": "failed",
+            "returncode": 3,
+            "result_sha256": None,
+            "error": "agy: output_content_filter (copyright)",
+            "provider_safety_refusal": {"cause": "output_content_filter", "provider": "google"},
+        }),
+        encoding="utf-8",
+    )
+
+    state_file = tmp_path / "state.json"
+    t_res = _run_cli(
+        state_file, "target", "--repo-root", str(repo), "--mode", "branch",
+        "--branch", "claude/debt28-guard-reads", "--base", "origin/main",
+    )
+    assert t_res.returncode == 0, t_res.stderr
+
+    # With Google healthy, resolver skips OpenAI on the new head2 and selects Google.
+    snap_ok = tmp_path / "snap-ok.json"
+    snap_ok.write_text(json.dumps({
+        "codex": "healthy", "agy": "healthy", "gemini": "healthy", "claude": "healthy",
+    }), encoding="utf-8")
+    monkeypatch.setattr(reviewer_resolver, "_agy_account_usable", lambda _candidate: True)
+    r_ok = _run_cli(
+        state_file, "resolve-reviewer", "--author-model", "claude-opus-5-6",
+        "--review-profile", "infra", "--domain", "infra", "--risk", "high",
+        "--task-root", str(task_root), "--routing-snapshot-file", str(snap_ok),
+    )
+    assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
+    payload_ok = json.loads(r_ok.stdout)
+    assert payload_ok["safety_refused_families"] == ["openai"]
+    assert payload_ok["selected"]["family"] == "google"
+
+    # With Google unhealthy, resolver refuses in one line and does not retry OpenAI.
+    snap_none = tmp_path / "snap-none.json"
+    snap_none.write_text(json.dumps({
+        "codex": "healthy", "agy": "unhealthy", "gemini": "unhealthy",
+        "agy:gemini:b": "unhealthy", "claude": "healthy",
+    }), encoding="utf-8")
+    r_none = _run_cli(
+        state_file, "resolve-reviewer", "--author-model", "claude-opus-5-6",
+        "--review-profile", "infra", "--domain", "infra", "--risk", "high",
+        "--task-root", str(task_root), "--routing-snapshot-file", str(snap_none),
+    )
+    assert r_none.returncode == 1
+    payload_none = json.loads(r_none.stdout)
+    assert payload_none["selected"] is None
+    assert payload_none["reason_code"] == "PROVIDER_SAFETY_REFUSAL_NO_ALTERNATE"
+    assert "\n" not in payload_none["fail_closed_reason"]
+    assert "openai" in payload_none["fail_closed_reason"]
+
+
+def test_resolve_reviewer_pr_mode_and_relay_exclude_branch_only_safety_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3170 AC-02 / F1): PR-mode closeout target and resolve_placed_pr drop the PR head branch,
+    missing an earlier OpenAI safety-filter refusal recorded by a branch-only review dispatch (no pr field)."""
+    from lu_machinery.dispatcher import git as dispatcher_git
+    from lu_machinery.review import closeout_cli, reviewer_resolver
+    from lu_machinery.review import target_resolution as resolution
+    from tests.agent_runtime.test_authoring_review_feasibility import OPUS, REPOSITORY, mini_repo
+
+    repo = mini_repo(tmp_path, monkeypatch)
+    _point_origin_head(repo)
+    repo.commit(OPUS, message="head 1")
+    head1 = repo.sha("feature")
+    repo.commit(OPUS, path="src/app.py", message="head 2")
+    repo.publish()
+    head2 = repo.sha("feature")
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir(exist_ok=True)
+    # Branch-only formal review refusal (has review_branch, NO pr field).
+    (tasks / "debt28-guard-reads-r1b.json").write_text(
+        json.dumps({
+            "schema_version": 2,
+            "task_id": "debt28-guard-reads-r1b",
+            "repository": REPOSITORY,
+            "review_branch": "feature",
+            "worktree_base_sha": head1,
+            "pinned_head": head1,
+            "run_nonce": "a" * 32,
+            "mode": "read-only",
+            "agent": "codex",
+            "model": CURRENT_SOL,
+            "require_review_verdict": True,
+            "review_profile": "infra",
+            "started_at": "2026-12-28T22:00:00+00:00",
+            "finished_at": "2026-12-28T22:01:00+00:00",
+            "status": "failed",
+            "returncode": 1,
+            "result_sha256": None,
+            "error": "codex: provider_policy_refusal (cyber_policy)",
+            "provider_safety_refusal": {"cause": "provider_policy_refusal", "provider": "openai"},
+        }),
+        encoding="utf-8",
+    )
+
+    pr_payload = {
+        "number": 3985,
+        "state": "OPEN",
+        "baseRefName": "main",
+        "baseRefOid": repo.sha("origin/main"),
+        "headRefName": "feature",
+        "headRefOid": head2,
+        "isCrossRepository": False,
+    }
+    monkeypatch.setattr(
+        resolution,
+        "_run_gh",
+        lambda args, cwd, timeout=30.0: subprocess.CompletedProcess(
+            args, 0, stdout=json.dumps(pr_payload), stderr="",
+        ),
+    )
+
+    state = tmp_path / "state.json"
+    t_res = _run_cli(state, "target", "--mode", "pr", "--pr", "3985", "--repo-root", str(repo.root))
+    assert t_res.returncode == 0, t_res.stderr
+    saved = json.loads(state.read_text(encoding="utf-8"))
+    assert saved["target"]["head_ref_name"] == "feature"
+    assert saved["target_args"]["branch"] == "feature"
+
+    snap_ok = tmp_path / "snap-ok.json"
+    snap_ok.write_text(json.dumps({
+        "codex": "healthy", "agy": "healthy", "gemini": "healthy", "claude": "healthy",
+    }), encoding="utf-8")
+    monkeypatch.setattr(reviewer_resolver, "_agy_account_usable", lambda _candidate: True)
+    r_pr = _run_cli(
+        state,
+        "resolve-reviewer",
+        "--author-model", "claude-opus-5-6",
+        "--repository", REPOSITORY,
+        "--review-profile", "infra",
+        "--domain", "infra",
+        "--risk", "high",
+        "--task-root", str(tasks),
+        "--routing-snapshot-file", str(snap_ok),
+    )
+    assert r_pr.returncode == 0, r_pr.stdout + r_pr.stderr
+    payload_pr = json.loads(r_pr.stdout)
+    assert payload_pr["safety_refused_families"] == ["openai"]
+    assert payload_pr["selected"]["family"] == "google"
+
+    # Relay path (resolve_placed_pr / turn-review-resolve) passes no branch field.
+    monkeypatch.setattr(dispatcher_git, "resolve_repo", lambda _repo: (repo.root, {}))
+    monkeypatch.setattr(closeout_cli, "tasks_dir", lambda: tasks)
+    credit_lane = closeout_cli._lazy("credit_lane")
+    monkeypatch.setattr(
+        credit_lane,
+        "read_routing_budget",
+        lambda **_kw: {"codex": "healthy", "agy": "healthy", "gemini": "healthy", "claude": "healthy"},
+    )
+    monkeypatch.setattr(credit_lane, "snapshot_freshness", lambda _diag: ("fresh", None))
+    code, relay_result = closeout_cli.resolve_placed_pr(
+        "machinery",
+        REPOSITORY,
+        3985,
+        head2,
+        "claude-opus-5-6",
+        {"profile": "infra", "domain": "infra", "risk": "high"},
+    )
+    assert code == 0, relay_result
+    assert relay_result["safety_refused_families"] == ["openai"]
+    assert relay_result["selected"]["family"] == "google"

@@ -17,6 +17,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +38,7 @@ from lu_machinery.api.telemetry.transcript_tokens import (
     read_agy_transcript_occupancy,
     read_context_occupancy,
 )
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, task_log_io
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher import store
 from lu_machinery.lib.context_profiles import resolve_coordinator_profile
@@ -175,6 +176,63 @@ def turn_occupancy(record: Mapping[str, Any], *, now: float | None = None) -> Co
     return read_context_occupancy(paths[0], "codex", session_id=thread, now=now, max_age_s=math.inf)
 
 
+@dataclass(frozen=True, slots=True)
+class CompactionCount:
+    """One session's compaction count. ``count`` is None, never 0, when unknown; ``reason`` says why."""
+
+    count: int | None
+    reason: str | None = None
+
+
+def turn_compactions(record: Mapping[str, Any]) -> CompactionCount:
+    """Count main-thread compactions from a Claude turn's native stream, or return a named unknown.
+
+    Never collapses a missing, unreadable, empty, corrupt, or multi-session stream to zero.
+    """
+    if str(record.get("agent")) != "claude":
+        return CompactionCount(None, "unsupported_harness")
+    logs = record.get("log_paths")
+    stdout = logs.get("stdout") if isinstance(logs, dict) else None
+    if not isinstance(stdout, str):
+        return CompactionCount(None, "transcript_unavailable")
+    count = 0
+    events = 0
+    sessions: set[str] = set()
+    try:
+        with task_log_io.open_task_log(Path(stdout)) as handle:
+            for line in handle:
+                if not line.endswith(b"\n"):
+                    break  # still being written
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    event = json_depth.loads(raw, max_depth=json_depth.MAX_DEPTH_CEILING)
+                except (ValueError, RecursionError):
+                    return CompactionCount(None, "unreadable_record")
+                if not isinstance(event, dict):
+                    return CompactionCount(None, "unreadable_record")
+                events += 1
+                if event.get("isSidechain") or event.get("parent_tool_use_id") is not None:
+                    continue
+                raw_session = event.get("session_id")
+                if raw_session is None:
+                    raw_session = event.get("sessionId")
+                if isinstance(raw_session, str) and raw_session:
+                    sessions.add(raw_session)
+                elif raw_session is not None:
+                    return CompactionCount(None, "ambiguous_session")
+                if event.get("type") == "system" and event.get("subtype") == "compact_boundary":
+                    count += 1
+    except OSError:
+        return CompactionCount(None, "transcript_unavailable")
+    if events == 0:
+        return CompactionCount(None, "no_sample")
+    if len(sessions) != 1:
+        return CompactionCount(None, "ambiguous_session")
+    return CompactionCount(count, None)
+
+
 def _turn_model(record: Mapping[str, Any]) -> object:
     """The model the turn runs: the attested one, else the requested one.
 
@@ -205,6 +263,12 @@ def handoff_limits(profile: Mapping[str, Any] | None) -> tuple[int, int | None]:
         else None
     )
     return grace_s, hard_tokens
+
+
+def _handoff_compaction_limit(profile: Mapping[str, Any] | None) -> int | None:
+    """Return the configured compaction-count handoff limit, or None when the profile has none."""
+    limit = profile.get("coordinator_handoff_compactions") if isinstance(profile, Mapping) else None
+    return limit if type(limit) is int and limit > 0 else None
 
 
 def turn_context_percent(record: Mapping[str, Any], *, now: float | None = None) -> float | None:
@@ -441,6 +505,7 @@ def check(
     *,
     now: float | None = None,
     occupancy: ContextOccupancy | None = None,
+    compactions: CompactionCount | None = None,
     publish: bool = True,
 ) -> dict[str, Any]:
     """Evaluate one running coordinator turn. Only a verified crossing publishes a request, and only once."""
@@ -463,14 +528,40 @@ def check(
         return {**result, "context": "unknown", "reason": "no_coordinator_profile"}
     boundary = profile["coordinator_handoff_tokens"]
     grace_s, hard_tokens = handoff_limits(profile)
+    compaction_limit = _handoff_compaction_limit(profile)
     result.update(profile_id=profile["profile_id"], boundary_tokens=boundary)
+
     measured = turn_occupancy(record, now=now) if occupancy is None else occupancy
-    if measured.tokens is None or measured.observed_at is None:
-        return {**result, "context": "unknown", "reason": measured.reason}
-    result["context_tokens"] = measured.tokens
-    if measured.tokens < boundary:
-        return {**result, "context": "below_boundary"}
-    result["context"] = "at_boundary"
+    measured_tokens = measured.tokens if measured.observed_at is not None else None
+    if measured_tokens is not None:
+        result["context_tokens"] = measured_tokens
+        result["context"] = "at_boundary" if measured_tokens >= boundary else "below_boundary"
+    else:
+        result["context"] = "unknown"
+        result["reason"] = measured.reason
+
+    compaction_crossed = False
+    compaction_count: int | None = None
+    if compaction_limit is not None:
+        result["boundary_compactions"] = compaction_limit
+        counted = turn_compactions(record) if compactions is None else compactions
+        if counted.count is not None:
+            compaction_count = counted.count
+            result["compaction_count"] = compaction_count
+            if compaction_count >= compaction_limit:
+                result["compactions"] = "at_boundary"
+                compaction_crossed = True
+            else:
+                result["compactions"] = "below_boundary"
+        else:
+            result["compactions"] = "unknown"
+            result["compaction_reason"] = counted.reason
+
+    token_crossed = measured_tokens is not None and measured_tokens >= boundary
+    if not compaction_crossed and not token_crossed:
+        return result
+
+    trigger = "compactions" if compaction_crossed else "tokens"
     active, settled, unproven = _child_inventory(record)
     slot = _handoff_slot(record)
     request: dict[str, Any] = {
@@ -480,6 +571,11 @@ def check(
         "observed_at": measured.observed_at, "requested_at": time.time() if now is None else now,
         "active_children": active, "settled_children": settled, "unproven_children": unproven,
     }
+    if compaction_limit is not None:
+        request["boundary_compactions"] = compaction_limit
+        request["trigger"] = trigger
+        if compaction_count is not None:
+            request["compaction_count"] = compaction_count
     if hard_tokens is not None:
         request["hard_tokens"] = hard_tokens
     if slot is not None:
@@ -511,36 +607,48 @@ def notify_handoff(
     tokens = request["context_tokens"]
     grace_s = request.get("grace_seconds", DEFAULT_HANDOFF_GRACE_SECONDS)
     hard_tokens = request.get("hard_tokens")
+    trigger = request.get("trigger")
+    boundary_compactions = request.get("boundary_compactions")
+    compaction_count = request.get("compaction_count")
     req_path = request_path(task_id, run_nonce)
     recipients = _handoff_recipients(request)
     idempotency_key = f"coordinator-handoff:{task_id}:{run_nonce}"
-    body = json.dumps(
-        {
-            "schema": REQUEST_SCHEMA,
-            "action": "handoff",
-            "urgent": True,
-            "task_id": task_id,
-            "run_nonce": run_nonce,
-            "stream": stream,
-            "boundary_tokens": boundary,
-            "context_tokens": tokens,
-            "grace_seconds": grace_s,
-            "hard_tokens": hard_tokens,
-            "request_path": str(req_path),
-            "recipients": list(recipients),
-            "active_children_count": len(request.get("active_children") or ()),
-            "settled_children_count": len(request.get("settled_children") or ()),
-            "unproven_children_count": len(request.get("unproven_children") or ()),
-            "instruction": (
-                "Context handoff boundary reached. New child dispatches are refused "
-                "(coordinator_handoff_required). Finish the active decision, write your handoff note "
-                "with active_children wait handles, settled_children evidence, and any unproven_children "
-                "entries from request_path, record `dispatch handoff-receipt --outcome handoff`, and "
-                "exit cleanly before the grace window or hard token ceiling expires."
-            ),
-        },
-        sort_keys=True,
+    boundary_phrase = (
+        "Compaction handoff limit reached."
+        if trigger == "compactions"
+        else "Context handoff boundary reached."
     )
+    payload: dict[str, Any] = {
+        "schema": REQUEST_SCHEMA,
+        "action": "handoff",
+        "urgent": True,
+        "task_id": task_id,
+        "run_nonce": run_nonce,
+        "stream": stream,
+        "boundary_tokens": boundary,
+        "context_tokens": tokens,
+        "grace_seconds": grace_s,
+        "hard_tokens": hard_tokens,
+        "request_path": str(req_path),
+        "recipients": list(recipients),
+        "active_children_count": len(request.get("active_children") or ()),
+        "settled_children_count": len(request.get("settled_children") or ()),
+        "unproven_children_count": len(request.get("unproven_children") or ()),
+        "instruction": (
+            f"{boundary_phrase} New child dispatches are refused "
+            "(coordinator_handoff_required). Finish the active decision, write your handoff note "
+            "with active_children wait handles, settled_children evidence, and any unproven_children "
+            "entries from request_path, record `dispatch handoff-receipt --outcome handoff`, and "
+            "exit cleanly before the grace window or hard token ceiling expires."
+        ),
+    }
+    if trigger is not None:
+        payload["trigger"] = trigger
+    if boundary_compactions is not None:
+        payload["boundary_compactions"] = boundary_compactions
+    if compaction_count is not None:
+        payload["compaction_count"] = compaction_count
+    body = json.dumps(payload, sort_keys=True)
     deliveries: dict[str, dict[str, Any]] = {}
     try:
         from lu_machinery.fleet_comms.artifacts import ArtifactStoreError
@@ -634,18 +742,24 @@ def _alert_unknown_context(
     the alert when this call published it, else None.
     """
     key = (str(decision["task_id"]), str(decision["run_nonce"]))
-    if decision.get("context") != "unknown":
+    if decision.get("action") == "handoff":
+        _unknown_since.pop(key, None)
+        return None
+    context_unknown = decision.get("context") == "unknown"
+    compactions_unknown = decision.get("compactions") == "unknown"
+    if not context_unknown and not compactions_unknown:
         _unknown_since.pop(key, None)
         return None
     since, alerted = _unknown_since.setdefault(key, (now, False))
     if alerted:
         return None
+    reason = decision.get("reason") if context_unknown else decision.get("compaction_reason")
     alert = {
         "schema": "lu.coordinator-context-unknown.v1", "action": "context_unknown", "urgent": True,
-        "task_id": key[0], "run_nonce": key[1], "stream": decision["stream"], "reason": decision.get("reason"),
+        "task_id": key[0], "run_nonce": key[1], "stream": decision["stream"], "reason": reason,
         "unknown_seconds": round(now - since),
-        "instruction": "This coordinator's context size cannot be read, so its handoff boundary is not enforced. "
-                       "Ask it for a handoff, or fix the reading the reason names.",
+        "instruction": "This coordinator's context size or compaction count cannot be read, so its handoff boundary "
+                       "is not enforced. Ask it for a handoff, or fix the reading the reason names.",
     }
     try:
         from lu_machinery.fleet_comms.artifacts import ArtifactStoreError
@@ -674,6 +788,7 @@ def enforce_running_turn(
     *,
     now: float | None = None,
     occupancy: ContextOccupancy | None = None,
+    compactions: CompactionCount | None = None,
     notify: bool = True,
     plane_root: Path | None = None,
 ) -> dict[str, Any]:
@@ -686,9 +801,13 @@ def enforce_running_turn(
     """
     from lu_machinery.dispatcher import worker
 
-    decision = check(task_id, run_nonce, now=now, occupancy=occupancy)
+    decision = check(task_id, run_nonce, now=now, occupancy=occupancy, compactions=compactions)
     # A turn placed on a peer writes its session there, so main reads nothing here even when the peer reads it.
-    unreadable_here = occupancy is None and worker._placed_server(store.read(task_id, run_nonce) or {}) is not None
+    placed = worker._placed_server(store.read(task_id, run_nonce) or {}) is not None
+    unreadable_here = placed and (
+        (decision.get("context") == "unknown" and occupancy is None)
+        or (decision.get("context") != "unknown" and decision.get("compactions") == "unknown" and compactions is None)
+    )
     if notify and not unreadable_here and (alert := _alert_unknown_context(
             decision, now=time.time() if now is None else now, plane_root=plane_root)):
         decision["alert"] = alert
@@ -722,9 +841,14 @@ def enforce_running_turn(
     ):
         elapsed = current - float(requested_at)
         if elapsed >= grace_s:
+            crossed_desc = (
+                f"reaching {request['boundary_compactions']} compactions"
+                if request.get("trigger") == "compactions" and request.get("boundary_compactions") is not None
+                else f"crossing {request['boundary_tokens']} tokens"
+            )
             diagnostic = (
                 f"coordinator_handoff_grace_timeout: turn {task_id} did not record handoff-receipt "
-                f"within {grace_s}s grace window after crossing {request['boundary_tokens']} tokens "
+                f"within {grace_s}s grace window after {crossed_desc} "
                 f"(request {req_path})"
             )
             return {
@@ -750,9 +874,14 @@ def enforce_running_turn(
             and measured.tokens >= hard_tokens
             and (initial_tokens < hard_tokens or measured.tokens > initial_tokens)
         ):
+            after_desc = (
+                f"after handoff request at {request['boundary_compactions']} compactions"
+                if request.get("trigger") == "compactions" and request.get("boundary_compactions") is not None
+                else f"after handoff request at {request['boundary_tokens']} tokens"
+            )
             diagnostic = (
                 f"coordinator_handoff_hard_ceiling: turn {task_id} reached {measured.tokens} tokens "
-                f"(hard ceiling {hard_tokens}) after handoff request at {request['boundary_tokens']} tokens "
+                f"(hard ceiling {hard_tokens}) {after_desc} "
                 f"without recording handoff-receipt (request {req_path})"
             )
             return {
@@ -796,10 +925,19 @@ def child_dispatch_refusal(
     if publish and notify and not decision.get("duplicate"):
         notify_handoff(request, plane_root=plane_root)
     req_path = request_path(parent_task_id, parent_run_nonce)
+    if request.get("trigger") == "compactions" and request.get("boundary_compactions") is not None:
+        limit_desc = (
+            f"{request['boundary_compactions']}-compaction handoff limit "
+            f"({request.get('compaction_count')} compactions; request {req_path})"
+        )
+    else:
+        limit_desc = (
+            f"{request['boundary_tokens']}-token context handoff boundary "
+            f"({request['context_tokens']} tokens; request {req_path})"
+        )
     return (
         f"coordinator_handoff_required: coordinator turn {parent_task_id} reached its "
-        f"{request['boundary_tokens']}-token context handoff boundary "
-        f"({request['context_tokens']} tokens; request {req_path}). "
+        f"{limit_desc}. "
         "Finish the active decision, write your handoff note, record "
         "`dispatch handoff-receipt --outcome handoff`, and exit cleanly; "
         "no new child dispatches are permitted."

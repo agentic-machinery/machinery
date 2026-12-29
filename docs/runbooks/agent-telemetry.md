@@ -272,6 +272,10 @@ The daily improvement loop's data pack (#1880, #1938):
   Below it stand the dashboard readings that got clearly worse: the last day against the 7 and the 30 days before, with
   size and owner. Readings, limits and the reason for the limits are in `lu_machinery/config/health_round.yaml`; a card
   row that starts with `` `reading:<key>` `` names the owner.
+- **Review safety filters.** The all-server text report counts reviews ended by each provider's safety filter in the
+  24 hours ending at `until`. It counts each refused attempt and credits the first completed retry on the same
+  repository, pull request or branch, and head once. A day without a recorded refusal has no line. Older records
+  with an unnamed error cannot identify a safety filter. An unreadable task store leaves the count unavailable.
 - **Weeks.** This week is the 7 days ending at `until` (default now); last week is the 7 days before. Each metric
   shows both weeks, the change, and per week its `denominator`, `known` items and `unknown_share`. `null` is
   unknown, never zero, and an unknown item never counts as a success.

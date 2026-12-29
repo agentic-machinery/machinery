@@ -1151,8 +1151,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.scope == "all" and args.host_id is None:
         from lu_machinery.ops import health_round  # lazy-ok: production delivery only
+        from lu_machinery.tools.failure_causes import review_safety_line  # lazy-ok: trusted text only
 
         print(health_round.section() + "\n")
+        end = datetime.fromisoformat(document["result"]["weeks"]["this_week"]["until"])
+        try:
+            line = review_safety_line(batch_state / "tasks", until=end)
+        except (OSError, ValueError):
+            line = "Review safety filter counts unavailable because task records could not be read."
+        if line:
+            print(line)
     print(render_text(document))
     return 0
 

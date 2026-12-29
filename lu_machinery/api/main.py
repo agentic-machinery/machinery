@@ -137,7 +137,6 @@ from .provider_limits import router as provider_limits_router
 from .releases_router import router as releases_router
 from .repository_authority import build_repository_authority, cwd_role
 from .resilience import get_resilience_snapshot, resilience_middleware, route_template
-from .rollover_router import collect_rollover_orient_data
 from .route_contracts import NAV_GROUPS, PAGE_CONTRACTS
 from .rules_router import router as rules_router
 from .runtime_router import router as runtime_router
@@ -458,8 +457,6 @@ ORIENT_SECTION_TTLS: dict[str, float] = {
     "runtime": 60.0,
     "delegate": 30.0,
     "capacity": 15.0,
-    # One rollover audit costs about 5 s of CPU, and rollovers change rarely.
-    "rollovers": 120.0,
     "health": 15.0,
     "session_hints": 60.0,
 }
@@ -471,7 +468,6 @@ ORIENT_SECTION_SOURCES: dict[str, str] = {
     "runtime": "fs",
     "delegate": "fs",
     "capacity": "fs",
-    "rollovers": "fs",
     "health": "probe",
     "session_hints": "fs",
 }
@@ -510,7 +506,7 @@ ORIENT_SECTION_KEYS: tuple[str, ...] = tuple(ORIENT_SECTION_TTLS.keys())
 # blocking decisions (governance), health, and the handoff pointers / current goal
 # (session_hints). Excludes the three heavy sections — ``pipeline`` (~2k module stats),
 # ``issues`` (full gh list), ``wiki`` (per-track coverage) — which are fetched on demand via
-# ``?sections=...``. ``capacity``, ``health``, ``delegate``, and ``rollovers`` stay in the
+# ``?sections=...``. ``capacity``, ``health``, and ``delegate`` stay in the
 # preset but are cache-first / detached so a hung collector cannot pin the gather at 5 s
 # (#6983, #10866).
 LEAN_ORIENT_SECTIONS: tuple[str, ...] = (
@@ -518,18 +514,17 @@ LEAN_ORIENT_SECTIONS: tuple[str, ...] = (
     "runtime",
     "delegate",
     "capacity",
-    "rollovers",
     "health",
     "session_hints",
 )
 
-# Lean ``capacity``, ``health``, ``delegate``, ``rollovers`` and the full
-# orient's ``issues`` are cache-first and detached: CodexBar, integrity
-# canaries, GitHub, and hung delegate/rollover collectors must not pin
-# ``asyncio.gather`` at the 5 s section wall (#6983, #10866). A short join lets
-# cheap collectors populate the same request. A collector still running after
-# the wait can only contribute a previously measured value.
-DETACHED_ORIENT_SECTION_KEYS: frozenset[str] = frozenset({"capacity", "health", "delegate", "rollovers", "issues"})
+# Lean ``capacity``, ``health``, ``delegate`` and the full orient's ``issues``
+# are cache-first and detached: CodexBar, integrity canaries, GitHub, and hung
+# delegate collectors must not pin ``asyncio.gather`` at the 5 s section wall
+# (#6983, #10866). A short join lets cheap collectors populate the same
+# request. A collector still running after the wait can only contribute a
+# previously measured value.
+DETACHED_ORIENT_SECTION_KEYS: frozenset[str] = frozenset({"capacity", "health", "delegate", "issues"})
 DETACHED_ORIENT_INLINE_WAIT_S = 0.4
 # Each context limits concurrent slow scans to protect request threads from
 # GIL contention. Collectors can outlive a request or app shutdown, so the
@@ -1195,11 +1190,6 @@ def _collect_capacity_orient_data(ctx: MonitorContext | None = None) -> dict:
     }
 
 
-def _collect_rollovers_orient_data(ctx: MonitorContext | None = None) -> dict:
-    resolved_ctx = resolve_context(ctx)
-    return collect_rollover_orient_data(live_repo_root=resolved_ctx.roots.state_root)
-
-
 logger = logging.getLogger(__name__)
 
 
@@ -1712,6 +1702,11 @@ class OrientLayout:
     product: Mapping[str, OrientSection]
 
 
+# Retired machinery sections mapped to the preceding section so product
+# contributions anchored after them still compose without exposing the section.
+_RETIRED_ORIENT_ANCHORS: Mapping[str, str] = {"rollovers": "capacity"}
+
+
 def _orient_layout(product: ProductContribution) -> OrientLayout:
     """Compose the machinery sections with the product's at their ``after`` anchors."""
     specs = _orient_section_specs(product)
@@ -1719,12 +1714,17 @@ def _orient_layout(product: ProductContribution) -> OrientLayout:
     keys = list(ORIENT_SECTION_KEYS)
     pending = dict(sections)
     while pending:
-        placed = [key for key, section in pending.items() if section.after in keys]
+        placed = [
+            (key, anchor)
+            for key, section in pending.items()
+            if (anchor := section.after if section.after in keys else _RETIRED_ORIENT_ANCHORS.get(section.after))
+            in keys
+        ]
         if not placed:
             raise RuntimeError(f"orient sections with unknown anchors: {sorted(pending)}")
-        for key in placed:
+        for key, anchor in placed:
             section = pending.pop(key)
-            keys.insert(keys.index(section.after) + 1, key)
+            keys.insert(keys.index(anchor) + 1, key)
             specs[key] = (section.collector, section.is_async)
     lean_keys = set(LEAN_ORIENT_SECTIONS) | {key for key, section in sections.items() if section.lean}
     lean = tuple(key for key in keys if key in lean_keys)
@@ -1767,7 +1767,6 @@ def _orient_section_specs(product: ProductContribution) -> dict[str, tuple[Calla
         "runtime": (_collect_runtime_orient_data, False),
         "delegate": (_collect_delegate_orient_data, False),
         "capacity": (_collect_capacity_orient_data, False),
-        "rollovers": (_collect_rollovers_orient_data, False),
         "health": (health, False),
         "session_hints": (_collect_session_hints_orient_data, False),
     }
@@ -1973,7 +1972,7 @@ async def orient(
     lean: bool = Query(
         False,
         description="Lean cold-start preset: return only the lightweight sections "
-        "(git, runtime, delegate, rollovers, governance, health, session_hints), "
+        "(git, runtime, delegate, capacity, governance, health, session_hints), "
         "skipping the heavy pipeline/issues/wiki and idle_prs. Ignored when 'sections' is given.",
     ),
     sections: str | None = Query(

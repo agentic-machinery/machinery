@@ -652,7 +652,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "http",
         "One-shot agent and dashboard orientation snapshot. The lean steering view shows red pools first, then amber, "
         "with projected allowance left at weekly reset, hours to reset and live workers per pool.",
-        "Git, GitHub issues, pipeline state, runtime files, delegate state, broker, rollover registry, wiki, governance, health, and session hints.",
+        "Git, GitHub issues, pipeline state, runtime files, delegate state, broker, wiki, governance, health, and session hints.",
         "Per-section TTLs in main.py; ?fresh=true invalidates orient cache entries and needs a caller the shared local guard accepts.",
         ("orient.html", "index.html", "agents"),
         "Aggregates many other API sections.",
@@ -665,8 +665,8 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/monitor/brief/v1",
         "exact",
         "http",
-        "Daily Monitor brief for the home page and agents: needs your answer, every running, starting and queued task "
-        "below the task that started it, what finished and failed in the past hours with the recorded code of a failure, the last sign on GitHub of each recorded cloud agent, unproven owner orders and overdue standing steps, blocked work, server-ranked limits running "
+        "Daily Monitor brief for the home page, Fleet and agents: needs your answer, every running, starting and queued task "
+        "below the task that started it, 12-hour task outcomes with recorded failure and refusal codes, the last sign on GitHub of each recorded cloud agent, unproven owner orders and overdue standing steps, blocked work, server-ranked limits running "
         "out, 24h delivered work (merged PRs plus journal decisions/applied changes), machinery trouble (alerts, work "
         "failures, disk and untrusted readings), and zero-decision lead selection.",
         "Stored Monitor readings only: owner waits, owner orders, the workers snapshot of the dispatch task store with the stored title "
@@ -676,7 +676,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "stored observations only without starting collections, calling HTTP routes or calling providers. Every section "
         "carries source, observation time, age, bound, state and reason; private repositories appear as counts only, and "
         "a task of theirs without its title.",
-        ("index.html", "operators", "agents"),
+        ("index.html", "fleet.html", "operators", "agents"),
         "Public-safe daily brief sharing stored readers with /api/orient?view=steering without changing orient or steering.",
         "low; missing, stale or refused sources stay typed unknown and never hide healthy sections",
         "keep as the shared home-page and agent daily brief",
@@ -1277,12 +1277,12 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "live workers, landed today, needs, next, folded resting areas, and on-demand per-area ownership ledger), then "
         "agents at work (plain-English role, project, model, account, running time, optional open-PR title "
         "and status, and server reporting distinguishing fresh, stale, and missing Infra reports), then "
-        "recently finished dispatches, owner-computer reports, external coordinators and the cloud sessions our tools started; "
+        "12-hour task outcomes from the local brief, owner-computer reports, external coordinators and the cloud sessions our tools started; "
         "folded keep/close decisions, Fleet Comms counters, seats, a link to "
         "/model-stats#token-use, legacy delivery-filter forwarding to /comms, and an on-demand loopback-only reader "
         "for ACP discussions with best-effort secrets-and-paths redaction.",
         "GET /api/session-streams/v1/coordinators (and on-demand /api/session-streams/v1/coordinators/{id} for the area ledger), "
-        "/api/fleet/workers/v1, /api/delegate/active, /api/delegate/recent, /api/comms/v1/metrics, /api/fleet/seats, "
+        "/api/fleet/workers/v1, /api/delegate/active, /api/monitor/brief/v1, /api/delegate/recent, /api/comms/v1/metrics, /api/fleet/seats, "
         "/api/fleet/seats?view=own-computers, optional /api/git/pull-requests, "
         "and on-demand /api/fleet/acp/conversations and /api/runtime/acp/conversations/{conversation_id}/transcript.",
         "HTTP reads every 30 seconds for live panels. Load and polling make zero transcript requests. "

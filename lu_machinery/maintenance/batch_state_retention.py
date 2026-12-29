@@ -1126,6 +1126,7 @@ def plan_retention(
     junit_min_age_days: float = DEFAULT_JUNIT_MIN_AGE_DAYS,
     apply: bool = False,
     apply_snapshots: bool = True,
+    measure_sizes: bool = True,
     now: datetime | None = None,
     on_before_lock: Callable[[], None] | None = None,
     on_after_digest: Callable[[], None] | None = None,
@@ -1133,6 +1134,8 @@ def plan_retention(
 ) -> dict[str, Any]:
     """Measure every batch_state subtree. Rewrite only eligible sidecars and prune expired JUnit attempts.
 
+    With ``measure_sizes=False``, directory sizes and the overall byte count
+    are unknown (JSON null). Every selection and reclaimable total is still computed.
     ``batch_state`` must be a directory named ``batch_state``. A symlink at any
     level is ignored: every open, stat, write, unlink, and rmdir below that
     directory uses a descriptor opened with ``O_NOFOLLOW``. Non-terminal tasks,
@@ -1150,6 +1153,7 @@ def plan_retention(
             junit_min_age_days=validated_junit_age,
             apply=apply,
             apply_snapshots=apply and apply_snapshots,
+            measure_sizes=measure_sizes,
             now=now or datetime.now(UTC),
             on_before_lock=on_before_lock,
             on_after_digest=on_after_digest,
@@ -1167,6 +1171,7 @@ def _plan_open(
     junit_min_age_days: float,
     apply: bool,
     apply_snapshots: bool,
+    measure_sizes: bool,
     now: datetime,
     on_before_lock: Callable[[], None] | None,
     on_after_digest: Callable[[], None] | None,
@@ -1246,13 +1251,13 @@ def _plan_open(
         if info is None or stat.S_ISLNK(info.st_mode):
             continue
         if stat.S_ISREG(info.st_mode):
-            nbytes = info.st_size
+            nbytes: int | None = info.st_size
         elif stat.S_ISDIR(info.st_mode):
             child = _open_dir(root_fd, name)
             if child is None:
                 continue
             try:
-                nbytes = _tree_bytes_at(child)
+                nbytes = _tree_bytes_at(child) if measure_sizes else None
             finally:
                 os.close(child)
         else:
@@ -1278,7 +1283,7 @@ def _plan_open(
         "one_off_artifacts": _one_off_files_at(root_fd, now=now),
         "one_off_min_bytes": DEFAULT_ONE_OFF_MIN_BYTES,
         "totals": {
-            "bytes": sum(row["bytes"] for row in subtrees),
+            "bytes": sum(row["bytes"] for row in subtrees) if measure_sizes else None,
             "reclaimable_bytes": sum(row["reclaimable_bytes"] for row in subtrees),
         },
         "selected": selected,

@@ -190,7 +190,13 @@ environment a worker gets, and it runs the code that prepares a placed run:
   They always come from main's `uv.lock`. When the reviewed lock differs, the reviewer's prompt names
   the packages that differ, and nothing from the change is installed. A bound attempt sends an exact
   prompt that cannot hold this notice, so it is still refused, as `full_review_interpreter_unavailable`.
-- The commit must be present or fetchable (`commit_missing`, `commit_fetch_failed`).
+- The peer checks its object store and then tries to fetch the commit from the registered origin.
+  For a reader, `commit_missing` or `origin_fetch_unsupported` lets main send the pinned history
+  directly from its object store. The Git pack excludes ancestors of the fork from `origin/main`
+  when available. It must fit both `upload_budget_bytes` and the peer's `put_quota_bytes`.
+  The peer can fetch a missing fork commit from origin. It checks the pack and commit type,
+  then repeats `can_run` before admission. This also applies to a dry run. The transfer updates
+  no refs. An older peer can refuse `import_head` with `verb_unknown` and the usual fallback applies.
 
 For a pinned older head, the peer first checks its registered clone’s installed packages.
 If needed, it searches the first-parent history of main for a revision matching both
@@ -235,6 +241,22 @@ supervisor and recovery commands use the recorded path even if the override is u
 in the shell running them. Keep that file available while any task that uses it can
 still need recovery.
 
+## Where a reader's checkout lives
+
+A read-only task placed on a peer has one linked checkout, on that peer. The dry-run plan
+shows `worktree: null`. Main checks the proposed name for collisions and records the branch,
+start commit and review pins. It omits `worktree_path` and `cwd`. If admission falls back
+to main, even at slot reservation, main creates the checkout before launching the reader.
+After a peer start, a lost reply still requires reconciliation and cannot start another worker.
+
+The peer must report a linked checkout with the expected branch, origin, head and base
+before launch. The placement record keeps the verified head and base under `prepared`.
+Settlement uses that evidence for `head_sha` and records `worktree_disposition: absent`
+with reason `peer_only`. The peer's sealed audit still determines dirty state.
+A record that names a checkout keeps the original inspection and removal rules across a release
+change. A missing directory for such a record still requires investigation. Placed writers
+keep their main checkout for landing, ownership verification and recovery.
+
 ## Artifact files of a placed run
 
 A worker on a peer writes its artifact files (a hand-off, a patch, a PR body) to
@@ -277,8 +299,9 @@ The alert names the rules. In the record, `omitted` groups SHA-256 digests of th
 path bytes by rule. A skipped directory stands for its entire subtree. More than 3,072 omissions
 stops the export with `omission_count`. No skipped name or link target enters the alert.
 
-A peer that does not answer keeps the run and its charge, and the next dispatch or
-settlement that reaches the peer copies the files. The task record was then written before the
+A start skips busy or incomplete copies and releases runs with all files on main or none to copy.
+The next placed run's settlement copies outstanding files. Hourly cleanup copies them when it
+recovers a run whose supervisor died. If the peer did not answer, the task record predates the
 copy and has no `placement.artifacts`: look in `<task-id>.artifacts/placed-<run nonce>/`.
 
 ### Recover retained artifacts after upgrading
@@ -431,6 +454,30 @@ commands on the peer go to main instead of the peer's own store:
 - `deliveries receive`, with `--recipient` and `--worker-id` both the task id and the default
   lease and attempts;
 - `deliveries ack`, of a delivery addressed to the task, without `--acknowledgment-artifact-id`.
+
+### Connection reuse and recovery
+
+An ordinary placed worker reuses one OpenSSH login between commands. Each command still
+opens a channel and runs the same forced command. Main reads the live placement and checks
+the request under the task lock. For receive, ack and review waits the peer can take the
+nonce from its private launch record when it matches the launch hash. Grants, stops and
+worker mail support still come from main. A missing, invalid or stale launch record leaves
+the original scope lookup and one-shot transport in place. Either server can upgrade first.
+
+The client uses the launch's private `.task` directory as its working directory so the
+control socket has a short relative name. Use absolute paths in the relay SSH configuration.
+OpenSSH retires an idle login after 120 seconds. Each request still has its own 120-second
+timeout. A disconnect can leave a claim on main. The relay reports the failure without
+replaying the request. Receive again as the same worker to resume the lease. Acknowledge
+the returned delivery ID and fence once. Reuse the original idempotency key for a publish
+whose outcome is unknown.
+
+For the first busy hour after rollout, compare new authenticated connections from the peer
+with the number of placed launches and gaps longer than two minutes. Count logins separately
+from forced-command starts. Check time to the next inbox poll, CPU on both hosts and peak
+memory on main. The target is at most 300 new logins per comparable hour with no increase
+in mail delay. A login per poll warrants checking the launch record, directory permissions
+and whether the SSH configuration changed.
 
 ### Read-only helpers of a placed writer
 

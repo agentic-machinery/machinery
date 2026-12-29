@@ -101,7 +101,7 @@
     <div id="brief-cloud-content"></div>
   </section>
   <section class="brief-section wide" id="brief-ended" aria-labelledby="brief-ended-title">
-    <h2 id="brief-ended-title">Finished and failed <span class="age" id="brief-ended-age"></span> <a class="more" href="/fleet">Fleet →</a></h2>
+    <h2 id="brief-ended-title">Task outcomes <span class="age" id="brief-ended-age"></span> <a class="more" href="/fleet">Fleet →</a></h2>
     <p id="brief-ended-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="brief-ended-content">Loading…</div>
   </section>
@@ -180,7 +180,7 @@ const {
   escapeHtml, safeHttpUrl, toDate, utc, span, plainAge, relative, ageSpan, validPct, table, td, text, unknown, chip,
   clockUtc, displayAgent, poolDisplayLabel, ciLabel, fetchJson, snapshotClockStamp, panelFreshness, panelBoundSeconds,
   plainHeadingAge, PLAN_PROBLEMS, isRefusal, failureSentence, updateOwnerWaitsFromBrief, updateOwnerWaitsError, taskAccountPool,
-  accountPanel, createPanelRunner,
+  accountPanel, createPanelRunner, sourceFreshness, workLabel, taskName, ENDED_LABELS, endedSummary,
 } = Machinery;
 
 const accounts = accountPanel(["/api/state/pace/v1", "/api/ai-accounts/v1"], renderBriefPace);
@@ -228,20 +228,6 @@ function briefElapsedSeconds(reading, now = Date.now()) {
     ? Math.max(reading._heldElapsedS, elapsed) : elapsed;
   reading._heldElapsedS = held;
   return Math.max(0, servedS) + held;
-}
-
-function sourceFreshness(section, elapsedS) {
-  if (!section || typeof section !== "object") return {state: "unknown", ageS: null, boundS: null, reason: "missing"};
-  const boundS = typeof section.bound_s === "number" && Number.isFinite(section.bound_s) && section.bound_s > 0 ? section.bound_s : null;
-  const baseAge = typeof section.age_s === "number" && Number.isFinite(section.age_s) && section.age_s >= 0 ? section.age_s : null;
-  if (section.state === "unknown" || baseAge === null || elapsedS === null) {
-    return {state: "unknown", ageS: null, boundS, reason: section.reason || "age_unknown"};
-  }
-  const ageS = baseAge + elapsedS;
-  if (section.state === "stale" || (boundS !== null && ageS > boundS)) {
-    return {state: "stale", ageS, boundS, reason: section.reason || `${section.source || "reading"}_stale`};
-  }
-  return {state: section.state === "partial" ? "partial" : "fresh", ageS, boundS, reason: section.reason || null};
 }
 
 function briefSectionState(section, reading, now = Date.now()) {
@@ -314,11 +300,12 @@ function waitReason(limits) {
 
 const queuedStart = item => item.state === "waiting" || item.state === "waiting_gone";
 
-// A task without a public title goes by its own name.
 function workName(item) {
-  const name = item.private ? "Private work" : item.title || (item.title_withheld ? null : item.task_id);
-  return name ? escapeHtml(name)
-    : `<span class="warn">${item.title_withheld ? "Title withheld until its repository is confirmed public" : "Name not recorded"}</span>${item.task_id ? ` <span class="brief-who">${escapeHtml(item.task_id)}</span>` : ""}`;
+  const name = escapeHtml(workLabel(item));
+  if (!item.private && item.title_withheld && taskName(item)) {
+    return `<span class="warn">${name}</span> <span class="brief-who">${escapeHtml(taskName(item))}</span>`;
+  }
+  return name;
 }
 
 const known = (value, word) => value ? escapeHtml(value) : `<span class="warn">${word} unknown</span>`;
@@ -354,8 +341,9 @@ function renderBriefRunning(section, reading = null, now = Date.now()) {
   const unseen = Array.isArray(section.unseen_servers) ? section.unseen_servers : [];
   // Each server that is not or not fully known is named, whatever else is missing.
   const missing = [
-    ...(st.state === "partial" && section.reason !== "other_servers_own_tasks_unknown" ? [plainReason(st.reason) || "some task records could not be read"] : []),
-    ...(unseen.length ? [`tasks that ${unseen.join(" and ")} started itself are not known`] : []),
+    ...(st.state === "partial" && !section.reason?.startsWith("peer_task_report_") && section.reason !== "other_servers_own_tasks_unknown" ? [plainReason(st.reason) || "some task records could not be read"] : []),
+    ...(unseen.length ? [`Missing task report from ${unseen.join(" and ")}`] : []),
+    ...(section.reason === "peer_task_report_stale" ? ["A peer task report is stale"] : []),
   ];
   const notes = missing.map(gap => `<p class="warn">Not complete: ${escapeHtml(gap)}.</p>`).join("");
   const perServer = new Map();
@@ -376,14 +364,9 @@ function renderBriefRunning(section, reading = null, now = Date.now()) {
 }
 
 function endedRow(item) {
-  const state = {
-    failed: {cls: "bad", label: "Failed"},
-    stopped: {cls: "", label: "Stopped"},
-    finished: {cls: "ok", label: "Finished"},
-    deferred: {cls: "", label: "Deferred"},
-  }[item.result] || {cls: "", label: String(item.result || "Ended")};
+  const [label, cls] = ENDED_LABELS[item.result] || ["Unknown", "warn"];
   const facts = [known(item.project, "project"), known(item.observed_model || item.model, "model"), known(workAccount(item), "account")];
-  return `<li class="run-row" data-depth="0"><span class="run-state ${state.cls}">${escapeHtml(state.label)}</span>`
+  return `<li class="run-row" data-depth="0"><span class="run-state ${cls}">${label}</span>`
     + `<span class="run-title">${item.code ? `<strong>${escapeHtml(item.code.replaceAll("_", " "))}</strong>: ` : ""}${workName(item)}</span>`
     + `<span class="run-facts">${facts.map(fact => `<span>${fact}</span>`).join("")}</span>`
     + `<span class="run-age">${escapeHtml(relative(item.ended_at))}</span></li>`;
@@ -424,25 +407,15 @@ function renderBriefCloud(section, reading = null, now = Date.now()) {
 
 function renderBriefEnded(section, reading = null, now = Date.now()) {
   const st = briefSectionState(section, reading, now);
-  if (st.state === "unknown") {
-    return `<p class="warn">Unknown what finished or failed: ${escapeHtml(plainReason(st.reason) || "the task store was not read")}.</p>`
-      + sectionMetaFooter(section, st);
-  }
-  const stale = st.state === "stale" ? '<p class="warn">Old reading: newer results are not known.</p>' : "";
-  const short = section.state === "partial" || section.reason === "some_task_records_unreadable";  // an old reading stays incomplete
-  const partial = short ? '<p class="warn">Not complete: some task records could not be read.</p>' : "";
+  const summary = endedSummary(section, st);
+  if (st.state === "unknown" || !Array.isArray(section?.items)) return summary + sectionMetaFooter(section, st);
   const list = (rows, key) => {
     const [first, rest] = [rows.slice(0, MAX_BRIEF_ITEMS), rows.slice(MAX_BRIEF_ITEMS)];
     return (first.length ? `<ul class="run-list">${first.map(endedRow).join("")}</ul>` : "")
       + (rest.length ? `<details class="brief-subfold" data-subfold-key="${key}"${subfoldOpenAttr(key)}><summary>${rest.length} more</summary><ul class="run-list">${rest.map(endedRow).join("")}</ul></details>` : "");
   };
-  const deferred = typeof section.deferred === "number" ? section.deferred : section.items.filter(item => item.result === "deferred").length;
-  const deferredCount = deferred ? ` · ${short ? "at least " : ""}<strong>${deferred}</strong> deferred` : "";
-  const count = `<p class="run-count">Past ${escapeHtml(section.window_hours)} hours: ${short ? "at least " : ""}<strong>${section.total}</strong> finished or stopped · `
-    + `${short ? "at least " : ""}<strong class="${section.failed ? "bad" : ""}">${section.failed}</strong> failed${deferredCount}</p>`;
-  const elsewhere = section.other_servers.length ? `<p class="brief-meta">Without the tasks that ${escapeHtml(section.other_servers.join(" and "))} started itself.</p>` : "";
-  return stale + partial + count + list(section.items.filter(item => item.result === "failed"), "ended-failures") + list(section.items.filter(item => item.result !== "failed"), "ended-items")
-    + elsewhere + sectionMetaFooter(section, st);
+  return summary + list(section.items.filter(item => item.result === "failed"), "ended-failures")
+    + list(section.items.filter(item => item.result !== "failed"), "ended-items") + sectionMetaFooter(section, st);
 }
 
 function renderBriefOwnerOrders(section, reading = null, now = Date.now()) {
@@ -586,13 +559,18 @@ function renderBriefLimits(section, reading = null, now = Date.now()) {
   const items = Array.isArray(section?.items) ? section.items : [];
   const total = typeof section?.total === "number" ? section.total : items.length;
   const unknownCount = typeof section?.unknown_count === "number" ? section.unknown_count : 0;
+  const notes = (section.unknown_items || []).map(item => {
+    const value = item.balance != null ? `${BRIEF_NUM.format(item.balance)} ${item.unit}`
+      : item.left_pct != null ? `${item.left_pct}% left` : "";
+    return `<p class="brief-meta">${escapeHtml(limitAccount(item))} · ${escapeHtml([value, plainReason(item.reason)].filter(Boolean).join(" · "))}</p>`;
+  }).join("");
   const fineCount = typeof section?.fine_count === "number" ? section.fine_count : 0;
   const staleNote = st.state === "stale" ? '<p class="warn">Stale reading — usage may have changed.</p>' : "";
   if (!items.length) {
     const body = st.state === "fresh" && unknownCount === 0
       ? `<p class="ok">All ${fineCount} measured limit${fineCount === 1 ? "" : "s"} on pace.</p>`
       : `<p class="muted">No measured limit running out${unknownCount ? `; ${unknownCount} unknown` : ""}.</p>`;
-    return staleNote + body + sectionMetaFooter(section, st);
+    return staleNote + body + notes + sectionMetaFooter(section, st);
   }
   const shown = items.slice(0, MAX_BRIEF_ITEMS).sort((a, b) =>
     limitAccount(a).localeCompare(limitAccount(b)) || limitKind(a).localeCompare(limitKind(b)));
@@ -602,7 +580,7 @@ function renderBriefLimits(section, reading = null, now = Date.now()) {
   const more = extraBits.length
     ? `<a class="brief-more" href="${escapeHtml(safeHref(section.more_url) || "/subscriptions")}">${escapeHtml(extraBits.join(" · "))} →</a>`
     : (fineCount ? `<span class="brief-meta">${fineCount} on pace</span>` : "");
-  return staleNote + `<ul class="brief-list">${rows}</ul>` + sectionMetaFooter(section, st, more);
+  return staleNote + `<ul class="brief-list">${rows}</ul>` + notes + sectionMetaFooter(section, st, more);
 }
 
 function renderBriefPace(section, reading, now, credits, creditReading) {
@@ -621,6 +599,9 @@ function mergeDeliveredWithJournal(section, reading = null, now = Date.now(), jo
   if (jReading?.data?.availability === "available" && Array.isArray(jReading.data.entries)) {
     const jFresh = panelFreshness(jReading, now);
     const jBound = jFresh.bound ?? sources.journal?.bound_s ?? DEFAULT_JOURNAL_BOUND_S;
+    // Keep a complete server window while it is fresh if the separate 24h request returns only its first page.
+    if (jFresh.state === "fresh" && jReading.data.next_offset != null && !jReading.data.coverage_partial
+        && sourceFreshness(sources.journal, briefElapsedSeconds(reading, now)).state === "fresh") return section;
     const jTruncated = jReading.data.next_offset != null || jReading.data.coverage_partial === true;
     const jBaseState = jFresh.state === "unavailable" ? "unknown"
       : (jFresh.state === "fresh" && jTruncated ? "partial" : jFresh.state);
@@ -783,16 +764,15 @@ function renderBriefMachinery(mach, reading = null, now = Date.now(), brief = nu
   const mergedDelivered = brief?.delivered ? mergeDeliveredWithJournal(brief.delivered, reading, now, journalState) : null;
   const jMergedSrc = mergedDelivered?.sources?.journal || null;
   const jMergedEval = jMergedSrc ? sourceFreshness(jMergedSrc, jMergedSrc._clientAged ? 0 : elapsed) : null;
-  const jMergedFresh = Boolean(jMergedEval && jMergedEval.state === "fresh");
-  const liveLabels = brief
-    ? new Set(["Owner waits", "Limits", "Delivered history", "Alerts", "Telemetry", ...(jMergedSrc ? ["Journal"] : [])])
-    : new Set();
-  const untrusted = Array.isArray(mach.untrusted_readings)
-    ? mach.untrusted_readings.filter(u => !liveLabels.has(u.label)).map(u => ({...u}))
-    : [];
+  // The brief owns the verdict. Later failures can invalidate it, but a panel refresh cannot grant it.
+  const untrusted = Array.isArray(mach.untrusted_readings) ? [...mach.untrusted_readings] : [];
   if (brief) {
     const seen = new Set(untrusted.map(u => u.label));
     for (const [label, st, url] of [
+      ...(brief.running ? [["Running agents", briefSectionState(brief.running, reading, now), "#brief-running"]] : []),
+      ...(brief.cloud ? [["Cloud agents", briefSectionState(brief.cloud, reading, now), "#brief-cloud"]] : []),
+      ...(brief.ended ? [["Finished tasks", briefSectionState(brief.ended, reading, now), "#brief-ended"]] : []),
+      ...(brief.owner_orders ? [["Owner orders", briefSectionState(brief.owner_orders, reading, now), "#brief-owner-orders"]] : []),
       ["Owner waits", briefSectionState(brief.needs_answer, reading, now), "#owner-waits"],
       ["Blocked", briefSectionState(brief.blocked, reading, now), "/projects"],
       ["Limits", briefSectionState(brief.running_out, reading, now), "/subscriptions"],
@@ -808,14 +788,14 @@ function renderBriefMachinery(mach, reading = null, now = Date.now(), brief = nu
     }
   }
   if (untrusted.length) {
-    const first = untrusted.slice(0, 3).map(u => {
+    const links = untrusted.map(u => {
       const href = safeHref(u.url) || "#brief-machinery";
-      return `<a href="${escapeHtml(href)}" data-detail-key="reading-${escapeHtml(u.label)}">${escapeHtml(u.label)} (${escapeHtml(u.state)})</a>`;
+      const why = typeof u.reason === "string" && !u.reason.endsWith("_stale") ? ` · ${escapeHtml(plainReason(u.reason))}` : "";
+      return `<a href="${escapeHtml(href)}" data-detail-key="reading-${escapeHtml(u.label)}">${escapeHtml(u.label)} (${escapeHtml(u.state)})${why}</a>`;
     }).join(", ");
-    const extra = untrusted.length > 3 ? ` +${untrusted.length - 3} more` : "";
-    problems.push(`<span class="warn">Untrusted readings: ${first}${escapeHtml(extra)}</span>`);
+    problems.push(`<span class="warn">Untrusted readings: ${links}</span>`);
   }
-  if (!problems.length && (mach.ok === true || (jMergedFresh && !untrusted.length && al.state === "fresh" && mach.alerts?.firing === 0 && mach.alerts?.heartbeat === true && fa.state === "fresh" && mach.failures?.failed_work === 0 && !(mach.failures?.reporting_faults > 0) && mach.failures?.log_complete === true && mach.disk?.problem !== true))) {
+  if (!problems.length && mach.ok === true) {
     return '<span class="brief-machinery-title">Machinery:</span> <span class="ok">healthy — 0 alerts, 0 failed work (24h), all readings fresh.</span> '
       + '<a href="#alerts">Alerts</a> · <a href="/telemetry">Telemetry</a> · <a href="#disk">Disk</a>';
   }
@@ -830,7 +810,8 @@ function renderRepoStatus(repoStatus, reading = null, now = Date.now()) {
   const repos = Array.isArray(repoStatus?.repositories) ? repoStatus.repositories : [];
   if (!repos.length) return unknown(repoStatus?.reason || "repository status unavailable");
   const st = sourceFreshness(repoStatus, briefElapsedSeconds(reading, now));
-  const degraded = st.state !== "fresh";
+  // A short PR list leaves the separately read default-branch CI current.
+  const degraded = st.state !== "fresh" && !(st.state === "partial" && st.boundS !== null);
   const qual = st.state === "stale" ? "stale" : st.ageS === null ? "age unknown" : "freshness unknown";
   const note = st.state === "stale"
     ? `<p class="warn">Stale (${escapeHtml(st.ageS !== null ? plainAge(st.ageS) : "age unknown")}) — default-branch CI below may be out of date.</p>`
@@ -840,15 +821,20 @@ function renderRepoStatus(repoStatus, reading = null, now = Date.now()) {
     const baseCi = r.main_ci ? ciTxt.replace(/^CI /, "") : (r.status === "ok" ? "none reported" : "?");
     const mainCi = r.status === "ok" && r.main_ci && degraded ? `${baseCi} (${qual})` : baseCi;
     const mainCiCls = r.status !== "ok" || degraded ? "warn" : ciCls;
-    const statusText = r.status !== "ok" ? (plainReason(r.reason) || "unknown")
+    const freshness = r.status !== "ok" ? (plainReason(r.reason) || "unknown")
       : st.state === "stale" ? `stale (${st.ageS !== null ? plainAge(st.ageS) : "age unknown"})`
-      : degraded ? qual : "ok";
-    const statusCls = r.status === "ok" && !degraded ? "ok" : "warn";
+      : degraded ? qual : "";
+    const statusText = [freshness, r.coverage_note].filter(Boolean).join(" · ") || "ok";
+    const statusCls = r.status === "ok" && !degraded && !r.coverage_note ? "ok" : "warn";
+    const count = (n, partial = r.missing) => r.status === "ok" && Number.isSafeInteger(n) ? `${n}${partial ? "+" : ""}` : "?";
+    const open = r.status === "ok" ? (r.open ?? "?") : "?";
+    const breakdown = r.status === "ok" && r.drafts !== undefined
+      ? ` (${count(r.drafts)} drafts, ${count(r.held)} held)` : "";
     return [
       text(r.name),
-      text(r.status === "ok" ? (r.open ?? "?") : "?", "num"),
-      text(r.status === "ok" ? r.queued : "?", "num"),
-      text(r.status === "ok" ? r.ci_red : "?", r.ci_red ? "num bad" : "num"),
+      text(`${open}${breakdown}`, "num"),
+      text(count(r.queued), "num"),
+      text(count(r.ci_red, r.missing || r.missing_heads), r.ci_red ? "num bad" : "num"),
       text(mainCi, mainCiCls),
       text(r.live_workers ?? "?", r.live_workers === null ? "num warn" : "num ok"),
       text(statusText, statusCls),
@@ -1308,6 +1294,10 @@ function paintBrief(now = Date.now(), forceRender = false) {
     sourceFreshness(brief.machinery?.alerts, elapsed).state,
     sourceFreshness(brief.machinery?.failures, elapsed).state,
     brief.machinery?.disk && brief.machinery.disk.reason !== "disk_not_cached" ? sourceFreshness(brief.machinery.disk, elapsed).state : "none",
+    briefSectionState(brief.running, briefReading, now).state,
+    briefSectionState(brief.cloud, briefReading, now).state,
+    briefSectionState(brief.ended, briefReading, now).state,
+    briefSectionState(brief.owner_orders, briefReading, now).state,
     briefSectionState(brief.needs_answer, briefReading, now).state,
     briefSectionState(brief.blocked, briefReading, now).state,
     briefSectionState(brief.running_out, briefReading, now).state,
@@ -1382,7 +1372,8 @@ async function refreshBrief() {
     syncFoldDisclosure("alerts", brief.machinery?.alerts?.problem === true);
     syncFoldDisclosure("disk", brief.machinery?.disk?.problem === true);
     syncFoldDisclosure("tools", false);  // opened by hand only; while open it is read again here
-    syncFoldDisclosure("repo-status", brief.repo_status?.main_ci_problem === true);
+    syncFoldDisclosure("repo-status", brief.repo_status?.main_ci_problem === true
+      || brief.repo_status?.repositories?.some(r => r.coverage_note));
     // After first paint, populate the 24h Journal via the existing authorized read,
     // throttled to at most once per Journal freshness bound (no extra timer loop).
     void refreshJournal24h(brief, reading, Date.now());

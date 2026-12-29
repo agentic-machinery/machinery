@@ -287,6 +287,8 @@ def inventory(tmp_path, tmp_path_factory, monkeypatch):
     # The pre-push gate runs pytest with a basetemp outside /tmp. The sweep
     # only accepts a real system temp, so the fixture root cannot be tmp_path.
     root = Path(tempfile.mkdtemp(prefix="impl-8755-temp-", dir="/tmp"))
+    # Default to disk even on tmpfs hosts. The filesystem cases override this probe.
+    monkeypatch.setattr(sweep.topology, "_fs_type_for_path", lambda _: "ext4")
     tasks = tmp_path / "tasks"
     tasks.mkdir()
     # Never the user's real ledger (#9887).
@@ -1195,3 +1197,292 @@ def test_recorded_task_scratch_reclaims_fixture_git_and_hardlinks_while_preservi
         assert outside_link.read_bytes() == b"x" * 8192
     finally:
         shutil.rmtree(outside_dir, ignore_errors=True)
+
+
+def test_alternates_walk_skips_file_stats_but_reads_nested_borrowers(tmp_path, monkeypatch):
+    objects = tmp_path / "nested" / ".git" / "objects"
+    (objects / "info").mkdir(parents=True)
+    target = tmp_path / "donor"
+    alt = objects / "info" / "alternates"
+    alt.write_text(f"{target}\n")
+    payload = tmp_path / "nested" / "payload"
+    payload.touch()
+    original = os.DirEntry.stat
+    stats = []
+
+    def observe(entry, **kwargs):
+        stats.append(entry.name)
+        return original(entry, **kwargs)
+
+    monkeypatch.setattr(os.DirEntry, "stat", observe)
+    assert sweep.borrowed_object_targets(tmp_path) == ([(alt, target)], True)
+    assert payload.name not in stats
+    alt.unlink()
+    alt.symlink_to(payload)
+    assert sweep.borrowed_object_targets(tmp_path) == ([], False)
+
+
+def test_process_snapshot_collapses_repeated_mappings_per_holder(tmp_path):
+    held = tmp_path / "mapped"
+    for pid in (11, 12):
+        proc = tmp_path / str(pid)
+        (proc / "fd").mkdir(parents=True)
+        (proc / "stat").write_text(f"{pid} (fixture) S 0")
+        (proc / "cwd").symlink_to(tmp_path)
+        (proc / "fd" / "3").symlink_to(held)
+        (proc / "maps").write_text(f"7f00-7f01 r--s 00000000 08:01 42 {held}\n" * 10)
+    refs, complete = sweep.process_snapshot(tmp_path)
+    assert complete
+    assert sorted(pid for pid, path in refs if path == held) == [11, 12]
+
+
+def test_purge_checks_borrowers_once_without_a_second_walk_for_empty_discovery(inventory, monkeypatch):
+    inventory.make()
+    assert inventory.run(apply=True)["quarantined_entries"] == 1
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 8 * 86400))
+    scans = []
+    original = sweep.borrowed_object_targets
+
+    def observe(root, extra_roots):
+        scans.append(root)
+        return original(root, extra_roots)
+
+    monkeypatch.setattr(sweep, "borrowed_object_targets", observe)
+    assert inventory.run()["purgeable_entries"] == 1
+    assert scans == [inventory.root]
+    scans.clear()
+    assert inventory.run(apply=True)["purged_entries"] == 1
+    assert scans == [inventory.root]
+
+
+def test_scheduled_sweep_keeps_all_four_results_after_failure(monkeypatch, capsys):
+    calls = []
+
+    def run(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise OSError("private name")
+        return {"process_probe_complete": True, "task_inventory_complete": True, "errors": 0}
+
+    monkeypatch.setattr(sweep, "sweep", run)
+    monkeypatch.setattr(sweep, "summarize", lambda report: report)
+    assert sweep.main(["scheduled", "--apply"]) == 1
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [row["part"] for row in rows] == ["temp", "worker-scratch", "worker-scratch-preview", "batch-scratch"]
+    assert [row["process_probe_complete"] and row["task_inventory_complete"] for row in rows] == [False, True, True, True]
+    assert [call["apply"] for call in calls] == [True, True, False, True]
+    assert calls[0]["agy"] and calls[0]["scratch"] == sweep.ScratchPolicy()
+    assert calls[1]["settled_task_only"] and calls[1]["temp_root"] == calls[2]["temp_root"] == Path("/var/tmp")
+    assert calls[2]["scratch"] == sweep.ScratchPolicy(7 * 86400, 7 * 86400)
+    assert calls[3]["batch_state"]
+
+
+def test_no_borrower_scan_for_held_tree_but_apply_checks_plain_donor_after_fingerprint(inventory, monkeypatch):
+    donor = inventory.make()
+    held = [(1, donor)]
+    monkeypatch.setattr(sweep, "process_snapshot", lambda: (list(held), True))
+    scans = []
+    original = sweep.borrowed_object_targets
+    borrower = inventory.root / "borrower" / "objects" / "info" / "alternates"
+
+    def observe(root, extra_roots):
+        scans.append(root)
+        return original(root, extra_roots)
+
+    monkeypatch.setattr(sweep, "borrowed_object_targets", observe)
+    assert inventory.run()["rows"][0]["reason"] == "live_process"
+    assert scans == []
+    held.clear()
+    fingerprint = sweep.tree_fingerprint
+
+    def start_borrowing(path):
+        result = fingerprint(path)
+        borrower.parent.mkdir(parents=True, exist_ok=True)
+        borrower.write_text(str(donor) + "\n")
+        return result
+
+    monkeypatch.setattr(sweep, "tree_fingerprint", start_borrowing)
+    assert inventory.run(apply=True)["rows"][0]["reason"] == "borrowed_git_objects"
+    assert donor.is_dir() and scans == [inventory.root]
+
+
+@pytest.mark.parametrize("reason", ["too_young", "live_process", "task_reference", "task_not_settled", "unattributed"])
+def test_scheduled_holds_skip_tree_and_git(inventory, monkeypatch, reason):
+    path = inventory.make(status="running" if reason == "task_not_settled" else "done")
+    if reason == "too_young":
+        os.utime(path, None)
+    if reason == "live_process":
+        monkeypatch.setattr(sweep, "process_snapshot", lambda: ([(42, path)], True))
+    if reason == "task_reference":
+        (inventory.tasks / "active.json").write_text(json.dumps({
+            "task_id": "active", "status": "running", "cwd": str(path),
+        }))
+    if reason == "unattributed":
+        (inventory.tasks / "impl-8755.json").unlink()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("walked a held directory")
+
+    monkeypatch.setattr(sweep, "tree_facts", unexpected)
+    monkeypatch.setattr(sweep, "borrowed_object_targets", unexpected)
+    result = inventory.run(settled_task_only=True, _skip_held_trees=True)
+    assert [(row["decision"], row["reason"]) for row in result["rows"]] == [("preserve", reason)]
+
+
+def test_purge_recent_write_skips_borrower_scan(inventory, monkeypatch):
+    path = inventory.make()
+    with monkeypatch.context() as clock:
+        clock.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() - 60))
+        assert inventory.run(apply=True)["quarantined_entries"] == 1
+    held = next(inventory.root.glob(sweep.QUARANTINE_PREFIX + "*")) / path.name
+    (held / "new").write_text("changed")
+    monkeypatch.setattr(sweep, "borrowed_object_targets", lambda *_: pytest.fail("walked borrowers"))
+    row = inventory.run(apply=True, quarantine_s=1)["rows"][0]
+    assert row["reason"] == "purge_recent_write" and held.is_dir()
+
+
+def test_purge_rechecks_borrower_created_during_tree_scan(inventory, monkeypatch):
+    path = inventory.make()
+    assert inventory.run(apply=True)["quarantined_entries"] == 1
+    held = next(inventory.root.glob(sweep.QUARANTINE_PREFIX + "*")) / path.name
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 8 * 86400))
+    facts = sweep.tree_facts
+
+    def start_borrowing(location, **kwargs):
+        result = facts(location, **kwargs)
+        if location == held:
+            alt = inventory.root / "borrower" / "objects" / "info" / "alternates"
+            alt.parent.mkdir(parents=True, exist_ok=True)
+            alt.write_text(str(held) + "\n")
+        return result
+
+    monkeypatch.setattr(sweep, "tree_facts", start_borrowing)
+    report = inventory.run(apply=True)
+    assert held.is_dir() and report["rows"][0]["reason"] == "purge_borrowed_git_objects"
+
+
+def test_deep_write_in_quarantine_vetoes_before_git(inventory, monkeypatch):
+    held = inventory.make()
+    (held / ".git").mkdir()
+    intent = sweep.build_manifest(held, digest_limit=8192) | {"git_checked": True, "kind": "directory"}
+    entry = SimpleNamespace(
+        state="quarantined", location=held, original=held.with_name("before"),
+        intent=intent, confirmed_at=time.time() - 60,
+    )
+    (held / "payload").write_text("new bytes")
+    monkeypatch.setattr(sweep, "_find_git_repos", lambda *a, **k: pytest.fail("walked Git repositories"))
+    assert sweep.purge_problem(entry, inventory.tasks) == "purge_recent_write"
+
+
+def test_purge_rechecks_holder_after_borrower_scan(inventory, monkeypatch):
+    path = inventory.make()
+    assert inventory.run(apply=True)["quarantined_entries"] == 1
+    held = next(inventory.root.glob(sweep.QUARANTINE_PREFIX + "*")) / path.name
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 8 * 86400))
+    holders = []
+    monkeypatch.setattr(sweep, "process_snapshot", lambda: (list(holders), True))
+    manifest = sweep.build_manifest
+
+    def start_using(location, **kwargs):
+        result = manifest(location, **kwargs)
+        holders.append((42, held / "payload"))
+        return result
+
+    monkeypatch.setattr(sweep, "build_manifest", start_using)
+    result = inventory.run(apply=True)
+    assert held.is_dir() and result["rows"][0]["reason"] == "purge_live_process"
+
+
+@pytest.mark.parametrize("event", ["one_batch", "late_borrower", "expired_batch"])
+def test_due_purges_share_only_a_fresh_batch_of_borrower_and_holder_proofs(inventory, monkeypatch, event):
+    for index in range(20):
+        inventory.make(f"impl-8755-{index:02}")
+    assert inventory.run(apply=True)["quarantined_entries"] == 20
+    directory = next(inventory.root.glob(sweep.QUARANTINE_PREFIX + "*"))
+    held = sorted(directory.iterdir())
+    clock = [0]
+    monkeypatch.setattr(sweep, "monotonic", lambda: clock[0], raising=False)
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 8 * 86400))
+    facts, reap = sweep.tree_facts, sweep.reap_attributed_temp
+    visits, walks, probes = [], [], []
+
+    def observe_tree(path, **kwargs):
+        if path.parent == directory:
+            visits.append(path)
+        return facts(path, **kwargs)
+
+    def borrowers(*args):
+        walks.append(clock[0])
+        if event == "late_borrower" and len(visits) == len(held):
+            return [(inventory.root / "borrower", visits[0])], True
+        return [], True
+
+    def snapshot(path):
+        if path.parent == directory:
+            probes.append(clock[0])
+        holders = [(42, held[-1])] if clock[0] > 600 else []
+        return holders, True, sweep.HolderProbe("unset")
+
+    def delete(path, **kwargs):
+        reap(path, **kwargs)
+        if event == "expired_batch":
+            clock[0] = 599 if not clock[0] else 601
+
+    monkeypatch.setattr(sweep, "tree_facts", observe_tree)
+    monkeypatch.setattr(sweep, "borrowed_object_targets", borrowers)
+    monkeypatch.setattr(sweep, "liveness_snapshot", snapshot)
+    monkeypatch.setattr(sweep, "reap_attributed_temp", delete)
+    report = inventory.run(apply=True)
+    if event == "late_borrower":
+        assert visits[0].is_dir() and report["rows"][0]["reason"] == "purge_borrowed_git_objects"
+    if event == "expired_batch":
+        assert held[-1].is_dir() and report["rows"][-1]["reason"] == "purge_live_process"
+    assert report["purged_entries"] == (20 if event == "one_batch" else 19)
+    assert walks == probes == ([0, 601] if event == "expired_batch" else [0])
+
+
+def test_purge_keeps_write_during_borrower_refresh_after_slow_manifest(inventory, monkeypatch):
+    path = inventory.make()
+    assert inventory.run(apply=True)["quarantined_entries"] == 1
+    held = next(inventory.root.glob(sweep.QUARANTINE_PREFIX + "*")) / path.name
+    clock = 0
+    manifest = sweep.build_manifest
+
+    def slow_manifest(location, **kwargs):
+        nonlocal clock
+        result = manifest(location, **kwargs)
+        clock = 601
+        return result
+
+    def borrowers(*args):
+        if clock:
+            (held / "payload").write_text("new work")
+        return [], True
+
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 8 * 86400))
+    monkeypatch.setattr(sweep, "monotonic", lambda: clock)
+    monkeypatch.setattr(sweep, "build_manifest", slow_manifest)
+    monkeypatch.setattr(sweep, "borrowed_object_targets", borrowers)
+    report = inventory.run(apply=True)
+    assert report["purged_entries"] == 0
+    assert (held / "payload").read_text() == "new work"
+    assert report["rows"][0]["reason"] in {"purge_recent_write", "purge_manifest_changed"}
+
+
+@pytest.mark.parametrize("filesystem,days", [("tmpfs", 1), ("ext4", 7), (None, 7)])
+def test_quarantine_at_25_hours_uses_its_filesystem(inventory, monkeypatch, capsys, filesystem, days):
+    from lu_machinery.storage import topology
+
+    inventory.make()
+    assert inventory.run(apply=True)["quarantined_entries"] == 1
+    monkeypatch.setattr(topology, "_fs_type_for_path", lambda root: filesystem if root == inventory.root else None)
+    now = time.time() + 25 * 3600
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: now))
+    assert sweep.main(["quarantine", "--json"]) == 0
+    row, = json.loads(capsys.readouterr().out)
+    assert sweep.parse_iso(row["purge_after"]) - sweep.parse_iso(row["quarantined_at"]) == days * 86400
+    assert inventory.run(quarantine_s=7 * 86400)["purgeable_entries"] == 0
+    preview = inventory.run()
+    assert preview["quarantine_days"] == days
+    assert preview["purgeable_entries"] == (1 if days == 1 else 0)
+    assert inventory.run(apply=True)["purged_entries"] == preview["purgeable_entries"]

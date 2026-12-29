@@ -21,13 +21,15 @@ from lu_machinery.dispatcher.providers import (
 )
 from lu_machinery.dispatcher.providers.stream_json import SOURCES_SERVER, one_model
 from lu_machinery.dispatcher.providers.stream_json import model_observer as _observe
-from lu_machinery.dispatcher.types import Invocation, ParsedResult, StartRefusal, TaskSpec
+from lu_machinery.dispatcher.types import Invocation, ParsedResult, SafetyFilterRefusal, StartRefusal, TaskSpec
 from lu_machinery.dispatcher.watchdog import deadlines
+from lu_machinery.orchestration.task_record_causes import OUTPUT_CONTENT_FILTER_CAUSE
 
 _LOG = logging.getLogger(__name__)
 
 MODEL_SOURCE = "agy-stream-json"
 
+_AGY_UUID_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _BACKGROUND_TERMINATED_RE = re.compile(r"terminating (?P<count>\d+) background task\(s\)")
 _PRINT_TIMEOUT_PARTIAL_RE = re.compile(r"print timeout after \S+ with turn in progress")
 # The model RPC is logged before it returns any conversation stream events.
@@ -61,6 +63,14 @@ _SCHEMA_REFUSAL = (
     "agy_output_schema_unsupported: AGY rejected the --json-schema argument; its text is in the task's retained stream"
 )
 _MODEL_UNAVAILABLE = "agy_model_unavailable: AGY does not offer the requested model to this account"
+# AGY's terminal error when Gemini's generated output hits the copyright/recitation filter.
+# Named apart from subject policy refusals so it never excludes Google as a reviewer.
+_OUTPUT_COPYRIGHT_FILTER_PREFIX = (
+    "agent executor error: generating and executing: "
+    "A response attempt was blocked by content safety filters: "
+    "The generated content was filtered because it may contain material that resembles existing copyrighted works."
+)
+_OUTPUT_COPYRIGHT_FILTER_ERROR = f"agy: {OUTPUT_CONTENT_FILTER_CAUSE} (copyright)"
 
 
 @dataclass(frozen=True)
@@ -429,6 +439,31 @@ def conversation_id(log_file: Path) -> str | None:
         return None
 
 
+def stream_conversation_id(stdout: str) -> str | None:
+    """Extract the conversation UUID from an AGY stream-json transcript, if present."""
+    for line in jsonl_lines(stdout):
+        if not line.strip():
+            continue
+        try:
+            event = json_depth.loads(line, max_depth=json_depth.MAX_DEPTH_CEILING)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("event")
+        candidates = []
+        if kind == "init":
+            candidates.append(event.get("conversation_id"))
+            if isinstance(event.get("init"), dict):
+                candidates.append(event["init"].get("conversation_id"))
+        elif kind == "result" and isinstance(event.get("result"), dict):
+            candidates.append(event["result"].get("conversation_id"))
+        for value in candidates:
+            if isinstance(value, str) and _AGY_UUID_RE.fullmatch(value):
+                return value
+    return None
+
+
 def continuation(invocation: Invocation, conversation: str) -> Invocation:
     """The same launch, continued on the conversation the adapter already resumes."""
     argv = list(invocation.argv)
@@ -479,7 +514,7 @@ def parse(
         if not line.strip():
             continue
         try:
-            event = json_depth.loads(line, max_depth=512)
+            event = json_depth.loads(line, max_depth=json_depth.MAX_DEPTH_CEILING)
         except ValueError:
             error = error or "agy: invalid JSON stream"
             stream_clean = False
@@ -579,6 +614,37 @@ def parse(
         # AGY refused the --model before any init or turn: the model is not offered to this
         # account (an unlisted id, or one withheld in its region). A typed refusal, not a run failure.
         return ParsedResult(None, None, _MODEL_UNAVAILABLE, start_refusal=StartRefusal.MODEL_UNAVAILABLE)
+    if (
+        stream_clean
+        and terminal_seen
+        and not incomplete
+        and result.get("status") == "ERROR"
+        and terminal_failed
+        and terminal_error is not None
+        and terminal_error.startswith(_OUTPUT_COPYRIGHT_FILTER_PREFIX)
+    ):
+        attested = one_model(models)
+        refusal = SafetyFilterRefusal(
+            cause=OUTPUT_CONTENT_FILTER_CAUSE,
+            provider="google",  # not-a-parameter: closed provider family label
+        )
+        if output_schema is not None:
+            return AgyParsedResult(
+                None,
+                usage,
+                _OUTPUT_COPYRIGHT_FILTER_ERROR,
+                attested,
+                sources_mcp_call_count=len(sources_calls),
+                safety_refusal=refusal,
+            )
+        return ParsedResult(
+            None,
+            usage,
+            _OUTPUT_COPYRIGHT_FILTER_ERROR,
+            attested,
+            sources_mcp_call_count=len(sources_calls),
+            safety_refusal=refusal,
+        )
     # The process exit is the run's only failure: the stream and its terminal result succeeded.
     exit_only = bool(returncode) and error is None
     if returncode:

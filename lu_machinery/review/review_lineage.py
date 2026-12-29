@@ -75,10 +75,15 @@ from lu_machinery.orchestration.integration_sweep import (
     parse_marker,
     reviewed_head,
 )
+from lu_machinery.orchestration.task_record_causes import (
+    SAFETY_FILTER_REFUSAL_CAUSES,
+    SAFETY_FILTER_REFUSAL_PROVIDERS,
+    SUBJECT_POLICY_REFUSAL_CAUSE,
+    safety_filter_refusal,
+)
 from lu_machinery.orchestration.task_record_store import (
     ARCHIVE_DIR_NAME,
     TaskIdentityMismatch,
-    _is_dispatcher_sidecar,
     is_identical_copy,
     misnamed_record_refusal,
     parse_task_record,
@@ -109,6 +114,20 @@ class LineageRefused(recorder.RecordError):
     def __init__(self, detail: str) -> None:
         super().__init__(f"LINEAGE_REFUSED: {detail}")
         self.detail = detail
+
+
+class ReviewRecordsUnreadable(LineageRefused):
+    """Keep local diagnostics out of the one-line refusal sent to a placed reviewer."""
+
+    reason_code = "REVIEW_RECORDS_UNREADABLE"
+
+    def __init__(self, path: Path, detail: str) -> None:
+        super().__init__(detail)
+        name = path.name if path.name.isprintable() else ascii(path.name)
+        self.message = (
+            f"{self.reason_code}: cannot read review task records at {name}. "
+            "Restore the record or its read access and retry reviewer selection."
+        )
 
 
 def _is_review_task(task: Mapping[str, Any]) -> bool:
@@ -257,6 +276,16 @@ def _require_record_shape(
         value = record.get(field)
         if value is not None and (type(value) is not list or not all(type(item) is str and item.strip() for item in value)):
             raise invalid(field, "a list of non-empty strings or null")
+    safety = record.get("provider_safety_refusal")
+    if safety is not None and (
+        type(safety) is not dict
+        or set(safety) != {"cause", "provider"}
+        or type(safety.get("cause")) is not str
+        or safety["cause"] not in SAFETY_FILTER_REFUSAL_CAUSES
+        or type(safety.get("provider")) is not str
+        or safety["provider"] not in SAFETY_FILTER_REFUSAL_PROVIDERS
+    ):
+        raise invalid("provider_safety_refusal", "a mapping of closed cause and provider or null")
 
 
 def _read_run(path: Path, record: Mapping[str, Any]) -> ReviewRun:
@@ -410,11 +439,17 @@ def _warn_identical_copies(copies: list[tuple[str, str]]) -> None:
 
 
 def _review_records(task_root: Path, *, repository: str) -> list[tuple[Path, dict[str, Any]]]:
-    paths = [
-        path
-        for path in (*sorted((task_root / ARCHIVE_DIR_NAME).glob("*.json")), *sorted(task_root.glob("*.json")))
-        if not _is_dispatcher_sidecar(path)
-    ]
+    from lu_machinery.orchestration.dispatch_admission import scan_record_candidates
+
+    # Path.glob suppresses directory errors. A denied archive must never look empty.
+    paths = []
+    for directory in (task_root / ARCHIVE_DIR_NAME, task_root):
+        try:
+            paths.extend(scan_record_candidates(directory))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ReviewRecordsUnreadable(directory, f"task ledger unavailable: {exc}") from None
     # The fleet catalog is cached by path. Pick up edits between scans, then resolve
     # each spelling once for both selection and validation in this scan.
     clear_repository_cache()
@@ -432,17 +467,17 @@ def _review_records(task_root: Path, *, repository: str) -> list[tuple[Path, dic
                 # exact copy of the named record is skipped; any other misnamed file refuses.
                 # The scan logs those copies once, after it finishes or refuses.
                 if not is_identical_copy(exc):
-                    raise LineageRefused(
-                        f"task record {path.name} has invalid task identity; {misnamed_record_refusal(path)}"
+                    raise ReviewRecordsUnreadable(
+                        path, f"task record {path.name} has invalid task identity; {misnamed_record_refusal(path)}"
                     ) from None
                 task_id = exc.record["task_id"]
                 if isinstance(task_id, str):
                     copies.append((str(path), task_id))
                 continue
             except PermissionError as exc:
-                raise LineageRefused(_denied(path, exc, task_root)) from None
-            except (OSError, ValueError) as exc:
-                raise LineageRefused(f"task record {path.name} unreadable: {exc}") from None
+                raise ReviewRecordsUnreadable(path, _denied(path, exc, task_root)) from None
+            except (OSError, ValueError, RecursionError) as exc:
+                raise ReviewRecordsUnreadable(path, f"task record {path.name} unreadable: {exc}") from None
             if not isinstance(record, dict):
                 continue
             if record.get("status") in ("dry_run", "dry-run"):
@@ -452,7 +487,10 @@ def _review_records(task_root: Path, *, repository: str) -> list[tuple[Path, dic
             if _repository_key(record["repository"], keys) not in (target_repository, None):
                 continue
             # An invalid repository or role cannot establish that this is another repository's work or a non-review.
-            _require_record_shape(_record_task_id(record, path.stem), record, keys=keys)
+            try:
+                _require_record_shape(_record_task_id(record, path.stem), record, keys=keys)
+            except LineageRefused as exc:
+                raise ReviewRecordsUnreadable(path, exc.detail) from None
             if _is_review_task(record):
                 records.append((path, record))
     finally:
@@ -518,6 +556,68 @@ def lineage_member(
         return True
     started = _timestamp(record.get("started_at"))
     return opened is None or started is None or started >= opened
+
+
+def _normalize_branch_name(branch: str | None) -> str | None:
+    if not isinstance(branch, str) or not branch.strip():
+        return None
+    name = branch.strip()
+    for prefix in ("refs/heads/", "refs/remotes/origin/", "remotes/origin/", "origin/"):
+        if name.startswith(prefix):
+            name = name[len(prefix) :]
+            break
+    return name or None
+
+
+def pr_safety_refused_families(
+    task_root: Path,
+    *,
+    repository: str,
+    number: int | None = None,
+    branch: str | None = None,
+) -> frozenset[str]:
+    """Reviewer families that ended a PR review with a subject policy refusal, across all heads.
+
+    Output-only content filters (for example copyright recitation filters on generated text) are
+    named apart and never exclude a family. Returns an empty set when the task store does not exist
+    or neither PR number nor branch is given.
+    """
+    norm_branch = _normalize_branch_name(branch)
+    if number is None and norm_branch is None:
+        return frozenset()
+    try:
+        with task_archive_lock(task_root):
+            records = _review_records(task_root, repository=repository)
+    except OSError as exc:
+        raise ReviewRecordsUnreadable(task_root, f"task ledger unavailable: {exc}") from None
+    refused: set[str] = set()
+    for _path, record in records:
+        if not recorder.is_pr_review_dispatch(record):
+            continue
+        if number is not None:
+            matched = (type(record.get("pr")) is int and record["pr"] == number) or (
+                record.get("pr") is None and norm_branch is not None and norm_branch in _review_branches(record)
+            )
+        else:
+            matched = norm_branch is not None and norm_branch in _review_branches(record)
+        if not matched:
+            continue
+        refusal = safety_filter_refusal(record)
+        if refusal is None or refusal[0] != SUBJECT_POLICY_REFUSAL_CAUSE:
+            continue
+        family = None
+        for key in ("resolved_model", "model"):
+            candidate = record.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                resolved = resolve_family(candidate)
+                if resolved not in UNATTESTED_FAMILIES:
+                    family = resolved
+                    break
+        if family is None and refusal[1] not in UNATTESTED_FAMILIES:
+            family = refusal[1]
+        if family is not None:
+            refused.add(family)
+    return frozenset(refused)
 
 
 def _trusted_markers(
@@ -792,6 +892,8 @@ def _charges_round(run: ReviewRun) -> bool:
     if not isinstance(status, str) or status not in TERMINAL_TASK_STATUSES:
         return True
     if run.reply is None:
+        if status == "failed" and safety_filter_refusal(run.record) is not None and run.record.get("result_sha256") is None:
+            return False
         # Admission refusals can attest that no provider ran without writing a digest field.
         no_saved_result = "result_sha256" in run.record and run.record["result_sha256"] is None
         never_started = "provider_pgid" in run.record and _provider_never_ran(run.record)
@@ -874,12 +976,29 @@ def _supervised_review_binding(run: ReviewRun) -> bool:
     )
 
 
+def _attested_safety_filter_refusal(run: ReviewRun) -> bool:
+    """Recognize a supervisor-settled review run that ended in a provider safety-filter refusal.
+
+    Such an end carries no verdict and consumes no review round, on both local and placed runs.
+    """
+    record = run.record
+    return (
+        run.reply is None
+        and record.get("status") == "failed"
+        and safety_filter_refusal(record) is not None
+        and record.get("result_sha256") is None
+        and all(record.get(key) is None or record.get(key) == [] for key in ("orphaned_child_tasks", "unknown_child_tasks"))
+        and _supervised_review_binding(run)
+    )
+
+
 def _attested_provider_crash(run: ReviewRun) -> bool:
     """Recognize the supervisor's failed provider exit, with an explicitly absent result."""
     record = run.record
     pgid, returncode = record.get("provider_pgid"), record.get("returncode")
     return (
         run.reply is None
+        and not _attested_safety_filter_refusal(run)
         and record.get("status") == record.get("provider_terminal_status") == "failed"
         and record.get("provider_terminal_failure") is True
         and not record.get("never_started_reason")
@@ -1142,6 +1261,7 @@ def check_lineage(
             if (
                 run is recovered
                 or (status != "done" and _provider_never_ran(run.record))
+                or _attested_safety_filter_refusal(run)
                 or _rate_limit_retried(run, runs, comments, login)
             ):
                 continue

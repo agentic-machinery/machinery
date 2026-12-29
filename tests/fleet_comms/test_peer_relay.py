@@ -1561,21 +1561,21 @@ def test_coordinator_turn_context_and_handoff_receipt_flow(tasks, ssh, tmp_path,
     )
     assert not coordinator_handoff.request_path(COORD_TASK, COORD_NONCE).exists()
 
-    # 2. Below boundary (native_claude boundary is 400K) -> continue, no handoff request artifact.
-    assert main(["coordinator-relay", "turn-context", "--tokens", "399999"]) == EXIT_OK
+    # 2. Below boundary (native_claude token safety net is 600K) -> continue, no handoff request artifact.
+    assert main(["coordinator-relay", "turn-context", "--tokens", "599999"]) == EXIT_OK
     below_out = json.loads(capsys.readouterr().out)
     assert (below_out["action"], below_out["context"], below_out["context_tokens"]) == (
-        "continue", "below_boundary", 399_999,
+        "continue", "below_boundary", 599_999,
     )
     assert not coordinator_handoff.request_path(COORD_TASK, COORD_NONCE).exists()
 
     # 3. Crossing -> publishes one handoff request on main; repeat returns duplicate=True.
-    assert main(["coordinator-relay", "turn-context", "--tokens", "400000"]) == EXIT_OK
+    assert main(["coordinator-relay", "turn-context", "--tokens", "600000"]) == EXIT_OK
     crossed_out = json.loads(capsys.readouterr().out)
     assert (crossed_out["action"], crossed_out["duplicate"], crossed_out["request"]["context_tokens"]) == (
-        "handoff", False, 400_000,
+        "handoff", False, 600_000,
     )
-    assert main(["coordinator-relay", "turn-context", "--tokens", "425000"]) == EXIT_OK
+    assert main(["coordinator-relay", "turn-context", "--tokens", "625000"]) == EXIT_OK
     repeat_out = json.loads(capsys.readouterr().out)
     assert (repeat_out["action"], repeat_out["duplicate"], repeat_out["request"]) == (
         "handoff", True, crossed_out["request"],
@@ -2594,3 +2594,173 @@ def test_relayed_turn_reads_status_and_wait_after_queued_child_ends_unstarted(ta
         "child_task": child["task_id"], "child_nonce": child["run_nonce"],
     }))
     assert (f_code, json.loads(f_out)) == (EXIT_ERROR, {"error": "relay_child_not_owned", "content_included": False})
+
+
+@pytest.fixture
+def placed_mail(plane, tasks, ssh, monkeypatch, tmp_path):
+    """Two task stores and the CLI on both ends. Drive the real wait loop between receives."""
+    from contextlib import redirect_stdout
+
+    from lu_machinery.dispatcher.placement_base import run_hash
+    from lu_machinery.orchestration import pr_wait
+
+    nonce = "b" * 32
+    tasks(TASK, run_nonce=nonce)
+    with AuthorityService(root=plane) as service:
+        service.create_channel("cto")
+    host_tasks = os.environ["LU_TASKS_DIR"]
+    host_run = subprocess.run
+    view = tmp_path / ".task"
+    view.mkdir(mode=0o700)
+    record = {"schema_version": 2, "task_id": TASK, "run_nonce": nonce, "mode": "workspace-write"}
+    directories = []
+    path = view / "task.json"
+    path.write_text(json.dumps(record))
+    monkeypatch.setenv("LU_TASKS_DIR", str(view))
+    monkeypatch.setenv("LU_PLACED_WORKTREE", str(tmp_path))
+    monkeypatch.setenv("LU_PLACED_LAUNCH", f"{TASK}:{run_hash(TASK, nonce)}:1")
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", TASK)
+    monkeypatch.delenv("LU_INBOX_WORKER", raising=False)
+    lost = []
+    dropped = []
+
+    def run(argv, **kwargs):
+        if argv[:1] == ["ssh"]:
+            directories.append(kwargs.get("cwd"))
+            with monkeypatch.context() as host:
+                host.setenv("LU_TASKS_DIR", host_tasks)
+                host.delenv("LU_PLACED_LAUNCH")
+                host.delenv("LU_PLACED_WORKTREE", raising=False)
+                reply = host_run(argv, **kwargs)
+            if lost and json.loads(argv[-1])["verb"] == "receive":
+                lost.pop()
+                dropped.append(json.loads(reply.stdout)["delivery"])
+                return subprocess.CompletedProcess(argv, 255, b"", b"")
+            return reply
+        if argv[1:4] == ["-I", "-m", "lu_machinery.fleet_comms"]:
+            with redirect_stdout(io.StringIO()) as out:
+                code = main(argv[4:])
+            return subprocess.CompletedProcess(argv, code, out.getvalue(), "")
+        return host_run(argv, **kwargs)
+
+    def publish():
+        with monkeypatch.context() as host, AuthorityService(root=plane) as service:
+            host.setenv("LU_TASKS_DIR", host_tasks)
+            service.publish_message(sender="claude-cto", body="answer", channel="cto", recipients=(TASK,),
+                                    idempotency_key="reply")
+
+    def wait(event):
+        events = iter([event])
+        return pr_wait.run_pr_wait(task_id=TASK, sleep_fn=lambda _: next(events)())
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return SimpleNamespace(host_tasks=host_tasks, wait=wait, publish=publish, lost=lost, dropped=dropped,
+                           path=path, record=record, calls=ssh, directories=directories)
+
+
+def test_mail_arriving_between_polls_uses_one_bounded_ssh_connection(placed_mail):
+    mail = placed_mail
+    result, code = mail.wait(mail.publish)
+    assert code == 0 and result["mail"]["body"] == "answer"
+    assert [json.loads(cmd[-1])["verb"] for cmd in mail.calls] == ["receive", "receive"]
+    paths = set()
+    for cmd in mail.calls:
+        assert "ControlMaster=auto" in cmd
+        assert any(arg.startswith("ControlPersist=") and int(arg.split("=")[1]) > 0 for arg in cmd)
+        paths.add(cmd[cmd.index("-S") + 1])
+    assert len(paths) == 1 and Path(paths.pop()).parent == Path(".")
+    assert mail.directories == [mail.path.parent] * 2
+
+
+def test_broken_connection_after_claim_resumes_one_fence_without_replaying(placed_mail, capsys):
+    mail = placed_mail
+
+    def disconnect():
+        mail.publish()
+        mail.lost.append(True)
+
+    result, code = mail.wait(disconnect)
+    assert code != 0 and result["event"] == "unknown"
+    assert len(mail.calls) == 2  # no transparent retry on an ambiguous exit
+    result, code = mail.wait(None)
+    delivery = result["mail"]
+    assert code == 0 and delivery["body"] == "answer"
+    assert len(mail.dropped) == 1
+    for key in ("delivery_id", "fence_token", "attempt_count"):
+        assert delivery[key] == mail.dropped[0][key]
+    assert main(["deliveries", "ack", delivery["delivery_id"], "--worker-id", TASK,
+                 "--fence-token", str(delivery["fence_token"])]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "acknowledged"
+    assert main(["deliveries", "receive", "--recipient", TASK, "--worker-id", TASK]) == 0
+    assert json.loads(capsys.readouterr().out)["delivery"] is None
+
+
+@pytest.mark.parametrize("ended", ["done", "replaced"])
+def test_open_connection_cannot_receive_after_task_ends(placed_mail, tasks, ended):
+    mail = placed_mail
+
+    def end():
+        mail.publish()
+        if ended == "done":
+            tasks(TASK, status="done", run_nonce=mail.record["run_nonce"])
+        else:
+            tasks(TASK, run_nonce="c" * 32)
+
+    result, code = mail.wait(end)
+    assert code != 0 and result["event"] == "unknown" and "mail" not in result
+    assert [json.loads(cmd[-1])["verb"] for cmd in mail.calls] == ["receive", "receive"]
+
+
+def test_old_peer_and_authority_keep_original_requests(placed_mail, monkeypatch):
+    mail = placed_mail
+    expected = {"verb": "receive", "task": TASK, "nonce": mail.record["run_nonce"]}
+    result, code = mail.wait(mail.publish)
+    assert code == 0 and [json.loads(cmd[-1]) for cmd in mail.calls] == [expected, expected]
+    # An older peer still sends scope first and may omit the nonce for an ordinary writer.
+    monkeypatch.setenv("LU_TASKS_DIR", mail.host_tasks)
+    for verb in ("scope", "receive"):
+        rc, out, _ = serve(json.dumps({"verb": verb, "task": TASK}))
+        assert rc == 0
+    assert json.loads(out)["delivery"]["delivery_id"] == result["mail"]["delivery_id"]
+
+
+def test_launch_changes_never_reuse_another_config_or_untrusted_directory(placed_mail):
+    mail = placed_mail
+    request = {"task": TASK, "verb": "scope"}
+    peer_relay._ssh(ALIAS, request, None)
+    first = mail.calls[-1]
+    assert "-S" in first
+    with Path(os.environ[peer_relay.SSH_CONFIG_ENV]).open("a") as stream:
+        stream.write("\n# updated\n")
+    peer_relay._ssh(ALIAS, request, None)
+    second = mail.calls[-1]
+    assert first[first.index("-S") + 1] != second[second.index("-S") + 1]
+    mail.path.parent.chmod(0o755)
+    peer_relay._ssh(ALIAS, request, None)
+    assert "-S" not in mail.calls[-1]
+    mail.path.parent.chmod(0o700)
+    mail.path.write_text("invalid")
+    peer_relay.forward(ALIAS, {"verb": "receive", "task": TASK})
+    assert [json.loads(cmd[-1])["verb"] for cmd in mail.calls[-2:]] == ["scope", "receive"]
+
+
+def test_read_only_broker_uses_its_own_launch_never_the_host_task_store(placed_mail, monkeypatch):
+    mail = placed_mail
+    monkeypatch.delenv("LU_PLACED_WORKTREE")
+    monkeypatch.setenv("LU_TASKS_DIR", mail.host_tasks)
+    monkeypatch.setenv("LU_RUNTIME_TMP_BASE_ROOT", str(mail.path.parent))
+    mail.path.write_text(json.dumps({**mail.record, "mode": "read-only"}))
+    assert peer_relay.forward(ALIAS, {"verb": "receive", "task": TASK}) == 0
+    assert mail.directories == [mail.path.parent]
+    assert "-S" in mail.calls[0]
+
+
+def test_review_wait_sends_bound_nonce_but_grants_always_use_fresh_scope(placed_mail, tasks):
+    mail = placed_mail
+    code, _ = peer_relay.review_call("review-wait", {"review_task": "unknown"}, wait_seconds=1)
+    assert code == EXIT_ERROR
+    assert [json.loads(cmd[-1])["verb"] for cmd in mail.calls] == ["review-wait"]
+    assert json.loads(mail.calls[0][-1])["nonce"] == mail.record["run_nonce"]
+    tasks(TASK, run_nonce=mail.record["run_nonce"], owned_paths=["new-grant"])
+    assert peer_relay.task_scope(ALIAS, TASK)["owned_paths"] == ["new-grant"]
+    assert json.loads(mail.calls[-1][-1])["verb"] == "scope"

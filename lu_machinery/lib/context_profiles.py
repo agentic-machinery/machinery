@@ -154,6 +154,14 @@ def validate_profile(profile: dict[str, Any], *, key: str | None = None) -> list
             errors.append("coordinator_handoff_tokens needs a coordinator transport and no required_seat")
         if "coordinator_handoff_hard_tokens" not in profile:
             errors.append("coordinator_handoff_hard_tokens is required with coordinator_handoff_tokens")
+    if "coordinator_handoff_compactions" in profile:
+        compactions = _integer(
+            profile["coordinator_handoff_compactions"], "coordinator_handoff_compactions", errors
+        )
+        if "coordinator_handoff_tokens" not in profile:
+            errors.append("coordinator_handoff_compactions requires coordinator_handoff_tokens")
+        if compactions is not None and compactions <= 0:
+            errors.append("coordinator_handoff_compactions must be positive")
     if "coordinator_handoff_grace_seconds" in profile:
         grace = _integer(profile["coordinator_handoff_grace_seconds"], "coordinator_handoff_grace_seconds", errors)
         if "coordinator_handoff_tokens" not in profile:

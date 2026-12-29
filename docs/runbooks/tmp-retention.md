@@ -6,10 +6,11 @@ that has gone quiet. It also deletes inactive pytest scratch (see
 [Inactive pytest scratch](#inactive-pytest-scratch)) and prints a report of
 stale `batch_state/` directories. The report never deletes anything.
 
-Removal of system-temp scratch is recoverable (#9887): the sweep moves an
-entry into a quarantine, records it in an append-only ledger first, and
-deletes it only after 7 days, when the same checks still pass. The recorded
-scratch of a settled task does not wait: the next hourly run deletes it (see
+The sweep records system-temp scratch in an append-only ledger before moving
+it into quarantine (#9887). By default it waits 24 hours on tmpfs and 7 days
+elsewhere, then repeats the safety checks before deletion. A restart can clear
+tmpfs sooner. The next hourly run can delete a settled task's recorded scratch
+without this wait (see
 [Dispatched task scratch](#dispatched-task-scratch)). Until then
 `tmp_sweep restore <ledger-id>` puts it back. See
 [Deletion ledger and quarantine](#deletion-ledger-and-quarantine). Inactive
@@ -46,6 +47,34 @@ a pass's own exit status. If systemd stops the unit while a pass runs (for
 example when that pass exceeds its own `TimeoutStartSec=3600` timer, which
 records the result `timeout`), do not assume the later passes ran. Read each
 pass's own lines in the journal to see how it ended.
+
+The optional combined command runs the four temp passes after the log check
+and the batch state report. Use it only with a unit that handles one JSON
+summary per line. The individual commands remain available.
+
+```sh
+python -m lu_machinery.hygiene.tmp_sweep scheduled          # preview all four
+python -m lu_machinery.hygiene.tmp_sweep scheduled --apply
+```
+
+Read each line as it arrives. Its `part` is `temp`, `worker-scratch`,
+`worker-scratch-preview` or `batch-scratch`, in that order. The preview
+always stays read-only and reports the seven-day thresholds. Skip its mark.
+For the other three, pass the part name to `lu-cleanup-mark` only when
+`errors` is zero and both `process_probe_complete` and
+`task_inventory_complete` are true on that line of an apply run.
+
+When `held_trees_skipped` is true the command stops at the first sufficient
+reason to keep a directory. Its `bytes_by_reason` counts only measured
+entries. The 03 UTC run and standalone commands inventory held trees too.
+A second reason such as collected files in a young task directory may
+appear up to 23 hours later. Candidate counts and reclaimable bytes still
+cover all eligible entries every hour.
+
+A failed pass still emits a summary and later passes run. The command exits
+with status 1 if any pass fails. A missing line earns no mark. Keep the
+hourly schedule and allow enough time for all four passes under the unit's
+start timeout.
 
 The unit does not set `RestrictAddressFamilies=`. In a user manager every
 seccomp setting forces `NoNewPrivileges=yes`, and sudo then refuses to run.
@@ -297,10 +326,10 @@ scratch this means:
   is recorded and asked again every hour.
 - The sweep takes what settlement left once nothing in it changed for 12 hours:
   settlement may still be at work, or could not prove the provider or one of its
-  services gone. The 7-day window does not apply. One run moves the folder into
-  quarantine, the next run repeats every check and deletes it. An entry that an
-  older sweep, or a manual run with a shorter `--min-age-hours`, put into
-  quarantine keeps its 7 days.
+  services gone. One run moves the folder into quarantine and the next run
+  repeats every check before deleting it. Entries from an older sweep or a
+  manual run with a shorter `--min-age-hours` still wait for the usual
+  quarantine window on their filesystem.
 - Audio, PDFs and e-books of 1 KiB or more, outside package and build cache
   directories (`site-packages`, `node_modules`, `.git`, `.astro`, `__pycache__`,
   `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.npm`, `npm-cache`,
@@ -624,12 +653,21 @@ before anything is written into it.
 
 A dry run changes nothing and lists such entries as `ledger_unreconciled`.
 
-**Purge.** Before scanning for new candidates, each apply run looks at
-retained entries older than `--quarantine-days` (default 7), and at every entry
-whose ledger record says `purge_next_run` (a settled task's recorded scratch).
-Each one is
-re-checked under the same predicates as the boundary, against its quarantine
-location: a complete task inventory naming neither path, a complete process
+**Purge.** Before scanning for new candidates, each apply run checks entries
+whose quarantine window has elapsed. The sweep and the `quarantine` listing
+use the original ledger timestamp, including for entries already held. The
+default window is 24 hours when the quarantine root is on tmpfs and 7 days
+on disk or when the filesystem type is unknown. An explicit
+`--quarantine-days` overrides that default. An entry marked `purge_next_run`
+skips the wait. The separate 14-day retention of saved Git work is unchanged.
+
+If a manifest check outlasts the batch, the sweep repeats the borrower and
+holder checks and verifies the content again before deletion. It refreshes
+once. If this final verification also takes more than ten minutes, the
+holder snapshot can be older than ten minutes when deletion starts.
+
+Each entry must pass the same checks at its quarantine location. These include
+a complete task inventory naming neither path, a complete process
 scan with no holder, the tree safety facts, and every node still there
 equal to its recorded manifest with no change time after the `quarantined`
 record. The system's own temp cleaner also ages files out of the quarantine:
@@ -788,8 +826,8 @@ tracked files, Git metadata, live processes, active task references and the
 existing hard exclusions protect it. Writes or metadata changes after expiry
 also retain it. A malformed hold list refuses the entire batch pass.
 
-Eligible scratch enters the existing recoverable quarantine, then waits its
-seven-day window before purge. Current holds, exact owner record, expiry
+Eligible scratch enters recoverable quarantine and waits for the window on
+that filesystem. Current holds, exact owner record, expiry
 metadata, tracked files, liveness and tree integrity are checked again before
 deletion through the existing guarded remover. The existing ledger commands
 support inspection and restoration. Reports count allocated bytes, not file

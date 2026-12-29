@@ -746,8 +746,8 @@ def test_pull_requests_route_hides_private_repo_titles_and_branches(monkeypatch,
     node = {"number": 7, "title": "secret-title", "url": "https://github.com/o/r/pull/7", "isDraft": False,
             "createdAt": "2030-01-01T00:00:00Z", "headRefName": "codex/secret-branch", "mergeStateStatus": "CLEAN",
             "mergeQueueEntry": {"position": 1, "state": "QUEUED"},
-            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"},
-                                              "status": {"context": {"state": "SUCCESS"}}}}]}}
+            "headRefOid": "abc", "headRef": {"target": {"oid": "abc", "statusCheckRollup": {"state": "SUCCESS"},
+                                                        "status": {"context": {"state": "SUCCESS"}}}}}
     pinned = {"isTruncated": False, "text": '[[package]]\nname = "lu-machinery"\nversion = "0.1.68"\n'}
     tip = {"target": {"statusCheckRollup": {"state": "FAILURE"}}}
     extra = {"defaultBranchRef": tip, "pin": pinned}
@@ -761,7 +761,7 @@ def test_pull_requests_route_hides_private_repo_titles_and_branches(monkeypatch,
     def github_run(args, **_kwargs):
         if "mergeStateStatus" in args[-1]:  # the second read asks for merge states and nothing that names a PR
             assert not any(field in args[-1] for field in ("title", "headRefName", "isPrivate", "pin:"))
-            return SimpleNamespace(returncode=0, stdout=json.dumps({"data": repos}))
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"data": {key: {"p7": node} for key in repos}}))
         assert 'r0: repository(owner: "new-owner", name: "machinery")' in args[-1]
         # The machinery repository's own lock is never fetched; every other project's uv.lock is.
         assert args[-1].count('pin: object(expression: "HEAD:uv.lock")') == 2
@@ -973,9 +973,9 @@ def test_pull_requests_route_reports_unknown_when_github_fails(monkeypatch, tmp_
     assert git_hygiene_router.compute_pull_requests(tmp_path)["reason"] == "github_invalid_response"
     _graphql_result(monkeypatch, 0, "[" * 600 + "]" * 600)  # past the JSON depth bound
     assert git_hygiene_router.compute_pull_requests(tmp_path)["reason"] == "github_invalid_response"
-    # GitHub's nullable commit nodes and contexts read as "no CI yet", never an exception.
-    node = {**_open_pr("codex/one", 1), "commits": {"nodes": [None]}}
-    nulls = {**_open_pr("codex/two", 2), "commits": {"nodes": [{"commit": {"statusCheckRollup": None, "status": None}}]}}
+    # GitHub's nullable head and contexts read as "no CI yet", never an exception.
+    node = {**_open_pr("codex/one", 1), "headRef": None}
+    nulls = {**_open_pr("codex/two", 2), "headRef": {"target": {"oid": "abc", "statusCheckRollup": None, "status": None}}}
     repos = _canonical(
         {f"r{i}": {"isPrivate": False, "pullRequests": {"totalCount": 2, "nodes": [node, nulls]}} for i in range(3)})
     _graphql_result(monkeypatch, 0, json.dumps({"data": repos}))
@@ -1024,7 +1024,7 @@ def test_pull_requests_route_reports_unknown_when_github_fails(monkeypatch, tmp_
     for repo in (null_node, no_list):
         assert (repo["status"], repo["reason"], repo["pull_requests"]) == ("unknown", "github_invalid_response", [])
     # A PR node that lacks a field the query asked for is no reading of that PR either.
-    for field in ("mergeQueueEntry", "commits", "isDraft", "title"):
+    for field in ("mergeQueueEntry", "headRef", "headRefOid", "isDraft", "title"):
         partial = {key: value for key, value in _open_pr("codex/x", 3).items() if key != field}
         repos["r1"] = {"isPrivate": False, "pullRequests": {"totalCount": 1, "nodes": [partial]}}
         _graphql_result(monkeypatch, 0, json.dumps({"data": repos}))
@@ -1032,7 +1032,7 @@ def test_pull_requests_route_reports_unknown_when_github_fails(monkeypatch, tmp_
     # Nor is one whose number, draft flag, queue entry, CI or review state is malformed, or a count below
     # the PRs listed.
     def commit(rollup: object, context: object) -> dict:
-        return {"commits": {"nodes": [{"commit": {"statusCheckRollup": rollup, "status": {"context": context}}}]}}
+        return {"headRef": {"target": {"oid": "abc", "statusCheckRollup": rollup, "status": {"context": context}}}}
 
     for malformed, total in (({"number": "3"}, 1), ({"number": 0}, 1), ({"isDraft": None}, 1), ({}, 0),
                              ({"mergeQueueEntry": {"position": -2.5, "state": "QUEUED"}}, 1),
@@ -1099,7 +1099,7 @@ def test_merge_states_are_not_read_after_the_shared_deadline(monkeypatch, tmp_pa
     calls: list[object] = []
     monkeypatch.setattr(git_hygiene_router.github_client, "run", lambda *_a, **kwargs: calls.append(kwargs["timeout"]))
     for left in (0.0, -0.5):
-        assert git_hygiene_router._merge_states(tmp_path, [("machinery", "new-owner", "machinery")], timeout=left) == {}
+        assert git_hygiene_router._merge_states(tmp_path, [("machinery", "new-owner", "machinery")], {}, timeout=left) == {}
     assert calls == []
 
 
@@ -1122,12 +1122,63 @@ def _open_pr(branch: str, number: int, *, is_cross_repository: bool | None = Fal
     node = {
         "number": number, "title": f"PR {number}", "isDraft": False, "createdAt": "2030-01-01T00:00:00Z",
         "headRefName": branch, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None,
-        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"},
-                                          "status": {"context": {"state": "SUCCESS"}}}}]},
+        "headRefOid": "abc", "headRef": {"target": {"oid": "abc", "statusCheckRollup": {"state": "SUCCESS"},
+                                                "status": {"context": {"state": "SUCCESS"}}}},
     }
     if is_cross_repository is not None:
         node["isCrossRepository"] = is_cross_repository
     return node
+
+
+def test_open_pull_pages_report_missing_rows_and_keep_holds_when_titles_are_withheld(tmp_path, monkeypatch):
+    """A short page hides open PRs, and removing a title can lose its hold marker."""
+    client, _ = _identifier_client(tmp_path, monkeypatch, "", {})
+    catalog = git_hygiene_router.load_fleet_repos()
+    totals = (80, 107, 1)
+    queries = []
+
+    def github(_cwd, query, *, timeout):
+        queries.append(query)
+        if "mergeStateStatus" in query:
+            assert "pullRequest(number: 80)" not in query.split("r1:")[0]
+            assert "pullRequest(number: 79)" in query.split("r1:")[0]
+            return {"data": {"r0": {"p79": {"number": 79, "mergeStateStatus": "DIRTY"}}}}, 0
+        limit = int(query.split("pullRequests(states: OPEN, first: ")[1].split(",")[0])
+        data = {}
+        for index, (repo, total) in enumerate(zip(catalog.values(), totals, strict=True)):
+            nodes = [_open_pr("feature", n) for n in range(1, min(total, limit) + 1)]
+            nodes[-1].update(title="[hold] Wait", mergeStateStatus="DIRTY")
+            if index == 1:
+                nodes[0]["headRef"] = None
+            data[f"r{index}"] = {"nameWithOwner": repo.github, "isPrivate": index == 2,
+                                  "pullRequests": {"totalCount": total, "nodes": nodes}}
+        return {"data": data}, 0
+
+    monkeypatch.setattr(git_hygiene_router, "_graphql_document", github)
+    complete, overflow, private = client.get("/api/git/pull-requests").json()["repositories"]
+    assert len(queries) == 2
+    assert len(complete["pull_requests"]) == complete["open_total"] == 80
+    assert complete["pull_requests"][-2]["merge_state"] == "dirty"
+    assert complete["missing"] == 0
+    assert len(overflow["pull_requests"]) == 100
+    assert overflow["missing"] == 7
+    assert overflow["missing_heads"] == 1
+    assert all(str(n) in overflow["coverage_note"] for n in (100, 107, 7))
+    assert private["pull_requests"][0]["title"] is None
+    assert private["pull_requests"][0]["held"] is True
+
+
+def test_moved_pr_head_withholds_only_that_prs_checks(tmp_path, monkeypatch):
+    """A branch moving during the read can hide every other pull and revoke public confirmation."""
+    _three_repo_registry(monkeypatch)
+    moved = {**_open_pr("feature", 1), "headRefOid": "new"}
+    stable = _open_pr("other", 2)
+    repos = _canonical({"r0": {"isPrivate": False, "pullRequests": {"totalCount": 2, "nodes": [moved, stable]}}})
+    _graphql_result(monkeypatch, 0, json.dumps({"data": repos}))
+    row = git_hygiene_router.compute_pull_requests(tmp_path)["repositories"][0]
+    assert (row["status"], row["private"], row["open_total"], row["missing_heads"]) == ("ok", False, 2, 1)
+    assert [(p["ci"], p["review"]) for p in row["pull_requests"]] == [(None, None), ("success", "success")]
+    assert "incomplete" in row["coverage_note"]
 
 
 def _graphql_repos(*repo_nodes: list[dict]) -> str:

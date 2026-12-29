@@ -49,8 +49,10 @@ silence.
 
 ## Hand off at the context boundary
 
-`lu_machinery/config/context_profiles.yaml` sets the boundary per harness (400,000 tokens for native Claude and AGY,
-200,000 for native Codex), a hard ceiling 60,000 above it and 600 s of grace. The supervisor enforces them.
+`lu_machinery/config/context_profiles.yaml` sets the boundary per harness: native Claude hands off after the 4th
+compaction, with a token safety net at 600,000 tokens (hard ceiling 660,000) for a session that does not compact;
+native AGY hands off at 400,000 tokens (hard ceiling 460,000); and native Codex hands off at 200,000 tokens (hard
+ceiling 260,000). Each has 600 s of grace. The supervisor enforces them.
 
 1. **At the boundary** the watchdog publishes one `context-handoff-<nonce>.json` with `active_children` wait handles,
    `settled_children` evidence and `unproven_children`, and sends one urgent message to your task ID
@@ -63,9 +65,10 @@ silence.
    (`coordinator_handoff_grace_timeout`, `coordinator_handoff_hard_ceiling`). Children keep running, with their handles in
    the request.
 
-An unverified reading (`unknown`, `stale_sample`, `ambiguous_sample`, `transcript_unavailable`) refuses and ends nothing;
-after five unknown minutes `claude-cto` gets one alert, except for a turn placed on a peer. To check for yourself (the
-nonce is `run_nonce` in your record; `action` is `continue` or `handoff`):
+An unverified token or compaction reading (`unknown`, `stale_sample`, `ambiguous_sample`, `transcript_unavailable`,
+`unreadable_record`) refuses and ends nothing; after five unknown minutes `claude-cto` gets one alert, except for a
+turn placed on a peer. To check for yourself (the nonce is `run_nonce` in your record; `action` is `continue` or
+`handoff`):
 
 ```bash
 .venv/bin/python -m lu_machinery.orchestration.orchestrator_control coordinator-context \

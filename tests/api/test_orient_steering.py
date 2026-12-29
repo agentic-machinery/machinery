@@ -510,7 +510,7 @@ def test_steering_slug_bound_visibility_routes_and_no_journal_id(tmp_path, monke
     assert milestones_router._resolve(registry["pub"], frozenset({("pub", "own/pub")})) == ("new/pub", True)
     # A rename GitHub followed: the canonical slug is not the one requested, so collection makes the row private.
     node = {"number": 7, "title": "public title", "isDraft": False, "createdAt": "2026-12-01T00:00:00Z",
-            "headRefName": "codex/x", "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "commits": {"nodes": []}}
+            "headRefName": "codex/x", "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "headRefOid": "abc", "headRef": None}
 
     def graphql(canonical: str):
         data = {"r0": {"nameWithOwner": canonical, "isPrivate": False, "pullRequests": {"totalCount": 1, "nodes": [node]}},
@@ -1031,6 +1031,36 @@ def test_monitor_brief_private_counts_only_no_wait_duplication_and_zero_decision
         journal_router._JOURNAL_HTTP_CACHE.clear()
 
 
+def test_brief_counts_all_open_but_only_ready_failures_and_conflicts_block(tmp_path, monkeypatch):
+    """Drafts and held PRs inflate Blocked, or a short page makes the breakdown look complete."""
+    ctx = fixture_context(tmp_path)
+    readers = orient_steering._readers()
+    monkeypatch.setattr(delegate_router, "active_snapshot", lambda _: SimpleNamespace(read_stored=lambda **_: None))
+    monitor = SimpleNamespace(hidden=frozenset(), named={}, active_slugs={})
+    row = {
+        "key": "public", "name": "Public", "repository": "org/public", "private": False, "status": "ok",
+        "open_total": 4, "pull_requests": [
+            {"number": 1, "title": "Work in progress", "draft": True, "ci": "failure"},
+            {"number": 2, "title": "[hold] Wait", "merge_state": "dirty", "queue": {"position": 1}},
+            {"number": 3, "title": "Failed checks", "ci": "error"},
+            {"number": 4, "title": "Conflict", "merge_state": "dirty"},
+        ],
+    }
+    payload = {"status": "ok", "observed_at": _z(_NOW), "repositories": [row]}
+    monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda *_a, **_kw: (payload, 0))
+    meta, items, private_count, status, _ = orient_steering._brief_prs_and_repos(ctx, readers, monitor, _NOW, set())
+    assert [item["ref_label"] for item in items] == ["#3", "#4"]
+    assert private_count == 0
+    counts = status["repositories"][0]
+    assert (counts["open"], counts["drafts"], counts["held"], counts["ci_red"], counts["queued"]) == (4, 1, 1, 2, 1)
+    assert meta["state"] == "fresh"
+
+    row["open_total"] = 9  # A snapshot written before the page limit changed.
+    meta, _, _, status, _ = orient_steering._brief_prs_and_repos(ctx, readers, monitor, _NOW, set())
+    assert meta["state"] == "partial"
+    assert status["repositories"][0]["missing"] == 5
+
+
 def test_monitor_brief_blocked_priority_sentence_cut_and_telemetry_work_health(tmp_path, monkeypatch, clean_caches):
     """Defect class: routine dependency PRs or late-report coordinators outrank real blockers, blocker prose cuts
     mid-sentence, a coordinator that ended still blocks with its old words, or brief invents a work-failure count when
@@ -1249,7 +1279,7 @@ const api = new Function("Machinery", trimmed + "\nreturn {startBrief, refreshBr
   assert.equal(journalCalls.length, 1);
   assert.match(getEl("brief-delivered-content").innerHTML, /Fresh PR/);
 
-  // 2. Journal returns 24h decision -> Delivered shows it, links to /journal, and clears Journal untrusted note.
+  // A live page can update Delivered, but cannot reverse the server's verdict.
   resolveJournal({
     ok: true, status: 200,
     headers: {get: (k) => ({ "X-Snapshot-Age-S": "2", "X-Snapshot-Stale-After-S": "60", "X-Snapshot-State": "fresh" }[k] ?? null)},
@@ -1273,7 +1303,8 @@ const api = new Function("Machinery", trimmed + "\nreturn {startBrief, refreshBr
   assert.match(okHtml, /Journal →/);
   assert.match(okHtml, /<strong>2<\/strong> delivered in last 24h/);
   assert.match(okHtml, /brief-tag ok">fresh/);
-  assert.doesNotMatch(getEl("brief-machinery-content").innerHTML, /Journal \(unknown\)/);
+  assert.match(getEl("brief-machinery-content").innerHTML, /Journal \(unknown\)/);
+  assert.doesNotMatch(getEl("brief-machinery-content").innerHTML, /healthy —/);
 
   // 3. Refreshing within the 60s Journal bound does NOT re-fetch /api/journal.
   nowMs += 30000;
@@ -1324,8 +1355,7 @@ const api = new Function("Machinery", trimmed + "\nreturn {startBrief, refreshBr
   assert.doesNotMatch(partialHtml, /brief-tag ok">fresh/);
   assert.match(getEl("brief-machinery-content").innerHTML, /Journal \(partial\)/);
   assert.doesNotMatch(getEl("brief-machinery-content").innerHTML, /Journal \(stale\)/);
-  // Live-state sync defect class: server brief carrying stale Journal in untrusted_readings must still reflect
-  // the fresh partial client Journal (never keep stale server "Journal (stale)" beside "Journal coverage is partial").
+  // A partial browser page cannot erase the stale source in the server brief.
   const briefWithStaleJournal = {
     ...baseBrief,
     delivered: {
@@ -1343,8 +1373,8 @@ const api = new Function("Machinery", trimmed + "\nreturn {startBrief, refreshBr
   };
   currentBrief = briefWithStaleJournal;
   await api.refreshBrief();
-  assert.match(getEl("brief-machinery-content").innerHTML, /Journal \(partial\)/);
-  assert.doesNotMatch(getEl("brief-machinery-content").innerHTML, /Journal \(stale\)/);
+  assert.match(getEl("brief-machinery-content").innerHTML, /Journal \(stale\)/);
+  assert.doesNotMatch(getEl("brief-machinery-content").innerHTML, /healthy —/);
   // Throttle stays bounded: ticking again within 60s does not refetch.
   nowMs += 10000;
   tick1s();
@@ -1466,9 +1496,126 @@ const api = new Function("Machinery", trimmed + "\nreturn {startBrief, refreshBr
     subprocess.run(["node", "-e", node_code, str(dashboards)], check=True, timeout=15)
 
 
+def test_brief_verdict_distinguishes_unforecastable_limits_from_failed_readings(tmp_path, monkeypatch, clean_caches):
+    """Defect class: a forecast gap poisons a healthy brief, or hides a failed reading outside the preview."""
+    from lu_machinery.api import fleet_workers_router
+
+    ctx = fixture_context(tmp_path)
+    stamp = _z(_NOW)
+    fresh = {"state": "fresh", "observed_at": stamp, "age_s": 0, "bound_s": 180, "reason": None}
+    monkeypatch.setattr(journal_router, "stored_owner_waits", lambda *a: {
+        "response_schema_version": "owner_waits.v1", "availability": "available", "as_of": stamp, "total": 0, "items": [],
+    })
+    monkeypatch.setattr(orient_steering, "_brief_owner_orders", lambda *a: {
+        **fresh, "total_unproven": 0, "groups_total": 0, "overflow": 0, "counts": {}, "items": [],
+    })
+    monkeypatch.setattr(orient_steering, "_brief_coordinators", lambda *a: ({**fresh, "owners": {"working": 1}}, [], False))
+    monkeypatch.setattr(orient_steering, "_brief_prs_and_repos", lambda *a: (fresh, [], 0, {}, []))
+    monkeypatch.setattr(orient_steering, "_brief_planning_blockers", lambda *a: (fresh, [], 0))
+    monkeypatch.setattr(orient_steering, "_brief_sign_ins", lambda *a: (fresh, []))
+    monkeypatch.setattr(orient_steering, "_brief_disk", lambda *a: {**fresh, "problem": False})
+    monkeypatch.setattr(ops_router, "stored_alerts", lambda *a: {"status": "ok", "observed_at": stamp, "heartbeat": True})
+    monkeypatch.setattr(telemetry_router, "stored_public_failures", lambda *a: {
+        "status": "ok", "observed_at": stamp, "log_complete": True,
+        "work_health": {"failed_work_total": 0, "unknown_outcomes_total": 0},
+    })
+    monkeypatch.setattr(milestones_router, "stored_milestones", lambda *a, **kw: {
+        "history": {"status": "ok", "observed_at": stamp, "repositories": []},
+    })
+    work = {"readable": True, "complete": True, "queue_readable": True, "total": 0, "waiting": 0,
+            "items": [], "unseen_servers": [], "server_reports": [{"server": "peer", "age_s": 5, "complete": True}]}
+    cloud = {"readable": True, "unreadable": 0, "branches_age_s": 1, "items": []}
+    ended = {"readable": True, "complete": True, "read_at": stamp, "window_hours": 24, "other_servers": [],
+             "total": 0, "failed": 0, "items": []}
+    stores = {fleet_workers_router.RUNNING_WORK: work, fleet_workers_router.CLOUD_WORK: cloud,
+              fleet_workers_router.ENDED_WORK: ended}
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (stores[which], 1.0))
+    journal = {"availability": "available", "observed_at": stamp, "projects": [{"key": "fleet"}],
+               "entries": [{"project": "fleet", "type": "incident", "occurred_at": _z(_NOW - timedelta(hours=24))}],
+               "next_offset": 1, "total": 2}
+    with journal_router._JOURNAL_HTTP_CACHE_LOCK:
+        journal_router._JOURNAL_HTTP_CACHE[("stamp", None, None, "all", 1, ())] = (1.0, journal)
+    account = {"account": "example", "reading": {"status": "fresh", "read_at": stamp},
+               "weekly": {"status": "ok", "used_pct": 20}, "session": {"status": "ok", "used_pct": 30}}
+    monkeypatch.setattr(subscriptions, "subscriptions_snapshot", lambda **kw: {"providers": [{"accounts": [account]}]})
+    monkeypatch.setattr(subscriptions, "shown_pool_ids", lambda: {"example": "pool"})
+    monkeypatch.setattr(subscriptions, "pace_config_or_none", lambda: {"credit_pools": {}})
+    states = {"pool": {"unspent_headroom": subscriptions._headroom("green", "on_pace", used_pct=20)}}
+    monkeypatch.setattr(subscriptions, "pool_statuses", lambda *a, **kw: states)
+    monkeypatch.setattr(subscriptions, "with_announced_reset", lambda *a, **kw: states)
+    monkeypatch.setattr(subscriptions, "announced_codex_reset", lambda *a: None)
+    balance = {"value": 20, "source": "provider", "age_s": 5}
+    credits = [{"id": f"credit-{i}", "unit": "USD", "left": balance} for i in range(4)]
+    credits.extend([
+        {"id": "meter", "unit": "USD", "left": balance,
+         "expires_at": {"value": _z(_NOW + timedelta(days=1)), "age_s": 5, "source": "provider"}},
+        {"id": "spend", "unit": "USD", "spent_lower_bound": True, "spent": balance},
+    ])
+    monkeypatch.setattr(orient_steering, "_brief_credit_rows", lambda *a: (credits, {}, {}))
+
+    def read():
+        return orient_steering.build_brief(ctx, now=_NOW)
+
+    healthy = read()
+    assert healthy["machinery"]["untrusted_readings"] == []
+    assert healthy["machinery"]["ok"] is True
+    assert healthy["lead"]["kind"] == "quiet"
+    assert healthy["running_out"]["unknown_count"] == 7
+    assert {item["reason"] for item in healthy["running_out"]["unknown_items"]} == {"reset_unknown", "no_expiry"}
+
+    def fault(label, state, reason):
+        machinery = read()["machinery"]
+        assert machinery["ok"] is False
+        assert [(r["label"], r["state"], r["reason"]) for r in machinery["untrusted_readings"]] == [(label, state, reason)]
+
+    credits.append({"id": "unread", "unit": "USD", "left": {"value": None, "age_s": None}})
+    fault("Limits", "partial", "no_reading")
+    credits.pop()
+    credits[-1]["spent"] = {**balance, "age_s": 3600}
+    credits[-1]["left"] = balance
+    fault("Limits", "partial", "stale_reading")
+    credits[-1]["spent"] = balance
+    credits[-1].pop("left")
+    with monkeypatch.context() as broken:
+        broken.setattr(subscriptions, "pace_config_or_none", lambda: None)
+        fault("Limits", "partial", "limit_config_unavailable")
+    with monkeypatch.context() as broken:
+        def failed_reader(*args, **kwargs):
+            raise OSError
+
+        broken.setattr(orient_steering, "_brief_running_out", failed_reader)
+        fault("Limits", "unknown", "ai_accounts_reader_failed:OSError")
+    credits.append({"id": "stale", "unit": "USD", "left": {**balance, "age_s": 3600}})
+    fault("Limits", "stale", "stale_reading")
+    credits.pop()
+    cloud["unreadable"] = 1
+    fault("Cloud agents", "partial", "some_cloud_agents_unreadable")
+    cloud["unreadable"] = 0
+    ended["read_at"] = _z(_NOW - timedelta(hours=1))
+    fault("Finished tasks", "stale", "task_store_stale")
+    ended["read_at"] = stamp
+    monkeypatch.setattr(orient_steering, "_brief_owner_orders", lambda *a: {**fresh, "state": "unknown", "reason": "owner_orders_pending"})
+    fault("Owner orders", "unknown", "owner_orders_pending")
+    monkeypatch.setattr(orient_steering, "_brief_owner_orders", lambda *a: {**fresh, "total_unproven": 0, "items": []})
+    journal["observed_at"] = _z(_NOW - timedelta(hours=1))
+    fault("Journal", "stale", "journal_stale")
+    journal["observed_at"] = stamp
+    work["readable"] = False
+    fault("Running agents", "unknown", "task_store_unreadable")
+    work.update(readable=True, unseen_servers=["peer"], server_reports=[])
+    fault("Running agents", "partial", "peer_task_report_missing")
+    work.update(unseen_servers=[], server_reports=[{"server": "peer", "age_s": 1, "complete": False}])
+    fault("Running agents", "partial", "peer_task_report_incomplete")
+    work["server_reports"][0].update(complete=True, age_s=3600)
+    fault("Running agents", "partial", "peer_task_report_stale")
+    work["server_reports"][0]["age_s"] = 5
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (stores[which], 1.0) if which != fleet_workers_router.CLOUD_WORK else None)
+    fault("Cloud agents", "unknown", "cloud_agents_not_read_yet")
+
+
 def test_monitor_brief_delivered_marks_cached_truncated_or_partial_journal_partial(tmp_path, monkeypatch, clean_caches):
     """Defect class (#2598 G): _brief_delivered calls a warm cached Journal fresh from age alone when
-    more pages follow (next_offset), coverage_partial is true, or excluded private/hidden projects make the
+    the page stops inside the 24h window, coverage_partial is true, or excluded private/hidden projects make the
     monitor projection partial, flipping the home page from partial to fresh on reload within 60 seconds."""
     from lu_machinery.api import config as api_config
     from lu_machinery.orchestration import fleet_repos
@@ -1510,7 +1657,20 @@ def test_monitor_brief_delivered_marks_cached_truncated_or_partial_journal_parti
     base_entry = {"id": 11, "type": "decision", "project": "public", "headline": "Kept partial decision", "occurred_at": inside_24h}
     pub_proj = [{"key": "public", "label": "Learn Ukrainian", "private": False}]
 
-    # 1. Warm cached Journal with next_offset != None must report partial (journal_truncated), never fresh.
+    # The boundary can be an incident that does not count towards delivered work.
+    boundary = {**base_entry, "id": 10, "type": "incident", "occurred_at": _z(_NOW - timedelta(hours=24))}
+    page = {"availability": "available", "observed_at": recent, "total": 3, "next_offset": 2,
+            "coverage_partial": False, "projects": pub_proj, "entries": [base_entry, boundary]}
+    full_day = _seed(page)
+    assert full_day["delivered"]["sources"]["journal"]["state"] == "fresh"
+    assert full_day["delivered"]["journal_24h_total"] == 1
+    assert _seed({**page, "coverage_partial": True})["delivered"]["sources"]["journal"]["reason"] == "journal_partial"
+    assert _seed({**page, "entries": [base_entry, {**boundary, "occurred_at": "bad"}]})["delivered"]["state"] == "partial"
+    just_inside = _z(_NOW - timedelta(hours=24)).replace("Z", ".500Z")
+    assert _seed({**page, "entries": [base_entry, {**boundary, "occurred_at": just_inside}]})["delivered"]["state"] == "partial"
+    assert _seed({**page, "entries": None, "next_offset": None})["delivered"]["state"] == "partial"
+
+    # 1. A page that ends inside the window is still partial.
     b_trunc = _seed({"availability": "available", "observed_at": recent, "total": 150, "next_offset": 100,
                      "coverage_partial": False, "projects": pub_proj, "entries": [base_entry]})
     assert b_trunc["delivered"]["sources"]["journal"]["state"] == "partial"
@@ -1605,8 +1765,8 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
     assert (running["items"][0]["age_s"], running["items"][0]["title_withheld"], running["items"][0]["repository"]) == (300, False, "pub")
     assert running["items"][0]["title"].startswith("Repair ") and "/home/someone" not in running["items"][0]["title"]
 
-    for gap, reason in (({"server_reports": [{"server": "host-peer", "age_s": 1.0, "complete": False}]}, "other_servers_own_tasks_unknown"),
-                        ({"unseen_servers": ["host-peer"], "server_reports": []}, "other_servers_own_tasks_unknown"),
+    for gap, reason in (({"server_reports": [{"server": "host-peer", "age_s": 1.0, "complete": False}]}, "peer_task_report_incomplete"),
+                        ({"unseen_servers": ["host-peer"], "server_reports": []}, "peer_task_report_missing"),
                         ({"queue_readable": False}, "waiting_starts_unreadable"),
                         ({"complete": False}, "some_task_records_unreadable")):
         work.update(gap)

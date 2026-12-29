@@ -139,8 +139,8 @@ case "${{1:-}}:${{2:-}}" in
   -m:{package}.session_supervisor)
     lu_test_event "lease-${{3:-}}"
     if [ "${{3:-}}" = open ]; then
-      cat <<'JSON'
-{{"identity":{{"lease":{{"session_id":"session-test","lease_id":"lease-test","generation":1,"fencing_token":1,"expires_at":"2026-07-23T00:00:00Z"}}}}}}
+      cat <<JSON
+{{"identity":{{"lease":{{"session_id":"session-test","lease_id":"lease-test","generation":1,"fencing_token":1,"expires_at":"$(date -u -d '+15 minutes' +%FT%TZ)"}}}}}}
 JSON
     fi
     exit 0

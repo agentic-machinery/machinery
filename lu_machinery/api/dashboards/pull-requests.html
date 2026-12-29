@@ -108,10 +108,11 @@ function matchesPrFilter(pr, mode) {
 }
 
 function renderSummaryStrip(repos, expired, forceUnavailable = false, forcePartial = false) {
-  let openTotal = 0, queued = 0, red = 0, waitingReview = 0;
+  let openTotal = 0, queued = 0, red = 0, waitingReview = 0, drafts = 0, held = 0;
   let readableRepos = 0;
   let openIncomplete = forcePartial;
   let rowsIncomplete = forcePartial;
+  let ciIncomplete = false;
   for (const repo of repos) {
     if (!repo || repo.status !== "ok") {
       openIncomplete = true;
@@ -119,6 +120,7 @@ function renderSummaryStrip(repos, expired, forceUnavailable = false, forceParti
       continue;
     }
     readableRepos += 1;
+    if (repo.missing_heads) ciIncomplete = true;
     const list = Array.isArray(repo.pull_requests) ? repo.pull_requests : [];
     const total = Number.isSafeInteger(repo.open_total) && repo.open_total >= list.length ? repo.open_total : null;
     if (total === null) {
@@ -129,6 +131,8 @@ function renderSummaryStrip(repos, expired, forceUnavailable = false, forceParti
     }
     openTotal += total !== null ? total : list.length;
     for (const pr of list) {
+      if (pr?.draft) drafts += 1;
+      if (pr?.held) held += 1;
       if (pr?.queue) queued += 1;
       if (isCiRed(pr)) red += 1;
       if (isNeedsReview(pr)) waitingReview += 1;
@@ -140,7 +144,7 @@ function renderSummaryStrip(repos, expired, forceUnavailable = false, forceParti
     : `${openTotal}${openIncomplete ? "+" : ""}`;
   const rowSuffix = rowsIncomplete ? "+" : "";
   const formatRowCount = n => (noneReadable ? "unknown" : `${n}${rowSuffix}`);
-  const redLabel = formatRowCount(red);
+  const redLabel = noneReadable ? "unknown" : `${red}${rowsIncomplete || ciIncomplete ? "+" : ""}`;
   const queuedLabel = formatRowCount(queued);
   const waitingLabel = formatRowCount(waitingReview);
   const staleTag = !noneReadable && expired ? ' <span class="warn">(cached)</span>' : "";
@@ -153,6 +157,8 @@ function renderSummaryStrip(repos, expired, forceUnavailable = false, forceParti
         : "";
   return `<div class="pr-summary">`
     + `<span><b>${escapeHtml(openLabel)}</b> open${staleTag}</span>`
+    + `<span><b>${formatRowCount(drafts)}</b> drafts</span>`
+    + `<span><b>${formatRowCount(held)}</b> held</span>`
     + `<span class="${!noneReadable && red ? "bad" : ""}"><b>${escapeHtml(redLabel)}</b> CI red</span>`
     + `<span class="${!noneReadable && queued ? "ok" : ""}"><b>${escapeHtml(queuedLabel)}</b> queued</span>`
     + `<span class="${!noneReadable && waitingReview ? "warn" : ""}"><b>${escapeHtml(waitingLabel)}</b> waiting review</span>`
@@ -194,11 +200,13 @@ function renderPrs(prs, prState = null, filterMode = activePrFilter) {
     const total = Number.isSafeInteger(repo.open_total) && repo.open_total >= list.length ? repo.open_total : null;
     if (total === 0) return "";
     const title = `<h3>${name}${total === null ? "" : ` · ${total} open`}</h3>`;
-    const truncatedNote = total === null
+    const headNote = Number.isSafeInteger(repo.missing_heads) && repo.missing_heads > 0
+      ? `<p class="warn">CI count incomplete. Unavailable PR heads: ${repo.missing_heads}.</p>` : "";
+    const truncatedNote = headNote + (total === null
       ? `<p class="warn">Total open PR count is unknown; showing ${list.length} returned PR${list.length === 1 ? "" : "s"}.</p>`
       : total > list.length
-        ? `<p class="warn">Showing newest ${list.length} of ${total} open PRs.</p>`
-        : "";
+        ? `<p class="warn">Showing newest ${list.length} of ${total} open PRs. ${total - list.length} missing.</p>`
+        : "");
     const visible = [...list]
       .filter(pr => matchesPrFilter(pr, filterMode))
       .sort((a, b) => prPriority(a) - prPriority(b) || (Number(b.number) || 0) - (Number(a.number) || 0));
