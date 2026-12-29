@@ -546,6 +546,9 @@ launcher_export_git_identity() {
   export GIT_AUTHOR_EMAIL="$email" GIT_COMMITTER_EMAIL="$email"
 }
 
+# Only an adapter can override this decision.
+launcher_adapter_lease_exempt() { return 1; }
+
 launcher_defaults() {
   case "$LC_PROVIDER" in
     claude)
@@ -575,6 +578,8 @@ launcher_defaults() {
   LC_EPIC=""
   LC_GOVERNOR="0"
   LC_DRIVER_FORCE=0
+  # Only this invocation's adapter may select a lease-free route.
+  LC_DRIVER_LEASE_ENABLED=1
   LC_DRIVER_LEASE_CLAIMED=0
   LC_MODEL_CLI=0
   LC_FORWARD_ARGS=()
@@ -1141,77 +1146,124 @@ launcher_claim_driver_lease() {
   LC_DRIVER_LEASE_CLAIMED=1
 }
 
+# The supervisor publishes UTC, whole-second expiries. Convert once per
+# confirmation, never in the idle loop. Only the exact stream's heartbeat
+# response can replace the deadline from open.
+launcher_driver_expiry() {
+  "$LU_PYTHON" -I -c '
+import datetime, json, sys
+try:
+    if sys.argv[1] == "open":
+        value = sys.argv[2]
+    else:
+        reply = json.load(sys.stdin)
+        if reply["action"] != "heartbeat" or reply["stream_id"] != sys.argv[2]:
+            sys.exit(1)
+        value = reply["expires_at"]
+    end = datetime.datetime.fromisoformat(value)
+    if end.tzinfo is None:
+        sys.exit(1)
+    print(int(end.timestamp()))
+except (KeyError, TypeError, ValueError, OverflowError, OSError):
+    sys.exit(1)
+' "$@"
+}
+
 launcher_driver_renew_loop() {
-  [ "$LC_MODE" = "driver" ] || return 0
-  [ "${LC_DRIVER_LEASE_CLAIMED:-0}" = "1" ] || return 0
-  [ "$LC_DRY_RUN" != "1" ] || return 0
-  local child_pid="$1"
-  local renew_started=$SECONDS
-  local heartbeat_error
-  local renew_interval="${SESSION_STREAM_RENEW_INTERVAL_SECONDS:-300}"
-  local renew_jitter="${SESSION_STREAM_RENEW_JITTER_SECONDS:-30}"
-  local launcher_pid="$$"
+  [ "$LC_MODE" = driver ] && [ "$LC_DRIVER_LEASE_CLAIMED" = 1 ] && [ "$LC_DRY_RUN" != 1 ] || return 1
+  local child_pid="${1:-}" launcher_pid="$$" renew_py deadline=""
+  local interval="${SESSION_STREAM_RENEW_INTERVAL_SECONDS:-300}"
+  local jitter="${SESSION_STREAM_RENEW_JITTER_SECONDS:-30}"
+  local ttl="${SESSION_STREAM_TTL_SECONDS:-900}"
+  # Only bounded decimals enter arithmetic. Leave at least half the claimed
+  # term for retries, even at maximum jitter. Zero disables jitter.
+  if ! [[ "$interval" =~ ^[1-9][0-9]{0,2}$ && "$jitter" =~ ^(0|[1-9][0-9]{0,2})$ &&
+          "$ttl" =~ ^[1-9][0-9]{0,2}$ ]] ||
+      (( jitter >= interval || 2 * (interval + jitter) > ttl )); then
+    launcher_error 'invalid driver renewal schedule'
+    return 1
+  fi
+  renew_py="$(launcher_project_python 2>/dev/null)" || renew_py=""
+  # In the launcher, arm the parent before forking the provider. Standalone
+  # callers supplying an existing child own their own wait and have no pipe.
+  if [ -z "$child_pid" ]; then
+    deadline="$(launcher_driver_expiry open "${SESSION_STREAM_EXPIRES_AT:-}")" || return 1
+    # Anchor Bash's seconds counter to Unix time (also on pre-5 Bash).
+    SECONDS="$(date +%s)" || return 1
+    [[ "$deadline" =~ ^[1-9][0-9]{0,11}$ ]] && (( SECONDS < deadline )) || return 1
+    LC_DRIVER_DEADLINE=$deadline
+  fi
+  launcher_driver_wait_pipe 214 || return 1
+
+  # A separate process group lets teardown reap even a stopped renewer
+  # and interrupt a client stuck inside command substitution. Restore job
+  # control before the TUI fork so the terminal still owns its signals.
+  local monitor=0
+  case $- in *m*) monitor=1 ;; esac
+  set -m
   (
-    # A backgrounded interval sleep can be orphaned when TERM lands between its
-    # spawn and the PID capture; the orphan keeps the launcher's output pipes
-    # open past any caller timeout (#7832). Wait on an anonymous FIFO instead:
-    # with no child process, nothing can outlive this subshell. These libraries
-    # do not require Bash 4; reserve fd 214 instead of {var} FDs.
-    local renew_stop=""
-    local slices=0
-    # The one project interpreter (R66); linked worktrees carry no venv.
-    local renew_py
-    renew_py="$(launcher_project_python 2>/dev/null)" || renew_py=""
-    local wait_fifo wait_fd=""
-    trap 'renew_stop=1' INT TERM HUP
-    if wait_fifo="$(mktemp -u)" && mkfifo "$wait_fifo"; then
-      if { exec 214<>"$wait_fifo"; }; then
-        wait_fd=214
-      fi
-      rm -f "$wait_fifo"
+    trap - EXIT INT TERM HUP
+    local slices delay reply end retry=0
+    # The interval pipe also carries the initial PID. If the launcher dies
+    # without cleanup, stop its provider and leave recovery to the store TTL.
+    if [ -z "$child_pid" ]; then
+      read -r -t 10 -u 214 child_pid || exit 1
+      [[ "$child_pid" =~ ^[1-9][0-9]*$ ]] || exit 1
+      LC_DRIVER_CHILD_PID=$child_pid
+      trap 'if ! kill -0 "$launcher_pid" 2>/dev/null; then session_supervisor_stop_provider_for_wake; fi' EXIT
     fi
-    while [ -z "$renew_stop" ] && kill -0 "$launcher_pid" 2>/dev/null && kill -0 "$child_pid" 2>/dev/null; do
-      # Five minutes with a bounded +/-30s jitter avoids synchronized renewals.
-      # Short slices only: a long `read -t` resumes its full timeout after a
-      # trapped signal instead of returning, which would stall teardown.
-      slices=$(( (renew_interval - renew_jitter + RANDOM % (2 * renew_jitter + 1)) * 10 ))
-      while [ "$slices" -gt 0 ] && [ -z "$renew_stop" ] && kill -0 "$launcher_pid" 2>/dev/null && kill -0 "$child_pid" 2>/dev/null; do
-        if [ -n "$wait_fd" ]; then
-          read -r -t 0.1 -u "$wait_fd" _ 2>/dev/null || true
-        else
-          # FIFO setup failed: a stop can orphan at most one 0.1s sleep.
-          sleep 0.1
-        fi
-        slices=$((slices - 1))
-      done
-      [ -n "$renew_stop" ] && break
-      if ! kill -0 "$launcher_pid" 2>/dev/null || ! kill -0 "$child_pid" 2>/dev/null; then
-        break
+    while kill -0 "$launcher_pid" 2>/dev/null; do
+      delay=$((interval - jitter + RANDOM % (2 * jitter + 1)))
+      if (( retry && delay > 10 )); then delay=10; fi
+      if [ -n "$deadline" ] && (( delay * 2 > deadline - SECONDS )); then
+        delay=$(( (deadline - SECONDS) / 2 ))
+        (( delay > 0 )) || delay=1
       fi
-      if heartbeat_error="$(project_python_run "$renew_py" -m "$LC_MACHINERY_PACKAGE.session_supervisor" heartbeat --role driver 2>&1 >/dev/null)"; then
-        renew_started=$SECONDS
+      for ((slices=delay*10; slices>0; slices--)); do
+        read -r -t 0.1 -u 214 _ 2>/dev/null || true
+        kill -0 "$launcher_pid" 2>/dev/null || exit 0
+        kill -0 "$child_pid" 2>/dev/null || exit 0
+      done
+      if [ -n "$deadline" ] && (( SECONDS >= deadline )); then exit 1; fi
+      retry=1
+      if [ -n "$renew_py" ] && reply="$(project_python_run "$renew_py" -m "$LC_MACHINERY_PACKAGE.session_supervisor" heartbeat --role driver 2>&1)"; then
+        if [ -z "$deadline" ]; then retry=0; continue; fi
+        end="$(launcher_driver_expiry heartbeat "$SESSION_STREAM_ID" <<< "$reply")" || continue
+        [[ "$end" =~ ^[1-9][0-9]{0,11}$ ]] || continue
+        (( SECONDS < deadline && SECONDS < end )) || exit 1
+        printf '%s\n' "$end" >&215 || exit 1
+        deadline=$end
+        retry=0
         continue
       fi
-      if printf '%s' "$heartbeat_error" | grep -q 'LEASE LOST'; then
-        printf 'LEASE LOST — stopping driver after fenced heartbeat.\n' >&2
-        kill -TERM "$child_pid" 2>/dev/null || true
-        break
+      if [ -z "$renew_py" ] || [[ "$reply" == *'LEASE LOST'* ]]; then
+        printf 'LEASE LOST — driver renewal unavailable or fenced.\n' >&2
+        if [ -z "$deadline" ]; then kill -TERM "$child_pid" 2>/dev/null || true; fi
+        exit 1
       fi
-      # Transport errors are retryable until this lease could no longer be
-      # alive.  A failed heartbeat is not permission to claim a new lease.
-      if [ $((SECONDS - renew_started)) -ge "${SESSION_STREAM_TTL_SECONDS:-900}" ]; then
-        printf 'LEASE LOST — Monitor heartbeat did not recover before TTL.\n' >&2
-        kill -TERM "$child_pid" 2>/dev/null || true
-        break
-      fi
+      # Transport failures leave the parent's last confirmation intact.
     done
   ) &
   LC_DRIVER_RENEW_PID=$!
+  if [ "$monitor" = 0 ]; then set +m; fi
+  if [ -n "$child_pid" ]; then exec 212>&- 214<&-; fi
+}
+
+# Make anonymous pipes without a pathname or long-lived writer (#7832).
+# As in the inbox watcher, open the second end through the retained fd.
+# Parent reads confirmations on 213. Renewer reads the child PID on 214
+# and retains its own writer so timed interval reads cannot hit EOF.
+launcher_driver_wait_pipe() {
+  if [ "$1" = 213 ]; then
+    exec 213< <(:) && exec 215>"/proc/self/fd/213"
+  else
+    exec 214< <(:) && exec 212>"/proc/self/fd/214"
+  fi
 }
 
 launcher_stop_driver_renew() {
   if [ -n "${LC_DRIVER_RENEW_PID:-}" ]; then
-    kill "$LC_DRIVER_RENEW_PID" 2>/dev/null || true
+    kill -KILL -- "-$LC_DRIVER_RENEW_PID" 2>/dev/null || kill -KILL "$LC_DRIVER_RENEW_PID" 2>/dev/null || true
     wait "$LC_DRIVER_RENEW_PID" 2>/dev/null || true
     LC_DRIVER_RENEW_PID=""
   fi
@@ -1306,6 +1358,43 @@ launcher_driver_child_in_foreground() {
   [[ "$tpgid" =~ ^[1-9][0-9]*$ ]] && [ "$child_pgrp" = "$tpgid" ]
 }
 
+# Keep the watcher race fix (#7824): a timed builtin read, never a wait
+# interrupted by USR1. A renewal wakes this same read. Four idle checks per
+# second leave room for the second liveness probe without another timer.
+launcher_driver_lease_slice() {
+  local end=""
+  # A timed read can consume a prefix even when the writer sent one line.
+  # After a suspension, use the last queued confirmation. The renewer
+  # checks continuity against its previous deadline before every write.
+  while :; do
+    if IFS= read -r -t 0.25 -u 213 end; then
+      end="${LC_DRIVER_PARTIAL:-}$end"
+      LC_DRIVER_PARTIAL=""
+      [[ "$end" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
+      LC_DRIVER_DEADLINE=$end
+    elif (( $? > 128 )); then
+      LC_DRIVER_PARTIAL+="$end"
+    else
+      break
+    fi
+    read -r -t 0 -u 213 || break
+  done
+  [ -z "$LC_DRIVER_RENEW_PID" ] ||
+    { (( SECONDS < LC_DRIVER_DEADLINE )) && kill -0 "$LC_DRIVER_RENEW_PID" 2>/dev/null; }
+}
+
+launcher_driver_cleanup() {
+  # Also covers an unexpected shell exit after the provider fork.
+  if [ -n "${LC_DRIVER_CHILD_PID:-}" ]; then
+    session_supervisor_stop_provider_for_wake
+    LC_DRIVER_CHILD_PID=""
+  fi
+  exec 212>&- 213<&- 214<&- 215>&-
+  launcher_stop_driver_renew
+  session_supervisor_stop_inbox_watch
+  launcher_close_driver_lease
+}
+
 launcher_forward_driver_signal() {
   local signal="$1"
   local exit_code="$2"
@@ -1313,6 +1402,7 @@ launcher_forward_driver_signal() {
   # that signal non-fatal until the client returns and EXIT cleanup is cleared;
   # otherwise EXIT can close again before the successful-close flag is set.
   trap '' "$signal"
+  LC_DRIVER_PENDING_SIGNAL=""
   if [ -n "${LC_DRIVER_CHILD_PID:-}" ] && kill -0 "$LC_DRIVER_CHILD_PID" 2>/dev/null; then
     # A foreground provider already has the terminal's INT; only the kernel
     # delivers it (#9624). The provider subshell refuses to start after an INT
@@ -1321,12 +1411,25 @@ launcher_forward_driver_signal() {
     if [ "$signal" != INT ] || ! launcher_driver_child_in_foreground "$LC_DRIVER_CHILD_PID"; then
       kill -s "$signal" "$LC_DRIVER_CHILD_PID" 2>/dev/null || true
     fi
+    # A provider may handle the signal without exiting. Keep enforcing its
+    # lease until it is actually gone, even during a terminal shutdown.
+    if [ -n "${LC_DRIVER_DEADLINE:-}" ]; then
+      while kill -0 "$LC_DRIVER_CHILD_PID" 2>/dev/null; do
+        case "$LC_DRIVER_PENDING_SIGNAL" in
+          TERM|HUP)
+            kill -s "$LC_DRIVER_PENDING_SIGNAL" "$LC_DRIVER_CHILD_PID" 2>/dev/null || true
+            LC_DRIVER_PENDING_SIGNAL="" ;;
+        esac
+        if ! launcher_driver_lease_slice; then
+          session_supervisor_stop_provider_for_wake
+          break
+        fi
+      done
+    fi
     wait "$LC_DRIVER_CHILD_PID" 2>/dev/null || true
   fi
   LC_DRIVER_CHILD_PID=""
-  session_supervisor_stop_inbox_watch
-  launcher_stop_driver_renew
-  launcher_close_driver_lease || true
+  launcher_driver_cleanup || true
   trap - EXIT INT TERM HUP
   exit "$exit_code"
 }
@@ -1336,20 +1439,22 @@ launcher_driver_wait_hook() { :; }
 
 launcher_exec_command() {
   if ! launcher_drop_unneeded_secrets; then
-    if [ "${LC_CODEX_CTO:-0}" = 1 ]; then launcher_close_failed_driver_lease; fi
+    if [ "${LC_DRIVER_LEASE_CLAIMED:-0}" = 1 ]; then launcher_close_failed_driver_lease; fi
     exit 1
   fi
   # Interactive sessions retain the direct exec contract. A lease-owning
   # driver keeps this small supervisor shell alive so normal exit and
   # termination signals can atomically close the exact fenced session.
-  if [ "$LC_MODE" != "driver" ] \
-      || [ "${LC_DRIVER_LEASE_ENABLED:-1}" != "1" ] \
-      || [ "${LC_DRIVER_LEASE_CLAIMED:-0}" != "1" ]; then
+  if [ "$LC_MODE" != driver ] || launcher_adapter_lease_exempt; then
     exec "${LC_CHILD_ENV_COMMAND[@]}" "$@"
   fi
+  if [ "${LC_DRIVER_LEASE_CLAIMED:-0}" != 1 ]; then
+    launcher_error 'refusing driver without a lease claim'
+    return 1
+  fi
 
-  local provider_rc=0
-  local close_rc=0
+  local LC_DRIVER_DEADLINE="" LC_DRIVER_PARTIAL=""
+  local provider_rc=0 close_rc=0 stop_provider=0
   # Record the executable while the initial provider's PATH is still available.
   LC_DRIVER_PROVIDER_COMMAND="${1##*/}"
   LC_DRIVER_PROVIDER_EXECUTABLE="$(type -P -- "$1")" || LC_DRIVER_PROVIDER_EXECUTABLE=""
@@ -1362,13 +1467,20 @@ launcher_exec_command() {
   LC_DRIVER_PENDING_SIGNAL=""
   LC_DRIVER_PENDING_EXIT=0
   LC_SUPERVISORY_FAILURE_REASON=""
-  trap 'exec 213>&-; session_supervisor_stop_inbox_watch; launcher_close_driver_lease || true' EXIT
+  LC_SUPERVISORY_DELIVERY=""
+  LC_SUPERVISORY_WATCH_PID=""
+  trap 'launcher_driver_cleanup || true' EXIT
   # Bash may deliver a trap between an asynchronous spawn and its $! capture.
   # Defer shutdown until every child has an owned PID, or cleanup can orphan
   # the watcher/renewal process and leave inherited output pipes open.
   trap 'LC_DRIVER_PENDING_SIGNAL=INT; LC_DRIVER_PENDING_EXIT=130' INT
   trap 'LC_DRIVER_PENDING_SIGNAL=TERM; LC_DRIVER_PENDING_EXIT=143' TERM
   trap 'LC_DRIVER_PENDING_SIGNAL=HUP; LC_DRIVER_PENDING_EXIT=129' HUP
+
+  if ! launcher_driver_wait_pipe 213 || ! launcher_driver_renew_loop; then
+    launcher_error 'cannot supervise a current driver lease'
+    exit 1
+  fi
 
   # Explicitly duplicate stdin: Bash otherwise redirects asynchronous commands
   # from /dev/null when job control is disabled, which would break TUIs. Reset
@@ -1381,41 +1493,27 @@ launcher_exec_command() {
   (
     trap - INT TERM HUP
     [ "$LC_DRIVER_PENDING_SIGNAL" != INT ] || exit 130
+    if [ -n "$LC_DRIVER_RENEW_PID" ]; then
+      (( SECONDS < LC_DRIVER_DEADLINE )) && kill -0 "$LC_DRIVER_RENEW_PID" 2>/dev/null || exit 1
+    fi
+    exec 212>&- 213<&- 214<&- 215>&-
     exec "${LC_CHILD_ENV_COMMAND[@]}" "$@"
-  ) 0<&0 &
+  ) <&0 &
   LC_DRIVER_CHILD_PID=$!
-  launcher_driver_renew_loop "$LC_DRIVER_CHILD_PID"
-  LC_SUPERVISORY_DELIVERY=""
-  LC_SUPERVISORY_WATCH_PID=""
+  if [ -n "$LC_DRIVER_RENEW_PID" ]; then
+    printf '%s\n' "$LC_DRIVER_CHILD_PID" >&212
+    exec 212>&- 214<&- 215>&-
+  fi
   if [ "${SESSION_SEAT:-}" != cto ] && ! session_supervisor_start_inbox_watch; then
-    session_supervisor_stop_provider_for_wake
+    stop_provider=1
     provider_rc=1
   fi
-  trap 'launcher_forward_driver_signal INT 130' INT
-  trap 'launcher_forward_driver_signal TERM 143' TERM
-  trap 'launcher_forward_driver_signal HUP 129' HUP
+  # Never wait or exit inside a trapped timed read (#8556).
   if [ -n "$LC_DRIVER_PENDING_SIGNAL" ]; then
     launcher_forward_driver_signal "$LC_DRIVER_PENDING_SIGNAL" "$LC_DRIVER_PENDING_EXIT"
   fi
   if [ "$provider_rc" -eq 0 ]; then
-    # A trapped USR1 must not interrupt a child wait: Bash can reap the exiting
-    # watcher inside it and lose its status, leaving the later watcher wait
-    # blocked in waitpid(-1) forever (#7824). Read bounded slices on an anonymous
-    # FIFO instead: the trap runs, read -t finishes its timeout, then we re-check.
-    # These libraries do not require Bash 4; reserve fd 213 instead of {var} FDs.
-    local wait_fifo wait_fd=""
-    if wait_fifo="$(mktemp -u)" && mkfifo "$wait_fifo"; then
-      if { exec 213<>"$wait_fifo"; }; then
-        wait_fd=213
-      fi
-      rm -f "$wait_fifo"
-    fi
-    # Cleanup that waits or exits inside a trapped read can abort Bash. Record
-    # termination here and forward it only after the bounded slice returns.
-    trap 'LC_DRIVER_PENDING_SIGNAL=INT; LC_DRIVER_PENDING_EXIT=130' INT
-    trap 'LC_DRIVER_PENDING_SIGNAL=TERM; LC_DRIVER_PENDING_EXIT=143' TERM
-    trap 'LC_DRIVER_PENDING_SIGNAL=HUP; LC_DRIVER_PENDING_EXIT=129' HUP
-    local wake_rc watcher_finished=0
+    local wake_rc
     while kill -0 "$LC_DRIVER_CHILD_PID" 2>/dev/null; do
       # Failure exits intentionally send no USR1. Observe child death as well
       # as notifications, and never wait on a still-running watcher after USR1.
@@ -1426,31 +1524,33 @@ launcher_exec_command() {
           LC_SUPERVISORY_DELIVERY=""
           session_supervisor_stop_inbox_watch
           if session_supervisor_start_inbox_watch; then
-            continue
+            wake_rc=76
           else
             wake_rc=1
           fi
         fi
         if [ "$wake_rc" -ne 76 ]; then
-          watcher_finished=1
+          stop_provider=1
           provider_rc=$wake_rc
           [ "$wake_rc" -eq 0 ] || LC_SUPERVISORY_DELIVERY=""
           break
         fi
       fi
       launcher_driver_wait_hook
-      if [ -n "$wait_fd" ]; then
-        read -r -t 0.1 -u "$wait_fd" _ 2>/dev/null || true
-      else
-        # FIFO setup failed: retain the old slice (and its race) rather than spin.
-        sleep 0.1 & wait "$!" 2>/dev/null || true
+      if ! launcher_driver_lease_slice; then
+        # The renewer also exits when the provider finishes during our read.
+        # Collect that provider's own status, including a clean exit.
+        kill -0 "$LC_DRIVER_CHILD_PID" 2>/dev/null || break
+        launcher_error 'LEASE LOST — driver renewal ended or confirmation expired'
+        LC_SUPERVISORY_DELIVERY=""
+        stop_provider=1
+        provider_rc=1
+        break
       fi
       if [ -n "$LC_DRIVER_PENDING_SIGNAL" ]; then
-        exec 213>&-
         launcher_forward_driver_signal "$LC_DRIVER_PENDING_SIGNAL" "$LC_DRIVER_PENDING_EXIT"
       fi
     done
-    exec 213>&-
     trap 'launcher_forward_driver_signal INT 130' INT
     trap 'launcher_forward_driver_signal TERM 143' TERM
     trap 'launcher_forward_driver_signal HUP 129' HUP
@@ -1458,17 +1558,12 @@ launcher_exec_command() {
     if [ -n "$LC_DRIVER_PENDING_SIGNAL" ]; then
       launcher_forward_driver_signal "$LC_DRIVER_PENDING_SIGNAL" "$LC_DRIVER_PENDING_EXIT"
     fi
-    if [ "$watcher_finished" != 1 ]; then
+    if [ "$stop_provider" != 1 ]; then
       wait "$LC_DRIVER_CHILD_PID" || provider_rc=$?
     fi
   fi
-  if [ "${watcher_finished:-0}" = 1 ]; then
-    session_supervisor_stop_provider_for_wake
-  fi
-  LC_DRIVER_CHILD_PID=""
-  session_supervisor_stop_inbox_watch
-  launcher_stop_driver_renew
-  launcher_close_driver_lease || close_rc=$?
+  if [ "$stop_provider" = 0 ]; then LC_DRIVER_CHILD_PID=""; fi
+  launcher_driver_cleanup || close_rc=$?
   trap - EXIT INT TERM HUP
 
   if [ -n "${LC_SUPERVISORY_FAILURE_REASON:-}" ]; then
@@ -1920,7 +2015,7 @@ launcher_main() {
       # run the adapter only reports its read-only rollover check (#12567).
       launcher_adapter_prelease || exit 1
     fi
-    if [ "${LC_DRIVER_LEASE_ENABLED:-1}" != "1" ]; then
+    if launcher_adapter_lease_exempt; then
       if [ "$LC_CODEX_CTO" = 1 ]; then
         launcher_error 'CTO_CODEX_LEASE_REQUIRED: refusing an unleased CTO session.'
         exit 3
