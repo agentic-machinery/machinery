@@ -637,6 +637,7 @@ def _operating_readers():
     )
     from lu_machinery.review import contract_canary, model_catalog
     from lu_machinery.security import advisory_watch
+    from lu_machinery.session_streams import t3_code
     from lu_machinery.signals import registry as signals_registry
     from lu_machinery.telemetry import cost_report
 
@@ -689,6 +690,7 @@ def _operating_readers():
         "launcher_stream_aliases.tsv": lambda: launcher_aliases.load_launcher_aliases().get("fixture"),
         "signals.yaml": lambda: signals_registry.load_registry(check_imports=False, check_runbooks=False).global_mode,
         "stack_pins.yaml": lambda: load_pin_rows(packaged_config_path("stack_pins.yaml"))[0]["pinned"],
+        "t3_seats.yaml": lambda: t3_code.timing()["renew_seconds"],
         "task_log_retention.yaml": lambda: task_log_retention.compression_settings()["min_bytes"],
         "terminal_abandon_succession.yaml": lambda: ignored_task_output.succession_streams()[0].get("codex-fixture"),
     }
@@ -739,6 +741,7 @@ def _operating_readers():
         ("launcher_stream_aliases.tsv", "fixture\tinfra-harness\tinfra\n", "infra-harness", "invalid", "line:1"),
         ("signals.yaml", "global_mode: observe", "observe", "global_mode: invalid", "global_mode"),
         ("stack_pins.yaml", "1.2.3", "1.2.3", "pins: {}", "pins"),
+        ("t3_seats.yaml", "renew_seconds: 45", 45, "renew_seconds: 900", "renew_seconds"),
         ("task_log_retention.yaml", "compression: {min_bytes: 8192}", 8192,
          "compression: {min_bytes: -1}", "compression.min_bytes"),
         ("terminal_abandon_succession.yaml", 'streams: {"epic:987654321": {initiators: [codex-fixture]}}',

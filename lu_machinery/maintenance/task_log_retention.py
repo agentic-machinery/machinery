@@ -14,6 +14,7 @@ import re
 import stat
 import subprocess
 import time
+import uuid
 import zipfile
 import zlib
 from bisect import bisect_left
@@ -41,7 +42,7 @@ from lu_machinery.common.task_scratch import ContainmentError, _rmdir_held, _rmt
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.config_layer import ConfigLayerError, load_config, load_config_data
 from lu_machinery.control_plane import driver_tracker
-from lu_machinery.dispatcher import store, worker
+from lu_machinery.dispatcher import scratch, store, worker
 from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.fleet import regenerable_output
 from lu_machinery.fleet.pr_owner_check import fetch_open_prs
@@ -90,7 +91,7 @@ _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 # Bound descriptors and time spent holding the archive lock during large sweeps.
 _LOCK_BATCH_SIZE = 64
-_MAX_RECORD_BYTES = 32 * 1024 * 1024
+_MAX_RECORD_BYTES = scratch.REFERENCE_BYTES
 
 
 def compression_settings(settings: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
@@ -567,7 +568,30 @@ def _allocated(info: os.stat_result, seen: set[tuple[int, int]]) -> int:
     return info.st_blocks * 512
 
 
-def _classify(parent: str, fd: int, name: str) -> tuple[str, str | None]:
+@dataclass
+class _Handoffs:
+    """Collect cross-task references once during inventory, before expiry can remove a prompt."""
+
+    by_task: dict[str, list[str]] = field(default_factory=dict)
+    complete: bool = True
+
+    def add(self, text: str, owner: str) -> None:
+        text = scratch.reference_text(text)
+        if ".artifacts/" not in text:
+            return
+        for line in text.splitlines():
+            # Only the task ID immediately before a literal suffix can name a source.
+            sources = set()
+            for suffix in re.finditer(r"\.artifacts/", line):
+                prefix = line[max(0, suffix.start() - 129):suffix.start()]  # ID and its left boundary
+                match = re.search(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\Z", prefix)
+                if match and match[1] != owner:
+                    sources.add(match[1])
+            for source in sources:
+                self.by_task.setdefault(source, []).append(line)
+
+
+def _classify(parent: str, fd: int, name: str, handoffs: _Handoffs) -> tuple[str, str | None]:
     if parent == "logs":
         if match := _LOG_NAME.fullmatch(name):
             return ("stream_log", match[1]) if _task_id(match[1]) else ("unknown", None)
@@ -584,6 +608,7 @@ def _classify(parent: str, fd: int, name: str) -> tuple[str, str | None]:
         if record is not None:
             task_id = record.get("task_id")
             if _task_id(task_id) and task_id in _record_ids(name):
+                handoffs.add(json.dumps(record, ensure_ascii=False), task_id)
                 return _RECORD, task_id
             return "unknown", None
     if match := _STAMPED_SNAPSHOTS.fullmatch(name):
@@ -596,7 +621,7 @@ def _classify(parent: str, fd: int, name: str) -> tuple[str, str | None]:
     return _routine_kind(name) or "unknown", None
 
 
-def _inventory(task_root: Path, fds: dict[str, int], mounts: frozenset[str]) -> list[Entry]:
+def _inventory(task_root: Path, fds: dict[str, int], mounts: frozenset[str], handoffs: _Handoffs) -> list[Entry]:
     entries = []
     seen: set[tuple[int, int]] = set()
     info = os.fstat(fds[""])
@@ -606,8 +631,13 @@ def _inventory(task_root: Path, fds: dict[str, int], mounts: frozenset[str]) -> 
         for name in sorted(os.listdir(fd)):
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             container = not parent and name in fds
-            kind, task_id = ("container", None) if container else _classify(parent, fd, name)
+            kind, task_id = ("container", None) if container else _classify(parent, fd, name, handoffs)
             entry = Entry(parent, name, kind, task_id, info, _allocated(info, seen))
+            if task_id and kind == ".prompt" and stat.S_ISREG(info.st_mode):
+                try:
+                    handoffs.add(scratch.artifact_reference(fd, name), task_id)
+                except (OSError, ValueError, RecursionError):
+                    handoffs.complete = False
             if (not task_id and parent != "logs" and stat.S_ISREG(info.st_mode)
                     and name.endswith((".artifacts.zip", ".artifacts.index")) and _task_id(name.rsplit(".", 2)[0])):
                 entry.kind, entry.state, entry.reason = "artifact_pack", "held", "packed_deliverable"
@@ -969,6 +999,89 @@ class SweepResult:
     cleaned_tmp: int = 0
     pack_bytes: int = 0
     packs: int = 0
+    tests: scratch.TestArtifacts = field(default_factory=scratch.TestArtifacts)
+    test_deferred_by_reason: Counter[str] = field(default_factory=Counter)
+    test_tasks: Counter[str] = field(default_factory=Counter)
+
+    @property
+    def test_deferred(self) -> int:
+        return self.test_deferred_by_reason.total()
+
+
+def _backfill_tests(
+    task_root: Path, family: list[Entry], records: dict[tuple[str, str], tuple[dict, str]], fds: dict[str, int],
+    result: SweepResult, *, apply: bool, handoffs: str,
+) -> None:
+    """Only under both locks and after the entire family has passed settlement and hold checks."""
+    key = max(records, key=lambda k: datetime.fromisoformat(records[k][0]["finished_at"]))
+    record = records[key][0]
+    if "test_artifacts" in record:
+        return
+    if key[1] != record["task_id"] + ".json":  # superseded runs are immutable
+        result.test_deferred_by_reason["superseded"] += 1
+        return
+    tests = scratch.TestArtifacts(handoffs)
+    phase = "answer_invalid"
+    try:
+        for (parent, name), (run, _) in records.items():
+            reason = run.get("worktree_disposition_reason")
+            if ((reason is not None and (not isinstance(reason, str) or reason in worker.RETRY_REASONS))
+                    or (run.get("worktree_path") and not run.get("worktree_disposition"))):
+                result.test_deferred_by_reason["worktree_pending"] += 1
+                return
+            answer = scratch.artifact_reference(
+                fds[parent], name.removesuffix(".json") + ".result", digest=run.get("result_sha256"),
+            )
+            tests.references += "\n" + scratch.reference_text(json.dumps(run, ensure_ascii=False), answer)
+        phase = "receipt_space"
+        scratch.check_receipt_space(record)
+        phase = "owner_changed"
+        if not _unchanged(fds, records):
+            raise ValueError("artifact owner changed")
+        phase = "tree_unavailable"
+        for entry in family:
+            if entry.kind == ".artifacts" and entry.state == "held":
+                tests.prune(fds[entry.parent], entry.name, apply=apply, expected=entry.info)
+        if not tests.kinds:
+            return
+        if apply:
+            phase = "owner_changed"
+            parent, name = key
+            if (not _unchanged(fds, records)
+                    or not os.path.samestat((task_root / parent).lstat(), os.fstat(fds[parent]))):
+                raise ValueError("artifact owner changed")
+            # A historical receipt must not repeat settlement or acquire the pacing lock under the archive lock.
+            phase = "receipt_write"
+            data = store.bounded_record_json(dict(record, test_artifacts=tests.summary()), trailing_newline=True)
+            root = fds[parent]
+            temp = f".{uuid.uuid4().hex}.tmp"
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=root)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data.encode())
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temp, name, src_dir_fd=root, dst_dir_fd=root)
+                os.fsync(root)
+            except BaseException:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(temp, dir_fd=root)
+                raise
+            current, digest = _read_record(fds[parent], name)
+            if current is None or current.get("run_nonce") != record.get("run_nonce"):
+                raise ValueError("artifact owner changed")
+            records[key] = current, digest
+            for entry in family:
+                if (entry.parent, entry.name) == key or entry.kind == ".artifacts":
+                    entry.info = os.stat(entry.name, dir_fd=fds[entry.parent], follow_symlinks=False)
+    except (OSError, ValueError, RecursionError, ContainmentError) as exc:
+        if phase == "answer_invalid" and isinstance(exc, FileNotFoundError):
+            phase = "answer_missing"
+        result.test_deferred_by_reason[phase] += 1
+    result.tests.kinds.update(tests.kinds)
+    result.tests.sizes.update(tests.sizes)
+    if tests.kinds:
+        result.test_tasks[record["task_id"]] += tests.size
 
 
 def sweep(
@@ -1028,7 +1141,8 @@ def sweep(
         def check_orphan_compress(entry: Entry) -> str | None:
             return _orphan_entry_reason(entry, fds, task_root, mounts, compress_floor)
 
-        entries = _inventory(task_root, fds, mounts)
+        handoffs = _Handoffs()
+        entries = _inventory(task_root, fds, mounts, handoffs)
         result = SweepResult(entries, keep.withheld, withheld_error=keep.withheld_error)
         families: dict[str, list[Entry]] = defaultdict(list)
         for entry in entries:
@@ -1067,12 +1181,14 @@ def sweep(
                     newest = None
                     has_inputs = any(entry.kind == ".inputs" and entry.state == "held" for entry in family)
                     has_raw_logs = any(_is_raw_stream_log(entry) and entry.state == "held" for entry in family)
+                    has_artifacts = any(entry.kind == ".artifacts" and entry.state == "held" for entry in family)
                     if reason is None:
                         latest_cutoff = max(
                             cutoff,
                             refusal_floor if retire and len(family) <= 2 else cutoff,
                             input_floor if has_inputs else cutoff,
                             compress_floor if has_raw_logs else cutoff,
+                            now if has_artifacts else cutoff,
                         )
                         reason, records, newest = _history(task_id, parents, family, latest_cutoff, keep)
                     payload_hold = inputs_hold = compress_hold = None
@@ -1096,6 +1212,13 @@ def sweep(
                     elif reason is None:
                         reason = keep.reference_reason(task_id)
                     unsafe = any(entry.task_id and entry.state == "unknown" and entry.kind != _LOCK for entry in family)
+                    if (has_artifacts and not reason and records and not unsafe
+                            and not _recorded_hold(task_id, records, keep, too_recent=False)):
+                        if not handoffs.complete:  # an unreadable prompt could name any task
+                            result.test_deferred_by_reason["handoff_unreadable"] += 1
+                        else:
+                            _backfill_tests(task_root, family, records, fds, result, apply=apply,
+                                            handoffs="\n".join(handoffs.by_task.get(task_id, [])))
                     uid = os.geteuid()
                     for entry in family:
                         if entry.kind == _LOCK:
@@ -1276,6 +1399,11 @@ def _receipt(
         "as_of": as_of.isoformat(),
         "code_sha": code_sha,
         "pack_net_bytes": result.pack_bytes, "packs": result.packs,
+        "test_artifacts": {
+            **result.tests.summary(), "by_kind": result.tests.kinds, "bytes_by_kind": result.tests.sizes,
+            "largest": result.test_tasks.most_common(10), "deferred": result.test_deferred,
+            "deferred_by_reason": result.test_deferred_by_reason,
+        } if result.withheld == "none" else None,
         "settings_digest": hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest(),
         "settings": settings,
         "census": dict(counts["eligible"] + counts["held"] + counts["unknown"]),
@@ -1316,6 +1444,8 @@ def _journal(result: SweepResult, *, apply: bool, started: float) -> None:
         if entry.compress_eligible:
             compressible_entries += 1
             compressible_allocated += entry.allocated
+    kinds = ",".join(f"{key}:{value}" for key, value in sorted(result.tests.kinds.items())) or "none"
+    deferred = ",".join(f"{key}:{value}" for key, value in sorted(result.test_deferred_by_reason.items())) or "none"
     retirement = Counter(entry.reason for entry in result.entries if entry.state == "eligible")
     print(
         f"task-retention mode={'apply' if apply else 'report'} "
@@ -1327,6 +1457,10 @@ def _journal(result: SweepResult, *, apply: bool, started: float) -> None:
         f"eligible_allocated_bytes={allocated['eligible'] if result.withheld == 'none' else 'unknown'} "
         f"compressible_entries={compressible_entries if result.withheld == 'none' else 'unknown'} "
         f"compressible_allocated_bytes={compressible_allocated if result.withheld == 'none' else 'unknown'} "
+        f"test_folders={result.tests.kinds.total() if result.withheld == 'none' else 'unknown'} "
+        f"test_bytes={result.tests.size if result.withheld == 'none' else 'unknown'} "
+        f"test_by_kind={kinds if result.withheld == 'none' else 'unknown'} test_deferred={result.test_deferred} "
+        f"test_deferred_by_reason={deferred if result.withheld == 'none' else 'unknown'} "
         f"packs={result.packs} pack_net_gb={result.pack_bytes / 1e9:.9f} "
         f"compressed_entries={result.compressed} "
         f"compressed_before_bytes={result.compressed_before_bytes} "

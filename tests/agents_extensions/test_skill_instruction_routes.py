@@ -337,10 +337,6 @@ def test_orientation_sources_do_not_direct_agents_to_a_retired_queue():
     assert not {p.name: m.group() for p in sources if (m := retired.search(" ".join(p.read_text().split())))}
 
 
-# The product adds these routes, and a machinery checkout has no product to ask.
-PRODUCT_ROUTES = {"/api/dashboard/track/{}", "/api/dashboard/module/{}/{}"}
-
-
 def test_instructions_name_only_routes_the_monitor_serves(tmp_path: Path) -> None:
     """Defect class: an instruction sends agents to a Monitor route that does not exist."""
     from lu_machinery.api.main import create_app
@@ -348,7 +344,7 @@ def test_instructions_name_only_routes_the_monitor_serves(tmp_path: Path) -> Non
     from lu_machinery.api.product_contribution import EMPTY
 
     paths = create_app(fixture_context(tmp_path), product=EMPTY).openapi()["paths"]
-    served = {re.sub(r"\{[^}]+\}", "{}", path) for path in paths} | PRODUCT_ROUTES
+    served = {re.sub(r"\{[^}]+\}", "{}", path) for path in paths}
     shared = SKILLS.parent
     sources = [*SKILLS.rglob("*.md"), *(shared / "prompts").rglob("*.md"), *(shared / "rules").glob("*.md")]
     named = {
@@ -394,8 +390,7 @@ def test_url_map_names_served_operations_and_covers_every_route_group(tmp_path: 
         path = re.sub(r"<[^>]+>|\{[^}]+\}", "{}", raw)
         operation = operations.get((method, path))
         if operation is None:
-            if path not in PRODUCT_ROUTES or method != "GET":
-                wrong.add(f"{method} {raw}: not served")
+            wrong.add(f"{method} {raw}: not served")
             continue
         required = {p["name"] for p in operation.get("parameters", []) if p["in"] == "query" and p.get("required")}
         if missing := required - set(parse_qs(query, keep_blank_values=True)):

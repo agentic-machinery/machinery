@@ -82,6 +82,30 @@ to verify that the peer is eligible.
 A successful plan shows the peer in `placement.server`. The dry run creates no task or
 worker reservation.
 
+**Provider time limits.** The version 1 launch request carries `hard_timeout`,
+`silence_timeout` and `initial_response_timeout` in seconds at the top level. The peer
+copies all three into the provider options and uses the same values for its watchdog.
+Zero disables that limit. The peer refuses a missing or invalid value with
+`placement_invalid_<field>` and a lost or changed provider option with
+`placement_provider_<field>_mismatch` before starting the provider.
+
+| Provider | Before the repair | After the repair |
+| --- | --- | --- |
+| AGY | Watchdog enforced all three. AGY used a 7,260 s print deadline for every order. | Watchdog enforces all three. AGY uses the hard limit rounded up plus 60 s, or `0s` when disabled. |
+| Claude, Codex, Cursor, Grok, OpenCode | Watchdog enforced all three. Provider options omitted all three. | Watchdog enforces all three. Each provider receives all three options and needs no additional CLI flag. |
+
+For a six-hour order, check for `--print-timeout 21660s` in the AGY arguments.
+The peer builds those arguments at launch. A peer running the older dispatcher
+can still use `7260s` even when main shows `hard_timeout=21600`. The updated
+peer can read existing version 1 requests. Running processes keep their arguments.
+If AGY reaches its own print deadline, the task records `status=timeout` and
+`kill_reason=print_timeout`. A message about terminating background tasks alone
+does not establish that the deadline expired.
+
+A lead's turn runs on the main server because it needs main's records, disk and sign-ins and uses little CPU.
+The workers it starts run on both servers.
+The dispatcher can place a Gemini lead's turn using sign-in `b` on the second server as an exception.
+
 Automatic placement keeps workspace writes with `--branch` or `--pr` on main.
 For an explicit takeover, dispatch with `--server <peer> --branch <PR head branch>`.
 Use `--expected-head <SHA>` to check the remote branch tip. A write with
@@ -154,8 +178,9 @@ thread). Main reads it for itself and for each peer, so set it on main only. A p
 gets no new start (`load_above_aim`), and neither does one that does not report its load
 (`load_unknown`). Automatic work then goes to main when main is below the aim, and otherwise
 [waits](#starts-that-wait-for-capacity) for whichever server falls below it first. The load is
-judged once, at placement: it can rise before the start launches. A start that waits for one named
-peer ends as refused when that peer does not answer, does not report its load or is quarantined.
+judged once, at placement: it can rise before the start launches. A start pinned to one peer keeps its place
+while that peer does not answer, omits its load or remains quarantined. It can start only after
+a full placement check admits it.
 Running work is never stopped.
 `--force-admission "<reason>"` lets one start pass the aim on either server; the reason is in
 the task record under `admission.force_reason`, with `admission.forced` true when the start
@@ -206,10 +231,12 @@ inputs need correcting before retrying that head.
 
 When the peer refuses, automatic work runs on main if main has room. The task record shows
 `placement.reason` as `main fallback` and the peer's reason under `placement.refused`. A peer
-that does not answer within its `systemd_timeout_s` counts as `can_run_unknown`. An explicit
-`--server <peer>` fails with `placement_server_ineligible: <peer>: <reason>`. To give the work
-back to the peer, fix the named cause there: refresh the checkout and its `node_modules`, or
-create the repository's `.venv`.
+that does not answer the commit check in time reports `can_run_timeout` or `can_run_unknown`.
+An explicit `--server <peer>` [waits](#starts-that-wait-for-capacity) for a temporary refusal.
+For a permanent refusal, read `placement_server_ineligible: <peer>: <reason>` and correct the
+named cause before submitting again. For example, `placed_site_deps_invalid` means the peer
+could not verify the required install against trusted inputs. Check the manifests, locks, package
+checksums and installed versions. A new reading of server load cannot validate those inputs.
 
 A placed run that ends with `hands_serve: exec_failed: ValueError` names the check that refused it:
 `code=` is the check's own code, and `check=` is the function when it has none. For example,
@@ -261,9 +288,10 @@ keep their main checkout for landing, ownership verification and recovery.
 
 A worker on a peer writes its artifact files (a hand-off, a patch, a PR body) to
 `$LU_TASKS_DIR/<task-id>.artifacts/`, which is inside the run directory on that peer. Main
-copies them when the run is over, whether it succeeded, failed, timed out or was cancelled,
-and checks each file against the digest the peer listed. Only then does the peer delete the
-run directory. The task record says where the files are, under `placement.artifacts`:
+records the answer and settles the verdict before fetching the files, including on cancellation.
+After reading the manifest it requests one `artifacts` stream. Either older endpoint works
+with `get` per file. A retry rechecks staged files and requests only missing or damaged ones.
+Main installs the verified tree in one rename. Check the task's `placement.artifacts` after copying.
 
 | `state` | Meaning |
 | --- | --- |
@@ -279,10 +307,30 @@ outputs stay until main confirms the copy.
 Main writes a `.kept` retry record beside the charge before asking the peer to retain the run.
 It survives removal of the charge without occupying a worker slot. Reconcile retries after
 `retry_interval_s`, doubling up to `import_seconds`. A missing retained manifest, an omission or
-a digest mismatch keeps the original. Main retries a lost release reply after recording success.
+a digest mismatch keeps the original. A copy missing only refused entries is final, even for
+old journals. Main retries a lost release reply after recording success.
 The hourly cleanup reports `kept_runs` with count, decimal GB and unknown sizes. On apply it
 notifies the active hygiene owner once per run older than a day, waiting for an active owner
 if necessary. It never expires results.
+
+Main automatically copies trees up to 1,200 files and 64 MiB. Both cover the observed
+1,039 files and 37 MB. Above either limit the whole tree stays together on the peer.
+The receipt has `deferred: true`, `count`, `bytes`, `server` and `run`. To fetch it on main
+with the same safety checks, use the task ID and run nonce from the terminal record.
+
+```bash
+"$LU_PYTHON" -I -c 'import sys; from lu_machinery.dispatcher.worker import fetch_placed_artifacts as fetch; print(fetch(*sys.argv[1:]))' "$TASK" "$NONCE"
+```
+
+For today's longest start lock check in seconds and largest promoted copy, use main's UTC
+dispatcher events. A null value means no sample. The lock check includes reading the receipt.
+
+```bash
+jq -s '{max_wait_s: ([.[] | select(.event_type=="placement_start").collect_wait_s] | max),
+        largest: ([.[] | select(.event_type=="placement_copy" and .state=="promoted")] |
+                  max_by(.count) | if . then {count,bytes,seconds,connections} else null end)}' \
+  "$("$LU_PYTHON" -I -c 'from lu_machinery.telemetry.emit import _event_file; print(_event_file())')"
+```
 
 Artifacts allow 2,048 regular single-link files and 1,024 directories, with depth 32 and
 the same 512 MiB import budget. Staged inputs still allow 128 files and 256 directories.
@@ -300,6 +348,7 @@ path bytes by rule. A skipped directory stands for its entire subtree. More than
 stops the export with `omission_count`. No skipped name or link target enters the alert.
 
 A start skips busy or incomplete copies and releases runs with all files on main or none to copy.
+Settlement waits for its own copies and leaves a busy copy of another run to its holder or a later pass.
 The next placed run's settlement copies outstanding files. Hourly cleanup copies them when it
 recovers a run whose supervisor died. If the peer did not answer, the task record predates the
 copy and has no `placement.artifacts`: look in `<task-id>.artifacts/placed-<run nonce>/`.
@@ -600,18 +649,41 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
 
 - **What waits:** a refusal for load (a peer's: `load_above_aim`), host memory, memory pressure, the worker memory pool,
   the write-worker cap or test slots, also when a subscription limit is hit at the same time, and a pinned peer without
-  room. Also a start that only waits for its turn on a subscription (`limit hit: subscription_pace`): the launch
-  interval, the cap on that subscription's live writers, or an account ahead of its even line (next section).
+  room. A pinned start also waits for a fresh, compatible peer reading, a missing inventory or a reply
+  to a commit check. For example, `repositories_unreported` waits, but `repository_missing` ends the start.
+  A start waiting for its own commit check keeps its place without blocking other commits on that peer.
+  The same rules apply when a queued start reaches its turn. A start can also wait for its turn on a
+  subscription (`limit hit: subscription_pace`) because of the launch interval, the cap on live writers
+  or an account ahead of its even line (next section).
+- **Temporary reading or planned closure.** Stale or unknown readings, a release mismatch, missing
+  inventory reports, capacity limits and a planned closure keep the start queued without expiry.
+  After an hour with the same reason the submitter gets one Fleet notice. This also covers
+  `queue_order` on either server. A new reason starts a new hour.
+- **No reply from an open peer.** An existing waiter gets ten minutes for `placement_unreachable`,
+  `can_run_unknown` or `can_run_timeout`. Repeated silence never extends the deadline. A reply
+  resets it, even if the reading is stale. After ten minutes the start fails and the submitter gets
+  the reason immediately. A new order without a ticket gets the refusal directly.
+- **GitHub address ranges.** When admission prices a peer upload, a rate limit, timeout or server
+  error reading `gh api meta` puts even a new order in the queue. It keeps its name, nonce and
+  place under `placement_github_networks_unavailable` for the same ten-minute outage window.
+  The waiter tries again on its usual ticks, never before a named reset. If the reset is still
+  ahead at expiry, it ends the start without another request. A reply with missing or invalid
+  ranges still fails validation. Every launch needs a fresh, complete list.
+- **Queue status.** `limits` shows the reason and `limits_since` when it began (the original `queued_at`
+  for older tickets). A permanent or unrecognized peer refusal ends a queued start immediately and
+  sends its reason to the submitter. If that seat has ended, the usual item handover route applies.
 - **What does not:** a full disk, a release pause, host state that cannot be read (`host_reading`), any other
   subscription limit or a release hold alone, and a writer cap of zero. If the subscription closes or is used up while a
-  start waits only for its turn, that start ends as refused. Dry runs, orchestrator turns, direct in-process calls
-  (without process initialization) and starts with `--expected-head` never wait; their callers retry by their own rules.
+  start waits only for its turn, that start ends as refused. Dry runs, orchestrator turns and direct in-process calls
+  without process initialization never wait. The orchestrator launcher retries a refused turn.
   Relayed coordinator turn dispatches and relayed helper dispatches wait in the host queue unless `--no-queue` is given.
+- **Continuing a branch** with `--expected-head <SHA>` follows the same order. When the start gets its turn, dispatch
+  checks the remote branch tip again. If it moved, the start ends with `expected_head_mismatch` before a worker runs.
 - **Same job twice:** the key is the brief's SHA-256 with every option that says what runs: agent, model, effort, mode,
-  repository, PR, branch, pinned head, pinned account, server, owned paths, time limits and the rest. A second submission
-  joins the queued one and prints the same task id and nonce; a relayed writer or coordinator turn joins only a queued
-  start of that exact run/turn (while still checking unscoped prepared work). Task id, initiator, the reasons for a pin,
-  `--no-queue` and `--force-admission` do not count.
+  repository, PR, branch, expected or pinned head, pinned account, server, owned paths, time limits and the rest.
+  A second submission joins the queued one and prints the same task id and nonce. A relayed writer or coordinator turn
+  joins only a queued start of that exact run/turn (while still checking unscoped prepared work). Task id, initiator,
+  the reasons for a pin, `--no-queue` and `--force-admission` do not count.
 - **Order:** owner-priority starts (`--priority owner --priority-reason "<reason>"`) first, then reviews, then the oldest,
   among starts that wait for the same capacity on the same server. Load, memory and a peer's room are shared by readers
   and writers; the write cap and test slots concern writers only. A new start that would pass an earlier one waits too
@@ -640,6 +712,25 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
   not those that wait for the launch interval or the cap.
 - **At once or not at all:** `--no-queue` and `--force-admission` refuse instead of waiting, also while the same job is
   queued: cancel that one first. `--no-queue` keeps the order; `--force-admission` passes it.
+  A release-pause resume uses `--no-queue` because it checks the started task's record immediately.
+  Only a resume that matches a reserved takeover receipt for the active pause may pass waiting orders this way.
+  It continues work interrupted by the release. If there is no room, it gets an immediate refusal.
+
+### Other GitHub reads before the provider starts
+
+The queue itself makes no GitHub request. A full attempt repeats the applicable checks below.
+An unresolved refusal ends the attempt and any queued start unless the row says otherwise.
+
+| Read | What happens when unavailable |
+| --- | --- |
+| `cli._write_plan` checks for an open PR on a base or borrowed branch. Structured writes verify the publish PR head. | An unverified base or publish PR stops the write. A borrowed branch gets a warning. |
+| `checks.check_task_card` reads the issue body and each dependency's state. | An unreadable card stops the start. Only an explicit dependency override permits an unreadable dependency. |
+| Git advertises branch tips and fetches the published SHA, review SHA or default branch for checkout and authorship. | A required fetch or lookup failure stops the start. The separate write attribution snapshot of remote refs can fail with a warning and no commit credit. |
+| The peer checks and fetches the requested commit. | Automatic placement can use main. A pinned start waits for `git_timeout` or `commit_fetch_failed`. A missing commit after any permitted import still refuses. |
+| Review admission reads the PR branch and head, changed files for tier, and rechecks a Low head. It can read a commit to verify an app author. | Unreadable files withhold Low eligibility. An unverified head or unresolved author refuses the review. |
+| Review budgets resolve the open PR, head, creation time, commit list, files, authenticated identity and verdict comments as needed. | A required budget lookup failure stops a review. A write warns and continues on unavailable evidence. A proven spent budget refuses both. |
+| Required checks read the PR head and rollup. Duplicate checks or infrastructure exceptions can require check runs, Actions runs, jobs, comments and identity. | Unverifiable checks or missing proof of an infrastructure failure refuse review. Pending checks alone allow it. |
+| The supervisor packs the actual peer launch. Local read-only boundaries and the AGY sandbox also request address ranges where needed. | These reads occur after the queue hands off the run. Failure stops launch. A peer job without admission upload pricing may first request the list here. |
 
 ### Waiting for the account's even line
 
@@ -675,28 +766,86 @@ job now, cancel it and dispatch it again with `--pace-override`.
 
 ### Behind the queue
 
-One small process per queued start holds the command, brief and environment in memory. The ticket in `admission-queue/`
-under the task store holds neither the brief nor any environment value. The process pauses
-between tries for the larger of the packaged `min_meter_launch_interval_s` and `memory_psi.max_sample_age_s`; an override
-does not change that pause. With the packaged settings a waiter checks for host capacity every 30 seconds.
+One watcher scans the line for each release and admission configuration. Its sleeping spare holds the same anonymous
+Linux memory file. Only a possible start gets a fresh process. The private command, brief and environment remain
+in memory. A ticket in `admission-queue/` identifies its byte range and its two holders. Neither the brief nor an
+environment value goes into that directory. Prepared work still has its own private submission record.
+
+The retry interval is unchanged. Before and after the switch, the next capacity check is due within the larger of
+the packaged `min_meter_launch_interval_s` and `memory_psi.max_sample_age_s` (30 seconds with these defaults,
+five seconds with a five-second interval and sample age). Runtime overrides do not change that clock. The watcher
+also checks for newly prepared work and completed tries within a second. Pinned peer probes run separately.
 
 Before running dispatch again, the waiter checks for earlier starts using the same capacity. It reads the current
-placement settings so a newly available peer can take the job. A peer with no earlier start needs a full placement
-check. On main, the waiter can skip a try while load, available memory, memory pressure or a fixed writer cap still
-blocks the start. A writer waiting only for a slot checks that it still fits the shared memory pool before skipping
+placement settings so a newly available peer can take the job. For a pinned peer only the first
+start in line checks its hello. The same temporary reading can postpone another full try.
+A change or a check that depends on the exact commit goes back to dispatch. On main, the waiter can skip
+a try while load, available memory, memory pressure or a fixed writer cap still blocks the start.
+A writer waiting only for a slot checks that it still fits the shared memory pool before skipping
 a try. If a writer now needs capacity it shares with readers, a full try records that change so later
 readers wait their turn. With the optional write scaler, the first writer still makes a full try so the locked check can
 lower the cap under pressure. A full disk goes to dispatch for a final refusal. A pinned account can wait for an earlier
 turn or a fresh reading that still holds it. Dispatch chooses an unpinned account again.
 
-These checks only postpone a try. They leave the ticket and its try count alone. An unknown reading falls back to
+These checks only postpone a try. They leave the try count alone. A newly unknown reading falls back to
 dispatch. Each full try still runs placement and admission, including the final order check under the queue lock.
 
 A malformed `admission_limits.json` leaves the last good limits in force. Without them, or while the file is untrusted, nothing starts and nothing is lost: waiting starts go on once it is mended.
 
-If a reboot or a kill ends that process, the start is recorded as failed with `queue_waiter_lost` by the next
-submission that could wait, or by a `status` or `wait` for that task. Dispatch it again. While the task store cannot be
-written, the ticket stays and the next look tries again.
+An old single-ticket waiter can remain for hours across a release switch. Leave it running. Both releases use the
+same ticket order, run nonce and locked publication check. Cancellation still ends a waiting ticket immediately.
+During a reservation it marks the ticket for the dispatcher and supervisor. If a tree exists, the setup refusal
+records the cancellation and keeps the tree's owner. Once a supervisor answers, cancel the task as usual.
+
+Previously a killed waiter lost its private input. Now the spare takes over on lock release, replaces the spare
+and keeps the rank of every ticket. A try already running keeps its claim. After a reboot, losing both holders,
+or killing a legacy waiter, the next submission, `status` or `wait` records `queue_waiter_lost` for an unanswered
+start. Resubmit that failed order. While the store cannot be written the ticket stays for the next look.
+
+In the first hour the servers lead samples a stable waiting line with the release interpreter. At 130 tickets,
+look for at most 300 MB and 0.1 processors combined. Count both holders and the allocated request pages once.
+Legacy waiters count until they drain. If a holder exits during the minute, repeat the sample.
+
+```bash
+"$LU_PYTHON" -I - <<'PY'
+import os, time, psutil
+from lu_machinery.dispatcher import queue
+def sample():
+    line = queue.tickets()
+    people = {m["pid"]: m["process_start"] for t in line for m in (t, t.get("spare", t))}
+    assert line and all(queue._alive({"pid": p, "process_start": s}) for p, s in people.items())
+    watchers = [psutil.Process(p) for p in people]
+    shared = {t["group"]: t["pid"] for t in line if "group" in t}
+    size = sum(p.memory_info().rss for p in watchers)
+    size += sum(os.stat(f"/proc/{p}/fd/0").st_blocks * 512 for p in shared.values())
+    cpu = sum(sum(p.cpu_times()[:2]) for p in watchers)
+    return len(line), people, time.monotonic(), size, cpu
+n, ids, start, size, cpu = sample()
+time.sleep(60)
+m, other, stop, end, used = sample()
+assert (m, other) == (n, ids), "repeat with a stable line"
+print(n, "tickets", max(size, end) / 1e6, "MB", (used - cpu) / (stop - start), "processors")
+PY
+```
+
+### What survives the ordering turn
+
+The initial dispatch reads the caller's inputs while the caller waits. The following rules apply
+when it hands a start to the queue, whether the next try chooses main or a peer.
+
+| Input | What the waiter uses |
+| --- | --- |
+| Command and brief | Keeps argument values and submitted bytes in memory. An ordinary brief file can disappear. Its original path still identifies private input. Bound reviews and reserved resumes still require their files. The dispatcher anchors caller-relative paths at submission and rechecks explicit inputs, cards, manifests and requested trees on retry. Repository-relative options still use the selected repository. |
+| Working directory | Replaces it with the task store for the waiter and every retry, even if the old directory still exists. Drops shell directory variables and Git repository redirects. The supervisor starts from the state root. |
+| Temporary files and hooks | Drops `TMPDIR`, `TMP`, `TEMP`, scratch settings, the worker hook projection, shell startup and Python path overrides before starting or joining the watcher. Probes use the host's default temporary storage. A write worker gets its own scratch. |
+| Other environment | Keeps host binding, tool search path, account settings, placement and admission settings as values. Drops the parent's projected Claude login, SSH agent socket, test slot lease and systemd activation and notification variables. Keeps caller identity, turn nonce and trace values for authorization and linkage. A relayed writer's helper or review still requires that writer to be live. Prepared work drops the releasing process's identity too. |
+| Open files | The watcher and spare read the shared memory file on stdin. Each try receives a separate memory file with its own request. Both outputs go to the null device. Other caller descriptors close on exec. The scope handshake uses a short-lived descriptor. Dispatch gets new pipes. |
+| Process and unit | The watcher, spare and each try get separate sessions and transient scopes. A retry launches a separately checked supervisor. A placed run also gets its own unit on the peer. Managed hosts refuse an unscoped fallback. |
+
+If an ordinary queued start fails before the provider runs, Fleet tells the current owner the task ID
+and a diagnostic code. The ordering turn's successor can receive it. The waiter, recovery sweep and
+first ownership handover share one event key per run. A later provider failure follows ordinary task
+settlement. Cancellation and prepared work retain their own handling.
 
 To turn the queue off, set `{"admission": {"queue_starts": false}}` in the `admission_limits.json` override; no restart
 is needed. New starts are then refused as before. Those that already wait still run; `dispatch cancel` drops one.

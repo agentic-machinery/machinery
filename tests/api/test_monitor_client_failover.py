@@ -21,7 +21,6 @@ from lu_machinery.api.route_contracts import ROUTE_CONTRACTS
 from tests.epics_monitor_stub import epics_app_for_store
 
 
-
 class _FakeResponse:
     def __init__(self, status: int = 200, body: str = "{}", headers: dict[str, str] | None = None) -> None:
         self.status = status
@@ -70,24 +69,23 @@ def _clear_monitor_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_normalize_base_urls_strips_endpoint_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     """GH #7489 regression: a base URL must never keep an endpoint path.
 
-    The historical services.sh default exported
-    ``AB_MONITOR_URLS=http://localhost:8765/api/state/summary``; the old
-    multi-URL branch kept the path, so requests became
-    ``/api/state/summary/api/state/manifest``. Every source — constructor arg,
-    multi env, single env — now normalizes to the bare origin, once.
+    The legacy env default exported a URL with an endpoint path appended; the
+    old multi-URL branch kept the path, so requests double-prefixed it before
+    ``/api/state/manifest``. Every source — constructor arg, multi env, single
+    env — now normalizes to the bare origin, once.
     """
     _clear_monitor_env(monkeypatch)
 
     # Constructor args (string and sequence) lose their paths.
-    assert _normalize_base_urls("http://host-a:8765/api/state/summary", None) == ("http://host-a:8765",)
+    assert _normalize_base_urls("http://host-a:8765/api/health", None) == ("http://host-a:8765",)
     assert _normalize_base_urls(
-        ["http://host-a:8765/api/state/summary", "http://host-b:8765/api/state/summary"], None
+        ["http://host-a:8765/api/health", "http://host-b:8765/api/health"], None
     ) == ("http://host-a:8765", "http://host-b:8765")
 
     # Multi-URL env with paths (the original bug shape).
     monkeypatch.setenv(
         "AB_MONITOR_URLS",
-        "http://host-a:8765/api/state/summary, http://host-b:8765/api/state/summary",
+        "http://host-a:8765/api/health, http://host-b:8765/api/health",
     )
     assert _normalize_base_urls(None, None) == ("http://host-a:8765", "http://host-b:8765")
 
@@ -149,13 +147,13 @@ def test_monitor_client_get_failover_success(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
     client = MonitorClient(base_urls=["http://host-a:8765", "http://host-b:8765"])
-    status, body, _headers = client._get("/api/state/summary")
+    status, body, _headers = client._get("/api/health")
 
     assert status == 200
     assert json.loads(body)["host"] == "b"
     assert len(calls) == 2
-    assert calls[0] == "http://host-a:8765/api/state/summary"
-    assert calls[1] == "http://host-b:8765/api/state/summary"
+    assert calls[0] == "http://host-a:8765/api/health"
+    assert calls[1] == "http://host-b:8765/api/health"
 
 
 def test_monitor_client_get_all_fail(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -167,7 +165,7 @@ def test_monitor_client_get_all_fail(monkeypatch: pytest.MonkeyPatch) -> None:
 
     client = MonitorClient(base_urls=["http://host-a:8765", "http://host-b:8765"])
     with pytest.raises(urllib.error.URLError, match="Connection refused"):
-        client._get("/api/state/summary")
+        client._get("/api/health")
 
 
 @pytest.mark.parametrize("status", [502, 503, 504])
@@ -187,7 +185,7 @@ def test_monitor_client_get_failover_on_ambiguous_transport_statuses(
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
     client = MonitorClient(base_urls=["http://host-a:8765", "http://host-b:8765"])
-    resp_status, body, _ = client._get("/api/state/summary")
+    resp_status, body, _ = client._get("/api/health")
 
     assert resp_status == 200
     assert json.loads(body)["host"] == "b"
@@ -197,10 +195,10 @@ def test_monitor_client_get_failover_on_ambiguous_transport_statuses(
 @pytest.mark.parametrize(
     ("status", "path"),
     [
-        (500, "/api/state/summary"),
-        (501, "/api/state/summary"),
-        (408, "/api/state/summary"),
-        (429, "/api/state/summary"),
+        (500, "/api/health"),
+        (501, "/api/health"),
+        (408, "/api/health"),
+        (429, "/api/health"),
         (404, "/api/missing"),
     ],
     ids=["500", "501", "408", "429", "404"],
@@ -244,7 +242,7 @@ def test_monitor_client_get_does_not_failover_on_app_origin_503(monkeypatch: pyt
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
     client = MonitorClient(base_urls=["http://host-a:8765", "http://host-b:8765"])
-    status, body, _ = client._get("/api/state/summary")
+    status, body, _ = client._get("/api/health")
 
     assert status == 503
     assert json.loads(body)["status"] == "building"
@@ -267,7 +265,7 @@ def test_monitor_client_last_exc_does_not_shadow_later_http_response(
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
     client = MonitorClient(base_urls=["http://host-a:8765", "http://host-b:8765"])
-    status, _body, _ = client._get("/api/state/summary")
+    status, _body, _ = client._get("/api/health")
 
     assert status == 502
     assert len(calls) == 2
@@ -290,7 +288,7 @@ def test_monitor_client_later_transport_error_is_raised_not_older_http(
 
     client = MonitorClient(base_urls=["http://host-a:8765", "http://host-b:8765"])
     with pytest.raises(urllib.error.URLError, match="Connection refused"):
-        client._get("/api/state/summary")
+        client._get("/api/health")
     assert len(calls) == 2
 
 

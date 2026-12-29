@@ -43,6 +43,69 @@ def launch(tmp_path, monkeypatch):
     return spec, record
 
 
+@pytest.mark.parametrize("agent", sorted(pl.PLACED_AGENTS))
+def test_placed_build_receives_all_ordered_deadlines(launch, tmp_path, monkeypatch, agent):
+    """The peer used to give the watchdog the order but send providers their defaults."""
+    from lu_machinery.dispatcher import checks, worker
+
+    spec, record = launch
+    spec = replace(spec, mode="read-only", agent=agent)
+    record.update(hard_timeout=90.5, silence_timeout=0, initial_response_timeout=17)
+    blobs = pl.launch_blobs(spec, record)
+    out = tmp_path / "out"
+    out.mkdir()
+    monkeypatch.setattr(checks, "check_model_admission", lambda *_: None)
+    monkeypatch.setattr(worker.os, "umask", lambda _: 0o077)
+
+    def build(spec, **kwargs):
+        assert worker.deadlines(spec.options) == (90.5, 0, 17)
+        raise pl.PlacementError("reached_provider_build")
+
+    monkeypatch.setattr(worker, "_build_invocation", build)
+    with pytest.raises(pl.PlacementError, match="reached_provider_build"):
+        worker.run_placed_provider(task_id=TASK, run_nonce=NONCE, launch_number=1, worktree=tmp_path / "repo",
+                                   run_dir=out, peer_state=tmp_path, blobs=blobs)
+
+
+@pytest.mark.parametrize("field", ["hard_timeout", "silence_timeout", "initial_response_timeout"])
+@pytest.mark.parametrize("loss", ["record", "wire", "provider"])
+def test_placed_deadline_loss_refused_before_build(launch, tmp_path, monkeypatch, field, loss):
+    """Even a missing option whose default matches the order must prevent provider startup."""
+    from lu_machinery.dispatcher import checks, worker
+
+    spec, record = launch
+    spec = replace(spec, mode="read-only")
+    record.update(hard_timeout=7200, silence_timeout=3600, initial_response_timeout=600)
+    if loss == "record":
+        del record[field]
+        with pytest.raises(pl.PlacementError, match=f"placement_invalid_{field}"):
+            pl.launch_blobs(spec, record)
+        return
+    blobs = pl.launch_blobs(spec, record)
+    if loss == "wire":
+        request = json.loads(blobs["spec"])
+        del request[field]
+        blobs["spec"] = json.dumps(request).encode()
+    else:
+        original = worker._spec
+
+        def drop_limit(*args):
+            rebuilt = original(*args)
+            rebuilt.options.pop(field, None)
+            return rebuilt
+
+        monkeypatch.setattr(worker, "_spec", drop_limit)
+    monkeypatch.setattr(checks, "check_model_admission", lambda *_: None)
+    monkeypatch.setattr(worker.os, "umask", lambda _: 0o077)
+    monkeypatch.setattr(worker, "_build_invocation", lambda *a, **kw: pytest.fail("unbounded launch"))
+    out = tmp_path / "out"
+    out.mkdir()
+    reason = f"placement_invalid_{field}" if loss == "wire" else f"placement_provider_{field}_mismatch"
+    with pytest.raises(pl.PlacementError, match=reason):
+        worker.run_placed_provider(task_id=TASK, run_nonce=NONCE, launch_number=1, worktree=tmp_path / "repo",
+                                   run_dir=out, peer_state=tmp_path, blobs=blobs)
+
+
 def test_empty_launch_keeps_original_wire_fields_and_budget_charges_all_blobs(launch):
     spec, record = launch
     spec.options.update(research_task_family="code", research_track="ordinary", language_lane="False")
@@ -1005,6 +1068,8 @@ def test_large_read_only_artifact_tree_survives_seal_and_quiet_collection(tmp_pa
         assert finish(world) == 0
         assert world.run.commit(world.final) == "done"
         assert world.final.read_bytes() == world.provider.files["final"]
+        assert not root.exists()
+        assert world.run.collect_artifacts()["state"] == "promoted"
     assert {path: (root / path).read_bytes() for path in expected} == expected
 
 
@@ -1052,15 +1117,17 @@ def test_artifact_integrity_and_disk_limits_fail_closed(world: World, case: str,
     def disk(_path):
         return SimpleNamespace(total=10000, used=9000, free=1000)
 
-    if case == "before-promotion":
-        assert finish(world) == 0
-        monkeypatch.setattr(pl.shutil, "disk_usage", disk)
-        assert world.run.commit(world.final) == "failed"
-        assert world.record()["error"] == "placement_import_refused:import_disk_floor"
-    else:
+    if case in {"before-promotion", "before-import"}:
         if case == "before-import":
             monkeypatch.setattr(pl.shutil, "disk_usage", disk)
-        reason = {"budget": "import_budget", "before-import": "import_disk_floor"}.get(case, "artifacts_invalid")
+        assert finish(world) == 0
+        monkeypatch.setattr(pl.shutil, "disk_usage", disk)
+        assert world.run.commit(world.final) == "done"
+        assert world.run.collect_artifacts()["error"] == "placement_import_refused:import_disk_floor"
+        assert world.final.exists() and not (world.state / f"{TASK}.artifacts").exists()
+        return
+    else:
+        reason = {"budget": "import_budget"}.get(case, "artifacts_invalid")
         with pytest.raises(pl.PlacementImportRefused, match=reason):
             finish(world)
     assert not (world.state / f"{TASK}.artifacts").exists() and not world.fleet.messages
@@ -1087,37 +1154,44 @@ def test_artifacts_belong_only_to_the_verified_commit(world: World, case: str, m
     assert finish(world) == 0
     root = world.state / f"{TASK}.artifacts"
     assert not root.exists()
-    if case == "changed":
-        (world.run.import_root / "1" / "artifact-0").write_bytes(b"other")
-        assert world.run.commit(world.final) == "failed"
-        assert world.record()["error"] == "placement_import_changed" and not root.exists()
-    elif case == "foreign":
-        root.symlink_to(world.state, target_is_directory=True)
-        assert world.run.commit(world.final) == "failed"
-        assert world.record()["error"] == "placement_artifacts_exist" and not (world.state / "nested").exists()
+    assert not (world.run.import_root / "1" / "artifact-0").exists()
+    if case in {"changed", "foreign"}:
+        assert world.run.commit(world.final) == "done"
+        if case == "changed":
+            world.provider.files["artifact-0"] = b"other"
+        else:
+            root.symlink_to(world.state, target_is_directory=True)
+        assert world.run.collect_artifacts()["state"] == "kept"
+        assert world.final.exists() and not (root / "nested").exists()
+        return
     elif case == "cancel":
         assert world.run.cancel("client-1") == "cancel_marked"
         assert world.run.commit(world.final) == "cancelled" and not root.exists()
     elif case == "publish-failed":
         world.fleet.mode = "refuse"
         assert world.run.commit(world.final) == "failed"
-        assert world.record()["artifacts"]["state"] == "promoted"
+        assert world.run.collect_artifacts()["state"] == "promoted"
         assert (root / "nested/result").read_bytes() == b"proof"
     else:
-        promote = world.run._promote_artifacts
+        assert world.run.commit(world.final) == "done"
+        rename = pl.os.rename
 
-        def crash(record: Mapping) -> None:
+        def crash(src, dest, **kwargs):
+            if Path(dest) != root:
+                return rename(src, dest, **kwargs)
             if case == "after-rename":
-                promote(record)
+                rename(src, dest, **kwargs)
             raise Killed
 
         with monkeypatch.context() as scoped:
-            scoped.setattr(world.run, "_promote_artifacts", crash)
+            scoped.setattr(pl.os, "rename", crash)
             with pytest.raises(Killed):
-                world.run.commit(world.final)
+                world.run.collect_artifacts()
         assert root.exists() == (case == "after-rename")
-        assert world.run.recover_after_supervisor_death() == "crashed"
+        assert world.run.collect_artifacts()["state"] == "promoted"
         assert (root / "nested/result").read_bytes() == b"proof"
+        assert len(world.fleet.messages) == 1
+        return
     assert not world.fleet.messages
 
 
@@ -3144,3 +3218,82 @@ def test_full_trial_peer_age_old_hello_and_live_switch(settings, tmp_path, monke
     assert choose(fresh, active).server == SERVER
     for bad in (old, stale, replace(fresh, cpu_avg60=31), replace(fresh, free_memory=0)):
         assert choose(bad, active).server == pl.MAIN
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+@pytest.mark.parametrize("agy", [False, True])
+def test_peer_excludes_virtualenv_before_budgets_and_delivers_every_other_file(world, tmp_path, quiet, agy, monkeypatch):
+    """A structured reply must protect the named file even if AGY emits a separate preamble."""
+    out = tmp_path / "out"
+    source = out / ".task" / f"{TASK}.artifacts"
+    env = source / "tmp/runner"
+    env.mkdir(parents=True)
+    (env / "pyvenv.cfg").write_bytes(b"env")
+    (env / "python").symlink_to(tmp_path)
+    expected = {"venv/report": b"data", "proof.whl": b"wheel", "résumé/node_modules/file": b"answer"}
+    for path, data in expected.items():
+        (source / path).parent.mkdir(parents=True, exist_ok=True)
+        (source / path).write_bytes(data)
+    if quiet:
+        assert finish(world) == 0
+    answer = {"body": "See\nrésumé/node_modules/file"}
+    if agy:
+        (source.parent / "task.json").write_text(json.dumps({"agent": "agy", "options": {"output_schema_path": "schema"}}))
+        result = {"status": "SUCCESS", "response": "preamble" if quiet else "",
+                  "structured_output": {"payload": answer, "changes": "none"}}
+        (out / "stdout").write_text(json.dumps({"event": "init", "model": "gemini-4-neon-high"}) + "\n"
+                                    + json.dumps({"event": "result", "result": result}))
+    else:
+        final = out / pl.DELIVERY_BLOB if quiet else source.parent / "final"
+        final.write_text(json.dumps(answer))
+    stage = tmp_path / "artifacts" if quiet else out
+    stage.mkdir(exist_ok=True)
+    monkeypatch.setattr(pl.PlacementSettings, "import_budget_bytes", sum(map(len, expected.values())))
+    pl.export_artifacts(source, stage, collect=quiet)
+    exported = {p.name: p.read_bytes() for p in stage.glob("artifact-*")}
+    assert b"env" not in exported.values()
+    if (stage / "test-artifacts").exists():
+        exported["test-artifacts"] = (stage / "test-artifacts").read_bytes()
+    world.provider.files.update(exported)
+    if not quiet:
+        assert finish(world) == 0
+        assert world.run.commit(world.final) == "done"
+    summary = world.run.collect_artifacts()
+    assert summary["state"] == "promoted" and summary["count"] == len(expected)
+    root = world.state / summary.get("path", f"{TASK}.artifacts")
+    assert {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()} == expected
+    assert (env / "python").is_symlink()
+    assert summary["test_artifacts"] == {"folders": 1, "bytes": 3 + len(os.fsencode(tmp_path))}
+
+
+@pytest.mark.parametrize("agent", pl.providers.PROVIDERS)
+def test_final_turn_references_survive_even_when_final_file_is_only_the_last_paragraph(agent, tmp_path):
+    from tests.dispatcher.test_providers_c import GROK_FIXTURES, _split_reply_stream
+
+    note = "See run/node_modules/proof"
+    final = "Done" if agent == "codex" else None
+    if agent in {"codex", "claude", "cursor"}:
+        stdout = _split_reply_stream(agent, [note, "Done"])
+    elif agent == "agy":
+        stdout = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": note}})
+    elif agent == "grok":
+        stdout = (GROK_FIXTURES / "streaming-messages-multi.jsonl").read_text().replace("The word is pinecone.", note)
+    elif agent == "muse":
+        stdout = json.dumps({"payload_type": "run.terminal.completed", "payload": {"text": note}})
+    elif agent == "opencode":
+        stdout = json.dumps({"type": "text", "part": {"text": note}}) + '\n{"type":"step_finish","part":{"reason":"stop"}}'
+    else:
+        pytest.fail(f"missing answer fixture for {agent}")
+    reply = pl.providers.load(agent).parse(stdout, "", 0, final)
+    assert not reply.error and pl.scratch.TestArtifacts(pl.scratch.reference_text(reply.text)).named("run/node_modules")
+    if agent in pl.PLACED_AGENTS:
+        source = tmp_path / ".task" / f"{TASK}.artifacts"
+        proof = source / "run/node_modules/proof"
+        proof.parent.mkdir(parents=True)
+        proof.write_bytes(b"named")
+        (source.parent / "task.json").write_text(json.dumps({"agent": agent}))
+        (tmp_path / "stdout").write_text(stdout)
+        if final:
+            (source.parent / "final").write_text(final)
+        pl.export_artifacts(source, tmp_path)
+        assert (tmp_path / "artifact-0").read_bytes() == b"named"

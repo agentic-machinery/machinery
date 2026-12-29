@@ -152,6 +152,11 @@ class Live:
 
     def _refresh(self) -> None:
         reason: str | None = "github_unavailable"
+        with self._lock:
+            before = (
+                self._github.pulls, self._github.deployments, self._github.gates,
+                self._github.events, self._github.contents, self._github.main,
+            )
         try:
             self.read_github()
             reason = None
@@ -160,8 +165,41 @@ class Live:
         except _READ_FAULTS:
             _log.info("page live: GitHub not read", exc_info=True)
         finally:
+            now = self._clock()
             with self._lock:
                 self._github.running, self._github.reason = False, reason
+                overview, index = self._overview, self._task_index
+                github_snap = replace(self._github)
+                overview_changed = (
+                    github_snap.pulls != before[0] or github_snap.deployments != before[1]
+                )
+                detail_changed = overview_changed or (
+                    github_snap.gates != before[2]
+                    or github_snap.events != before[3]
+                    or github_snap.contents != before[4]
+                    or github_snap.main != before[5]
+                )
+                if detail_changed and any(now - entry.asked_at < STALE_AFTER_S for entry in self._pages.values()):
+                    self._local_tried_at = None
+            if overview_changed and overview is not None and overview.get("head") and index is not None:
+                self._sync_overview_github(str(overview["head"]), index, github_snap)
+
+    def _sync_overview_github(self, head: str, index: page_life.TaskIndex, github: _GitHub) -> None:
+        """Apply completed GitHub pull/deployment updates to the cached overview without rescanning tasks."""
+        try:
+            data = self._collect_overview(head, index, github)
+        except _READ_FAULTS:
+            return
+        now = self._clock()
+        with self._lock:
+            if self._overview is not None and self._overview.get("head") == head:
+                self._overview = {
+                    **self._overview,
+                    "running": data["running"],
+                    "pulls": data["pulls"],
+                    "deployed": data["deployed"],
+                    "github": _github_source(github, now),
+                }
 
     def read_github(self) -> None:
         """Read the open pull requests and, for a page that somebody looks at, the files of its new version."""
@@ -542,7 +580,6 @@ class Live:
         now = self._clock()
         clock = datetime.fromtimestamp(now, UTC)
         with self._lock:
-            github = replace(self._github)
             pages = [(page, entry) for page, entry in self._pages.items() if now - entry.asked_at < STALE_AFTER_S]
         fault = "files_unreadable"
         try:
@@ -554,6 +591,8 @@ class Live:
             if index != self._task_index:
                 self._task_index = index
                 self._task_revision += 1
+            with self._lock:
+                github = replace(self._github)
             data = self._collect_overview(head, index, github)
             with self._lock:
                 self._overview = {**data, "activity": _source("tasks", now), "github": _github_source(github, now)}
@@ -638,11 +677,12 @@ class Live:
         now = self._clock()
         with self._lock:
             saved, fault = self._overview, self._overview_fault
+            github = replace(self._github)
         if saved is None:
             saved = {"schema_version": SCHEMA, "head": None, "running": [], "pulls": {}, "deployed": None,
                      "activity": _source("tasks", None), "github": _source("github", None)}
         activity = _unreachable(saved["activity"], fault) if fault else _aged(saved["activity"], now, STALE_AFTER_S)
-        return {**saved, "activity": activity, "github": _aged(saved["github"], now, GITHUB_LATE_S)}
+        return {**saved, "activity": activity, "github": _github_source(github, now)}
 
     def held(self, page: str) -> dict[str, Any] | None:
         """The page as somebody sees it at this moment, for a request made from that view. Collects nothing."""
@@ -669,6 +709,7 @@ class Live:
         self._wake_local()
         with self._lock:
             saved, fault = entry.saved, entry.fault
+            github = replace(self._github)
         if saved is None:
             if fault == "page_not_found":
                 raise PageNotFound(page)
@@ -676,8 +717,9 @@ class Live:
                 raise OSError(fault)
             raise PageWarming(page)
         answer = saved.answer
-        sources = [_unreachable(source, fault) if fault == f"{source['id']}_unreadable" else
-                   _aged(source, now, GITHUB_LATE_S if source["id"] == "github" else STALE_AFTER_S)
+        sources = [_github_source(github, now) if source["id"] == "github" else
+                   _unreachable(source, fault) if fault == f"{source['id']}_unreadable" else
+                   _aged(source, now, STALE_AFTER_S)
                    for source in saved.sources]
         live = {
             "revision": answer["revision"], "looked_at": _utc(saved.checked_at), "changed_at": saved.changed_at,

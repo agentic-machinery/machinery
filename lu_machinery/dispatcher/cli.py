@@ -1432,10 +1432,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         priority_fields = {"priority": priority, "priority_reason": priority_reason}
         if priority_inherited:
             priority_fields["priority_inherited"] = True
-    # Never waiting: an orchestrator turn (its launcher retries) and a start with --expected-head (the release-pause
-    # resume, which reads the started task's record at once and would cancel a queued one as unproven).
-    if (submission is not None and orchestrator is None and expected_head is None
-            and not (args.dry_run or args.print_advisory_binding)):
+    # An orchestrator turn never waits here. Its launcher retries.
+    if submission is not None and orchestrator is None and not (args.dry_run or args.print_advisory_binding):
         pin = account_choice["chosen"] if account_choice and account_choice["source"] == "explicit" else None
         submission.bind(
             args, agent, info["key"], task_id, brief.encode(), pin,
@@ -1527,6 +1525,10 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 raise ValueError(refusal)
         if submission is not None:
             submission.ordered_by(linkage)
+            if submission.ticket and not submission.ticket.get("prepared_file"):
+                # The ticket goes away as soon as a supervisor exists. Its pre-provider
+                # refusals still belong to the same queued start.
+                linkage["queued_at"] = submission.ticket["queued_at"]
     from lu_machinery.orchestration import release_pause as _release_pause
 
     review_flags = any((
@@ -1555,6 +1557,9 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         )
         if pause_refusal is not None:
             raise host_admission.Refused(f"❌ {pause_refusal}", 3, refusal_reason=RefusalReason.RELEASE_PAUSED)
+        if takeover_grant is not None and submission is not None and getattr(args, "no_queue", False):
+            # Only a verified takeover resumes work interrupted by the release, ahead of new orders.
+            submission.passes_line = True
     read_only_review = orchestrator is None and _dispatch_admission.is_read_only_review(
         {**vars(args), **({"review_attempt": binding} if binding else {})}
     )

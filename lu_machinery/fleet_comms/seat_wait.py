@@ -55,6 +55,7 @@ from lu_machinery import cto_safe_mode
 from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
 from lu_machinery.config_layer.loader import ConfigLayerError, packaged_config_path, read_runtime_yaml
+from lu_machinery.dispatcher import queue as dispatch_queue
 from lu_machinery.dispatcher import store as task_store
 from lu_machinery.fleet_comms.artifacts import ArtifactStore, ArtifactStoreError
 from lu_machinery.fleet_comms.authority import (
@@ -96,6 +97,7 @@ _ADOPTED_BY_MAX_BYTES = 512  # not-a-parameter: byte safety cap for two-token ad
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", re.ASCII)
 _WORKER_STATE_DIRNAME = "seat_wait_state"
 _WATCHER_LOCK_TIMEOUT_S = 5.0
+_LIVE_PR_WORKER_STATUSES = task_store.ACTIVE | {"queued"}
 _ARMED_RECORD_ERROR = "armed_record_io_error"
 # The wait and its probe must accept exactly the same state directory, never a symlink to one.
 _ARMED_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
@@ -223,6 +225,7 @@ class PendingAck:
     journal_entry_id: int | None
 
 
+EventSink = Callable[[dict[str, Any]], None]
 JournalWriter = Callable[[JournalRecord], int]
 ClockFn = Callable[[], float]
 SleepFn = Callable[[float], None]
@@ -1169,6 +1172,9 @@ class _WorkerWatcher:
             _discover_adopted_scope(tasks_dir, parent_task_id) if parent_task_id else None
         )
         self._record_matcher = self._match_adopted_record if self._adopted_scope is not None else record_matcher
+        self._queued_workers: dict[tuple[str, str], dict[str, Any]] = {}
+        self._queue_signature: tuple[int, int, _AdoptedScope | None] | None = None
+        self._queue_refresh_due = 0.0
         self._baseline_existing_terminal = baseline_existing_terminal
         self._reported: list[tuple[str, str]] = []
         self._reported_set: set[tuple[str, str]] = set()
@@ -1198,7 +1204,53 @@ class _WorkerWatcher:
 
     def current_workers(self) -> list[dict[str, Any]]:
         """Return the latest observed snapshot of every watched worker."""
-        return [self._current_workers[key] for key in sorted(self._current_workers)]
+        workers = self._queued_pr_workers() | self._current_workers
+        return [workers[key] for key in sorted(workers)]
+
+    def _queued_pr_workers(self) -> dict[tuple[str, str], dict[str, Any]]:
+        # A queued start can own a PR before the full worker record exists.
+        scope = self._adopted_scope
+        try:
+            queue_dir = (self._tasks_dir / dispatch_queue.DIRECTORY).stat()
+            signature = (queue_dir.st_ino, queue_dir.st_mtime_ns, scope)
+            now = monotonic()
+            if signature == self._queue_signature and now < self._queue_refresh_due:
+                return self._queued_workers
+            tickets = dispatch_queue.tickets(self._tasks_dir)
+        except (OSError, ValueError, KeyError):
+            self._queue_signature = None
+            return {}
+
+        parent_nonces = {nonce for _, nonce in scope.parents if nonce is not None} if scope else set()
+        queued: dict[tuple[str, str], dict[str, Any]] = {}
+        for ticket in tickets:
+            key = self._task_key(ticket)
+            if key is None or key in self._current_workers or ticket.get("cancelling"):
+                continue
+            if scope is not None:
+                belongs_to_turn = ticket.get("turn") in parent_nonces or key in scope.adopted_children
+                if key[0] == scope.root_id or not belongs_to_turn:
+                    continue
+            elif (
+                ticket.get("turn") or ticket.get("writer_run")
+                or not self._record_matcher({"initiator": ticket.get("submitter")})
+            ):
+                continue
+            try:
+                if not dispatch_queue._alive(ticket):
+                    continue
+                record = dispatch_queue._own_record(ticket, self._tasks_dir)
+                if dispatch_queue._answered(record):
+                    continue
+            except (OSError, ValueError, KeyError):
+                continue
+            worker = _worker_summary_from_record({**ticket, "status": "queued", "worktree_branch": ticket.get("branch")})
+            if worker["explicit_prs"] or worker["branches"]:
+                queued[key] = worker
+        self._queue_signature = signature
+        self._queue_refresh_due = now + pr_wait.DEFAULT_PR_POLL_INTERVAL_S
+        self._queued_workers = queued
+        return queued
 
     def _stop_watch(self) -> None:
         if self._watch is not None:
@@ -1529,7 +1581,7 @@ class _WorkerWatcher:
                         return status
         return "missing"
 
-    def poll_ended(self) -> list[dict[str, str]]:
+    def poll_ended(self, *, before_report: EventSink | None = None) -> list[dict[str, str]]:
         """Discover new active workers and return unreported terminal workers, persisting reported ones."""
         changed_files = self._changed_files()
         if self._parent_task_id is not None:
@@ -1621,6 +1673,8 @@ class _WorkerWatcher:
                     ended[key] = status
             if ended:
                 for key in sorted(ended):
+                    if before_report is not None:
+                        before_report({"event": "worker-ended", "task_id": key[0], "run_nonce": key[1]})
                     self._watched.discard(key)
                     if key not in self._reported_set:
                         self._reported.append(key)
@@ -2822,6 +2876,7 @@ class _PRWatcher:
         now_mono: float,
         now_utc: float,
         consume_events: bool = True,
+        before_report: EventSink | None = None,
         predecessor_state_paths: Sequence[Path] = (),
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Refresh watched PRs (at most once per repo per interval) and return ``(events, all_prs)``."""
@@ -2831,6 +2886,12 @@ class _PRWatcher:
         wanted_prs: dict[str, set[int]] = {}
         wanted_branches: dict[str, dict[str, str]] = {}
         pr_to_worker: dict[tuple[str, int], str | None] = {}
+        live_workers = {w["task_id"] for w in workers if w["status"] in _LIVE_PR_WORKER_STATUSES}
+        ended_workers = {
+            w["task_id"] for w in workers if w["status"] in task_store.TERMINAL or w["status"] == "missing"
+        } - live_workers
+        live_branches: set[tuple[str, str]] = set()
+        live_numbered_prs: set[tuple[str, int]] = set()
 
         for repo, num in self._explicit_prs:
             wanted_prs.setdefault(repo, set()).add(num)
@@ -2846,10 +2907,17 @@ class _PRWatcher:
                 if isinstance(w_repo, str) and w_repo:
                     for br in w.get("branches") or ():
                         if isinstance(br, str) and br:
-                            wanted_branches.setdefault(w_repo, {}).setdefault(br, tid)
+                            branches = wanted_branches.setdefault(w_repo, {})
+                            if status in _LIVE_PR_WORKER_STATUSES:
+                                live_branches.add((w_repo, br))
+                                branches[br] = tid
+                            else:
+                                branches.setdefault(br, tid)
                 for r, n in w.get("explicit_prs") or ():
                     wanted_prs.setdefault(r, set()).add(n)
                     pr_to_worker[(r, n)] = tid
+                    if status in _LIVE_PR_WORKER_STATUSES:
+                        live_numbered_prs.add((r, n))
             else:
                 for r, n in w.get("explicit_prs") or ():
                     pr_id = f"{r}#{n}"
@@ -2940,8 +3008,8 @@ class _PRWatcher:
                         reason=reason,
                     )
                     all_pr_rows.append(self._pr_dict(obs, worker=owner, ejected=False))
-                unmapped_workers = sorted({tid for tid in repo_branches.values() if tid not in emitted_workers})
-                if unmapped_workers or not repo_numbers:
+                unmapped_workers = sorted(set(repo_branches.values()) - emitted_workers - ended_workers)
+                if unmapped_workers:
                     obs = pr_wait.ObservedPR(
                         repo=repo,
                         number=0,
@@ -2951,8 +3019,7 @@ class _PRWatcher:
                         in_merge_queue=None,
                         reason=reason,
                     )
-                    owner_label = ",".join(unmapped_workers) if unmapped_workers else None
-                    all_pr_rows.append(self._pr_dict(obs, worker=owner_label, ejected=False))
+                    all_pr_rows.append(self._pr_dict(obs, worker=",".join(unmapped_workers), ejected=False))
                 continue
 
             matched_by_num: dict[int, tuple[pr_wait.ObservedPR, str | None]] = {}
@@ -3028,9 +3095,14 @@ class _PRWatcher:
                     candidate_events.append(("merged", f"merged:{obs.merge_commit or obs.head_sha or 'unknown'}"))
                 elif obs.state == "CLOSED":
                     candidate_events.append(("closed", f"closed:{obs.head_sha or 'unknown'}"))
-                elif obs.state == "OPEN":
-                    if ejected_token is not None:
-                        candidate_events.append(("ejected", f"ejected:{obs.head_sha or 'unknown'}:{ejected_token}"))
+                elif ejected_token is not None:
+                    candidate_events.append(("ejected", f"ejected:{obs.head_sha or 'unknown'}:{ejected_token}"))
+
+                if obs.state == "OPEN" and not (
+                    (repo, num) in live_numbered_prs
+                    or (not obs.cross_repository and obs.head_ref and (repo, obs.head_ref) in live_branches)
+                    or self._tracked_prs.get(pr_id) in live_workers
+                ):
                     if obs.verdict_state in {"CHANGES_REQUESTED", "BLOCKED"}:
                         candidate_events.append((
                             "verdict_rejected",
@@ -3053,6 +3125,8 @@ class _PRWatcher:
                     seen_facts = self._reported_facts.get(pr_id, [])
                     for event_kind, fact_token in candidate_events:
                         if fact_token not in seen_facts:
+                            if before_report is not None:
+                                before_report({"event": event_kind, "repo": repo, "number": num, "fact": fact_token})
                             wake_events.append({
                                 "repo": repo,
                                 "number": num,
@@ -3167,12 +3241,17 @@ def run_seat_wait(
     pr_poll_interval_s: float = pr_wait.DEFAULT_PR_POLL_INTERVAL_S,
     repo_pr_reader: RepoPRReader | None = None,
     verdict_login: str | None = None,
+    before_report: EventSink | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Wait until seat-waking mail arrives, a watched worker ends, a watched PR wakes, or timeout expires.
 
     When ``deliver_mail`` is True, real (non-routine) deliveries are claimed under
     ``worker_id`` and returned with their body and fence token in the same wake while
     routine deliveries are filed and settled silently.
+
+    An external waiter can durably forward worker and PR facts with ``before_report``.
+    The sink must be idempotent. It runs before marking a fact reported, so a
+    failure leaves the fact eligible for replay on the next wait.
 
     Returns ``(payload, ok)`` where ``ok`` is True for ``mail``, ``workers``, ``pr``, and ``timeout``,
     and False for ``unknown``.
@@ -3390,7 +3469,7 @@ def run_seat_wait(
             workers_snap: list[dict[str, Any]] = []
             if watcher is not None:
                 try:
-                    ended = watcher.poll_ended()
+                    ended = watcher.poll_ended(before_report=before_report)
                 except WorkerWatcherError as exc:
                     err_payload = {
                         "content_included": False,
@@ -3444,6 +3523,7 @@ def run_seat_wait(
                     now_mono=clock(),
                     now_utc=utc_now().timestamp(),
                     consume_events=True,
+                    before_report=before_report,
                     predecessor_state_paths=_predecessor_pr_paths(),
                 )
                 if pr_events:

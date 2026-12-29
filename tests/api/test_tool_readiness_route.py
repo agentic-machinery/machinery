@@ -97,11 +97,72 @@ def test_missing_test_runner_cannot_publish_its_bracketed_mount_name(env) -> Non
     assert (cell["status"], cell["error"]) == (tr.FAIL, "<path>")
 
 
-def test_reverse_order_missing_runs_open_a_case_on_the_latest_reading(env) -> None:
-    """Defect class: Monitor misses a two-run gap because the earlier run was stored last."""
+def test_unmeasured_cells_open_no_case_and_report_last_measured_day_or_none(env) -> None:
+    """Defect class: unmeasured runs open bogus cases or hide when a cell was last measured."""
     client, batch_state = env
     _store(batch_state, 2, tr.NOT_RUN, timedelta(minutes=10))
     _store(batch_state, 1, tr.NOT_RUN, timedelta(minutes=20))
     payload = client.get(ROUTE).json()
-    assert (payload["run_id"], payload["open_cases"]) == ("toolcheck-2", 1)
-    assert payload["cells"][0]["case_open_since"] == tr.read_runs(batch_state).runs[0]["finished_at"]
+    assert (payload["run_id"], payload["open_cases"]) == ("toolcheck-2", 0)
+    assert payload["cells"][0]["status"] == tr.NOT_RUN
+    assert payload["cells"][0]["case_open_since"] is None
+    assert payload["cells"][0]["last_measured_at"] is None
+
+
+def test_failure_followed_by_misses_stays_open_with_last_measured_timestamp(env) -> None:
+    """Defect class: misses after a failure close its case on Monitor or drop the last measurement timestamp."""
+    client, batch_state = env
+    _store(batch_state, 1, tr.FAIL, timedelta(hours=50))
+    _store(batch_state, 2, tr.NOT_RUN, timedelta(hours=25))
+    _store(batch_state, 3, tr.NOT_RUN, timedelta(hours=1))
+    payload = client.get(ROUTE).json()
+    fail_stamp = tr.read_runs(batch_state).runs[0]["finished_at"]
+    assert (payload["run_id"], payload["open_cases"]) == ("toolcheck-3", 1)
+    (cell,) = payload["cells"]
+    assert cell["status"] == tr.NOT_RUN
+    assert cell["case_open_since"] == fail_stamp
+    assert cell["last_measured_at"] == fail_stamp
+
+
+def test_home_page_tool_summary_separates_failed_and_unmeasured_tools() -> None:
+    """Defect class (AC-03): the home page conflates failed tools with unmeasured cells or drops last measured day."""
+    import json
+    import re
+    import subprocess
+
+    from lu_machinery.common.repo_root import machinery_path
+
+    html = machinery_path("api/dashboards/index.html").read_text(encoding="utf-8")
+    m_day = re.search(r"function toolMeasuredDay\([\s\S]*?\n\}", html)
+    m_render = re.search(r"const TOOL_STATUS[\s\S]*?function renderTools\([\s\S]*?\n\}", html)
+    assert m_day and m_render
+    payload = {
+        "status": "ok",
+        "open_cases": 4,
+        "counts": {"fail": 4, "not_run": 40, "pass": 32},
+        "cells": [
+            {"server": "main", "seat": "writer-codex", "role": "writer", "tool": "tests", "status": "fail",
+             "change": "broke", "case_open_since": "2026-12-26T05:00:00Z", "last_measured_at": "2026-12-29T05:00:00Z",
+             "reason": "tool_failed", "error": "boom"},
+            {"server": "main", "seat": "reviewer-claude", "role": "reviewer", "tool": "github", "status": "not_run",
+             "change": "not_measured", "case_open_since": None, "last_measured_at": None,
+             "reason": "not_checked:MODEL_HEADROOM", "error": "held"},
+            {"server": "peer-1", "seat": "reviewer-codex", "role": "reviewer", "tool": "tests", "status": "not_run",
+             "change": "not_measured", "case_open_since": None, "last_measured_at": "2026-12-27T05:00:00Z",
+             "reason": "not_checked:load_above_aim", "error": "busy"},
+        ],
+    }
+    script = (
+        "const escapeHtml = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;');\n"
+        "const toDate = v => { if (!v) return null; const d = new Date(v); return Number.isNaN(d.getTime()) ? null : d; };\n"
+        "const utc = v => v;\n"
+        "const unknown = r => `<p>unknown: ${r}</p>`;\n"
+        + m_render.group(0) + "\n"
+        + f"process.stdout.write(renderTools({json.dumps(payload)}));\n"
+    )
+    rendered = subprocess.check_output(["node", "-e", script], text=True, timeout=30)
+    assert "4 failed tools (4 open cases)" in rendered
+    assert "40 unmeasured (not a pass)" in rendered
+    assert "32 working" in rendered
+    assert "last measured: never" in rendered
+    assert "last measured: 2026-12-27" in rendered

@@ -25,7 +25,7 @@ WT_SELF="$(basename "$(cd "$(dirname "$0")" && pwd)")/wt.sh"
 GIT_COMMON_DIR="$(git -C "$SCRIPT_ROOT" rev-parse --path-format=absolute --git-common-dir)"
 REPO_ROOT="$(dirname "$GIT_COMMON_DIR")"
 WT_BASE="$(dirname "$REPO_ROOT")"
-API_BASE="http://localhost:8765"
+API_BASE="${API_BASE:-http://localhost:8765}"
 
 red()    { printf '\033[0;31m%s\033[0m\n' "$*"; }
 green()  { printf '\033[0;32m%s\033[0m\n' "$*"; }
@@ -39,10 +39,13 @@ check_active_builds() {
     local found=0
 
     # API check (skip health pre-check — curl already handles timeouts)
-    local active
-    active=$(curl -s --max-time 3 "$API_BASE/api/batch/active" 2>/dev/null || true)
-    if [ -n "$active" ] && [ "$active" != "[]" ] && [ "$active" != "null" ]; then
-        echo "  API reports active batch builds"
+    local active count=""
+    active=$(curl -fsS --max-time 3 "$API_BASE/api/delegate/active" 2>/dev/null || true)
+    if [ -n "$active" ] && command -v jq >/dev/null 2>&1; then
+        count=$(printf '%s' "$active" | jq -r 'if (.total | type) == "number" then .total elif (.tasks | type) == "array" then (.tasks | length) else 0 end' 2>/dev/null || true)
+    fi
+    if [ -n "$count" ] && [ "$count" -gt 0 ] 2>/dev/null; then
+        echo "  API reports $count active dispatch(es)"
         found=1
     fi
 

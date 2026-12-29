@@ -385,6 +385,12 @@ def test_long_result_survives_a_log_that_dropped_its_beginning(monkeypatch: pyte
     assert results == {"s": RESULT} and free == {"s"}
 
 
+def _session_script(state: Path) -> str:
+    text = machinery_path("ci/cloud_tests.sh").read_text(encoding="utf-8")
+    assert text.count("state=/tmp/cloud-tests-v2 ") == 1
+    return text.replace("state=/tmp/cloud-tests-v2 ", f"state={state} ")
+
+
 @pytest.mark.parametrize(("container", "docker", "stopped"), [
     ("", "exit 1", True),  # the setup failed before Docker started
     ("box", "exit 0", True),
@@ -400,9 +406,9 @@ def test_session_with_a_container_left_is_not_free(
     state.mkdir()
     tool.write_text(f"#!/bin/sh\n{docker}\n")
     tool.chmod(0o755)
-    text, start = machinery_path("ci/cloud_tests.sh").read_text(encoding="utf-8"), 'bash "$self" on-host "$@"'
-    assert text.count("state=/tmp/cloud-tests ") == 1 and text.count(start) == 1
-    (tmp_path / "script.sh").write_text(text.replace("state=/tmp/cloud-tests ", f"state={state} ").replace(
+    text, start = _session_script(state), 'bash "$self" on-host "$@"'
+    assert text.count(start) == 1
+    (tmp_path / "script.sh").write_text(text.replace(
         start, f"bash -c '[ -z \"{container}\" ] || echo {container} > {state}/container; kill -KILL $$'"))
     subprocess.run(["bash", str(tmp_path / "script.sh"), "detached", COMMIT, "1", "1"], check=True, timeout=30,
                    env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"})
@@ -414,12 +420,13 @@ def test_session_with_a_container_left_is_not_free(
 
 def test_result_with_many_failures_fits_the_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: a shard with many failures is reported as "no result", because the log dropped its first parts."""
-    state, text, start = tmp_path / "state", machinery_path("ci/cloud_tests.sh").read_text(encoding="utf-8"), 'bash "$self" on-host "$@"'
+    state = tmp_path / "state"
+    text, start = _session_script(state), 'bash "$self" on-host "$@"'
     (state / "runner").mkdir(parents=True)
     rows = [{"test": f"tests/a.py::test_{os.urandom(60).hex()}", "outcome": "failed", "reason": os.urandom(120).hex()} for _ in range(150)]
     (state / "runner" / "result.json").write_text(json.dumps({**RESULT, "failures": rows, "failures_omitted": 5}))
-    assert text.count("state=/tmp/cloud-tests ") == 1 and text.count(start) == 1
-    (tmp_path / "script.sh").write_text(text.replace("state=/tmp/cloud-tests ", f"state={state} ").replace(start, "true"))
+    assert text.count(start) == 1
+    (tmp_path / "script.sh").write_text(text.replace(start, "true"))
     subprocess.run(["bash", str(tmp_path / "script.sh"), "detached", COMMIT, "1", "1"], check=True, timeout=30)
     events = [f"[t] event {RUN}\n[t] tool_result: CLOUD-TESTS {RUN} {line}" for line in (state / "parts").read_text().splitlines()]
     log = "\n".join(["\n".join(events), "[t] result: x"]).splitlines()[-200:]
@@ -613,13 +620,35 @@ def test_script_refuses_an_inexact_target(arguments: tuple[str, ...]) -> None:
     assert done.returncode == 2 and "usage:" in done.stderr
 
 
+@pytest.mark.parametrize("linked", [False, True])
+def test_new_run_preserves_foreign_session_state(tmp_path: Path, linked: bool) -> None:
+    """A fixed scratch name, even with a plausible old run ID, does not prove ownership."""
+    state, script = tmp_path / "state", tmp_path / "cloud_tests.sh"
+    if linked:
+        state.symlink_to(tmp_path / "foreign")
+    state.resolve().mkdir(mode=0o700)
+    if linked:
+        (state / ".cloud-tests").touch()
+    (state / "run").write_text("run-ba9876543210\n")
+    (state / "payload").write_text("keep")
+    text = _session_script(state)
+    start = 'setsid nohup bash "$self" detached "$@"'
+    assert text.count(start) == 1
+    script.write_text(text.replace(
+        start, f"bash -c 'echo part 1/1 started > {state}/parts'"))
+    result = subprocess.run(["bash", str(script), RUN, COMMIT, "1", "1"],
+                            env={**os.environ, "CLAUDE_CODE_REMOTE": "true"}, timeout=30, check=False)
+    assert result.returncode != 0
+    assert (state / "payload").read_text() == "keep"
+
+
 def test_script_never_hands_out_the_result_of_another_run(tmp_path: Path) -> None:
     """Defect class: asking for the next part starts the tests again, or a new run gets the kept result of another one."""
     state, script = tmp_path / "state", tmp_path / "cloud_tests.sh"
-    text = machinery_path("ci/cloud_tests.sh").read_text(encoding="utf-8")
+    text = _session_script(state)
     start = 'setsid nohup bash "$self" detached "$@"'
-    assert text.count("state=/tmp/cloud-tests ") == 1 and text.count(start) == 1
-    script.write_text(text.replace("state=/tmp/cloud-tests ", f"state={state} ").replace(
+    assert text.count(start) == 1
+    script.write_text(text.replace(
         start, f"bash -c 'echo part 1/1 $* >> {state}/parts' -- \"$@\""))
 
     def call(run_id: str) -> str:

@@ -1372,7 +1372,7 @@ def test_continued_review_rechecks_family_and_binds_current_head(followup, monke
 
 
 def test_placed_claude_login_retry_does_not_reseed_the_same_checkout(followup, monkeypatch):
-    """The second launch must reach Claude without overwriting the first launch's project transcript."""
+    """A queued v1 order must retain its deadlines across upgrades and retry without reseeding the transcript."""
     from lu_machinery.dispatcher import checks, ownership, session_continue
 
     home, original = followup.prepare("claude", "workspace-write")
@@ -1384,10 +1384,14 @@ def test_placed_claude_login_retry_does_not_reseed_the_same_checkout(followup, m
     peer = followup.root / "peer"
     monkeypatch.setenv(ownership.TASK_ID_ENV, args.task_id)
     monkeypatch.setenv("LU_RUNTIME_TMP_BASE_ROOT", str(peer))
-    monkeypatch.setattr(placement, "validate_request", lambda *a, **k: dict(
-        task_id=args.task_id, agent=args.agent, model=args.model, mode=args.mode, recipient=None,
+    # Freeze the older sender's v1 layout, independent of the current packer. Both attempts use the same upload.
+    request = dict(
+        version=1, task_id=args.task_id, run_nonce="c" * 32, agent=args.agent, model=args.model, mode=args.mode, recipient=None,
         claude_account=args.claude_account, codex_account=None, effort=None, provider=None,
-        options={"continuation": args.continuation, "placement_github_networks": ""}))
+        hard_timeout=args.hard_timeout, silence_timeout=args.silence_timeout,
+        initial_response_timeout=args.initial_response_timeout,
+        options={"continuation": args.continuation, "placement_github_networks": "192.0.2.0/24"})
+    blobs = {"spec": json.dumps(request).encode(), "prompt": b"question"}
     monkeypatch.setattr(checks, "check_model_admission", lambda *a: None)
     monkeypatch.setattr(worker, "_placed_write_start", lambda *a, **k: "a" * 40)
     monkeypatch.setattr(worker, "_finish_placed_write", lambda *a: None)
@@ -1397,6 +1401,7 @@ def test_placed_claude_login_retry_does_not_reseed_the_same_checkout(followup, m
         pass
 
     def before_launch(spec, **kwargs):
+        assert worker.deadlines(spec.options) == (args.hard_timeout, args.silence_timeout, args.initial_response_timeout)
         [copy] = [p for p in home.rglob(original.name) if p != original]
         assert copy.read_bytes() == original.read_bytes()
         raise AtProvider(copy.stat().st_ino)
@@ -1409,7 +1414,7 @@ def test_placed_claude_login_retry_does_not_reseed_the_same_checkout(followup, m
             out.mkdir(parents=True)
             with pytest.raises(AtProvider) as launch:
                 worker.run_placed_provider(task_id=args.task_id, run_nonce="c" * 32, launch_number=attempt,
-                                           worktree=tree, peer_state=peer, run_dir=out, blobs={"prompt": b"question"})
+                                           worktree=tree, peer_state=peer, run_dir=out, blobs=blobs)
             if attempt == 1:
                 inode = launch.value.args[0]
             else:

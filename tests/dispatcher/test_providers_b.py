@@ -723,7 +723,7 @@ def test_agy_waits_for_background_work_until_after_the_dispatcher_deadline(tmp_p
 @pytest.mark.parametrize(
     ("stderr", "error"),
     [
-        ("print timeout after 120m with turn in progress", "agy: incomplete run"),
+        ("print timeout after 120m with turn in progress", "print_timeout"),
         ("terminating 1 background task(s)", "agy: incomplete run"),
         ("terminating 0 background task(s)\nterminating 2 background task(s)", "agy: incomplete run"),
         ("terminating 0 background task(s)", None),
@@ -733,14 +733,15 @@ def test_agy_waits_for_background_work_until_after_the_dispatcher_deadline(tmp_p
 def test_agy_partial_stderr_rejects_incomplete_runs_with_safe_reason(stderr, error):
     """agy-partial-stderr: native incomplete signals override SUCCESS without exposing stderr."""
     stderr = "private diagnostic\n" + stderr + "\nprivate diagnostic"
+    timed_out = error == "print_timeout"
     assert load("agy").parse(SUCCESS["agy"], stderr, 0, None) == ParsedResult(
-        "Finished.", {"input_tokens": 7, "output_tokens": 3}, error, sources_mcp_call_count=0,
-        incomplete=error is not None,
+        None if timed_out else "Finished.", {"input_tokens": 7, "output_tokens": 3}, error,
+        sources_mcp_call_count=0, incomplete=error is not None,
     )
     if error:
-        # Another error leads the message; the run still counts as unfinished, so merged work never settles it.
+        # A nonzero exit preserves a known timeout. A broken stream cannot attest the terminal cause.
         exited = load("agy").parse(SUCCESS["agy"], stderr, 9, None)
-        assert (exited.error, exited.incomplete) == ("agy: exited with status 9", True)
+        assert (exited.error, exited.incomplete) == ("print_timeout" if timed_out else "agy: exited with status 9", True)
         broken = load("agy").parse("{broken\n" + SUCCESS["agy"], stderr, 0, None)
         assert (broken.error, broken.incomplete) == ("agy: invalid JSON stream", True)
 

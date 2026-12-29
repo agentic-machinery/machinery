@@ -47,8 +47,6 @@ tiers:
     - scripts/**/install*
     - 'lu_machinery/start-*.sh'
     - 'scripts/start-*.sh'
-    - 'lu_machinery/session_start.sh'
-    - 'scripts/session_start.sh'
     - 'lu_machinery/install*'
     - 'scripts/install*'
     - 'lu_machinery/launchers/**'

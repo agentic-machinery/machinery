@@ -2224,6 +2224,22 @@ def _validate_branch_sweep(data: Any, file_path: Path) -> None:
     _require_int(root["salvage_after_days"], file_path, "salvage_after_days", min_val=1)
 
 
+def _validate_t3_seats(data: Any, file_path: Path) -> None:
+    root = _require_dict(data, file_path, "<root>")
+    keys = frozenset({
+        "lease_seconds", "renew_seconds", "proof_seconds", "read_seconds", "hook_seconds", "command_seconds", "json_depth",
+    })
+    _check_keys(root, file_path, "", required=keys, allowed=keys)
+    for name in keys:
+        _require_int(root[name], file_path, name, min_val=1)
+    if root["read_seconds"] * 2 >= root["proof_seconds"]:
+        _fail(file_path, "read_seconds", "both T3 reads must fit in the proof window")
+    if root["renew_seconds"] + root["proof_seconds"] >= root["lease_seconds"]:
+        _fail(file_path, "renew_seconds", "renewal and proof must fit within the lease")
+    if root["hook_seconds"] >= root["proof_seconds"]:
+        _fail(file_path, "hook_seconds", "hook must time out within the proof window")
+
+
 def _validate_task_log_retention(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     keys = frozenset({"schema_version", "compression", "task_storage"})
@@ -2315,6 +2331,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "routing_defaults.yaml": _validate_routing_defaults,
     "signals.yaml": _validate_signals,
     "stack_pins.yaml": _validate_stack_pins,
+    "t3_seats.yaml": _validate_t3_seats,
     "task_log_retention.yaml": _validate_task_log_retention,
     "terminal_abandon_succession.yaml": _validate_terminal_abandon_succession,
     "tool_readiness.yaml": _validate_tool_readiness,
