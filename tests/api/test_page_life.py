@@ -3943,7 +3943,7 @@ def test_kubedojo_public_deployed_page_without_review_record_counts_as_live(
     undeployed = docs / "k8s/ckad/part1-design/module-1.2-jobs.md"
     undeployed.write_text("---\ntitle: Module 1.2: Jobs\n---\nNew lesson.\n", encoding="utf-8")
 
-    # Newest deployment SHA is not yet fetched locally; reader must fall back to deployed_sha (ancestor of HEAD).
+    # Newest deployment is still in_progress; reader must skip it and use deployed_sha (ancestor of HEAD).
     unfetched_sha = "f" * 40
 
     def fake_gh(repo_slug: str, endpoint: str) -> Any:
@@ -3951,7 +3951,7 @@ def test_kubedojo_public_deployed_page_without_review_record_counts_as_live(
         if endpoint.startswith("deployments?environment=github-pages"):
             return [{"id": 99, "sha": unfetched_sha}, {"id": 98, "sha": deployed_sha}]
         if endpoint.startswith("deployments/99/statuses"):
-            return [{"state": "success"}]
+            return [{"state": "in_progress"}]
         if endpoint.startswith("deployments/98/statuses"):
             return [{"state": "success"}]
         if endpoint.startswith("actions/workflows/lab-pilot.yml/runs"):
@@ -4110,6 +4110,104 @@ def test_kubedojo_sweep_state_reports_dangerous_findings_and_distinguishes_not_c
     assert dash["kubedojo"]["totals"]["dangerous_open"] == 1
     cka_row = next(p for p in dash["pages"] if p["title"] == "CKA 5.4")
     assert cka_row["sweep"]["dangerous_open"] == 1
+    # F2: not_judged P2+P3 findings also appear in missing_words (in both snapshot and compact state table).
+    cka_full = snap_ok["pages"][f"kubedojo-en/{cka_row['slug']}"]
+    assert "1 other finding not judged yet" in cka_full["missing_words"]
+    assert "1 other finding not judged yet" in dash["row_states"][cka_row["row_state"]]["missing_words"]
+
+
+def test_kubedojo_unknown_lab_ci_fallback_deploy_and_sidebar_comments_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: unavailable lab CI reports 0 instead of None, older fallback deploy claims not_public, inline JS comments break sidebar parsing, or seed JSON without lab_runs gets parsed."""
+    from lu_machinery.api import lesson_acceptance
+
+    root = tmp_path / "content"
+    _populate_sample_repo(root)
+    ctx = fixture_context(tmp_path)
+    repo_spec = telemetry_emit.load_fleet_repos()[lesson_acceptance.PROJECT_KEY]
+    kd = tmp_path / repo_spec.local_name
+    _init_git_repo(kd)
+    docs = kd / "src/content/docs"
+
+    # Inline // comment containing an apostrophe + non-list items edge shape in astro.config.mjs (F3).
+    (kd / "astro.config.mjs").write_text(
+        """export default defineConfig({
+  integrations: [starlight({
+    sidebar: [
+      { label: 'Linux', autogenerate: { directory: 'linux' } }, // shouldn't break tokenization
+      { label: 'Broken', items: 'not-a-list' },
+    ],
+  })],
+});
+""",
+        encoding="utf-8",
+    )
+    old_lesson = docs / "linux/module-0.1-shell.md"
+    old_lesson.parent.mkdir(parents=True, exist_ok=True)
+    old_lesson.write_text("---\ntitle: Shell\n---\nBody.\n", encoding="utf-8")
+    old_sha = _git_commit_all(kd, "deploy older lesson")
+
+    new_lesson = docs / "linux/module-0.2-pipes.md"
+    new_lesson.write_text("---\ntitle: Pipes\n---\nBody.\n", encoding="utf-8")
+    # Lab proof exists for module-0.2, with a large citation seed that has NO "lab_runs" key.
+    new_sha256 = hashlib.sha256(new_lesson.read_bytes()).hexdigest()
+    _write_json(kd / "scripts/labs/proofs/linux-module-0.2.json", {
+        "schema": "kubedojo-lab-proof/1",
+        "page": "src/content/docs/linux/module-0.2-pipes.md",
+        "page_sha256": new_sha256,
+        "blocks": [{"run": "required"}],
+    })
+    _write_json(kd / "docs/citation-seeds/linux-module-0.2-pipes.json", {"citations": ["a", "b"]})
+    _git_commit_all(kd, "add second lesson after older deploy")
+
+    # Simulate GitHub returning a newer deployment SHA absent locally (triggers fallback to old_sha)
+    # and raising OSError on actions/workflows/lab-pilot.yml/runs (triggers lab_pilot_known=False).
+    def fake_gh(_repo_slug: str, endpoint: str) -> Any:
+        if endpoint.startswith("deployments?"):
+            return [{"id": 200, "sha": "f" * 40}, {"id": 100, "sha": old_sha}]
+        if endpoint.startswith("deployments/200/statuses"):
+            return [{"state": "success"}]
+        if endpoint.startswith("deployments/100/statuses"):
+            return [{"state": "success"}]
+        if "lab-pilot.yml" in endpoint:
+            raise OSError("actions unavailable")
+        return []
+
+    monkeypatch.setattr(lesson_acceptance, "_fetch", lambda: None)
+    monkeypatch.setattr(page_life, "_kube_github_reader", lambda _ctx: fake_gh)
+
+    # Confirm _decode_json is NOT called for citation seeds lacking b'"lab_runs"'.
+    decoded_seed_calls = 0
+    real_decode = page_life._decode_json
+
+    def spy_decode(raw: bytes) -> Any:
+        nonlocal decoded_seed_calls
+        if b'"citations"' in raw:
+            decoded_seed_calls += 1
+        return real_decode(raw)
+
+    monkeypatch.setattr(page_life, "_decode_json", spy_decode)
+    snap = page_life.collect_page_life_snapshot(ctx, repo_root=root)
+    assert decoded_seed_calls == 0
+
+    kd_summary = snap["kubedojo"]
+    assert kd_summary["sources"]["navigation"] == "ok"
+    assert kd_summary["sources"]["deployment"] == "partial"
+    assert kd_summary["sources"]["lab"] == "unknown"
+    assert kd_summary["totals"]["public"] is None
+    assert kd_summary["totals"]["lab_proven"] is None
+    [linux_track] = kd_summary["tracks"]
+    assert linux_track["id"] == "linux"
+    assert linux_track["public"] is None
+    assert linux_track["lab_proven"] is None
+
+    # Older deployed page is still live ("deployed"); newer page absent from fallback deploy is "not_confirmed", NOT "not_public" (F4).
+    by_title = {p["title"]: p for p in snap["pages"].values() if p["kind"] == "kubedojo-en"}
+    assert by_title["Shell"]["published"] is True
+    assert by_title["Shell"]["places"]["public_site"]["state"] == "deployed"
+    assert by_title["Pipes"]["published"] is False
+    assert by_title["Pipes"]["places"]["public_site"]["state"] == "not_confirmed"
 
 
 @pytest.mark.parametrize("listed", [True, False])

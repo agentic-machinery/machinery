@@ -851,3 +851,52 @@ activity = {...live, running: []};
 await poll();
 assert.doesNotMatch(element('pages-content').innerHTML, /The fifth lesson/);
 """)
+
+
+def test_kubedojo_unknown_coverage_and_idle_live_wake_do_not_show_false_zero_or_stall(tmp_path: Path) -> None:
+    """Defect class: unavailable coverage renders 0/None is good instead of not known, or idle wake waits 5 s before re-checking late GitHub."""
+    _run(tmp_path, r"""
+const kd = {
+  sources: {navigation: 'ok', deployment: 'ok', reviews: 'ok', coverage: 'unavailable', lab: 'unknown', sweep: 'missing'},
+  totals: {lessons: 10, public: 10, checked: 2, lab_proven: null, accepted: null, sweep_checked: null,
+    dangerous_open: null, dangerous_not_judged: null, dangerous_repaired: null,
+    segments: {ready: 0, needs_work: 2, dangerous_open: 0, not_checked: 8}},
+  tracks: [{id: 'linux', title: 'Linux', lessons: 10, public: 10, checked: 2, lab_proven: null,
+    segments: {ready: 0, needs_work: 2, dangerous_open: 0, not_checked: 8}, lesson_slugs: []}],
+  excluded: {index: 0, error: 0, other: 0, parked_uk: 0, parked_uk_public: 0},
+};
+const html = renderKubeDojoBar(kd, {stale: false});
+assert.match(visible(html), /10 lessons are live\. Good count is not known\./);
+assert.match(html, /Good <b>—<\/b>/);
+assert.match(visible(html), /Not known:.*acceptance coverage.*lab CI runs.*dangerous findings/);
+assert.doesNotMatch(visible(html), /None is good/);
+
+// Idle wake schedules one fast follow-up (LIVE_WAKE_MS) when GitHub is late/reading, then returns to steady state.
+const elements = new Map(), scheduled = [];
+const element = id => {
+  if (!elements.has(id)) elements.set(id, {id, innerHTML: '', textContent: '', className: '', value: '', dataset: {},
+    hidden: false, addEventListener() {}});
+  return elements.get(id);
+};
+globalThis.document = {getElementById: element, addEventListener() {}, activeElement: null, visibilityState: 'visible'};
+globalThis.location = {search: '', pathname: '/pages'};
+globalThis.setInterval = () => {};
+globalThis.setTimeout = (fn, ms) => { scheduled.push([fn, ms]); return scheduled.length; };
+let liveResp = {head: 'a'.repeat(40), running: [], pulls: {}, deployed: 'a'.repeat(40),
+  activity: {id: 'tasks', state: 'ok', read_at: '2026-12-29T11:17:00Z'},
+  github: {id: 'github', state: 'late', read_at: '2026-12-29T08:51:00Z'}};
+Machinery.fetchJson = async url => ({
+  data: url === LIVE_URL ? liveResp : {availability: 'ok', stale: false, pages: []},
+  ageHeader: '1', boundHeader: '420', state: 'fresh', receivedAt: Date.now(), url,
+});
+boot();
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(scheduled.length, 1);
+assert.equal(scheduled[0][1], LIVE_WAKE_MS);
+assert.match(element('pages-live').textContent, /GitHub was not read in time/);
+liveResp = {...liveResp, github: {id: 'github', state: 'ok', read_at: '2026-12-29T11:17:02Z'}};
+await scheduled[0][0]();
+assert.equal(scheduled.length, 1); // no further wake retry once healthy
+assert.doesNotMatch(element('pages-live').textContent, /GitHub was not read in time/);
+""")
+

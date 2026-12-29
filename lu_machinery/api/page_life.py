@@ -4248,14 +4248,19 @@ def _kube_git_unchanged(root: Path, commit: str, paths: Sequence[str]) -> frozen
 
 def _kube_deployed_paths(
     root: Path, repo_slug: str, get: Callable[[str, str], Any] | None,
-) -> tuple[frozenset[str], frozenset[str], bool]:
-    """Deployed ``src/content/docs`` paths ``(present, unchanged, known)`` from the newest local-ancestor ``github-pages`` deploy."""
+) -> tuple[frozenset[str], frozenset[str], bool, bool]:
+    """Deployed ``src/content/docs`` paths ``(present, unchanged, known, exact)`` from the newest local-ancestor ``github-pages`` deploy.
+
+    ``exact`` is False when a newer successful deployment could not be resolved in the local checkout,
+    so absence from the older ancestor deployment cannot prove a page is not public.
+    """
     if get is None:
-        return frozenset(), frozenset(), False
+        return frozenset(), frozenset(), False, False
     try:
         deployments = get(repo_slug, "deployments?environment=github-pages&per_page=10")
         if not isinstance(deployments, list):
-            return frozenset(), frozenset(), False
+            return frozenset(), frozenset(), False, False
+        skipped_newer = False
         for dep in deployments:
             if not isinstance(dep, dict):
                 continue
@@ -4267,21 +4272,24 @@ def _kube_deployed_paths(
             if isinstance(statuses, list) and any(isinstance(s, dict) and s.get("state") == "success" for s in statuses):
                 found = _kube_git_tree_and_unchanged(root, sha, ("src/content/docs",))
                 if found is not None:
-                    return found[0], found[1], True
+                    return found[0], found[1], True, not skipped_newer
+                skipped_newer = True
     except _KUBE_REMOTE_ERRORS:
         logging.getLogger(__name__).warning("page history: KubeDojo deployment read unavailable")
-    return frozenset(), frozenset(), False
+    return frozenset(), frozenset(), False, False
 
 
-def _kube_lab_pilot_paths(root: Path, repo_slug: str, get: Callable[[str, str], Any] | None) -> frozenset[str]:
-    """Unchanged doc and proof paths from the newest passing ``push`` run of ``lab-pilot.yml`` on ``main`` where every shard succeeded."""
+def _kube_lab_pilot_paths(
+    root: Path, repo_slug: str, get: Callable[[str, str], Any] | None,
+) -> tuple[frozenset[str], bool]:
+    """Unchanged doc and proof paths ``(paths, known)`` from the newest passing ``push`` run of ``lab-pilot.yml`` on ``main``."""
     if get is None:
-        return frozenset()
+        return frozenset(), False
     try:
         payload = get(repo_slug, "actions/workflows/lab-pilot.yml/runs?branch=main&event=push&status=completed&per_page=10")
         runs = payload.get("workflow_runs") if isinstance(payload, dict) else None
         if not isinstance(runs, list):
-            return frozenset()
+            return frozenset(), False
         for run in runs:
             if not isinstance(run, dict):
                 continue
@@ -4323,10 +4331,11 @@ def _kube_lab_pilot_paths(root: Path, repo_slug: str, get: Callable[[str, str], 
                 expected_total = shard_total
                 seen_shards.add(shard_idx)
             if shards_ok and expected_total is not None and seen_shards == set(range(1, expected_total + 1)):
-                return _kube_git_unchanged(root, sha, ("src/content/docs", "scripts/labs/proofs"))
+                return _kube_git_unchanged(root, sha, ("src/content/docs", "scripts/labs/proofs")), True
+        return frozenset(), True
     except _KUBE_REMOTE_ERRORS:
         logging.getLogger(__name__).warning("page history: KubeDojo lab-pilot read unavailable")
-    return frozenset()
+    return frozenset(), False
 
 
 def _kube_lab_proofs(root: Path) -> dict[str, tuple[str, bytes, dict[str, Any], set[str]] | None]:
@@ -4447,13 +4456,15 @@ def _kube_checks(
     deployed_paths: frozenset[str] = frozenset(),
     lab_pilot_paths: frozenset[str] = frozenset(),
     lab_proof: tuple[str, bytes, dict[str, Any], set[str]] | None = None,
+    page_sha: str | None = None,
 ) -> dict[str, str]:
     """Judge each KubeDojo step by its own revision-bound proof; a missing final acceptance hides no earlier step."""
     checks = {k: "unknown" for k in _KUBE_CHECKS if k != "translation_fidelity" or locale == "uk"}
     if not raw or (row and row.get("locale") != locale):
         return checks
     checks["page_presence"] = "done"
-    page_sha = _sha256_bytes(raw)
+    if page_sha is None:
+        page_sha = _sha256_bytes(raw)
     digest = "sha256:" + page_sha
     doc_path = f"src/content/docs/{rel}"
     seed_bytes: bytes | None = None
@@ -4511,7 +4522,7 @@ def _kube_checks(
         proof_rel, proof_bytes, spec, required_blocks = lab_proof
         if spec.get("page_sha256") == page_sha and (
             (doc_path in lab_pilot_paths and proof_rel in lab_pilot_paths)
-            or ((content := _read_seed()) is not None and _kube_seed_lab_passed(
+            or ((content := _read_seed()) is not None and b'"lab_runs"' in content and _kube_seed_lab_passed(
                 _decode_json(content),
                 repo_slug=repo_slug,
                 page_path=doc_path,
@@ -4539,12 +4550,38 @@ def _kube_natural_key(value: str) -> tuple[tuple[int, int | str], ...]:
     )
 
 
+def _kube_strip_js_line_comments(text: str) -> str:
+    """Strip ``//`` comments outside quoted JS strings in linear time."""
+    out: list[str] = []
+    for line in text.splitlines():
+        quote_ch: str | None = None
+        escaped = False
+        cut = len(line)
+        for idx, ch in enumerate(line):
+            if quote_ch is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote_ch:
+                    quote_ch = None
+            elif ch in {"'", '"'}:
+                quote_ch = ch
+            elif ch == "/" and idx + 1 < len(line) and line[idx + 1] == "/":
+                cut = idx
+                break
+        part = line[:cut]
+        if part.strip():
+            out.append(part)
+    return "\n".join(out)
+
+
 def _kube_parse_sidebar(text: str) -> list[Any] | None:
     """Parse the Starlight ``sidebar: [...]`` literal from ``astro.config.mjs`` with bounded depth."""
     match = _KUBE_SIDEBAR_RE.search(text)
     if match is None:
         return None
-    body = "[" + "\n".join(line for line in match["body"].splitlines() if not line.lstrip().startswith("//")) + "]"
+    body = "[" + _kube_strip_js_line_comments(match["body"]) + "]"
     tokens = _KUBE_SIDEBAR_TOKEN_RE.findall(body)
     if not tokens:
         return None
@@ -4625,8 +4662,10 @@ def _kube_sidebar_dirs_and_links(node: Any) -> tuple[list[str], list[str]]:
             clean_link = _safe_rel_path(link.strip("/"))
             if clean_link is not None:
                 links.append(clean_link)
-        for child in item.get("items") or ():
-            _walk(child)
+        items = item.get("items")
+        if isinstance(items, list):
+            for child in items:
+                _walk(child)
 
     _walk(node)
     return dirs, links
@@ -4923,11 +4962,13 @@ def _kube_local_review_status(
     raw: bytes | None,
     receipt: Mapping[str, Any],
     row: Mapping[str, Any],
+    *,
+    page_sha: str | None = None,
 ) -> tuple[bool, bool]:
     """Return ``(is_current_review, is_stale_review)`` from ``page-reviews.json`` (and coverage row if present)."""
     if not raw or not receipt:
         return False, bool(row.get("stale") is True)
-    digest = "sha256:" + _sha256_bytes(raw)
+    digest = "sha256:" + (page_sha if page_sha is not None else _sha256_bytes(raw))
     if receipt.get("page_digest") != digest:
         return False, True
     disposition = receipt.get("disposition")
@@ -4965,12 +5006,15 @@ def _kube_missing_words(
         d_open = findings["open"]["P1"]
         d_unjudged = findings["not_judged"]["P1"]
         other_open = findings["open"]["P2"] + findings["open"]["P3"]
+        other_unjudged = findings["not_judged"]["P2"] + findings["not_judged"]["P3"]
         if d_open:
             needs.append(f"{d_open} dangerous {'finding' if d_open == 1 else 'findings'} open")
         if d_unjudged:
             needs.append(f"{d_unjudged} dangerous {'finding' if d_unjudged == 1 else 'findings'} not judged yet")
         if other_open:
             needs.append(f"{other_open} other {'finding' if other_open == 1 else 'findings'} open")
+        if other_unjudged:
+            needs.append(f"{other_unjudged} other {'finding' if other_unjudged == 1 else 'findings'} not judged yet")
     if not checked:
         needs.append("Check the updated lesson" if stale_review else "Not checked yet")
     else:
@@ -5027,8 +5071,8 @@ def _add_kubedojo(
         errors.append({"file": "KubeDojo", "error": "coverage or review records incomplete"})
         rows = {}
     gh_get = _kube_github_reader(ctx)
-    deployed_present, deployed_unchanged, deployed_known = _kube_deployed_paths(root, repo.github, gh_get)
-    lab_pilot_paths = _kube_lab_pilot_paths(root, repo.github, gh_get)
+    deployed_present, deployed_unchanged, deployed_known, deployed_exact = _kube_deployed_paths(root, repo.github, gh_get)
+    lab_pilot_paths, lab_pilot_known = _kube_lab_pilot_paths(root, repo.github, gh_get)
     lab_proofs = _kube_lab_proofs(root)
     sweep_by_path, sweep_status, sweep_updated_at = _kube_sweep_state(root)
 
@@ -5083,10 +5127,11 @@ def _add_kubedojo(
             doc_path = f"src/content/docs/{rel}"
             receipt = records.get(rel, {})
             cov_row = rows.get(rel, {})
+            page_sha = _sha256_bytes(raw) if raw and valid else None
             checks = _kube_checks(
                 root, rel, raw if valid else None, locale, cov_row, receipt,
                 repo_slug=repo.github, deployed_paths=deployed_unchanged, lab_pilot_paths=lab_pilot_paths,
-                lab_proof=lab_proofs.get(rel),
+                lab_proof=lab_proofs.get(rel), page_sha=page_sha,
             )
             smoke_done = checks["deployed_smoke"] == "done"
             in_deploy_unchanged = valid and doc_path in deployed_unchanged
@@ -5096,11 +5141,13 @@ def _add_kubedojo(
                 "public" if smoke_done
                 else "deployed" if in_deploy_unchanged
                 else "stale" if in_deploy_present
-                else "not_public" if deployed_known
+                else "not_public" if deployed_exact
                 else "not_confirmed"
             )
             ready = checks["acceptance"] == "done"
-            local_review_ok, stale_review = _kube_local_review_status(raw if valid else None, receipt, cov_row)
+            local_review_ok, stale_review = _kube_local_review_status(
+                raw if valid else None, receipt, cov_row, page_sha=page_sha,
+            )
             sweep_entry = sweep_by_path.get(rel) if sweep_status == "ok" else None
             checked = local_review_ok or (sweep_entry is not None)
             lab_proven = (
@@ -5165,6 +5212,7 @@ def _add_kubedojo(
                 "track": track_id,
                 "checked": checked,
                 "lab_proven": lab_proven,
+                "_has_unproven_lab_proof": bool(rel in lab_proofs and not lab_proven),
                 "segment": segment,
                 "missing_words": missing_words,
                 "sweep": sweep_compact,
@@ -5188,6 +5236,7 @@ def _add_kubedojo(
     track_summaries: list[dict[str, Any]] = []
     tot_lessons = tot_public = tot_checked = tot_lab = tot_accepted = 0
     tot_sweep_checked = tot_d_open = tot_d_not_judged = tot_d_repaired = 0
+    tot_lab_unproven = False
     tot_segments = {"ready": 0, "needs_work": 0, "dangerous_open": 0, "not_checked": 0}
     for tr in track_defs:
         items = [obs for _, obs in sorted(track_lessons.get(tr["id"], ()), key=lambda pair: pair[0])]
@@ -5196,6 +5245,7 @@ def _add_kubedojo(
         segs = {"ready": 0, "needs_work": 0, "dangerous_open": 0, "not_checked": 0}
         t_pub = t_chk = t_lab = t_acc = 0
         t_sw = t_do = t_dnj = t_dr = 0
+        t_lab_unproven = False
         for obs in items:
             segs[obs["segment"]] += 1
             if obs["published"]:
@@ -5204,6 +5254,8 @@ def _add_kubedojo(
                 t_chk += 1
             if obs["lab_proven"]:
                 t_lab += 1
+            if obs.pop("_has_unproven_lab_proof", False):
+                t_lab_unproven = True
             if obs["release"]["ready"]:
                 t_acc += 1
             sw = obs["sweep"]
@@ -5222,15 +5274,17 @@ def _add_kubedojo(
         tot_d_open += t_do
         tot_d_not_judged += t_dnj
         tot_d_repaired += t_dr
+        tot_lab_unproven = tot_lab_unproven or t_lab_unproven
         for seg_key, seg_val in segs.items():
             tot_segments[seg_key] += seg_val
+        track_lab_known = lab_pilot_known or not t_lab_unproven
         track_summaries.append({
             "id": tr["id"],
             "title": tr["title"],
             "lessons": n_lessons,
-            "public": t_pub if deployed_known else None,
+            "public": t_pub if deployed_exact else None,
             "checked": t_chk if checked_known else None,
-            "lab_proven": t_lab,
+            "lab_proven": t_lab if track_lab_known else None,
             "accepted": t_acc if coverage_ok else None,
             "sweep_checked": t_sw if sweep_status == "ok" else None,
             "dangerous_open": t_do if (sweep_status == "ok" and t_sw > 0) else None,
@@ -5239,21 +5293,25 @@ def _add_kubedojo(
             "segments": segs,
             "lesson_slugs": [obs["slug"] for obs in items],
         })
+    for page_obj in pages.values():
+        page_obj.pop("_has_unproven_lab_proof", None)
 
+    totals_lab_known = lab_pilot_known or not tot_lab_unproven
     return {
         "sources": {
             "navigation": nav_status,
-            "deployment": "ok" if deployed_known else "unknown",
+            "deployment": "ok" if deployed_exact else "partial" if deployed_known else "unknown",
             "reviews": reviews_status,
             "coverage": "ok" if coverage_ok else "unavailable",
+            "lab": "ok" if lab_pilot_known else "unknown",
             "sweep": sweep_status,
             "sweep_updated_at": sweep_updated_at,
         },
         "totals": {
             "lessons": tot_lessons,
-            "public": tot_public if deployed_known else None,
+            "public": tot_public if deployed_exact else None,
             "checked": tot_checked if checked_known else None,
-            "lab_proven": tot_lab,
+            "lab_proven": tot_lab if totals_lab_known else None,
             "accepted": tot_accepted if coverage_ok else None,
             "sweep_checked": tot_sweep_checked if sweep_status == "ok" else None,
             "dangerous_open": tot_d_open if (sweep_status == "ok" and tot_sweep_checked > 0) else None,
@@ -5264,7 +5322,7 @@ def _add_kubedojo(
         "tracks": track_summaries,
         "excluded": {
             **excluded_counts,
-            "parked_uk_public": parked_uk_public if deployed_known else None,
+            "parked_uk_public": parked_uk_public if deployed_exact else None,
         },
     }
 
