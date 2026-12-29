@@ -2414,3 +2414,78 @@ def test_gist_and_ordinary_text_release_assets_keep_existing_behavior(tmp_path, 
             runner=send,
         )
 
+@pytest.mark.usefixtures("catalog", "synthetic_opsec")
+@pytest.mark.parametrize("kind", ["zip-prefix", "zip-suffix", "zip-gap", "zip-dir", "zip-extra", "gzip-extra"])
+def test_release_refuses_unaccounted_container_data(kind, tmp_path):
+    """Bytes outside inspected members must never leave in an upload."""
+    import struct
+
+    metadata = b"fixture metadata"
+    path = tmp_path / "bundle.zip"
+    data = _make_zip_bytes([("note.txt", b"clean")])
+    if kind == "zip-prefix":
+        data = _make_zip_bytes([], comment=metadata) + data
+    elif kind == "zip-suffix":
+        data += metadata
+    elif kind == "zip-gap":
+        # Write an otherwise ordinary archive with padding before its directory.
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr("note.txt", b"clean")
+            buf.write(metadata)
+            archive.start_dir = buf.tell()
+        data = buf.getvalue()
+    elif kind == "zip-dir":
+        data = _make_zip_bytes([("folder/", metadata)])
+    elif kind == "zip-extra":
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            info = zipfile.ZipInfo("note.txt")
+            info.extra = struct.pack("<HH", 100, len(metadata)) + metadata
+            archive.writestr(info, b"clean")
+        data = buf.getvalue()
+    else:
+        path = tmp_path / "note.txt.gz"
+        gz = _make_gzip_bytes(b"clean")
+        data = gz[:3] + b"\x04" + gz[4:10] + struct.pack("<H", len(metadata)) + metadata + gz[10:]
+    path.write_bytes(data)
+    with pytest.raises(gate.PublishBlocked):
+        gate.check_release_publish("unit/public", [], [(0, path.name, path)], stage_dir=tmp_path, environment={})
+
+
+@pytest.mark.usefixtures("catalog", "synthetic_opsec")
+@pytest.mark.parametrize("scope", ["global", "member"])
+def test_release_scans_pax_metadata_before_upload(scope, tmp_path):
+    """PAX attributes are part of the published text even if file contents are clean."""
+    import tarfile
+
+    from tests.opsec_fixtures import TOKEN
+
+    path = tmp_path / "notes.tar"
+    metadata = {"comment": TOKEN}
+    with tarfile.open(path, "w", pax_headers=metadata if scope == "global" else None) as archive:
+        info = tarfile.TarInfo("note.txt")
+        if scope == "member":
+            info.pax_headers = metadata
+        archive.addfile(info)
+    with pytest.raises(gate.PublishBlocked, match="OPSEC blocked"):
+        gate.check_release_publish("unit/public", [], [(0, path.name, path)], stage_dir=tmp_path, environment={})
+
+
+@pytest.mark.usefixtures("catalog", "synthetic_opsec")
+def test_release_accepts_utf8_gzip_filename_without_spurious_path_error(tmp_path):
+    """A multibyte name must not turn into Latin-1 control characters."""
+    path = tmp_path / "note.txt.gz"
+    gz = _make_gzip_bytes(b"clean")
+    path.write_bytes(gz[:3] + b"\x08" + gz[4:10] + "текст.txt\0".encode() + gz[10:])
+    gate.check_release_publish("unit/public", [], [(0, path.name, path)], stage_dir=tmp_path, environment={})
+
+
+@pytest.mark.usefixtures("catalog", "synthetic_opsec")
+def test_release_nested_tar_reports_exceeded_byte_limit_instead_of_damage(tmp_path):
+    """Nested readers must preserve the budget refusal from the gzip layer."""
+    path = tmp_path / "notes.tar.gz"
+    path.write_bytes(_make_tar_gz_bytes([("note.txt", b"a" * 3145728)]))
+    limits = gate.ArchiveLimits(max_unpacked_bytes=500000, max_members=20, max_depth=4)
+    with pytest.raises(gate.PublishBlocked, match="500000"):
+        gate.check_release_publish("unit/public", [], [(0, path.name, path)], stage_dir=tmp_path, environment={}, limits=limits)

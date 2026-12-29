@@ -15,6 +15,7 @@ import io
 import os
 import re
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -714,7 +715,7 @@ def check_texts(
     session.finish()
 
 
-# Fixed release archive scan bounds (S3-B-01).
+# Count bytes at every unpacking layer, including the tar stream inside gzip and its members.
 # Sized to comfortably pass the largest public release assets (e.g. atlas-tree-runtime.zip:
 # ~82 MB compressed, ~438 MB cumulative unpacked across 1,932 members at depth 2) while
 # refusing decompression bombs and deep recursion before memory or disk is exhausted.
@@ -950,6 +951,8 @@ class _BoundedMemberReader(io.RawIOBase):
             return 0
         try:
             data = self._source.read(len(buffer))
+        except PublishBlocked:
+            raise
         except (OSError, EOFError, ValueError, RuntimeError, zlib.error, zipfile.BadZipFile, tarfile.TarError):
             raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.") from None
         if not data:
@@ -966,6 +969,59 @@ class _BoundedMemberReader(io.RawIOBase):
         return len(data)
 
 
+def _gzip_text(value: bytes) -> str:
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        return value.decode("latin-1")
+
+
+def _check_zip_layout(path: Path, archive: zipfile.ZipFile) -> None:
+    """Require contiguous local records, central records and a single end record.
+
+    zipfile reads by offset and accepts padding. Admit only fields we inspect or
+    can reconstruct from the directory, including a writer's local ZIP64 sizes.
+    """
+    refusal = "OPSEC: unsupported zip layout or extra data; write refused."
+    offset = central_size = 0
+    entries = archive.infolist()
+    with path.open("rb") as source:
+        for info in sorted(entries, key=lambda item: item.header_offset):
+            if info.header_offset != offset or info.extra or info.filename != info.orig_filename:
+                raise PublishBlocked(refusal)
+            if info.is_dir() and (info.file_size or info.compress_size):
+                raise PublishBlocked(refusal)
+            source.seek(offset)
+            header = source.read(30)
+            if len(header) != 30 or header[:4] != b"PK\x03\x04":
+                raise PublishBlocked(refusal)
+            name_len, extra_len = struct.unpack_from("<HH", header, 26)
+            name = info.filename.encode("utf-8" if info.flag_bits & 0x800 else "cp437")
+            if name_len != len(name) or source.read(name_len) != name:
+                raise PublishBlocked(refusal)
+            if extra_len and (
+                extra_len != 20
+                or source.read(extra_len) != struct.pack("<HHQQ", 1, 16, info.file_size, info.compress_size)
+            ):
+                raise PublishBlocked(refusal)
+            offset = source.tell() + info.compress_size
+            if info.flag_bits & 8:  # Size and CRC follow streamed member data.
+                source.seek(offset)
+                descriptor = struct.pack("<III", info.CRC, info.compress_size, info.file_size)
+                first = source.read(4)
+                if first == b"PK\x07\x08":
+                    first = b""
+                if first + source.read(len(descriptor) - len(first)) != descriptor:
+                    raise PublishBlocked(refusal)
+                offset = source.tell()
+            central_size += 46 + name_len + len(info.comment)
+        source.seek(offset + central_size)
+        end = struct.pack("<4s4H2IH", b"PK\x05\x06", 0, 0, len(entries), len(entries), central_size, offset,
+                          len(archive.comment))
+        if source.read(len(end)) != end or source.read(len(archive.comment) + 1) != archive.comment:
+            raise PublishBlocked(refusal)
+
+
 def _parse_gzip_header_metadata(buf: bytes) -> tuple[bool, str | None, str | None]:
     """Parse RFC 1952 gzip header to extract FNAME and FCOMMENT without consuming bytes.
 
@@ -979,26 +1035,21 @@ def _parse_gzip_header_metadata(buf: bytes) -> tuple[bool, str | None, str | Non
     if flg & 0xE0:
         raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.")
     pos = 10
-    if flg & 0x04:  # FEXTRA
-        if len(buf) < pos + 2:
-            return False, None, None
-        xlen = int.from_bytes(buf[pos : pos + 2], "little")
-        pos += 2 + xlen
-        if len(buf) < pos:
-            return False, None, None
+    if flg & 0x04:  # Opaque FEXTRA subfields have no common text encoding.
+        raise PublishBlocked("OPSEC: unsupported gzip extra field; write refused.")
     fname: str | None = None
     if flg & 0x08:  # FNAME
         end = buf.find(b"\x00", pos)
         if end < 0:
             return False, None, None
-        fname = buf[pos:end].decode("latin-1")
+        fname = _gzip_text(buf[pos:end])
         pos = end + 1
     fcomment: str | None = None
     if flg & 0x10:  # FCOMMENT
         end = buf.find(b"\x00", pos)
         if end < 0:
             return False, None, None
-        fcomment = buf[pos:end].decode("latin-1")
+        fcomment = _gzip_text(buf[pos:end])
         pos = end + 1
     if flg & 0x02 and len(buf) < pos + 2:  # FHCRC
         return False, None, None
@@ -1250,6 +1301,7 @@ class _ReleaseAssetInspector:
                     while chunk := rest.read(_ARCHIVE_READ_CHUNK):
                         staged.write(chunk)
             with zipfile.ZipFile(zip_path, "r") as archive:
+                _check_zip_layout(zip_path, archive)
                 if archive.comment:
                     try:
                         comment_text = archive.comment.decode("utf-8")
@@ -1297,7 +1349,7 @@ class _ReleaseAssetInspector:
                         )
         except PublishBlocked:
             raise
-        except (OSError, EOFError, ValueError, RuntimeError, NotImplementedError, zlib.error, zipfile.BadZipFile):
+        except (OSError, EOFError, ValueError, RuntimeError, NotImplementedError, struct.error, zlib.error, zipfile.BadZipFile):
             raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.") from None
         finally:
             if seekable_path is None:
@@ -1324,6 +1376,10 @@ class _ReleaseAssetInspector:
                     self.session.scan_text(
                         member.name, field_name=f"asset[{asset_index}].member[{member_num}].name"
                     )
+                    for key, value in member.pax_headers.items():
+                        field = f"asset[{asset_index}].member[{member_num}].meta"
+                        self.session.scan_text(key, field_name=field)
+                        self.session.scan_text(value, field_name=field)
                     for meta_value in (member.uname, member.gname):
                         if meta_value:
                             self.session.scan_text(
@@ -1350,6 +1406,9 @@ class _ReleaseAssetInspector:
                             field_base=f"asset[{asset_index}].member[{member_num}].content",
                             depth=depth + 1,
                         )
+                for key, value in archive.pax_headers.items():
+                    self.session.scan_text(key, field_name=f"asset[{asset_index}].meta")
+                    self.session.scan_text(value, field_name=f"asset[{asset_index}].meta")
         except PublishBlocked:
             raise
         except (OSError, EOFError, ValueError, tarfile.TarError):
@@ -1435,6 +1494,8 @@ def check_release_publish(
     Unpacks gzip, zip, wheel and tar archives (including nested archives) within fixed
     limits, refuses damaged archives, path traversal, unsafe member types and disallowed
     binaries, and returns every non-text member allowed by magic bytes.
+    Archive structure, size and binary restrictions apply to private destinations
+    too. Only the text matching policy depends on destination visibility.
     """
     session = _ScanSession(destination, environment=environment, tooling=tooling, log_path=log_path)
     effective_limits = limits or ArchiveLimits(
