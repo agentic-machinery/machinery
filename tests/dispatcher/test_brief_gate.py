@@ -853,6 +853,7 @@ def test_bounded_driver_write_admits_post_gate_rewritten_brief_for_sonnet_5_6(
         ("```text\nDelivery: report\n```\n", False),
         ("Delivery: report or PR\n", False),
         ("No delivery header at all.\n", False),
+        ("> " * 30 + "Delivery: report\n", False),
     ],
 )
 def test_report_delivery_reader_matches_only_unambiguous_report_headers(tmp_path, text, expected):

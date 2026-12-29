@@ -488,3 +488,100 @@ def test_excludes_deferred_starts_while_still_counting_real_capacity_refusals(tm
         "never_started_reason": "admission_capacity",
         "admission_class": "deferred",
     }) == (None, None)
+
+
+def test_delivered_old_reports_hot_placed_and_archived_local_do_not_count_as_failures(tmp_path: Path) -> None:
+    """Defect class (#3494 AC-03, AC-05): failure_causes classifies old clean placed or archived delivered reports as failures."""
+    import hashlib
+
+    from lu_machinery.orchestration import stale_task_records
+
+    def _digest(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    report_prompt = "Card: #3494\nDelivery: report\n\nAudit.\n"
+    report_body = "Findings report delivered cleanly.\n"
+
+    # 1. Hot old placed clean delivered report (recorded as placement_commits_missing).
+    placed_prompt = tmp_path / "t-placed-report.prompt"
+    placed_result = tmp_path / "t-placed-report.result"
+    placed_prompt.write_text(report_prompt, encoding="utf-8")
+    placed_result.write_text(report_body, encoding="utf-8")
+    placed_path = _write_record(
+        tmp_path,
+        "t-placed-report",
+        status="no_deliverable",
+        error="placement_commits_missing",
+        no_deliverable_reason="placement_commits_missing",
+        worktree_dirty_on_exit=False,
+        commits_ahead=0,
+        commit_count_reason=None,
+        placement={"server": "host-peer", "no_changes": True},
+        prompt_file=str(placed_prompt),
+        prompt_sha256=_digest(report_prompt),
+        result_file=str(placed_result),
+        result_sha256=_digest(report_body),
+        finished_at="2026-12-27T11:00:00+00:00",
+    )
+
+    # 2. Archived old local clean delivered report moved through stale_task_records._move_group
+    # so the .result sidecar lives beside the archived record while record["result_file"] keeps the hot path.
+    local_prompt = tmp_path / "t-archived-report.prompt"
+    local_result = tmp_path / "t-archived-report.result"
+    local_prompt.write_text(report_prompt, encoding="utf-8")
+    local_result.write_text(report_body, encoding="utf-8")
+    local_hot = _write_record(
+        tmp_path,
+        "t-archived-report",
+        status="no_deliverable",
+        error="no_commits_no_changes",
+        no_deliverable_reason="no_commits_no_changes",
+        worktree_dirty_on_exit=False,
+        commits_ahead=0,
+        commit_count_reason=None,
+        prompt_file=str(local_prompt),
+        prompt_sha256=_digest(report_prompt),
+        result_file=str(local_result),
+        result_sha256=_digest(report_body),
+        finished_at="2026-12-27T11:05:00+00:00",
+    )
+    archive_dir = tmp_path / "archive"
+    moved, problems = stale_task_records._move_group(
+        local_hot, archive_dir, "20261227T120000Z", checked=os.lstat(local_hot),
+    )
+    assert not problems and moved
+    assert not local_result.exists()
+    archived_path = archive_dir / moved[0]
+
+    # 3. Real lost placed and local runs (change order, no report) must still count as failures.
+    change_prompt = tmp_path / "t-real-loss.prompt"
+    change_prompt.write_text("Card: #3494\nDelivery: full-send\n\nChange.\n", encoding="utf-8")
+    _write_record(
+        tmp_path,
+        "t-real-placed-loss",
+        status="no_deliverable",
+        error="placement_commits_missing",
+        no_deliverable_reason="placement_commits_missing",
+        worktree_dirty_on_exit=False,
+        commits_ahead=0,
+        placement={"server": "host-peer", "no_changes": True},
+        prompt_file=str(change_prompt),
+        result_file=str(placed_result),
+        finished_at="2026-12-27T11:10:00+00:00",
+    )
+
+    placed_rec = json.loads(placed_path.read_text(encoding="utf-8"))
+    archived_rec = json.loads(archived_path.read_text(encoding="utf-8"))
+    assert failure_causes.classify_failure_cause(placed_rec, record_path=placed_path) == (None, None)
+    assert failure_causes.classify_failure_cause(archived_rec, record_path=archived_path) == (None, None)
+
+    report = failure_causes.count_failure_causes(
+        start_date="2026-12-27",
+        end_date="2026-12-27",
+        tasks_root=tmp_path,
+        now=datetime(2026, 12, 28, 1, 0, tzinfo=UTC),
+    )
+    by_key = {row["key"]: row for row in report["rows"]}
+    assert report["all_ended"]["total"] == 3
+    assert by_key["placement_transfer_lost"]["total"] == 1
+    assert by_key["nothing_pushed"]["total"] == 0

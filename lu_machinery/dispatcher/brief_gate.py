@@ -246,7 +246,10 @@ def is_report_delivery(brief: str) -> bool:
     """
     if not isinstance(brief, str) or not brief:
         return False
-    instructions = _without_code_fences(brief, keep_unclosed=False)
+    try:
+        instructions = _without_code_fences(brief, keep_unclosed=False)
+    except ValueError:
+        return False
     values = _header_fields(instructions).get("delivery", [])
     if not values or _FULL.search(instructions):
         return False
