@@ -579,6 +579,7 @@ signals:
       - {kind: alert, ref: RequiredServiceInactive}
       - {kind: alert, ref: ScorecardSourceDown}
       - {kind: alert, ref: ServiceLogErrorBurst}
+      - {kind: alert, ref: StartStandstillProbeFailed}
       - {kind: alert, ref: SystemdUnitCrashLooping}
       - {kind: alert, ref: SystemdUnitFailed}
       - {kind: alert, ref: TeacherApiProbeDown}
@@ -710,6 +711,7 @@ signals:
       - {kind: alert, ref: MergeQueueStalled}
       - {kind: alert, ref: PRBacklogRising3Days}
       - {kind: alert, ref: PRNeedsOwner}
+      - {kind: alert, ref: StartStandstill}
       - {kind: watcher, ref: "lu_machinery.fleet_comms.coordinator_watch:fn:_publish_authority_message"}
       - {kind: watcher, ref: "lu_machinery.fleet_comms.bottleneck_alerts:fn:_scan_finalization_attention"}
       - {kind: watcher, ref: "lu_machinery.fleet_comms.bottleneck_alerts:fn:scan_bottlenecks_at_inbox_checkpoint"}

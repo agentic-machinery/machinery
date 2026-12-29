@@ -142,6 +142,8 @@ owners:
   SourcesSelectionVerificationStale: Servers and security
   SreWatchTimerMissed: Servers and security
   StalePRsIdleOver24h: CTO
+  StartStandstill: Servers and security
+  StartStandstillProbeFailed: Servers and security
   StateRootDiskGrowth: Servers and security
   StateRootUsageCollectionDown: Servers and security
   StateRootUsageTelemetryStale: Servers and security

@@ -542,6 +542,12 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | tuple[str, ...] | None]] = {
     "StalePRsIdleOver24h": (
         "Changes idle for over a day", "Open changes in a repository have seen no activity for over 24 hours.",
         "Their owners continue or close them.", "repo"),
+    "StartStandstill": (
+        "Start lock is held", "One job holds the start lock and others have waited for it for more than five minutes.",
+        "Look at the named task and its program, and end it if it does not move.", None),
+    "StartStandstillProbeFailed": (
+        "Start standstill readings unavailable", "The check for a standstill gives no reading.",
+        "Look at its collector.", None),
     _STATE_ROOT_DISK_GROWTH: (
         "Stored state is growing quickly", "An area used to keep application state is growing faster than expected.",
         "The infrastructure lane checks what is writing the data and whether retention is working.", "host"),
