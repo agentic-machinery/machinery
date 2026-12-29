@@ -153,7 +153,8 @@ def _inputs(monkeypatch, ctx, dirty):
                    "pullRequests": {"totalCount": 1, "nodes": [node]}} for i, key in enumerate(catalog)}})))
     raw_alerts = [
         {"labels": {"alertname": dirty, "severity": dirty, "owner_lane": dirty, "repo": dirty,
-                    "host": dirty, "server": dirty, "source": dirty, "unit": dirty, "category": dirty, "reason": dirty,
+                    "host": dirty, "server": dirty, "source": dirty, "unit": dirty, "category": dirty,
+                    "reason": dirty, "incident": dirty,
                     "instance": dirty, "job": dirty}, "annotations": {"summary": dirty, "action": dirty},
          "startsAt": dirty, "status": {"state": "active"}, "generatorURL": dirty},
         {"labels": {"alertname": "SecurityAlertsOpen", "severity": "warning", "repo": dirty},
@@ -167,6 +168,10 @@ def _inputs(monkeypatch, ctx, dirty):
         {"labels": {"alertname": "DiskCensusCategoryOverLimit", "severity": "warning", "category": dirty, "host": dirty},
          "annotations": {}, "startsAt": STAMP, "status": {"state": "active"}},
         {"labels": {"alertname": "DiskCensusIncomplete", "severity": "warning", "reason": dirty, "host": dirty},
+         "annotations": {}, "startsAt": STAMP, "status": {"state": "active"}},
+        {"labels": {"alertname": "SecretAgeUnknown", "severity": "warning", "reason": dirty},
+         "annotations": {}, "startsAt": STAMP, "status": {"state": "active"}},
+        {"labels": {"alertname": "CtoCriticalIncident", "severity": "critical", "incident": dirty},
          "annotations": {}, "startsAt": STAMP, "status": {"state": "active"}},
     ]
     connection = SimpleNamespace(request=lambda *_args, **_kwargs: None, close=lambda: None,
@@ -254,7 +259,7 @@ def test_panel_response_never_echoes_unvetted_provider_values(panel_client, monk
         assert data["repositories"][0]["pull_requests"][0]["number"] == 7
         assert data["repositories"][0]["pull_requests"][0]["url"] == "https://github.com/example-owner/first/pull/7"
     elif route.endswith("alerts"):
-        assert data["status"] == "ok" and len(data["alerts"]) == 7
+        assert data["status"] == "ok" and len(data["alerts"]) == 9
         assert any(row["alertname"] == "UnrecognizedAlert" for row in data["alerts"])
         assert all(row["subject"] is None for row in data["alerts"])
     else:
