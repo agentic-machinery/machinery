@@ -87,7 +87,7 @@ def test_fresh_orient_timeout_reports_unknown_delegate(monkeypatch, tmp_path):
 
 def test_orient_collectors_outliving_a_request_cannot_take_another_contexts_slots(monkeypatch, tmp_path):
     """Both permits in one context may stay busy after a timeout. A new context still collects."""
-    delegate_entered, rollover_entered, release = (threading.Event() for _ in range(3))
+    delegate_entered, capacity_entered, release = (threading.Event() for _ in range(3))
     ctx = fixture_context(tmp_path)
 
     def collect_delegate(context):
@@ -97,21 +97,21 @@ def test_orient_collectors_outliving_a_request_cannot_take_another_contexts_slot
             raise RuntimeError("delegate scan failed")
         return {"active_count": 2, "recent": []}
 
-    def collect_rollovers(_ctx):
-        rollover_entered.set()
+    def collect_capacity(_ctx):
+        capacity_entered.set()
         assert release.wait(5)
-        return {"counts": {"total": 1}}
+        return {"lanes": {}, "primary_recommendation": None}
 
     monkeypatch.setattr(api_main, "_collect_delegate_orient_data", collect_delegate)
-    monkeypatch.setattr(api_main, "_collect_rollovers_orient_data", collect_rollovers)
+    monkeypatch.setattr(api_main, "_collect_capacity_orient_data", collect_capacity)
     first = _local_client(api_main.create_app(ctx, product=ProductContribution()))
     second_ctx = ctx.with_roots(batch_state_dir=tmp_path / "other-batch-state")
     second = _local_client(api_main.create_app(second_ctx, product=ProductContribution()))
     try:
-        saturated = first.get("/api/orient?sections=delegate,rollovers&fresh=true").json()
+        saturated = first.get("/api/orient?sections=delegate,capacity&fresh=true").json()
         assert delegate_entered.wait(5)
-        assert rollover_entered.wait(5)
-        for key in ("delegate", "rollovers"):
+        assert capacity_entered.wait(5)
+        for key in ("delegate", "capacity"):
             assert saturated["meta"][key]["error"] == "section_timeout_0.4s"
         first.close()
 
@@ -122,14 +122,56 @@ def test_orient_collectors_outliving_a_request_cannot_take_another_contexts_slot
         release.set()
         api_main.reset_detached_orient_state_for_tests(ctx)
         first = _local_client(api_main.create_app(ctx, product=ProductContribution()))
-        recovered = first.get("/api/orient?sections=delegate,rollovers&fresh=true").json()
+        recovered = first.get("/api/orient?sections=delegate,capacity&fresh=true").json()
         assert recovered["delegate"] is None
         assert recovered["meta"]["delegate"]["error"] == "delegate scan failed"
-        assert recovered["rollovers"] == {"counts": {"total": 1}}
+        assert recovered["capacity"] == {"lanes": {}, "primary_recommendation": None}
     finally:
         release.set()
         api_main.reset_detached_orient_state_for_tests(ctx)
         api_main.reset_detached_orient_state_for_tests(second_ctx)
+
+
+def test_orient_omits_retired_rollovers_section_and_rejects_it_as_unknown(tmp_path):
+    """Defect class: /api/orient still serves the retired rollovers section, accepts ?sections=rollovers,
+    or fails to compose a product section anchored after rollovers."""
+    product = ProductContribution(
+        orient_sections=lambda: {
+            "wiki": OrientSection(lambda _ctx: {"by_track": {}}, {"by_track": {}}, False, 60.0, "fs", after="rollovers"),
+            "governance": OrientSection(
+                lambda _ctx: {"decisions_total": 0}, {"decisions_total": 0}, False, 60.0, "fs", after="wiki", lean=True,
+            ),
+        },
+    )
+    ctx = fixture_context(tmp_path)
+    client = _local_client(api_main.create_app(ctx, product=product))
+    try:
+        full = client.get("/api/orient")
+        assert full.status_code == 200
+        full_body = full.json()
+        assert "rollovers" not in full_body
+        assert "rollovers" not in full_body["meta"]
+        assert full_body["wiki"] == {"by_track": {}}
+        assert full_body["governance"] == {"decisions_total": 0}
+        keys = list(full_body)
+        assert keys.index("capacity") < keys.index("wiki") < keys.index("governance") < keys.index("health")
+
+        lean = client.get("/api/orient?lean=true")
+        assert lean.status_code == 200
+        lean_body = lean.json()
+        assert "rollovers" not in lean_body
+        assert "rollovers" not in lean_body["meta"]
+        assert lean_body["governance"] == {"decisions_total": 0}
+
+        unknown_rollovers = client.get("/api/orient?sections=rollovers")
+        unknown_other = client.get("/api/orient?sections=no_such_section")
+        assert unknown_rollovers.status_code == unknown_other.status_code == 400
+        assert unknown_rollovers.json()["error"] == unknown_other.json()["error"]
+        assert unknown_rollovers.json()["detail"].replace("rollovers", "no_such_section") == (
+            unknown_other.json()["detail"]
+        )
+    finally:
+        api_main.reset_detached_orient_state_for_tests(ctx)
 
 
 def test_no_router_owns_a_private_resolve_context_copy() -> None:
