@@ -255,8 +255,9 @@ The alert names the rules. In the record, `omitted` groups SHA-256 digests of th
 path bytes by rule. A skipped directory stands for its entire subtree. More than 3,072 omissions
 stops the export with `omission_count`. No skipped name or link target enters the alert.
 
-A peer that does not answer keeps the run and its charge, and the next dispatch or
-settlement that reaches the peer copies the files. The task record was then written before the
+A start skips busy or incomplete copies and releases runs with all files on main or none to copy.
+The next placed run's settlement copies outstanding files. Hourly cleanup copies them when it
+recovers a run whose supervisor died. If the peer did not answer, the task record predates the
 copy and has no `placement.artifacts`: look in `<task-id>.artifacts/placed-<run nonce>/`.
 
 ### Recover retained artifacts after upgrading

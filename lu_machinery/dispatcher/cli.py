@@ -1720,6 +1720,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         if not intake and (submission is None or not submission.skips_early_checks):
             host_admission.precheck(
                 args.mode, force_reason=args.force_admission, placed=placed, orchestrator=orchestrator is not None,
+                record_trial=not args.dry_run,
             )
     role_record = {**vars(args), **account_fields, "prompt_sha256": store.digest(prompt),
                    "repository_id": info.get("github")}

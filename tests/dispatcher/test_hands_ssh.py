@@ -1947,7 +1947,7 @@ def test_a_peer_reports_its_test_slots_as_counts_only(peer: PeerHost, monkeypatc
     monkeypatch.setattr(hs, "runnable_accounts", lambda: [])
     monkeypatch.setattr(hs, "runnable_models", lambda: [])
     monkeypatch.setattr(hs, "sources_available", lambda: False)
-    assert set(peer.call("hello")[0]) == {"ok", "server", *hands_ssh.HELLO_FIELDS}
+    assert set(peer.call("hello")[0]) == {"ok", "server", *hands_ssh.LEGACY_HELLO_FIELDS}
 
     hands = SshHands.__new__(SshHands)
     monkeypatch.setattr(hands, "_call", lambda _verb, *, timeout: (reply, b""))
@@ -2659,3 +2659,34 @@ def test_check_carries_only_run_bound_output_times_and_closes_idle_window(peer, 
     path.unlink()
     path.symlink_to(peer.settings_path)
     assert hands.check(H).output == {}
+
+
+def test_full_trial_negotiates_pressure_with_one_hello_across_versions(peer, monkeypatch):
+    """Legacy main rejects new reply keys. Legacy peer must still work without a second SSH call."""
+    from lu_machinery.orchestration import admission_shadow
+
+    hands = SshHands(SERVER, address=LOOPBACK, host_key_alias="peer-alias", identity_file="/k", known_hosts_file="/h",
+                     bind_address=LOOPBACK, private_network_subnet_cidr="127.0.0.0/8")
+    monkeypatch.setattr(peer.host, "_memory_current", lambda _: 0)
+    monkeypatch.setattr(hs, "sources_available", lambda: False)
+    monkeypatch.setattr(admission_shadow, "_read_pressure_resources",
+                        lambda *_: {"cpu.some": {"avg10": 12, "avg60": 9}, "io.full": {"avg60": 3}})
+    legacy = peer.call("hello")[0]
+    assert "cpu_avg10" not in legacy
+    calls = []
+
+    def ssh(argv, stdin, *_):
+        calls.append(json.loads(argv[-1]))
+        out = io.BytesIO()
+        status = hs.serve(peer.host, argv[-1], io.BytesIO(stdin), out)
+        return status, out.getvalue(), True
+
+    monkeypatch.setattr(hands_ssh, "_run", ssh)
+    reply = hands.hello()
+    assert calls == [{"v": 1, "verb": "hello"}]
+    assert (reply["cpu_avg10"], reply["cpu_avg60"], reply["io_full_avg60"]) == (12, 9, 3)
+    assert reply["sample_age_s"] >= 0
+    monkeypatch.setattr(hands, "_call", lambda _: (legacy, b""))
+    assert hands.hello().get("sample_age_s") is None
+    legacy["cpu_avg10"] = "private"
+    assert hands.hello().get("cpu_avg10") is None

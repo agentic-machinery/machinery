@@ -54,6 +54,9 @@ from lu_machinery.dispatcher import placement_base
 from lu_machinery.dispatcher.placement_base import input_manifest_digest as inputs_digest
 
 PROTOCOL = 1
+# One byte on the existing channel. An older peer ignores stdin for hello, and an older main sends EOF.
+PRESSURE_REQUEST = b"P"
+PRESSURE_FIELDS = ("cpu_avg10", "cpu_avg60", "io_full_avg60", "sample_age_s")
 REQUEST_MAX_BYTES = 4096
 MAX_LAUNCH = 9999
 MAX_SIZE = 2**53
@@ -2048,7 +2051,15 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
         request = parse_request(raw)
         verb = request["verb"]
         if verb == "hello":
+            extended = stdin.read(1) == PRESSURE_REQUEST
+            started = time.monotonic()
             header = host.hello()
+            if extended:
+                from lu_machinery.orchestration import admission_shadow
+
+                pressure = admission_shadow._read_pressure_resources(Path("/proc"), ("cpu", "io"))
+                header.update(cpu_avg10=pressure["cpu.some"]["avg10"], cpu_avg60=pressure["cpu.some"]["avg60"],
+                              io_full_avg60=pressure["io.full"]["avg60"], sample_age_s=time.monotonic() - started)
         elif verb == "test_slots":
             header = host.test_slots()
         elif verb == "logins":

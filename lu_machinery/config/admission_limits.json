@@ -12,6 +12,13 @@
     "min_meter_launch_interval_s": 30.0,
     "min_mem_available_gib": 4.0,
     "max_load_per_cpu": 1.0,
+    "server_full": {
+      "enforce": false,
+      "load_per_cpu": 1.5,
+      "cpu_avg10": 40.0,
+      "cpu_avg60": 30.0,
+      "io_full_avg60": 7.0
+    },
     "worker_mem_reserve_gib": 2.5,
     "worker_mem_reserve_matrix_gib": {
       "agy:read-only": 0.6,
