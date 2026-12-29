@@ -920,7 +920,7 @@ def _release_to_waiter_locked(
     }
     payload = json.dumps({
         "argv": launch_argv,
-        "cwd": item["cwd"],
+        "cwd": str(queue.tasks_dir()),  # also safe for an older waiter that restores this field
         "brief": base64.b64encode(brief).decode("ascii"),
     }).encode("utf-8")
     process = queue._spawn(ticket, env=_prepared_waiter_env())

@@ -806,5 +806,24 @@ print(n, "tickets", max(size, end) / 1e6, "MB", (used - cpu) / (stop - start), "
 PY
 ```
 
+### What survives the ordering turn
+
+The initial dispatch reads the caller's inputs while the caller waits. The following rules apply
+when it hands a start to the queue, whether the next try chooses main or a peer.
+
+| Input | What the waiter uses |
+| --- | --- |
+| Command and brief | Keeps argument values and the submitted bytes in memory. The brief file can disappear. Explicit inputs, cards, manifests and requested trees remain job requirements. The dispatcher anchors caller-relative paths at submission and checks them again on retry. Repository-relative options still use the selected repository. |
+| Working directory | Replaces it with the task store for the waiter and every retry, even if the old directory still exists. Drops shell directory variables and Git repository redirects. The supervisor starts from the state root. |
+| Temporary files and hooks | Drops `TMPDIR`, `TMP`, `TEMP`, scratch settings, the worker hook projection, shell startup and Python path overrides before starting or joining the watcher. Probes use the host's default temporary storage. A write worker gets its own scratch. |
+| Other environment | Keeps host binding, tool search path, account settings, placement and admission settings as values. Drops the parent's projected Claude login, SSH agent socket, test slot lease and systemd activation and notification variables. Keeps caller identity, turn nonce and trace values for authorization and linkage. A relayed writer's helper or review still requires that writer to be live. Prepared work drops the releasing process's identity too. |
+| Open files | The watcher and spare read the shared memory file on stdin. Each try receives a separate memory file with its own request. Both outputs go to the null device. Other caller descriptors close on exec. The scope handshake uses a short-lived descriptor. Dispatch gets new pipes. |
+| Process and unit | The watcher, spare and each try get separate sessions and transient scopes. A retry launches a separately checked supervisor. A placed run also gets its own unit on the peer. Managed hosts refuse an unscoped fallback. |
+
+If an ordinary queued start fails before the provider runs, Fleet tells the current owner the task ID
+and a diagnostic code. The ordering turn's successor can receive it. The waiter, recovery sweep and
+first ownership handover share one event key per run. A later provider failure follows ordinary task
+settlement. Cancellation and prepared work retain their own handling.
+
 To turn the queue off, set `{"admission": {"queue_starts": false}}` in the `admission_limits.json` override; no restart
 is needed. New starts are then refused as before. Those that already wait still run; `dispatch cancel` drops one.

@@ -609,6 +609,74 @@ def _close(world, server=PEER, *, expired=False):
     return until
 
 
+def test_placed_retry_outlives_the_turn_scratch(world, queued_peer, monkeypatch, tmp_path):
+    """The peer's supervisor still needs the ordering turn's temporary files on main."""
+    import tempfile
+
+    scratch = tmp_path / "turn"
+    scratch.mkdir()
+    waiter = {}
+
+    def park(*args, **kwargs):
+        waiter.update(kwargs["env"])
+        return SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), None
+
+    with monkeypatch.context() as turn:
+        turn.setattr(dispatch_isolation, "spawn_detached_worker", park)
+        turn.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "claude-cto")
+        turn.setenv("LU_CODEX_HOOK_CONTEXT", str(scratch / "hook"))
+        for name in ("LU_TASK_SCRATCH", "TMPDIR", "TMP", "TEMP"):
+            turn.setenv(name, str(scratch))
+        turn.setitem(world.hands.capabilities, "available_memory_bytes", 1)
+        assert queued_peer(TASK) == 0
+    [ticket] = queue.tickets()
+    scratch.rmdir()
+    monkeypatch.setattr(os, "environ", waiter)
+    spawn = dispatcher_admission.spawn_supervisor
+
+    def probe(*args, **kwargs):
+        with tempfile.TemporaryFile(dir=os.environ.get("TMPDIR")):
+            return spawn(*args, **kwargs)
+
+    monkeypatch.setattr(dispatcher_admission, "spawn_supervisor", probe)
+    assert queued_peer(TASK, retry=True) == 0, store.read(TASK)["error"]
+    record = store.read(TASK, ticket["run_nonce"])
+    assert record["server"] == PEER and record["parent_task_id"] == "claude-cto"
+    assert all(str(scratch) not in value for value in waiter.values())
+    settled = world.supervise()
+    assert settled["status"] == "done" and world.hands.provider_execs == 1, settled.get("error")
+
+
+def test_queued_launch_refusal_is_the_owner_handover(world, queued_peer, monkeypatch, tmp_path):
+    """A failed scope is only recorded, or the waiter and supervisor each send the owner a message."""
+    from lu_machinery.dispatcher import item_owner
+    from lu_machinery.fleet_comms import authority
+
+    def refuse(*args, **kwargs):
+        raise dispatcher_admission.LaunchRefused("scope refused", {
+            "status": "failed", "error": "worker_memory_cap_unverified: private-path",
+            "returncode_reason": "dispatch_fallback_refused",
+        }, never_started=True)
+
+    def mailbox():
+        return authority.AuthorityService(root=tmp_path / "mail")
+
+    monkeypatch.setattr(authority, "open_authority_service", mailbox)
+    with monkeypatch.context() as busy:
+        busy.setitem(world.hands.capabilities, "available_memory_bytes", 1)
+        assert queued_peer(TASK) == 0
+    monkeypatch.setattr(dispatcher_admission, "spawn_supervisor", refuse)
+    assert queued_peer(TASK, retry=True) != 0
+    queue._sweep()
+    record = store.read(TASK)
+    item_owner.hand_over([record])
+    with mailbox() as service:
+        [lease] = service.claim_deliveries("claude-cto", "reader", lease_seconds=60, max_attempts=3)
+        message = service.read_message_body(lease.delivery.message_id)
+        assert record["owner_handover"]["message_id"] == lease.delivery.message_id
+        assert "worker_memory_cap_unverified" in message and "private-path" not in message
+
+
 def test_closure_override_is_reread_and_rejects_non_utc_or_empty_reason(world, queued_peer, monkeypatch, caplog):
     """A worker caches a stale closure, or an invalid override silently changes placement."""
     path = world.repo.parent / "override-closure"

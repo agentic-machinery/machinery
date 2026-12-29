@@ -1525,6 +1525,10 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 raise ValueError(refusal)
         if submission is not None:
             submission.ordered_by(linkage)
+            if submission.ticket and not submission.ticket.get("prepared_file"):
+                # The ticket goes away as soon as a supervisor exists. Its pre-provider
+                # refusals still belong to the same queued start.
+                linkage["queued_at"] = submission.ticket["queued_at"]
     from lu_machinery.orchestration import release_pause as _release_pause
 
     review_flags = any((

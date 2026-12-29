@@ -60,7 +60,17 @@ def hand_over(records: Iterable[dict[str, Any]]) -> None:
                 current = store.read(record["task_id"], record["run_nonce"])
             if current is not None and _needs_owner(current, live):
                 seats = _seats(current, live)
-                moves.setdefault(next(seats), []).append((record, current, next(seats, None)))
+                owner, deputy = next(seats), next(seats, None)
+                if current.get("queued_at") and _previous(current, owner) == current["task_id"]:
+                    from lu_machinery.dispatcher import queue
+
+                    # The launch failure is itself the first handover. Use the same event
+                    # as the waiter, including on cleanup after a lost Fleet receipt.
+                    if reason := queue.start_failure(current):
+                        message_id = queue.publish_notice(current, owner, "failed", reason)
+                        record.update(_record(current, owner, deputy, message_id))
+                        continue
+                moves.setdefault(owner, []).append((record, current, deputy))
         except _FAILURES as exc:
             _LOG.warning("item owner not resolved for %s: %s", record.get("task_id"), type(exc).__name__)
     for owner, items in moves.items():

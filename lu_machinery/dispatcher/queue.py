@@ -52,6 +52,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO, Any, cast, overload
@@ -199,9 +200,17 @@ def directory() -> Path:
     return tasks_dir() / DIRECTORY
 
 
+# Sweeps can run inside nested queue operations. Only the outermost unlock may send their notices.
+_AFTER_UNLOCK: ContextVar[contextlib.ExitStack | None] = ContextVar("queue_after_unlock", default=None)
+
+
 @contextlib.contextmanager
 def _locked() -> Iterator[None]:
-    with task_state_lock(directory() / "queue"):
+    if _AFTER_UNLOCK.get() is not None:
+        with task_state_lock(directory() / "queue"):
+            yield
+        return
+    with contextlib.ExitStack() as after, _AFTER_UNLOCK.set(after), task_state_lock(directory() / "queue"):
         yield
 
 
@@ -525,6 +534,25 @@ def rows(tasks: Path) -> list[dict[str, Any]]:
     return [*live, *prepared]
 
 
+def start_failure(record: Mapping[str, Any]) -> str | None:
+    """A closed cause for mail. Launch diagnostics can contain paths, arguments or other private text."""
+    if record.get("status") not in ("failed", "crashed", "rate_limited", "timeout") or record.get("provider_started_at"):
+        return None
+    if record.get("pid") is not None and not record.get("never_started_reason") and not record.get("queued_at"):
+        return None
+    if str(record.get("error")).startswith("worker_memory_cap_unverified:"):
+        return "worker_memory_cap_unverified"
+    if record.get("returncode_reason") in (
+        "spawn_process_missing", "dispatch_died_after_admission", "spawn_setup_failed", "dispatch_fallback_refused",
+        "dispatch_isolation_failed", "worker_spawn_failed", "supervisor_launch_failed",
+    ):
+        return str(record["returncode_reason"])
+    if isinstance(reason := record.get("refusal_reason"), str) and reason in store.REFUSAL_REASONS_BY_CODE:
+        return reason
+    bucket = record.get("never_started_reason")
+    return str(bucket) if bucket in StartRefusal else str(StartRefusal.SETUP)
+
+
 def _settle(ticket: Ticket, error: str, *, notice: str | None = None) -> bool:
     """End a ticket whose waiting process is done or gone; False while its last try may still start or drop the run.
 
@@ -549,6 +577,12 @@ def _settle(ticket: Ticket, error: str, *, notice: str | None = None) -> bool:
         # A cancelled start keeps its mark until its supervisor has ended the run, or is gone.
         if ticket["cancelling"] and record["status"] in store.ACTIVE and worker_liveness(record) is not False:
             return False
+        # A failed launch may have published its own terminal record. The first handover
+        # normally told the owner already. A failed hold or an interrupted handover may not have.
+        if (not ticket.get("failed_notice") and not ticket["cancelling"] and not ticket.get("prepared_file")
+                and not (record.get("owner_handover") or {}).get("message_id") and (cause := start_failure(record))):
+            ticket["failed_notice"] = cause
+            _save(ticket)
     if notice is not None and ticket.get("failed_notice"):
         return False  # the waiter publishes outside the lock and comes back to remove this ticket
     (directory() / ticket["file"]).unlink(missing_ok=True)
@@ -586,17 +620,26 @@ def _record_unstarted(ticket: Ticket, status: str, error: str) -> None:
 
 def _sweep(*, retiring: str | None = None) -> list[Ticket]:
     """Every ticket that is still open, after settling the answered ones and those whose process is gone. Under the lock."""
+    if (after := _AFTER_UNLOCK.get()) is None:
+        with _locked():
+            return _sweep(retiring=retiring)
     still_open = []
     for ticket in tickets():
         try:
-            # Retiring the failed record must remove its ticket too, or a retry can join the ended run.
-            # The live waiter keeps its own copy of the pending notice.
-            if (ticket.get("failed_notice") and ticket["run_nonce"] != retiring
-                    and _alive(ticket) and _answered(_own_record(ticket))):
-                continue
-            if ((_answered(_own_record(ticket)) or not _alive(ticket))
-                    and _settle(ticket, "queue_waiter_lost: the process that held this queued start is gone; dispatch it again")):
-                continue
+            if _answered(_own_record(ticket)) or not _alive(ticket):
+                sending = bool(ticket.get("failed_notice"))
+                notice = None if ticket["cancelling"] or ticket.get("prepared_file") else "queue_waiter_lost"
+                if _settle(ticket, "queue_waiter_lost: the process that held this queued start is gone; dispatch it again",
+                           notice=notice):
+                    continue
+                if ticket.get("failed_notice"):
+                    # A live waiter normally sends it. On retirement the ticket must go now,
+                    # even if the waiter hasn't yet seen the terminal record.
+                    if ticket["run_nonce"] == retiring:
+                        (directory() / ticket["file"]).unlink(missing_ok=True)
+                    if not sending or not _alive(ticket):
+                        after.callback(_deliver_failure, ticket)
+                    continue
         except (OSError, ValueError) as exc:
             logging.getLogger(__name__).warning("queued start %s not settled: %s", ticket["task_id"], type(exc).__name__)
         still_open.append(ticket)
@@ -628,7 +671,7 @@ def waiting(task_id: str, run_nonce: str | None = None, seen: Ticket | None = No
     if ticket is not None and not _answered(_own_record(ticket)) and _alive(ticket):
         return ticket
     ticket = _find(task_id, run_nonce)
-    if ticket is not None and not _answered(_own_record(ticket)) and not _alive(ticket):
+    if ticket is not None and not _alive(ticket):
         with contextlib.suppress(OSError), _locked():  # a worker's sandbox may only read the store
             _sweep()
         ticket = _find(task_id, run_nonce)
@@ -811,6 +854,7 @@ class Submission:
         """Keep the live turn that dispatches this start, for the tries that come after the turn has ended."""
         if self.ticket is None and self.request is not None and linkage.get("parent_stream") is not None:
             self.request["turn"] = linkage["parent_run_nonce"]
+            self.request["parent_stream"] = linkage["parent_stream"]
 
     @property
     def run_nonce(self) -> str | None:
@@ -866,6 +910,7 @@ class Submission:
             "priority_reason": priority_reason if priority == OWNER_PRIORITY else None,
             "priority_inherited": bool(priority_inherited) if priority == OWNER_PRIORITY else False,
             "submitter": args.initiator or os.environ.get(TASK_ID_ENV), "writer_run": self.writer_run,
+            "parent_task_id": os.environ.get(TASK_ID_ENV),
             **({"turn": turn_run} if turn_run is not None else {}),
             "queued_at": None, "tries": 0, "ticket": _public_card(args, repo, brief),
             "cancelling": False, "waits_for": [], "unfit": {}, "meter": None,
@@ -1131,10 +1176,10 @@ class Submission:
         from lu_machinery.dispatcher.worker import _identity
         from lu_machinery.orchestration import dispatch_admission
 
-        argv = self.argv
+        argv = _retry_argv(self.argv)
         if "--task-id" not in {word.partition("=")[0] for word in argv}:
             argv = [*argv, f"--task-id={ticket['task_id']}"]
-        payload = json.dumps({"argv": argv, "cwd": os.getcwd(), "brief": base64.b64encode(self.brief).decode(),
+        payload = json.dumps({"argv": argv, "cwd": str(tasks_dir()), "brief": base64.b64encode(self.brief).decode(),
                               "account_pinned": self.account_pinned}).encode()
         ticket["run_nonce"] = uuid.uuid4().hex
         # The id must be free now, as it must be for a start: a run whose id stays spent could neither start nor end.
@@ -1171,6 +1216,25 @@ class Submission:
                 (directory() / ticket["file"]).unlink()
                 raise
         return ticket
+
+
+def _retry_argv(argv: Sequence[str]) -> list[str]:
+    """Anchor explicit file arguments before leaving the caller's directory. The prompt travels as bytes."""
+    from lu_machinery.dispatcher.checks import _ISSUE_REF
+
+    words = list(argv)
+    for position, word in enumerate(words):
+        option, equals, value = word.partition("=")
+        if option not in {"--input", "--cwd", "--worktree", "--review-attempt", "--task-card"}:
+            continue
+        index = position if equals else position + 1
+        if not equals:
+            if index == len(words) or words[index].startswith("--"):  # bare --worktree
+                continue
+            value = words[index]
+        if value and not (option == "--task-card" and _ISSUE_REF.fullmatch(value.strip())):
+            words[index] = (option + equals if equals else "") + os.path.abspath(value)
+    return words
 
 
 def _detach(args: list[str], stream: IO[bytes], env: Mapping[str, str]) -> subprocess.Popen[bytes]:
@@ -1271,7 +1335,20 @@ def _spawn(ticket: Ticket | None = None, *, env: Mapping[str, str] | None = None
     from lu_machinery.orchestration import dispatch_isolation
 
     if ticket is not None:
-        return _watchers(ticket, os.environ if env is None else env)
+        from lu_machinery.agent_runtime.env_sanitize import without_parent_claude_login
+        from lu_machinery.common.git_context import GIT_REDIRECT_ENV_KEYS
+
+        # Drop leases before the waiter interpreter can cache a temp directory. Keep the parent
+        # identity for linkage, authorization and the live-writer check on relayed reviews.
+        environment = without_parent_claude_login(os.environ if env is None else env)
+        for key in ("TMPDIR", "TMP", "TEMP", "LU_TASK_SCRATCH", "LU_SCRATCH_ROOT", "PWD", "OLDPWD",
+                    "BASH_ENV", "LU_COMMAND_SHELL", "PYTHONPATH", "SSH_AUTH_SOCK", "SSH_AGENT_PID",
+                    "LU_CODEX_HOOK_CONTEXT", "LU_CODEX_HOOK_CONTEXT_SHA256", "LU_WORKER_HOOK_ORIGINAL_CONTEXT",
+                    "LU_TEST_SLOTS_HOLDER", "LU_TEST_SLOTS_SESSION", "LU_TEST_SLOTS_PRIORITY",
+                    "NOTIFY_SOCKET", "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES", "INVOCATION_ID",
+                    *GIT_REDIRECT_ENV_KEYS):
+            environment.pop(key, None)
+        return _watchers(ticket, environment)
     process, _ = dispatch_isolation.spawn_detached_worker(
         [sys.executable, "-I", "-m", "lu_machinery.dispatcher.queue", "first"],
         task_id="queue-first", run_nonce=uuid.uuid4().hex, popen=subprocess.Popen, env=dict(os.environ),
@@ -1307,7 +1384,7 @@ def _attempt(payload: Mapping[str, Any], brief: bytes, own: str) -> subprocess.C
     # No shell: this interpreter runs dispatch with the submitter's own arguments, as they ran it themselves.
     return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
         [sys.executable, "-I", "-m", "lu_machinery.dispatch", *payload["argv"]], input=brief, capture_output=True,
-        cwd=payload["cwd"] if os.path.isdir(payload["cwd"]) else None, env={**os.environ, TICKET_ENV: own}, check=False,
+        cwd=tasks_dir(), env={**os.environ, TICKET_ENV: own}, check=False,
     )
 
 
@@ -1544,25 +1621,43 @@ def _still_waiting(ticket: Ticket, *, account_pinned: bool, closed: Mapping[str,
 def _notify(ticket: Ticket, event: str, reason: str) -> bool:
     """Publish outside the queue lock. Fleet deduplicates a replay after publication but before the ticket write."""
     from lu_machinery.dispatcher import item_owner
+
+    recipient = item_owner.seat_for({
+        "task_id": ticket["task_id"], "parent_task_id": ticket.get("parent_task_id") or ticket.get("submitter"),
+        "parent_stream": ticket.get("parent_stream"), "initiator": ticket.get("submitter"),
+    })
+    return publish_notice(ticket, recipient, event, reason) is not None
+
+
+def publish_notice(ticket: Mapping[str, Any], recipient: str, event: str, reason: str) -> str | None:
+    """Same event for waiter and supervisor. Return the message ID or, on a proven replay, its key."""
     from lu_machinery.fleet_comms.authority import AuthorityServiceError, open_authority_service
 
-    recipient = item_owner.seat_for({"task_id": ticket["task_id"], "parent_task_id": ticket.get("submitter")})
     key = store.digest(f"{ticket['run_nonce']}:{event}".encode())
     action = "failed before starting" if event == "failed" else "has waited 60 minutes and remains queued"
     try:
         with open_authority_service() as service:
-            service.publish_message(
+            receipt = service.publish_message(
                 sender=_SENDER, recipients=[recipient], idempotency_key=f"queue-{key}",
                 body=f"Task {ticket['task_id']} {action} ({reason}).",
                 provenance={"Source": _SENDER, "Agent": _SENDER, "Via": "fleet-comms"},
             )
-        return True
+        return receipt.message_id
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         # A successor may now own the item. Fleet already committed this run's event to the old seat.
         if isinstance(exc, AuthorityServiceError) and str(exc) == "idempotency_key_reused_with_different_payload":
-            return True
+            return f"queue-{key}"
         logging.getLogger(__name__).warning("queue notice for %s failed: %s", ticket["task_id"], type(exc).__name__)
-        return False
+        return None
+
+
+def _deliver_failure(ticket: Ticket) -> bool:
+    if _notify(ticket, "failed", ticket["failed_notice"]):
+        with contextlib.suppress(OSError), _locked():
+            if _held(ticket) is not None:  # a fresh submission may already own the file
+                (directory() / ticket["file"]).unlink(missing_ok=True)
+            return True
+    return False
 
 
 def _warn_if_due(ticket: Ticket, closed: Mapping[str, str]) -> None:
@@ -1782,7 +1877,11 @@ def main(argv: Sequence[str]) -> int:
         with contextlib.suppress(OSError, ValueError):
             if not once and queues and _still_waiting(ticket, account_pinned=payload.get("account_pinned", False), closed=closed):
                 continue
-        tried = _attempt(payload, brief, f"{name}:{run_nonce}")
+        try:
+            tried = _attempt(payload, brief, f"{name}:{run_nonce}")
+        except OSError as exc:
+            error = f"queue_retry_failed: {type(exc).__name__}"
+            break
         if tried.returncode != os.EX_TEMPFAIL:
             error = (tried.stderr.decode(errors="replace").strip().splitlines() or [error])[-1]
             break
@@ -1792,11 +1891,8 @@ def main(argv: Sequence[str]) -> int:
     pending: Ticket | None = None
     while True:
         if pending is not None:
-            if _notify(pending, "failed", pending["failed_notice"]):
-                with contextlib.suppress(OSError), _locked():
-                    if _held(pending) is not None:  # a fresh submission may already own the file
-                        (directory() / name).unlink(missing_ok=True)
-                    return 0
+            if _deliver_failure(pending):
+                return 0
             _pause()
             continue
         settled_prepared: Ticket | None = None
@@ -1809,6 +1905,8 @@ def main(argv: Sequence[str]) -> int:
             notice = None
             if not (ticket["cancelling"] or ticket.get("prepared_file")):
                 notice = ticket["limits"][0] if ticket["tries"] != tries else ticket["never_started_reason"]
+                if error.startswith("queue_retry_failed:"):
+                    notice = "queue_retry_failed"
             if _settle(ticket, error, notice=notice):
                 if not ticket.get("prepared_file"):
                     return 0
