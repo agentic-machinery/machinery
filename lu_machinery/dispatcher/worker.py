@@ -4469,21 +4469,37 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
 
 
 def collect_left_runs(tasks: Path) -> None:
-    """Copy and release what other settlements left on the servers, where no start, lead or reader waits (#4015)."""
-    try:
-        config = placement.PlacementConfiguration.load()
-    except placement.PlacementError as exc:
-        logging.getLogger(__name__).warning("files left on the servers: %s", exc.code)
-        return
+    """Copy and release what other settlements left on the servers, where no start, lead or reader waits (#4015).
+
+    Each server is asked with the settings its runs were started with: this process may have others, or none.
+    """
     index = placement.ChargeIndex(placement.state_directory(tasks))
-    for server in config.servers if config.settings.enabled else ():
-        try:
-            if index.entries(server) or any((index.root / server).glob("*.kept")):
+    for server in index.servers():
+        asked: set[str | None] = set()
+        for location in _left_settings_files(tasks, index, server):
+            try:
+                config = placement.PlacementConfiguration.load(location)
+                if config.settings_file in asked or not config.settings.enabled or server not in config.servers:
+                    continue
+                asked.add(config.settings_file)
                 reconcile_placement(tasks, config.hands(server), config.settings, others=True)
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, placement.PlacementError,
-                placement.HandsReplyLost, placement.HandsUnreachable, placement.HandsRefused) as exc:
-            # The next settlement or hourly pass asks again.
-            logging.getLogger(__name__).warning("files left on %s: %s", server, type(exc).__name__)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, placement.PlacementError,
+                    placement.HandsReplyLost, placement.HandsUnreachable, placement.HandsRefused) as exc:
+                # The next hourly pass asks again.
+                logging.getLogger(__name__).warning("files left on %s: %s", server, type(exc).__name__)
+
+
+def _left_settings_files(tasks: Path, index: placement.ChargeIndex, server: str) -> list[str | None]:
+    """The settings files recorded for the runs left on ``server``, then None for this process's own; [] if none is."""
+    left = [*index.names(server), *(path.name for path in (index.root / server).glob("*.kept"))]
+    found: dict[str | None, None] = {}
+    for name in sorted(left):
+        with contextlib.suppress(OSError, ValueError):  # a damaged record names no file
+            task_id, nonce, _ = name.rsplit(".", 2)
+            record = store.read(task_id, missing_ok=True, tasks_root=tasks)
+            if record and record.get("run_nonce") == nonce and (location := _text(record.get("placement_settings_file"))):
+                found[location] = None
+    return [*found, None] if left else []
 
 
 def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:

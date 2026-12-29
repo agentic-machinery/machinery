@@ -1760,6 +1760,26 @@ def test_files_other_runs_left_are_copied_only_where_nobody_waits(world, monkeyp
     assert "others" not in order  # nothing left there: no connection
 
 
+def test_the_hourly_pass_asks_a_server_with_the_settings_of_its_runs(world, monkeypatch):
+    """Defect class (#4015): a run started with a settings override kept its files on the peer and its slot for ever,
+    because the hourly pass knew only the settings of its own environment."""
+    from lu_machinery.orchestration import dead_worker_state
+
+    world.enable()
+    code, output = world.dispatch("--server", PEER)
+    assert code == 0, output.err
+    with monkeypatch.context() as cut:  # the connection fails for the copy and for its one retry
+        cut.setattr(worker, "_collect_placed_artifacts", Mock(side_effect=placement.HandsReplyLost("get")))
+        assert world.supervise()["status"] == "done"
+    monkeypatch.delenv(placement.SETTINGS_ENV)
+    monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda *_a, **_kw: False)  # the dispatcher has ended
+    assert world.index.count(PEER) == 1 and not world.default_config.exists()
+    worker.settle_left_worktrees()
+    assert world.index.count(PEER) == 0 and world.hands.count("release") == 1
+    run = placement.PlacementRun.record_path(placement.state_directory(world.tasks), TASK, store.read(TASK)["run_nonce"])
+    assert json.loads(run.read_text())["artifacts"]["state"] in {"none", "promoted"}  # copied before the release
+
+
 @pytest.mark.parametrize("ending", ["done", "provider_failed", "reply_missing", "timeout", "cancelled",
                                     "supervisor_killed", "copy_failed"])
 def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_origin, tmp_path, monkeypatch, ending):

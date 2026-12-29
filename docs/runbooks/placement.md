@@ -262,8 +262,8 @@ other request while it prepares a copy; what is left over waits for the next pas
 wait request for a run whose supervisor died recovers that run itself, its files included, unless
 another process is already copying them.
 A run's own supervisor copies its files before it writes the terminal record. What it leaves, the
-hourly cleanup copies at its end. Only one process copies a run at a time; the others go on
-without it.
+hourly cleanup copies at its end, with the settings file that the task record names. Only one
+process copies a run at a time; the others go on without it.
 
 A copy that does not end within `import_seconds` is recorded as `kept` with `import_deadline`,
 which frees the slot.
