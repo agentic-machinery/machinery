@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import sqlite3
@@ -64,7 +65,10 @@ class Server:
         if operation in ("launch", "list"):
             key = args["clientRequestId"]
             if operation == "list":
-                return {"threads": [self.launches[key]], "total": 1}
+                # T3 lists either active or archived threads, never both.
+                found = [item for item in [self.launches.get(key)]
+                         if item and bool(self.thread(item["threadId"])["archivedAt"]) == args.get("archived", False)]
+                return {"threads": found, "total": len(found)}
             assert "message" not in args and "generateTitle" not in args
             if key not in self.launches:
                 self.launches[key] = dict(threadId=self.create(args["title"]), projectId=args["projectId"],
@@ -81,6 +85,8 @@ class Server:
             field = {"pin": "pinnedAt", "settle": "settledAt", "archive": "archivedAt"}[action.removeprefix("un")]
             item[field] = None if action.startswith("un") else datetime.now(UTC).isoformat()
         self.save(item)
+        if self.fault == f"lost {action}":
+            raise ConnectionResetError
         return dict(sequence=len(self.calls), threadId=item["id"], title=item["title"])
 
     def composer(self, tid, message, text, source="web"):
@@ -99,7 +105,7 @@ def trial(isolated_env, tmp_path, monkeypatch):
     # Never read the private lists of the server that runs the test.
     monkeypatch.setenv(ENV_NEEDLES_FILE, "")
     monkeypatch.setattr(feed.prepublish, "private_tooling", lambda: tmp_path / "rules")
-    service = feed.Feed(tmp_path / "feed.json", tmp_path / "t3.sqlite", tasks, root)
+    service = feed.Feed(tmp_path / "feed.json", tmp_path / "t3.sqlite", tasks, root, dict(recent_hours=2, max_failed=20, max_done=30))
     with closing(sqlite3.connect(service.database)) as db:
         yield service, Server(db)
 
@@ -172,7 +178,7 @@ def test_question_pins_then_disable_settles_without_touching_records(trial):
 def test_settlement_uses_final_time_and_post_failure_visit(trial):
     service, server = trial
     now = datetime.now(UTC)
-    for name, status, delay in [("build", "done", 600), ("audit", "timeout", 86400), ("review", "failed", 86400)]:
+    for name, status, delay in [("build", "done", 600), ("review", "failed", 7200)]:
         path, tid = start(service, server, name)
         server.save(dict(server.thread(tid), lastVisitedAt=now.isoformat()))
         change(path, status=status, finished_at=(now - timedelta(seconds=delay - 60)).isoformat(),
@@ -187,20 +193,166 @@ def test_settlement_uses_final_time_and_post_failure_visit(trial):
         assert server.thread(tid)["settledAt"]
 
 
-def test_archive_only_oldest_owned_row_beyond_two_pages(trial):
-    service, server = trial
-    foreign = server.create("runs · build")
+def ended(service, name, status, minutes, **fields):
+    """A finished run, without a look by the feed."""
+    path = _write_task(service.tasks, name, status=status)
     now = datetime.now(UTC)
-    for index in range(200):
-        path = _write_task(service.tasks, f"build-{index}")
-        change(path, started_at=(now - timedelta(seconds=201 - index)).isoformat())
+    change(path, started_at=(now - timedelta(hours=9)).isoformat(),
+           finished_at=(now - timedelta(minutes=minutes)).isoformat(), **fields)
+    return path
+
+
+def listed(service, server):
+    return {row["task"] for row in service.load()["rows"].values()
+            if "thread" in row and not server.thread(row["thread"])["archivedAt"]}
+
+
+def test_mixed_list_shows_everything_live_and_only_recent_results(trial):
+    service, server = trial
+    live = {f"live-{index}" for index in range(60)}
+    for name in live:
+        change(_write_task(service.tasks, name), started_at="2026-01-01T00:00:00+00:00")
+    for index in range(22):
+        ended(service, f"failed-{index}", ("failed", "timeout", "crashed")[index % 3], index + 1)
+    for index in range(32):
+        ended(service, f"done-{index}", "done", index + 1)
+    for name, status, minutes in [("stopped", "cancelled", 1), ("late-failed", "failed", 121), ("late-done", "done", 121)]:
+        ended(service, name, status, minutes)
+    for _ in range(2):
+        assert service.tick(server)
+    expected = live | {f"failed-{index}" for index in range(20)} | {f"done-{index}" for index in range(30)}
+    assert listed(service, server) == expected
+    assert len(server.launches) == len(expected)
+
+
+def test_rows_that_fall_out_are_archived_once_and_stay_out(trial):
+    service, server = trial
+    service = dataclasses.replace(service, limits={**service.limits, "max_failed": 1})
+    foreign = server.create("runs · build")
+    threads = {}
+    for name in ("first", "second", "stopped", "aging"):
+        _, threads[name] = start(service, server, name)
+    now = datetime.now(UTC)
+    for name, status, minutes in [("first", "failed", 30), ("stopped", "cancelled", 1), ("aging", "done", 121)]:
+        change(service.tasks / f"{name}.json", status=status, finished_at=(now - timedelta(minutes=minutes)).isoformat())
     assert service.tick(server)
-    oldest = min(service.load()["rows"].values(), key=lambda row: row["started"])["thread"]
-    change(_write_task(service.tasks, "build-new"), started_at=now.isoformat())
+    assert listed(service, server) == {"first", "second"}
+    change(service.tasks / "second.json", status="failed", finished_at=now.isoformat())
     assert service.tick(server)
+    ended(service, "older", "failed", 40)
     assert service.tick(server)
-    assert server.thread(oldest)["archivedAt"] and not server.thread(foreign)["archivedAt"]
-    assert len(service.load()["rows"]) == 200 and len(server.launches) == 201
+    assert listed(service, server) == {"second"}
+    # The second task runs again and its failure leaves. The first one must neither return nor hold the free place.
+    change(service.tasks / "second.json", status="running", finished_at=None, run_nonce="b" * 32, started_at=now.isoformat())
+    for _ in range(3):
+        assert service.tick(server)
+    assert listed(service, server) == {"second", "older"} and server.thread(threads["second"])["archivedAt"]
+    archived = [args["threadId"] for _, args in server.calls if args.get("action") == "archive"]
+    assert sorted(archived) == sorted(threads.values())
+    assert not [args for _, args in server.calls if args.get("action") == "unarchive"]
+    assert not server.thread(foreign)["archivedAt"] and len(server.launches) == 6
+
+
+@pytest.mark.parametrize("fault", ["offline", "lost"])
+@pytest.mark.parametrize("hours", [2, 0])
+def test_unanswered_launch_of_a_cancelled_run_leaves_no_open_thread(trial, fault, hours):
+    service, server = trial
+    path = _write_task(service.tasks, "build")
+    server.fault = fault
+    assert not service.tick(server)
+    (_, request), = [call for call in server.calls if call[0] == "launch"]
+    change(path, status="cancelled", finished_at=datetime.now(UTC).isoformat())
+    service = dataclasses.replace(service, limits={**service.limits, "recent_hours": hours})
+    assert not service.tick(server) and len(service.load()["rows"]) == 1
+    server.fault = None
+    for _ in range(3):
+        assert service.tick(server)
+    server.call("launch", **request)  # the first request arrives at last
+    assert service.tick(server)
+    launched, = server.launches.values()
+    assert server.thread(launched["threadId"])["archivedAt"]
+
+
+def test_off_is_complete_only_after_an_unanswered_launch_is_settled(trial):
+    service, server = trial
+    _write_task(service.tasks, "build")
+    server.fault = "offline"
+    assert not service.tick(server)
+    assert not service.tick(server, off=True)
+    server.fault = None
+    assert service.tick(server, off=True)
+    launched, = server.launches.values()
+    assert server.thread(launched["threadId"])["settledAt"]
+
+
+@pytest.mark.parametrize("cause", ["lost reply", "wider window"])
+def test_archived_failure_does_not_hold_a_place(trial, cause):
+    service, server = trial
+    service = dataclasses.replace(service, limits={**service.limits, "max_failed": 1})
+    now = datetime.now(UTC)
+    path, first = start(service, server, "first")
+    change(path, status="failed", finished_at=(now - timedelta(minutes=70)).isoformat())
+    ended(service, "older", "failed", 80)
+    assert service.tick(server)
+    assert listed(service, server) == {"first"}
+    if cause == "lost reply":
+        newer = ended(service, "newer", "failed", 1)
+        server.fault = "lost archive"
+        assert not service.tick(server) and server.thread(first)["archivedAt"]
+        server.fault = None
+        change(newer, status="running", finished_at=None, run_nonce="b" * 32, started_at=now.isoformat())
+    else:
+        narrow = dataclasses.replace(service, limits={**service.limits, "recent_hours": 1})
+        for _ in range(3):
+            assert narrow.tick(server)
+        assert server.thread(first)["archivedAt"] and service.load()["rows"] == {}
+    for _ in range(3):
+        assert service.tick(server)
+    assert listed(service, server) == ({"newer", "older"} if cause == "lost reply" else {"older"})
+    assert server.thread(first)["archivedAt"]
+
+
+def test_upgrade_recognises_a_cancelled_run_in_the_task_archive(trial):
+    service, server = trial
+    path, tid = start(service, server, "build")
+    change(path, status="failed", finished_at=datetime.now(UTC).isoformat())
+    assert service.tick(server)  # what the earlier feed stored for a cancelled run
+    change(path, status="cancelled")
+    (service.tasks / "archive").mkdir()
+    path.rename(service.tasks / "archive" / path.name)
+    assert service.tick(server)
+    assert server.thread(tid)["archivedAt"]
+
+
+def test_failure_after_a_good_run_of_the_same_task_is_shown(trial):
+    service, server = trial
+    path, first = start(service, server, "build")
+    now = datetime.now(UTC)
+    change(path, status="done", finished_at=now.isoformat())
+    assert service.tick(server)
+    change(path, status="failed", run_nonce="b" * 32, started_at=now.isoformat(), finished_at=now.isoformat())
+    assert service.tick(server)
+    states = {row["state"]: row["thread"] for row in service.load()["rows"].values()}
+    assert states["done"] == first and not server.thread(states["failed"])["archivedAt"]
+
+
+def test_run_replaced_by_an_unlisted_one_does_not_stay_live(trial):
+    service, server = trial
+    path, tid = start(service, server, "build")
+    change(path, status="cancelled", run_nonce="b" * 32, finished_at=datetime.now(UTC).isoformat())
+    assert service.tick(server)
+    assert server.thread(tid)["title"].startswith("failed") and len(server.launches) == 1
+
+
+def test_ended_rows_are_forgotten_after_the_window(trial):
+    service, server = trial
+    path, _ = start(service, server, "build")
+    change(path, status="cancelled", finished_at=datetime.now(UTC).isoformat())
+    for _ in range(2):
+        assert service.tick(server)
+    assert len(service.load()["rows"]) == 1
+    assert dataclasses.replace(service, limits={**service.limits, "recent_hours": 0}).tick(server)
+    assert service.load()["rows"] == {} and len(server.launches) == 1
 
 
 def test_notification_and_log_keep_secrets_local(trial):

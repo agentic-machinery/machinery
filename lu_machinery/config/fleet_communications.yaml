@@ -112,6 +112,13 @@ endpoints:
     formal_review_eligible: false
     model_family_resolver: canonical-reviewer-resolver
 
+# What the T3 worker list keeps besides live workers (docs/runbooks/t3-code-worker-feed.md).
+# The newest failed and finished runs within recent_hours. Restart the feed after a change.
+t3_worker_feed:
+  recent_hours: 2
+  max_failed: 20
+  max_done: 30
+
 # Seat-wait routine mail filing (#2907). Set file_routine_mail: false in a
 # runtime override to disable automatic filing and wake the seat on every mail.
 seat_wait:

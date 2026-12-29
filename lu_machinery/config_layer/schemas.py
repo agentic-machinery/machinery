@@ -1098,7 +1098,8 @@ def _validate_fleet_communications(data: Any, file_path: Path) -> None:
         file_path,
         "",
         required=frozenset({"version", "message_plane", "endpoints"}),
-        allowed=frozenset({"version", "message_plane", "formal_review_eligibility_source", "endpoints", "seat_wait"}),
+        allowed=frozenset({"version", "message_plane", "formal_review_eligibility_source", "endpoints", "seat_wait",
+                           "t3_worker_feed"}),
     )
     _require_int(root["version"], file_path, "version", min_val=1)
     plane = _require_dict(root["message_plane"], file_path, "message_plane")
@@ -1114,6 +1115,13 @@ def _validate_fleet_communications(data: Any, file_path: Path) -> None:
         _fail(file_path, "endpoints", str(exc))
     if "seat_wait" in root:
         _validate_seat_wait(root["seat_wait"], file_path)
+    if "t3_worker_feed" in root:
+        feed = _require_dict(root["t3_worker_feed"], file_path, "t3_worker_feed")
+        keys = frozenset({"recent_hours", "max_failed", "max_done"})
+        _check_keys(feed, file_path, "t3_worker_feed", required=keys, allowed=keys)
+        _require_number(feed["recent_hours"], file_path, "t3_worker_feed.recent_hours", exclusive_min=0)
+        for key in ("max_failed", "max_done"):
+            _require_int(feed[key], file_path, f"t3_worker_feed.{key}", min_val=0)
 
 
 def _validate_code_owners(data: Any, file_path: Path) -> None:

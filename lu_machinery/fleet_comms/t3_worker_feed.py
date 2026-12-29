@@ -164,13 +164,14 @@ def questions(root: Path) -> dict[str, float]:
             GROUP BY m.sender""")}
 
 
-def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float) -> None:
+def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float, recent: float) -> None:
     active = {}
     paths = {p.stem: p for p in tasks.iterdir() if p.suffix == ".json"}
     for row in rows.values():
         if "plain" not in row:  # titled before plain words
             row["name"] = neutral(row["task"])
-        if not row["finished"] or not row.get("plain"):
+        # An older map calls a cancelled run failed. Its record may be in the archive by now.
+        if not row["finished"] or not row.get("plain") or (row["state"] == "failed" and not row.get("gone")):
             paths.setdefault(row["task"], tasks / "archive" / (row["task"] + ".json"))
     for path in paths.values():
         if path.parent != tasks and path.parent.is_symlink():
@@ -182,14 +183,14 @@ def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float) -> None:
             tid, nonce, status = task["task_id"], task["run_nonce"], task["status"]
             key, started = digest(tid, nonce), seconds(task["started_at"])
             finished, state = None, "waits"
+            active[tid] = key
             if status in _FAILURES | {"done"} and task.get("finished_at"):
                 finished = seconds(task["finished_at"])
-                if key not in rows and now - finished >= (600 if status == "done" else 86400):
+                if key not in rows and (status == "cancelled" or now - finished >= recent):
                     continue
-                state = "done" if status == "done" else "failed"
+                state = status if status in ("done", "cancelled") else "failed"
             elif status == "running" and not task.get("settling_at"):
                 state = "asks" if pending.get(tid, 0) >= int(started) else "runs"
-            active[tid] = key
             row = rows.setdefault(key, dict(task=tid, nonce=nonce, started=started))
             if not row.get("plain"):
                 row["name"], row["plain"] = label(task, tasks)
@@ -234,17 +235,15 @@ class Local:
             raise RuntimeError("T3 refused request")
         return dict(result["structuredContent"])
 
-    def launch(self, key: str, title: str, *, recover: bool) -> str | None:
+    def launch(self, key: str, title: str) -> str:
+        """The one thread of this key. T3 answers a repeated request with the same thread, also an archived one."""
         target = dict(projectId=self.project, clientRequestId=key)
-        receipt = None if recover else self.call("launch", **target, title=title, modelSelection=_PROVIDER)
+        receipt = self.call("launch", **target, title=title, modelSelection=_PROVIDER)
         # A foreign receipt must never become a capability to rename or archive.
-        page = self.call("list", **target)
-        if recover and page["threads"] == [] and page["total"] == 0:
-            return None
-        item, = page["threads"]
+        item, = self.call("list", **target)["threads"] or self.call("list", **target, archived=True)["threads"]
         thread = item["threadId"]
-        if receipt is not None and (receipt["runId"] is not None or receipt["modelSelection"] != _PROVIDER
-                                    or receipt["projectId"] != self.project or receipt["threadId"] != thread):
+        if (receipt["runId"] is not None or receipt["modelSelection"] != _PROVIDER
+                or receipt["projectId"] != self.project or receipt["threadId"] != thread):
             raise ValueError("wrong launch")
         if (item["providerInstanceId"] != _PROVIDER["instanceId"] or item["creationSource"] != "mcp"
                 or item["projectId"] != self.project or not re.fullmatch("mcp:launch:[a-f0-9]{64}", thread)):
@@ -258,6 +257,24 @@ class Feed:
     database: Path
     tasks: Path
     root: Path
+    limits: Row  # recent_hours, max_failed and max_done of the configuration, empty for acp
+
+    def recent(self) -> float:
+        return float(self.limits["recent_hours"] * 3600)
+
+    def shown(self, rows: Row, now: float) -> set[str]:
+        """What runs or waits, and what has just finished. A later live or good run hides the failures before it."""
+        live = {key for key, row in rows.items() if not row["finished"]}
+        ended = sorted((key for key, row in rows.items() if row["finished"] and now - row["finished"] < self.recent()
+                        and not row.get("gone")), key=lambda key: rows[key]["finished"], reverse=True)
+        better: dict[str, float] = {}
+        for row in rows.values():
+            if not row["finished"] or row["state"] == "done":
+                better[row["task"]] = max(row["started"], better.get(row["task"], 0))
+        failed = [key for key in ended if rows[key]["state"] == "failed"
+                  and rows[key]["started"] >= better.get(rows[key]["task"], 0)]
+        done = [key for key in ended if rows[key]["state"] == "done"]
+        return live | set(failed[:self.limits["max_failed"]]) | set(done[:self.limits["max_done"]])
 
     def load(self) -> Row:
         return dict(json_depth.loads(self.state.read_bytes(), max_depth=3))  # not-a-parameter: map, rows, flat row
@@ -287,8 +304,8 @@ class Feed:
             except _UNAVAILABLE:
                 ok = False
                 pending = {r["task"]: r["started"] for r in rows.values() if r["state"] == "asks"}
-            scan(self.tasks, rows, pending, now)
-        keep = set(sorted(rows, key=lambda k: (not rows[k]["finished"], rows[k]["started"]), reverse=True)[:200])
+            scan(self.tasks, rows, pending, now, self.recent())
+        keep = self.shown(rows, now)
         for key in list(rows.keys() - keep):
             if key not in saved["rows"]:
                 del rows[key]
@@ -296,17 +313,18 @@ class Feed:
         save()
         with closing(open_readonly(self.database)) as db:
             for key, row in list(rows.items()):
+                if row.get("gone"):
+                    if now - row["finished"] >= self.recent():
+                        del rows[key]
+                    continue
                 try:
                     title = ("" if row["state"] == "runs" else row["state"] + " · ") + row["name"]
                     if "thread" not in row:
-                        thread = client.launch(digest(data["salt"], key), title, recover=off or key not in keep)
-                        if thread is None:
-                            del rows[key]
-                            continue
-                        row["thread"] = thread
+                        # An earlier request can still be on its way, so also a row that has to go needs its thread.
+                        row["thread"] = client.launch(digest(data["salt"], key), title)
                         save()
                     if self.sync(db, client, row, title, now, off, key not in keep):
-                        del rows[key]
+                        row["gone"] = True  # remember it while its record could bring it back
                 except _UNAVAILABLE:
                     ok = False
         save()
@@ -323,8 +341,8 @@ class Feed:
         if item["id"] != thread or item["creationSource"] != "mcp":
             raise ValueError("wrong thread")
         if item["archivedAt"]:
-            if archive or off or row["finished"]:
-                return archive
+            if off or row["finished"]:
+                return bool(row["finished"])  # also after a lost reply, or it would hold a place unseen
             client.call("organize", threadId=thread, action="unarchive")
         if archive and not off:
             client.call("organize", threadId=thread, action="archive")
@@ -344,7 +362,7 @@ class Feed:
         if row["state"] == "failed":
             # lastVisitedAt can equal the rename watermark even before a human visit.
             opened = (item.get("opens") or {}).get("openedAt", 0)
-            settle |= now - row["finished"] >= 86400 or opened > row.setdefault("failed_since", now) * 1000
+            settle |= opened > row.setdefault("failed_since", now) * 1000
         if settle != bool(item["settledAt"]):
             result = client.call("organize", threadId=thread, action="settle" if settle else "unsettle")
             if type(result.get("sequence")) is not int:
@@ -489,9 +507,8 @@ Related: docs/runbooks/t3-code-worker-feed.md""",
     args = parser.parse_args()
     if any(not path.is_absolute() for path in (args.state, args.database, args.root)):
         parser.error("use absolute paths independent of the T3 project")
-    feed = Feed(args.state, args.database, tasks_dir(), args.root)
     if args.mode == "acp":
-        acp(feed)
+        acp(Feed(args.state, args.database, tasks_dir(), args.root, {}))
         return 0
     if not (args.port and args.token_file and args.project):
         parser.error("provide --port, --token-file and --project")
@@ -501,6 +518,10 @@ Related: docs/runbooks/t3-code-worker-feed.md""",
     interval = section.get("poll_interval_seconds") if isinstance(section, dict) else None
     if not isinstance(interval, (int, float)) or isinstance(interval, bool) or not math.isfinite(interval) or interval <= 0:
         parser.error("Fleet polling interval must be finite and positive")
+    limits = config.get("t3_worker_feed") if isinstance(config, dict) else None
+    if not isinstance(limits, dict):
+        parser.error("fleet_communications.yaml has no t3_worker_feed limits")
+    feed = Feed(args.state, args.database, tasks_dir(), args.root, limits)
     client = Local(args.port, args.token_file, args.project, interval)
     with feed.state.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
