@@ -1457,19 +1457,20 @@ def _notify(ticket: Ticket, event: str, reason: str) -> bool:
 
 def _warn_if_due(ticket: Ticket, closed: Mapping[str, str]) -> None:
     # A pinned waiter sleeps through a planned closure without a dispatch to record the new reason.
-    if ticket.get("server") in closed and ticket["limits"] != ["server_closed"]:
+    limits = ticket.get("limits", ())
+    if ticket.get("server") in closed and limits != ["server_closed"]:
         with _locked():
             if _held(ticket) == ticket:
                 _save({**ticket, "limits": ["server_closed"], "limits_since": store.now(), "wait_notified": False})
         return
-    if "server_closed" in ticket["limits"] and (ticket.get("server") or placement.MAIN) not in closed:
+    if "server_closed" in limits and (ticket.get("server") or placement.MAIN) not in closed:
         return
-    if ticket.get("wait_notified") or not _NOTICE_WAITS.intersection(ticket["limits"]):
+    if ticket.get("wait_notified") or not _NOTICE_WAITS.intersection(limits):
         return
     since = store.parse_utc_timestamp(ticket.get("limits_since", ticket["queued_at"]))
     if since is None or datetime.fromisoformat(store.now()) - since < _NOTICE_AFTER:
         return
-    if _notify(ticket, since.isoformat(), ", ".join(ticket["limits"])):
+    if _notify(ticket, since.isoformat(), ", ".join(limits)):
         with _locked():
             if _held(ticket) == ticket:
                 _save({**ticket, "wait_notified": True})
@@ -1518,7 +1519,7 @@ def main(argv: Sequence[str]) -> int:
                         (directory() / name).unlink(missing_ok=True)
                         prepared_work.clear_active_waiter_locked(held)
                 return 0
-        closed = placement.closed_servers() if ticket.get("server") or "server_closed" in ticket["limits"] else {}
+        closed = placement.closed_servers() if ticket.get("server") or "server_closed" in ticket.get("limits", ()) else {}
         with contextlib.suppress(OSError, ValueError):
             _warn_if_due(ticket, closed)
         if (queues := _setting()) is None:
