@@ -776,18 +776,21 @@ def collect_local_workers_for_reporter(
 
 
 def reconcile_worker_counts(payload: dict[str, Any]) -> None:
-    """Count retained rows using the payload's final host coverage and freshness."""
+    """Before project reports are overlaid, freshness is the worker scan's own age classification."""
     hosts = payload["hosts"]
+    known = [
+        host for host in hosts
+        if host["host_id"] != UNATTRIBUTED_HOST_ID
+        and host.get("worker_freshness", host["freshness"]) == "fresh"
+        and host["workers_status"] == "reported"
+    ]
     payload["counts"].update(
         live=sum(
             row["state"] == "live" and not row.get("represented_by_dispatch")
-            for host in hosts
-            if host["host_id"] != UNATTRIBUTED_HOST_ID
-            and host["freshness"] == "fresh"
-            and host["workers_status"] == "reported"
+            for host in known
             for row in host["workers"]
         ),
-        hosts_unknown=sum(host["freshness"] == "unknown" for host in hosts),
+        hosts_unknown=len(hosts) - len(known),
         workers_total=sum(len(host["workers"]) for host in hosts),
     )
 
