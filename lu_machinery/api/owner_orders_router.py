@@ -24,11 +24,7 @@ from lu_machinery.api.panel_values import isoformat_z as _isoformat_z
 from lu_machinery.api.runtime_router import local_body_read_refusal_response
 from lu_machinery.api.state_helpers import (
     cache_get_or_compute,
-    cache_get_or_compute_async,
     cache_get_stored,
-    cache_get_with_age,
-    cache_retain,
-    ctx_scoped_ttl_key,
 )
 from lu_machinery.common import json_depth
 from lu_machinery.control_plane.driver_tracker import KINDS, contains_non_public_github_url, owner_orders_line
@@ -48,7 +44,6 @@ _MAX_ITEMS = 500  # not-a-parameter: wire response item safety cap
 _SUMMARY_MAX = 240  # not-a-parameter: wire display string width bound
 _MISSING_MAX = 400  # not-a-parameter: wire display string width bound
 _CHECK_MAX = 300  # not-a-parameter: wire display string width bound
-_ORIG_SUBPROCESS_RUN = subprocess.run
 _NO_STORE_HEADERS = {"Cache-Control": "no-store"}
 _ITEM_ID_RE = re.compile(r"(?:C-[0-9]{4,}|MSG-[0-9]{8}-[0-9]{4}(?:-[0-9]+)?)")
 _MSG_ID_RE = re.compile(r"MSG-[0-9]{8}-[0-9]{4}(?:-[0-9]+)?")
@@ -72,30 +67,8 @@ _ALLOWED_RED_FLAGS = frozenset({
 })
 
 
-class _UnstorablePayload(Exception):
-    """Typed non-available payload returned directly without storing in the TTL cache."""
-
-    def __init__(self, payload: dict[str, Any]) -> None:
-        super().__init__("payload unavailable")
-        self.payload = payload
-
-
-def _cli_stamp(cli: str) -> str:
-    try:
-        st = os.stat(cli)
-    except OSError:
-        return cli
-    return f"{cli}:{st.st_mtime_ns}:{st.st_size}:{st.st_ino}"
-
-
-def _http_cache_key(request: Request, cli: str) -> tuple[str, str]:
-    ctx = getattr(getattr(request.app, "state", None), "ctx", None)
-    stamp = _cli_stamp(cli)
-    if ctx is not None and hasattr(ctx, "roots"):
-        prefix = ctx_scoped_ttl_key(ctx, "owner-orders", "http")
-    else:
-        prefix = "owner-orders:http"
-    return f"{prefix}:", f"{prefix}:{stamp}"
+def _owner_orders_key(ctx: Any, *, retain: bool = True) -> str:
+    return journal_router.owner_reading_key(ctx, _resolve_cli(), "owner-orders", "reading", retain=retain)
 
 
 def _resolve_cli() -> str | None:
@@ -338,6 +311,8 @@ def _parse_cli_payload(
     stdout: str,
     repos: dict[str, FleetRepo] | None,
     issue_snap: planning.IssueSnapshot | None,
+    *,
+    defer_issues: bool = False,
 ) -> tuple[str, dict[str, Any], str, list[dict[str, Any]]] | None:
     try:
         parsed = json_depth.loads(stdout, max_depth=_JSON_MAX_DEPTH, parse_constant=_reject_json_constant)
@@ -483,7 +458,7 @@ def _parse_cli_payload(
             "joined_ids": list(raw_joined),
             "cost_score": cost_score,
         }
-        items.append(_reconcile_issue_state(item, issue_snap))
+        items.append(item if defer_issues else _reconcile_issue_state(item, issue_snap))
     return as_of, counts, reduction, items
 
 
@@ -552,8 +527,13 @@ def _monitor_owner_orders(
     return {**payload, "items": projected_items, "monitor": monitor.catalog()}
 
 
-def owner_orders_reading(ctx: Any | None = None) -> dict[str, Any]:
-    """Read unproven owner orders via driver-state CLI and reconcile stored issue state; never zero on fault."""
+def _issue_snapshot(ctx: Any) -> planning.IssueSnapshot | None:
+    stored = planning.stored_issues(ctx) if ctx is not None else None
+    return stored[0] if stored is not None and stored[1] <= planning.ISSUE_STALE_S else None
+
+
+def owner_orders_reading(ctx: Any | None = None, *, defer_issues: bool = False) -> dict[str, Any]:
+    """Read and validate orders. Only the internal cache defers issue reconciliation until serving."""
     observed_at = _isoformat_z(datetime.now(UTC))
     cli = _resolve_cli()
     if cli is None:
@@ -589,12 +569,7 @@ def owner_orders_reading(ctx: Any | None = None) -> dict[str, Any]:
         repos: dict[str, FleetRepo] | None = load_fleet_repos()
     except FleetRepoError:
         repos = None
-    issue_snap: planning.IssueSnapshot | None = None
-    if ctx is not None:
-        stored = planning.stored_issues(ctx)
-        if stored is not None and stored[1] <= planning.ISSUE_STALE_S:
-            issue_snap = stored[0]
-    parsed = _parse_cli_payload(completed.stdout, repos, issue_snap)
+    parsed = _parse_cli_payload(completed.stdout, repos, None if defer_issues else _issue_snapshot(ctx), defer_issues=defer_issues)
     if parsed is None:
         return _payload(
             availability="invalid_payload", observed_at=observed_at, as_of=None,
@@ -611,19 +586,27 @@ def owner_orders_reading(ctx: Any | None = None) -> dict[str, Any]:
     )
 
 
+def _with_issues(payload: dict[str, Any], ctx: Any) -> dict[str, Any]:
+    """Project the validated reading against the currently covered public issues."""
+    if not payload.get("items"):
+        return payload
+    snap = _issue_snapshot(ctx)
+    return {**payload, "items": [_reconcile_issue_state(item, snap) for item in payload["items"]]}
+
+
 def warm_owner_orders(ctx: Any) -> None:
     """Keep the owner-orders reading current without a page open: one CLI read per TTL at most."""
     cache_get_or_compute(
-        ctx_scoped_ttl_key(ctx, "owner-orders", "reading"),
+        _owner_orders_key(ctx),
         OWNER_ORDERS_TTL_S,
-        lambda: owner_orders_reading(ctx),
+        lambda: owner_orders_reading(defer_issues=True),
     )
 
 
 def stored_owner_orders(ctx: Any) -> dict[str, Any] | None:
     """The last stored owner-orders reading, never triggering a new read; None before the first."""
-    stored = cache_get_stored(ctx_scoped_ttl_key(ctx, "owner-orders", "reading"))
-    return stored[0] if stored is not None and isinstance(stored[0], dict) else None
+    stored = cache_get_stored(_owner_orders_key(ctx, retain=False))
+    return _with_issues(stored[0], ctx) if stored is not None and isinstance(stored[0], dict) else None
 
 
 @router.get("")
@@ -651,27 +634,7 @@ async def get_owner_orders(request: Request, view: str | None = None) -> JSONRes
             ),
         )
 
-    cli = _resolve_cli()
-    if cli is None or subprocess.run is not _ORIG_SUBPROCESS_RUN:
-        return await respond(await asyncio.to_thread(owner_orders_reading, ctx), 0.0)
-    prefix, cache_key = _http_cache_key(request, cli)
-    cache_retain(prefix, cache_key)
-    cached = cache_get_with_age(cache_key, OWNER_ORDERS_HTTP_TTL_S)
-    if cached is not None:
-        cached_payload, age = cached
-        if isinstance(cached_payload, dict):
-            return await respond(cached_payload, age)
-
-    def _compute() -> dict[str, Any]:
-        result = owner_orders_reading(ctx)
-        if result["availability"] != "available":
-            raise _UnstorablePayload(result)
-        return result
-
-    try:
-        payload = await cache_get_or_compute_async(cache_key, OWNER_ORDERS_HTTP_TTL_S, _compute)
-        stored = cache_get_stored(cache_key)
-        age = 0.0 if stored is None else stored[1]
-        return await respond(payload, age)
-    except _UnstorablePayload as failed:
-        return await respond(failed.payload, None)
+    payload, age = await journal_router.owner_http_reading(
+        _owner_orders_key(ctx), OWNER_ORDERS_HTTP_TTL_S, lambda: owner_orders_reading(defer_issues=True),
+    )
+    return await respond(await asyncio.to_thread(_with_issues, payload, ctx), age)

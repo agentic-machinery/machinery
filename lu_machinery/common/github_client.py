@@ -1935,6 +1935,7 @@ class GitHubClient:
         allow_stale=None,
         headers=None,
         raw_response=False,
+        monitor_pr_version: str | None = None,
     ):
         method = method.upper()
         allow_stale = self.allow_stale if allow_stale is None else allow_stale
@@ -2008,6 +2009,22 @@ class GitHubClient:
         except GitHubUnpreparedRequest as refused:
             return _unprepared(refused.reason)
 
+        # A fresh Monitor listing can validate just these GETs. Keep its version in the
+        # existing scoped row, never on the wire. A local hit does not renew retention.
+        if monitor_pr_version and not (
+            cacheable and method == "GET" and not fresh
+            and re.fullmatch(r"repos/[^/]+/[^/]+/(?:issues/\d+/comments|pulls/\d+(?:/reviews)?)", resource_path)
+        ):
+            monitor_pr_version = None
+        version_key = ":monitor-pr-version"  # not a legal HTTP header name
+        cached_headers = json_depth.loads(cached[1], max_depth=_JSON_MAX_DEPTH) if cached else {}
+        prior_version = cached_headers.pop(version_key, None)
+
+        def stored_headers(headers):
+            if monitor_pr_version and headers.get("etag"):
+                return {**headers, version_key: monitor_pr_version}
+            return headers
+
         def deferred(reason, reset):
             if allow_stale and cached and not fresh and self.clock() - cached[2] < self.cache_ttl_seconds:
                 return _limited(
@@ -2016,7 +2033,7 @@ class GitHubClient:
                     value=_cached_value(cached, graphql=graphql),
                     stale=True,
                     age_seconds=max(0, now - cached[2]),
-                    headers=json_depth.loads(cached[1], max_depth=_JSON_MAX_DEPTH),
+                    headers=cached_headers,
                 )
             return _limited(reason, reset)
 
@@ -2030,6 +2047,21 @@ class GitHubClient:
                     template, None, pool=resource, outcome="cache_hit" if answer.stale else "refused", limit=refusal
                 )
             return answer
+        if monitor_pr_version and prior_version == monitor_pr_version and cached_headers.get("etag"):
+            try:
+                saved = _cached_value(cached)
+            except (TypeError, ValueError, RecursionError):
+                # A corrupt document cannot satisfy a 304 either.
+                cached = None
+            else:
+                if resource_path.endswith(("/comments", "/reviews")):
+                    usable = isinstance(saved, list) and all(isinstance(row, dict) for row in saved)
+                else:
+                    # GitHub can finish calculating mergeability after the list was read.
+                    usable = isinstance(saved, dict) and saved.get("mergeable_state") not in (None, "", "unknown")
+                if usable:
+                    self._count(template, None, pool=resource, outcome="cache_hit")
+                    return Result(saved, headers=cached_headers)
         reserved_core_budget = False
         if budget_policy is not None and resource == "core" and normalized.settled_class() is None:
             admitted, cap_refusal = budget_policy.reserve(now, observed_core=observed_core)
@@ -2041,10 +2073,8 @@ class GitHubClient:
                 return answer
             reserved_core_budget = True
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", **(headers or {})}
-        if cached and method == "GET":
-            old_headers = json_depth.loads(cached[1], max_depth=_JSON_MAX_DEPTH)
-            if old_headers.get("etag"):
-                headers["If-None-Match"] = old_headers["etag"]
+        if cached and method == "GET" and cached_headers.get("etag"):
+            headers["If-None-Match"] = cached_headers["etag"]
         sent_status: int | None = None
         response_core: tuple[int, int] | None = None
         try:
@@ -2118,7 +2148,7 @@ class GitHubClient:
             if response.status == 304:
                 if not cached or self.clock() - cached[2] >= self.cache_ttl_seconds:
                     return Result(status=304, error="github_cache_miss", headers=h)
-                merged = {**json_depth.loads(cached[1], max_depth=_JSON_MAX_DEPTH), **h}
+                merged = {**cached_headers, **h}
                 return Result(_cached_value(cached, graphql=graphql), status=304, headers=merged)
             return result
 
@@ -2146,11 +2176,11 @@ class GitHubClient:
                                 return Result(status=304, error="github_cache_miss", headers=h)
                             # 304 is authoritative freshness; its remaining header is used,
                             # never decremented locally.
-                            h = {**json_depth.loads(cached[1], max_depth=_JSON_MAX_DEPTH), **h}
+                            h = {**cached_headers, **h}
                             db.execute(
                                 "UPDATE cache SET at=?,headers=? WHERE scope=? AND key=? AND at<=? "
                                 "AND at=? AND body=? AND headers=?",
-                                (now, json.dumps(h), self.scope, key, now, cached[2], cached[0], cached[1]),
+                                (now, json.dumps(stored_headers(h)), self.scope, key, now, cached[2], cached[0], cached[1]),
                             )
                             return Result(_cached_value(cached, graphql=graphql), status=304, headers=h)
                         if result.error == "github_rate_limited":
@@ -2172,7 +2202,7 @@ class GitHubClient:
                                     _store_budget(db, self.scope, name, rate["remaining"], rate["reset"], now=now)
                         if cacheable and response.body:
                             if len(response.body) <= CACHE_MAX_BODY_BYTES:
-                                _store_cache(db, self.scope, key, response.body, h, now)
+                                _store_cache(db, self.scope, key, response.body, stored_headers(h), now)
                             else:
                                 db.execute("DELETE FROM cache WHERE scope=? AND key=? AND at<=?", (self.scope, key, now))
                     break

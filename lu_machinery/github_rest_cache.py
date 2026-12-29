@@ -18,9 +18,11 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from lu_machinery.common import github_client
+from lu_machinery.common.commit_id import is_commit_id
 
 # Safety ceiling. Hitting it while ``Link: rel="next"`` remains is truncated,
 # never a silent complete list.
@@ -86,9 +88,32 @@ class GitHubRestCache:
         client: github_client.GitHubClient | None = None,
         *,
         caller_budget: github_client.CallerBudget | None = None,
+        monitor_pr_version: str | None = None,
     ) -> None:
         self._client = client
         self._caller_budget = caller_budget
+        self._monitor_pr_version = monitor_pr_version
+
+    def for_listed_pull(self, raw: dict[str, Any], *, mergeability: bool = False) -> GitHubRestCache:
+        """Only a fresh, dated listing can validate this head's comments and reviews."""
+        updated = raw.get("updated_at")
+        head = raw["head"]["sha"]
+        if raw.get("_github_stale") or not isinstance(updated, str) or not is_commit_id(head):
+            return self
+        try:
+            # Several edits can share the timestamp's last second.
+            stamp = datetime.fromisoformat(updated)
+            if stamp.tzinfo is None or (datetime.now(UTC) - stamp).total_seconds() < 1:
+                return self
+        except ValueError:
+            return self
+        version = f"{updated}:{head}"
+        if mergeability:
+            base = raw.get("base")
+            if not isinstance(base, dict) or not is_commit_id(base.get("sha")):
+                return self
+            version += f":{base['sha']}"
+        return GitHubRestCache(self._client, caller_budget=self._caller_budget, monitor_pr_version=version)
 
     def get_json(self, path: str, *, timeout: float) -> RestResult:
         if timeout <= 0:
@@ -100,7 +125,8 @@ class GitHubRestCache:
                 client = github_client.GitHubClient(caller_budget=self._caller_budget)
             else:
                 client = github_client.GitHubClient()
-            result: github_client.Result = client.request("GET", path, timeout=timeout)
+            options = {"monitor_pr_version": self._monitor_pr_version} if self._monitor_pr_version else {}
+            result: github_client.Result = client.request("GET", path, timeout=timeout, **options)
         except subprocess.TimeoutExpired as exc:
             raise GitHubRestTimeout(timeout) from exc
         except github_client.GitHubRateLimited as exc:
@@ -548,17 +574,19 @@ def _detail_one(
     timeout: float,
     include_comments: bool,
     detail_if: Callable[[dict[str, Any]], bool] | None,
+    reuse_unchanged: bool,
 ) -> dict[str, Any]:
     number = raw.get("number")
     head = raw.get("head") if isinstance(raw.get("head"), dict) else {}
     sha = head.get("sha")
     if not isinstance(number, int) or isinstance(number, bool) or not isinstance(sha, str) or not sha:
         raise GitHubRestError("open pull request is missing number or head sha")
+    details = cache.for_listed_pull(raw) if reuse_unchanged else cache
     comments: list[dict[str, Any]] | None = None
     comments_complete = True
     if include_comments:
         comments, comments_complete = _list_body(
-            cache,
+            details,
             f"repos/{repo}/issues/{number}/comments?per_page=100",
             deadline=deadline,
             timeout=timeout,
@@ -568,7 +596,8 @@ def _detail_one(
         listed = _without_details(raw, comments=comments, comments_complete=comments_complete)
         if not detail_if(listed):
             return listed
-    pull = cache.get_json(f"repos/{repo}/pulls/{number}", timeout=_time_left(deadline, timeout))
+    merge = cache.for_listed_pull(raw, mergeability=True) if reuse_unchanged else cache
+    pull = merge.get_json(f"repos/{repo}/pulls/{number}", timeout=_time_left(deadline, timeout))
     if pull.status not in {200, 304} or not isinstance(pull.body, dict):
         raise GitHubRestError(f"pull request {number} detail unavailable", status=pull.status)
     runs, checks_complete = _check_runs(cache, repo, sha, deadline=deadline, timeout=timeout)
@@ -588,7 +617,7 @@ def _detail_one(
     if isinstance(status_total, int) and status_total > len(statuses):
         checks_complete = False
     reviews, reviews_complete = _list_body(
-        cache,
+        details,
         f"repos/{repo}/pulls/{number}/reviews?per_page=100",
         deadline=deadline,
         timeout=timeout,
@@ -625,11 +654,14 @@ def list_open_prs(
     cache: GitHubRestCache | None = None,
     include_comments: bool = False,
     detail_if: Callable[[dict[str, Any]], bool] | None = None,
+    reuse_unchanged: bool = False,
 ) -> RestPage:
     """Open pulls. Check runs, reviews, and mergeability are one conditional read per open PR.
 
     ``detail_if`` sees each pull with its listed fields and comments. When it refuses one, the
     other five reads for that pull are skipped and its details stay unknown.
+    Only Monitor idle orientation opts into ``reuse_unchanged``. Commit checks,
+    workflow names and status are always polled independently of PR activity.
 
     ``truncated`` is set when the pull list itself stopped early. An incomplete
     check or review list on one pull is unknown on that pull, not a silent
@@ -658,6 +690,7 @@ def list_open_prs(
                 timeout=timeout,
                 include_comments=include_comments,
                 detail_if=detail_if,
+                reuse_unchanged=reuse_unchanged,
             )
         except GitHubRestRateLimited:
             rate_limited.set()

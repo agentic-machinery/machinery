@@ -823,8 +823,9 @@ def _collect_idle_prs_orient_data(ctx: MonitorContext | None = None) -> dict[str
 
     This function is only called by the detached refresh worker. The endpoint
     itself uses ``_cached_idle_pr_section`` and never waits for GitHub.
-    Issue comments are one conditional REST read per open PR; only a PR whose
-    comments clear the review gate gets the five detail reads. A timeout raises ``subprocess.TimeoutExpired`` so the
+    The fresh list validates cached comments and reviews. Checks and commit
+    statuses are polled independently for every PR that clears the comment gate.
+    A timeout raises ``subprocess.TimeoutExpired`` so the
     worker reports ``gh_timeout``. Other failures raise ``RuntimeError`` and
     are not cached.
     """
@@ -834,6 +835,7 @@ def _collect_idle_prs_orient_data(ctx: MonitorContext | None = None) -> dict[str
             limit=1000,
             timeout=IDLE_PR_FETCH_TIMEOUT_S,
             include_comments=True,
+            reuse_unchanged=True,
             detail_if=_idle_pr_has_review_gate,  # REST never reports APPROVED, so the comments alone decide this gate
         )
     except github_rest.GitHubRestTimeout as exc:
@@ -844,6 +846,12 @@ def _collect_idle_prs_orient_data(ctx: MonitorContext | None = None) -> dict[str
         raise RuntimeError("gh pr list returned a non-list payload")
     if getattr(payload, "truncated", False):
         raise RuntimeError("GitHub pull list truncated")
+    if getattr(payload, "stale", False) or any(
+        item.get("detailReadComplete") is False
+        and (item.get("comments") is None or _idle_pr_has_review_gate(item))
+        for item in payload if isinstance(item, dict)
+    ):
+        raise RuntimeError("GitHub idle PR details unavailable")
 
     now = datetime.now(UTC)
     rows = [row for item in payload if isinstance(item, dict) if (row := _eligible_idle_pr(item, now=now)) is not None]
