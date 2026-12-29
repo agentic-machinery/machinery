@@ -3264,3 +3264,36 @@ def test_peer_excludes_virtualenv_before_budgets_and_delivers_every_other_file(w
     assert {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()} == expected
     assert (env / "python").is_symlink()
     assert summary["test_artifacts"] == {"folders": 1, "bytes": 3 + len(os.fsencode(tmp_path))}
+
+
+@pytest.mark.parametrize("agent", pl.providers.PROVIDERS)
+def test_final_turn_references_survive_even_when_final_file_is_only_the_last_paragraph(agent, tmp_path):
+    from tests.dispatcher.test_providers_c import GROK_FIXTURES, _split_reply_stream
+
+    note = "See run/node_modules/proof"
+    final = "Done" if agent == "codex" else None
+    if agent in {"codex", "claude", "cursor"}:
+        stdout = _split_reply_stream(agent, [note, "Done"])
+    elif agent == "agy":
+        stdout = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": note}})
+    elif agent == "grok":
+        stdout = (GROK_FIXTURES / "streaming-messages-multi.jsonl").read_text().replace("The word is pinecone.", note)
+    elif agent == "muse":
+        stdout = json.dumps({"payload_type": "run.terminal.completed", "payload": {"text": note}})
+    elif agent == "opencode":
+        stdout = json.dumps({"type": "text", "part": {"text": note}}) + '\n{"type":"step_finish","part":{"reason":"stop"}}'
+    else:
+        pytest.fail(f"missing answer fixture for {agent}")
+    reply = pl.providers.load(agent).parse(stdout, "", 0, final)
+    assert not reply.error and pl.scratch.TestArtifacts(pl.scratch.reference_text(reply.text)).named("run/node_modules")
+    if agent in pl.PLACED_AGENTS:
+        source = tmp_path / ".task" / f"{TASK}.artifacts"
+        proof = source / "run/node_modules/proof"
+        proof.parent.mkdir(parents=True)
+        proof.write_bytes(b"named")
+        (source.parent / "task.json").write_text(json.dumps({"agent": agent}))
+        (tmp_path / "stdout").write_text(stdout)
+        if final:
+            (source.parent / "final").write_text(final)
+        pl.export_artifacts(source, tmp_path)
+        assert (tmp_path / "artifact-0").read_bytes() == b"named"

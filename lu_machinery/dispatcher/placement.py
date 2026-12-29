@@ -708,16 +708,16 @@ def _artifact_references(output: int, parent: int) -> str:
     final = scratch.artifact_reference(parent, "final", limit=limit) or scratch.artifact_reference(output, "final", limit=limit)
     task = scratch.artifact_reference(parent, "task.json")
     delivery = scratch.artifact_reference(parent, DELIVERY_BLOB) or scratch.artifact_reference(output, DELIVERY_BLOB)
-    if not final and task:
-        raw = scratch.artifact_reference(output, "stdout", limit=limit)
-        if raw:
-            record = _load_json(task.encode(), "artifacts_invalid")
-            if not isinstance(record, dict) or not isinstance(record.get("agent"), str):
-                raise ValueError("unknown artifact provider")
-            agent = record["agent"]
-            options = record.get("options") or {}
-            schema: dict[str, Any] = {"output_schema": {}} if agent in {"agy", "claude"} and options.get("output_schema_path") else {}
-            final = providers.load(agent).parse(raw, "", 0, None, **schema).text or raw
+    if task:
+        record = _load_json(task.encode(), "artifacts_invalid")
+        if not isinstance(record, dict) or not isinstance(record.get("agent"), str):
+            raise ValueError("unknown artifact provider")
+        structured = (record.get("options") or {}).get("output_schema_path") is not None
+        # A schema-bound final is authoritative. A plain final may be only the last paragraph.
+        if not (structured and final) and (raw := scratch.artifact_reference(output, "stdout", limit=limit)):
+            schema: dict[str, Any] = {"output_schema": {}} if structured else {}
+            parsed = providers.load(record["agent"]).parse(raw, "", 0, final or None, **schema)
+            final = parsed.text or final or raw
     return scratch.reference_text(final, task, delivery)
 
 
