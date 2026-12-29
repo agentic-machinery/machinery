@@ -347,9 +347,11 @@ _FIELD: dict[str, Callable[[object], bool]] = {
     "limit": _is_size, "n": _is_launch, "linger": _is_bool, "spec": _is_spec,
     "origin_url": _matches(_URL), "head": _matches(_COMMIT), "base": _is_optional_commit,
     "source_task_id": _matches(placement_base._ID), "source_nonce": _matches(placement_base._NONCE),
+    "continuation": lambda value: isinstance(value, str),
     "mode": _is_mode, "push_gate": _is_push_gate, "branch": _is_optional_branch,
 }
 SCHEMA: dict[str, frozenset[str]] = {
+    "probe_session": frozenset({"continuation"}),
     "hello": frozenset(),
     "test_slots": frozenset(),
     "logins": frozenset(),
@@ -2129,6 +2131,10 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
                 pressure = admission_shadow._read_pressure_resources(Path("/proc"), ("cpu", "io"))
                 header.update(cpu_avg10=pressure["cpu.some"]["avg10"], cpu_avg60=pressure["cpu.some"]["avg60"],
                               io_full_avg60=pressure["io.full"]["avg60"], sample_age_s=time.monotonic() - started)
+        elif verb == "probe_session":
+            from lu_machinery.dispatcher.session_continue import probe
+
+            header = probe(request["continuation"], host.root)
         elif verb == "test_slots":
             header = host.test_slots()
         elif verb == "logins":

@@ -151,3 +151,58 @@ def test_a_bad_order_is_refused_and_leaves_nothing(world):
     assert not refused.stdout and not list(world.tasks.glob("bad-order*"))
     assert world.git(world.repo, "branch", "--format=%(refname:short)") == "main"
     assert not (world.repo / ".worktrees/dispatch").exists() and not pids_under(str(world.root))
+
+
+def test_continued_writer_answers_in_its_session_and_keeps_both_results(world):
+    """An ordinary start in place of a resume loses the conversation and the earlier answer."""
+    world.sandbox[-2:-2] = ["--setenv", "SESSION_SEAT", "cto", "--setenv", "DISPATCH_MIN_METER_LAUNCH_INTERVAL_S", "0"]
+    app = world.root / "home/.gemini/antigravity-cli"
+    (app / "conversations").mkdir(parents=True)
+    (app / "antigravity-oauth-token").write_text("fixture")
+    provider = world.root / "bin/agy"
+    provider.write_text(f"""#!{sys.executable}
+import json, pathlib, subprocess, sys, uuid
+app = pathlib.Path.home() / ".gemini/antigravity-cli/conversations"
+message = sys.stdin.read()
+previous = next((arg.split("=")[1] for arg in sys.argv if arg.startswith("--conversation=")), None)
+sid = previous or str(uuid.uuid4())
+file = app / (sid + ".db")
+if previous:
+    assert "What was the color?" in message
+    answer = file.read_text()
+    pathlib.Path("delivered.txt").write_text(answer)
+    for args in (["add", "delivered.txt"], ["commit", "-qm", "deliver"], ["push", "-q", "origin", "HEAD"]):
+        subprocess.run(["git", *args], check=True)
+else:
+    file.write_text("violet")
+    answer = "recorded"
+changes = json.dumps(dict(files=["delivered.txt"], outside=[])) if previous else '"none"'
+print(json.dumps({{"event":"init", "conversation_id":sid, "init":{{"model":"gemini-4-neon-high"}}}}))
+print(json.dumps({{"event":"step_update","step_update":{{"usage":{{"input_tokens":98,"cache_read_tokens":2}}}}}}))
+print(json.dumps({{"event":"result","result":{{"status":"SUCCESS","conversation_id":sid,
+    "response":answer + '\\nchanges: ' + changes, "usage":{{"input_tokens":98,"output_tokens":3}}}}}}))
+""")
+    provider.chmod(0o755)
+    message = world.root / "question"
+    message.write_text("What was the color?")
+
+    def order(*args):
+        issued = world.python("-m", "lu_machinery.dispatch", *args)
+        assert issued.returncode == 0, issued.stderr
+        task, nonce = issued.stdout.splitlines()
+        waited = world.python("-m", "lu_machinery.dispatch", "wait", task, "--run-nonce", nonce,
+                              "--timeout", "45", "--poll-interval", "0.1")
+        assert waited.returncode == (1 if task == "writer" else 0), waited.stderr + waited.stdout
+        wait_until(lambda: not pids_under(str(world.root)), timeout=20, message="end of dispatcher run")
+        return json.loads((world.tasks / f"{task}.json").read_text())
+
+    original = order("dispatch", "--agent", "agy", "--model", "gemini-4-neon-high", "--repo", "demo",
+                     "--mode", "workspace-write", "--task-id", "writer", "--owned-path", "delivered.txt",
+                     "--worktree", "--prompt", "Choose a color.", "--hard-timeout", "60")
+    assert original["status"] == "no_deliverable"
+    new = order("continue", "writer", "--message", str(message))
+    assert new["session"]["id"] == original["session"]["id"]
+    assert new["owned_paths"] == original["owned_paths"] == ["delivered.txt"]
+    assert new["continued_from"]["run_nonce"] == original["run_nonce"]
+    assert Path(original["result_file"]).read_text() == "recorded"
+    assert Path(new["result_file"]).read_text() == "violet"
