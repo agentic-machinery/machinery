@@ -2867,7 +2867,6 @@ def _task_in_archive_lock(task_id: str, task_root: Path) -> tuple[dict[str, Any]
     try:
         task_path = _hot_or_archived(task_root, f"{task_id}.json")
         task = json_depth.loads(task_path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
-        raw_reply = task_path.with_suffix(".result").read_bytes()
     except (OSError, ValueError) as exc:
         raise RecordError("review task record or reply unavailable") from exc
     if not isinstance(task, dict):
@@ -2875,6 +2874,18 @@ def _task_in_archive_lock(task_id: str, task_root: Path) -> tuple[dict[str, Any]
     # Legacy records have no embedded id; their canonical basename is still authoritative.
     if task.get("task_id", task_path.stem) != task_id:
         raise RecordError("review task record conflicts with canonical task identity")
+    from lu_machinery.orchestration.task_record_causes import safety_filter_refusal
+
+    if (refusal := safety_filter_refusal(task)) is not None:
+        cause, provider = refusal
+        raise RecordError(
+            f"PROVIDER_SAFETY_REFUSAL_NOT_A_VERDICT: task {task_id} ended with a provider safety filter "
+            f"refusal ({cause}, {provider}); it is not a verdict and does not count as a review round"
+        )
+    try:
+        raw_reply = task_path.with_suffix(".result").read_bytes()
+    except OSError as exc:
+        raise RecordError("review task record or reply unavailable") from exc
     if task.get("status") != "done":
         raise RecordError("review task is not done")
     expected = task.get("result_sha256")

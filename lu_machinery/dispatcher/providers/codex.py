@@ -25,7 +25,8 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import jsonl_lines
 from lu_machinery.dispatcher.providers import is_ukrainian_content_task, load_product_sources_server
 from lu_machinery.dispatcher.providers.stream_json import SOURCES_SERVER
-from lu_machinery.dispatcher.types import Invocation, ParsedResult, TaskSpec, mcp_failure_counts
+from lu_machinery.dispatcher.types import Invocation, ParsedResult, SafetyFilterRefusal, TaskSpec, mcp_failure_counts
+from lu_machinery.orchestration.task_record_causes import SUBJECT_POLICY_REFUSAL_CAUSE
 
 _LOG = logging.getLogger(__name__)
 
@@ -51,6 +52,19 @@ _SHELL_RULES = (
 # Failure codes (agent_runtime) for a provider that cannot take the run now: usage limits and no capacity.
 _OUT_OF_CAPACITY = frozenset({"rate_limited", "provider_overloaded"})
 _POLICY_REFUSALS = frozenset({"cyber_policy", "bio_policy", "misalignment_policy_violation"})
+_POLICY_MESSAGE_CODES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("cyber_policy", re.compile(r"This (?:request|content) (?:was|has been) flagged for (?:possible )?cyber")),
+    (
+        "bio_policy",
+        re.compile(r"This (?:request|content) (?:was|has been) flagged for (?:possible )?(?:biological\b|bio\b)"),
+    ),
+    (
+        "misalignment_policy_violation",
+        re.compile(
+            r"This request (?:violated the misalignment policy\.|was blocked due to a misalignment policy violation\.)"
+        ),
+    ),
+)
 _STDERR_EXCERPT = 500
 _CREATE_PROCESS_REJECTION = re.compile(r'''\bCreateProcess\s*\{\s*message\s*:\s*(?P<message>["']?Rejected\b)''')
 UNKNOWN_EXEC_REJECTION = "exec_rejection_unknown"
@@ -557,11 +571,27 @@ def _rollout_policy_code(body: bytes, thread_id: str) -> str | None:
     return code if isinstance(code, str) and code in _POLICY_REFUSALS else None
 
 
+def _policy_refusal_code(message: str) -> str | None:
+    """Return the closed policy code when ``message`` is a Codex terminal policy refusal, else None."""
+    if classify_provider_message(message) != SUBJECT_POLICY_REFUSAL_CAUSE:
+        return None
+    text = message.lstrip()
+    for code, pattern in _POLICY_MESSAGE_CODES:
+        if pattern.match(text):
+            return code
+    return ""
+
+
+def policy_refusal_error(code: str) -> str:
+    """Format the closed task-record error string for a Codex policy refusal without raw text."""
+    return f"codex: {SUBJECT_POLICY_REFUSAL_CAUSE} ({code})" if code else f"codex: {SUBJECT_POLICY_REFUSAL_CAUSE}"
+
+
 def parse(
     stdout: str, stderr: str, returncode: int, final_text: str | None, output_schema: dict | None = None,
 ) -> ParsedResult:
     usage, error, completed = None, None, False
-    terminal_seen, capacity, stream_clean = False, None, True
+    terminal_seen, capacity, policy_code, stream_clean = False, None, None, True
     sources_calls: set[str] = set()
     final: list[str] = []  # agent messages after the last tool call, in stream order
     for line in jsonl_lines(stdout):
@@ -612,8 +642,12 @@ def parse(
             # Only the terminal event's own message classifies the run, never agent text or notices.
             failure = event.get("error")
             message = failure.get("message") if isinstance(failure, dict) else None
-            if isinstance(message, str) and classify_provider_message(message) in _OUT_OF_CAPACITY:
-                capacity = message
+            if isinstance(message, str):
+                classified = classify_provider_message(message)
+                if classified in _OUT_OF_CAPACITY:
+                    capacity = message
+                elif classified == SUBJECT_POLICY_REFUSAL_CAUSE:
+                    policy_code = _policy_refusal_code(message)
         elif isinstance(kind, str) and kind.startswith("turn.") and kind != "turn.started":
             terminal_seen = True
             error = error or "codex: unknown terminal outcome"
@@ -638,6 +672,15 @@ def parse(
     )
     if capacity is not None and stream_clean:
         return result(text, usage, f"codex: {capacity}", rate_limited=True)
+    if policy_code is not None and stream_clean:
+        return result(
+            None,
+            usage,
+            policy_refusal_error(policy_code),
+            rate_limited=False,
+            sources_mcp_call_count=len(sources_calls),
+            safety_refusal=SafetyFilterRefusal(cause=SUBJECT_POLICY_REFUSAL_CAUSE, provider="openai"),
+        )
     if returncode:
         error = f"codex: exited with status {returncode}"
         from lu_machinery.orchestration.dispatch_admission import redact_paths

@@ -69,7 +69,7 @@ from lu_machinery.dispatcher import (
     write_boundary,
 )
 from lu_machinery.dispatcher.environment import canonical_host_roots, child_env
-from lu_machinery.dispatcher.types import Invocation, ParsedResult, StartRefusal, TaskSpec
+from lu_machinery.dispatcher.types import Invocation, ParsedResult, SafetyFilterRefusal, StartRefusal, TaskSpec
 from lu_machinery.dispatcher.watchdog import (
     TERMINAL_EXIT_GRACE_S,
     DeadlineExpired,
@@ -4309,15 +4309,42 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
                 return
     # Keep the original stream for the provider parser. Only a bounded, redacted diagnostic leaves
     # staging on a failed launch, even when the provider never opened stdout.
+    output_text = output.decode(errors="replace")
     error_text = errors.decode(errors="replace")
     provider = providers.load(spec.agent)
     parse_options = {"output_schema": change_report.transport(schema, reply=True)} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
-    parsed = provider.parse(output.decode(errors="replace"), error_text, code,
+    parsed = provider.parse(output_text, error_text, code,
                             final.decode(errors="replace") if final is not None else None, **parse_options)
+    if code >= 0 and parsed.error and parsed.safety_refusal is None:
+        recorded_policy = getattr(provider, "recorded_policy_code", None)
+        if recorded_policy is not None:
+            run_read_fn = getattr(run, "read", None)
+            run_doc_initial = run_read_fn() if callable(run_read_fn) else None
+            launches_initial = run_doc_initial.get("launches") if isinstance(run_doc_initial, Mapping) else None
+            launch_initial = launches_initial.get(str(n)) if isinstance(launches_initial, Mapping) else None
+            boundary_initial = launch_initial.get("boundary") if isinstance(launch_initial, Mapping) else None
+            if isinstance(boundary_initial, Mapping):
+                policy_code = recorded_policy(output_text, boundary_initial.get("codex_policy"))
+                if policy_code:
+                    parsed = replace(
+                        parsed,
+                        text=None,
+                        error=f"codex: {task_record_causes.SUBJECT_POLICY_REFUSAL_CAUSE} ({policy_code})",
+                        rate_limited=False,
+                        safety_refusal=SafetyFilterRefusal(
+                            cause=task_record_causes.SUBJECT_POLICY_REFUSAL_CAUSE,
+                            provider="openai",
+                        ),
+                    )
     tail = ""
     if code:
-        # Never put a command or a deliberately withheld excerpt back into a Codex error.
-        if getattr(parsed, "exec_rejection_reasons", ()) or "[stderr excerpt withheld:" in (parsed.error or ""):
+        # Never put a command or a deliberately withheld excerpt back into a Codex error,
+        # and never append raw or withheld stderr onto a provider safety-filter refusal.
+        if (
+            getattr(parsed, "exec_rejection_reasons", ())
+            or parsed.safety_refusal is not None
+            or "[stderr excerpt withheld:" in (parsed.error or "")
+        ):
             tail = parsed.error or ""
         else:
             tail = placement.stderr_tail(error_text)
@@ -4420,8 +4447,11 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             )
             run.abandon(oom_status, oom_error)
             return
-        if code >= 0 and not parsed.incomplete and parsed.provider_terminal_error_code is not None:
-            record["provider_terminal_error_code"] = parsed.provider_terminal_error_code
+        if code >= 0 and not parsed.incomplete:
+            if parsed.provider_terminal_error_code is not None:
+                record["provider_terminal_error_code"] = parsed.provider_terminal_error_code
+            if parsed.safety_refusal is not None:
+                record["provider_safety_refusal"] = parsed.safety_refusal.to_record()
         run.abandon("crashed" if code < 0 else "failed", failure(parsed.error or "provider exited unsuccessfully"))
         return
     if not text or not text.strip():
@@ -5248,7 +5278,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                     refusal_reason = store.RefusalReason.WORKER_FILESYSTEM_BOUNDARY
                 return
             sources_calls = _verified_sources_count(boundary)
-        if rollout_policy is not None and exit_code >= 0 and parsed.error:
+        if rollout_policy is not None and exit_code >= 0 and parsed.error and parsed.safety_refusal is None:
             # A typed policy refusal is only in the fresh thread's rollout. A contained run's task-local home goes
             # with the boundary's scratch, so its launcher records the code before removing it (#1083).
             if _in_boundary(spec):
@@ -5256,7 +5286,17 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             else:
                 code = rollout_policy(stdout, rollout_home) if rollout_home is not None else None
             if code:
-                parsed = replace(parsed, error=f"codex: provider_policy_refusal ({code})", rate_limited=False)
+                parsed = replace(
+                    parsed,
+                    text=None,
+                    error=f"codex: {task_record_causes.SUBJECT_POLICY_REFUSAL_CAUSE} ({code})",
+                    rate_limited=False,
+                    safety_refusal=SafetyFilterRefusal(
+                        cause=task_record_causes.SUBJECT_POLICY_REFUSAL_CAUSE,
+                        provider="openai",
+                    ),
+                )
+                text = None
         if spec.agent == "agy" and spec.mode == "read-only":
             # Only the boundary's receipt, written outside the sandbox, proves the run read-only and
             # supplies its Sources count (C-3027); without a verified one the run fails.
@@ -5327,6 +5367,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             # a correction cannot prove the original review never ran.
             if parsed.provider_terminal_error_code is not None and not (continuations or correction_launches):
                 record["provider_terminal_error_code"] = parsed.provider_terminal_error_code
+            if parsed.safety_refusal is not None and not (continuations or correction_launches):
+                record["provider_safety_refusal"] = parsed.safety_refusal.to_record()
         validate = status == "done" or (spec.mode == "workspace-write" and record["provider_terminal_failure"])
         if validate and schema is not None:
             from lu_machinery.agent_runtime.adapters._output_schema import (

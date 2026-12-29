@@ -28,7 +28,7 @@ from lu_machinery.orchestration.dispatch_admission import (
     read_regular_task_record_bytes,
     scan_record_candidates,
 )
-from lu_machinery.orchestration.task_record_causes import counts_as_lost_work
+from lu_machinery.orchestration.task_record_causes import counts_as_lost_work, safety_filter_refusal
 
 SCHEMA_VERSION = "failure-causes.v1"
 
@@ -36,6 +36,7 @@ CAUSE_ROWS: tuple[tuple[str, str], ...] = (
     ("start_refused_no_room", "Start refused, no room"),
     ("report_form_wrong", "Work done, report form wrong"),
     ("review_refused", "Review refused before it starts"),
+    ("provider_safety_refusal", "Refused by provider safety filter"),
     ("placement_transfer_lost", "Result not taken over from another server"),
     ("nothing_pushed", "Nothing pushed"),
     ("crashed", "Crashed"),
@@ -259,6 +260,9 @@ def classify_failure_cause(
         return "report_form_wrong", "changes_report_missing_or_invalid"
     if nsr == "review_setup_refusal" or error.startswith("review_setup_refusal:"):
         return "review_refused", _review_refusal_reason(record, error)
+    if (refusal := safety_filter_refusal(record)) is not None:
+        cause, provider = refusal
+        return "provider_safety_refusal", f"{provider}:{cause}"
     if nsr not in ("admission_capacity", "route_eligibility") and (
         nsr == "worker_placement"
         or _has_error_prefix(error, "placement_")

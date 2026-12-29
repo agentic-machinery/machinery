@@ -772,6 +772,61 @@ def is_delivered_report_record(
     return True
 
 
+SUBJECT_POLICY_REFUSAL_CAUSE = "provider_policy_refusal"
+OUTPUT_CONTENT_FILTER_CAUSE = "output_content_filter"
+SAFETY_FILTER_REFUSAL_CAUSES = frozenset({
+    SUBJECT_POLICY_REFUSAL_CAUSE,
+    OUTPUT_CONTENT_FILTER_CAUSE,
+})
+SAFETY_FILTER_REFUSAL_PROVIDERS = frozenset({"openai", "google"})
+
+_CODEX_POLICY_REFUSAL_ERROR_RE = re.compile(
+    r"^codex: provider_policy_refusal(?: \((?:cyber_policy|bio_policy|misalignment_policy_violation)\))?$"
+)
+_AGY_OUTPUT_FILTER_ERROR_RE = re.compile(
+    r"^agy: output_content_filter(?: \(copyright\))?$"
+)
+
+
+def _strip_orphaned_children_prefix(error: str) -> str:
+    if error.startswith("orphaned_child_tasks:") and ";" in error:
+        return error.split(";", 1)[1].lstrip()
+    return error
+
+
+def safety_filter_refusal(record: Mapping[str, Any]) -> tuple[str, str] | None:
+    """Return ``(cause, provider)`` when ``record`` ended in a provider safety-filter refusal.
+
+    Accepts both the structured ``provider_safety_refusal`` field written by current supervisors
+    and historical closed error strings (for example ``codex: provider_policy_refusal (cyber_policy)``).
+    Only closed, full-string error formats match so ordinary failures quoting refusal text never classify.
+    """
+    if record.get("status") != "failed" or record.get("never_started_reason") is not None:
+        return None
+    structured = record.get("provider_safety_refusal")
+    if isinstance(structured, Mapping) and set(structured) == {"cause", "provider"}:
+        cause = structured.get("cause")
+        provider = structured.get("provider")
+        if (
+            type(cause) is str
+            and cause in SAFETY_FILTER_REFUSAL_CAUSES
+            and type(provider) is str
+            and provider in SAFETY_FILTER_REFUSAL_PROVIDERS
+        ):
+            return cause, provider
+        return None
+    for field in ("error", "provider_terminal_error"):
+        raw = record.get(field)
+        if not isinstance(raw, str) or not raw:
+            continue
+        cleaned = _strip_orphaned_children_prefix(raw.strip())
+        if _CODEX_POLICY_REFUSAL_ERROR_RE.fullmatch(cleaned):
+            return SUBJECT_POLICY_REFUSAL_CAUSE, "openai"
+        if _AGY_OUTPUT_FILTER_ERROR_RE.fullmatch(cleaned):
+            return OUTPUT_CONTENT_FILTER_CAUSE, "google"
+    return None
+
+
 def counts_as_lost_work(
     record: Mapping[str, Any],
     *,

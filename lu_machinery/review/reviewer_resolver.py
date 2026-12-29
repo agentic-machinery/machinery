@@ -1178,6 +1178,9 @@ class ResolverInputs:
     owned_paths: tuple[str, ...] = ()
     # Normalized paths that inferred a subject seat. Trace text only.
     subject_evidence: tuple[str, ...] = ()
+    # Concrete families that previously refused this PR via a provider safety filter (subject refusal).
+    # Excluded across all heads of the PR so the same company is not asked again.
+    safety_refused_families: frozenset[str] = field(default_factory=frozenset)
     first_reviewer_family: str | None = None
     # Complete branch authorship (#9739): every committed author family plus an
     # incoming writer's (``record_cf_verdict.collect_branch_review_facts``).
@@ -1408,7 +1411,7 @@ class ReviewerResolution:
     def reason_code(self) -> str | None:
         # Typed refusals use a prefix in the existing receipt field. Ordinary
         # resolutions keep the same serialized fields as historical receipts.
-        for code in (_BROWSER_UNAVAILABLE, _ROUTING_STALE):
+        for code in (_BROWSER_UNAVAILABLE, _ROUTING_STALE, PROVIDER_SAFETY_REFUSAL_NO_ALTERNATE):
             if self.fail_closed_reason and self.fail_closed_reason.startswith(f"{code}:"):
                 return code
         return None
@@ -1435,6 +1438,17 @@ _DUAL_FAMILY_QUORUM_RULE = (
     "formal-review-eligible families; whichever family the hidden author actually "
     "was, at least one verdict is necessarily cross-family"
 )
+
+PROVIDER_SAFETY_REFUSAL_NO_ALTERNATE = "PROVIDER_SAFETY_REFUSAL_NO_ALTERNATE"
+
+
+def _safety_refusal_no_alternate(refused_families: frozenset[str]) -> str:
+    """One-line refusal when no other qualified reviewer family is free after a provider safety refusal."""
+    refused_list = ", ".join(sorted(refused_families))
+    return (
+        f"{PROVIDER_SAFETY_REFUSAL_NO_ALTERNATE}: no other qualified reviewer family is free for this pull request "
+        f"after excluding {refused_list} (provider safety filter refusal); will not retry {refused_list}"
+    )
 
 
 def _plan_refusal(resolution: ReviewerResolution, inputs: ResolverInputs) -> ReviewerResolution:
@@ -2073,6 +2087,24 @@ def _evaluate_candidate(
                 health=health,
                 capacity=capacity,
             )
+    if candidate.family in inputs.safety_refused_families:
+        return CandidateResult(
+            name=candidate.name,
+            concrete_model=candidate.concrete_model,
+            family=candidate.family,
+            route=candidate.route,
+            transport=candidate.transport,
+            invocation=candidate.invocation,
+            quality_tier=candidate.quality_tier,
+            requires_silence_timeout=candidate.requires_silence_timeout,
+            status="excluded",
+            reason=(
+                f"provider safety filter refused this pull request ({candidate.family}) "
+                "— will not retry the same family"
+            ),
+            health=health,
+            capacity=capacity,
+        )
 
     # #10073 / NEON-SOLTIER-1120 / #3162: Gemini review runs only through native AGY or the Gemini API route.
     # Pins, custom ladders, advisory evaluation and forged roles cannot bypass the transport boundary.
@@ -2885,6 +2917,8 @@ def resolve_reviewer(
                 else None
             )
         if quorum_failure is not None:
+            if inputs.safety_refused_families and any(row.family in inputs.safety_refused_families for row in trace):
+                quorum_failure = _safety_refusal_no_alternate(inputs.safety_refused_families)
             resolution = resolution_type(
                 selected=None,
                 advisory=tuple(advisory),
@@ -3071,6 +3105,12 @@ def resolve_reviewer(
             f"{sorted(complete_authors or ())}; "
             + (failure or "; ".join(f"{row.name}: {row.reason or row.status}" for row in trace))
         )
+    if (
+        selected is None
+        and inputs.safety_refused_families
+        and any(row.family in inputs.safety_refused_families for row in trace)
+    ):
+        failure = _safety_refusal_no_alternate(inputs.safety_refused_families)
 
     resolution = resolution_type(
         selected=selected,

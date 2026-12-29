@@ -89,6 +89,10 @@ def _load_review_symbol(name: str) -> Any:
         from lu_machinery.review import record_cf_verdict
 
         return getattr(record_cf_verdict, name)
+    if name in {"LineageRefused", "pr_safety_refused_families"}:
+        from lu_machinery.review import review_lineage
+
+        return getattr(review_lineage, name)
     if name in {"REVIEW_CANDIDATES", "RedTeamResolution", "ResolverInputs", "resolve_reviewer"}:
         from lu_machinery.review import reviewer_resolver
 
@@ -137,6 +141,8 @@ _LAZY_LOADERS: dict[str, Callable[[str], Any]] = {
             "authorship_exclude_sha",
             "collect_branch_review_facts",
             "refuse_excluded_only_range",
+            "LineageRefused",
+            "pr_safety_refused_families",
             "REVIEW_CANDIDATES",
             "RedTeamResolution",
             "ResolverInputs",
@@ -702,6 +708,7 @@ def resolve_placed_pr(
         state_file = Path(directory) / "state.json"
         _save_state(state_file, {"target": asdict(target), "target_args": {
             "repo_root": str(root), "mode": "pr", "pr": number, "base": target.base_ref_name,
+            **({"branch": fields["branch"]} if isinstance(fields.get("branch"), str) else {}),
         }})
         argv = ["--state-file", str(state_file), "resolve-reviewer", f"--repository={repository}",
                 f"--author-model={author_model}"]
@@ -786,6 +793,7 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
         raise CloseoutStateError("review_target_required: resolve the target first or supply --owned-path")
     changed_paths = target.changed_paths if target else ()
     facts = None
+    safety_refused_families: frozenset[str] = frozenset()
     if target:
         # numstat display paths compact renames (a/{old => new}/file). Read
         # literal filenames from the frozen endpoints instead of parsing that
@@ -811,6 +819,7 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
             # same facts the verdict recorder accepts (#9739). --author-model is
             # added to them, never substituted for them.
             branch_facts_error = _lazy("BranchFactsError")
+            lineage_refused = _lazy("LineageRefused")
             machinery_config_error = _lazy("MachineryConfigError")
             try:
                 head_sha = target.head_sha
@@ -827,8 +836,9 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
                     else ()
                 )
                 task_root = (Path(args.task_root) if args.task_root else _lazy("tasks_dir")()).absolute()
+                target_repository = args.repository or _checkout_repository(repo_root)
                 facts = _lazy("collect_branch_review_facts")(
-                    repository=args.repository or _checkout_repository(repo_root),
+                    repository=target_repository,
                     repo_root=repo_root,
                     base_tip_sha=base_sha,
                     head_sha=head_sha,
@@ -840,7 +850,15 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
                     unknown_history=history,
                 )
                 _lazy("refuse_excluded_only_range")(facts, repo_root=repo_root, exclude_sha=exclude)
-            except (branch_facts_error, CloseoutStateError, machinery_config_error) as exc:
+                target_pr = target_args.get("pr") if type(target_args.get("pr")) is int else None
+                target_branch = target_args.get("branch") if isinstance(target_args.get("branch"), str) else None
+                safety_refused_families = _lazy("pr_safety_refused_families")(
+                    task_root,
+                    repository=target_repository,
+                    number=target_pr,
+                    branch=target_branch,
+                )
+            except (branch_facts_error, CloseoutStateError, lineage_refused, machinery_config_error) as exc:
                 failed: dict[str, Any] = {
                     "selected": None,
                     "fail_closed_reason": f"branch review facts unavailable: {exc}",
@@ -908,6 +926,7 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
         "routing_snapshot": routing_snapshot,
         "author_family": None if automation else args.author_family,
         "claude_account": account,
+        "safety_refused_families": safety_refused_families,
     }
     if facts is not None:
         inputs = facts.resolver_inputs(risk=args.risk, review_profile=args.review_profile, **common)
@@ -953,6 +972,8 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
     }
     if resolution.reason_code:
         payload["reason_code"] = resolution.reason_code
+    if safety_refused_families:
+        payload["safety_refused_families"] = sorted(safety_refused_families)
     if resolution.review_scopes:
         scopes = {scope.reviewer_family: asdict(scope) for scope in resolution.review_scopes}
         payload["quorum"] = [{**asdict(seat), "scope": scopes[seat.family]} for seat in resolution.quorum]

@@ -585,3 +585,73 @@ def test_delivered_old_reports_hot_placed_and_archived_local_do_not_count_as_fai
     assert report["all_ended"]["total"] == 3
     assert by_key["placement_transfer_lost"]["total"] == 1
     assert by_key["nothing_pushed"]["total"] == 0
+
+
+def test_counts_provider_safety_refusals_by_provider_and_ignores_quoted_failures(tmp_path: Path) -> None:
+    """Defect class (#3170 AC-01/AC-04/AC-05): provider safety refusals (both new structured records and legacy
+    codex: provider_policy_refusal strings) are missing from failure_causes, or ordinary failures quoting refusal
+    words are miscounted as safety refusals."""
+    _write_record(
+        tmp_path,
+        "debt28-guard-reads-r1b",
+        agent="codex",
+        mode="read-only",
+        status="failed",
+        error="codex: provider_policy_refusal (cyber_policy)",
+        provider_safety_refusal={"cause": "provider_policy_refusal", "provider": "openai"},
+        finished_at="2026-12-28T23:00:00+00:00",
+    )
+    # Historical record written before provider_safety_refusal existed still classifies by its closed error string.
+    _write_record(
+        tmp_path,
+        "review-2394-r4b",
+        agent="codex",
+        mode="read-only",
+        status="failed",
+        error="codex: provider_policy_refusal (cyber_policy)",
+        finished_at="2026-12-28T23:05:00+00:00",
+    )
+    _write_record(
+        tmp_path,
+        "agy-copyright-1",
+        agent="agy",
+        mode="workspace-write",
+        status="failed",
+        error="agy: output_content_filter (copyright)",
+        provider_safety_refusal={"cause": "output_content_filter", "provider": "google"},
+        finished_at="2026-12-28T23:10:00+00:00",
+    )
+    # False hit: ordinary no_commits_no_changes (like cto-triage4) or a failed run quoting the phrase.
+    _write_record(
+        tmp_path,
+        "cto-triage4",
+        agent="codex",
+        mode="workspace-write",
+        status="no_deliverable",
+        error="no_commits_no_changes",
+        finished_at="2026-12-28T23:15:00+00:00",
+    )
+    _write_record(
+        tmp_path,
+        "quoted-failure",
+        agent="codex",
+        mode="read-only",
+        status="failed",
+        error="codex: exited with status 1: test quoted This content was flagged for possible cybersecurity risk",
+        finished_at="2026-12-28T23:20:00+00:00",
+    )
+
+    report = failure_causes.count_failure_causes(
+        start_date="2026-12-28",
+        end_date="2026-12-28",
+        tasks_root=tmp_path,
+        now=datetime(2026, 12, 29, 1, 0, tzinfo=UTC),
+    )
+    by_key = {row["key"]: row for row in report["rows"]}
+    assert by_key["provider_safety_refusal"]["total"] == 3
+    assert by_key["nothing_pushed"]["total"] == 1
+    reasons = {item["reason"]: item["total"] for item in report["reasons"]["provider_safety_refusal"]}
+    assert reasons == {
+        "openai:provider_policy_refusal": 2,
+        "google:output_content_filter": 1,
+    }

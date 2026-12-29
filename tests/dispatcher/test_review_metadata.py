@@ -1128,3 +1128,83 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
     record = dispatch(*bound(state / "lesson-1.manifest.yaml", "a1-live"), agent="claude", model="claude-opus-5-6")
     assert record["model"] == "claude-opus-5-6" and record["worktree_base_sha"] == head
     assert record["review_attempt"]["attempt_id"] == "a1-live"
+
+
+def test_review_dispatch_refuses_safety_refused_family_on_same_pr(dispatch, tmp_path, monkeypatch, capsys):
+    """Defect class (#3170 AC-02): direct dispatch admission re-asks a reviewer family whose safety filter already
+    refused the pull request, even after a new head is pushed."""
+    origin = tmp_path / "origin.git"
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True, capture_output=True)
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", "--bare", str(repo), str(origin)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(origin)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "claude/debt28-guard-reads"], check=True, capture_output=True)
+    (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-q", "-m", "head 1\n\nX-Agent: claude/claude-opus-5-6"],
+        check=True, capture_output=True,
+    )
+    head1 = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    (repo / "app.py").write_text("x = 3\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-q", "-m", "head 2\n\nX-Agent: claude/claude-opus-5-6"],
+        check=True, capture_output=True,
+    )
+    head2 = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+    tasks_dir = store.tasks_dir()
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+    (tasks_dir / "debt28-guard-reads-r1b.json").write_text(
+        json.dumps({
+            "schema_version": 2,
+            "task_id": "debt28-guard-reads-r1b",
+            "repository": "example/machinery",
+            "pr": 3985,
+            "review_branch": "claude/debt28-guard-reads",
+            "worktree_base_sha": head1,
+            "pinned_head": head1,
+            "run_nonce": "a" * 32,
+            "mode": "read-only",
+            "agent": "codex",
+            "model": CURRENT_SOL,
+            "require_review_verdict": True,
+            "review_profile": "infra",
+            "started_at": "2026-12-28T22:00:00+00:00",
+            "finished_at": "2026-12-28T22:01:00+00:00",
+            "status": "failed",
+            "returncode": 1,
+            "result_sha256": None,
+            "error": "codex: provider_policy_refusal (cyber_policy)",
+            "provider_safety_refusal": {"cause": "provider_policy_refusal", "provider": "openai"},
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(git, "resolve_repo", lambda _: (repo, dict(key="machinery", github="example/machinery")))
+    monkeypatch.setattr(git, "review_branch_start", lambda *a, **k: head2)
+    monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path / "planned", "codex/review", head2))
+    monkeypatch.setattr(checks, "check_branch_author_families", BRANCH_AUTHOR_FAMILIES)
+
+    dispatch(
+        "--mode", "read-only", "--repo", "machinery", "--branch", "claude/debt28-guard-reads",
+        "--pinned-head", head2, "--review-profile", "infra", "--risk", "high", "--require-review-verdict",
+        agent="sol", model=CURRENT_SOL, expected=2, refusal="review_setup_refusal",
+    )
+    assert "provider safety filter already refused this pull request for family openai" in capsys.readouterr().err
+    with pytest.raises(checks.RefusalError, match="provider safety filter already refused this pull request for family openai"):
+        BRANCH_AUTHOR_FAMILIES(
+            SimpleNamespace(
+                agent="codex", task_id="check-pr", review_attempt=None, branch="claude/debt28-guard-reads", pr=3985,
+                review_mode="cross_family", review_profile="infra", trial_role=None, risk="high",
+                review_author_model="claude-opus-5-6", language_lane=None, owned_path=[], require_review_verdict=True,
+                claude_account=None,
+            ),
+            repo, dict(key="machinery", github="example/machinery"), head2, CURRENT_SOL,
+        )

@@ -1297,4 +1297,185 @@ def test_review_schema_binds_installed_release_from_machinery_worktree_with_diff
         })
 
 
+_CYBER_REFUSAL_MESSAGE = (
+    "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. "
+    "If you\u2019re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak "
+    "access via https://example.invalid/daybreak before retrying."
+)
+
+
+def test_codex_turn_failed_safety_refusal_replays_named_runs_without_withheld_text(tmp_path):
+    """Defect class (#3170 AC-01/AC-04): Codex turn.failed cybersecurity refusals with no rollout code or on placed
+    peers fell back to withheld stderr cause unknown instead of codex: provider_policy_refusal (cyber_policy)."""
+    from lu_machinery.dispatcher.types import SafetyFilterRefusal, TaskSpec
+
+    stdout = "\n".join(
+        json.dumps(event)
+        for event in (
+            {"type": "thread.started", "thread_id": _THREAD},
+            {"type": "turn.started"},
+            {"type": "error", "message": _CYBER_REFUSAL_MESSAGE},
+            {"type": "turn.failed", "error": {"message": _CYBER_REFUSAL_MESSAGE}},
+        )
+    ) + "\n"
+    raw_stderr = f"\x1b[31mERROR:\x1b[0m {_CYBER_REFUSAL_MESSAGE}\nsecret /home/ops/private/token"
+    parsed = codex.parse(stdout, raw_stderr, 1, None)
+    assert parsed.error == "codex: provider_policy_refusal (cyber_policy)"
+    assert parsed.text is None
+    assert parsed.rate_limited is False
+    assert parsed.safety_refusal == SafetyFilterRefusal(cause="provider_policy_refusal", provider="openai")
+    for forbidden in ("Daybreak", "example.invalid", "withheld", "rephrasing", "/home/ops"):
+        assert forbidden not in parsed.error
+
+    # Bio and misalignment terminal refusals keep their closed codes without storing raw text.
+    bio_stdout = json.dumps({"type": "turn.failed", "error": {"message": "This content was flagged for possible biological risk."}})
+    bio = codex.parse(bio_stdout, raw_stderr, 1, None)
+    assert bio.error == "codex: provider_policy_refusal (bio_policy)"
+    assert bio.safety_refusal == SafetyFilterRefusal(cause="provider_policy_refusal", provider="openai")
+
+    mis_stdout = json.dumps({"type": "turn.failed", "error": {"message": "This request violated the misalignment policy."}})
+    mis = codex.parse(mis_stdout, raw_stderr, 1, None)
+    assert mis.error == "codex: provider_policy_refusal (misalignment_policy_violation)"
+    assert mis.safety_refusal == SafetyFilterRefusal(cause="provider_policy_refusal", provider="openai")
+
+    # Placed settlement preserves both turn.failed refusals and boundary codex_policy receipts without leaking stderr.
+    class _FakeRun:
+        def __init__(self, stream_body: str, boundary_policy: dict[str, str] | None, abandoned: list[tuple[str, str | None]]):
+            self._stream_body = stream_body
+            self._boundary_policy = boundary_policy
+            self._abandoned = abandoned
+
+        def imported_output(self, _n, name):
+            if name == "stdout":
+                return self._stream_body.encode("utf-8")
+            if name == "stderr":
+                return raw_stderr.encode("utf-8")
+            return None
+
+        def read(self):
+            return {"launches": {"1": {"boundary": {"codex_policy": self._boundary_policy} if self._boundary_policy else {}}}}
+
+        def abandon(self, status, error):
+            self._abandoned.append((status, error))
+
+    for stream_body, boundary_policy in (
+        (stdout, None),
+        (
+            "\n".join(
+                json.dumps(event)
+                for event in (
+                    {"type": "thread.started", "thread_id": _THREAD},
+                    {"type": "turn.started"},
+                    {"type": "turn.failed", "error": {"message": "provider text"}},
+                )
+            ) + "\n",
+            {"thread_id": _THREAD, "code": "cyber_policy"},
+        ),
+    ):
+        abandoned: list[tuple[str, str | None]] = []
+        record: dict[str, object] = {"task_id": "debt28-guard-reads-r1b", "run_nonce": "a" * 32}
+        spec = TaskSpec(
+            task_id="debt28-guard-reads-r1b", agent="codex", model=CURRENT_SOL, effort="high",
+            mode="read-only", worktree=tmp_path, prompt_file=tmp_path / "p", final_file=tmp_path / "f",
+        )
+        stdout_log = tmp_path / "stdout.log"
+        stderr_log = tmp_path / "stderr.log"
+        worker._settle_placed_provider(
+            _FakeRun(stream_body, boundary_policy, abandoned), spec, record,
+            SimpleNamespace(n=1, returncode=1), stdout_log, stderr_log, None,
+        )
+        assert abandoned == [("failed", "codex: provider_policy_refusal (cyber_policy)")]
+        assert record["provider_safety_refusal"] == {"cause": "provider_policy_refusal", "provider": "openai"}
+        assert "Daybreak" not in stderr_log.read_text(encoding="utf-8")
+        assert "/home/ops" not in stderr_log.read_text(encoding="utf-8")
+
+
+def test_agy_output_copyright_filter_is_named_apart_without_withheld_text():
+    """Defect class (#3170 AC-01): AGY output copyright filter fell through to unclassified error instead of a
+    closed output_content_filter cause separate from subject policy refusals."""
+    from lu_machinery.dispatcher.providers import agy
+    from lu_machinery.dispatcher.types import SafetyFilterRefusal
+
+    stdout = "\n".join(
+        json.dumps(event)
+        for event in (
+            {"event": "init", "model": "gemini-4-neon-high"},
+            {
+                "event": "result",
+                "result": {
+                    "status": "ERROR",
+                    "response": "",
+                    "error": (
+                        "agent executor error: generating and executing: A response attempt was blocked by content "
+                        "safety filters: The generated content was filtered because it may contain material that "
+                        "resembles existing copyrighted works. verbatim-excerpt-secret"
+                    ),
+                },
+            },
+        )
+    ) + "\n"
+    parsed = agy.parse(stdout, "raw stderr text", 3, None)
+    assert parsed.error == "agy: output_content_filter (copyright)"
+    assert parsed.text is None
+    assert parsed.safety_refusal == SafetyFilterRefusal(cause="output_content_filter", provider="google")
+    assert "verbatim-excerpt-secret" not in parsed.error
+    assert "copyrighted works" not in parsed.error
+
+
+def test_ordinary_failure_quoting_safety_refusal_words_is_not_classified_as_refusal():
+    """Defect class (#3170 AC-05): ordinary failures whose commands, replies, notices, or stderr quote safety-filter
+    wording (e.g. a review of this change or cto-triage4) are misclassified as provider refusals."""
+    from lu_machinery.dispatcher.providers import agy
+
+    quoted_items_stdout = "\n".join(
+        json.dumps(event)
+        for event in (
+            {"type": "thread.started", "thread_id": _THREAD},
+            {"type": "turn.started"},
+            {
+                "type": "item.completed",
+                "item": {
+                    "type": "command_execution",
+                    "command": f"grep '{_CYBER_REFUSAL_MESSAGE}' lu_machinery/",
+                    "aggregated_output": _CYBER_REFUSAL_MESSAGE,
+                },
+            },
+            {
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": _CYBER_REFUSAL_MESSAGE},
+            },
+            {"type": "error", "message": _CYBER_REFUSAL_MESSAGE},
+            {"type": "turn.failed", "error": {"message": "stream disconnected before completion"}},
+        )
+    ) + "\n"
+    parsed_cmd = codex.parse(quoted_items_stdout, f"\x1b[31m{_CYBER_REFUSAL_MESSAGE}\x1b[0m", 1, None)
+    assert parsed_cmd.safety_refusal is None
+    assert "provider_policy_refusal" not in (parsed_cmd.error or "")
+
+    # Mid-sentence quote inside turn.failed is not a provider refusal either (anchored match).
+    quoted_mid = json.dumps({
+        "type": "turn.failed",
+        "error": {"message": f"unexpected status 400 Bad Request: {_CYBER_REFUSAL_MESSAGE}"},
+    })
+    parsed_mid = codex.parse(quoted_mid, "", 1, None)
+    assert parsed_mid.safety_refusal is None
+    assert "provider_policy_refusal" not in (parsed_mid.error or "")
+
+    # AGY quoting the copyright filter text inside a different error or stderr is not classified as output_content_filter.
+    agy_quoted = json.dumps({
+        "event": "result",
+        "result": {
+            "status": "ERROR",
+            "response": "",
+            "error": (
+                "API error: test quoted 'A response attempt was blocked by content safety filters: "
+                "The generated content was filtered because it may contain material that resembles existing copyrighted works.'"
+            ),
+        },
+    })
+    parsed_agy = agy.parse(agy_quoted, "A response attempt was blocked by content safety filters", 3, None)
+    assert parsed_agy.safety_refusal is None
+    assert "output_content_filter" not in (parsed_agy.error or "")
+
+
 pytestmark = [pytest.mark.usefixtures('configured_roots')]
