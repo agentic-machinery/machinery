@@ -1133,31 +1133,36 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
 def test_review_dispatch_refuses_safety_refused_family_on_same_pr(dispatch, tmp_path, monkeypatch, capsys):
     """Defect class (#3170 AC-02): direct dispatch admission re-asks a reviewer family whose safety filter already
     refused the pull request, even after a new head is pushed."""
+    def _git(*args: str, cwd: Path | None = None) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd) if cwd is not None else None,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return proc.stdout.strip()
+
     origin = tmp_path / "origin.git"
     repo = tmp_path / "repo"
-    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True, capture_output=True)
+    _git("init", "-b", "main", str(repo))
+    _git("config", "user.email", "t@example.com", cwd=repo)
+    _git("config", "user.name", "T", cwd=repo)
     (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True, capture_output=True)
-    subprocess.run(["git", "clone", "-q", "--bare", str(repo), str(origin)], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(origin)], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "claude/debt28-guard-reads"], check=True, capture_output=True)
+    _git("add", "app.py", cwd=repo)
+    _git("commit", "-q", "-m", "base", cwd=repo)
+    _git("clone", "-q", "--bare", str(repo), str(origin))
+    _git("remote", "add", "origin", str(origin), cwd=repo)
+    _git("checkout", "-q", "-b", "claude/debt28-guard-reads", cwd=repo)
     (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True, capture_output=True)
-    subprocess.run(
-        ["git", "-C", str(repo), "commit", "-q", "-m", "head 1\n\nX-Agent: claude/claude-opus-5-6"],
-        check=True, capture_output=True,
-    )
-    head1 = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    _git("add", "app.py", cwd=repo)
+    _git("commit", "-q", "-m", "head 1\n\nX-Agent: claude/claude-opus-5-6", cwd=repo)
+    head1 = _git("rev-parse", "HEAD", cwd=repo)
     (repo / "app.py").write_text("x = 3\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True, capture_output=True)
-    subprocess.run(
-        ["git", "-C", str(repo), "commit", "-q", "-m", "head 2\n\nX-Agent: claude/claude-opus-5-6"],
-        check=True, capture_output=True,
-    )
-    head2 = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    _git("add", "app.py", cwd=repo)
+    _git("commit", "-q", "-m", "head 2\n\nX-Agent: claude/claude-opus-5-6", cwd=repo)
+    head2 = _git("rev-parse", "HEAD", cwd=repo)
 
     tasks_dir = store.tasks_dir()
     tasks_dir.mkdir(parents=True, exist_ok=True)
