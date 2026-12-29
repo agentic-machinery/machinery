@@ -601,3 +601,415 @@ def test_publish_github_and_client_url_repo_mismatch_guards(tmp_path):
     )
     assert res_kelvin.status == 400 and res_kelvin.error == "github_invalid_command" and res_kelvin.reason == "repository_mismatch"
     assert seen_paths == []
+
+
+# --- PR approval, merge and merge-queue writes require the typed publisher ---
+
+
+@pytest.fixture()
+def _private_public_catalog(monkeypatch):
+    from lu_machinery.opsec import prepublish as gate
+    from tests.opsec_fixtures import CATALOG
+
+    monkeypatch.setattr(gate, "catalog", lambda: CATALOG)
+    monkeypatch.setattr(gate, "_packaged_catalog", lambda: CATALOG)
+    monkeypatch.delenv("AGENT_NO_MERGE", raising=False)
+
+
+def _assert_one_line_publisher_refusal(message: str, verb: str) -> None:
+    assert "\n" not in message and "\r" not in message, f"refusal must be one line: {message!r}"
+    assert f"python -m lu_machinery.publish {verb}" in message, f"expected {verb} in {message!r}"
+
+
+@pytest.mark.usefixtures("_private_public_catalog")
+@pytest.mark.parametrize("repo", ["unit/private", "unit/public"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["pr", "merge", "1"],
+        ["pr", "merge"],
+        ["pr", "merge", "1", "--squash"],
+        ["pr", "merge", "1", "-s"],
+        ["pr", "merge", "1", "--merge"],
+        ["pr", "merge", "1", "-m"],
+        ["pr", "merge", "1", "--rebase"],
+        ["pr", "merge", "1", "-r"],
+        ["pr", "merge", "1", "--auto"],
+        ["pr", "merge", "1", "--auto", "--squash"],
+        ["pr", "merge", "1", "--admin"],
+        ["pr", "merge", "1", "--match-head-commit", "a" * 40],
+        ["pr", "merge", "1", "--subject", "title", "--body", "body"],
+        ["pr", "merge", "1", "--disable-auto", "--squash"],
+        ["pr", "merge", "1", "--disable-auto", "--auto"],
+        ["pr", "merge", "1", "--disable-auto=false"],
+        ["pr", "merge", "1", "--", "--disable-auto"],
+        ["pr", "merge", "1", "--future-merge-flag"],
+        ["pr", "enqueue", "1"],
+        ["pr", "queue", "1"],
+        ["pr", "auto-merge", "1"],
+        ["pr", "automerge", "1"],
+        ["pr", "land", "1"],
+    ],
+)
+def test_raw_cli_pr_merge_and_queue_ways_are_refused(args, repo):
+    """Defect class: raw gh pr merge/queue commands bypass typed publisher readiness checks."""
+    with pytest.raises(PublishBlocked) as refused:
+        admit(args, cwd=".", environment={"GH_REPO": repo}, reader=lambda *a, **k: pytest.fail("no execution"))
+    _assert_one_line_publisher_refusal(str(refused.value), "pr-merge")
+
+    # Leading repository selector global flags must hit the exact same refusal.
+    with pytest.raises(PublishBlocked) as prefixed:
+        admit(["-R", repo, *args], cwd=".", environment={}, reader=lambda *a, **k: pytest.fail("no execution"))
+    _assert_one_line_publisher_refusal(str(prefixed.value), "pr-merge")
+
+
+@pytest.mark.usefixtures("_private_public_catalog")
+@pytest.mark.parametrize("repo", ["unit/private", "unit/public"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["pr", "review", "1", "--approve"],
+        ["pr", "review", "1", "-a"],
+        ["pr", "review", "1", "--approve", "--body", "looks good"],
+        ["pr", "review", "1", "--approve=true"],
+        ["pr", "review", "1", "-ac"],
+        ["pr", "review", "1", "--comment", "--approve"],
+        ["pr", "review", "1", "--request-changes", "-a"],
+        ["pr", "review", "1"],
+        ["pr", "review", "1", "--body", "ambiguous review without verdict flag"],
+        ["pr", "review", "1", "--comment", "--request-changes"],
+        ["pr", "review", "1", "--future-review-flag"],
+        ["pr", "approve", "1"],
+    ],
+)
+def test_raw_cli_pr_approval_and_ambiguous_review_ways_are_refused(args, repo):
+    """Defect class: raw gh pr review --approve or ambiguous review bypasses typed publisher."""
+    with pytest.raises(PublishBlocked) as refused:
+        admit(args, cwd=".", environment={"GH_REPO": repo}, reader=lambda *a, **k: pytest.fail("no execution"))
+    _assert_one_line_publisher_refusal(str(refused.value), "pr-review")
+
+    with pytest.raises(PublishBlocked) as prefixed:
+        admit(["-R", repo, *args], cwd=".", environment={}, reader=lambda *a, **k: pytest.fail("no execution"))
+    _assert_one_line_publisher_refusal(str(prefixed.value), "pr-review")
+
+
+@pytest.mark.usefixtures("_private_public_catalog")
+@pytest.mark.parametrize("repo", ["unit/private", "unit/public"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["api", "-X", "PUT", "repos/{repo}/pulls/1/merge"],
+        ["api", "--method", "PUT", "repos/{repo}/pulls/1/merge", "-f", "merge_method=squash"],
+        ["api", "-XPUT", "repos/{repo}/pulls/1/merge"],
+        ["api", "-iXPUT", "repos/{repo}/pulls/1/merge"],
+        ["api", "-X", "POST", "repos/{repo}/pulls/1/merge"],
+        ["api", "-X", "PUT", "/repos/{repo}/pulls/1/merge"],
+        ["api", "-X", "PUT", "https://api.github.com/repos/{repo}/pulls/1/merge"],
+        ["api", "-X", "PUT", "repos/{repo}/pulls/1/MERGE"],
+        ["api", "-X", "PUT", "repos/{repo}/pulls/1/%6derge"],
+        ["api", "-X", "PUT", "repos/{repo}/pulls/1/comments/../merge"],
+        ["api", "-X", "PUT", "repos/{repo}/pulls/1/merge?extra=1"],
+        ["api", "-X", "PUT", "repositories/12345/pulls/1/merge"],
+        ["api", "-X", "PUT", "repos/{owner}/{repo}/pulls/1/merge"],
+        ["api", "-X", "POST", "repos/{repo}/pulls/1/enqueue"],
+        ["api", "-X", "POST", "repos/{repo}/pulls/1/merge-queue"],
+        ["api", "-X", "PUT", "repos/{repo}/pulls/1/auto-merge"],
+        ["api", "-X", "PUT", "repos/{repo}/pulls/1/merge", "--paginate"],
+        ["api", "-X", "GET", "repos/{repo}/pulls/1/merge", "--input", "-"],
+    ],
+)
+def test_raw_rest_pr_merge_and_queue_ways_are_refused(args, repo):
+    """Defect class: raw REST PR merge/queue API calls bypass typed publisher checks."""
+    resolved = [token.replace("{repo}", repo) if "{owner}" not in token else token for token in args]
+    with pytest.raises(PublishBlocked) as refused:
+        admit(resolved, cwd=".", environment={"GH_REPO": repo}, reader=lambda *a, **k: pytest.fail("no execution"))
+    _assert_one_line_publisher_refusal(str(refused.value), "pr-merge")
+
+
+@pytest.mark.usefixtures("_private_public_catalog")
+@pytest.mark.parametrize("repo", ["unit/private", "unit/public"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["api", "repos/{repo}/pulls/1/reviews", "-f", "event=APPROVE"],
+        ["api", "repos/{repo}/pulls/1/reviews", "-F", "event=APPROVE"],
+        ["api", "repos/{repo}/pulls/1/reviews", "--raw-field", "event=approve"],
+        ["api", "-X", "POST", "repos/{repo}/pulls/1/reviews", "-fevent=APPROVE"],
+        ["api", "repos/{repo}/pulls/1/reviews", "-f", "body=pending review without event"],
+        ["api", "repos/{repo}/pulls/1/reviews", "-F", "event=null"],
+        ["api", "repos/{repo}/pulls/1/reviews", "-f", "event="],
+        ["api", "repos/{repo}/pulls/1/reviews", "--input", "-"],
+        ["api", "repos/{repo}/pulls/1/reviews", "--input", "{file}"],
+        ["api", "repos/{repo}/pulls/1/reviews", "-F", "event=@-"],
+        ["api", "repos/{repo}/pulls/1/reviews", "-F", "event=@{file}"],
+        ["api", "repos/{repo}/pulls/1/reviews?event=APPROVE", "-f", "event=COMMENT"],
+        ["api", "-X", "PUT", "repos/{repo}/pulls/1/reviews", "-f", "event=COMMENT"],
+        ["api", "repos/{repo}/pulls/1/reviews/99/events", "-f", "event=APPROVE"],
+        ["api", "repos/{repo}/pulls/1/reviews/99/events", "-f", "body=missing event"],
+        ["api", "repos/{repo}/pulls/1/reviews/99/events", "--input", "{file}"],
+        ["api", "repos/{repo}/pulls/1/reviews/99/events", "--input", "-"],
+        ["api", "repos/{repo}/pulls/1/REVIEWS", "-f", "event=APPROVE"],
+        ["api", "repos/{repo}/pulls/1/%72eviews", "-f", "event=APPROVE"],
+        ["api", "repositories/12345/pulls/1/reviews", "-f", "event=APPROVE"],
+        ["api", "repositories/12345/pulls/1/reviews/99/events", "-f", "event=APPROVE"],
+        ["api", "-X", "POST", "repos/{repo}/pulls/1/approve"],
+        ["api", "repos/{repo}/pulls/1/reviews", "-f", "event=COMMENT", "-f", "event=APPROVE"],
+        ["api", "repos/{repo}/pulls/1/reviews", "-f", "event=COMMENT", "-f", "EVENT=APPROVE"],
+    ],
+)
+def test_raw_rest_pr_approval_and_opaque_review_ways_are_refused(args, repo, tmp_path):
+    """Defect class: raw REST PR review approval or opaque/pending review bypasses typed publisher."""
+    payload = tmp_path / "review.json"
+    payload.write_text('{"event":"APPROVE","body":"ok"}', encoding="utf-8")
+    resolved = [token.replace("{repo}", repo).replace("{file}", str(payload)) for token in args]
+    with pytest.raises(PublishBlocked) as refused:
+        admit(resolved, cwd=tmp_path, environment={"GH_REPO": repo}, reader=lambda *a, **k: pytest.fail("no execution"))
+    _assert_one_line_publisher_refusal(str(refused.value), "pr-review")
+
+
+@pytest.mark.usefixtures("_private_public_catalog")
+def test_unknown_future_pulls_rest_subendpoint_is_refused_for_private_repo():
+    """Defect class: unknown/future REST sub-endpoint under pulls/ slips past private API wildcard."""
+    with pytest.raises(PublishBlocked):
+        admit(
+            ["api", "-X", "POST", "repos/unit/private/pulls/1/new-landing-action"],
+            cwd=".",
+            environment={"GH_REPO": "unit/private"},
+            reader=lambda *a, **k: pytest.fail("no execution"),
+        )
+
+
+@pytest.mark.usefixtures("_private_public_catalog")
+@pytest.mark.parametrize("repo", ["unit/private", "unit/public"])
+@pytest.mark.parametrize(
+    "verb,query",
+    [
+        ("pr-merge", 'mutation{mergePullRequest(input:{pullRequestId:"PR_1"}){pullRequest{merged}}}'),
+        ("pr-merge", 'mutation{enqueuePullRequest(input:{pullRequestId:"PR_1"}){mergeQueueEntry{position}}}'),
+        ("pr-merge", 'mutation{enablePullRequestAutoMerge(input:{pullRequestId:"PR_1"}){pullRequest{id}}}'),
+        ("pr-merge", 'mutation{m:mergePullRequest(input:{pullRequestId:"PR_1"}){pullRequest{merged}}}'),
+        ("pr-merge", 'mutation{... on Mutation{enqueuePullRequest(input:{pullRequestId:"PR_1"}){clientMutationId}}}'),
+        ("pr-review", 'mutation{addPullRequestReview(input:{pullRequestId:"PR_1",event:APPROVE}){pullRequestReview{id}}}'),
+        ("pr-review", 'mutation{submitPullRequestReview(input:{pullRequestReviewId:"PRR_1",event:APPROVE}){pullRequestReview{id}}}'),
+    ],
+)
+@pytest.mark.parametrize(
+    "transport", ["post-inline", "get-inline", "input-file", "field-file", "get-field-file", "slash-endpoint"]
+)
+def test_raw_graphql_pr_merge_queue_and_approval_mutations_are_refused(verb, query, transport, repo, tmp_path):
+    """Defect class: raw GraphQL PR merge, merge-queue, auto-merge or review mutations bypass typed publisher."""
+    import json
+
+    if transport == "post-inline":
+        args = ["api", "graphql", "-f", f"query={query}"]
+    elif transport == "get-inline":
+        args = ["api", "graphql", "-X", "GET", "-f", f"query={query}"]
+    elif transport == "input-file":
+        doc = tmp_path / "mutation.json"
+        doc.write_text(json.dumps({"query": query}), encoding="utf-8")
+        args = ["api", "graphql", "--input", str(doc)]
+    elif transport == "field-file":
+        doc = tmp_path / "mutation.gql"
+        doc.write_text(query, encoding="utf-8")
+        args = ["api", "graphql", "-F", f"query=@{doc}"]
+    elif transport == "get-field-file":
+        doc = tmp_path / "mutation.gql"
+        doc.write_text(query, encoding="utf-8")
+        args = ["api", "graphql", "-X", "GET", "-F", f"query=@{doc}"]
+    else:
+        args = ["api", "https://api.github.com/graphql", "-f", f"query={query}"]
+    with pytest.raises(PublishBlocked) as refused:
+        admit(args, cwd=tmp_path, environment={"GH_REPO": repo}, reader=lambda *a, **k: pytest.fail("no execution"))
+    _assert_one_line_publisher_refusal(str(refused.value), verb)
+
+
+@pytest.mark.usefixtures("_private_public_catalog")
+def test_gh_entry_refuses_closed_commands_without_running_gh(monkeypatch, tmp_path, capsys):
+    """Defect class: gh_entry executes a closed merge/approve/queue command instead of exiting 2 with one-line refusal."""
+    from lu_machinery.common import github_client
+    from lu_machinery.opsec import gh_entry
+
+    fake_gh = tmp_path / "real-gh"
+    fake_gh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_gh.chmod(0o755)
+    monkeypatch.setenv("GH_REPO", "unit/private")
+    monkeypatch.setattr(github_client, "run", lambda *a, **k: pytest.fail("gh_entry must not invoke github_client.run"))
+
+    cases = [
+        (["pr", "merge", "1", "--squash"], "pr-merge"),
+        (["pr", "review", "1", "--approve"], "pr-review"),
+        (["api", "-X", "PUT", "repos/unit/private/pulls/1/merge"], "pr-merge"),
+        (["api", "repos/unit/private/pulls/1/reviews", "-f", "event=APPROVE"], "pr-review"),
+        (
+            ["api", "graphql", "-f", 'query=mutation{enqueuePullRequest(input:{pullRequestId:"PR_1"}){clientMutationId}}'],
+            "pr-merge",
+        ),
+    ]
+    for argv, verb in cases:
+        monkeypatch.setattr("sys.argv", ["gh_entry", str(fake_gh), "shim", *argv])
+        assert gh_entry.main() == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        lines = captured.err.splitlines()
+        assert len(lines) == 1
+        _assert_one_line_publisher_refusal(lines[0], verb)
+
+
+@pytest.mark.usefixtures("_private_public_catalog")
+def test_allowed_non_approval_and_disarm_commands_still_work(tmp_path):
+    """Limits: comments, non-approving reviews, labels, edits, reads and --disable-auto remain admitted."""
+    private_env = {"GH_REPO": "unit/private"}
+
+    # Allowed private writes: disarm auto-merge, comment/request-changes reviews, comments, labels, edits.
+    allowed_private_writes = [
+        ["pr", "merge", "1", "--disable-auto"],
+        ["pr", "merge", "--disable-auto"],
+        ["-R", "unit/private", "pr", "merge", "1", "--disable-auto"],
+        ["pr", "review", "1", "--comment", "--body", "note"],
+        ["pr", "review", "1", "-c", "-b", "note"],
+        ["pr", "review", "1", "--request-changes", "--body", "please fix"],
+        ["pr", "review", "1", "-r", "-F", str(tmp_path / "review.md")],
+        ["pr", "comment", "1", "--body", "comment"],
+        ["pr", "edit", "1", "--add-label", "bug", "--title", "new title"],
+        ["issue", "comment", "1", "--body", "comment"],
+        ["label", "create", "triage", "--color", "ededed"],
+        ["api", "repos/unit/private/pulls/1/reviews", "-f", "event=COMMENT", "-f", "body=note"],
+        ["api", "repos/unit/private/pulls/1/reviews", "-f", "event=COMMENT", "-f", "body=APPROVE mentioned in text"],
+        ["api", "repos/unit/private/pulls/1/reviews", "-f", "event=REQUEST_CHANGES", "-f", "body=fix"],
+        ["api", "repos/unit/private/pulls/1/reviews/99/events", "-f", "event=COMMENT", "-f", "body=note"],
+        ["api", "repos/unit/private/pulls/1/reviews/99/events", "-f", "event=REQUEST_CHANGES", "-f", "body=fix"],
+        ["api", "repos/unit/private/issues/1/comments", "-f", "body=note"],
+        ["api", "-X", "PATCH", "repos/unit/private/pulls/1", "-f", "title=updated"],
+    ]
+    for args in allowed_private_writes:
+        frozen = admit(args, cwd=tmp_path, environment=private_env)
+        assert frozen.write is True
+        assert frozen.destination == "github.com/unit/private"
+
+    # Disarming auto-merge on a public repo stays refused and names pr-disarm.
+    with pytest.raises(PublishBlocked) as public_disarm:
+        admit(["pr", "merge", "1", "--disable-auto"], cwd=tmp_path, environment={"GH_REPO": "unit/public"})
+    _assert_one_line_publisher_refusal(str(public_disarm.value), "pr-disarm")
+
+    # Allowed reads (including GET on /pulls/1/merge and /pulls/1/reviews, and GraphQL queries).
+    allowed_reads = [
+        ["pr", "view", "1"],
+        ["pr", "checks", "1"],
+        ["api", "repos/unit/private/pulls/1/merge"],
+        ["api", "repos/unit/public/pulls/1/merge"],
+        ["api", "repos/unit/private/pulls/1/reviews"],
+        ["api", "repos/unit/public/pulls/1/reviews"],
+        ["api", "graphql", "-f", "query=query{viewer{login}}"],
+        ["api", "repos/unit/public/issues", "--slurp"],
+    ]
+    for args in allowed_reads:
+        frozen = admit(args, cwd=tmp_path, environment=private_env)
+        assert frozen.write is False
+
+
+@pytest.mark.usefixtures("_private_public_catalog")
+@pytest.mark.parametrize("repo", ["unit/private", "unit/public"])
+@pytest.mark.parametrize("queued", [False, True])
+def test_ac03_typed_publisher_merge_and_approval_dry_run_not_caught_by_guard(
+    synthetic_opsec, repo, queued, tmp_path, monkeypatch
+):
+    """AC-03: typed publisher merge, queue enqueue, keeper Request, and approval dry runs bypass raw gh guard."""
+    import json
+    import subprocess
+    from pathlib import Path
+
+    from lu_machinery.publish import github as pub
+    from tests.opsec_fixtures import recorded_approval
+
+    head = "a" * 40
+    writes: list[list[str]] = []
+
+    def dry_runner(args, **kwargs):
+        if args[1:3] == ["pr", "view"] and "id,headRefOid,isCrossRepository,baseRefName,labels" in args:
+            body = {"id": "PR_fixture_1", "headRefOid": head, "isCrossRepository": False, "baseRefName": "main", "labels": []}
+        elif args[1:3] == ["pr", "view"]:
+            body = {
+                "number": 1,
+                "isDraft": False,
+                "mergeStateStatus": "CLEAN",
+                "headRefOid": head,
+                "statusCheckRollup": [{"__typename": "CheckRun", "name": "CI Gate", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+            }
+        elif args[1:3] == ["pr", "checks"]:
+            body = [{"name": "CI Gate", "bucket": "pass"}]
+        elif args[1:5] == ["api", "--method", "POST", "graphql"]:
+            doc = json.loads(Path(args[args.index("--input") + 1]).read_text(encoding="utf-8"))
+            if doc["query"].startswith("mutation"):
+                writes.append(list(args))
+                # The exact raw argv emitted by the publisher IS refused if sent through the raw gh guard.
+                with pytest.raises(PublishBlocked) as raw_refused:
+                    admit(args[1:], cwd=tmp_path, environment={"GH_REPO": repo})
+                _assert_one_line_publisher_refusal(str(raw_refused.value), "pr-merge")
+                return subprocess.CompletedProcess(args, 0, '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"position":1}}}}', "")
+            if doc["query"] == pub.QUEUE_ENTRY_QUERY:
+                body = {"data": {"repository": {"pullRequest": {
+                    "headRefOid": head, "isInMergeQueue": True,
+                    "mergeQueueEntry": {"headCommit": {"oid": head}}, "autoMergeRequest": None,
+                }}}}
+                return subprocess.CompletedProcess(args, 0, json.dumps(body), "")
+            if doc["query"] == pub.GQL_READS["queue-status"]:
+                body = {"data": {"repository": {"pullRequest": {"headRefOid": head, "isInMergeQueue": False}}}}
+                return subprocess.CompletedProcess(args, 0, json.dumps(body), "")
+            body = {"data": {"repository": {"pullRequest": {
+                "id": "PR_fixture_1", "headRefOid": head, "isMergeQueueEnabled": queued,
+                "title": "Change", "labels": {"nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": False}},
+                "viewerMergeHeadlineText": "clean (#1)", "viewerMergeBodyText": "clean",
+            }}}}
+        elif args[1:4] == ["api", "--method", "GET"]:
+            if "/pulls/1/files" in args[4]:
+                body = [[{"filename": "lu_machinery/example.py"}]]
+            elif "/issues/1/comments" in args[4]:
+                body = [[recorded_approval(head)]]
+            else:
+                body = {"login": "unit"}
+        else:
+            writes.append(list(args))
+            expected_verb = "pr-review" if args[1:3] == ["pr", "review"] else "pr-merge"
+            with pytest.raises(PublishBlocked) as raw_refused:
+                admit(args[1:], cwd=tmp_path, environment={"GH_REPO": repo})
+            _assert_one_line_publisher_refusal(str(raw_refused.value), expected_verb)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 0, json.dumps(body), "")
+
+    # 1. Typed publisher pr-merge (direct squash or merge-queue enqueue) and merge-queue keeper Request path.
+    merge_result = pub.request_run(
+        pub.Request("pr-merge", repo=repo, number=1, match_head=head, expect_queue="true" if queued else "false"),
+        runner=dry_runner,
+        env={},
+    )
+    assert merge_result.returncode == 0
+    assert len(writes) == 1
+    if queued:
+        assert writes[0][1:5] == ["api", "--method", "POST", "graphql"]
+    else:
+        assert writes[0][1:3] == ["pr", "merge"] and "--squash" in writes[0]
+
+    # 2. Typed publisher pr-review --verdict approve dry run.
+    review_result = pub.publish("pr-review", repo=repo, number=1, verdict="approve", body="clean approval", runner=dry_runner, env={})
+    assert review_result.returncode == 0
+    assert len(writes) == 2
+    assert writes[1][1:3] == ["pr", "review"] and "--approve" in writes[1]
+
+    # 3. Real _send(runner=None) transport with agent shim first on PATH invokes AGENT_REAL_GH, never gh_entry/admit.
+    if not queued:
+        seen_real: Path = tmp_path / "seen-real-gh.txt"
+        fake_real_gh = tmp_path / "real-gh"
+        fake_real_gh.write_text(
+            f"#!/bin/sh\nprintf '%s\\n' \"$*\" > '{seen_real}'\nexit 0\n",
+            encoding="utf-8",
+        )
+        fake_real_gh.chmod(0o755)
+        shim_dir = Path(__file__).resolve().parents[2] / "lu_machinery/agent_runtime/shims"
+        env = {
+            "PATH": f"{shim_dir}:{tmp_path}",
+            "AGENT_REAL_GH": str(fake_real_gh),
+        }
+        monkeypatch.setattr("lu_machinery.opsec.gh_snapshot.admit", lambda *a, **k: pytest.fail("publisher must not hit raw gh admit"))
+        direct = pub.publish("pr-review", repo=repo, number=1, verdict="approve", body="clean approval", env=env)
+        assert direct.returncode == 0
+        assert "--approve" in seen_real.read_text(encoding="utf-8")

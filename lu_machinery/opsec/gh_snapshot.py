@@ -11,6 +11,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import unquote
 
 from lu_machinery.opsec.prepublish import (
     PublishBlocked,
@@ -24,10 +25,190 @@ from lu_machinery.opsec.prepublish import (
 # package, named from this file's unresolved location (a short ``opsec.gh_snapshot`` import
 # would shorten ``__name__``).
 _PUBLISHER = f"{Path(os.path.abspath(__file__)).parents[1].name}.publish"
+_PR_MERGE_REFUSAL = f"OPSEC: raw PR merge or queue write refused; use python -m {_PUBLISHER} pr-merge."
+_PR_REVIEW_REFUSAL = f"OPSEC: raw PR review approval refused; use python -m {_PUBLISHER} pr-review."
+_PR_DISARM_REFUSAL = f"OPSEC: raw public write refused; use python -m {_PUBLISHER} pr-disarm."
+_RAW_API_REFUSAL = (
+    f"OPSEC: raw API refused; use python -m {_PUBLISHER} issue-comment-json"
+    f" or python -m {_PUBLISHER} read <name>."
+)
+
+_PR_MERGE_SUBCOMMANDS = frozenset({"enqueue", "queue", "auto-merge", "automerge", "land"})
+_PR_REVIEW_SUBCOMMANDS = frozenset({"approve"})
+_GRAPHQL_MERGE_MUTATIONS = frozenset({"mergePullRequest", "enqueuePullRequest", "enablePullRequestAutoMerge"})
+_GRAPHQL_REVIEW_MUTATIONS = frozenset({"addPullRequestReview", "submitPullRequestReview"})
+_ALLOWED_REVIEW_EVENTS = frozenset({"COMMENT", "REQUEST_CHANGES"})
+
+_API_REPO_PREFIX = r"(?:repos/[^/]+/[^/]+|repositories/[^/]+)"
+_API_PR_MERGE_RE = re.compile(
+    rf"^(?:api/v3/)?{_API_REPO_PREFIX}/pulls/[^/]+/(?:merge|merge-queue|enqueue|auto-merge|automerge)$"
+)
+_API_PR_REVIEW_SUBMIT_RE = re.compile(
+    rf"^(?:api/v3/)?{_API_REPO_PREFIX}/pulls/[^/]+/(?:reviews(?:/[^/]+/events)?|approve)$"
+)
+_PRIVATE_PULLS_ALLOWED_RE = re.compile(
+    r"^repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pulls"
+    r"(?:"
+    r"|/[1-9][0-9]*"
+    r"|/[1-9][0-9]*/comments"
+    r"|/[1-9][0-9]*/comments/[1-9][0-9]*/replies"
+    r"|/comments/[1-9][0-9]*"
+    r"|/[1-9][0-9]*/requested_reviewers"
+    r"|/[1-9][0-9]*/reviews"
+    r"|/[1-9][0-9]*/reviews/[1-9][0-9]*"
+    r"|/[1-9][0-9]*/reviews/[1-9][0-9]*/events"
+    r"|/[1-9][0-9]*/reviews/[1-9][0-9]*/dismissals"
+    r"|/[1-9][0-9]*/update-branch"
+    r")(?:\?[A-Za-z0-9_=&-]+)?$"
+)
 
 # Write grammars retain their closed fields and private-destination proof.
 REPO = {"--repo": True, "-R": True}
 READ_HEADERS = {"accept", "if-none-match", "x-github-api-version"}
+
+
+def _normalized_api_path(path: str) -> str:
+    """Percent-decode and collapse dot/empty segments for fail-closed API classification."""
+    decoded = path
+    for _ in range(3):
+        next_decoded = unquote(decoded)
+        if next_decoded == decoded:
+            break
+        decoded = next_decoded
+    parts: list[str] = []
+    for segment in decoded.split("/"):
+        if not segment or segment == ".":
+            continue
+        if segment == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(segment)
+    return "/".join(parts).lower()
+
+
+def _has_stdin_source(flags: dict) -> bool:
+    return any(src == "-" for src in flags.get("input", [])) or any(
+        value.partition("=")[2] == "@-" for value in flags.get("field", [])
+    )
+
+
+def _graphql_document_from_call(call, github_client, *, cwd, allow_file_read: bool):
+    """Extract the decoded GraphQL payload from a parsed ``gh api`` call without reading stdin."""
+    if _has_stdin_source(call.flags):
+        return None
+    if call.method in {"GET", "HEAD", "OPTIONS"}:
+        raw = call.flags.get("raw-field", [])
+        typed = call.flags.get("field", [])
+        if not raw and not typed:
+            return None
+        if not allow_file_read and any(v.partition("=")[2].startswith("@") for v in typed):
+            return None
+
+        def _read_source(src: str) -> str:
+            if not allow_file_read:
+                return ""
+            try:
+                return github_client._source_bytes(src, github_client._Stdin(None), cwd).decode(errors="replace")
+            except (github_client.GitHubUnpreparedRequest, OSError, ValueError):
+                return ""
+
+        params = github_client._gh_fields(raw, typed, lambda text: github_client._gh_typed(text, _read_source))
+        if params is None or github_client._gh_contains_unresolved(params):
+            return None
+        return github_client._gh_group(params)
+    if not allow_file_read and (
+        call.flags.get("input") or any(v.partition("=")[2].startswith("@") for v in call.flags.get("field", []))
+    ):
+        return None
+    try:
+        body = call.body()
+    except (github_client.GitHubUnpreparedRequest, OSError, ValueError):
+        return None
+    return github_client._json_body(body) if isinstance(body, bytes) else None
+
+
+def _graphql_query_refusal(document, github_client) -> str | None:
+    """Return the exact typed-publisher refusal for PR merge, queue, or review GraphQL mutations."""
+    items = document if isinstance(document, list) else [document]
+    queries: list[str] = []
+    fields: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        query = item.get("query")
+        if isinstance(query, str):
+            queries.append(query)
+        op = github_client._graphql_operation(query, item.get("operationName"), item.get("variables"))
+        if op is not None and op[0] == "mutation" and op[1]:
+            fields.update(op[1])
+    if fields & _GRAPHQL_MERGE_MUTATIONS:
+        return _PR_MERGE_REFUSAL
+    if fields & _GRAPHQL_REVIEW_MUTATIONS:
+        return _PR_REVIEW_REFUSAL
+    for query in queries:
+        if any(name in query for name in _GRAPHQL_MERGE_MUTATIONS):
+            return _PR_MERGE_REFUSAL
+        if any(name in query for name in _GRAPHQL_REVIEW_MUTATIONS):
+            return _PR_REVIEW_REFUSAL
+    return None
+
+
+def _is_safe_private_review_post(call, sources, github_client) -> bool:
+    """Admit raw private REST review writes only when inline fields prove COMMENT or REQUEST_CHANGES."""
+    if call.method != "POST" or sources or call.unresolved:
+        return False
+    if "?" in call.endpoint or "#" in call.endpoint:
+        return False
+    try:
+        body = call.body()
+    except (github_client.GitHubUnpreparedRequest, OSError, ValueError):
+        return False
+    if not isinstance(body, bytes):
+        return False
+    payload = github_client._json_body(body)
+    if not isinstance(payload, dict):
+        return False
+    if any(isinstance(key, str) and key.lower() == "event" and key != "event" for key in payload):
+        return False
+    event = payload.get("event")
+    return isinstance(event, str) and event in _ALLOWED_REVIEW_EVENTS
+
+
+def _refuse_unparsed_api_write(tokens: list[str], host: str, github_client) -> None:
+    """Fail closed on unreadable or malformed ``gh api`` write forms; allow native read usage errors."""
+    parsed = github_client._gh_api_argv(tokens)
+    if parsed is not None:
+        flags, positional, _ = parsed
+        has_write = bool(
+            flags.get("input")
+            or flags.get("field")
+            or flags.get("raw-field")
+            or any(str(method).upper() not in {"GET", "HEAD", "OPTIONS"} for method in flags.get("method", []))
+        )
+        if not has_write:
+            return
+        candidates = positional
+        field_values = [*flags.get("raw-field", []), *flags.get("field", [])]
+    else:
+        candidates = [token for token in tokens if not token.startswith("-")]
+        field_values = tokens
+    for candidate in candidates:
+        _, raw_path = github_client._canonical_endpoint(candidate, host)
+        if not raw_path:
+            continue
+        norm = _normalized_api_path(raw_path)
+        if _API_PR_MERGE_RE.fullmatch(norm):
+            raise PublishBlocked(_PR_MERGE_REFUSAL)
+        if _API_PR_REVIEW_SUBMIT_RE.fullmatch(norm):
+            raise PublishBlocked(_PR_REVIEW_REFUSAL)
+        if norm in {"graphql", "api/graphql"}:
+            joined = " ".join(field_values)
+            if any(name in joined for name in _GRAPHQL_MERGE_MUTATIONS):
+                raise PublishBlocked(_PR_MERGE_REFUSAL)
+            if any(name in joined for name in _GRAPHQL_REVIEW_MUTATIONS):
+                raise PublishBlocked(_PR_REVIEW_REFUSAL)
+    raise PublishBlocked("OPSEC: unresolved API request; use a typed publisher for writes.")
 
 
 def _has_dot_only_segment(value: str) -> bool:
@@ -167,8 +348,6 @@ WRITE_GRAMMARS = {
             "-b": True,
             "--body-file": True,
             "-F": True,
-            "--approve": False,
-            "-a": False,
             "--comment": False,
             "-c": False,
             "--request-changes": False,
@@ -180,15 +359,6 @@ WRITE_GRAMMARS = {
         1,
         {
             **REPO,
-            "--squash": False,
-            "-s": False,
-            "--subject": True,
-            "-t": True,
-            "--body": True,
-            "-b": True,
-            "--body-file": True,
-            "-F": True,
-            "--match-head-commit": True,
             "--disable-auto": False,
         },
     ),
@@ -321,11 +491,11 @@ def admit(argv, *, cwd, environment, reader=subprocess.run):
         call = github_client._gh_api_call(argv[1:], stdin=None, cwd=cwd)
         if call is None:
             # The shared native parser models gh's argument checks. A parsed
-            # command that cannot build a request makes no HTTP call; gh owns
-            # its original usage diagnostic (for example --slurp alone).
-            if github_client._gh_api_argv(argv[1:]) is not None:
-                return FrozenCommand(list(argv), "unknown", False)
-            raise PublishBlocked("OPSEC: unresolved API request; use a typed publisher for writes.")
+            # read-only command that cannot build a request makes no HTTP call;
+            # gh owns its original usage diagnostic (for example --slurp alone).
+            # Any write-shaped or unreadable form fails closed.
+            _refuse_unparsed_api_write(argv[1:], environment.get("GH_HOST", "github.com"), github_client)
+            return FrozenCommand(list(argv), "unknown", False)
         host = call.host or environment.get("GH_HOST", "github.com")
         if not isinstance(host, str) or not host.isascii() or host.lower() != "github.com":
             raise PublishBlocked("OPSEC: non-github.com API host refused.")
@@ -345,26 +515,53 @@ def admit(argv, *, cwd, environment, reader=subprocess.run):
         sources = call.flags.get("input", []) or [
             value for value in call.flags.get("field", []) if value.partition("=")[2].startswith("@")
         ]
-        if not sources:
-            if call.method in {"GET", "HEAD", "OPTIONS"}:
-                return FrozenCommand(list(argv), "unknown", False)
-            if path == "graphql" and call.method == "POST":
-                body = call.body()
-                if isinstance(body, bytes) and github_client._graphql_request(github_client._json_body(body))[0] == "query":
-                    return FrozenCommand(list(argv), "unknown", False)
+        norm_path = _normalized_api_path(path or "")
+        if norm_path in {"graphql", "api/graphql"}:
+            if not sources and path == "graphql":
+                if call.method == "POST":
+                    body = call.body()
+                    if (
+                        isinstance(body, bytes)
+                        and github_client._graphql_request(github_client._json_body(body))[0] == "query"
+                    ):
+                        return FrozenCommand(list(argv), "unknown", False)
+                elif call.method in {"GET", "HEAD", "OPTIONS"}:
+                    if not call.flags.get("field") and not call.flags.get("raw-field"):
+                        return FrozenCommand(list(argv), "unknown", False)
+                    doc = _graphql_document_from_call(call, github_client, cwd=cwd, allow_file_read=False)
+                    if doc is not None and github_client._graphql_request(doc)[0] == "query":
+                        return FrozenCommand(list(argv), "unknown", False)
+            doc = _graphql_document_from_call(call, github_client, cwd=cwd, allow_file_read=True)
+            refusal = _graphql_query_refusal(doc, github_client)
+            raise PublishBlocked(refusal or _RAW_API_REFUSAL)
+        if not sources and call.method in {"GET", "HEAD", "OPTIONS"}:
+            return FrozenCommand(list(argv), "unknown", False)
+        if _API_PR_MERGE_RE.fullmatch(norm_path):
+            raise PublishBlocked(_PR_MERGE_REFUSAL)
+        is_review_submit = _API_PR_REVIEW_SUBMIT_RE.fullmatch(norm_path) is not None
+        if is_review_submit and (
+            norm_path.endswith("/approve") or not _is_safe_private_review_post(call, sources, github_client)
+        ):
+            raise PublishBlocked(_PR_REVIEW_REFUSAL)
         found, positional = parse(argv[1:], PRIVATE_API)
         endpoint = positional[0]
         match = re.fullmatch(
             r"repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:issues|pulls|releases|statuses|milestones|labels)(?:/[A-Za-z0-9_-]+)*(?:\?[A-Za-z0-9_=&-]+)?",
             endpoint,
         )
+        if (
+            match
+            and norm_path.startswith(f"repos/{match[1].lower()}/{match[2].lower()}/pulls")
+            and not _PRIVATE_PULLS_ALLOWED_RE.fullmatch(endpoint)
+        ):
+            raise PublishBlocked("OPSEC: unknown pulls API endpoint refused; use a typed publisher verb.")
         hosts = [value for flag, value in found if flag == "--hostname"]
         host = hosts[-1] if hosts else environment.get("GH_HOST", "github.com")
         dest = normalize_repository(f"{host}/{match[1]}/{match[2]}") if match else "unknown"
         if not is_private(dest):
-            raise PublishBlocked(
-                f"OPSEC: raw API refused; use python -m {_PUBLISHER} issue-comment-json or python -m {_PUBLISHER} read <name>."
-            )
+            if is_review_submit:
+                raise PublishBlocked(_PR_REVIEW_REFUSAL)
+            raise PublishBlocked(_RAW_API_REFUSAL)
         pinned = [arg for arg in argv]
         pinned += ["--hostname", dest.split("/", 1)[0]]
         return FrozenCommand(pinned, dest, True)
@@ -430,12 +627,18 @@ def admit(argv, *, cwd, environment, reader=subprocess.run):
             "run", "workflow", "repo", "auth", "gist", "label", "search", "ruleset",
         }
         write_actions = {
-            "add", "archive", "cancel", "clone", "close", "comment", "create", "delete", "delete-asset",
-            "develop", "disable", "edit", "enable", "fork", "import", "install", "link", "lock",
-            "merge", "pin", "publish", "ready", "remove", "rename", "reopen", "rerun",
-            "revert", "review", "run", "set", "sync", "transfer", "unarchive", "uninstall",
+            "add", "approve", "archive", "auto-merge", "automerge", "cancel", "clone", "close",
+            "comment", "create", "delete", "delete-asset", "dequeue", "develop", "disable", "edit",
+            "enable", "enqueue", "fork", "import", "install", "land", "link", "lock",
+            "merge", "pin", "publish", "queue", "ready", "remove", "rename", "reopen", "rerun",
+            "revert", "review", "run", "set", "submit", "sync", "transfer", "unarchive", "uninstall",
             "unlink", "unlock", "unpin", "update", "update-branch", "upload",
         }
+        if len(key) == 2 and key[0] == "pr":
+            if key[1] in _PR_MERGE_SUBCOMMANDS:
+                raise PublishBlocked(_PR_MERGE_REFUSAL)
+            if key[1] in _PR_REVIEW_SUBCOMMANDS:
+                raise PublishBlocked(_PR_REVIEW_REFUSAL)
         nested_action = None
         if key in {("repo", "autolink"), ("repo", "deploy-key"), ("repo", "custom-property"), ("issue", "type")}:
             # Cobra finds the first non-flag command, skipping option values.
@@ -479,7 +682,27 @@ def admit(argv, *, cwd, environment, reader=subprocess.run):
         if key[0] == "repo" and len(argv) > start + 2 and not argv[start + 2].startswith("-"):
             _validate_read_repo(argv[start + 2])
         return FrozenCommand(list(argv), "unknown", False)
-    found, positional = parse(globals_ + argv[start + 2 :], WRITE_GRAMMARS[key])
+    if key == ("pr", "merge"):
+        try:
+            found, positional = parse(globals_ + argv[start + 2 :], WRITE_GRAMMARS[key])
+        except PublishBlocked:
+            raise PublishBlocked(_PR_MERGE_REFUSAL) from None
+        if not any(flag == "--disable-auto" for flag, _ in found):
+            raise PublishBlocked(_PR_MERGE_REFUSAL)
+    elif key == ("pr", "review"):
+        try:
+            found, positional = parse(globals_ + argv[start + 2 :], WRITE_GRAMMARS[key])
+        except PublishBlocked:
+            raise PublishBlocked(_PR_REVIEW_REFUSAL) from None
+        verdicts = {
+            "comment" if flag in {"--comment", "-c"} else "request-changes"
+            for flag, _ in found
+            if flag in {"--comment", "-c", "--request-changes", "-r"}
+        }
+        if len(verdicts) != 1:
+            raise PublishBlocked(_PR_REVIEW_REFUSAL)
+    else:
+        found, positional = parse(globals_ + argv[start + 2 :], WRITE_GRAMMARS[key])
     selectors = [value for flag, value in found if flag in REPO]
     dest = repository(cwd, environment, selectors[-1] if selectors else None, reader)
     if key[0] in {"issue", "pr"} and positional:
@@ -493,6 +716,8 @@ def admit(argv, *, cwd, environment, reader=subprocess.run):
         else:
             dest = "unknown"
     if not is_private(dest):
+        if key == ("pr", "merge"):
+            raise PublishBlocked(_PR_DISARM_REFUSAL)
         raise PublishBlocked(f"OPSEC: raw public write refused; use python -m {_PUBLISHER} {key[0]}-{key[1]}.")
     # Pin the same repository and host whose private exemption was proven.
     pinned = [*key, *positional]
