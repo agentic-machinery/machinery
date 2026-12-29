@@ -682,7 +682,7 @@ def _worktrees(repo_key: str | None, include_archive: bool) -> list[dict]:
 _ROUND_CHARGING_ARGS = ("risk", "review_mode", "language_lane", "subject_seat", "subject_family")
 
 
-_REVIEW_DESCRIPTION_CHARS = 12_000
+_REVIEW_DESCRIPTION_CHARS = 12_000  # not-a-parameter: fixed excerpt size for the review prompt's description field
 
 
 def _private_review_facts(head: str, body: object, rows: list[dict]) -> bytes:
