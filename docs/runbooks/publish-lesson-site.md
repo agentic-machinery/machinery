@@ -174,6 +174,10 @@ When the letter model hears nothing, leave `said` empty only if the lesson commi
 `MISHEARD_SOUND` in `scripts/a1_course/vowels.py` for that recording's full SHA-256. The row must give
 the same word in plain letters and an empty heard string. A missing or unreadable table, a different
 word or file, or a nonempty heard string leaves the sound check unproved.
+
+The checker reads the literal table at the commit under review without running the script.
+It only needs the table when a recording has an empty transcript.
+
 The lesson site's built-page check still enforces the reasons, count and absence of playback for such words.
 It also checks that a repair recorded as `added` is visible to the reader. Both counts in `added_before` must be zero.
 
