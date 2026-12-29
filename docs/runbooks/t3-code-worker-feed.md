@@ -62,7 +62,8 @@ needs this file. Supervise one instance per server.
   --project "$ID" --port "$PORT" --token-file "$TOKEN"
 ```
 
-The loop reads the hot task directory every three seconds. It checks the archive
+The loop polls the hot task directory at the Fleet seat wait interval
+(`seat_wait.poll_interval_seconds`, also the MCP timeout). It checks the archive
 for missing tracked runs and looks for unexpired queued or claimed questions
 without consuming them. T3 launches are idle. Each composer turn starts a short
 ACP handler. The provider uses the active run's original web or mobile message,

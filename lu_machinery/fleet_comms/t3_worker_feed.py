@@ -7,10 +7,13 @@ import copy
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
+import signal
 import sqlite3
 import sys
+import threading
 import time
 import uuid
 from contextlib import closing
@@ -23,12 +26,16 @@ from typing import Any
 from lu_machinery.common import json_depth
 from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.common.task_store_paths import read_cached_task_record, tasks_dir
+from lu_machinery.config_layer.loader import packaged_config_path, read_runtime_yaml
 from lu_machinery.lib.readonly_sqlite import open_readonly
 from lu_machinery.orchestration.task_family.storage import atomic_write_json
 from lu_machinery.secret_redactor import redact_text
 
 _PROVIDER = {"instanceId": "acpRegistry_worker", "model": "watch"}
 _PROTOCOL = "2026-07-28"
+_LOOPBACK = "127.0.0.1"  # not-a-parameter: bearer credentials must never leave IPv4 loopback
+_T3_DEPTH = 64  # not-a-parameter: parser bound for nested MCP, ACP and T3 projection objects
+_RECORD_BYTES = 4 << 20  # not-a-parameter: bound memory for a single task file before JSON decoding
 _FAILURES = {"failed", "timeout", "rate_limited", "cancelled", "crashed", "no_deliverable", "blocked"}
 _WORDS = {
     "api", "audit", "build", "check", "ci", "cleanup", "code", "docs", "feed", "fix", "git", "index", "lint",
@@ -52,7 +59,7 @@ def seconds(stamp: str) -> float:
 def worker(path: Path) -> Row | None:
     if path.is_symlink() or ".." in path.stem or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", path.stem):
         return None
-    record = read_cached_task_record(path, tasks_dir=path.parent, max_bytes=4 << 20)
+    record = read_cached_task_record(path, tasks_dir=path.parent, max_bytes=_RECORD_BYTES)
     if (not record or record.get("schema_version") != 2 or record.get("task_id") != path.stem
             or record.get("mode") not in ("read-only", "workspace-write") or "orchestrator" in record
             or not re.fullmatch("[a-f0-9]{32}", record.get("run_nonce", ""))):
@@ -123,6 +130,7 @@ class Local:
     port: int
     token: Path
     project: str
+    interval: float
 
     def call(self, operation: str, **args: Any) -> Row:
         name = "t3_thread_" + operation
@@ -134,12 +142,12 @@ class Local:
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                    "Mcp-Protocol-Version": _PROTOCOL, "Mcp-Method": "tools/call", "Mcp-Name": name,
                    "Authorization": "Bearer " + self.token.read_text().strip()}
-        with closing(HTTPConnection("127.0.0.1", self.port, timeout=5)) as conn:
+        with closing(HTTPConnection(_LOOPBACK, self.port, timeout=self.interval)) as conn:
             conn.request("POST", "/mcp", json.dumps(request), headers)
             response = conn.getresponse()
             if response.status != 200:
                 raise RuntimeError("T3 unavailable")
-            envelope = json_depth.loads(response.read(1 << 20), max_depth=64)
+            envelope = json_depth.loads(response.read(1 << 20), max_depth=_T3_DEPTH)
         result = envelope["result"]
         if not isinstance(result, dict) or envelope["id"] != 1 or result.get("isError") or not isinstance(result.get("structuredContent"), dict):
             raise RuntimeError("T3 refused request")
@@ -171,7 +179,7 @@ class Feed:
     root: Path
 
     def load(self) -> Row:
-        return dict(json_depth.loads(self.state.read_bytes(), max_depth=8))
+        return dict(json_depth.loads(self.state.read_bytes(), max_depth=3))  # not-a-parameter: map, rows, flat row
 
     def tick(self, client: Local, *, off: bool = False) -> bool:
         try:
@@ -230,7 +238,7 @@ class Feed:
         raw, = db.execute("""SELECT payload_json FROM orchestration_v2_projection_threads
             WHERE thread_id=? AND project_id=? AND provider_instance_id=? AND deleted_at IS NULL""",
                           (thread, client.project, _PROVIDER["instanceId"])).fetchone()
-        item = json_depth.loads(raw, max_depth=64)
+        item = json_depth.loads(raw, max_depth=_T3_DEPTH)
         if item["id"] != thread or item["creationSource"] != "mcp":
             raise ValueError("wrong thread")
         if item["archivedAt"]:
@@ -275,7 +283,7 @@ class Feed:
                 WHERE m.thread_id=? AND r.status='running' AND m.role='user'
                 AND r.provider_instance_id=? AND m.message_id=json_extract(r.payload_json,'$.userMessageId')
                 """, (thread, _PROVIDER["instanceId"])).fetchone()
-            sent = json_depth.loads(message, max_depth=64)
+            sent = json_depth.loads(message, max_depth=_T3_DEPTH)
             text, message_id = sent["text"], sent["id"]
             # The composer assigns a fresh id to a manual retry. Reuse the first
             # consecutive failed turn's key until a successful answer or new text.
@@ -286,7 +294,7 @@ class Feed:
                     WHERE r.thread_id=? AND r.ordinal<? ORDER BY r.ordinal DESC""", (thread, ordinal)):
                 if status not in ("failed", "interrupted", "cancelled") or not raw:
                     break
-                previous = json_depth.loads(raw, max_depth=64)
+                previous = json_depth.loads(raw, max_depth=_T3_DEPTH)
                 if previous["text"] != text or previous["createdBy"] != "user":
                     break
                 message_id = previous["id"]
@@ -346,7 +354,7 @@ def acp(feed: Feed) -> None:
         print(json.dumps({"jsonrpc": "2.0", **fields}), flush=True)
 
     for line in sys.stdin:
-        request = json_depth.loads(line, max_depth=64)
+        request = json_depth.loads(line, max_depth=_T3_DEPTH)
         if "id" not in request:
             continue
         method = request["method"]
@@ -380,7 +388,7 @@ Outputs: private JSON map and lock, Worker thread updates, ACP replies and unver
 Exit codes: 0 finished, 2 invalid arguments, 3 incomplete shutdown, other nonzero startup or runtime failure.
 Related: docs/runbooks/t3-code-worker-feed.md""",
     )
-    parser.add_argument("mode", choices=["run", "off", "acp"], help="Poll every three seconds, settle, or handle ACP on stdio")
+    parser.add_argument("mode", choices=["run", "off", "acp"], help="Poll at the Fleet interval, settle, or handle ACP on stdio")
     parser.add_argument("--state", type=Path, required=True, help="Absolute private map path, e.g. $FEED/map.json")
     parser.add_argument("--database", type=Path, required=True, help="Absolute T3 userdata/statev2.sqlite path (read only)")
     parser.add_argument("--root", type=Path, required=True, help="Absolute Fleet directory containing comms.sqlite3")
@@ -396,9 +404,17 @@ Related: docs/runbooks/t3-code-worker-feed.md""",
         return 0
     if not (args.port and args.token_file and args.project):
         parser.error("provide --port, --token-file and --project")
-    client = Local(args.port, args.token_file, args.project)
+    # Read only the polling cadence. Importing the seat waiter also loads its PR and routing stack.
+    config = read_runtime_yaml(packaged_config_path("fleet_communications.yaml"))
+    section = config.get("seat_wait") if isinstance(config, dict) else None
+    interval = section.get("poll_interval_seconds") if isinstance(section, dict) else None
+    if not isinstance(interval, (int, float)) or isinstance(interval, bool) or not math.isfinite(interval) or interval <= 0:
+        parser.error("Fleet polling interval must be finite and positive")
+    client = Local(args.port, args.token_file, args.project, interval)
     with feed.state.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        stop = threading.Event()
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
         while True:
             try:
                 ok = feed.tick(client, off=args.mode == "off")
@@ -408,7 +424,8 @@ Related: docs/runbooks/t3-code-worker-feed.md""",
                 return 0 if ok else 3
             if not ok:
                 print("worker feed incomplete, retrying", file=sys.stderr, flush=True)
-            time.sleep(3)
+            if stop.wait(interval):
+                return 0
 
 
 if __name__ == "__main__":
