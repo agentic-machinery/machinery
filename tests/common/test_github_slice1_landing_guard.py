@@ -1110,8 +1110,8 @@ def test_native_include_paginated_limit_uses_the_failing_page(tmp_path):
             b"gh: API rate limit exceeded (HTTP 403)",
             "secondary_hold",
         ),
-        # A non-api command has no headers: stderr alone is only a synthetic hold.
-        (["pr", "status"], b"", b"GraphQL: API rate limit exceeded for user ID 1.", "secondary_hold"),
+        # Unclassified stderr without headers still sets a synthetic hold.
+        (["pr", "status"], b"", b"GraphQL: rate limit error", "secondary_hold"),
     ],
     ids=["include-without-retry-after", "body-shaped-like-headers", "stderr-only"],
 )
