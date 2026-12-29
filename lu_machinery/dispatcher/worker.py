@@ -4005,7 +4005,7 @@ def _read_receipt_session(receipt_path: Path) -> dict | None:
 
 def _finalize_local_session(
     record: dict,
-    spec: TaskSpec,
+    spec: object,
     path: Path,
     *,
     stdout_path: Path,
@@ -4014,33 +4014,52 @@ def _finalize_local_session(
     review_attempt_session_id: str | None = None,
 ) -> dict | None:
     """Record session metadata for every ended local AGY, Codex or Claude task (available or missing)."""
-    if spec.agent not in session_retention.SUPPORTED_PROVIDERS:
+    raw_agent = getattr(spec, "agent", None)
+    agent = raw_agent if isinstance(raw_agent, str) else record.get("agent")
+    if not isinstance(agent, str) or agent not in session_retention.SUPPORTED_PROVIDERS:
         return None
+    raw_mode = getattr(spec, "mode", None)
+    mode = raw_mode if isinstance(raw_mode, str) else record.get("mode")
+    raw_task_id = getattr(spec, "task_id", None)
+    task_id = raw_task_id if isinstance(raw_task_id, str) else record.get("task_id")
+    raw_final = getattr(spec, "final_file", None)
+    if isinstance(raw_final, Path):
+        final_file: Path | None = raw_final
+    elif isinstance(record.get("result_file"), str):
+        final_file = Path(record["result_file"])
+    else:
+        final_file = None
+    worktree = getattr(spec, "worktree", None)
+    if not isinstance(worktree, Path):
+        worktree = Path(record["worktree_path"]) if isinstance(record.get("worktree_path"), str) else None
     account = _session_account(record)
     run_nonce = record.get("run_nonce") if isinstance(record.get("run_nonce"), str) else None
     if start_refusal is not None:
         return session_retention.missing_session(
-            spec.agent, server="main", account=account, reason=f"never_started:{start_refusal}",
+            agent, server="main", account=account, reason=f"never_started:{start_refusal}",
         )
     if record.get("review_attempt"):
         validated = session_retention.validate_session_record(record.get("session"))
         if validated is not None:
             return {**validated, "server": "main", "account": account}
         return session_retention.missing_session(
-            spec.agent, server="main", account=account, session_id=review_attempt_session_id,
+            agent, server="main", account=account, session_id=review_attempt_session_id,
             reason="bound_review_attempt_no_session",
         )
-    if spec.agent == "agy" and spec.mode == "read-only":
+    if agent == "agy" and mode == "read-only":
         agy_receipt_fn = getattr(agy_sandbox, "receipt_file", None)
-        exported = _read_receipt_session(agy_receipt_fn(spec.final_file)) if callable(agy_receipt_fn) else None
-        if exported is None:
+        exported = (
+            _read_receipt_session(agy_receipt_fn(final_file))
+            if callable(agy_receipt_fn) and final_file is not None else None
+        )
+        if exported is None and isinstance(task_id, str):
             # Launcher may have been killed before cleanup exported the session; export before discard.
             agy_scratch_fn = getattr(agy_sandbox, "scratch", None)
-            base = agy_scratch_fn(spec.task_id) if callable(agy_scratch_fn) else None
+            base = agy_scratch_fn(task_id) if callable(agy_scratch_fn) else None
             if isinstance(base, Path) and base.is_dir() and not base.is_symlink():
                 app = base / "runtime" / "home" / ".gemini" / "antigravity-cli"
                 exported = session_retention.export_agy_session(
-                    app, task_id=spec.task_id, run_nonce=run_nonce, account=account,
+                    app, task_id=task_id, run_nonce=run_nonce, account=account,
                     server="main", log_file=base / "runtime" / "logs" / "agy.log",
                     stdout_path=stdout_path, trusted_root=base,
                 )
@@ -4051,39 +4070,43 @@ def _finalize_local_session(
             session_id=session_retention.extract_agy_session_id(stdout_path=stdout_path),
             reason="sandbox_session_not_exported",
         )
-    if _in_boundary(spec):
+    in_boundary = (
+        _in_boundary(spec) if isinstance(spec, TaskSpec)
+        else (mode == "read-only" and agent not in {"agy", "muse"})
+    )
+    if in_boundary:
         wb_receipt_fn = getattr(write_boundary, "receipt_file", None)
         exported = _read_receipt_session(wb_receipt_fn(path)) if callable(wb_receipt_fn) else None
-        if exported is None:
+        if exported is None and isinstance(task_id, str):
             wb_scratch_fn = getattr(write_boundary, "scratch", None)
-            base = wb_scratch_fn(spec.task_id) if callable(wb_scratch_fn) else None
+            base = wb_scratch_fn(task_id) if callable(wb_scratch_fn) else None
             if isinstance(base, Path) and base.is_dir() and not base.is_symlink():
-                if spec.agent == "codex":
+                if agent == "codex":
                     codex_home_dir = getattr(write_boundary, "_CODEX_HOME", "codex-home")
                     exported = session_retention.export_codex_session(
-                        base / codex_home_dir, task_id=spec.task_id, run_nonce=run_nonce,
+                        base / codex_home_dir, task_id=task_id, run_nonce=run_nonce,
                         account=account, server="main", stdout_path=stdout_path, trusted_root=base,
                     )
-                elif spec.agent == "claude":
+                elif agent == "claude":
                     exported = session_retention.export_claude_session(
-                        base / "claude-login", task_id=spec.task_id, run_nonce=run_nonce,
+                        base / "claude-login", task_id=task_id, run_nonce=run_nonce,
                         account=account, server="main", stdout_path=stdout_path, trusted_root=base,
                     )
         if exported is not None:
             return {**exported, "server": "main", "account": account}
-        extracted = (session_retention.extract_codex_session_id(stdout_path) if spec.agent == "codex"
+        extracted = (session_retention.extract_codex_session_id(stdout_path) if agent == "codex"
                      else session_retention.extract_claude_session_id(stdout_path))
         return session_retention.missing_session(
-            spec.agent, server="main", account=account, session_id=extracted,
+            agent, server="main", account=account, session_id=extracted,
             reason="sandbox_session_not_exported",
         )
     return session_retention.inspect_native_session(
-        spec.agent,
+        agent,
         account=account,
         env=invocation_env,
         stdout_path=stdout_path,
-        log_file=spec.final_file.with_suffix(".log") if spec.agent == "agy" else None,
-        worktree=spec.worktree,
+        log_file=final_file.with_suffix(".log") if agent == "agy" and final_file is not None else None,
+        worktree=worktree,
         server="main",
     )
 

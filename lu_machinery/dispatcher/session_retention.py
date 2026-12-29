@@ -663,7 +663,8 @@ def _select_agy_conversation_in_dir(app_fd: int, *, expected_dev: int, expected_
                             info = entry.stat(follow_symlinks=False)
                         except OSError:
                             continue
-                        if stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_dev == expected_dev:
+                        if (stat.S_ISREG(info.st_mode) and info.st_uid == uid
+                                and info.st_dev == expected_dev and info.st_nlink == 1):
                             cid = match.group("cid")
                             cids[cid] = max(cids.get(cid, -1), info.st_mtime_ns)
         finally:
@@ -980,6 +981,9 @@ def export_codex_session(
                                                     info = entry.stat(follow_symlinks=False)
                                                 except OSError:
                                                     continue
+                                                if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
+                                                        or info.st_dev != home_info.st_dev or info.st_nlink != 1):
+                                                    continue
                                                 tid = match.group("tid")
                                                 if expected_tid is None or tid == expected_tid:
                                                     found.append(((year, month, day), entry.name, tid, info.st_mtime_ns))
@@ -1138,6 +1142,9 @@ def export_claude_session(
                                     try:
                                         info = entry.stat(follow_symlinks=False)
                                     except OSError:
+                                        continue
+                                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
+                                            or info.st_dev != dir_info.st_dev or info.st_nlink != 1):
                                         continue
                                     if expected_sid is None or stem == expected_sid:
                                         matches.append((slug, stem, info.st_mtime_ns))

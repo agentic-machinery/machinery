@@ -917,3 +917,42 @@ def test_empty_directory_fanout_aborts_on_dir_limit(tmp_path, monkeypatch):
     )
     assert res["status"] == "missing" and res["reason"] == "session_dir_limit_exceeded"
     assert list((dest_root / session_retention.KEPT_DIR_NAME).iterdir()) == []
+
+
+def test_latest_codex_and_claude_selection_ignores_symlinks(tmp_path):
+    """Defect class: a symlink rollout or transcript with a newer mtime hijacks latest-session selection (R3-2)."""
+    dest_root = tmp_path / "dest"
+    decoy = tmp_path / "decoy.jsonl"
+    decoy.write_text('{"decoy":true}\n', encoding="utf-8")
+
+    # Codex: real rollout + symlink with newer mtime.
+    cx_base = tmp_path / "cx-sym"
+    day = cx_base / "codex-home" / "sessions" / "2026" / "12" / "29"
+    day.mkdir(parents=True)
+    real_tid = "019a2b3c-4d5e-7f00-8123-456789abcde1"
+    fake_tid = "019a2b3c-4d5e-7f00-8123-456789abcde2"
+    real_rollout = day / f"rollout-2026-12-29-{real_tid}.jsonl"
+    real_rollout.write_text('{"type":"session_meta"}\n', encoding="utf-8")
+    os.utime(real_rollout, (1_700_000_000, 1_700_000_000))
+    (day / f"rollout-2026-12-29-{fake_tid}.jsonl").symlink_to(decoy)
+    cx_res = session_retention.export_codex_session(
+        cx_base / "codex-home", task_id="cx-sym", run_nonce="rn-cx",
+        dest_root=dest_root, trusted_root=cx_base,
+    )
+    assert cx_res["status"] == "available" and cx_res["id"] == real_tid
+
+    # Claude: real transcript + symlink with newer mtime.
+    cl_base = tmp_path / "cl-sym"
+    proj = cl_base / "claude-login" / "projects" / "-repo"
+    proj.mkdir(parents=True)
+    real_sid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee1"
+    fake_sid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee2"
+    real_tx = proj / f"{real_sid}.jsonl"
+    real_tx.write_text('{"type":"system"}\n', encoding="utf-8")
+    os.utime(real_tx, (1_700_000_000, 1_700_000_000))
+    (proj / f"{fake_sid}.jsonl").symlink_to(decoy)
+    cl_res = session_retention.export_claude_session(
+        cl_base / "claude-login", task_id="cl-sym", run_nonce="rn-cl",
+        dest_root=dest_root, trusted_root=cl_base,
+    )
+    assert cl_res["status"] == "available" and cl_res["id"] == real_sid
