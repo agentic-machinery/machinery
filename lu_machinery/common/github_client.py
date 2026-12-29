@@ -1682,10 +1682,20 @@ class _HTTPSState:
 
     def take(self, key):
         with self.lock:
-            if self.idle and self.idle[0] == key:
-                _, connection = self.idle
-                self.idle = None
-                return connection
+            if not self.idle or self.idle[0] != key:
+                return None
+            _, connection = self.idle
+            self.idle = None
+        # An idle HTTP/1.1 stream has no reply pending. Readability
+        # means EOF, a TLS alert or unexpected data. Discard it before
+        # sending any bytes, especially for writes we cannot replay.
+        if connection.sock is not None:
+            with suppress(OSError, ValueError):
+                poller = select.poll()
+                poller.register(connection.sock, select.POLLIN)
+                if not poller.poll(0):
+                    return connection
+        connection.close()
         return None
 
     def keep(self, key, connection):

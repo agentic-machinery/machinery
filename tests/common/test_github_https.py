@@ -3,6 +3,7 @@
 import json
 import multiprocessing
 import os
+import select
 import signal
 import ssl
 import subprocess
@@ -403,3 +404,24 @@ def test_query_spaces_are_encoded_without_escaping_percent_twice(api):
     result = api.client().request("GET", "search/issues?q=is:open repo:o%2Fr")
     assert result.status == 200
     assert api.calls[0][1] == "/api/v3/search/issues?q=is:open%20repo:o%2Fr"
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH"])
+def test_idle_close_before_write_reconnects_and_sends_once(api, method):
+    def close_after_reply(request):
+        request.close_connection = True  # Simulate an unannounced idle timeout.
+        return 200, {}, b"{}"
+
+    api.reply = close_after_reply
+    client = api.client()
+    assert client.request("GET", "user").status == 200
+    # Wait until EOF is observable before starting the write. A close
+    # during the write is ambiguous and must not trigger a retry.
+    closed = select.poll()
+    closed.register(gh._HTTPS.idle[1].sock, select.POLLIN)
+    assert closed.poll(5000)
+    endpoint = "graphql" if method == "POST" else "repos/o/r/issues/1"
+    result = client.request(method, endpoint, payload={"query": "{viewer{login}}"})
+    assert result.status == 200
+    assert len(api.calls) == 2 and api.calls[0][0] != api.calls[1][0]
+    assert api.calls[1][1].endswith(endpoint) and api.calls[1][3]
