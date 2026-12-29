@@ -33,10 +33,32 @@ _RAW_API_REFUSAL = (
     f" or python -m {_PUBLISHER} read <name>."
 )
 
-_PR_READ_SUBCOMMANDS = frozenset({"checks", "diff", "list", "ls", "status", "view"})
+_READ_SUBCOMMANDS = {
+    "pr": frozenset({"checks", "diff", "list", "ls", "status", "view"}),
+    "issue": frozenset({"list", "ls", "status", "view"}),
+    "release": frozenset({"download", "list", "ls", "verify", "verify-asset", "view"}),
+    "label": frozenset({"list", "ls"}),
+    "run": frozenset({"download", "list", "ls", "view", "watch"}),
+    "workflow": frozenset({"list", "ls", "view"}),
+    "repo": frozenset({"list", "ls", "view"}),
+    "auth": frozenset({"status"}),
+    "gist": frozenset({"list", "ls", "view"}),
+    "search": frozenset({"code", "commits", "issues", "prs", "repos"}),
+    "ruleset": frozenset({"check", "list", "ls", "view"}),
+}
+_NESTED_READ_SUBCOMMANDS = {
+    ("repo", "autolink"): frozenset({"list", "ls", "view"}),
+    ("repo", "deploy-key"): frozenset({"list", "ls"}),
+    ("repo", "custom-property"): frozenset({"list", "ls"}),
+    ("repo", "gitignore"): frozenset({"list", "ls", "view"}),
+    ("repo", "license"): frozenset({"list", "ls", "view"}),
+    ("issue", "type"): frozenset({"list", "ls"}),
+}
 _PR_MERGE_SUBCOMMANDS = frozenset({"enqueue", "queue", "auto-merge", "automerge", "land"})
 _PR_REVIEW_SUBCOMMANDS = frozenset({"approve"})
-_PR_UNKNOWN_REFUSAL = f"OPSEC: raw gh pr subcommand refused; use a typed publisher verb (python -m {_PUBLISHER} <verb>)."
+_RAW_SUBCOMMAND_REFUSAL = (
+    f"OPSEC: raw write or unknown/executable gh command refused; use a typed publisher (python -m {_PUBLISHER} <verb>)."
+)
 _GRAPHQL_MERGE_MUTATIONS = frozenset({"mergePullRequest", "enqueuePullRequest", "enablePullRequestAutoMerge"})
 _GRAPHQL_REVIEW_MUTATIONS = frozenset({"addPullRequestReview", "submitPullRequestReview"})
 _ALLOWED_REVIEW_EVENTS = frozenset({"COMMENT", "REQUEST_CHANGES"})
@@ -523,6 +545,17 @@ def admit(argv, *, cwd, environment, reader=subprocess.run):
             value for value in call.flags.get("field", []) if value.partition("=")[2].startswith("@")
         ]
         norm_path = _normalized_api_path(path or "")
+        # Real gh treats an empty --method/-X value as unset (defaulting to POST when fields or
+        # input exist), while _gh_api_call falls back to GET. Always fail closed on empty methods.
+        if any(not str(method).strip() for method in call.flags.get("method", [])):
+            if _API_PR_MERGE_RE.fullmatch(norm_path):
+                raise PublishBlocked(_PR_MERGE_REFUSAL)
+            if _API_PR_REVIEW_SUBMIT_RE.fullmatch(norm_path):
+                raise PublishBlocked(_PR_REVIEW_REFUSAL)
+            if norm_path in {"graphql", "api/graphql"}:
+                doc = _graphql_document_from_call(call, github_client, cwd=cwd, allow_file_read=True)
+                raise PublishBlocked(_graphql_query_refusal(doc, github_client, endpoint=call.endpoint) or _RAW_API_REFUSAL)
+            raise PublishBlocked(_RAW_API_REFUSAL)
         if norm_path in {"graphql", "api/graphql"}:
             if not sources and path == "graphql" and "?" not in call.endpoint and "#" not in call.endpoint:
                 if call.method == "POST":
@@ -629,30 +662,19 @@ def admit(argv, *, cwd, environment, reader=subprocess.run):
         return FrozenCommand(list(argv), "unknown", False)
     if key not in WRITE_GRAMMARS:
         # Keep executable aliases/extensions and credential commands outside this
-        # boundary. Native builtin subcommands supply their own read argument grammar.
-        groups = {group for group, _ in WRITE_GRAMMARS} | {
-            "run", "workflow", "repo", "auth", "gist", "label", "search", "ruleset",
-        }
-        write_actions = {
-            "add", "approve", "archive", "auto-merge", "automerge", "cancel", "clone", "close",
-            "comment", "create", "delete", "delete-asset", "dequeue", "develop", "disable", "edit",
-            "enable", "enqueue", "fork", "import", "install", "land", "link", "lock",
-            "merge", "pin", "publish", "queue", "ready", "remove", "rename", "reopen", "rerun",
-            "revert", "review", "run", "set", "submit", "sync", "transfer", "unarchive", "uninstall",
-            "unlink", "unlock", "unpin", "update", "update-branch", "upload",
-        }
+        # boundary. Only explicitly allowlisted read subcommands reach native gh,
+        # so unknown or nested-alias subcommands in any group always fail closed.
         if len(key) == 2 and key[0] == "pr":
             if key[1] in _PR_MERGE_SUBCOMMANDS:
                 raise PublishBlocked(_PR_MERGE_REFUSAL)
             if key[1] in _PR_REVIEW_SUBCOMMANDS:
                 raise PublishBlocked(_PR_REVIEW_REFUSAL)
-            if key[1] not in _PR_READ_SUBCOMMANDS:
-                raise PublishBlocked(_PR_UNKNOWN_REFUSAL)
+        nested_allowed = _NESTED_READ_SUBCOMMANDS.get(key)
         nested_action = None
-        if key in {("repo", "autolink"), ("repo", "deploy-key"), ("repo", "custom-property"), ("issue", "type")}:
-            # Cobra finds the first non-flag command, skipping option values.
-            # These parent commands inherit only the boolean help flag; other
-            # separate long/single-short options consume the following value.
+        if nested_allowed is not None:
+            # Only skip the parent command's own persistent flags (--repo/-R and --help/-h)
+            # before the nested action; any unknown flag before the action fails closed so a
+            # child boolean flag cannot shift which token we inspect as nested_action.
             index = start + 2
             while index < len(argv):
                 token = argv[index]
@@ -661,21 +683,31 @@ def admit(argv, *, cwd, environment, reader=subprocess.run):
                 if token and not token.startswith("-"):
                     nested_action = token
                     break
-                takes_value = (
-                    "=" not in token and token not in {"--help", "-h"}
-                    and (token.startswith("--") or (token.startswith("-") and len(token) == 2))
-                )
-                index += 2 if takes_value else 1
-        if (len(key) != 2 or key[0] not in groups or key[1].startswith("-")
-                or key[1] in write_actions
-                or (key == ("repo", "set-default") and not _set_default_view(argv[start + 2 :]))
-                or nested_action in write_actions
-                or (key == ("repo", "autolink") and nested_action == "new")
-                or (key[0] == "auth" and (key[1] != "status" or any(
+                flag, equal, _ = token.partition("=")
+                if flag in REPO:
+                    index += 1 if equal else 2
+                elif (token.startswith("-R") and token != "-R") or flag in {"--help", "-h"}:
+                    index += 1
+                else:
+                    break
+        allowed_read = (
+            len(key) == 2
+            and not key[1].startswith("-")
+            and (
+                key[1] in _READ_SUBCOMMANDS.get(key[0], frozenset())
+                or (key == ("repo", "set-default") and _set_default_view(argv[start + 2 :]))
+                or (nested_allowed is not None and nested_action in nested_allowed)
+            )
+            and not (
+                key[0] == "auth"
+                and any(
                     arg.startswith("--show-token") or (arg.startswith("-") and not arg.startswith("--") and "t" in arg)
                     for arg in argv[start + 2 :]
-                )))):
-            raise PublishBlocked("OPSEC: raw write or executable/credential command refused; use a typed publisher.")
+                )
+            )
+        )
+        if not allowed_read:
+            raise PublishBlocked(_RAW_SUBCOMMAND_REFUSAL)
         _validate_read_environment(environment)
         tokens = globals_ + argv[start + 2 :]
         for index, token in enumerate(tokens):

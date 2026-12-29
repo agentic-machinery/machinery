@@ -857,15 +857,78 @@ def test_gh_entry_refuses_closed_commands_without_running_gh(monkeypatch, tmp_pa
 
 @pytest.mark.usefixtures("_private_public_catalog")
 @pytest.mark.parametrize("repo", ["unit/private", "unit/public"])
+@pytest.mark.parametrize(
+    "group",
+    ["pr", "issue", "release", "label", "run", "workflow", "repo", "auth", "gist", "search", "ruleset"],
+)
 @pytest.mark.parametrize("subcommand", ["landit", "merge-when-ready", "unit-unknown", "custom-alias"])
-def test_unknown_or_aliased_gh_pr_subcommands_are_refused(subcommand, repo):
-    """Defect class: unknown or nested-alias gh pr subcommands pass through as reads and can execute pr merge."""
-    for args in (["pr", subcommand, "1"], ["-R", repo, "pr", subcommand, "1"]):
+def test_unknown_or_aliased_gh_subcommands_are_refused(group, subcommand, repo):
+    """Defect class: unknown or nested-alias gh subcommands in any group pass through as reads and can merge or approve."""
+    for args in ([group, subcommand, "1"], ["-R", repo, group, subcommand, "1"]):
         with pytest.raises(PublishBlocked) as refused:
             admit(args, cwd=".", environment={"GH_REPO": repo}, reader=lambda *a, **k: pytest.fail("no execution"))
         message = str(refused.value)
         assert "\n" not in message and "\r" not in message
         assert "python -m lu_machinery.publish" in message
+
+
+@pytest.mark.usefixtures("_private_public_catalog")
+@pytest.mark.parametrize("repo", ["unit/private", "unit/public"])
+@pytest.mark.parametrize(
+    "parent",
+    [
+        ["repo", "autolink"],
+        ["repo", "deploy-key"],
+        ["repo", "custom-property"],
+        ["repo", "gitignore"],
+        ["repo", "license"],
+        ["issue", "type"],
+    ],
+)
+def test_unknown_or_aliased_nested_gh_subcommands_are_refused(parent, repo):
+    """Defect class: unknown or nested-alias subcommands under nested gh parent commands pass through as reads."""
+    for args in ([*parent, "landit"], [*parent], [*parent, "--unknown-bool", "add", "list"]):
+        with pytest.raises(PublishBlocked) as refused:
+            admit(args, cwd=".", environment={"GH_REPO": repo}, reader=lambda *a, **k: pytest.fail("no execution"))
+        message = str(refused.value)
+        assert "\n" not in message and "\r" not in message
+        assert "python -m lu_machinery.publish" in message
+
+
+@pytest.mark.usefixtures("_private_public_catalog")
+@pytest.mark.parametrize("repo", ["unit/private", "unit/public"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        # Top-level aliases and extensions
+        ["landit", "1"],
+        ["extension", "exec", "merge-pr"],
+        ["alias", "set", "pr landit", "pr merge --squash"],
+        ["copilot", "suggest", "merge"],
+        # Flags before the group (other than separate -R/--repo)
+        ["--repo=unit/private", "pr", "merge", "1"],
+        ["-Runit/private", "pr", "merge", "1"],
+        ["--help", "pr", "view", "1"],
+        ["--", "pr", "view", "1"],
+        ["-R", "unit/private", "api", "-X", "PUT", "repos/unit/private/pulls/1/merge"],
+        # gh api with empty --method/-X (which real gh defaults to POST when fields exist)
+        ["api", "--method=", "repos/unit/private/pulls/1/reviews", "-f", "event=APPROVE"],
+        ["api", "-X", "", "repos/unit/private/pulls/1/merge", "-f", "merge_method=squash"],
+        ["api", "--method=", "repos/unit/public/issues/1", "-f", "body=hi"],
+        # gh api with write method/field on non-allowlisted endpoints
+        ["api", "-X", "POST", "repos/unit/private/merges", "-f", "base=main", "-f", "head=feat"],
+        ["api", "-X", "POST", "repos/unit/public/issues/1"],
+        ["api", "repos/unit/public/issues/1", "-f", "body=hi"],
+        ["api", "-X", "GET", "repos/unit/public/issues/1", "--input", "-"],
+    ],
+)
+def test_non_allowlisted_gh_dispatch_classes_are_refused(args, repo):
+    """Defect class: aliases, extensions, leading flags, empty-method gh api, or write gh api bypass the read allowlist."""
+    with pytest.raises(PublishBlocked) as refused:
+        admit(args, cwd=".", environment={"GH_REPO": repo}, reader=lambda *a, **k: pytest.fail("no execution"))
+    message = str(refused.value)
+    assert "\n" not in message and "\r" not in message
+    assert "python -m lu_machinery.publish" in message
 
 
 @pytest.mark.usefixtures("_private_public_catalog")
