@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -67,6 +68,14 @@ class Native:
             return {"thread": row, "messages": [], "error": "fixture failure" if row["status"] == "failed" else None}
         self.now += self.delay
         return [{**row, **self.list_override} for row in self.rows.values() if not row.get("archived")]
+
+
+@pytest.fixture(autouse=True)
+def signal_mask():
+    """The launcher blocks the stop signals for good. Children of later tests in this process would inherit that."""
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    yield
+    signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 @pytest.fixture
@@ -906,7 +915,6 @@ def test_the_wrapper_can_lower_the_memory_of_one_seat(manager, monkeypatch, proj
     monkeypatch.setenv("T3CODE_THREAD_ID", THREAD)
     limits = []
     monkeypatch.setattr(SeatUnit, "run", lambda *_, memory, **__: limits.append(memory) or 0)
-    monkeypatch.setattr(t3_code.signal, "pthread_sigmask", lambda *_: None)
     argv = ["t3_code", "--stream", STREAM, "--database", str(tmp_path / "store.db"), "--t3", "/t3"]
     argv += ["--project", str(root), "--sign-in", "a", *flag, "--claude", "/claude", "--", f"--session-id={uuid4()}"]
     monkeypatch.setattr(sys, "argv", argv)
