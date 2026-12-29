@@ -2228,7 +2228,7 @@ def _validate_t3_seats(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     keys = frozenset({
         "lease_seconds", "renew_seconds", "proof_seconds", "read_seconds", "hook_seconds", "command_seconds", "json_depth",
-        "seat_memory_mb", "stop_seconds", "quiet_seconds", "end_seconds",
+        "seat_memory_mb", "stop_seconds", "quiet_seconds", "failed_seconds", "end_seconds",
     })
     _check_keys(root, file_path, "", required=keys, allowed=keys)
     for name in keys:

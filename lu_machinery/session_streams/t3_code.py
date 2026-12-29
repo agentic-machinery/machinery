@@ -22,6 +22,7 @@ from uuid import UUID, uuid4
 from lu_machinery.common import json_depth
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT
+from lu_machinery.lib.git_identity import git_identity_env
 
 from . import t3_hooks
 from .app_lifecycle import VerifiedAppLifecycleProof, make_receipt
@@ -95,6 +96,7 @@ class Snapshot:
     terminal: bool
     running: bool
     questions: object = None
+    failure: tuple[str, str] | None = None
 
     def prove(
         self, lease: Lease, operation: str, *, rollover: str | None = None, replaced: bool = False
@@ -211,7 +213,25 @@ class T3Code:
             terminal,
             running,
             row.get("pendingRequestCount"),
+            _failure(detail["error"]) if row["status"] == "failed" else None,
         )
+
+
+# Only words of time. T3's text can quote private values, so nothing else of it is passed on.
+_RESET = re.compile(
+    r"\b[Rr]esets?(?: (?:at|in|on|and|later|tomorrow|hours?|minutes?|days?|[A-Z][a-z]{2,8}|\d[\w:,]{0,5}|\([A-Z][\w/]+\))(?!\w))+"
+)
+
+
+def _failure(error: object) -> tuple[str, str]:
+    """The kind of a failed turn and the reset, if T3 names it."""
+    text = error if isinstance(error, str) else ""
+    if re.search(r"\b(?:hit your|usage|rate|weekly|session) (?:[\w'-]+ ){0,3}limits?\b", text, re.IGNORECASE):
+        reset = _RESET.search(text)
+        return LIMIT, f" ({reset[0]})" if reset else ""
+    if re.search(r"\b(?:authenticat\w*|oauth|sign[ -]?in|log[ -]?in)\b", text, re.IGNORECASE):
+        return SIGN_IN, ""
+    return UNKNOWN, ""
 
 
 def _first_run(lease: Lease) -> int:
@@ -220,6 +240,10 @@ def _first_run(lease: Lease) -> int:
 
 
 DRAIN = "needs a check before hand-over. The previous turn or its commands may still be running."
+LIMIT = "a usage limit is reached"
+SIGN_IN = "the Claude sign-in was refused"
+UNKNOWN = "see its conversation for the reason"
+FAILED = "stands still. Its last turn failed: {}. The seat stays held."
 QUIET = "has shown no new sign for a long time in a running turn, without an open question. Nothing was stopped."
 
 
@@ -401,6 +425,11 @@ class Seat:
         if snapshot.running and snapshot.questions == 0 and quiet.total_seconds() >= timing()["quiet_seconds"]:
             # A long test looks the same, so nobody stops it. Fleet keeps one message for each key.
             self.alert(f"quiet-{lease.lease_id}-{snapshot.ordinal}", QUIET)
+        if snapshot.failure and quiet.total_seconds() >= timing()["failed_seconds"]:
+            kind, reset = snapshot.failure
+            # At a limit each new message fails and is still the same event.
+            event = snapshot.ordinal if kind == UNKNOWN else f"{snapshot.updated:%Y%m%d}-{sha256_text(kind)[-8:]}"
+            self.alert(f"failed-{lease.lease_id}-{event}", FAILED.format(kind + reset))
         return True
 
 
@@ -544,7 +573,8 @@ def seat_environment(own: Mapping[str, str]) -> dict[str, str]:
 
     T3's service has a PATH and host values of its own. A coordinator uses those of our user manager.
     """
-    return {**{k: v for k, v in os.environ.items() if k != "PATH" and not k.startswith("LU_")}, **own}
+    passed = {k: v for k, v in os.environ.items() if k != "PATH" and not k.startswith("LU_")}
+    return {**passed, **git_identity_env("claude"), **own}
 
 
 def _alert(stream: str, own: Mapping[str, str], key: str, text: str, *, beside: bool = True) -> None:
