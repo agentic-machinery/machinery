@@ -739,11 +739,13 @@ def _start_key(starts_at: str | None) -> datetime:
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
 
 
-def _alerts_reading(ctx: MonitorContext | None = None, *, confirmed: frozenset[tuple[str, str]] | None = None) -> dict:
+def _alerts_reading() -> dict:
     """Read firing alerts from the loopback Alertmanager and keep only allow-listed fields.
 
     Labels such as ``instance`` and ``job`` and the generator URL name hosts and
-    scrape targets, so they never leave this function.
+    scrape targets, so they never leave this function. Callers bind repository
+    visibility via ``telemetry_reader.public_visibility`` so zero-argument test
+    seams keep working.
     """
     observed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     try:
@@ -763,7 +765,7 @@ def _alerts_reading(ctx: MonitorContext | None = None, *, confirmed: frozenset[t
     if not isinstance(raw, list):
         return {"status": "unknown", "reason_code": "alertmanager_invalid_response", "observed_at": observed_at,
                 "heartbeat": None, "alerts": []}
-    confirmed_keys = frozenset(k for k, _ in (_confirmed_public(ctx) if confirmed is None else confirmed))
+    confirmed_keys = frozenset(k for k, _ in (telemetry_reader.confirmed_public_pairs() or frozenset()))
     cfg = load_config_data("alert_owners.yaml")
     subjects, repo_index, projects = _alert_subject_tables(cfg)
     owners = cfg.get("owners") if isinstance(cfg.get("owners"), Mapping) else {}
@@ -826,14 +828,19 @@ def _alerts_reading(ctx: MonitorContext | None = None, *, confirmed: frozenset[t
     return {"status": "ok", "reason_code": None, "observed_at": observed_at, "heartbeat": heartbeat, "alerts": alerts}
 
 
+def _read_alerts_with_visibility(confirmed: frozenset[tuple[str, str]]) -> dict:
+    with telemetry_reader.public_visibility(confirmed):
+        return _alerts_reading()
+
+
 def _alerts_cache_read(ctx: MonitorContext, confirmed: frozenset[tuple[str, str]]) -> dict:
     key = ctx_scoped_ttl_key(ctx, "ops", "alerts")
     if _ALERTS_VISIBILITY.get(key) != confirmed:
-        reading = _alerts_reading(ctx, confirmed=confirmed)
+        reading = _read_alerts_with_visibility(confirmed)
         cache_set(key, reading)
         _ALERTS_VISIBILITY[key] = confirmed
         return reading
-    return cache_get_or_compute(key, ALERTS_TTL_S, lambda: _alerts_reading(ctx, confirmed=confirmed))
+    return cache_get_or_compute(key, ALERTS_TTL_S, lambda: _read_alerts_with_visibility(confirmed))
 
 
 @router.get("/v1/alerts")
@@ -845,7 +852,7 @@ async def firing_alerts(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """
     confirmed = _confirmed_public(ctx)
     if telemetry_reader.confirmed_public_pairs() is not None:
-        reading = await asyncio.to_thread(_alerts_reading, ctx, confirmed=confirmed)
+        reading = await asyncio.to_thread(_read_alerts_with_visibility, confirmed)
     else:
         reading = await asyncio.to_thread(_alerts_cache_read, ctx, confirmed)
     # The bound travels in the body too, so a reader that loses the headers still judges the age.

@@ -361,6 +361,16 @@ def test_alerts_drop_out_of_set_labels_and_hide_private_repo_from_public_reader(
     down = client.get("/api/ops/v1/alerts").json()
     assert (down["status"], down["reason_code"], down["alerts"]) == ("unknown", "alertmanager_unreachable", [])
 
+    # Zero-argument _alerts_reading seam used by downstream OPSEC sweep fixtures keeps working.
+    monkeypatch.setattr(
+        ops_router, "_alerts_reading",
+        lambda: {"status": "ok", "reason_code": None, "observed_at": "2030-01-08T00:00:00Z", "heartbeat": True, "alerts": []},
+    )
+    cache_invalidate()
+    ops_router._ALERTS_VISIBILITY.clear()
+    seam = client.get("/api/ops/v1/alerts")
+    assert seam.status_code == 200 and seam.json()["status"] == "ok"
+
 
 @pytest.mark.parametrize(("unpublishable", "status"), [(None, "ok"), ("Peer_1", "incomplete")])
 def test_route_reports_every_placement_server(client: TestClient, monkeypatch, unpublishable, status) -> None:
