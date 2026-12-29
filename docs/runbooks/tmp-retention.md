@@ -79,10 +79,7 @@ commands with their existing thresholds and success checks.
 
 The passes share the watched task inventory. A watch failure forces a
 full scan. They also share parsed ledger records, after verifying the
-SHA-256 of the entire previous prefix on each open. The sweep validates
-large manifests in batches and keeps them compressed in memory until a
-verification needs the nodes. No cache survives the command. Restore and
-ledger inspection still read the original JSON lines.
+SHA-256 of the entire previous prefix on each open.
 
 When `held_trees_skipped` is true the command stops at the first sufficient
 reason to keep a directory. Its `bytes_by_reason` counts only measured
@@ -616,6 +613,12 @@ a torn last line, the next write first ends it with a newline, so it stays
 one malformed line (`ledger_malformed_lines`) and never merges with a new
 record. Apply runs and restores hold `ledger.lock`, so only one writer runs
 at a time; a restore during a sweep is refused with exit code 1.
+
+**How it is read.** The sweep reads the ledger line by line. It validates
+large manifests in batches and keeps them compressed in memory. Each
+verification can replay the full sequence of nodes. No cache survives
+the command. Restore and ledger inspection still read the original JSON
+lines. An unreadable ledger stops the pass.
 
 **Durability.** `fsync` on a file does not persist the directory entry that
 names it, so every change to a directory entry is followed by an `fsync` of
