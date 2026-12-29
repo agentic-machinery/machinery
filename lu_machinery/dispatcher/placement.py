@@ -1721,6 +1721,7 @@ class PlacementRun:
         self.clock = clock or Clock()
         self.publisher = publisher
         self.result_root = result_root if result_root is not None else path.parent
+        self.wait_for_copy = True
 
     @staticmethod
     def record_path(state_dir: Path, task_id: str, nonce: str) -> Path:
@@ -2123,7 +2124,10 @@ class PlacementRun:
         """Probe the collector's task_state_lock, including its check for a retired inode."""
         lock = self.path.with_name(self.path.name.removesuffix(".placement.json") + suffix + ".lock")
         with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)) as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise CopyPending from exc
             if not os.path.samestat(os.fstat(stream.fileno()), lock.stat()):
                 raise CopyPending
             yield
@@ -2154,8 +2158,7 @@ class PlacementRun:
         still runs, raises ``HandsReplyLost`` or ``HandsUnreachable`` and records nothing: the caller asks again.
         """
         staged = self.path.with_name(self.path.name.removesuffix(".placement.json") + ".collect")
-        # Its own lock, never the record's: a second collector waits for the first and then reads its outcome.
-        with task_state_lock(staged):
+        with task_state_lock(staged) if self.wait_for_copy else self._copy_lock(".collect"):
             record = self.read()
             outcome: dict[str, Any] | None = record.get("artifacts")
             if outcome is None or (outcome["state"] == "kept" and self._retained(record)):
@@ -2182,7 +2185,7 @@ class PlacementRun:
         or had unbundled files (private/secret/nested/hidden) so the peer keeps ``trash/<h>``.
         """
         staged = self.path.with_name(self.path.name.removesuffix(".placement.json") + ".recover")
-        with task_state_lock(staged):
+        with task_state_lock(staged) if self.wait_for_copy else self._copy_lock(".recover"):
             record = self.read()
             retrying = self._retained(record)
             if not retrying and (record.get("mode") != "workspace-write" or (
@@ -3133,7 +3136,8 @@ def _retry_kept(index: ChargeIndex, hands: Hands, collect: Callable[[Charge], bo
                         or h != run_hash(task, nonce)):
                     continue
                 delay = min(row["delay"] * 2, row["budget"])
-                _write_json(path, dict(row, due=time.time() + delay, delay=delay), root=index.durable_root)
+                claimed = dict(row, due=time.time() + delay, delay=delay)
+                _write_json(path, claimed, root=index.durable_root)
             if "bytes" not in row:
                 _measure_kept(index, hands, path, h)
             sidecar = PlacementRun.record_path(index.durable_root, task, nonce)
@@ -3141,7 +3145,13 @@ def _retry_kept(index: ChargeIndex, hands: Hands, collect: Callable[[Charge], bo
             if ((record["server"], record["task_id"], record["nonce"], record["h"]) != (hands.server, task, nonce, h)
                     or not row["launch"] or record["current_launch"] != row["launch"] or not record.get("artifacts")):
                 continue
-            if not collect(Charge(hands.server, task, nonce, h, 0, "")):
+            try:
+                if not collect(Charge(hands.server, task, nonce, h, 0, "")):
+                    continue
+            except CopyPending:
+                with task_state_lock(path):
+                    if (current := _read_json(path))["due"] == claimed["due"]:  # no later retry claimed it
+                        _write_json(path, dict(current, due=row["due"], delay=row["delay"]), root=index.durable_root)
                 continue
             # The ordinary collector treats a missing sidecar as never started. Require positive proof here.
             proof = _read_json(sidecar)
@@ -3244,8 +3254,11 @@ def reconcile(
             if not start:
                 _retry_kept(index, hands, collect)
             for charge in scanned:
-                outcome = _reconcile_charge(index, hands, charge, read_record, creator_alive, supervisor_alive,
-                                            collect, start)
+                try:
+                    outcome = _reconcile_charge(index, hands, charge, read_record, creator_alive, supervisor_alive,
+                                                collect, start)
+                except CopyPending:
+                    outcome = "kept"
                 label = pending.pop(0)
                 complete = complete and outcome != "incomplete"
                 (report.released if outcome == "released" else report.kept).append(label)

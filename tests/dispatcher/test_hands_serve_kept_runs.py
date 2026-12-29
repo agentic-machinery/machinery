@@ -80,6 +80,11 @@ def test_kept_copy_survives_lost_retain_reply_and_retries_or_alerts_once(tmp_pat
     now += 7
     worker.reconcile_placement(tasks, hands, settings)
     assert len(attempts) == 1 and kept.exists()  # a start leaves even a due retry for settlement
+    staged = run.path.with_name(run.path.name.removesuffix(".placement.json") + ".collect")
+    with ThreadPoolExecutor(max_workers=1) as pool, pl.task_state_lock(staged):
+        pool.submit(worker.reconcile_placement, tasks, hands, settings,
+                    settled_run=("next", NONCE)).result(timeout=2)
+        assert len(attempts) == 1 and kept.exists()
     reconcile()
     assert len(attempts) == 2 and kept.exists()
     assert (tasks / run.read()["recovery_bundle"]["path"]).is_file()
@@ -140,6 +145,48 @@ class LeftRun:
 
     def on_main(self) -> bytes:
         return (self.tasks / self.run.read()["artifacts"]["path"] / "notes").read_bytes()
+
+
+@pytest.mark.parametrize("suffix", [".collect", ".recover"])
+def test_settlement_finishes_while_another_runs_copy_is_busy(tmp_path, monkeypatch, suffix):
+    """A busy collector used to stall the whole server's settlement until it let go."""
+    left = LeftRun(tmp_path, monkeypatch)
+    if suffix == ".recover":
+        left.run.collect_artifacts()
+        with left.run._locked() as record:
+            record.update(mode="workspace-write", status="failed")
+            record["launches"]["1"]["change_capture"] = {"dirty": []}
+    before = left.run.read()
+    task = "next"
+    h = left.hands.add_run(task, NONCE)
+    left.index.open(pl.Charge(SERVER, task, NONCE, h, 1, "start"))
+    current = pl.PlacementRun.create(left.run.path.parent, task_record={}, task_id=task, nonce=NONCE,
+                                     server=SERVER, mode="workspace-write", hard_deadline=None,
+                                     hands=left.hands, settings=left.settings, result_root=left.tasks)
+    with current._locked() as record:
+        record["prepared"] = before["prepared"]
+    provider = pl.FakeProvider({"final": b"answer"})
+    left.hands.provider = lambda *_: provider
+    child = current.start(1, "inputs")
+    assert child is not None and child.wait(timeout=5) == 0
+    answer = left.tasks / "answer"
+    assert current.commit(answer) == "done"
+    provider.files.update(left.hands.runs[H].units[1].provider.files)
+
+    def settle():
+        worker.reconcile_placement(left.tasks, left.hands, left.settings, settled_run=(task, NONCE))
+
+    staged = left.run.path.with_name(left.run.path.name.removesuffix(".placement.json") + suffix)
+    with ThreadPoolExecutor(max_workers=1) as pool, pl.task_state_lock(staged):
+        pool.submit(settle).result(timeout=2)
+        assert left.hands.tombstones == {h} and answer.read_bytes() == b"answer"
+        assert (left.tasks / current.read()["artifacts"]["path"] / "notes").read_bytes() == b"proof"
+        assert left.index.lookup(SERVER, TASK, NONCE) and left.run.read() == before
+    settle()
+    assert left.on_main() == b"proof" and left.hands.tombstones == {h, H}
+    assert not left.index.count(SERVER)
+    if suffix == ".recover":
+        assert left.run.read()["recovery_checked"]
 
 
 @pytest.mark.parametrize("suffix", [".collect", ".recover"])
