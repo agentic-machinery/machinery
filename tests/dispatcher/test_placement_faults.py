@@ -3144,3 +3144,39 @@ def test_full_trial_peer_age_old_hello_and_live_switch(settings, tmp_path, monke
     assert choose(fresh, active).server == SERVER
     for bad in (old, stale, replace(fresh, cpu_avg60=31), replace(fresh, free_memory=0)):
         assert choose(bad, active).server == pl.MAIN
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+def test_peer_excludes_virtualenv_before_budgets_and_delivers_every_other_file(world, tmp_path, quiet, monkeypatch):
+    out = tmp_path / "out"
+    source = out / ".task" / f"{TASK}.artifacts"
+    env = source / "tmp/runner"
+    env.mkdir(parents=True)
+    (env / "pyvenv.cfg").write_bytes(b"env")
+    (env / "python").symlink_to(tmp_path)
+    expected = {"venv/report": b"data", "proof.whl": b"wheel", "saved/node_modules/file": b"answer"}
+    for path, data in expected.items():
+        (source / path).parent.mkdir(parents=True, exist_ok=True)
+        (source / path).write_bytes(data)
+    if quiet:
+        assert finish(world) == 0
+    final = out / "final" if quiet else source.parent / "final"
+    final.write_text("See saved/node_modules/file")
+    stage = tmp_path / "artifacts" if quiet else out
+    stage.mkdir(exist_ok=True)
+    monkeypatch.setattr(pl.PlacementSettings, "import_budget_bytes", sum(map(len, expected.values())))
+    pl.export_artifacts(source, stage, collect=quiet)
+    exported = {p.name: p.read_bytes() for p in stage.glob("artifact-*")}
+    assert b"env" not in exported.values()
+    if (stage / "test-artifacts").exists():
+        exported["test-artifacts"] = (stage / "test-artifacts").read_bytes()
+    world.provider.files.update(exported)
+    if not quiet:
+        assert finish(world) == 0
+        assert world.run.commit(world.final) == "done"
+    summary = world.run.collect_artifacts()
+    assert summary["state"] == "promoted" and summary["count"] == len(expected)
+    root = world.state / summary.get("path", f"{TASK}.artifacts")
+    assert {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()} == expected
+    assert (env / "python").is_symlink()
+    assert summary["test_artifacts"] == {"folders": 1, "bytes": 3 + len(os.fsencode(tmp_path))}

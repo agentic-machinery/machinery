@@ -2445,3 +2445,113 @@ def test_ended_artifacts_reclaim_published_preserve_unique_and_are_idempotent(
     assert (tasks / "keep-unique.artifacts/dist/report.md").read_text() == "only copy\n" and (tasks / "keep-mixed.artifacts/notes.md").read_text() == "unpublished\n"
 
 
+def test_settlement_prunes_only_unreferenced_test_trees_after_provider_exit(tmp_path, monkeypatch):
+    tasks, _, _, _, now, _ = _setup_store(tmp_path, monkeypatch)
+    _write_record(tasks, "owner", old=now, launch_mode="scope", mode="read-only")
+    record = json.loads((tasks / "owner.json").read_bytes())
+    folder = tasks / "owner.artifacts"
+    for path in ("tmp/node_modules", "keep/node_modules", "shared/__pycache__"):
+        (folder / path).mkdir(parents=True)
+        (folder / path / "proof").write_bytes(b"abc")
+    (tasks / "owner.result").write_text("See owner.artifacts/keep/node_modules/proof")
+    _write_record(tasks, "reader", old=now, status="running",
+                  options={"input": str(folder / "shared/__pycache__/proof")})
+    monkeypatch.setattr(worker, "_stop_task_services", lambda rec: None)
+    monkeypatch.setattr(worker, "_reap_worktree", lambda rec, **kw: rec.update(worktree_disposition="absent"))
+    monkeypatch.setattr(worker, "_settle_task_scratch", lambda rec, **kw: None)
+    for status, live in (("running", False), ("done", True), ("done", None), ("done", False)):
+        record["status"] = status
+        monkeypatch.setattr(worker, "_provider_alive", lambda rec, live=live: live)
+        worker._reap_settled(record)
+        assert (folder / "tmp/node_modules").exists() == (status == "running" or live is not False)
+        assert (folder / "keep/node_modules/proof").read_bytes() == b"abc"
+        assert (folder / "shared/__pycache__/proof").read_bytes() == b"abc"
+    assert record["test_artifacts"] == {"folders": 1, "bytes": 3}
+
+
+def test_backfill_counts_exact_roots_without_following_links_or_touching_live_history(tmp_path, monkeypatch, capsys):
+    tasks, archive, _, _, now, old = _setup_store(tmp_path, monkeypatch, live_providers={"alive"})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "data").write_bytes(b"untouched")
+    for task in ("running", "alive", "retry", "missing", "held", "stale"):
+        _write_record(tasks, task, old=old, status="running" if task == "running" else "done",
+                      launch_mode="scope", worktree_retention_hold=task == "held",
+                      result_sha256="b" * 64 if task in {"missing", "stale"} else None)
+        (tasks / f"{task}.artifacts/site-packages").mkdir(parents=True)
+    (tasks / "stale.result").write_text("wrong answer")
+    _write_record(archive, "retry", old=old, finished_at=None)
+    _write_record(archive, "ok", old=now - timedelta(hours=1))
+    (archive / "ok.result").write_text("See ok.artifacts/deliver/node_modules")
+    root = tasks / "ok.artifacts"
+    doomed = ("site-packages", "a/node_modules", "a/__pycache__", "tool", "pytest-of-user_1")
+    keep = ("deliver/node_modules", "venv", ".venv", "site-packages-old", "pytest-of-", "node_modules.txt")
+    for path in (*doomed, *keep):
+        (root / path).mkdir(parents=True)
+        (root / path / "file").write_bytes(b"xx")
+    (root / "tool/pyvenv.cfg").touch()
+    (root / "tool/site-packages").mkdir()
+    (root / "tool/link").symlink_to(outside)
+    (root / "b").mkdir()
+    (root / "b/node_modules").symlink_to(outside)
+    (root / "venv/pyvenv.cfg").symlink_to(outside / "data")
+    (root / "proof.whl").touch()
+    _seed_stats(tasks)
+    before = (archive / "ok.json").read_bytes()
+    size = 10 + 2 * len(os.fsencode(outside))
+    assert task_log_retention.main(["--summary"]) == 0
+    preview = _summary(capsys)
+    assert (archive / "ok.json").read_bytes() == before and (root / "tool").exists()
+    assert task_log_retention.main(["--apply"]) == 0
+    applied = _summary(capsys)
+    assert not any((root / path).exists() for path in doomed)
+    assert not (root / "b/node_modules").is_symlink() and (outside / "data").read_bytes() == b"untouched"
+    assert (root / "proof.whl").is_file() and all((root / path / "file").read_bytes() == b"xx" for path in keep)
+    assert all((tasks / f"{task}.artifacts/site-packages").exists()
+               for task in ("running", "alive", "retry", "missing", "held", "stale"))
+    for summary in (preview, applied):
+        assert summary["test_folders"] == "6" and int(summary["test_bytes"]) == size
+        assert summary["test_by_kind"] == "__pycache__:1,node_modules:2,pytest:1,site-packages:1,virtualenv:1"
+    assert json.loads((archive / "ok.json").read_bytes())["test_artifacts"] == {"folders": 6, "bytes": size}
+    assert task_log_retention.main(["--apply"]) == 0
+    assert _summary(capsys)["test_folders"] == "0"
+
+
+def test_artifact_preview_excludes_handoffs_and_unsettled_retries_from_private_totals(tmp_path, monkeypatch, capsys):
+    tasks, _, _, _, now, _ = _setup_store(tmp_path, monkeypatch)
+    _write_record(tasks, "reader", old=now, status="running")
+    (tasks / "reader.prompt").write_text("Inspect handoff.artifacts/run/node_modules/notes")
+    for task in ("handoff", "quoted", "retry", "free"):
+        _write_record(tasks, task, old=now - timedelta(minutes=5),
+                      worktree_disposition_reason="borrowed_by_live_task" if task == "retry" else "clean")
+        root = tasks / f"{task}.artifacts/run/node_modules"
+        root.mkdir(parents=True)
+        (root / "notes").write_bytes(b"keep")
+    (tasks / "quoted.result").write_text("The evidence is in quoted.artifacts/run.")
+    _seed_stats(tasks)
+    receipt = tmp_path / "receipt"
+    assert task_log_retention.main(["--receipt", str(receipt), "--code-sha", "d" * 40]) == 0
+    assert _summary(capsys)["test_folders"] == "1"
+    details = json.loads(receipt.read_bytes())["test_artifacts"]
+    assert details["bytes_by_kind"] == {"node_modules": 4}
+    assert details["largest"] == [["free", 4]]
+    assert task_log_retention.main(["--apply"]) == 0
+    assert not (tasks / "free.artifacts/run/node_modules").exists()
+    assert all((tasks / f"{task}.artifacts/run/node_modules/notes").is_file() for task in ("handoff", "quoted", "retry"))
+
+
+def test_stale_settlement_cannot_clean_a_reused_artifact_root(tmp_path, monkeypatch):
+    tasks, archive, _, _, now, old = _setup_store(tmp_path, monkeypatch)
+    _write_record(tasks, "owner", old=now, launch_mode="scope", worktree_disposition="absent")
+    record = json.loads((tasks / "owner.json").read_bytes())
+    proof = tasks / "owner.artifacts/node_modules/proof"
+    proof.parent.mkdir(parents=True)
+    proof.write_bytes(b"old")
+    _write_record(archive, "owner", old=old, run_nonce="b" * 32)
+    (archive / "owner.result").write_text("See owner.artifacts/node_modules/proof")
+    worker._settle_test_artifacts(record)
+    assert proof.read_bytes() == b"old"
+    (archive / "owner.json").unlink()
+    _write_record(tasks, "owner", old=now, status="running", run_nonce="c" * 32)
+    worker._settle_test_artifacts(record)
+    assert proof.read_bytes() == b"old"

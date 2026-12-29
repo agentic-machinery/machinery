@@ -2551,10 +2551,62 @@ def _reap_settled(record: dict, patience: float = 0, salvage: bool = False, *,
     if scratch.settleable(record):
         liveness_kept = _text(record.get("worktree_disposition_reason")) in LIVENESS_REASONS
         _settle_task_scratch(record, liveness_kept=liveness_kept)
+    _settle_test_artifacts(record)
     _compress_settled_logs(
         record,
         liveness_kept=_text(record.get("worktree_disposition_reason")) in LIVENESS_REASONS,
     )
+
+
+def _settle_test_artifacts(record: dict) -> None:
+    """Under the settlement lock, after worktree liveness checks. Retention retries uncertain cases."""
+    if (not _finished(record) or store.parse_utc_timestamp(record.get("finished_at")) is None
+            or record.get("admission_hold") is not None
+            or record.get("launch_mode") != "scope" or _unsettled(record) or _placed_server(record) is not None
+            or "test_artifacts" in record):
+        return
+    try:
+        task_id = record["task_id"]
+        path = store.record_path(task_id)
+        if not os.path.lexists(path.with_suffix(".artifacts")):
+            return
+        from lu_machinery.orchestration import release_pause
+        from lu_machinery.orchestration.dead_worker_state import worker_liveness
+
+        current = store.read(task_id, record["run_nonce"])
+        if (not current or current.get("task_id") != task_id or not _finished(current)
+                or current.get("admission_hold") is not None or current.get("finished_at") != record["finished_at"]
+                or (record.get("pid") not in (None, os.getpid()) and worker_liveness(record) is not False)
+                or _task_log_hold_reason(task_id, current) or _provider_alive(record) is not False
+                or any(task_id in pause["targets"] for pause in release_pause.inspect_active_pauses(path.parent))):
+            return
+        root = os.open(path.parent, scratch._DIR_FLAGS)
+        try:
+            # A reused ID can share artifacts with older answers. Only retention checks the whole history.
+            with store.task_archive_lock(path.parent):
+                if store.candidate_task_record_names(task_id, os.listdir(root)) != (path.name,):
+                    return
+                with contextlib.suppress(FileNotFoundError):
+                    archive = os.open(store.ARCHIVE_DIR_NAME, scratch._DIR_FLAGS, dir_fd=root)
+                    try:
+                        if store.candidate_task_record_names(task_id, os.listdir(archive)):
+                            return
+                    finally:
+                        os.close(archive)
+            refs = scratch.artifact_reference(root, f"{task_id}.result", digest=current.get("result_sha256"))
+            refs += "\n" + json.dumps(record, ensure_ascii=False)
+            for other in store.list_tasks(active_only=True):
+                prompt = store.record_path(other["task_id"]).with_suffix(".prompt")
+                text = json.dumps(other, ensure_ascii=False) + "\n" + scratch.artifact_reference(root, prompt.name)
+                if f"{task_id}.artifacts/" in text:
+                    refs += "\n" + text
+            tests = scratch.TestArtifacts(refs)
+            tests.prune(root, f"{task_id}.artifacts", apply=True)
+            record["test_artifacts"] = tests.summary()
+        finally:
+            os.close(root)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, ImportError, OverflowError) as exc:
+        logging.getLogger(__name__).warning("artifact cleanup deferred: %s", type(exc).__name__)
 
 
 _LOG_COMPRESS_RETRY_STATES = frozenset({"deferred", "compress_refused"})
@@ -4397,6 +4449,8 @@ def _project_placement(record: dict, outcome: dict) -> None:
     record["placement"]["final_delivery"] = outcome.get("final_delivery")
     if artifacts := outcome.get("artifacts"):
         record["placement"]["artifacts"] = artifacts
+        if "test_artifacts" in artifacts:
+            record["test_artifacts"] = artifacts["test_artifacts"]
     if bundle := outcome.get("recovery_bundle"):
         record["placement"]["recovery_bundle"] = bundle
     if (result := outcome.get("result")) and result.get("state") == "promoted":
