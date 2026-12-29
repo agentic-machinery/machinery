@@ -602,7 +602,7 @@ def _due_end(row: dict[str, Any], asked_at: float) -> int | None:
     for hours in _EARLY_HOURS:
         if end - asked_at <= hours * 3600:
             # Claude's eight-hour access gets only the later reminder.
-            return None if hours == 24 and claude and row["code"] is not None else hours
+            return None if hours == _EARLY_HOURS[-1] and claude and row["code"] is not None else hours
     return None
 
 
@@ -645,7 +645,7 @@ def _owner_accounts() -> set[tuple[str, str]]:
         if isinstance(ctx, SandboxStateContext):
             raise ValueError("no seat selection in a state-only binding")
         provider, account = cto_service.selection(ctx)
-        if provider == "codex":
+        if provider == "codex":  # not-a-parameter: provider tag returned by cto_service.selection
             account = resolve_codex_account_label(account)
         labels = {account} if account in _PLACED_NAMES else set()
     except (OSError, ValueError, cto_service.Refused):
@@ -668,7 +668,7 @@ def _mail_for_login(server: str, label: str, rows: list[dict[str, Any]], asked_a
     path = state_paths.batch_state_path("monitor-snapshots", "sign-in-mail", f"{server}-{label}.json")
     with advisory_lock(path.with_suffix(".lock")):
         try:
-            previous = json_depth.loads(path.read_bytes(), max_depth=4)
+            previous = json_depth.loads(path.read_bytes(), max_depth=4)  # not-a-parameter: bounded receipt shape
         except FileNotFoundError:
             previous = {}
         if not isinstance(previous, dict) or any(
