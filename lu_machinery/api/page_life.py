@@ -237,9 +237,10 @@ def _resolve_under(root: Path, rel_path: str) -> Path | None:
         if clean in proposal.removed or changed.is_file() or (changed.is_dir() and not (root / clean).exists()):
             root = proposal.root
     try:
-        resolved_root = root.resolve()
-        candidate = (resolved_root / clean).resolve()
-        if not candidate.is_relative_to(resolved_root):
+        # Resolving the complete path already walks every ancestor. A relative
+        # root or a checkout reached through a link needs its canonical name too.
+        candidate = (root / clean).resolve()
+        if not candidate.is_relative_to(root) and not candidate.is_relative_to(root.resolve()):
             return None
     except (OSError, ValueError):
         return None
@@ -5563,6 +5564,16 @@ def collect_page_life_snapshot(
                 if isinstance(pr_val, int):
                     tasks_by_pr_idx.setdefault(pr_val, []).append(task_item)
 
+    # Match directory PRs in Git order without scanning the entire file history
+    # for each page. A file can lie under more than one of the page's prefixes.
+    directory_prs: dict[str, list[int]] = {}
+    pr_commits: list[dict[str, Any]] = []
+    for path, commit in file_commits.items():
+        if isinstance(commit.get("pr_number"), int):
+            for slash in re.finditer("/", path):
+                directory_prs.setdefault(path[:slash.end()], []).append(len(pr_commits))
+            pr_commits.append(commit)
+
     # One Git process lists the files of all pages. A look needs those of one page alone.
     listed = None if look else cache(partial(page_state.listed_files, root, page_state.FOLDERS, timeout=_GIT_TIMEOUT_S))
     settled_statuses = telemetry_emit._terminal_statuses()
@@ -5715,20 +5726,18 @@ def collect_page_life_snapshot(
                             "subject": commit_info["subject"],
                         })
             # Also include commits of files inside page-specific directories.
-            prefixes_for_page = tuple(page_dir_prefixes)
-            for rel_p, commit_info in file_commits.items():
-                if rel_p.startswith(prefixes_for_page):
-                    dir_pr = commit_info.get("pr_number")
-                    if isinstance(dir_pr, int):
-                        page_pr_set.add(dir_pr)
-                        bucket = page_commits_by_pr.setdefault(dir_pr, [])
-                        if not any(c["sha"] == commit_info["sha"] for c in bucket):
-                            bucket.append({
-                                "sha": commit_info["sha"],
-                                "short_sha": commit_info["short_sha"],
-                                "date": commit_info["date"],
-                                "subject": commit_info["subject"],
-                            })
+            for position in sorted({i for prefix in page_dir_prefixes for i in directory_prs.get(prefix, ())}):
+                commit_info = pr_commits[position]
+                dir_pr = commit_info["pr_number"]
+                page_pr_set.add(dir_pr)
+                bucket = page_commits_by_pr.setdefault(dir_pr, [])
+                if not any(c["sha"] == commit_info["sha"] for c in bucket):
+                    bucket.append({
+                        "sha": commit_info["sha"],
+                        "short_sha": commit_info["short_sha"],
+                        "date": commit_info["date"],
+                        "subject": commit_info["subject"],
+                    })
 
             page_prs = sorted(page_pr_set, reverse=True)
             reading_id = "cto-pubread-" + _public_page(wf, slug).replace("/", "-")
