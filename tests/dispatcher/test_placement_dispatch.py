@@ -1760,10 +1760,11 @@ def test_files_other_runs_left_are_copied_only_where_nobody_waits(world, monkeyp
     assert "others" not in order  # nothing left there: no connection
 
 
-@pytest.mark.parametrize("neighbour", [False, True])
+@pytest.mark.parametrize("neighbour", [None, "other-settings", "kept", "damaged"])
 def test_the_hourly_pass_copies_a_run_with_the_settings_it_was_started_with(world, monkeypatch, neighbour):
     """Defect class (#4015): a run started with a settings override kept its files on the peer and its slot for ever,
-    because the hourly pass knew only the settings of its own environment, or used those of another run's file."""
+    because the hourly pass knew only the settings of its own environment, or used those of another run's file, or
+    ended at another run that failed."""
     from lu_machinery.orchestration import dead_worker_state
 
     world.enable()
@@ -1774,24 +1775,48 @@ def test_the_hourly_pass_copies_a_run_with_the_settings_it_was_started_with(worl
         assert world.supervise()["status"] == "done"
     monkeypatch.delenv(placement.SETTINGS_ENV)
     monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda *_a, **_kw: False)  # the dispatcher has ended
-    if neighbour:  # its file is read first and allows a copy one second
+    nonce = store.read(TASK)["run_nonce"]
+    first = placement.Charge(PEER, "a.first", "d" * 32, placement.run_hash("a.first", "d" * 32), 1, "start")
+    if neighbour:  # its charge and its settings file, which allows a copy one second, come first
         settings = json.loads(Path(store.read(TASK)["placement_settings_file"]).read_text())
         settings["settings"]["import_seconds"] = 1
         other = world.tasks / "other.settings"
         other.write_text(json.dumps(settings))
         other.chmod(0o600)
         store._write(store.record_path("a.first"), {
-            "schema_version": 2, "task_id": "a.first", "run_nonce": "d" * 32, "status": "done",
+            "schema_version": 2, "task_id": "a.first", "run_nonce": first.nonce, "status": "done",
             "placement": {"server": PEER}, "placement_settings_file": str(other)}, exclusive=True)
-        world.index.open(placement.Charge(PEER, "a.first", "d" * 32, placement.run_hash("a.first", "d" * 32), 1, "start"))
+        world.index.open(first)
+    if neighbour == "kept":  # its copy fails for good, and this process's own settings file is damaged
+        failed = placement.PlacementRun.create(
+            placement.state_directory(world.tasks), task_record={}, task_id="a.first", nonce=first.nonce, server=PEER,
+            mode="read-only", hard_deadline=None, hands=world.hands, settings=placement.PlacementSettings(enabled=True),
+            result_root=world.tasks)
+        with failed._locked() as record:
+            record.update(current_launch=1, status="done", artifacts={
+                "state": "kept", "error": "placement_import_refused:import_deadline", "server": PEER, "run": first.h})
+        world.default_config.write_text("{")
+        world.default_config.chmod(0o600)
+    elif neighbour == "damaged":
+        store.record_path("a.first").write_text("{")
     real, budgets = worker._collect_placed_artifacts, []
-    monkeypatch.setattr(worker, "_collect_placed_artifacts",
-                        lambda run: budgets.append(run.settings.import_seconds) or real(run))
-    assert world.index.count(PEER) == 1 + neighbour and not world.default_config.exists()
+
+    def collect(run):
+        if run.read()["task_id"] == "a.first":
+            return False
+        budgets.append(run.settings.import_seconds)
+        return real(run)
+
+    monkeypatch.setattr(worker, "_collect_placed_artifacts", collect)
+    assert world.index.lookup(PEER, TASK, nonce)
     worker.settle_left_worktrees()
     assert budgets == [placement.PlacementSettings.import_seconds]
-    assert world.index.count(PEER) == 0 and world.hands.count("release") == 1 + neighbour
-    run = placement.PlacementRun.record_path(placement.state_directory(world.tasks), TASK, store.read(TASK)["run_nonce"])
+    assert world.index.lookup(PEER, TASK, nonce) is None and world.hands.count("release")
+    assert world.index.count(PEER) == (neighbour == "damaged")  # nobody can say that this one ended
+    if neighbour == "kept":
+        journal = world.index._path(PEER, "a.first", first.nonce).with_suffix(".kept")
+        assert json.loads(journal.read_text())["budget"] == 1
+    run = placement.PlacementRun.record_path(placement.state_directory(world.tasks), TASK, nonce)
     assert json.loads(run.read_text())["artifacts"]["state"] in {"none", "promoted"}  # copied before the release
 
 

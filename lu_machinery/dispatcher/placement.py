@@ -26,6 +26,7 @@ import fcntl
 import hashlib
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -2952,7 +2953,7 @@ def _quiesce(hands: Hands, h: str) -> bool:
     return all(state.quiet for state in reply.launches.values())
 
 
-def _retain(index: ChargeIndex, hands: Hands, charge: Charge) -> None:
+def _retain(index: ChargeIndex, hands: Hands, charge: Charge, settings: PlacementSettings) -> None:
     """Journal before the rename. A lost reply leaves the charge, so only retain can repeat."""
     server, task, nonce = charge.server, charge.task_id, charge.nonce
     path = index._path(server, task, nonce).with_suffix(".kept")
@@ -2962,7 +2963,6 @@ def _retain(index: ChargeIndex, hands: Hands, charge: Charge) -> None:
         if not path.exists():
             record = _read_json(PlacementRun.record_path(index.durable_root, task, nonce))
             reason = record.get("artifacts", {}).get("error") or record.get("recovery_bundle", {}).get("error")
-            settings = PlacementConfiguration.load().settings
             delay = settings.retry_interval_s
             now = time.time()
             _write_json(path, dict(task=task, nonce=nonce, h=charge.h, reason=reason, since=now,
@@ -3034,6 +3034,7 @@ def _reconcile_charge(
     creator_alive: Callable[[Charge], bool],
     supervisor_alive: Callable[[Mapping[str, Any]], bool],
     collect: Callable[[Charge], bool],
+    settings_of: Callable[[Charge], PlacementSettings],
 ) -> str:
     """One index entry: ``released`` once the server confirmed the run's objects gone and the entry is deleted,
     ``kept`` on an answered pass that must keep it, ``incomplete`` when a remote call went unanswered.
@@ -3056,7 +3057,7 @@ def _reconcile_charge(
         if not pending.exists() and collect(charge):
             hands.release(charge.h)
         else:
-            _retain(index, hands, charge)
+            _retain(index, hands, charge, settings_of(charge))
         released = charge.h not in _inventory(hands)
     except CopyPending:
         return "kept"
@@ -3089,6 +3090,7 @@ def reconcile(
     supervisor_alive: Callable[[Mapping[str, Any]], bool],
     collect: Callable[[Charge], bool],
     retry_kept: bool = True,
+    settings_of: Callable[[Charge], PlacementSettings] = lambda _charge: PlacementSettings(),
 ) -> ReconcileReport:
     """Index first, then remote inventory. Records are read without locks; no lock is held during a remote call.
 
@@ -3097,7 +3099,8 @@ def reconcile(
     proves no identity, or a ``list`` reply of the wrong shape, is reported and quarantines the server, and nothing
     is stopped or released on its word. Only a pass in which the server answered every call clears a reachability
     quarantine, and only the exact marker read before that pass began. ``retry_kept`` False leaves the copies that
-    failed before (``.kept``) to a pass that nobody waits for.
+    failed before (``.kept``) to a pass that nobody waits for. A run whose own files cannot be read keeps its charge
+    and never stops the pass for the runs after it.
     """
     report = ReconcileReport()
     for server in sorted(set(index.servers()) | set(hands_by_server)):
@@ -3113,8 +3116,12 @@ def reconcile(
             if retry_kept:
                 _retry_kept(index, hands, collect)
             for charge in scanned:
-                outcome = _reconcile_charge(index, hands, charge, read_record, creator_alive, supervisor_alive,
-                                            collect)
+                try:
+                    outcome = _reconcile_charge(index, hands, charge, read_record, creator_alive, supervisor_alive,
+                                                collect, settings_of)
+                except (PlacementError, OSError, ValueError, KeyError, TypeError) as exc:
+                    logging.getLogger(__name__).warning("charge of %s: %s", charge.task_id, type(exc).__name__)
+                    outcome = "incomplete"
                 label = pending.pop(0)
                 complete = complete and outcome != "incomplete"
                 (report.released if outcome == "released" else report.kept).append(label)

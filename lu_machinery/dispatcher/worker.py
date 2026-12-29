@@ -4430,8 +4430,8 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
         if not path.exists():
             return None
         own = _recorded_configuration(tasks, hands.server, task_id, nonce) if others else None
-        run = (placement.PlacementRun(path, hands, settings, result_root=tasks) if own is None else
-               placement.PlacementRun(path, own.hands(hands.server), own.settings, result_root=tasks))
+        # Over this pass's connection: a wrong address in one run's file must not end the pass for the others.
+        run = placement.PlacementRun(path, hands, own.settings if own else settings, result_root=tasks)
         run.transfer = may_transfer(task_id, nonce)
         return run
 
@@ -4465,9 +4465,13 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
             logging.getLogger(__name__).warning("placed artifacts of %s: %s", charge.task_id, type(exc).__name__)
             raise placement.HandsReplyLost("collect") from exc
 
+    def settings_of(charge: placement.Charge) -> placement.PlacementSettings:
+        run = sidecar(charge.task_id, charge.nonce)
+        return settings if run is None else run.settings
+
     placement.reconcile(placement.ChargeIndex(placement.state_directory(tasks)), {hands.server: hands},
                         read_record=current, creator_alive=creator_alive, supervisor_alive=owner_alive,
-                        collect=collect, retry_kept=others)
+                        collect=collect, retry_kept=others, settings_of=settings_of)
 
 
 def collect_left_runs(tasks: Path) -> None:
