@@ -18,12 +18,14 @@ import pytest
 
 from lu_machinery.agent_deploy import plan
 from lu_machinery.hooks import t3_seat_gate
+from lu_machinery.ops import driver_lanes
 from lu_machinery.session_streams import (
     LeaseHolder,
     SessionState,
     SessionStreamDatabase,
     SessionStreamStore,
     t3_code,
+    t3_end,
     t3_hooks,
     t3_start,
     t3_unit,
@@ -951,15 +953,7 @@ def test_keeper_ends_an_orphan_and_leaves_a_living_launcher_alone(seat, manager,
 def test_a_coordinator_in_tmux_is_named_as_the_holder(seat):
     """Its instance name is no conversation ID. Reading it as one gave the reason "badly formed"."""
     gate, native = seat
-    gate.store.claim_remote_session(
-        stream_id=STREAM,
-        holder=LeaseHolder("claude", "tmux", "driver", process_id=os.getpid()),
-        lineage_id="driver",
-        ttl_seconds=900,
-        session_id="tmux",
-        lease_id="tmux",
-        now=native.now,
-    )
+    tmux(gate.store, native.now)
     with pytest.raises(LeaseConflictError, match="another conversation"):
         gate.admits(THREAD)
 
@@ -1027,6 +1021,161 @@ def test_the_seat_gets_the_host_values_of_a_coordinator_not_those_of_t3(manager,
     assert calls[0][1]["CLAUDE_CONFIG_DIR"] == "/chosen/by/t3"
     assert "DBUS_SESSION_BUS_ADDRESS" not in calls[0][1]
     assert "--setenv=CLAUDE_CONFIG_DIR" in calls[0][0]
+
+
+@pytest.fixture
+def end(seat, manager, monkeypatch, tmp_path):
+    """The command as an operator calls it, with short waits and its mail caught."""
+    mails = []
+    policy = {**t3_code.timing(), "command_seconds": 0.2, "stop_seconds": 0, "end_seconds": 0}
+    monkeypatch.setattr(t3_end, "timing", lambda: policy)
+    monkeypatch.setattr(t3_end, "_alert", lambda stream, own, key, text, beside: mails.append((key, own, beside)))
+    monkeypatch.setattr(t3_end, "systemctl", manager[1])
+    monkeypatch.setattr(t3_end, "product_root", lambda: tmp_path)
+    monkeypatch.setenv(driver_lanes.LOCAL_ENV, str(tmp_path / "no-local-lanes.json"))
+
+    def run(*args: str) -> int:
+        monkeypatch.setattr(sys, "argv", ["t3_end", STREAM, "--database", str(tmp_path / "store.db"), *args])
+        return t3_end.main()
+
+    return run, mails
+
+
+def test_an_ended_seat_is_free_for_tmux_and_closed_for_t3(end, seat, manager, monkeypatch, capsys, tmp_path):
+    """T3 Code would otherwise start the turn again and win the claim before the old launcher."""
+    run, mails = end
+    gate, native = seat
+    unit, fake = manager
+    gate.start(THREAD, str(uuid4()))
+    native.rows.clear()  # T3 Code is dead: any question to it fails
+    fake.facts["ActiveState"] = "active"
+    for _ in range(2):
+        assert run("--lane", "kube-dojo") == 0
+    assert fake.facts["ActiveState"] == "inactive"
+    said = capsys.readouterr().out
+    assert "tmux new-session -d -s kube-dojo" in said and "NEWEST HANDOFF" in said
+    assert mails == []
+    monkeypatch.setenv("T3CODE_THREAD_ID", THREAD)
+    with pytest.raises(UnitError, match="ended by hand"):
+        t3_code._launch(gate, unit, tmp_path, tmp_path, "a", {}, [f"--session-id={uuid4()}"])
+    tmux(gate.store, native.now)
+    # An unlucky second call must not take the claim of the coordinator that runs in tmux by now.
+    assert run("--lane", "kube-dojo") == 0
+    assert gate.store.lease_projection(STREAM)[1] == "active"
+    assert run("--open") == 0
+    unit.refuse_barred()
+
+
+def test_ending_waits_for_a_living_launcher(end, seat, manager, monkeypatch):
+    """Only the stop of its service makes a launcher let go, so the stop cannot wait for the launcher."""
+    run, _ = end
+    gate, _ = seat
+    unit, fake = manager
+    gate.start(THREAD, str(uuid4()))
+    launcher = unit.admission(0)
+    launcher.__enter__()
+    fake.facts["ActiveState"] = "active"
+
+    def stop():
+        fake.facts["ActiveState"] = "inactive"
+        launcher.__exit__(None, None, None)
+
+    fake.on_stop = stop
+    assert run("--lane", "kube-dojo") == 0
+    assert gate.store.lease_projection(STREAM)[1] == "released"
+
+
+@pytest.mark.parametrize("between", [False, True])
+def test_a_seat_that_cannot_be_proved_ended_keeps_its_claim_and_is_reported(end, seat, manager, capsys, between):
+    """Between two turns the store alone would release the claim, whatever still runs."""
+    run, mails = end
+    gate, _ = seat
+    unit, fake = manager
+    lease = gate.start(THREAD, str(uuid4()))
+    if between:
+        gate.drained(lease)
+        lease = gate.store.lease_projection(STREAM)[0]
+    fake.facts["ActiveState"] = "active"
+    fake.on_stop = lambda: None
+    assert run("--lane", "kube-dojo", "--env", "A=b") == 3
+    assert gate.store.lease_projection(STREAM) == (lease, "active")
+    assert mails == [(f"end-{lease.lease_id}", {"A": "b"}, False)]
+    assert "tmux" not in capsys.readouterr().out
+    with pytest.raises(UnitError, match="ended by hand"):
+        unit.refuse_barred()
+
+
+def test_a_hanging_user_manager_is_reported_within_the_limit(end, seat, monkeypatch):
+    """A try that begins just before the limit takes minutes, and nobody would hear of it in time."""
+    run, mails = end
+    seat[0].start(THREAD, str(uuid4()))
+    policy = t3_code.timing()
+    monkeypatch.setattr(t3_end, "timing", lambda: policy)
+    clock = [0.0]
+
+    def hang(timeout: float, *_: str) -> str:
+        clock[0] += timeout
+        raise UnitError("no answer from the user manager")
+
+    def pause() -> None:
+        clock[0] += 0.05
+
+    for module in (t3_end, t3_unit):
+        monkeypatch.setattr(module, "systemctl", hang)
+        monkeypatch.setattr(module, "_pause", pause)
+    monkeypatch.setattr(t3_unit.time, "monotonic", lambda: clock[0])
+    assert run("--lane", "kube-dojo") == 3
+    assert len(mails) == 1
+    assert policy["end_seconds"] / 2 < clock[0] <= policy["end_seconds"] - policy["command_seconds"]
+
+
+def test_a_store_without_this_seat_is_not_an_ended_seat(end, seat, manager, tmp_path):
+    """A mistyped store has no claim to release. Success there would leave the real seat open and claimed."""
+    run, mails = end
+    unit, fake = manager
+    fake.facts["ActiveState"] = "active"
+    for name in ("store.db", "nowhere.db"):
+        with pytest.raises(SystemExit) as refused:
+            run("--lane", "kube-dojo", "--database", str(tmp_path / name))
+        assert refused.value.code == 2
+    assert fake.facts["ActiveState"] == "active" and mails == []
+    unit.refuse_barred()
+
+
+def test_a_damaged_store_stops_the_seat_but_proves_nothing(end, seat, manager, tmp_path):
+    """The report must not need the store that has just failed."""
+    run, mails = end
+    _, fake = manager
+    fake.facts["ActiveState"] = "active"
+    damaged = tmp_path / "damaged.db"
+    damaged.write_bytes(b"no database" * 1000)
+    assert run("--lane", "kube-dojo", "--database", str(damaged)) == 3
+    assert fake.facts["ActiveState"] == "inactive"
+    assert len(mails) == 1
+
+
+def test_a_wrong_lane_ends_nothing(end, seat, manager):
+    """The seat would be gone and nobody would know how to start the coordinator again."""
+    run, mails = end
+    unit, fake = manager
+    lease = seat[0].start(THREAD, str(uuid4()))
+    fake.facts["ActiveState"] = "active"
+    with pytest.raises(SystemExit) as refused:
+        run("--lane", "nobody")
+    assert refused.value.code == 2
+    assert fake.facts["ActiveState"] == "active" and mails == []
+    assert seat[0].store.lease_projection(STREAM) == (lease, "active")
+    unit.refuse_barred()
+
+
+def test_unreadable_lane_data_does_not_stop_the_way_back(end, seat, monkeypatch, capsys, tmp_path):
+    run, _ = end
+    seat[0].start(THREAD, str(uuid4()))
+    (tmp_path / "lanes.json").write_text("{")
+    monkeypatch.setenv(driver_lanes.LOCAL_ENV, str(tmp_path / "lanes.json"))
+    assert run("--lane", "kube-dojo") == 0
+    assert seat[0].store.lease_projection(STREAM)[1] == "released"
+    assert "lane data cannot be read" in capsys.readouterr().out
 
 
 ACCOUNT_A, ACCOUNT_B = str(UUID(int=1)), str(UUID(int=2))
