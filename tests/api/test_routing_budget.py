@@ -1985,20 +1985,24 @@ def test_pool_burn_measures_both_windows_or_says_why_not(tmp_path, budget, sampl
     assert (row["burn"]["1h"]["pp_per_hour"], row["burn"]["1h"]["reason"]) == hour
 
 
-@pytest.mark.parametrize(("minutes", "quarter", "hour"), [
-    (3 * 24 * 60, "no_baseline", "no_baseline"),
-    (30, "no_baseline", "reset_in_window"),
-    (10, "reset_in_window", "reset_in_window"),
+@pytest.mark.parametrize(("minutes", "later_reset_shift_h", "quarter", "hour"), [
+    (3 * 24 * 60, None, "no_baseline", "no_baseline"),
+    (30, None, "no_baseline", "reset_in_window"),
+    (10, None, "reset_in_window", "reset_in_window"),
+    (30, 2, "no_baseline", "reset_in_window"),
 ])
-def test_missing_burn_baseline_only_reports_refills_inside_each_window(tmp_path, minutes, quarter, hour) -> None:
-    """A gap after a refill must not make an older refill look recent."""
+def test_missing_burn_baseline_only_reports_refills_inside_each_window(
+    tmp_path, minutes, later_reset_shift_h, quarter, hour,
+) -> None:
+    """A gap after a refill must not make an older refill look recent, and a later reset-time shift must not clear an in-window refill."""
     reset = _BURN_NOW - timedelta(minutes=minutes)
     next_reset = reset + timedelta(days=7)
+    final_reset = next_reset if later_reset_shift_h is None else next_reset + timedelta(hours=later_reset_shift_h)
     samples = [
         _meter(90, minutes=minutes + 5, reset=reset),
         _meter(2, minutes=minutes - 5, reset=next_reset),
     ]
-    burn = _collect_burn(tmp_path, _burn_budget(4, minutes=0, reset=next_reset), samples)["pools"]["codex:a"]["burn"]
+    burn = _collect_burn(tmp_path, _burn_budget(4, minutes=0, reset=final_reset), samples)["pools"]["codex:a"]["burn"]
     assert (burn["15m"]["reason"], burn["1h"]["reason"]) == (quarter, hour)
 
 

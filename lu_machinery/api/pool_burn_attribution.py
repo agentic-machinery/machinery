@@ -89,7 +89,9 @@ def _points(samples: list[dict[str, Any]], slot: str, end: _Point) -> tuple[list
         if used < before or moved:
             start = index
             # A drop between readings only proves a refill inside a window that covers the gap.
-            refill_at = previous if used < before else None
+            # Keep an earlier refill when a later cut is only a reset-timestamp shift.
+            if used < before:
+                refill_at = previous
             if old_reset is not None and previous <= old_reset <= at:
                 refill_at = old_reset
     return points[start:], refill_at
