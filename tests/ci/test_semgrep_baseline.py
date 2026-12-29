@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fcntl
 import importlib.util
 import json
 import os
@@ -20,7 +19,6 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -404,19 +402,6 @@ def test_cleanup_removes_write_protected_work_dir_under_pty_without_prompting(tm
         assert sentinel.read_text(encoding="utf-8") == "keep\n"
 
 
-@pytest.fixture
-def local_scan_lock_slot(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
-    """Serialize tests that acquire the per-server semgrep-check lock across xdist workers."""
-    serial_lock = tmp_path_factory.getbasetemp().parent / "semgrep-check-lock-test.serial"
-    serial_lock.parent.mkdir(parents=True, exist_ok=True)
-    with serial_lock.open("a+", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-
 def _setup_scan_harness(tmp_path: Path, repo: Path) -> dict[str, Path | str]:
     rules_origin = tmp_path / "rules-origin"
     rules_origin.mkdir()
@@ -432,7 +417,16 @@ def _setup_scan_harness(tmp_path: Path, repo: Path) -> dict[str, Path | str]:
     _git(repo, "remote", "add", "origin", "https://github.com/agentic-machinery/machinery.git")
     workflows = repo / ".github" / "workflows"
     workflows.mkdir(parents=True)
-    (workflows / "semgrep-check.sh").symlink_to(_SCAN)
+    # Give each test its own lock path in tmp_path without adding a bypass switch to the script.
+    lock_prefix = "/" + "tmp/machinery-semgrep-check-"
+    script_text = _SCAN.read_text(encoding="utf-8")
+    assert script_text.count(lock_prefix) == 1
+    isolated_script = workflows / "semgrep-check.sh"
+    isolated_script.write_text(
+        script_text.replace(lock_prefix, f"{tmp_path / 'server-lock'}-", 1),
+        encoding="utf-8",
+    )
+    isolated_script.chmod(0o755)
     (workflows / "semgrep_baseline.py").symlink_to(_CHECKER)
     (workflows / "pins.txt").write_text(
         f"SEMGREP_VERSION=1.183.0\nSEMGREP_RULES_COMMIT={rules_commit}\nSEMGREP_CONFIGS=bash/lang\n",
@@ -648,7 +642,7 @@ def test_plain_call_outside_ci_refuses_immediately_without_downloads(tmp_path: P
 
 
 def test_failed_run_scans_only_changed_files_even_when_full_scan_input_changes(
-    tmp_path: Path, repo: Path, local_scan_lock_slot: None
+    tmp_path: Path, repo: Path
 ) -> None:
     """Defect class: --failed-run escalates to a full-tree scan or reads GitHub more than once."""
     harness = _setup_scan_harness(tmp_path, repo)
@@ -745,7 +739,7 @@ def test_failed_run_refuses_when_run_passed_missing_or_unreadable(
 
 
 def test_second_local_scan_refuses_naming_holder_and_lock_frees_on_sigkill(
-    tmp_path: Path, repo: Path, local_scan_lock_slot: None
+    tmp_path: Path, repo: Path
 ) -> None:
     """Defect class: a concurrent local scan is not refused naming the holder, or SIGKILL leaves a stale lock."""
     harness = _setup_scan_harness(tmp_path, repo)

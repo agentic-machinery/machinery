@@ -98,7 +98,11 @@ verify_failed_run() {
     echo "Refusing: gh and jq are required to verify failed run ${run_id} in ${repo}." >&2
     exit 1
   fi
-  if ! jobs_json="$(gh api "repos/${repo}/actions/runs/${run_id}/jobs?per_page=100" 2>/dev/null)"; then
+  local gh_cmd=(gh api "repos/${repo}/actions/runs/${run_id}/jobs?per_page=100")
+  if command -v timeout > /dev/null 2>&1; then
+    gh_cmd=(timeout 30 "${gh_cmd[@]}")
+  fi
+  if ! jobs_json="$("${gh_cmd[@]}" 2>/dev/null)"; then
     echo "Refusing: could not read run ${run_id} in ${repo} from GitHub." >&2
     exit 1
   fi
