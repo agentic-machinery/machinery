@@ -633,6 +633,7 @@ def test_plain_call_outside_ci_refuses_immediately_without_downloads(tmp_path: P
             env=_local_env(harness, **extra_env),
             capture_output=True,
             text=True,
+            check=False,
             timeout=5,
         )
         elapsed = time.monotonic() - start
@@ -663,6 +664,7 @@ def test_failed_run_scans_only_changed_files_even_when_full_scan_input_changes(
         env=env,
         capture_output=True,
         text=True,
+        check=False,
         timeout=15,
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
@@ -684,6 +686,7 @@ def test_failed_run_scans_only_changed_files_even_when_full_scan_input_changes(
         env=env,
         capture_output=True,
         text=True,
+        check=False,
         timeout=5,
     )
     assert empty_base.returncode != 0
@@ -699,7 +702,14 @@ def test_failed_run_scans_only_changed_files_even_when_full_scan_input_changes(
         (
             "no-sast-job",
             "0",
-            json.dumps({"total_count": 1, "jobs": [{"id": 1, "run_id": 98765, "name": "Ruff", "status": "completed", "conclusion": "failure"}]}),
+            json.dumps(
+                {
+                    "total_count": 1,
+                    "jobs": [
+                        {"id": 1, "run_id": 98765, "name": "Ruff", "status": "completed", "conclusion": "failure"}
+                    ],
+                }
+            ),
             "",
         ),
         ("not-found", "1", "", "gh: Not Found (HTTP 404)"),
@@ -724,6 +734,7 @@ def test_failed_run_refuses_when_run_passed_missing_or_unreadable(
         env=env,
         capture_output=True,
         text=True,
+        check=False,
         timeout=5,
     )
     assert proc.returncode != 0, f"{case}: expected refusal, got stdout={proc.stdout!r} stderr={proc.stderr!r}"
@@ -736,7 +747,7 @@ def test_failed_run_refuses_when_run_passed_missing_or_unreadable(
 def test_second_local_scan_refuses_naming_holder_and_lock_frees_on_sigkill(
     tmp_path: Path, repo: Path, local_scan_lock_slot: None
 ) -> None:
-    """Defect class: a concurrent local scan is not refused with the holder's identity, or SIGKILL leaves a stale lock."""
+    """Defect class: a concurrent local scan is not refused naming the holder, or SIGKILL leaves a stale lock."""
     harness = _setup_scan_harness(tmp_path, repo)
     base = str(harness["base"])
     (repo / "changed.py").write_text("x = 1\n", encoding="utf-8")
@@ -789,6 +800,7 @@ def test_second_local_scan_refuses_naming_holder_and_lock_frees_on_sigkill(
             env=env2,
             capture_output=True,
             text=True,
+            check=False,
             timeout=5,
         )
         assert proc2.returncode != 0, f"second scan should refuse: stdout={proc2.stdout!r} stderr={proc2.stderr!r}"
@@ -815,6 +827,7 @@ def test_second_local_scan_refuses_naming_holder_and_lock_frees_on_sigkill(
         env=env3,
         capture_output=True,
         text=True,
+        check=False,
         timeout=15,
     )
     assert proc3.returncode == 0, f"third scan failed after SIGKILL: stdout={proc3.stdout!r} stderr={proc3.stderr!r}"
@@ -835,6 +848,7 @@ def test_ci_call_passes_same_scanner_arguments_as_before(tmp_path: Path, repo: P
         env=_ci_env(harness),
         capture_output=True,
         text=True,
+        check=False,
         timeout=15,
     )
     assert proc_pr.returncode == 0, f"stdout:\n{proc_pr.stdout}\nstderr:\n{proc_pr.stderr}"
@@ -865,6 +879,7 @@ def test_ci_call_passes_same_scanner_arguments_as_before(tmp_path: Path, repo: P
         env=_ci_env(harness),
         capture_output=True,
         text=True,
+        check=False,
         timeout=15,
     )
     assert proc_pr_full.returncode == 0, f"stdout:\n{proc_pr_full.stdout}\nstderr:\n{proc_pr_full.stderr}"
@@ -878,6 +893,7 @@ def test_ci_call_passes_same_scanner_arguments_as_before(tmp_path: Path, repo: P
         env=_ci_env(harness),
         capture_output=True,
         text=True,
+        check=False,
         timeout=15,
     )
     assert proc_full.returncode == 0, f"stdout:\n{proc_full.stdout}\nstderr:\n{proc_full.stderr}"
