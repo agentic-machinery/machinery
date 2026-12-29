@@ -16,8 +16,7 @@ import yaml
 
 from lu_machinery.ci.pr_affected_tests import PR_SHARD_LIMIT, TIMEOUT_SECONDS, changed_files, git, plan
 
-PYTHON = sys.executable
-RUFF = str(Path(PYTHON).with_name("ruff"))
+RUFF = str(Path(sys.executable).with_name("ruff"))
 
 
 def check_plan(base: str, head: str, source: str, tests: str) -> None:
@@ -29,20 +28,20 @@ def check_plan(base: str, head: str, source: str, tests: str) -> None:
 
 def commands(job: str, base: str, head: str, scope: dict[str, str]) -> dict[str, list[str]]:
     if job == "ruff":
-        checks = {"Ruff check lu_machinery/": [RUFF, "check", "--no-cache", "--config", "pyproject.toml", "--output-format=concise", "lu_machinery"]}
+        checks = {"Ruff check lu_machinery/": ["-m", "ruff", "check", "--no-cache", "--config", "pyproject.toml", "--output-format=concise", "lu_machinery"]}
         gate = yaml.safe_load(Path(".github/workflows/ci-gate.yml").read_text())
         for step in gate["jobs"][job]["steps"]:
             script = step.get("run", "")
             if script.startswith(("python -m lu_machinery.lint.", "python -m lu_machinery.release_cut check-changelog")) and len(script.splitlines()) == 1:
                 args = shlex.split(script)[1:]
-                checks[step["name"]] = [PYTHON, *(RUFF if a == "$RUNNER_TEMP/ruff-venv/bin/ruff" else a for a in args)]
+                checks[step["name"]] = [RUFF if a == "$RUNNER_TEMP/ruff-venv/bin/ruff" else a for a in args]
         return checks
     if job == "mypy":
-        return {"Run the mypy ratchet over lu_machinery/": [PYTHON, "-m", "lu_machinery.lint.mypy_ratchet"]}
+        return {"Run the mypy ratchet over lu_machinery/": ["-m", "lu_machinery.lint.mypy_ratchet"]}
     return {
-        "Check the pull request size": [PYTHON, "-P", "-m", "lu_machinery.ci.pr_size_warning", "--base", base, "--head", head, "--enforce"],
-        "Check tied documents": [PYTHON, "-P", "-m", "lu_machinery.docs.policy", "--base", base, "--head", head, "--warn-legacy"],
-        "Select pull request tests": [PYTHON, "-P", __file__, base, head, scope["SELECTOR_SOURCE"], scope["SELECTOR_TESTS"]],
+        "Check the pull request size": ["-P", "-m", "lu_machinery.ci.pr_size_warning", "--base", base, "--head", head, "--enforce"],
+        "Check tied documents": ["-P", "-m", "lu_machinery.docs.policy", "--base", base, "--head", head, "--warn-legacy"],
+        "Select pull request tests": ["-P", __file__, base, head, scope["SELECTOR_SOURCE"], scope["SELECTOR_TESTS"]],
     }
 
 
@@ -50,7 +49,8 @@ def run(name: str, argv: list[str], env: dict[str, str]) -> tuple[bool, str]:
     started = time.monotonic()
     print(f"Running {name}", flush=True)
     try:
-        proc = subprocess.run(argv, env=env, check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        proc = subprocess.run(["python", *argv], executable=sys.executable, env=env, check=False,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, errors="replace", timeout=TIMEOUT_SECONDS)
         status = "passed"
         if proc.returncode:
@@ -84,8 +84,8 @@ def main() -> int:
             problem = str(exc)
         checks = {
             **commands("plan-pr", base, head, scope),
-            "Test manifest": [PYTHON, "-I", "-B", "lu_machinery/ci/check_test_manifest.py", scope["MANIFEST"], str(tracked), f"{tmp}/files"],
-            "Hardcoded parameters": [PYTHON, "-m", "pytest", "-q", "-o", "addopts=", "--tb=short", "tests/guards/test_no_hardcoded_parameters.py"],
+            "Test manifest": ["-I", "-B", "lu_machinery/ci/check_test_manifest.py", scope["MANIFEST"], str(tracked), f"{tmp}/files"],
+            "Hardcoded parameters": ["-m", "pytest", "-q", "-o", "addopts=", "--tb=short", "tests/guards/test_no_hardcoded_parameters.py"],
             **commands("ruff", base, head, scope),
             **commands("mypy", base, head, scope),
         }
