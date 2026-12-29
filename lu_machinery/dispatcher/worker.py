@@ -382,10 +382,18 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                             Path(raw_stdout) if isinstance(raw_stdout, str) and raw_stdout
                             else path.parent / "logs" / f"{current['task_id']}.stdout.log"
                         )
-                        current["session"] = _finalize_local_session(
-                            current, _spec(current, {}), path,
-                            stdout_path=crashed_stdout, invocation_env=None, start_refusal=None,
-                        )
+                        try:
+                            current["session"] = _finalize_local_session(
+                                current, _spec(current, {}), path,
+                                stdout_path=crashed_stdout, invocation_env=None, start_refusal=None,
+                            )
+                        except (OSError, ValueError, RuntimeError) as exc:
+                            current["session"] = session_retention.missing_session(
+                                crashed_agent,
+                                server="main",
+                                account=_session_account(current),
+                                reason=f"observe_session_error:{type(exc).__name__}",
+                            )
                 _discard_read_only_scratch(current)  # a killed supervisor never reached its own cleanup
                 current["duration_s"] = (
                     datetime.fromisoformat(current["finished_at"]) - datetime.fromisoformat(current["started_at"])
@@ -4023,11 +4031,13 @@ def _finalize_local_session(
             reason="bound_review_attempt_no_session",
         )
     if spec.agent == "agy" and spec.mode == "read-only":
-        exported = _read_receipt_session(agy_sandbox.receipt_file(spec.final_file))
+        agy_receipt_fn = getattr(agy_sandbox, "receipt_file", None)
+        exported = _read_receipt_session(agy_receipt_fn(spec.final_file)) if callable(agy_receipt_fn) else None
         if exported is None:
             # Launcher may have been killed before cleanup exported the session; export before discard.
-            base = agy_sandbox.scratch(spec.task_id)
-            if base.is_dir() and not base.is_symlink():
+            agy_scratch_fn = getattr(agy_sandbox, "scratch", None)
+            base = agy_scratch_fn(spec.task_id) if callable(agy_scratch_fn) else None
+            if isinstance(base, Path) and base.is_dir() and not base.is_symlink():
                 app = base / "runtime" / "home" / ".gemini" / "antigravity-cli"
                 exported = session_retention.export_agy_session(
                     app, task_id=spec.task_id, run_nonce=run_nonce, account=account,
@@ -4042,13 +4052,16 @@ def _finalize_local_session(
             reason="sandbox_session_not_exported",
         )
     if _in_boundary(spec):
-        exported = _read_receipt_session(write_boundary.receipt_file(path))
+        wb_receipt_fn = getattr(write_boundary, "receipt_file", None)
+        exported = _read_receipt_session(wb_receipt_fn(path)) if callable(wb_receipt_fn) else None
         if exported is None:
-            base = write_boundary.scratch(spec.task_id)
-            if base.is_dir() and not base.is_symlink():
+            wb_scratch_fn = getattr(write_boundary, "scratch", None)
+            base = wb_scratch_fn(spec.task_id) if callable(wb_scratch_fn) else None
+            if isinstance(base, Path) and base.is_dir() and not base.is_symlink():
                 if spec.agent == "codex":
+                    codex_home_dir = getattr(write_boundary, "_CODEX_HOME", "codex-home")
                     exported = session_retention.export_codex_session(
-                        base / write_boundary._CODEX_HOME, task_id=spec.task_id, run_nonce=run_nonce,
+                        base / codex_home_dir, task_id=spec.task_id, run_nonce=run_nonce,
                         account=account, server="main", stdout_path=stdout_path, trusted_root=base,
                     )
                 elif spec.agent == "claude":

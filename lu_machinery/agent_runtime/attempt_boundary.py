@@ -1276,6 +1276,11 @@ def runtime_files(binary: Path) -> list[Path]:
 class AttemptBoundary:
     created_interpreter = False
     review_venv: Path | None = None
+    _session_task_id: str | None = None
+    _session_run_nonce: str | None = None
+    _session_account: str | None = None
+    _session_home: Path | None = None
+    _session_trusted_root: Path | None = None
 
     def __init__(
         self, *, agent: str, tool_config: dict[str, Any], consumer_workspace: Path | None = None,

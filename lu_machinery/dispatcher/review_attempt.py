@@ -372,7 +372,10 @@ def _route(spec: Any, record: dict) -> dict:
     from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_ACCOUNT_KEY, resolve_claude_account_label
     from lu_machinery.dispatcher import admission
 
-    route: dict = {"run_nonce": record["run_nonce"], "session_task_id": record["task_id"]}
+    route: dict = {"run_nonce": record["run_nonce"]}
+    task_id = record.get("task_id") if isinstance(record.get("task_id"), str) else getattr(spec, "task_id", None)
+    if isinstance(task_id, str) and task_id:
+        route["session_task_id"] = task_id
     if spec.agent == "codex":
         from lu_machinery.agent_runtime.attempt_boundary import CODEX_ACCOUNT_KEY
         from lu_machinery.agent_runtime.codex_accounts import resolve_codex_account_label
