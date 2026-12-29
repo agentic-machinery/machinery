@@ -252,3 +252,23 @@ def test_metrics_only_rollover_releases_vanished_segments_without_evicting_priva
     _public_segment(batch_state).rename(_public_segment(batch_state).with_suffix(".rotated"))
     assert reader.public_snapshot(batch_state, today=NOW + timedelta(days=1)).events_last_ts is None
     assert [key[1] for key in segments._entries] == ["private"]
+
+
+def test_filtered_ci_keys_ignore_damage_and_torn_tail_without_changing_full_read(batch_state: Path) -> None:
+    base = emit_mod.ci_result_event(repo="pub", visibility="public", pr=1, pr_head_sha="a" * 40, runs=[{}],
+                                    tested_sha=None, jobs=None, jobs_attempt=None, owners=(), now=NOW)
+    assert emit_mod.append_event(batch_state, base, now=NOW) == "written"
+    other = {**base, "pr": 11}
+    spaced = {**base, "pr": 21}
+    with _public_segment(batch_state).open("a", encoding="ascii") as stream:
+        stream.write(json.dumps({**base, "pr": 31})[:-1] + "\n")  # broken
+        stream.write(json.dumps(other) + "\n")
+        stream.write(json.dumps(spaced, separators=(",", " : ")).replace('"pr"', '"p\\u0072"') + "\n")
+        stream.write(json.dumps({**base, "pr": 41}))  # no newline
+    names = emit_mod.CI_RESULT_KEY
+    args = (batch_state, "public", emit_mod.CI_EVENT, names)
+    wanted = {emit_mod.event_key(event, names) for event in (base, spaced)}
+    all_keys = wanted | {emit_mod.event_key(other, names)}
+    assert reader.event_keys(*args, today=NOW) == all_keys
+    assert reader.event_keys(*args, today=NOW, prs=frozenset({1, 21})) == wanted
+    assert reader.event_keys(*args, today=NOW) == all_keys

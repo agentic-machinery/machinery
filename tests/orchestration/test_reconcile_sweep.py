@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from lu_machinery.dispatcher import worker
 from lu_machinery.guardrails.delegate_ownership import OwnershipLedger
 from lu_machinery.orchestration import dead_worker_state, reconcile_sweep
 
@@ -118,7 +121,7 @@ def test_reconcile_sweep_requires_proven_death_before_crashing_v2(tmp_path: Path
         state["process_start"] = ""
     readable = identity in ("pid_reuse", "alive", "null_start", "empty_start")
     actual = "exited-process" if identity == "alive" else "live-process"
-    monkeypatch.setattr(reconcile_sweep.worker, "_identity", lambda pid: actual if readable else None)
+    monkeypatch.setattr(worker, "_identity", lambda pid: actual if readable else None)
     monkeypatch.setattr(dead_worker_state, "process_is_zombie", lambda pid: identity == "zombie")
 
     def probe(pid, sig):
@@ -525,7 +528,7 @@ def test_reconcile_sweep_runs_git_children_without_optional_locks(
         return state
 
     monkeypatch.setattr(reconcile_sweep.dispatch_settle, "release_inactive_claims", _release)
-    monkeypatch.setattr(reconcile_sweep.worker, "_observe", _observe)
+    monkeypatch.setattr(worker, "_observe", _observe)
     report = reconcile_sweep.run_reconcile_sweep(
         apply=True,
         task_dir=task_dir,
@@ -584,3 +587,19 @@ def test_sweep_skips_settled_reads_but_sees_new_and_changed_workers(tmp_path, mo
     assert report.unparseable_tasks == ["damaged", "legacy"]
     assert report.unknown_tasks == ["unknown"]
     assert reads == ["changed", "damaged", "first", "later", "legacy", "new", "unknown"]
+
+
+def test_settled_store_does_not_load_worker_runtime(tmp_path):
+    """The idle sweep can check a store of terminal tasks without loading worker supervision."""
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    (tasks / "finished.json").write_text('{"task_id":"finished","status":"done"}')
+    subprocess.run([sys.executable, "-c", """
+import sys
+from pathlib import Path
+from lu_machinery.orchestration import reconcile_sweep as sweep
+tasks = Path(sys.argv[1])
+ledger = sweep.OwnershipLedger(tasks.parent / "claims.sqlite3", task_state_dir=tasks)
+assert sweep.run_reconcile_sweep(task_dir=tasks, ledger=ledger, apply=True).scanned_tasks == 1
+assert "lu_machinery.dispatcher.worker" not in sys.modules
+""", str(tasks)], check=True, timeout=30)

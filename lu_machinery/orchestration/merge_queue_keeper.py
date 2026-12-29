@@ -2921,8 +2921,16 @@ def _stage_pr_failure(gh: Any, batch_state: Path, repo: str, run: Mapping[str, A
         _logger.warning("PR CI failure evidence was not staged: %s", type(exc).__name__)
 
 
+@dataclass
+class _CIHistory:
+    """One pass's open and deferred PRs, and their retained ci.result keys by scope."""
+
+    prs: frozenset[int]
+    by_scope: dict[str, set[Any]]
+
+
 def _emit_ci_result(gh: Any, number: int, head: str, check_rows: Sequence[Mapping[str, Any]],
-                    seen: dict[str, set[Any]] | None = None) -> str:
+                    seen: _CIHistory | None = None) -> str:
     """Write one ``ci.result`` telemetry event per completed CI Gate run attempt of this PR head (TRACETEL Slice 3b).
 
     The check runs are read by commit, so a head shared by several PRs shows every PR's runs. Each Actions run is
@@ -2948,6 +2956,7 @@ def _emit_ci_result(gh: Any, number: int, head: str, check_rows: Sequence[Mappin
         by_run, slug = {}, ""
         results = [f"error: {type(exc).__name__}"]
     else:
+        seen = seen or _CIHistory(frozenset({number}), {})
         results = [_emit_run_ci_result(gh, number, head, slug, run_id, rows, seen)
                    for run_id, rows in sorted(by_run.items(), key=lambda item: (item[0] is None, item[0] or 0))]
     for result in results:
@@ -2957,7 +2966,7 @@ def _emit_ci_result(gh: Any, number: int, head: str, check_rows: Sequence[Mappin
 
 
 def _emit_run_ci_result(gh: Any, number: int, head: str, slug: str, run_id: int | None,
-                        gates: Sequence[Mapping[str, Any]], seen: dict[str, set[Any]] | None) -> str:
+                        gates: Sequence[Mapping[str, Any]], seen: _CIHistory) -> str:
     """The ``ci.result`` write of one CI Gate run of ``head`` for PR ``number`` (see ``_emit_ci_result``)."""
     try:
         from lu_machinery.telemetry import emit, query, reader  # lazy-ok: telemetry stays off the keeper's import path
@@ -2989,10 +2998,12 @@ def _emit_run_ci_result(gh: Any, number: int, head: str, slug: str, run_id: int 
                                                     runs=runs, tested_sha=None, jobs=None, jobs_attempt=None,
                                                     owners=()), emit.CI_RESULT_KEY)
         batch_state = emit.default_batch_state()
-        cache = {} if seen is None else seen
-        if visibility not in cache:
-            cache[visibility] = reader.event_keys(batch_state, visibility, emit.CI_EVENT, emit.CI_RESULT_KEY)
-        if probe in cache[visibility]:
+        if visibility not in seen.by_scope:
+            seen.by_scope[visibility] = reader.event_keys(
+                batch_state, visibility, emit.CI_EVENT, emit.CI_RESULT_KEY, prs=seen.prs,
+            )
+        keys = seen.by_scope[visibility]
+        if probe in keys:
             if failed_run is not None:
                 _stage_pr_failure(gh, batch_state, key, failed_run, None)
             return "duplicate"
@@ -3011,7 +3022,7 @@ def _emit_run_ci_result(gh: Any, number: int, head: str, slug: str, run_id: int 
                                      owners=_head_owners(gh, head, key), run_names_pr=names)
         result = emit.emit_v2(event, batch_state, unique_key=emit.CI_RESULT_KEY)
         if result in {"written", "duplicate"}:
-            cache[visibility].add(probe)
+            keys.add(probe)
             if failed_run is not None and event.get("ci_binding") == "exact":
                 _stage_pr_failure(gh, batch_state, key, failed_run, jobs)
     except Exception as exc:  # telemetry never changes what the keeper decides
@@ -3242,7 +3253,6 @@ def run(
     report_heads_delta: dict[str, tuple[str | None, str]] = {}
     direct_merged_this_tick = 0
     base_ci_cache: dict[str, tuple[str, str | None, list[int]]] = {}
-    ci_seen: dict[str, set[Any]] = {}  # ci.result keys already in the event log, read once per pass
     # The heads whose ci.result is still to be written, with their check rows; None for one an earlier run left.
     ci_results: dict[str, list[dict[str, Any]] | None] = dict.fromkeys(previous.get("ci_results", ()))
     observed = datetime.now(UTC).isoformat()
@@ -4686,6 +4696,7 @@ def run(
             cto_outbox=report_outbox_delta,
             report_heads=report_heads_delta,
         )
+    ci_seen = _CIHistory(frozenset(int(item.partition(":")[0]) for item in ci_results), {})
     for item, rows_read in ci_results.items():
         if apply and clock() - started >= CI_RESULT_SECONDS:
             break

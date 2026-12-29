@@ -28,7 +28,6 @@ for path in (Path(__file__).resolve().parents[2], Path(__file__).resolve().paren
 
 from lu_machinery.common.repo_root import MachineryConfigError, state_root
 from lu_machinery.common.task_store_paths import tasks_dir
-from lu_machinery.dispatcher import worker
 from lu_machinery.guardrails.delegate_ownership import (
     OwnershipLedger,
     _task_still_active,
@@ -243,6 +242,8 @@ def _run_reconcile_sweep(
                 if not pid_alive:
                     zombie_tasks.append(task_id)
                     if apply and state.get("schema_version") == 2:
+                        from lu_machinery.dispatcher import worker  # lazy-ok: only v2 workers need supervision
+
                         worker._observe(state)
                         if state.get("status") in ("running", "spawning"):
                             # Null process_start compares equal to a missing identity

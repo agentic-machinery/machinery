@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import stat
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
@@ -252,6 +253,7 @@ def settlements(batch_state: Path, scope: str, *, limits: emit.EventLogLimits | 
 
 
 def event_keys(batch_state: Path, scope: str, event_type: str, names: tuple[str, ...], *,
+               prs: frozenset[int] | None = None,
                limits: emit.EventLogLimits | None = None,
                today: datetime | None = None) -> set[tuple[tuple[str, object], ...]]:
     """``emit.event_key`` of every retained valid ``event_type`` line one scope holds (the write-once check).
@@ -260,16 +262,25 @@ def event_keys(batch_state: Path, scope: str, event_type: str, names: tuple[str,
     counts as written whatever the registry says now, so an unreadable registry never lets a key be written twice.
 
     Decoding is the cost, so a line that cannot hold ``event_type`` is skipped first: JSON spells the name either as
-    the quoted literal or with an escape, which needs a backslash.
+    the quoted literal or with an escape, which needs a backslash. When a caller only needs some PRs,
+    a valid PR is a positive integer. Check all candidate spellings and always decode escaped lines.
     """
     limits = limits or emit.DEFAULT_LIMITS
     scope_dir = emit.checked_scope_dir(Path(batch_state), scope)
     literal = json.dumps(event_type).encode("ascii")
+    numbers = {str(pr).encode("ascii") for pr in prs} if prs is not None else None
+
+    def candidate(line: bytes) -> bool:
+        if b"\\" in line:
+            return True
+        if literal not in line:
+            return False
+        return numbers is None or not numbers.isdisjoint(re.findall(rb'"pr"\s*:\s*([0-9]+)', line))
+
     return {emit.event_key(event, names) for _day, path, _size in _window(scope_dir, limits, today)
             for line in _scope_lines(path, limits)
-            if (literal in line or b"\\" in line)
-            and (event := _decode(line, limits)) is not None and event["visibility"] == scope
-            and event["event_type"] == event_type}
+            if candidate(line) and (event := _decode(line, limits)) is not None and event["visibility"] == scope
+            and event["event_type"] == event_type and (prs is None or event.get("pr") in prs)}
 
 
 def trace(batch_state: Path, task_id: str, *, limits: emit.EventLogLimits | None = None,

@@ -3027,3 +3027,58 @@ def test_pr_failure_report_names_the_lint_check_beside_clean_junit(
     assert "'check: Ruff': 1" in text
     assert downloaded == [100]
     assert listed == [9001]
+
+
+def test_keeper_reads_only_relevant_ci_history_and_still_acts_on_changes(ci_state, monkeypatch):
+    """Previous attempts are telemetry alone. Every pass must still see the current landing evidence."""
+    from lu_machinery.telemetry import emit, reader
+
+    class ObservedGitHub(FakeGitHub):
+        def head_commit_message(self, _sha):
+            return "a change"
+
+    monkeypatch.setattr(emit, "fleet_repo_of", lambda _slug: ("priv", "private"))
+    fake = ObservedGitHub()
+    path = ci_state / "keeper.json"
+    old = emit.ci_result_event(repo="priv", visibility="private", pr=7, pr_head_sha=HEAD_A, runs=[{}],
+                               tested_sha=None, jobs=None, jobs_attempt=None, owners=())
+    assert emit.append_event(ci_state, old) == "written"
+    decoded = []
+    original = reader._decode
+
+    def counted(line, limits):
+        event = original(line, limits)
+        if event:
+            decoded.append(event.get("pr"))
+        return event
+
+    monkeypatch.setattr(reader, "_decode", counted)
+
+    def tick():
+        fake.actions.clear()
+        fake.fresh = {**fake.row, "labels": fake.row["labels"]["nodes"], "state": "OPEN"}
+        _, failed = keeper.run(fake, path, apply=True)
+        assert not failed
+        return mutations(fake)
+
+    approval = fake.comments_rows[0]
+    fake.comments_rows = []
+    assert "enqueue" not in tick()
+    decoded.clear()
+    assert "enqueue" not in tick()
+    assert decoded == [42]
+    fake.comments_rows = [approval]
+    assert tick() == ["enqueue"]
+    fake.row["isInMergeQueue"] = True
+    fake.row["labels"] = {"nodes": [{"name": "hold"}], "totalCount": 1, "pageInfo": {"hasNextPage": False}}
+    assert "dequeue" in tick()
+
+    fake = ObservedGitHub(pr(number=43))
+    fake.check_rows = checks(status="in_progress")
+    assert "enqueue" not in tick()
+    fake.check_rows = checks()
+    assert tick() == ["enqueue"]
+    fake.row.update(isInMergeQueue=True, headRefOid=HEAD_B)
+    fake.check_rows = checks(HEAD_B)
+    assert "dequeue" in tick()
+    assert any(e["pr_head_sha"] == HEAD_B for e in _ci_events(ci_state))
