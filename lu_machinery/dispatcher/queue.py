@@ -1158,7 +1158,8 @@ def _peer_full(ticket: Ticket, server: str) -> bool:
     except (placement.HandsUnreachable, placement.HandsReplyLost, placement.HandsRefused):
         return False
     limits = admission.load_thresholds()
-    if snapshot.disk_used_pct is None or snapshot.load_per_cpu is None:
+    # Peer hello carries load and pressure. Disk is local to main.
+    if snapshot.load_per_cpu is None:
         return False
     try:
         placement.place(
@@ -1243,15 +1244,16 @@ def _waiting_for_turn(ticket: Ticket, meter: str) -> bool:
     from lu_machinery.orchestration.dead_worker_state import worker_liveness
 
     limits = admission.load_thresholds()
-    if ticket.get("holds_turn") and _ahead_on_meter(ticket, meter):
+    local = ticket["server"] in (None, placement.MAIN)
+    scaled = local and ticket["write"] and limits.write_scaler is not None
+    # Scaled writers must each release their turn on the first overloaded tick, even in reverse wake order.
+    if not scaled and ticket.get("holds_turn") and _ahead_on_meter(ticket, meter):
         return True
     budget, error = host_admission._monitor_json(pool_selector.read_budget)
     if budget is None:
         return False
     now = datetime.now(UTC)
     keeps_line = ticket.get("keeps_line", True)
-    local = ticket["server"] in (None, placement.MAIN)
-    scaled = ticket["write"] and limits.write_scaler is not None
     if local and (scaled or not ticket.get("holds_turn")):
         decision = host_admission.evaluate(
             ticket["mode"], sweep=False, thresholds=limits, agent=ticket["agent"], model=ticket["model"],

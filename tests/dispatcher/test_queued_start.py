@@ -1341,34 +1341,44 @@ def test_pinned_line_renews_a_mixed_wait_without_hiding_an_open_or_unknown_accou
     assert not queue._still_waiting(updated, account_pinned=True)
 
 
-def test_pinned_peer_load_wakes_on_room_or_unknown_and_only_the_head_probes(tmp_path, monkeypatch):
-    """Every pinned peer retries placement under load, or a stale snapshot hides new room."""
-    import time
-    from dataclasses import replace
+def _busy_peer(monkeypatch):
+    from lu_machinery.dispatcher import hands_ssh, placement
 
+    name = "codex:workspace-write"
+    peer = placement.ServerEntry("", "", "", "", "normal", 0, (name,), 0)
+    fleet = placement.PlacementConfiguration(placement.PlacementSettings(enabled=True), protocol_version=1,
+                                             wheel_sha256="b" * 64, classes={name: placement.ClassReserve(name, 1)},
+                                             servers={"peer": peer})
+    reply = dict(ok=True, server="peer", protocol_version=1, wheel_sha256=fleet.wheel_sha256,
+                 boot_id="12345678-1234-1234-1234-123456789abc", available_memory_bytes=128 * 1024**3,
+                 available_cpu=4, ops_slice_memory_bytes=0, runner_slice_memory_bytes=0, sources_available=True,
+                 memory_psi_some_avg10=0, memory_psi_some_avg60=0, memory_psi_some_avg300=0,
+                 memory_psi_some_total=0, memory_psi_age_s=0, load_per_cpu=10.0)
+    probes = []
+    hands = hands_ssh.SshHands.__new__(hands_ssh.SshHands)
+    hands.server = "peer"
+    monkeypatch.setattr(placement.PlacementConfiguration, "load", lambda: fleet)
+    monkeypatch.setattr(placement.PlacementConfiguration, "hands", lambda _, server: hands)
+    monkeypatch.setattr(hands, "_call", lambda verb: (probes.append(verb) or reply, b""))
+    return reply, probes
+
+
+def test_pinned_peer_load_wakes_on_room_or_unknown_and_only_the_head_probes(tmp_path, monkeypatch):
+    """A real peer hello never spares a full retry, or a stale reading hides new room."""
     from lu_machinery.dispatcher import placement
 
     _isolated_queue(tmp_path, monkeypatch)
     busy = placement.PlacementError("placement_server_ineligible", "peer: load_above_aim")
     first = _queue_submit("peer-head", "--server", "peer", refusal=busy).ticket
     later = _queue_submit("peer-next", "--server", "peer", brief=b"other", refusal=busy).ticket
-    name = "codex:workspace-write"
-    fleet = placement.PlacementConfiguration(placement.PlacementSettings(enabled=True),
-                                             classes={name: placement.ClassReserve(name, 1)}, servers={"peer": object()})
-    sample = placement.Snapshot("peer", time.monotonic(), True, 128 * 1024**3, classes=frozenset({name}),
-                                memory_psi_some_avg10=0, memory_psi_some_avg60=0, memory_psi_age_s=0,
-                                load_per_cpu=10.0, disk_used_pct=30.0)
-    probes = []
-    monkeypatch.setattr(placement.PlacementConfiguration, "load", lambda: fleet)
-    monkeypatch.setattr(placement.PlacementConfiguration, "hands", lambda _, server: server)
-    monkeypatch.setattr(placement.PlacementConfiguration, "snapshot", lambda _, server: probes.append(server) or sample)
+    reply, probes = _busy_peer(monkeypatch)
     assert queue._still_waiting(later, account_pinned=False)
     assert not probes
     assert queue._still_waiting(first, account_pinned=False)
-    assert probes == ["peer"]
-    for change in ({"load_per_cpu": 0.1}, {"load_per_cpu": None}, {"taken_at": 0}, {"hello_ok": False}):
+    assert probes == ["hello"]
+    for field, value in (("load_per_cpu", 0.1), ("load_per_cpu", None), ("memory_psi_age_s", 3600), ("protocol_version", 2)):
         with monkeypatch.context() as patch:
-            patch.setattr(placement.PlacementConfiguration, "snapshot", lambda *_, fields=change: replace(sample, **fields))
+            patch.setitem(reply, field, value)
             assert not queue._still_waiting(first, account_pinned=False)
 
 
@@ -1390,8 +1400,12 @@ def test_scaled_writer_does_not_keep_a_meter_turn_when_load_also_blocks_it(
     job = _queue_submit("line", "--server", "main", refusal=refusal).ticket
     monkeypatch.setattr(pool_selector, "read_budget", lambda: budget)
     assert job["holds_turn"] and queue._still_waiting(job, account_pinned=True)
+    followers = [_queue_submit(name, "--server", "main", brief=name.encode(), refusal=refusal).ticket
+                 for name in ("second", "third")]
     write_scaler.inputs.load = 2
-    assert not queue._still_waiting(job, account_pinned=True)
+    # In reverse wake order, each writer must release its turn on this tick even with an earlier turn holder.
+    for waiting in reversed([job, *followers]):
+        assert not queue._still_waiting(waiting, account_pinned=True)
     mixed = {**job, "holds_turn": False, "waits_for": ["load", "subscription_pace"]}
     assert queue._still_waiting(mixed, account_pinned=True)
     write_scaler.inputs.load = 0
