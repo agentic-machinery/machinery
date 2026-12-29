@@ -13,13 +13,13 @@ Point the dedicated T3 Claude provider's executable at an operator-owned executa
 exec /opt/machinery/bin/python -I -m lu_machinery.session_streams.t3_code \
   --stream epic:491 --database /srv/machinery/streams.sqlite3 \
   --project /srv/seat/project --t3 /opt/t3/t3 --instance seat-491 \
-  --sign-in b --env SESSION_EPIC=example \
+  --sign-in b --env SESSION_EPIC=example --env LU_PRODUCT_ROOT=/srv/product \
   --claude /opt/claude/claude -- "$@"
 ```
 
 `--sign-in` names the Claude account, `a` or `b`. For `b` the provider instance also needs that account's folder as its home path. A start with another account, with a key in the environment or without a sign-in is refused before Claude runs.
 
-`--env NAME=VALUE` may be repeated. The launcher hands on what T3 Code set for the conversation, except `PATH` and every `LU_` variable, because the T3 service has host values of its own. The seat gets those of our user manager, like a coordinator in tmux. State anything else the old launcher set with `--env`. Command lines are visible to other users, so no secrets.
+`--env NAME=VALUE` may be repeated. The launcher hands on what T3 Code set for the conversation, except `PATH` and every `LU_` variable, because the T3 service has host values of its own. The seat gets those of our user manager, like a coordinator in tmux. `LU_PRODUCT_ROOT` is required: it names the product whose Sources tools the coordinator gets. State anything else the old launcher set with `--env`. Command lines are visible to other users, so no secrets.
 
 Start the conversation with `t3 thread start` using that provider instance. Settled conversations and turns stopped by the owner keep their seat. Leave ordinary providers and tmux launchers on their existing paths.
 
@@ -34,11 +34,19 @@ After the first launch, run the keeper as a service outside T3's process tree. G
 
 ## What runs where
 
-Claude runs in the user service `lu-t3-seat-491.service`, joined to T3 Code by pipes. It has a memory limit of its own, 6 GB or the value of `--memory-mb` in its wrapper. A seat that exceeds it ends alone. It stands outside the walls of the T3 service on purpose: a coordinator has exactly the rights of a coordinator in tmux. The owner's ordinary conversations stay inside the walls. The limit and the walls protect against accidents. Every program of our user can ask the user manager for a service.
+Claude runs in the user service `lu-t3-seat-491.service`, joined to T3 Code by pipes. It has a memory limit of its own, 6 GB or the value of `--memory-mb` in its wrapper. A seat that exceeds it ends alone. It stands outside the walls of the T3 service on purpose: a coordinator works with the rights of our user, like one in tmux. The owner's ordinary conversations stay inside the walls. The limit and the walls protect against accidents. Every program of our user can ask the user manager for a service.
 
 A folder `t3-seat-491` beside the store holds the seat's locks, the number of its latest start and its checks. It is private to our user. Each start reserves the next number, and only the starter with that number may become Claude. A request that arrives late is refused.
 
 A seat has ended when no start is admitted, systemd calls the service inactive or failed with no pending job, and the kernel finds its process group empty or gone. Any other answer, or none, means not ended. The next start waits up to 100 seconds for that proof. A second conversation is refused at once while another one holds the seat. If the launcher dies, its Claude runs on until the keeper or the next start ends it. If T3 Code dies, the same holds, and T3 Code continues the turn after its restart.
+
+## The coordinator's rights
+
+A coordinator has the rights of an orchestrator turn of the dispatcher. The launcher takes them from the command that the dispatcher builds: the mode `dontAsk`, the allowed and the denied tools and the Sources server. What T3 Code asks for is dropped, so the choice of access on its page changes nothing. T3 Code's own tools are not in the set and are refused. For sign-in `b` the personal settings of that account do not count, as with the dispatcher.
+
+Nothing asks the owner for permission. What is not allowed is refused at once, and Claude sees the refusal. If the mode of a living session is changed, the gate refuses every further tool call with the reason.
+
+The repository's own deny rules and hooks apply on top.
 
 ## The repository's checks
 
@@ -46,7 +54,7 @@ At each start the launcher reads the project's hooks, their scripts, permissions
 
 A hook that names a script outside Git stops the start and is named. Move that script into the project's `agents_extensions`. A project without `agents_extensions/deployment.v1.json` cannot run a seat. The project's Git hooks work as before. They live in the main folder and are no part of this set. A seat that rewrites its local copy of `origin/main` could change what the next start reads. The next fetch puts that right.
 
-The gate runs on UserPromptSubmit and PreToolUse with a three-second timeout. Claude's [hook failure policy](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails) covers missing commands, crashes and timeouts. The gate checks the current store row, the full launch identity and the remaining lease. A store read failure or a mismatched holder exits 2. It blocks `delegate_task` because stopping a coordinator would also stop its delegated tasks. It also blocks `t3_thread_organize` with `archive` for any conversation holding a seat. Settling stays available.
+The gate runs on UserPromptSubmit and PreToolUse with a three-second timeout. Claude's [hook failure policy](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails) covers missing commands, crashes and timeouts. The gate checks the current store row, the full launch identity and the remaining lease. A store read failure or a mismatched holder exits 2. T3 Code's own tools are outside a coordinator's rights. Should they come back, the gate still blocks `delegate_task` because stopping a coordinator would also stop its delegated tasks. It also blocks `t3_thread_organize` with `archive` for any conversation holding a seat. Settling stays available.
 
 ## What holds the seat
 

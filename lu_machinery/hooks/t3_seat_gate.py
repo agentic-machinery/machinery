@@ -34,6 +34,9 @@ def check(store: SessionStreamStore, stream: str, env: Mapping[str, str], payloa
         if row["session_state"] != SessionState.OPEN or parse_timestamp(row["heartbeat_at"]) > now:
             raise LeaseConflictError("seat is not open")
         if payload["hook_event_name"] == "PreToolUse":
+            # T3 can change the mode of a living Claude. The launcher starts it in this one only.
+            if payload["permission_mode"] != "dontAsk":
+                raise ToolDenied("The rights of this coordinator were changed after its start. Start a fresh session.")
             tool = payload["tool_name"]
             if not isinstance(tool, str) or not tool:
                 raise ValueError("tool name required")
