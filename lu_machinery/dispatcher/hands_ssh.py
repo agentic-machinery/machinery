@@ -73,6 +73,7 @@ _CODEX_LOGIN_CODES = frozenset(f"codex_account_{reason}" for reason in (
 _REASON = re.compile(_CODE.pattern + r"(?:: [A-Za-z0-9 ._/-]{1,120})?")
 _BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _SSH_FAILED = 255  # ssh(1): "exits with 255 if an error occurred"
+_FOLLOW_DEPTH = 3  # not-a-parameter: both frame and snapshot nest the timestamp pair inside the live map
 # ssh logs this at ``LogLevel=VERBOSE`` once user authentication succeeded: from then on the request is on its way,
 # so a later failure may follow a request the server ran. Text that could carry it before authentication (an sshd
 # banner) can only make an unreachable peer read as a lost reply, the cautious direction.
@@ -451,7 +452,7 @@ class SshHands:
             nonlocal finished
             if finished:
                 raise HandsReplyLost("follow")
-            frame = json_depth.loads(line.decode(), max_depth=3, object_pairs_hook=_unique_fields)
+            frame = json_depth.loads(line.decode(), max_depth=_FOLLOW_DEPTH, object_pairs_hook=_unique_fields)
             if frame == {"ok": False, "code": "verb_unknown"}:
                 raise HandsRefused("verb_unknown")
             if frame == {"ok": True} and frame["ok"] is True:
@@ -488,7 +489,7 @@ class SshHands:
                         line, sep, _ = raw.partition(b"\n")
                         if not sep:
                             raise HandsReplyLost("follow")
-                        row = json_depth.loads(line.decode(), max_depth=3, object_pairs_hook=_unique_fields)
+                        row = json_depth.loads(line.decode(), max_depth=_FOLLOW_DEPTH, object_pairs_hook=_unique_fields)
                         at = row.pop("at", None) if isinstance(row, dict) else None
                         if type(at) is float and seen < at <= time.monotonic():
                             observe(at, _live_units(row))
