@@ -3218,3 +3218,82 @@ def test_full_trial_peer_age_old_hello_and_live_switch(settings, tmp_path, monke
     assert choose(fresh, active).server == SERVER
     for bad in (old, stale, replace(fresh, cpu_avg60=31), replace(fresh, free_memory=0)):
         assert choose(bad, active).server == pl.MAIN
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+@pytest.mark.parametrize("agy", [False, True])
+def test_peer_excludes_virtualenv_before_budgets_and_delivers_every_other_file(world, tmp_path, quiet, agy, monkeypatch):
+    """A structured reply must protect the named file even if AGY emits a separate preamble."""
+    out = tmp_path / "out"
+    source = out / ".task" / f"{TASK}.artifacts"
+    env = source / "tmp/runner"
+    env.mkdir(parents=True)
+    (env / "pyvenv.cfg").write_bytes(b"env")
+    (env / "python").symlink_to(tmp_path)
+    expected = {"venv/report": b"data", "proof.whl": b"wheel", "résumé/node_modules/file": b"answer"}
+    for path, data in expected.items():
+        (source / path).parent.mkdir(parents=True, exist_ok=True)
+        (source / path).write_bytes(data)
+    if quiet:
+        assert finish(world) == 0
+    answer = {"body": "See\nrésumé/node_modules/file"}
+    if agy:
+        (source.parent / "task.json").write_text(json.dumps({"agent": "agy", "options": {"output_schema_path": "schema"}}))
+        result = {"status": "SUCCESS", "response": "preamble" if quiet else "",
+                  "structured_output": {"payload": answer, "changes": "none"}}
+        (out / "stdout").write_text(json.dumps({"event": "init", "model": "gemini-4-neon-high"}) + "\n"
+                                    + json.dumps({"event": "result", "result": result}))
+    else:
+        final = out / pl.DELIVERY_BLOB if quiet else source.parent / "final"
+        final.write_text(json.dumps(answer))
+    stage = tmp_path / "artifacts" if quiet else out
+    stage.mkdir(exist_ok=True)
+    monkeypatch.setattr(pl.PlacementSettings, "import_budget_bytes", sum(map(len, expected.values())))
+    pl.export_artifacts(source, stage, collect=quiet)
+    exported = {p.name: p.read_bytes() for p in stage.glob("artifact-*")}
+    assert b"env" not in exported.values()
+    if (stage / "test-artifacts").exists():
+        exported["test-artifacts"] = (stage / "test-artifacts").read_bytes()
+    world.provider.files.update(exported)
+    if not quiet:
+        assert finish(world) == 0
+        assert world.run.commit(world.final) == "done"
+    summary = world.run.collect_artifacts()
+    assert summary["state"] == "promoted" and summary["count"] == len(expected)
+    root = world.state / summary.get("path", f"{TASK}.artifacts")
+    assert {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()} == expected
+    assert (env / "python").is_symlink()
+    assert summary["test_artifacts"] == {"folders": 1, "bytes": 3 + len(os.fsencode(tmp_path))}
+
+
+@pytest.mark.parametrize("agent", pl.providers.PROVIDERS)
+def test_final_turn_references_survive_even_when_final_file_is_only_the_last_paragraph(agent, tmp_path):
+    from tests.dispatcher.test_providers_c import GROK_FIXTURES, _split_reply_stream
+
+    note = "See run/node_modules/proof"
+    final = "Done" if agent == "codex" else None
+    if agent in {"codex", "claude", "cursor"}:
+        stdout = _split_reply_stream(agent, [note, "Done"])
+    elif agent == "agy":
+        stdout = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": note}})
+    elif agent == "grok":
+        stdout = (GROK_FIXTURES / "streaming-messages-multi.jsonl").read_text().replace("The word is pinecone.", note)
+    elif agent == "muse":
+        stdout = json.dumps({"payload_type": "run.terminal.completed", "payload": {"text": note}})
+    elif agent == "opencode":
+        stdout = json.dumps({"type": "text", "part": {"text": note}}) + '\n{"type":"step_finish","part":{"reason":"stop"}}'
+    else:
+        pytest.fail(f"missing answer fixture for {agent}")
+    reply = pl.providers.load(agent).parse(stdout, "", 0, final)
+    assert not reply.error and pl.scratch.TestArtifacts(pl.scratch.reference_text(reply.text)).named("run/node_modules")
+    if agent in pl.PLACED_AGENTS:
+        source = tmp_path / ".task" / f"{TASK}.artifacts"
+        proof = source / "run/node_modules/proof"
+        proof.parent.mkdir(parents=True)
+        proof.write_bytes(b"named")
+        (source.parent / "task.json").write_text(json.dumps({"agent": agent}))
+        (tmp_path / "stdout").write_text(stdout)
+        if final:
+            (source.parent / "final").write_text(final)
+        pl.export_artifacts(source, tmp_path)
+        assert (tmp_path / "artifact-0").read_bytes() == b"named"

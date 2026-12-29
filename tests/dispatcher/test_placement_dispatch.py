@@ -2151,6 +2151,11 @@ def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_o
         for name, body in files.items():
             (directory / name).parent.mkdir(parents=True, exist_ok=True)
             (directory / name).write_bytes(body)
+        if ending == "done":
+            env = directory / "nested/checks"
+            env.mkdir()
+            (env / "pyvenv.cfg").write_bytes(b"fixture")
+            (env / "python").symlink_to(tmp_path)
         if ending == "copy_failed":
             (directory / "private-link").symlink_to(directory / "handoff.md")
             (directory / "private:note").write_bytes(b"unsafe")
@@ -2241,6 +2246,8 @@ def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_o
         assert "symlink" in summary["error"] and "unsafe_name" in summary["error"]
         return
     assert summary["state"] == "promoted" and summary["count"] == len(files) and not alerts
+    if ending == "done":
+        assert record["test_artifacts"] == {"folders": 1, "bytes": 7 + len(os.fsencode(tmp_path))}
     copied = world.tasks / summary["path"]
     assert copied.parent == root
     assert {str(path.relative_to(copied)): path.read_bytes() for path in copied.rglob("*") if path.is_file()} == files

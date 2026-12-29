@@ -46,11 +46,11 @@ from typing import Any, Literal, Protocol, TypeGuard, cast
 
 from lu_machinery import state_paths
 from lu_machinery.agent_runtime import agy_accounts
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, task_scratch
 from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
 from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
 from lu_machinery.common.safe_open import safe_open_below
-from lu_machinery.dispatcher import agy_sandbox, pool_selector, providers, write_boundary
+from lu_machinery.dispatcher import agy_sandbox, pool_selector, providers, scratch, write_boundary
 from lu_machinery.dispatcher.placement_base import (
     _BLOB,
     _ID,
@@ -86,6 +86,7 @@ SOURCES_BLOB = "sources-capture"
 DELIVERY_BLOB = "final-delivery"
 SESSION_BLOB = "session"
 ARTIFACT_MANIFEST = "artifact-manifest"
+TEST_ARTIFACTS_BLOB = "test-artifacts"
 AUTO_ARTIFACT_FILES = 1200  # not-a-parameter: headroom over the 1,039-file incident
 AUTO_ARTIFACT_BYTES = 64 * 1024**2  # not-a-parameter: automatic copies only, below the hard import budget
 MAX_ARTIFACT_FILES = 2048  # not-a-parameter: shared wire limit for numbered artifact blobs
@@ -701,11 +702,32 @@ _OMISSION_RULES = {"unsafe_name", "depth", "symlink", "hardlink", "special_file"
                    "unreadable_directory", "foreign_owner"}
 
 
+def _artifact_references(output: int, parent: int) -> str:
+    """The seal runs before final moves out of .task. Stream-only providers report their answer in stdout."""
+    limit = PlacementSettings.parser_input_bytes
+    final = scratch.artifact_reference(parent, "final", limit=limit) or scratch.artifact_reference(output, "final", limit=limit)
+    task = scratch.artifact_reference(parent, "task.json")
+    delivery = scratch.artifact_reference(parent, DELIVERY_BLOB) or scratch.artifact_reference(output, DELIVERY_BLOB)
+    if task:
+        record = _load_json(task.encode(), "artifacts_invalid")
+        if not isinstance(record, dict) or not isinstance(record.get("agent"), str):
+            raise ValueError("unknown artifact provider")
+        structured = (record.get("options") or {}).get("output_schema_path") is not None
+        # A schema-bound final is authoritative. A plain final may be only the last paragraph.
+        if not (structured and final) and (raw := scratch.artifact_reference(output, "stdout", limit=limit)):
+            schema: dict[str, Any] = {"output_schema": {}} if structured else {}
+            parsed = providers.load(record["agent"]).parse(raw, "", 0, final or None, **schema)
+            final = parsed.text or final or raw
+    return scratch.reference_text(final, task, delivery)
+
+
 def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
-                  omitted: dict[str, list[str]] | None = None) -> dict[str, bytes]:
+                  omitted: dict[str, list[str]] | None = None,
+                  tests: scratch.TestArtifacts | None = None) -> dict[str, bytes]:
     """Anchor every read to open directories. Only quiet artifact collection may omit individual entries."""
     files: dict[str, bytes] = {}
     directories = 0
+    mount: int | None = None
     max_files = MAX_ARTIFACT_FILES if artifacts else MAX_STAGED_FILES
     max_dirs = _MAX_ARTIFACT_DIRS if artifacts else _MAX_STAGED_DIRS
 
@@ -734,9 +756,6 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
                     continue
                 info = entry.stat(follow_symlinks=False)
                 if stat.S_ISDIR(info.st_mode):
-                    directories += 1
-                    if directories > max_dirs:
-                        raise refusal("directory_count", ".inputs directory count exceeded")
                     if not info.st_mode & stat.S_IRUSR or (artifacts and not info.st_mode & stat.S_IXUSR):
                         omit(path, "unreadable_directory")
                         continue
@@ -746,9 +765,20 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
                         omit(path, "unreadable_directory")
                         continue
                     try:
+                        if tests is not None and mount is not None:
+                            if task_scratch.fd_mount_id(child) != mount or not os.path.samestat(info, os.fstat(child)):
+                                raise refusal("changed")
+                            if tests.exclude(path, info, child, mount=mount):
+                                continue
+                        directories += 1
+                        if directories > max_dirs:
+                            raise refusal("directory_count", ".inputs directory count exceeded")
                         visit(child, path + "/")
                     finally:
                         os.close(child)
+                    continue
+                if (tests is not None and mount is not None and stat.S_ISLNK(info.st_mode)
+                        and tests.exclude(path, info, None, mount=mount)):
                     continue
                 if not stat.S_ISREG(info.st_mode):
                     omit(path, "symlink" if stat.S_ISLNK(info.st_mode) else "special_file")
@@ -790,15 +820,23 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
         except ComponentOpenError as exc:
             raise refusal("output_symlink" if exc.kind == "symlinked" else "output_invalid") from exc
         try:
-            parent = open_directory_component(output, root.parent.name)
-        except ComponentOpenError as exc:
-            raise refusal("parent_symlink" if exc.kind == "symlinked" else "parent_invalid") from exc
+            try:
+                parent = open_directory_component(output, root.parent.name)
+            except ComponentOpenError as exc:
+                raise refusal("parent_symlink" if exc.kind == "symlinked" else "parent_invalid") from exc
+            try:
+                opened = open_directory_component(parent, root.name)
+                if tests is not None and root.parent.name == ".task":
+                    try:
+                        tests.references = _artifact_references(output, parent)
+                    except Exception as exc:
+                        os.close(opened)
+                        raise refusal("references") from exc
+                return opened
+            finally:
+                os.close(parent)
         finally:
             os.close(output)
-        try:
-            return open_directory_component(parent, root.name)
-        finally:
-            os.close(parent)
 
     try:
         try:
@@ -808,6 +846,10 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
                 raise refusal("missing") from None
             return {}
         try:
+            if tests is not None:
+                mount = task_scratch.fd_mount_id(fd)
+                if mount is None:
+                    raise refusal("mount")
             visit(fd, "")
         finally:
             os.close(fd)
@@ -815,7 +857,7 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
         raise refusal("symlink" if exc.kind == "symlinked" else exc.kind.replace("-", "_")) from exc
     except PermissionError as exc:
         raise refusal("unreadable_directory") from exc
-    except OSError as exc:
+    except (OSError, RecursionError, task_scratch.ContainmentError) as exc:
         raise refusal("read_error") from exc
     return files
 
@@ -823,15 +865,21 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
 def export_artifacts(root: Path, out: Path, *, collect: bool = False) -> None:
     """Keep the read-only seal all-or-nothing. Its worker defers a refusal to quiet collection (#3362)."""
     omitted: dict[str, list[str]] = {}
-    files = _staged_files(root, PlacementSettings.import_budget_bytes, artifacts=True,
+    tests = scratch.TestArtifacts()
+    files = _staged_files(root, PlacementSettings.import_budget_bytes, artifacts=True, tests=tests,
                           omitted=omitted if collect else None)
-    if files or omitted:
+    if files or omitted or (collect and tests.kinds):
         manifest = []
         for index, (path, data) in enumerate(sorted(files.items())):
             agy_sandbox._write_private(out / f"artifact-{index}", data)
             manifest.append({"path": path, "size": len(data), "sha256": _sha256(data)})
-        doc = {"files": manifest, "omitted": omitted} if omitted else manifest
+        doc: Any = {"files": manifest, "omitted": omitted} if omitted else manifest
+        if collect and tests.kinds:
+            doc = {"files": manifest, "test_artifacts": tests.summary(), **({"omitted": omitted} if omitted else {})}
         agy_sandbox._write_private(out / ARTIFACT_MANIFEST, json.dumps(doc, ensure_ascii=False).encode())
+    if not collect and tests.kinds:
+        # Keep the strict list seal compatible with old readers, which ignore extra result blobs.
+        agy_sandbox._write_private(out / TEST_ARTIFACTS_BLOB, json.dumps(tests.summary()).encode())
 
 
 def _artifact_paths(files: Mapping[str, Any], staged: Path, *, bounded: bool) -> list[str]:
@@ -865,9 +913,20 @@ def _validate_artifact_rows(files: Mapping[str, Any], manifest: list[Any]) -> li
     return paths
 
 
-def _collection_manifest(raw: bytes) -> tuple[list[Any], dict[str, list[str]]]:
+def _test_counts(doc: object) -> dict[str, int]:
+    if (not isinstance(doc, dict) or set(doc) != {"folders", "bytes"}
+            or any(type(n) is not int or not 0 <= n <= scratch.MAX_ARTIFACT_COUNT for n in doc.values()) or not doc["folders"]):
+        raise PlacementImportRefused("artifacts_invalid")
+    return doc
+
+
+def _collection_manifest(raw: bytes, tests: dict[str, int] | None = None) -> tuple[list[Any], dict[str, list[str]]]:
     """Only unsealed collection accepts omissions. Older collectors reject the object and retain the run."""
     doc = _load_json(raw, "artifacts_invalid")
+    if isinstance(doc, dict) and "test_artifacts" in doc and tests is not None:
+        tests.update(_test_counts(doc.pop("test_artifacts")))
+        if set(doc) == {"files"} and isinstance(doc["files"], list) and len(doc["files"]) <= MAX_ARTIFACT_FILES:
+            return doc["files"], {}
     if isinstance(doc, list) and 0 < len(doc) <= MAX_ARTIFACT_FILES:
         return doc, {}
     if (not isinstance(doc, dict) or set(doc) != {"files", "omitted"}
@@ -2425,6 +2484,8 @@ class PlacementRun:
         h, deadline = record["h"], self.clock.now() + self.settings.import_seconds
         launch = record["launches"].get(str(n), {})
         sealed = launch.get("files", {}).get(ARTIFACT_MANIFEST)
+        # Sealed exports report the counts at import. Quiet collection carries them on the manifest.
+        tests: dict[str, int] = dict(launch.get("test_artifacts", {}))
         try:
             raw = self._get_all(h, n, ARTIFACT_MANIFEST, sealed, self.settings.artifact_manifest_bytes, deadline,
                                 settled=True)
@@ -2433,11 +2494,11 @@ class PlacementRun:
             if sealed or staged.exists() or record.get("artifacts", {}).get("state") == "kept":
                 raise  # a missing retained manifest never proves an empty run
             if reason in {"get_not_listed", "get_released"}:  # the launch left no file, or never existed there
-                return {"state": "none"}
+                return {"state": "none", "test_artifacts": tests} if tests else {"state": "none"}
             if reason == "get_not_collected":
                 raise HandsReplyLost("get") from None
             raise
-        manifest, omitted = _collection_manifest(raw)
+        manifest, omitted = _collection_manifest(raw, tests)
         files: dict[str, dict[str, Any]] = {}
         try:
             for index, row in enumerate(manifest):
@@ -2456,6 +2517,10 @@ class PlacementRun:
         previous = record.get("artifacts", {}).get("manifest_sha256")
         if (previous and previous != outcome["manifest_sha256"]) or (any(staged.glob("manifest-*")) and not marker.exists()):
             raise PlacementImportRefused("digest_mismatch")
+        if tests:
+            outcome["test_artifacts"] = tests
+            if not paths and not omitted:
+                return {"state": "none", "test_artifacts": tests}
         if omitted:
             outcome.update(state="kept", omitted=omitted, server=record["server"], run=h,
                            error="placement_import_refused:get_placement_artifacts_invalid_" + ",".join(sorted(omitted)))
@@ -2698,7 +2763,8 @@ class PlacementRun:
                 raise PlacementImportRefused("parser_input_too_large", name)
             if name == ARTIFACT_MANIFEST and entry["size"] > self.settings.artifact_manifest_bytes:
                 raise PlacementImportRefused("control_doc_too_large", name)
-            if name in (RECEIPT_BLOB, DELIVERY_BLOB, AUDIT_BLOB, SESSION_BLOB) and entry["size"] > self.settings.control_doc_bytes:
+            if (name in (RECEIPT_BLOB, DELIVERY_BLOB, AUDIT_BLOB, SESSION_BLOB, TEST_ARTIFACTS_BLOB)
+                    and entry["size"] > self.settings.control_doc_bytes):
                 raise PlacementImportRefused("control_doc_too_large", name)
             if not name.startswith("artifact-") or name == ARTIFACT_MANIFEST:
                 total += entry["size"]
@@ -2727,6 +2793,8 @@ class PlacementRun:
 
             raw_session = _load_json((staged / SESSION_BLOB).read_bytes(), "session_invalid")
             session_doc = session_retention.validate_session_record(raw_session)
+        tests = (_test_counts(_load_json((staged / TEST_ARTIFACTS_BLOB).read_bytes(), "artifacts_invalid"))
+                 if TEST_ARTIFACTS_BLOB in files else None)
         boundary = self._verify_receipt(record, launch, staged) if bounded else None
         _artifact_paths(files, staged, bounded=bounded)
         if DELIVERY_BLOB in files:
@@ -2741,6 +2809,7 @@ class PlacementRun:
             current["launches"][str(n)].update(
                 state="imported", exit_status=exit_status, boundary=boundary, memory=memory, tasks=tasks,
                 change_capture=capture,
+                **({"test_artifacts": tests} if tests else {}),
                 **({"session": session_doc} if session_doc is not None else {}),
                 files={name: {"size": entry["size"], "sha256": entry["sha256"]}
                        for name, entry in files.items()

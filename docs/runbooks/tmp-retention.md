@@ -951,6 +951,34 @@ To switch retirement off, set `retire_refusals: false` in `task_log_retention.ya
 in the [runtime config override directory](runtime-config-layer.md). Verify the
 override with `lu_machinery.config_layer check`.
 
+#### Test folders in settled artifacts (#3198)
+
+Settlement removes test folders inside `<task-id>.artifacts` once the provider
+has stopped. Peer exports skip the same folders before applying transfer limits.
+The existing retention pass checks older results under the task and archive
+locks, even within the seven-day payload window. It checks every run of a
+reused ID and respects retention holds. Missing settlement evidence, an
+unverified result digest or an unreadable handoff defers cleanup.
+
+The exact names are `site-packages`, `node_modules`, `__pycache__` and
+`pytest-of-<user>`. A virtual environment must contain a regular
+`pyvenv.cfg`. A name like `.venv` alone is insufficient. Loose wheels stay.
+Links with matching names are unlinked without following them. Name a folder
+or a file inside it in the final answer or the receiving task's handoff
+to preserve the folder. Use the full path relative to the artifact root.
+
+The task record's `test_artifacts` counts outermost folders and logical bytes
+of their files and links. Nested matches count once. Missing counts mean no
+receipt was recorded. The retention preview above reports `test_folders`,
+`test_bytes`, `test_by_kind` and `test_deferred`. The field
+`test_deferred_by_reason` breaks down deferrals by the check that stopped
+cleanup, including missing or invalid answers and pending worktree cleanup.
+The private dry-run receipt also lists bytes by kind and the ten largest
+affected tasks. Keep it private.
+These totals are separate from whole-entry expiry. Apply uses the existing
+retention switch and also runs normal expiry. Removed test folders have no
+recovery copy.
+
 #### Packing settled task artifacts (#3198)
 
 Keep `pack_artifacts: false` until lesson tooling owners check external readers.
