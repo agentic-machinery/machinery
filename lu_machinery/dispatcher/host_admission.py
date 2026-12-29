@@ -502,11 +502,13 @@ def plan_placement(
     for name, entry in config.servers.items():
         if server is not None and name != server:
             continue
+        if name in closed:
+            # Only remember a place in line for peers that accept automatic work of this class.
+            if entry.weight != "manual_only" and job_class in entry.classes:
+                snapshots[name] = None
+            continue
         if entry.weight == "manual_only" and server is None:
             snapshots[name] = placement.Snapshot(name, 0, False, 0, weight=entry.weight)
-            continue
-        if name in closed:
-            snapshots[name] = None
             continue
         hands = config.hands(name)
         covered[name] = index.names(name)

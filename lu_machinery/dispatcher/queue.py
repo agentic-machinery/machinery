@@ -80,7 +80,7 @@ _HARD_LIMITS = frozenset({"disk", "release_pause", "host_reading"})
 _PEER_FULL = frozenset({"does_not_fit", "below_memory_floor", "memory_pressure_high", "load_above_aim"})
 # The peer's own state, not a mismatch with the job: the job can run there once this clears.
 _PEER_FOR_NOW = _PEER_FULL | {"pressure_unknown", "load_unknown", "snapshot_missing", "snapshot_stale", "hello_mismatch",
-                              "quarantined", "queue_order"}
+                              "quarantined", "queue_order", "server_closed"}
 _CAPACITY_WAITS = _HOST_LIMITS | _PEER_FULL | {"server_closed"}
 # Allowance pacing, the last check of all: it runs once the full check admitted the start, and names no limit.
 _PACING = "allowance"

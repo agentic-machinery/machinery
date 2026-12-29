@@ -637,6 +637,32 @@ def test_closed_server_queues_new_pin_but_flexible_work_runs_elsewhere(world, qu
 
 
 @pytest.mark.parametrize("later_server", [None, PEER])
+def test_closed_peer_keeps_flexible_waiter_first_when_main_is_full(world, queued_peer, monkeypatch, later_server):
+    """A later job takes the reopened peer ahead of a flexible job that waited through the closure."""
+    monkeypatch.setattr(dispatch_admission, "probe_host", lambda: dispatch_admission.HostProbe(
+        mem_available_bytes=1, load1=0, cpu_count=1, proc_available=True))
+    _close(world)
+    assert queued_peer("first", server=None) == 0
+    assert queued_peer("first", server=None, retry=True) == os.EX_TEMPFAIL
+    _close(world, expired=True)
+    assert queued_peer("later", server=later_server) == 0
+    assert queue.find("later") and store.read("later", missing_ok=True) is None
+    assert queued_peer("first", server=None, retry=True) == 0
+    assert store.read("first")["server"] == PEER
+
+
+def test_closed_peer_never_gives_automatic_waiter_a_manual_only_slot(world, queued_peer, monkeypatch):
+    """An automatic job claims a manual-only server during closure and blocks a pin on reopening."""
+    world.enable(weight="manual_only")
+    monkeypatch.setattr(dispatch_admission, "probe_host", lambda: dispatch_admission.HostProbe(
+        mem_available_bytes=1, load1=0, cpu_count=1, proc_available=True))
+    _close(world)
+    assert queued_peer("first", server=None) == 0 and queue.find("first")
+    _close(world, expired=True)
+    assert queued_peer("later") == 0 and store.read("later")["server"] == PEER
+
+
+@pytest.mark.parametrize("later_server", [None, PEER])
 def test_closed_main_never_takes_fallback_or_loses_peer_order(world, queued_peer, later_server):
     """A closed main takes a fallback or lets a later job take the peer the first is waiting for."""
     _close(world, "main")
