@@ -23,7 +23,10 @@ def test_authority_mode_reads_plane_not_legacy_broker(
     """Defect class (F12): missing authority store or collector error omits owned coverage metadata on metrics/detail."""
     from lu_machinery.api import comms_router, state_helpers
 
+    initial_plane = tmp_path / "initial-plane"
+    initial_plane.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("FLEET_COMMS_MESSAGE_PLANE", "authority")
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(initial_plane))
     state_helpers.cache_invalidate()
     client = _client(tmp_path)
     for route in _ROUTES:
@@ -84,6 +87,7 @@ def test_exporter_refresh_never_blocks_scrape_or_exports_expired_counts(monkeypa
     from lu_machinery.api.comms_prometheus import CommsCollector
 
     monkeypatch.setenv("FLEET_COMMS_MESSAGE_PLANE", "authority")
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(tmp_path / "plane"))
     now = [0.0]
     monkeypatch.setattr(cache, "_ttl_clock", lambda: now[0])
     ctx = fixture_context(tmp_path)
@@ -160,6 +164,7 @@ def test_exporter_snapshot_isolates_contexts_and_plane_switch(monkeypatch, tmp_p
     first = fixture_context(tmp_path / "first")
     second = fixture_context(tmp_path / "second")
     monkeypatch.setenv("FLEET_COMMS_MESSAGE_PLANE", "authority")
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(tmp_path / "initial-plane"))
     key = comms._metrics_cache_key(first)
     try:
         cache.cache_set(key, ("2026-11-17T00:00:00Z", {"source": "authority"}))
