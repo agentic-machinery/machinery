@@ -9,12 +9,16 @@ import os
 import signal
 import subprocess
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
 from lu_machinery.dispatcher import queue, worker
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 from tests.dispatcher.conftest import run_git
+from tests.dispatcher.test_core import classification as classification
+from tests.dispatcher.test_core import private_repos as private_repos
+from tests.dispatcher.test_core import spec as spec
 from tests.dispatcher.test_core_admission import write_scaler as write_scaler
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.wait_helpers import wait_until
@@ -59,6 +63,47 @@ def test_a_start_refused_at_the_write_limit_starts_by_itself_when_a_slot_frees(h
     assert record["status"] == "no_deliverable"  # the stub worker ran and commits nothing
     assert record["run_nonce"] == nonce and record["started_at"] and record.get("never_started_reason") is None
     wait_until(lambda: not list((host.tasks / "admission-queue").glob("*.json")))
+
+
+def test_main_retry_can_create_probe_files_after_the_orderer_exits(host):
+    """The detached retry uses the vanished turn's temp directory for its supervisor probe."""
+    scratch = host.repo.parent / "turn"
+    scratch.mkdir()
+    (scratch / "brief").write_text("literal final response")
+    # This host uses process fallback. Exercise a probe that honors the configured directory
+    # even when it disappeared, instead of letting tempfile silently choose a second one.
+    with (host.repo / "lu_machinery/dispatcher/admission.py").open("a") as overlay:
+        overlay.write("""
+_spawn = spawn_supervisor
+def spawn_supervisor(*args, **kwargs):
+    import tempfile
+    with tempfile.TemporaryFile(dir=os.environ.get("TMPDIR")):
+        return _spawn(*args, **kwargs)
+""")
+    host.tasks.mkdir(exist_ok=True)
+    parent = host.tasks / "turn-orderer.json"
+    turn = {"task_id": "turn-orderer", "run_nonce": "a" * 32, "orchestrator": {"stream": "epic:1"},
+            "status": "running", "pid": os.getpid(), "started_at": datetime.now(UTC).isoformat()}
+    parent.write_text(json.dumps(turn))
+    env = dict(host.env, TMPDIR=str(scratch), TEMP=str(scratch), TMP=str(scratch), LU_TASK_SCRATCH=str(scratch),
+               LEARN_UKRAINIAN_DISPATCH_TASK_ID=turn["task_id"])
+    result = subprocess.run(
+        [host.python, "-I", "-m", "lu_machinery.dispatch", "dispatch", "--agent", "sol", "--model", "echo",
+         "--mode", "workspace-write", "--server", "main", "--prompt-file", "brief"],
+        cwd=scratch, env=env, text=True, capture_output=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    task, nonce = result.stdout.split()
+    assert json.loads(host.cli("status", task).stdout)["status"] == "queued"
+    parent.write_text(json.dumps({**turn, "status": "done"}))
+    (scratch / "brief").unlink()
+    scratch.rmdir()
+    host.limit(1)
+    record = json.loads(host.cli("wait", task, "--run-nonce", nonce, "--timeout", "20",
+                                 "--poll-interval", "0.05", expected=1).stdout)
+    assert record["status"] == "no_deliverable" and record["provider_started_at"], record.get("error")
+    assert record["parent_run_nonce"] == turn["run_nonce"]
+    assert not scratch.exists()
 
 
 def test_the_ticket_of_a_waiting_start_has_a_card_and_no_words_of_its_brief(host):
@@ -329,6 +374,50 @@ def _capacity_refusal(*limits, reason=None, **extra):
         "❌ refused", 3, refusal_reason=reason or store.RefusalReason.HOST_CAPACITY,
         admission_record={"limits_hit": list(limits or ["load"]), **extra},
     )
+
+
+def test_retry_stays_in_the_store_even_when_the_old_directory_is_reused(tmp_path, monkeypatch):
+    """A recreated working directory must not become the retry's cwd or rebase explicit paths."""
+    from types import SimpleNamespace
+
+    from lu_machinery.dispatcher import cli
+
+    host = _isolated_queue(tmp_path, monkeypatch)
+    turn = tmp_path / "turn"
+    turn.mkdir()
+    (tmp_path / "cards" / "nested").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "cards" / "nested")
+    with monkeypatch.context() as caller:
+        caller.chdir(turn)
+        _queue_submit("next", "--worktree=../tree", "--task-card", "../link/../card", refusal=_capacity_refusal())
+    turn.rmdir()
+    turn.mkdir()
+    payload = json.loads(host.spawned[0].stdin.sent)
+    monkeypatch.setattr(queue, "subprocess", SimpleNamespace(run=lambda cmd, **kw: (cmd, kw)))
+    cmd, kwargs = queue._attempt(payload, b"work", "ticket")
+    assert kwargs["cwd"] == host.tasks
+    args = cli.build_parser().parse_args(cmd[cmd.index("dispatch"):])
+    assert os.path.abspath(args.worktree) == str(tmp_path / "tree")
+    assert Path(args.task_card).resolve() == tmp_path / "cards" / "card"
+
+
+@pytest.mark.parametrize("source", [["--prompt-file", "brief"], ["--prompt-f=brief"]])
+def test_retry_cannot_reclassify_a_private_prompt_as_public(source, private_repos, spec, monkeypatch):
+    """Reading the brief from the queue pipe must not erase the file's private origin."""
+    import dataclasses
+
+    from lu_machinery.dispatcher import checks, cli
+
+    private, _ = private_repos
+    with monkeypatch.context() as caller:
+        caller.chdir(private)
+        Path("brief").write_bytes(spec.prompt_file.read_bytes())
+        argv = queue._retry_argv(["dispatch", "--agent", "opencode", "--model", "test", *source])
+    monkeypatch.chdir(spec.prompt_file.parent)
+    args = cli.build_parser().parse_args(argv)
+    retry = dataclasses.replace(spec, agent=args.agent, options={"prompt_file": args.prompt_file})
+    with pytest.raises(ValueError, match="private prompt file"):
+        checks.check_private_input(retry, "public")
 
 
 def test_closed_peer_releases_a_shared_subscription_then_resumes_on_expiry(tmp_path, monkeypatch):
@@ -1589,7 +1678,7 @@ def peer_wait(tmp_path, monkeypatch):
     state = SimpleNamespace(ticket=first, messages=[], elapsed=0, start=queue.datetime.now(queue.UTC))
     monkeypatch.setattr(item_owner, "_live", lambda name: name == "orderer")
     monkeypatch.setattr(authority, "open_authority_service", lambda: contextlib.nullcontext(
-        SimpleNamespace(publish_message=lambda **kw: state.messages.append(kw))))
+        SimpleNamespace(publish_message=lambda **kw: state.messages.append(kw) or SimpleNamespace(message_id="sent"))))
     monkeypatch.setattr(queue, "_still_waiting", lambda *a, **k: True)
 
     def now():
@@ -1854,6 +1943,47 @@ def test_a_failed_notice_retries_without_resubmitting_the_start(peer_wait, monke
         queue._sweep()  # another submission sees the failed record before the notice succeeds
     w.tick(ends=True)
     assert attempts == [2] and len(w.messages) == 1 and not queue.tickets()
+
+
+@pytest.mark.parametrize("failure", ["supervisor", "waiter", "retry", "interrupted"])
+def test_queued_failure_tells_the_successor_once_even_if_swept(peer_wait, monkeypatch, failure):
+    """A competing sweep consumes a failed launch record or lost waiter without telling the new owner."""
+    from lu_machinery.dispatcher import item_owner, lineage, store
+
+    w = peer_wait
+    monkeypatch.setattr(item_owner, "_live", lambda name: name == "successor")
+    monkeypatch.setattr(lineage, "adopter", lambda name: {"task_id": "successor"})
+    store._write(store.record_path("orderer"), {"task_id": "orderer", "status": "done", "orchestrator": {}})
+    if failure == "interrupted":
+        # A watcher sees the initial ticket after the submitter dies before publishing its byte range.
+        assert not queue._ready(w.ticket, [w.ticket], True, {})
+        expected = "queue_waiter_lost"
+    elif failure == "waiter":
+        queue._save({**w.ticket, "process_start": "gone"})
+        expected = "queue_waiter_lost"
+    else:
+        expected = "queue_retry_failed" if failure == "retry" else "worker_memory_cap_unverified"
+
+        def attempt(*_):
+            if failure == "retry":
+                raise FileNotFoundError("private-path")
+            store._write(store.record_path("pinned"), {
+                "task_id": "pinned", "run_nonce": w.ticket["run_nonce"], "status": "failed", "pid": None,
+                "never_started_reason": "worker_placement", "returncode_reason": "dispatch_fallback_refused",
+                "error": f"{expected}: FileNotFoundError: private-path",
+            })
+            assert queue.find("pinned") is None
+            with queue._locked():
+                queue._sweep()
+            return subprocess.CompletedProcess([], 2, b"", b"private-stderr")
+
+        monkeypatch.setattr(queue, "_still_waiting", lambda *a, **k: False)
+        monkeypatch.setattr(queue, "_attempt", attempt)
+        w.tick(ends=True)
+    assert queue.find("pinned") is None and not queue.tickets()
+    [message] = w.messages
+    assert message["recipients"] == ["successor"]
+    assert expected in message["body"] and "private" not in message["body"]
 
 
 @pytest.mark.parametrize("brief", [b"work", b"corrected", None], ids=["same", "corrected", "prepared"])
