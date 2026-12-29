@@ -13,11 +13,19 @@ from typing import Any
 
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.config_layer import load_config
+from lu_machinery.orchestration.task_record_causes import counts_as_lost_work
 from lu_machinery.review.model_catalog import load_model_catalog
 from lu_machinery.signals.detectors.telemetry import DEFAULT_MONITOR_BASE_URL, default_json_fetcher
 
 # Waiting for a place, a shift change and cancelled work are no faults (rule 6 of the card).
-_NO_FAULT = re.compile(r"admission:|run:cancelled$|ci:cancelled$|run:orchestrator_handoff$")
+_NO_FAULT = re.compile(r"admission:|run:cancelled$|ci:cancelled$")
+
+
+def _is_no_fault(key: str) -> bool:
+    if _NO_FAULT.match(key):
+        return True
+    stage, sep, code = key.partition(":")
+    return sep == ":" and stage == "run" and not counts_as_lost_work({"status": "no_deliverable", "settle_cause": code})
 _READ_ERRORS = (
     OSError,
     subprocess.SubprocessError,
@@ -66,7 +74,7 @@ def due(
     seen += [
         (key, f"{count} in 24 hours", False)
         for key, count in sorted(failures.items(), key=lambda item: -item[1])
-        if not _NO_FAULT.match(key)
+        if not _is_no_fault(key)
     ]
     lines = []
     for key, what, old in seen:

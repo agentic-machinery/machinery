@@ -83,6 +83,7 @@ from lu_machinery.orchestration.fleet_repos import (
     load_fleet_repos,
     repository_identity,
 )
+from lu_machinery.orchestration.task_record_causes import counts_as_lost_work
 from lu_machinery.orchestration.task_record_store import REVIEW_TASK_FLAG_FIELDS, iter_task_records
 from lu_machinery.review.findings import (
     EVIDENCED_OUTCOME_LABELS,
@@ -1328,6 +1329,7 @@ def summary_row(path: Path, record: Mapping[str, Any], source_mtime_ns: int | No
         "role": role,
         "class": task_class,
         "status": NEVER_STARTED if refusal else label(status, "other"),
+        "counts_as_lost": counts_as_lost_work(record, record_path=path),
         "never_started_reason": refusal,
         "no_deliverable_cause": _no_deliverable_cause(record) if status == "no_deliverable" and not refusal else None,
         "started_at": _iso(record.get("started_at")),
@@ -2635,6 +2637,7 @@ def _well_formed(row: Mapping[str, Any], *, check_sample_visibility: bool = True
         _optional(row.get("duration_s"), _measure),
         _optional(row.get("never_started_reason"), lambda v: isinstance(v, str) and v in _REFUSAL_CODES
                   and row.get("status") == NEVER_STARTED),
+        _optional(row.get("counts_as_lost"), lambda v: type(v) is bool),
         _optional(row.get("no_deliverable_cause"), lambda v: isinstance(v, str) and v in NO_DELIVERABLE_CAUSES
                   and row.get("status") == "no_deliverable"),
         isinstance(tokens_, dict) and tokens_.keys() == {"fresh_input", "cached_input", "output"}
@@ -2833,7 +2836,7 @@ def _stale(present: Mapping[str, Any] | None, candidate: Mapping[str, Any]) -> b
         return True
     return stored == source and any(present.get(key) != candidate.get(key) for key in (
         "role", "class", "mode", "research_role", "review", "effort", "pinned_head",
-        "never_started_reason", "no_deliverable_cause",
+        "never_started_reason", "no_deliverable_cause", "counts_as_lost",
         "review_evidence_absent", "usage_known", "implementation", "tokens", "credited_commits",
     ))
 

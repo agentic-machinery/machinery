@@ -14,13 +14,21 @@ import json
 import sys
 import time
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from lu_machinery.dispatcher.store import TERMINAL, tasks_dir
-from lu_machinery.orchestration.dispatch_admission import is_admission_deferred, iter_strict_task_inventory
+from lu_machinery.orchestration import task_record_store
+from lu_machinery.orchestration.dispatch_admission import (
+    _is_valid_run_identity,
+    is_admission_deferred,
+    is_safe_identical_copy,
+    read_regular_task_record_bytes,
+    scan_record_candidates,
+)
+from lu_machinery.orchestration.task_record_causes import counts_as_lost_work
 
 SCHEMA_VERSION = "failure-causes.v1"
 
@@ -225,7 +233,11 @@ def _has_error_prefix(error: str, prefix: str) -> bool:
     return any(part.strip().startswith(prefix) for part in error.split(";"))
 
 
-def classify_failure_cause(record: Mapping[str, Any]) -> tuple[str | None, str | None]:
+def classify_failure_cause(
+    record: Mapping[str, Any],
+    *,
+    record_path: Path | None = None,
+) -> tuple[str | None, str | None]:
     """Classify one terminal task record into ``(cause_key, reason_key)``.
 
     Returns ``(None, None)`` for ``done`` tasks and terminal failures outside the six tracked
@@ -235,6 +247,8 @@ def classify_failure_cause(record: Mapping[str, Any]) -> tuple[str | None, str |
     if not isinstance(status, str) or status not in TERMINAL or status == "done":
         return None, None
     if is_admission_deferred(record):
+        return None, None
+    if status == "no_deliverable" and not counts_as_lost_work(record, record_path=record_path):
         return None, None
     nsr = str(record.get("never_started_reason") or "")
     error = _strip_orphaned_prefix(str(record.get("error") or ""))
@@ -272,12 +286,16 @@ def classify_failure_cause(record: Mapping[str, Any]) -> tuple[str | None, str |
     return None, None
 
 
-def failure_cause(record: Mapping[str, Any]) -> tuple[str | None, str | None]:
+def failure_cause(
+    record: Mapping[str, Any],
+    *,
+    record_path: Path | None = None,
+) -> tuple[str | None, str | None]:
     """Return ``(cause_key, label)`` for one terminal task record, or ``(None, None)``.
 
     Single per-record classifier shared by the CLI table and the Monitor page (#3494).
     """
-    cause_key, _ = classify_failure_cause(record)
+    cause_key, _ = classify_failure_cause(record, record_path=record_path)
     if cause_key is None:
         return None, None
     return cause_key, _CAUSE_LABELS[cause_key]
@@ -322,6 +340,44 @@ def _resolve_day_range(
     return resolved_start, resolved_end, day_list
 
 
+def _iter_strict_task_records(
+    tasks_root: Path,
+    *,
+    include_archive: bool = True,
+    not_before: float | None = None,
+) -> Iterator[tuple[Path, dict[str, Any]]]:
+    """Yield ``(record_path, record)`` with the same fail-closed guarantees as ``iter_strict_task_inventory``."""
+    with task_record_store.task_archive_lock(tasks_root):
+        candidates = scan_record_candidates(tasks_root)
+        if include_archive:
+            archive_dir = tasks_root / task_record_store.ARCHIVE_DIR_NAME
+            try:
+                archive_dir.lstat()
+            except FileNotFoundError:
+                archive_present = False
+            else:
+                archive_present = True
+            if archive_present:
+                candidates.extend(scan_record_candidates(archive_dir))
+        for listed in candidates:
+            if task_record_store.written_before(listed, not_before):
+                continue
+            try:
+                raw = read_regular_task_record_bytes(listed)
+                parsed = task_record_store.parse_task_record(listed, raw)
+            except task_record_store.TaskIdentityMismatch as exc:
+                if is_safe_identical_copy(exc):
+                    continue
+                raise ValueError(f"unreadable task record {listed.name}") from None
+            except (OSError, ValueError, RecursionError):
+                raise ValueError(f"unreadable task record {listed.name}") from None
+            if parsed is None:
+                continue
+            if not _is_valid_run_identity(parsed.get("task_id")):
+                raise ValueError(f"unreadable task record {listed.name}")
+            yield listed, parsed
+
+
 def count_failure_causes(
     *,
     days: int = DEFAULT_WINDOW_DAYS,
@@ -353,7 +409,7 @@ def count_failure_causes(
     cause_counts: dict[str, Counter[str]] = {key: Counter() for key, _ in CAUSE_ROWS}
     reason_counts: dict[str, dict[str, Counter[str]]] = defaultdict(lambda: defaultdict(Counter))
 
-    for record in iter_strict_task_inventory(root, include_archive=include_archive, not_before=not_before):
+    for record_path, record in _iter_strict_task_records(root, include_archive=include_archive, not_before=not_before):
         status = record.get("status")
         if not isinstance(status, str) or status not in TERMINAL:
             continue
@@ -363,7 +419,7 @@ def count_failure_causes(
         all_ended[day] += 1
         if is_work_done_recorded_failed(record):
             false_failed[day] += 1
-        cause, reason = classify_failure_cause(record)
+        cause, reason = classify_failure_cause(record, record_path=record_path)
         if cause is not None:
             cause_counts[cause][day] += 1
             if reason is not None:

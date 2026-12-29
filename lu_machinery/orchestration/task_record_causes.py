@@ -7,11 +7,13 @@ private diagnostic permissions and rotation without importing delegate.
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import dataclasses
 import errno
 import fcntl
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -642,3 +644,171 @@ COMPLETION_GATE_RESPONSE_UNAVAILABLE = "completion_gate_response_unavailable"
 
 
 RECOVERY_REQUIRES_RERUN = "recovery_requires_rerun"
+
+
+_PEER_TREE_GAPS = frozenset({"checkout_status", "checkout_inventory_incomplete", "peer_capture_too_large"})
+
+
+_REPORT_ONLY_NO_DELIVERABLE_CAUSES = frozenset(
+    {"no_commits_no_changes", "no_commits_or_unknown", "placement_commits_missing"}
+)
+
+
+_ACTIVE_STATUSES = frozenset({"spawning", "running", "dry_run"})
+
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+_REPORT_CHUNK_BYTES = 65536  # not-a-parameter: streaming I/O read chunk size
+
+
+def _cause_code(mapping: Mapping[str, Any]) -> str | None:
+    """First typed cause code (before ``:``) from a task record, telemetry event, or model-stats row."""
+    for key in ("no_deliverable_reason", "settle_cause", "no_deliverable_cause", "error"):
+        value = mapping.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.partition(":")[0].strip()
+    return None
+
+
+def is_peer_tree_clean(peer: object) -> bool:
+    """Whether a placed peer's ``change_capture`` proves a clean checkout with no observation gaps."""
+    return (
+        isinstance(peer, Mapping)
+        and peer.get("dirty") == []
+        and isinstance(peer.get("gaps"), list)
+        and not _PEER_TREE_GAPS.intersection(peer["gaps"])
+    )
+
+
+def is_placed_peer_clean_at_start(record: Mapping[str, Any]) -> bool:
+    """Whether a placed task record's peer capture proves a clean tree still at ``worktree_start_sha``."""
+    peer = record.get("audit_peer")
+    start = record.get("worktree_start_sha")
+    return (
+        isinstance(start, str)
+        and bool(start)
+        and is_peer_tree_clean(peer)
+        and isinstance(peer, Mapping)
+        and peer.get("head") == start
+    )
+
+
+def has_nonempty_report_file(path: str | Path | None, *, expected_sha256: object = None) -> bool:
+    """Whether ``path`` is a readable, regular, non-symlink UTF-8 file with non-whitespace text.
+
+    When ``expected_sha256`` is not None, also requires an exact SHA-256 match. Fails closed on
+    any missing, unreadable, symlinked, non-regular, invalid-UTF-8, or empty file.
+    """
+    if not isinstance(path, (str, Path)):
+        return False
+    raw_path = str(path)
+    if not raw_path:
+        return False
+    if expected_sha256 is not None and (not isinstance(expected_sha256, str) or not _SHA256_RE.fullmatch(expected_sha256)):
+        return False
+    try:
+        fd = os.open(raw_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError:
+        return False
+    hasher = hashlib.sha256()
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    has_text = False
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return False
+            while chunk := stream.read(_REPORT_CHUNK_BYTES):
+                hasher.update(chunk)
+                if decoder.decode(chunk).strip():
+                    has_text = True
+            if decoder.decode(b"", final=True).strip():
+                has_text = True
+    except (OSError, UnicodeDecodeError):
+        return False
+    if not has_text:
+        return False
+    return expected_sha256 is None or hasher.hexdigest() == expected_sha256
+
+
+def _resolve_sidecar(recorded: object, record_path: Path | None, suffix: str) -> Path | None:
+    """Resolve a record's prompt/result sidecar, preferring ``record_path``'s exact sibling to isolate archived runs."""
+    if record_path is not None:
+        sibling = record_path.with_suffix(suffix)
+        try:
+            os.lstat(sibling)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return None
+        else:
+            return sibling
+    if isinstance(recorded, str) and recorded:
+        return Path(recorded)
+    return None
+
+
+def is_delivered_report_record(
+    record: Mapping[str, Any],
+    *,
+    record_path: Path | None = None,
+    allow_legacy_no_changes: bool = False,
+) -> bool:
+    """Whether ``record`` ordered a report-only delivery and delivered a non-empty report on a clean peer tree."""
+    from lu_machinery.dispatcher import brief_gate  # lazy-ok: avoids import cycle with dispatcher
+
+    prompt_path = _resolve_sidecar(record.get("prompt_file"), record_path, ".prompt")
+    if not brief_gate.is_report_delivery_file(prompt_path, expected_sha256=record.get("prompt_sha256")):
+        return False
+    result_path = _resolve_sidecar(record.get("result_file"), record_path, ".result")
+    if not has_nonempty_report_file(result_path, expected_sha256=record.get("result_sha256")):
+        return False
+    placed = record.get("placement")
+    if isinstance(placed, Mapping) and isinstance(placed.get("server"), str) and placed["server"] != "main":
+        if is_placed_peer_clean_at_start(record):
+            return True
+        return allow_legacy_no_changes and placed.get("no_changes") is True
+    return True
+
+
+def counts_as_lost_work(
+    record: Mapping[str, Any],
+    *,
+    record_path: Path | None = None,
+    event: Mapping[str, Any] | None = None,
+) -> bool:
+    """Single shared decision for whether a settled run counts as lost work (#3494 AC-03, AC-05).
+
+    Returns ``False`` for ``done``/active runs, verified ``orchestrator_handoff`` lead handovers
+    (which keep ``status == "no_deliverable"`` for successor take-over), and older unchanged
+    ``no_deliverable`` records whose order asked for a report (``Delivery: report``/``report-only``)
+    and delivered a non-empty report on a clean tree with zero commits. Every other terminal
+    non-``done`` run (including broken handoffs and change orders with no commits) returns ``True``.
+    """
+    if record.get("counts_as_lost") is False:
+        return False
+    if record.get("counts_as_lost") is True and event is None:
+        return True
+    status = record.get("status")
+    if not isinstance(status, str) or not status or status == "done" or status in _ACTIVE_STATUSES:
+        return False
+    if status != "no_deliverable":
+        return True
+    cause = _cause_code(record)
+    event_cause = _cause_code(event) if isinstance(event, Mapping) else None
+    if cause == "orchestrator_handoff":
+        return False
+    if event_cause == "orchestrator_handoff" and record.get("no_deliverable_reason") is None:
+        return False
+    receipt = record.get("orchestrator_handoff_receipt")
+    if cause is None and event_cause is None and isinstance(receipt, Mapping) and receipt.get("outcome") == "handoff":
+        return False
+    return not (
+        cause in _REPORT_ONLY_NO_DELIVERABLE_CAUSES
+        and record.get("worktree_dirty_on_exit") is False
+        and type(record.get("commits_ahead")) is int
+        and record["commits_ahead"] == 0
+        and record.get("commit_count_reason") is None
+        and is_delivered_report_record(record, record_path=record_path, allow_legacy_no_changes=True)
+    )

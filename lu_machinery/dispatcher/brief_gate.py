@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -31,6 +32,8 @@ _HEADER = re.compile(
     re.I | re.M,
 )
 _FULL = re.compile(r"(?im)^[ \t]*/?full[- ](?:send|stop)\b")
+_REPORT_DELIVERY = re.compile(r"^report(?:[\s-]+only)?\.?$", re.I)
+_MAX_BRIEF_BYTES = 4 * 1024 * 1024  # not-a-parameter: bounded file-read safety cap matching result sidecar reader
 # Match the requested object, not evidence such as "findings with file:line references".
 _FILE_REQUEST = re.compile(
     r"^\s*(?:[-*] )?deliver(?:ables?:| )\s*(?:(?:the|a|an|one|two|\d+) +)?"
@@ -227,13 +230,79 @@ def _review_words(result: Result, args: Namespace) -> None:
                 result.refuse("brief_review_profile_invalid", "use infra for protected tooling")
 
 
+def _header_fields(instructions: str) -> dict[str, list[str]]:
+    fields: dict[str, list[str]] = {}
+    for key, value in _HEADER.findall(instructions):
+        fields.setdefault(key.casefold(), []).append(value.strip())
+    return fields
+
+
+def is_report_delivery(brief: str) -> bool:
+    """Whether ``brief`` asks for a report-only delivery (``Delivery: report`` or ``report-only``).
+
+    Reads the same non-fenced ``Delivery:`` header as :func:`inspect`. Fails closed when no
+    ``Delivery:`` line is present, when any ``Delivery:`` line asks for something else, or when
+    a standalone ``full-send``/``full-stop`` directive appears outside fences.
+    """
+    if not isinstance(brief, str) or not brief:
+        return False
+    try:
+        instructions = _without_code_fences(brief, keep_unclosed=False)
+    except ValueError:
+        return False
+    values = _header_fields(instructions).get("delivery", [])
+    if not values or _FULL.search(instructions):
+        return False
+    return all(bool(_REPORT_DELIVERY.fullmatch(value)) for value in values)
+
+
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def is_report_delivery_file(
+    path: str | Path | None,
+    *,
+    expected_sha256: object = None,
+    max_bytes: int = _MAX_BRIEF_BYTES,
+) -> bool:
+    """Read a regular, non-symlink prompt file and return whether it orders a report-only delivery.
+
+    When ``expected_sha256`` is not None, also requires an exact SHA-256 match against the file bytes.
+    """
+    if not isinstance(path, (str, Path)):
+        return False
+    raw_path = str(path)
+    if not raw_path:
+        return False
+    if expected_sha256 is not None and (not isinstance(expected_sha256, str) or not _SHA256.fullmatch(expected_sha256)):
+        return False
+    try:
+        fd = os.open(raw_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return False
+            data = stream.read(max_bytes + 1)
+    except OSError:
+        return False
+    if len(data) > max_bytes:
+        return False
+    if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
+        return False
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return is_report_delivery(text)
+
+
 def inspect(args: Namespace, brief: str, agent: str, record_path: Path, *,
             mounts: frozenset[str] = frozenset()) -> Result:
     # Examples quoted for review are data, including any trailers and clauses they contain.
     result = Result(brief, _without_code_fences(brief, keep_unclosed=False))
-    fields: dict[str, list[str]] = {}
-    for key, value in _HEADER.findall(result.instructions):
-        fields.setdefault(key.casefold(), []).append(value.strip())
+    fields = _header_fields(result.instructions)
     full = _FULL.search(result.instructions)
     result.structured_write = (
         args.mode == "workspace-write" and not getattr(args, "stream", None)

@@ -191,3 +191,72 @@ def test_diagnostic_open_keeps_stat_error_when_close_fails(tmp_path, monkeypatch
         assert "diagnostic fd cleanup failed" in caplog.text
     finally:
         real_close(directory)
+
+
+def test_counts_as_lost_work_judges_handoffs_old_reports_and_real_losses(tmp_path):
+    """Defect class (#3494 AC-03, AC-05): shared lost-work classifier treats lead handoffs or old delivered reports as lost, or hides real losses."""
+    import hashlib
+
+    report_prompt = tmp_path / "old-report.prompt"
+    report_prompt.write_text("Card: #3494\nDelivery: report-only\n\nAudit.\n", encoding="utf-8")
+    report_result = tmp_path / "old-report.result"
+    report_result.write_text("Findings.\n", encoding="utf-8")
+    report_sha = hashlib.sha256(report_result.read_bytes()).hexdigest()
+
+    change_prompt = tmp_path / "change.prompt"
+    change_prompt.write_text("Card: #3494\nDelivery: full-send\n\nChange.\n", encoding="utf-8")
+
+    # Non-loss cases: done, verified lead handoff (record / event / legacy receipt), old delivered report (local & placed).
+    assert task_record_causes.counts_as_lost_work({"status": "done"}) is False
+    assert task_record_causes.counts_as_lost_work({
+        "status": "no_deliverable",
+        "no_deliverable_reason": "orchestrator_handoff: turn handed off (handoff_ref=note-1)",
+    }) is False
+    assert task_record_causes.counts_as_lost_work({
+        "status": "no_deliverable", "settle_cause": "orchestrator_handoff",
+    }) is False
+    assert task_record_causes.counts_as_lost_work({
+        "status": "no_deliverable", "orchestrator_handoff_receipt": {"outcome": "handoff"},
+    }) is False
+    old_local = {
+        "status": "no_deliverable",
+        "no_deliverable_reason": "no_commits_or_unknown",
+        "worktree_dirty_on_exit": False,
+        "commits_ahead": 0,
+        "prompt_file": str(report_prompt),
+        "prompt_sha256": hashlib.sha256(report_prompt.read_bytes()).hexdigest(),
+        "result_file": str(report_result),
+        "result_sha256": report_sha,
+    }
+    assert task_record_causes.counts_as_lost_work(old_local) is False
+    # Archived record prefers its own archived sibling over a hot prompt overwritten by a later run.
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    archived_json = archive / "old-report.20261228T000000Z.0.archived.json"
+    archived_json.with_suffix(".prompt").write_text("Card: #3494\nDelivery: full-send\n", encoding="utf-8")
+    archived_json.with_suffix(".result").write_text("Long report.\n", encoding="utf-8")
+    assert task_record_causes.counts_as_lost_work(old_local, record_path=archived_json) is True
+    old_placed = {
+        **old_local,
+        "no_deliverable_reason": "placement_commits_missing",
+        "placement": {"server": "host-peer", "no_changes": True},
+    }
+    assert task_record_causes.counts_as_lost_work(old_placed) is False
+
+    # Loss cases: broken handoffs, change orders with no commits, dirty/unknown tree, unreadable order, symlink report, failed runs.
+    for lost_record in (
+        {"status": "no_deliverable", "no_deliverable_reason": "orchestrator_handoff_receipt_missing"},
+        {"status": "no_deliverable", "no_deliverable_reason": "orchestrator_handoff_receipt_invalid"},
+        {"status": "no_deliverable", "no_deliverable_reason": "orchestrator_blocked: waiting"},
+        {**old_local, "prompt_file": str(change_prompt)},
+        {**old_local, "prompt_sha256": "0" * 64},
+        {**old_local, "worktree_dirty_on_exit": True},
+        {**old_local, "worktree_dirty_on_exit": None},
+        {**old_local, "commits_ahead": None},
+        {**old_local, "prompt_file": str(tmp_path / "missing.prompt")},
+        {**old_local, "result_sha256": "0" * 64},
+        {**old_placed, "placement": {"server": "host-peer"}},
+        {"status": "failed", "error": "provider exited unsuccessfully"},
+        {"status": "timeout"},
+    ):
+        assert task_record_causes.counts_as_lost_work(lost_record) is True, lost_record

@@ -49,6 +49,7 @@ from lu_machinery.common.task_scratch import TaskScratchError
 from lu_machinery.dispatcher import (
     admission,
     agy_sandbox,
+    brief_gate,
     change_audit,
     change_capture,
     change_report,
@@ -78,6 +79,7 @@ from lu_machinery.dispatcher.watchdog import (
     deadlines,
 )
 from lu_machinery.fleet import claude_account_lane
+from lu_machinery.orchestration import task_record_causes
 from lu_machinery.orchestration.fleet_repos import ascii_repo_slug, same_repository
 from lu_machinery.orchestration.task_record_store import iter_task_records, read_listed_task_record
 from lu_machinery.review.model_catalog import advisory_role_policy
@@ -1647,8 +1649,14 @@ def _enforce_delivery(record: dict) -> None:
             cause = f"commit_count_unknown: {detail}"
         elif dirty is not False:
             cause = "worktree_dirty_or_unknown"
-        elif not ahead:
-            cause = "no_commits_no_changes" if type(ahead) is int else "commit_count_unknown: count_missing"
+        elif type(ahead) is not int or ahead <= 0:
+            if (not provider_failed and type(ahead) is int and ahead == 0
+                    and detail is None and task_record_causes.is_delivered_report_record(record)):
+                cause = None
+            elif type(ahead) is int and ahead == 0:
+                cause = "no_commits_no_changes"
+            else:
+                cause = "commit_count_unknown: count_missing"
         elif record.get("push_state") != "pushed":
             cause = "work_not_pushed_or_unknown"
     # Merged work leaves nothing on the task branch to inspect (it may be reset or deleted), so the
@@ -4022,7 +4030,8 @@ def _tip_merged(record: dict, tree: Path, bundle: Path) -> tuple[bool, str | Non
     return False, None
 
 
-def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, record: dict) -> str | None:
+def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, record: dict, *,
+                         allow_push: bool = True) -> str | None:
     """Land a successful placed write run's commits on the task branch; a refusal code, or None.
 
     Main fetches the sealed bundle into the task's own worktree. It pushes the branch only when the worker did not
@@ -4056,7 +4065,7 @@ def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, re
         stream.flush()
         try:
             record["placement_landed_commit"] = git.land_placed_commits(record, spec.worktree, Path(stream.name),
-                                                                         outside)
+                                                                         outside, allow_push=allow_push)
             if record.get("placement_followup"):
                 # Recovery must be able to name the branch even if we die as the sidecar commits.
                 store.replace(record, require_existing=True)
@@ -4487,6 +4496,7 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
         return
     store.replace(record, store.record_path(spec.task_id), require_existing=True)
     if "orchestrator" not in record and spec.mode == "workspace-write":
+        report_only = brief_gate.is_report_delivery_file(spec.prompt_file, expected_sha256=record.get("prompt_sha256"))
         commits_blob = run.imported_output(n, placement.COMMITS_BLOB)
         if commits_blob is None or not git.bundle_has_head(spec.worktree, commits_blob):
             # Only a peer still at its start head has nothing unpublished: a bundle can also be missing by failure,
@@ -4497,15 +4507,15 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
                 if _merged_without_commits(record) or _open_scoped_without_commits(record):
                     run.commit(spec.final_file, response=text.encode())
                     return
-                if (commits_blob is None and peer.get("dirty") == [] and isinstance(peer.get("gaps"), list)
-                        and not _PEER_TREE_GAPS.intersection(peer["gaps"])):
-                    run.commit(spec.final_file, response=text.encode(), no_changes=True)
+                if commits_blob is None and task_record_causes.is_peer_tree_clean(peer):
+                    run.commit(spec.final_file, response=text.encode(), no_changes=not report_only)
                     return
             run.abandon("no_deliverable", "placement_commits_missing")
             return
         # The landing runs inside the run's durable commit claim: a cancel accepted before it settles the run with
         # nothing pushed, and one after it is too late, so no cancelled run publishes a branch.
-        run.commit(spec.final_file, response=text.encode(), land=lambda: _land_placed_commits(run, n, spec, record))
+        run.commit(spec.final_file, response=text.encode(),
+                   land=lambda: _land_placed_commits(run, n, spec, record, allow_push=not report_only))
         return
     run.commit(spec.final_file, response=text.encode())
 

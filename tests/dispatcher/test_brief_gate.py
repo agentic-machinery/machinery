@@ -837,3 +837,35 @@ def test_bounded_driver_write_admits_post_gate_rewritten_brief_for_sonnet_5_6(
         "--prompt-file", str(bad_file),
     ]) == 2
     assert "BOUNDED_DRIVER_BRIEF_REFUSED" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Card: #3494\nDelivery: report\n\nBody.", True),
+        ("Delivery: report-only\n", True),
+        ("Delivery: report only.\n", True),
+        ("- Delivery: REPORT-ONLY\n", True),
+        ("Delivery: full-send\n", False),
+        ("Delivery: full-stop\n", False),
+        ("Delivery: report\nDelivery: full-send\n", False),
+        ("Delivery: report\nFull-send\n", False),
+        ("```text\nDelivery: report\n```\n", False),
+        ("Delivery: report or PR\n", False),
+        ("No delivery header at all.\n", False),
+        ("> " * 30 + "Delivery: report\n", False),
+    ],
+)
+def test_report_delivery_reader_matches_only_unambiguous_report_headers(tmp_path, text, expected):
+    """Defect class (#3494 AC-01, AC-02): Delivery reader misclassifies change orders, fenced examples, or unreadable files."""
+    assert brief_gate.is_report_delivery(text) is expected
+    prompt = tmp_path / "order.prompt"
+    prompt.write_text(text, encoding="utf-8")
+    assert brief_gate.is_report_delivery_file(prompt) is expected
+    link = tmp_path / "symlink.prompt"
+    link.symlink_to(prompt)
+    assert brief_gate.is_report_delivery_file(link) is False
+    assert brief_gate.is_report_delivery_file(tmp_path / "missing.prompt") is False
+    bad_utf8 = tmp_path / "bad.prompt"
+    bad_utf8.write_bytes(b"Delivery: report\n\xff\xfe")
+    assert brief_gate.is_report_delivery_file(bad_utf8) is False

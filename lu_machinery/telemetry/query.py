@@ -37,6 +37,7 @@ from typing import Any
 
 from lu_machinery.common import json_depth, task_log_io
 from lu_machinery.common.safe_open import safe_open_below
+from lu_machinery.orchestration.task_record_causes import counts_as_lost_work
 from lu_machinery.telemetry import emit, reader
 
 QUERY_SCHEMA = "telemetry-query.v1"
@@ -351,6 +352,8 @@ def _outcome(event: Mapping[str, Any]) -> str:
             legacy_error = str(event.get("error") or "").partition(":")[0]
             if event.get("delegated_children") or "orchestrator_orphaned_children" in (cause, legacy_error):
                 return "delegated"
+            if not counts_as_lost_work(event):
+                return "ok"
             if not cause and not event.get("never_started_reason") and not event.get("timeout_code"):
                 return "unknown"
         if event.get("admission_class") == "deferred" and event.get("never_started_reason"):

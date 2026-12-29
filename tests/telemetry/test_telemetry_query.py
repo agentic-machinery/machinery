@@ -1383,3 +1383,41 @@ def test_deferred_admission_settlement_is_never_counted_as_failed_in_errors_trac
         read, deployed_at=(t0 - timedelta(minutes=5)).isoformat(), live_revision="a" * 40,
     )["result"]
     assert dc["after"]["judged"] == 1 and dc["after"]["failed"] == 1
+
+
+def test_orchestrator_handoff_is_not_counted_as_telemetry_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3494 AC-03): verified orchestrator_handoff turns count as failed work in telemetry errors and deploy_check."""
+    bs = tmp_path / "batch_state"
+    bs.mkdir()
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(query, "_now", lambda: NOW)
+    t0 = NOW - timedelta(hours=1)
+
+    handoff_ev = emit_mod.settlement_event({
+        "task_id": "turn-lead-1", "run_nonce": "h1" * 16, "repo": "pub",
+        "status": "no_deliverable",
+        "no_deliverable_reason": "orchestrator_handoff: turn handed off (handoff_ref=note-1)",
+        "finished_at": t0.isoformat(),
+    }, now=t0, repos=REPOS)
+    missing_ev = emit_mod.settlement_event({
+        "task_id": "turn-lead-bad", "run_nonce": "h2" * 16, "repo": "pub",
+        "status": "no_deliverable",
+        "no_deliverable_reason": "orchestrator_handoff_receipt_missing",
+        "finished_at": (t0 + timedelta(minutes=1)).isoformat(),
+    }, now=t0 + timedelta(minutes=1), repos=REPOS)
+    fixtures._append(bs, handoff_ev, t0)
+    fixtures._append(bs, missing_ev, t0 + timedelta(minutes=1))
+
+    read = query.open_read(bs, query.TRUSTED_CALLER, repos=REPOS)
+    err = query.errors(read, hours=24)["result"]
+    assert err["failures_by_code"] == {"run:orchestrator_handoff_receipt_missing": 1}
+    assert err["work_health"]["failed_work_total"] == 1
+    assert [f["task_id"] for f in err["failures"]] == ["turn-lead-bad"]
+
+    dc = query.deploy_check(
+        read, deployed_at=(t0 - timedelta(minutes=5)).isoformat(), live_revision="a" * 40,
+    )["result"]
+    assert dc["after"]["judged"] == 2 and dc["after"]["failed"] == 1
