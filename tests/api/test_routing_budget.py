@@ -1985,6 +1985,23 @@ def test_pool_burn_measures_both_windows_or_says_why_not(tmp_path, budget, sampl
     assert (row["burn"]["1h"]["pp_per_hour"], row["burn"]["1h"]["reason"]) == hour
 
 
+@pytest.mark.parametrize(("minutes", "quarter", "hour"), [
+    (3 * 24 * 60, "no_baseline", "no_baseline"),
+    (30, "no_baseline", "reset_in_window"),
+    (10, "reset_in_window", "reset_in_window"),
+])
+def test_missing_burn_baseline_only_reports_refills_inside_each_window(tmp_path, minutes, quarter, hour) -> None:
+    """A gap after a refill must not make an older refill look recent."""
+    reset = _BURN_NOW - timedelta(minutes=minutes)
+    next_reset = reset + timedelta(days=7)
+    samples = [
+        _meter(90, minutes=minutes + 5, reset=reset),
+        _meter(2, minutes=minutes - 5, reset=next_reset),
+    ]
+    burn = _collect_burn(tmp_path, _burn_budget(4, minutes=0, reset=next_reset), samples)["pools"]["codex:a"]["burn"]
+    assert (burn["15m"]["reason"], burn["1h"]["reason"]) == (quarter, hour)
+
+
 def test_stale_or_missing_readings_are_exported_as_unknown_never_zero(tmp_path) -> None:
     """Defect class: a stale meter, a pool without a reading, or a stored result served late still shows numbers."""
     def exported(result: dict) -> dict[tuple[str, ...], float]:

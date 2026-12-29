@@ -72,8 +72,8 @@ _LOG = logging.getLogger(__name__)
 _Point = tuple[datetime, float, datetime | None]
 
 
-def _points(samples: list[dict[str, Any]], slot: str, end: _Point) -> tuple[list[_Point], bool]:
-    """The slot's known readings up to ``end`` since its last reset, and whether a reset cut older ones off."""
+def _points(samples: list[dict[str, Any]], slot: str, end: _Point) -> tuple[list[_Point], datetime | None]:
+    """Readings since the last cut and the earliest time its refill could have occurred."""
     seen: dict[datetime, _Point] = {}
     for sample in samples:
         if sample["slot"] == slot and sample["window"] == "weekly" and sample["status"] == "known":
@@ -82,21 +82,27 @@ def _points(samples: list[dict[str, Any]], slot: str, end: _Point) -> tuple[list
                 seen[at] = (at, float(sample["used_percent"]), quota_history._moment(sample["resets_at"]))
     points = [*sorted(seen.values(), key=lambda point: point[0]), end]
     start = 0
+    refill_at = None
     for index in range(1, len(points)):
-        (_, before, old_reset), (_, used, reset) = points[index - 1], points[index]
+        (previous, before, old_reset), (at, used, reset) = points[index - 1], points[index]
         moved = old_reset and reset and abs((reset - old_reset).total_seconds()) > RESET_MATCH_TOLERANCE_S
         if used < before or moved:
             start = index
-    return points[start:], start > 0
+            # A drop between readings only proves a refill inside a window that covers the gap.
+            refill_at = previous if used < before else None
+            if old_reset is not None and previous <= old_reset <= at:
+                refill_at = old_reset
+    return points[start:], refill_at
 
 
-def _burn(points: list[_Point], reset_cut: bool, window_s: float) -> dict[str, Any]:
+def _burn(points: list[_Point], refill_at: datetime | None, window_s: float) -> dict[str, Any]:
     """The rise since the reading nearest to one window ago; samples ten minutes apart never land on it exactly."""
     end = points[-1]
     spans = [(point, (end[0] - point[0]).total_seconds()) for point in points[:-1]]
     usable = [(point, span) for point, span in spans if 0.5 * window_s <= span <= 1.5 * window_s]
     if not usable:
-        return {"pp_per_hour": None, "reason": "reset_in_window" if reset_cut else "no_baseline"}
+        in_window = refill_at is not None and (end[0] - refill_at).total_seconds() <= window_s
+        return {"pp_per_hour": None, "reason": "reset_in_window" if in_window else "no_baseline"}
     base, span = min(usable, key=lambda item: abs(item[1] - window_s))
     return {
         "pp_per_hour": round((end[1] - base[1]) * 3600.0 / span, 3),
@@ -122,9 +128,9 @@ def pool_readings(
             "reading_age_s": None if at is None else round((now - at).total_seconds(), 1), "remaining_pct": None,
         }
         if state == "known" and at is not None and used is not None:
-            points, reset_cut = _points(samples, slot, (at, float(used), quota_history._moment(live["resets_at"])))
+            points, refill_at = _points(samples, slot, (at, float(used), quota_history._moment(live["resets_at"])))
             row["remaining_pct"] = round(100.0 - used, 3)
-            row["burn"] = {name: _burn(points, reset_cut, seconds) for name, seconds in WINDOWS.items()}
+            row["burn"] = {name: _burn(points, refill_at, seconds) for name, seconds in WINDOWS.items()}
         else:
             row["burn"] = _no_burn(f"reading_{state}")
         out[pool] = row

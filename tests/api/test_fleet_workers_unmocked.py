@@ -62,7 +62,7 @@ def _host_by_id(payload: dict, host_id: str) -> dict:
 
 
 def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch) -> None:
-    """Exercise real adapters on fixture stores without monkeypatching the collector."""
+    """A stale project report must not hide a fresh dispatch and marker or double-count their driver."""
     ctx = fixture_context(tmp_path)
     tasks = ctx.roots.batch_state_dir / "tasks"
     tasks.mkdir(parents=True)
@@ -88,6 +88,10 @@ def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch)
     monkeypatch.setenv("MONITOR_OCCUPANCY_HOST_IDS", "fixture-a=host-teacher,fixture-b=host-worker")
     monkeypatch.setenv("LU_MONITOR_HOST_ID", "host-worker")
     monkeypatch.setenv("MONITOR_OCCUPANCY_MARKERS", str(markers))
+    monkeypatch.setattr(
+        fleet_workers_router, "get_cached_local_document",
+        lambda host_id: SimpleNamespace(freshness="stale", age_s=600.0),
+    )
     upsert_report({
         "host_id": "host-teacher", "collected_at": started.replace("+00:00", "Z"),
         "workers": [{"kind": "job", "agent": "codex", "id": "remote-job", "state": "live", "age_s": 2}],
@@ -113,7 +117,10 @@ def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch)
     assert isinstance(payload["hosts"], list)
     host = _host_by_id(payload, "host-worker")
     assert host["workers_status"] == "reported"
+    assert (host["freshness"], host["age_s"]) == ("stale", 600.0)
     assert host["worker_freshness"] == "fresh"
+    assert payload["counts"]["live"] == 2
+    assert payload["counts"]["hosts_unknown"] == 0
     kinds = {row["kind"] for row in host["workers"]}
     assert "delegate" in kinds
     delegate = next(row for row in host["workers"] if row["kind"] == "delegate")
@@ -130,6 +137,7 @@ def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch)
     assert local["counts"]["live"] == 2  # One dispatch and one marker.
 
     combined = _workers_get("/api/fleet/workers/v1", ctx).json()
+    assert combined["counts"]["live"] == 3
     assert UNATTRIBUTED_HOST_ID not in {host["host_id"] for host in combined["hosts"]}
     assert [row["task_id"] for row in combined["unmapped_workers"]] == ["task-other"]
     assert "unmapped-fixture" not in json.dumps(combined)
@@ -141,6 +149,17 @@ def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch)
         "UNMOCKED_WORKERS_PROBE_OK",
         json.dumps({"delegate_kinds": sorted(kinds)}),
     )
+
+
+def test_stale_worker_scan_is_unknown_even_with_fresh_projects() -> None:
+    """A fresh project report cannot certify a retained live row from a stale worker scan."""
+    payload = {"counts": {}, "hosts": [{
+        "host_id": "host-worker", "freshness": "fresh", "worker_freshness": "stale",
+        "workers_status": "reported", "workers": [{"state": "live"}],
+    }]}
+    workers_collect.reconcile_worker_counts(payload)
+    assert payload["counts"]["live"] == 0
+    assert payload["counts"]["hosts_unknown"] == 1
 
 
 def _placement_settings(path: Path, servers: tuple[str, ...]) -> None:
