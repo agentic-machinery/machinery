@@ -782,7 +782,17 @@ def measure_running_tasks(*, tasks_root: Path | None = None, hands_root: Path | 
             "tasks": rows, "overruns": [r for r in rows if r["over_limit"]], "incomplete_tasks": [r for r in rows if not r["complete"]]}
 
 
-def artifact_reference(fd: int, name: str, *, digest: str | None = None, limit: int = 32 * 1024 * 1024) -> str:
+REFERENCE_BYTES = 32 * 1024 * 1024  # not-a-parameter: retention's memory guard for a single record or sidecar
+MAX_ARTIFACT_COUNT = 2**63 - 1  # not-a-parameter: largest signed 64-bit count accepted on the wire
+
+
+def check_receipt_space(record: dict) -> None:
+    """Reserve room for both counts before any removal, even when the record is nearly full."""
+    counts = {"folders": MAX_ARTIFACT_COUNT, "bytes": MAX_ARTIFACT_COUNT}
+    store.bounded_record_json(dict(record, test_artifacts=counts), trailing_newline=True)
+
+
+def artifact_reference(fd: int, name: str, *, digest: str | None = None, limit: int = REFERENCE_BYTES) -> str:
     """Read a sibling answer or handoff without following a link, blocking on a FIFO or trusting stale bytes."""
     try:
         source = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)

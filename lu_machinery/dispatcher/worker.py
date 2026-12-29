@@ -2601,6 +2601,7 @@ def _settle_test_artifacts(record: dict) -> None:
                 if f"{task_id}.artifacts/" in text:
                     refs += "\n" + text
             tests = scratch.TestArtifacts(refs)
+            scratch.check_receipt_space(record)
             tests.prune(root, f"{task_id}.artifacts", apply=True)
             record["test_artifacts"] = tests.summary()
         finally:

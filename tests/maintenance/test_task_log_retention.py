@@ -2555,3 +2555,16 @@ def test_stale_settlement_cannot_clean_a_reused_artifact_root(tmp_path, monkeypa
     _write_record(tasks, "owner", old=now, status="running", run_nonce="c" * 32)
     worker._settle_test_artifacts(record)
     assert proof.read_bytes() == b"old"
+
+
+def test_settlement_defers_if_receipt_would_exceed_record_budget(tmp_path, monkeypatch):
+    tasks, _, _, _, now, _ = _setup_store(tmp_path, monkeypatch)
+    _write_record(tasks, "owner", old=now, launch_mode="scope", worktree_disposition="absent")
+    record = json.loads((tasks / "owner.json").read_bytes())
+    proof = tasks / "owner.artifacts/node_modules/proof"
+    proof.parent.mkdir(parents=True)
+    proof.write_bytes(b"keep")
+    limit = len(worker.store.bounded_record_json(record, trailing_newline=True).encode())
+    monkeypatch.setenv("LU_TASK_RECORD_MAX_BYTES", str(limit))
+    worker._settle_test_artifacts(record)
+    assert proof.is_file() and "test_artifacts" not in record

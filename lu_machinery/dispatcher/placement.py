@@ -912,7 +912,7 @@ def _validate_artifact_rows(files: Mapping[str, Any], manifest: list[Any]) -> li
 
 def _test_counts(doc: object) -> dict[str, int]:
     if (not isinstance(doc, dict) or set(doc) != {"folders", "bytes"}
-            or any(type(n) is not int or not 0 <= n < 2**63 for n in doc.values()) or not doc["folders"]):
+            or any(type(n) is not int or not 0 <= n <= scratch.MAX_ARTIFACT_COUNT for n in doc.values()) or not doc["folders"]):
         raise PlacementImportRefused("artifacts_invalid")
     return doc
 

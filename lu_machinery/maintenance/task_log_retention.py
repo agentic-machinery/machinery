@@ -90,7 +90,7 @@ _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 # Bound descriptors and time spent holding the archive lock during large sweeps.
 _LOCK_BATCH_SIZE = 64
-_MAX_RECORD_BYTES = 32 * 1024 * 1024
+_MAX_RECORD_BYTES = scratch.REFERENCE_BYTES
 
 
 def compression_settings(settings: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
@@ -1021,8 +1021,7 @@ def _backfill_tests(
             tests.references += "\n" + scratch.artifact_reference(
                 fds[parent], name.removesuffix(".json") + ".result", digest=run.get("result_sha256"),
             )
-        # Do not begin deletion if even a bounded receipt cannot fit the record.
-        store.bounded_record_json(dict(record, test_artifacts={"folders": 2**63, "bytes": 2**63}), trailing_newline=True)
+        scratch.check_receipt_space(record)
         if not _unchanged(fds, records):
             raise ValueError("artifact owner changed")
         for entry in family:
