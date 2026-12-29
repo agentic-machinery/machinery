@@ -405,26 +405,28 @@ An interactive session has no lease; its exit status is the provider's.
 
 ### Per-worker cgroup memory caps (#2960)
 
-Every dispatched worker unit (main transient scopes in `lu-dispatch.slice` and
-peer transient services launched by `hands_serve.py`) carries its own kernel
-cgroup v2 memory cap configured in `lu_machinery/config/admission_limits.json`
-under `admission.worker_mem_cap_gib` (exposed as `DISPATCH_WORKER_MEM_CAP_GIB`
-in `lu_machinery/config.py` and resolved in `lu_machinery/dispatcher/admission.py`):
+For new workers on either server, the effective limit is the smaller of the
+mode limit below and the server's configured ceiling. Main launches a scope in
+`lu-dispatch.slice` and the peer launches a service. Both use
+`dispatcher.admission.worker_scope_memory_limits`. A peer that cannot read
+the mode applies the reader limit. Running workers, the shared pool and
+admission reserves stay unchanged. Coordinator turns keep their configured
+limit (8 GiB by default).
 
 | Dispatch mode | Default `MemoryHigh` / `MemoryMax` | `MemorySwapMax` | `OOMPolicy` |
 | --- | --- | --- | --- |
-| `read-only` | 8 GiB / 8 GiB | 0 | `continue` |
-| `workspace-write`, `danger` | 8 GiB / 8 GiB | 0 | `continue` |
+| `read-only` | 4 GiB / 4 GiB | 0 | `continue` |
+| `workspace-write`, `danger` | 6 GiB / 6 GiB | 0 | `continue` |
 | `orchestrator` | 8 GiB / 8 GiB | 0 | `continue` |
 
-- `MemoryHigh` is set equal to `MemoryMax` on purpose so a runaway worker or
-  test is cleanly OOM-killed inside its own cgroup rather than silently
-  throttled into system-wide PSI stalls.
-- Overrides are read from runtime `admission_limits.json`, the deployment env
-  file, or `DISPATCH_WORKER_MEM_CAP_GIB` (JSON mapping mode to GiB) and
-  per-mode `DISPATCH_WORKER_MEM_CAP_<MODE>_GIB` variables. Schema and env
-  validation refuse zero, negative, non-finite, or disabled caps; byte limits
-  are aligned to the host memory page size.
+- There is no separate soft limit. With swap disabled, a lower `MemoryHigh`
+  stalled a worker reclaiming anonymous memory for over a minute in the trial below.
+- The deployment ceiling comes from `admission.worker_mem_cap_gib` in
+  `admission_limits.json`, with overrides from the deployment env file and
+  process environment (`DISPATCH_WORKER_MEM_CAP_GIB` and per-mode
+  `DISPATCH_WORKER_MEM_CAP_<MODE>_GIB`). A malformed limits file keeps the
+  last good settings or blocks launch if none exist. An invalid env cap
+  blocks launch. Limits are aligned to the host page size.
 - On managed hosts (where the host binding exists), uncapped plain `Popen`
   fallback is refused for every dispatch mode with `worker_memory_cap_unverified`
   (standalone checkouts and CI retain plain fallback when no user manager is
@@ -451,6 +453,65 @@ in `lu_machinery/config.py` and resolved in `lu_machinery/dispatcher/admission.p
     "memory_max_bytes"}`; older peer seals without `"memory"` remain backward
     compatible and import with `"unknown"` memory evidence.
 
+### Worker memory trial on 29 December 2026 (#3993)
+
+In three consecutive temporary scopes on the second server, one process tried to fill
+6,000,000,000 bytes of anonymous memory in 32 MiB blocks. Each run checked the two
+kernel limits and zero swap before allocating. On success it kept touching every
+page until 65 seconds from start. The observer sampled the host and scope memory
+PSI about four times a second and stopped an unfinished run at 100 seconds.
+
+| High / max (GiB) | Time to fill 6 GB | Host `some avg60` before / peak / after | Scope peak `some avg60` |
+| --- | --- | --- | --- |
+| 8 / 8 | 2.57 s | 0.12% / 1.38% / 1.37% | 0% |
+| 4 / 8 | Unfinished at 100 s | 1.28% / 5.96% / 5.96% | 53.32% |
+| 6 / 6 | 2.60 s | 5.58% / 5.58% / 1.95% | 0% |
+
+With the throttle set at 4 GiB, the process filled 4 GiB in 1.81 s. By the cutoff the
+scope held only 4.43 GB of anonymous memory and had reported 34,555 high
+events and no OOM kills. A long stall gives a worker little chance to recover.
+A surviving worker can retry a smaller command after a hard limit. The 6 GiB limit fits this trial,
+but the 7.34 GiB site build below needs more.
+
+The host stayed under 20% in all three trials. The 60-second average carries
+over between trials and includes unrelated work. These measurements cannot
+guarantee the same result under concurrent load. In particular, 6 GiB is
+6.44 decimal GB, so a 6.2 GB job can still fit under it.
+
+Across the preceding seven days, 227 of 2,047 writers (11.09%) exceeded 4 GiB
+and 72 (3.52%) exceeded 6 GiB. The latter counts were 35 of 1,225 on the main
+server and 37 of 822 on the second. Of 6,857 readers, 30 (0.44%) exceeded
+4 GiB, split 9 of 2,992 and 21 of 3,865. These are upper bounds on affected
+runs. Peaks include reclaimable file cache and a killed command can leave its
+worker running.
+
+### Count workers stopped by the cap
+
+Seven days after release, run this once on main with the installed interpreter.
+Main stores settlements for both servers. Count each failed worker once by
+finish time, including archived runs. A recovered command, a high peak or a
+warning alone does not count. Coordinator turns have a separate limit.
+
+```bash
+"$LU_PYTHON" -I - <<'PYTHON'
+from datetime import UTC, datetime, timedelta
+from lu_machinery.dispatcher import store
+
+end = datetime.now(UTC)
+start = end - timedelta(days=7)
+if not store.tasks_dir().is_dir():
+    raise SystemExit("Task store unavailable")
+runs = store.iter_tasks(status="failed", include_archive=True, strict=True)
+print(sum(1 for run in runs
+          if run.get("kill_reason") == "worker_memory_cap_oom"
+          and run.get("orchestrator") is None
+          and start <= datetime.fromisoformat(run["finished_at"]) <= end))
+PYTHON
+```
+
+If the count exceeds three, request the larger plan for explicit memory
+requests backed by admission reservations. A failed scan leaves the count unknown.
+
 ### One growing process of a write worker (#3162)
 
 On 2026-12-24 one pytest process of one worker held 5.5 GB and a later one 8.1 GB. Both fitted under the
@@ -459,8 +520,8 @@ part of the release:
 
 | What grows | Limit | What the worker sees |
 | --- | --- | --- |
-| A pytest process, or a process it starts | half of the worker's cap each, 4 GiB of its own memory (`RLIMIT_DATA`, set by `dispatcher/worker_site`). A run has at most two such processes | That test or fixture fails with `MemoryError` and a `memory limit` section. What it held is freed and the other tests go on. |
-| Anything else: a script, a build, many processes together | the worker's cap of 8 GiB | The kernel stops the largest command. Every later command of that worker starts with `MEMORY LIMIT: ...`. |
+| A pytest process, or a process it starts | half of the worker's cap each, normally 3 GiB of its own memory (`RLIMIT_DATA`, set by `dispatcher/worker_site`). A run has at most two such processes | That test or fixture fails with `MemoryError` and a `memory limit` section. What it held is freed and the other tests go on. |
+| Anything else: a script, a build, many processes together | the worker's cap, normally 6 GiB | If the kernel stops a command, every later Bash command of that worker starts with `MEMORY LIMIT: ...`. |
 
 Both messages name the limit and say to run one test process at a time, by name.
 
@@ -469,7 +530,7 @@ Both messages name the limit and say to run one test process at a time, by name.
   Python one with its own `MemoryError`; the report of that test has no section.
 - `dispatcher/worker_shell.bash` prints the second message. Bash reads it before each command of a write
   worker (`BASH_ENV`). It also sets the command's `oom_score_adj` to 1000, 500 above the provider's, so the
-  kernel takes a command first unless the provider is 4 GiB larger than every process of a command. The largest
+  kernel favors stopping a command. The score difference corresponds to half the worker's limit. The largest
   provider seen on 2026-12-24 had 0.24 GiB. The message comes with the next
   command, not with the stopped one: a trap or a waiting shell around a command changed how it started, ended or
   was cancelled. Shells below the outermost one are unchanged. A command under `sh`, or a script file started
@@ -478,13 +539,13 @@ Both messages name the limit and say to run one test process at a time, by name.
 - The worker's environment sets `SHLVL=1`. Without it bash takes a command whose input is a socket, as Claude Code's
   is, for a remote login and reads `.bashrc` instead of `BASH_ENV`. `worker_shell.bash` reads `.bashrc` for such a
   command itself, because a host can set variables there before the line that returns for a command.
-- Coordinator turns run in write mode and get the same limits and messages. Read-only workers have the 8 GiB
-  cap alone; their task record names it at settlement.
+- Coordinator turns get the same messages under their own limit. Read-only workers have only the
+  4 GiB worker cap.
 - A pytest started with `-I` or its own `PYTHONPATH` has only the worker's cap.
 
-The numbers come from measurements, without file cache:
+These historical measurements used the previous limits. They exclude file cache unless noted.
 
-| Measured | Largest | Hit by the new limit |
+| Measured | Largest | Hit by the previous limit |
 | --- | --- | --- |
 | Test slots, main server, 7 days, 73 runs | 3.28 GiB | none at 4 GiB |
 | Write workers, main server, 7 days, 718 runs | 9.60 GiB, then 8.88 and 7.17 | 2 at 8 GiB; whether they were honest is not recorded |
@@ -492,11 +553,11 @@ The numbers come from measurements, without file cache:
 | Learner site unit tests with Chrome, second server, stopped after 100 s | 1.35 GiB with file cache | none |
 | Sources server | 0.12 GiB | none |
 
-Two tighter choices failed. In 6 GiB the kernel stopped the honest kube-dojo build. A limit of 5 GiB per process
+Two tighter choices failed in that trial. In 6 GiB the kernel stopped the honest kube-dojo build. A limit of 5 GiB per process
 on every command stopped the same build while it used 2.5 GiB, because `RLIMIT_DATA` counts reserved memory and
 Node reserves far more than it uses. Python does not, so only pytest has it.
 
-A script can therefore still take 8 GiB, more than the 6 GiB that admission keeps free. Repeat the
+The site build above can now hit the writer limit. Repeat the
 kernel proof with `LU_RUN_WORKER_MEMORY_PROOF=1 .venv/bin/python -m pytest -q tests/dispatcher/test_worker_site.py`;
 it needs a systemd user manager and uses scopes of 320 MiB.
 

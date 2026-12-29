@@ -403,3 +403,22 @@ def test_the_kernel_stops_the_command_and_the_provider_goes_on(command) -> None:
     assert result.returncode == 0, result.stderr
     assert "provider alive 150 next command" in result.stdout
     assert "MEMORY LIMIT" in result.stdout and "320 MiB" in result.stdout
+
+
+@pytest.mark.parametrize(("mode", "ceiling", "gib"), [
+    ("read-only", None, 4),
+    ("workspace-write", None, 6),
+    ("danger", None, 6),
+    ("workspace-write", "2.5", 2.5),
+])
+def test_worker_scope_takes_the_lower_limit_without_a_throttle_band(mode, ceiling, gib):
+    """Defect class: the scope can fill 8 GiB, raise a lower host cap or stall reclaiming anonymous memory."""
+    from lu_machinery.dispatcher import admission
+
+    env = {} if ceiling is None else {admission.ENV_WORKER_MEM_CAP_BY_MODE[mode]: ceiling}
+    limits = admission.worker_scope_memory_limits(mode, env)
+    argv = dispatch_isolation.build_scope_argv(["true"], unit="lu-memory-proof", memory_limits=limits)
+    expected_bytes = int(gib * 1024**3)
+    assert f"--property=MemoryMax={expected_bytes}" in argv
+    assert f"--property=MemoryHigh={expected_bytes}" in argv
+    assert "--property=MemorySwapMax=0" in argv
