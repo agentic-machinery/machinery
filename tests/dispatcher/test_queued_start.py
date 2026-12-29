@@ -1927,7 +1927,7 @@ def create_worktree(*args, **kwargs):
         wait_until(ready.exists, timeout=30)
         assert json.loads((host.tasks / "during.json").read_text())["status"] == "spawning"
         # A second slot can be taken while the first is still preparing its tree.
-        wait_until(lambda: (host.tasks / "next.json").exists(), timeout=20)
+        wait_until((host.tasks / "next.json").exists, timeout=20)
         assert not (host.tasks / "last.json").exists()
         os.kill(pid, signal.SIGKILL)
         wait_until(lambda: bool(line()) and all(t["pid"] != pid for t in line()), timeout=20)

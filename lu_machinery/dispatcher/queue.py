@@ -1173,8 +1173,18 @@ class Submission:
         return ticket
 
 
-def _watch_command(group: str) -> list[str]:
-    return [sys.executable, "-I", "-m", "lu_machinery.dispatcher.queue", "watch", group]
+def _detach(args: list[str], stream: IO[bytes], env: Mapping[str, str]) -> subprocess.Popen[bytes]:
+    """Keep the watcher, its spare and each try in independent dispatcher scopes."""
+    from lu_machinery.dispatcher import admission
+    from lu_machinery.orchestration import dispatch_isolation
+
+    process, _ = dispatch_isolation.spawn_detached_worker(
+        [sys.executable, "-I", "-m", "lu_machinery.dispatcher.queue", *args],
+        task_id=f"queue-{args[0]}", run_nonce=uuid.uuid4().hex,
+        popen=functools.partial(subprocess.Popen, cwd=tasks_dir()), env=dict(env),
+        stdin=stream, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, allow_fallback=not admission.is_managed_host(),
+    )
+    return process
 
 
 def _member(pid: int) -> Ticket:
@@ -1214,9 +1224,6 @@ def _page_end(size: int) -> int:
 
 def _watchers(ticket: Ticket, env: Mapping[str, str]) -> _Inbox | subprocess.Popen[bytes]:
     """Join only this release's watcher. A new release drains beside the old, in the same order."""
-    from lu_machinery.dispatcher import admission
-    from lu_machinery.orchestration import dispatch_isolation
-
     # Do not let a different placement or admission setup postpone this caller's full checks.
     settings = {k: v for k, v in env.items() if k.startswith("DISPATCH_") or k in
                 ("LU_CONFIG_DIR", "LU_PLACEMENT_SETTINGS", "LU_DISPATCH_CLOSED_SERVER_FILE", "LU_STATE_ROOT")}
@@ -1241,19 +1248,11 @@ def _watchers(ticket: Ticket, env: Mapping[str, str]) -> _Inbox | subprocess.Pop
         info = os.fstat(box.fileno())
         fcntl.flock(box, fcntl.LOCK_EX)
 
-        def launch(stream: IO[bytes]) -> subprocess.Popen[bytes]:
-            process, _ = dispatch_isolation.spawn_detached_worker(
-                _watch_command(group), task_id="queue-watch", run_nonce=group,
-                popen=functools.partial(subprocess.Popen, cwd=tasks_dir()), env=dict(env),
-                stdin=stream, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, allow_fallback=not admission.is_managed_host(),
-            )
-            return process
-
-        leader = launch(box)
+        leader = _detach(["watch", group], box, env)
         if leader.stdin is not None:  # an isolation backend supplying its own input pipe
             return leader
         with open(f"/proc/self/fd/{box.fileno()}", "r+b") as independent:
-            spare = launch(independent)
+            spare = _detach(["watch", group], independent, env)
         ticket.update(**_member(leader.pid), spare=_member(spare.pid), group=group, release=release,
                       inbox=[info.st_dev, info.st_ino])
         return _Inbox(os.dup(box.fileno()), ticket, env)
@@ -1625,9 +1624,7 @@ def _launch_try(ticket: Ticket) -> subprocess.Popen[bytes]:
     with os.fdopen(os.memfd_create("queue-try"), "w+b") as pipe:
         pipe.write(payload)
         pipe.seek(0)
-        command = [sys.executable, "-I", "-m", "lu_machinery.dispatcher.queue", "once",
-                   ticket["file"], nonce, str(ticket["tries"])]
-        return subprocess.Popen(command, stdin=pipe, env=env)
+        return _detach(["once", ticket["file"], nonce, str(ticket["tries"])], pipe, env)
 
 
 def _refresh(group: str, leader: Ticket) -> tuple[list[Ticket], list[Ticket]]:
@@ -1639,7 +1636,7 @@ def _refresh(group: str, leader: Ticket) -> tuple[list[Ticket], list[Ticket]]:
         spare = next((t["spare"] for t in line if t["spare"] != leader and _alive_member(t["spare"])), None)
         if spare is None:
             with open("/proc/self/fd/0", "r+b") as independent:
-                spare = _member(subprocess.Popen(_watch_command(group), stdin=independent).pid)
+                spare = _member(_detach(["watch", group], independent, os.environ).pid)
         for t in line:
             if t["pid"] != leader["pid"] or t["spare"] != spare:
                 t.update(**leader, spare=spare)
@@ -1707,13 +1704,13 @@ def _watch(group: str) -> int:
                             ready = _ready(ticket, ordered, queues, closed)
                         if ready:
                             running[key] = _launch_try(ticket)
-                    except (OSError, ValueError, KeyError, TypeError) as exc:
+                    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
                         logging.getLogger(__name__).warning("queue tick for %s failed: %s", key, type(exc).__name__)
                 # Reap tries and notice new prepared starts between samples. Never spin on an in-flight try.
                 wake = min((when for when in due.values() if when > now), default=now + 1)
                 sampled.wait(max(0, min(1.0, wake - time.monotonic())))
                 sampled.clear()
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 _pause()  # a temporarily unreadable task store must not cost the line its only copy
 
 
