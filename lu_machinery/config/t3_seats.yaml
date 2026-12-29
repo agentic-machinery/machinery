@@ -1,0 +1,7 @@
+lease_seconds: 900
+renew_seconds: 60
+proof_seconds: 10
+read_seconds: 4
+hook_seconds: 3
+command_seconds: 10
+json_depth: 64

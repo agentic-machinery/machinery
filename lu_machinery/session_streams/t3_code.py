@@ -18,6 +18,8 @@ from threading import Event
 from uuid import UUID, uuid4
 
 from lu_machinery.common import json_depth
+from lu_machinery.config_layer import load_config_data
+from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT
 
 from .app_lifecycle import VerifiedAppLifecycleProof, make_receipt
 from .db import SessionStreamDatabase
@@ -41,8 +43,10 @@ class T3ReadError(ValueError):
 
 HARNESS = T3_HOLDER_HARNESS
 _FAILURES = (RuntimeError, ValueError, LookupError, TypeError, OSError, sqlite3.Error, subprocess.SubprocessError)
-TTL = 900
-WINDOW = timedelta(seconds=10)
+
+
+def timing() -> dict[str, int]:
+    return dict(load_config_data("t3_seats.yaml"))
 
 
 def _uuid(value: str) -> str:
@@ -79,6 +83,7 @@ class Snapshot:
     ordinal: int
     updated: datetime
     observed: datetime
+    window: timedelta
     digest: str
     terminal: bool
     running: bool
@@ -97,7 +102,7 @@ class Snapshot:
             holder=lease.holder,
             state="terminal" if self.terminal or replaced else "active",
             observed_at=isoformat_z(self.observed),
-            valid_until=isoformat_z(self.observed + WINDOW),
+            valid_until=isoformat_z(self.observed + self.window),
             source_schema_digest=sha256_text("t3-code/0.1.18/thread-show+list"),
             source_authority="t3 thread show/list",
             readback_digest=self.digest,
@@ -118,6 +123,7 @@ class T3Code:
 
     def observe(self, thread: str) -> Snapshot:
         """Read both views. updatedAt is last activity, even for an idle but live thread."""
+        window = timedelta(seconds=timing()["proof_seconds"])
         observed = self.now()
         detail = self.read("show", thread, "--messages", "0")
         rows = self.read("list")
@@ -125,10 +131,17 @@ class T3Code:
             raise T3ReadError("incomplete T3 answer")
         row = detail.get("thread")
         matches = [item for item in rows if isinstance(item, dict) and item.get("threadId") == thread]
-        if not isinstance(row, dict) or row.get("threadId") != thread or len(matches) != 1:
+        # T3 v0.1.18 omits archived conversations from list. Only show can
+        # establish that terminal state, and only when list confirms removal.
+        if not isinstance(row, dict) or row.get("threadId") != thread:
+            raise T3ReadError("T3 thread missing or ambiguous")
+        archived = row.get("archived") is True
+        if len(matches) != (0 if archived else 1):
             raise T3ReadError("T3 thread missing or ambiguous")
         fields = ("threadId", "projectId", "providerInstanceId", "latestRunId", "status", "settled", "updatedAt")
-        if any(key not in row or key not in matches[0] or row[key] != matches[0][key] for key in fields):
+        if any(key not in row for key in fields) or (
+            matches and any(row[key] != matches[0].get(key) for key in fields)
+        ):
             raise T3ReadError("T3 views disagree")
         run = row["latestRunId"]
         prefix = f"run:thread:{thread.replace(':', '%3A')}:ordinal:"
@@ -141,24 +154,27 @@ class T3Code:
             or not isinstance(run, str)
             or not run.startswith(prefix)
             or not run[len(prefix) :].isdigit()
-            or row["status"] not in ("running", "completed")
+            or row["status"] not in ("running", "completed", "interrupted", "cancelled")
             or "activeRunId" not in row
-            or detail.get("error") is not None
+            or "error" not in detail
+            or (row["status"] in ("running", "completed") and detail["error"] is not None)
         ):
             raise T3ReadError("unsupported T3 thread")
         running = row["status"] == "running"
-        terminal = row["archived"] or row["settled"]
-        if row["activeRunId"] != (run if running else None) or (running and terminal):
+        terminal = archived
+        if row["activeRunId"] != (run if running else None) or (running and (archived or row["settled"])):
             raise T3ReadError("contradictory T3 run")
         updated = parse_timestamp(row["updatedAt"])
         finished = self.now()
-        if not observed <= finished < observed + WINDOW or updated > finished:
+        if not observed <= finished < observed + window or updated > finished:
             raise T3ReadError("stale or future T3 answer")
         evidence = {key: row[key] for key in (*fields, "archived", "activeRunId")}
         ordinal = int(run[len(prefix) :])
         if ordinal < 1:
             raise T3ReadError("invalid run ordinal")
-        return Snapshot(thread, ordinal, updated, observed, sha256_text(canonical_json(evidence)), terminal, running)
+        return Snapshot(
+            thread, ordinal, updated, observed, window, sha256_text(canonical_json(evidence)), terminal, running
+        )
 
 
 def _first_run(lease: Lease) -> int:
@@ -176,7 +192,7 @@ class Seat:
     def start(self, thread: str, native: str, *, resume: bool = False) -> Lease:
         candidate = holder(thread, native)
         snapshot = self.adapter.observe(thread)
-        if not snapshot.running or self.adapter.now() - snapshot.updated >= WINDOW:
+        if not snapshot.running or self.adapter.now() - snapshot.updated >= snapshot.window:
             raise T3ReadError("no fresh Claude turn")
         projection = self.store.lease_projection(self.stream)
         prior = projection[0] if projection else None
@@ -194,6 +210,7 @@ class Seat:
                 now=self.adapter.now(),
             )
             return active
+        ttl = timing()["lease_seconds"]
         lease = Lease(
             self.stream,
             f"t3-{native}",
@@ -203,7 +220,7 @@ class Seat:
             candidate,
             "",
             "",
-            TTL,
+            ttl,
             0,
         )
         lineage = f"t3-{candidate.task_id}"
@@ -214,7 +231,7 @@ class Seat:
                 app_proof=snapshot.prove(lease, "acquire"),
                 now=self.adapter.now(),
                 lineage_id=lineage,
-                ttl_seconds=TTL,
+                ttl_seconds=ttl,
                 session_id=lease.session_id,
                 lease_id=lease.lease_id,
             )
@@ -244,7 +261,7 @@ class Seat:
                 successor_proof=snapshot.prove(lease, "recover", rollover=rollover),
                 now=self.adapter.now(),
                 lineage_id=lineage,
-                ttl_seconds=TTL,
+                ttl_seconds=ttl,
                 session_id=lease.session_id,
                 lease_id=lease.lease_id,
             )
@@ -263,7 +280,7 @@ class Seat:
             holder=lease.holder,
             state="terminal",
             observed_at=isoformat_z(now),
-            valid_until=isoformat_z(now + WINDOW),
+            valid_until=isoformat_z(now + timedelta(seconds=timing()["proof_seconds"])),
             source_schema_digest=sha256_text("linux/subreaper/waitpid"),
             source_authority="linux waitpid",
             readback_digest=sha256_text(f"{lease.lease_id}:ECHILD"),
@@ -313,11 +330,12 @@ def claude_args(args: list[str], database: Path, stream: str) -> list[str]:
     if "--settings" not in args:
         args.extend(["--settings", "{}"])
     index = args.index("--settings") + 1
-    settings = json_depth.loads(args[index], max_depth=64)
+    policy = timing()
+    settings = json_depth.loads(args[index], max_depth=policy["json_depth"])
     if not isinstance(settings, dict) or settings.get("disableAllHooks", False) is not False:
         raise T3ReadError("Claude hooks disabled")
     command = shlex.join([sys.executable, "-I", "-m", "lu_machinery.hooks.t3_seat_gate", str(database), stream])
-    gate = {"type": "command", "command": command, "timeout": 3, "onFailure": "block"}
+    gate = {"type": "command", "command": command, "timeout": policy["hook_seconds"], "onFailure": "block"}
     hooks = settings.setdefault("hooks", {})
     for event in ("UserPromptSubmit", "PreToolUse"):
         hooks.setdefault(event, []).append({"hooks": [gate]})
@@ -356,7 +374,7 @@ def _alert(stream: str) -> None:
             "--source",
             "cto",
             "--recipient",
-            "claude-cto",
+            DURABLE_CTO_RECIPIENT,
             "--kind",
             "message",
             "--idempotency-key",
@@ -366,17 +384,20 @@ def _alert(stream: str) -> None:
         input=f"The T3 Code seat for {stream} needs a check before hand-over. The previous turn or its commands may still be running.",
         text=True,
         capture_output=True,
-        timeout=10,
+        timeout=timing()["command_seconds"],
         check=True,
     )
 
 
 def _read_cli(executable: Path, project: Path, *args: str) -> object:
+    policy = timing()
     command = ["thread", *args, "--json"]
     if args[0] == "list":
         command.extend(["--project", str(project)])
-    result = subprocess.run(["t3", *command], executable=executable, capture_output=True, timeout=4, check=True)
-    return json_depth.loads(result.stdout, max_depth=64)
+    result = subprocess.run(
+        ["t3", *command], executable=executable, capture_output=True, timeout=policy["read_seconds"], check=True
+    )
+    return json_depth.loads(result.stdout, max_depth=policy["json_depth"])
 
 
 def _keep(seat: Seat, thread: str, stop: Event) -> None:
@@ -395,7 +416,7 @@ def _keep(seat: Seat, thread: str, stop: Event) -> None:
             # A turn can change between show and list. Retry with a fresh pair only.
             if seat.adapter.now() >= parse_timestamp(lease.expires_at):
                 return
-        if stop.wait(60):
+        if stop.wait(timing()["renew_seconds"]):
             return
 
 
@@ -464,7 +485,7 @@ def main() -> int:
         if not options.claude.is_absolute():
             parser.error("use an absolute Claude executable")
         if args in (["--version"], ["auth", "status", "--json"]):
-            return subprocess.call(["claude", *args], executable=options.claude, timeout=10)
+            return subprocess.call(["claude", *args], executable=options.claude, timeout=timing()["command_seconds"])
         return _launch(seat, options.claude, args)
     except _FAILURES:
         print("The T3 Code seat could not be verified.", file=sys.stderr)

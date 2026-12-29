@@ -14,9 +14,13 @@ from lu_machinery.session_streams import SessionState, SessionStreamDatabase, Se
 from lu_machinery.session_streams.hooks import lease_from_environment
 from lu_machinery.session_streams.model import parse_timestamp, utc_now
 from lu_machinery.session_streams.store import LeaseConflictError
-from lu_machinery.session_streams.t3_code import holder
+from lu_machinery.session_streams.t3_code import holder, timing
 
 DENIED = "This Claude session cannot confirm that it holds the seat."
+
+
+class ToolDenied(LeaseConflictError):
+    """Only fixed, user-facing reasons may leave the hook."""
 
 
 def check(store: SessionStreamStore, stream: str, env: Mapping[str, str], payload: dict, now: datetime) -> None:
@@ -29,6 +33,23 @@ def check(store: SessionStreamStore, stream: str, env: Mapping[str, str], payloa
         row = store._require_current_lease(connection, expected, require_valid_at=now)
         if row["session_state"] != SessionState.OPEN or parse_timestamp(row["heartbeat_at"]) > now:
             raise LeaseConflictError("seat is not open")
+        if payload["hook_event_name"] == "PreToolUse":
+            tool = payload["tool_name"]
+            if not isinstance(tool, str) or not tool:
+                raise ValueError("tool name required")
+            name = tool.rsplit("__", 1)[-1]
+            if name == "delegate_task":
+                raise ToolDenied("A T3 Code coordinator cannot delegate tasks that would stop with its own turn.")
+            if name == "t3_thread_organize" and payload["tool_input"]["action"] == "archive":
+                target = payload["tool_input"]["threadId"]
+                if not isinstance(target, str) or not target:
+                    raise ValueError("thread identity required")
+                if connection.execute(
+                    "SELECT 1 FROM stream_leases WHERE holder_kind = 'app_thread' AND state = 'active' "
+                    "AND holder_task_id = ? LIMIT 1",
+                    (target.removeprefix("mcp:").lower(),),
+                ).fetchone():
+                    raise ToolDenied("A conversation holding a seat cannot be archived from this session.")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -37,7 +58,10 @@ def main(argv: list[str] | None = None) -> int:
         if not Path(path).is_absolute():
             raise ValueError("absolute store path required")
         store = SessionStreamStore(SessionStreamDatabase(path))
-        check(store, stream, os.environ, json_depth.load(sys.stdin, max_depth=64), utc_now())
+        check(store, stream, os.environ, json_depth.load(sys.stdin, max_depth=timing()["json_depth"]), utc_now())
+    except ToolDenied as exc:
+        print(exc, file=sys.stderr)
+        return 2
     except RuntimeError, ValueError, LookupError, TypeError, OSError, sqlite3.Error:
         print(DENIED, file=sys.stderr)
         return 2

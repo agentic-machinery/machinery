@@ -60,7 +60,7 @@ class Native:
         if args[0] == "show":
             return {"thread": self.rows[args[1]], "messages": [], "error": None}
         self.now += self.delay
-        return [{**row, **self.list_override} for row in self.rows.values()]
+        return [{**row, **self.list_override} for row in self.rows.values() if not row.get("archived")]
 
 
 @pytest.fixture
@@ -248,13 +248,26 @@ def test_fresh_must_advance_and_resume_must_match(seat):
     assert gate.store.lease_projection(STREAM) == (current, "active")
 
 
-@pytest.mark.parametrize("ended", ["settled", "archived"])
-def test_end_stops_keeper_and_closes_only_after_drain(seat, ended):
+@pytest.mark.parametrize("status", ["completed", "interrupted", "cancelled"])
+def test_settled_or_stopped_conversation_renews_and_wakes(seat, status):
+    gate, native = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    gate.drained(lease)
+    native.rows[THREAD].update(status=status, activeRunId=None, settled=status == "completed")
+    native.now += timedelta(minutes=5)
+    assert gate.renew(lease)
+    with pytest.raises(LeaseConflictError):
+        tmux(gate.store, native.now)
+    native.turn(THREAD, 2)
+    assert gate.start(THREAD, lease.holder.instance_id, resume=True).lease_id == lease.lease_id
+
+
+def test_archived_conversation_stops_after_drain_even_when_list_hides_it(seat):
     gate, native = seat
     lease = gate.start(THREAD, str(uuid4()))
     gate.drained(lease)
     native.rows[THREAD].update(status="completed", activeRunId=None)
-    native.rows[THREAD][ended] = True
+    native.rows[THREAD]["archived"] = True
     assert not gate.renew(lease)
     assert gate.store.lease_projection(STREAM)[1] == "released"
     assert gate.store.session_state(STREAM, lease.session_id) == SessionState.CLOSED
@@ -316,7 +329,7 @@ def test_expiry_during_command_blocks_handover_and_next_step(seat):
 
 
 def hook(lease):
-    return {"hook_event_name": "PreToolUse", "session_id": lease.holder.instance_id}
+    return {"hook_event_name": "PreToolUse", "session_id": lease.holder.instance_id, "tool_name": "Bash"}
 
 
 def test_gate_reads_exact_current_authority(seat):
@@ -340,6 +353,27 @@ def test_gate_reads_exact_current_authority(seat):
     gate.drained(lease)
     with pytest.raises(LeaseConflictError):
         t3_seat_gate.check(gate.store, STREAM, env, hook(lease), native.now)
+
+
+@pytest.mark.parametrize("prefix", ["", "mcp__t3-code__", "mcp__a__b__"])
+def test_gate_denies_delegation_and_archiving_held_conversations(seat, prefix):
+    gate, native = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    other = f"mcp:{uuid4()}"
+    native.turn(other)
+    replace(gate, stream="epic:492").start(other, str(uuid4()))
+
+    def check(name, **args):
+        payload = {**hook(lease), "tool_name": prefix + name, "tool_input": args}
+        t3_seat_gate.check(gate.store, STREAM, environment(lease), payload, native.now)
+
+    with pytest.raises(LeaseConflictError):
+        check("delegate_task")
+    for thread in (THREAD, other):
+        with pytest.raises(LeaseConflictError):
+            check("t3_thread_organize", action="archive", threadId=thread)
+        check("t3_thread_organize", action="settle", threadId=thread)
+    check("t3_thread_organize", action="archive", threadId=f"mcp:{uuid4()}")
 
 
 def test_disabled_and_ambiguous_claude_settings_refuse(tmp_path):
