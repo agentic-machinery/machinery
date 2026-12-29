@@ -9,6 +9,45 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.174"></a>
+## [0.1.174] - 2026-12-29
+
+### Added
+
+- Count messages and legacy closures apart and add batch apply ([#3967](https://github.com/agentic-machinery/machinery/pull/3967))
+- Allow outside-link-only repairs on public pages without a full reading ([#3968](https://github.com/agentic-machinery/machinery/pull/3968))
+- Accept unchanged clean first teacher reading in Monitor ([#3972](https://github.com/agentic-machinery/machinery/pull/3972))
+- Support NO_ORDER and ENTERED message verdicts and three-count home summary ([#3982](https://github.com/agentic-machinery/machinery/pull/3982))
+- Select project goals from fleet settings ([#3987](https://github.com/agentic-machinery/machinery/pull/3987))
+- Make flagless seat-wait the single wait for leads ([#3981](https://github.com/agentic-machinery/machinery/pull/3981))
+- Show alert subjects, Fleet area owners, and all warnings ([#3999](https://github.com/agentic-machinery/machinery/pull/3999))
+
+### Changed
+
+- Record the 28 December 20:00 UTC observation ([#3978](https://github.com/agentic-machinery/machinery/pull/3978))
+- Run Semgrep in PR CI instead of before each push ([#3986](https://github.com/agentic-machinery/machinery/pull/3986))
+- Name Astra as the Machinery security code author ([#3991](https://github.com/agentic-machinery/machinery/pull/3991))
+- Wait for the restart notice in the retained CTO pane ([#3997](https://github.com/agentic-machinery/machinery/pull/3997))
+- Update five npm pins while retaining Hono 4.13.28 ([#3998](https://github.com/agentic-machinery/machinery/pull/3998))
+- Reduce repeated reads in scheduled fleet jobs ([#4000](https://github.com/agentic-machinery/machinery/pull/4000))
+
+### Fixed
+
+- Exempt coordinator turns from priority cap and queue excess priority starts ([#3966](https://github.com/agentic-machinery/machinery/pull/3966))
+- Retry record lookup across concurrent create or unlink ([#3970](https://github.com/agentic-machinery/machinery/pull/3970))
+- Settle tracked release PRs even when wheel is already installed ([#3971](https://github.com/agentic-machinery/machinery/pull/3971))
+- Judge each KubeDojo step by its own revision-bound proof ([#3974](https://github.com/agentic-machinery/machinery/pull/3974))
+- Prune regenerable task scratch and settle placed peer scratch ([#3976](https://github.com/agentic-machinery/machinery/pull/3976))
+- Update area ownership roster and support planned next_start ([#3979](https://github.com/agentic-machinery/machinery/pull/3979))
+- Allow CI reruns for verified release records ([#3988](https://github.com/agentic-machinery/machinery/pull/3988))
+- Route disk warnings to the hygiene lead ([#3992](https://github.com/agentic-machinery/machinery/pull/3992))
+- Count ordered and delivered reports as done and unify lost-work classification ([#3983](https://github.com/agentic-machinery/machinery/pull/3983))
+- Allow the KubeDojo lab pilot on main ([#3994](https://github.com/agentic-machinery/machinery/pull/3994))
+- Start pinned branches with their reviewed npm locks ([#3995](https://github.com/agentic-machinery/machinery/pull/3995))
+- Preserve release alerts and show accurate Projects readings ([#3989](https://github.com/agentic-machinery/machinery/pull/3989))
+- Avoid full retries while the same capacity is unavailable ([#4002](https://github.com/agentic-machinery/machinery/pull/4002))
+- Let the next lead adopt live workers after a failed turn ([#3990](https://github.com/agentic-machinery/machinery/pull/3990))
+
 <a id="v0.1.173"></a>
 ## [0.1.173] - 2026-12-28
 
@@ -4299,7 +4338,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.173...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.174...HEAD
+[0.1.174]: https://github.com/agentic-machinery/machinery/compare/v0.1.173...v0.1.174
 [0.1.173]: https://github.com/agentic-machinery/machinery/compare/v0.1.172...v0.1.173
 [0.1.172]: https://github.com/agentic-machinery/machinery/compare/v0.1.171...v0.1.172
 [0.1.171]: https://github.com/agentic-machinery/machinery/compare/v0.1.170...v0.1.171
