@@ -258,17 +258,23 @@ def test_missing_seat_login_survives_restart_and_a_new_loss_is_mailed(fleet, mai
     assert len(mail) == 2
 
 
+def _select_codex(fleet, monkeypatch):
+    (fleet.config / "cto-provider").write_text("codex\n")
+    monkeypatch.setattr(cto_service, "cto_start_policy", lambda _: {"CODEX_ENABLED": "1", "CODEX_ACCOUNT": "b-sub"})
+
+
 @pytest.mark.parametrize("code", [
     "claude_account_credentials_invalid", "claude_account_credentials_not_private",
     "claude_account_credentials_oversized", "claude_account_credentials_unavailable",
-    "codex_account_login_unreadable",
+    "claude_account_binding_invalid", "claude_account_binding_not_private",
+    "codex_account_login_unreadable", "codex_account_home_unavailable", "codex_account_home_not_private",
+    "codex_account_binding_invalid", "codex_account_binding_not_private",
 ])
 def test_unusable_selected_login_reaches_owner(fleet, mail, monkeypatch, code):
     """Damaged or exposed login files can stop the seat before it reads the inbox."""
     codex = code.startswith("codex")
     if codex:
-        (fleet.config / "cto-provider").write_text("codex\n")
-        monkeypatch.setattr(cto_service, "cto_start_policy", lambda _: {"CODEX_ENABLED": "1", "CODEX_ACCOUNT": "b-sub"})
+        _select_codex(fleet, monkeypatch)
         fleet.logins["sub"] = [_login(REJECTED, account="sub")]
     label = "b-sub" if codex else "a"
     fleet.logins[label] = [_login(code, account=label, ends_at=None)]
@@ -276,6 +282,42 @@ def test_unusable_selected_login_reaches_owner(fleet, mail, monkeypatch, code):
     fleet.run()
     assert len(mail) == 1 and ("Codex b" if codex else "Claude a") in mail[0]["Subject"]
     assert "sign in again" in mail[0].get_content()
+
+
+def test_silent_codex_probe_cannot_hide_a_known_end_or_rejection(fleet, mail, monkeypatch):
+    """A missing provider response must not hide a local expiry or a separate rejection."""
+    _select_codex(fleet, monkeypatch)
+    end = _end_in(fleet, 24)
+    silent = _login(UNANSWERED, ends_at=end)
+    fleet.logins["b-sub"] = [silent]
+    fleet.run()
+    fleet.run(22 * 60)
+    assert len(mail) == 2 and all(end in message.get_content() for message in mail)
+    fleet.logins["b-sub"] = [_login(REJECTED, 7, ends_at=end), silent]
+    fleet.run()
+    assert len(mail) == 3 and "sign in again" in mail[-1].get_content()
+
+
+def test_codex_without_an_end_keeps_the_earlier_reminder(fleet, mail, monkeypatch):
+    """A lost login file cannot erase the reminder when the same end comes back."""
+    _select_codex(fleet, monkeypatch)
+    end = _end_in(fleet, 24)
+    for row in (_login(ends_at=end), _login("codex_account_login_unreadable", ends_at=None), _login(ends_at=end)):
+        fleet.logins["b-sub"] = [row]
+        fleet.run()
+    assert sum(end in message.get_content() for message in mail) == 1
+
+
+def test_a_working_login_with_a_late_renewal_ends_an_undated_loss(fleet, mail, monkeypatch):
+    """A renewal warning proves the file is back. A second loss must reach both channels."""
+    _select_codex(fleet, monkeypatch)
+    missing = _login("codex_account_not_logged_in", ends_at=None)
+    late = _login("codex_account_renewal_late", 7)
+    for row in (missing, late, missing):
+        fleet.logins["b-sub"] = [row]
+        fleet.run()
+    assert sum("sign in again" in message.get_content() for message in mail) == 2
+    assert len({key for key, _ in fleet.sent}) == 3
 
 
 def test_renewal_problem_preserves_the_sign_in_reminder(fleet, mail, monkeypatch):

@@ -89,6 +89,7 @@ from lu_machinery.agent_runtime.attempt_boundary import (
     load_claude_account_binding,
 )
 from lu_machinery.agent_runtime.codex_accounts import (
+    _TRY_AGAIN_CODES,
     CODEX_SUBSCRIPTION_ACCOUNTS,
     DEFAULT_CODEX_ACCOUNT,
     NOT_HERE_CODES,
@@ -130,13 +131,6 @@ _CLAUDE_SIGNED_OUT = {"claude_account_credentials_expired", "claude_account_cred
 _CLAUDE_SIGN_IN = _CLAUDE_SIGNED_OUT | {"claude_account_renewal_unknown", "claude_account_renewal_refused"}
 # What only a person repairs. No work waits for Grok, so its sign-in is told but not put on the first line.
 _SIGN_IN = SIGN_IN_CODES | _CLAUDE_SIGN_IN | AGY_SIGNED_OUT_CODES
-_MAIL_PROBLEMS = _SIGN_IN | NOT_HERE_CODES | {"claude_account_binding_missing", "codex_account_login_unreadable",
-                             "claude_account_credentials_invalid", "claude_account_credentials_unavailable",
-                             "claude_account_credentials_not_private", "claude_account_credentials_oversized",
-                             "claude_account_config_dir_unavailable", "claude_account_config_dir_not_private",
-                             "claude_account_auth_method_conflict", "claude_account_unverified",
-                             "claude_account_renewal_failed", "claude_account_renewal_late",
-                             "codex_account_renewal_failed", "codex_account_renewal_late"}
 OWNER_EMAIL_ERRORS = frozenset({"unconfigured", "refused", "unconfirmed", "unavailable"})
 _NATIVE_SIGNED_OUT = AGY_SIGNED_OUT_CODES | {"grok_not_logged_in"}
 _ABSENT = NOT_HERE_CODES | AGY_NOT_HERE_CODES | {"claude_account_binding_missing", "grok_unbound"}
@@ -680,22 +674,27 @@ def _mail_for_login(server: str, label: str, rows: list[dict[str, Any]], asked_a
             or item.get("status") not in OWNER_EMAIL_ERRORS | {"sent"} for item in previous.values()
         ):
             return "unavailable"
-        if not rows or any(row["code"] in _SILENT for row in rows):
-            # Silence cannot establish recovery or a new problem.
+        if not rows:
             return next((item["status"] for item in previous.values() if item["status"] != "sent"), None)
-        # A different fault can mask the same incident until the login works again.
-        current = {code: previous[code] for code in _MAIL_PROBLEMS if code in previous
-                   and rows[0]["code"] is not None and previous[code]["status"] in {"sent", "unconfirmed"}}
+        # A silent check can coexist with a definite fault or a locally known end.
+        # Only an answer that the login works clears earlier loss receipts.
+        row = rows[0]
+        silent = any(item["code"] in _SILENT for item in rows)
+        works = _login_row(row)["logged_in"] is True
+        current = previous.copy() if silent else {}
+        if not silent and not works:
+            current.update({code: item for code, item in previous.items()
+                            if code.startswith(("codex_account_", "claude_account_"))
+                            and item["status"] in {"sent", "unconfirmed"}})
         due: dict[str, tuple[int, int | None, bool]] = {}
-        for row in rows:
-            code = row["code"]
-            if code in _MAIL_PROBLEMS:
-                since = row["since"] or previous.get(code, {}).get("since") or int(asked_at)
+        for item in rows:
+            code = item["code"]
+            if code is not None and code not in _SILENT and code not in _TRY_AGAIN_CODES:
+                since = item["since"] or previous.get(code, {}).get("since") or int(asked_at)
                 # Keep the inbox idempotency key stable too when the provider gives no date.
-                if row["since"] is None:
+                if item["since"] is None:
                     _problems.setdefault((server, label, code), _Problem(None, since))
                 due[code] = (since, None, "_renewal_" in code)
-        row = rows[0]
         hours = _due_end(row, asked_at)
         # A Claude renewal report names the access end, not the sign-in end. Keep the
         # sign-in receipts until an actual sign-in end replaces them or they expire.
@@ -705,8 +704,10 @@ def _mail_for_login(server: str, label: str, rows: list[dict[str, Any]], asked_a
             stage_key = str(threshold)
             if stage_key in previous:
                 saved_end = previous[stage_key]["since"] + threshold * 3600
-                if saved_end > asked_at and (access or end == saved_end):
+                if saved_end > asked_at and (access or end is None or end == saved_end):
                     current[stage_key] = previous[stage_key]
+                else:
+                    current.pop(stage_key, None)
         if hours is not None and end is not None:
             due["access" if access else str(hours)] = (end - hours * 3600, hours, row["code"] is not None)
         for stage, (since, hours, renewal) in due.items():
