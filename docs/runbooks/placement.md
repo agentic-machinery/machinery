@@ -82,6 +82,10 @@ to verify that the peer is eligible.
 A successful plan shows the peer in `placement.server`. The dry run creates no task or
 worker reservation.
 
+A lead's turn runs on the main server because it needs main's records, disk and sign-ins and uses little CPU.
+The workers it starts run on both servers.
+The dispatcher can place a Gemini lead's turn using sign-in `b` on the second server as an exception.
+
 Automatic placement keeps workspace writes with `--branch` or `--pr` on main.
 For an explicit takeover, dispatch with `--server <peer> --branch <PR head branch>`.
 Use `--expected-head <SHA>` to check the remote branch tip. A write with
