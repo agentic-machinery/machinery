@@ -134,6 +134,12 @@ assignments:
       - claude-videos
       - codex-videos
       - gemini-videos
+  t3-code:
+    driver_agent_type: infra-orchestrator
+    slots:
+      - claude-t3-code
+      - codex-t3-code
+      - gemini-t3-code
 
 # External drain recipients: agents outside the launcher fleet whose Fleet Comms
 # inbox an external bridge drains (the UI QA bot and other external agents).

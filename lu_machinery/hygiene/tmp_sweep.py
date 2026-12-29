@@ -114,6 +114,7 @@ from lu_machinery.hygiene.tmp_sweep_ledger import (
 )
 from lu_machinery.orchestration.execution_safe_git import run_git
 from lu_machinery.orchestration.task_record_store import (
+    _JSON_MAX_DEPTH,
     _is_dispatcher_sidecar,
     classify_task_object,
     parse_task_record,
@@ -597,24 +598,22 @@ def _absorb_task_file(root: Path, name: str, build: _TaskBuild, *, listed: bool)
         if path.is_symlink():
             raise ValueError("symlinked task record")
         raw = path.read_bytes()
-        # The shared reader validates every file first, so record-shaped damage under
-        # a receipt name (unknown schema, misnamed v2 record) still fails closed, and a
-        # record-shaped file under a receipt name meets the identity check below.
-        data = parse_task_record(path, raw)
-        if data is None:
-            if _is_dispatcher_sidecar(path):
-                payload = json_depth.loads(raw, max_depth=512)
-                owner = payload.get("task_id") if isinstance(payload, dict) else None
+        # Large dispatcher receipts need their paths as well as classification.
+        # Decode strict UTF-8 once at the store's depth limit. The shared parser
+        # still decides nonstandard constants, arrays and all possible task records.
+        if _is_dispatcher_sidecar(path):
+            constants: list[str] = []
+            payload = json_depth.loads(raw.decode("utf-8"), max_depth=_JSON_MAX_DEPTH, parse_constant=constants.append)
+            if isinstance(payload, dict) and not constants and classify_task_object(path, payload) is None:
+                owner = payload.get("task_id")
                 if isinstance(owner, str) and owner and owner != stem:
                     build.receipt_owner[stem] = owner
-                    # A settled owner's receipt names nothing this sweep can protect.
-                    # Keeping those strings was the multi-hundred-megabyte peak.
                     record = build.records.get(task_record_path(root, owner).stem)
                     if record is None or record["status"] not in REAPABLE_STATES:
-                        receipt_paths = set(_absolute_paths(payload))
-                        if receipt_paths:
-                            build.receipt_refs[stem] = receipt_paths
+                        build.receipt_refs[stem] = set(_absolute_paths(payload))
                     return
+        data = parse_task_record(path, raw)
+        if data is None:
             if _carries_task_identity(path, raw):
                 raise ValueError("task claim without a record shape")
             return  # Evidence JSON: claims nothing and hides no record.
@@ -1724,6 +1723,18 @@ def classify_path(
         # Only veto here. Proofs for candidates still require all the facts below.
         if matches:
             row["task"] = matches[0]
+        if worktrees is None:
+            return row | {"reason": "git_registration_unknown"}
+        if info.st_uid != os.geteuid():
+            return row | {"reason": "foreign_owner"}
+        row["live_pids"] = _pid_index_for(references).pids_under(resolved)
+        if row["live_pids"]:
+            return row | {"reason": "live_process"}
+        if tasks.ref_index.covers(resolved):
+            return row | {"reason": "task_reference"}
+        if not process_complete:
+            return row | {"reason": "liveness_unknown"}
+        if matches:
             if records[matches[0]]["status"] not in REAPABLE_STATES:
                 return row | {"reason": "task_not_settled"}
             if now - info.st_mtime < min_age_s:
@@ -1732,11 +1743,6 @@ def classify_path(
             return row | {"reason": "unattributed"}
         elif now - max(info.st_mtime, info.st_ctime) < scratch.min_age_s:
             return row | {"reason": "too_young"}
-        row["live_pids"] = _pid_index_for(references).pids_under(resolved)
-        if row["live_pids"]:
-            return row | {"reason": "live_process"}
-        if tasks.ref_index.covers(resolved):
-            return row | {"reason": "task_reference"}
     row["bytes"], newest, changed, tree_reason = (
         tree_facts(path, task_scratch=True) if recorded_scratch else tree_facts(path)
     )
@@ -3479,13 +3485,17 @@ def _scheduled_summary(part: str, **options: Any) -> dict[str, Any]:
 
 
 def _scheduled(argv: list[str]) -> int:
-    """Run the unit's four temp passes, sharing only verified ledger lines and the watched task store."""
+    """Run the unit's temp passes, sharing only verified ledger lines and the watched task store."""
     parser = argparse.ArgumentParser(
         description="Use for the hourly temp passes. Prints a JSON summary for each pass, even after an error.",
         epilog=(f"Example: python -m {_mod('hygiene', 'tmp_sweep')} scheduled --apply. "
                 "Exit codes: 0 complete, 1 any pass failed, 2 invalid arguments. Related: docs/runbooks/tmp-retention.md."),
     )
     parser.add_argument("--apply", action="store_true", help="Apply eligible cleanups. The week-old preview stays read-only.")
+    parser.add_argument(
+        "--worker-scratch-hours", type=float,
+        help="Replace the settled-only and preview passes with one unattributed worker sweep at this age and quiet floor.",
+    )
     args = parser.parse_args(argv)
     from lu_machinery.maintenance.task_log_retention import DEFAULT_NIGHTLY_HOUR_UTC
 
@@ -3501,6 +3511,12 @@ def _scheduled(argv: list[str]) -> int:
         "worker-scratch-preview": dict(temp_root=_VAR_TMP, scratch=ScratchPolicy(week, week)),
         "batch-scratch": dict(batch_state=True),
     }
+    if args.worker_scratch_hours is not None:
+        seconds = args.worker_scratch_hours * 3600
+        if not math.isfinite(seconds) or seconds <= 0:
+            parser.error("--worker-scratch-hours must be finite and positive")
+        passes["worker-scratch"] = dict(temp_root=_VAR_TMP, scratch=ScratchPolicy(seconds, seconds))
+        del passes["worker-scratch-preview"]
     for part, options in passes.items():
         apply = args.apply and part != "worker-scratch-preview"
         try:
@@ -3513,6 +3529,10 @@ def _scheduled(argv: list[str]) -> int:
             summary = {"errors": 1, "error": str(exc), "process_probe_complete": False,
                        "task_inventory_complete": False}
         failed |= bool(summary["errors"])
+        if args.worker_scratch_hours is not None:
+            # The three-part unit records success for all parts only on exit zero.
+            failed |= (summary.get("process_probe_complete") is not True
+                       or summary.get("task_inventory_complete") is not True)
         print(json.dumps({"part": part, **summary}, sort_keys=True), flush=True)
     return int(failed)
 

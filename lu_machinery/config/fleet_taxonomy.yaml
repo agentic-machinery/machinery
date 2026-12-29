@@ -132,3 +132,10 @@ areas:
     epics:
       - number: 14937
         name: "Our films"
+  t3-code:
+    id: t3-code
+    aliases:
+      - t3-code
+    epics:
+      - number: 15125
+        name: "T3 Code"
