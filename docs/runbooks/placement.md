@@ -605,6 +605,7 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
   the write-worker cap or test slots, also when a subscription limit is hit at the same time, and a pinned peer without
   room. A pinned start also waits for a fresh, compatible peer reading, a missing inventory or a reply
   to a commit check. For example, `repositories_unreported` waits, but `repository_missing` ends the start.
+  A start waiting for its own commit check keeps its place without blocking other commits on that peer.
   The same rules apply when a queued start reaches its turn. A start can also wait for its turn on a
   subscription (`limit hit: subscription_pace`) because of the launch interval, the cap on live writers
   or an account ahead of its even line (next section).

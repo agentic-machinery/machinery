@@ -1541,7 +1541,7 @@ def peer_wait(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("reason", _WAIT)
 def test_same_peer_refusal_waits_in_place_and_notifies_once_after_an_hour(peer_wait, reason):
-    """A placement retry drops the start, resets its age or never warns while cheap checks skip dispatch."""
+    """A retry drops the start, resets its age, misses the warning or blocks unrelated commits behind a fetch."""
     from lu_machinery.dispatcher import store
 
     w = peer_wait
@@ -1558,8 +1558,17 @@ def test_same_peer_refusal_waits_in_place_and_notifies_once_after_an_hour(peer_w
     assert message["recipients"] == ["orderer"] and reason in message["body"] and "pinned" in message["body"]
     [ticket] = queue.tickets()
     assert ticket["queued_at"] == w.ticket["queued_at"] and ticket["run_nonce"] == w.ticket["run_nonce"]
-    assert ticket["tries"] == 2 and ticket["limits"] == [reason] and ticket["holds_back"]
+    assert ticket["tries"] == 2 and ticket["limits"] == [reason]
     assert store.list_tasks() == []
+    if reason in {"can_run_unknown", "can_run_timeout", "git_timeout", "commit_fetch_failed"}:
+        # A check of this job's commit says nothing about another job's ability to run.
+        from lu_machinery.dispatcher import placement
+
+        peer = placement.Decision("peer", "chosen", {"peer": 1.0}, {})
+        _queue_submit("other", "--server", "peer", brief=b"another job", decision=peer)
+        assert store.read("other")["status"] == "spawning" and queue.waiting("pinned") == ticket
+    else:
+        assert ticket["holds_back"]
 
 
 @pytest.mark.parametrize("reason", (*_FAIL, "new_code: load_above_aim",
@@ -1648,7 +1657,7 @@ def test_a_failed_notice_retries_without_resubmitting_the_start(peer_wait, monke
     assert attempts == [2] and len(w.messages) == 1 and not queue.tickets()
 
 
-@pytest.mark.parametrize("brief", [b"work", b"corrected"])
+@pytest.mark.parametrize("brief", [b"work", b"corrected", None], ids=["same", "corrected", "prepared"])
 def test_resubmission_during_failure_notice_does_not_join_the_ended_run(peer_wait, monkeypatch, brief):
     """Reusing a failed id while Fleet is busy loses the new order when the old waiter cleans up."""
     from lu_machinery.dispatcher import store
@@ -1665,7 +1674,13 @@ def test_resubmission_during_failure_notice_does_not_join_the_ended_run(peer_wai
 
     def while_delivering():
         assert store.read("pinned")["status"] == "failed"
-        replacements.append(_queue_submit("pinned", "--server", "peer", "--initiator", "orderer", brief=brief,
+        task_id = "pinned"
+        if brief is None:
+            from tests.dispatcher.test_prepared_work import _hand_in
+
+            assert not _hand_in(task_id=task_id)["joined"]
+            task_id = "another"
+        replacements.append(_queue_submit(task_id, "--server", "peer", "--initiator", "orderer", brief=brief or b"work",
                                           refusal=_capacity_refusal()))
         return service()
 
@@ -1674,5 +1689,5 @@ def test_resubmission_during_failure_notice_does_not_join_the_ended_run(peer_wai
     w.tick(ends=True)
     [replacement] = replacements
     assert not replacement.joined and replacement.ticket["run_nonce"] != w.ticket["run_nonce"]
-    assert queue.waiting("pinned") == replacement.ticket
+    assert queue.waiting("another" if brief is None else "pinned") == replacement.ticket
     assert len(w.messages) == 1 and "repository_missing" in w.messages[0]["body"]

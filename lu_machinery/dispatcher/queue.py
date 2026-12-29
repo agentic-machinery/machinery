@@ -1048,6 +1048,7 @@ class Submission:
             (not is_prepared) and (not waiting_owner_cap)
             and (full or (learned_nothing and bool(waits_for)))
             and _ORDER_LIMITS.issuperset(waits_for)
+            and _NO_ANSWER.isdisjoint(waits_for)  # a missing answer for this commit reserves no peer capacity
         )
         # The same for the subscription: a try that ended anywhere else, as at its turn's child cap, could not use it.
         holds_turn = (
