@@ -42,7 +42,7 @@ A seat has ended when no start is admitted, systemd calls the service inactive o
 
 ## The repository's checks
 
-At each start the launcher reads the project's hooks, their scripts, permissions and environment from `refs/remotes/origin/main`, together with the hooks of the installed release. It gives them to Claude in the launch settings beside our gate. The project folder may be read-only for the T3 service. Project and local settings are ignored because the seat could rewrite them. A changed copy of the checks denies every further tool call of the session.
+At each start the launcher reads the project's hooks, their scripts, permissions and environment from `refs/remotes/origin/main`, together with the hooks of the installed release. It gives them to Claude in the launch settings beside our gate. A coordinator works in the folder given as `--project`, and the launcher refuses every other one, for example a worktree that T3 Code made for the conversation. Hooks and rules protect the folder in which Claude stands, so from a worktree the project itself would be open. Start the conversation in the project folder: leave out `--worktree` in `t3 thread start`, and pick the current checkout on T3 Code's page. The project folder may be read-only for the T3 service. Project and local settings are ignored because the seat could rewrite them. A changed copy of the checks denies every further tool call of the session.
 
 A hook that names a script outside Git stops the start and is named. Move that script into the project's `agents_extensions`. A project without `agents_extensions/deployment.v1.json` cannot run a seat. The project's Git hooks work as before. They live in the main folder and are no part of this set. A seat that rewrites its local copy of `origin/main` could change what the next start reads. The next fetch puts that right.
 
@@ -69,22 +69,23 @@ python -I -m lu_machinery.session_streams --db /srv/machinery/streams.sqlite3 ha
 
 A killed keeper lets the lease expire. Expiry alone supplies no evidence that the commands ended.
 
-## End a seat and go back to tmux
+## End a seat and go back to the old way
 
-One command ends the seat, proves it, releases its claim and prints the start in tmux from the coordinator's note. Run it as the seat's user on the server. `--lane` is the tmux session of the coordinator in `driver_lanes.json`.
+One command ends the seat, proves it, releases its claim and prints how to start the coordinator the old way from its note. Run it as the seat's user on the server. For a coordinator in `driver_lanes.json` give `--lane` with its tmux session. For any other give `--way-back` with the text that starts it again. The command prints that text word for word after a proved end and never runs it.
 
 ```sh
 python -I -m lu_machinery.session_streams.t3_end epic:491 --lane kube-dojo
+python -I -m lu_machinery.session_streams.t3_end epic:491 --way-back 'the start of this coordinator'
 ```
 
 It asks neither T3 Code nor a model, so it works when both are away. It closes the seat first, so T3 Code cannot start Claude there again, also after a reboot. It then stops the service and repeats the proof. It gives up early enough to report within ten minutes (`end_seconds`), also when the user manager hangs. A repeat after success is harmless.
 
 | Exit code | Meaning |
 | --- | --- |
-| 0 | Ended and released. Stop the keeper and the waker, then run the printed start |
-| 2 | Wrong arguments, a lane that `driver_lanes.json` does not name, or a store that never had a claim of this seat. Nothing done |
+| 0 | Ended and released. Stop the keeper and the waker, then use the printed start |
+| 2 | Wrong arguments, an empty text, a lane that `driver_lanes.json` does not name, or a store that never had a claim of this seat. Nothing done |
 | 3 | Not proved in time. The claim is kept and claude-cto got one message. Start this coordinator nowhere else |
 
 Any other code is a failure of the command itself, for example unreadable settings. It proves nothing. Repeat the command after the repair. Give it the wrapper's `--database` and `--env` options if the wrapper has them. If the user manager does not answer, the command ends with 3.
 
-To use the seat in T3 Code again, first end the coordinator in tmux. Then run the command with `--open` in place of `--lane`, start the keeper, send a message with `--fresh` and start the waker last. A conversation from before the end is refused, because it does not know what happened since. After a crash of T3 Code a new message can wait some minutes, until T3 Code has given up its own attempts to continue the interrupted turn.
+To use the seat in T3 Code again, first end the coordinator that runs the old way. Then run the command with `--open` in place of `--lane` or `--way-back`, start the keeper, send a message with `--fresh` and start the waker last. A session from before the end is refused, because it does not know what happened since. After a crash of T3 Code a new message can wait some minutes, until T3 Code has given up its own attempts to continue the interrupted turn.
