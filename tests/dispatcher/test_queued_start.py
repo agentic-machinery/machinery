@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import subprocess
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -288,6 +289,47 @@ def _capacity_refusal(*limits, reason=None, **extra):
         "❌ refused", 3, refusal_reason=reason or store.RefusalReason.HOST_CAPACITY,
         admission_record={"limits_hit": list(limits or ["load"]), **extra},
     )
+
+
+def test_closed_peer_releases_a_shared_subscription_then_resumes_on_expiry(tmp_path, monkeypatch):
+    """A pinned waiter can strand another server's subscription, or never wake up after maintenance."""
+    import io
+
+    from lu_machinery.dispatcher import placement, store
+
+    waiting = _isolated_queue(tmp_path, monkeypatch)
+    path = tmp_path / "closed-server.json"
+    monkeypatch.setenv("LU_DISPATCH_CLOSED_SERVER_FILE", str(path))
+    server = placement.Decision("peer", "explicit")
+    pace = _capacity_refusal("subscription", reason=store.RefusalReason.SUBSCRIPTION_CAPACITY,
+                             meter="codex:b", meter_defer="cadence")
+    ticket = _queue_submit("pinned", "--server", "peer", refusal=pace, decision=server).ticket
+    now = datetime.now(UTC)
+    entry = {"server": "peer", "until": (now + timedelta(hours=1)).isoformat(), "reason": "restart"}
+    path.write_text(json.dumps(entry))
+    assert isinstance(_queue_submit("other", brief=b"other", meter="codex:b"), queue.Submission)
+
+    ticks = []
+
+    def advance(_ticket):
+        ticks.append(True)
+        assert len(ticks) <= 2
+        if len(ticks) == 2:
+            path.write_text(json.dumps({**entry, "until": now.isoformat()}))
+
+    def try_dispatch(payload, brief, own):
+        assert len(ticks) == 2
+        monkeypatch.setenv(queue.TICKET_ENV, own)
+        started = _queue_submit("pinned", "--server", "peer", brief=brief, decision=server, meter="codex:b")
+        assert isinstance(started, queue.Submission)
+        store.replace({**store.read("pinned"), "pid": os.getpid(), "status": "running"})
+        return subprocess.CompletedProcess(payload["argv"], 0, stderr=b"")
+
+    monkeypatch.setattr(queue, "_pause", advance)
+    monkeypatch.setattr(queue, "_attempt", try_dispatch)
+    monkeypatch.setattr("sys.stdin", io.StringIO(waiting.spawned[0].stdin.sent.decode()))
+    assert queue.main([ticket["file"], ticket["run_nonce"]]) == 0
+    assert store.read("pinned")["run_nonce"] == ticket["run_nonce"] and not queue.tickets()
 
 
 def test_owner_priority_goes_first_ahead_of_fourteen_waiting_starts(tmp_path, monkeypatch, capsys):

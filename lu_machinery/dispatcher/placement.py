@@ -26,6 +26,7 @@ import fcntl
 import hashlib
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -35,13 +36,15 @@ import threading
 import time
 import unicodedata
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field, fields, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from subprocess import TimeoutExpired
 from typing import Any, Literal, Protocol, TypeGuard, cast
 
+from lu_machinery import state_paths
 from lu_machinery.agent_runtime import agy_accounts
 from lu_machinery.common import json_depth
 from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
@@ -93,6 +96,7 @@ RECOVERY_META_BLOB = "recovery-manifest"
 RECOVERY_BUNDLE_BLOB = "recovery-bundle"
 _RECORD_TEXT_MAX = 1024  # at most this much of a remote refusal's text enters the record's error
 SETTINGS_ENV = "LU_PLACEMENT_SETTINGS"
+CLOSED_SERVER_ENV = "LU_DISPATCH_CLOSED_SERVER_FILE"
 _SETTINGS_MAX_BYTES = 64 * 1024
 _PRIVATE_V4_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 _PRIVATE_V6_NETWORK = ipaddress.IPv6Network("fc00::/7")
@@ -921,6 +925,45 @@ def _missing_capability(snap: Snapshot, origin: str | None, model: str | None, a
     return None
 
 
+def closed_server_path() -> Path:
+    """The coordinator router and dispatcher normally share this one entry."""
+    override = os.environ.get(CLOSED_SERVER_ENV)
+    return Path(override) if override else state_paths.batch_state_path("cto", "closed-server.json")
+
+
+def closed_servers() -> dict[str, str]:
+    """Read the current operator closure afresh. Never put free text in a ticket or warning."""
+    try:
+        path = closed_server_path()
+        if not path.is_absolute():
+            raise ValueError
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError
+            data = stream.read(_SETTINGS_MAX_BYTES + 1)
+        if len(data) > _SETTINGS_MAX_BYTES:
+            raise ValueError
+        row = _fields(json_depth.loads(data, max_depth=4), "server until reason")
+        server, reason = row["server"], row["reason"]
+        if not isinstance(server, str) or not _ID.fullmatch(server) or not isinstance(reason, str) or not reason.strip():
+            raise ValueError
+        until = datetime.fromisoformat(row["until"])
+        if until.tzinfo != UTC:
+            raise ValueError
+        return {server: row["until"]} if until > datetime.now(UTC) else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, TypeError, ValueError, RecursionError) as exc:
+        logging.getLogger(__name__).warning("Cannot read closed-server.json (%s), closing no servers", type(exc).__name__)
+        return {}
+
+
+def require_open(server: str, closed: Collection[str]) -> None:
+    if server in closed:
+        raise PlacementError("server_closed", server)
+
+
 def place(
     settings: PlacementSettings,
     *,
@@ -948,6 +991,7 @@ def place(
     trial_phase: str = "placement",
     trial_now: float | None = None,
     awaited: frozenset[str] = frozenset(),
+    closed: frozenset[str] = frozenset(),
 ) -> Decision:
     """Choose where one task runs. Off by default: no snapshot (no SSH) is read and main is returned.
 
@@ -967,9 +1011,12 @@ def place(
     if not settings.enabled:
         if canary or server not in (None, MAIN):
             raise PlacementError("placement_disabled", "placement is off; a canary or --server needs it on")
+        require_open(MAIN, closed)
         return Decision(MAIN, "placement: off")
     if canary and not canary_override:
         raise PlacementError("placement_canary_refused", "the canary needs the operator-local override")
+    if server is not None:
+        require_open(server, closed)
     if server == MAIN:
         # Explicit main never depends on another server's state: no snapshot, charge or quarantine is read.
         return Decision(MAIN, "--server")
@@ -1039,7 +1086,9 @@ def place(
     for name, snap in sorted(taken.items()):
         if name == MAIN:
             continue
-        if snap is None:
+        if name in closed:
+            refused[name] = "server_closed"
+        elif snap is None:
             refused[name] = unavailable("snapshot_missing", snap)
         elif snap.weight == "manual_only" and server != name:
             refused[name] = "manual_only"
@@ -1072,7 +1121,9 @@ def place(
     eligible_peers = [(name, score) for name, score in scores.items() if name != MAIN]
     if eligible_peers:
         main_why: str | None = None
-        if MAIN in awaited:
+        if MAIN in closed:
+            main_why = "server_closed"
+        elif MAIN in awaited:
             main_why = "queue_order"
         elif main_refusal is not None:
             main_why = main_refusal
@@ -1090,6 +1141,7 @@ def place(
         if main_eff is not None and peer_eff is not None and peer_eff > main_eff + SERVER_BALANCE_MARGIN:
             return Decision(MAIN, "main has more room", scores, refused)
         return Decision(best_peer, "peer preferred", scores, refused)
+    require_open(MAIN, closed)
     return Decision(MAIN, "main fallback" if refused else "no peers configured", scores, refused)
 
 
@@ -1783,11 +1835,19 @@ class PlacementRun:
 
     # -- prepare and start
 
+    def _wait_until_open(self) -> None:
+        """A supervisor admitted just before closure already owns its run. Wait outside all locks."""
+        while self.hands.server in closed_servers():
+            if _over(self.read()):
+                return  # the normal locked check below handles cancellation and settlement
+            self.clock.sleep(self.settings.retry_interval_s)
+
     def prepare(self, spec: Mapping[str, str]) -> bool:
         """Ask the server for the run's checkout and refuse it before any start unless the boundary would accept it.
 
         ``spec`` names the branch, registered origin, head and base the run is pinned to.
         """
+        self._wait_until_open()
         with self._locked() as record:
             if record["status"] in TERMINAL or record["client_cancel_nonce"] is not None:
                 self._close(record, "failed", "placement_settled")
@@ -1819,6 +1879,8 @@ class PlacementRun:
         Nothing returned here authorizes a run elsewhere: a refusal, a lost reply and an unreachable server all
         settle ``failed`` (``cancelled`` when the mark is set) and the CTO re-dispatches as a new task.
         """
+        if n == 1:  # correction launches belong to a run already in progress
+            self._wait_until_open()
         with self._locked() as record:
             if record["status"] in TERMINAL or record["committed"] or record["client_cancel_nonce"] is not None:
                 # Settled, deciding its publication, or cancelled: never a new launch.
