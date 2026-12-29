@@ -3941,7 +3941,7 @@ async def _drain_bg(
     collector: SnapshotCollector,
     *,
     keep: set[asyncio.Task[Any]] | None = None,
-    timeout: float = 2.0,
+    per_round_s: float = 2.0,
     max_rounds: int = 32,
 ) -> None:
     """Wait for pending background tasks except ``keep`` without spinning on done tasks."""
@@ -3950,7 +3950,7 @@ async def _drain_bg(
         pending = [t for t in list(collector._bg_tasks) if t not in kept and not t.done()]
         if not pending:
             return
-        await asyncio.wait_for(asyncio.gather(*pending), timeout=timeout)
+        await asyncio.wait_for(asyncio.gather(*pending), timeout=per_round_s)
     raise AssertionError("background tasks did not settle within max_rounds")
 
 
