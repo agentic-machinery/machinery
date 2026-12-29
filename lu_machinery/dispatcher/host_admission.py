@@ -182,6 +182,7 @@ def evaluate(
     keeps_line=False,
     record_shadow=True,
     update_write_limit=False,
+    trial_phase=None,
 ):
     """Copy-adapted from delegate._evaluate_dispatch_admission, including v2 liveness.
 
@@ -203,7 +204,7 @@ def evaluate(
                 on_dead=_heal_dead_in_scan if sweep else None, thresholds=thresholds, disk_guard=disk_guard,
                 meter=meter, meter_budget=budget, meter_budget_error=budget_error, orchestrator=orchestrator,
                 agent=agent, model=model, placed=placed, keeps_line=keeps_line, record_shadow=record_shadow,
-                update_write_limit=update_write_limit,
+                update_write_limit=update_write_limit, trial_phase=trial_phase,
             )
     except legacy.AdmissionLockTimeout as exc:
         failure = "dispatch admission lock unavailable during write limit update"
@@ -293,7 +294,7 @@ def report(decision, *, force_reason=None):
         )
 
 
-def precheck(mode, *, force_reason=None, placed=False, orchestrator=False):
+def precheck(mode, *, force_reason=None, placed=False, orchestrator=False, record_trial=True):
     # This early check only rejects on local worker memory/load. A peer has already passed its own
     # capacity check. The shared release and meter checks still run in evaluate(), including under lock.
     if force_reason is not None or placed:
@@ -306,7 +307,7 @@ def precheck(mode, *, force_reason=None, placed=False, orchestrator=False):
                 # The locked check samples refused attempts too. It enforces
                 # the same host gates using the inputs it gives the scaler.
                 return
-        decision = legacy.precheck(mode, thresholds=thresholds)
+        decision = legacy.precheck(mode, thresholds=thresholds, record_trial=record_trial, orchestrator=orchestrator)
     except ValueError as exc:
         failure = f"invalid dispatch admission threshold: {exc}"
         clause, record = _refusal_admission_record(None, failure=failure)
@@ -339,7 +340,7 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
         if shared and decision.meter_refused:
             meter, budget, budget_error = _meter_budget(spec, placed=placed, keeps_line=keeps_line)
             decision = evaluate(mode, sweep=False, meter=meter, budget=budget, budget_error=budget_error,
-                                record_shadow=False, **gates)
+                                record_shadow=False, trial_phase="retry", **gates)
     except ValueError as exc:
         failure = f"invalid dispatch admission threshold: {exc}"
         clause, record = _refusal_admission_record(None, failure=failure)
@@ -421,6 +422,7 @@ def _main_snapshot(recent_starts: int, *, taken_at: float) -> placement.Snapshot
         return None
     disk = legacy.probe_disk()
     psi = legacy.probe_memory_pressure()
+    pressure = legacy._pressure_with_memory_sample(psi)
     psi_ok = psi.error is None and psi.avg10 is not None and psi.avg60 is not None
     return placement.Snapshot(
         placement.MAIN,
@@ -433,6 +435,8 @@ def _main_snapshot(recent_starts: int, *, taken_at: float) -> placement.Snapshot
         memory_psi_some_total=psi.total if psi_ok else None,
         memory_psi_age_s=0.0 if psi_ok else None,
         load_per_cpu=host.load_per_cpu,
+        cpu_avg10=pressure["cpu.some"]["avg10"], cpu_avg60=pressure["cpu.some"]["avg60"],
+        io_full_avg60=pressure["io.full"]["avg60"], sample_age_s=0.0,
         disk_used_pct=disk.used_percent,
         recent_starts=recent_starts,
     )
@@ -527,7 +531,7 @@ def plan_placement(
                 sweep=False,
                 thresholds=limits,
                 disk_guard=(mode in legacy.WRITE_CAPABLE_MODES),
-                record_shadow=False,
+                record_shadow=False, trial_phase=None if dry_run else "placement",
             )
             if not allows(local, "forced" if forced else None):
                 main_refusal = next(iter(local.limits_hit), "local_capacity")
@@ -542,8 +546,9 @@ def plan_placement(
         memory_psi_max_avg10=limits.memory_psi_max_avg10,
         memory_psi_max_avg60=limits.memory_psi_max_avg60,
         memory_psi_max_age_s=limits.memory_psi_max_age_s,
-        min_mem_available_bytes=floor_bytes, max_load_per_cpu=None if forced else limits.max_load_per_cpu,
+        min_mem_available_bytes=floor_bytes, max_load_per_cpu=limits.max_load_per_cpu, force_load=forced,
         max_disk_used_pct=limits.disk_refuse_used_percent, main_refusal=main_refusal,
+        server_full_limits=limits.server_full, record_trial=not dry_run, trial_now=time.monotonic(),
     )
     chosen = snapshots.get(decision.server)
     if chosen is None:
@@ -1252,6 +1257,7 @@ def _capacity_lock(placed: bool):
                         return
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    legacy.server_full.lock_timeout()
                     raise legacy.AdmissionLockTimeout("test slot capacity lock busy")
                 time.sleep(min(test_slots.POLL_S, remaining))
         except test_slots.SlotError as exc:
@@ -1439,7 +1445,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     agent=resolved_agent,
                     model=resolved_model,
                     placed=placed,
-                    keeps_line=keeps_line,
+                    keeps_line=keeps_line, trial_phase="locked",
                 )
                 locked_eval = current
                 if allows(current, force_reason):

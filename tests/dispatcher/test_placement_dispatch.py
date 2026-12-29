@@ -2095,7 +2095,7 @@ def test_main_memory_refusal_does_not_replace_the_peers_own_admission(world, mon
     assert world.index.count(PEER) == 4 and not world.hands.provider_execs
 
 
-def test_a_peer_above_the_load_aim_gets_only_a_start_with_a_recorded_reason(world, monkeypatch):
+def test_a_peer_above_the_load_aim_gets_only_a_start_with_a_recorded_reason(world, monkeypatch, tmp_path):
     """Defect class: a busy peer still gets every new start, or a peer that does not say its load counts as idle (#2798)."""
     world.enable(weight="normal")
     monkeypatch.setattr(worker, "reconcile_placement", lambda *_: None)
@@ -2116,9 +2116,16 @@ def test_a_peer_above_the_load_aim_gets_only_a_start_with_a_recorded_reason(worl
     plan = json.loads(world.dispatch("--dry-run", "--force-admission", "not needed")[1].out)["placement"]
     assert (plan["server"], plan["overridden"]) == (PEER, None)
     assert (plan["load_per_cpu"], plan["max_load_per_cpu"]) == (1.0, 1.0)
-    world.hands.capabilities = {"load_per_cpu": 3.0}
+    # A force reason must not turn a closed current gate into an open answer in the comparison.
+    from lu_machinery.orchestration import admission_shadow
+
+    monkeypatch.setenv(admission_shadow.DIRECTORY_ENV, str(tmp_path))
+    world.hands.capabilities = {"load_per_cpu": 3.0, "cpu_avg10": 0, "cpu_avg60": 0, "io_full_avg60": 0, "sample_age_s": 0}
     code, output = world.dispatch("--server", PEER, "--force-admission", "urgent repair", task="urgent")
     assert code == 0, output.err
+    rows = (tmp_path / "server-full" / "decisions.jsonl").read_text().splitlines()
+    peer = next(row for row in map(json.loads, rows) if row["server"] == "peer")
+    assert (peer["current"], peer["trial"]) == ("load_above_aim", "load_per_cpu")
     record = store.read("urgent")
     assert (record["server"], record["admission"]["force_reason"]) == (PEER, "urgent repair")
     assert (record["placement"]["load_per_cpu"], record["placement"]["max_load_per_cpu"]) == (3.0, 1.0)
