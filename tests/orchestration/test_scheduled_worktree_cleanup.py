@@ -18,6 +18,7 @@ import pytest
 from lu_machinery.common import task_scratch
 from lu_machinery.maintenance.claude_session_scratch import ProcessEvidence, sweep_sessions
 from lu_machinery.orchestration import scheduled_worktree_cleanup as cleanup
+from lu_machinery.orchestration.fleet_repos import learn_ukrainian_slug
 from tests.helpers.product_tree import configured_roots as configured_roots
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
@@ -977,6 +978,238 @@ def _maintenance_repo(tmp_path: Path, monkeypatch) -> Path:
         "memory": 2 * 1024**3, "swap": 0, "cpu": 1, "tasks": 32,
     })
     return repo
+
+
+def _pilot(repo, monkeypatch):
+    monkeypatch.setenv("LU_LESSON_MIDX", "promisor")
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(repo))
+    # Keep file transport for every Git command and substitute only the fixture's origin identity.
+    parse = cleanup.worktree_git._parse_github_origin
+    local = (repo.parent / "origin.git").as_uri()
+    monkeypatch.setattr(cleanup.worktree_git, "_parse_github_origin",
+                        lambda url: learn_ukrainian_slug().split("/") if url == local else parse(url))
+    monkeypatch.setattr(cleanup, "_maintenance_limits", lambda: {
+        "memory": 2 * 1024**3, "swap": 0, "cpu": 1, "tasks": 32,
+    })
+
+
+def _commit(name, commands, parent=""):
+    return (f"commit refs/heads/{name}\ncommitter Test <test@example.invalid> 1234567890 +0000\n"
+            f"data 1\n{name[0]}\n{parent}{commands}\n")
+
+
+def _import_pack(root, data):
+    subprocess.run(
+        [cleanup.GIT, "-c", "fastimport.unpackLimit=0", "fast-import", "--quiet"],
+        cwd=root, input=data, text=True, env=_git_env(), check=True, timeout=30,
+    )
+
+
+def _blobless_base(tmp_path: Path) -> tuple[Path, Path]:
+    origin, repo = tmp_path / "origin.git", tmp_path / "clone"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    _git(origin, "config", "uploadpack.allowFilter", "true")
+    _git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+
+    _import_pack(origin, _commit("main", "M 100644 inline base\ndata 1\nb\n"))
+    _git(tmp_path, "clone", "--no-checkout", "--filter=blob:none", origin.as_uri(), str(repo))
+    _git(repo, "config", "maintenance.auto", "false")
+    _git(repo, "config", "gc.auto", "0")
+    return origin, repo
+
+
+def _blobless_siblings(tmp_path: Path) -> tuple[Path, Path]:
+    origin, repo = _blobless_base(tmp_path)
+    leaves = "".join(f"M 100644 :1 dir{i}/file{i}\n" for i in range(256))
+    shared = _commit("shared", leaves, f"from {_git(repo, 'rev-parse', 'HEAD')}\n")
+    siblings = "".join(
+        _commit(k, f"M 100644 inline value\ndata {len(k)}\n{k}\n", "from refs/heads/shared\n")
+        for k in [*"ABCDE", "private"]
+    )
+    _import_pack(repo, "blob\nmark :1\ndata 1\nx\n" + shared + siblings)
+    _git(origin, "fetch", "--no-auto-maintenance", repo.as_uri(), *(f"refs/heads/{k}:refs/heads/{k}" for k in "ABCDE"))
+    for branch in "ABCDE":
+        _empty_child(origin, branch)
+    return origin, repo
+
+
+def _empty_child(origin, branch):
+    tip = _git(origin, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+               "commit-tree", f"{branch}^{{tree}}", "-p", branch, "-m", "child")
+    _git(origin, "update-ref", f"refs/heads/{branch}", tip)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_promisor_index_stops_local_tree_copies(tmp_path, monkeypatch, existing):
+    """Only one commit crosses the wire. Local tree copies return when Git ignores the index."""
+    origin, repo = _blobless_siblings(tmp_path)
+    _pilot(repo, monkeypatch)
+    packs = repo / ".git/objects/pack"
+    index = packs / "multi-pack-index"
+    ordinary, = [p for p in packs.glob("*.idx") if not p.with_suffix(".promisor").exists()]
+    if existing:
+        _git(repo, "multi-pack-index", "write")
+        assert ordinary.name.encode() in index.read_bytes()
+
+    def fetch(branch, *, repeat=False):
+        before = set(packs.glob("*.pack"))
+        trace = tmp_path / f"{branch}-{len(before)}.pack"
+        config = ["-c", "core.multiPackIndex=false"] if branch == "D" else []
+        ref = f"refs/remotes/origin/{branch}"
+        subprocess.run(
+            [cleanup.GIT, *config, "fetch", "--no-auto-maintenance", "origin", f"refs/heads/{branch}:{ref}"],
+            cwd=repo, check=True, timeout=30, env={**_git_env(), "GIT_TRACE_PACKFILE": str(trace)},
+        )
+        tip = _git(origin, "rev-parse", branch)
+        assert _git(repo, "rev-parse", ref) == tip
+        added = set(packs.glob("*.pack")) - before
+        if repeat:
+            assert not added and not (trace.exists() and trace.stat().st_size)
+            return
+        wire = trace.read_bytes()
+        assert wire[:4] == b"PACK" and int.from_bytes(wire[8:12]) == 1
+        assert any(p.read_bytes() == wire for p in added)
+        trees = set()
+        for pack in added:
+            rows = _git(repo, "verify-pack", "-v", str(pack)).splitlines()
+            if pack.read_bytes() == wire:
+                assert rows[0].split()[:2] == [tip, "commit"]
+            else:
+                trees.update(line.split()[0] for line in rows if line.split()[1] == "tree")
+        return trees
+
+    common = fetch("A") & fetch("B")
+    assert len(common) >= 256
+    fetch("B", repeat=True)
+    refs = _git(repo, "show-ref")
+    result = cleanup._git_maintenance(repo, apply=True)
+    assert result["ok"], result
+    assert _git(repo, "show-ref") == refs
+    assert len(common & fetch("C")) < len(common) / 100
+    assert common <= fetch("D")
+    assert len(common & fetch("E")) < len(common) / 100
+    assert ordinary.name.encode() not in index.read_bytes()
+    assert result["index"]["status"] == "verified"
+    assert result["index"]["packs"] == 5
+    assert result["index"]["elapsed_seconds"] > 0 and result["index"]["cpu_seconds"] >= 0
+    _git(repo, "multi-pack-index", "verify")
+    _git(repo, "fsck", "--full", "--no-dangling")
+    # Cross Git's auto pack threshold with reachable objects from the local branch.
+    objects = _git(repo, "rev-list", "--objects", "private", "^main").splitlines()
+    for row in objects[:52]:
+        subprocess.run([cleanup.GIT, "pack-objects", str(packs / "pack")], cwd=repo,
+                       input=row.split()[0] + "\n", text=True, check=True, capture_output=True, env=_git_env(), timeout=30)
+    result = cleanup._git_maintenance(repo, apply=True)
+    assert result["ok"] and result["changed"] and result["index"]["status"] == "verified", result
+    _empty_child(origin, "E")
+    assert len(common & fetch("E")) < len(common) / 100
+    assert _git(repo, "--no-lazy-fetch", "show", "private:value") == "private"
+    missing = _git(repo, "rev-list", "--objects", "--all", "--missing=print").splitlines()
+    assert [row for row in missing if row.startswith("?")] == ["?" + _git(origin, "rev-parse", "main:base")]
+    assert _git(repo, "show", "main:base") == "b"
+    monkeypatch.setenv("LU_LESSON_MIDX", "all")
+    refs = _git(repo, "show-ref")
+    assert cleanup._git_maintenance(repo, apply=True)["index"]["status"] == "verified"
+    assert _git(repo, "show-ref") == refs
+    assert all(p.name.encode() in index.read_bytes() for p in packs.glob("*.idx"))
+    _git(repo, "multi-pack-index", "verify")
+    _git(repo, "fsck", "--full", "--no-dangling")
+
+
+@pytest.mark.parametrize("case,status", [
+    ("off", "skipped"), ("other_root", "skipped"), ("other_origin", "skipped"), ("disabled", "skipped"),
+    ("full", "skipped"), ("no_filter", "skipped"), ("empty", "skipped"), ("unsupported", "skipped"),
+    ("version", "skipped"), ("bitmap", "deferred"), ("chain", "deferred"), ("lock", "deferred"),
+    ("incomplete", "failed"), ("symlink", "failed"), ("invalid_name", "failed"),
+])
+def test_promisor_index_guards(tmp_path, monkeypatch, case, status):
+    """No publication outside the approved clone, over a different layout or from a broken snapshot."""
+    _, repo = _blobless_base(tmp_path)
+    packs = repo / ".git/objects/pack"
+    marker, = packs.glob("*.promisor")
+    index = packs / "multi-pack-index"
+    _pilot(repo, monkeypatch)
+    assert cleanup._git_maintenance(repo, apply=False)["ok"] and not index.exists()
+    if case == "off":
+        monkeypatch.delenv("LU_LESSON_MIDX")
+    elif case == "other_root":
+        monkeypatch.setenv("LU_PRODUCT_ROOT", str(tmp_path))
+    elif case == "other_origin":
+        _git(repo, "remote", "set-url", "origin", (tmp_path / "other.git").as_uri())
+    elif case == "disabled":
+        _git(repo, "config", "core.multiPackIndex", "false")
+    elif case == "full":
+        _git(repo, "config", "remote.origin.promisor", "false")
+    elif case == "no_filter":
+        _git(repo, "config", "--unset", "remote.origin.partialclonefilter")
+    elif case == "empty":
+        marker.unlink()
+    elif case == "unsupported":
+        index.symlink_to(tmp_path / "absent")
+    elif case == "version":
+        index.write_bytes(b"MIDX\xff" + bytes(7))
+    elif case == "bitmap":
+        (packs / ("multi-pack-index-" + "0" * 40 + ".bitmap")).touch()
+    elif case == "chain":
+        (packs / "multi-pack-index.d").mkdir()
+        (packs / "multi-pack-index.d/multi-pack-index-chain").touch()
+    elif case == "lock":
+        (packs / "multi-pack-index.lock").touch()
+    elif case == "incomplete":
+        (packs / ("pack-" + "0" * 40 + ".promisor")).touch()
+    elif case == "symlink":
+        marker.unlink()
+        marker.symlink_to(marker.with_suffix(".pack"))
+    elif case == "invalid_name":
+        (packs / "pack-incorrect.promisor").touch()
+    result = cleanup._git_maintenance(repo, apply=True)
+    assert result["ok"] is (status != "failed"), result
+    assert result["index"]["status"] == status and result["index"]["detail"]
+    if case == "version":
+        assert index.read_bytes() == b"MIDX\xff" + bytes(7)
+    else:
+        assert not index.exists()
+
+
+@pytest.mark.parametrize("fault", ["write", "verify", "timeout", "vanished", "partial"])
+def test_promisor_index_failure_reaches_receipt(tmp_path, monkeypatch, fault):
+    """Failure after a good GC still fails maintenance, including exhaustion of GC's shared budget."""
+    _, repo = _blobless_base(tmp_path)
+    _pilot(repo, monkeypatch)
+    original = cleanup._bounded_git
+    gc_deadline = None
+
+    def fail(root, fd, deadline, *args, **kwargs):
+        nonlocal gc_deadline
+        if args[-2:] == ("gc", "--auto"):
+            gc_deadline = deadline
+        if args[:2] == ("multi-pack-index", fault):
+            return subprocess.CompletedProcess(args, 1, "", "injected failure")
+        if args[:2] == ("multi-pack-index", "write"):
+            assert deadline == gc_deadline
+            if fault == "timeout":
+                with patch.object(cleanup.time, "monotonic", return_value=deadline + 1):
+                    return original(root, fd, deadline, *args, **kwargs)
+        result = original(root, fd, deadline, *args, **kwargs)
+        if args[:2] == ("multi-pack-index", "verify"):
+            packs = repo / ".git/objects/pack"
+            if fault == "vanished":
+                next(packs.glob("*.promisor")).unlink()
+            if fault == "partial":
+                with (packs / "multi-pack-index").open("r+b") as index:
+                    index.seek(8)
+                    index.write(bytes(4))
+        return result
+
+    monkeypatch.setattr(cleanup, "_bounded_git", fail)
+    result = cleanup._maintenance_repo_result(repo, apply=True)
+    assert result["errors"] and not result["maintenance"]["ok"]
+    if fault == "timeout":
+        assert result["maintenance"]["index"]["status"] == "timeout"
+    else:
+        assert result["maintenance"]["index"]["status"] == "failed"
+        if fault in {"write", "verify"}:
+            assert fault in result["errors"][0]
 
 
 def _pack_threshold(repo: Path) -> None:
