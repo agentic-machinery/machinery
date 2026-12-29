@@ -2022,7 +2022,7 @@ def test_silence_requires_live_observed_output_and_child_free_window(tmp_path, m
     send.assert_not_called()
 
 
-@pytest.mark.parametrize("boundary", ["direct", "forwarder", "sources"])
+@pytest.mark.parametrize("boundary", ["direct", "forwarder", "sources", "local-sources", "agy-write"])
 def test_waiting_child_blocks_real_silent_provider_notice(tmp_path, monkeypatch, boundary, request):
     """A waiting command blocks the alert. The resident sandbox forwarder and Sources relay do not."""
     import socket
@@ -2037,7 +2037,9 @@ def test_waiting_child_blocks_real_silent_provider_notice(tmp_path, monkeypatch,
     send = Mock(return_value=DeliveryReceipt(True, "fleet-comms", "orderer", "sent"))
     monkeypatch.setattr(FleetCommsNotifier, "send", send)
     monkeypatch.chdir(tmp_path)
-    wrapped = boundary != "direct"
+    spec = SimpleNamespace(task_id="real", agent="agy" if boundary == "agy-write" else "codex",
+                           mode="workspace-write" if boundary in ("direct", "agy-write") else "read-only",
+                           agy_account="b" if boundary == "agy-write" else None)
     code = """
 import socket, subprocess, sys
 if len(sys.argv) > 1:
@@ -2057,20 +2059,34 @@ if len(sys.argv) > 1:
     relay.wait(timeout=5)
 """
     rec = _silent_run(tmp_path, "real", None)
-    watch = silence.SilenceWatch("real", rec["run_nonce"], "codex", wrapped=wrapped)
+    watch = worker._silence_watch(spec, rec["run_nonce"])
     stream = Path(rec["log_paths"]["stdout"])
     stream.parent.mkdir()
     cmd = [sys.executable, "-c", code]
-    if wrapped:
+    if spec.mode == "read-only":
         egress = socket.socket(socket.AF_UNIX)
         request.addfinalizer(egress.close)
         egress.bind("egress.sock")
         egress.listen()
         (tmp_path / "forwarder.py").write_bytes(Path(attempt_forwarder.__file__).read_bytes())
         cmd = [sys.executable, "-I", str(tmp_path / "forwarder.py"), str(tmp_path / "egress.sock"), *cmd]
-        if boundary == "sources":
+        if boundary in ("sources", "local-sources"):
             (tmp_path / "stdio.py").write_bytes(Path(attempt_proxy.__file__).read_bytes())
             cmd.extend([sys.executable, "-I", str(tmp_path / "stdio.py"), str(tmp_path / "sources.sock")])
+    if boundary in ("local-sources", "agy-write"):
+        launcher = """
+import subprocess, sys
+# A local Sources connection leaves one resident process beside bwrap.
+server = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) if sys.argv[1] == "local-sources" else None
+try:
+    sys.exit(subprocess.call(sys.argv[2:], timeout=10))
+finally:
+    if server:
+        server.communicate(b"go\\n", timeout=5)
+"""
+        cmd = [sys.executable, "-c", launcher, boundary, "bwrap", "--die-with-parent", "--unshare-net",
+               "--unshare-pid", "--ro-bind", "/", "/", "--bind", str(tmp_path), str(tmp_path),
+               "--dev", "/dev", "--proc", "/proc", "--", *cmd]
     with stream.open("wb") as out, subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=out) as provider:
         seen = []
 
@@ -2082,14 +2098,14 @@ if len(sys.argv) > 1:
 
         def sample():
             if len(seen) == 1 and not send.called:
-                assert not silence.provider_idle(provider.pid, "codex", wrapped)
+                assert not silence.provider_idle(provider.pid, spec.agent, watch.wrapped)
                 watch.check(provider.pid, seen[-1], datetime.now(UTC) + timedelta(minutes=16))
                 send.assert_not_called()
                 provider.stdin.write(b"go\n")
                 provider.stdin.flush()
                 seen.append(None)
             elif len(seen) == 3:
-                assert silence.provider_idle(provider.pid, "codex", wrapped)
+                assert silence.provider_idle(provider.pid, spec.agent, watch.wrapped)
                 watch.check(provider.pid, seen[-1], datetime.now(UTC) + timedelta(minutes=32))
                 send.assert_called_once()
                 assert provider.poll() is None

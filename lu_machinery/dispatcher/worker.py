@@ -3522,6 +3522,15 @@ def _in_boundary(spec: TaskSpec) -> bool:
     return spec.mode == "read-only" and spec.agent not in {"agy", "muse"}
 
 
+def _silence_watch(spec: TaskSpec, nonce: str) -> dispatch_settle.SilenceWatch:
+    from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT
+
+    # providers.agy.build projects bound write accounts inside a separate mount namespace.
+    bound_write = spec.agent == "agy" and spec.agy_account not in (None, DEFAULT_AGY_ACCOUNT)
+    wrapped = spec.mode == "read-only" or _in_boundary(spec) or bound_write
+    return dispatch_settle.SilenceWatch(spec.task_id, nonce, spec.agent, wrapped=wrapped)
+
+
 # A typed setup refusal code is a single ASCII token (never a path, secret, or multiline message).
 _SETUP_REFUSAL_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 # A provider refusal raised as a plain ValueError leads its message with its code, ``<code>: <detail>`` or the bare
@@ -3755,7 +3764,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             _raise_child_oom_score_adj(getattr(child, "pid", None))
             observer = getattr(providers.load(spec.agent), "terminal_result_observer", None)
             hard_timeout, silence_timeout, initial_response_timeout = deadlines(record)
-            silence = dispatch_settle.SilenceWatch(task_id, run_nonce, spec.agent, wrapped=spec.mode == "read-only")
+            silence = _silence_watch(spec, run_nonce)
 
             def output(at: str) -> None:
                 record["last_output_at"] = at
@@ -5175,9 +5184,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                 observer = getattr(provider, "model_observer", None)
                 observe_model = observer(stdout_path) if source and observer else None
 
-                silence = dispatch_settle.SilenceWatch(
-                    spec.task_id, record["run_nonce"], spec.agent, wrapped=spec.mode == "read-only" or _in_boundary(spec),
-                )
+                silence = _silence_watch(spec, record["run_nonce"])
 
                 def watch(observe_model=observe_model, source=source, sample=silence):
                     # A running author's commits are reviewable only once its record attests the model (#12014).

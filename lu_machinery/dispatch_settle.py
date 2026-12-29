@@ -36,18 +36,25 @@ def provider_idle(pid: int, agent: str, wrapped: bool = False) -> bool:
         if _process_stat(Path(f"/proc/{pid}/stat")).state in {b"Z", b"X"}:
             return False
         children = _children(pid)
-        # The boundary process launches bwrap, which may have its own namespace init.
-        # Only follow a single unambiguous bwrap chain to the provider.
-        while wrapped and (
-            Path(f"/proc/{pid}/comm").read_bytes().strip() == b"bwrap"
-            or (len(children) == 1 and Path(f"/proc/{children[0]}/comm").read_bytes().strip() == b"bwrap")
-        ):
-            if len(children) != 1:
-                return False
-            pid = children[0]
-            children = _children(pid)
         relays: tuple[list[bytes], ...] = ()
         if wrapped:
+            def bwrap(process: int) -> bool:
+                return Path(f"/proc/{process}/comm").read_bytes().strip() == b"bwrap"
+
+            # Only the outer launcher can have a local Sources server alongside
+            # the sandbox. Inside bwrap every command belongs to the provider.
+            if not bwrap(pid):
+                sandboxes = [child for child in children if bwrap(child)]
+                if len(sandboxes) > 1:
+                    return False
+                if sandboxes:
+                    pid = sandboxes[0]
+                    children = _children(pid)
+            while bwrap(pid):
+                if len(children) != 1:
+                    return False
+                pid = children[0]
+                children = _children(pid)
             argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0", 4)
             if len(argv) == 5 and argv[1] == b"-I" and argv[2].endswith(b"/forwarder.py"):
                 from lu_machinery.dispatcher.write_boundary import sources_command
