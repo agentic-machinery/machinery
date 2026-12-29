@@ -737,6 +737,10 @@ def resolve_placed_pr(
         return 1, {"selected": None, "reason_code": "relay_review_resolution_unavailable"}
     snapshot = result.get("routing_snapshot")
     if not isinstance(snapshot, dict):  # pre-routing failure may contain the location of main's task store
+        if result.get("reason_code") == "AUTHOR_UNRESOLVED" and result.get("missing_author_help"):
+            return 1, {
+                "selected": None, "reason_code": "AUTHOR_UNRESOLVED", "fail_closed_reason": result["missing_author_help"],
+            }
         if result.get("reason_code") == _lazy("ReviewRecordsUnreadable").reason_code:
             return 1, {
                 "selected": None, "reason_code": result["reason_code"], "fail_closed_reason": result["fail_closed_reason"],
@@ -905,6 +909,14 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
                     ),
                     "branch_facts": facts.receipt(),
                 }
+                # Only a commit SHA and a validated task ID may cross the relay, never the local task root.
+                for commit in facts.commits:
+                    if commit.missing_task_id:
+                        failed["missing_author_help"] = (
+                            f"Commit {commit.sha} names task {commit.missing_task_id}, whose record is missing. "
+                            "Ask the coordinator to verify the original run and identify its author manually."
+                        )
+                        break
                 state["resolved_reviewer"] = failed
                 _save_state(args.state_file, state)
                 print(json.dumps(failed, indent=2))

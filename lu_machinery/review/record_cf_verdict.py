@@ -1147,6 +1147,7 @@ class CommitAttribution:
     author_models: tuple[str, ...] = ()
     authorship: str | None = None
     task_store_id: str | None = None  # exact key of a verified task record, before comparison normalization
+    missing_task_id: str | None = None  # exact trailer spelling for diagnostics only, never proof of identity
 
 
 def _author_model_family(harness: str, model: str) -> str:
@@ -1319,6 +1320,9 @@ def _attribute_trailer(commit_sha: str | None, trailer: str, *, repository: str,
         normalize_review_task_id(record_task_id, agent=harness) if isinstance(record_task_id, str) else None,
         author_models,
         task_store_id=model if has_record and source != "task-record-relay" and record_task_id == model else None,
+        missing_task_id=(
+            model if source == "unresolved-author" and REVIEW_TASK_ID.fullmatch(model) and ".." not in model else None
+        ),
     )
 
 
