@@ -1049,7 +1049,7 @@ def test_pull_requests_route_reports_unknown_when_github_fails(monkeypatch, tmp_
                              ({"mergeQueueEntry": {"position": 1, "state": []}}, 1),
                              ({"createdAt": "2030-01-01"}, 1), ({"createdAt": "2030-01-01T00:00:00+05:00"}, 1),
                              ({"createdAt": None}, 1), ({"headRefName": 7}, 1), ({}, 2**31),
-                             ({"headRefOid": "different"}, 1), ({"title": None}, 1), ({"title": 7}, 1)):
+                             ({"title": None}, 1), ({"title": 7}, 1)):
         repos["r1"] = {"isPrivate": False, "pullRequests": {"totalCount": total, "nodes": [{**_open_pr("codex/x", 3), **malformed}]}}
         _graphql_result(monkeypatch, 0, json.dumps({"data": repos}))
         assert git_hygiene_router.compute_pull_requests(tmp_path)["repositories"][1]["status"] == "unknown", malformed
@@ -1166,6 +1166,19 @@ def test_open_pull_pages_report_missing_rows_and_keep_holds_when_titles_are_with
     assert all(str(n) in overflow["coverage_note"] for n in (100, 107, 7))
     assert private["pull_requests"][0]["title"] is None
     assert private["pull_requests"][0]["held"] is True
+
+
+def test_moved_pr_head_withholds_only_that_prs_checks(tmp_path, monkeypatch):
+    """A branch moving during the read can hide every other pull and revoke public confirmation."""
+    _three_repo_registry(monkeypatch)
+    moved = {**_open_pr("feature", 1), "headRefOid": "new"}
+    stable = _open_pr("other", 2)
+    repos = _canonical({"r0": {"isPrivate": False, "pullRequests": {"totalCount": 2, "nodes": [moved, stable]}}})
+    _graphql_result(monkeypatch, 0, json.dumps({"data": repos}))
+    row = git_hygiene_router.compute_pull_requests(tmp_path)["repositories"][0]
+    assert (row["status"], row["private"], row["open_total"], row["missing_heads"]) == ("ok", False, 2, 1)
+    assert [(p["ci"], p["review"]) for p in row["pull_requests"]] == [(None, None), ("success", "success")]
+    assert "incomplete" in row["coverage_note"]
 
 
 def _graphql_repos(*repo_nodes: list[dict]) -> str:

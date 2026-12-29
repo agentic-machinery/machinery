@@ -1525,10 +1525,16 @@ def _recorded_task_reference(
     return recorded if isinstance(recorded, str) else None
 
 
+def _pr_head(node: dict[str, Any]) -> dict[str, Any]:
+    # A branch can move between GitHub's PR and ref reads. Only its checks are uncertain.
+    target = _mapping(_mapping(node.get("headRef")).get("target"))
+    return target if target.get("oid") == node.get("headRefOid") else {}
+
+
 def _pull_request_row(
     node: dict[str, Any], *, private: bool, repository: str, slugs: frozenset[str], tasks_dir: Path,
 ) -> dict[str, Any]:
-    commit = _mapping(_mapping(node.get("headRef")).get("target"))
+    commit = _pr_head(node)
     rollup = _mapping(commit.get("statusCheckRollup"))
     review = _mapping(_mapping(commit.get("status")).get("context"))
     queue = node.get("mergeQueueEntry") if isinstance(node.get("mergeQueueEntry"), dict) else None
@@ -1730,7 +1736,7 @@ def _complete_pull_request(node: object) -> bool:
     commit = _mapping(head).get("target")
     if not isinstance(commit, dict) or not commit.keys() >= {"oid", "statusCheckRollup", "status"}:
         return False
-    if commit["oid"] != node["headRefOid"]:
+    if not isinstance(commit["oid"], str) or not commit["oid"]:
         return False
     rollup, status = commit["statusCheckRollup"], commit["status"]
     if rollup is not None and not (isinstance(rollup, dict) and _enum(rollup.get("state"), _CI_ENUM)):
@@ -1745,7 +1751,7 @@ def _complete_pull_request(node: object) -> bool:
 
 def _pull_coverage(total: int, pulls: list[Any]) -> dict[str, Any]:
     missing = total - len(pulls)
-    missing_heads = sum(isinstance(pr, dict) and pr.get("headRef") is None and "headRef" in pr for pr in pulls)
+    missing_heads = sum(isinstance(pr, dict) and "headRef" in pr and not _pr_head(pr) for pr in pulls)
     notes = []
     if missing:
         notes.append(f"Showing {len(pulls)} of {total} open pull requests. {missing} missing. Counts incomplete.")
