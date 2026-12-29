@@ -207,7 +207,7 @@ def turn_compactions(record: Mapping[str, Any]) -> CompactionCount:
                 if not raw:
                     continue
                 try:
-                    event = json_depth.loads(raw, max_depth=512)
+                    event = json_depth.loads(raw, max_depth=json_depth.MAX_DEPTH_CEILING)
                 except (ValueError, RecursionError):
                     return CompactionCount(None, "unreadable_record")
                 if not isinstance(event, dict):
@@ -532,11 +532,10 @@ def check(
     result.update(profile_id=profile["profile_id"], boundary_tokens=boundary)
 
     measured = turn_occupancy(record, now=now) if occupancy is None else occupancy
-    tokens_known = measured.tokens is not None and measured.observed_at is not None
-    if tokens_known:
-        assert measured.tokens is not None
-        result["context_tokens"] = measured.tokens
-        result["context"] = "at_boundary" if measured.tokens >= boundary else "below_boundary"
+    measured_tokens = measured.tokens if measured.observed_at is not None else None
+    if measured_tokens is not None:
+        result["context_tokens"] = measured_tokens
+        result["context"] = "at_boundary" if measured_tokens >= boundary else "below_boundary"
     else:
         result["context"] = "unknown"
         result["reason"] = measured.reason
@@ -558,7 +557,7 @@ def check(
             result["compactions"] = "unknown"
             result["compaction_reason"] = counted.reason
 
-    token_crossed = tokens_known and measured.tokens is not None and measured.tokens >= boundary
+    token_crossed = measured_tokens is not None and measured_tokens >= boundary
     if not compaction_crossed and not token_crossed:
         return result
 
