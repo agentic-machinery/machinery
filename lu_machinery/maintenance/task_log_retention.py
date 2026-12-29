@@ -571,7 +571,7 @@ def _allocated(info: os.stat_result, seen: set[tuple[int, int]]) -> int:
 class _Handoffs:
     """Collect cross-task references once during inventory, before expiry can remove a prompt."""
 
-    by_task: dict[str, list[str]] = field(default_factory=lambda: defaultdict(list))
+    by_task: dict[str, list[str]] = field(default_factory=dict)
     complete: bool = True
 
     def add(self, text: str, owner: str) -> None:
@@ -581,7 +581,7 @@ class _Handoffs:
             if ".artifacts/" in line:
                 for source in set(re.findall(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\.artifacts/", line)):
                     if source != owner:
-                        self.by_task[source].append(line)
+                        self.by_task.setdefault(source, []).append(line)
 
 
 def _classify(parent: str, fd: int, name: str, handoffs: _Handoffs) -> tuple[str, str | None]:
