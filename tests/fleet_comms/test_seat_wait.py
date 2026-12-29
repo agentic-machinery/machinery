@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -3141,7 +3142,7 @@ def test_lead_wakes_within_ten_seconds_of_new_information(
     repo = "owner/repo"
     _write_worker_task(tasks, lead, run_nonce="a" * 32, orchestrator_stream_id="epic:1")
     worker = _write_worker_task(
-        tasks, "worker", run_nonce="b" * 32, parent_task_id=lead, repo=repo, delivery_pr=f"{repo}#1",
+        tasks, "worker", run_nonce="b" * 32, parent_task_id=lead, repo=repo,
     )
     clock = FakeClock()
     arrived: float | None = None
@@ -3172,6 +3173,7 @@ def test_lead_wakes_within_ten_seconds_of_new_information(
 
     payload, ok = run_seat_wait(
         recipient=lead, timeout=60, watch_parent_task_id=lead, deliver_mail=True,
+        prs=((repo, 1),) if event == "pr" else (),
         root=plane, tasks_dir=tasks, worker_id=lead, clock=clock.monotonic,
         sleep_fn=publish_after_poll, utc_now=clock.utc_now, repo_pr_reader=read_pr,
     )
@@ -3181,15 +3183,15 @@ def test_lead_wakes_within_ten_seconds_of_new_information(
         assert payload["pr_event"] == "ci_red"
 
 
-def test_ac03_two_workers_two_prs_red_check_and_all_pr_events(
+def test_live_worker_checks_stay_in_lines_without_waking(
     isolated_env: tuple[Path, Path, Path],
 ) -> None:
-    """Defect class: lead seat-wait ignores PR events across multiple workers or omits watched workers/PRs from its answer lines (AC-03)."""
+    """Red and pending checks on workers' PRs stay visible through the wait."""
     from lu_machinery.orchestration import pr_wait
 
     plane, tasks, _ = isolated_env
     repo = "agentic-machinery/machinery"
-    h1, h2, msha = "1" * 40, "2" * 40, "9" * 40
+    h1, h2 = "1" * 40, "2" * 40
     lead_id, lead_nonce = "turn-lead-pr", "e" * 32
     _write_worker_task(tasks, lead_id, status="running", run_nonce=lead_nonce, orchestrator_stream_id="epic:6943")
     _write_worker_task(tasks, "w1", status="running", run_nonce="a" * 32, parent_task_id=lead_id, parent_run_nonce=lead_nonce, repo=repo, worktree_branch="agy/w1", head_sha=h1)
@@ -3225,9 +3227,7 @@ def test_ac03_two_workers_two_prs_red_check_and_all_pr_events(
         repo_pr_reader=fake_reader,
     )
     assert ok is True
-    assert payload["event"] == "pr"
-    assert payload["pr_event"] == "ci_red"
-    assert payload["pr_events"][0]["number"] == 102
+    assert payload["event"] == "timeout"
     # Answer must include one line for EVERY watched worker and EVERY watched PR.
     lines = payload["lines"]
     assert any(line.startswith("worker w1 ") and "status=running" in line for line in lines)
@@ -3235,10 +3235,21 @@ def test_ac03_two_workers_two_prs_red_check_and_all_pr_events(
     assert any(line.startswith(f"pr {repo}#101 ") and f"head={h1}" in line and "checks=pending(CI Gate)" in line for line in lines)
     assert any(line.startswith(f"pr {repo}#102 ") and f"head={h2}" in line and "checks=red(Ruff)" in line for line in lines)
 
-    # Now cover ready, verdict_rejected, ejected, merged, and closed via explicit --pr without a worker.
-    _write_worker_task(tasks, "lead-explicit", status="running", run_nonce="9" * 32, orchestrator_stream_id="epic:6943", repo=None)
+
+def test_workerless_prs_keep_actionable_wakes(isolated_env: tuple[Path, Path, Path]) -> None:
+    """An explicit PR without a live worker still wakes on each actionable event once."""
+    from lu_machinery.orchestration import pr_wait
+
+    plane, tasks, _ = isolated_env
+    clock = FakeClock()
+    h1, h2, msha = "1" * 40, "2" * 40, "9" * 40
+    _write_worker_task(tasks, "lead-explicit", run_nonce="9" * 32, orchestrator_stream_id="epic:6943", repo=None)
     extra_repo = "owner/extra"
     scenarios = [
+        (
+            "ci_red",
+            pr_wait.ObservedPR(repo=extra_repo, number=501, state="OPEN", head_sha=h1, checks_state="red", failed_checks=("CI",), verdict_state="needs-CF", in_merge_queue=False),
+        ),
         (
             "ready",
             pr_wait.ObservedPR(repo=extra_repo, number=501, state="OPEN", head_sha=h1, checks_state="green", verdict_state="APPROVED", in_merge_queue=False),
@@ -3262,25 +3273,141 @@ def test_ac03_two_workers_two_prs_red_check_and_all_pr_events(
     ]
     for expected_event, obs in scenarios:
         clock.advance(46.0)
-        p_ev, ok_ev = run_seat_wait(
-            recipient="lead-explicit",
-            timeout=0.0,
-            prs=((extra_repo, obs.number),),
-            root=plane,
-            tasks_dir=tasks,
-            worker_id="lead-explicit-1",
-            clock=clock.monotonic,
-            sleep_fn=clock.sleep,
-            utc_now=clock.utc_now,
-            repo_pr_reader=lambda r, *, pr_numbers=(), include_open=True, _o=obs, **_kw: pr_wait.RepoPRBatch(
-                repo=r, ok=True, by_number={_o.number: _o}
-            ),
-        )
+        wait = {
+            "recipient": "lead-explicit", "timeout": 0.0, "prs": ((extra_repo, obs.number),),
+            "root": plane, "tasks_dir": tasks, "worker_id": "lead-explicit-1",
+            "clock": clock.monotonic, "sleep_fn": clock.sleep, "utc_now": clock.utc_now,
+        }
+
+        def read_pr(r: str, *, observation: pr_wait.ObservedPR = obs, **_kw: Any) -> pr_wait.RepoPRBatch:
+            return pr_wait.RepoPRBatch(repo=r, ok=True, by_number={observation.number: observation})
+
+        p_ev, ok_ev = run_seat_wait(**wait, repo_pr_reader=read_pr)
         assert ok_ev is True, expected_event
         assert p_ev["event"] == "pr", expected_event
         assert p_ev["pr_event"] == expected_event
         if expected_event == "merged":
             assert any(f"merge={msha}" in ln for ln in p_ev["lines"])
+        again, ok_again = run_seat_wait(**wait, repo_pr_reader=read_pr)
+        assert ok_again and again["event"] == "timeout", expected_event
+
+
+@pytest.mark.parametrize(("worker_status", "checks", "verdict"), [
+    ("running", "green", "APPROVED"),
+    ("spawning", "pending", "CHANGES_REQUESTED"),
+    ("queued", "red", "BLOCKED"),
+])
+def test_adopted_live_worker_verdict_does_not_wake(
+    isolated_env: tuple[Path, Path, Path], worker_status: str, checks: str, verdict: str,
+) -> None:
+    """An adopted worker owns checks and review even when the PR is also watched explicitly."""
+    from lu_machinery.dispatcher import queue, worker
+    from lu_machinery.orchestration import pr_wait
+
+    plane, tasks, _ = isolated_env
+    repo = "owner/repo"
+    lead, predecessor = "turn-live-pr", "turn-predecessor"
+    lead_nonce, pred_nonce, worker_nonce = "a" * 32, "b" * 32, "c" * 32
+    _write_worker_task(tasks, lead, run_nonce=lead_nonce, orchestrator_stream_id="epic:1")
+    _write_worker_task(tasks, predecessor, status="done", run_nonce=pred_nonce, orchestrator_stream_id="epic:1")
+    _record_takeover(tasks, predecessor, pred_nonce, lead, lead_nonce)
+    if worker_status == "queued":
+        queue_dir = tasks / queue.DIRECTORY
+        queue_dir.mkdir()
+        (queue_dir / "ticket.json").write_text(json.dumps({
+            "task_id": "worker", "run_nonce": worker_nonce, "turn": pred_nonce,
+            "repo": repo, "pr": 1, "queued_at": "2026-12-29T12:00:00Z",
+            "pid": os.getpid(), "process_start": worker._identity(os.getpid()),
+        }))
+    else:
+        _write_worker_task(
+            tasks, "worker", status=worker_status, run_nonce=worker_nonce,
+            parent_task_id=predecessor, parent_run_nonce=pred_nonce, repo=repo, delivery_pr=f"{repo}#1",
+        )
+    observed = pr_wait.ObservedPR(
+        repo=repo, number=1, state="OPEN", head_sha="6" * 40, checks_state=checks,
+        verdict_state=verdict, in_merge_queue=False,
+    )
+    clock = FakeClock()
+    payload, ok = run_seat_wait(
+        recipient=lead, timeout=0.0, watch_parent_task_id=lead, deliver_mail=True, prs=((repo, 1),),
+        root=plane, tasks_dir=tasks, worker_id=f"{lead}-{lead_nonce}",
+        clock=clock.monotonic, sleep_fn=clock.sleep, utc_now=clock.utc_now,
+        repo_pr_reader=lambda r, **_kw: pr_wait.RepoPRBatch(repo=r, ok=True, by_number={1: observed}),
+    )
+    assert ok and payload["event"] == "timeout"
+    assert any(line.startswith("worker worker ") and f"status={worker_status}" in line for line in payload["lines"])
+    assert any(line.startswith(f"pr {repo}#1 ") and f"checks={checks} verdict={verdict}" in line
+               for line in payload["lines"])
+
+
+def test_live_worker_pr_ejection_does_not_wake_as_ready_on_restart(
+    isolated_env: tuple[Path, Path, Path],
+) -> None:
+    """An unchanged PR wakes for a detected dequeue once, then for a later merge or closure."""
+    from lu_machinery.orchestration import pr_wait
+
+    plane, tasks, _ = isolated_env
+    lead, nonce, repo = "lead-ejection", "a" * 32, "owner/repo"
+    _write_worker_task(tasks, lead, run_nonce=nonce, orchestrator_stream_id="epic:1")
+    _write_worker_task(tasks, "worker", run_nonce="b" * 32, parent_task_id=lead, repo=repo, delivery_pr=f"{repo}#1")
+    clock = FakeClock()
+    observed = pr_wait.ObservedPR(
+        repo=repo, number=1, state="OPEN", head_sha="1" * 40, checks_state="green",
+        verdict_state="APPROVED", in_merge_queue=True,
+    )
+
+    def wait() -> dict[str, Any]:
+        payload, ok = run_seat_wait(
+            recipient=lead, timeout=0.0, watch_parent_task_id=lead, deliver_mail=True,
+            root=plane, tasks_dir=tasks, worker_id=f"{lead}-{nonce}",
+            clock=clock.monotonic, sleep_fn=clock.sleep, utc_now=clock.utc_now,
+            repo_pr_reader=lambda r, **_kw: pr_wait.RepoPRBatch(repo=r, ok=True, by_number={1: observed}),
+        )
+        assert ok
+        return payload
+
+    assert wait()["event"] == "timeout"
+    clock.advance(46.0)
+    observed = replace(observed, in_merge_queue=False)
+    assert wait()["pr_event"] == "ejected"
+    assert wait()["event"] == "timeout"
+    for state, expected_event in [("CLOSED", "closed"), ("MERGED", "merged")]:
+        clock.advance(46.0)
+        observed = replace(observed, state=state)
+        assert wait()["pr_event"] == expected_event
+        assert wait()["event"] == "timeout"
+
+
+def test_github_unavailable_wildcard_expires_when_its_worker_ends(
+    isolated_env: tuple[Path, Path, Path],
+) -> None:
+    """An unavailable branch lookup describes a live worker and disappears when it ends."""
+    from lu_machinery.orchestration import pr_wait
+
+    plane, tasks, _ = isolated_env
+    lead, nonce, repo = "lead-unknown-pr", "a" * 32, "owner/repo"
+    _write_worker_task(tasks, lead, run_nonce=nonce, orchestrator_stream_id="epic:1")
+    clock = FakeClock()
+
+    def wait(status: str) -> dict[str, Any]:
+        _write_worker_task(tasks, "worker", status=status, run_nonce="b" * 32, parent_task_id=lead,
+                           repo=repo, worktree_branch="codex/worker")
+        payload, ok = run_seat_wait(
+            recipient=lead, timeout=0.0, watch_parent_task_id=lead, deliver_mail=True,
+            root=plane, tasks_dir=tasks, worker_id=f"{lead}-{nonce}",
+            clock=clock.monotonic, sleep_fn=clock.sleep, utc_now=clock.utc_now,
+            repo_pr_reader=lambda r, **_kw: pr_wait.RepoPRBatch(repo=r, ok=False, reason="github_unavailable"),
+        )
+        assert ok
+        return payload
+
+    live = wait("running")
+    assert live["event"] == "timeout"
+    assert any(line.startswith(f"pr {repo}#* ") and "reason=github_unavailable" in line for line in live["lines"])
+    ended = wait("done")
+    assert ended["event"] == "workers"
+    assert not any(line.startswith(f"pr {repo}#* ") for line in ended["lines"])
 
 
 def test_ac04_github_or_task_store_unreadable_shows_unknown_and_mail_workers_keep_waking(
