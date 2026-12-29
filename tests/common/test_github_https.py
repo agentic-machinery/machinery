@@ -5,6 +5,7 @@ import multiprocessing
 import os
 import select
 import signal
+import socket
 import ssl
 import subprocess
 import threading
@@ -284,20 +285,26 @@ def test_rollback_uses_gh_api_only_when_enabled(api, tmp_path):
     assert api.client().request("GET", "user").value == [42]
 
 
-def test_signal_cancels_wait_and_restores_handler(api):
+def test_signal_cancels_wait_without_dropping_tls_and_restores_handler(api, monkeypatch):
     release = threading.Event()
+    versions = []
+
+    def observe(sock, how, shutdown=socket.socket.shutdown):
+        if how == socket.SHUT_RDWR:
+            versions.append(sock.version())
+        shutdown(sock, how)
 
     def cancel(request):
         os.kill(os.getpid(), signal.SIGHUP)
         release.wait(5)
-        return None
 
+    monkeypatch.setattr(socket.socket, "shutdown", observe)
     api.reply = cancel
     previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:
         assert api.client().request("GET", "wait", timeout=2).status == 599
         assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
-        assert len(api.calls) == 1
+        assert len(api.calls) == len(versions) == 1 and versions[0]
     finally:
         release.set()
         signal.signal(signal.SIGHUP, previous)

@@ -1949,7 +1949,7 @@ class _HTTPSRequest:
                 self.cancelled = True
                 if self.sock is not None:
                     with suppress(OSError):
-                        self.sock.shutdown(socket.SHUT_RDWR)
+                        socket.socket.shutdown(self.sock, socket.SHUT_RDWR)  # Keep TLS active until the sender stops.
             if executor is not None:
                 executor.shutdown(wait=False, cancel_futures=True)
             if self.idle:
