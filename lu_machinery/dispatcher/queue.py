@@ -1274,7 +1274,7 @@ def _spawn(ticket: Ticket | None = None, *, env: Mapping[str, str] | None = None
         return _watchers(ticket, os.environ if env is None else env)
     process, _ = dispatch_isolation.spawn_detached_worker(
         [sys.executable, "-I", "-m", "lu_machinery.dispatcher.queue", "first"],
-        task_id="queue-first", run_nonce=uuid.uuid4().hex, env=dict(os.environ),
+        task_id="queue-first", run_nonce=uuid.uuid4().hex, popen=subprocess.Popen, env=dict(os.environ),
         stdin=subprocess.PIPE, allow_fallback=not admission.is_managed_host(),
     )
     return process
@@ -1674,7 +1674,11 @@ def _watch(group: str) -> int:
     checking: dict[str, concurrent.futures.Future[bool]] = {}
     sampled = threading.Event()
     last_scan: tuple[int, int] | None = None
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as probes:
+    peers: set[str] = set()
+    with contextlib.suppress(placement.PlacementError, OSError):
+        peers = placement.PlacementConfiguration.load().servers.keys() - {placement.MAIN}
+    # Keep one probe available if a peer is added after startup.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(peers) or 1) as probes:
         while True:
             try:
                 # Atomic ticket replacement changes the directory. Staggered deadlines within one
