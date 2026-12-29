@@ -71,6 +71,7 @@ from lu_machinery.dispatcher.placement_base import (
     unit_name,
 )
 from lu_machinery.dispatcher.store import TERMINAL, _record_artifact_directory
+from lu_machinery.orchestration import server_full
 from lu_machinery.orchestration.task_record_store import task_state_lock
 
 WEIGHTS = {"prefer": 1.5, "normal": 1.0, "less_often": 0.5, "manual_only": 0.0}
@@ -308,6 +309,23 @@ class Snapshot:
     load_per_cpu: float | None = None  # None: it did not say
     disk_used_pct: float | None = None  # None: it did not say
     recent_starts: int = 0  # starts placed on this server within RECENT_START_WINDOW_S
+    cpu_avg10: float | None = None
+    cpu_avg60: float | None = None
+    io_full_avg60: float | None = None
+    sample_age_s: float | None = None
+    received_at: float | None = None
+
+    def readings(self, now: float) -> server_full.Readings:
+        # taken_at precedes SSH. Bound transit without counting the peer's collection time twice.
+        age = server_full.number(self.sample_age_s)
+        memory_age = server_full.number(self.memory_psi_age_s)
+        received = self.received_at if self.received_at is not None else self.taken_at
+        if age is None or memory_age is None or not self.taken_at <= received <= now:
+            age = None
+        else:
+            age = max(now - self.taken_at, max(age, memory_age) + (now - received))
+        return server_full.Readings(self.load_per_cpu, self.cpu_avg10, self.cpu_avg60, self.io_full_avg60,
+                                    self.memory_psi_some_avg10, self.memory_psi_some_avg60, age)
 
 
 def _hello_names(value: object) -> frozenset[str] | None:
@@ -603,6 +621,10 @@ class PlacementConfiguration:
                 memory_psi_some_total=psi_total,
                 memory_psi_age_s=psi_age,
                 load_per_cpu=cast("float | None", hello.get("load_per_cpu")),
+                cpu_avg10=server_full.number(hello.get("cpu_avg10"), percent=True),
+                cpu_avg60=server_full.number(hello.get("cpu_avg60"), percent=True),
+                io_full_avg60=server_full.number(hello.get("io_full_avg60"), percent=True),
+                sample_age_s=server_full.number(hello.get("sample_age_s")), received_at=time.monotonic(),
             )
         return Snapshot(hands.server, taken_at, False, 0, entry.weight, frozenset(entry.classes))
 
@@ -912,6 +934,10 @@ def place(
     max_load_per_cpu: float | None = None,
     max_disk_used_pct: float | None = None,
     main_refusal: str | None = None,
+    server_full_limits: server_full.Limits | None = None,
+    record_trial: bool = True,
+    trial_phase: str = "placement",
+    trial_now: float | None = None,
     awaited: frozenset[str] = frozenset(),
 ) -> Decision:
     """Choose where one task runs. Off by default: no snapshot (no SSH) is read and main is returned.
@@ -963,19 +989,53 @@ def place(
             raise PlacementError("placement_weight_invalid", f"{snap.server}: {snap.weight!r}")
         return value
 
+    def unavailable(reason: str, snap: Snapshot | None) -> str:
+        if server_full_limits is not None:
+            sample = (snap.readings(now if trial_now is None else trial_now) if snap is not None
+                      else server_full.Readings(None, None, None, None, None, None, None))
+            server_full.compare(sample, server_full_limits, current=reason, shared=reason, server="peer",
+                                phase=trial_phase, kind=task_class.name.rsplit(":", 1)[-1], record=record_trial)
+        return reason
+
+    def capacity(snap: Snapshot) -> str | None:
+        shared = _snapshot_pressure_refusal(
+            snap, max_avg10=psi_max_avg10, max_avg60=psi_max_avg60, max_age_s=psi_max_age_s,
+        )
+        if shared is None:
+            if floor_bytes > 0 and snap.free_memory < floor_bytes:
+                shared = "below_memory_floor"
+            elif fit(snap) < 1.0:
+                shared = "does_not_fit"
+            else:
+                shared = disk_refusal(snap, max_disk_used_pct)
+        local = snap.server == MAIN
+        current = shared or (None if local and snap.load_per_cpu is None else load_refusal(snap, max_load_per_cpu))
+        if server_full_limits is None:
+            return current
+        cause = server_full.compare(
+            snap.readings(now if trial_now is None else trial_now), server_full_limits,
+            current=current, shared=shared, server="main" if local else "peer",
+            phase=trial_phase, kind=task_class.name.rsplit(":", 1)[-1], record=record_trial,
+        )
+        if not server_full_limits.enforce or shared or max_load_per_cpu is None:
+            return current
+        if not cause:
+            return None
+        return "pressure_unknown" if cause.startswith("unknown:") or cause == "age_s" else "load_above_aim"
+
     main_snap = taken.get(MAIN)
     scores[MAIN] = weight(main_snap) * fit(main_snap) if main_snap is not None else 0.0
     for name, snap in sorted(taken.items()):
         if name == MAIN:
             continue
         if snap is None:
-            refused[name] = "snapshot_missing"
+            refused[name] = unavailable("snapshot_missing", snap)
         elif snap.weight == "manual_only" and server != name:
             refused[name] = "manual_only"
         elif now - snap.taken_at > settings.snapshot_max_age_s or snap.taken_at > now:
-            refused[name] = "snapshot_stale"
+            refused[name] = unavailable("snapshot_stale", snap)
         elif not snap.hello_ok:
-            refused[name] = "hello_mismatch"
+            refused[name] = unavailable("hello_mismatch", snap)
         elif quarantined(name):
             refused[name] = "quarantined"
         elif task_class.name not in snap.classes:
@@ -986,20 +1046,8 @@ def place(
             refused[name] = missing
         elif name in awaited:
             refused[name] = "queue_order"
-        elif (
-            pressure_refusal := _snapshot_pressure_refusal(
-                snap, max_avg10=psi_max_avg10, max_avg60=psi_max_avg60, max_age_s=psi_max_age_s,
-            )
-        ) is not None:
-            refused[name] = pressure_refusal
-        elif floor_bytes > 0 and snap.free_memory < floor_bytes:
-            refused[name] = "below_memory_floor"
-        elif fit(snap) < 1.0:
-            refused[name] = "does_not_fit"
-        elif (disk_why := disk_refusal(snap, max_disk_used_pct)) is not None:
-            refused[name] = disk_why
-        elif (over_aim := load_refusal(snap, max_load_per_cpu)) is not None:
-            refused[name] = over_aim
+        elif (why := capacity(snap)) is not None:
+            refused[name] = why
         elif snap.weight == "manual_only":
             scores[name] = fit(snap)
         else:
@@ -1018,17 +1066,7 @@ def place(
         elif main_refusal is not None:
             main_why = main_refusal
         elif main_snap is not None and (main_snap.load_per_cpu is not None or main_snap.disk_used_pct is not None):
-            main_why = _snapshot_pressure_refusal(
-                main_snap, max_avg10=psi_max_avg10, max_avg60=psi_max_avg60, max_age_s=psi_max_age_s,
-            )
-            if main_why is None and floor_bytes > 0 and main_snap.free_memory < floor_bytes:
-                main_why = "below_memory_floor"
-            elif main_why is None and fit(main_snap) < 1.0:
-                main_why = "does_not_fit"
-            elif main_why is None and (d_why := disk_refusal(main_snap, max_disk_used_pct)) is not None:
-                main_why = d_why
-            elif main_why is None and main_snap.load_per_cpu is not None:
-                main_why = load_refusal(main_snap, max_load_per_cpu)
+            main_why = capacity(main_snap)
         if main_why is not None:
             refused[MAIN] = main_why
         peer_loads = {name: effective_load(cast("Snapshot", taken[name])) for name, _ in eligible_peers}

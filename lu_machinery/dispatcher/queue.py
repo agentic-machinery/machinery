@@ -866,7 +866,7 @@ class Submission:
         # The early check that follows looks at the host for writers only; a waiting reader comes back every pause.
         if self.ticket is not None and target == placement.MAIN and not self.request["write"]:
             now = host_admission.evaluate(args.mode, sweep=False, disk_guard=False, agent=agent, model=args.model,
-                                          record_shadow=False)
+                                          record_shadow=False, trial_phase="queue")
             if not now.admitted:
                 host_admission.report(now)
 
@@ -1168,6 +1168,7 @@ def _peer_full(ticket: Ticket, server: str) -> bool:
             memory_psi_max_avg10=limits.memory_psi_max_avg10, memory_psi_max_avg60=limits.memory_psi_max_avg60,
             memory_psi_max_age_s=limits.memory_psi_max_age_s, min_mem_available_bytes=int(limits.min_mem_available_gib * 1024**3),
             max_load_per_cpu=limits.max_load_per_cpu, max_disk_used_pct=limits.disk_refuse_used_percent,
+            server_full_limits=limits.server_full, trial_phase="queue",
         )
     except placement.PlacementError as exc:
         return bool(_limits(exc) == ticket["limits"])
@@ -1198,21 +1199,29 @@ def _main_full(ticket: Ticket) -> bool:
             return False  # the first refusal must establish which readers can pass
         decision = host_admission.evaluate(
             ticket["mode"], sweep=False, thresholds=limits, agent=ticket["agent"], model=ticket["model"],
-            update_write_limit=True,
+            update_write_limit=True, trial_phase="queue",
         )
         return _known_host(decision, write=True) and set(decision.limits_hit) == set(ticket["waits_for"])
+    started = time.monotonic()
     probe = admission.probe_host()
     load = probe.load_per_cpu
     if load is None or not math.isfinite(load) or load < 0 or probe.mem_available_bytes is None:
         return False
-    pressure, _ = admission.check_memory_pressure(admission.probe_memory_pressure(), limits)
+    memory = admission.probe_memory_pressure()
+    pressure, _ = admission.check_memory_pressure(memory, limits)
     if pressure == admission.MEMORY_PRESSURE_UNKNOWN:
         return False
     if ticket["write"]:
         disk, _ = admission.check_disk(limits)
         if disk.refused or disk.probe.used_percent is None:
             return False
-    if pressure is not None or admission.host_failures(probe, limits):
+    failures = admission.host_failures(probe, limits)
+    if pressure is not None:
+        failures.append(admission.LimitFailure("memory_pressure", pressure))
+    gate = admission.AdmissionDecision(mode=ticket["mode"], probe=probe, admitted=not failures,
+                                       memory_psi=memory, failures=tuple(failures), memory_pressure_refused=bool(pressure))
+    if not admission.server_check(gate, limits, admission._pressure_with_memory_sample(memory), started,
+                                  phase="queue", record=True).admitted:
         # A first writer must record a newly shared limit before it can hold back later readers.
         if not ticket["holds_back"] or (ticket["write"] and _SHARED_LIMITS.isdisjoint(ticket["waits_for"])):
             return _blocked(ticket, placement.MAIN)
@@ -1258,6 +1267,7 @@ def _waiting_for_turn(ticket: Ticket, meter: str) -> bool:
         decision = host_admission.evaluate(
             ticket["mode"], sweep=False, thresholds=limits, agent=ticket["agent"], model=ticket["model"],
             meter=meter, budget=budget, keeps_line=keeps_line, record_shadow=scaled, update_write_limit=scaled,
+            trial_phase="queue",
         )
         # Dispatch must release or reclaim a turn whenever a second limit appears or clears.
         if (not _known_host(decision, write=ticket["write"])
