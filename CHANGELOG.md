@@ -9,6 +9,41 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.177"></a>
+## [0.1.177] - 2026-12-29
+
+### Added
+
+- Preserve downloaded lesson sources ([#4056](https://github.com/agentic-machinery/machinery/pull/4056))
+- Register the T3 Code stream ([#4067](https://github.com/agentic-machinery/machinery/pull/4067))
+- Restore the previous coordinator when a T3 trial times out ([#4075](https://github.com/agentic-machinery/machinery/pull/4075))
+- Wake an opted-in T3 coordinator from durable deliveries ([#4077](https://github.com/agentic-machinery/machinery/pull/4077))
+- Fence Claude conversations in T3 Code ([#4076](https://github.com/agentic-machinery/machinery/pull/4076))
+
+### Changed
+
+- Halve collector CPU time in coordinator and page rounds ([#4059](https://github.com/agentic-machinery/machinery/pull/4059))
+- Share hourly temp scans and bound ledger memory ([#4065](https://github.com/agentic-machinery/machinery/pull/4065))
+- Stream placed artifacts after publishing the verdict ([#4068](https://github.com/agentic-machinery/machinery/pull/4068))
+- Cut repeated preview reads and hourly file checks ([#4072](https://github.com/agentic-machinery/machinery/pull/4072))
+- Share one queue watcher and recover automatically after a kill ([#4071](https://github.com/agentic-machinery/machinery/pull/4071))
+- Verify TLS survives cancellation during a session ticket read ([#4078](https://github.com/agentic-machinery/machinery/pull/4078))
+- Guide the owner and plan guarded coordinator moves ([#4081](https://github.com/agentic-machinery/machinery/pull/4081))
+
+### Fixed
+
+- Preserve ordered deadlines through placed provider startup ([#4060](https://github.com/agentic-machinery/machinery/pull/4060))
+- Keep queued starts through temporary peer refusals ([#4039](https://github.com/agentic-machinery/machinery/pull/4039))
+- Let settlement pass busy copies of other runs ([#4062](https://github.com/agentic-machinery/machinery/pull/4062))
+- Cap new readers at 4 GiB and writers at 6 GiB ([#4069](https://github.com/agentic-machinery/machinery/pull/4069))
+- Name every alert subject truly and deduplicate exported_host ([#4066](https://github.com/agentic-machinery/machinery/pull/4066))
+- Report interrupted streams and recovered work accurately ([#4073](https://github.com/agentic-machinery/machinery/pull/4073))
+- Exclude test environments from settled artifacts ([#4054](https://github.com/agentic-machinery/machinery/pull/4054))
+- Let queued starts outlive the ordering turn ([#4074](https://github.com/agentic-machinery/machinery/pull/4074))
+- Keep exhausted GraphQL windows from blocking REST ([#4079](https://github.com/agentic-machinery/machinery/pull/4079))
+- Match df used disk and percentage in /api/telemetry/v1/servers ([#4082](https://github.com/agentic-machinery/machinery/pull/4082))
+- Keep starts queued through temporary GitHub range failures ([#4080](https://github.com/agentic-machinery/machinery/pull/4080))
+
 <a id="v0.1.176"></a>
 ## [0.1.176] - 2026-12-29
 
@@ -4419,7 +4454,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.176...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.177...HEAD
+[0.1.177]: https://github.com/agentic-machinery/machinery/compare/v0.1.176...v0.1.177
 [0.1.176]: https://github.com/agentic-machinery/machinery/compare/v0.1.175...v0.1.176
 [0.1.175]: https://github.com/agentic-machinery/machinery/compare/v0.1.174...v0.1.175
 [0.1.174]: https://github.com/agentic-machinery/machinery/compare/v0.1.173...v0.1.174
