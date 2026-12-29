@@ -327,6 +327,7 @@ path bytes by rule. A skipped directory stands for its entire subtree. More than
 stops the export with `omission_count`. No skipped name or link target enters the alert.
 
 A start skips busy or incomplete copies and releases runs with all files on main or none to copy.
+Settlement waits for its own copies and leaves a busy copy of another run to its holder or a later pass.
 The next placed run's settlement copies outstanding files. Hourly cleanup copies them when it
 recovers a run whose supervisor died. If the peer did not answer, the task record predates the
 copy and has no `placement.artifacts`: look in `<task-id>.artifacts/placed-<run nonce>/`.

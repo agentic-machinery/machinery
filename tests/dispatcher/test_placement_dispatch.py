@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -2183,6 +2184,13 @@ def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_o
         worker.reconcile_placement(world.tasks, world.hands, placement.PlacementConfiguration.load().settings)
         assert store.read(TASK)["status"] == "running" and world.index.count(PEER) == 1
         assert world.hands.count("get") == reads
+        # Another settlement used to block in _observe before it even reached the charge's collector.
+        run = worker._open_placed_run(store.record_path(TASK), store.read(TASK))
+        staged = run.path.with_name(run.path.name.removesuffix(".placement.json") + ".collect")
+        with ThreadPoolExecutor(max_workers=1) as pool, store.task_state_lock(staged):
+            pool.submit(worker.reconcile_placement, world.tasks, world.hands, run.settings,
+                        settled_run=("next", "b" * 32)).result(timeout=2)
+            assert store.read(TASK)["status"] == "running" and world.index.count(PEER) == 1
         worker.settle_left_worktrees()
         record = store.read(TASK)
     else:

@@ -350,8 +350,12 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
             if placed_run is not None:
                 placed_run.recover_after_supervisor_death()
                 # As in ``_supervise``: the files first, then the record that says the run is over.
-                with contextlib.suppress(Exception):
+                placed_run.wait_for_copy = placement_reconcile
+                try:
                     _collect_placed_artifacts(placed_run)
+                except Exception as exc:
+                    if isinstance(exc, placement.CopyPending):
+                        raise  # defer the terminal record too, until the other collector finishes
                 recovered = placed_run.read()
         settled: dict | None = None
         with store.task_state_lock(path):
@@ -4475,12 +4479,15 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
             return True  # PlacementRun.create precedes prepare and start: nothing ran
         try:
             run = placement.PlacementRun(path, hands, settings, result_root=tasks)
+            run.wait_for_copy = (charge.task_id, charge.nonce) == settled_run
             return run.copied() if settled_run is None else _collect_placed_artifacts(run)
         except (placement.HandsReplyLost, placement.HandsUnreachable, placement.HandsRefused):
             raise
         except Exception as exc:  # local: an unsent alert or an unreadable record. The charge stays; ask again.
             if settled_run is None and isinstance(exc, (placement.CopyPending, BlockingIOError)):
                 return False
+            if isinstance(exc, placement.CopyPending):
+                raise
             logging.getLogger(__name__).warning("placed artifacts of %s: %s", charge.task_id, type(exc).__name__)
             raise placement.HandsReplyLost("collect") from exc
 
