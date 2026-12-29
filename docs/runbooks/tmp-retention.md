@@ -31,6 +31,9 @@ git show HEAD:lu_machinery/packaging/systemd/learn-ukrainian-tmp-sweep.service |
   also needs proof that every file is published or reproducible. One unique
   file or a failed check keeps the directory. Inspect the dry-run reasons
   before deciding what still needs publication.
+- Use `--preview-packs` for a separate, read-only estimate of old task results.
+  This option cannot run in the timer or apply changes. See the reader
+  inventory and the packing instructions below.
 - The batch state report measures staleness. Only the separate
   `--batch-state` sweep expires explicitly covered scratch.
 - The system temp sweep purges expired quarantine entries, quarantines newly
