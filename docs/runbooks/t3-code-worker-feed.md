@@ -41,9 +41,14 @@ untried here.
 - No state word means the dispatcher reports a running worker. `waits` includes
   startup, settlement, missing or damaged records and unknown states.
 - `done` requires an explicit successful result and finish time. It settles
-  after ten minutes. `failed` settles after the next recorded open or 24 hours
-  from finish. The feed keeps up to 200 rows, prioritizing live work and then
-  the newest starts. It archives only its own older threads.
+  after ten minutes. `failed` settles after the next recorded open.
+- Everything live is always listed. Of the last 2 hours the list keeps the 20
+  newest failed and the 30 newest finished workers. `--recent-hours`,
+  `--max-failed` and `--max-done` change that. Cancelled workers are not listed,
+  nor is a failure whose same task ID runs again or has since succeeded.
+- The feed archives its own rows that fall out and deletes none. They stay out,
+  also when a place becomes free. A worker whose record vanished without a
+  result counts as live and shows `waits`.
 - Send `state` to see the task number, the exact state and up to 12 lines and
   2,000 characters of stdout. The provider reads a bounded tail, drops a partial
   first line and uses the machinery secret redactor before shortening. Treat the

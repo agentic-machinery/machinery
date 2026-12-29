@@ -164,7 +164,7 @@ def questions(root: Path) -> dict[str, float]:
             GROUP BY m.sender""")}
 
 
-def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float) -> None:
+def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float, recent: float) -> None:
     active = {}
     paths = {p.stem: p for p in tasks.iterdir() if p.suffix == ".json"}
     for row in rows.values():
@@ -182,14 +182,14 @@ def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float) -> None:
             tid, nonce, status = task["task_id"], task["run_nonce"], task["status"]
             key, started = digest(tid, nonce), seconds(task["started_at"])
             finished, state = None, "waits"
+            active[tid] = key
             if status in _FAILURES | {"done"} and task.get("finished_at"):
                 finished = seconds(task["finished_at"])
-                if key not in rows and now - finished >= (600 if status == "done" else 86400):
+                if key not in rows and (status == "cancelled" or now - finished >= recent):
                     continue
-                state = "done" if status == "done" else "failed"
+                state = status if status in ("done", "cancelled") else "failed"
             elif status == "running" and not task.get("settling_at"):
                 state = "asks" if pending.get(tid, 0) >= int(started) else "runs"
-            active[tid] = key
             row = rows.setdefault(key, dict(task=tid, nonce=nonce, started=started))
             if not row.get("plain"):
                 row["name"], row["plain"] = label(task, tasks)
@@ -258,6 +258,23 @@ class Feed:
     database: Path
     tasks: Path
     root: Path
+    recent: float = 2 * 3600
+    max_failed: int = 20
+    max_done: int = 30
+
+    def shown(self, rows: Row, now: float) -> set[str]:
+        """What runs or waits, and what has just finished. A later live or good run hides the failures before it."""
+        live = {key for key, row in rows.items() if not row["finished"]}
+        ended = sorted((key for key, row in rows.items() if row["finished"] and now - row["finished"] < self.recent
+                        and not row.get("gone")), key=lambda key: rows[key]["finished"], reverse=True)
+        better: dict[str, float] = {}
+        for row in rows.values():
+            if not row["finished"] or row["state"] == "done":
+                better[row["task"]] = max(row["started"], better.get(row["task"], 0))
+        failed = [key for key in ended if rows[key]["state"] == "failed"
+                  and rows[key]["started"] >= better.get(rows[key]["task"], 0)]
+        done = [key for key in ended if rows[key]["state"] == "done"]
+        return live | set(failed[:self.max_failed]) | set(done[:self.max_done])
 
     def load(self) -> Row:
         return dict(json_depth.loads(self.state.read_bytes(), max_depth=3))  # not-a-parameter: map, rows, flat row
@@ -287,8 +304,8 @@ class Feed:
             except _UNAVAILABLE:
                 ok = False
                 pending = {r["task"]: r["started"] for r in rows.values() if r["state"] == "asks"}
-            scan(self.tasks, rows, pending, now)
-        keep = set(sorted(rows, key=lambda k: (not rows[k]["finished"], rows[k]["started"]), reverse=True)[:200])
+            scan(self.tasks, rows, pending, now, self.recent)
+        keep = self.shown(rows, now)
         for key in list(rows.keys() - keep):
             if key not in saved["rows"]:
                 del rows[key]
@@ -296,6 +313,10 @@ class Feed:
         save()
         with closing(open_readonly(self.database)) as db:
             for key, row in list(rows.items()):
+                if row.get("gone"):
+                    if now - row["finished"] >= self.recent:
+                        del rows[key]
+                    continue
                 try:
                     title = ("" if row["state"] == "runs" else row["state"] + " · ") + row["name"]
                     if "thread" not in row:
@@ -306,7 +327,7 @@ class Feed:
                         row["thread"] = thread
                         save()
                     if self.sync(db, client, row, title, now, off, key not in keep):
-                        del rows[key]
+                        row["gone"] = True  # remember it while its record could bring it back
                 except _UNAVAILABLE:
                     ok = False
         save()
@@ -344,7 +365,7 @@ class Feed:
         if row["state"] == "failed":
             # lastVisitedAt can equal the rename watermark even before a human visit.
             opened = (item.get("opens") or {}).get("openedAt", 0)
-            settle |= now - row["finished"] >= 86400 or opened > row.setdefault("failed_since", now) * 1000
+            settle |= opened > row.setdefault("failed_since", now) * 1000
         if settle != bool(item["settledAt"]):
             result = client.call("organize", threadId=thread, action="settle" if settle else "unsettle")
             if type(result.get("sequence")) is not int:
@@ -486,10 +507,15 @@ Related: docs/runbooks/t3-code-worker-feed.md""",
     parser.add_argument("--token-file", type=Path, help="Private MCP bearer file for run/off, omitted for acp")
     parser.add_argument("--project", help="Dedicated T3 project ID for run/off, omitted for acp")
     parser.add_argument("--port", type=int, help="T3 loopback port for run/off, omitted for acp")
+    parser.add_argument("--recent-hours", type=float, default=2, help="How long run lists finished and failed workers")
+    parser.add_argument("--max-failed", type=int, default=20, help="Most failed workers that run lists, newest first")
+    parser.add_argument("--max-done", type=int, default=30, help="Most finished workers that run lists, newest first")
     args = parser.parse_args()
     if any(not path.is_absolute() for path in (args.state, args.database, args.root)):
         parser.error("use absolute paths independent of the T3 project")
-    feed = Feed(args.state, args.database, tasks_dir(), args.root)
+    if not (math.isfinite(args.recent_hours) and args.recent_hours > 0 and args.max_failed >= 0 and args.max_done >= 0):
+        parser.error("--recent-hours must be positive, --max-failed and --max-done zero or more")
+    feed = Feed(args.state, args.database, tasks_dir(), args.root, args.recent_hours * 3600, args.max_failed, args.max_done)
     if args.mode == "acp":
         acp(feed)
         return 0
