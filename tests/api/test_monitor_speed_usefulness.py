@@ -755,6 +755,14 @@ assert.match(limitsHtml, /Pool Unknown \(Weekly\): <span class="brief-who">unkno
 assert.doesNotMatch(limitsHtml, /Pool Sixth/);
 assert.match(limitsHtml, /and 1 more · 1 unknown/);
 
+// Forecast gaps belong beside the account, even when every reading is fresh.
+const noExpiry = renderBriefLimits({
+  state: 'fresh', age_s: 5, bound_s: 900, items: [], unknown_count: 1,
+  unknown_items: [{account: 'Example', window: 'credit', balance: 20, unit: 'USD', reason: 'no_expiry'}],
+});
+assert.match(noExpiry, /Example.*20 USD.*no renewal or expiry date/);
+assert.doesNotMatch(noExpiry, /class="warn"/);
+
 // Machinery one-line summary: healthy vs trouble links.
 const healthyMach = renderBriefMachinery({
   ok: true,
@@ -1279,6 +1287,21 @@ globalThis.fetch = async (url) => {
 })().catch(error => {console.error(error); process.exitCode = 1;});
 """
     )
+
+
+def test_home_marks_incomplete_pr_counts_beside_the_open_total():
+    """The home table can silently present a page of CI and queue counts as the whole repository."""
+    _node(_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nconst FOLD_PANELS = {") + r"""
+const html = renderRepoStatus({
+  state: 'partial', age_s: 4, bound_s: 210,
+  repositories: [{name: 'Public', status: 'ok', open: 107, missing: 7, drafts: 9, held: 3, queued: 2, ci_red: 37,
+                  coverage_note: 'Showing 100 of 107 open pull requests. 7 missing. Counts incomplete.'}],
+});
+const visible = html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+assert.match(visible, /107 .*9\+ drafts.*3\+ held/);
+assert.match(visible, /2\+ 37\+/);
+assert.match(visible, /100 of 107.*7 missing.*incomplete/);
+""")
 
 
 def test_overview_projects_table_drops_unactionable_pin_column():
@@ -2225,11 +2248,11 @@ assert.match(unread, /Unknown who is working: task store unreadable/);
 assert.doesNotMatch(unread, /0<\/strong> agents/);
 assert.match(renderBriefRunning(undefined), /Unknown who is working/);
 assert.match(renderBriefRunning(section({state: 'partial', reason: 'some_task_records_unreadable'})), /Not complete: some task records unreadable[\s\S]*At least <strong>4/);
-assert.match(renderBriefRunning(section({state: 'partial', reason: 'other_servers_own_tasks_unknown', unseen_servers: ['host-peer']})),
-  /Not complete: tasks that host-peer started itself are not known/);
+assert.match(renderBriefRunning(section({state: 'partial', reason: 'peer_task_report_missing', unseen_servers: ['host-peer']})),
+  /Missing task report from host-peer/);
 assert.match(renderBriefRunning(section({server_reports: [{server: 'host-<peer>', age_s: 100, complete: true}]})), /What host-&lt;peer&gt; started itself is as it reported 1m/);
 const both = renderBriefRunning(section({state: 'partial', reason: 'some_task_records_unreadable', unseen_servers: ['host-c'], server_reports: [{server: 'host-b', age_s: 100, complete: false}]}));
-assert.match(both, /Not complete: some task records unreadable[\s\S]*Not complete: tasks that host-c started itself are not known[\s\S]*At least[\s\S]*class="warn">What host-b started itself is only partly known, as it reported 1m/);
+assert.match(both, /Not complete: some task records unreadable[\s\S]*Missing task report from host-c[\s\S]*At least[\s\S]*class="warn">What host-b started itself is only partly known, as it reported 1m/);
 assert.match(renderBriefRunning(section({waiting: null})), /queue unknown/);
 assert.match(renderBriefRunning(section({age_s: 200})), /Unknown who is working now. Last seen:<\/span> <strong>4/);
 const servedAgain = () => ({ageHeader: '240', receivedAt: Date.now()});

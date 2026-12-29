@@ -174,6 +174,7 @@ owners:
 # Fixed/configured label allow-lists for alert subjects.
 # Only listed values pass; anything outside its set is dropped, never echoed.
 # Host values must map to neutral server names (opaque_host_id); private hostnames live only in host overrides.
+# Unit names are keyed without .service/.timer; ops_router strips one trailing .service or .timer on lookup.
 subjects:
   host:
     main: main
@@ -181,147 +182,94 @@ subjects:
     server-1: server-1
     server-2: server-2
   source:
-    accounts: Accounts
-    backup: Backup
-    backups: Backups
-    ci: CI
-    cli_health: CLI health
-    credits: Credits
-    disk_census: Disk census
-    dispatch: Dispatch
-    driver_state: Driver state
-    fleet-comms: Fleet Comms
-    fleet_comms: Fleet Comms
+    actions_queue: Actions queue
+    baseline: Baseline
+    cache: Cache
+    ci_recovery: CI recovery
+    cuts: Release cuts
+    gate: Gate
+    git_outputs: Git outputs
     github: GitHub
-    goatcounter: GoatCounter
-    host_check: Host check
-    incidents: Incidents
-    issues: Issues
-    journal: Journal
-    loki: Loki
-    milestones: Milestones
+    head: Head
+    history: History
     model_stats: Model statistics
-    monitor: Monitor
-    offsite: Off-site backup
-    owner_orders: Owner orders
-    owner_waits: Owner waits
-    pace: Usage pace
-    planning: Planning
-    prometheus: Prometheus
-    pull_requests: Pull requests
-    quota: Quota
-    quota_history: Quota history
-    review: Review
-    reviews: Reviews
-    scorecard: Scorecard
-    secret_staleness: Secret staleness
-    security_alerts: Security alerts
-    session_streams: Session streams
-    sources: Sources
-    subscriptions: Subscriptions
+    operator_orders: Operator orders
+    pools: Subscription pools
+    pr_delivery: PR delivery
+    pr_flow: PR flow
+    pr_flow_proxies: PR flow proxies
+    prs_opened_today: PRs opened today
+    publish: Publish
+    releases_api: Releases API
+    ring: Attribution ring
+    server: Server
+    sessions: Sessions
+    stage_aggregate: Stage aggregate
+    store: Store
+    switches: Switches
     tasks: Task store
-    telemetry: Telemetry
-    tempo: Tempo
-    tool_readiness: Tool readiness
-    usage: Usage
+    test_slots: Test slots
+    voice_room: Voice room
+    wal: Write-ahead log
   unit:
-    alloy.service: alloy.service
-    alertmanager.service: alertmanager.service
-    caddy.service: caddy.service
-    goatcounter.service: goatcounter.service
-    learn-ukrainian-account-watch.service: learn-ukrainian-account-watch.service
-    learn-ukrainian-account-watch.timer: learn-ukrainian-account-watch.timer
-    learn-ukrainian-api.service: learn-ukrainian-api.service
-    learn-ukrainian-context-guard.service: learn-ukrainian-context-guard.service
-    learn-ukrainian-context-guard.timer: learn-ukrainian-context-guard.timer
-    learn-ukrainian-git-maintenance.service: learn-ukrainian-git-maintenance.service
-    learn-ukrainian-git-maintenance.timer: learn-ukrainian-git-maintenance.timer
-    learn-ukrainian-lane-relaunch.service: learn-ukrainian-lane-relaunch.service
-    learn-ukrainian-merge-queue-keeper.service: learn-ukrainian-merge-queue-keeper.service
-    learn-ukrainian-merge-queue-keeper.timer: learn-ukrainian-merge-queue-keeper.timer
-    learn-ukrainian-opencode-retention.service: learn-ukrainian-opencode-retention.service
-    learn-ukrainian-opencode-retention.timer: learn-ukrainian-opencode-retention.timer
-    learn-ukrainian-project-state-reporter.service: learn-ukrainian-project-state-reporter.service
-    learn-ukrainian-project-state-reporter.timer: learn-ukrainian-project-state-reporter.timer
-    learn-ukrainian-quota-history.service: learn-ukrainian-quota-history.service
-    learn-ukrainian-quota-history.timer: learn-ukrainian-quota-history.timer
-    learn-ukrainian-reconcile.service: learn-ukrainian-reconcile.service
-    learn-ukrainian-reconcile.timer: learn-ukrainian-reconcile.timer
-    learn-ukrainian-work.service: learn-ukrainian-work.service
-    learn-ukrainian-worktree-gc.service: learn-ukrainian-worktree-gc.service
-    learn-ukrainian-worktree-gc.timer: learn-ukrainian-worktree-gc.timer
-    litestream.service: litestream.service
-    loki.service: loki.service
-    lu-backup.service: lu-backup.service
-    lu-bot-gateway.service: lu-bot-gateway.service
-    lu-cli-health.service: lu-cli-health.service
-    lu-cto-watch.service: lu-cto-watch.service
-    lu-disk-census.service: lu-disk-census.service
-    lu-driver-keeper.service: lu-driver-keeper.service
-    lu-host-check.service: lu-host-check.service
-    lu-monitor-collector.service: lu-monitor-collector.service
-    lu-offsite-backup.service: lu-offsite-backup.service
-    lu-process-report.service: lu-process-report.service
-    lu-scorecard.service: lu-scorecard.service
-    lu-security-alerts.service: lu-security-alerts.service
-    lu-sre-watch.service: lu-sre-watch.service
-    lu-stale-pr-watch.service: lu-stale-pr-watch.service
-    lu-temp-hygiene.service: lu-temp-hygiene.service
-    lu-throughput-report.service: lu-throughput-report.service
-    lu-tool-readiness.service: lu-tool-readiness.service
-    nginx.service: nginx.service
-    postgresql.service: postgresql.service
-    prometheus.service: prometheus.service
-    tempo.service: tempo.service
-  category:
-    artifacts: artifacts
-    audio: audio
-    backups: backups
-    batch_state: batch_state
-    blobs: blobs
-    build: build
-    caches: caches
-    checkouts: checkouts
-    datasets: datasets
-    db: db
-    dist: dist
-    docker: docker
-    fleet_comms: fleet_comms
-    huggingface_cache: huggingface_cache
-    journal: journal
-    logs: logs
+    alertmanager: alertmanager
+    alloy: alloy
+    caddy: caddy
+    goatcounter: goatcounter
+    learn-ukrainian-account-watch: learn-ukrainian-account-watch
+    learn-ukrainian-api: learn-ukrainian-api
+    learn-ukrainian-context-guard: learn-ukrainian-context-guard
+    learn-ukrainian-git-maintenance: learn-ukrainian-git-maintenance
+    learn-ukrainian-lane-relaunch: learn-ukrainian-lane-relaunch
+    learn-ukrainian-merge-queue-keeper: learn-ukrainian-merge-queue-keeper
+    learn-ukrainian-opencode-retention: learn-ukrainian-opencode-retention
+    learn-ukrainian-project-state-reporter: learn-ukrainian-project-state-reporter
+    learn-ukrainian-quota-history: learn-ukrainian-quota-history
+    learn-ukrainian-reconcile: learn-ukrainian-reconcile
+    learn-ukrainian-work: learn-ukrainian-work
+    learn-ukrainian-worktree-gc: learn-ukrainian-worktree-gc
+    litestream: litestream
     loki: loki
-    media: media
-    metrics: metrics
-    models: models
-    npm_cache: npm_cache
-    packages: packages
-    pip_cache: pip_cache
-    postgres: postgres
+    lu-backup: lu-backup
+    lu-bot-gateway: lu-bot-gateway
+    lu-cli-health: lu-cli-health
+    lu-cto-watch: lu-cto-watch
+    lu-disk-census: lu-disk-census
+    lu-driver-keeper: lu-driver-keeper
+    lu-host-check: lu-host-check
+    lu-monitor-collector: lu-monitor-collector
+    lu-offsite-backup: lu-offsite-backup
+    lu-process-report: lu-process-report
+    lu-scorecard: lu-scorecard
+    lu-security-alerts: lu-security-alerts
+    lu-sre-watch: lu-sre-watch
+    lu-stale-pr-watch: lu-stale-pr-watch
+    lu-temp-hygiene: lu-temp-hygiene
+    lu-throughput-report: lu-throughput-report
+    lu-tool-readiness: lu-tool-readiness
+    nginx: nginx
+    postgresql: postgresql
     prometheus: prometheus
-    recordings: recordings
-    releases: releases
-    repos: repos
-    root_tmp: root_tmp
-    snapshots: snapshots
-    state: state
-    task_logs: task_logs
-    task_scratch: task_scratch
-    temp: temp
     tempo: tempo
-    tmp: tmp
-    traces: traces
-    transcripts: transcripts
-    unclassified: unclassified
-    uv_cache: uv_cache
-    var_tmp: var_tmp
-    venvs: venvs
-    video: video
-    wal: wal
-    whisper_cache: whisper_cache
-    work_records: work_records
-    worker_scratch: worker_scratch
-    worktrees: worktrees
+  category:
+    agent_histories: Agent histories
+    agent_tool_data: Agent tool data
+    ci_runners: CI runners
+    codex_agy_histories: Codex and AGY histories
+    download_caches: Download caches
+    legacy: Legacy data
+    local_backups: Local backups
+    logs_telemetry: Logs and telemetry
+    project_checkouts: Project checkouts
+    releases: Releases
+    service_state: Service state
+    source_data: Source data
+    system: System
+    unclassified: Unclassified
+    user_tools: User tools
+    work_records: Work records
+    worker_project_copies: Worker project copies
+    worker_scratch: Worker scratch
   reason:
     auth_failed: auth failed
     budget_exceeded: budget exceeded
@@ -340,6 +288,7 @@ subjects:
     lagging: lagging
     missing: missing
     mount_table_unreadable: mount table unreadable
+    no_ledger: no record of its age
     not_running: not running
     oom: out of memory
     overdue: overdue
@@ -356,5 +305,6 @@ subjects:
     unmeasured_over_tolerance: unmeasured over tolerance
     unreachable: unreachable
     unreadable: unreadable
+    unreadable_meta: its record cannot be read
     verification_failed: verification failed
     walk_failed: walk failed

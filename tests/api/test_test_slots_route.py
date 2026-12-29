@@ -270,7 +270,7 @@ def test_alerts_fifteen_warnings_show_subject_owner_next_step_age_and_dedup(
         {"labels": {"alertname": "TempRootBytesHigh", "severity": "warning", "host": "server-1", "job": "exp-b", "instance": "10.0.0.1:9101"}, "annotations": {}, "startsAt": "2030-01-08T01:00:00Z", "status": {"state": "active"}},
         {"labels": {"alertname": "ScorecardSourceDown", "severity": "warning", "source": "github"}, "annotations": {}, "startsAt": "2030-01-08T03:00:00Z", "status": {"state": "active"}},
         {"labels": {"alertname": "CtoWatchCheckFailing", "severity": "warning", "unit": "lu-cto-watch.service"}, "annotations": {}, "startsAt": "2030-01-08T04:00:00Z", "status": {"state": "active"}},
-        {"labels": {"alertname": "DiskCensusCategoryOverLimit", "severity": "warning", "category": "worktrees", "host": "server-1"}, "annotations": {}, "startsAt": "2030-01-08T05:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "DiskCensusCategoryOverLimit", "severity": "warning", "category": "worker_scratch", "host": "server-1"}, "annotations": {}, "startsAt": "2030-01-08T05:00:00Z", "status": {"state": "active"}},
         {"labels": {"alertname": "DiskCensusIncomplete", "severity": "warning", "reason": "unmeasured_over_tolerance", "host": "server-2"}, "annotations": {}, "startsAt": "2030-01-08T06:00:00Z", "status": {"state": "active"}},
         {"labels": {"alertname": "HostCheckFailed", "severity": "warning", "host": "server-2"}, "annotations": {}, "startsAt": "2030-01-08T07:00:00Z", "status": {"state": "active"}},
         {"labels": {"alertname": "CleanupJobStale", "severity": "warning", "unit": "learn-ukrainian-git-maintenance.timer", "host": "server-1"}, "annotations": {}, "startsAt": "2030-01-08T08:00:00Z", "status": {"state": "active"}},
@@ -301,15 +301,129 @@ def test_alerts_fifteen_warnings_show_subject_owner_next_step_age_and_dedup(
     assert by_name["TempRootBytesHigh"][0]["severity"] == "critical"
     assert by_name["TempRootBytesHigh"][0]["starts_at"] == "2030-01-08T01:00:00Z"
     assert by_name["ScorecardSourceDown"][0]["subject"] == "GitHub"
-    assert by_name["CtoWatchCheckFailing"][0]["subject"] == "lu-cto-watch.service"
-    assert by_name["DiskCensusCategoryOverLimit"][0]["subject"] == "worktrees on server-1"
+    assert by_name["CtoWatchCheckFailing"][0]["subject"] == "lu-cto-watch"
+    assert by_name["DiskCensusCategoryOverLimit"][0]["subject"] == "Worker scratch on server-1"
     assert by_name["DiskCensusIncomplete"][0]["subject"] == "unmeasured over tolerance on server-2"
     assert by_name["HostCheckFailed"][0]["subject"] == "server-2"
-    assert by_name["CleanupJobStale"][0]["subject"] == "learn-ukrainian-git-maintenance.timer on server-1"
-    assert by_name["SystemdUnitFailed"][0]["subject"] == "learn-ukrainian-worktree-gc.service on server-1"
+    assert by_name["CleanupJobStale"][0]["subject"] == "learn-ukrainian-git-maintenance on server-1"
+    assert by_name["SystemdUnitFailed"][0]["subject"] == "learn-ukrainian-worktree-gc on server-1"
     assert by_name["BackupSuccessOverdue"][0]["subject"] == "server-1"
     assert by_name["PRBacklogRising3Days"][0]["subject"] == "KubeDojo"
     assert by_name["TokenDataStale"][0]["subject"] is None
+
+
+def test_alerts_resolve_five_missing_live_subjects_and_unit_suffix_rule(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class (AC-01): real live label sets (scorecard source, bare unit, secret age reasons,
+    critical incident alertname, disk census categories) yield no subject or raw snake_case."""
+    from lu_machinery.api import ops_router
+    from lu_machinery.api.state_helpers import cache_invalidate
+
+    raw_alerts = [
+        {"labels": {"alertname": "ScorecardSourceDown", "severity": "warning", "source": "operator_orders"},
+         "annotations": {}, "startsAt": "2030-01-08T01:00:00Z", "status": {"state": "active"}},
+        # Bare unit and .service suffix from two exporters refer to the same unit.
+        {"labels": {"alertname": "CtoWatchCheckFailing", "severity": "warning", "unit": "lu-stale-pr-watch",
+                    "job": "exp-a", "instance": "10.0.0.1:9100"},
+         "annotations": {}, "startsAt": "2030-01-08T02:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "CtoWatchCheckFailing", "severity": "warning", "unit": "lu-stale-pr-watch.service",
+                    "job": "exp-b", "instance": "10.0.0.1:9101"},
+         "annotations": {}, "startsAt": "2030-01-08T02:05:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SecretAgeUnknown", "severity": "warning", "reason": "no_ledger",
+                    "credential": "private-cred-1"},
+         "annotations": {}, "startsAt": "2030-01-08T03:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SecretAgeUnknown", "severity": "warning", "reason": "unreadable_meta",
+                    "credential": "private-cred-2"},
+         "annotations": {}, "startsAt": "2030-01-08T04:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "CtoCriticalIncident", "severity": "critical", "incident": "CliHealthSignedOut"},
+         "annotations": {}, "startsAt": "2030-01-08T05:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "DiskCensusCategoryGrowth", "severity": "warning",
+                    "category": "agent_histories", "host": "server-1"},
+         "annotations": {}, "startsAt": "2030-01-08T06:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "DiskCensusCategoryOverLimit", "severity": "warning",
+                    "category": "logs_telemetry", "host": "server-2"},
+         "annotations": {}, "startsAt": "2030-01-08T07:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "CleanupJobStale", "severity": "warning",
+                    "unit": "learn-ukrainian-git-maintenance.timer", "host": "server-1"},
+         "annotations": {}, "startsAt": "2030-01-08T08:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SystemdUnitFailed", "severity": "warning",
+                    "unit": "learn-ukrainian-git-maintenance", "host": "server-1"},
+         "annotations": {}, "startsAt": "2030-01-08T09:00:00Z", "status": {"state": "active"}},
+    ]
+    conn = SimpleNamespace(request=lambda *_a, **_kw: None, close=lambda: None,
+                           getresponse=lambda: SimpleNamespace(status=200, read=lambda _n: json.dumps(raw_alerts).encode()))
+    monkeypatch.setattr(ops_router.http.client, "HTTPConnection", lambda *_a, **_kw: conn)
+    cache_invalidate()
+
+    resp = client.get("/api/ops/v1/alerts")
+    cache_invalidate()
+    assert resp.status_code == 200
+    for hidden in ("private-cred-1", "private-cred-2", "operator_orders", "no_ledger", "unreadable_meta",
+                   "agent_histories", "logs_telemetry"):
+        assert hidden not in resp.text
+    rows = resp.json()["alerts"]
+    by_name: dict[str, list[dict]] = {}
+    for row in rows:
+        by_name.setdefault(row["alertname"], []).append(row)
+    assert by_name["ScorecardSourceDown"][0]["subject"] == "Operator orders"
+    assert [r["subject"] for r in by_name["CtoWatchCheckFailing"]] == ["lu-stale-pr-watch"]
+    assert [r["subject"] for r in by_name["SecretAgeUnknown"]] == [
+        "no record of its age",
+        "its record cannot be read",
+    ]
+    assert by_name["CtoCriticalIncident"][0]["subject"] == "Command-line tool is signed out"
+    assert by_name["DiskCensusCategoryGrowth"][0]["subject"] == "Agent histories on server-1"
+    assert by_name["DiskCensusCategoryOverLimit"][0]["subject"] == "Logs and telemetry on server-2"
+    assert by_name["CleanupJobStale"][0]["subject"] == "learn-ukrainian-git-maintenance on server-1"
+    assert by_name["SystemdUnitFailed"][0]["subject"] == "learn-ukrainian-git-maintenance on server-1"
+
+
+def test_alerts_unknown_values_give_no_subject_and_do_not_repeat_value(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class (AC-02): unknown label values (including double suffixes, non-service/timer suffixes,
+    unknown incidents, or unknown secret reasons) produce a subject or echo raw values."""
+    from lu_machinery.api import ops_router
+    from lu_machinery.api.state_helpers import cache_invalidate
+
+    raw_alerts = [
+        {"labels": {"alertname": "ScorecardSourceDown", "severity": "warning", "source": "unknown_source_xyz"},
+         "annotations": {}, "startsAt": "2030-01-08T01:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "CtoWatchCheckFailing", "severity": "warning", "unit": "unknown-unit-xyz"},
+         "annotations": {}, "startsAt": "2030-01-08T02:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "CtoWatchCheckFailing", "severity": "warning",
+                    "unit": "lu-stale-pr-watch.service.service"},
+         "annotations": {}, "startsAt": "2030-01-08T03:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "CtoWatchCheckFailing", "severity": "warning", "unit": "lu-stale-pr-watch.socket"},
+         "annotations": {}, "startsAt": "2030-01-08T04:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SecretAgeUnknown", "severity": "warning", "reason": "unknown_reason_xyz"},
+         "annotations": {}, "startsAt": "2030-01-08T05:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "CtoCriticalIncident", "severity": "critical", "incident": "UnknownAlertXyz"},
+         "annotations": {}, "startsAt": "2030-01-08T06:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "DiskCensusCategoryGrowth", "severity": "warning", "category": "unknown_cat_xyz"},
+         "annotations": {}, "startsAt": "2030-01-08T07:00:00Z", "status": {"state": "active"}},
+        # Trimmed guessed values that never occur in real alerts must also produce no subject.
+        {"labels": {"alertname": "ScorecardSourceDown", "severity": "warning", "source": "owner_orders"},
+         "annotations": {}, "startsAt": "2030-01-08T08:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "DiskCensusCategoryOverLimit", "severity": "warning", "category": "worktrees"},
+         "annotations": {}, "startsAt": "2030-01-08T09:00:00Z", "status": {"state": "active"}},
+    ]
+    conn = SimpleNamespace(request=lambda *_a, **_kw: None, close=lambda: None,
+                           getresponse=lambda: SimpleNamespace(status=200, read=lambda _n: json.dumps(raw_alerts).encode()))
+    monkeypatch.setattr(ops_router.http.client, "HTTPConnection", lambda *_a, **_kw: conn)
+    cache_invalidate()
+
+    resp = client.get("/api/ops/v1/alerts")
+    cache_invalidate()
+    assert resp.status_code == 200
+    for forbidden in ("unknown_source_xyz", "unknown-unit-xyz", "lu-stale-pr-watch.service.service",
+                      "lu-stale-pr-watch.socket", "unknown_reason_xyz", "UnknownAlertXyz", "unknown_cat_xyz",
+                      "owner_orders", "worktrees"):
+        assert forbidden not in resp.text
+    rows = resp.json()["alerts"]
+    assert len(rows) == len(raw_alerts)
+    assert all(row["subject"] is None for row in rows)
 
 
 def test_alerts_drop_out_of_set_labels_and_hide_private_repo_from_public_reader(

@@ -712,8 +712,8 @@ def _core_canary_failure_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
 if [[ "${{1:-}}" == "-I" && "${{2:-}}" == "-c" && "${{3:-}}" == *"module bootstrap:"* ]]; then shift 5; fi
 if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "lu_machinery.session_supervisor" && "${{3:-}}" == "open" ]]; then
   touch {os.fspath(claim_marker)!r}
-  cat <<'JSON'
-{{"identity":{{"lease":{{"session_id":"session-test","lease_id":"lease-test","generation":1,"fencing_token":1,"expires_at":"2026-07-23T00:00:00Z"}}}}}}
+  cat <<JSON
+{{"identity":{{"lease":{{"session_id":"session-test","lease_id":"lease-test","generation":1,"fencing_token":1,"expires_at":"$(date -u -d '+15 minutes' +%FT%TZ)"}}}}}}
 JSON
   exit 0
 fi
@@ -866,8 +866,8 @@ def _core_driver_exit_fixture(
         f"""#!/usr/bin/env bash
 if [[ "${{1:-}}" == "-I" && "${{2:-}}" == "-c" && "${{3:-}}" == *"module bootstrap:"* ]]; then shift 5; fi
 if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "lu_machinery.session_supervisor" && "${{3:-}}" == "open" ]]; then
-  cat <<'JSON'
-{{"identity":{{"lease":{{"session_id":"session-test","lease_id":"lease-test","generation":1,"fencing_token":1,"expires_at":"2026-07-23T00:00:00Z"}}}}}}
+  cat <<JSON
+{{"identity":{{"lease":{{"session_id":"session-test","lease_id":"lease-test","generation":1,"fencing_token":1,"expires_at":"$(date -u -d '+15 minutes' +%FT%TZ)"}}}}}}
 JSON
   exit 0
 fi
@@ -1426,7 +1426,164 @@ def test_driver_signal_between_watcher_spawn_and_pid_capture_reaps_children(tmp_
         process.communicate(timeout=_LAUNCHER_READY_TIMEOUT_S)
 
 
-def test_real_store_driver_close_successor_and_expired_recovery(tmp_path: Path) -> None:
+def test_lease_confirmation_survives_a_split_timed_read(tmp_path: Path) -> None:
+    """A read timeout between digits must neither change the deadline nor lose the prefix."""
+    script = r"""
+set -eu
+source "$1/launcher_core.sh"
+launcher_driver_wait_pipe 213
+LC_DRIVER_RENEW_PID=$$
+SECONDS=1000000000
+LC_DRIVER_DEADLINE=1000000100
+printf '1' >&215
+launcher_driver_lease_slice
+(( LC_DRIVER_DEADLINE == 1000000100 ))
+printf '000000200\n' >&215
+launcher_driver_lease_slice
+(( LC_DRIVER_DEADLINE == 1000000200 ))
+"""
+    result = _run_launcher_process(
+        ["bash", "-c", script, "bash", str(machinery_path("lib"))],
+        cwd=tmp_path, env=launcher_environment(), timeout=6,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("scenario", [
+    "unclaimed", "missing", "malformed", "expired", "interval", "jitter", "range",
+    "margin", "negative", "nondecimal", "setup",
+    "normal", "dead", "stalled", "fenced", "hung", "bad-response", "foreign", "outage", "forward", "resume", "relay",
+])
+def test_parent_enforces_confirmed_driver_lease(tmp_path: Path, scenario: str) -> None:
+    """Only confirmed renewals extend service, even during teardown or a stuck request."""
+    refused = scenario in {
+        "unclaimed", "missing", "malformed", "expired", "interval", "jitter", "range",
+        "margin", "negative", "nondecimal", "setup",
+    }
+    provider = tmp_path / "provider"
+    provider.write_text("""#!/usr/bin/env bash
+trap 'echo term >> events; if [ "$CASE" != fenced ]; then exit 0; fi' TERM
+trap 'echo finished >> events; exit 42' USR2
+trap 'echo hup >> events; if [ "$CASE" = relay ]; then kill -TERM "$PPID"; else kill -KILL "$(cat renewer)"; fi' HUP
+echo started >> events
+while :; do sleep 0.05; done
+""")
+    provider.chmod(0o755)
+    script = r"""
+set -eu
+source "$1/launcher_core.sh"
+source "$1/session_supervisor.sh"
+LC_MODE=driver LC_PROVIDER=claude LC_DRY_RUN=0 LC_DRIVER_LEASE_CLAIMED=1
+SESSION_SEAT=cto SESSION_STREAM_ID=epic:1 SESSION_STREAM_TTL_SECONDS=900
+SESSION_STREAM_RENEW_INTERVAL_SECONDS=1 SESSION_STREAM_RENEW_JITTER_SECONDS=0
+SESSION_STREAM_EXPIRES_AT=$(date -u -d '+4 seconds' +%FT%TZ)
+case "$CASE" in
+  resume) initial=$(date -d "$SESSION_STREAM_EXPIRES_AT" +%s) ;;
+  margin) SESSION_STREAM_RENEW_INTERVAL_SECONDS=880 SESSION_STREAM_RENEW_JITTER_SECONDS=30 ;;
+  negative) SESSION_STREAM_RENEW_JITTER_SECONDS=-1 ;;
+  nondecimal) SESSION_STREAM_RENEW_INTERVAL_SECONDS=1.5 ;;
+  setup) launcher_driver_wait_pipe() { return 1; } ;;
+  unclaimed) LC_DRIVER_LEASE_CLAIMED=0 ;;
+  missing) unset SESSION_STREAM_EXPIRES_AT ;;
+  malformed) SESSION_STREAM_EXPIRES_AT=invalid ;;
+  expired) SESSION_STREAM_EXPIRES_AT=2000-01-01T00:00:00Z ;;
+  interval) SESSION_STREAM_RENEW_INTERVAL_SECONDS=0 ;;
+  jitter) SESSION_STREAM_RENEW_JITTER_SECONDS=1 ;;
+  range) SESSION_STREAM_RENEW_INTERVAL_SECONDS=999999999999999999999 ;;
+  relay) SESSION_STREAM_RENEW_INTERVAL_SECONDS=300; SESSION_STREAM_EXPIRES_AT=$(date -u -d '+15 minutes' +%FT%TZ) ;;
+  dead|fenced|forward) SESSION_STREAM_EXPIRES_AT=$(date -u -d '+15 minutes' +%FT%TZ) ;;
+esac
+launcher_drop_unneeded_secrets() { LC_CHILD_ENV_COMMAND=(/usr/bin/env); }
+launcher_close_driver_lease() { echo closed >> events; LC_DRIVER_LEASE_CLOSED=1; }
+launcher_driver_wait_hook() {
+  if [ -s events ] && [ ! -e injected ]; then
+    touch injected
+    case "$CASE" in
+      normal)
+        # Both processes finish during the same wait cycle.
+        kill -USR2 "$LC_DRIVER_CHILD_PID"
+        while kill -0 "$LC_DRIVER_RENEW_PID" 2>/dev/null; do sleep 0.02; done ;;
+      dead) kill -KILL "$LC_DRIVER_RENEW_PID" ;;
+      stalled) kill -STOP "$LC_DRIVER_RENEW_PID" ;;
+      forward|relay) echo "$LC_DRIVER_RENEW_PID" > renewer; kill -HUP "$$" ;;
+    esac
+  elif [ "$CASE" = resume ] && [ -f resumed ]; then
+    kill -USR2 "$LC_DRIVER_CHILD_PID"
+  fi
+}
+project_python_run() {
+  echo heartbeat >> events
+  case "$CASE" in
+    fenced) echo 'LEASE LOST' >&2; return 4 ;;
+    hung) exec sleep 120 ;;
+    resume)
+      # Resume after the first deadline, with multiple confirmations queued.
+      if [ ! -f stopped ]; then
+        kill -STOP "$child_pid" "$$"
+        touch stopped
+      elif (( SECONDS > initial )) && [ ! -f resumed ]; then
+        touch resumed
+        kill -CONT "$child_pid" "$$"
+      fi
+      printf '{"action":"heartbeat","stream_id":"epic:1","expires_at":"%s"}\n' "$(date -u -d '+10 seconds' +%FT%TZ)"
+      return 0 ;;
+    bad-response) echo '{}'; return 0 ;;
+    foreign)
+      printf '{"action":"heartbeat","stream_id":"epic:2","expires_at":"%s"}\n' "$(date -u -d '+15 minutes' +%FT%TZ)"
+      return 0 ;;
+    outage)
+      if [ ! -e retry ]; then touch retry; return 4; fi
+      if [ ! -e renewed ]; then
+        touch renewed
+        printf '{"action":"heartbeat","stream_id":"epic:1","expires_at":"%s"}\n' "$(date -u -d '+5 seconds' +%FT%TZ)"
+        return 0
+      fi ;;
+  esac
+  return 4
+}
+launcher_exec_command ./provider
+"""
+    start = time.monotonic()
+    result = _run_launcher_process(
+        ["bash", "-c", script, "bash", str(machinery_path("lib"))],
+        cwd=tmp_path, env=launcher_environment(CASE=scenario, LU_PYTHON=sys.executable),
+        timeout=18 if scenario == "fenced" else 10 if scenario in {"outage", "resume"} else 6,
+    )
+    elapsed = time.monotonic() - start
+    events = (tmp_path / "events").read_text().splitlines() if (tmp_path / "events").exists() else []
+    if scenario == "resume":
+        assert result.returncode == 42 and events[-2:] == ["finished", "closed"], (events, result.stderr)
+        return
+    if scenario == "relay":
+        assert result.returncode == 129 and events == ["started", "hup", "term", "closed"], (events, result.stderr)
+        return
+    if scenario == "normal":
+        assert result.returncode == 42 and events == ["started", "finished", "closed"], result.stderr
+        return
+    assert result.returncode == (129 if scenario == "forward" else 1), (events, result.stderr)
+    if refused:
+        assert "started" not in events
+        if scenario != "unclaimed":
+            assert events == ["closed"]
+        return
+    assert events[0] == "started" and events[-2:] == ["term", "closed"], (events, result.stderr)
+    if scenario == "outage":
+        assert (tmp_path / "renewed").exists() and 5 < elapsed < 10
+    elif scenario == "fenced":
+        assert 10 <= elapsed < 16
+    elif scenario in {"dead", "forward"}:
+        assert elapsed < 3
+        if scenario == "forward":
+            assert "hup" in events
+    else:
+        assert 2.5 < elapsed < 6
+        if scenario != "stalled":
+            assert "heartbeat" in events
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex", "gemini"])
+def test_real_store_driver_close_successor_and_expired_recovery(tmp_path: Path, agent: str) -> None:
+    """Inherited state cannot suppress a driver claim, canary, renewal or exact close."""
     root = tmp_path / "repo"
     copy_launcher_sources(root)
     install_scope_sandbox(root)
@@ -1446,15 +1603,19 @@ def test_real_store_driver_close_successor_and_expired_recovery(tmp_path: Path) 
     )
     python_bin.chmod(0o755)
     provider = root / "provider.sh"
-    provider.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    provider.write_text(
+        '#!/usr/bin/env bash\n[ -f canary ] && [ -n "${SESSION_STREAM_LEASE_ID:-}" ] || exit 44\n'
+        'read -r -t 15 _ <> renewed || exit 45\n'
+    )
+    os.mkfifo(root / "renewed")
     provider.chmod(0o755)
-    adapter = root / "lu_machinery" / "launchers" / "claude.sh"
+    adapter = root / "lu_machinery" / "launchers" / f"{agent}.sh"
     adapter.parent.mkdir(parents=True, exist_ok=True)
     adapter.write_text(
         f"""#!/usr/bin/env bash
 launcher_adapter_validate() {{ :; }}
 launcher_adapter_preflight() {{ :; }}
-launcher_adapter_canary() {{ return 0; }}
+launcher_adapter_canary() {{ touch canary; }}
 launcher_adapter_exec() {{ launcher_exec_command {os.fspath(provider)!r}; }}
 """,
         encoding="utf-8",
@@ -1480,15 +1641,28 @@ launcher_adapter_exec() {{ launcher_exec_command {os.fspath(provider)!r}; }}
         timeout=30,
         env=launcher_environment(),
     )
-    env = launcher_environment()
+    env = launcher_environment(
+        LC_DRIVER_LEASE_ENABLED="0", LC_DRIVER_LEASE_CLAIMED="1",
+        SESSION_STREAM_RENEW_INTERVAL_SECONDS="1", SESSION_STREAM_RENEW_JITTER_SECONDS="0",
+    )
     env["PYTHONPATH"] = os.fspath(REPO)
     env["LEARN_UK_REPO_ROOT"] = os.fspath(root)
     store = SessionStreamStore(SessionStreamDatabase(root / ".agent/session-streams/v1/session-streams.sqlite3"))
     with epics_monitor_stub(store) as monitor_url:
         env["LU_MONITOR_LOOPBACK"] = env["DELEGATE_MONITOR_API"] = monitor_url
         bound = bind_launcher_environment(root, env)
+        original = store.heartbeat_with_session_state
+
+        def heartbeat(*args, **kwargs):
+            response = original(*args, **kwargs)
+            with os.fdopen(os.open(root / "renewed", os.O_RDWR), "w") as gate:
+                gate.write("ok\n")
+            return response
+
+        # Wake the fake provider only after the scratch store commits the heartbeat.
+        store.heartbeat_with_session_state = heartbeat
         result = _run_launcher_process(
-            ["bash", os.fspath(root / "start-claude-driver.sh"), "--epic", "devops"],
+            ["bash", os.fspath(root / f"start-{agent}-driver.sh"), "--epic", "devops"],
             cwd=root,
             env=bound,
             timeout=30,
@@ -1498,7 +1672,7 @@ launcher_adapter_exec() {{ launcher_exec_command {os.fspath(provider)!r}; }}
     history = store.dump_stream("epic:5703")
     assert history["sessions"][0]["state"] == "closed"
     assert history["lease"]["state"] == "released"
-    assert [event["event_type"] for event in history["lease_events"]] == ["acquired", "released"]
+    assert [event["event_type"] for event in history["lease_events"]] == ["acquired", "heartbeat", "released"]
 
     supervisor = SessionSupervisor(store, repo_root=root)
     successor = supervisor.open_driver(
@@ -2156,6 +2330,7 @@ set -euo pipefail
 source lu_machinery/lib/launcher_core.sh
 source lu_machinery/lib/session_supervisor.sh
 LC_MODE=driver LC_PROVIDER=claude LC_HARNESS=claude-code LC_DRY_RUN=0 LC_DRIVER_LEASE_CLAIMED=1
+SESSION_STREAM_EXPIRES_AT=$(date -u -d '+15 minutes' +%FT%TZ)
 launcher_exec_command ./provider.sh
 """
     result = _run_launcher_process(
@@ -2173,12 +2348,16 @@ launcher_exec_command ./provider.sh
 
 
 def test_launcher_death_stops_renewal_with_live_provider(tmp_path: Path) -> None:
-    """SIGKILL cannot run cleanup; renewal must stop so normal TTL can expire."""
+    """On launcher loss, hand over the provider and stop renewing its lease."""
     owner = tmp_path / "launcher-owner"
     heartbeats = tmp_path / "heartbeats"
+    handed_over = tmp_path / "handed-over"
     launcher, _, closed, _ = _core_driver_exit_fixture(
         tmp_path,
-        provider_body=f'printf "%s\\n" "$PPID" > {shlex.quote(str(owner))}\nwhile :; do sleep 0.1; done',
+        provider_body=(
+            f"trap 'touch {shlex.quote(str(handed_over))}; exit 0' TERM\n"
+            f'printf "%s\\n" "$PPID" > {shlex.quote(str(owner))}\nwhile :; do sleep 0.1; done'
+        ),
     )
     python_stub = launcher.parent / ".venv/bin/python"
     body = python_stub.read_text()
@@ -2219,6 +2398,7 @@ fi
         assert launcher_pid > 1 and os.getsid(launcher_pid) == process.pid
         os.kill(launcher_pid, signal.SIGKILL)
         assert process.wait(timeout=10) == 137
+        wait_until(handed_over.exists, timeout=5, interval=0.05, message="orphan provider handover")
         # Give an in-flight request time to finish, then observe two intervals.
         time.sleep(0.3)
         settled = heartbeats.read_text()

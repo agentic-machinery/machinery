@@ -13,7 +13,6 @@ from lu_machinery.api import (
     config,
     monitor_context,
     occupancy_local,
-    rollover_router,
     telemetry_router,
 )
 from lu_machinery.api.telemetry import response
@@ -87,24 +86,12 @@ def test_timing_database_writes_use_state(roots):
     assert not (product / "data").exists()
 
 
-def test_occupancy_and_rollover_paths_follow_state_at_use_time(roots, monkeypatch):
+def test_occupancy_paths_follow_state_at_use_time(roots, monkeypatch):
     product, state = roots
     assert occupancy_local.session_streams_db_path() == state / ".agent/session-streams/v1/session-streams.sqlite3"
     assert occupancy_local.markers_root() == state / ".agent/occupancy/markers"
-    seen = []
-
-    def audit(root, **kwargs):
-        seen.append(root)
-        return {"entries": [], "generated_at": "now", "counts": {}, "errors": []}
-
-    monkeypatch.setattr(rollover_router.registry, "audit_fleet", audit)
-    monkeypatch.setattr(rollover_router.thread_handoff, "rollover_identity_snapshot", lambda root: {"schema_version": 1, "candidate_count": 0, "errors": []})
-    rollover_router.collect_rollover_orient_data()
-    assert seen == [state]
     monkeypatch.setenv("LU_STATE_ROOT", str(product))
     assert occupancy_local.markers_root() == product / ".agent/occupancy/markers"
-    rollover_router.collect_rollover_orient_data()
-    assert seen[-1] == product
 
 
 def test_response_telemetry_keeps_product_transcript_identity_and_state_records(roots, tmp_path, monkeypatch):
@@ -218,29 +205,6 @@ def test_fill_optional_reraises_a_missing_first_party_module(tmp_path, monkeypat
     with pytest.raises(ModuleNotFoundError) as caught:
         _fill_optional(monkeypatch)
     assert caught.value.name == "first_party_module_that_is_absent"
-
-
-def test_rollover_orient_reads_state_registry_not_the_product_checkout(roots, monkeypatch):
-    """Distinct anchors must not send rollover orient at the product checkout (#100 R40)."""
-    product, state = roots
-    seen = []
-
-    def audit(root, **kwargs):
-        seen.append(root)
-        return {"entries": [], "generated_at": "now", "counts": {}, "errors": []}
-
-    monkeypatch.setattr(rollover_router.registry, "audit_fleet", audit)
-    monkeypatch.setattr(
-        rollover_router.thread_handoff,
-        "rollover_identity_snapshot",
-        lambda root: {"schema_version": 1, "candidate_count": 0, "errors": []},
-    )
-    main = _load_api("lu_machinery.api.main", monkeypatch)
-
-    ctx = monitor_context.production_context()
-    main._collect_rollovers_orient_data(ctx)
-    assert seen == [state]
-    assert product not in seen
 
 
 def test_fleet_plane_reads_state_root_not_the_product_checkout(roots, monkeypatch):

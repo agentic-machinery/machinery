@@ -15,11 +15,12 @@ Recoverable retention (#9887): a clean result keeps the entry in quarantine
 instead of deleting it. Each step is recorded in the append-only ledger of
 :mod:`scripts.hygiene.tmp_sweep_ledger`, the first record before the entry
 leaves its path. ``restore <ledger-id>`` puts an entry back; the purge pass
-at the start of a later run deletes it only once the window (7 days by
-default) has passed and the same checks still hold. The recorded scratch of a
-settled task that was quiet for 12 hours has no such window (#3169, operator
-decision 2026-12-25): the next run purges it. One that holds collected files (``collected_files``) stays where
-it is, named with its task.
+at the start of a later run deletes it only once the window has passed and
+the same checks still hold. The default is 24 hours on tmpfs and 7 days
+elsewhere. The recorded scratch of a settled task that was quiet for 12
+hours has no such window (#3169, operator decision 2026-12-25). The next run
+purges it. One that holds collected files (``collected_files``) stays where it
+is, named with its task.
 
 Privileged holder probe (TMPSWEEP-PRIVILEGE-1116): an unprivileged process
 scan cannot read root's or non-dumpable processes, so it is never complete on
@@ -125,6 +126,7 @@ from lu_machinery.orchestration.tmp_leak_sweep import (
     socket_node_listening,
 )
 from lu_machinery.orchestration.worktree_claims import _SUPERSEDED_RECORD_RE
+from lu_machinery.storage import topology
 
 
 def _machinery_top() -> str:
@@ -2507,17 +2509,20 @@ def purge_problem(
         Path(entry.intent["recovery_path"]), str(entry.intent.get("recovery_manifest_sha256", ""))
     ):
         return "purge_recovery_incomplete"
-    reason = purge_retry_problem(entry, confirmed) if entry.state == "purging" else _purge_manifest_problem(entry, confirmed)
-    if reason:
+    check_manifest = purge_retry_problem if entry.state == "purging" else _purge_manifest_problem
+    if reason := check_manifest(entry, confirmed):
         return reason
-    # A large manifest can outlast the batch. Refresh both probes in that case.
-    if batch.expired() and (reason := batch.borrower_problem(entry)):
+    # A slow manifest can outlast the batch. A write during the new walk must still veto deletion.
+    refresh = batch.expired()
+    if refresh and (reason := batch.borrower_problem(entry)):
         return reason
     # The separate pytest caller has no borrower pass and keeps its
     # per-entry holder checks.
     if batch.holders is None or batch.discover is None:
         batch.holders = liveness_snapshot(entry.location)
-    return _purge_task_problem(entry, task_root, batch.holders)
+    if reason := _purge_task_problem(entry, task_root, batch.holders):
+        return reason
+    return check_manifest(entry, confirmed) if refresh else None
 
 
 def _purge_task_problem(
@@ -2618,6 +2623,13 @@ def purge_retry_problem(entry: Entry, confirmed: float) -> str | None:
     if unproven_nodes(entry.intent["manifest"], current["manifest"], changed_by=confirmed):
         return "purge_kept_ambiguous"
     return None
+
+
+def _quarantine_window(root: Path, override: float | None) -> float:
+    """Only a known tmpfs shortens the default. Explicit windows still win."""
+    if override is not None:
+        return override
+    return 86400 if topology._fs_type_for_path(root) == "tmpfs" else DEFAULT_QUARANTINE_S
 
 
 def _purge_after(entry: Entry, quarantine_s: float) -> float:
@@ -2725,7 +2737,7 @@ def sweep(
     scratch: ScratchPolicy | None = None,
     apply: bool = False,
     state_dir: Path | None = None,
-    quarantine_s: float = DEFAULT_QUARANTINE_S,
+    quarantine_s: float | None = None,
     digest_limit: int = DEFAULT_DIGEST_LIMIT,
     batch_state: bool = False,
     settled_task_only: bool = False,
@@ -2750,7 +2762,7 @@ def sweep(
     repo_root = repo_root if repo_root is not None else state_root()
     if not math.isfinite(min_age_s) or min_age_s <= 0:
         raise ValueError("minimum age must be finite and positive")
-    if not math.isfinite(quarantine_s) or quarantine_s <= 0 or digest_limit < 0:
+    if (quarantine_s is not None and (not math.isfinite(quarantine_s) or quarantine_s <= 0)) or digest_limit < 0:
         raise ValueError("quarantine window must be finite and positive, digest limit non-negative")
     if (
         temp_root.is_symlink()
@@ -2824,7 +2836,7 @@ def sweep(
                 ledger=ledger,
                 run_id=run_id,
                 task_root=tasks,
-                quarantine_s=quarantine_s,
+                quarantine_s=quarantine_s if quarantine_s is not None else DEFAULT_QUARANTINE_S,
                 repo_root=worktree_root,
             )
             report["errors"] += report["pytest_retention"]["errors"]
@@ -2858,13 +2870,14 @@ def _sweep_locked(
     apply: bool,
     ledger: Ledger,
     run_id: str,
-    quarantine_s: float,
+    quarantine_s: float | None,
     digest_limit: int,
     batch_state: bool = False,
     settled_task_only: bool = False,
     recovery_dir: Path | None = None,
     agy: bool = False,
 ) -> dict[str, Any]:
+    quarantine_s = _quarantine_window(root, quarantine_s)
     root_fd = os.open(root, _DIR_FLAGS)
     quarantine: Quarantine | None = None
     recovery_summary: dict[str, Any] | None = None
@@ -3153,9 +3166,10 @@ def ledger_rows(
     return selected
 
 
-def quarantine_rows(ledger: Ledger, *, now: float, quarantine_s: float) -> list[dict[str, Any]]:
+def quarantine_rows(ledger: Ledger, *, now: float, quarantine_s: float | None) -> list[dict[str, Any]]:
     """Every entry the ledger holds in quarantine: state, age, size, purge date and presence."""
     entries, _ = ledger.entries()
+    window = functools.cache(_quarantine_window)
     rows = []
     for entry in sorted(entries.values(), key=lambda item: item.quarantined_at):
         if entry.state not in HELD_STATES:
@@ -3172,7 +3186,7 @@ def quarantine_rows(ledger: Ledger, *, now: float, quarantine_s: float) -> list[
                 "quarantine_path": str(entry.location),
                 "quarantined_at": entry.intent["at"],
                 "age_days": round((now - entry.quarantined_at) / 86400, 2),
-                "purge_after": utc_iso(_purge_after(entry, quarantine_s)),
+                "purge_after": utc_iso(_purge_after(entry, window(entry.location.parent.parent, quarantine_s))),
                 "allocated_bytes": entry.intent.get("allocated_bytes"),
                 "file_count": entry.intent.get("file_count"),
                 "present": present,
@@ -3203,8 +3217,7 @@ def _quarantine_days_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--quarantine-days",
         type=float,
-        default=DEFAULT_QUARANTINE_S / 86400,
-        help="Retention window before a quarantined entry may be purged (positive days; default 7; example 14).",
+        help="Positive days before purge (default 1 on tmpfs, 7 elsewhere; example 14).",
     )
 
 
@@ -3314,9 +3327,10 @@ def ledger_main(argv: list[str]) -> int:
                 return 1
             return {"verified": 0, "unverified_digest_skipped": 3}.get(result.get("verification", ""), 1)
         if args.command == "quarantine":
-            if not math.isfinite(args.quarantine_days) or args.quarantine_days <= 0:
+            days = args.quarantine_days
+            if days is not None and (not math.isfinite(days) or days <= 0):
                 parser.error("--quarantine-days must be finite and positive")
-            rows = quarantine_rows(ledger, now=time.time(), quarantine_s=args.quarantine_days * 86400)
+            rows = quarantine_rows(ledger, now=time.time(), quarantine_s=None if days is None else days * 86400)
             columns = ("ledger_id", "state", "age_days", "allocated_bytes", "purge_after", "present", "original_path")
         else:
             try:
@@ -3530,7 +3544,7 @@ def main(argv: list[str] | None = None) -> int:
             scratch=scratch,
             apply=args.apply,
             state_dir=args.state_dir,
-            quarantine_s=args.quarantine_days * 86400,
+            quarantine_s=None if args.quarantine_days is None else args.quarantine_days * 86400,
             digest_limit=int(args.digest_limit_mib * (1 << 20)),
             batch_state=args.batch_state,
             settled_task_only=args.settled_task_only,

@@ -1804,7 +1804,17 @@ repos:
 
         nodes = [{"number": number, "open": total("open", opened), "closed": total("closed", closed)}
                  for number, (opened, closed) in self.totals.items()]
-        pulls = {"pullRequests": {"totalCount": 3, "nodes": []}}
+        # The second query asks for merge states by number, using the first page's landing candidates.
+        prs = [
+            {"number": n, "title": f"PR {n}", "isDraft": False, "createdAt": "2026-01-01T00:00:00Z",
+             "headRefName": f"pr-{n}", "isCrossRepository": False, "mergeQueueEntry": None,
+             "headRefOid": "abc", "headRef": None}
+            for n in range(1, 4)
+        ]
+        if "mergeStateStatus" in query:
+            states = {f"p{n}": {"number": n, "mergeStateStatus": "CLEAN"} for n in range(1, 4)}
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"data": {"r0": states, "r1": states}}))
+        pulls = {"pullRequests": {"totalCount": len(prs), "nodes": prs}}
         return SimpleNamespace(returncode=0, stdout=json.dumps({"data": {
             "r0": {"nameWithOwner": _GOAL_SLUG, "isPrivate": False, **pulls,
                    "milestoneIssues": {"totalCount": len(nodes), "nodes": nodes}},

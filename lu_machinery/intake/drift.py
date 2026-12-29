@@ -242,7 +242,7 @@ def collect_drift(
         "held_prs_ignored": [],
     }
 
-    # 1. Monitor /api/orient?lean=true (real sections: git, runtime, delegate, capacity, rollovers, health, session_hints)
+    # 1. Monitor /api/orient?lean=true (real sections: git, runtime, delegate, capacity, health, session_hints)
     orient = read_orient()
     if orient is None:
         errors.append("monitor:unavailable")

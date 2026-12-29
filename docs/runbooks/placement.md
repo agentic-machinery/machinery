@@ -432,6 +432,30 @@ commands on the peer go to main instead of the peer's own store:
   lease and attempts;
 - `deliveries ack`, of a delivery addressed to the task, without `--acknowledgment-artifact-id`.
 
+### Connection reuse and recovery
+
+An ordinary placed worker reuses one OpenSSH login between commands. Each command still
+opens a channel and runs the same forced command. Main reads the live placement and checks
+the request under the task lock. For receive, ack and review waits the peer can take the
+nonce from its private launch record when it matches the launch hash. Grants, stops and
+worker mail support still come from main. A missing, invalid or stale launch record leaves
+the original scope lookup and one-shot transport in place. Either server can upgrade first.
+
+The client uses the launch's private `.task` directory as its working directory so the
+control socket has a short relative name. Use absolute paths in the relay SSH configuration.
+OpenSSH retires an idle login after 120 seconds. Each request still has its own 120-second
+timeout. A disconnect can leave a claim on main. The relay reports the failure without
+replaying the request. Receive again as the same worker to resume the lease. Acknowledge
+the returned delivery ID and fence once. Reuse the original idempotency key for a publish
+whose outcome is unknown.
+
+For the first busy hour after rollout, compare new authenticated connections from the peer
+with the number of placed launches and gaps longer than two minutes. Count logins separately
+from forced-command starts. Check time to the next inbox poll, CPU on both hosts and peak
+memory on main. The target is at most 300 new logins per comparable hour with no increase
+in mail delay. A login per poll warrants checking the launch record, directory permissions
+and whether the SSH configuration changed.
+
 ### Read-only helpers of a placed writer
 
 Use `dispatch --mode read-only --worktree` with the helper's agent, model, task ID and brief.

@@ -115,3 +115,63 @@ def test_standalone_placed_worker_keeps_relay_deadline_for_a_slow_authority_repl
     monkeypatch.setattr(peer_relay, "review_call", slow_reply)
     assert closeout_cli.main() == 0
     assert json.loads(state.read_text(encoding="utf-8"))["resolved_reviewer"] == reply
+
+
+def test_safety_refused_family_switches_to_another_family_and_refuses_in_one_line_when_none_free(monkeypatch):
+    """Defect class (#3170 AC-02): after a provider safety filter refuses a PR, the resolver asks the same family
+    again instead of switching families or refusing in one line when no other qualified family is free."""
+    from lu_machinery.fleet.claude_account_lane import resolve_route_account
+
+    account = resolve_route_account(None, strict=False)
+    healthy = {
+        "agents": {
+            "codex": {"status": "healthy", "remaining_pct": 80, "health": {"formal_review_healthy": True}},
+            "agy": {"status": "healthy", "remaining_pct": 80, "health": {"formal_review_healthy": True}},
+            "gemini": {"status": "healthy", "remaining_pct": 80, "health": {"formal_review_healthy": True}},
+            "claude": {"status": "healthy", "remaining_pct": 80, "health": {"formal_review_healthy": True}},
+        }
+    }
+    monkeypatch.setattr(reviewer_resolver, "_agy_account_usable", lambda _candidate: True)
+    # Anthropic authored the PR and OpenAI hit its safety filter -> Google is picked immediately.
+    inputs = reviewer_resolver.ResolverInputs(
+        author_model="claude-opus-5-6",
+        review_profile="infra",
+        risk="high",
+        routing_snapshot=healthy,
+        safety_refused_families=frozenset({"openai"}),
+        claude_account=account,
+        structural=True,
+    )
+    resolved = reviewer_resolver.resolve_reviewer(inputs, recent_review_counts={})
+    assert resolved.selected is not None
+    assert resolved.selected.family == "google"
+    openai_rows = [row for row in resolved.trace if row.family == "openai"]
+    assert openai_rows and all(
+        row.status == "excluded" and "provider safety filter" in (row.reason or "") for row in openai_rows
+    )
+
+    # When Google is also unavailable, no other qualified family is free -> one-line refusal, never retries OpenAI.
+    no_google = {
+        "codex": "healthy",
+        "agy": "unhealthy",
+        "gemini": "unhealthy",
+        "agy:gemini:b": "unhealthy",
+        "claude": "healthy",
+    }
+    exhausted = reviewer_resolver.resolve_reviewer(
+        reviewer_resolver.ResolverInputs(
+            author_model="claude-opus-5-6",
+            review_profile="infra",
+            risk="high",
+            routing_snapshot=no_google,
+            safety_refused_families=frozenset({"openai"}),
+            claude_account=account,
+            structural=True,
+        ),
+        recent_review_counts={},
+    )
+    assert exhausted.selected is None
+    assert exhausted.reason_code == reviewer_resolver.PROVIDER_SAFETY_REFUSAL_NO_ALTERNATE
+    assert exhausted.fail_closed_reason is not None
+    assert "\n" not in exhausted.fail_closed_reason
+    assert "openai" in exhausted.fail_closed_reason

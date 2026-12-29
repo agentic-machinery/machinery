@@ -289,8 +289,15 @@ launcher_adapter_preflight() {
   if [ "$LC_MODE" = driver ]; then launcher_codex_transport_probe; fi
   return 0
 }
+# Only the one-cycle governor and a native profile resolved as untrusted
+# run outside a stream. The CTO seat always holds the epics lease.
+launcher_adapter_lease_exempt() {
+  [ "${LC_CODEX_CTO:-0}" != 1 ] &&
+    { [ "${LC_GOVERNOR:-0}" = 1 ] || [ "$LC_DRIVER_LEASE_ENABLED" = 0 ]; }
+}
+
 launcher_adapter_prelease() {
-  if [ "$LC_HARNESS" != codex ] || [ "${LC_DRIVER_LEASE_ENABLED:-1}" != 1 ]; then
+  if [ "$LC_HARNESS" != codex ] || launcher_adapter_lease_exempt; then
     return 0
   fi
   if [ "${LC_CODEX_CTO:-0}" = 1 ]; then return 0; fi

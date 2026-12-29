@@ -1128,3 +1128,101 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
     record = dispatch(*bound(state / "lesson-1.manifest.yaml", "a1-live"), agent="claude", model="claude-opus-5-6")
     assert record["model"] == "claude-opus-5-6" and record["worktree_base_sha"] == head
     assert record["review_attempt"]["attempt_id"] == "a1-live"
+
+
+@pytest.mark.parametrize("damaged", [False, True], ids=["refused-family", "unreadable-record"])
+def test_review_dispatch_refuses_safety_refused_family_on_same_pr(dispatch, tmp_path, monkeypatch, capsys, damaged):
+    """Direct admission must distinguish a damaged record from a prior family refusal across heads."""
+    def _git(*args: str, cwd: Path | None = None) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd) if cwd is not None else None,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return proc.stdout.strip()
+
+    origin = tmp_path / "origin.git"
+    repo = tmp_path / "repo"
+    _git("init", "-b", "main", str(repo))
+    _git("config", "user.email", "t@example.com", cwd=repo)
+    _git("config", "user.name", "T", cwd=repo)
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _git("add", "app.py", cwd=repo)
+    _git("commit", "-q", "-m", "base", cwd=repo)
+    _git("clone", "-q", "--bare", str(repo), str(origin))
+    _git("remote", "add", "origin", str(origin), cwd=repo)
+    _git("checkout", "-q", "-b", "claude/debt28-guard-reads", cwd=repo)
+    (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+    _git("add", "app.py", cwd=repo)
+    _git("commit", "-q", "-m", "head 1\n\nX-Agent: claude/claude-opus-5-6", cwd=repo)
+    head1 = _git("rev-parse", "HEAD", cwd=repo)
+    (repo / "app.py").write_text("x = 3\n", encoding="utf-8")
+    _git("add", "app.py", cwd=repo)
+    author = "author-task" if damaged else "claude-opus-5-6"
+    _git("commit", "-q", "-m", f"head 2\n\nX-Agent: claude/{author}", cwd=repo)
+    head2 = _git("rev-parse", "HEAD", cwd=repo)
+
+    tasks_dir = store.tasks_dir()
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+    (tasks_dir / "debt28-guard-reads-r1b.json").write_text(
+        json.dumps({
+            "schema_version": 2,
+            "task_id": "debt28-guard-reads-r1b",
+            "repository": "example/machinery",
+            "pr": 3985,
+            "review_branch": "claude/debt28-guard-reads",
+            "worktree_base_sha": head1,
+            "pinned_head": head1,
+            "run_nonce": "a" * 32,
+            "mode": "read-only",
+            "agent": "codex",
+            "model": CURRENT_SOL,
+            "require_review_verdict": True,
+            "review_profile": "infra",
+            "started_at": "2026-12-28T22:00:00+00:00",
+            "finished_at": "2026-12-28T22:01:00+00:00",
+            "status": "failed",
+            "returncode": 1,
+            "result_sha256": None,
+            "error": "codex: provider_policy_refusal (cyber_policy)",
+            "provider_safety_refusal": {"cause": "provider_policy_refusal", "provider": "openai"},
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(git, "resolve_repo", lambda _: (repo, dict(key="machinery", github="example/machinery")))
+    monkeypatch.setattr(git, "review_branch_start", lambda *a, **k: head2)
+    monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path / "planned", "codex/review", head2))
+    monkeypatch.setattr(checks, "check_branch_author_families", BRANCH_AUTHOR_FAMILIES)
+
+    if damaged:
+        (tasks_dir / "author-task.json").write_text("{", encoding="utf-8")
+        dispatch(
+            "--mode", "read-only", "--repo", "machinery", "--branch", "claude/debt28-guard-reads",
+            "--pinned-head", head2, "--review-profile", "infra", "--risk", "high", "--require-review-verdict",
+            "--dry-run", expected=2,
+        )
+        error = capsys.readouterr().err
+        assert "REVIEW_RECORDS_UNREADABLE" in error and "author-task.json" in error and "restore" in error.lower()
+        assert "provider safety filter already refused" not in error
+        return
+
+    dispatch(
+        "--mode", "read-only", "--repo", "machinery", "--branch", "claude/debt28-guard-reads",
+        "--pinned-head", head2, "--review-profile", "infra", "--risk", "high", "--require-review-verdict",
+        agent="sol", model=CURRENT_SOL, expected=2, refusal="review_setup_refusal",
+    )
+    assert "provider safety filter already refused this pull request for family openai" in capsys.readouterr().err
+    with pytest.raises(checks.RefusalError, match="provider safety filter already refused this pull request for family openai"):
+        BRANCH_AUTHOR_FAMILIES(
+            SimpleNamespace(
+                agent="codex", task_id="check-pr", review_attempt=None, branch="claude/debt28-guard-reads", pr=3985,
+                review_mode="cross_family", review_profile="infra", trial_role=None, risk="high",
+                review_author_model="claude-opus-5-6", language_lane=None, owned_path=[], require_review_verdict=True,
+                claude_account=None,
+            ),
+            repo, dict(key="machinery", github="example/machinery"), head2, CURRENT_SOL,
+        )

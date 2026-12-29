@@ -834,7 +834,14 @@ def test_cto_workspace_launch_supervisor_and_driver_state_from_a_non_git_directo
     assert "PINNED DRIVER STATE" in json.loads(ran.stdout)["hookSpecificOutput"]["additionalContext"]
 
 
-def _installed_cto_launch(tmp_path: Path):
+@pytest.fixture
+def cto_monitor(tmp_path: Path, isolated_monitor_state):
+    store = SessionStreamStore(SessionStreamDatabase(tmp_path / "streams.sqlite3"))
+    with epics_monitor_stub(store) as url:
+        yield url
+
+
+def _installed_cto_launch(tmp_path: Path, monitor_url: str):
     """An installed-layout package CTO wrapper, a fake Claude, a Claude account directory and an
     undeployed CTO workspace whose deployment source requires the released Claude hooks."""
     workspace, state, primary = _workspace_roots(tmp_path)
@@ -849,7 +856,8 @@ def _installed_cto_launch(tmp_path: Path):
     account.mkdir(mode=0o700)
     env = launcher_environment(scope, tmp_path=tmp_path, LC_WORKSPACE_ROOT=str(workspace),
                                LU_PRIMARY_REPO_ROOT=str(primary), LU_STATE_ROOT=str(state),
-                               LC_DRIVER_LEASE_ENABLED="0", LU_CLAUDE_CAP_OVERRIDE="1",
+                               LU_MONITOR_LOOPBACK=monitor_url, DELEGATE_MONITOR_API=monitor_url,
+                               LU_CLAUDE_CAP_OVERRIDE="1",
                                CLAUDE_CONFIG_DIR=str(account))
     layout = _workspace_binding(tmp_path, state, primary, env)
     inventory = json.loads(machinery_path("agent_deploy/release.v1.json").read_text())
@@ -876,9 +884,9 @@ def _installed_cto_launch(tmp_path: Path):
     return launch, deploy, workspace, account
 
 
-def test_cto_launch_refuses_drift(tmp_path: Path) -> None:
+def test_cto_launch_refuses_drift(tmp_path: Path, cto_monitor: str) -> None:
     """The installed-layout CLI must reach Claude on a clean explicit deploy and refuse persistent drift."""
-    launch, deploy, workspace, account = _installed_cto_launch(tmp_path)
+    launch, deploy, workspace, account = _installed_cto_launch(tmp_path, cto_monitor)
     (account / ".claude.json").write_text(json.dumps(
         {"hasCompletedOnboarding": True, "projects": {str(workspace): {"hasTrustDialogAccepted": True}}}))
     result = launch()
@@ -901,13 +909,13 @@ def test_cto_launch_refuses_drift(tmp_path: Path) -> None:
     assert deployed.stat().st_mode & 0o777 == 0o644
 
 
-def test_cto_launch_never_starts_claude_into_its_folder_trust_prompt(tmp_path: Path) -> None:
+def test_cto_launch_never_starts_claude_into_its_folder_trust_prompt(tmp_path: Path, cto_monitor: str) -> None:
     """Defect class: a seat start that blocks on an interactive prompt. Claude Code asks whether
     to trust a folder its config directory has no projects[<folder>].hasTrustDialogAccepted for,
     and an unattended CTO start never answers. The launcher starts Claude only once the workspace
     is trusted in the selected config: it keeps an existing record, writes the record the dialog
     would (every other field kept, never printed), or refuses with a typed reason first."""
-    launch, deploy, workspace, account = _installed_cto_launch(tmp_path)
+    launch, deploy, workspace, account = _installed_cto_launch(tmp_path, cto_monitor)
     deploy()
     config = account / ".claude.json"
     other = {"hasCompletedOnboarding": True, "oauthAccount": {"emailAddress": "synthetic@example.invalid"},

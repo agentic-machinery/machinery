@@ -978,11 +978,12 @@ def _await_review(request: dict[str, Any], authorized: Callable[[], dict[str, An
     The writer's record lock is held only to see who asks: a queued review takes it to start (``Submission.writer_held``)
     and the writer's settlement needs it. The answer checks everything again under the lock.
     """
-    from lu_machinery.dispatcher import store, verdict_record, worker
-
     timeout = min(request.get("timeout") or 0, TURN_WAIT_MAX_TIMEOUT_S)
     if request["verb"] != "review-wait" or timeout <= 0:  # 0 would wait without a limit
         return request
+
+    from lu_machinery.dispatcher import store, verdict_record, worker
+
     with suppress(Refused, OSError, ValueError, subprocess.SubprocessError):  # the answer meets the same error and names it
         with store.task_state_lock(store.record_path(request["task"])):
             record = authorized()
@@ -2694,7 +2695,6 @@ def _check_coordinator_inbox_auth(request: Mapping[str, Any], record: Mapping[st
 def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
     """Main's half: check one request and run it for the placed task, fenced against the task's settlement."""
     from lu_machinery.dispatcher import store
-    from lu_machinery.fleet_comms import cli
 
     try:
         request = parse_request(raw)
@@ -2740,6 +2740,9 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
         return record
 
     request = _await_review(request, writer)
+    if request["verb"] in {"publish", "receive", "ack"}:
+        from lu_machinery.fleet_comms import cli
+
     with store.task_state_lock(store.record_path(request["task"])), redirect_stdout(out), redirect_stderr(err):
         try:
             if request["verb"] == "publish" and request.get("kind") == "status":
@@ -2849,21 +2852,82 @@ def _ssh_stderr_summary(stderr: bytes) -> str:
     return "; ".join(lines)
 
 
+def _launch_identity(task: str) -> tuple[Path, str] | None:
+    """The peer's private launch directory and nonce. Only main can attest liveness or grants."""
+    from lu_machinery.common.safe_open import safe_open_below
+    from lu_machinery.dispatcher.ownership import TASK_ID_ENV
+    from lu_machinery.dispatcher.placement_base import run_hash
+
+    launch = os.environ.get("LU_PLACED_LAUNCH")
+    if not launch or task != os.environ.get(TASK_ID_ENV):
+        return None
+    # The read-only broker restores the host task store. Its runtime base remains
+    # the launcher's private .task, masked from the sandbox by write_boundary.
+    view = Path(os.environ.get("LU_TASKS_DIR" if placed_review() else "LU_RUNTIME_TMP_BASE_ROOT", ""))
+    if not view.is_absolute() or view.name != ".task":
+        return None
+    try:
+        directory = os.open(view, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(directory)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != stat.S_IRWXU:
+                return None
+            fd = safe_open_below(directory, "task.json", os.O_RDONLY)
+        finally:
+            os.close(directory)
+        with os.fdopen(fd, "rb") as stream:
+            data = stream.read(REPLY_MAX_BYTES + 1)
+        if len(data) > REPLY_MAX_BYTES:
+            return None
+        record = json_depth.loads(data, max_depth=64)  # not-a-parameter: placement document depth
+    except (OSError, ValueError, RecursionError):
+        return None
+    if (not isinstance(record, dict) or record.get("task_id") != task or record.get("schema_version") != 2
+            or "orchestrator" in record or not isinstance(nonce := record.get("run_nonce"), str)
+            or not _NONCE.fullmatch(nonce) or not launch.startswith(f"{task}:{run_hash(task, nonce)}:")):
+        return None
+    return view, nonce
+
+
+def _worker_nonce(alias: str, task: str) -> str:
+    """Only skip scope for an immutable nonce the requested verb checks on main."""
+    identity = _launch_identity(task)
+    return identity[1] if identity else task_scope(alias, task)["run_nonce"]
+
+
+def _connection_options(alias: str, config: Path | None, task: str) -> tuple[Path | None, list[str]]:
+    """One bounded login per launch. Each channel still runs the original forced command."""
+    if config is None or not (identity := _launch_identity(task)):
+        return None, []
+    try:
+        source = config.stat()
+    except OSError:
+        return None, []
+    # A relative socket fits even in a deeply nested launch. Separate aliases for the
+    # same host/user, and stop using a master if the top-level configuration changes.
+    key = (identity[1], alias, str(config), source.st_dev, source.st_ino, source.st_ctime_ns)
+    path = ".relay-" + hashlib.sha256(repr(key).encode()).hexdigest()
+    return identity[0], ["-S", path, "-o", "ControlMaster=auto", "-o", f"ControlPersist={int(SSH_TIMEOUT_S)}",
+                         "-o", f"ServerAliveInterval={int(SSH_TIMEOUT_S // 3)}", "-o", "ServerAliveCountMax=2"]
+
+
 def _ssh(alias: str, request: Mapping[str, Any], body: str | None) -> subprocess.CompletedProcess[bytes]:
     """One request to main's relay over ``ssh [-F <config>] <alias>``; raises ``OSError`` or ``TimeoutExpired``."""
     if not _ALIAS.fullmatch(alias):
         raise ValueError(f"{RELAY_ENV} must name an ssh host alias")
     config = _ssh_config_path()
+    cwd, options = _connection_options(alias, config, request["task"])
     text = json.dumps(dict(request), separators=(",", ":"), sort_keys=True)
     # When the per-user config exists, "-F <config>" skips /etc/ssh/ssh_config (ssh(1)), which fails permission
     # checks inside user namespaces where root-owned files appear as nobody. One argument after "--": ssh sends
     # it as SSH_ORIGINAL_COMMAND; "-n" keeps a reply-only verb from reading the caller's stdin.
     argv = [
         "ssh", *(() if config is None else ("-F", str(config))), "-T", "-o", "BatchMode=yes",
+        *options,
         *(() if body is not None else ("-n",)), "--", alias, text,
     ]
     return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-        argv, input=body.encode("utf-8") if body is not None else None,
+        argv, cwd=cwd, input=body.encode("utf-8") if body is not None else None,
         # A started review's ID and nonce reach the caller as main sends them, not when ssh ends (#3320).
         stdout=None if request["verb"] == "review-dispatch" else subprocess.PIPE, stderr=subprocess.PIPE,
         timeout=SSH_TIMEOUT_S, check=False)
@@ -2881,7 +2945,8 @@ def forward(alias: str, request: Mapping[str, Any], body: str | None = None) -> 
             task = os.environ.get(TASK_ID_ENV, "")
             if not task or request["task"] != task:
                 return _refusal("relay_sender_mismatch")
-            request = {**request, "nonce": task_scope(alias, task)["run_nonce"]}
+            nonce = task_scope(alias, task)["run_nonce"] if request["verb"] == "publish" else _worker_nonce(alias, task)
+            request = {**request, "nonce": nonce}
         # Status already carries a coordinator nonce and uses the authority's turn check.
         if (request["verb"] == "publish" and request.get("kind") != "status"
                 and placed_review() and not placed_coordinator()):
@@ -2935,7 +3000,7 @@ def task_scope(alias: str, task: str, *, include_status: bool = False, include_s
     if not isinstance(scope, dict) or set(scope) != set(SCOPE_FIELDS) or scope.get("task_id") != task:
         raise ValueError("relay_scope_invalid")
     if launch := os.environ.get("LU_PLACED_LAUNCH"):
-        from lu_machinery.dispatcher.placement import run_hash
+        from lu_machinery.dispatcher.placement_base import run_hash
 
         nonce = scope.get("run_nonce")
         if not isinstance(nonce, str) or not launch.startswith(f"{task}:{run_hash(task, nonce)}:"):
@@ -2998,8 +3063,12 @@ def review_call(verb: str, fields: Mapping[str, Any], body: str | None = None, *
         task = os.environ.get(TASK_ID_ENV, "")
         if not _ALIAS.fullmatch(alias) or not _TASK.fullmatch(task):
             raise ValueError("relay_review_identity_unavailable")
-        nonce = (extract_coordinator_worker_nonce(task, os.environ.get("LU_INBOX_WORKER", ""))
-                 if verb == "usage" and placed_coordinator() else task_scope(alias, task).get("run_nonce"))
+        if verb == "usage" and placed_coordinator():
+            nonce = extract_coordinator_worker_nonce(task, os.environ.get("LU_INBOX_WORKER", ""))
+        elif verb == "review-wait":
+            nonce = _worker_nonce(alias, task)
+        else:
+            nonce = task_scope(alias, task).get("run_nonce")
         if not isinstance(nonce, str) or not _NONCE.fullmatch(nonce):
             raise ValueError("relay_review_identity_unavailable")
         request.update(verb=verb, task=task, nonce=nonce)

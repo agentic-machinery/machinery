@@ -652,7 +652,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "http",
         "One-shot agent and dashboard orientation snapshot. The lean steering view shows red pools first, then amber, "
         "with projected allowance left at weekly reset, hours to reset and live workers per pool.",
-        "Git, GitHub issues, pipeline state, runtime files, delegate state, broker, rollover registry, wiki, governance, health, and session hints.",
+        "Git, GitHub issues, pipeline state, runtime files, delegate state, broker, wiki, governance, health, and session hints.",
         "Per-section TTLs in main.py; ?fresh=true invalidates orient cache entries and needs a caller the shared local guard accepts.",
         ("orient.html", "index.html", "agents"),
         "Aggregates many other API sections.",

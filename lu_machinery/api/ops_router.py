@@ -200,7 +200,7 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | tuple[str, ...] | None]] = {
         "The infrastructure lane checks its session and wakes or restarts it.", None),
     "CtoCriticalIncident": (
         "Critical alert is not clearing", "Another critical alert keeps firing and has not been resolved.",
-        "The CTO opens that alert in this list and makes sure its next step is being done.", None),
+        "The CTO opens that alert in this list and makes sure its next step is being done.", "incident"),
     "CtoNoLiveCli": (
         "No live coordinator session", "The coordinating agent has no running session.",
         "The launcher restarts it; the infrastructure lane checks if it does not return.", None),
@@ -488,7 +488,7 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | tuple[str, ...] | None]] = {
         "The infrastructure lane restores the source.", "source"),
     "SecretAgeUnknown": (
         "Secret age unknown", "The age of a secret cannot be determined.",
-        "The operator checks and restores the secret age record.", None),
+        "The operator checks and restores the secret age record.", "reason"),
     "SecretFileUnsafe": (
         "Secret file needs attention", "A secret file failed its safety check.",
         "The operator checks the file and corrects the unsafe condition.", None),
@@ -644,7 +644,7 @@ def alert_copy(alertname: str) -> dict[str, str | None] | None:
             "owner": alert_owner(alertname)}
 
 
-# Fixed sets for pool and cli subjects; host, source, unit, category and reason come from alert_owners.yaml.
+# Fixed sets for pool, cli and incident subjects; host, source, unit, category and reason come from alert_owners.yaml.
 _POOL_LABELS = {
     **{pool_id: name for name, pool_id in POOL_IDS.items()},
     "claude-a": "Claude a", "claude-b": "Claude b", "codex-a": "Codex a", "codex-b": "Codex b",
@@ -715,10 +715,19 @@ def _project_alerts(reading: dict[str, Any], confirmed: frozenset[tuple[str, str
     return copied
 
 
+def _unit_stem(name: str) -> str:
+    """Strip one trailing ``.service`` or ``.timer`` suffix so both forms share one rule."""
+    for suffix in (".service", ".timer"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
 def _alert_subject_tables(cfg: Mapping[str, Any]) -> tuple[dict[str, dict[str, str]], dict[str, FleetRepo], api_config.MonitorProjects]:
     raw = cfg.get("subjects")
     subjects: dict[str, dict[str, str]] = {
         "pool": _POOL_LABELS, "cli": _CLI_LABELS,
+        "incident": {name: entry[0] for name, entry in _ALERT_TEXT.items()},
         **{k: dict(raw.get(k) or {}) if isinstance(raw, Mapping) else {} for k in ("host", "source", "unit", "category", "reason")},
     }
     host_map = {k: v for k, v in subjects["host"].items() if isinstance(v, str) and opaque_host_id(v)}
@@ -727,6 +736,11 @@ def _alert_subject_tables(cfg: Mapping[str, Any]) -> tuple[dict[str, dict[str, s
     with contextlib.suppress(placement.PlacementError):
         host_map.update({s: s for s in placement.PlacementConfiguration.load().servers if opaque_host_id(s)})
     subjects["host"] = host_map
+    subjects["unit"] = {
+        stem: v
+        for k, v in subjects["unit"].items()
+        if isinstance(k, str) and isinstance(v, str) and (stem := _unit_stem(k))
+    }
     for reason in disk_census.REASONS:
         if reason != disk_census.REASON_NONE:
             subjects["reason"].setdefault(reason, reason.replace("_", " "))
@@ -761,6 +775,13 @@ def _resolve_subject(
             key = repo.key
             val = (projects.named[repo.key].name if repo.key in projects.named else repo.local_name) if (
                 repo.key in confirmed_keys and repo.key not in projects.hidden) else "a private repository"
+        elif kind == "unit":
+            stem = _unit_stem(raw)
+            val = subjects.get("unit", {}).get(stem)
+            key = stem if val is not None else None
+        elif kind == "incident":
+            val = subjects.get("incident", {}).get(raw)
+            key = raw if val is not None else None
         else:
             key = val = subjects.get(kind, {}).get(raw)
         if val is None or key is None:

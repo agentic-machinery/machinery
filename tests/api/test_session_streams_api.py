@@ -1034,9 +1034,9 @@ def test_open_pr_same_branch_retry_verifies_canonical_run_and_preserves_current_
     monkeypatch.setattr(coordinators, "stored_owner_waits", lambda _c: {"availability": "available", "items": []})
 
     pr_nodes = [
-        {"number": 71, "title": "Retried same-branch PR", "isDraft": False, "createdAt": t_curr, "headRefName": "agy/reused-71", "isCrossRepository": False, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "commits": {"nodes": []}},
-        {"number": 72, "title": "Valid current PR", "isDraft": False, "createdAt": t_curr, "headRefName": "agy/curr-w", "isCrossRepository": False, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "commits": {"nodes": []}},
-        {"number": 73, "title": "Genuine older PR", "isDraft": False, "createdAt": t_aged, "headRefName": "agy/older-w", "isCrossRepository": False, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "commits": {"nodes": []}},
+        {"number": 71, "title": "Retried same-branch PR", "isDraft": False, "createdAt": t_curr, "headRefName": "agy/reused-71", "isCrossRepository": False, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "headRefOid": "abc", "headRef": None},
+        {"number": 72, "title": "Valid current PR", "isDraft": False, "createdAt": t_curr, "headRefName": "agy/curr-w", "isCrossRepository": False, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "headRefOid": "abc", "headRef": None},
+        {"number": 73, "title": "Genuine older PR", "isDraft": False, "createdAt": t_aged, "headRefName": "agy/older-w", "isCrossRepository": False, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "headRefOid": "abc", "headRef": None},
     ]
     monkeypatch.setattr(
         git_hygiene_router.github_client,

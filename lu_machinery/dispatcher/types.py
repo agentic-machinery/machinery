@@ -35,6 +35,17 @@ class ClaudeProviderRefusal(StrEnum):
     OVERLOADED = "overloaded_error"
 
 
+@dataclass(frozen=True)
+class SafetyFilterRefusal:
+    """Closed cause and provider for a safety-filter refusal; never stores withheld text."""
+
+    cause: str
+    provider: str
+
+    def to_record(self) -> dict[str, str]:
+        return {"cause": self.cause, "provider": self.provider}
+
+
 class ReviewAttempt(TypedDict):
     review_id: str
     attempt_id: str
@@ -94,3 +105,5 @@ class ParsedResult:
     mcp_failures: tuple[dict[str, str | int], ...] = ()
     # The main thread's models when a safeguard or an outage switched it mid-run; the last one gave the final answer.
     switched_models: tuple[str, ...] = ()
+    # Closed cause and provider when the provider's safety filter ended the run (never withheld text).
+    safety_refusal: SafetyFilterRefusal | None = None
