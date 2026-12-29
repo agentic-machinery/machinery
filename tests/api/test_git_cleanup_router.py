@@ -3,7 +3,10 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -231,7 +234,7 @@ def _leftovers(tmp_path: Path, monkeypatch, *, warm: bool = True, public: bool =
     def graphql(_cwd, query, **variables):
         page = {"hasNextPage": False, "endCursor": None}
         if "refs(" not in query:
-            assert (variables["field"], variables["direction"]) == ("CREATED_AT", "ASC")
+            assert (variables["field"], variables["direction"]) in {("CREATED_AT", "ASC"), ("UPDATED_AT", "DESC")}
             return {"repository": {"pullRequests": {"totalCount": len(nodes), "pageInfo": page, "nodes": nodes}}}
         refs = [{"name": name, "target": {"oid": oid, "committedDate": stamp}} for name, oid in heads.items()]
         return {"repository": {"defaultBranchRef": {"name": "main"}, "pullRequests": {"totalCount": 1},
@@ -248,6 +251,152 @@ def _leftovers(tmp_path: Path, monkeypatch, *, warm: bool = True, public: bool =
     else:  # the background fill never finishes: the history is still loading
         monkeypatch.setattr(git_hygiene_router, "fill_pr_index", lambda *_args: None)
     return TestClient(app).get(f"/api/git/cleanup?repo={key}") if request else None
+
+
+class _History:
+    """Fake GitHub with opaque creation cursors and independently sorted updates."""
+
+    def __init__(self, monkeypatch, tmp_path, count=401):
+        self.nodes = {
+            i: {"number": i, "headRefName": f"topic/{i}", "headRefOid": f"{i:040x}", "state": "CLOSED",
+                "updatedAt": (datetime(2025, 1, 1, tzinfo=UTC) + timedelta(minutes=i * 10)).isoformat(),
+                "closingIssuesReferences": {"nodes": []}}
+            for i in range(1, count + 1)
+        }
+        self.calls = []
+        self.refuse = None
+        monkeypatch.setenv("LU_MONITOR_SNAPSHOT_DB", str(tmp_path / "snapshots.sqlite3"))
+        monkeypatch.setattr(git_hygiene_router, "_pr_indexes", {})
+        monkeypatch.setattr(git_hygiene_router, "_graphql", self.read)
+
+    def read(self, cwd, query, *, name, field, after="offset:0", **kwargs):
+        offset = int(after.removeprefix("offset:"))
+        self.calls.append((name, field, offset))
+        if self.refuse == offset:
+            raise git_hygiene_router._ReadFailed("github_rate_limited")
+        rows = list(self.nodes.values())
+        if field == "UPDATED_AT":
+            rows.sort(key=lambda row: row["updatedAt"], reverse=True)
+        end = offset + 100
+        return {"repository": {"pullRequests": {
+            "totalCount": len(rows), "nodes": rows[offset:end],
+            "pageInfo": {"hasNextPage": end < len(rows), "endCursor": f"offset:{end}"},
+        }}}
+
+
+def test_restart_refreshes_five_projects_without_replaying_history(tmp_path, monkeypatch):
+    history = _History(monkeypatch, tmp_path)
+    for project in range(5):
+        git_hygiene_router.fill_pr_index(f"org/p{project}", tmp_path)
+    history.nodes[1].update(state="OPEN", updatedAt="2026-02-01T00:00:00Z")
+    history.nodes[2].update(headRefOid="f" * 40, updatedAt="2026-02-02T00:00:00Z")
+    git_hygiene_router._pr_indexes.clear()
+    for restart in (True, False):
+        history.calls.clear()
+        for project in range(5):
+            slug = f"org/p{project}"
+            if restart:
+                git_hygiene_router.fill_pr_index(slug, tmp_path)
+            else:
+                git_hygiene_router._pr_indexes[slug].refreshed_at = -1000
+            view = git_hygiene_router._pr_view(slug, tmp_path)
+            assert view["status"] == "ok" and view["indexed"] == 401
+            assert view["by_name"]["topic/1"][0]["state"] == "open"
+            assert view["by_sha"]["f" * 40][0]["number"] == 2 and f"{2:040x}" not in view["by_sha"]
+            calls = [field for name, field, _ in history.calls if name == f"p{project}"]
+            assert 1 <= len(calls) <= 2 and set(calls) == {"UPDATED_AT"}
+
+
+def test_restart_refusal_or_deletion_never_exposes_cached_leftovers(tmp_path, monkeypatch):
+    history = _History(monkeypatch, tmp_path)
+    slug = "org/p"
+    git_hygiene_router.fill_pr_index(slug, tmp_path)
+    del history.nodes[1]
+    for refusal in (0, None):
+        history.refuse = refusal
+        git_hygiene_router._pr_indexes.clear()
+        git_hygiene_router.fill_pr_index(slug, tmp_path)
+        view = git_hygiene_router._pr_view(slug, tmp_path)
+        assert view["status"] == "unavailable" and not git_hygiene_router._pr_indexes[slug].complete
+        row = git_hygiene_router._leftover_row(name="topic/1", tip=None, committed_at=None, protected=False,
+                                               running=False, view=view, decidable=True)
+        assert row["class"] == "unknown"
+    git_hygiene_router.fill_pr_index(slug, tmp_path)
+    assert 1 not in git_hygiene_router._pr_indexes[slug].rows and git_hygiene_router._pr_indexes[slug].complete
+
+
+def test_refused_page_40_resumes_and_rechecks_earlier_pages(tmp_path, monkeypatch):
+    history = _History(monkeypatch, tmp_path, count=4000)
+    slug = "org/p"
+    history.refuse = 3900
+    git_hygiene_router.fill_pr_index(slug, tmp_path)
+    assert history.calls[-1] == ("p", "CREATED_AT", 3900)
+    assert not git_hygiene_router._pr_indexes[slug].complete
+    git_hygiene_router._pr_indexes.clear()
+    history.calls.clear()
+    history.refuse = None
+    now = datetime.now(UTC)
+    history.nodes[1].update(state="OPEN", updatedAt=now.isoformat())
+    history.nodes[4000].update(updatedAt=(now + timedelta(hours=1)).isoformat())
+    git_hygiene_router.fill_pr_index(slug, tmp_path)
+    assert history.calls[0] == ("p", "CREATED_AT", 3900)
+    index = git_hygiene_router._pr_indexes[slug]
+    assert index.complete and len(index.rows) == 4000 and index.rows[1]["state"] == "open"
+
+
+def test_full_reads_are_serial_across_projects(tmp_path, monkeypatch):
+    history = _History(monkeypatch, tmp_path)
+    entered, contended = threading.Event(), threading.Event()
+    gate = getattr(git_hygiene_router, "_full_read_lock", threading.Lock())
+
+    class ObservedLock:
+        def __enter__(self):
+            if gate.locked():
+                contended.set()
+            gate.acquire()
+
+        def __exit__(self, *_):
+            gate.release()
+
+    def read(*args, **kwargs):
+        if kwargs["name"] == "first" and not entered.is_set():
+            entered.set()
+            assert contended.wait(timeout=5)
+        elif kwargs["name"] == "second":
+            contended.set()
+        return history.read(*args, **kwargs)
+
+    monkeypatch.setattr(git_hygiene_router, "_full_read_lock", ObservedLock(), raising=False)
+    monkeypatch.setattr(git_hygiene_router, "_graphql", read)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(git_hygiene_router.fill_pr_index, "org/first", tmp_path)
+        assert entered.wait(timeout=5)
+        second = pool.submit(git_hygiene_router.fill_pr_index, "org/second", tmp_path)
+        first.result()
+        second.result()
+    assert [name for name, field, _ in history.calls if field == "CREATED_AT"] == ["first"] * 5 + ["second"] * 5
+
+
+def test_damaged_or_incompatible_history_rebuilds(tmp_path, monkeypatch):
+    history = _History(monkeypatch, tmp_path)
+    git_hygiene_router.fill_pr_index("org/p", tmp_path)
+    files = list(tmp_path.glob("*.json"))
+    assert len(files) == 1
+    path = files[0]
+    for damage in ("truncated", "version", "row", "slug"):
+        saved = json.loads(path.read_bytes())
+        if damage == "version":
+            saved["version"] = "older"
+        elif damage == "row":
+            saved["rows"][0].pop("head_ref")
+        elif damage == "slug":
+            saved["slug"] = "org/other"
+        path.write_text("{" if damage == "truncated" else json.dumps(saved))
+        git_hygiene_router._pr_indexes.clear()
+        history.calls.clear()
+        git_hygiene_router.fill_pr_index("org/p", tmp_path)
+        assert history.calls[0] == ("p", "CREATED_AT", 0)
+        assert git_hygiene_router._pr_indexes["org/p"].complete
 
 
 def _rows(body: dict, section: str, key: str = "name") -> dict:

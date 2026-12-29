@@ -146,6 +146,20 @@ class SeatUnit:
         with _lock(self.folder / "launcher.lock", wait, allowed):
             yield
 
+    def bar(self) -> None:
+        """No launcher starts Claude from now on, also after a reboot. One already past its check is stopped."""
+        (self.folder / "ended").touch(mode=0o600)
+
+    def unbar(self) -> None:
+        (self.folder / "ended").unlink(missing_ok=True)
+
+    def refuse_barred(self) -> None:
+        try:
+            (self.folder / "ended").lstat()
+        except FileNotFoundError:
+            return
+        raise UnitError("this seat was ended by hand and must be opened first")
+
     @contextmanager
     def _record(self) -> Iterator[Start]:
         path = self.folder / "start.json"

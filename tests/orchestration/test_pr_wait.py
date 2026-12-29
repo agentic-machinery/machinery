@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import sqlite3
 import subprocess
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from lu_machinery.common import github_client
 from lu_machinery.fleet_comms.authority import AuthorityService
+from lu_machinery.orchestration import merge_queue_keeper as keeper
 from lu_machinery.orchestration import pr_wait
 from lu_machinery.orchestration.pr_wait import (
     EXIT_EVENT,
@@ -89,6 +92,66 @@ def _check_row(
         "workflowId": workflow_id,
         "workflowName": "CI",
     }
+
+
+@pytest.mark.parametrize("program", ["wait", "keeper"])
+@pytest.mark.parametrize("case", ["single", "complete", "overlap", "missing", "duplicate_instead_of_missing"])
+def test_check_pages_require_every_distinct_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                               program: str, case: str) -> None:
+    """A check on page two must arrive, and a repeated ID cannot stand in for one that did not."""
+    total = 100 if case == "single" else 157
+    rows = [{"id": n, "name": f"job {n}", "head_sha": HEAD} for n in range(1, total + 1)]
+    second = rows[100:]
+    if case in ("missing", "duplicate_instead_of_missing"):
+        second.pop()
+    if case in ("overlap", "duplicate_instead_of_missing"):
+        second.insert(0, rows[99])
+    endpoint = f"repos/{REPO}/commits/{HEAD}/check-runs?per_page=100"
+    following = f"https://api.github.com/{endpoint}&page=2"
+    reads = []
+
+    def request(self, method, url, **kwargs):
+        reads.append(url)
+        assert method == "GET"
+        if url == endpoint:
+            links = {"link": f'<{following}>; rel="next"'} if second else {}
+            return github_client.Result(value={"total_count": total, "check_runs": rows[:100]}, headers=links)
+        assert url == following
+        return github_client.Result(value={"total_count": total, "check_runs": second})
+
+    monkeypatch.delenv("LU_WRITE_BOUNDARY_BROKER", raising=False)
+    monkeypatch.setattr(github_client.GitHubClient, "request", request)
+    monkeypatch.setattr(pr_wait, "publish_read", partial(pr_wait.publish_read, runner=github_client.run))
+    monkeypatch.setattr(keeper, "request_run", partial(keeper.request_run, runner=github_client.run))
+    if program == "wait":
+        read = partial(pr_wait._LiveGitHubAdapter(cwd=tmp_path).read_checks, REPO, HEAD)
+    else:
+        read = partial(keeper.GitHub(tmp_path, REPO).checks, HEAD)
+
+    if case in ("missing", "duplicate_instead_of_missing"):
+        with pytest.raises(ProbeError if program == "wait" else keeper.KeeperError) as error:
+            read()
+        if isinstance(error.value, ProbeError):
+            assert error.value.reason == "github_checks_unavailable"
+    else:
+        assert read() == rows
+    assert reads == ([endpoint, following] if second else [endpoint])
+
+
+def test_brokered_check_pages_arrive_as_separate_documents(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The read-only broker refuses --slurp and relays one JSON document per page."""
+    from lu_machinery.dispatcher import write_boundary
+
+    rows = [{"id": n, "head_sha": HEAD} for n in range(1, 158)]
+    pages = [json.dumps({"total_count": len(rows), "check_runs": part}) for part in (rows[:100], rows[100:])]
+
+    def relay(verb, payload):
+        assert verb == "github-read" and payload["name"] == "checks"
+        return {"returncode": 0, "stdout": "\n".join(pages) if payload.get("paginate") else pages[0]}
+
+    monkeypatch.setenv("LU_WRITE_BOUNDARY_BROKER", "unused")
+    monkeypatch.setattr(write_boundary, "broker_call", relay)
+    assert pr_wait._LiveGitHubAdapter().read_checks(REPO, HEAD) == rows
 
 
 def _verdict_comment(

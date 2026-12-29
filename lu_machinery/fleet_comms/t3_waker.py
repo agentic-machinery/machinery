@@ -143,6 +143,8 @@ class Waker:
             return "busy"
 
         runs = {run["runId"]: run["status"] for run in page["recentRuns"]}
+        if self.stopped(page):
+            return "stopped"
         # Queue entries have no visible user_message until started. Keep only
         # their run receipts so cancellation survives a lost response/restart.
         for attempt in range(2):
@@ -194,6 +196,46 @@ class Waker:
             return "sent"
         return self.fault(delivery, key, "Two T3 turns ended without taking mail. Check the seat gate.")
 
+    def _released(self, run: str) -> Path:
+        return self.root / "seat_wait_state" / f"t3-stop-{_digest(self.t3.thread, run)}.json"
+
+    def stopped(self, page: dict[str, Any]) -> bool:
+        """Leave a stopped conversation alone until a person writes in it or claude-cto releases that Stop.
+
+        T3 v0.1.18 marks only a stopped run as interrupted. A crash gives cancelled or failed.
+        """
+        order = {run["runId"]: run["ordinal"] for run in page["recentRuns"]}
+        stops = [run["runId"] for run in page["recentRuns"] if run["status"] == "interrupted"]
+        last = max(stops, key=order.__getitem__, default=None)
+        if last is None or self._released(last).exists():
+            return False
+        while True:
+            messages = [item for item in page["items"] if item["type"] == "user_message" and item["runId"] in order]
+            if any(item["createdBy"] == "user" and order[item["runId"]] > order[last] for item in messages):
+                self.release(last)
+                return False
+            # A long conversation since then fills more than one page. Read back to the Stop itself.
+            earlier = page.get("earlierPosition")
+            if earlier is None or any(order[item["runId"]] <= order[last] for item in messages):
+                break
+            page = self.t3.call(
+                "t3_thread_read", view="messages", beforePosition=earlier,
+                limit=100, runLimit=0,  # not-a-parameter: page size allowed by the v0.1.18 MCP schema
+            )
+        with AuthorityService(root=self.root) as service:
+            service.publish_message(
+                sender=_SENDER, recipients=[DURABLE_CTO_RECIPIENT], kind="wake-fault",
+                body=(
+                    f"The owner stopped {self.recipient}. Its mail waits and nothing wakes it until a person writes in the "
+                    f"conversation. To release this Stop yourself, run the waker's command once with --release {last}"
+                ),
+                idempotency_key="owner-stop-" + _digest(self.t3.thread, last),
+            )
+        return True
+
+    def release(self, run: str) -> None:
+        atomic_write_json(self._released(run), {"released": run})
+
     def fault(self, delivery: AuthorityDelivery, key: str, reason: str) -> str:
         with AuthorityService(root=self.root) as service:
             if service.get_delivery(delivery.delivery_id) != delivery:
@@ -217,6 +259,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tasks-dir", type=Path)
     parser.add_argument("--pr", action="append", type=pr_wait.parse_pr_ref, default=[])
     parser.add_argument("--watch-parent")
+    parser.add_argument("--release", metavar="RUN", help="claude-cto only: allow wakes after this stopped run, and end")
     parser.add_argument("--once", action="store_true", help="Probe once and print a body-free status")
     args = parser.parse_args(argv)
     if any(os.environ.get(key) for key in ("LU_WRITE_BOUNDARY_BROKER", "LU_INBOX_WORKER", peer_relay.RELAY_ENV)):
@@ -231,6 +274,12 @@ def main(argv: list[str] | None = None) -> int:
     if not math.isfinite(interval) or interval <= 0:
         parser.error("Fleet polling interval must be finite and positive")
     waker = Waker(root, args.recipient, args.holder, T3(args.port, args.token_file, args.thread, interval))
+    if args.release:
+        if not re.fullmatch(r"\S+:ordinal:[0-9]+", args.release):
+            parser.error("name the run from the message about the Stop")
+        waker.release(args.release)
+        print("released")
+        return 0
     stopped = Event()
     if not args.once:
         signal.signal(signal.SIGTERM, lambda *_: stopped.set())

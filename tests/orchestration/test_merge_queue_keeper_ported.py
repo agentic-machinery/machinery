@@ -1227,8 +1227,8 @@ def test_runs_preserves_timestamp_and_paginates_at_filtered_url(tmp_path, monkey
     def transport(argv, **kwargs):
         urls.append(argv)
         if "/check-runs?" in argv[4]:
-            return subprocess.CompletedProcess(argv, 0, json.dumps({"total_count": 3,
-                "check_runs": [current, checks()[1], old]}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps([{"total_count": 3,
+                "check_runs": [{**current, "id": 3}, {**checks()[1], "id": 2}, {**old, "id": 1}]}]), "")
         if argv[4].split("?")[0].endswith(("/11", "/12")):
             number = int(argv[4].split("?")[0].rsplit("/", 1)[1])
             return subprocess.CompletedProcess(argv, 0, json.dumps({"id": number, "head_sha": HEAD_A,
