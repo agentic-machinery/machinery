@@ -104,10 +104,6 @@ const {
 
 const PLANNING_URL = "/api/fleet/model-stats/planning?view=monitor";
 const ALL_PROJECT_SOURCES = ["milestones", "planning", "pull_requests", "owner_waits", "journal"];
-// Every card uses these two readings. The registry selects the additional sources.
-function cardSources(sources) {
-  return new Set([...sources, "milestones", "planning"]);
-}
 const PROJECT_SOURCE_LABELS = {
   pull_requests: "Pull requests", journal: "Journal", milestones: "Milestones",
   owner_waits: "Owner waits", planning: "Planning",
@@ -122,6 +118,11 @@ const STICKY_HEADER_MAX_VIEWPORT_SHARE = 0.5;
 const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 const ISSUE_REF_RE = /^([A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*)#([1-9][0-9]*)$/;
 const UTC_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+// Every card uses these two readings. The registry selects the additional sources.
+function cardSources(sources) {
+  return new Set([...sources, "milestones", "planning"]);
+}
 
 function isNonNegInt(value) {
   return typeof value === "number" && Number.isInteger(value) && value >= 0;
