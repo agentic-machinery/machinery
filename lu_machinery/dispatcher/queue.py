@@ -1673,12 +1673,18 @@ def _watch(group: str) -> int:
     # A slow hello from a pinned peer must not delay the first local start.
     checking: dict[str, concurrent.futures.Future[bool]] = {}
     sampled = threading.Event()
+    last_scan: tuple[int, int] | None = None
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as probes:
         while True:
             try:
-                ordered, line = _refresh(group, leader)
-                if not line:
-                    return 0
+                # Atomic ticket replacement changes the directory. Staggered deadlines within one
+                # second can otherwise cause a full scan for every ticket. Only claims admit a try.
+                stamp = (directory().stat().st_mtime_ns, int(time.monotonic()))
+                if stamp != last_scan:
+                    ordered, line = _refresh(group, leader)
+                    if not line:
+                        return 0
+                    last_scan = stamp
                 running = {key: p for key, p in running.items() if p.poll() is None}
                 now = time.monotonic()
                 due = {t["run_nonce"]: due.get(t["run_nonce"], float(t.get("first_check", 0.0))) for t in line}
