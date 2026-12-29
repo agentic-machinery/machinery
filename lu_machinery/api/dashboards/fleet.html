@@ -197,8 +197,16 @@ function renderQueued(queued) {
       text(workLabel(row)), text(displayAgent(row.agent)), text(row.model),
       text(row.priority, row.priority === "owner" ? "warn" : ""), text(row.position, "num"),
       text(span(row.age_s), "num"),
-      text(row.waiter_alive ? row.limits.join(", ").replaceAll("_", " ") + lineText(row.line) : "Waiting process gone", row.waiter_alive ? "" : "bad"),
+      text(row.waiter_alive ? queuedReason(row) : "Waiting process gone", row.waiter_alive ? "" : "bad"),
     ]), true);
+}
+
+function queuedReason(row) {
+  const place = row.owner_place;
+  if (place) {
+    return `Waits for an owner place · holders ${place.holders.join(", ") || "unknown"} · since ${place.since || "unknown"}`;
+  }
+  return row.limits.join(", ").replaceAll("_", " ") + lineText(row.line);
 }
 
 function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {

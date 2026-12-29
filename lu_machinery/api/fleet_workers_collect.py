@@ -855,6 +855,10 @@ def _queued_starts(tasks_dir: Path) -> tuple[list[dict[str, Any]], set[str], boo
                 waiting.append({**ticket, "waiter_alive": queue._alive(ticket)})
         except (OSError, ValueError, KeyError, TypeError):
             readable = False
+    owner_waits = queue.owner_place_waits((ticket for ticket in waiting if ticket["waiter_alive"]), tasks_dir)
+    for ticket in waiting:
+        if (wait := owner_waits.get(ticket["run_nonce"])) is not None:
+            ticket["owner_place"] = wait
     return waiting, answered, readable
 
 
@@ -970,6 +974,7 @@ def _store_work(
             if not isinstance(start["limits"], list):
                 raise TypeError("limits")
             item["limits"] = [limit for limit in start["limits"] if re.fullmatch(r"[a-z_]{1,64}", limit)]
+            item.update(delegate_router._panel_owner_place(start.get("owner_place")))
             item["server"] = item["server"] if start["server"] else None
         except (TypeError, ValueError, AttributeError, KeyError):
             queue_readable = False
@@ -1069,7 +1074,10 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
                 continue
             # A placed run is in both stores; one that this server has settled may still be in the last report.
             if peer.id not in items and not (tasks_dir / f"{peer.id}.json").exists():
-                items[peer.id] = {**peer.model_dump(exclude={"id"}), "server": None if peer.state in _QUEUED and peer.server is None else server}
+                owner_place = (delegate_router._panel_owner_place(given.get("owner_place"))
+                               if peer.state == "waiting" and peer.limits == ["queue_order"] and isinstance(given, dict) else {})
+                items[peer.id] = {**peer.model_dump(exclude={"id"}), **owner_place,
+                                  "server": None if peer.state in _QUEUED and peer.server is None else server}
         server_reports.append({"server": server, "age_s": age_s, "complete": whole})
     in_review = {item["parent"] for item in items.values() if item["review"] and item["state"] in _WORK_STATES.values()}
     for task_id in in_review & items.keys():

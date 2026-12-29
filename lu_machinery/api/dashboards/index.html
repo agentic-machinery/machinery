@@ -292,7 +292,10 @@ const ENDPOINT_ACCOUNTS = {
   "openai-a": "OpenAI API a", "openai-b": "OpenAI API b", "gemini-a": "Gemini API a", "gemini-b": "Gemini API b",
 };
 
-function waitReason(limits) {
+function waitReason(limits, place) {
+  if (place) {
+    return `waits for an owner place · holders ${place.holders.join(", ") || "unknown"} · since ${place.since || "unknown"}`;
+  }
   const reasons = (Array.isArray(limits) ? limits : [])
     .map(code => Object.hasOwn(WAIT_REASONS, code) ? WAIT_REASONS[code] : String(code).replaceAll("_", " "));
   return [...new Set(reasons)].join(", ") || "reason unknown";
@@ -326,7 +329,7 @@ function runningRow(item, elapsedS) {
   return `<li class="run-row" data-depth="${depth}" data-state="${escapeHtml(item.state)}">`
     + `<span class="run-state ${state.cls}">${escapeHtml(state.label)}</span>`
     + `<span class="run-title">${depth ? '<span class="visually-hidden">Helper: </span>' : ""}${name}`
-    + (waits ? ` <span class="brief-who">(${escapeHtml(waitReason(item.limits))})</span>` : "") + "</span>"
+    + (waits ? ` <span class="brief-who">(${escapeHtml(waitReason(item.limits, item.owner_place))})</span>` : "") + "</span>"
     + `<span class="run-facts">${facts.map(fact => `<span>${fact}</span>`).join("")}</span>`
     + `<span class="run-age">${age ? `${waits ? "waits " : ""}${escapeHtml(age)}` : '<span class="warn">time unknown</span>'}</span></li>`;
 }

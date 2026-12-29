@@ -498,8 +498,25 @@ def _view(ticket: Ticket, alive: bool, position: int, closed: Mapping[str, str])
     return shown
 
 
-def rows(tasks: Path) -> list[dict[str, Any]]:
-    """The starts that still wait, first in line first, for the Monitor. Reads only; a dead one has ``waiter_alive`` false."""
+def owner_place_waits(visible: Iterable[Ticket], tasks: Path) -> dict[str, dict[str, Any]]:
+    """Owner-place details for local Monitor lists, read from one holder inventory per list."""
+    waiting = [ticket for ticket in visible if ticket.get("waiting_owner_cap") is True
+               and ticket.get("limits") == ["queue_order"] and not ticket.get("cancelling")
+               and isinstance(ticket.get("queued_at"), str)]
+    if not waiting:
+        return {}
+    # A waiter whose turn is next is still a waiter. Count the orders ahead of the first owner-place wait.
+    try:
+        holders = active_owner_tasks(tasks=tasks, before=min(waiting, key=_order))
+    except (OSError, ValueError, KeyError, TypeError):
+        holders = []  # an unreadable holder inventory must not hide the rest of the queue
+    return {ticket["run_nonce"]: {"holders": holders[:MAX_OWNER_TASKS],
+                                  "since": ticket.get("limits_since") or ticket["queued_at"]}
+            for ticket in waiting}
+
+
+def rows(tasks: Path, *, include_owner_places: bool = False) -> list[dict[str, Any]]:
+    """The starts that still wait, first in line first. Reads only; a dead one has ``waiter_alive`` false."""
     from lu_machinery.dispatcher import prepared_work
 
     # Share observations only within this listing. Admission and single-ticket views still read fresh state.
@@ -516,6 +533,7 @@ def rows(tasks: Path) -> list[dict[str, Any]]:
         visible.append((ticket, alive))
         contenders.append((ticket, record is None and alive))  # even an unanswered creation hold has its capacity
 
+    owner_waits = owner_place_waits((ticket for ticket, alive in visible if alive), tasks) if include_owner_places else {}
     live = []
     for ticket, alive in visible:
         wanted, meter = set(ticket["servers"]), ticket.get("meter")
@@ -527,7 +545,10 @@ def rows(tasks: Path) -> list[dict[str, Any]]:
                     position += 1
                 if meter is not None and _blocks_meter(other, ticket, meter, closed) and waiting:
                     position += 1
-        live.append(_view(ticket, alive, position, closed))
+        shown = _view(ticket, alive, position, closed)
+        if shown["limits"] == ["queue_order"] and (wait := owner_waits.get(ticket["run_nonce"])) is not None:
+            shown["owner_place"] = wait
+        live.append(shown)
     active_prepared = {ticket["prepared_file"] for ticket in ordered if ticket.get("prepared_file")}
     prepared = [prepared_work.view(item) for item in prepared_work.list_prepared(tasks)
                 if item["file"] not in active_prepared and not prepared_work.has_answered_record(item, tasks=tasks)]
@@ -1164,7 +1185,7 @@ class Submission:
             if (held := _held(self.ticket)) is not None:
                 fallback = ({"server": placement.MAIN, "review_main_account": self.ticket["review_main_account"]}
                             if "review_main_account" in self.ticket else {})
-                if limits != held["limits"]:
+                if limits != held["limits"] or waiting_owner_cap != bool(held.get("waiting_owner_cap")):
                     held.update(limits_since=store.now(), wait_notified=False)
                 _save({**held, **fallback,
                        "peer_retry_until": deadline, "github_reset_at": reset_at,
