@@ -644,10 +644,17 @@ def _admission(db, scope, pools, call_class, now, *, caller_budget: CallerBudget
         + ")",
         (scope, *names),
     ).fetchall()
-    budgets = {}
+    if "graphql" in pools:
+        rows.extend(db.execute(
+            "SELECT 'graphql',remaining,reset FROM budget WHERE scope=? AND resource GLOB 'graphql:*'", (scope,)
+        ))
+    budgets: dict[str, tuple[int, int]] = {}
     for resource, remaining, reset in rows:
         if _observation_reset_ignored(resource, reset, now):
             _log_implausible_reset_once(reset)
+            continue
+        # Only a refusing window matters. A later healthy reset must never extend one.
+        if resource == "graphql" and (remaining > RESERVE or (resource in budgets and reset <= budgets[resource][1])):
             continue
         budgets[resource] = (remaining, reset)
     core_floor = caller_budget.effective_core_floor() if caller_budget is not None else LANDING_RESERVE
@@ -1456,6 +1463,18 @@ def _store_budget(db, scope, resource, remaining, reset, now=None):
     if _observation_reset_ignored(resource, reset, now):
         _log_implausible_reset_once(reset)
         return
+    if resource == "graphql":
+        # Keep the original key for a single window and give overlapping resets
+        # their own keys. Pruning also takes the writer lock before choosing a key.
+        cutoff = now - REENTRY_JITTER_SECONDS
+        db.execute("DELETE FROM budget WHERE scope=? AND resource GLOB 'graphql:*' AND reset<=?", (scope, cutoff))
+        window = f"graphql:{reset}"
+        if db.execute(
+            """SELECT 1 FROM budget WHERE scope=? AND (resource=? OR
+               (resource='graphql' AND reset!=? AND reset>? AND reset<=?))""",
+            (scope, window, reset, cutoff, now + BUDGET_RESET_HORIZON_SECONDS),
+        ).fetchone():
+            resource = window
     db.execute(
         """INSERT INTO budget VALUES(?,?,?,?)
         ON CONFLICT(scope,resource) DO UPDATE SET
@@ -2583,7 +2602,8 @@ class GitHubClient:
                         if resource_path == "rate_limit" and isinstance(value, dict):
                             for name, rate in value.get("resources", {}).items():
                                 if (
-                                    isinstance(rate, dict)
+                                    name != "graphql"  # REST sees only one of the GraphQL counters.
+                                    and isinstance(rate, dict)
                                     and type(rate.get("remaining")) is int
                                     and type(rate.get("reset")) is int
                                 ):
@@ -4800,25 +4820,72 @@ def _native_response(output, error, *, paginate, complete):
     return None
 
 
-def _native_limit(client, request, pools, returncode, response, error):
-    """Store the limit a failed native command met and return its refusal (:func:`_limit_refusal`), else ``None``.
+_GRAPHQL_PRIMARY = re.compile(rb"(GraphQL|gh): API rate limit (?:already )?exceeded for user ID [0-9]+\.")
+
+
+def _empty_graphql_window(budget, now):
+    return budget is not None and budget[0] == 0 and now < budget[1] and not _budget_reset_implausible(budget[1], now)
+
+
+def _probe_graphql_limit(client, now, runner):
+    """Ask the same credential once, through normal admission. Never replay the command."""
+    # A healthy response can belong to another window. Keep the short backoff
+    # separate from measured windows, and only on GraphQL.
+    fallback = ["graphql:unknown"], int(now + SECONDARY_HOLD_SECONDS), "pool_exhausted"
+    if runner is not None and client.runner is not runner and client.transport is None:
+        from copy import copy
+
+        client = copy(client)
+        client.runner = runner
+    try:
+        result = client.request(
+            "POST", "graphql", payload={"query": "{rateLimit{remaining resetAt}}"}, fresh=True, timeout=5
+        )
+    except (OSError, subprocess.SubprocessError, sqlite3.Error):
+        return fallback
+    if result.error == "github_rate_limited":
+        # request() already persisted any Retry-After or pool observation.
+        return [], result.reset_at, result.reason
+    budget = _budget_headers(result.headers)
+    if not result.error and budget is None:
+        data = result.value.get("data")
+        rate = data.get("rateLimit") if isinstance(data, dict) else None
+        if isinstance(rate, dict) and type(rate.get("remaining")) is int:
+            when = _iso_time(rate.get("resetAt"))
+            if when is not None:
+                budget = rate["remaining"], int(when.timestamp())
+    if _empty_graphql_window(budget, now):
+        return ["graphql"], budget[1], "pool_exhausted"
+    return fallback
+
+
+def _native_limit(client, request, pools, returncode, response, error, runner):
+    """Store native GraphQL observations and return a failed command's refusal, if any.
 
     GitHub's own status and headers decide as :meth:`GitHubClient.request` does. Without them,
-    gh's stderr naming a rate limit carries no Retry-After: a synthetic hold, never binding on landing.
+    only gh's explicit GraphQL primary diagnostic identifies a pool. Other rate-limit text stays synthetic.
     """
+    budget = _budget_headers(response.headers) if response is not None else None
+    graphql = request.path == "graphql"
     if not returncode:
+        if graphql and budget is not None:
+            with suppress(sqlite3.Error, OSError), client._db() as db:
+                _store_budget(db, client.scope, "graphql", *budget, now=client.clock())
         return None
     now = client.clock()
-    if response is not None:
-        limit = _limit_hold(response, now, graphql=request.path == "graphql")
-    elif b"rate limit" in error.lower():
-        limit = [_SYNTHETIC_HOLD], int(now + SECONDARY_HOLD_SECONDS), "secondary_hold"
-    else:
-        return None
+    limit = _limit_hold(response, now, graphql=graphql) if response is not None else None
+    if limit is None and (response is None or (graphql and response.status == 200)):
+        primary = _GRAPHQL_PRIMARY.fullmatch(ANSI.sub(b"", error).strip())
+        if primary and "graphql" in pools and (graphql or primary[1] == b"GraphQL"):
+            if _empty_graphql_window(budget, now):
+                limit = [], budget[1], "pool_exhausted"
+            else:
+                limit = _probe_graphql_limit(client, now, runner)
+        elif b"rate limit" in error.lower():
+            limit = [_SYNTHETIC_HOLD], int(now + SECONDARY_HOLD_SECONDS), "secondary_hold"
     if limit is None:
         return None
     holds, reset, _reason = limit
-    budget = _budget_headers(response.headers) if response is not None else None
     # GitHub's pool observation: the resource it names, else the one pool the command spends.
     resource = (
         (response.headers.get("x-ratelimit-resource") or (pools[0] if len(pools) == 1 else None))
@@ -4966,7 +5033,7 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
     counted = request.settled_class() != "landing"
     limited = None
     try:
-        limited = _native_limit(client, request, pools, native.returncode, response, error)
+        limited = _native_limit(client, request, pools, native.returncode, response, error, runner)
     finally:
         if counted:
             # Counted once, after it ran, however many requests gh made for it, with GitHub's status when gh

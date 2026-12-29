@@ -45,3 +45,20 @@ call through the last response. Starts count real GitHub CLI 2.98.0 executions.
 The fixture counted one connection in each after run. The separate CLI account
 test checks one lookup across 20 reads. These timings describe this fixture
 only. Live service load and network latency vary.
+
+## GraphQL exhaustion
+
+A single login can see several GraphQL counters. Compare the reset in the
+GraphQL reply with its rate-limit headers. REST `/rate_limit` can show only
+one of them. Its GraphQL estimate remains visible to diagnostics but does
+not update admission.
+
+Within a credential scope the first GraphQL window uses the existing
+`graphql` row. Overlapping windows use `graphql:<reset>`. Only windows at
+or below the reserve delay ordinary GraphQL calls, through the latest such
+reset. An explicit primary GraphQL error from native gh without a usable
+reset triggers one fresh rate query. If it fails or finds a healthy window,
+`graphql:unknown` backs off GraphQL alone for 60 seconds.
+
+Secondary or ambiguous rate-limit text still delays ordinary calls across
+pools. Only an authentic Retry-After can hold landing calls.
