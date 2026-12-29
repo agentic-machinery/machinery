@@ -669,7 +669,10 @@ def _replace_build(build: _TaskBuild, fresh: _TaskBuild) -> None:
 def _apply_names(root: Path, build: _TaskBuild, names: set[str]) -> None:
     for name in names:
         if name.endswith(".log") and "agy_session" in build.records.get(name[:-4], {}):
-            _absorb_task_file(root, name[:-4] + ".json", build, listed=False)
+            record = name[:-4] + ".json"
+            if record not in names:  # Its own event already refreshes both the record and the session.
+                _absorb_task_file(root, record, build, listed=False)
+            continue
         _absorb_task_file(root, name, build, listed=False)
 
 
@@ -1095,7 +1098,12 @@ def _find_git_repos(path: Path, *, allow_stub: bool = False) -> tuple[list[Path]
             elif (cur / "HEAD").is_file() and not (cur / "HEAD").is_symlink() and (cur / "objects").is_dir() and (cur / "refs").is_dir() and _git_run(cur, "rev-parse", "--is-bare-repository").stdout.strip() == "true":
                 cand = cur
             if cand is not None:
-                ok = (_git_run(cand, "rev-parse", "--verify", "--quiet", "HEAD").returncode == 0 or _git_run(cand, "symbolic-ref", "--quiet", "HEAD").returncode == 0) and (wt_res := _git_run(cand, "worktree", "list", "--porcelain")).returncode == 0
+                # Fixture repositories often have an unborn branch. Check that first,
+                # retaining the existing detached-HEAD fallback and worktree veto.
+                ok = (
+                    _git_run(cand, "symbolic-ref", "--quiet", "HEAD").returncode == 0
+                    or _git_run(cand, "rev-parse", "--verify", "--quiet", "HEAD").returncode == 0
+                ) and (wt_res := _git_run(cand, "worktree", "list", "--porcelain")).returncode == 0
                 if not ok and not allow_stub:
                     return [], "git_metadata"
                 if ok and any(os.path.lexists(wt := Path(ln[9:])) and not _path_under(wt.resolve(), resolved_root) for ln in wt_res.stdout.splitlines() if ln.startswith("worktree ")):
@@ -1522,6 +1530,10 @@ def unbacked_collected_files(path: Path, *, clones: Iterable[Path] | None = None
     crosses device or mount boundaries. An unreadable directory raises ``OSError``; an unreadable collected
     file or an unreadable Git clone leaves the file unproven so it stays (#3198).
     """
+    return _scan_collected(path, clones=clones, first_only=False)
+
+
+def _scan_collected(path: Path, *, clones: Iterable[Path] | None, first_only: bool) -> list[tuple[str, ...]]:
     root_fd = os.open(path, _DIR_FLAGS)
     candidates: list[tuple[tuple[str, ...], str]] = []
     unbacked: list[tuple[str, ...]] = []
@@ -1551,6 +1563,13 @@ def unbacked_collected_files(path: Path, *, clones: Iterable[Path] | None = None
                 ):
                     rel = (*prefix, name)
                     oid = _git_blob_sha1_fd(dir_fd, name, root_dev)
+                    # A single unbacked file vetoes the hourly sweep. Try one
+                    # witness, then keep the ordinary batch for a backed tree.
+                    if first_only and not candidates and (
+                        oid is None or oid not in _git_blob_in_clones({oid}, local_git_clones())
+                    ):
+                        unbacked.append(rel)
+                        return []
                     if oid is None:
                         unbacked.append(rel)
                     else:
@@ -1561,7 +1580,7 @@ def unbacked_collected_files(path: Path, *, clones: Iterable[Path] | None = None
         if root_subdirs:
             stack.append((root_fd, (), root_subdirs))
             root_fd = -1
-        while stack:
+        while stack and not (first_only and unbacked):
             parent_fd, prefix, pending = stack[-1]
             if not pending:
                 os.close(stack.pop()[0])
@@ -1780,6 +1799,12 @@ def classify_path(
     if recorded_scratch:
         row["recorded_task_scratch"] = True
     row["live_pids"] = _pid_index_for(references).pids_under(resolved)
+
+    def has_collected_files() -> bool:
+        if skip_held_trees:
+            return bool(_scan_collected(path, clones=None, first_only=True))
+        return bool(collected_files(path))
+
     # Conservatively protect ancestors and descendants of registrations.
     if worktrees is None:
         reason = "git_registration_unknown"
@@ -1809,14 +1834,14 @@ def classify_path(
             reason = "recent_deep_write"
         elif not tasks.complete:
             reason = "task_inventory_unknown"
-        elif row["kind"] == "directory" and not agy and collected_files(path):
+        elif row["kind"] == "directory" and not agy and has_collected_files():
             reason = "collected_files"
         else:
             reason = "unattributed_scratch"
             row["decision"] = "would_reap"
     elif records[matches[0]]["status"] not in REAPABLE_STATES:
         reason = "task_not_settled"
-    elif not batch_state and row["kind"] == "directory" and not agy and collected_files(path):
+    elif not batch_state and row["kind"] == "directory" and not agy and has_collected_files():
         reason = "collected_files"
     elif now - newest < min_age_s:
         reason = "too_young"
@@ -3497,11 +3522,35 @@ def _scheduled(argv: list[str]) -> int:
         help="Replace the settled-only and preview passes with one unattributed worker sweep at this age and quiet floor.",
     )
     args = parser.parse_args(argv)
+    if args.worker_scratch_hours is not None and (
+        not math.isfinite(args.worker_scratch_hours * 3600) or args.worker_scratch_hours <= 0
+    ):
+        parser.error("--worker-scratch-hours must be finite and positive")
+    with contextlib.ExitStack() as stack:
+        prefix = LedgerPrefix()
+        if not args.apply:
+            with contextlib.suppress(OSError, MachineryConfigError):
+                directory = default_state_dir()
+                watch = _StoreWatch(directory)
+                stack.callback(watch.close)
+
+                def quiet() -> bool:
+                    events = watch.poll()
+                    if events is None or _directory_identity(directory) != watch.identity:
+                        prefix.preview_quiet = None
+                        return False
+                    return not events
+
+                prefix.preview_quiet = quiet
+                stack.callback(setattr, prefix, "preview_quiet", None)
+        return _scheduled_passes(args, prefix)
+
+
+def _scheduled_passes(args: argparse.Namespace, prefix: LedgerPrefix) -> int:
     from lu_machinery.maintenance.task_log_retention import DEFAULT_NIGHTLY_HOUR_UTC
 
     # Keep one full inventory for held-byte readings and overlapping reasons.
     skip_held = datetime.fromtimestamp(time.time(), UTC).hour != DEFAULT_NIGHTLY_HOUR_UTC
-    prefix = LedgerPrefix()
     preview: dict[frozenset[Path], _Alternates] = {}
     failed = False
     week = 7 * 86400
@@ -3513,8 +3562,6 @@ def _scheduled(argv: list[str]) -> int:
     }
     if args.worker_scratch_hours is not None:
         seconds = args.worker_scratch_hours * 3600
-        if not math.isfinite(seconds) or seconds <= 0:
-            parser.error("--worker-scratch-hours must be finite and positive")
         passes["worker-scratch"] = dict(temp_root=_VAR_TMP, scratch=ScratchPolicy(seconds, seconds))
         del passes["worker-scratch-preview"]
     for part, options in passes.items():

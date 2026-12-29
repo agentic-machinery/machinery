@@ -1183,3 +1183,43 @@ def test_sweep_limits_decode_size_and_replays_every_manifest_node(tmp_path, monk
     assert reader.entries() == ({}, 2)
     writer.path.write_bytes(raw)
     assert reader.read() == ([json.loads(line) for line in raw.split(b"\n") if line], 0)
+
+
+def test_scheduled_preview_reads_quiet_ledger_once_and_rejects_rewritten_history(tmp_path, monkeypatch, capsys):
+    writer = ledger_mod.Ledger(tmp_path)
+    writer.append({"event": "quarantine", "ledger_id": "first"})
+    monkeypatch.setattr(sweep, "default_state_dir", lambda: tmp_path)
+    raw = writer.path.read_bytes()
+    original_sha = ledger_mod.hashlib.sha256
+    hashed = []
+
+    class Observe:
+        def __init__(self):
+            self.hasher = original_sha()
+
+        def update(self, block):
+            hashed.append(len(block))
+            self.hasher.update(block)
+
+        def digest(self):
+            return self.hasher.digest()
+
+    monkeypatch.setattr(ledger_mod, "hashlib", SimpleNamespace(sha256=Observe))
+    seen = []
+
+    def preview(part, **kwargs):
+        reader = ledger_mod.Ledger(tmp_path, prefix=kwargs["_prefix"])
+        if part == "batch-scratch":
+            writer.path.write_bytes(raw.replace(b"first", b"other"))
+        seen.append((list(reader.entries()[0]), sum(hashed)))
+        return {"errors": 0, "task_inventory_complete": True, "process_probe_complete": True}
+
+    monkeypatch.setattr(sweep, "_scheduled_summary", preview)
+    assert sweep.main(["scheduled", "--worker-scratch-hours", "23"]) == 0
+    assert [ids for ids, _ in seen] == [["first"], ["first"], ["other"]]
+    assert seen[0][1] == seen[1][1] == len(raw)
+    seen.clear()
+    writer.path.write_bytes(raw)
+    assert sweep.main(["scheduled", "--worker-scratch-hours", "23", "--apply"]) == 0
+    assert seen[1][1] - seen[0][1] == len(raw)
+    assert seen[2][0] == ["other"]

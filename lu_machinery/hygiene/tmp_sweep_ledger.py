@@ -23,7 +23,7 @@ import os
 import secrets
 import stat
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -156,6 +156,13 @@ class LedgerPrefix:
     digest: bytes = b""
     records: list[dict[str, Any]] = field(default_factory=list)
     malformed: int = 0
+    preview_quiet: Callable[[], bool] | None = None
+    stamp: tuple[int, ...] | None = None
+
+
+def _stamp(fd: int) -> tuple[int, ...]:
+    info = os.fstat(fd)
+    return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns
 
 
 @dataclass
@@ -255,6 +262,8 @@ class Ledger:
     @contextlib.contextmanager
     def exclusive(self, *, wait: bool) -> Iterator[None]:
         """Hold the writer lock; with ``wait=False`` a held lock raises ``LedgerError`` at once."""
+        if self._prefix is not None:
+            self._prefix.preview_quiet = None
         self.ensure_directory()
         try:
             fd = os.open(self.directory / LOCK_NAME, os.O_RDWR | os.O_CREAT | _FILE_FLAGS, 0o600)
@@ -320,8 +329,17 @@ class Ledger:
         digest = hashlib.sha256()
         try:
             with os.fdopen(fd, "rb") as handle:
-                # Check the entire prefix on every open, including under the writer
-                # lock. Size and timestamps cannot prove that the bytes still match.
+                # Only a read-only scheduled preview can supply a watch. An
+                # apply pass always verifies the bytes, even under the writer lock.
+                stamp = None
+                if prefix is not None and prefix.preview_quiet is not None:
+                    stamp = _stamp(fd)
+                    try:
+                        if prefix.preview_quiet() and stamp == prefix.stamp:
+                            return prefix.records.copy(), prefix.malformed
+                    except OSError:
+                        prefix.preview_quiet = None
+                    prefix.stamp = None
                 if prefix is not None and prefix.size:
                     remaining = prefix.size
                     while remaining and (block := handle.read(min(remaining, 1 << 20))):
@@ -356,6 +374,8 @@ class Ledger:
                 if prefix is not None and complete:
                     prefix.size, prefix.digest = handle.tell(), digest.digest()
                     prefix.records, prefix.malformed = records, malformed
+                    if stamp is not None and stamp == _stamp(fd):
+                        prefix.stamp = stamp
         except OSError as error:
             raise LedgerError(f"ledger not readable: {error.strerror}") from error
         return records, malformed

@@ -77,9 +77,20 @@ either completeness flag is missing or false. Each JSON line identifies
 its part and reports both flags. To roll back, resume the three separate
 commands with their existing thresholds and success checks.
 
-The passes share the watched task inventory. A watch failure forces a
-full scan. They also share parsed ledger records, after verifying the
-SHA-256 of the entire previous prefix on each open.
+The passes share the watched task inventory. A changed record and its
+session log trigger one refresh together. A lost task watch forces a full
+scan. Path aliases are still resolved afresh.
+
+A scheduled preview reads a quiet ledger once. Each pass still opens it
+and checks its identity, size and timestamps against the directory watch.
+A change, a lost watch or an unavailable watch restores full verification.
+Every apply run checks the SHA-256 of the entire previous prefix on each
+open, including under the writer lock. A mismatch forces a fresh parse.
+
+An hourly pass can stop hashing collected files after proving a single
+hold. It checks Git metadata and registered worktrees first. A symbolic
+HEAD covers an unborn branch. A detached HEAD still needs revision
+verification. Settlement and inspection still enumerate all collected files.
 
 When `held_trees_skipped` is true the command stops at the first sufficient
 reason to keep a directory. Its `bytes_by_reason` counts only measured

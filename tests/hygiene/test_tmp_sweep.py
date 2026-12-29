@@ -1600,3 +1600,66 @@ def test_three_part_command_withholds_success_on_each_incomplete_probe(monkeypat
         rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
         assert [row["part"] for row in rows] == ["temp", "worker-scratch", "batch-scratch"]
         assert [row[field] for row in rows] == [True, False, True]
+
+
+def test_task_refresh_coalesces_log_and_record_without_missing_a_new_hold(tmp_path, monkeypatch):
+    record = tmp_path / "changing.json"
+    record.write_text(json.dumps({"task_id": "changing", "agent": "agy", "status": "done", "session_id": "prior"}))
+    assert sweep.load_tasks(tmp_path).complete
+    changed = {"task_id": "changing", "agent": "agy", "status": "running", "session_id": "now", "cwd": "/tmp/new-hold"}
+    reads = []
+    original = Path.read_bytes
+
+    def observe(path):
+        reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", observe)
+    record.write_text(json.dumps(changed))
+    (tmp_path / "changing.log").write_text("changed")
+    current = sweep.load_tasks(tmp_path)
+    assert current.complete and Path("/tmp/new-hold") in current.references
+    assert current.records["changing"]["agy_session"] == "now" and reads == [record]
+
+
+def test_hourly_collected_hold_stops_hashing_and_keeps_git_precedence(inventory, monkeypatch):
+    path = inventory.make()
+    for i in range(12):
+        (path / f"{i}.pdf").write_bytes(b"z" * 2048)
+    git = path / ".git"
+    git.mkdir()
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 3 * 86400))
+    monkeypatch.setattr(sweep, "local_git_clones", lambda: [])
+    read = sweep._git_blob_sha1_fd
+    hashed = []
+
+    def observe(fd, name, dev):
+        hashed.append(name)
+        return read(fd, name, dev)
+
+    monkeypatch.setattr(sweep, "_git_blob_sha1_fd", observe)
+    assert inventory.run(_skip_held_trees=True)["rows"][0]["reason"] == "git_metadata"
+    assert not hashed
+    git.rmdir()
+    held = inventory.run(_skip_held_trees=True)["rows"][0]
+    assert (held["decision"], held["reason"]) == ("preserve", "collected_files")
+    assert len(hashed) == 1
+    assert sweep.collected_files(path) == 12
+    monkeypatch.setattr(sweep, "_git_blob_in_clones", lambda oids, clones: oids)
+    assert inventory.run(_skip_held_trees=True)["rows"][0]["decision"] == "would_reap"
+
+
+def test_unborn_git_fixture_needs_one_head_probe_and_still_checks_worktrees(tmp_path, monkeypatch):
+    subprocess.run(["git", "init", "-q", "--template=", str(tmp_path)], check=True)
+    calls = []
+    run = sweep._git_run
+
+    def observe(path, *args):
+        calls.append(args[0])
+        return run(path, *args)
+
+    monkeypatch.setattr(sweep, "_git_run", observe)
+    assert sweep._find_git_repos(tmp_path) == ([tmp_path], None)
+    assert calls.count("worktree") == 1 and len(calls) == 2
+    (tmp_path / ".git" / "HEAD").write_text("invalid\n")
+    assert sweep._find_git_repos(tmp_path) == ([], "git_metadata")
