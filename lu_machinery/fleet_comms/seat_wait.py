@@ -3484,7 +3484,8 @@ def run_seat_wait(
                         )
                     )
                 return timeout_payload, True
-            sleep_s = min(cfg.poll_interval_seconds, remaining)
+            # Leave time for the next local probe even with a long runtime override.
+            sleep_s = min(cfg.poll_interval_seconds, 8.0, remaining)
             if pr_watcher is not None and include_status_lines:
                 next_pr = pr_watcher.next_due_in(now_mono)
                 if next_pr is not None and next_pr > 0:
