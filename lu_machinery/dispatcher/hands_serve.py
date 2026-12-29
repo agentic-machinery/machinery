@@ -6,8 +6,8 @@ this module with its settings file. sshd then runs that command whatever the cli
 client's text in ``SSH_ORIGINAL_COMMAND`` (sshd(8), "AUTHORIZED_KEYS FILE FORMAT").
 
 That text is one bounded JSON request checked against a strict per-verb schema. Data travels on stdin (``put``'s
-chunk, ``stage``'s file) and stdout (one JSON header line, then ``get``'s bytes). No shell runs and nothing calls
-``sudo``: every child is an argv list (``systemd-run --user``, ``systemctl --user``, ``git``).
+chunk, ``stage``'s file) and stdout (``follow`` hints, one JSON header line, then ``get``'s bytes).
+No shell runs and nothing calls ``sudo``. Every child is an argv list (``systemd-run --user``, ``systemctl --user``, ``git``).
 
 Each launch is the transient user unit ``placement.unit_name(h, n)``, started with ``systemd-run --user --collect``.
 Its ``ExecStartPre`` is the gate: no fence, and the launch digest recomputed from the run's identity, this server's
@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import urlsplit
 
-# Main checks every placed worker every few seconds, each time in a new process here. Only what ``check`` needs is
+# Main starts a new process for each check or follow request. Only what these two verbs need is
 # imported at the top; a verb that needs more of the package imports it itself (#3233).
 from lu_machinery.common import json_depth
 from lu_machinery.dispatcher import placement_base
@@ -74,6 +74,7 @@ _SLICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.slice")
 _UNIT_SELF = "lu_machinery.dispatcher.hands_serve"
 _ACTIVE_STATES_QUIET = frozenset({"inactive", "failed"})
 _LOCAL_POLL_S = 0.05
+FOLLOW_INTERVAL_S = 3.0  # not-a-parameter: v1 follow heartbeat, well inside the normal check interval
 _PROBE_STALE_S = 3600.0
 # Output names the protocol owns: ``get`` serves "seal" from the launch, "scratch-settle" settles task scratch,
 # and main rebuilds "task.json" itself.
@@ -352,6 +353,7 @@ SCHEMA: dict[str, frozenset[str]] = {
     "start": frozenset({"h", "n", "launch_digest"}),
     "check": frozenset({"h"}),
     "watch": frozenset({"h", "n"}),
+    "follow": frozenset(),
     "stop": frozenset({"h", "linger"}),
     "get": frozenset({"h", "n", "name", "offset", "limit"}),
     "release": frozenset({"h"}),
@@ -847,6 +849,10 @@ class Host:
                 raise NoAnswer("start_unconfirmed")
             if gate is None or gate.get("gate") != "passed":
                 raise Refusal("start_failed")
+            # Wake an existing follow scan even if this launch ends before its next heartbeat.
+            # The timestamp is advisory only. A failed hint cannot change a successful start.
+            with suppress(OSError):
+                os.utime(self.root / "lock", follow_symlinks=False)
             return {"invocation_id": gate["invocation_id"]}
 
     def check(self, h: str) -> dict[str, Any]:
@@ -883,6 +889,42 @@ class Host:
             # Use the same local filesystem polling cadence as lock acquisition.
             time.sleep(min(remaining, _LOCAL_POLL_S))  # nosemgrep: python.lang.best-practice.arbitrary-sleep
         return {"changed": True}
+
+    def follow(self, stdout: BinaryIO) -> None:
+        """One bounded watch for every live launch. Only check can establish quiet or authorize import."""
+        end = time.monotonic() + self.settings.systemd_timeout_s
+        while time.monotonic() < end:
+            # Rediscover new launches and missing gates on each heartbeat. Never sleep or write under the lock.
+            live: dict[str, tuple[str, str | None] | None] = {}
+            paths = []
+            marker = self.root / "lock"
+            with self.locked():
+                last_start = marker.stat().st_mtime_ns
+                for h in _names(self.root / "runs"):
+                    if not _H.fullmatch(h) or self._fenced(h) or self._tombstoned(h):
+                        continue
+                    for n in self.launches(h):
+                        path = self._launch_cgroup(h, n)
+                        if path is not None and path.exists():
+                            paths.append(path)
+                            unit = placement_base.unit_name(h, n)
+                            launch = self.launch_dir(h, n)
+                            sample = _output_sample(launch, h)
+                            if sample and sample[1] is not None:
+                                # Keep check's stronger requirements for a silence notification.
+                                gate = _read_doc(launch / "gate.json") or {}
+                                if gate.get("gate") != "passed" or not self.unit_active(unit) or _synced(launch / "seal"):
+                                    sample = (sample[0], None)
+                            live[unit] = sample
+            stdout.write(json.dumps({"live": live}, separators=(",", ":")).encode() + b"\n")
+            stdout.flush()
+            if not live:
+                return
+            refresh = min(end, time.monotonic() + FOLLOW_INTERVAL_S)
+            while (remaining := refresh - time.monotonic()) > 0:
+                time.sleep(min(remaining, _LOCAL_POLL_S))  # nosemgrep: python.lang.best-practice.arbitrary-sleep
+                if marker.stat().st_mtime_ns != last_start or any(not path.exists() for path in paths):
+                    break
 
     def stop(self, h: str, linger: bool) -> dict[str, Any]:
         """Fence (unless ``linger``), then stop every active launch by unit name and wait for each stop job."""
@@ -1807,13 +1849,14 @@ def _open_regular(directory: Path, name: str) -> int:
     return fd
 
 
+def output_time(value: object) -> str | None:
+    return value if isinstance(value, str) and re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?\+00:00", value,
+    ) else None
+
+
 def _output_sample(launch: Path, h: str) -> tuple[str, str | None] | None:
     """Only two UTC times may travel before seal. A damaged or old record cannot fail check."""
-    def stamp(value: object) -> str | None:
-        return value if isinstance(value, str) and re.fullmatch(
-            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?\+00:00", value,
-        ) else None
-
     try:
         with os.fdopen(_open_regular(launch / "out" / ".task", "task.json"), "rb") as stream:
             record = json_depth.loads(stream.read(256 * 1024), max_depth=placement_base._JSON_MAX_DEPTH)
@@ -1822,9 +1865,9 @@ def _output_sample(launch: Path, h: str) -> tuple[str, str | None] | None:
         task, nonce = record.get("task_id"), record.get("run_nonce")
         if not isinstance(task, str) or not isinstance(nonce, str) or placement_base.run_hash(task, nonce) != h:
             return None
-        if at := stamp(record.get("last_output_at")):
+        if at := output_time(record.get("last_output_at")):
             live = record.get("status") == "running" and not record.get("settling_at")
-            return at, stamp(record.get("silent_checked_at")) if live else None
+            return at, output_time(record.get("silent_checked_at")) if live else None
     except (OSError, ValueError, RecursionError, Refusal):
         pass
     return None
@@ -2081,6 +2124,9 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
             header = host.check(request["h"])
         elif verb == "watch":
             header = host.watch(request["h"], request["n"])
+        elif verb == "follow":
+            host.follow(stdout)
+            header = {}
         elif verb == "stop":
             header = host.stop(request["h"], request["linger"])
         elif verb == "get":

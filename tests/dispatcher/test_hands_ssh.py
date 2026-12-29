@@ -2659,3 +2659,245 @@ def test_check_carries_only_run_bound_output_times_and_closes_idle_window(peer, 
     path.unlink()
     path.symlink_to(peer.settings_path)
     assert hands.check(H).output == {}
+
+
+def _watch_client() -> SshHands:
+    return SshHands(SERVER, address=LOOPBACK, host_key_alias="peer-alias", identity_file="/k", known_hosts_file="/h",
+                    bind_address=LOOPBACK, private_network_subnet_cidr="127.0.0.0/8")
+
+
+def test_follow_reports_exit_without_holding_stop_lock(peer: PeerHost) -> None:
+    """A stream waiting under the host lock would block stop. Missing cgroups must be reported before expiry."""
+    assert peer.launch(1, inputs={"prompt": b"p"})["ok"]
+    first = threading.Event()
+    release = threading.Event()
+    replies = []
+
+    class Stream(io.BytesIO):
+        def flush(self):
+            replies.append(json.loads(self.getvalue()))
+            self.seek(0)
+            self.truncate()
+            if len(replies) == 1:
+                first.set()
+                assert release.wait(10)
+
+    stream = Stream()
+    thread = threading.Thread(target=hs.serve, args=(peer.host, '{"v":1,"verb":"follow"}', io.BytesIO(), stream),
+                              daemon=True)
+    thread.start()
+    try:
+        assert first.wait(5)
+        assert replies == [{"live": {pl.unit_name(H, 1): None}}]
+        assert peer.call("stop", h=H, linger=False)[0]["ok"]
+    finally:
+        release.set()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert replies[1:] == [{"live": {}}, {"ok": True}]
+
+
+def test_thirty_supervisors_share_one_session_and_take_over_on_cancel(tmp_path, monkeypatch) -> None:
+    """Each independent client opening a watch would exceed MaxSessions and keep thirty interpreters resident."""
+    workers = [pl.run_hash(f"task-{i}", NONCE) for i in range(30)]
+    requests = []
+    connected = threading.Event()
+    send = threading.Event()
+    drop = threading.Event()
+    takeover = threading.Event()
+
+    def transport(argv, stdin, timeout, limit, cancel, *, on_line):
+        requests.append(json.loads(argv[-1]))
+        if len(requests) == 1:
+            connected.set()
+            assert send.wait(5)
+        else:
+            takeover.set()
+        on_line(json.dumps({"live": {pl.unit_name(h, 1): None for h in workers}}).encode())
+        if len(requests) == 1:
+            assert drop.wait(10)
+            on_line(json.dumps({"live": {pl.unit_name(h, 1): None for h in workers[:-1]}}).encode())
+        assert cancel.wait(10)
+        return None, b"", True
+
+    monkeypatch.setattr(hands_ssh, "_run", transport)
+    watches = [_watch_client().watch_shared(workers[0], 1, tmp_path)]
+    try:
+        assert connected.wait(5)
+        watches.extend(_watch_client().watch_shared(h, 1, tmp_path) for h in workers[1:])
+        send.set()
+        wait_until(lambda: all(w.observation is not None for w in watches), timeout=5)
+        assert requests == [{"v": 1, "verb": "follow"}]
+        drop.set()
+        assert watches[-1].wake.wait(5)
+        assert not any(w.wake.is_set() for w in watches[:-1])
+        watches[0].cancel.set()
+        assert takeover.wait(5)
+        assert len(requests) == 2
+    finally:
+        drop.set()
+        for watch in watches:
+            watch.cancel.set()
+
+
+def test_old_peer_keeps_early_exit_watch(tmp_path, monkeypatch) -> None:
+    """An old peer must still deliver immediate exit hints while regular checks continue."""
+    requests = []
+
+    def transport(argv, stdin, timeout, limit, cancel, *, on_line=None):
+        requests.append(json.loads(argv[-1]))
+        if on_line:
+            on_line(b'{"code":"verb_unknown","ok":false}')
+        return 0, b'{"ok":true,"changed":true}\n', True
+
+    monkeypatch.setattr(hands_ssh, "_run", transport)
+    watch = _watch_client().watch_shared(H, 1, tmp_path)
+    assert watch.wake.wait(3) and watch.observation is None
+    assert requests == [{"v": 1, "verb": "follow"}, {"v": 1, "verb": "watch", "h": H, "n": 1}]
+
+
+@pytest.mark.parametrize("event", ["exit", "cancel", "lost", "missing"])
+def test_shared_liveness_never_replaces_terminal_check(tmp_path, monkeypatch, event) -> None:
+    """Fresh liveness saves a check. A lost stream cannot mask a missing unit or reset unreachable grace."""
+    from tests.dispatcher.test_placement_faults import FakeClock
+
+    clock = FakeClock()
+    settings = pl.PlacementSettings(enabled=True, import_free_floor_bytes=1)
+    world = World(tmp_path, clock, settings, pl.FakeProvider(outputs(), linger=True))
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    watch = pl.LaunchWatch(fresh_for_s=6)
+    monkeypatch.setattr(world.hands, "watch_shared", lambda h, n, directory: watch, raising=False)
+
+    def tick():
+        with pytest.raises(subprocess.TimeoutExpired):
+            child.wait(timeout=0)
+
+    tick()
+    samples = []
+    child.on_output_sample = lambda *row: samples.append(row)
+    clock.t += settings.retry_interval_s
+    times = ("2026-12-28T02:10:00+00:00", "2026-12-28T02:25:00+00:00")
+    watch.observation = (clock.t, times)
+    tick()
+    assert samples == [(1, *times)]
+    assert world.hands.count("check") == 1 and not world.hands.count("get")
+    if event == "cancel":
+        assert world.run.cancel("request") == "cancel_marked"
+        assert child.wait(timeout=0) == -15 and not world.hands.count("get")
+    elif event == "exit":
+        world.hands.stop(world.h, linger=True)
+        watch.wake.set()
+        assert child.wait(timeout=0) == 0
+        assert world.run.commit(world.final) == "done" and world.final.read_bytes() == outputs()["final"]
+    elif event == "missing":
+        world.hands.runs[world.h].units.clear()
+        clock.t += settings.retry_interval_s
+        with pytest.raises(pl.PlacementImportRefused, match="launch_missing"):
+            child.wait(timeout=0)
+    else:
+        world.hands.reachable = False
+        clock.t += settings.retry_interval_s
+        tick()
+        clock.t += settings.unreachable_grace_s + 1
+        watch.observation = (clock.t, None)
+        with pytest.raises(pl.PlacementError, match="placement_unreachable"):
+            child.wait(timeout=0)
+    assert watch.cancel.is_set() and world.hands.count("check") <= 2
+
+
+def test_stalled_stream_kills_the_process_even_after_a_live_frame(tmp_path) -> None:
+    """A silent forced command can outlive SSH keepalives. Bound even an authenticated, half-finished stream."""
+    script = tmp_path / "fake"
+    script.write_text(f"#!{sys.executable}\nimport signal\nprint('live', flush=True)\nsignal.pause()\n")
+    script.chmod(0o700)
+    lines = []
+    result = hands_ssh._run([str(script)], b"", 2, 1024, threading.Event(), on_line=lines.append)
+    assert lines == [b"live"] and result[0] is None
+
+
+def test_follow_renews_on_expiry_and_discards_liveness_on_a_broken_stream(tmp_path, monkeypatch) -> None:
+    """A normal expiry must renew once. A cut replacement must wake a full check and cannot defer it."""
+    calls = []
+
+    def transport(argv, stdin, timeout, limit, cancel, *, on_line):
+        calls.append(json.loads(argv[-1])["verb"])
+        frame = json.dumps({"live": {pl.unit_name(H, 1): None}}).encode()
+        on_line(frame)
+        if len(calls) == 1:
+            on_line(b'{"ok":true}')
+            return 0, frame + b'\n{"ok":true}\n', True
+        return 0, frame + b'\n{"ok":', True
+
+    monkeypatch.setattr(hands_ssh, "_run", transport)
+    watch = _watch_client().watch_shared(H, 1, tmp_path)
+    assert watch.wake.wait(3)
+    assert watch.observation is None and calls == ["follow", "follow"]
+
+
+def test_follow_picks_up_a_new_launch_before_the_next_heartbeat(peer, monkeypatch) -> None:
+    """A short launch that starts during a shared watch must get the same exit detection as earlier launches."""
+    first = "e" * 24
+    launch = peer.host.launch_dir(first, 1)
+    launch.mkdir(parents=True)
+    (peer.cgroups / first).mkdir()
+    (launch / "gate.json").write_text(json.dumps({"gate": "passed", "cgroup": "/" + first}))
+    stream = io.BytesIO()
+    waits = []
+
+    def next_scan(delay):
+        waits.append(delay)
+        if len(waits) == 1:
+            assert peer.launch(1, inputs={"prompt": b"p"})["ok"]
+        else:
+            raise StopIteration
+
+    monkeypatch.setattr(hs, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: 0.0, "sleep": next_scan}))
+    with pytest.raises(StopIteration):
+        peer.host.follow(stream)
+    frames = [json.loads(line)["live"] for line in stream.getvalue().splitlines()]
+    assert frames[0] == {pl.unit_name(first, 1): None}
+    assert len(frames) == 2 and pl.unit_name(H, 1) in frames[1]
+
+
+def test_follow_keeps_output_times_and_never_alerts_on_a_collected_unit(peer, tmp_path, monkeypatch) -> None:
+    """A saved check must still report activity, with silence evidence only while the unit is active."""
+    assert peer.launch(1, inputs={"prompt": b"p"})["ok"]
+    directory = peer.host.launch_dir(H, 1) / "out" / ".task"
+    directory.mkdir()
+    at, checked = "2026-12-28T02:10:00+00:00", "2026-12-28T02:25:00+00:00"
+    record = dict(task_id=TASK, run_nonce=NONCE, status="running", last_output_at=at,
+                  silent_checked_at=checked, private="do not forward")
+    (directory / "task.json").write_text(json.dumps(record))
+    frames = []
+    active = [True]
+
+    class Stream(io.BytesIO):
+        def flush(self):
+            frames.append(json.loads(self.getvalue()))
+            self.seek(0)
+            self.truncate()
+            if len(frames) == 2:
+                raise StopIteration
+            active.clear()
+
+    monkeypatch.setattr(peer.host, "unit_active", lambda unit: bool(active))
+    ticks = iter((0, 0, 0, 0, 5, 5, 5, 5))
+    monkeypatch.setattr(hs, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    with pytest.raises(StopIteration):
+        peer.host.follow(Stream())
+    unit = pl.unit_name(H, 1)
+    assert frames == [{"live": {unit: [at, checked]}}, {"live": {unit: [at, None]}}]
+
+    def transport(argv, stdin, timeout, limit, cancel, *, on_line):
+        on_line(json.dumps(frames[0]).encode())
+        assert cancel.wait(10)
+        return None, b"", True
+
+    monkeypatch.setattr(hands_ssh, "_run", transport)
+    watch = _watch_client().watch_shared(H, 1, tmp_path)
+    try:
+        wait_until(lambda: watch.observation is not None, timeout=5)
+        assert watch.observation[1] == (at, checked)
+    finally:
+        watch.cancel.set()
