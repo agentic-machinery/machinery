@@ -17,6 +17,8 @@ from uuid import UUID, uuid4
 import pytest
 
 from lu_machinery.agent_deploy import plan
+from lu_machinery.dispatcher.providers import claude
+from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.hooks import t3_seat_gate
 from lu_machinery.ops import driver_lanes
 from lu_machinery.session_streams import (
@@ -34,6 +36,7 @@ from lu_machinery.session_streams.model import isoformat_z, parse_timestamp
 from lu_machinery.session_streams.store import LeaseConflictError, LifecycleError
 from lu_machinery.session_streams.t3_code import Seat, T3Code, T3ReadError, claude_args, environment
 from lu_machinery.session_streams.t3_unit import SeatUnit, UnitError
+from tests.helpers.product_tree import configured_roots  # noqa: F401 - fixture
 
 STREAM = "epic:491"
 PROJECT = str(uuid4())
@@ -481,7 +484,12 @@ def test_expiry_during_command_blocks_handover_and_next_step(seat):
 
 
 def hook(lease):
-    return {"hook_event_name": "PreToolUse", "session_id": lease.holder.instance_id, "tool_name": "Bash"}
+    return {
+        "hook_event_name": "PreToolUse",
+        "session_id": lease.holder.instance_id,
+        "tool_name": "Bash",
+        "permission_mode": "dontAsk",
+    }
 
 
 def test_gate_reads_exact_current_authority(seat):
@@ -542,18 +550,78 @@ def test_disabled_and_ambiguous_claude_settings_refuse(tmp_path):
         ["--settings", '{"permissions":{"allow":["Bash"]}}'],
     ):
         with pytest.raises(T3ReadError):
-            claude_args(args, tmp_path / "store", STREAM, checks(tmp_path / "hooks"))
+            claude_args(args, tmp_path / "store", STREAM, checks(tmp_path / "hooks"), [])
 
 
 def test_project_settings_cannot_disable_the_gate(tmp_path):
     """The provider must not import project or local settings that can disable all hooks."""
+    rights = ["--setting-sources=user"]
     for flags in ([], ["--setting-sources=user,project,local"], ["--setting-sources", "project,local"]):
-        args = claude_args(flags, tmp_path / "store", STREAM, checks(tmp_path / "hooks"))
-        assert args.count("--setting-sources") == 1
-        assert args[args.index("--setting-sources") + 1] == "user"
-        assert not any(arg.startswith("--setting-sources=") for arg in args)
+        args = claude_args(flags, tmp_path / "store", STREAM, checks(tmp_path / "hooks"), rights)
+        assert [arg for arg in args if arg.startswith("--setting-sources")] == rights
+        assert "project,local" not in args
         # A second Claude that prepares the next summary would run beside the holder.
         assert json.loads(args[args.index("--settings") + 1])["precomputeCompactionEnabled"] is False
+
+
+@pytest.fixture
+def product(configured_roots, monkeypatch):  # noqa: F811 - fixture
+    # The launcher sets this variable for its own process. The test process gets its old value back.
+    monkeypatch.setenv("LU_PRODUCT_ROOT", "")
+    return str(configured_roots.product)
+
+
+@pytest.mark.parametrize("sign_in", ["a", "b"])
+@pytest.mark.parametrize(
+    "choice",
+    [
+        ["--permission-mode=bypassPermissions", "--allow-dangerously-skip-permissions", "--tools=default"],
+        [
+            "--permission-mode",
+            "auto",
+            "--allowedTools",
+            "mcp__t3-code__*",
+            "NotebookEdit",
+            "--disallowed-tools",
+            "Bash",
+        ],
+        ["--permission-mode=plan", "--dangerously-skip-permissions", "--tools", "Read", "--allowed-tools=Read"],
+    ],
+)
+def test_a_seat_has_the_rights_of_a_dispatched_coordinator(product, tmp_path, sign_in, choice):
+    """T3's page chose the rights, so one click could make them wider or narrower than the dispatcher's."""
+    own = ["--model=m", "--mcp-config={}", "--add-dir=/project"]
+    args = claude_args(
+        [*own, "--permission-prompt-tool=stdio", *choice, "--verbose"],
+        tmp_path / "store",
+        STREAM,
+        checks(tmp_path / "hooks"),
+        t3_code.coordinator_rights(sign_in, product),
+    )
+    prompt = tmp_path / "prompt"
+    prompt.write_text("go")
+    turn = TaskSpec("turn", "claude", "claude-opus-5-6", "high", "workspace-write", tmp_path, prompt, tmp_path / "out")
+    turn = replace(turn, claude_account=sign_in, options={"orchestrator_stream": STREAM, "dry_run": "True"})
+    argv = claude.build(turn, {}).argv
+    dispatched = [
+        f"{flag}={argv[argv.index(flag) + 1]}"
+        for flag in ("--permission-mode", "--allowedTools", "--disallowedTools", "--mcp-config")
+    ]
+    index = args.index("--settings")
+    # Personal settings of the sign-in count exactly where the dispatcher lets them count.
+    sources = "--setting-sources=" + ("user" if "--setting-sources" not in argv else "")
+    assert [*args[:index], *args[index + 2 :]] == [*own, "--verbose", *dispatched, "--strict-mcp-config", sources]
+
+
+def test_no_tool_runs_after_a_change_of_the_mode(seat):
+    """T3 can change the mode of a living Claude. A wider one must not work unnoticed."""
+    gate, native = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    for mode in ("default", "acceptEdits", "auto", "plan", "bypassPermissions"):
+        with pytest.raises(t3_seat_gate.ToolDenied, match="rights"):
+            t3_seat_gate.check(
+                gate.store, STREAM, environment(lease), {**hook(lease), "permission_mode": mode}, native.now
+            )
 
 
 def test_settings_probe_has_a_deadline(seat, monkeypatch, tmp_path):
@@ -581,7 +649,7 @@ def test_hook_contract_and_unreadable_store(seat, monkeypatch, capsys, tmp_path)
     path = tmp_path / "invalid.db"
     path.write_bytes(b"not sqlite")
     required = checks(tmp_path / "hooks", hooks={"PreToolUse": [{"hooks": [{"type": "command", "command": "repo"}]}]})
-    args = claude_args(["--settings", '{"hooks":{"PreToolUse":[]},"other":true}'], path, STREAM, required)
+    args = claude_args(["--settings", '{"hooks":{"PreToolUse":[]},"other":true}'], path, STREAM, required, [])
     settings = json.loads(args[args.index("--settings") + 1])
     assert settings["other"]
     assert settings["precomputeCompactionEnabled"] is False
@@ -905,7 +973,7 @@ def test_only_a_start_that_never_entered_is_repeated(manager, monkeypatch, enter
 
 
 @pytest.fixture
-def launcher(manager, monkeypatch, project, tmp_path):
+def launcher(manager, monkeypatch, product, project, tmp_path):
     """The command as the operator's wrapper runs it. Only the start of the service is caught, with its memory limit."""
     root, publish = project
     publish(GUARD)
@@ -920,7 +988,7 @@ def launcher(manager, monkeypatch, project, tmp_path):
 
     def run(folder: Path, *flag: str) -> int:
         argv = ["t3_code", "--stream", STREAM, "--database", str(tmp_path / "store.db"), "--t3", "/t3"]
-        argv += ["--project", str(root), "--sign-in", "a", *flag]
+        argv += ["--project", str(root), "--sign-in", "a", "--env", f"LU_PRODUCT_ROOT={product}", *flag]
         monkeypatch.setattr(sys, "argv", [*argv, "--claude", "/claude", "--", f"--session-id={uuid4()}"])
         monkeypatch.chdir(folder)
         return t3_code.main()
@@ -947,6 +1015,15 @@ def test_a_coordinator_starts_only_in_the_folder_that_its_checks_protect(launche
     assert started == []
     (tmp_path / "link").symlink_to(root)
     assert run(root, "--project", str(tmp_path / "link")) == 0
+
+
+@pytest.mark.parametrize("value", ["", "/nowhere"])
+def test_a_seat_whose_rights_cannot_be_read_does_not_start(launcher, capsys, value):
+    """Without the product the Sources tools were missing, and nobody was told."""
+    run, root, started = launcher
+    assert run(root, "--env", f"LU_PRODUCT_ROOT={value}") == 2
+    assert "LU_PRODUCT_ROOT" in capsys.readouterr().err
+    assert started == []
 
 
 def test_seats_without_a_common_limit_do_not_start(manager, monkeypatch):
