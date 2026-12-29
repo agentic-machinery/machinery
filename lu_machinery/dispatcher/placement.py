@@ -1977,6 +1977,39 @@ class PlacementRun:
         assert delivery is not None  # ``_promote`` settles a run that publishes nothing
         return self._publish(delivery)
 
+    @contextmanager
+    def _copy_lock(self, staged: Path) -> Iterator[None]:
+        """The lock of one copy, never the record's, taken at once or not at all: a copy can take minutes, and
+        nobody waits for another run's (#4015). The file is ``task_state_lock``'s, so an older release that still
+        copies this run is seen too."""
+        fd = os.open(staged.with_suffix(staged.suffix + ".lock"), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise CopyPending("another process copies this run") from None
+            try:
+                current = os.path.samestat(os.fstat(fd), os.stat(staged.with_suffix(staged.suffix + ".lock")))
+            except FileNotFoundError:
+                current = False
+            if not current:
+                raise CopyPending("the lock file was retired")
+            yield
+        finally:
+            os.close(fd)
+
+    def copied(self) -> bool:
+        """Whether ``collect_artifacts`` and ``collect_recovery`` answer from the record, without a transfer."""
+        record = self.read()
+        if self._retained(record):
+            return False
+        if record.get("current_launch") is None:
+            return True
+        artifacts = record.get("artifacts")
+        return artifacts is not None and (
+            record.get("mode") != "workspace-write" or bool(record.get("recovery_checked"))
+            or (record.get("status") == "done" and artifacts.get("state") != "kept"))
+
     def _retained(self, record: Mapping[str, Any]) -> bool:
         charge = ChargeIndex(self.path.parent)._path(record["server"], record["task_id"], record["nonce"])
         return charge.with_suffix(".kept").is_file() and not charge.exists()
@@ -1988,10 +2021,10 @@ class PlacementRun:
         ``promoted``: every file is on main under the digest the server listed. ``none``: there was no file.
         ``kept``: the copy failed, so the server must keep the run directory. An unanswered call, or a launch that
         still runs, raises ``HandsReplyLost`` or ``HandsUnreachable`` and records nothing: the caller asks again.
+        So does ``CopyPending``, while another process copies this run.
         """
         staged = self.path.with_name(self.path.name.removesuffix(".placement.json") + ".collect")
-        # Its own lock, never the record's: a second collector waits for the first and then reads its outcome.
-        with task_state_lock(staged):
+        with self._copy_lock(staged):
             record = self.read()
             outcome: dict[str, Any] | None = record.get("artifacts")
             if outcome is None or (outcome["state"] == "kept" and self._retained(record)):
@@ -2018,7 +2051,7 @@ class PlacementRun:
         or had unbundled files (private/secret/nested/hidden) so the peer keeps ``trash/<h>``.
         """
         staged = self.path.with_name(self.path.name.removesuffix(".placement.json") + ".recover")
-        with task_state_lock(staged):
+        with self._copy_lock(staged):
             record = self.read()
             retrying = self._retained(record)
             if not retrying and (record.get("mode") != "workspace-write" or (
@@ -2539,7 +2572,8 @@ class PlacementRun:
     def _get_all(self, h: str, n: int, name: str, entry: Mapping[str, Any] | None, limit: int, deadline: float,
                  *, staged: Path | None = None, settled: bool = False) -> bytes:
         """Fetch one blob in chunks; ``.part`` keeps progress so a cut transfer resumes where it stopped.
-        ``settled``: the run may be over (``collect_artifacts``), and a lost reply is the caller's to repeat.
+        ``settled``: the run may be over (``collect_artifacts``), and a reply lost before the deadline is the
+        caller's to repeat.
 
         Each request carries what is left of the transfer budget, and a reply that arrives after it is refused
         rather than accepted.
@@ -2562,6 +2596,8 @@ class PlacementRun:
                 raise PlacementImportRefused(f"get_{exc.code}", name) from None
             except (HandsReplyLost, HandsUnreachable):
                 if settled:
+                    if self.clock.now() >= deadline:  # the budget ended this call: a result, not a lost reply
+                        raise PlacementImportRefused("import_deadline", name) from None
                     raise
                 delay = self.settings.retry_interval_s
                 if self._first_import_loss:
@@ -2617,6 +2653,11 @@ def _parse_seal_memory(seal: Mapping[str, Any]) -> dict[str, int | None] | str:
         else:
             raise PlacementImportRefused("seal_invalid", f"memory.{key}")
     return parsed
+
+
+class CopyPending(Exception):
+    """This pass does not copy the run's files: another process is copying them, or a later pass will. The charge
+    stays and nothing is recorded; the server failed at nothing."""
 
 
 class _RunOver(PlacementError):
@@ -2971,7 +3012,7 @@ def _retry_kept(index: ChargeIndex, hands: Hands, collect: Callable[[Charge], bo
             hands.release(h)
             with task_state_lock(path):
                 _unlink_durable(path)
-        except (HandsRefused, HandsReplyLost, HandsUnreachable, OSError, ValueError, KeyError, TypeError):
+        except (CopyPending, HandsRefused, HandsReplyLost, HandsUnreachable, OSError, ValueError, KeyError, TypeError):
             continue  # never let a failed retry block ordinary charge reconciliation
 
 
@@ -2990,7 +3031,7 @@ def _reconcile_charge(
     A live creator (still handing a spawning hold to its supervisor) or a live supervisor keeps the charge. The
     creator is asked first and the record read only after its death: a handoff completed before that death is
     then visible. ``collect`` copies the quiet run's artifact files to main; when it answers False, the server
-    keeps the run's files outside its inventory instead of deleting them.
+    keeps the run's files outside its inventory instead of deleting them. ``CopyPending`` keeps the charge.
     """
     if creator_alive(charge):
         return "kept"
@@ -3007,6 +3048,8 @@ def _reconcile_charge(
         else:
             _retain(index, hands, charge)
         released = charge.h not in _inventory(hands)
+    except CopyPending:
+        return "kept"
     except HandsReplyLost:
         return "incomplete"  # the next cycle asks again; "gone" counts as released
     except HandsRefused:
@@ -3035,6 +3078,7 @@ def reconcile(
     creator_alive: Callable[[Charge], bool],
     supervisor_alive: Callable[[Mapping[str, Any]], bool],
     collect: Callable[[Charge], bool],
+    retry_kept: bool = True,
 ) -> ReconcileReport:
     """Index first, then remote inventory. Records are read without locks; no lock is held during a remote call.
 
@@ -3042,7 +3086,8 @@ def reconcile(
     when its inventory proves its ``(task, nonce)`` and a fresh exact lookup still finds no charge; inventory that
     proves no identity, or a ``list`` reply of the wrong shape, is reported and quarantines the server, and nothing
     is stopped or released on its word. Only a pass in which the server answered every call clears a reachability
-    quarantine, and only the exact marker read before that pass began.
+    quarantine, and only the exact marker read before that pass began. ``retry_kept`` False leaves the copies that
+    failed before (``.kept``) to a pass that nobody waits for.
     """
     report = ReconcileReport()
     for server in sorted(set(index.servers()) | set(hands_by_server)):
@@ -3055,7 +3100,8 @@ def reconcile(
         complete = True
         pending = [f"{server}/{charge.task_id}.{charge.nonce}" for charge in scanned]
         try:
-            _retry_kept(index, hands, collect)
+            if retry_kept:
+                _retry_kept(index, hands, collect)
             for charge in scanned:
                 outcome = _reconcile_charge(index, hands, charge, read_record, creator_alive, supervisor_alive,
                                             collect)

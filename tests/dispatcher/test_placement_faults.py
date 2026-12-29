@@ -1121,10 +1121,11 @@ def test_artifacts_belong_only_to_the_verified_commit(world: World, case: str, m
     assert not world.fleet.messages
 
 
-@pytest.mark.parametrize("case", ["digest", "disk", "escape", "negative", "hash", "unanswered"])
+@pytest.mark.parametrize("case", ["digest", "disk", "escape", "negative", "hash", "deadline", "unanswered"])
 def test_a_failed_artifact_copy_never_counts_as_done(world: World, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class (#3362): the server deletes the only copy although main has none, or has other bytes. A definite
-    failure is recorded as ``kept``; an unanswered call records nothing, so the next pass copies the files."""
+    failure is recorded as ``kept``; an unanswered call records nothing, so the next pass copies the files. The call
+    that the budget's end cut off is a failure (#4015): it recorded nothing, and the copy began again for ever."""
     from types import SimpleNamespace
 
     world.provider.files.update({pl.ARTIFACT_MANIFEST: _manifest("../out" if case == "escape" else "handoff.md"),
@@ -1138,6 +1139,8 @@ def test_a_failed_artifact_copy_never_counts_as_done(world: World, case: str, mo
     with monkeypatch.context() as fault:
         if case == "disk":
             fault.setattr(pl.shutil, "disk_usage", lambda _path: SimpleNamespace(total=10000, used=9000, free=1000))
+        if case == "deadline":
+            world.hands.get_delay_s = 160.0  # three calls read the manifest; the file's call is cut at 600 s
         if case == "unanswered":
             world.hands.interrupt_get_after = 0
             with pytest.raises(pl.HandsReplyLost):
@@ -1148,7 +1151,8 @@ def test_a_failed_artifact_copy_never_counts_as_done(world: World, case: str, mo
     if case == "unanswered":
         assert outcome["state"] == "promoted" and copied.read_bytes() == b"proof"
     else:
-        reason = {"digest": "digest_mismatch", "disk": "import_disk_floor"}.get(case, "artifacts_invalid")
+        reason = {"digest": "digest_mismatch", "disk": "import_disk_floor", "deadline": "import_deadline"}.get(
+            case, "artifacts_invalid")
         assert (outcome["state"], outcome["error"]) == ("kept", f"placement_import_refused:{reason}")
         assert not copied.exists() and not (world.state / "out").exists()
     assert world.run.collect_artifacts() == outcome == world.record()["artifacts"]  # decided once

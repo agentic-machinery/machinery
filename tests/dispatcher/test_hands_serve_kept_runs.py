@@ -1,6 +1,9 @@
 """Reconcile against the real peer verbs with only the SSH transport replaced."""
 
+import hashlib
 import json
+from pathlib import Path
+from threading import Event, Thread
 from unittest.mock import Mock
 
 import pytest
@@ -59,7 +62,7 @@ def test_kept_copy_survives_lost_retain_reply_and_retries_or_alerts_once(tmp_pat
         record.update(current_launch=1, status="done")
 
     def reconcile():
-        worker.reconcile_placement(tasks, hands, settings, settled_run=(TASK, NONCE))
+        worker.reconcile_placement(tasks, hands, settings, settled_run=(TASK, NONCE), others=True)
 
     reconcile()
     kept = peer.host.root / "trash" / H
@@ -74,6 +77,8 @@ def test_kept_copy_survives_lost_retain_reply_and_retries_or_alerts_once(tmp_pat
     missing.rename(run.path)
     assert not index.count(SERVER) and len(attempts) == 1
     now += 7
+    worker.reconcile_placement(tasks, hands, settings)
+    assert len(attempts) == 1  # due, but a start leaves the transfer to a pass that nobody waits for
     reconcile()
     assert len(attempts) == 2 and kept.exists()
     assert (tasks / run.read()["recovery_bundle"]["path"]).is_file()
@@ -102,3 +107,85 @@ def test_kept_copy_survives_lost_retain_reply_and_retries_or_alerts_once(tmp_pat
     assert publish.call_count == 1 and kept.exists()
     body, _, recipients = publish.call_args.args
     assert TASK in body and "digest_mismatch" in body and "bytes" in body and recipients == ("active",)
+
+
+class LeftRun:
+    """A quiet run of another task whose supervisor is gone before its one artifact file was copied."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        manifest = [{"path": "notes", "size": 5, "sha256": hashlib.sha256(b"proof").hexdigest()}]
+        provider = pl.FakeProvider({pl.ARTIFACT_MANIFEST: json.dumps(manifest).encode(), "artifact-0": b"proof"})
+        self.tasks = tmp_path / "tasks"
+        state = pl.state_directory(self.tasks)
+        state.mkdir(parents=True)
+        self.hands = pl.InProcessHands(SERVER, provider=lambda *_: provider)
+        self.settings = pl.PlacementSettings(enabled=True, import_free_floor_bytes=1)
+        self.index = pl.ChargeIndex(state)
+        self.index.open(pl.Charge(SERVER, TASK, NONCE, H, 1, "start"))
+        self.hands.add_run(TASK, NONCE)
+        self.run = pl.PlacementRun.create(state, task_record={}, task_id=TASK, nonce=NONCE, server=SERVER,
+                                          mode="read-only", hard_deadline=None, hands=self.hands, settings=self.settings,
+                                          result_root=self.tasks)
+        with self.run._locked() as record:
+            record["prepared"] = {"head": "a" * 40, "base": "a" * 40}
+        assert self.run.start(1, "inputs") is not None
+
+    def start_of_another_task(self) -> None:
+        worker.reconcile_placement(self.tasks, self.hands, self.settings)
+
+    def on_main(self) -> bytes:
+        return (self.tasks / self.run.read()["artifacts"]["path"] / "notes").read_bytes()
+
+
+def test_a_start_passes_while_another_process_copies_a_run(tmp_path, monkeypatch):
+    """Defect class (#4015): every start waited, without a limit, for the lock of a copy that ran for minutes."""
+    left = LeftRun(tmp_path)
+    copying, finish, passed = Event(), Event(), Event()
+    get = left.hands.get
+
+    def slow_get(h, n, name, *args, **kwargs):
+        if name == "artifact-0":
+            copying.set()
+            assert finish.wait(60)
+        return get(h, n, name, *args, **kwargs)
+
+    monkeypatch.setattr(left.hands, "get", slow_get)
+    copier = Thread(target=left.run.collect_artifacts, daemon=True)
+    start = Thread(target=lambda: (left.start_of_another_task(), passed.set()), daemon=True)
+    copier.start()
+    try:
+        assert copying.wait(60)
+        start.start()
+        assert passed.wait(10), "the start waits for the copy"
+        assert left.index.count(SERVER) == 1 and not left.hands.count("release")  # the only copy stays on the peer
+    finally:
+        finish.set()
+        copier.join(60)
+    assert left.on_main() == b"proof"
+    left.start_of_another_task()  # the files are here: a start frees the slot itself
+    assert not left.index.count(SERVER) and left.hands.count("release") == 1
+
+
+def test_a_start_never_copies_the_files_of_another_run(tmp_path):
+    """Defect class (#4015): with the lock free, the start itself became the copier and ended with no answer."""
+    left = LeftRun(tmp_path)
+    left.start_of_another_task()
+    assert not left.hands.count("get") and not left.hands.count("release") and left.index.count(SERVER) == 1
+    worker.reconcile_placement(left.tasks, left.hands, left.settings, others=True)
+    assert left.on_main() == b"proof" and not left.index.count(SERVER)
+
+
+def test_a_retired_lock_file_never_admits_a_second_copier(tmp_path, monkeypatch):
+    """Defect class (#8659): retention replaced the lock file between open and lock, and two copies ran at once."""
+    left = LeftRun(tmp_path)
+    flock = pl.fcntl.flock
+
+    def retire(fd, operation):
+        flock(fd, operation)
+        for lock in pl.state_directory(left.tasks).glob("*.collect.lock"):
+            lock.unlink()
+
+    monkeypatch.setattr(pl.fcntl, "flock", retire)
+    with pytest.raises(pl.CopyPending):
+        left.run.collect_artifacts()
+    assert not left.hands.count("get")

@@ -351,7 +351,10 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                 placed_run.recover_after_supervisor_death()
                 # As in ``_supervise``: the files first, then the record that says the run is over.
                 with contextlib.suppress(Exception):
-                    _collect_placed_artifacts(placed_run)
+                    try:
+                        _collect_placed_artifacts(placed_run)
+                    except placement.CopyPending:
+                        return record  # whoever copies them settles the record, or the next look does
                 recovered = placed_run.read()
         settled: dict | None = None
         with store.task_state_lock(path):
@@ -3031,6 +3034,7 @@ def settle_left_worktrees(salvage: bool = False) -> None:
     item_owner.hand_over(owned)
     for record in unrecorded:
         verdict_record.settle(record)
+    collect_left_runs(store.tasks_dir())  # last: one large copy may take minutes
 
 
 def _settle_left(record: dict, salvage: bool, borrower_paths: _BorrowerPaths | None = None) -> None:
@@ -4401,17 +4405,33 @@ def _project_placement(record: dict, outcome: dict) -> None:
 
 
 def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement.PlacementSettings, *,
-                        settled_run: tuple[str, str] | None = None) -> None:
+                        settled_run: tuple[str, str] | None = None, others: bool = False) -> None:
+    """Release what the server's settled runs still hold, and copy the files of ``settled_run`` first.
+
+    A copy can take minutes, so only a pass that nobody waits for copies the files of other runs (``others``): the
+    end of a supervisor and the hourly cleanup. A start releases runs whose files are here and leaves the rest
+    charged (#4015).
+    """
     from lu_machinery.orchestration.dead_worker_state import worker_liveness
 
     def owner_alive(record: Mapping) -> bool:
         return bool(record.get("pid")) and worker_liveness(dict(record)) is not False
+
+    def sidecar(task_id: str, nonce: str) -> placement.PlacementRun | None:
+        path = placement.PlacementRun.record_path(placement.state_directory(tasks), task_id, nonce)
+        return placement.PlacementRun(path, hands, settings, result_root=tasks) if path.exists() else None
+
+    def may_collect(run: placement.PlacementRun | None, task_id: str, nonce: str) -> bool:
+        return others or run is None or (task_id, nonce) == settled_run or run.copied()
 
     def current(task_id: str, nonce: str) -> Mapping | None:
         record = store.read(task_id, missing_ok=True, tasks_root=tasks)
         if not record or record.get("run_nonce") != nonce:
             return None
         if record["status"] in store.ACTIVE and record.get("pid") and not owner_alive(record):
+            with contextlib.suppress(placement.PlacementError):  # ``_observe`` refuses an ID no placed run can have
+                if not may_collect(sidecar(task_id, nonce), task_id, nonce):
+                    return record
             # _observe recovers and mirrors the sidecar before ordinary terminal cleanup.
             return _observe(record, placement_reconcile=False)
         return record
@@ -4422,12 +4442,14 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
         return owner_alive({"schema_version": 2, "pid": charge.creator_pid, "process_start": charge.creator_start})
 
     def collect(charge: placement.Charge) -> bool:
-        path = placement.PlacementRun.record_path(placement.state_directory(tasks), charge.task_id, charge.nonce)
-        if not path.exists():
-            return True  # PlacementRun.create precedes prepare and start: nothing ran
         try:
-            return _collect_placed_artifacts(placement.PlacementRun(path, hands, settings, result_root=tasks))
-        except (placement.HandsReplyLost, placement.HandsUnreachable, placement.HandsRefused):
+            run = sidecar(charge.task_id, charge.nonce)
+            if run is None:
+                return True  # PlacementRun.create precedes prepare and start: nothing ran
+            if not may_collect(run, charge.task_id, charge.nonce):
+                raise placement.CopyPending("left to a pass that nobody waits for")
+            return _collect_placed_artifacts(run)
+        except (placement.CopyPending, placement.HandsReplyLost, placement.HandsUnreachable, placement.HandsRefused):
             raise
         except Exception as exc:  # local: an unsent alert or an unreadable record. The charge stays; ask again.
             logging.getLogger(__name__).warning("placed artifacts of %s: %s", charge.task_id, type(exc).__name__)
@@ -4435,7 +4457,25 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
 
     placement.reconcile(placement.ChargeIndex(placement.state_directory(tasks)), {hands.server: hands},
                         read_record=current, creator_alive=creator_alive, supervisor_alive=owner_alive,
-                        collect=collect)
+                        collect=collect, retry_kept=others)
+
+
+def collect_left_runs(tasks: Path) -> None:
+    """Copy and release what other settlements left on the servers, where no start, lead or reader waits (#4015)."""
+    try:
+        config = placement.PlacementConfiguration.load()
+    except placement.PlacementError as exc:
+        logging.getLogger(__name__).warning("files left on the servers: %s", exc.code)
+        return
+    index = placement.ChargeIndex(placement.state_directory(tasks))
+    for server in config.servers if config.settings.enabled else ():
+        try:
+            if index.entries(server) or any((index.root / server).glob("*.kept")):
+                reconcile_placement(tasks, config.hands(server), config.settings, others=True)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, placement.PlacementError,
+                placement.HandsReplyLost, placement.HandsUnreachable, placement.HandsRefused) as exc:
+            # The next settlement or hourly pass asks again.
+            logging.getLogger(__name__).warning("files left on %s: %s", server, type(exc).__name__)
 
 
 def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
@@ -4963,6 +5003,8 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
         except Exception as write_error:
             logging.getLogger(__name__).warning("supervisor error not recorded: %s", type(write_error).__name__)
         raise
+    if _placed_server(record) is not None and "orchestrator" not in record:
+        collect_left_runs(path.parent)  # this run is settled and its lead's stream released: nobody waits here
 
 
 def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: float | None) -> None:

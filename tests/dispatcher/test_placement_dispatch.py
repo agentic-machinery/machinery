@@ -208,7 +208,9 @@ class Hands(placement.InProcessHands):
             delegated = name.startswith("artifact-") or name in {
                 placement.RECOVERY_META_BLOB, placement.RECOVERY_BUNDLE_BLOB,
             }
-            if exc.code != "not_listed" or not delegated or self.peer is None:
+            if not delegated or self.peer is None:
+                raise
+            if exc.code != "not_listed" and not (self.peer.root / "trash" / h).is_dir():  # kept files stay readable
                 raise
         try:
             return self.peer.get(h, n, name, offset, limit)[1]
@@ -1734,6 +1736,30 @@ def test_placed_read_only_artifacts_survive_peer_release(world):
     assert Path(record["result_file"]).read_text() == "Placed review complete."
 
 
+def test_files_other_runs_left_are_copied_only_where_nobody_waits(world, monkeypatch):
+    """Defect class (#4015): a settling supervisor copied the files of other runs before it released its lead, or no
+    pass copied them at all once starts stopped doing it."""
+    world.enable()
+    code, output = world.dispatch("--server", PEER)
+    assert code == 0, output.err
+    other = placement.Charge(PEER, "other", "d" * 32, placement.run_hash("other", "d" * 32), 1, "start")
+    world.index.open(other)
+    order = []
+    monkeypatch.setattr(worker, "reconcile_placement", lambda *_a, others=False, **_kw: order.append(
+        "others" if others else "own"))
+    monkeypatch.setattr(worker, "_release_parent_stream_if_settled", lambda _record: order.append("lead"))
+    assert world.supervise()["status"] == "done"
+    assert order[:3] == ["own", "lead", "others"]
+    order.clear()
+    worker.settle_left_worktrees()  # the hourly pass, for a server on which no run settles any more
+    assert order[-1:] == ["others"]
+    world.index.remove(PEER, other.task_id, other.nonce)
+    world.index.remove(PEER, TASK, store.read(TASK)["run_nonce"])
+    order.clear()
+    worker.settle_left_worktrees()
+    assert "others" not in order  # nothing left there: no connection
+
+
 @pytest.mark.parametrize("ending", ["done", "provider_failed", "reply_missing", "timeout", "cancelled",
                                     "supervisor_killed", "copy_failed"])
 def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_origin, tmp_path, monkeypatch, ending):
@@ -1807,6 +1833,13 @@ def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_o
         assert store.read(TASK)["status"] == "running"
         monkeypatch.setattr(worker, "_identity", lambda _pid: None)
         monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda *_a, **_kw: False)
+        run, seen = worker._open_placed_run(store.record_path(TASK), store.read(TASK)), []
+        with run._copy_lock(run.path.with_name(run.path.name.removesuffix(".placement.json") + ".collect")):
+            relay = threading.Thread(target=lambda: seen.append(worker._observe(store.read(TASK))["status"]), daemon=True)
+            relay.start()
+            relay.join(30)
+            # A relayed status passes while another process copies, and never ends the run before its files are here.
+            assert seen == ["running"] and store.read(TASK)["status"] == "running"
         record = worker.wait(TASK, timeout=1)[0]
     else:
         record = world.supervise()

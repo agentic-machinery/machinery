@@ -233,8 +233,8 @@ bundle covering all unfinished work. Unbundled files keep the checkout. The iden
 outputs stay until main confirms the copy.
 
 Main writes a `.kept` retry record beside the charge before asking the peer to retain the run.
-It survives removal of the charge without occupying a worker slot. Reconcile retries after
-`retry_interval_s`, doubling up to `import_seconds`. A missing retained manifest, an omission or
+It survives removal of the charge without occupying a worker slot. The passes that copy
+other runs' files retry after `retry_interval_s`, doubling up to `import_seconds`; a start does not. A missing retained manifest, an omission or
 a digest mismatch keeps the original. Main retries a lost release reply after recording success.
 The hourly cleanup reports `kept_runs` with count, decimal GB and unknown sizes. On apply it
 notifies the active hygiene owner once per run older than a day, waiting for an active owner
@@ -255,8 +255,17 @@ The alert names the rules. In the record, `omitted` groups SHA-256 digests of th
 path bytes by rule. A skipped directory stands for its entire subtree. More than 3,072 omissions
 stops the export with `omission_count`. No skipped name or link target enters the alert.
 
-A peer that does not answer keeps the run and its charge, and the next dispatch or
-settlement that reaches the peer copies the files. The task record was then written before the
+A start, a queue check and a relay never copy another run's files and never wait for such a
+copy. A start frees a run whose files are already on main and leaves every other run charged.
+Three passes copy files: a run's own supervisor before it writes the terminal record, a placed
+supervisor for all other runs after it has released its lead, and the hourly cleanup at its end.
+Only one process copies a run at a time; the others go on without it.
+
+A copy that does not end within `import_seconds` is recorded as `kept` with `import_deadline`,
+which frees the slot.
+
+A peer that does not answer keeps the run and its charge, and the next of those passes that
+reaches the peer copies the files. The task record was then written before the
 copy and has no `placement.artifacts`: look in `<task-id>.artifacts/placed-<run nonce>/`.
 
 ### Recover retained artifacts after upgrading
