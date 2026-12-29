@@ -18,7 +18,7 @@ Choose **New thread**, pick your project and [computer on Mac][6] or [phone][7],
 
 ## When something needs you
 
-Ask me to enable **Publish agent activity** on the work computer. This [shares project and conversation names with T3][11]. Keep private details out of both. On your phone, turn on [Settings → Notifications → Device Notifications][3] and allow alerts. Ask me to send a test question while you have another app open. Alerts stay quiet while you’re looking at T3 Code. Open the conversation, choose or [write an answer][8] and submit it.
+Ask me to enable **Publish agent activity** on the work computer. This [shares project and conversation names, model and status with T3][11]. Keep private details out of both names. On your phone, turn on [Settings → Notifications → Device Notifications][3] and allow alerts. Ask me to send a test question while you have another app open. Alerts stay quiet while you’re looking at T3 Code. Open the conversation, choose or [write an answer][8] and submit it.
 
 ## When it does not work
 

@@ -1,6 +1,9 @@
 # T3 Code v0.1.18
+
+Start with the [rollout plan](plan.md) for the order, approval decisions and conditions for moving a seat.
+
 - The [owner](owner-guide.md) connects and answers questions. The [guard](../runbooks/t3-code-seat-move.md) handles returns through `lu_machinery/ops/seat_move.py`.
-- The [CTO](cto-guide.md) and [coordinators](coordinator-guide.md) follow the move above, [gate proposal in #4076](https://github.com/agentic-machinery/machinery/blob/e615c1e03861c10518a917ea26ecc94182621b29/docs/runbooks/t3-code-seats.md) and [waker](../runbooks/t3-code-waker.md). All module paths below start in `lu_machinery/`.
+- The [CTO](cto-guide.md) and [coordinators](coordinator-guide.md) follow the move above, [seat gate](../runbooks/t3-code-seats.md) and [waker](../runbooks/t3-code-waker.md). All module paths below start in `lu_machinery/`.
 - Both seats depend on `session_streams/t3_code.py`, `hooks/t3_seat_gate.py`, `config/t3_seats.yaml`, `fleet_comms/t3_waker.py`, `fleet_comms/seat_wait.py` and `config/fleet_communications.yaml`.
 - [Workers and reviewers](worker-guide.md) follow `dispatch.py` and `orchestration/dispatch_settle.py`. [Build decisions](build-on-it.md) depend on all these paths.
 - Source names resolve under [user docs](https://github.com/pingdotgg/t3code/tree/v0.1.18/docs/user), [numbered internals](https://github.com/pingdotgg/t3code/tree/v0.1.18/docs/internals) or [server source](https://github.com/pingdotgg/t3code/tree/v0.1.18/apps/server/src). At each upgrade compare [releases](https://github.com/pingdotgg/t3code/releases) since the previous pin and retest the checksum-verified Linux archive in an empty home.

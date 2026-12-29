@@ -1,6 +1,6 @@
 # One CTO cycle in T3 Code
 
-**Future procedure, not tried live.** It needs owner approval, an installed CTO adapter, Fleet and a signed-in provider. The [epic gate](https://github.com/agentic-machinery/machinery/blob/e615c1e03861c10518a917ea26ecc94182621b29/docs/runbooks/t3-code-seats.md) alone cannot launch the CTO. Keep the existing seat until release pauses, owner records, the status page and rollback work. [Checks and sources](README.md).
+**Future procedure, not tried live.** It needs owner approval, an installed CTO adapter, Fleet and a signed-in provider. The [epic gate](../runbooks/t3-code-seats.md) alone cannot launch the CTO. Keep the existing seat until release pauses, owner records, the status page and rollback work. [Checks and sources](README.md).
 
 **1. Start last.** Only the guard runs the [move](../runbooks/t3-code-seat-move.md) with the registered `epic:<number>` stream and fresh check number. Require `moved`. The controller must persist an order before the [single thread start](coordinator-guide.md). No order number comes from `t3 thread start --help`. A missing reply means inspect the project list and lease, never launch twice.
 
@@ -11,7 +11,7 @@ move_cto_seat move go "$NUMBER"
 move_cto_seat state
 ```
 
-**2. On wake or restart**, check the exact holder and session, provider, current turn and pending requests. Reconcile the newest note, owner orders, release holds, live runs and PR heads. If proof is stale, hold both launchers and alert the guard.
+**2. On wake or restart**, check the exact holder and session, provider, current turn and pending requests. Reconcile the newest note, owner decisions, release holds, live runs and PR heads. If proof is stale, hold both launchers and alert the guard.
 
 ```bash
 "$LU_PYTHON" -I -m lu_machinery.session_streams --db "$DB" handoff-status --stream "$STREAM"
@@ -28,7 +28,7 @@ cto_mail receive-all --recipient claude-cto --worker-id "$LU_INBOX_WORKER" --lea
 cto_mail settle "$ID:$FENCE" --worker-id "$LU_INBOX_WORKER" --sha256 "$DIGEST"
 ```
 
-**4. Decide and yield.** Route work through [dispatch](coordinator-guide.md). Use `AskUserQuestion` for a decision in the conversation (`ClaudeAdapter.ts`). A CLI send can count as the answer. Wait for zero pending requests (`cli/thread.ts`). Preserve the owner’s words privately. Require confirmation in the established channel for unclear origin, money, access or deletion. Drain again, then **end the turn**. The external [waker](../runbooks/t3-code-waker.md) uses the [same command](coordinator-guide.md) with the CTO recipient. No seat wait.
+**4. Decide and yield.** Route work through [dispatch](coordinator-guide.md). Use `AskUserQuestion` for a decision in the conversation (`ClaudeAdapter.ts`). A CLI send can count as the answer. Wait for zero pending requests (`cli/thread.ts`). Preserve the owner’s words privately. Require confirmation in the established channel for unclear origin, money, access or deletion. Drain again, then **end the turn**. The external [waker](../runbooks/t3-code-waker.md) uses the [runbook command](../runbooks/t3-code-waker.md#enable-one-seat) with the CTO recipient. No seat wait.
 
 **5. Hand over.** Give each open item an owner and next step. Save one private note with orders, decisions, holds and full run identities. Read it back by unique alias before retrying. End the old turn.
 
