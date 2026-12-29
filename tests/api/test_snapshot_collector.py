@@ -3046,6 +3046,58 @@ def test_per_task_burn_series_reach_only_the_loopback_scrape(monkeypatch: pytest
     assert b'task="turn-private"' in local and b'kind="uncached_input"' in local and b'kind="output"' not in local
 
 
+def test_seat_keeps_every_outcome_when_the_brief_omits_its_rows(tmp_path, monkeypatch):
+    """The serving process must see the same seat history, including reasons and withheld titles."""
+    ctx = fixture_context(tmp_path)
+    now = datetime.now(UTC)
+    items = [
+        {"task_id": f"{seat}-{i}", "result": result, "code": code, "ended_at": (now - timedelta(minutes=i)).isoformat(),
+         "agent": "codex", "model": "gpt-6.2-sol", "title": "Check the queue", "repository": "pub",
+         "project": "Public", "title_withheld": False, "private": False}
+        for i, (seat, result, code) in enumerate([
+            ("codex-infra", "not_started", "route_eligibility"), ("codex-infra", "deferred", "admission_capacity"),
+            ("codex-infra", "failed", "timeout"), ("codex-other", "not_started", "headroom"),
+            *[("codex-other", "finished", None)] * 20, ("codex-infra", "stopped", None),
+        ])
+    ]
+    work = {"readable": True, "complete": True, "read_at": now.isoformat(), "window_hours": 12,
+            "other_servers": [], "total": 21, "failed": 1, "deferred": 1, "not_started": 2, "items": items}
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (
+        (work, 0.0) if which == fleet_workers_router.ENDED_WORK else None
+    ))
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
+    spec = SNAPSHOT_SPECS_BY_KEY["monitor:brief:v1"]
+    collector = SnapshotCollector(ctx, specs=(spec,), include_metrics=False)
+    try:
+        def write_old(ended):
+            collector.writer.write_snapshot(key=spec.key, status_code=200, content_type="application/json",
+                                            body=json.dumps({"ended": ended}).encode(), collected_at=now.timestamp(),
+                                            stale_after_s=spec.stale_after_s)
+
+        write_old({"state": "fresh", "age_s": 0, "window_hours": 12, "items": items})
+        app = create_app(fixture_context(tmp_path), snapshot_mode="snapshot", collector_mode="external", disable_background_loops=True)
+        local = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+
+        def tasks():
+            return local.get("/api/state/seat/v1?seat=codex-infra").json()["tasks"]
+
+        before = tasks()
+        assert [row["code"] for row in before["just_ended"]] == ["route_eligibility", "admission_capacity", "timeout", None]
+        assert all(row["title"] is None for row in before["just_ended"])
+        assert asyncio.run(collector.collect_one(spec))
+        ended = local.get(spec.request_target).json()["ended"]
+        assert [row["result"] for row in ended["items"]] == ["failed"] + ["finished"] * 20
+        after = tasks()
+        assert after["just_ended"] == before["just_ended"]
+        assert after["counts"] == before["counts"]
+
+        # A compact brief without its matching seat rows has an unknown history.
+        write_old(ended)
+        assert tasks()["counts"]["just_ended"] is None
+    finally:
+        collector.close()
+
+
 def test_snapshot_collector_preserves_owner_wait_links_across_feed_and_brief(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -4730,3 +4782,125 @@ def test_visibility_gated_view_waits_for_inflight_pull_request_prep_on_startup(
         assert rec is not None and rec.status_code == 200 and not rec.unavailable
     finally:
         reader.close()
+
+
+def test_trusted_coordinator_views_share_one_read_and_only_details_read_ledgers(tmp_path, monkeypatch):
+    """The pair must see one roster per round. A roster alone must not wait on ledger history."""
+    from contextlib import nullcontext
+
+    from lu_machinery.api import session_streams_router as streams
+
+    ctx = fixture_context(tmp_path)
+    _coordinator_fixture(ctx.roots.resolved_tasks_dir, datetime.now(UTC) - timedelta(days=1))
+    reads = []
+    connections = []
+
+    def roster():
+        reads.append(len(reads) + 1)
+        return {"epic:1": {"name": f"Team {reads[-1]}", "stream_ids": ["epic:1"]}}
+
+    def connect(_ctx):
+        connections.append(1)
+        return nullcontext((None, "db_missing"))
+
+    async def skip():
+        pass
+
+    monkeypatch.setattr(streams, "_coordinator_roster", roster)
+    monkeypatch.setattr(streams, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(streams, "_seat_streams", lambda *_: {"cto": "epic:99"})
+    monkeypatch.setattr(streams, "_store", lambda _: SimpleNamespace(list_remote_projections=list))
+    monkeypatch.setattr(streams, "_read_connection", connect)
+    specs = [SNAPSHOT_SPECS_BY_KEY[key] for key in ("coordinators:trusted", "coordinators:details:trusted")]
+    collector = SnapshotCollector(ctx, specs=specs, include_metrics=False, concurrency=1)
+    monkeypatch.setattr(collector, "_run_repo_leftovers_refresh", skip)
+    monkeypatch.setattr(collector, "_run_host_load_sample", skip)
+    reader = SnapshotStoreReader(collector.db_path)
+    try:
+        for iteration in (1, 2):
+            assert all(asyncio.run(collector.run_once()).values())
+            roster_record, detail_record = (reader.read_snapshot(spec.key) for spec in specs)
+            assert roster_record and detail_record
+            assert roster_record.collected_at == detail_record.collected_at
+            rows = json.loads(roster_record.body)["coordinators"]
+            detail = json.loads(detail_record.body)["details"]["epic:1"]
+            assert detail["coordinator"] == next(r for r in rows if r["id"] == "epic:1")
+            assert detail["coordinator"]["name"] == f"Team {iteration}"
+            assert detail["ledger"]["entries"]
+            assert len(connections) == iteration
+        collector.specs = (specs[0],)
+        assert asyncio.run(collector.run_once()) == {specs[0].key: True}
+        assert len(reads) == 3 and len(connections) == 2
+    finally:
+        reader.close()
+        collector.close()
+
+
+def test_coordinator_turn_with_explicit_root_never_reads_default_store(tmp_path, monkeypatch):
+    """Resolving the host binding for every ledger entry can also hide a readable fixture turn."""
+    from lu_machinery.api import session_streams_router as streams
+    from lu_machinery.dispatcher import store
+
+    ctx = fixture_context(tmp_path)
+    _coordinator_fixture(ctx.roots.resolved_tasks_dir, datetime.now(UTC))
+    monkeypatch.setattr(store, "tasks_dir", lambda: pytest.fail("unused default task root"))
+    turn = {"task_id": "turn-done", "run_nonce": "a" * 32}
+    assert streams._read_full_turn(ctx, turn)["usage"]["input_tokens"] == 2000
+    with pytest.raises(ValueError, match="task id"):
+        store.read("../turn-done", tasks_root=ctx.roots.resolved_tasks_dir, missing_ok=True)
+
+
+def test_equal_page_reading_refreshes_time_without_building_or_writing_views(tmp_path, monkeypatch):
+    """The compact list can stay identical while a detail's prompt changes."""
+    import sqlite3
+
+    from lu_machinery.api import page_life
+
+    ctx = fixture_context(tmp_path)
+    spec = SNAPSHOT_SPECS_BY_KEY["state:pages:v1"]
+    collector = SnapshotCollector(ctx, specs=[spec], include_metrics=False)
+    prompt = {"sha256": "p", "readable": True}
+    snapshot: dict[str, Any] = {
+        "availability": "ok", "collected_at": "2026-12-29T10:00:00Z", "prompts": {"p": "First"},
+        "pages": {"bio/story": {"kind": "bio", "slug": "story", "steps": [{"id": "proof", "prompt": prompt}]}},
+    }
+    builds = []
+    project = page_life.project_detail_response
+
+    def counted(*args, **kwargs):
+        builds.append(kwargs["slug"])
+        return project(*args, **kwargs)
+
+    monkeypatch.setattr(page_life, "collect_page_life_snapshot", lambda _: snapshot)
+    monkeypatch.setattr(page_life, "project_detail_response", counted)
+    try:
+        collector.writer.open()
+        with sqlite3.connect(collector.db_path) as db:
+            db.executescript("""
+                CREATE TABLE writes (name TEXT);
+                CREATE TRIGGER inserted AFTER INSERT ON page_views BEGIN INSERT INTO writes VALUES (new.name); END;
+                CREATE TRIGGER updated AFTER UPDATE ON page_views BEGIN INSERT INTO writes VALUES (new.name); END;
+            """)
+            assert asyncio.run(collector.collect_one(spec))
+            writes = db.execute("SELECT count(*) FROM writes").fetchone()
+            snapshot["collected_at"] = "2026-12-29T10:03:00Z"
+            assert asyncio.run(collector.collect_one(spec))
+            assert builds == ["story"]
+            assert db.execute("SELECT count(*) FROM writes").fetchone() == writes
+
+        app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+        with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+            path = "/api/state/page/v1/bio/story"
+            for target in (path, "/api/state/pages/v1", "/api/state/pages/v1?kind=bio"):
+                response = client.get(target)
+                assert response.json()["collected_at"] == snapshot["collected_at"]
+                assert not response.json()["stale"]
+            snapshot["prompts"]["p"] = "Second"
+            assert asyncio.run(collector.collect_one(spec))
+            assert client.get(path).json()["page"]["steps"][0]["prompt"]["text"] == "Second"
+            with sqlite3.connect(collector.db_path) as db:
+                db.execute("DELETE FROM page_views WHERE name='bio/story'")
+            assert asyncio.run(collector.collect_one(spec))
+            assert client.get(path).json()["page"]["steps"][0]["prompt"]["text"] == "Second"
+    finally:
+        collector.close()

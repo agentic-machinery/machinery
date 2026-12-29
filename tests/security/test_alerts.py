@@ -480,14 +480,17 @@ def test_brief_routes_through_catalog() -> None:
     assert "root cause" in md.lower()
 
     # Static invariant: no catalog model ID or registered repository name may appear in lu_machinery/security/.
-    security_dir = Path(__file__).resolve().parents[2] / "lu_machinery" / "security"
+    # Wheel CI removes the checkout package before collecting this test.
+    security_dir = Path(alerts_module.__file__).resolve().parent
     forbidden_models = set(raw_catalog["models"])
     for spec in raw_catalog["models"].values():
         forbidden_models.update(spec.get("aliases", ()))
         forbidden_models.update(spec.get("routing_wire_ids", {}).values())
     forbidden_models = {token for token in forbidden_models if len(token) >= 5}
 
-    for py_file in sorted(security_dir.glob("*.py")):
+    sources = sorted(security_dir.glob("*.py"))
+    assert Path(alerts_module.__file__).resolve() in sources
+    for py_file in sources:
         source = py_file.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(py_file))
         literals = [

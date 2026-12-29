@@ -27,9 +27,9 @@ The result comes from the tool output the harness recorded, never from the agent
 
 | Cause | Counts as | Case |
 | --- | --- | --- |
-| An account's usage, pause or limit (`MODEL_HEADROOM*`, `MODEL_PAUSED`, `subscription_meter_defer=*`, `rate_limited`), a full or loaded server, a full disk, any other deferral (exit 3) | not checked | none |
+| An account's usage, pause or limit (`MODEL_HEADROOM*`, `MODEL_PAUSED`, `subscription_meter_defer=*`, `allowance_pacing`, `rate_limited`), a full or loaded server, a full disk, any other deferral (exit 3) | not checked | none |
 | No pull request with green checks by another family, or its check turned red (`REVIEW_REQUIRED_CHECK_FAILED`) | not checked | none |
-| Unknown model, bad setting, missing rights, any other refusal; pull requests or checks that cannot be read (`pull_requests_unreadable`) | not run | after two results in a row |
+| Unknown model, bad setting, missing rights, any other refusal (`launch_refused`); pull requests or checks that cannot be read (`pull_requests_unreadable`); setup or window cut-offs | not run | none (visible as not measured; `UNCHECKED` after a day) |
 | The tool failed or was never called | fail | at once |
 
 A seat under `unmeasured` is listed with its reason and opens no case. The coordinator is one: only the CTO seat may
@@ -66,20 +66,26 @@ job covers every server, because it launches each canary through the dispatcher'
 
 ## Results, cases and messages
 
-- `GET /api/ops/v1/tool-readiness` serves the newest run, with each cell's change since it was last measured. The
-  Monitor brief shows it under **Tools each role can use**. `stale` means two daily runs are missing.
-  `unknown` means nothing can be said: no run is stored, or the newest one is unreadable.
+- `GET /api/ops/v1/tool-readiness` serves the newest run, with each cell's change since it was last measured and its
+  `last_measured_at` timestamp (shown as the date or "never" for unmeasured cells). The Monitor brief shows it under
+  **Tools each role can use**, naming failed tools (and open cases) apart from unmeasured ones. `stale` means two daily
+  runs are missing. `unknown` means nothing can be said: no run is stored, or the newest one is unreadable.
 - History is append-only: `tool-readiness/runs.jsonl` in the batch state. Cases are replayed from it. `notices.jsonl`
   names the runs whose changes the owner was told.
 - Servers are named `main` and `peer-<id>`. The ID comes from the server's name, so it never moves to another server.
-- A failing cell opens one case, owned by `owner` in the configuration. So does a cell that two runs in a row could not
-  measure. A cell that was not checked opens no case, closes none and does not break the count of two.
+- Only a failing cell (`fail`) opens a case, owned by `owner` in the configuration. Unmeasured runs (`not_run`,
+  including `not_checked:` and refused starts) open no case and never close an open failure case. Closing a case never
+  reads as a pass.
+- Legacy cases that the pre-#3973 two-miss rule opened without a real failure are closed on replay with their
+  `never_measured:<cause>` (or `no_longer_checked`) reason; on the next stored run after deployment, `record_run` sends
+  the owner one combined `CLEARED` message for all of them.
 - The owner gets one Fleet message for a run that changes something, with one line for each cause: the cause, the number
-  of cells and where. `UNCHECKED` names cells without a result for more than a day. It is said once, until the cell is
-  measured again. A message that could not be sent goes out with the next run.
-- A case closes when the same cell passes again or leaves the check. A returning cell starts a fresh count.
-  The two latest complete runs by finish time determine whether a case is open. Ties follow storage order.
-  A late run that changes the decision gets its own notice. Earlier notices stay unchanged.
+  of cells and where. `UNCHECKED` names cells without a measurement for more than a day (when no failure case is open).
+  It is said once, until the cell is measured again. A message that could not be sent goes out with the next run.
+- A case closes when the same cell passes again or leaves the check. Any number of unmeasured runs after a failure
+  leaves the case open. A returning cell after removal starts fresh without reopening an earlier failure.
+  Ties in `finished_at` follow storage order. A late run that changes the decision gets its own notice; earlier notices
+  stay unchanged.
 
 ## When a cell fails
 

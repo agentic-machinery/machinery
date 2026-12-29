@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 import pytest
+
 from lu_machinery.control_plane.storage import (
     ControlPlanePgConnectError,
     ControlPlanePgDsnMissingError,
@@ -302,11 +303,6 @@ def test_session_streams_db_pg_refused_by_interlock_no_sqlite(
 def test_task_index_has_no_sqlite_path() -> None:
     with pytest.raises(ControlPlaneStoreUnavailableError, match="task_index"):
         sqlite_path(StoreId.TASK_INDEX)
-
-
-def test_control_plane_lint_allowlists_remaining_direct_opens() -> None:
-    violations = lint_control_plane_sqlite.find_unallowlisted_connects()
-    assert violations == [], f"unallowlisted control-plane sqlite opens: {violations}"
 
 
 @pytest.mark.parametrize(

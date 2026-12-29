@@ -8,12 +8,17 @@ import json
 import os
 import signal
 import subprocess
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
 from lu_machinery.dispatcher import queue, worker
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 from tests.dispatcher.conftest import run_git
+from tests.dispatcher.test_core import classification as classification
+from tests.dispatcher.test_core import private_repos as private_repos
+from tests.dispatcher.test_core import spec as spec
 from tests.dispatcher.test_core_admission import write_scaler as write_scaler
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.wait_helpers import wait_until
@@ -60,6 +65,47 @@ def test_a_start_refused_at_the_write_limit_starts_by_itself_when_a_slot_frees(h
     wait_until(lambda: not list((host.tasks / "admission-queue").glob("*.json")))
 
 
+def test_main_retry_can_create_probe_files_after_the_orderer_exits(host):
+    """The detached retry uses the vanished turn's temp directory for its supervisor probe."""
+    scratch = host.repo.parent / "turn"
+    scratch.mkdir()
+    (scratch / "brief").write_text("literal final response")
+    # This host uses process fallback. Exercise a probe that honors the configured directory
+    # even when it disappeared, instead of letting tempfile silently choose a second one.
+    with (host.repo / "lu_machinery/dispatcher/admission.py").open("a") as overlay:
+        overlay.write("""
+_spawn = spawn_supervisor
+def spawn_supervisor(*args, **kwargs):
+    import tempfile
+    with tempfile.TemporaryFile(dir=os.environ.get("TMPDIR")):
+        return _spawn(*args, **kwargs)
+""")
+    host.tasks.mkdir(exist_ok=True)
+    parent = host.tasks / "turn-orderer.json"
+    turn = {"task_id": "turn-orderer", "run_nonce": "a" * 32, "orchestrator": {"stream": "epic:1"},
+            "status": "running", "pid": os.getpid(), "started_at": datetime.now(UTC).isoformat()}
+    parent.write_text(json.dumps(turn))
+    env = dict(host.env, TMPDIR=str(scratch), TEMP=str(scratch), TMP=str(scratch), LU_TASK_SCRATCH=str(scratch),
+               LEARN_UKRAINIAN_DISPATCH_TASK_ID=turn["task_id"])
+    result = subprocess.run(
+        [host.python, "-I", "-m", "lu_machinery.dispatch", "dispatch", "--agent", "sol", "--model", "echo",
+         "--mode", "workspace-write", "--server", "main", "--prompt-file", "brief"],
+        cwd=scratch, env=env, text=True, capture_output=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    task, nonce = result.stdout.split()
+    assert json.loads(host.cli("status", task).stdout)["status"] == "queued"
+    parent.write_text(json.dumps({**turn, "status": "done"}))
+    (scratch / "brief").unlink()
+    scratch.rmdir()
+    host.limit(1)
+    record = json.loads(host.cli("wait", task, "--run-nonce", nonce, "--timeout", "20",
+                                 "--poll-interval", "0.05", expected=1).stdout)
+    assert record["status"] == "no_deliverable" and record["provider_started_at"], record.get("error")
+    assert record["parent_run_nonce"] == turn["run_nonce"]
+    assert not scratch.exists()
+
+
 def test_the_ticket_of_a_waiting_start_has_a_card_and_no_words_of_its_brief(host):
     """Defect class: the ticket lacks the field from which a page takes the title, or keeps a heading of the brief."""
     host.cli("dispatch", "--agent", "sol", "--model", "echo", "--mode", "workspace-write", "--prompt", "-",
@@ -101,14 +147,51 @@ def test_a_cancelled_queued_start_never_runs_and_its_waiting_process_ends(host):
     assert (record["status"], record["run_nonce"]) == ("cancelled", nonce)
 
 
-def test_a_resumed_start_is_refused_at_once(host):
-    """Defect class: a release-pause resume, which reads its task's record at once, gets a queued start and cancels it."""
+def park_owner_on_main(tasks, monkeypatch):
+    """Keep the owner's waiter parked so the next dispatch reaches the free slot first."""
+    _queue_with_parked_waiters(tasks, monkeypatch)
+    owner = _queue_submit("owner", "--server", "main", priority="owner", priority_reason="urgent",
+                          refusal=_capacity_refusal("write_workers"))
+    assert queue.view(owner.ticket)["position"] == 1
+
+
+@pytest.mark.parametrize("no_queue", [False, True], ids=["continued-branch", "no-queue"])
+def test_expected_head_cannot_pass_an_owner_waiting_on_main(host, monkeypatch, no_queue):
+    """A branch start without a reserved takeover takes a free slot before the owner can retry."""
+    park_owner_on_main(host.tasks, monkeypatch)
     head = run_git(host.repo, "rev-parse", "main")
     run_git(host.remote, "branch", "paused", "main")
-    refused = host.cli("dispatch", "--agent", "sol", "--model", "echo", "--mode", "workspace-write", "--prompt", "x",
-                       "--branch", "paused", "--expected-head", head, expected=3)
-    assert "live write workers" in refused.stderr and refused.stdout == ""
-    assert not (host.tasks / "admission-queue").exists()
+    host.limit(1)
+    flags = ("--server", "main", "--branch", "paused", "--expected-head", head)
+    if no_queue:
+        refused = host.cli("dispatch", "--agent", "sol", "--model", "echo", "--mode", "workspace-write",
+                           "--prompt", "x", *flags, "--no-queue", expected=3)
+        assert "queue_order" in refused.stderr and refused.stdout == ""
+        assert [ticket["task_id"] for ticket in queue.tickets()] == ["owner"]
+    else:
+        task_id, nonce = _submit(host, *flags).stdout.split()
+        waiting = json.loads(host.cli("status", task_id, "--run-nonce", nonce).stdout)
+        assert waiting["status"] == "queued"
+        assert (waiting["position"], waiting["limits"]) == (2, ["queue_order"])
+        assert not (host.tasks / f"{task_id}.json").exists()
+        host.cli("cancel", "owner")
+        started = host.settle((task_id, nonce), expected=1)
+        assert started["status"] == "no_deliverable" and started["worktree_start_sha"] == head
+
+
+def test_queued_expected_head_refuses_a_branch_that_moved(host):
+    """A queued retry drops the expected head and runs on a different commit."""
+    head = run_git(host.repo, "rev-parse", "main")
+    run_git(host.remote, "branch", "paused", "main")
+    task_id, nonce = _submit(host, "--branch", "paused", "--expected-head", head).stdout.split()
+    assert json.loads(host.cli("status", task_id).stdout)["status"] == "queued"
+    run_git(host.repo, "commit", "--allow-empty", "-m", "advance branch")
+    run_git(host.remote, "fetch", str(host.repo), "main:refs/heads/paused")
+    host.limit(1)
+    failed = json.loads(host.cli("wait", task_id, "--run-nonce", nonce, "--timeout", "15",
+                                 "--poll-interval", "0.05", expected=1).stdout)
+    assert failed["status"] == "failed" and "expected_head_mismatch" in failed["error"]
+    assert failed["pid"] is None and failed["never_started_reason"]
 
 
 @pytest.mark.parametrize("kind", ["immediate", "queued", "review", "worktree", "cancel"])
@@ -211,14 +294,17 @@ def create_worktree(*args, **kwargs):
 
 
 def _isolated_queue(tmp_path, monkeypatch):
+    return _queue_with_parked_waiters(tmp_path / "tasks", monkeypatch)
+
+
+def _queue_with_parked_waiters(tasks, monkeypatch):
     """Real queue over a private task store without spawning external processes."""
     import io
     from types import SimpleNamespace
 
     from lu_machinery.orchestration import dead_worker_state, dispatch_isolation
 
-    tasks = tmp_path / "tasks"
-    tasks.mkdir()
+    tasks.mkdir(exist_ok=True)
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
     monkeypatch.delenv(queue.TICKET_ENV, raising=False)
     monkeypatch.setattr(queue, "enabled", lambda: True)
@@ -288,6 +374,91 @@ def _capacity_refusal(*limits, reason=None, **extra):
         "❌ refused", 3, refusal_reason=reason or store.RefusalReason.HOST_CAPACITY,
         admission_record={"limits_hit": list(limits or ["load"]), **extra},
     )
+
+
+def test_retry_stays_in_the_store_even_when_the_old_directory_is_reused(tmp_path, monkeypatch):
+    """A recreated working directory must not become the retry's cwd or rebase explicit paths."""
+    from types import SimpleNamespace
+
+    from lu_machinery.dispatcher import cli
+
+    host = _isolated_queue(tmp_path, monkeypatch)
+    turn = tmp_path / "turn"
+    turn.mkdir()
+    (tmp_path / "cards" / "nested").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "cards" / "nested")
+    with monkeypatch.context() as caller:
+        caller.chdir(turn)
+        _queue_submit("next", "--worktree=../tree", "--task-card", "../link/../card", refusal=_capacity_refusal())
+    turn.rmdir()
+    turn.mkdir()
+    payload = json.loads(host.spawned[0].stdin.sent)
+    monkeypatch.setattr(queue, "subprocess", SimpleNamespace(run=lambda cmd, **kw: (cmd, kw)))
+    cmd, kwargs = queue._attempt(payload, b"work", "ticket")
+    assert kwargs["cwd"] == host.tasks
+    args = cli.build_parser().parse_args(cmd[cmd.index("dispatch"):])
+    assert os.path.abspath(args.worktree) == str(tmp_path / "tree")
+    assert Path(args.task_card).resolve() == tmp_path / "cards" / "card"
+
+
+@pytest.mark.parametrize("source", [["--prompt-file", "brief"], ["--prompt-f=brief"]])
+def test_retry_cannot_reclassify_a_private_prompt_as_public(source, private_repos, spec, monkeypatch):
+    """Reading the brief from the queue pipe must not erase the file's private origin."""
+    import dataclasses
+
+    from lu_machinery.dispatcher import checks, cli
+
+    private, _ = private_repos
+    with monkeypatch.context() as caller:
+        caller.chdir(private)
+        Path("brief").write_bytes(spec.prompt_file.read_bytes())
+        argv = queue._retry_argv(["dispatch", "--agent", "opencode", "--model", "test", *source])
+    monkeypatch.chdir(spec.prompt_file.parent)
+    args = cli.build_parser().parse_args(argv)
+    retry = dataclasses.replace(spec, agent=args.agent, options={"prompt_file": args.prompt_file})
+    with pytest.raises(ValueError, match="private prompt file"):
+        checks.check_private_input(retry, "public")
+
+
+def test_closed_peer_releases_a_shared_subscription_then_resumes_on_expiry(tmp_path, monkeypatch):
+    """A pinned waiter can strand another server's subscription, or never wake up after maintenance."""
+    import io
+
+    from lu_machinery.dispatcher import placement, store
+
+    waiting = _isolated_queue(tmp_path, monkeypatch)
+    path = tmp_path / "closed-server.json"
+    monkeypatch.setenv("LU_DISPATCH_CLOSED_SERVER_FILE", str(path))
+    server = placement.Decision("peer", "explicit")
+    pace = _capacity_refusal("subscription", reason=store.RefusalReason.SUBSCRIPTION_CAPACITY,
+                             meter="codex:b", meter_defer="cadence")
+    ticket = _queue_submit("pinned", "--server", "peer", refusal=pace, decision=server).ticket
+    now = datetime.now(UTC)
+    entry = {"server": "peer", "until": (now + timedelta(hours=1)).isoformat(), "reason": "restart"}
+    path.write_text(json.dumps(entry))
+    assert isinstance(_queue_submit("other", brief=b"other", meter="codex:b"), queue.Submission)
+
+    ticks = []
+
+    def advance(_ticket):
+        ticks.append(True)
+        assert len(ticks) <= 2
+        if len(ticks) == 2:
+            path.write_text(json.dumps({**entry, "until": now.isoformat()}))
+
+    def try_dispatch(payload, brief, own):
+        assert len(ticks) == 2
+        monkeypatch.setenv(queue.TICKET_ENV, own)
+        started = _queue_submit("pinned", "--server", "peer", brief=brief, decision=server, meter="codex:b")
+        assert isinstance(started, queue.Submission)
+        store.replace({**store.read("pinned"), "pid": os.getpid(), "status": "running"})
+        return subprocess.CompletedProcess(payload["argv"], 0, stderr=b"")
+
+    monkeypatch.setattr(queue, "_pause", advance)
+    monkeypatch.setattr(queue, "_attempt", try_dispatch)
+    monkeypatch.setattr("sys.stdin", io.StringIO(waiting.spawned[0].stdin.sent.decode()))
+    assert queue.main([ticket["file"], ticket["run_nonce"]]) == 0
+    assert store.read("pinned")["run_nonce"] == ticket["run_nonce"] and not queue.tickets()
 
 
 def test_owner_priority_goes_first_ahead_of_fourteen_waiting_starts(tmp_path, monkeypatch, capsys):
@@ -1412,3 +1583,494 @@ def test_scaled_writer_does_not_keep_a_meter_turn_when_load_also_blocks_it(
     assert not queue._still_waiting(mixed, account_pinned=True)
     write_scaler.inputs.load = None
     assert not queue._still_waiting(job, account_pinned=True)
+
+
+# Each case goes through the queue's refusal hook and the detached waiter's normal pause.
+_WAIT = (
+    "does_not_fit", "below_memory_floor", "memory_pressure_high", "load_above_aim", "pressure_unknown",
+    "load_unknown", "disk_unknown", "snapshot_missing", "snapshot_stale", "hello_mismatch", "quarantined",
+    "repositories_unreported", "models_unreported", "accounts_unreported", "queue_order",
+    "git_timeout", "commit_fetch_failed", "server_closed",
+)
+_OUTAGES = ("can_run_unknown", "can_run_timeout", "placement_unreachable")
+_FAIL = (
+    "placement_disabled", "placement_hello_refused", "placement_class_unsupported", "placement_requires_main",
+    "placement_sources_unavailable", "placement_weight_invalid", "placement_canary_refused", "placement_settings_invalid",
+    "placement_request_invalid", "placement_creator_identity_unavailable", "systemd_unavailable",
+    "unknown", "manual_only", "class_not_placeable", "sources_unavailable", "disk_full", "repository_missing",
+    "model_missing", "account_binding_missing", "placed_site_deps_invalid", "commit_missing", "commit_unreadable",
+    "origin_unknown", "origin_fetch_unsupported", "commit_import_failed", "commit_export_failed",
+    "interpreter_path_unsafe", "verb_unknown", "review_test_environment_unavailable", "review_test_environment_stale",
+    "push_gate_missing", "push_gate_unreadable", "push_gate_not_executable", "push_gate_differs",
+)
+
+
+def test_every_peer_placement_reason_has_one_queue_policy():
+    """Adding a rejection to the placement decision without deciding what its waiter should do goes unnoticed."""
+    import ast
+    import inspect
+    import textwrap
+
+    from lu_machinery.dispatcher import git, hands_serve, hands_ssh, host_admission, placement
+
+    # Inspect the emitters independently of the queue. Include conditional returns, formatted
+    # details, refusals at reservation, and the peer's exact-commit check.
+    reasons = set()
+
+    def collect(value):
+        if isinstance(value, ast.IfExp):
+            collect(value.body)
+            collect(value.orelse)
+        elif isinstance(value, ast.JoinedStr):
+            for part in value.values:
+                if isinstance(part, ast.Constant):
+                    collect(part)
+                    break
+        elif isinstance(value, ast.Constant) and isinstance(value.value, str):
+            if code := value.value.removeprefix(": ").partition(":")[0]:
+                reasons.add(code)
+
+    host = hands_serve.Host
+    for function in (placement.place, placement._missing_capability, placement._snapshot_pressure_refusal,
+                     placement.load_refusal, placement.disk_refusal, placement.reserve_slot,
+                     host_admission.plan_placement, host_admission.confirm_placement,
+                     host.can_run, host._systemd, host.check_can_run, host._site_dependencies, host.import_head,
+                     hands_serve._fetch_commits, hands_ssh.SshHands.import_head, git.push_gate_refusal, git._hooks_refusal):
+        for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(function)))):
+            if isinstance(node, ast.Assign):
+                target = node.targets[0]
+                if ((isinstance(target, ast.Name) and target.id in {"shared", "reason"})
+                        or (isinstance(target, ast.Subscript) and ast.unparse(target.value) == "refused")):
+                    collect(node.value)
+            elif isinstance(node, ast.Return):
+                collect(node.value)
+            elif isinstance(node, ast.Dict):
+                for key, value in zip(node.keys, node.values, strict=True):
+                    if isinstance(key, ast.Constant) and key.value == "reason":
+                        collect(value)
+            elif isinstance(node, ast.Call) and node.args:
+                name = ast.unparse(node.func).split(".")[-1]
+                if name in {"PlacementError", "PeerSlotLost", "Refusal", "HandsRefused", "unavailable"}:
+                    collect(node.args[0])
+                    if isinstance(node.args[0], ast.Constant) and node.args[0].value == "placement_server_ineligible":
+                        collect(node.args[1])
+    wait, fail = queue.PEER_REFUSALS["wait"], queue.PEER_REFUSALS["fail"]
+    assert reasons - {"placement_server_ineligible", "fetched"} <= wait | fail
+    assert wait.isdisjoint(fail)
+    assert wait | fail == set(_WAIT + _OUTAGES + _FAIL)
+
+
+@pytest.fixture
+def peer_wait(tmp_path, monkeypatch):
+    """Run the same waiter again from disk, with deterministic ticks and isolated mail."""
+    import contextlib
+    import io
+    import sys
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from lu_machinery.dispatcher import admission, cli, item_owner, placement, store
+    from lu_machinery.dispatcher.types import StartRefusal
+    from lu_machinery.fleet_comms import authority
+
+    isolated = _isolated_queue(tmp_path, monkeypatch)
+    first = _queue_submit("pinned", "--server", "peer", "--initiator", "orderer", refusal=_capacity_refusal()).ticket
+    state = SimpleNamespace(ticket=first, messages=[], elapsed=0, start=queue.datetime.now(queue.UTC))
+    monkeypatch.setattr(item_owner, "_live", lambda name: name == "orderer")
+    monkeypatch.setattr(authority, "open_authority_service", lambda: contextlib.nullcontext(
+        SimpleNamespace(publish_message=lambda **kw: state.messages.append(kw) or SimpleNamespace(message_id="sent"))))
+    monkeypatch.setattr(queue, "_still_waiting", lambda *a, **k: True)
+
+    def now():
+        return (state.start + timedelta(seconds=state.elapsed)).isoformat()
+
+    monkeypatch.setattr(store, "now", now)
+
+    def refuse(code):
+        monkeypatch.setenv(queue.TICKET_ENV, f"{first['file']}:{first['run_nonce']}")
+        submission = queue.Submission([])
+        args = cli.build_parser().parse_args(["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol"])
+        try:
+            with admission.record_refusal(args, "codex", StartRefusal.ELIGIBILITY, submission=submission):
+                if code.startswith("placement_") or code == "server_closed":
+                    raise placement.PlacementError(code)
+                raise placement.PlacementError("placement_server_ineligible", f"peer: {code}")
+        except queue.Queued as queued:
+            return queued.report()
+        except placement.PlacementError:
+            return 2
+
+    def tick(*, ends=False):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(isolated.spawned[0].stdin.sent.decode()))
+        pauses = iter([None])
+        monkeypatch.setattr(queue, "_pause", lambda *_: next(pauses))
+        with contextlib.nullcontext() if ends else pytest.raises(StopIteration):
+            queue.main([first["file"], first["run_nonce"]])
+
+    state.refuse, state.tick = refuse, tick
+    return state
+
+
+@pytest.mark.parametrize("reason", _WAIT)
+def test_same_peer_refusal_waits_in_place_and_notifies_once_after_an_hour(peer_wait, reason, monkeypatch):
+    """A retry drops the start, resets its age, misses the warning or blocks unrelated commits behind a fetch."""
+    from lu_machinery.dispatcher import placement, store
+
+    w = peer_wait
+    if reason == "server_closed":
+        monkeypatch.setattr(placement, "closed_servers", lambda: {"peer": (w.start + timedelta(hours=2)).isoformat()})
+    w.elapsed = 90
+    assert w.refuse(reason) == os.EX_TEMPFAIL
+    w.elapsed += 3599
+    assert w.refuse(reason) == os.EX_TEMPFAIL
+    w.tick()
+    assert not w.messages
+    w.elapsed += 1
+    w.tick()
+    w.tick()  # a fresh waiter, with only the saved ticket to tell it the message was sent
+    [message] = w.messages
+    assert message["recipients"] == ["orderer"] and reason in message["body"] and "pinned" in message["body"]
+    [ticket] = queue.tickets()
+    assert ticket["queued_at"] == w.ticket["queued_at"] and ticket["run_nonce"] == w.ticket["run_nonce"]
+    assert ticket["tries"] == 2 and ticket["limits"] == [reason]
+    assert store.list_tasks() == []
+    if reason not in {"git_timeout", "commit_fetch_failed"}:
+        assert ticket["holds_back"]
+
+
+def test_closure_during_a_cheap_wait_replaces_the_old_warning_and_resets_its_age(peer_wait, monkeypatch):
+    """A sleeping waiter reports the stale reading during maintenance or charges the outage to the next reading."""
+    from lu_machinery.dispatcher import placement
+
+    w = peer_wait
+    assert w.refuse("snapshot_stale") == os.EX_TEMPFAIL
+    closed = {"peer": (w.start + timedelta(hours=2)).isoformat()}
+    monkeypatch.setattr(placement, "closed_servers", lambda: closed)
+    w.elapsed = 3600
+    w.tick()
+    assert not w.messages and queue.find("pinned")["limits"] == ["server_closed"]
+    closed.clear()
+    w.elapsed += 3600
+    w.tick()
+    assert w.refuse("snapshot_stale") == os.EX_TEMPFAIL
+    w.tick()
+    assert not w.messages
+    w.elapsed += 3600
+    w.tick()
+    assert len(w.messages) == 1 and "snapshot_stale" in w.messages[0]["body"]
+
+
+@pytest.mark.parametrize("silent_first", [False, True])
+def test_reopening_refreshes_the_reason_and_hour_notice_even_behind_an_earlier_waiter(tmp_path, monkeypatch, silent_first):
+    """A later ticket keeps an expired closure or outage deadline and loses its notice or its next grace."""
+    from types import SimpleNamespace
+
+    from lu_machinery.dispatcher import placement, store
+
+    _isolated_queue(tmp_path, monkeypatch)
+    now = datetime.now(UTC)
+
+    def clock():
+        return now.isoformat()
+
+    def monotonic():
+        return now.timestamp()
+
+    def missed_hello(ticket):
+        task = ticket["task_id"]
+        monkeypatch.setenv(queue.TICKET_ENV, f"{ticket['file']}:{ticket['run_nonce']}")
+        lost = placement.PlacementError("placement_unreachable")
+        with monkeypatch.context() as tick:
+            tick.setattr(queue, "time", SimpleNamespace(monotonic=monotonic))
+            assert _queue_submit(task, "--server", "peer", brief=task.encode(), refusal=lost).report() == os.EX_TEMPFAIL
+
+    monkeypatch.setattr(store, "now", clock)
+    closed = {"peer": (now + timedelta(minutes=5)).isoformat()}
+    monkeypatch.setattr(placement, "closed_servers", lambda: closed)
+    notices = []
+    monkeypatch.setattr(queue, "_notify", lambda t, event, reason: notices.append((t["task_id"], reason)) or True)
+    for task in ("first", "later"):
+        _queue_submit(task, "--server", "peer", brief=task.encode(), refusal=placement.PlacementError("server_closed"))
+        now += timedelta(seconds=1)
+    closed.clear()
+    now += timedelta(minutes=5)
+    _busy_peer(monkeypatch)
+    if silent_first:
+        for ticket in queue.tickets():
+            assert not queue._still_waiting(ticket, account_pinned=False)
+            missed_hello(ticket)
+        now += timedelta(seconds=30)
+    for ticket in queue.tickets():
+        if not queue._still_waiting(ticket, account_pinned=False):
+            task = ticket["task_id"]
+            monkeypatch.setenv(queue.TICKET_ENV, f"{ticket['file']}:{ticket['run_nonce']}")
+            busy = placement.PlacementError("placement_server_ineligible", "peer: load_above_aim")
+            _queue_submit(task, "--server", "peer", brief=task.encode(), refusal=busy,
+                          decision=placement.Decision("peer", "explicit"))
+    now += timedelta(hours=1)
+    for _ in range(2):
+        for ticket in queue.tickets():
+            assert queue._still_waiting(ticket, account_pinned=False)
+            queue._warn_if_due(ticket, closed)
+    assert notices == [("first", "load_above_aim"), ("later", "queue_order")]
+    queue.cancel("first")
+    missed_hello(queue.waiting("later"))
+
+
+@pytest.mark.parametrize("reason", ["can_run_unknown", "can_run_timeout", "git_timeout", "commit_fetch_failed"])
+def test_a_missing_commit_answer_does_not_block_another_pinned_job(peer_wait, reason):
+    from lu_machinery.dispatcher import placement, store
+
+    assert peer_wait.refuse(reason) == os.EX_TEMPFAIL
+    peer = placement.Decision("peer", "chosen", {"peer": 1.0}, {})
+    _queue_submit("other", "--server", "peer", brief=b"another job", decision=peer)
+    assert store.read("other")["status"] == "spawning"
+    assert queue.waiting("pinned")["run_nonce"] == peer_wait.ticket["run_nonce"]
+
+
+@pytest.mark.parametrize("reason", _OUTAGES)
+def test_a_peer_answer_resets_the_outage_grace_then_silence_ends_with_one_notice(peer_wait, monkeypatch, reason):
+    """The first outage spends the second outage's grace, or silence expires without notifying the orderer."""
+    from types import SimpleNamespace
+
+    from lu_machinery.dispatcher import store
+
+    w = peer_wait
+    monkeypatch.setattr(queue, "time", SimpleNamespace(monotonic=lambda: w.elapsed))
+    assert w.refuse(reason) == os.EX_TEMPFAIL
+    w.elapsed = 590
+    assert w.refuse("snapshot_stale") == os.EX_TEMPFAIL
+    w.elapsed = 601
+    assert w.refuse(reason) == os.EX_TEMPFAIL
+    w.elapsed += 599
+    assert w.refuse(reason) == os.EX_TEMPFAIL
+    assert not w.messages and not store.list_tasks()
+
+    def attempt(*_):
+        assert w.refuse(reason) == 2
+        return subprocess.CompletedProcess([], 2, b"", reason.encode())
+
+    w.elapsed += 1
+    monkeypatch.setattr(queue, "_still_waiting", lambda *a, **k: False)
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    w.tick(ends=True)
+    [message] = w.messages
+    assert store.read("pinned")["status"] == "failed"
+    assert message["recipients"] == ["orderer"] and reason in message["body"]
+
+
+@pytest.mark.parametrize("reason", (*_FAIL, "new_code: load_above_aim",
+                                    "placed_site_deps_invalid: package-lock.json checksum differs. Do not retry this head"))
+def test_hard_peer_refusal_ends_and_tells_the_submitter_once(peer_wait, monkeypatch, reason):
+    """The queue silently drops an invalid order, or treats a diagnostic's last word as a temporary refusal."""
+    from lu_machinery.dispatcher import store
+
+    w = peer_wait
+    monkeypatch.setattr(queue, "_still_waiting", lambda *a, **k: False)
+
+    def attempt(*_):
+        assert w.refuse(reason) == 2
+        return subprocess.CompletedProcess([], 2, b"", f"dispatcher: {reason}".encode())
+
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    w.tick(ends=True)
+    assert not queue.tickets()
+    [record] = store.list_tasks()
+    assert record["status"] == "failed" and reason in record["error"]
+    [message] = w.messages
+    assert message["recipients"] == ["orderer"] and reason.partition(":")[0] in message["body"]
+
+
+def test_a_lost_notice_receipt_reuses_the_fleet_key_and_a_new_wait_gets_its_own(peer_wait, monkeypatch, tmp_path):
+    """A ticket write lost after Fleet committed either duplicates the alert or silences later waits."""
+    from lu_machinery.fleet_comms import authority
+
+    def mailbox():
+        return authority.AuthorityService(root=tmp_path / "mail")
+
+    def deliveries():
+        with mailbox() as service:
+            return service.claim_deliveries("orderer", "reader", lease_seconds=60, max_attempts=3)
+
+    monkeypatch.setattr(authority, "_load_roster", lambda: (frozenset({"orderer"}), True))
+    monkeypatch.setattr(authority, "open_authority_service", mailbox)
+    w = peer_wait
+    assert w.refuse("snapshot_stale") == os.EX_TEMPFAIL
+    w.elapsed += 3600
+    with monkeypatch.context() as lost:
+        lost.setattr(queue, "_save", lambda *_: (_ for _ in ()).throw(OSError("lost receipt")))
+        w.tick()
+    # Fleet already delivered to the original seat. Resolving a successor must not leave the replay pending.
+    with monkeypatch.context() as changed:
+        from lu_machinery.dispatcher import item_owner
+
+        changed.setattr(item_owner, "seat_for", lambda *_: "successor")
+        changed.setattr(authority, "_load_roster", lambda: (frozenset({"orderer", "successor"}), True))
+        w.tick()
+    assert queue.tickets()[0]["wait_notified"]
+    assert len(deliveries()) == 1
+    assert w.refuse("load_above_aim") == os.EX_TEMPFAIL
+    w.tick()
+    assert len(deliveries()) == 1
+    w.elapsed += 3600
+    w.tick()
+    assert len(deliveries()) == 2
+
+
+def test_a_failed_notice_retries_without_resubmitting_the_start(peer_wait, monkeypatch):
+    """Fleet can be unavailable when the queued start fails. Its terminal record must already be visible."""
+    from lu_machinery.dispatcher import store
+    from lu_machinery.fleet_comms import authority
+
+    w = peer_wait
+    monkeypatch.setattr(queue, "_still_waiting", lambda *a, **k: False)
+    attempts = []
+    service = authority.open_authority_service
+
+    def attempt(*_):
+        attempts.append(w.refuse("repository_missing"))
+        return subprocess.CompletedProcess([], 2, b"", b"repository_missing")
+
+    def flaky_mail():
+        assert store.read("pinned")["status"] == "failed"
+        monkeypatch.setattr(authority, "open_authority_service", service)
+        raise OSError("temporarily unavailable")
+
+    monkeypatch.setattr(authority, "open_authority_service", flaky_mail)
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    w.tick()
+    with queue._locked():
+        queue._sweep()  # another submission sees the failed record before the notice succeeds
+    w.tick(ends=True)
+    assert attempts == [2] and len(w.messages) == 1 and not queue.tickets()
+
+
+@pytest.mark.parametrize("failure", ["supervisor", "waiter", "retry", "interrupted"])
+def test_queued_failure_tells_the_successor_once_even_if_swept(peer_wait, monkeypatch, failure):
+    """A competing sweep consumes a failed launch record or lost waiter without telling the new owner."""
+    from lu_machinery.dispatcher import item_owner, lineage, store
+
+    w = peer_wait
+    monkeypatch.setattr(item_owner, "_live", lambda name: name == "successor")
+    monkeypatch.setattr(lineage, "adopter", lambda name: {"task_id": "successor"})
+    store._write(store.record_path("orderer"), {"task_id": "orderer", "status": "done", "orchestrator": {}})
+    if failure == "interrupted":
+        # A watcher sees the initial ticket after the submitter dies before publishing its byte range.
+        assert not queue._ready(w.ticket, [w.ticket], True, {})
+        expected = "queue_waiter_lost"
+    elif failure == "waiter":
+        queue._save({**w.ticket, "process_start": "gone"})
+        expected = "queue_waiter_lost"
+    else:
+        expected = "queue_retry_failed" if failure == "retry" else "worker_memory_cap_unverified"
+
+        def attempt(*_):
+            if failure == "retry":
+                raise FileNotFoundError("private-path")
+            store._write(store.record_path("pinned"), {
+                "task_id": "pinned", "run_nonce": w.ticket["run_nonce"], "status": "failed", "pid": None,
+                "never_started_reason": "worker_placement", "returncode_reason": "dispatch_fallback_refused",
+                "error": f"{expected}: FileNotFoundError: private-path",
+            })
+            assert queue.find("pinned") is None
+            with queue._locked():
+                queue._sweep()
+            return subprocess.CompletedProcess([], 2, b"", b"private-stderr")
+
+        monkeypatch.setattr(queue, "_still_waiting", lambda *a, **k: False)
+        monkeypatch.setattr(queue, "_attempt", attempt)
+        w.tick(ends=True)
+    assert queue.find("pinned") is None and not queue.tickets()
+    [message] = w.messages
+    assert message["recipients"] == ["successor"]
+    assert expected in message["body"] and "private" not in message["body"]
+
+
+@pytest.mark.parametrize("brief", [b"work", b"corrected", None], ids=["same", "corrected", "prepared"])
+def test_resubmission_during_failure_notice_does_not_join_the_ended_run(peer_wait, monkeypatch, brief):
+    """Reusing a failed id while Fleet is busy loses the new order when the old waiter cleans up."""
+    from lu_machinery.dispatcher import store
+    from lu_machinery.fleet_comms import authority
+
+    w = peer_wait
+    monkeypatch.setattr(queue, "_still_waiting", lambda *a, **k: False)
+    service = authority.open_authority_service
+    replacements = []
+
+    def attempt(*_):
+        assert w.refuse("repository_missing") == 2
+        return subprocess.CompletedProcess([], 2, b"", b"repository_missing")
+
+    def while_delivering():
+        assert store.read("pinned")["status"] == "failed"
+        task_id = "pinned"
+        if brief is None:
+            from tests.dispatcher.test_prepared_work import _hand_in
+
+            assert not _hand_in(task_id=task_id)["joined"]
+            task_id = "another"
+        replacements.append(_queue_submit(task_id, "--server", "peer", "--initiator", "orderer", brief=brief or b"work",
+                                          refusal=_capacity_refusal()))
+        return service()
+
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    monkeypatch.setattr(authority, "open_authority_service", while_delivering)
+    w.tick(ends=True)
+    [replacement] = replacements
+    assert not replacement.joined and replacement.ticket["run_nonce"] != w.ticket["run_nonce"]
+    assert queue.waiting("another" if brief is None else "pinned") == replacement.ticket
+    assert len(w.messages) == 1 and "repository_missing" in w.messages[0]["body"]
+
+
+def test_shared_waiter_survives_kill_during_try_and_cancel_on_either_side_of_a_hold(host):
+    """Losing one poller must not drop its line, repeat an in-flight try or undo cancellation."""
+    root = host.repo.parent
+    gate, ready, launches = root / "gate", root / "ready", root / "launches"
+    with (host.repo / "lu_machinery/dispatcher/git.py").open("a") as overlay:
+        overlay.write(f"""
+_create = create_worktree
+def create_worktree(*args, **kwargs):
+    import fcntl
+    _create(*args, **kwargs)
+    with open({str(gate)!r}) as lock:
+        Path({str(ready)!r}).touch()
+        fcntl.flock(lock, fcntl.LOCK_SH)
+""")
+    provider = host.repo / "lu_machinery/dispatcher/providers/codex.py"
+    provider.write_text(provider.read_text().replace("def main():", f"""def main():
+    with open({str(launches)!r}, "a") as launched:
+        print(os.getpid(), file=launched)"""))
+
+    def line():
+        return queue.tickets(host.tasks)
+
+    tasks = []
+    for name in ("during", "waiting", "next", "last"):
+        tasks.append(tuple(host.cli("dispatch", "--agent", "sol", "--model", "echo", "--mode", "workspace-write",
+                                    "--task-id", name, "--prompt", "-", stdin=f"work for {name}").stdout.split()))
+    assert len({t["pid"] for t in line()}) == 1
+    pid = line()[0]["pid"]
+    assert json.loads(host.cli("cancel", "waiting").stdout)["status"] == "cancelled"
+    with gate.open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        host.limit(2)
+        wait_until(ready.exists, timeout=30)
+        assert json.loads((host.tasks / "during.json").read_text())["status"] == "spawning"
+        # A second slot can be taken while the first is still preparing its tree.
+        wait_until((host.tasks / "next.json").exists, timeout=20)
+        assert not (host.tasks / "last.json").exists()
+        os.kill(pid, signal.SIGKILL)
+        wait_until(lambda: bool(line()) and all(t["pid"] != pid for t in line()), timeout=20)
+        host.cli("cancel", "during")
+    for task, nonce in tasks:
+        result = json.loads(host.cli("wait", task, "--run-nonce", nonce, "--timeout", "20",
+                                     "--poll-interval", "0.05", expected=1).stdout)
+        assert result["run_nonce"] == nonce
+        if task == "during":
+            # A tree already exists. The setup refusal keeps the record that owns it.
+            assert result["status"] == "failed" and queue._CANCELLED in result["error"]
+        else:
+            assert result["status"] == ("cancelled" if task == "waiting" else "no_deliverable"), result.get("error")
+    assert len(launches.read_text().splitlines()) == 2
+    assert (host.tasks / "next.prompt").read_text().strip().endswith("work for next")
+    assert (host.tasks / "last.prompt").read_text().strip().endswith("work for last")

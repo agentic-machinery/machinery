@@ -237,9 +237,10 @@ def _resolve_under(root: Path, rel_path: str) -> Path | None:
         if clean in proposal.removed or changed.is_file() or (changed.is_dir() and not (root / clean).exists()):
             root = proposal.root
     try:
-        resolved_root = root.resolve()
-        candidate = (resolved_root / clean).resolve()
-        if not candidate.is_relative_to(resolved_root):
+        # Resolving the complete path already walks every ancestor. A relative
+        # root or a checkout reached through a link needs its canonical name too.
+        candidate = (root / clean).resolve()
+        if not candidate.is_relative_to(root) and not candidate.is_relative_to(root.resolve()):
             return None
     except (OSError, ValueError):
         return None
@@ -2000,17 +2001,47 @@ def _evaluate_teacher_read(
     }
 
 
-def _valid_sound(fact: object, required: Sequence[str]) -> bool:
+def _checkout_vowel_table(root: Path) -> bytes | None:
+    """Only a committed exception counts. A preview must supply its own copy."""
+    if (proposal := _PROPOSAL.get()) is not None:
+        return _read_regular_bytes(proposal.root / page_state.VOWEL_TABLE)
+    try:
+        return subprocess.check_output(
+            ["git", "cat-file", "blob", f"HEAD:{page_state.VOWEL_TABLE}"],
+            cwd=root, env=sanitized_git_env(), timeout=_GIT_TIMEOUT_S, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _valid_sound(fact: object, required: Sequence[str], empty_said: Mapping[str, str] | None = None) -> bool:
     if not isinstance(fact, dict) or not all(k in fact for k in required):
         return False
+    word, said = fact.get("word"), fact.get("said")
+    if not isinstance(word, str) or not word.strip() or not isinstance(said, str):
+        return False
+    if not said.strip():
+        # Match vowels.letters: labels may include English instructions, capitals and stress marks.
+        plain = " ".join(re.findall(r"[а-щьюяєіїґ'-]+", re.sub("[’ʼ]", "'", word.replace("\u0301", "").lower())))
+        sha = fact.get("sha256")
+        if said != "" or not isinstance(sha, str) or not plain or not empty_said or empty_said.get(sha) != plain:
+            return False
     listener = " ".join(str(fact.get(k) or "") for k in ("listened_by", "listener", "listener_mode"))
     return (
-        all(isinstance(fact.get(k), str) and fact[k].strip() for k in ("word", "said"))
-        and isinstance(fact.get("instead"), str)
+        isinstance(fact.get("instead"), str)
         and all(type(fact.get(k)) in (int, float) for k in ("by", "away"))
         and all(isinstance(fact.get(k), list) for k in ("vowels", "stress"))
         and "transcript" not in listener.lower() and not _AGENT_LISTENER.search(listener)
     )
+
+
+def _valid_sounds(sound: dict[str, Any], required: Sequence[str] | None, read_table: Callable[[], bytes | None]) -> bool:
+    needs_table = any(clip.get("said") == "" for clip in sound.values())
+    # Older publication workflows have no field list. An explicit empty transcript still needs proof.
+    if required is None and not needs_table:
+        return True
+    empty_said = page_state.empty_said_rows(read_table()) if needs_table else None
+    return all(_valid_sound(clip, required or (), empty_said) for clip in sound.values())
 
 
 def _sound_digest(sound: object) -> str | None:
@@ -2079,8 +2110,8 @@ def _evaluate_a1_receipt(
     when = data.get("recorded_at")
     if is_sound:
         when = data.get("sound_recorded_at", when)
-        if older_err is None and (not isinstance(sound, dict) or not sound or not all(
-            _valid_sound(fact, proof_cfg.get("required_fields", ())) for fact in sound.values()
+        if older_err is None and (not isinstance(sound, dict) or not sound or not _valid_sounds(
+            sound, proof_cfg.get("required_fields", ()), lambda: _checkout_vowel_table(repo_root)
         )):
             older_err = "Every recording needs a complete sound check, including vowels and stress."
     if older_err is not None:
@@ -4133,12 +4164,50 @@ _KUBE_CHECKS = {
     "deployed_smoke": "Look at the public page", "acceptance": "Final acceptance",
 }
 _KUBE_LEDGER_LIMIT = 32 * 1024 * 1024  # not-a-parameter: bounded read of the combined review ledger
+_KUBE_ASTRO_LIMIT = 2 * 1024 * 1024  # not-a-parameter: structural read cap for astro.config.mjs
+_KUBE_SWEEP_SCHEMA = "kubedojo.sweep.v1"
+_KUBE_SWEEP_REL = "docs/content-upgrade/sweep-state.json"
+_KUBE_SWEEP_STATES = ("not_judged", "open", "repaired", "refuted")
+_KUBE_SWEEP_PRIORITIES = ("P1", "P2", "P3")
+_KUBE_DISPOSITIONS = frozenset({"retain", "revise", "expand"})
 _KUBE_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _KUBE_LAB_SHARD_RE = re.compile(r"^Lab proofs on kind \(shard ([1-9][0-9]*) of ([1-9][0-9]*)\)$")
 _KUBE_LAB_TOOLS = frozenset({"bash", "kind", "kubectl", "docker", "buildx", "compose", "git", "curl", "image"})
 _KUBE_LAB_WORKFLOW_PATH = ".github/workflows/lab-pilot.yml"
 _KUBE_LAB_EVENTS = ("push", "workflow_dispatch")
 _KUBE_REMOTE_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, LookupError, TypeError, AttributeError)
+_KUBE_SIDEBAR_RE = re.compile(
+    r"^(?P<indent>[ \t]*)sidebar:\s*\[\n(?P<body>.*?)^(?P=indent)\],?\s*$",
+    re.MULTILINE | re.DOTALL,
+)
+_KUBE_SIDEBAR_TOKEN_RE = re.compile(
+    r"""[\[\]{},:]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[A-Za-z_$][\w$-]*|\d+""",
+)
+_KUBE_PLAN_SECTION_RE = re.compile(r"^\| \d+ \| ((?:prerequisites|linux)(?:/[\w-]+)*) \|", re.MULTILINE)
+_KUBE_FOUNDATION_SECTION_RE = re.compile(r"^\| \[[^]]+\]\(/(platform/foundations/[\w-]+)/\) \|", re.MULTILINE)
+_KUBE_NATURAL_RE = re.compile(r"([0-9]+)")
+
+
+def _kube_sidebar_order(header: str) -> float | None:
+    """Extract numeric ``sidebar.order`` from YAML frontmatter without backtracking regex."""
+    in_sidebar = False
+    for line in header.splitlines():
+        if not in_sidebar:
+            if line.strip() == "sidebar:":
+                in_sidebar = True
+            continue
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            break
+        key, sep, val = line.strip().partition(":")
+        if sep and key.strip() == "order":
+            try:
+                num = float(val.strip())
+            except ValueError:
+                return None
+            return num if num >= 0 else None
+    return None
 
 
 def _by_path(data: Any, schema: str) -> dict[str, dict[str, Any]]:
@@ -4166,13 +4235,15 @@ def _kube_github_reader(ctx: MonitorContext) -> Callable[[str, str], Any] | None
     return _kube_github_get if ctx.root is None else None
 
 
-def _kube_git_unchanged(root: Path, commit: str, paths: Sequence[str]) -> frozenset[str]:
-    """Paths under ``paths`` whose working-tree bytes match a regular file in ``commit`` (an ancestor of ``HEAD``)."""
+def _kube_git_tree_and_unchanged(
+    root: Path, commit: str, paths: Sequence[str],
+) -> tuple[frozenset[str], frozenset[str]] | None:
+    """Return ``(present_in_commit, unchanged_since_commit)`` under ``paths``, or ``None`` if unavailable."""
     if not _KUBE_GIT_SHA_RE.fullmatch(commit):
-        return frozenset()
+        return None
     try:
         if not _commits_agree(root, "merge-base", "--is-ancestor", commit, "HEAD"):
-            return frozenset()
+            return None
         tree = subprocess.run(
             ["git", "--no-optional-locks", "ls-tree", "-r", "-z", commit, "--", *paths],
             cwd=root, env=sanitized_git_env(), timeout=_GIT_TIMEOUT_S, capture_output=True, check=False,
@@ -4182,9 +4253,9 @@ def _kube_git_unchanged(root: Path, commit: str, paths: Sequence[str]) -> frozen
             cwd=root, env=sanitized_git_env(), timeout=_GIT_TIMEOUT_S, capture_output=True, check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return frozenset()
+        return None
     if tree.returncode != 0 or diff.returncode != 0:
-        return frozenset()
+        return None
     present: set[str] = set()
     for entry in tree.stdout.split(b"\0"):
         if not entry:
@@ -4196,17 +4267,31 @@ def _kube_git_unchanged(root: Path, commit: str, paths: Sequence[str]) -> frozen
         if len(parts) == 3 and parts[0] in {"100644", "100755"} and parts[1] == "blob":
             present.add(path_bytes.decode("utf-8", "replace"))
     changed = {p.decode("utf-8", "replace") for p in diff.stdout.split(b"\0") if p}
-    return frozenset(present - changed)
+    present_frozen = frozenset(present)
+    return present_frozen, frozenset(present - changed)
 
 
-def _kube_deployed_paths(root: Path, repo_slug: str, get: Callable[[str, str], Any] | None) -> frozenset[str]:
-    """Unchanged ``src/content/docs`` paths from the latest successful ``github-pages`` deployment (which requires ``npm run build``)."""
+def _kube_git_unchanged(root: Path, commit: str, paths: Sequence[str]) -> frozenset[str]:
+    """Paths under ``paths`` whose working-tree bytes match a regular file in ``commit`` (an ancestor of ``HEAD``)."""
+    result = _kube_git_tree_and_unchanged(root, commit, paths)
+    return result[1] if result is not None else frozenset()
+
+
+def _kube_deployed_paths(
+    root: Path, repo_slug: str, get: Callable[[str, str], Any] | None,
+) -> tuple[frozenset[str], frozenset[str], bool, bool]:
+    """Deployed ``src/content/docs`` paths ``(present, unchanged, known, exact)`` from the newest local-ancestor ``github-pages`` deploy.
+
+    ``exact`` is False when a newer successful deployment could not be resolved in the local checkout,
+    so absence from the older ancestor deployment cannot prove a page is not public.
+    """
     if get is None:
-        return frozenset()
+        return frozenset(), frozenset(), False, False
     try:
         deployments = get(repo_slug, "deployments?environment=github-pages&per_page=10")
         if not isinstance(deployments, list):
-            return frozenset()
+            return frozenset(), frozenset(), False, False
+        skipped_newer = False
         for dep in deployments:
             if not isinstance(dep, dict):
                 continue
@@ -4216,21 +4301,26 @@ def _kube_deployed_paths(root: Path, repo_slug: str, get: Callable[[str, str], A
                 continue
             statuses = get(repo_slug, f"deployments/{dep_id}/statuses?per_page=10")
             if isinstance(statuses, list) and any(isinstance(s, dict) and s.get("state") == "success" for s in statuses):
-                return _kube_git_unchanged(root, sha, ("src/content/docs",))
+                found = _kube_git_tree_and_unchanged(root, sha, ("src/content/docs",))
+                if found is not None:
+                    return found[0], found[1], True, not skipped_newer
+                skipped_newer = True
     except _KUBE_REMOTE_ERRORS:
         logging.getLogger(__name__).warning("page history: KubeDojo deployment read unavailable")
-    return frozenset()
+    return frozenset(), frozenset(), False, False
 
 
-def _kube_lab_pilot_paths(root: Path, repo_slug: str, get: Callable[[str, str], Any] | None) -> frozenset[str]:
-    """Unchanged doc and proof paths from the newest passing ``push`` run of ``lab-pilot.yml`` on ``main`` where every shard succeeded."""
+def _kube_lab_pilot_paths(
+    root: Path, repo_slug: str, get: Callable[[str, str], Any] | None,
+) -> tuple[frozenset[str], bool]:
+    """Unchanged doc and proof paths ``(paths, known)`` from the newest passing ``push`` run of ``lab-pilot.yml`` on ``main``."""
     if get is None:
-        return frozenset()
+        return frozenset(), False
     try:
         payload = get(repo_slug, "actions/workflows/lab-pilot.yml/runs?branch=main&event=push&status=completed&per_page=10")
         runs = payload.get("workflow_runs") if isinstance(payload, dict) else None
         if not isinstance(runs, list):
-            return frozenset()
+            return frozenset(), False
         for run in runs:
             if not isinstance(run, dict):
                 continue
@@ -4272,10 +4362,11 @@ def _kube_lab_pilot_paths(root: Path, repo_slug: str, get: Callable[[str, str], 
                 expected_total = shard_total
                 seen_shards.add(shard_idx)
             if shards_ok and expected_total is not None and seen_shards == set(range(1, expected_total + 1)):
-                return _kube_git_unchanged(root, sha, ("src/content/docs", "scripts/labs/proofs"))
+                return _kube_git_unchanged(root, sha, ("src/content/docs", "scripts/labs/proofs")), True
+        return frozenset(), True
     except _KUBE_REMOTE_ERRORS:
         logging.getLogger(__name__).warning("page history: KubeDojo lab-pilot read unavailable")
-    return frozenset()
+    return frozenset(), False
 
 
 def _kube_lab_proofs(root: Path) -> dict[str, tuple[str, bytes, dict[str, Any], set[str]] | None]:
@@ -4396,13 +4487,15 @@ def _kube_checks(
     deployed_paths: frozenset[str] = frozenset(),
     lab_pilot_paths: frozenset[str] = frozenset(),
     lab_proof: tuple[str, bytes, dict[str, Any], set[str]] | None = None,
+    page_sha: str | None = None,
 ) -> dict[str, str]:
     """Judge each KubeDojo step by its own revision-bound proof; a missing final acceptance hides no earlier step."""
     checks = {k: "unknown" for k in _KUBE_CHECKS if k != "translation_fidelity" or locale == "uk"}
     if not raw or (row and row.get("locale") != locale):
         return checks
     checks["page_presence"] = "done"
-    page_sha = _sha256_bytes(raw)
+    if page_sha is None:
+        page_sha = _sha256_bytes(raw)
     digest = "sha256:" + page_sha
     doc_path = f"src/content/docs/{rel}"
     seed_bytes: bytes | None = None
@@ -4460,7 +4553,7 @@ def _kube_checks(
         proof_rel, proof_bytes, spec, required_blocks = lab_proof
         if spec.get("page_sha256") == page_sha and (
             (doc_path in lab_pilot_paths and proof_rel in lab_pilot_paths)
-            or ((content := _read_seed()) is not None and _kube_seed_lab_passed(
+            or ((content := _read_seed()) is not None and b'"lab_runs"' in content and _kube_seed_lab_passed(
                 _decode_json(content),
                 repo_slug=repo_slug,
                 page_path=doc_path,
@@ -4480,77 +4573,789 @@ def _kube_checks(
     return checks
 
 
+def _kube_natural_key(value: str) -> tuple[tuple[int, int | str], ...]:
+    """Natural sort key for paths and filenames (e.g. module-1.2 before module-1.10)."""
+    return tuple(
+        (0, int(part)) if i % 2 else (1, part.lower())
+        for i, part in enumerate(_KUBE_NATURAL_RE.split(value))
+    )
+
+
+def _kube_strip_js_line_comments(text: str) -> str:
+    """Strip ``//`` comments outside quoted JS strings in linear time."""
+    out: list[str] = []
+    for line in text.splitlines():
+        quote_ch: str | None = None
+        escaped = False
+        cut = len(line)
+        for idx, ch in enumerate(line):
+            if quote_ch is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote_ch:
+                    quote_ch = None
+            elif ch in {"'", '"'}:
+                quote_ch = ch
+            elif ch == "/" and idx + 1 < len(line) and line[idx + 1] == "/":
+                cut = idx
+                break
+        part = line[:cut]
+        if part.strip():
+            out.append(part)
+    return "\n".join(out)
+
+
+def _kube_parse_sidebar(text: str) -> list[Any] | None:
+    """Parse the Starlight ``sidebar: [...]`` literal from ``astro.config.mjs`` with bounded depth."""
+    match = _KUBE_SIDEBAR_RE.search(text)
+    if match is None:
+        return None
+    body = "[" + _kube_strip_js_line_comments(match["body"]) + "]"
+    tokens = _KUBE_SIDEBAR_TOKEN_RE.findall(body)
+    if not tokens:
+        return None
+    pos = 0
+
+    def _unquote(tok: str) -> str:
+        inner = tok[1:-1]
+        return re.sub(r"\\(.)", r"\1", inner)
+
+    def _parse(depth: int) -> Any:
+        nonlocal pos
+        if depth > _MAX_JSON_DEPTH or pos >= len(tokens):
+            raise ValueError("sidebar_parse_limit")
+        tok = tokens[pos]
+        if tok == "[":
+            pos += 1
+            arr: list[Any] = []
+            while pos < len(tokens) and tokens[pos] != "]":
+                if tokens[pos] == ",":
+                    pos += 1
+                    continue
+                arr.append(_parse(depth + 1))
+            if pos >= len(tokens) or tokens[pos] != "]":
+                raise ValueError("unterminated_array")
+            pos += 1
+            return arr
+        if tok == "{":
+            pos += 1
+            obj: dict[str, Any] = {}
+            while pos < len(tokens) and tokens[pos] != "}":
+                if tokens[pos] == ",":
+                    pos += 1
+                    continue
+                key_tok = tokens[pos]
+                key = _unquote(key_tok) if key_tok[0] in {"'", '"'} else key_tok
+                pos += 1
+                if pos >= len(tokens) or tokens[pos] != ":":
+                    raise ValueError("expected_colon")
+                pos += 1
+                obj[key] = _parse(depth + 1)
+            if pos >= len(tokens) or tokens[pos] != "}":
+                raise ValueError("unterminated_object")
+            pos += 1
+            return obj
+        pos += 1
+        if tok[0] in {"'", '"'}:
+            return _unquote(tok)
+        if tok == "true":
+            return True
+        if tok == "false":
+            return False
+        if tok.isdigit():
+            return int(tok)
+        return tok
+
+    try:
+        parsed = _parse(0)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, list) else None
+
+
+def _kube_sidebar_dirs_and_links(node: Any) -> tuple[list[str], list[str]]:
+    """Collect autogenerate directories and internal root-relative links under one sidebar node."""
+    dirs: list[str] = []
+    links: list[str] = []
+
+    def _walk(item: Any) -> None:
+        if not isinstance(item, dict):
+            return
+        auto = item.get("autogenerate")
+        if isinstance(auto, dict) and isinstance(auto.get("directory"), str):
+            clean = _safe_rel_path(auto["directory"].strip("/"))
+            if clean is not None:
+                dirs.append(clean)
+        link = item.get("link")
+        if isinstance(link, str) and link.startswith("/") and not link.startswith("//"):
+            clean_link = _safe_rel_path(link.strip("/"))
+            if clean_link is not None:
+                links.append(clean_link)
+        items = item.get("items")
+        if isinstance(items, list):
+            for child in items:
+                _walk(child)
+
+    _walk(node)
+    return dirs, links
+
+
+def _kube_page_class(rel: str) -> str:
+    """Classify a KubeDojo doc path into lesson, index, error, other, or parked_uk."""
+    if rel.startswith("uk/"):
+        return "parked_uk"
+    p = Path(rel)
+    if p.stem == "404":
+        return "error"
+    if p.name in {"index.md", "index.mdx"}:
+        return "index"
+    if (p.stem.startswith("module-")
+            or (p.stem.startswith("ch-") and "ai-history" in p.parts)
+            or "lab" in p.parts
+            or p.stem.startswith("lab-")):
+        return "lesson"
+    return "other"
+
+
+def _kube_navigation(
+    root: Path, en_lessons: Sequence[str],
+) -> tuple[list[dict[str, Any]], dict[str, int], dict[str, int], dict[str, int], dict[str, int], str]:
+    """Derive ordered tracks and course-order tables from ``astro.config.mjs`` and plan/hub indices."""
+    directories: dict[str, int] = {}
+    links: dict[str, int] = {}
+    plan_order: dict[str, int] = {}
+    foundations_order: dict[str, int] = {}
+
+    plan_path = _resolve_under(root, "docs/content-upgrade/execution-plan.md")
+    if plan_path is not None and plan_path.is_file():
+        raw_plan = _read_regular_bytes(plan_path, max_bytes=_MAX_WORKFLOW_BYTES)
+        if raw_plan is not None:
+            plan_order = {
+                section: idx
+                for idx, section in enumerate(_KUBE_PLAN_SECTION_RE.findall(raw_plan.decode("utf-8", "replace")))
+            }
+    foundations_path = _resolve_under(root, "src/content/docs/platform/foundations/index.md")
+    if foundations_path is not None and foundations_path.is_file():
+        raw_found = _read_regular_bytes(foundations_path, max_bytes=_MAX_WORKFLOW_BYTES)
+        if raw_found is not None:
+            foundations_order = {
+                section: idx
+                for idx, section in enumerate(_KUBE_FOUNDATION_SECTION_RE.findall(raw_found.decode("utf-8", "replace")))
+            }
+
+    astro_path = _resolve_under(root, "astro.config.mjs")
+    if astro_path is None or not astro_path.is_file():
+        return [], directories, links, plan_order, foundations_order, "missing"
+    raw_astro = _read_regular_bytes(astro_path, max_bytes=_KUBE_ASTRO_LIMIT)
+    if raw_astro is None or len(raw_astro) > _KUBE_ASTRO_LIMIT:
+        return [], directories, links, plan_order, foundations_order, "unreadable"
+    sidebar = _kube_parse_sidebar(raw_astro.decode("utf-8", "replace"))
+    if not sidebar:
+        return [], directories, links, plan_order, foundations_order, "unreadable"
+
+    pos = 0
+
+    def _index_positions(node: Any) -> None:
+        nonlocal pos
+        if not isinstance(node, dict):
+            return
+        auto = node.get("autogenerate")
+        if isinstance(auto, dict) and isinstance(auto.get("directory"), str):
+            clean = _safe_rel_path(auto["directory"].strip("/"))
+            if clean is not None:
+                directories.setdefault(clean, pos)
+                pos += 1
+        link = node.get("link")
+        if isinstance(link, str) and link.startswith("/") and not link.startswith("//"):
+            clean_link = _safe_rel_path(link.strip("/"))
+            if clean_link is not None:
+                links.setdefault(clean_link, pos)
+                pos += 1
+        for child in node.get("items") or ():
+            _index_positions(child)
+
+    for top in sidebar:
+        _index_positions(top)
+
+    # Identify each top-level sidebar group's primary top-level directory prefix.
+    top_groups: list[tuple[dict[str, Any], str]] = []
+    for entry in sidebar:
+        if not isinstance(entry, dict) or not isinstance(entry.get("items"), list) or not entry["items"]:
+            continue
+        dirs, entry_links = _kube_sidebar_dirs_and_links(entry)
+        hub_prefix = next((lnk.split("/")[0] for lnk in entry_links if "/" not in lnk), None)
+        if hub_prefix is None and dirs:
+            counts: dict[str, int] = {}
+            for d in dirs:
+                seg = d.split("/")[0]
+                counts[seg] = counts.get(seg, 0) + 1
+            hub_prefix = max(counts, key=lambda s: counts[s])
+        if hub_prefix:
+            top_groups.append((entry, hub_prefix))
+
+    top_prefixes = {prefix for _, prefix in top_groups}
+    lesson_paths = [Path(rel) for rel in en_lessons]
+
+    def _has_nested_subcourses(directory: str) -> bool:
+        """True when ``directory`` contains multi-part lessons (at least one subdirectory level beneath it)."""
+        prefix_parts = tuple(directory.split("/"))
+        n = len(prefix_parts)
+        return any(len(p.parts) >= n + 2 and p.parts[:n] == prefix_parts for p in lesson_paths)
+
+    tracks: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def _add_track(track_id: str, title: str, prefixes: Sequence[str]) -> None:
+        clean_prefixes = tuple(dict.fromkeys(p.strip("/") for p in prefixes if p.strip("/")))
+        if not track_id or not clean_prefixes or track_id in seen_ids:
+            return
+        seen_ids.add(track_id)
+        tracks.append({
+            "id": track_id,
+            "title": _safe_text(title, max_chars=_TEXT_TITLE) or track_id,
+            "prefixes": clean_prefixes,
+        })
+
+    for entry, hub_prefix in top_groups:
+        label = _safe_text(entry.get("label"), max_chars=_TEXT_TITLE) or hub_prefix
+        children = [c for c in entry.get("items") or () if isinstance(c, dict)]
+        # A certification container (like Certifications -> k8s/) holds distinct sub-courses with no top-level lessons.
+        direct_lessons = any(len(p.parts) == 2 and p.parts[0] == hub_prefix for p in lesson_paths)
+        child_groups = [c for c in children if isinstance(c.get("items"), list) and c["items"]]
+        all_child_dirs = [d for c in child_groups for d in _kube_sidebar_dirs_and_links(c)[0]]
+        is_cert_container = (
+            not direct_lessons
+            and bool(all_child_dirs)
+            and all(d.startswith(f"{hub_prefix}/") and d.count("/") == 1 for d in all_child_dirs)
+            and any(_has_nested_subcourses(d) for d in all_child_dirs)
+        )
+        if is_cert_container:
+            for child in child_groups:
+                c_label = _safe_text(child.get("label"), max_chars=_TEXT_TITLE)
+                c_dirs, _ = _kube_sidebar_dirs_and_links(child)
+                if not c_dirs:
+                    continue
+                sub_items = [s for s in child.get("items") or () if isinstance(s, dict) and isinstance(s.get("items"), list)]
+                # Expand multi-part course groups (e.g. Core Kubernetes -> KCNA, KCSA, CKA, CKAD, CKS, CKNE).
+                if sub_items and any(_has_nested_subcourses(d) for d in c_dirs):
+                    for sub in sub_items:
+                        s_dirs, _ = _kube_sidebar_dirs_and_links(sub)
+                        if s_dirs:
+                            s_label = _safe_text(sub.get("label"), max_chars=_TEXT_TITLE) or s_dirs[0]
+                            _add_track(s_dirs[0], s_label, s_dirs)
+                else:
+                    track_id = c_dirs[0] if len(c_dirs) == 1 else f"{hub_prefix}/{re.sub(r'[^a-z0-9]+', '-', c_label.lower()).strip('-')}"
+                    _add_track(track_id, c_label or track_id, c_dirs)
+            continue
+
+        # Ordinary top-level track: keep its primary prefix, and split out nested sub-tracks that live
+        # under a distinct top-level directory not owned by another top-level track (e.g. History of AI, LFCS).
+        split_children: list[tuple[str, str, list[str]]] = []
+        for child in child_groups:
+            c_dirs, c_links = _kube_sidebar_dirs_and_links(child)
+            c_label = _safe_text(child.get("label"), max_chars=_TEXT_TITLE)
+            own_hub = next((lnk for lnk in c_links if "/" not in lnk and lnk != hub_prefix), None)
+            if own_hub and own_hub not in top_prefixes:
+                split_children.append((own_hub, c_label or own_hub, [own_hub]))
+            elif c_dirs and all(d.split("/")[0] != hub_prefix for d in c_dirs):
+                first_top = c_dirs[0].split("/")[0]
+                if first_top not in top_prefixes or (len(c_dirs) == 1 and c_dirs[0].count("/") == 1):
+                    # Skip cross-links into another top-level track's subdirectories (e.g. Everyday Linux in Fundamentals).
+                    if first_top in top_prefixes and any(
+                        p == first_top and not (
+                            not any(len(lp.parts) == 2 and lp.parts[0] == p for lp in lesson_paths)
+                            and p == "k8s"
+                        )
+                        for _, p in top_groups
+                    ):
+                        continue
+                    split_children.append((c_dirs[0], c_label or c_dirs[0], c_dirs))
+        _add_track(hub_prefix, label, [hub_prefix])
+        for s_id, s_title, s_prefixes in split_children:
+            _add_track(s_id, s_title, s_prefixes)
+
+    return tracks, directories, links, plan_order, foundations_order, "ok"
+
+
+def _kube_course_order(
+    rel: str,
+    route: str,
+    sidebar_order: float | None,
+    *,
+    directories: Mapping[str, int],
+    links: Mapping[str, int],
+    plan_order: Mapping[str, int],
+    foundations_order: Mapping[str, int],
+) -> tuple[Any, ...]:
+    """Course order key matching KubeDojo's sidebar, execution-plan, and frontmatter ordering."""
+    p = Path(rel)
+    plan_pos = next((plan_order[parent.as_posix()] for parent in p.parents if parent.as_posix() in plan_order), None)
+    course_pos = plan_pos
+    if course_pos is None:
+        course_pos = links.get(route)
+    if course_pos is None:
+        course_pos = next(
+            (directories[parent.as_posix()] for parent in Path(route).parents if parent.as_posix() in directories),
+            None,
+        )
+    sub_pos = next(
+        (foundations_order[parent.as_posix()] for parent in p.parents if parent.as_posix() in foundations_order),
+        None,
+    )
+    return (
+        (0, course_pos) if course_pos is not None else (1, 0),
+        (0, sub_pos) if sub_pos is not None else (1, 0),
+        tuple(_kube_natural_key(part) for part in p.parts[:-1]),
+        (0, sidebar_order) if sidebar_order is not None else (1, 0.0),
+        _kube_natural_key(p.stem),
+    )
+
+
+def _kube_sweep_state(root: Path) -> tuple[dict[str, dict[str, Any]], str, str | None]:
+    """Read ``docs/content-upgrade/sweep-state.json`` (``kubedojo.sweep.v1``); missing/invalid fails closed."""
+    path = _resolve_under(root, _KUBE_SWEEP_REL)
+    if path is None or not path.exists():
+        return {}, "missing", None
+    data = _read_json_file(path, max_bytes=_KUBE_LEDGER_LIMIT)
+    if not isinstance(data, dict) or data.get("schema") != _KUBE_SWEEP_SCHEMA:
+        return {}, "unreadable", None
+    raw_pages = data.get("pages")
+    if not isinstance(raw_pages, list):
+        return {}, "unreadable", None
+    updated_raw = data.get("updated_at")
+    updated_at = (
+        _safe_text(updated_raw, max_chars=_TEXT_SHORT)
+        if isinstance(updated_raw, str) and _parse_utc_ts(updated_raw) is not None
+        else None
+    )
+    indexed: dict[str, dict[str, Any]] = {}
+    for item in raw_pages:
+        if not isinstance(item, dict):
+            return {}, "unreadable", None
+        rel = _safe_rel_path(item.get("path"))
+        if rel is None or rel in indexed:
+            return {}, "unreadable", None
+        raw_findings = item.get("findings")
+        if not isinstance(raw_findings, dict):
+            return {}, "unreadable", None
+        findings: dict[str, dict[str, int]] = {}
+        for state_name in _KUBE_SWEEP_STATES:
+            bucket = raw_findings.get(state_name)
+            if not isinstance(bucket, dict):
+                return {}, "unreadable", None
+            parsed_bucket: dict[str, int] = {}
+            for prio in _KUBE_SWEEP_PRIORITIES:
+                val = bucket.get(prio)
+                if type(val) is not int or val < 0:
+                    return {}, "unreadable", None
+                parsed_bucket[prio] = val
+            findings[state_name] = parsed_bucket
+        read_at_raw = item.get("read_at")
+        read_at = (
+            _safe_text(read_at_raw, max_chars=_TEXT_SHORT)
+            if isinstance(read_at_raw, str) and _parse_utc_ts(read_at_raw) is not None
+            else None
+        )
+        read_by_raw = item.get("read_by")
+        read_by = (
+            [_safe_text(v, max_chars=_TEXT_TAG) for v in read_by_raw if isinstance(v, str) and v.strip()][:10]
+            if isinstance(read_by_raw, list)
+            else []
+        )
+        repairs_raw = item.get("repairs")
+        repairs: list[str] = []
+        if isinstance(repairs_raw, list):
+            for rep in repairs_raw[:30]:
+                if type(rep) is int and rep > 0:
+                    repairs.append(f"#{rep}")
+                elif isinstance(rep, str) and rep.strip():
+                    repairs.append(_safe_text(rep, max_chars=_TEXT_SHORT))
+        lab_run_raw = item.get("lab_run")
+        lab_run = (
+            _safe_text(lab_run_raw, max_chars=_TEXT_PATH)
+            if isinstance(lab_run_raw, str) and lab_run_raw.startswith(("https://", "http://"))
+            else None
+        )
+        indexed[rel] = {
+            "path": rel,
+            "read_at": read_at,
+            "read_by": read_by,
+            "findings": findings,
+            "repairs": repairs,
+            "lab_run": lab_run,
+        }
+    return indexed, "ok", updated_at
+
+
+def _kube_local_review_status(
+    raw: bytes | None,
+    receipt: Mapping[str, Any],
+    row: Mapping[str, Any],
+    *,
+    page_sha: str | None = None,
+) -> tuple[bool, bool]:
+    """Return ``(is_current_review, is_stale_review)`` from ``page-reviews.json`` (and coverage row if present)."""
+    if not raw or not receipt:
+        return False, bool(row.get("stale") is True)
+    digest = "sha256:" + (page_sha if page_sha is not None else _sha256_bytes(raw))
+    if receipt.get("page_digest") != digest:
+        return False, True
+    disposition = receipt.get("disposition")
+    if (not isinstance(disposition, str) or disposition not in _KUBE_DISPOSITIONS
+            or not isinstance(receipt.get("independent_statuses"), dict)):
+        return False, False
+    rev_refs, ev_refs = receipt.get("reviewer_refs"), receipt.get("evidence_refs")
+    if not (isinstance(rev_refs, list) and rev_refs and all(isinstance(v, str) and v.strip() for v in rev_refs)
+            and isinstance(ev_refs, list) and ev_refs and all(isinstance(v, str) and v.strip() for v in ev_refs)):
+        return False, False
+    if row:
+        refs = row.get("references")
+        if (row.get("receipt_status") != "current"
+                or row.get("stale") is not False
+                or row.get("invalid") is not False
+                or not _kube_refs_match(refs, receipt, "reviewer_refs")
+                or not _kube_refs_match(refs, receipt, "evidence_refs")):
+            return False, bool(row.get("stale") is True)
+    return True, False
+
+
+def _kube_missing_words(
+    *,
+    checks: Mapping[str, str],
+    checked: bool,
+    stale_review: bool,
+    lab_proven: bool,
+    has_lab_proof: bool,
+    sweep: Mapping[str, Any] | None,
+) -> list[str]:
+    """Plain-English list of what a KubeDojo lesson still needs."""
+    needs: list[str] = []
+    if sweep is not None:
+        findings = sweep["findings"]
+        d_open = findings["open"]["P1"]
+        d_unjudged = findings["not_judged"]["P1"]
+        other_open = findings["open"]["P2"] + findings["open"]["P3"]
+        other_unjudged = findings["not_judged"]["P2"] + findings["not_judged"]["P3"]
+        if d_open:
+            needs.append(f"{d_open} dangerous {'finding' if d_open == 1 else 'findings'} open")
+        if d_unjudged:
+            needs.append(f"{d_unjudged} dangerous {'finding' if d_unjudged == 1 else 'findings'} not judged yet")
+        if other_open:
+            needs.append(f"{other_open} other {'finding' if other_open == 1 else 'findings'} open")
+        if other_unjudged:
+            needs.append(f"{other_unjudged} other {'finding' if other_unjudged == 1 else 'findings'} not judged yet")
+    if not checked:
+        needs.append("Check the updated lesson" if stale_review else "Not checked yet")
+    else:
+        for step_id in ("structural_checks", "technical_source", "editorial_review", "deployed_smoke", "acceptance"):
+            if checks.get(step_id) not in ("done", "not_applicable"):
+                needs.append(_KUBE_CHECKS[step_id])
+    if (has_lab_proof or checks.get("lab_execution") not in ("done", "not_applicable")) and not lab_proven and (has_lab_proof or checked):
+        needs.append(_KUBE_CHECKS["lab_execution"])
+    return needs
+
+
 def _add_kubedojo(
     ctx: MonitorContext, primary: Path, pages: dict[str, dict[str, Any]], kinds: list[dict[str, Any]],
     errors: list[dict[str, str]],
-) -> None:
+) -> dict[str, Any] | None:
     try:
         repo = registered_repo(lesson_acceptance.PROJECT_KEY)
         if repo.authorized_visibility != "public":
-            return
+            return None
         if ctx.root is not None:
             root = ctx.root / repo.local_name
             if not root.is_dir() or root.is_symlink():
-                return
+                return None
         else:
             _, root = resolve_fleet_repo(repo.key, primary_root=primary)
     except (OSError, ValueError):
         errors.append({"file": "KubeDojo", "error": "checkout unavailable"})
-        return
+        return None
     docs = _resolve_under(root, "src/content/docs")
     if not docs or not docs.is_dir():
         errors.append({"file": "KubeDojo", "error": "page files unavailable"})
-        return
+        return None
     files = sorted(p.relative_to(docs).as_posix() for p in docs.rglob("*")
                    if p.suffix in (".md", ".mdx") and p.is_file() and not p.is_symlink())
     body = lesson_acceptance._fetch()
     report = _decode_json(body) if body and len(body) <= lesson_acceptance.settings()["max_bytes"] else None
     rows = _by_path(report, lesson_acceptance._SCHEMA)
     ledger = _resolve_under(root, "docs/content-upgrade/page-reviews.json")
-    records = _by_path(_read_json_file(ledger, max_bytes=_KUBE_LEDGER_LIMIT) if ledger else None,
-                       "kubedojo.page_reviews.v1")
-    if (not isinstance(report, dict) or report.get("coverage_health") != "known"
-            or not rows or rows.keys() != set(files) or not records):
+    ledger_raw = _read_json_file(ledger, max_bytes=_KUBE_LEDGER_LIMIT) if ledger and ledger.is_file() else None
+    records = _by_path(ledger_raw, "kubedojo.page_reviews.v1")
+    reviews_status = (
+        "missing" if ledger is None or not ledger.is_file()
+        else "ok" if isinstance(ledger_raw, dict) and ledger_raw.get("schema") == "kubedojo.page_reviews.v1" and isinstance(ledger_raw.get("pages"), list)
+        else "unreadable"
+    )
+    coverage_ok = bool(
+        isinstance(report, dict)
+        and report.get("coverage_health") == "known"
+        and rows
+        and rows.keys() == set(files)
+        and records
+    )
+    if not coverage_ok:
         errors.append({"file": "KubeDojo", "error": "coverage or review records incomplete"})
         rows = {}
     gh_get = _kube_github_reader(ctx)
-    deployed_paths = _kube_deployed_paths(root, repo.github, gh_get)
-    lab_pilot_paths = _kube_lab_pilot_paths(root, repo.github, gh_get)
+    deployed_present, deployed_unchanged, deployed_known, deployed_exact = _kube_deployed_paths(root, repo.github, gh_get)
+    lab_pilot_paths, lab_pilot_known = _kube_lab_pilot_paths(root, repo.github, gh_get)
     lab_proofs = _kube_lab_proofs(root)
+    sweep_by_path, sweep_status, sweep_updated_at = _kube_sweep_state(root)
+
+    en_lessons = [rel for rel in files if _kube_page_class(rel) == "lesson"]
+    nav_tracks, nav_dirs, nav_links, plan_order, foundations_order, nav_status = _kube_navigation(root, en_lessons)
+    if nav_status == "unreadable":
+        errors.append({"file": "KubeDojo", "error": "site navigation unreadable"})
+
+    # Match each English lesson to its primary navigation track (longest matching directory prefix).
+    track_defs: list[dict[str, Any]] = list(nav_tracks)
+    track_by_id: dict[str, dict[str, Any]] = {t["id"]: t for t in track_defs}
+
+    def _assign_track(rel: str) -> str:
+        best_id: str | None = None
+        best_len = -1
+        for tr in track_defs:
+            for prefix in tr["prefixes"]:
+                if (rel == prefix or rel.startswith(prefix + "/")) and len(prefix) > best_len:
+                    best_len = len(prefix)
+                    best_id = tr["id"]
+        if best_id is not None:
+            return best_id
+        parts = Path(rel).parts
+        fallback_id = f"{parts[0]}/{parts[1]}" if parts[0] == "k8s" and len(parts) > 2 else (parts[0] if len(parts) > 1 else "shared")
+        if fallback_id not in track_by_id:
+            fallback_title = fallback_id.split("/")[-1].replace("-", " ").upper() if fallback_id.startswith("k8s/") else fallback_id.replace("-", " ").title()
+            tr = {"id": fallback_id, "title": fallback_title, "prefixes": (fallback_id,)}
+            track_defs.append(tr)
+            track_by_id[fallback_id] = tr
+        return fallback_id
+
     site = repo.github.partition("/")[2]
+    track_lessons: dict[str, list[tuple[tuple[Any, ...], dict[str, Any]]]] = {t["id"]: [] for t in track_defs}
+    excluded_counts = {"index": 0, "error": 0, "other": 0, "parked_uk": 0}
+    parked_uk_public = 0
+
     for locale, language in (("en", "English"), ("uk", "Ukrainian")):
         observations = []
         for rel in files:
             if rel.startswith("uk/") != (locale == "uk"):
                 continue
+            page_cls = _kube_page_class(rel)
             raw = _read_regular_bytes(docs / rel, max_bytes=_MAX_PAGE_SOURCE_BYTES)
             header = (raw or b"")[:_MAX_TITLE_SCAN_BYTES].decode("utf-8", "replace").split("\n---", 1)[0]
             title = re.search(r"""(?m)^title:[ \t]*["']?(.+?)["']?[ \t]*$""", header)
             address = re.search(r"""(?m)^slug:[ \t]*["']?([^"'\s]+)""", header)
+            sidebar_order = _kube_sidebar_order(header)
             stem = Path(rel).with_suffix("").as_posix()
             route = address[1] if address else stem.removesuffix("/index")
             route = "" if route == "index" else route
             valid = (not route or _safe_rel_path(route) == route) and (route.split("/")[0] == "uk") == (locale == "uk")
+            doc_path = f"src/content/docs/{rel}"
+            receipt = records.get(rel, {})
+            cov_row = rows.get(rel, {})
+            page_sha = _sha256_bytes(raw) if raw and valid else None
             checks = _kube_checks(
-                root, rel, raw if valid else None, locale, rows.get(rel, {}), records.get(rel, {}),
-                repo_slug=repo.github, deployed_paths=deployed_paths, lab_pilot_paths=lab_pilot_paths,
-                lab_proof=lab_proofs.get(rel),
+                root, rel, raw if valid else None, locale, cov_row, receipt,
+                repo_slug=repo.github, deployed_paths=deployed_unchanged, lab_pilot_paths=lab_pilot_paths,
+                lab_proof=lab_proofs.get(rel), page_sha=page_sha,
             )
-            live = checks["deployed_smoke"] == "done"
+            smoke_done = checks["deployed_smoke"] == "done"
+            in_deploy_unchanged = valid and doc_path in deployed_unchanged
+            in_deploy_present = valid and doc_path in deployed_present
+            live = smoke_done or in_deploy_present
+            site_state = (
+                "public" if smoke_done
+                else "deployed" if in_deploy_unchanged
+                else "stale" if in_deploy_present
+                else "not_public" if deployed_exact
+                else "not_confirmed"
+            )
             ready = checks["acceptance"] == "done"
+            local_review_ok, stale_review = _kube_local_review_status(
+                raw if valid else None, receipt, cov_row, page_sha=page_sha,
+            )
+            sweep_entry = sweep_by_path.get(rel) if sweep_status == "ok" else None
+            checked = local_review_ok or (sweep_entry is not None)
+            lab_proven = (
+                checks["lab_execution"] == "done"
+                or (local_review_ok and receipt.get("independent_statuses", {}).get("lab_execution") == "pass")
+            )
+            d_open = sweep_entry["findings"]["open"]["P1"] if sweep_entry else None
+            d_not_judged = sweep_entry["findings"]["not_judged"]["P1"] if sweep_entry else None
+            d_repaired = sweep_entry["findings"]["repaired"]["P1"] if sweep_entry else None
+            any_sweep_open = bool(
+                sweep_entry
+                and any(
+                    sweep_entry["findings"][st][pr] > 0
+                    for st in ("open", "not_judged")
+                    for pr in _KUBE_SWEEP_PRIORITIES
+                )
+            )
+            if d_open:
+                segment = "dangerous_open"
+            elif ready and not any_sweep_open:
+                segment = "ready"
+            elif checked or lab_proven or stale_review:
+                segment = "needs_work"
+            else:
+                segment = "not_checked"
             slug = re.sub("[^a-z0-9-]", "-", stem.lower()).strip("-")[:100] or "page"
-            observations.append({
-                "slug": f"{slug}-{_sha256_bytes(rel.encode())[:12]}",
+            full_slug = f"{slug}-{_sha256_bytes(rel.encode())[:12]}"
+            missing_words = _kube_missing_words(
+                checks=checks, checked=checked, stale_review=stale_review,
+                lab_proven=lab_proven, has_lab_proof=rel in lab_proofs, sweep=sweep_entry,
+            )
+            track_id = _assign_track(rel) if page_cls == "lesson" else None
+            sweep_compact = (
+                {
+                    "read_at": sweep_entry["read_at"],
+                    "read_by": sweep_entry["read_by"],
+                    "dangerous_open": d_open,
+                    "dangerous_not_judged": d_not_judged,
+                    "dangerous_repaired": d_repaired,
+                    "repairs": sweep_entry["repairs"],
+                    "lab_run": sweep_entry["lab_run"],
+                }
+                if sweep_entry is not None
+                else None
+            )
+            obs: dict[str, Any] = {
+                "slug": full_slug,
                 "title": _safe_text(title[1] if title else stem, max_chars=_TEXT_MEDIUM),
                 "url": f"https://{site}/{route + '/' if route else ''}" if valid else None,
-                "published": live, "places": {"repository": {"state": "present"},
-                    "public_site": {"public": live, "state": "public" if live else "not_confirmed"}},
-                "release": {"ready": ready, "verdict": "proved" if ready else "unknown",
-                            "missing": [k for k, v in checks.items() if v == "unknown"]},
+                "published": live,
+                "places": {
+                    "repository": {"state": "present"},
+                    "public_site": {"public": live, "state": site_state},
+                },
+                "release": {
+                    "ready": ready,
+                    "verdict": "proved" if ready else "unknown",
+                    "missing": [k for k, v in checks.items() if v == "unknown"],
+                },
                 "steps": [{"id": k, "title": _KUBE_CHECKS[k], "status": v} for k, v in checks.items()],
-            })
+                "page_class": page_cls,
+                "track": track_id,
+                "checked": checked,
+                "lab_proven": lab_proven,
+                "_has_unproven_lab_proof": bool(rel in lab_proofs and not lab_proven),
+                "segment": segment,
+                "missing_words": missing_words,
+                "sweep": sweep_compact,
+            }
+            observations.append(obs)
+            if page_cls == "lesson" and track_id is not None:
+                order_key = _kube_course_order(
+                    rel, route, sidebar_order,
+                    directories=nav_dirs, links=nav_links,
+                    plan_order=plan_order, foundations_order=foundations_order,
+                )
+                track_lessons.setdefault(track_id, []).append((order_key, obs))
+            else:
+                excluded_counts[page_cls] += 1
+                if page_cls == "parked_uk" and live:
+                    parked_uk_public += 1
         _add_observations(pages, kinds, kind=f"kubedojo-{locale}", title=f"KubeDojo · {language}",
                           observations=observations)
+
+    checked_known = reviews_status == "ok" or sweep_status == "ok"
+    track_summaries: list[dict[str, Any]] = []
+    tot_lessons = tot_public = tot_checked = tot_lab = tot_accepted = 0
+    tot_sweep_checked = tot_d_open = tot_d_not_judged = tot_d_repaired = 0
+    tot_lab_unproven = False
+    tot_segments = {"ready": 0, "needs_work": 0, "dangerous_open": 0, "not_checked": 0}
+    for tr in track_defs:
+        items = [obs for _, obs in sorted(track_lessons.get(tr["id"], ()), key=lambda pair: pair[0])]
+        if not items:
+            continue
+        segs = {"ready": 0, "needs_work": 0, "dangerous_open": 0, "not_checked": 0}
+        t_pub = t_chk = t_lab = t_acc = 0
+        t_sw = t_do = t_dnj = t_dr = 0
+        t_lab_unproven = False
+        for obs in items:
+            segs[obs["segment"]] += 1
+            if obs["published"]:
+                t_pub += 1
+            if obs["checked"]:
+                t_chk += 1
+            if obs["lab_proven"]:
+                t_lab += 1
+            if obs.pop("_has_unproven_lab_proof", False):
+                t_lab_unproven = True
+            if obs["release"]["ready"]:
+                t_acc += 1
+            sw = obs["sweep"]
+            if sw is not None:
+                t_sw += 1
+                t_do += sw["dangerous_open"]
+                t_dnj += sw["dangerous_not_judged"]
+                t_dr += sw["dangerous_repaired"]
+        n_lessons = len(items)
+        tot_lessons += n_lessons
+        tot_public += t_pub
+        tot_checked += t_chk
+        tot_lab += t_lab
+        tot_accepted += t_acc
+        tot_sweep_checked += t_sw
+        tot_d_open += t_do
+        tot_d_not_judged += t_dnj
+        tot_d_repaired += t_dr
+        tot_lab_unproven = tot_lab_unproven or t_lab_unproven
+        for seg_key, seg_val in segs.items():
+            tot_segments[seg_key] += seg_val
+        track_lab_known = lab_pilot_known or not t_lab_unproven
+        track_summaries.append({
+            "id": tr["id"],
+            "title": tr["title"],
+            "lessons": n_lessons,
+            "public": t_pub if deployed_exact else None,
+            "checked": t_chk if checked_known else None,
+            "lab_proven": t_lab if track_lab_known else None,
+            "accepted": t_acc if coverage_ok else None,
+            "sweep_checked": t_sw if sweep_status == "ok" else None,
+            "dangerous_open": t_do if (sweep_status == "ok" and t_sw > 0) else None,
+            "dangerous_not_judged": t_dnj if (sweep_status == "ok" and t_sw > 0) else None,
+            "dangerous_repaired": t_dr if (sweep_status == "ok" and t_sw > 0) else None,
+            "segments": segs,
+            "lesson_slugs": [obs["slug"] for obs in items],
+        })
+    for page_obj in pages.values():
+        page_obj.pop("_has_unproven_lab_proof", None)
+
+    totals_lab_known = lab_pilot_known or not tot_lab_unproven
+    return {
+        "sources": {
+            "navigation": nav_status,
+            "deployment": "ok" if deployed_exact else "partial" if deployed_known else "unknown",
+            "reviews": reviews_status,
+            "coverage": "ok" if coverage_ok else "unavailable",
+            "lab": "ok" if lab_pilot_known else "unknown",
+            "sweep": sweep_status,
+            "sweep_updated_at": sweep_updated_at,
+        },
+        "totals": {
+            "lessons": tot_lessons,
+            "public": tot_public if deployed_exact else None,
+            "checked": tot_checked if checked_known else None,
+            "lab_proven": tot_lab if totals_lab_known else None,
+            "accepted": tot_accepted if coverage_ok else None,
+            "sweep_checked": tot_sweep_checked if sweep_status == "ok" else None,
+            "dangerous_open": tot_d_open if (sweep_status == "ok" and tot_sweep_checked > 0) else None,
+            "dangerous_not_judged": tot_d_not_judged if (sweep_status == "ok" and tot_sweep_checked > 0) else None,
+            "dangerous_repaired": tot_d_repaired if (sweep_status == "ok" and tot_sweep_checked > 0) else None,
+            "segments": tot_segments,
+        },
+        "tracks": track_summaries,
+        "excluded": {
+            **excluded_counts,
+            "parked_uk_public": parked_uk_public if deployed_exact else None,
+        },
+    }
 
 
 @dataclass(frozen=True)
@@ -4650,8 +5455,9 @@ def collect_page_life_snapshot(
     # A look covers one page with a workflow. KubeDojo changes with a collection of all pages.
     kinds_summary: list[dict[str, Any]] = []
     coverage: dict[str, dict[str, Any]] = {}
+    kubedojo_summary: dict[str, Any] | None = None
     if look is None:
-        _add_kubedojo(ctx, root, coverage, kinds_summary, workflow_errors)
+        kubedojo_summary = _add_kubedojo(ctx, root, coverage, kinds_summary, workflow_errors)
     if not workflows and not coverage:
         return {
             "schema_version": SNAPSHOT_SCHEMA,
@@ -4787,6 +5593,16 @@ def collect_page_life_snapshot(
             for pr_val in task_item.get("prs") or []:
                 if isinstance(pr_val, int):
                     tasks_by_pr_idx.setdefault(pr_val, []).append(task_item)
+
+    # Match directory PRs in Git order without scanning the entire file history
+    # for each page. A file can lie under more than one of the page's prefixes.
+    directory_prs: dict[str, list[int]] = {}
+    pr_commits: list[dict[str, Any]] = []
+    for path, commit in file_commits.items():
+        if isinstance(commit.get("pr_number"), int):
+            for slash in re.finditer("/", path):
+                directory_prs.setdefault(path[:slash.end()], []).append(len(pr_commits))
+            pr_commits.append(commit)
 
     # One Git process lists the files of all pages. A look needs those of one page alone.
     listed = None if look else cache(partial(page_state.listed_files, root, page_state.FOLDERS, timeout=_GIT_TIMEOUT_S))
@@ -4940,20 +5756,18 @@ def collect_page_life_snapshot(
                             "subject": commit_info["subject"],
                         })
             # Also include commits of files inside page-specific directories.
-            prefixes_for_page = tuple(page_dir_prefixes)
-            for rel_p, commit_info in file_commits.items():
-                if rel_p.startswith(prefixes_for_page):
-                    dir_pr = commit_info.get("pr_number")
-                    if isinstance(dir_pr, int):
-                        page_pr_set.add(dir_pr)
-                        bucket = page_commits_by_pr.setdefault(dir_pr, [])
-                        if not any(c["sha"] == commit_info["sha"] for c in bucket):
-                            bucket.append({
-                                "sha": commit_info["sha"],
-                                "short_sha": commit_info["short_sha"],
-                                "date": commit_info["date"],
-                                "subject": commit_info["subject"],
-                            })
+            for position in sorted({i for prefix in page_dir_prefixes for i in directory_prs.get(prefix, ())}):
+                commit_info = pr_commits[position]
+                dir_pr = commit_info["pr_number"]
+                page_pr_set.add(dir_pr)
+                bucket = page_commits_by_pr.setdefault(dir_pr, [])
+                if not any(c["sha"] == commit_info["sha"] for c in bucket):
+                    bucket.append({
+                        "sha": commit_info["sha"],
+                        "short_sha": commit_info["short_sha"],
+                        "date": commit_info["date"],
+                        "subject": commit_info["subject"],
+                    })
 
             page_prs = sorted(page_pr_set, reverse=True)
             reading_id = "cto-pubread-" + _public_page(wf, slug).replace("/", "-")
@@ -5793,6 +6607,7 @@ def collect_page_life_snapshot(
         "pages": pages_by_key,
         "prompts": prompt_store,
         "workflow_errors": workflow_errors,
+        "kubedojo": kubedojo_summary,
     }
 
 
@@ -5895,6 +6710,15 @@ def project_list_response(
             "waiting_for": page.get("waiting_for"),
             "last_updated": page.get("last_updated"),
             "history": {name: (page.get("history") or {}).get(name) for name in ("state", "reason", "updated_at")},
+            **({
+                "page_class": page.get("page_class"),
+                "track": page.get("track"),
+                "checked": page.get("checked"),
+                "lab_proven": page.get("lab_proven"),
+                "segment": page.get("segment"),
+                "missing_words": list(page.get("missing_words") or []),
+                "sweep": page.get("sweep"),
+            } if page.get("plan_status") == "coverage" else {}),
             "steps": [
                 {
                     "id": s.get("id"),
@@ -5946,6 +6770,7 @@ def project_list_response(
         "plan_comparison": plan_comparison,
         "pages": filtered,
         "workflow_errors": list(snapshot.get("workflow_errors") or []),
+        "kubedojo": snapshot.get("kubedojo"),
     }
 
 
@@ -5964,6 +6789,14 @@ def _dashboard_state(page: Mapping[str, Any]) -> dict[str, Any]:
         "attention_steps": page.get("attention_steps"),
         "older_plan_steps": page.get("older_plan_steps"),
         "accepted_exception_steps": page.get("accepted_exception_steps"),
+        **({
+            "page_class": page.get("page_class"),
+            "track": page.get("track"),
+            "checked": page.get("checked"),
+            "lab_proven": page.get("lab_proven"),
+            "segment": page.get("segment"),
+            "missing_words": page.get("missing_words"),
+        } if page.get("plan_status") == "coverage" else {}),
         "next_action": {key: action.get(key) for key in (
             "step_id", "needs_decision", "decision_reason", "starts_by_itself", "in_progress",
         )} if action else None,
@@ -5991,9 +6824,14 @@ def project_dashboard_list(snapshot: Mapping[str, Any], **filters: Any) -> dict[
         index = indexes.setdefault(json.dumps(state, ensure_ascii=False), len(states))
         if index == len(states):
             states.append(state)
-        pages.append({"kind": page["kind"], "slug": page["slug"], "title": page["title"], "row_state": index,
-                      "url": page["url"], "published_at": page["published_at"],
-                      "versions": page["versions"], "release": page["release"]})
+        row_entry: dict[str, Any] = {
+            "kind": page["kind"], "slug": page["slug"], "title": page["title"], "row_state": index,
+            "url": page["url"], "published_at": page["published_at"],
+            "versions": page["versions"], "release": page["release"],
+        }
+        if page.get("sweep") is not None:
+            row_entry["sweep"] = page["sweep"]
+        pages.append(row_entry)
     result.update(pages=pages, row_states=states)
     result["kinds"] = [
         {**{key: kind.get(key) for key in ("kind", "title", "steps", "missing_by_step")},
@@ -6015,7 +6853,7 @@ def page_filter_index(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             **{name: page.get(name) for name in (
                 "kind", "slug", "title", "url", "published", "published_at", "versions", "release",
                 "missing_count", "invalid_count", "missing_steps", "invalid_steps", "older_plan_invalid_steps",
-                "next_action", "waiting_for",
+                "next_action", "waiting_for", "sweep",
             )},
         }
     return {**{k: v for k, v in snapshot.items() if k not in {"pages", "prompts", "shared"}}, "page_index": index}
@@ -6194,6 +7032,7 @@ def warming_list_response(*, kind: str | None = None, missing: str | None = None
         },
         "pages": [],
         "workflow_errors": [],
+        "kubedojo": None,
     }
 
 

@@ -26,6 +26,7 @@ import fcntl
 import hashlib
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -35,19 +36,21 @@ import threading
 import time
 import unicodedata
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field, fields, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from subprocess import TimeoutExpired
 from typing import Any, Literal, Protocol, TypeGuard, cast
 
+from lu_machinery import state_paths
 from lu_machinery.agent_runtime import agy_accounts
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, task_scratch
 from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
 from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
 from lu_machinery.common.safe_open import safe_open_below
-from lu_machinery.dispatcher import agy_sandbox, pool_selector, providers, write_boundary
+from lu_machinery.dispatcher import agy_sandbox, pool_selector, providers, scratch, write_boundary
 from lu_machinery.dispatcher.placement_base import (
     _BLOB,
     _ID,
@@ -83,6 +86,9 @@ SOURCES_BLOB = "sources-capture"
 DELIVERY_BLOB = "final-delivery"
 SESSION_BLOB = "session"
 ARTIFACT_MANIFEST = "artifact-manifest"
+TEST_ARTIFACTS_BLOB = "test-artifacts"
+AUTO_ARTIFACT_FILES = 1200  # not-a-parameter: headroom over the 1,039-file incident
+AUTO_ARTIFACT_BYTES = 64 * 1024**2  # not-a-parameter: automatic copies only, below the hard import budget
 MAX_ARTIFACT_FILES = 2048  # not-a-parameter: shared wire limit for numbered artifact blobs
 _MAX_ARTIFACT_DIRS = 1024  # not-a-parameter: shared tree limit for peer export and main validation
 _MAX_ARTIFACT_OMISSIONS = MAX_ARTIFACT_FILES + _MAX_ARTIFACT_DIRS
@@ -93,6 +99,7 @@ RECOVERY_META_BLOB = "recovery-manifest"
 RECOVERY_BUNDLE_BLOB = "recovery-bundle"
 _RECORD_TEXT_MAX = 1024  # at most this much of a remote refusal's text enters the record's error
 SETTINGS_ENV = "LU_PLACEMENT_SETTINGS"
+CLOSED_SERVER_ENV = "LU_DISPATCH_CLOSED_SERVER_FILE"
 _SETTINGS_MAX_BYTES = 64 * 1024
 _PRIVATE_V4_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 _PRIVATE_V6_NETWORK = ipaddress.IPv6Network("fc00::/7")
@@ -100,13 +107,14 @@ RECENT_START_WINDOW_S = 60.0  # not-a-parameter: 1-minute kernel loadavg lag win
 RECENT_START_LOAD_STEP = 0.30  # not-a-parameter: immediate per-start load credit before loadavg rises (#3584)
 SERVER_BALANCE_MARGIN = 0.25  # not-a-parameter: anti-flapping margin preferring peer near equal load (#3584)
 PLACED_AGENTS = frozenset({"agy", "claude", "codex", "cursor", "grok", "opencode"})
+PLACED_DEADLINES = ("hard_timeout", "silence_timeout", "initial_response_timeout")
 # Agents whose workspace-write run may be placed: the peer runs them as main runs a write worker, in a checkout of
 # the start head, and main lands their commits (``worker._land_placed_commits``).
 PLACED_WRITE_AGENTS = frozenset({"agy", "claude", "codex"})
 _SOURCES_OPTIONS = frozenset({"language_lane", "research_task_family", "research_track"})
 _SHORT_OPTIONS = frozenset({"rules", "rules_sha256", "research_role"})
 PLACED_OPTIONS = _SOURCES_OPTIONS | _SHORT_OPTIONS | frozenset({
-    "start_page", "start_page_sha256", "start_time", "start_project", "start_sender", "start_head",
+    "continuation", "start_page", "start_page_sha256", "start_time", "start_project", "start_sender", "start_head",
     "data_class", "max_budget_usd", "max_tokens", "pr", "require_review_verdict", "review_profile",
     "review_mode", "review_author_model", "risk", "placement_github_networks", "push_gate"})
 # Why an uncommitted run's imported delivery was never published, by the status it settled with.
@@ -636,6 +644,8 @@ class PlacementConfiguration:
 
 
 class HelloHands(Hands, Protocol):
+    def probe_session(self, continuation: str) -> str | None: ...
+
     def hello(self) -> Mapping[str, object]: ...
 
     def stage(self, h: str, source_task_id: str, source_nonce: str, sha256: str,
@@ -692,11 +702,32 @@ _OMISSION_RULES = {"unsafe_name", "depth", "symlink", "hardlink", "special_file"
                    "unreadable_directory", "foreign_owner"}
 
 
+def _artifact_references(output: int, parent: int) -> str:
+    """The seal runs before final moves out of .task. Stream-only providers report their answer in stdout."""
+    limit = PlacementSettings.parser_input_bytes
+    final = scratch.artifact_reference(parent, "final", limit=limit) or scratch.artifact_reference(output, "final", limit=limit)
+    task = scratch.artifact_reference(parent, "task.json")
+    delivery = scratch.artifact_reference(parent, DELIVERY_BLOB) or scratch.artifact_reference(output, DELIVERY_BLOB)
+    if task:
+        record = _load_json(task.encode(), "artifacts_invalid")
+        if not isinstance(record, dict) or not isinstance(record.get("agent"), str):
+            raise ValueError("unknown artifact provider")
+        structured = (record.get("options") or {}).get("output_schema_path") is not None
+        # A schema-bound final is authoritative. A plain final may be only the last paragraph.
+        if not (structured and final) and (raw := scratch.artifact_reference(output, "stdout", limit=limit)):
+            schema: dict[str, Any] = {"output_schema": {}} if structured else {}
+            parsed = providers.load(record["agent"]).parse(raw, "", 0, final or None, **schema)
+            final = parsed.text or final or raw
+    return scratch.reference_text(final, task, delivery)
+
+
 def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
-                  omitted: dict[str, list[str]] | None = None) -> dict[str, bytes]:
+                  omitted: dict[str, list[str]] | None = None,
+                  tests: scratch.TestArtifacts | None = None) -> dict[str, bytes]:
     """Anchor every read to open directories. Only quiet artifact collection may omit individual entries."""
     files: dict[str, bytes] = {}
     directories = 0
+    mount: int | None = None
     max_files = MAX_ARTIFACT_FILES if artifacts else MAX_STAGED_FILES
     max_dirs = _MAX_ARTIFACT_DIRS if artifacts else _MAX_STAGED_DIRS
 
@@ -725,9 +756,6 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
                     continue
                 info = entry.stat(follow_symlinks=False)
                 if stat.S_ISDIR(info.st_mode):
-                    directories += 1
-                    if directories > max_dirs:
-                        raise refusal("directory_count", ".inputs directory count exceeded")
                     if not info.st_mode & stat.S_IRUSR or (artifacts and not info.st_mode & stat.S_IXUSR):
                         omit(path, "unreadable_directory")
                         continue
@@ -737,9 +765,20 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
                         omit(path, "unreadable_directory")
                         continue
                     try:
+                        if tests is not None and mount is not None:
+                            if task_scratch.fd_mount_id(child) != mount or not os.path.samestat(info, os.fstat(child)):
+                                raise refusal("changed")
+                            if tests.exclude(path, info, child, mount=mount):
+                                continue
+                        directories += 1
+                        if directories > max_dirs:
+                            raise refusal("directory_count", ".inputs directory count exceeded")
                         visit(child, path + "/")
                     finally:
                         os.close(child)
+                    continue
+                if (tests is not None and mount is not None and stat.S_ISLNK(info.st_mode)
+                        and tests.exclude(path, info, None, mount=mount)):
                     continue
                 if not stat.S_ISREG(info.st_mode):
                     omit(path, "symlink" if stat.S_ISLNK(info.st_mode) else "special_file")
@@ -781,15 +820,23 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
         except ComponentOpenError as exc:
             raise refusal("output_symlink" if exc.kind == "symlinked" else "output_invalid") from exc
         try:
-            parent = open_directory_component(output, root.parent.name)
-        except ComponentOpenError as exc:
-            raise refusal("parent_symlink" if exc.kind == "symlinked" else "parent_invalid") from exc
+            try:
+                parent = open_directory_component(output, root.parent.name)
+            except ComponentOpenError as exc:
+                raise refusal("parent_symlink" if exc.kind == "symlinked" else "parent_invalid") from exc
+            try:
+                opened = open_directory_component(parent, root.name)
+                if tests is not None and root.parent.name == ".task":
+                    try:
+                        tests.references = _artifact_references(output, parent)
+                    except Exception as exc:
+                        os.close(opened)
+                        raise refusal("references") from exc
+                return opened
+            finally:
+                os.close(parent)
         finally:
             os.close(output)
-        try:
-            return open_directory_component(parent, root.name)
-        finally:
-            os.close(parent)
 
     try:
         try:
@@ -799,6 +846,10 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
                 raise refusal("missing") from None
             return {}
         try:
+            if tests is not None:
+                mount = task_scratch.fd_mount_id(fd)
+                if mount is None:
+                    raise refusal("mount")
             visit(fd, "")
         finally:
             os.close(fd)
@@ -806,7 +857,7 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
         raise refusal("symlink" if exc.kind == "symlinked" else exc.kind.replace("-", "_")) from exc
     except PermissionError as exc:
         raise refusal("unreadable_directory") from exc
-    except OSError as exc:
+    except (OSError, RecursionError, task_scratch.ContainmentError) as exc:
         raise refusal("read_error") from exc
     return files
 
@@ -814,15 +865,21 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
 def export_artifacts(root: Path, out: Path, *, collect: bool = False) -> None:
     """Keep the read-only seal all-or-nothing. Its worker defers a refusal to quiet collection (#3362)."""
     omitted: dict[str, list[str]] = {}
-    files = _staged_files(root, PlacementSettings.import_budget_bytes, artifacts=True,
+    tests = scratch.TestArtifacts()
+    files = _staged_files(root, PlacementSettings.import_budget_bytes, artifacts=True, tests=tests,
                           omitted=omitted if collect else None)
-    if files or omitted:
+    if files or omitted or (collect and tests.kinds):
         manifest = []
         for index, (path, data) in enumerate(sorted(files.items())):
             agy_sandbox._write_private(out / f"artifact-{index}", data)
             manifest.append({"path": path, "size": len(data), "sha256": _sha256(data)})
-        doc = {"files": manifest, "omitted": omitted} if omitted else manifest
+        doc: Any = {"files": manifest, "omitted": omitted} if omitted else manifest
+        if collect and tests.kinds:
+            doc = {"files": manifest, "test_artifacts": tests.summary(), **({"omitted": omitted} if omitted else {})}
         agy_sandbox._write_private(out / ARTIFACT_MANIFEST, json.dumps(doc, ensure_ascii=False).encode())
+    if not collect and tests.kinds:
+        # Keep the strict list seal compatible with old readers, which ignore extra result blobs.
+        agy_sandbox._write_private(out / TEST_ARTIFACTS_BLOB, json.dumps(tests.summary()).encode())
 
 
 def _artifact_paths(files: Mapping[str, Any], staged: Path, *, bounded: bool) -> list[str]:
@@ -856,9 +913,20 @@ def _validate_artifact_rows(files: Mapping[str, Any], manifest: list[Any]) -> li
     return paths
 
 
-def _collection_manifest(raw: bytes) -> tuple[list[Any], dict[str, list[str]]]:
+def _test_counts(doc: object) -> dict[str, int]:
+    if (not isinstance(doc, dict) or set(doc) != {"folders", "bytes"}
+            or any(type(n) is not int or not 0 <= n <= scratch.MAX_ARTIFACT_COUNT for n in doc.values()) or not doc["folders"]):
+        raise PlacementImportRefused("artifacts_invalid")
+    return doc
+
+
+def _collection_manifest(raw: bytes, tests: dict[str, int] | None = None) -> tuple[list[Any], dict[str, list[str]]]:
     """Only unsealed collection accepts omissions. Older collectors reject the object and retain the run."""
     doc = _load_json(raw, "artifacts_invalid")
+    if isinstance(doc, dict) and "test_artifacts" in doc and tests is not None:
+        tests.update(_test_counts(doc.pop("test_artifacts")))
+        if set(doc) == {"files"} and isinstance(doc["files"], list) and len(doc["files"]) <= MAX_ARTIFACT_FILES:
+            return doc["files"], {}
     if isinstance(doc, list) and 0 < len(doc) <= MAX_ARTIFACT_FILES:
         return doc, {}
     if (not isinstance(doc, dict) or set(doc) != {"files", "omitted"}
@@ -881,6 +949,15 @@ def _check_artifact_space(root: Path, incoming: int, floor: int) -> None:
         raise PlacementImportRefused("import_disk_floor")
 
 
+class GitHubNetworksPending(PlacementError):
+    """A temporary refusal while pricing an upload must reach admission with its reset intact."""
+
+    def __init__(self, reset_at: int | None = None) -> None:
+        super().__init__("placement_github_networks_unavailable",
+                         "GitHub could not supply its address ranges in time to start this task.")
+        self.reset_at = reset_at
+
+
 def main_only_reason(record_path: Path, *, takeover: bool, budget: int = PlacementSettings.upload_budget_bytes,
                      check_upload: Callable[[dict[str, bytes]], None] | None = None) -> str | None:
     """Dependencies that launch_blobs and the live task's relay cannot provide on a peer."""
@@ -890,6 +967,8 @@ def main_only_reason(record_path: Path, *, takeover: bool, budget: int = Placeme
         staged = _staged_files(record_path.with_suffix(".inputs"), budget)
         if check_upload is not None:
             check_upload(staged)
+    except GitHubNetworksPending:
+        raise  # This is an outage, not a dependency that requires main.
     except PlacementError as exc:
         return str(exc)
     return None
@@ -921,6 +1000,54 @@ def _missing_capability(snap: Snapshot, origin: str | None, model: str | None, a
     return None
 
 
+def closed_server_path() -> Path:
+    """The coordinator router and dispatcher normally share this one entry."""
+    override = os.environ.get(CLOSED_SERVER_ENV)
+    return Path(override) if override else state_paths.batch_state_path("cto", "closed-server.json")
+
+
+def closed_servers() -> dict[str, str]:
+    """Read the current operator closure afresh. Never put free text in a ticket or warning."""
+    try:
+        path = closed_server_path()
+        if not path.is_absolute():
+            raise ValueError
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError
+            data = stream.read(_SETTINGS_MAX_BYTES + 1)
+        if len(data) > _SETTINGS_MAX_BYTES:
+            raise ValueError
+        row = _fields(json_depth.loads(data, max_depth=_JSON_MAX_DEPTH), "server until reason")
+        server, reason = row["server"], row["reason"]
+        if not isinstance(server, str) or not _ID.fullmatch(server) or not isinstance(reason, str) or not reason.strip():
+            raise ValueError
+        until = datetime.fromisoformat(row["until"])
+        if until.tzinfo != UTC:
+            raise ValueError
+        return {server: row["until"]} if until > datetime.now(UTC) else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, TypeError, ValueError, RecursionError) as exc:
+        logging.getLogger(__name__).warning("Cannot read closed-server.json (%s), closing no servers", type(exc).__name__)
+        return {}
+
+
+def require_open(server: str, closed: Collection[str]) -> None:
+    if server in closed:
+        raise PlacementError("server_closed", server)
+
+
+class MainClosed(PlacementError):
+    """A closed fallback must still tell the queue which peers could run this job."""
+
+    def __init__(self, decision: Decision, head: str | None = None) -> None:
+        super().__init__("server_closed", MAIN)
+        self.decision = decision
+        self.head = head
+
+
 def place(
     settings: PlacementSettings,
     *,
@@ -948,6 +1075,7 @@ def place(
     trial_phase: str = "placement",
     trial_now: float | None = None,
     awaited: frozenset[str] = frozenset(),
+    closed: frozenset[str] = frozenset(),
 ) -> Decision:
     """Choose where one task runs. Off by default: no snapshot (no SSH) is read and main is returned.
 
@@ -967,9 +1095,12 @@ def place(
     if not settings.enabled:
         if canary or server not in (None, MAIN):
             raise PlacementError("placement_disabled", "placement is off; a canary or --server needs it on")
+        require_open(MAIN, closed)
         return Decision(MAIN, "placement: off")
     if canary and not canary_override:
         raise PlacementError("placement_canary_refused", "the canary needs the operator-local override")
+    if server is not None:
+        require_open(server, closed)
     if server == MAIN:
         # Explicit main never depends on another server's state: no snapshot, charge or quarantine is read.
         return Decision(MAIN, "--server")
@@ -1039,7 +1170,9 @@ def place(
     for name, snap in sorted(taken.items()):
         if name == MAIN:
             continue
-        if snap is None:
+        if name in closed:
+            refused[name] = "server_closed"
+        elif snap is None:
             refused[name] = unavailable("snapshot_missing", snap)
         elif snap.weight == "manual_only" and server != name:
             refused[name] = "manual_only"
@@ -1072,7 +1205,9 @@ def place(
     eligible_peers = [(name, score) for name, score in scores.items() if name != MAIN]
     if eligible_peers:
         main_why: str | None = None
-        if MAIN in awaited:
+        if MAIN in closed:
+            main_why = "server_closed"
+        elif MAIN in awaited:
             main_why = "queue_order"
         elif main_refusal is not None:
             main_why = main_refusal
@@ -1090,7 +1225,10 @@ def place(
         if main_eff is not None and peer_eff is not None and peer_eff > main_eff + SERVER_BALANCE_MARGIN:
             return Decision(MAIN, "main has more room", scores, refused)
         return Decision(best_peer, "peer preferred", scores, refused)
-    return Decision(MAIN, "main fallback" if refused else "no peers configured", scores, refused)
+    fallback = Decision(MAIN, "main fallback" if refused else "no peers configured", scores, refused)
+    if MAIN in closed:
+        raise MainClosed(fallback)
+    return fallback
 
 
 # ------------------------------------------------------------------------------------------------ charges
@@ -1277,13 +1415,20 @@ def launch_blobs(spec, record: Mapping[str, Any], *,
     return pack_launch(spec, record, staged, budget)
 
 
+def _check_deadlines(record: Mapping[str, Any]) -> None:
+    for name in PLACED_DEADLINES:
+        if not _number(record.get(name)):
+            raise PlacementError(f"placement_invalid_{name}")
+
+
 def pack_launch(spec, record: Mapping[str, Any], staged: dict[str, bytes], budget: int) -> dict[str, bytes]:
     """Use the same wire representation to price the upload at admission and to launch it."""
     target = write_boundary._final_delivery(dict(record), spec.task_id, record["run_nonce"])
     request = {name: getattr(spec, name) for name in (
         "task_id", "mode", "agent", "model", "effort", "provider", "claude_account", "codex_account",
     )}
-    request.update({name: record[name] for name in ("run_nonce", "hard_timeout", "silence_timeout", "initial_response_timeout")})
+    _check_deadlines(record)
+    request.update({name: record[name] for name in ("run_nonce", *PLACED_DEADLINES)})
     options = {name: value for name, value in spec.options.items() if name in PLACED_OPTIONS}
     # Legacy peers enforce an exact option allowlist. Keep their wire format for ordinary work.
     if "rules" in options or "rules_sha256" in options:
@@ -1294,10 +1439,17 @@ def pack_launch(spec, record: Mapping[str, Any], staged: dict[str, bytes], budge
     if "rules" not in options and not providers.is_ukrainian_content_task(options):
         for key in _SOURCES_OPTIONS:
             options.pop(key, None)
-    # The existing shared client runs on main. The peer receives the public egress policy data, not a login.
+    # The boundary deliberately discards command details. Observe only this lookup's
+    # typed failure so a damaged success can never inherit a previous rate limit.
+    from lu_machinery.common import github_client
+
     try:
-        options["placement_github_networks"] = " ".join(map(str, write_boundary.github_networks()))
+        with github_client.observe_command_failure() as failure:
+            options["placement_github_networks"] = " ".join(map(str, write_boundary.github_networks()))
     except write_boundary.Refused:
+        status = failure.status
+        if status is not None and (status in (408, 429) or 500 <= status <= 599):
+            raise GitHubNetworksPending(failure.reset_at) from None
         raise PlacementError("placement_github_networks_unavailable") from None
     request.update(version=1, recipient=target[0] if target else None, options=options)
     blobs = {"prompt": spec.prompt_file.read_bytes()}
@@ -1375,8 +1527,9 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
         raise PlacementError("placement_request_invalid", "invalid input document") from exc
     if not isinstance(request, dict):
         raise PlacementError("placement_request_invalid")
+    _check_deadlines(request)
     required = {"version", "task_id", "run_nonce", "mode", "agent", "model", "effort", "provider", "claude_account",
-                "codex_account", "recipient", "options", "hard_timeout", "silence_timeout", "initial_response_timeout"}
+                "codex_account", "recipient", "options", *PLACED_DEADLINES}
     extra = set(blobs) - {"spec", "prompt", "output-schema"}
     required.update(request.keys() & {"owned_paths", "staged_inputs", "orchestrator"})
     _owned_paths(request)
@@ -1408,11 +1561,18 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
                    for name in ("effort", "provider", "claude_account", "codex_account", "recipient"))
             or not isinstance(request["options"], dict) or not set(request["options"]) <= PLACED_OPTIONS
             or any(not isinstance(value, str) for value in request["options"].values())
-            or not request["options"].get("placement_github_networks")
-            or not all(_number(request[name]) for name in ("hard_timeout", "silence_timeout", "initial_response_timeout"))):
+            or not request["options"].get("placement_github_networks")):
         raise PlacementError("placement_request_invalid")
     if request["recipient"] is not None and (not _ID.fullmatch(request["recipient"]) or request["recipient"] == task_id):
         raise PlacementError("placement_request_invalid", "invalid recipient")
+    if "continuation" in request["options"]:
+        from lu_machinery.dispatcher.session_continue import check_binding
+
+        agent = request["agent"]
+        try:
+            check_binding(request["options"]["continuation"], agent, request["mode"], request.get(f"{agent}_account"))
+        except ValueError:
+            raise PlacementError("placement_request_invalid", "invalid continuation") from None
     if (request["options"].get("data_class", "").startswith("private-")
             or request["provider"] == write_boundary.SAVANT_PROVIDER):
         raise PlacementError("placement_request_invalid", "provider input needs local handling")
@@ -1648,6 +1808,8 @@ class PlacementRun:
         self.clock = clock or Clock()
         self.publisher = publisher
         self.result_root = result_root if result_root is not None else path.parent
+        self.copy_connections = 0
+        self.wait_for_copy = True
 
     @staticmethod
     def record_path(state_dir: Path, task_id: str, nonce: str) -> Path:
@@ -1783,11 +1945,28 @@ class PlacementRun:
 
     # -- prepare and start
 
+    def _wait_until_open(self) -> None:
+        """A supervisor admitted just before closure already owns its run. Wait outside all locks."""
+        began = None
+        while self.hands.server in closed_servers():
+            if began is None:
+                began = self.clock.now()
+            if _over(self.read()):
+                return  # the normal locked check below handles cancellation and settlement
+            self.clock.sleep(self.settings.retry_interval_s)
+        if began is not None:
+            # The provider still gets its full timeout. Keep the publication window in step.
+            waited = self.clock.now() - began
+            with self._locked() as record:
+                if not _over(record) and record["hard_deadline"] is not None:
+                    record["hard_deadline"] += waited
+
     def prepare(self, spec: Mapping[str, str]) -> bool:
         """Ask the server for the run's checkout and refuse it before any start unless the boundary would accept it.
 
         ``spec`` names the branch, registered origin, head and base the run is pinned to.
         """
+        self._wait_until_open()
         with self._locked() as record:
             if record["status"] in TERMINAL or record["client_cancel_nonce"] is not None:
                 self._close(record, "failed", "placement_settled")
@@ -1819,6 +1998,8 @@ class PlacementRun:
         Nothing returned here authorizes a run elsewhere: a refusal, a lost reply and an unreachable server all
         settle ``failed`` (``cancelled`` when the mark is set) and the CTO re-dispatches as a new task.
         """
+        if n == 1:  # correction launches belong to a run already in progress
+            self._wait_until_open()
         with self._locked() as record:
             if record["status"] in TERMINAL or record["committed"] or record["client_cancel_nonce"] is not None:
                 # Settled, deciding its publication, or cancelled: never a new launch.
@@ -1962,9 +2143,6 @@ class PlacementRun:
                 delivery = self._verified_delivery(record, launch, staged)
                 if no_changes:
                     delivery = None
-                paths = _artifact_paths(launch["files"], staged, bounded=record["mode"] == "read-only")
-                if paths:
-                    self._prepare_artifacts(record, staged, paths, launch["files"])
                 if delivery is not None and self.publisher is None:
                     raise PlacementError("placement_publisher_missing")
                 if final_dest is not None and (response is not None or "final" in launch["files"]):
@@ -2031,7 +2209,10 @@ class PlacementRun:
         """Probe the collector's task_state_lock, including its check for a retired inode."""
         lock = self.path.with_name(self.path.name.removesuffix(".placement.json") + suffix + ".lock")
         with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)) as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise CopyPending from exc
             if not os.path.samestat(os.fstat(stream.fileno()), lock.stat()):
                 raise CopyPending
             yield
@@ -2053,7 +2234,7 @@ class PlacementRun:
         charge = ChargeIndex(self.path.parent)._path(record["server"], record["task_id"], record["nonce"])
         return charge.with_suffix(".kept").is_file() and not charge.exists()
 
-    def collect_artifacts(self) -> dict[str, Any]:
+    def collect_artifacts(self, *, on_demand: bool = False) -> dict[str, Any]:
         """Copy the worker's artifact files off the quiet server before its run directory goes, however the run
         ended (#3362). Only an uncharged, journalled retention retries a failed copy.
 
@@ -2062,21 +2243,31 @@ class PlacementRun:
         still runs, raises ``HandsReplyLost`` or ``HandsUnreachable`` and records nothing: the caller asks again.
         """
         staged = self.path.with_name(self.path.name.removesuffix(".placement.json") + ".collect")
-        # Its own lock, never the record's: a second collector waits for the first and then reads its outcome.
-        with task_state_lock(staged):
+        with task_state_lock(staged) if self.wait_for_copy else self._copy_lock(".collect"):
             record = self.read()
             outcome: dict[str, Any] | None = record.get("artifacts")
-            if outcome is None or (outcome["state"] == "kept" and self._retained(record)):
+            # An omission receipt (including one written before streams) proves every safe
+            # file was installed. Always decide *after* taking the per-run lock.
+            if outcome is None or (outcome["state"] == "kept" and
+                                   (on_demand if outcome.get("deferred") else
+                                    not outcome.get("omitted") and self._retained(record))):
+                from lu_machinery.telemetry.emit import emit_event
+
+                started = self.clock.now()
+                self.copy_connections = 0
                 n = record.get("current_launch")
                 try:
-                    outcome = {"state": "none"} if n is None else self._collect(record, n, staged)
+                    outcome = {"state": "none"} if n is None else self._collect(record, n, staged, on_demand)
                 except (PlacementError, OSError) as exc:
                     code = exc.code if isinstance(exc, PlacementError) else "placement_artifact_store_unavailable"
-                    outcome = {"state": "kept", "error": code, "server": record["server"], "run": record["h"]}
-                finally:
+                    outcome = {**(outcome or {}), "state": "kept", "error": code, "server": record["server"], "run": record["h"]}
+                if outcome["state"] != "kept" or outcome.get("omitted") or not any(staged.glob("artifact-[0-9]*")):
                     shutil.rmtree(staged, ignore_errors=True)
                 with self._locked() as record:
                     record["artifacts"] = outcome
+                emit_event("placement_copy", {"seconds": self.clock.now() - started, "connections": self.copy_connections,
+                                              "bytes": outcome.get("bytes"), "count": outcome.get("count"),
+                                              "state": outcome["state"]})
             return outcome
 
     def collect_recovery(self) -> dict[str, Any]:
@@ -2090,7 +2281,7 @@ class PlacementRun:
         or had unbundled files (private/secret/nested/hidden) so the peer keeps ``trash/<h>``.
         """
         staged = self.path.with_name(self.path.name.removesuffix(".placement.json") + ".recover")
-        with task_state_lock(staged):
+        with task_state_lock(staged) if self.wait_for_copy else self._copy_lock(".recover"):
             record = self.read()
             retrying = self._retained(record)
             if not retrying and (record.get("mode") != "workspace-write" or (
@@ -2240,25 +2431,92 @@ class PlacementRun:
             }, tree_state
         return {"state": "none"}, tree_state
 
-    def _collect(self, record: Mapping[str, Any], n: int, staged: Path) -> dict[str, Any]:
-        """Fetch, verify and install one launch's artifact files as ``<task>.artifacts/placed-<nonce>/``: a directory
-        of its own, because the relay and the settlement write into ``<task>.artifacts`` too."""
+    def _fetch_artifacts(self, h: str, n: int, staged: Path, entries: list[dict[str, Any]], deadline: float) -> None:
+        """Only complete verified files survive a disconnect. The peer never supplies a local name."""
+        shutil.rmtree(staged / "tree", ignore_errors=True)
+        missing = []
+        for index, entry in enumerate(entries):
+            blob = staged / f"artifact-{index}"
+            if os.path.lexists(blob):
+                info = blob.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == entry["size"]:
+                    with suppress(PlacementError):
+                        _verify_file(blob, entry)
+                        continue
+                blob.unlink()
+            missing.append(index)
+        _check_artifact_space(self.result_root, sum(entries[i]["size"] for i in missing),
+                              self.settings.import_free_floor_bytes)
+        if not missing:
+            return
+
+        pending = bytearray()
+        position = 0
+
+        def receive(block: bytes) -> None:
+            nonlocal position
+            pending.extend(block)
+            while pending:
+                if position == len(missing):
+                    raise PlacementImportRefused("oversize")
+                index = missing[position]
+                entry = entries[index]
+                if len(pending) < 8:
+                    break
+                if int.from_bytes(pending[:8]) != entry["size"]:
+                    raise PlacementImportRefused("size_mismatch")
+                end = 8 + entry["size"]
+                if len(pending) < end:
+                    break
+                data = bytes(memoryview(pending)[8:end])
+                if _sha256(data) != entry["sha256"]:
+                    raise PlacementImportRefused("digest_mismatch")
+                agy_sandbox._write_private(staged / f"artifact-{index}", data)
+                del pending[:end]
+                position += 1
+
+        stream = getattr(self.hands, "stream_artifacts", None)
+        if stream is not None:
+            selected = ["0"] * len(entries)
+            for i in missing:
+                selected[i] = "1"
+            try:
+                self.copy_connections += 1
+                stream(h, n, "".join(selected), receive, timeout=max(0, deadline - self.clock.now()))
+                if position != len(missing):
+                    raise HandsReplyLost("artifacts")
+                if self.clock.now() > deadline:
+                    raise PlacementImportRefused("import_deadline")
+                return
+            except HandsRefused as exc:
+                if exc.code != "verb_unknown" or position or pending:
+                    raise PlacementImportRefused(f"get_{exc.code}") from None
+        for index in missing:
+            entry = entries[index]
+            name = f"artifact-{index}"
+            (staged / f"{name}.part").unlink(missing_ok=True)
+            self._get_all(h, n, name, entry, entry["size"], deadline, staged=staged, settled=True)
+
+    def _collect(self, record: Mapping[str, Any], n: int, staged: Path, on_demand: bool) -> dict[str, Any]:
+        """Preserve the sealed reader's original destination. Other copies share the root with the relay."""
         h, deadline = record["h"], self.clock.now() + self.settings.import_seconds
-        shutil.rmtree(staged, ignore_errors=True)  # a killed collector's leftover
-        _mkdir_durable(staged, self.path.parent)
+        launch = record["launches"].get(str(n), {})
+        sealed = launch.get("files", {}).get(ARTIFACT_MANIFEST)
+        # Sealed exports report the counts at import. Quiet collection carries them on the manifest.
+        tests: dict[str, int] = dict(launch.get("test_artifacts", {}))
         try:
-            raw = self._get_all(h, n, ARTIFACT_MANIFEST, None, self.settings.artifact_manifest_bytes, deadline,
-                                staged=staged, settled=True)
+            raw = self._get_all(h, n, ARTIFACT_MANIFEST, sealed, self.settings.artifact_manifest_bytes, deadline,
+                                settled=True)
         except PlacementImportRefused as exc:
             reason = exc.code.rpartition(":")[2]
-            if record.get("artifacts", {}).get("state") == "kept":
+            if sealed or staged.exists() or record.get("artifacts", {}).get("state") == "kept":
                 raise  # a missing retained manifest never proves an empty run
             if reason in {"get_not_listed", "get_released"}:  # the launch left no file, or never existed there
-                return {"state": "none"}
+                return {"state": "none", "test_artifacts": tests} if tests else {"state": "none"}
             if reason == "get_not_collected":
                 raise HandsReplyLost("get") from None
             raise
-        manifest, omitted = _collection_manifest(raw)
+        manifest, omitted = _collection_manifest(raw, tests)
         files: dict[str, dict[str, Any]] = {}
         try:
             for index, row in enumerate(manifest):
@@ -2271,42 +2529,62 @@ class PlacementRun:
         if total > self.settings.import_budget_bytes:
             raise PlacementImportRefused("import_budget")
         outcome: dict[str, Any] = {"state": "promoted", "count": len(paths), "bytes": total, "manifest_sha256": _sha256(raw)}
+        if os.path.lexists(staged) and not stat.S_ISDIR(staged.lstat().st_mode):
+            raise PlacementError("placement_import_changed")
+        marker = staged / ("manifest-" + outcome["manifest_sha256"])
+        previous = record.get("artifacts", {}).get("manifest_sha256")
+        if (previous and previous != outcome["manifest_sha256"]) or (any(staged.glob("manifest-*")) and not marker.exists()):
+            raise PlacementImportRefused("digest_mismatch")
+        if tests:
+            outcome["test_artifacts"] = tests
+            if not paths and not omitted:
+                return {"state": "none", "test_artifacts": tests}
         if omitted:
             outcome.update(state="kept", omitted=omitted, server=record["server"], run=h,
                            error="placement_import_refused:get_placement_artifacts_invalid_" + ",".join(sorted(omitted)))
             if not paths:
                 return outcome
-        _check_artifact_space(self.result_root, total, self.settings.import_free_floor_bytes)
-        for index, entry in enumerate(entries):
-            self._get_all(h, n, f"artifact-{index}", entry, entry["size"], deadline, staged=staged, settled=True)
-        tree, name = staged / "tree", f"placed-{record['nonce']}"
-        self._link_artifacts(tree, staged, paths, files)
+        if not on_demand and (len(paths) > AUTO_ARTIFACT_FILES or total > AUTO_ARTIFACT_BYTES):
+            return {**outcome, "state": "kept", "deferred": True, "server": record["server"], "run": h,
+                    "error": "placement_artifacts_on_demand"}
         task = self.result_root / f"{record['task_id']}.json"
-        with _record_artifact_directory(task, create=True) as target:
-            compare = self._retained(record)
-            try:
-                os.rename(tree, name, dst_dir_fd=target)
-            except OSError as exc:
-                if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
-                    raise
-                compare = True
-            if compare:
-                # A collector may have died after rename. Verify the tree we keep, not just the new staging copy.
-                shutil.rmtree(staged)  # drop staging links before the single-link check
-                installed = _staged_files(task.with_suffix(".artifacts") / name, total, artifacts=True)
+        direct = sealed and record["committed"]
+        dest = task.with_suffix(".artifacts")
+        if not direct:
+            dest /= f"placed-{record['nonce']}"
+        tree = staged / "tree"
+        installed_before = os.path.lexists(dest)
+        if not installed_before:
+            _mkdir_durable(staged, self.path.parent)
+            if not marker.exists():
+                agy_sandbox._write_private(marker, b"")
+            self._fetch_artifacts(h, n, staged, entries, deadline)
+            self._link_artifacts(tree, staged, paths, files)
+            _check_artifact_space(self.result_root, 0, self.settings.import_free_floor_bytes)
+        with nullcontext(None) if direct else _record_artifact_directory(task, create=True) as target:
+            if not installed_before:
+                os.rename(tree, dest if direct else dest.name, dst_dir_fd=target)
+            if installed_before or self._retained(record):
+                # A collector may have died after rename. Recheck the installed bytes without refetching.
+                shutil.rmtree(staged, ignore_errors=True)  # drop staging links before the single-link check
+                installed = _staged_files(dest, total, artifacts=True)
                 if installed.keys() != set(paths) or any(
                     len(installed[path]) != entry["size"] or _sha256(installed[path]) != entry["sha256"]
                     for path, entry in zip(paths, entries, strict=True)
                 ):
                     raise PlacementError("placement_artifact_tree_changed")
-            os.fsync(target)
-        outcome["path"] = f"{task.with_suffix('.artifacts').name}/{name}"
+            if target is None:
+                _fsync_dir(self.result_root)
+            else:
+                os.fsync(target)
+        outcome["path"] = str(dest.relative_to(self.result_root))
         return outcome
 
     @staticmethod
     def _link_artifacts(tree: Path, staged: Path, paths: list[str], files: Mapping[str, Any]) -> None:
         """Rebuild the worker's tree from its verified blobs."""
         tree.mkdir(mode=0o700)
+        directories = {tree}
         for index, path in enumerate(paths):
             name = f"artifact-{index}"
             source = staged / name
@@ -2314,26 +2592,16 @@ class PlacementRun:
                 raise PlacementError("placement_import_changed")
             _verify_file(source, files[name])
             target = tree / path
-            _mkdir_durable(target.parent, tree)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            directories.update(parent for parent in target.parents if parent.is_relative_to(tree))
             os.link(source, target, follow_symlinks=False)
-            _fsync_dir(target.parent)
+        # Batch creation before syncing, so a thousand files can share a journal commit.
+        for index in range(len(paths)):
+            with (staged / f"artifact-{index}").open("rb") as stream:
+                os.fsync(stream.fileno())
+        for directory in directories:
+            _fsync_dir(directory)
         _fsync_dir(staged)
-
-    def _prepare_artifacts(self, record: dict, staged: Path, paths: list[str], files: Mapping[str, Any]) -> None:
-        """Build the whole tree in private staging before the claim. Only a fresh directory may receive it."""
-        dest = self.result_root / f"{record['task_id']}.artifacts"
-        if os.path.lexists(dest):
-            raise PlacementError("placement_artifacts_exist")
-        tree = staged / f".artifacts-{uuid.uuid4().hex}"
-        try:
-            self._link_artifacts(tree, staged, paths, files)
-            # The rename consumes no second copy. Recheck after the transfer and directory allocation.
-            _check_artifact_space(self.result_root, 0, self.settings.import_free_floor_bytes)
-            record["artifact_tree"] = {"name": tree.name, "inode": tree.stat().st_ino, "count": len(paths),
-                                       "bytes": sum(files[f"artifact-{i}"]["size"] for i in range(len(paths))),
-                                       "manifest_sha256": files[ARTIFACT_MANIFEST]["sha256"]}
-        except OSError as exc:
-            raise PlacementError("placement_artifact_store_unavailable") from exc
 
     def _promote_artifacts(self, record: dict[str, Any]) -> None:
         """One atomic rename after the durable claim. Recovery may find that same tree already installed."""
@@ -2513,15 +2781,15 @@ class PlacementRun:
                 raise PlacementImportRefused("parser_input_too_large", name)
             if name == ARTIFACT_MANIFEST and entry["size"] > self.settings.artifact_manifest_bytes:
                 raise PlacementImportRefused("control_doc_too_large", name)
-            if name in (RECEIPT_BLOB, DELIVERY_BLOB, AUDIT_BLOB, SESSION_BLOB) and entry["size"] > self.settings.control_doc_bytes:
+            if (name in (RECEIPT_BLOB, DELIVERY_BLOB, AUDIT_BLOB, SESSION_BLOB, TEST_ARTIFACTS_BLOB)
+                    and entry["size"] > self.settings.control_doc_bytes):
                 raise PlacementImportRefused("control_doc_too_large", name)
-            total += entry["size"]
+            if not name.startswith("artifact-") or name == ARTIFACT_MANIFEST:
+                total += entry["size"]
         # Main's own budget, checked before the first blob byte is written.
         if total > self.settings.import_budget_bytes:
             raise PlacementImportRefused("import_budget", f"{total} > {self.settings.import_budget_bytes}")
-        if ARTIFACT_MANIFEST in files:
-            _check_artifact_space(staged, total, self.settings.import_free_floor_bytes)
-        elif shutil.disk_usage(staged).free - total < self.settings.import_free_floor_bytes:
+        if shutil.disk_usage(staged).free - total < self.settings.import_free_floor_bytes:
             raise PlacementImportRefused("import_disk_floor")
         exit_status = seal.get("exit_status")
         if isinstance(exit_status, bool) or not isinstance(exit_status, int):
@@ -2532,6 +2800,8 @@ class PlacementRun:
                 value is None or _number(value, integer=True) for value in tasks.values())):
             raise PlacementImportRefused("seal_invalid", "tasks")
         for name, entry in sorted(files.items()):
+            if name.startswith("artifact-") and name != ARTIFACT_MANIFEST:
+                continue  # the verified manifest binds them, settlement fetches them after the verdict
             self._get_all(h, n, name, entry, entry["size"], deadline, staged=staged)
         capture = (_load_json((staged / AUDIT_BLOB).read_bytes(), "change_audit_invalid")
                    if AUDIT_BLOB in files else None)
@@ -2541,6 +2811,8 @@ class PlacementRun:
 
             raw_session = _load_json((staged / SESSION_BLOB).read_bytes(), "session_invalid")
             session_doc = session_retention.validate_session_record(raw_session)
+        tests = (_test_counts(_load_json((staged / TEST_ARTIFACTS_BLOB).read_bytes(), "artifacts_invalid"))
+                 if TEST_ARTIFACTS_BLOB in files else None)
         boundary = self._verify_receipt(record, launch, staged) if bounded else None
         _artifact_paths(files, staged, bounded=bounded)
         if DELIVERY_BLOB in files:
@@ -2555,6 +2827,7 @@ class PlacementRun:
             current["launches"][str(n)].update(
                 state="imported", exit_status=exit_status, boundary=boundary, memory=memory, tasks=tasks,
                 change_capture=capture,
+                **({"test_artifacts": tests} if tests else {}),
                 **({"session": session_doc} if session_doc is not None else {}),
                 files={name: {"size": entry["size"], "sha256": entry["sha256"]}
                        for name, entry in files.items()
@@ -2627,6 +2900,8 @@ class PlacementRun:
             if remaining <= 0:
                 raise PlacementImportRefused("import_deadline", name)
             try:
+                if settled and name.startswith("artifact-"):
+                    self.copy_connections += 1
                 chunk = self.hands.get(h, n, name, len(data), self.settings.chunk_bytes, timeout=remaining)
             except HandsRefused as exc:
                 if name == "seal" and exc.code == "absent":
@@ -2660,6 +2935,8 @@ class PlacementRun:
                 if part is not None:
                     part.unlink(missing_ok=True)
                 raise PlacementImportRefused("digest_mismatch", name)
+            if staged is None:  # verify a sealed manifest in memory
+                return bytes(data)
             assert part is not None and staged is not None
             os.replace(part, staged / name)
             _fsync_dir(staged)
@@ -3041,7 +3318,8 @@ def _retry_kept(index: ChargeIndex, hands: Hands, collect: Callable[[Charge], bo
                         or h != run_hash(task, nonce)):
                     continue
                 delay = min(row["delay"] * 2, row["budget"])
-                _write_json(path, dict(row, due=time.time() + delay, delay=delay), root=index.durable_root)
+                claimed = dict(row, due=time.time() + delay, delay=delay)
+                _write_json(path, claimed, root=index.durable_root)
             if "bytes" not in row:
                 _measure_kept(index, hands, path, h)
             sidecar = PlacementRun.record_path(index.durable_root, task, nonce)
@@ -3049,7 +3327,16 @@ def _retry_kept(index: ChargeIndex, hands: Hands, collect: Callable[[Charge], bo
             if ((record["server"], record["task_id"], record["nonce"], record["h"]) != (hands.server, task, nonce, h)
                     or not row["launch"] or record["current_launch"] != row["launch"] or not record.get("artifacts")):
                 continue
-            if not collect(Charge(hands.server, task, nonce, h, 0, "")):
+            if ((record["artifacts"].get("omitted") or record["artifacts"].get("deferred"))
+                    and not record.get("recovery_bundle", {}).get("error")):
+                continue  # no retry can copy a refused entry or authorize a larger transfer
+            try:
+                if not collect(Charge(hands.server, task, nonce, h, 0, "")):
+                    continue
+            except CopyPending:
+                with task_state_lock(path):
+                    if (current := _read_json(path))["due"] == claimed["due"]:  # no later retry claimed it
+                        _write_json(path, dict(current, due=row["due"], delay=row["delay"]), root=index.durable_root)
                 continue
             # The ordinary collector treats a missing sidecar as never started. Require positive proof here.
             proof = _read_json(sidecar)
@@ -3152,8 +3439,11 @@ def reconcile(
             if not start:
                 _retry_kept(index, hands, collect)
             for charge in scanned:
-                outcome = _reconcile_charge(index, hands, charge, read_record, creator_alive, supervisor_alive,
-                                            collect, start)
+                try:
+                    outcome = _reconcile_charge(index, hands, charge, read_record, creator_alive, supervisor_alive,
+                                                collect, start)
+                except CopyPending:
+                    outcome = "kept"
                 label = pending.pop(0)
                 complete = complete and outcome != "incomplete"
                 (report.released if outcome == "released" else report.kept).append(label)

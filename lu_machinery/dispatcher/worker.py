@@ -349,9 +349,6 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                 return record  # An observer without a peer binding cannot prove it is quiet.
             if placed_run is not None:
                 placed_run.recover_after_supervisor_death()
-                # As in ``_supervise``: the files first, then the record that says the run is over.
-                with contextlib.suppress(Exception):
-                    _collect_placed_artifacts(placed_run)
                 recovered = placed_run.read()
         settled: dict | None = None
         with store.task_state_lock(path):
@@ -413,6 +410,7 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
         record.clear()
         record.update(settled)
         if placed_run is not None and placement_reconcile:
+            verdict_record.settle(record)
             reconcile_placement(path.parent, placed_run.hands, placed_run.settings,
                                 settled_run=(record["task_id"], record["run_nonce"]))
             if scratch.pending(record):
@@ -2023,7 +2021,7 @@ def _agy_follow_up(spec: TaskSpec, record: dict, parsed: ParsedResult, started: 
     """
     from lu_machinery.dispatcher.providers.agy import CONTINUATION_LIMIT, conversation_id
 
-    if spec.agent != "agy" or spec.mode != "workspace-write":
+    if spec.agent != "agy" or spec.mode != "workspace-write" or parsed.error == "print_timeout":
         return None, parsed
     incomplete = parsed.incomplete or parsed.error == "agy: incomplete run"
     if "orchestrator" in record and (
@@ -2208,6 +2206,7 @@ def load_post_start_code(bound_review: bool = False) -> None:
             pr_ownership,
             preparation_evidence,
             reaper_lifecycle,
+            release_pause,
             slot_routing,
             task_record_causes,
             worker_leftovers,
@@ -2551,10 +2550,63 @@ def _reap_settled(record: dict, patience: float = 0, salvage: bool = False, *,
     if scratch.settleable(record):
         liveness_kept = _text(record.get("worktree_disposition_reason")) in LIVENESS_REASONS
         _settle_task_scratch(record, liveness_kept=liveness_kept)
+    _settle_test_artifacts(record)
     _compress_settled_logs(
         record,
         liveness_kept=_text(record.get("worktree_disposition_reason")) in LIVENESS_REASONS,
     )
+
+
+def _settle_test_artifacts(record: dict) -> None:
+    """Under the settlement lock, after worktree liveness checks. Retention retries uncertain cases."""
+    if (not _finished(record) or store.parse_utc_timestamp(record.get("finished_at")) is None
+            or record.get("admission_hold") is not None
+            or record.get("launch_mode") != "scope" or _unsettled(record) or _placed_server(record) is not None
+            or "test_artifacts" in record):
+        return
+    try:
+        task_id = record["task_id"]
+        path = store.record_path(task_id)
+        if not os.path.lexists(path.with_suffix(".artifacts")):
+            return
+        from lu_machinery.orchestration import release_pause
+        from lu_machinery.orchestration.dead_worker_state import worker_liveness
+
+        current = store.read(task_id, record["run_nonce"])
+        if (not current or current.get("task_id") != task_id or not _finished(current)
+                or current.get("admission_hold") is not None or current.get("finished_at") != record["finished_at"]
+                or (record.get("pid") not in (None, os.getpid()) and worker_liveness(record) is not False)
+                or _task_log_hold_reason(task_id, current) or _provider_alive(record) is not False
+                or any(task_id in pause["targets"] for pause in release_pause.inspect_active_pauses(path.parent))):
+            return
+        root = os.open(path.parent, scratch._DIR_FLAGS)
+        try:
+            # A reused ID can share artifacts with older answers. Only retention checks the whole history.
+            with store.task_archive_lock(path.parent):
+                if store.candidate_task_record_names(task_id, os.listdir(root)) != (path.name,):
+                    return
+                with contextlib.suppress(FileNotFoundError):
+                    archive = os.open(store.ARCHIVE_DIR_NAME, scratch._DIR_FLAGS, dir_fd=root)
+                    try:
+                        if store.candidate_task_record_names(task_id, os.listdir(archive)):
+                            return
+                    finally:
+                        os.close(archive)
+            answer = scratch.artifact_reference(root, f"{task_id}.result", digest=current.get("result_sha256"))
+            refs = scratch.reference_text(answer, json.dumps(record, ensure_ascii=False))
+            for other in store.list_tasks(active_only=True):
+                prompt = store.record_path(other["task_id"]).with_suffix(".prompt")
+                text = scratch.reference_text(json.dumps(other, ensure_ascii=False), scratch.artifact_reference(root, prompt.name))
+                if f"{task_id}.artifacts/" in text:
+                    refs += "\n" + text
+            tests = scratch.TestArtifacts(refs)
+            scratch.check_receipt_space(record)
+            tests.prune(root, f"{task_id}.artifacts", apply=True)
+            record["test_artifacts"] = tests.summary()
+        finally:
+            os.close(root)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, ImportError, OverflowError) as exc:
+        logging.getLogger(__name__).warning("artifact cleanup deferred: %s", type(exc).__name__)
 
 
 _LOG_COMPRESS_RETRY_STATES = frozenset({"deferred", "compress_refused"})
@@ -3662,6 +3714,13 @@ def _prepare_codex_scratch(spec: TaskSpec, record: dict, path: Path) -> None:
         create_dispatch_lease(spec.task_id, spec.worktree)
 
 
+def _prepare_native_session(spec: TaskSpec) -> None:
+    if spec.mode == "workspace-write" and (raw := spec.options.get("continuation")):
+        from lu_machinery.dispatcher.session_continue import prepare
+
+        prepare(raw, spec.worktree, None)
+
+
 def _admit_invocation(spec: TaskSpec, invocation: Invocation, record: dict) -> Invocation:
     from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS
 
@@ -3746,7 +3805,12 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
     record = {**request, "options": options, "schema_version": 2, "status": "running",
               "parent_task_id": request["recipient"], "prompt_file": str(path.with_suffix(".prompt")),
               "result_file": str(state_dir / "final"), "worktree_path": str(worktree), "started_at": store.now()}
-    spec = _spec(record, options)
+    # Version 1 carries deadlines only at the top level. Providers read string options, as on main.
+    spec = _spec(record, {name: str(record[name]) for name in placement.PLACED_DEADLINES})
+    for name in placement.PLACED_DEADLINES:
+        if spec.options.get(name) != str(record[name]):
+            raise placement.PlacementError(f"placement_provider_{name}_mismatch")
+    hard_timeout, silence_timeout, initial_response_timeout = deadlines(spec.options)
     placement._write_json(path, record, root=run_dir, exclusive=True)
     with spec.prompt_file.open("xb") as stream:
         stream.write(prompt)
@@ -3787,6 +3851,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 scratch.start(record, spec.task_id)  # the provider's TMPDIR, before any provider CLI runs with it
             # Persist task_scratch before launching the provider so even SIGKILL/OOM leaves its identity for settlement.
             placement._write_json(path, record, root=run_dir)
+        if launch_number == 1:  # A Claude login retry keeps this checkout and its already seeded transcript.
+            _prepare_native_session(spec)
         invocation = _admit_invocation(spec, _build_invocation(spec, placed_tasks=state_dir), record)
         launch_env = dict(invocation.env)
         if start is None:
@@ -3813,7 +3879,6 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             )
             _raise_child_oom_score_adj(getattr(child, "pid", None))
             observer = getattr(providers.load(spec.agent), "terminal_result_observer", None)
-            hard_timeout, silence_timeout, initial_response_timeout = deadlines(record)
             silence = _silence_watch(spec, run_nonce)
 
             def output(at: str) -> None:
@@ -4362,6 +4427,8 @@ def _finalize_local_session(
 
 def _project_placement(record: dict, outcome: dict) -> None:
     record.update(status=outcome["status"], error=outcome["error"])
+    if outcome["status"] == "timeout" and outcome["error"] == "print_timeout":
+        record["kill_reason"] = "print_timeout"
     if _peer_only_reader(record):
         # PlacementRun persists this only after check_prepare verifies the actual linked checkout.
         prepared = outcome.get("prepared")
@@ -4388,6 +4455,8 @@ def _project_placement(record: dict, outcome: dict) -> None:
     record["placement"]["final_delivery"] = outcome.get("final_delivery")
     if artifacts := outcome.get("artifacts"):
         record["placement"]["artifacts"] = artifacts
+        if "test_artifacts" in artifacts:
+            record["test_artifacts"] = artifacts["test_artifacts"]
     if bundle := outcome.get("recovery_bundle"):
         record["placement"]["recovery_bundle"] = bundle
     if (result := outcome.get("result")) and result.get("state") == "promoted":
@@ -4446,7 +4515,9 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
             return None
         if settled_run is not None and record["status"] in store.ACTIVE and record.get("pid") and not owner_alive(record):
             # _observe recovers and mirrors the sidecar before ordinary terminal cleanup.
-            return _observe(record, placement_reconcile=False)
+            record = _observe(record, placement_reconcile=False)
+        if settled_run and (task_id, nonce) != settled_run and record.get(verdict_record.KEY) == {"state": verdict_record.PENDING}:
+            raise placement.CopyPending  # leave GitHub and then the copy to that review's supervisor or observer
         return record
 
     def creator_alive(charge: placement.Charge) -> bool:
@@ -4454,18 +4525,30 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
             return False  # this supervisor published the exact terminal record
         return owner_alive({"schema_version": 2, "pid": charge.creator_pid, "process_start": charge.creator_start})
 
+    longest_wait = 0.0
+
     def collect(charge: placement.Charge) -> bool:
+        nonlocal longest_wait
         path = placement.PlacementRun.record_path(placement.state_directory(tasks), charge.task_id, charge.nonce)
         if not path.exists():
             return True  # PlacementRun.create precedes prepare and start: nothing ran
         try:
             run = placement.PlacementRun(path, hands, settings, result_root=tasks)
-            return run.copied() if settled_run is None else _collect_placed_artifacts(run)
+            run.wait_for_copy = (charge.task_id, charge.nonce) == settled_run
+            if settled_run is None:
+                started = time.monotonic()
+                try:
+                    return run.copied()
+                finally:
+                    longest_wait = max(longest_wait, time.monotonic() - started)
+            return _collect_placed_artifacts(run)
         except (placement.HandsReplyLost, placement.HandsUnreachable, placement.HandsRefused):
             raise
         except Exception as exc:  # local: an unsent alert or an unreadable record. The charge stays; ask again.
             if settled_run is None and isinstance(exc, (placement.CopyPending, BlockingIOError)):
                 return False
+            if isinstance(exc, placement.CopyPending):
+                raise
             logging.getLogger(__name__).warning("placed artifacts of %s: %s", charge.task_id, type(exc).__name__)
             raise placement.HandsReplyLost("collect") from exc
 
@@ -4473,6 +4556,49 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
                         read_record=current, creator_alive=creator_alive,
                         supervisor_alive=owner_alive if settled_run is not None else lambda r: bool(r.get("pid")),
                         collect=collect, start=settled_run is None)
+    if settled_run is None:
+        from lu_machinery.telemetry.emit import emit_event
+
+        emit_event("placement_start", {"collect_wait_s": longest_wait})
+
+
+def _mirror_copy(run: placement.PlacementRun) -> None:
+    """Update only the exact terminal run, preserving verdict and concurrent cleanup receipts."""
+    path = run.result_root / f"{run.read()['task_id']}.json"
+    if not path.exists():
+        return
+    with store.task_state_lock(path):
+        outcome = run.read()
+        current = store.read(outcome["task_id"], missing_ok=True, tasks_root=run.result_root)
+        if (not current or current.get("run_nonce") != outcome["nonce"] or not _finished(current)
+                or _placed_server(current) != outcome["server"]):
+            return
+        for key in ("artifacts", "recovery_bundle"):
+            if key in outcome:
+                current["placement"][key] = outcome[key]
+        if tests := outcome.get("artifacts", {}).get("test_artifacts"):
+            current["test_artifacts"] = tests
+        if "recovery_tree" in outcome:
+            _apply_placed_tree_state(current, outcome)
+            if current.get("worktree_disposition_reason") in ("unknown", "placed_dirty", "placed_dirty_kept"):
+                current["worktree_disposition_reason"] = "clean"
+            _apply_placed_worktree_disposition(current)
+        store.replace(current, path, require_existing=True, settlement_retry=True)
+
+
+def fetch_placed_artifacts(task: str, nonce: str) -> dict:
+    """Explicitly collect a deferred tree within the original hard safety limits."""
+    record = store.read(task, nonce)
+    if not record or not _finished(record) or not _placed_server(record):
+        raise ValueError("expected a settled placed run")
+    run = _open_placed_run(store.record_path(task), record)
+    state = run.read()
+    if (state["task_id"], state["nonce"], state["server"], state["h"]) != (
+            task, nonce, _placed_server(record), placement.run_hash(task, nonce)):
+        raise ValueError("placement identity mismatch")
+    result = run.collect_artifacts(on_demand=True)
+    _mirror_copy(run)
+    return result
 
 
 def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
@@ -4498,6 +4624,7 @@ def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
         change_audit._alert(key, f"The unfinished work of task {record['task_id']} could not be copied from "
                                  f"{recovery['server']} ({recovery['error']}). That server keeps the run directory as "
                                  f"trash/{recovery['run']} in its state root. See docs/runbooks/placement.md.")
+    _mirror_copy(run)
     return not keep
 
 
@@ -4589,6 +4716,12 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     # Keep the original stream for the provider parser. Only a bounded, redacted diagnostic leaves
     # staging on a failed launch, even when the provider never opened stdout.
     output_text = output.decode(errors="replace")
+    if code == 0 and (source := record.get("continued_from")):
+        from lu_machinery.dispatcher.session_continue import reported
+
+        if not reported(spec.agent, output_text, source["id"]):
+            run.abandon("failed", "continue_session_mismatch")
+            return
     error_text = errors.decode(errors="replace")
     provider = providers.load(spec.agent)
     parse_options = {"output_schema": change_report.transport(schema, reply=True)} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
@@ -4687,14 +4820,15 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             raise placement.PlacementImportRefused("sources_capture_mismatch")
         destination = write_boundary.sources_capture_path(spec.final_file.parent, spec.task_id, record["run_nonce"])
         agy_sandbox._write_private(destination, capture)
-    if code == 124:
+    if code == 124 or (spec.agent == "agy" and parsed.error == "print_timeout"):
+        reason = "placed provider deadline exceeded" if code == 124 else "print_timeout"
         if placed_oom_kill > 0:
             _apply_oom_attribution(
-                record, "timeout", "placed provider deadline exceeded",
+                record, "timeout", reason,
                 oom_kill_delta=placed_oom_kill, cap_bytes=placed_cap_bytes, peak_bytes=placed_peak_bytes,
                 provider_failed=False,
             )
-        run.abandon("timeout", "placed provider deadline exceeded")
+        run.abandon("timeout", reason)
         return
     if parsed.rate_limited and code >= 0:
         if placed_oom_kill > 0:
@@ -5272,6 +5406,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                 start_refusal = StartRefusal.SETUP
                 return
         try:
+            _prepare_native_session(spec)
             invocation = _build_invocation(spec)
         except CodexAccountRefused as exc:
             status, error, start_refusal = "failed", str(exc), StartRefusal.ACCOUNT
@@ -5516,6 +5651,12 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             final_text = final.read_text(errors="replace") if final and final.exists() else None
             stdout = stdout_path.read_text(errors="replace")
             stderr = stderr_path.read_text(errors="replace")
+            if exit_code == 0 and (continued := record.get("continued_from")):
+                from lu_machinery.dispatcher.session_continue import reported
+
+                if not reported(spec.agent, stdout, continued["id"]):
+                    status, error, text = "failed", "continue_session_mismatch", None
+                    return
             change_capture.record_tools(record, stdout, spec.worktree)
             parse_options: dict[str, object] = (
                 {"output_schema": change_report.transport(schema, reply=True)} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
@@ -5623,6 +5764,10 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             if parsed.start_refusal is not None:
                 status, error, start_refusal = "failed", parsed.error, parsed.start_refusal
                 return
+        if spec.agent == "agy" and parsed.error == "print_timeout":
+            status, error = "timeout", parsed.error
+            record["kill_reason"] = error
+            return
         if parsed.rate_limited and exit_code >= 0:
             # Before the schema check, which would record the same terminal failure as invalid output.
             status, error = "rate_limited", parsed.error
@@ -5770,11 +5915,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                 if placed_outcome["committed"] and placed_outcome["status"] in store.ACTIVE:
                     # The commit owner unwound before the public record was written. It cannot publish again.
                     placed_run.recover_after_supervisor_death()
-                # Before the terminal record, so its reader finds the files. Reconciliation repeats what fails here
-                # and releases the run directory only after it.
-                with contextlib.suppress(Exception):
-                    _collect_placed_artifacts(placed_run)
-                placed_outcome = placed_run.read()
+                    placed_outcome = placed_run.read()
                 _project_placement(record, placed_outcome)
                 status, error, returncode, usage = record["status"], record["error"], record.get("returncode"), record.get("usage")
                 if record.get("provider_started_at") is not None:
@@ -5942,6 +6083,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                     record_lost = True
                 item_owner.hand_over([record])  # still under the lock, so wait() reads the new owner
             if placed_run is not None:
+                if not record_lost:
+                    verdict_record.settle(record)
                 reconcile_placement(path.parent, placed_run.hands, placed_run.settings,
                                     settled_run=(record["task_id"], record["run_nonce"]))
                 if scratch.pending(record):
@@ -5954,7 +6097,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             # A child of a settled turn re-runs that turn's release. The turn's own release stays last.
             if "orchestrator" not in record:
                 _release_parent_stream_if_settled(record)
-            if not record_lost:
+            if not record_lost and placed_run is None:
                 verdict_record.settle(record)  # the run is over: no lock, slot or stream waits for GitHub
             if "orchestrator" in record:
                 # Last, outside the task-state lock (admission's lock order): nothing may follow the release.

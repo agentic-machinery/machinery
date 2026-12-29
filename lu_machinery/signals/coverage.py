@@ -410,6 +410,22 @@ def audit_coverage(
     all_surfaces.extend(ui_surfaces)
     unreadable.extend(ui_errs)
 
+    from lu_machinery.api.ops_router import missing_alert_units
+
+    readable_rules = [
+        path for path in private_rule_files
+        if not any(err.startswith(f"private_rule_file:{path.name}:") for err in alert_errs)
+    ]
+    unit_dirs: list[Path] = []
+    if timers_path is not None and not timer_errs:
+        unit_dirs.append(timers_path)
+    packaged_systemd = machinery_root() / "packaging" / "systemd"
+    if packaged_systemd.is_dir():
+        unit_dirs.append(packaged_systemd)
+    missing_units, unit_unreadable = missing_alert_units(rule_files=readable_rules, systemd_dirs=unit_dirs)
+    errors = tuple(f"unlisted_alert_unit:{unit}" for unit in missing_units)
+    unreadable.extend(unit_unreadable)
+
     # Index registry mappings and check for duplicate/conflicting surface claims.
     signal_by_surface: dict[SurfaceRef, str] = {}
     is_manual_by_surface: dict[SurfaceRef, bool] = {}
@@ -460,5 +476,5 @@ def audit_coverage(
         exempt=tuple(exempt_matched),
         unreadable_inputs=tuple(unreadable),
         duplicate_mappings=tuple(duplicates),
-        errors=(),
+        errors=errors,
     )

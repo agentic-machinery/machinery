@@ -1,10 +1,7 @@
 """FastAPI router for local telemetry persistence.
 
 This router owns per-tool timing telemetry from local hooks and the caller-scoped ``/api/telemetry/v1`` queries of
-the ``telemetry-event.v2`` log (``lu_machinery.telemetry.query``). Module-build token telemetry
-(``/api/telemetry/module-builds*``) is a product route in
-``scripts.project_api.module_builds`` under the same prefix (Monitor split,
-C-4687).
+the ``telemetry-event.v2`` log (``lu_machinery.telemetry.query``).
 """
 
 from __future__ import annotations
@@ -1745,7 +1742,7 @@ _SERVER_METRICS_QUERY = (
     'job=~"node|node_remote"}'
 )
 _SERVER_FS_QUERY = (
-    '{__name__=~"node_filesystem_size_bytes|node_filesystem_avail_bytes",'
+    '{__name__=~"node_filesystem_size_bytes|node_filesystem_free_bytes|node_filesystem_avail_bytes",'
     'job=~"node|node_remote",mountpoint="/"}'
 )
 _SERVER_CPUS_QUERY = 'count by (job, instance) (node_cpu_seconds_total{job=~"node|node_remote",mode="idle"})'
@@ -1815,17 +1812,15 @@ def _parse_prom_sample(row: object) -> tuple[str, str, str, float, float] | None
     return name, job, instance, ts, num
 
 
-def _capacity_pair(total: float | None, avail: float | None) -> dict[str, Any] | None:
-    if total is None or avail is None or total <= 0 or avail < 0 or avail > total:
+def _capacity_pair(total: float | None, avail: float | None, free: float | None) -> dict[str, Any] | None:
+    if (total is None or avail is None or free is None
+            or not (math.isfinite(total) and 0 <= avail <= free <= total and total > 0)):
         return None
-    total_i = round(total)
-    avail_i = round(avail)
-    used_i = max(0, total_i - avail_i)
-    return {
-        "total_bytes": total_i,
-        "available_bytes": avail_i,
-        "used_bytes": used_i,
-        "used_pct": round((used_i / total_i) * 100.0, 1),
+    total_i, avail_i, used_i = round(total), round(avail), round(total) - round(free)
+    denom = used_i + avail_i
+    return None if denom <= 0 else {
+        "total_bytes": total_i, "available_bytes": avail_i,
+        "used_bytes": used_i, "used_pct": round((used_i / denom) * 100.0, 1),
     }
 
 
@@ -1935,7 +1930,8 @@ def _server_health_reading(ctx: MonitorContext) -> dict[str, Any]:
     def _select_root_disk(key: tuple[str, str]) -> dict[str, Any] | None:
         best: dict[str, Any] | None = None
         for mount in fs_by_target.get(key, {}).values():
-            pair = _capacity_pair(mount.get("node_filesystem_size_bytes"), mount.get("node_filesystem_avail_bytes"))
+            pair = _capacity_pair(mount.get("node_filesystem_size_bytes"), mount.get("node_filesystem_avail_bytes"),
+                                  mount.get("node_filesystem_free_bytes"))
             if pair is not None and (best is None or pair["total_bytes"] > best["total_bytes"]):
                 best = pair
         return best
@@ -1965,6 +1961,7 @@ def _server_health_reading(ctx: MonitorContext) -> dict[str, Any]:
         load1 = m.get("node_load1")
         load5 = m.get("node_load5")
         cpus_val = m.get("_cpus")
+        mem_avail = m.get("node_memory_MemAvailable_bytes")
         return {
             "server_key": server_key,
             "label": label,
@@ -1975,7 +1972,7 @@ def _server_health_reading(ctx: MonitorContext) -> dict[str, Any]:
             "load_1m": round(load1, 2) if load1 is not None and load1 >= 0 else None,
             "load_5m": round(load5, 2) if load5 is not None and load5 >= 0 else None,
             "cpus": int(cpus_val) if cpus_val is not None and cpus_val > 0 else None,
-            "memory": _capacity_pair(m.get("node_memory_MemTotal_bytes"), m.get("node_memory_MemAvailable_bytes")),
+            "memory": _capacity_pair(m.get("node_memory_MemTotal_bytes"), mem_avail, mem_avail),
             "disk_root": _select_root_disk(key),
         }
 

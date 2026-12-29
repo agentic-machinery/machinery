@@ -43,21 +43,22 @@ def _object(value: object) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def observed_session(agent: str, event: dict) -> object:
+    if agent == "agy":
+        kind = event.get("event")
+        nested = _object(event.get(kind)) if kind in ("init", "result") else {}
+        return event.get("conversation_id") or nested.get("conversation_id")
+    return event.get("thread_id" if agent == "codex" else "session_id")
+
+
 def _steps(agent: str, event: dict, session_id: object, review: bool) -> Iterator[str]:
-    kind = event.get("type")
+    kind = event.get("event" if agent == "agy" else "type")
     if review:
         # A bound review keeps normalized calls instead of a provider stream.
         if "arguments" in event and "name" in event:
             yield _tool(event["name"], event["arguments"])
         return
-    if agent == "agy":
-        kind = event.get("event")
-        nested = _object(event.get(kind)) if kind in ("init", "result") else {}
-        observed = event.get("conversation_id") or nested.get("conversation_id")
-    elif agent == "codex":
-        observed = event.get("thread_id")
-    else:
-        observed = event.get("session_id")
+    observed = observed_session(agent, event)
     if session_id and observed and observed != session_id:
         raise ValueError("provider stream does not match the recorded session")
 
@@ -118,6 +119,23 @@ def timeline(task_id: str, nonce: str | None) -> str:
         raise ValueError("session inspection requires an ended task")
     if not isinstance(agent, str) or agent not in session_retention.SUPPORTED_PROVIDERS:
         raise ValueError("session inspection requires a Gemini, Codex or Claude task")
+    session_id = _object(record.get("session")).get("id")
+    lines = [f"{agent} ({status})"]
+    for event in events(record):
+        for step in _steps(agent, event, session_id, bool(record.get("review_attempt"))):
+            if len(lines) > _MAX_STEPS:
+                raise ValueError("too many session steps to display")
+            lines.append(f"{len(lines)}. {step}")
+    if len(lines) == 1:
+        raise ValueError("no recognizable session steps recorded")
+    # Do not publish a timeline if the task name changed hands during the read.
+    store.read(task_id, record["run_nonce"])
+    return "\n".join(lines)
+
+
+def events(record: dict, *, strict: bool = False) -> Iterator[dict]:
+    """Read the exact run's bounded, canonical log, including a compressed peer import."""
+    task_id = record["task_id"]
     try:
         started = task_log_io.run_not_before(record)
     except OverflowError:
@@ -127,8 +145,6 @@ def timeline(task_id: str, nonce: str | None) -> str:
     stdout, _ = store.name_stream_logs({}, store.record_path(task_id))
     if _object(record.get("log_paths")).get("stdout") != str(stdout.absolute()):
         raise ValueError("task record does not name its own stdout log")
-    session_id = _object(record.get("session")).get("id")
-    lines = [f"{agent} ({status})"]
     try:
         logs = os.open(stdout.parent, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
         try:
@@ -146,15 +162,9 @@ def timeline(task_id: str, nonce: str | None) -> str:
                 try:
                     event = json_depth.loads(raw, max_depth=json_depth.MAX_DEPTH_CEILING)
                 except (ValueError, RecursionError):
+                    if strict:
+                        raise ValueError("continue_context_unknown") from None
                     continue  # interrupted providers can leave an incomplete last event
-                for step in _steps(agent, _object(event), session_id, bool(record.get("review_attempt"))):
-                    if len(lines) > _MAX_STEPS:
-                        raise ValueError("too many session steps to display")
-                    lines.append(f"{len(lines)}. {step}")
+                yield _object(event)
     except OSError:
         raise ValueError("session activity unavailable: missing, unsafe, stale, oversized or damaged task log") from None
-    if len(lines) == 1:
-        raise ValueError("no recognizable session steps recorded")
-    # Do not publish a timeline if the task name changed hands during the read.
-    store.read(task_id, record["run_nonce"])
-    return "\n".join(lines)

@@ -7,7 +7,7 @@ client's text in ``SSH_ORIGINAL_COMMAND`` (sshd(8), "AUTHORIZED_KEYS FILE FORMAT
 
 That text is one bounded JSON request checked against a strict per-verb schema. Data travels on stdin (``put``'s
 chunk, ``stage``'s file, ``import_head``'s Git pack) and stdout (``follow`` hints, one JSON header line,
-then ``get``'s bytes).
+then ``get`` or ``artifacts`` bytes).
 No shell runs and nothing calls ``sudo``. Every child is an argv list (``systemd-run --user``, ``systemctl --user``, ``git``).
 
 Each launch is the transient user unit ``placement.unit_name(h, n)``, started with ``systemd-run --user --collect``.
@@ -180,8 +180,8 @@ class Refusal(Exception):
 
 class NoAnswer(Exception):
     """A passing condition about which this server proves nothing: the host lock held too long, a systemd or git
-    call that timed out, a user manager out of reach, or a start or stop whose outcome is unknown. It sends no
-    reply, so main reads a lost reply and asks again, never a refusal an operator must clear."""
+    call that timed out, a user manager out of reach, a start or stop whose outcome is unknown, or an interrupted
+    stream. The command exits without a complete reply so main can ask again."""
 
 
 # --------------------------------------------------------------------------------------------------- settings
@@ -342,14 +342,17 @@ def _matches(pattern: re.Pattern[str]) -> Callable[[object], bool]:
 
 _FIELD: dict[str, Callable[[object], bool]] = {
     "h": _matches(_H), "task_id": _matches(placement_base._ID), "nonce": _matches(placement_base._NONCE),
+    "selected": _matches(re.compile("[01]{1,2048}")),  # one bit per numbered artifact, within REQUEST_MAX_BYTES
     "name": _matches(placement_base._BLOB), "sha256": _matches(placement_base._SHA256),
     "launch_digest": _matches(placement_base._SHA256), "total": _is_size, "offset": _is_size, "length": _is_size,
     "limit": _is_size, "n": _is_launch, "linger": _is_bool, "spec": _is_spec,
     "origin_url": _matches(_URL), "head": _matches(_COMMIT), "base": _is_optional_commit,
     "source_task_id": _matches(placement_base._ID), "source_nonce": _matches(placement_base._NONCE),
+    "continuation": _matches(re.compile(r"\{[^{}]+\}")),
     "mode": _is_mode, "push_gate": _is_push_gate, "branch": _is_optional_branch,
 }
 SCHEMA: dict[str, frozenset[str]] = {
+    "probe_session": frozenset({"continuation"}),
     "hello": frozenset(),
     "test_slots": frozenset(),
     "logins": frozenset(),
@@ -364,6 +367,7 @@ SCHEMA: dict[str, frozenset[str]] = {
     "watch": frozenset({"h", "n"}),
     "follow": frozenset(),
     "stop": frozenset({"h", "linger"}),
+    "artifacts": frozenset({"h", "n", "selected"}),
     "get": frozenset({"h", "n", "name", "offset", "limit"}),
     "release": frozenset({"h"}),
     "retain": frozenset({"h"}),  # a release that leaves the run's files in trash/<h>
@@ -973,14 +977,9 @@ class Host:
                     raise NoAnswer("stop_unconfirmed")
             return {}
 
-    def get(self, h: str, n: int, name: str, offset: int, limit: int) -> tuple[dict[str, Any], bytes]:
+    @contextmanager
+    def _quiet_launch(self, h: str, n: int, name: str) -> Iterator[Path]:
         with self.locked():
-            if name == "scratch-settle":
-                if offset != 0:
-                    raise Refusal("request_invalid")
-                payload = json.dumps(self._settle_scratch(h), sort_keys=True, separators=(",", ":")).encode("utf-8")
-                data = payload[:min(limit, self.settings.chunk_bytes)]
-                return {"len": len(data)}, data
             kept = self.root / "trash" / h
             released = self._tombstoned(h) or not self.run_dir(h).is_dir()
             launch = self.launch_dir(h, n)
@@ -991,23 +990,40 @@ class Host:
                 task, nonce = identity.get("task_id"), identity.get("nonce")
                 if not isinstance(task, str) or not isinstance(nonce, str) or placement_base.run_hash(task, nonce) != h:
                     raise Refusal("identity_mismatch")
-                if name == "kept-size":
-                    from lu_machinery.dispatcher import scratch
-
-                    census = scratch._StorageCensus(scratch.task_scratch.mount_points())
-                    census.measure(kept, "artifacts", expect_dir=True)
-                    if census.incomplete:
-                        raise Refusal("size_unknown")
-                    size = str(census.totals()["total_bytes"]).encode()
-                    data = size[offset:offset + min(limit, self.settings.chunk_bytes)]
-                    return {"len": len(data)}, data
-                if not re.fullmatch(r"artifact-(manifest|[0-9]+)|recovery-(manifest|bundle)", name):
+                if name != "kept-size" and not re.fullmatch(r"artifact-(manifest|[0-9]+)|recovery-(manifest|bundle)", name):
                     raise Refusal("released")
+                if name == "kept-size":
+                    yield kept
+                    return
                 launch = kept / "launches" / str(n)
             if not launch.is_dir():
                 raise Refusal("not_listed")
             if not released and self._launch_busy(h, n):
                 raise Refusal("not_collected")
+            if name == "kept-size":
+                raise Refusal("not_listed")
+            yield launch
+
+    def get(self, h: str, n: int, name: str, offset: int, limit: int) -> tuple[dict[str, Any], bytes]:
+        if name == "scratch-settle":
+            with self.locked():
+                if offset != 0:
+                    raise Refusal("request_invalid")
+                payload = json.dumps(self._settle_scratch(h), sort_keys=True, separators=(",", ":")).encode("utf-8")
+                data = payload[:min(limit, self.settings.chunk_bytes)]
+                return {"len": len(data)}, data
+        with self._quiet_launch(h, n, name) as launch:
+            if name == "kept-size":
+                kept = launch
+                from lu_machinery.dispatcher import scratch
+
+                census = scratch._StorageCensus(scratch.task_scratch.mount_points())
+                census.measure(kept, "artifacts", expect_dir=True)
+                if census.incomplete:
+                    raise Refusal("size_unknown")
+                size = str(census.totals()["total_bytes"]).encode()
+                data = size[offset:offset + min(limit, self.settings.chunk_bytes)]
+                return {"len": len(data)}, data
             seal_path = launch / "seal"
             if name == "seal":
                 if not _synced(seal_path):
@@ -1023,16 +1039,57 @@ class Host:
                     except Refusal:  # a power loss can take a sealed file: never "this launch has no such file"
                         raise Refusal("sealed_file_missing") from None
                 elif name.startswith("artifact-"):
-                    fd = _open_regular(self._exported_artifacts(h, launch), name)
+                    fd = None  # the first manifest request can require a large export
                 elif name in {"recovery-manifest", "recovery-bundle"}:
                     fd = _open_regular(self._exported_recovery(h, launch), name)
                 else:
                     raise Refusal("not_listed")
+        if fd is None:
+            # Serialize only exports of this launch. The caller has already fenced it and waits for
+            # the copy before release. A disappearing launch is never permission to recreate it.
+            directory = os.open(launch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                data = os.pread(fd, min(limit, self.settings.chunk_bytes), offset)
+                fcntl.flock(directory, fcntl.LOCK_EX)
+                fd = _open_regular(self._exported_artifacts(h, launch), name)
             finally:
-                os.close(fd)
-            return {"len": len(data)}, data
+                os.close(directory)
+        try:
+            data = os.pread(fd, min(limit, self.settings.chunk_bytes), offset)
+        finally:
+            os.close(fd)
+        return {"len": len(data)}, data
+
+    def artifacts(self, h: str, n: int, selected: str, stdout: BinaryIO) -> None:
+        """One ordered stream. Neither the directory walk nor a slow reader holds the host lock."""
+        with self._quiet_launch(h, n, "artifact-manifest") as launch:
+            seal = _read_doc(launch / "seal") or {}
+            files = seal.get("files")
+        sealed = isinstance(files, dict) and "artifact-manifest" in files
+        root = launch / "out" if sealed else launch / "artifacts"
+        started = False
+        try:
+            for index, bit in enumerate(selected):
+                if bit == "0":
+                    continue
+                name = f"artifact-{index}"
+                if sealed and isinstance(files, dict) and name not in files:
+                    raise Refusal("not_listed")
+                with os.fdopen(_open_regular(root, name), "rb") as source:
+                    info = os.fstat(source.fileno())
+                    if info.st_nlink != 1 or info.st_uid != os.geteuid():
+                        raise Refusal("artifact_changed")
+                    if not started:
+                        stdout.write(b'{"ok":true}\n')
+                        started = True
+                    stdout.write(info.st_size.to_bytes(8))
+                    shutil.copyfileobj(source, stdout)
+        except Refusal as exc:
+            if started:
+                raise NoAnswer(exc.code) from exc  # a second header would be read as a frame length
+            raise
+        if not started:
+            raise Refusal("request_invalid")
+        stdout.flush()
 
     def _exported_artifacts(self, h: str, launch: Path) -> Path:
         """The quiet launch's own artifact files as blobs and their manifest, made once when main first asks.
@@ -2114,7 +2171,7 @@ def _checkout_report(checkout: Path, base: str, timeout: float) -> dict[str, Any
 
 
 def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int:
-    """Answer one request: a JSON header line, then ``get``'s bytes. A typed refusal is an answer (exit 0)."""
+    """Answer one request: a JSON header line, then ``get`` or ``artifacts`` bytes. A typed refusal is an answer (exit 0)."""
     data = b""
     try:
         request = parse_request(raw)
@@ -2129,6 +2186,10 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
                 pressure = admission_shadow._read_pressure_resources(Path("/proc"), ("cpu", "io"))
                 header.update(cpu_avg10=pressure["cpu.some"]["avg10"], cpu_avg60=pressure["cpu.some"]["avg60"],
                               io_full_avg60=pressure["io.full"]["avg60"], sample_age_s=time.monotonic() - started)
+        elif verb == "probe_session":
+            from lu_machinery.dispatcher.session_continue import probe
+
+            header = probe(request["continuation"], host.root)
         elif verb == "test_slots":
             header = host.test_slots()
         elif verb == "logins":
@@ -2178,6 +2239,9 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
             header = {}
         elif verb == "stop":
             header = host.stop(request["h"], request["linger"])
+        elif verb == "artifacts":
+            host.artifacts(request["h"], request["n"], request["selected"], stdout)
+            return 0
         elif verb == "get":
             header, data = host.get(request["h"], request["n"], request["name"], request["offset"], request["limit"])
         elif verb in ("release", "retain"):

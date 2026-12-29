@@ -32,6 +32,7 @@ from tests.dispatcher.test_providers_b import (
     _launch,
     _linked_worktree,
 )
+from tests.dispatcher.test_review_metadata import dispatch  # noqa: F401
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 from tests.host_context.conftest import build_host_layout
 from tests.wait_helpers import wait_until
@@ -1123,3 +1124,300 @@ def test_missing_or_conflicting_log_binding_prevents_even_opening_stdout(saved_r
     monkeypatch.setattr(task_log_io, "open_task_log_below", lambda *a, **kw: pytest.fail("opened unbound log"))
     assert cli.main(["session", "audit"]) == 2
     assert not capsys.readouterr().out
+
+
+@pytest.fixture
+def followup(saved_run, monkeypatch):
+    from lu_machinery.dispatcher import task_inputs
+    from lu_machinery.dispatcher.ownership import PLACED_WORKTREE_ENV
+
+    monkeypatch.delenv(PLACED_WORKTREE_ENV, raising=False)
+
+    for marker in task_inputs._WORKER_MARKERS:
+        monkeypatch.delenv(marker, raising=False)
+    monkeypatch.setenv("SESSION_SEAT", "cto")
+    path, record, log = saved_run
+    root = path.parent
+    monkeypatch.setenv("HOME", str(root))
+    monkeypatch.setattr(session_retention, "resolve_scratch_root", lambda: root)
+    message = root / "question"
+    message.write_text("What did you conclude?")
+    record.update(schema_version=2, run_nonce="a" * 32, repo="public", mode="read-only",
+                  owned_paths=[], options={}, server="main", hard_timeout=120, silence_timeout=60,
+                  initial_response_timeout=15)
+    path.with_suffix(".result").write_text("first answer")
+
+    def prepare(agent="claude", mode="read-only", server="main", tokens=400_000):
+        label, model, home = {
+            "agy": ("b", "gemini-4-neon-high", root / ".gemini/antigravity-cli"),
+            "codex": ("b-sub", "gpt-6.2-sol", root / ".codex"),
+            "claude": ("b", "claude-opus-5-6", root / ".claude"),
+        }[agent]
+        record.update(agent=agent, mode=mode, model=model, server=server,
+                      owned_paths=["src"] if mode == "workspace-write" else [], **{f"{agent}_account": label})
+        if agent == "agy":
+            main = home / "conversations" / f"{_SID}.db"
+            data = b"conversation"
+            log.write_bytes(_stream({"event": "init", "conversation_id": _SID}, {
+                "event": "step_update", "step_update": {"usage": {"input_tokens": tokens - 100, "cache_read_tokens": 100}},
+            }, {"event": "result", "result": {"usage": {"input_tokens": 900000}}}))
+        elif agent == "codex":
+            main = home / "sessions/2026/12/28" / f"rollout-2026-12-28-{_SID}.jsonl"
+            data = _stream({"type": "session_meta", "payload": {"id": _SID}},
+                           {"type": "event_msg", "timestamp": store.now(), "payload": {
+                               "type": "token_count", "info": {"last_token_usage": {"input_tokens": tokens}}}})
+            log.write_bytes(_stream({"type": "thread.started", "thread_id": _SID}))
+        else:
+            main = home / "projects/-old" / f"{_SID}.jsonl"
+            data = _stream({"type": "assistant", "timestamp": store.now(), "sessionId": _SID,
+                            "message": {"usage": {"input_tokens": tokens, "cache_read_input_tokens": 0,
+                                                  "cache_creation_input_tokens": 0}}})
+            log.write_bytes(_stream({"type": "system", "session_id": _SID}))
+        main.parent.mkdir(parents=True)
+        main.write_bytes(data)
+        if mode == "read-only":
+            record["session"] = session_retention.export_sandbox_session(
+                agent, home, task_id="audit", run_nonce=record["run_nonce"], account=label,
+                server="main" if server == "main" else "peer", dest_root=root, trusted_root=root, log_file=None,
+            )
+            main = Path(record["session"]["place"]) / main.relative_to(home)
+        else:
+            record["session"] = session_retention.inspect_native_session(
+                agent, account=label, server=server, stdout_path=log, env={"HOME": str(root),
+                    "CODEX_HOME": str(home), "CLAUDE_CONFIG_DIR": str(home), "AGY_APP_DATA_DIR": str(home)})
+        assert record["session"]["status"] == "available", record["session"]
+        record["session"]["server"] = server
+        path.write_text(json.dumps(record))
+        return home, main
+
+    return SimpleNamespace(prepare=prepare, path=path, record=record, root=root, log=log,
+                           command=["continue", "audit", "--message", str(message)])
+
+
+@pytest.mark.parametrize("agent", ["agy", "codex", "claude"])
+@pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
+@pytest.mark.parametrize("server", ["main", "peer-1"])
+def test_continue_launch_keeps_identity_and_authority(followup, monkeypatch, agent, mode, server):
+    """The actual launch must see the selected conversation, never a fresh session or broader scope."""
+    import io
+
+    from lu_machinery.dispatcher import hands_ssh, runtime_context, session_continue
+    from lu_machinery.dispatcher.providers import agy, claude, codex
+
+    home, main = followup.prepare(agent, mode, server)
+    received = []
+    monkeypatch.setattr(cli, "_dispatch", lambda args: received.append(args) or 0)
+    monkeypatch.setattr("lu_machinery.dispatcher.session_continue.account_home", lambda *a: home)
+    monkeypatch.setattr(agy, "read_only_refusal", lambda agent: None)
+    monkeypatch.setattr(agy, "workspace_sources_refusal", lambda *a: None)
+    monkeypatch.setattr(agy, "has_ambient_sources_config", lambda *a, **k: False)
+    monkeypatch.setattr(agy, "_workspace_sources_settings", lambda **k: None)
+    monkeypatch.setattr(codex, "_workspace_sources_transport", lambda *a: [])
+    monkeypatch.setattr(claude, "_sources_mcp_config", lambda mode: '{"mcpServers":{}}')
+    monkeypatch.setattr("lu_machinery.dispatcher.checks.check_model_admission", lambda *a: None)
+    for provider in (codex, claude):
+        monkeypatch.setattr(provider, "sources_tool_sets", lambda: (("verify_word",), ()))
+
+    def call(self, verb, fields):
+        assert self.server == server
+        reply = io.BytesIO()
+        request = json.dumps(dict(v=1, verb=verb, **fields))
+        hands_serve.serve(SimpleNamespace(root=followup.root), request, io.BytesIO(), reply)
+        return json.loads(reply.getvalue()), b""
+
+    if server != "main":
+        import types
+
+        peer = SimpleNamespace(server=server)
+        peer._call = types.MethodType(call, peer)
+        peer.probe_session = types.MethodType(hands_ssh.SshHands.probe_session, peer)
+        monkeypatch.setattr(placement.PlacementConfiguration, "hands", lambda self, name: peer if name == server else None)
+    assert cli.main(followup.command) == 0
+    [args] = received
+    assert (args.server, args.agent, args.model, args.mode) == (server, agent, followup.record["model"], mode)
+    account = f"{agent}_account"
+    assert getattr(args, account) == followup.record[account]
+    assert args.owned_path == followup.record["owned_paths"] and args.task_id != "audit"
+    assert not getattr(args, "pr_scope", None)
+    if server != "main":
+        assert peer.server == args.server
+    assert session_continue.reported(agent, followup.log.read_text(), _SID)
+    assert not session_continue.reported(agent, followup.log.read_text(), _CID)
+    assert not session_continue.reported(agent, "{}", _SID)
+    assert followup.path.with_suffix(".result").read_text() == "first answer"
+    tree = followup.root / "new"
+    tree.mkdir()
+    spec = TaskSpec(args.task_id, agent, args.model, args.effort, mode, tree, Path(args.prompt_file),
+                    followup.root / "new.result", options={"continuation": args.continuation, "dry_run": "True"},
+                    **{account: getattr(args, account)})
+    argv = runtime_context.build(spec, {"HOME": str(followup.root)}).argv
+    if agent == "agy":
+        assert f"--conversation={_SID}" in argv
+    elif agent == "codex":
+        assert argv[:3] == ["codex", "exec", "resume"] and argv[-2:] == [_SID, "-"] and "-C" not in argv
+    else:
+        assert argv[argv.index("--resume") + 1] == _SID
+        assert ("--restricted" in argv) == (mode == "read-only")
+    target = followup.root / "private" if mode == "read-only" else None
+    if target:
+        target.mkdir()
+    session_continue.prepare(args.continuation, tree, target, followup.root if server != "main" else None)
+    if target or agent == "claude":
+        copies = [p for p in (target or home).rglob(main.name) if p != main]
+        assert len(copies) == 1 and copies[0].read_bytes() == main.read_bytes()
+        if agent == "claude":
+            assert copies[0].parent.name == str(tree.resolve()).replace("/", "-").replace("_", "-").replace(".", "-")
+        with pytest.raises(ValueError, match="continue_session_gone"):
+            session_continue.prepare(args.continuation, tree, target, followup.root if server != "main" else None)
+
+
+@pytest.mark.parametrize("fault", ["gone", "active", "too_big", "unavailable", "unknown", "account", "server", "nonce"])
+def test_continue_refuses_before_dispatch(followup, monkeypatch, capsys, fault):
+    """A refusal cannot even enter dispatch, which could create a hold, worktree or child."""
+    from lu_machinery.dispatcher import session_continue
+
+    home, main = followup.prepare(tokens=400_001 if fault == "too_big" else 400_000)
+    monkeypatch.setattr(cli, "_dispatch", lambda *a: pytest.fail("admitted a refused continuation"))
+
+    def account(*args):
+        if fault == "unavailable":
+            raise ValueError("unavailable")
+        return home
+
+    monkeypatch.setattr(session_continue, "account_home", account)
+    if fault == "gone":
+        main.unlink()
+    elif fault == "active":
+        followup.record["status"] = "running"
+    elif fault == "unknown":
+        main.write_text("{}\n")
+    elif fault in ("account", "server"):
+        followup.record["session"][fault] = "other"
+    elif fault == "nonce":
+        meta = Path(followup.record["session"]["place"]) / session_retention.META_FILENAME
+        meta.write_text(json.dumps(dict(json.loads(meta.read_text()), run_nonce="b" * 32)))
+    followup.path.write_text(json.dumps(followup.record))
+    refusals = []
+    assert cli.main(followup.command, refusal_out=refusals) == 2
+    assert not capsys.readouterr().out
+    expected = {"active": "continue_task_still_running", "too_big": "continue_context_above_400000",
+                "unavailable": "continue_account_unavailable", "unknown": "continue_context_unknown",
+                "account": "continue_identity_mismatch"}
+    assert refusals[-1].code == expected.get(fault, "continue_session_gone")
+
+
+def test_projected_turn_can_only_continue_its_own_child(followup, monkeypatch):
+    """The host authorizes the exact starter, derives the cap class, and never opens a peer path."""
+    from lu_machinery.fleet_comms import peer_relay as relay
+
+    followup.prepare()
+    parent = {"task_id": "turn-1", "run_nonce": "f" * 32}
+    request = dict(task=parent["task_id"], nonce=parent["run_nonce"], verb="turn-dispatch",
+                   continue_task="audit", idempotency_key="send")
+    for option in ("mode", "agent", "server", "owned_path"):
+        with pytest.raises(relay.Refused):
+            relay.parse_request(json.dumps({**request, option: "override"}))
+    relay.parse_request(json.dumps(request))
+    monkeypatch.setattr(relay, "_local_agy_turn", lambda *a: parent)
+    with pytest.raises(relay.Refused, match="relay_child_not_owned"):
+        relay._coordinator_turn_dispatch(None, request, "hello")
+    followup.record.update(parent_task_id="turn-1", parent_run_nonce=parent["run_nonce"], pr=8)
+    followup.path.write_text(json.dumps(followup.record))
+    sent = []
+    monkeypatch.setattr(relay, "_start_relayed_child", lambda *a, **k: sent.append((a, k)) or 0)
+    assert relay._coordinator_turn_dispatch(None, request, "hello") == 0
+    [(args, kwargs)] = sent
+    assert kwargs["is_review"]
+    parsed = cli.build_parser().parse_args(kwargs["argv_for"](args[4]))
+    assert parsed.source == "audit" and parsed.message_text == "hello" and not parsed.message
+
+
+@pytest.mark.usefixtures("configured_roots", "dispatch")
+def test_continued_review_rechecks_family_and_binds_current_head(followup, monkeypatch):
+    """A stale checkout or same-family author cannot reuse the previous review's admission."""
+    from lu_machinery.dispatcher import admission, git, output_schema, session_continue
+    from lu_machinery.review import record_cf_verdict as cf
+    from tests.helpers import current_sol
+
+    home, _ = followup.prepare("codex")
+    monkeypatch.setattr(session_continue, "account_home", lambda *a: home)
+    monkeypatch.setattr(admission, "codex_account", lambda a, label: {"codex_account": label})
+    monkeypatch.setattr(cli, "child_env", lambda spec: {})
+    monkeypatch.setattr(cf, "_pr", lambda *a: dict(headRefName="feature", headRefOid="a" * 40))
+    monkeypatch.setattr(cf, "_run_json", lambda *a: dict(headRefOid="a" * 40, statusCheckRollup=[]))
+    monkeypatch.setattr(cf, "_pr_files_and_tier", lambda *a: ([], "high"))
+    source = followup.record
+    source.update(model=current_sol(), review_profile="code", review_mode="cross_family", review_risk="high",
+                  review_author_model=current_sol(), review_branch="feature", pr=42, require_review_verdict=True,
+                  pinned_head="d" * 40, output_schema_sha256=output_schema.bind_review_schema(None, home)["output_schema_sha256"])
+    followup.path.write_text(json.dumps(source))
+    refusals = []
+    assert cli.main(followup.command, refusal_out=refusals) == 2
+    assert refusals[-1].code == store.RefusalReason.REVIEW_INDEPENDENCE.value
+    source.update(review_author_model="claude-opus-5-5")
+    followup.path.write_text(json.dumps(source))
+    with monkeypatch.context() as change:
+        change.setattr(cf, "_pr", lambda *a: dict(headRefName="feature", headRefOid="b" * 40))
+        assert cli.main(followup.command, refusal_out=refusals) == 2
+        assert refusals[-1].code == store.RefusalReason.REVIEW_HEAD_MISMATCH.value
+    worker.start.assert_not_called()
+    git.create_worktree.assert_not_called()
+    assert cli.main(followup.command) == 0
+    spec, new, *_ = worker.start.call_args.args
+    assert (spec.agent, spec.model, spec.codex_account) == ("codex", current_sol(), "b-sub")
+    assert new["continued_from"]["run_nonce"] == source["run_nonce"]
+    assert new["review_branch"] == "feature" and new["pinned_head"] == "a" * 40
+    assert new["require_review_verdict"] and new["review_author_model"] == source["review_author_model"]
+    assert store.read("audit")["pinned_head"] == "d" * 40
+
+
+def test_placed_claude_login_retry_does_not_reseed_the_same_checkout(followup, monkeypatch):
+    """A queued v1 order must retain its deadlines across upgrades and retry without reseeding the transcript."""
+    from lu_machinery.dispatcher import checks, ownership, session_continue
+
+    home, original = followup.prepare("claude", "workspace-write")
+    monkeypatch.setattr(session_continue, "account_home", lambda *a: home)
+    parser = cli.build_parser()
+    args = session_continue.request(parser, parser.parse_args(followup.command))
+    tree = followup.root / "checkout"
+    tree.mkdir()
+    peer = followup.root / "peer"
+    monkeypatch.setenv(ownership.TASK_ID_ENV, args.task_id)
+    monkeypatch.setenv("LU_RUNTIME_TMP_BASE_ROOT", str(peer))
+    # Freeze the older sender's v1 layout, independent of the current packer. Both attempts use the same upload.
+    request = dict(
+        version=1, task_id=args.task_id, run_nonce="c" * 32, agent=args.agent, model=args.model, mode=args.mode, recipient=None,
+        claude_account=args.claude_account, codex_account=None, effort=None, provider=None,
+        hard_timeout=args.hard_timeout, silence_timeout=args.silence_timeout,
+        initial_response_timeout=args.initial_response_timeout,
+        options={"continuation": args.continuation, "placement_github_networks": "192.0.2.0/24"})
+    blobs = {"spec": json.dumps(request).encode(), "prompt": b"question"}
+    monkeypatch.setattr(checks, "check_model_admission", lambda *a: None)
+    monkeypatch.setattr(worker, "_placed_write_start", lambda *a, **k: "a" * 40)
+    monkeypatch.setattr(worker, "_finish_placed_write", lambda *a: None)
+    monkeypatch.setattr(worker.scratch, "start", lambda *a: None)
+
+    class AtProvider(Exception):
+        pass
+
+    def before_launch(spec, **kwargs):
+        assert worker.deadlines(spec.options) == (args.hard_timeout, args.silence_timeout, args.initial_response_timeout)
+        [copy] = [p for p in home.rglob(original.name) if p != original]
+        assert copy.read_bytes() == original.read_bytes()
+        raise AtProvider(copy.stat().st_ino)
+
+    monkeypatch.setattr(worker, "_build_invocation", before_launch)
+    mask = os.umask(0o077)
+    try:
+        for attempt in (1, 2):
+            out = peer / "launches" / str(attempt) / "out"
+            out.mkdir(parents=True)
+            with pytest.raises(AtProvider) as launch:
+                worker.run_placed_provider(task_id=args.task_id, run_nonce="c" * 32, launch_number=attempt,
+                                           worktree=tree, peer_state=peer, run_dir=out, blobs=blobs)
+            if attempt == 1:
+                inode = launch.value.args[0]
+            else:
+                assert launch.value.args[0] == inode
+    finally:
+        os.umask(mask)

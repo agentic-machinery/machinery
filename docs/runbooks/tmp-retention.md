@@ -64,6 +64,42 @@ For the other three, pass the part name to `lu-cleanup-mark` only when
 `errors` is zero and both `process_probe_complete` and
 `task_inventory_complete` are true on that line of an apply run.
 
+For a unit that already applies the unattributed worker policy with both
+thresholds set to 23 hours, preview its three passes together with
+`python -m lu_machinery.hygiene.tmp_sweep scheduled --worker-scratch-hours 23`.
+Add `--apply` only for the scheduled cleanup. This option replaces the
+settled-only worker pass and the seven-day preview with one worker pass.
+It sets the age and quiet thresholds for unattributed worker scratch.
+The task age, quarantine windows and system temp policy stay unchanged.
+The deployment records each of the three parts as successful only after
+the command exits 0. This mode exits 1 if any part reports errors or
+either completeness flag is missing or false. Each JSON line identifies
+its part and reports both flags. To roll back, resume the three separate
+commands with their existing thresholds and success checks.
+
+The passes share the watched task inventory. A changed record and its
+session log trigger one refresh together. A lost task watch forces a full
+scan. Path aliases are still resolved afresh.
+
+A scheduled preview reads a quiet ledger once. Each pass still opens it
+and checks its identity, size and timestamps against the directory watch.
+A change, a lost watch or an unavailable watch restores full verification.
+Every apply run checks the SHA-256 of the entire previous prefix on each
+open, including under the writer lock. A mismatch forces a fresh parse.
+
+The hourly pass checks a first collected file per tree in one offline
+batch per root. An unproven file keeps the tree. A proven file triggers a
+full scan of that folder, including its other files. Settlement, purge
+and inspection still enumerate all collected files.
+
+For a provisional hold the pass can recognize ordinary Git directories
+from HEAD, config and the local objects and refs directories. A linked
+worktree, shared metadata or an unfamiliar layout still needs Git.
+A symbolic HEAD covers an unborn branch. A detached HEAD still needs
+revision verification. Every eligible Git tree gets the full Git and
+worktree checks before a positive preview or rename. Discovering
+borrowers still checks alternates even outside recognizable repositories.
+
 When `held_trees_skipped` is true the command stops at the first sufficient
 reason to keep a directory. Its `bytes_by_reason` counts only measured
 entries. The 03 UTC run and standalone commands inventory held trees too.
@@ -73,7 +109,7 @@ cover all eligible entries every hour.
 
 A failed pass still emits a summary and later passes run. The command exits
 with status 1 if any pass fails. A missing line earns no mark. Keep the
-hourly schedule and allow enough time for all four passes under the unit's
+hourly schedule and allow enough time for all selected passes under the unit's
 start timeout.
 
 The unit does not set `RestrictAddressFamilies=`. In a user manager every
@@ -597,6 +633,15 @@ one malformed line (`ledger_malformed_lines`) and never merges with a new
 record. Apply runs and restores hold `ledger.lock`, so only one writer runs
 at a time; a restore during a sweep is refused with exit code 1.
 
+**How it is read.** The sweep reads the ledger line by line. It validates
+large manifests in batches and keeps them compressed in memory. Each
+verification can replay the full sequence of nodes. No cache survives
+the command. Restore and ledger inspection still read the original JSON
+lines. An unreadable ledger stops the pass. If a scheduled preview loses
+its directory watch, later passes verify the previous bytes again. The
+writer lock always disables preview reuse, even when the file looks
+unchanged.
+
 **Durability.** `fsync` on a file does not persist the directory entry that
 names it, so every change to a directory entry is followed by an `fsync` of
 the directory before any record says it happened: each newly created ledger
@@ -905,6 +950,34 @@ on its replacement.
 To switch retirement off, set `retire_refusals: false` in `task_log_retention.yaml`
 in the [runtime config override directory](runtime-config-layer.md). Verify the
 override with `lu_machinery.config_layer check`.
+
+#### Test folders in settled artifacts (#3198)
+
+Settlement removes test folders inside `<task-id>.artifacts` once the provider
+has stopped. Peer exports skip the same folders before applying transfer limits.
+The existing retention pass checks older results under the task and archive
+locks, even within the seven-day payload window. It checks every run of a
+reused ID and respects retention holds. Missing settlement evidence, an
+unverified result digest or an unreadable handoff defers cleanup.
+
+The exact names are `site-packages`, `node_modules`, `__pycache__` and
+`pytest-of-<user>`. A virtual environment must contain a regular
+`pyvenv.cfg`. A name like `.venv` alone is insufficient. Loose wheels stay.
+Links with matching names are unlinked without following them. Name a folder
+or a file inside it in the final answer or the receiving task's handoff
+to preserve the folder. Use the full path relative to the artifact root.
+
+The task record's `test_artifacts` counts outermost folders and logical bytes
+of their files and links. Nested matches count once. Missing counts mean no
+receipt was recorded. The retention preview above reports `test_folders`,
+`test_bytes`, `test_by_kind` and `test_deferred`. The field
+`test_deferred_by_reason` breaks down deferrals by the check that stopped
+cleanup, including missing or invalid answers and pending worktree cleanup.
+The private dry-run receipt also lists bytes by kind and the ten largest
+affected tasks. Keep it private.
+These totals are separate from whole-entry expiry. Apply uses the existing
+retention switch and also runs normal expiry. Removed test folders have no
+recovery copy.
 
 #### Packing settled task artifacts (#3198)
 

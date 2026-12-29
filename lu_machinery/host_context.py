@@ -49,6 +49,9 @@ _SAFE_REPO_CONFIG = re.compile(
     rb"sparsecheckout|sparsecheckoutcone|symlinks)|"
     rb"extensions\.(objectformat|refstorage|worktreeconfig)|"
     rb"remote\.origin\.(fetch|partialclonefilter|promisor)|branch\..+\.merge|user\.(email|name)|"
+    # T3 Code writes these three for each working copy, and gh reads the last one. They only name the branch
+    # that a comparison or a pull request starts from: no program, no address, no hook and no file.
+    rb"branch\..+\.(t3-merge-base|t3-merge-base-ref|gh-merge-base)|"
     rb"gc\.auto|maintenance\.(auto|strategy)|pack\.(deltacachesize|threads|windowmemory)|"
     rb"lfs\.(repositoryformatversion|https://github\.com/[\w.-]+/[\w.-]+/info/lfs\.access)"
 )

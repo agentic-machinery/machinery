@@ -15,7 +15,7 @@
 const FAULT = window.__FAULT__ || "";
 
 async function loadOverview() {
-  const res = await fetch("/api/dashboard/overview");
+  const res = await fetch("/api/product/overview");
   if (!res.ok) {
     document.body.dataset.ready = "true";
     return;

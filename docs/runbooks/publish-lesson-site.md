@@ -20,9 +20,16 @@ Resolve each reported point, restore any unreadable evidence marked `unknown`, a
 Keep every JSON answer from a teacher reply on its own line, unchanged and in order.
 Keep consecutive answers from one run together and on one page version. Name the run
 once in `task`, or list run IDs in order. Older lists can repeat an ID for each answer.
-Several answers from one run cannot supply a required rereading. If the check names
-missing answer digests, match each against the original reply and restore the missing
-lines. Keep prose notes separate from JSON answers.
+If the check names missing answer digests, match each against the original reply
+and restore the missing lines. Keep prose notes separate from JSON answers.
+
+For an A1, life or history lesson, one finished run by an independent, eligible teacher proves
+`teacher_read`, `teacher_repairs` and `teacher_reread` if it answers every named part
+for the current fingerprint, every answer has an empty `must` list and the record
+has no `before_fingerprint`. Leave the two extra times out. For A1 you may also
+give both steps the time of the first reading. The separate final reading must
+come after the teacher finishes. If the text changes or the teacher raises even
+one MUST, including one you decline, an A1 lesson needs a second reading.
 
 For a sentence in the teacher’s `must` list, copy the sentence exactly into the
 corresponding repair’s `issue`. For a structured finding, match both `place` and
@@ -163,6 +170,14 @@ Check its commit before promoting the edition. Verify the live site separately.
 On an A1 lesson the text readings and sound run may overlap. The receipt dates the sound run. The final
 reading must follow it and name the run and full measurement digest. An extra numeric measurement such
 as `fall_ms` stays in that digest. A word listed as `no recording` in `voices.tsv` has no clip to attest.
+When the letter model hears nothing, leave `said` empty only if the lesson commit has a row in
+`MISHEARD_SOUND` in `scripts/a1_course/vowels.py` for that recording's full SHA-256. The row must give
+the same word in plain letters and an empty heard string. A missing or unreadable table, a different
+word or file, or a nonempty heard string leaves the sound check unproved.
+
+The checker reads the literal table at the commit under review without running the script.
+It only needs the table when a recording has an empty transcript.
+
 The lesson site's built-page check still enforces the reasons, count and absence of playback for such words.
 It also checks that a repair recorded as `added` is visible to the reader. Both counts in `added_before` must be zero.
 

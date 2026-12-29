@@ -293,11 +293,13 @@ def test_a_placed_review_whose_supervisor_died_is_recorded_when_it_is_recovered(
     if found_by == "the placement of another task":
         worker.reconcile_placement(store.tasks_dir(), SimpleNamespace(server="peer"), None)
         assert store.read("review-one")["status"] == "running" and not finished_review.comments
-        worker.reconcile_placement(store.tasks_dir(), SimpleNamespace(server="peer"), None, settled_run=("next", "other"))
+        with pytest.raises(worker.placement.CopyPending):
+            worker.reconcile_placement(store.tasks_dir(), SimpleNamespace(server="peer"), None, settled_run=("next", "other"))
         assert finished_review.comments == []
     worker._observe(store.read("review-one"))
     assert store.read("review-one")["verdict_record"]["state"] == "recorded"
-    assert released == [0] and len(finished_review.comments) == len(finished_review.mail) == 1  # the place went first
+    assert released == ([1] if found_by == "its waiting author" else [])
+    assert len(finished_review.comments) == len(finished_review.mail) == 1
 
 
 @pytest.mark.parametrize("supervisor_lives", [False, True])

@@ -585,4 +585,21 @@ def build(
     elif spec.agent == "agy" and spec.mode != "workspace-write":
         roots = read_roots() if placed_tasks is None else (shared_root(), placed_tasks)
         argv += [argument for root in roots for argument in ("--add-dir", str(root))]
+    if "continuation" in spec.options:
+        from lu_machinery.dispatcher.session_continue import check_binding
+
+        sid = check_binding(spec.options["continuation"], spec.agent, spec.mode, getattr(spec, f"{spec.agent}_account"))
+        if spec.agent == "agy":
+            if conversation is not None and conversation != sid:
+                raise ValueError("continue_session_mismatch")
+            if conversation is None:
+                argv.append(f"--conversation={sid}")
+        elif spec.agent == "claude":
+            argv += ["--resume", sid]
+        else:
+            # exec resume uses the launch cwd and accepts no -C. Keep the two positionals last.
+            index = argv.index("-C")
+            del argv[index:index + 2]
+            argv.insert(2, "resume")
+            argv += [sid, "-"]
     return replace(invocation, argv=argv, stdin=stdin)

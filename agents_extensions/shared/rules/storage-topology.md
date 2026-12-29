@@ -57,6 +57,36 @@ Do not commit absolute operator home paths, account emails, hostnames, raw IPs,
 credentials, or private corpus bodies. The relative folder `learn-ukrainian-data`
 is the public topology label.
 
+## Private lesson sources
+
+The primary product checkout keeps downloaded lesson references in
+`data/raw/lesson-sources/`. The nightly offsite job covers the entire
+`data/raw/` tree, and the manual backup allowlist keeps this vault.
+
+```bash
+python -m lu_machinery.hygiene.lesson_sources --dry-run /absolute/input-folder
+python -m lu_machinery.hygiene.lesson_sources /absolute/input-folder
+```
+
+Use the product-bound runtime or pass `--project-root` with the absolute
+product checkout. The command accepts files from one folder or a folder with
+optional paths relative to it. It uses `file` to identify formats from their
+bytes and uses `pdftotext` and `djvutxt` when available to check for extractable
+text in PDFs and DjVu scans. GeoJSON inputs have a 64 MiB parsing limit.
+Output contains only counts of new, known and refused inputs. Exit 1 means
+at least one input was refused. Exit 2 means the command could not use the
+given arguments or store. The command leaves the input files in place.
+
+An optional `sources.jsonl` in the input folder has one row per citation.
+Use `path` relative to the input folder, `url` exactly as cited,
+`archive_url` if used, and `pages` as a list of objects with `kind` and `slug`.
+When importing a whole folder, a citation row with no matching source counts
+as refused. A nested citation manifest also counts as refused.
+The private `index.jsonl` records one row per SHA-256 with its byte count, media
+type, first import day in UTC, text-layer status and citations with original
+paths. It records unavailable values as `"unknown"`. Known copies can add
+citations for additional lessons. The vault is owner-only and Git-ignored.
+
 ## Logical read-store bindings (#9945)
 
 New callers use `lu_machinery.storage.topology`: `resolve_store("sources")`,

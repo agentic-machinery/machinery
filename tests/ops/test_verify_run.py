@@ -214,7 +214,7 @@ def test_a_5xx_route_fails_and_a_fast_200_does_not(monkeypatch, tmp_path) -> Non
         [
             "/api/dashboard/pipeline",
             "/api/fleet/facade/board",
-            "/api/dashboard/track/{track_id}",
+            "/api/dashboard/pipeline/{stage}",
         ],
     )
     assert "/api/dashboard/pipeline" in targets
@@ -499,7 +499,7 @@ class _HomeFixtureServer:
         )
         self.alerts_payload = alerts_payload if alerts_payload is not None else machinery_fixtures["/api/ops/v1/alerts"]
         self.subs_payload = subs_payload if subs_payload is not None else machinery_fixtures["/api/runtime/subscriptions"]
-        self.overview_payload = overview_payload if overview_payload is not None else product_fixtures["/api/dashboard/overview"]
+        self.overview_payload = overview_payload if overview_payload is not None else product_fixtures["/api/product/overview"]
         self.alerts_status = alerts_status
         self.refresh_alerts_status = refresh_alerts_status
         self.overlap_payloads = overlap_payloads
@@ -564,7 +564,7 @@ class _HomeFixtureServer:
                 if path == "/api/runtime/subscriptions":
                     self._send(200, "application/json", json.dumps(owner.subs_payload).encode("utf-8"))
                     return
-                if path == "/api/dashboard/overview":
+                if path == "/api/product/overview":
                     self._send(200, "application/json", json.dumps(owner.overview_payload).encode("utf-8"))
                     return
                 self._send(404, "application/json", b'{"detail":"missing"}')

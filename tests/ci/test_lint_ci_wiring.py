@@ -124,6 +124,30 @@ def test_ci_gate_adds_no_new_job_and_wires_both_ratchets() -> None:
     assert "if" not in dates_step
 
 
+def test_fleet_security_scan_concurrency_is_scoped_to_caller_job_and_pr_or_run() -> None:
+    """Defect class: stranded scans, a serialized gate, or cancellation across callers, scans or non-PR runs."""
+    workflow = _load_yaml(CI_GATE.with_name("fleet-security.yml"))
+    assert "concurrency" not in workflow
+    jobs = workflow["jobs"]
+    assert isinstance(jobs, dict)
+    gate = jobs["security-gate"]
+    assert gate["if"] == "always()"
+    assert "concurrency" not in gate
+
+    scans = set(jobs) - {"security-gate"}
+    assert scans == set(gate["needs"])
+    for scan in sorted(scans):
+        concurrency = jobs[scan]["concurrency"]
+        assert concurrency["cancel-in-progress"] is True, scan
+        group = concurrency["group"]
+        assert "${{ github.workflow_ref }}" in group, scan
+        assert f"-{scan}-" in group, scan
+        assert group.endswith(
+            "${{ github.event_name }}-"
+            "${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}"
+        ), scan
+
+
 def test_pre_commit_config_declares_only_pre_commit_stage_and_matching_hooks() -> None:
     """Defect class: pre-commit hook leaking into pre-push stage or omitting a required lint hook."""
     config = _load_yaml(PRE_COMMIT)

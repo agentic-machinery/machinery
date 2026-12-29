@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import stat
 import time
 from collections import Counter
@@ -779,3 +780,153 @@ def measure_running_tasks(*, tasks_root: Path | None = None, hands_root: Path | 
         host_id = loaded if isinstance(loaded := host_context.load_host_id(), str) and opaque_host_id(loaded) else None
     return {"limit_bytes": limit, "host": host_id, "complete": not errors and all(r["complete"] for r in rows), "errors": errors,
             "tasks": rows, "overruns": [r for r in rows if r["over_limit"]], "incomplete_tasks": [r for r in rows if not r["complete"]]}
+
+
+REFERENCE_BYTES = 32 * 1024 * 1024  # not-a-parameter: retention's memory guard for a single record or sidecar
+MAX_ARTIFACT_COUNT = 2**63 - 1  # not-a-parameter: largest signed 64-bit count accepted on the wire
+
+
+def check_receipt_space(record: dict) -> None:
+    """Reserve room for both counts before any removal, even when the record is nearly full."""
+    counts = {"folders": MAX_ARTIFACT_COUNT, "bytes": MAX_ARTIFACT_COUNT}
+    store.bounded_record_json(dict(record, test_artifacts=counts), trailing_newline=True)
+
+
+def artifact_reference(fd: int, name: str, *, digest: str | None = None, limit: int = REFERENCE_BYTES) -> str:
+    """Read a sibling answer or handoff without following a link, blocking on a FIFO or trusting stale bytes."""
+    try:
+        source = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)
+    except FileNotFoundError:
+        if digest is not None:
+            raise
+        return ""
+    with os.fdopen(source, "rb") as stream:
+        info = os.fstat(source)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError("unsafe artifact reference")
+        data = stream.read(info.st_size + 1)
+        if len(data) != info.st_size or (digest is not None and store.digest(data) != digest):
+            raise ValueError("stale artifact reference")
+        return data.decode()
+
+
+def reference_text(*sources: str) -> str:
+    """Keep plain answers and include JSON strings with their real line breaks and path characters."""
+    parts = list(sources)
+
+    def collect(value: Any) -> None:
+        if isinstance(value, str):
+            parts.append(value)
+        elif isinstance(value, dict):
+            parts.extend(value)
+            for item in value.values():
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    for source in sources:
+        if "\\" in source and source.lstrip().startswith(("{", "[", '"')):
+            with contextlib.suppress(ValueError):
+                collect(json_depth.loads(source, max_depth=store._JSON_MAX_DEPTH))
+    return "\n".join(parts)
+
+
+@dataclass
+class TestArtifacts:
+    """One rule for peer export, local settlement and retention. Count outer roots and logical leaf bytes."""
+
+    references: str = ""
+    kinds: Counter[str] = field(default_factory=Counter)
+    sizes: Counter[str] = field(default_factory=Counter)
+
+    @property
+    def size(self) -> int:
+        return self.sizes.total()
+
+    def summary(self) -> dict[str, int]:
+        return {"folders": self.kinds.total(), "bytes": self.size}
+
+    def named(self, path: str) -> bool:
+        # A reference to a descendant keeps the entire marked folder. A named parent keeps its whole tree.
+        # Quiet collection adds a placed-<nonce>/ wrapper after the provider wrote its answer.
+        parts = path.split("/")
+        if re.fullmatch(r"placed-[a-f0-9]{32}", parts[0]) and len(parts) > 1:
+            parts = parts[1:]
+        for depth in range(1, len(parts) + 1):
+            candidate = "/".join(parts[:depth])
+            if candidate not in self.references:
+                continue
+            end = r"(?![\w-]|\.[\w.-])" if depth == len(parts) else r"/?(?![\w/-]|\.[\w.-])"
+            if re.search(r"(?<![\w.-])" + re.escape(candidate) + end, self.references):
+                return True
+        return parts[-1] in self.references and bool(
+            re.search(r"(?<![\w./-])" + re.escape(parts[-1]) + r"(?![\w-]|\.[\w.-])", self.references)
+        )
+
+    def exclude(self, path: str, info: os.stat_result, child: int | None, *, mount: int, apply_at: int | None = None) -> bool:
+        """A missing child descriptor denotes a link, never inspect its target."""
+        name = path.rsplit("/", 1)[-1]
+        if name in {"site-packages", "node_modules", "__pycache__"}:
+            kind = name
+        elif re.fullmatch(r"pytest-of-[a-zA-Z0-9_][a-zA-Z0-9_.-]*", name):
+            kind = "pytest"
+        elif child is not None:
+            try:
+                marker = os.stat("pyvenv.cfg", dir_fd=child, follow_symlinks=False)
+            except FileNotFoundError:
+                return False
+            if not stat.S_ISREG(marker.st_mode):
+                return False
+            kind = "virtualenv"
+        else:
+            return False
+        if self.named(path):
+            return False
+        if child is None:
+            size = info.st_size
+            if apply_at is not None:
+                if not os.path.samestat(info, os.stat(name, dir_fd=apply_at, follow_symlinks=False)):
+                    raise ValueError("artifact link changed")
+                os.unlink(name, dir_fd=apply_at)
+        else:
+            size, _ = task_scratch._walk_stats(child, device=info.st_dev, mount_id=mount)
+            if apply_at is not None:
+                if not info.st_mode & stat.S_IWUSR:
+                    os.fchmod(child, stat.S_IMODE(info.st_mode) | stat.S_IWUSR)
+                task_scratch._rmtree_fd(child, device=info.st_dev, mount_id=mount)
+                task_scratch._rmdir_held(apply_at, name, held_fd=child, held_st=info)
+        self.kinds[kind] += 1
+        self.sizes[kind] += size
+        return True
+
+    def prune(self, parent: int, name: str, *, apply: bool, expected: os.stat_result | None = None) -> None:
+        """The caller holds the task lock and has proved settlement. Even preview pins each plain directory."""
+        mount = task_scratch.fd_mount_id(parent)
+        if mount is None:
+            raise ValueError("artifact mount unknown")
+        device = os.fstat(parent).st_dev
+
+        def visit(fd: int, key: str, info: os.stat_result, path: str) -> None:
+            target = fd if apply else None
+            if stat.S_ISLNK(info.st_mode) and path:
+                self.exclude(path, info, None, mount=mount, apply_at=target)
+            if not stat.S_ISDIR(info.st_mode):
+                return
+            child = os.open(key, _DIR_FLAGS, dir_fd=fd)
+            try:
+                held = task_scratch._verify_held_dir(child, expected_dev=info.st_dev, expected_ino=info.st_ino,
+                                                     device=device, mount_id=mount, what=key)
+                if held.st_uid != os.geteuid():
+                    raise ValueError("foreign artifact directory")
+                if path and self.exclude(path, info, child, mount=mount, apply_at=target):
+                    return
+                with os.scandir(child) as entries:
+                    for entry in entries:
+                        if entry.is_dir(follow_symlinks=False) or entry.is_symlink():
+                            visit(child, entry.name, entry.stat(follow_symlinks=False),
+                                  f"{path}/{entry.name}" if path else entry.name)
+            finally:
+                os.close(child)
+
+        visit(parent, name, expected or os.stat(name, dir_fd=parent, follow_symlinks=False), "")

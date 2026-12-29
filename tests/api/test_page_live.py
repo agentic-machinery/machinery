@@ -1018,3 +1018,49 @@ def test_unmappable_path_cannot_hide_a_worker_on_another_page(watch: Watch, ctx:
     _task(ctx, "worker", owned_paths=["site/src/data/bio/entries/*/entry.json",
                                      "site/src/data/a1/lessons/lesson-08/lesson.ts"])
     assert "a1/lesson-08" in watch.live.overview()["running"]
+
+
+def test_completed_github_refresh_updates_overview_and_look_immediately_without_waiting_for_local_scan(
+    watch: Watch, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: overview() and look() serve a frozen stale GitHub source after _refresh() completes until a later _refresh_local() runs."""
+    # Initial local scan finishes before GitHub has been read.
+    first_overview = watch.live.overview()
+    first_look = watch.look()
+    assert first_overview["github"]["state"] == "reading"
+    assert _source(first_look, "github")["state"] == "reading"
+
+    # Simulate an idle gap followed by a single visit where _refresh_local() runs first,
+    # then _refresh() completes after _refresh_local() already saved its snapshot.
+    watch.now += page_live.GITHUB_LATE_S + 300
+    watch.live._refresh_local()
+    head = watch.github.propose(7, lambda: _write_json(watch.github.repo / CHECK, {}))
+    watch.github.deployments = [
+        {"id": 1, "sha": watch.github.main, "states": [{"state": "success", "created_at": page_live._utc(watch.now)}]},
+    ]
+    assert head
+
+    # Disable _wake_local so we prove overview() and look() reflect _refresh() without a second local scan.
+    monkeypatch.setattr(watch.live, "_wake_local", lambda: None)
+    watch.live._refresh()
+
+    after_overview = watch.live.overview()
+    assert after_overview["github"]["state"] == "ok"
+    assert after_overview["github"]["read_at"] == page_live._utc(watch.now)
+    assert after_overview["pulls"][PAGE] == [7]
+    assert after_overview["deployed"] == watch.github.main
+
+    after_look = watch.live.look(PAGE, known=first_look["live"]["revision"])
+    assert _source(after_look, "github")["state"] == "ok"
+    assert _source(after_look, "github")["read_at"] == page_live._utc(watch.now)
+
+    # Even when a later local scan fails, overview() still reports the live GitHub state and fresh timestamp.
+    watch.now += 60
+    monkeypatch.setattr(watch.live, "_head", lambda: _raise(OSError("gone")))
+    watch.live._refresh_local()
+    watch.live._refresh()
+    during_local_fault = watch.live.overview()
+    assert during_local_fault["activity"]["state"] == "unreachable"
+    assert during_local_fault["github"]["state"] == "ok"
+    assert during_local_fault["github"]["read_at"] == page_live._utc(watch.now)
+

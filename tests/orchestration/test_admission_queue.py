@@ -237,10 +237,12 @@ def test_a_full_peer_queues_the_start_it_was_pinned_to(waiting):
     """Defect class: only main's own refusals wait, so a start pinned to a full server is still dropped."""
     full = placement.PlacementError("placement_server_ineligible", "peer: does_not_fit")
     assert isinstance(_submit("pinned", "--server", "peer", refusal=full), queue.Queued)
-    for code in ("hello_mismatch", "pressure_unknown"):  # its state is unknown, which is not full
+    for code in ("hello_mismatch", "pressure_unknown"):
+        error = placement.PlacementError("placement_server_ineligible", f"peer: {code}")
+        ticket = _submit(code, "--server", "peer", brief=code.encode(), refusal=error).ticket
+        assert ticket["limits"] == [code]
         with pytest.raises(placement.PlacementError):
-            _submit("broken", "--server", "peer", brief=b"other",
-                    refusal=placement.PlacementError("placement_server_ineligible", f"peer: {code}"))
+            _submit("immediate", "--server", "peer", "--no-queue", brief=b"other", refusal=error)
 
 
 def test_a_start_waits_while_both_servers_are_above_the_load_aim(waiting, monkeypatch):
@@ -250,8 +252,9 @@ def test_a_start_waits_while_both_servers_are_above_the_load_aim(waiting, monkey
     assert (pinned["limits"], pinned["holds_back"]) == (["load_above_aim"], True)
     queue.cancel("pinned")
     unknown = placement.PlacementError("placement_server_ineligible", "peer: load_unknown")
-    with pytest.raises(placement.PlacementError):  # nothing says that it could ever run there
-        _submit("silent", "--server", "peer", brief=b"other", refusal=unknown)
+    silent = _submit("silent", "--server", "peer", brief=b"other", refusal=unknown).ticket
+    assert silent["limits"] == ["load_unknown"]
+    queue.cancel("silent")
     for reason in ("load_above_aim", "load_unknown"):
         ticket = _submit(reason, brief=reason.encode(), refusal=_refusal("load"), decision=_placed("main", peer=reason)).ticket
         assert ticket["servers"] == ["main", "peer"]
@@ -275,7 +278,8 @@ def test_a_waiting_start_keeps_the_code_of_a_placement_failure_and_not_its_text(
     """Defect class (#3325): a private path from a failed try is stored as a limit, which a peer's wait can read."""
     ticket = _submit("job", refusal=_refusal()).ticket
     unset = placement.PlacementError("placement_disabled", "no settings file at /private/x")
-    assert _retry(monkeypatch, ticket, unset).again
+    with pytest.raises(placement.PlacementError):  # the surrounding host preflight cannot make this retryable
+        _retry(monkeypatch, ticket, unset)
     kept = queue._held(ticket)
     assert kept["limits"] == ["placement_disabled"] and "/private" not in json.dumps(kept)
 

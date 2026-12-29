@@ -263,6 +263,12 @@ def test_predecessors_allows_ukrainian_check_before_clean_reading_and_keeps_fina
     assert "teacher_repairs" not in reread_unchanged
     assert {"teacher_read", "edit"} <= reread_unchanged
 
+    # With no repairs and an unlinked approval, Monitor expands teacher_repairs to ukrainian_check.
+    # A later approval must not make the clean A1 reading outdated.
+    expanded = ["ukrainian_check"]
+    assert page_state.predecessors("teacher_reread", expanded, "unchanged", steps, a1=True) == reread_unchanged
+    assert "ukrainian_check" in page_state.predecessors("teacher_reread", expanded, "repaired", steps, a1=True)
+
     final_unchanged = page_state.predecessors("final_read", ["teacher_reread"], "unchanged", steps, a1=True)
     assert {"teacher_read", "teacher_repairs", "teacher_reread", "ukrainian_check", "sound"} <= final_unchanged
 

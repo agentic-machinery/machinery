@@ -142,6 +142,8 @@ owners:
   SourcesSelectionVerificationStale: Servers and security
   SreWatchTimerMissed: Servers and security
   StalePRsIdleOver24h: CTO
+  StartStandstill: Servers and security
+  StartStandstillProbeFailed: Servers and security
   StateRootDiskGrowth: Servers and security
   StateRootUsageCollectionDown: Servers and security
   StateRootUsageTelemetryStale: Servers and security
@@ -223,6 +225,7 @@ subjects:
     learn-ukrainian-lane-relaunch: learn-ukrainian-lane-relaunch
     learn-ukrainian-merge-queue-keeper: learn-ukrainian-merge-queue-keeper
     learn-ukrainian-opencode-retention: learn-ukrainian-opencode-retention
+    learn-ukrainian-owner-orders-digest: learn-ukrainian-owner-orders-digest
     learn-ukrainian-project-state-reporter: learn-ukrainian-project-state-reporter
     learn-ukrainian-quota-history: learn-ukrainian-quota-history
     learn-ukrainian-reconcile: learn-ukrainian-reconcile
@@ -233,6 +236,8 @@ subjects:
     lu-backup: lu-backup
     lu-bot-gateway: lu-bot-gateway
     lu-cli-health: lu-cli-health
+    lu-cto: lu-cto
+    lu-cto-idle-wake: lu-cto-idle-wake
     lu-cto-watch: lu-cto-watch
     lu-disk-census: lu-disk-census
     lu-driver-keeper: lu-driver-keeper

@@ -589,7 +589,6 @@ def check_b2_prompt_contracts(root: Path, *, project_root: Path | None = None) -
             "Claude Opus 4.8",
             "Gemini 3.1 Pro High",
             "unresolved findings are blockers",
-            "POST /api/telemetry/module-builds",
             "pr_number",
             "pr_url",
             "reviewer identity",

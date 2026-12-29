@@ -1237,9 +1237,10 @@ def test_a_stored_alerts_snapshot_names_a_repository_only_while_confirmed_public
             else:
                 assert after.status_code == 200
                 rows = after.json()["alerts"]
-                assert rows[0]["subject"] == "a private repository"
+                assert rows[0]["subject"] == "a repository (visibility not confirmed yet)"
                 assert rows[1]["subject"] == "server-1"
                 assert "machinery" not in after.text
+                assert "private" not in after.text.lower()
                 if before_etag:
                     assert after.headers["ETag"] != before_etag
     finally:

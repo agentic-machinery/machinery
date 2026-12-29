@@ -311,9 +311,13 @@ def capture_task_start_remote_refs(record: dict) -> None:
         logging.getLogger(__name__).warning("task start remote refs not captured: %s", type(exc).__name__)
 
 
-def record_path(task_id: str) -> Path:
+def _validate_task_id(task_id: str) -> None:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", task_id) or ".." in task_id:
         raise ValueError("task id must contain only letters, digits, underscores, hyphens and dots")
+
+
+def record_path(task_id: str) -> Path:
+    _validate_task_id(task_id)
     return tasks_dir() / f"{task_id}.json"
 
 
@@ -1100,8 +1104,8 @@ def _locate_record(tasks_root: Path, task_id: str) -> Path | None:
 
 def read(task_id: str, nonce: str | None = None, *, missing_ok=False, tasks_root: Path | None = None) -> dict | None:
     """The task's record, hot or archived; ``None`` with ``missing_ok`` only when no record is proven to exist."""
-    default = record_path(task_id)  # validates the id, whichever store is read
-    root = default.parent if tasks_root is None else tasks_root
+    _validate_task_id(task_id)
+    root = tasks_dir() if tasks_root is None else tasks_root
     for attempt in range(2):
         path = _locate_record(root, task_id)
         if path is None:

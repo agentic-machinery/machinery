@@ -219,6 +219,7 @@ class SshHands:
 
     def _call(self, verb: str, fields: Mapping[str, object] | None = None, *, stdin: bytes = b"",
               timeout: float | None = None, data_max: int = 0,
+              on_data: Callable[[bytes], None] | None = None,
               cancel: threading.Event | None = None) -> tuple[dict[str, Any], bytes]:
         request = json.dumps({"v": PROTOCOL, "verb": verb, **(fields or {})}, sort_keys=True, separators=(",", ":"))
         if len(request.encode()) > REQUEST_MAX_BYTES:
@@ -231,7 +232,9 @@ class SshHands:
         if verb == "hello":
             stdin = PRESSURE_REQUEST
         argv = self.argv(request, alive_count_max=alive)
-        if cancel is None:
+        if on_data is not None:
+            returncode, out, authenticated = _run(argv, stdin, seconds, limit, on_data=on_data)
+        elif cancel is None:
             returncode, out, authenticated = _run(argv, stdin, seconds, limit)
         else:
             returncode, out, authenticated = _run(argv, stdin, seconds, limit, cancel)
@@ -259,6 +262,14 @@ class SshHands:
         return header, rest
 
     # -- Hands
+
+    def probe_session(self, continuation: str) -> str | None:
+        from lu_machinery.dispatcher.session_continue import REFUSALS
+
+        reply, _ = self._call("probe_session", {"continuation": continuation})
+        if set(reply) != {"ok", "reason"} or reply["reason"] not in (None, *REFUSALS):
+            raise HandsReplyLost("probe_session")
+        return cast("str | None", reply["reason"])
 
     def hello(self) -> Mapping[str, object]:
         """The peer's protocol, wheel, boot and capacity (``HELLO_FIELDS``), every value of its contract type.
@@ -541,6 +552,11 @@ class SshHands:
     def stop(self, h: str, *, linger: bool = False) -> None:
         self._call("stop", {"h": h, "linger": linger})
 
+    def stream_artifacts(self, h: str, n: int, selected: str, receive: Callable[[bytes], None], *, timeout: float) -> None:
+        header, _ = self._call("artifacts", {"h": h, "n": n, "selected": selected}, timeout=timeout, on_data=receive)
+        if header != {"ok": True}:
+            raise HandsReplyLost("artifacts")
+
     def get(self, h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
         _, data = self._call("get", {"h": h, "n": n, "name": name, "offset": offset, "limit": limit},
                              timeout=timeout, data_max=limit)
@@ -622,6 +638,7 @@ def _inventory_row(row: object) -> Any:
 
 def _run(argv: list[str], stdin: bytes, timeout: float, limit: int,
          cancel: threading.Event | None = None, *,
+         on_data: Callable[[bytes], None] | None = None,
          on_line: Callable[[bytes], None] | None = None) -> tuple[int | None, bytes, bool]:
     """Run SSH or Git with one deadline over writing, reading and exit. Return status (None on timeout
     or excessive output), stdout and the SSH authentication flag. Kill the group before reaping it."""
@@ -686,6 +703,18 @@ def _run(argv: list[str], stdin: bytes, timeout: float, limit: int,
                         authenticated = authenticated or _AUTHENTICATED in window
                         carry = window[-(len(_AUTHENTICATED) - 1):]
                         continue
+                    if on_data is not None:
+                        # Only this verb has a fixed success header. The receiver bounds each frame
+                        # against the checked manifest as it arrives, even if SSH subsequently fails.
+                        header = b'{"ok":true}\n'
+                        if len(out) < len(header):
+                            prefix = min(len(block), len(header) - len(out))
+                            out += block[:prefix]
+                            block = block[prefix:]
+                        if out == header:
+                            if block:
+                                on_data(block)
+                            continue
                     out += block
                     if len(out) > limit:
                         return result(None)

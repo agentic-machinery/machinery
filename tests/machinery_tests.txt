@@ -405,6 +405,8 @@ tests/common/test_epic_selector.py
 tests/common/test_fleet_comms_metrics_merge_cache.py
 tests/common/test_github_cache_isolation.py
 tests/common/test_github_client_native_buckets.py
+tests/test_github_client.py
+tests/common/test_github_https.py
 tests/common/test_github_request_normalizer.py
 tests/common/test_github_slice1_landing_guard.py
 tests/common/test_hramatka_scope_gate.py
@@ -496,6 +498,7 @@ tests/fleet_comms/test_kimi_sealed_review_refuse.py
 tests/fleet_comms/test_peer_relay.py
 tests/fleet_comms/test_request_executor_exactly_once.py
 tests/fleet_comms/test_seat_wait.py
+tests/fleet_comms/test_t3_waker.py
 tests/githooks/test_owned_paths_hook.py
 tests/githooks/test_ownership_fail_closed.py
 tests/goal_driver/test_goal_driver_status_lines.py
@@ -528,6 +531,7 @@ tests/hygiene/test_home_session_retention_check.py
 tests/hygiene/test_inventory_home_sessions.py
 tests/hygiene/test_issue_upkeep.py
 tests/hygiene/test_lane_disk_retention.py
+tests/hygiene/test_lesson_sources.py
 tests/hygiene/test_lint_source_db_writable_connects.py
 tests/hygiene/test_lint_source_db_writable_connects_speed.py
 tests/hygiene/test_lint_tmp_paths.py
@@ -579,6 +583,7 @@ tests/ops/test_host_stack_drift.py
 tests/ops/test_lane_relaunch.py
 tests/ops/test_lu_slice_apply.py
 tests/ops/test_product_entry_confinement.py
+tests/ops/test_seat_move.py
 tests/ops/test_verify_run.py
 tests/orchestration/task_family/test_cli.py
 tests/orchestration/task_family/test_executor.py
@@ -689,6 +694,8 @@ tests/session_canary/test_session_canary_handoff_select.py
 tests/session_canary/test_session_canary_muse_lane.py
 tests/session_canary/test_session_canary_stream_resolution.py
 tests/session_canary/test_shared_hydration.py
+tests/session_streams/test_t3_code.py
+tests/storage/test_lesson_sources_backup.py
 tests/storage/test_needs_artifact_hook.py
 tests/storage/test_paths_product_root.py
 tests/storage/test_reactivation.py
