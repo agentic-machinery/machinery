@@ -2228,6 +2228,7 @@ def _validate_t3_seats(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     keys = frozenset({
         "lease_seconds", "renew_seconds", "proof_seconds", "read_seconds", "hook_seconds", "command_seconds", "json_depth",
+        "seat_memory_mb", "stop_seconds", "quiet_seconds",
     })
     _check_keys(root, file_path, "", required=keys, allowed=keys)
     for name in keys:
@@ -2238,6 +2239,8 @@ def _validate_t3_seats(data: Any, file_path: Path) -> None:
         _fail(file_path, "renew_seconds", "renewal and proof must fit within the lease")
     if root["hook_seconds"] >= root["proof_seconds"]:
         _fail(file_path, "hook_seconds", "hook must time out within the proof window")
+    if root["quiet_seconds"] <= root["lease_seconds"]:
+        _fail(file_path, "quiet_seconds", "a quiet turn is reported only after more than one lease")
 
 
 def _validate_task_log_retention(data: Any, file_path: Path) -> None:

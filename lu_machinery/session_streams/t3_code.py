@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import ctypes
 import os
+import re
 import shlex
 import signal
 import sqlite3
@@ -13,14 +13,17 @@ import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from threading import Event
+from typing import Any
 from uuid import UUID, uuid4
 
 from lu_machinery.common import json_depth
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT
 
+from . import t3_hooks
 from .app_lifecycle import VerifiedAppLifecycleProof, make_receipt
 from .db import SessionStreamDatabase
 from .model import (
@@ -34,10 +37,15 @@ from .model import (
     sha256_text,
 )
 from .store import T3_HOLDER_HARNESS, LeaseConflictError, SessionStreamStore
+from .t3_unit import SLICE, STOP_SIGNALS, SeatBusy, SeatUnit, UnitError, manager_environment
 
 
 class T3ReadError(ValueError):
     """The native thread, provider or effective settings could not be verified."""
+
+
+class T3ViewsDisagree(T3ReadError):
+    """T3 gave two different answers one after the other."""
 
 
 HARNESS = T3_HOLDER_HARNESS
@@ -86,6 +94,7 @@ class Snapshot:
     digest: str
     terminal: bool
     running: bool
+    questions: object = None
 
     def prove(
         self, lease: Lease, operation: str, *, rollover: str | None = None, replaced: bool = False
@@ -124,9 +133,19 @@ def _activity_clock() -> datetime:
 class T3Code:
     read: Callable[..., object]
     now: Callable[[], datetime] = _activity_clock
+    instance: str = "claudeAgent"
 
     def observe(self, thread: str) -> Snapshot:
-        """Read both views. updatedAt is last activity, even for an idle but live thread."""
+        """Read both views. A turn that moves on between the two reads is read again."""
+        for _ in range(2):
+            try:
+                return self._observe(thread)
+            except T3ViewsDisagree:
+                continue
+        return self._observe(thread)
+
+    def _observe(self, thread: str) -> Snapshot:
+        """updatedAt is last activity, even for an idle but live thread."""
         window = timedelta(seconds=timing()["proof_seconds"])
         observed = self.now()
         detail = self.read("show", thread, "--messages", "0")
@@ -146,11 +165,13 @@ class T3Code:
         if any(key not in row for key in fields) or (
             matches and any(row[key] != matches[0].get(key) for key in fields)
         ):
-            raise T3ReadError("T3 views disagree")
-        run = row["latestRunId"]
+            raise T3ViewsDisagree("T3 views disagree")
         prefix = f"run:thread:{thread.replace(':', '%3A')}:ordinal:"
+        # A message that waits behind the running turn is already the latest run.
+        latest, active = row["latestRunId"], row.get("activeRunId")
+        run = latest if active is None else active
         if (
-            row["providerInstanceId"] != "claudeAgent"
+            row["providerInstanceId"] != self.instance
             or not row["projectId"]
             or row.get("parentThreadId", False) is not None
             or type(row.get("archived")) is not bool
@@ -158,6 +179,10 @@ class T3Code:
             or not isinstance(run, str)
             or not run.startswith(prefix)
             or not run[len(prefix) :].isdigit()
+            or not isinstance(latest, str)
+            or not latest.startswith(prefix)
+            or not latest[len(prefix) :].isdigit()
+            or int(run[len(prefix) :]) > int(latest[len(prefix) :])
             or row["status"] not in ("running", "completed", "interrupted", "cancelled", "failed")
             or "activeRunId" not in row
             or "error" not in detail
@@ -166,7 +191,7 @@ class T3Code:
             raise T3ReadError("unsupported T3 thread")
         running = row["status"] == "running"
         terminal = archived
-        if row["activeRunId"] != (run if running else None) or (running and (archived or row["settled"])):
+        if (active is not None) != running or (running and (archived or row["settled"])):
             raise T3ReadError("contradictory T3 run")
         updated = parse_timestamp(row["updatedAt"])
         finished = self.now()
@@ -177,7 +202,15 @@ class T3Code:
         if ordinal < 1:
             raise T3ReadError("invalid run ordinal")
         return Snapshot(
-            thread, ordinal, updated, observed, window, sha256_text(canonical_json(evidence)), terminal, running
+            thread,
+            ordinal,
+            updated,
+            observed,
+            window,
+            sha256_text(canonical_json(evidence)),
+            terminal,
+            running,
+            row.get("pendingRequestCount"),
         )
 
 
@@ -186,26 +219,56 @@ def _first_run(lease: Lease) -> int:
     return int(lease.lease_id.rsplit("-", 1)[1])
 
 
+DRAIN = "needs a check before hand-over. The previous turn or its commands may still be running."
+QUIET = "has shown no new sign for a long time in a running turn, without an open question. Nothing was stopped."
+
+
 @dataclass(frozen=True)
 class Seat:
     store: SessionStreamStore
     stream: str
     adapter: T3Code
-    alert: Callable[[str], None]
+    alert: Callable[[str, str], None]
 
-    def start(self, thread: str, native: str, *, resume: bool = False) -> Lease:
+    def admits(self, thread: str) -> None:
+        """Refuse a conversation while the claim of another one runs. Its Claude is not ours to wait for or stop."""
+        projection = self.store.lease_projection(self.stream)
+        if not projection or projection[1] != "active":
+            return
+        lease = projection[0]
+        if (
+            lease.holder.task_id != holder(thread, lease.holder.instance_id).task_id
+            and parse_timestamp(lease.expires_at) > self.adapter.now()
+        ):
+            raise LeaseConflictError("another T3 conversation holds this seat")
+
+    def start(self, thread: str, native: str, *, resume: bool = False, asked: datetime | None = None) -> Lease:
+        """Claim or continue the seat. ``asked`` is when T3 called, before any leftover was stopped."""
         candidate = holder(thread, native)
         snapshot = self.adapter.observe(thread)
-        if not snapshot.running or self.adapter.now() - snapshot.updated >= snapshot.window:
-            raise T3ReadError("no fresh Claude turn")
         projection = self.store.lease_projection(self.stream)
         prior = projection[0] if projection else None
         active = prior if projection and projection[1] == "active" else None
+        # The holder's own conversation may start Claude again late in one turn, when a tool server hangs.
+        own = active is not None and active.holder.harness == HARNESS and active.holder.task_id == candidate.task_id
+        fresh = (asked or self.adapter.now()) - snapshot.updated < snapshot.window
+        if not snapshot.running or not (own or fresh):
+            raise T3ReadError("no fresh Claude turn")
         if resume:
             if active is None or active.holder != candidate:
                 raise LeaseConflictError("resume lost its seat")
-            if snapshot.ordinal <= _first_run(active):
-                raise LeaseConflictError("resume did not advance the turn")
+            if snapshot.ordinal < _first_run(active):
+                raise LeaseConflictError("resume of an earlier turn")
+            if parse_timestamp(active.expires_at) <= self.adapter.now():
+                # The keeper was away. The old claim ends with its proof, then anybody may win the next one.
+                self.store.close_session(
+                    active,
+                    app_proof=snapshot.prove(active, "close", replaced=True),
+                    now=self.adapter.now(),
+                    reason="T3 lease expired between turns",
+                )
+                active = None
+        if resume and active is not None:
             self.store.transition_session(
                 active,
                 to_state=SessionState.OPEN,
@@ -217,7 +280,7 @@ class Seat:
         ttl = timing()["lease_seconds"]
         lease = Lease(
             self.stream,
-            f"t3-{native}",
+            f"t3-{native}-{prior.generation + 1 if prior else 1}",
             f"lease-{uuid4().hex}-{snapshot.ordinal}",
             prior.generation + 1 if prior else 1,
             prior.fencing_token + 1 if prior else 1,
@@ -246,11 +309,10 @@ class Seat:
         ):
             raise LeaseConflictError("seat already held")
         same_thread = active.holder.task_id == candidate.task_id
-        if not same_thread and parse_timestamp(active.expires_at) > self.adapter.now():
-            raise LeaseConflictError("another T3 conversation holds this seat")
+        self.admits(thread)
         try:
-            if same_thread and snapshot.ordinal <= _first_run(active):
-                raise LeaseConflictError("a second provider cannot claim the same turn")
+            if same_thread and snapshot.ordinal < _first_run(active):
+                raise LeaseConflictError("start of an earlier turn")
             if self.store.session_state(self.stream, active.session_id) != SessionState.ROLLING:
                 raise LeaseConflictError("previous Claude process has not drained")
             old = snapshot if same_thread else self.adapter.observe(f"mcp:{active.holder.task_id}")
@@ -270,12 +332,12 @@ class Seat:
                 lease_id=lease.lease_id,
             )
         except Exception:
-            self.alert(self.stream)
+            self.alert(active.lease_id, DRAIN)
             raise
 
     def drained(self, lease: Lease) -> None:
         # A fresh turn can already be visible in T3 by the time the last child exits.
-        # Only the subreaper can attest to the old tree. This proof authorizes no work.
+        # Call only after SeatUnit.end(). This proof authorizes no work.
         now = self.adapter.now()
         receipt = make_receipt(
             operation="transition",
@@ -285,9 +347,9 @@ class Seat:
             state="terminal",
             observed_at=isoformat_z(now),
             valid_until=isoformat_z(now + timedelta(seconds=timing()["proof_seconds"])),
-            source_schema_digest=sha256_text("linux/subreaper/waitpid"),
-            source_authority="linux waitpid",
-            readback_digest=sha256_text(f"{lease.lease_id}:ECHILD"),
+            source_schema_digest=sha256_text("systemd/user-service+cgroup.events"),
+            source_authority="systemd and cgroup v2",
+            readback_digest=sha256_text(f"{lease.lease_id}:empty"),
             stream_id=lease.stream_id,
             session_id=lease.session_id,
             lease_id=lease.lease_id,
@@ -298,7 +360,7 @@ class Seat:
             lease,
             to_state=SessionState.ROLLING,
             reason="T3 Claude and descendants exited",
-            app_proof=VerifiedAppLifecycleProof(receipt, "linux-subreaper"),
+            app_proof=VerifiedAppLifecycleProof(receipt, "systemd-user-service"),
             now=self.adapter.now(),
         )
 
@@ -320,14 +382,27 @@ class Seat:
                     reason="T3 conversation ended",
                 )
             else:
-                self.alert(self.stream)
+                self.alert(lease.lease_id, DRAIN)
             return False
         self.store.heartbeat(lease, now=self.adapter.now(), app_proof=snapshot.prove(lease, "renew"))
+        quiet = self.adapter.now() - snapshot.updated
+        if snapshot.running and snapshot.questions == 0 and quiet.total_seconds() >= timing()["quiet_seconds"]:
+            # A long test looks the same, so nobody stops it. Fleet keeps one message for each key.
+            self.alert(f"quiet-{lease.lease_id}-{snapshot.ordinal}", QUIET)
         return True
 
 
-def claude_args(args: list[str], database: Path, stream: str) -> list[str]:
-    """Merge into the SDK's flag settings so the gate travels with this provider only."""
+@dataclass(frozen=True)
+class Checks:
+    """What the seat's repository demands, read from origin/main."""
+
+    settings: dict[str, Any]
+    folder: Path
+    digest: str
+
+
+def claude_args(args: list[str], database: Path, stream: str, checks: Checks) -> list[str]:
+    """Merge into the SDK's flag settings so the checks and the gate travel with this provider only."""
     args = args.copy()
     # Project and local settings are writable by Claude. Neither may disable the gate.
     sources = [i for i, arg in enumerate(args) if arg.partition("=")[0] == "--setting-sources"]
@@ -349,59 +424,108 @@ def claude_args(args: list[str], database: Path, stream: str) -> list[str]:
     settings = json_depth.loads(args[index], max_depth=policy["json_depth"])
     if not isinstance(settings, dict) or settings.get("disableAllHooks", False) is not False:
         raise T3ReadError("Claude hooks disabled")
-    command = shlex.join([sys.executable, "-I", "-m", "lu_machinery.hooks.t3_seat_gate", str(database), stream])
+    if "permissions" in settings:
+        raise T3ReadError("T3 permissions would replace the repository's")
+    gate_args = (str(database), stream, str(checks.folder), checks.digest)
+    command = shlex.join([sys.executable, "-I", "-m", "lu_machinery.hooks.t3_seat_gate", *gate_args])
     gate = {"type": "command", "command": command, "timeout": policy["hook_seconds"], "onFailure": "block"}
-    hooks = settings.setdefault("hooks", {})
+    required = checks.settings
+    hooks = {event: list(groups) for event, groups in required["hooks"].items()}
+    for event, groups in settings.get("hooks", {}).items():
+        hooks.setdefault(event, []).extend(groups)
     for event in ("UserPromptSubmit", "PreToolUse"):
         hooks.setdefault(event, []).append({"hooks": [gate]})
+    settings["hooks"] = hooks
+    # A summary prepared by a second Claude would run beside the holder.
+    settings["precomputeCompactionEnabled"] = False
+    settings["env"] = {**settings.get("env", {}), **required.get("env", {})}
+    if "permissions" in required:
+        settings["permissions"] = required["permissions"]
     args[index] = canonical_json(settings)
     return args
 
 
-def supervise(command: list[str], env: Mapping[str, str], *, pass_fds: tuple[int, ...] = ()) -> int:
-    """A Linux subreaper owns even a detached grandchild. A killed wrapper leaves the seat open."""
-    if sys.platform != "linux" or ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:
-        raise RuntimeError("child supervision unavailable")
-    with subprocess.Popen(["claude", *command[1:]], executable=command[0], env=env, pass_fds=pass_fds) as child:
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            signal.signal(sig, lambda signum, frame: child.send_signal(signum))
-        status = child.wait()
-        while True:
-            try:
-                os.waitpid(-1, 0)
-            except ChildProcessError:
-                return status
+def settle(seat: Seat, unit: SeatUnit) -> None:
+    """Prove that nothing of the last Claude is left and record it. The caller holds admission."""
+    try:
+        result = unit.end()
+    except UnitError:
+        held = seat.store.lease_projection(seat.stream)
+        seat.alert(held[0].lease_id if held else "unclaimed", DRAIN)
+        raise
+    projection = seat.store.lease_projection(seat.stream)
+    if not projection or projection[1] != "active":
+        return
+    lease = projection[0]
+    if (
+        lease.holder.harness == HARNESS
+        and lease.holder.holder_kind is HolderKind.APP_THREAD
+        and seat.store.session_state(seat.stream, lease.session_id) == SessionState.OPEN
+    ):
+        seat.drained(lease)
+        if result != "success":
+            # The number that T3 sees is the same for every kill, so the reason is kept here.
+            reason = "out of memory" if result == "oom-kill" else result
+            print(f"The service of this seat ended: {reason}.", file=sys.stderr)
 
 
-def _alert(stream: str) -> None:
-    subprocess.run(
-        [
-            "python",
-            "-I",
-            "-m",
-            "lu_machinery.fleet_comms",
-            "channel",
-            "publish",
-            "cto",
-            "-",
-            "--sender",
-            "t3-code",
-            "--source",
-            "cto",
-            "--recipient",
-            DURABLE_CTO_RECIPIENT,
-            "--kind",
-            "message",
-            "--idempotency-key",
-            f"t3-drain-{stream}-{uuid4().hex}",
-        ],
-        executable=sys.executable,
-        input=f"The T3 Code seat for {stream} needs a check before hand-over. The previous turn or its commands may still be running.",
-        text=True,
-        capture_output=True,
-        timeout=timing()["command_seconds"],
-        check=True,
-    )
+def _pair(text: str) -> tuple[str, str]:
+    name, equals, value = text.partition("=")
+    if not equals or not re.fullmatch(r"[A-Za-z_]\w*", name, re.ASCII):
+        raise argparse.ArgumentTypeError("expected NAME=VALUE")
+    return name, value
+
+
+def seat_environment(own: Mapping[str, str]) -> dict[str, str]:
+    """What T3 set for the conversation, plus the seat's own values.
+
+    T3's service has a PATH and host values of its own. A coordinator uses those of our user manager.
+    """
+    return {**{k: v for k, v in os.environ.items() if k != "PATH" and not k.startswith("LU_")}, **own}
+
+
+def _alert(stream: str, own: Mapping[str, str], key: str, text: str) -> None:
+    # The mail settings are hidden from the T3 Code service, so this runs beside it.
+    try:
+        subprocess.run(
+            [
+                "systemd-run",
+                "--user",
+                "--pipe",
+                "--wait",
+                "--collect",
+                "--quiet",
+                *(f"--setenv={name}" for name in own),
+                "--",
+                sys.executable,
+                "-I",
+                "-m",
+                "lu_machinery.fleet_comms",
+                "channel",
+                "publish",
+                "cto",
+                "-",
+                "--sender",
+                "t3-code",
+                "--source",
+                "cto",
+                "--recipient",
+                DURABLE_CTO_RECIPIENT,
+                "--kind",
+                "message",
+                "--idempotency-key",
+                f"t3-seat-{stream}-{key}",
+            ],
+            env={**manager_environment(), **own},
+            input=f"The T3 Code seat for {stream} {text}",
+            text=True,
+            capture_output=True,
+            timeout=timing()["command_seconds"],
+            check=True,
+        )
+    except OSError, subprocess.SubprocessError:
+        # The refusal that led here must stay the reason that people see.
+        print("claude-cto could not be told.", file=sys.stderr)
 
 
 def _read_cli(executable: Path, project: Path, *args: str) -> object:
@@ -415,7 +539,16 @@ def _read_cli(executable: Path, project: Path, *args: str) -> object:
     return json_depth.loads(result.stdout, max_depth=policy["json_depth"])
 
 
-def _keep(seat: Seat, thread: str, stop: Event) -> None:
+def _reclaim(seat: Seat, unit: SeatUnit) -> None:
+    """Stop a Claude whose launcher has died. A living launcher holds admission and is left alone."""
+    try:
+        with unit.admission(0):
+            settle(seat, unit)
+    except SeatBusy:
+        return
+
+
+def _keep(seat: Seat, unit: SeatUnit, thread: str, stop: Event) -> None:
     """Run outside T3's process tree. Each tick binds to a single current fence."""
     while True:
         projection = seat.store.lease_projection(seat.stream)
@@ -425,11 +558,12 @@ def _keep(seat: Seat, thread: str, stop: Event) -> None:
         if lease.holder != holder(thread, lease.holder.instance_id):
             return
         try:
+            _reclaim(seat, unit)
             renewed = seat.renew(lease)
         except LeaseConflictError:
             # A fresh provider can recover between our read and the fenced write.
             renewed = False
-        except subprocess.SubprocessError, ValueError, OSError:
+        except subprocess.SubprocessError, ValueError, OSError, UnitError:
             # A turn can change between show and list. Retry with a fresh pair only.
             if seat.adapter.now() >= parse_timestamp(lease.expires_at):
                 return
@@ -443,7 +577,10 @@ def _keep(seat: Seat, thread: str, stop: Event) -> None:
             return
 
 
-def _launch(seat: Seat, claude: Path, args: list[str]) -> int:
+def _launch(
+    seat: Seat, unit: SeatUnit, claude: Path, project: Path, sign_in: str, own: Mapping[str, str], args: list[str]
+) -> int:
+    asked = seat.adapter.now()
     flags = [
         (i, arg.partition("=")) for i, arg in enumerate(args) if arg.partition("=")[0] in ("--session-id", "--resume")
     ]
@@ -461,23 +598,28 @@ def _launch(seat: Seat, claude: Path, args: list[str]) -> int:
             timeout=timing()["command_seconds"],
             env={k: v for k, v in os.environ.items() if not k.startswith("SESSION_STREAM_")},
         )
-    command = [str(claude), *claude_args(args, seat.store.database.path, seat.stream)]
     ((index, (flag, equals, value)),) = flags
-    resume = flag == "--resume"
-    lease = seat.start(os.environ["T3CODE_THREAD_ID"], value if equals else args[index + 1], resume=resume)
-    # T3's launcher may already have children, including its group watchdog.
-    # Start with a clean process tree so only Claude's descendants count.
-    pid = os.fork()
-    if pid == 0:
+    native = value if equals else args[index + 1]
+    policy = timing()
+    thread = os.environ["T3CODE_THREAD_ID"]
+    # From here a stop waits until it can end the service. None is lost between two steps.
+    signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS | {signal.SIGCHLD})
+    # T3 starts the next Claude when this process ends, so a predecessor is on its way out or in charge.
+    # Another conversation can win the claim meanwhile, so that is asked again on the way.
+    with unit.admission(policy["stop_seconds"] + policy["command_seconds"], lambda: seat.admits(thread)):
+        settle(seat, unit)
+        checks = Checks(*t3_hooks.read(project, unit.folder / "hooks"))
+        command = [str(claude), *claude_args(args, seat.store.database.path, seat.stream, checks)]
+        lease = seat.start(thread, native, resume=flag == "--resume", asked=asked)
         try:
-            result = supervise(command, {**os.environ, **environment(lease)})
-            seat.drained(lease)
-        except _FAILURES:
-            os._exit(2)
-        os._exit(result if result >= 0 else 128 - result)
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda signum, frame: os.kill(pid, signum))
-    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+            return unit.run(
+                command,
+                {**seat_environment(own), **environment(lease)},
+                sign_in=sign_in,
+                memory=policy["seat_memory_mb"],
+            )
+        finally:
+            settle(seat, unit)
 
 
 def main() -> int:
@@ -486,6 +628,14 @@ def main() -> int:
     parser.add_argument("--database", type=Path, required=True)
     parser.add_argument("--t3", type=Path, required=True)
     parser.add_argument("--project", type=Path, required=True)
+    parser.add_argument("--sign-in", choices=("a", "b"), help="Claude sign-in this seat must use")
+    parser.add_argument(
+        "--instance", default="claudeAgent", help="T3 provider instance that belongs to this seat alone"
+    )
+    parser.add_argument("--slice", default=SLICE, help="Common slice of all seats, with a memory limit")
+    parser.add_argument(
+        "--env", type=_pair, action="append", default=[], metavar="NAME=VALUE", help="Set for Claude and for our mail"
+    )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--claude", type=Path)
     mode.add_argument("--keep", metavar="MCP_THREAD")
@@ -498,21 +648,35 @@ def main() -> int:
         parser.error("use absolute paths")
     if options.keep is not None and args:
         parser.error("keeper takes no provider arguments")
-    adapter = T3Code(lambda *args: _read_cli(options.t3, options.project, *args))
-    seat = Seat(SessionStreamStore(SessionStreamDatabase(options.database)), options.stream, adapter, _alert)
+    if options.claude is not None and options.sign_in is None:
+        parser.error("name the Claude sign-in")
+    adapter = T3Code(lambda *args: _read_cli(options.t3, options.project, *args), instance=options.instance)
+    seat = Seat(
+        SessionStreamStore(SessionStreamDatabase(options.database)),
+        options.stream,
+        adapter,
+        partial(_alert, options.stream, dict(options.env)),
+    )
     try:
+        policy = timing()
+        unit = SeatUnit.of(
+            options.stream, options.database, policy["command_seconds"], policy["stop_seconds"], options.slice
+        )
         if options.keep is not None:
             stop = Event()
             signal.signal(signal.SIGTERM, lambda signum, frame: stop.set())
-            _keep(seat, options.keep, stop)
+            _keep(seat, unit, options.keep, stop)
             return 0
         if not options.claude.is_absolute():
             parser.error("use an absolute Claude executable")
         if args in (["--version"], ["auth", "status", "--json"]):
             return subprocess.call(["claude", *args], executable=options.claude, timeout=timing()["command_seconds"])
-        return _launch(seat, options.claude, args)
-    except _FAILURES:
-        print("The T3 Code seat could not be verified.", file=sys.stderr)
+        return _launch(seat, unit, options.claude, options.project, options.sign_in, dict(options.env), args)
+    except _FAILURES as exc:
+        # Our own refusals carry fixed reasons. Other text could quote a private path or value.
+        own = isinstance(exc, (UnitError, T3ReadError, LeaseConflictError, t3_hooks.HookSetError))
+        reason = f" Reason: {exc}." if own else ""
+        print(f"The T3 Code seat could not be verified.{reason}", file=sys.stderr)
         return 2
 
 

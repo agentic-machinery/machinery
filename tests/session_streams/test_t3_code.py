@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import pytest
 
+from lu_machinery.agent_deploy import plan
 from lu_machinery.hooks import t3_seat_gate
 from lu_machinery.session_streams import (
     LeaseHolder,
@@ -21,10 +22,14 @@ from lu_machinery.session_streams import (
     SessionStreamDatabase,
     SessionStreamStore,
     t3_code,
+    t3_hooks,
+    t3_start,
+    t3_unit,
 )
 from lu_machinery.session_streams.model import isoformat_z, parse_timestamp
 from lu_machinery.session_streams.store import LeaseConflictError, LifecycleError
 from lu_machinery.session_streams.t3_code import Seat, T3Code, T3ReadError, claude_args, environment
+from lu_machinery.session_streams.t3_unit import SeatUnit, UnitError
 
 STREAM = "epic:491"
 PROJECT = str(uuid4())
@@ -38,7 +43,7 @@ class Native:
         self.rows: dict[str, dict] = {}
         self.delay = timedelta()
         self.list_override: dict = {}
-        self.alerts: list[str] = []
+        self.alerts: list[tuple[str, str]] = []
 
     def turn(self, thread: str, ordinal: int = 1) -> None:
         run = f"run:thread:{thread.replace(':', '%3A')}:ordinal:{ordinal}"
@@ -70,7 +75,7 @@ def seat(tmp_path: Path) -> tuple[Seat, Native]:
     db = SessionStreamDatabase(tmp_path / "store.db")
     db.connect().close()
     adapter = T3Code(native.read, lambda: native.now)
-    return Seat(SessionStreamStore(db), STREAM, adapter, native.alerts.append), native
+    return Seat(SessionStreamStore(db), STREAM, adapter, lambda *alert: native.alerts.append(alert)), native
 
 
 def tmux(store: SessionStreamStore, now: datetime) -> None:
@@ -148,6 +153,35 @@ def test_bad_native_evidence_cannot_open_or_extend(seat, fault):
     assert gate.store.lease_projection("epic:492") is None
 
 
+def test_a_message_behind_the_running_turn_does_not_cost_the_seat(seat):
+    """T3 v0.1.18 names a waiting message as the latest run at once, while an earlier run is active."""
+    gate, native = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    first = native.rows[THREAD]["activeRunId"]
+    native.rows[THREAD]["latestRunId"] = first[:-1] + "3"
+    native.now += timedelta(seconds=800)
+    assert gate.renew(lease)
+    assert gate.adapter.observe(THREAD).ordinal == 1
+    native.rows[THREAD]["activeRunId"] = first[:-1] + "4"
+    with pytest.raises(T3ReadError):
+        gate.renew(lease)
+
+
+def test_a_turn_that_moves_on_between_two_reads_is_read_again(seat):
+    _, native = seat
+    native.list_override = {"updatedAt": isoformat_z(NOW - timedelta(seconds=1))}
+    reads = []
+
+    def read(*args):
+        reads.append(args[0])
+        if len(reads) == 3:
+            native.list_override = {}
+        return native.read(*args)
+
+    assert T3Code(read, lambda: native.now).observe(THREAD).running
+    assert reads == ["show", "list"] * 2
+
+
 def test_idle_keeper_and_fresh_fences(seat):
     """An idle thread survives multiple TTLs, but its old Claude sessions cannot resume."""
     gate, native = seat
@@ -171,9 +205,10 @@ def test_idle_keeper_and_fresh_fences(seat):
         gate.drained(current)
 
 
-def test_external_keeper_follows_fresh_then_stops_on_replacement(seat, monkeypatch):
+def test_external_keeper_follows_fresh_then_stops_on_replacement(seat, manager, monkeypatch):
     """A keeper for one conversation must not renew an unrelated successor."""
     gate, native = seat
+    unit, _ = manager
     initial = gate.start(THREAD, str(uuid4()))
     gate.drained(initial)
     next_thread = f"mcp:{uuid4()}"
@@ -196,7 +231,7 @@ def test_external_keeper_follows_fresh_then_stops_on_replacement(seat, monkeypat
 
     stop = Event()
     monkeypatch.setattr(stop, "wait", tick)
-    t3_code._keep(gate, THREAD, stop)
+    t3_code._keep(gate, unit, THREAD, stop)
     assert ticks == [1, 2]
     assert [
         event["generation"]
@@ -205,9 +240,10 @@ def test_external_keeper_follows_fresh_then_stops_on_replacement(seat, monkeypat
     ] == [1, 2]
 
 
-def test_fresh_handover_during_renewal_keeps_the_keeper_running(seat, monkeypatch):
+def test_fresh_handover_during_renewal_keeps_the_keeper_running(seat, manager, monkeypatch):
     """A recovery between readback and heartbeat must not strand the new generation."""
     gate, native = seat
+    unit, _ = manager
     old = gate.start(THREAD, str(uuid4()))
     gate.drained(old)
     heartbeat = gate.store.heartbeat
@@ -222,7 +258,7 @@ def test_fresh_handover_during_renewal_keeps_the_keeper_running(seat, monkeypatc
     stop = Event()
     monkeypatch.setattr(gate.store, "heartbeat", competing_heartbeat)
     monkeypatch.setattr(stop, "wait", lambda seconds: bool(successor))
-    t3_code._keep(gate, THREAD, stop)
+    t3_code._keep(gate, unit, THREAD, stop)
     assert [
         event["generation"]
         for event in gate.store.dump_stream(STREAM)["lease_events"]
@@ -266,22 +302,73 @@ def test_killed_keeper_expires_without_revival(seat):
     assert not gate.renew(lease)
 
 
-def test_fresh_must_advance_and_resume_must_match(seat):
-    """Two provider starts for the same run cannot recycle the idle holder."""
+def test_second_start_in_one_turn_needs_a_drained_predecessor(seat):
+    """T3 starts Claude again within a turn when a tool server hangs. A living predecessor must still win."""
     gate, native = seat
     first = gate.start(THREAD, str(uuid4()))
-    gate.drained(first)
     with pytest.raises(LeaseConflictError):
         gate.start(THREAD, str(uuid4()))
-    native.turn(THREAD, 2)
-    resumed = gate.start(THREAD, first.holder.instance_id, resume=True)
-    assert resumed.lease_id == first.lease_id
-    gate.drained(resumed)
+    gate.drained(first)
+    native.now += timedelta(seconds=60)
     current = gate.start(THREAD, str(uuid4()))
+    assert current.generation == first.generation + 1
+    gate.drained(current)
+    assert gate.start(THREAD, current.holder.instance_id, resume=True).lease_id == current.lease_id
+    gate.drained(current)
+    native.turn(THREAD, 2)
+    second = gate.start(THREAD, str(uuid4()))
+    gate.drained(second)
     native.turn(THREAD, 1)
+    for native_id, resume in ((str(uuid4()), False), (second.holder.instance_id, True)):
+        with pytest.raises(LeaseConflictError):
+            gate.start(THREAD, native_id, resume=resume)
     with pytest.raises(T3ReadError):
-        gate.renew(current)
-    assert gate.store.lease_projection(STREAM) == (current, "active")
+        gate.renew(second)
+    assert gate.store.lease_projection(STREAM)[0].lease_id == second.lease_id
+
+
+def test_time_spent_on_a_leftover_does_not_age_the_request(seat):
+    """Stopping an orphan can take longer than the proof window of the turn that asked for the start."""
+    gate, native = seat
+    asked = native.now
+    native.now += timedelta(seconds=95)
+    with pytest.raises(T3ReadError):
+        gate.start(THREAD, str(uuid4()))
+    assert gate.start(THREAD, str(uuid4()), asked=asked).generation == 1
+
+
+def test_resume_after_an_absent_keeper_takes_a_new_claim(seat):
+    """An expired lease must neither strand its own conversation nor revive the old fence."""
+    gate, native = seat
+    old = gate.start(THREAD, str(uuid4()))
+    native.now += timedelta(seconds=900)
+    native.turn(THREAD, 2)
+    with pytest.raises(LeaseConflictError):
+        gate.start(THREAD, old.holder.instance_id, resume=True)
+    gate.drained(old)
+    current = gate.start(THREAD, old.holder.instance_id, resume=True)
+    assert (current.holder, current.generation) == (old.holder, old.generation + 1)
+    t3_seat_gate.check(gate.store, STREAM, environment(current), hook(current), native.now)
+    with pytest.raises(LeaseConflictError):
+        t3_seat_gate.check(gate.store, STREAM, environment(old), hook(old), native.now)
+
+
+def test_a_long_silent_turn_is_reported_once_and_not_stopped(seat):
+    """A hung turn renews for ever. A question to the owner may take days and is no fault."""
+    gate, native = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    seen = []
+    for questions in (0, 0, 1, None, 0, 0):
+        native.rows[THREAD]["pendingRequestCount"] = questions
+        native.now += timedelta(minutes=14)
+        assert gate.renew(lease)
+        seen.append(len(native.alerts))
+    # 14 and 28 minutes are not long. Then a question, an answer that says nothing, and the report.
+    assert seen == [0, 0, 0, 0, 1, 2]
+    assert len({key for key, _ in native.alerts}) == 1
+    native.rows[THREAD]["updatedAt"] = isoformat_z(native.now)
+    assert gate.renew(lease)
+    assert len(native.alerts) == 2
 
 
 def test_unanswered_question_outlives_lease(seat):
@@ -430,20 +517,31 @@ def test_gate_denies_delegation_and_archiving_held_conversations(seat, prefix):
     check("t3_thread_organize", action="archive", threadId=f"mcp:{uuid4()}")
 
 
+def checks(folder: Path, **settings) -> t3_code.Checks:
+    folder.mkdir(exist_ok=True)
+    return t3_code.Checks({"hooks": {}, **settings}, folder, t3_hooks.digest(folder))
+
+
 def test_disabled_and_ambiguous_claude_settings_refuse(tmp_path):
     """Disabled or repeated settings could silently discard the gate."""
-    for args in (["--settings", '{"disableAllHooks":true}'], ["--settings", "{}", "--settings", "{}"]):
+    for args in (
+        ["--settings", '{"disableAllHooks":true}'],
+        ["--settings", "{}", "--settings", "{}"],
+        ["--settings", '{"permissions":{"allow":["Bash"]}}'],
+    ):
         with pytest.raises(T3ReadError):
-            claude_args(args, tmp_path / "store", STREAM)
+            claude_args(args, tmp_path / "store", STREAM, checks(tmp_path / "hooks"))
 
 
 def test_project_settings_cannot_disable_the_gate(tmp_path):
     """The provider must not import project or local settings that can disable all hooks."""
     for flags in ([], ["--setting-sources=user,project,local"], ["--setting-sources", "project,local"]):
-        args = claude_args(flags, tmp_path / "store", STREAM)
+        args = claude_args(flags, tmp_path / "store", STREAM, checks(tmp_path / "hooks"))
         assert args.count("--setting-sources") == 1
         assert args[args.index("--setting-sources") + 1] == "user"
         assert not any(arg.startswith("--setting-sources=") for arg in args)
+        # A second Claude that prepares the next summary would run beside the holder.
+        assert json.loads(args[args.index("--settings") + 1])["precomputeCompactionEnabled"] is False
 
 
 def test_settings_probe_has_a_deadline(seat, monkeypatch, tmp_path):
@@ -456,8 +554,11 @@ def test_settings_probe_has_a_deadline(seat, monkeypatch, tmp_path):
         raise subprocess.TimeoutExpired("probe", kwargs["timeout"])
 
     monkeypatch.setattr(subprocess, "call", probe)
+    unit = SeatUnit.of(STREAM, tmp_path / "store.db", 5, 5)
     with pytest.raises(subprocess.TimeoutExpired):
-        t3_code._launch(gate, tmp_path / "claude", ["--no-session-persistence", "--strict-mcp-config"])
+        t3_code._launch(
+            gate, unit, tmp_path / "claude", tmp_path, "a", {}, ["--no-session-persistence", "--strict-mcp-config"]
+        )
     assert gate.store.lease_projection(STREAM) is None
 
 
@@ -467,9 +568,12 @@ def test_hook_contract_and_unreadable_store(seat, monkeypatch, capsys, tmp_path)
     lease = gate.start(THREAD, str(uuid4()))
     path = tmp_path / "invalid.db"
     path.write_bytes(b"not sqlite")
-    args = claude_args(["--settings", '{"hooks":{"PreToolUse":[]},"other":true}'], path, STREAM)
+    required = checks(tmp_path / "hooks", hooks={"PreToolUse": [{"hooks": [{"type": "command", "command": "repo"}]}]})
+    args = claude_args(["--settings", '{"hooks":{"PreToolUse":[]},"other":true}'], path, STREAM, required)
     settings = json.loads(args[args.index("--settings") + 1])
     assert settings["other"]
+    assert settings["precomputeCompactionEnabled"] is False
+    assert settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == "repo"
     for event in ("PreToolUse", "UserPromptSubmit"):
         entry = settings["hooks"][event][-1]
         assert "matcher" not in entry
@@ -480,47 +584,421 @@ def test_hook_contract_and_unreadable_store(seat, monkeypatch, capsys, tmp_path)
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(hook(lease))))
     for field, value in environment(lease).items():
         monkeypatch.setenv(field, value)
-    assert t3_seat_gate.main([str(path), STREAM]) == 2
+    assert t3_seat_gate.main([str(path), STREAM, str(required.folder), required.digest]) == 2
     assert len(capsys.readouterr().err.splitlines()) == 1
     assert path.read_bytes() == b"not sqlite"
 
 
-def test_reap_detached_command_before_drain(tmp_path):
-    """The native process can exit before a detached grandchild finishes."""
-    ready, child_ready = os.pipe()
-    done, release = os.pipe()
-    child = """
-import os,sys
-if os.fork() == 0:
-    os.setsid()
-    os.write(int(sys.argv[1]), b'1')
-    os.read(int(sys.argv[2]), 1)
-    os._exit(0)
-os._exit(0)
-"""
-    script = """
-from lu_machinery.session_streams.t3_code import supervise
-import os,sys
-wait = os.waitpid
-def observe(pid, flags):
-    if pid == -1:
-        os.write(int(sys.argv[2]), b'w')
-    return wait(pid, flags)
-os.waitpid = observe
-supervise([sys.executable, "-c", sys.argv[1], *sys.argv[2:]], os.environ, pass_fds=tuple(map(int, sys.argv[2:])))
-os.write(int(sys.argv[2]), b'x')
-"""
-    with subprocess.Popen(
-        [sys.executable, "-c", script, child, str(child_ready), str(done)], pass_fds=(child_ready, done)
-    ) as wrapper:
-        os.close(child_ready)
-        os.close(done)
-        try:
-            assert {os.read(ready, 1), os.read(ready, 1)} == {b"1", b"w"}
-            assert wrapper.poll() is None
-        finally:
-            os.close(release)
-        try:
-            assert wrapper.wait(timeout=5) == 0
-        finally:
-            os.close(ready)
+@pytest.mark.parametrize("change", ["edit", "remove", "mode", "add", "link"])
+def test_gate_denies_after_a_change_of_the_repository_checks(seat, monkeypatch, tmp_path, change):
+    """Claude ignores a hook whose script is gone, so the gate must notice for it."""
+    gate, _ = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    script = tmp_path / "hooks" / "guard.sh"
+    script.parent.mkdir()
+    script.write_text("exit 2")
+    required = checks(script.parent)
+
+    def ask() -> int:
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(hook(lease))))
+        return t3_seat_gate.main([str(gate.store.database.path), STREAM, str(required.folder), required.digest])
+
+    for field, value in environment(lease).items():
+        monkeypatch.setenv(field, value)
+    monkeypatch.setattr(t3_seat_gate, "utc_now", lambda: NOW)
+    assert ask() == 0
+    if change == "edit":
+        script.write_text("exit 0")
+    elif change == "remove":
+        script.unlink()
+    elif change == "mode":
+        script.chmod(0o700)
+    elif change == "add":
+        (script.parent / "more.sh").write_text("")
+    else:
+        script.unlink()
+        script.symlink_to("/dev/null")
+    assert ask() == 2
+
+
+PLAN = {
+    "agents_extensions/deployment.v1.json": json.dumps(
+        {
+            "providers": ["claude"],
+            "sources": {"claude": {"path": "agents_extensions/claude", "required": True}},
+            "preserve": [],
+        }
+    ),
+}
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    """A repository whose origin/main demands one check, and a planner that adds nothing of this release."""
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setattr(plan, "release_inputs", lambda: (RELEASE, NO_RULES, "test"))
+
+    def git(*args: str) -> str:
+        identity = ("-c", "user.name=t", "-c", "user.email=t@localhost")
+        return subprocess.run(
+            ["git", "-C", str(root), *identity, *args], check=True, capture_output=True, text=True
+        ).stdout
+
+    def publish(command: str) -> None:
+        hooks = {"PreToolUse": [{"hooks": [{"type": "command", "command": command}]}]}
+        for name, text in {
+            **PLAN,
+            "agents_extensions/claude/settings.json": json.dumps({"hooks": hooks, "model": "other"}),
+            "agents_extensions/claude/hooks/guard.sh": "#!/bin/sh\nexit 2\n",
+        }.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        (root / "agents_extensions/claude/hooks/guard.sh").chmod(0o755)
+        git("add", "-A")
+        git("commit", "-qm", "checks")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    git("init", "-q")
+    return root, publish
+
+
+RELEASE = {"rules/core.md": plan.Output(b"core", 0o644, "fleet", "release:rules/core.md")}
+NO_RULES = {
+    "files": {"rules/core.md": {"targets": {}}},
+    "provider_replacements": {},
+    "claude_autoload_excludes": [],
+    "required_hooks": {},
+}
+GUARD = '"$CLAUDE_PROJECT_DIR"/.claude/hooks/guard.sh'
+
+
+def test_checks_come_from_origin_main_and_not_from_the_working_folder(project, tmp_path):
+    """A seat can rewrite every file of its working folder, its local settings and its own branch."""
+    root, publish = project
+    publish(GUARD)
+    (root / "agents_extensions/claude/hooks/guard.sh").write_text("#!/bin/sh\nexit 0\n")
+    identity = ["-c", "user.name=t", "-c", "user.email=t@localhost"]
+    subprocess.run(
+        ["git", "-C", str(root), *identity, "commit", "-qam", "weaker, on the seat's own branch"], check=True
+    )
+    (root / "agents_extensions/claude/settings.json").write_text("{}")
+    (root / ".claude").mkdir()
+    (root / ".claude/settings.local.json").write_text('{"disableAllHooks": true}')
+    settings, folder, digest = t3_hooks.read(root, tmp_path / "seat")
+    (group,) = settings["hooks"]["PreToolUse"]
+    command = group["hooks"][0]["command"]
+    assert subprocess.run(["/bin/sh", "-c", command], check=False).returncode == 2
+    assert command.startswith(str(folder)) and digest == t3_hooks.digest(folder)
+    assert "model" not in settings
+
+
+def test_a_new_set_replaces_the_old_one_and_a_damaged_one_is_repaired(project, tmp_path):
+    """A damaged copy from an earlier start must not pass for the set that origin/main demands."""
+    root, publish = project
+    publish(GUARD)
+    _, first, digest = t3_hooks.read(root, tmp_path / "seat")
+    script = first / ".claude/hooks/guard.sh"
+    script.chmod(0o755)
+    script.write_text("exit 0")
+    assert t3_hooks.read(root, tmp_path / "seat")[1:] == (first, digest)
+    assert t3_hooks.digest(first) == digest
+    publish(GUARD + " --strict; true " + GUARD)
+    second = t3_hooks.read(root, tmp_path / "seat")[1]
+    assert [item for item in (tmp_path / "seat").iterdir()] == [second] != [first]
+
+
+@pytest.mark.parametrize("fault", ["unpublished", "elsewhere", "no-ref", "no-settings"])
+def test_an_unreadable_hook_set_stops_the_start(project, tmp_path, fault):
+    """A check that is not in Git, or no protected state at all, must be named and not skipped."""
+    root, publish = project
+    if fault != "no-ref":
+        publish({"unpublished": GUARD + "x", "elsewhere": '"$CLAUDE_PROJECT_DIR"/tools/guard.sh'}.get(fault, GUARD))
+    if fault == "no-settings":
+        for args in (["rm", "-qf", "agents_extensions/claude/settings.json"], ["commit", "-qm", "gone"]):
+            subprocess.run(
+                ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@localhost", *args], check=True
+            )
+        subprocess.run(["git", "-C", str(root), "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+    with pytest.raises((t3_hooks.HookSetError, subprocess.CalledProcessError)) as refused:
+        t3_hooks.read(root, tmp_path / "seat")
+    if fault in ("unpublished", "elsewhere"):
+        assert "guard.sh" in str(refused.value)
+
+
+class Manager:
+    """The two answers a proof needs: what systemd says and what the kernel says."""
+
+    def __init__(self, unit: SeatUnit) -> None:
+        self.unit, self.calls = unit, []
+        self.facts = {
+            "ActiveState": "inactive",
+            "Job": "",
+            "Result": "success",
+            "MemoryMax": "1000",
+            "InvocationID": "one",
+        }
+        self.on_stop = lambda: self.facts.update(ActiveState="inactive")
+
+    def __call__(self, timeout: float, verb: str, *args: str) -> str:
+        self.calls.append(verb)
+        if verb == "show":
+            names = args[-1].partition("=")[2].split(",")
+            return "".join(f"{name}={self.facts[name]}\n" for name in names if name in self.facts)
+        if verb == "stop":
+            self.on_stop()
+        elif verb == "reset-failed":
+            self.facts.update(ActiveState="inactive", Result="success")
+        return ""
+
+
+@pytest.fixture
+def manager(tmp_path, monkeypatch):
+    unit = SeatUnit.of(STREAM, tmp_path / "store.db", 0.2, 0)
+    fake = Manager(unit)
+    monkeypatch.setattr(t3_unit, "systemctl", fake)
+    return unit, fake
+
+
+def test_a_late_start_finds_the_door_closed(manager, monkeypatch):
+    """A request to systemd can outlive its launcher and arrive after the seat was judged empty."""
+    unit, _ = manager
+    line = f"0::/user.slice/{unit.name}\n"
+    read = Path.read_text
+    monkeypatch.setattr(
+        Path, "read_text", lambda path, *a, **k: line if str(path) == "/proc/self/cgroup" else read(path, *a, **k)
+    )
+    monkeypatch.setenv("INVOCATION_ID", "one")
+    late = unit._reserve()
+    with pytest.raises(UnitError):
+        unit._reserve()
+    unit.end()
+    with pytest.raises(UnitError):
+        unit.enter(late)
+    current = unit._reserve()
+    with pytest.raises(UnitError):
+        unit.enter(late)
+    unit.enter(current)
+    with pytest.raises(UnitError):
+        unit.enter(current)
+    unit.end()
+    monkeypatch.setenv("INVOCATION_ID", "the launcher's own")
+    with pytest.raises(UnitError, match="another start"):
+        unit.enter(unit._reserve())
+    monkeypatch.setenv("INVOCATION_ID", "one")
+    line = "0::/user.slice/other.service\n"
+    unit.end()
+    with pytest.raises(UnitError):
+        unit.enter(unit._reserve())
+
+
+@pytest.mark.parametrize(
+    "facts",
+    [
+        {"ActiveState": "active"},
+        {"ActiveState": "activating"},
+        {"ActiveState": "deactivating"},
+        {"ActiveState": "inactive", "Job": "77"},
+        {"ActiveState": ""},
+        {"ActiveState": None},
+        {"Job": None},
+    ],
+)
+def test_any_other_answer_of_systemd_is_not_an_end(manager, facts):
+    """A pending start, an unknown state or half an answer must never free the seat."""
+    unit, fake = manager
+    fake.on_stop = lambda: None
+    for name, value in facts.items():
+        if value is None:
+            del fake.facts[name]
+        else:
+            fake.facts[name] = value
+    with pytest.raises(UnitError):
+        unit.end()
+
+
+def test_the_kernel_must_agree_with_systemd(manager, tmp_path):
+    """A manager that lost its table calls a running service inactive."""
+    unit, fake = manager
+    own = Path("/proc/self/cgroup").read_text().partition("0::")[2].splitlines()[0]
+    boot = t3_unit._boot()
+    unit._write(t3_unit.Start(4, "started", "one", boot, own))
+    with pytest.raises(UnitError):
+        unit.end()
+    assert "stop" in fake.calls
+    unit._write(t3_unit.Start(4, "started", "one", "an earlier boot", own))
+    assert unit.end() == "success"
+    unit._write(t3_unit.Start(4, "started", "one", boot, own + "/gone.service"))
+    assert unit.end() == "success"
+
+
+def test_a_failed_service_is_read_and_cleared(manager):
+    """A failed service keeps its name, so the next start would be refused for ever."""
+    unit, fake = manager
+    fake.facts.update(ActiveState="failed", Result="oom-kill")
+    assert unit.end() == "oom-kill"
+    assert fake.facts["ActiveState"] == "inactive"
+
+
+@pytest.mark.parametrize("record", ["", "[]", '{"number": 1}', '{"number": "1"}', '{"number": 1, "state": "free"}'])
+def test_a_damaged_start_record_never_frees_the_seat(manager, record):
+    unit, _ = manager
+    (unit.folder / "start.json").write_text(record)
+    with pytest.raises(UnitError):
+        unit.end()
+    with pytest.raises(UnitError):
+        unit._reserve()
+
+
+@pytest.mark.parametrize(("entered", "starts"), [(False, 2), (True, 1)])
+def test_only_a_start_that_never_entered_is_repeated(manager, monkeypatch, entered, starts):
+    """A late starter of a dead launcher holds the name for a moment. A Claude that ran must not run twice."""
+    unit, fake = manager
+    numbers = []
+
+    class Refused:
+        def __init__(self, argv, **_):
+            numbers.append(int(argv[argv.index(str(unit.folder)) + 1]))
+            if entered:
+                unit._write(t3_unit.Start(numbers[-1], "started"))
+            fake.facts["ActiveState"] = "failed"
+
+        def poll(self):
+            return 255
+
+    monkeypatch.setattr(subprocess, "Popen", Refused)
+    assert unit.run(["claude"], {}, sign_in="a", memory=1) == 255
+    assert numbers == [1, 2][:starts]
+    assert fake.calls.count("reset-failed") == starts - 1
+
+
+def test_seats_without_a_common_limit_do_not_start(manager, monkeypatch):
+    """An uninstalled slice has no limit, and all seats together could take the server."""
+    unit, fake = manager
+    fake.facts["MemoryMax"] = "infinity"
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("started without a limit"))
+    with pytest.raises(UnitError):
+        unit.run(["claude"], {}, sign_in="a", memory=1)
+
+
+def test_keeper_ends_an_orphan_and_leaves_a_living_launcher_alone(seat, manager, monkeypatch):
+    """After a crash of the launcher nobody else notices a Claude that runs on without T3."""
+    gate, _ = seat
+    unit, fake = manager
+    lease = gate.start(THREAD, str(uuid4()))
+    fake.facts["ActiveState"] = "active"
+    stop = Event()
+    monkeypatch.setattr(stop, "wait", lambda _: True)
+    with unit.admission(0):
+        t3_code._keep(gate, unit, THREAD, stop)
+    assert fake.facts["ActiveState"] == "active"
+    assert gate.store.session_state(STREAM, lease.session_id) is SessionState.OPEN
+    t3_code._keep(gate, unit, THREAD, stop)
+    assert fake.facts["ActiveState"] == "inactive"
+    assert gate.store.session_state(STREAM, lease.session_id) is SessionState.ROLLING
+
+
+def test_another_conversation_is_refused_without_waiting_for_the_living_one(seat, manager, monkeypatch, tmp_path):
+    """The living launcher holds admission for hours. A wait would hang T3 and then settle a seat of others."""
+    gate, native = seat
+    unit, fake = manager
+    fake.facts["ActiveState"] = "active"
+    other = f"mcp:{uuid4()}"
+    native.turn(other)
+    monkeypatch.setenv("T3CODE_THREAD_ID", other)
+    leases = []
+
+    def wait(_):
+        # Both asked before either had the claim. The other one wins it during our first wait.
+        assert not leases, "waited on after the seat was lost"
+        leases.append(gate.start(THREAD, str(uuid4())))
+
+    monkeypatch.setattr(t3_unit.time, "sleep", wait)
+    with unit.admission(0), pytest.raises(LeaseConflictError, match="another T3 conversation"):
+        t3_code._launch(gate, unit, tmp_path, tmp_path, "a", {}, [f"--session-id={uuid4()}"])
+    assert fake.facts["ActiveState"] == "active"
+    assert gate.store.session_state(STREAM, leases[0].session_id) is SessionState.OPEN
+
+
+def test_an_unproved_end_keeps_the_seat_and_tells_the_cto(seat, manager):
+    gate, native = seat
+    unit, fake = manager
+    lease = gate.start(THREAD, str(uuid4()))
+    fake.facts["ActiveState"] = "active"
+    fake.on_stop = lambda: None
+    with pytest.raises(UnitError):
+        t3_code.settle(gate, unit)
+    assert gate.store.session_state(STREAM, lease.session_id) is SessionState.OPEN
+    assert [key for key, _ in native.alerts] == [lease.lease_id]
+
+
+def test_the_seat_gets_the_host_values_of_a_coordinator_not_those_of_t3(manager, monkeypatch):
+    """T3's service points at host files and a PATH of its own. With them a seat would work on trial copies."""
+    unit, _ = manager
+    monkeypatch.setenv("LU_PRODUCT_ROOT", "/t3/copies")
+    monkeypatch.setenv("PATH", "/t3/bin:/usr/bin:/bin")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/chosen/by/t3")
+    own = dict([t3_code._pair("SESSION_EPIC=kubedojo"), t3_code._pair("FLEET_COMMS_ROOT=/mail=box")])
+    calls = []
+
+    class Done:
+        def __init__(self, argv, env):
+            calls.append((argv, env))
+            unit._write(t3_unit.Start(1, "started"))
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", Done)
+    monkeypatch.setattr(subprocess, "run", lambda argv, env, **_: calls.append((argv, env)))
+    unit.run(["claude"], t3_code.seat_environment(own), sign_in="a", memory=1)
+    t3_code._alert(STREAM, own, "key", "text")
+    for argv, env in calls:
+        given = {item.partition("=")[2] for item in argv if item.startswith("--setenv=")}
+        assert given >= own.keys() and given.isdisjoint({"LU_PRODUCT_ROOT", "PATH"})
+        assert {name: env[name] for name in own} == own
+    assert calls[0][1]["CLAUDE_CONFIG_DIR"] == "/chosen/by/t3"
+    assert "--setenv=CLAUDE_CONFIG_DIR" in calls[0][0]
+
+
+ACCOUNT_A, ACCOUNT_B = str(uuid4()), str(uuid4())
+
+
+@pytest.mark.parametrize(
+    ("label", "folder", "account", "allowed"),
+    [
+        ("a", None, ACCOUNT_A, True),
+        ("a", None, ACCOUNT_B, False),
+        ("a", "second", ACCOUNT_B, False),
+        ("b", "second", ACCOUNT_B, True),
+        ("b", "second", ACCOUNT_A, False),
+        ("b", None, ACCOUNT_B, False),
+        ("b", "third", ACCOUNT_B, False),
+        ("c", None, ACCOUNT_A, False),
+    ],
+)
+def test_only_the_named_sign_in_starts(tmp_path, monkeypatch, label, folder, account, allowed):
+    """Both the folder and the account in it must be the named one. A person can sign in anew in a right folder."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    accounts = tmp_path / "accounts.json"
+    second = {"config_dir": str(tmp_path / "second"), "account_uuid": ACCOUNT_B}
+    accounts.write_text(json.dumps({"schema_version": 1, "accounts": {"b": second}}))
+    accounts.chmod(0o600)
+    env = {"LU_CLAUDE_ACCOUNTS_FILE": str(accounts)}
+    monkeypatch.setenv("LU_CLAUDE_ACCOUNTS_FILE", str(accounts))
+    for name in (".claude", "second", "third"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / ".credentials.json").write_text("{}")
+    if folder:
+        env["CLAUDE_CONFIG_DIR"] = str(tmp_path / folder)
+    config = (tmp_path / folder if folder else tmp_path) / ".claude.json"
+    config.write_text(json.dumps({"oauthAccount": {"accountUuid": account}}))
+    config.chmod(0o600)
+    if allowed:
+        t3_start.check(label, env)
+        with pytest.raises(t3_start.WrongSignIn):
+            t3_start.check(label, {**env, "ANTHROPIC_API_KEY": "x"})
+    else:
+        with pytest.raises(t3_start.WrongSignIn):
+            t3_start.check(label, env)

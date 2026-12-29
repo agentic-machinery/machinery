@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from lu_machinery.common import json_depth
-from lu_machinery.session_streams import SessionState, SessionStreamDatabase, SessionStreamStore
+from lu_machinery.session_streams import SessionState, SessionStreamDatabase, SessionStreamStore, t3_hooks
 from lu_machinery.session_streams.hooks import lease_from_environment
 from lu_machinery.session_streams.model import parse_timestamp, utc_now
 from lu_machinery.session_streams.store import LeaseConflictError
@@ -54,9 +54,11 @@ def check(store: SessionStreamStore, stream: str, env: Mapping[str, str], payloa
 
 def main(argv: list[str] | None = None) -> int:
     try:
-        path, stream = sys.argv[1:] if argv is None else argv
+        path, stream, folder, expected = sys.argv[1:] if argv is None else argv
         if not Path(path).is_absolute():
             raise ValueError("absolute store path required")
+        if t3_hooks.digest(Path(folder)) != expected:
+            raise ToolDenied("The checks of this repository were changed after the start of this session.")
         store = SessionStreamStore(SessionStreamDatabase(path))
         check(store, stream, os.environ, json_depth.load(sys.stdin, max_depth=timing()["json_depth"]), utc_now())
     except ToolDenied as exc:
