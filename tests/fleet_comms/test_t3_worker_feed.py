@@ -14,6 +14,7 @@ from lu_machinery.common.safe_open import UnsafeEntryError
 from lu_machinery.fleet_comms import t3_worker_feed as feed
 from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.lib.readonly_sqlite import open_readonly
+from lu_machinery.opsec.needles import ENV_NEEDLES_FILE
 from tests.fleet_comms.test_seat_wait import _write_task
 from tests.fleet_comms.test_seat_wait import isolated_env as isolated_env
 
@@ -92,8 +93,11 @@ class Server:
 
 
 @pytest.fixture
-def trial(isolated_env, tmp_path):
+def trial(isolated_env, tmp_path, monkeypatch):
     root, tasks, _ = isolated_env
+    # Never read the private lists of the server that runs the test.
+    monkeypatch.setenv(ENV_NEEDLES_FILE, "")
+    monkeypatch.setattr(feed.prepublish, "private_tooling", lambda: tmp_path / "rules")
     service = feed.Feed(tmp_path / "feed.json", tmp_path / "t3.sqlite", tasks, root)
     with closing(sqlite3.connect(service.database)) as db:
         yield service, Server(db)
@@ -103,9 +107,11 @@ def change(path, **values):
     path.write_text(json.dumps({**json.loads(path.read_text()), **values}))
 
 
-def start(service, server, name="build"):
+def start(service, server, name="build", order=None, **fields):
     path = _write_task(service.tasks, name)
-    change(path, started_at=(datetime.now(UTC) - timedelta(minutes=1)).isoformat())
+    change(path, started_at=(datetime.now(UTC) - timedelta(minutes=1)).isoformat(), **fields)
+    if order is not None:
+        path.with_suffix(".prompt").write_text(order)
     path.with_suffix(".json.lock").touch()
     assert service.tick(server)
     row, = [r for r in service.load()["rows"].values() if r["task"] == name]
@@ -142,7 +148,7 @@ def test_damaged_and_unknown_states_wait_without_blocking_neighbors(trial):
     assert server.thread(tid)["title"].startswith("waits")
     change(path, status="running")
     assert service.tick(server)
-    assert server.thread(tid)["title"].startswith("runs")
+    assert server.thread(tid)["title"] == "Private project: build"
 
 
 def test_question_pins_then_disable_settles_without_touching_records(trial):
@@ -206,8 +212,10 @@ def test_notification_and_log_keep_secrets_local(trial):
     log.write_text("old\n" * 20000 + f"key {secret}\nAPI_KEY=planted\nready\n")
     server.composer(tid, "query", "state")
     reply = service.answer(tid)
+    assert "test-person-" in reply and "State running\n" in reply
     assert "ready" in reply and secret not in reply and "planted" not in reply and reply.count("old") <= 9
     log.unlink()
+    assert "test-person-" in service.answer(tid)
     log.symlink_to(path)
     with pytest.raises(UnsafeEntryError):
         service.answer(tid)
@@ -249,3 +257,83 @@ def test_composer_retry_of_failed_turn_reuses_first_delivery(trial):
         server.db.execute("UPDATE orchestration_v2_projection_runs SET status='failed' WHERE run_id=?", (message,))
     with closing(open_readonly(service.root / "comms.sqlite3")) as db:
         assert db.execute("SELECT COUNT(*) FROM authority_deliveries").fetchone()[0] == 1
+
+
+def titles(server):
+    return [args["title"] for operation, args in server.calls if "title" in args]
+
+
+@pytest.mark.parametrize(("order", "fields", "title"), [
+    ("Card: x\n\n# Retry `check` for mail ##\n\n# Later", {}, "Machinery: Retry check for mail"),
+    ("```sh\n# comment\n```\n# Alarms", {"repo": "kube-dojo"}, "KubeDojo: Alarms"),
+    ("# Alarms", {"data_class": "public-code"}, "Machinery: Alarms"),
+    ("# " + "Repair the slow search index " * 9, {}, "Machinery: Repair the slow search index…"),
+    ("no heading\n#hashtag\n## Second level", {}, "Machinery: review"),
+    ("# Planted secret plan", {"repo": "hramatka"}, "Private project: review"),
+    ("# Planted secret plan", {"repo": "never-registered"}, "Private project: review"),
+    ("# Planted secret plan", {"repo": None}, "Private project: review"),
+    ("# Planted secret plan", {"data_class": "private-input"}, "Private project: review"),
+    ("# Planted secret plan", {"options": {"data_class": "private-code"}}, "Private project: review"),
+])
+def test_only_a_public_order_names_its_work(trial, order, fields, title):
+    service, server = trial
+    start(service, server, "review-1", order, **{"repo": "machinery", **fields})
+    assert titles(server) == [title]
+
+
+@pytest.mark.parametrize("planted", [
+    "Zoryana", "zoryana's", "someone@example.org", "someone\uff20example", "https://example.org", "example.org",
+    "/srv/data", "~", "C:\\data", "1234567", "+43 660 123 45 67", "10.0.0.7", "hramatka", "ghp_" + "Z" * 36,
+])
+def test_heading_with_a_private_detail_never_leaves(trial, monkeypatch, tmp_path, planted):
+    service, server = trial
+    names = tmp_path / "names.json"
+    names.write_text(json.dumps({"schema_version": 1, "run_users": ["zoryana"]}))
+    monkeypatch.setenv(ENV_NEEDLES_FILE, str(names))
+    # The detail stands past the cut, so shortening first would hide it from the check.
+    start(service, server, "review-1", f"# Repair the slow search index for the team {planted} today", repo="machinery")
+    assert titles(server) == ["Machinery: review"]
+
+
+def test_unreadable_private_lists_keep_the_heading_back(trial, monkeypatch, tmp_path):
+    service, server = trial
+    (tmp_path / "rules").mkdir()
+    start(service, server, "review-1", "# Alarms", repo="machinery")
+    assert titles(server) == ["Machinery: review"]
+    (tmp_path / "rules").rmdir()
+    names = tmp_path / "names.json"
+    names.write_text("{")
+    monkeypatch.setenv(ENV_NEEDLES_FILE, str(names))
+    _, tid = start(service, server, "audit-1", "# Queue", repo="machinery")
+    assert server.thread(tid)["title"] == "Machinery: audit"
+    names.write_text('{"schema_version": 1}')
+    assert service.tick(server)
+    assert server.thread(tid)["title"] == "Machinery: Queue"
+
+
+def test_older_rows_are_renamed_once_and_never_launched_again(trial):
+    service, server = trial
+    path, tid = start(service, server, "build-1", "# Alarms", repo="machinery")
+    ended, second = start(service, server, "review-1", "# Queue", repo="machinery")
+    lost, third = start(service, server, "audit-1", "# Mail", repo="machinery")
+    now = datetime.now(UTC).isoformat()
+    for record in (ended, lost):
+        change(record, status="done", finished_at=now)
+    assert service.tick(server)
+    archive = service.tasks / "archive"
+    archive.mkdir()
+    for file in (ended, ended.with_suffix(".prompt")):
+        file.rename(archive / file.name)
+    lost.unlink()
+    data = service.load()
+    for row in data["rows"].values():
+        del row["plain"]
+        row["name"] = "build a60901 · machinery"
+        server.save(dict(server.thread(row["thread"]), title=row["state"] + " · " + row["name"]))
+    service.state.write_text(json.dumps(data))
+    server.calls.clear()
+    for _ in range(3):
+        assert service.tick(server)
+    assert sorted(titles(server)) == ["Machinery: Alarms", "done · Machinery: Queue", "done · Private project: audit"]
+    assert {row["thread"] for row in service.load()["rows"].values()} == {tid, second, third}
+    assert len(server.launches) == 3 and path.exists()

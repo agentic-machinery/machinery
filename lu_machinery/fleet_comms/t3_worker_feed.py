@@ -13,21 +13,26 @@ import re
 import signal
 import sqlite3
 import sys
+import textwrap
 import threading
 import time
 import uuid
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cache
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.common.task_store_paths import read_cached_task_record, tasks_dir
 from lu_machinery.config_layer.loader import packaged_config_path, read_runtime_yaml
 from lu_machinery.lib.readonly_sqlite import open_readonly
+from lu_machinery.opsec import prepublish
+from lu_machinery.opsec.needles import load_needles
+from lu_machinery.orchestration.fleet_repos import default_config_path, load_fleet_repos, monitor_declarations
 from lu_machinery.orchestration.task_family.storage import atomic_write_json
 from lu_machinery.secret_redactor import redact_text
 
@@ -42,7 +47,10 @@ _WORDS = {
     "mail", "merge", "monitor", "plan", "proof", "queue", "release", "repair", "review", "run", "scan", "search",
     "setup", "sync", "test", "tests", "tools", "update", "verify", "worker",
 }
-_PROJECTS = {"machinery", "infra", "curriculum", "hramatka", "sources"}
+_ORDER_BYTES = 64 << 10  # not-a-parameter: bound memory for the heading search in one order
+_TITLE = 40  # not-a-parameter: what one line of the phone list shows
+# Address, path, link or domain, more than six digits (also grouped as in a phone number), IPv4 address.
+_PERSONAL = re.compile(r"[@/\\~]|[\w-]\.[^\W\d_]{2}|\d(?:[ .()-]{0,2}\d){6}|\d(?:\.\d+){3}")
 _ENDED = "this worker has ended"
 _UNAVAILABLE = (OSError, ValueError, TypeError, LookupError, AttributeError, OverflowError, RuntimeError, HTTPException, sqlite3.Error)
 Row = dict[str, Any]
@@ -67,14 +75,76 @@ def worker(path: Path) -> Row | None:
     return record
 
 
-def label(record: Row, key: str) -> str:
-    # Notification metadata leaves the host. Never copy free text, even after redaction.
-    words = re.findall("[a-z]+", record["task_id"].lower())
-    name = [w for w in words if w in _WORDS][:3]
-    project = record.get("repo")
-    if project == "public":
-        project = "curriculum"
-    return f"{' '.join(name) or 'worker'} {key[:6]} · {project if project in _PROJECTS else 'project'}"
+def neutral(tid: str, project: str = "Private project") -> str:
+    words = [w for w in re.findall("[a-z]+", tid.lower()) if w in _WORDS][:3]
+    return f"{project}: {' '.join(words) or 'worker'}"
+
+
+@cache
+def registry() -> tuple[dict[str, tuple[str, str]], tuple[str, ...]]:
+    """Public projects as key to shown name and slug, and every name of the others. Restart after a change."""
+    shown = monitor_declarations(default_config_path())
+    public, private = {}, []
+    for key, repo in load_fleet_repos().items():
+        if repo.authorized_visibility == "public":
+            block = shown.get(key)
+            name = block.get("name") if isinstance(block, dict) else None
+            public[key] = (str(name or key.replace("-", " ").capitalize()), repo.github)
+        else:
+            private += [key, repo.local_name, *(slug.split("/")[1] for slug in repo.slugs)]
+    return public, tuple(private)
+
+
+def heading(path: Path) -> str:
+    """The first top-level heading of the order beside a task record, outside code blocks."""
+    with open_beside(path.parent, path.stem + ".prompt") as stream:
+        raw = stream.read(_ORDER_BYTES)
+    if len(raw) == _ORDER_BYTES:
+        raw = raw.rpartition(b"\n")[0]
+    code = False
+    for line in raw.decode(errors="replace").splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            code = not code
+        elif not code and line.startswith("# "):
+            text = re.sub(r"[`*]| #+ *$", "", prepublish.normalize_for_scan(line[2:]))
+            return " ".join(text.split())
+    return ""
+
+
+def sendable(text: str, slug: str, private: tuple[str, ...]) -> bool:
+    """Whether a heading may leave the host whole. Unreadable private lists raise."""
+    if not text.isprintable() or _PERSONAL.search(text) or redact_text(text) != text:
+        return False
+    names = "|".join(map(re.escape, (*private, *load_needles().run_users)))
+    if names and re.search(rf"(?<![^\W_])(?:{names})(?![^\W_])", text, re.IGNORECASE):
+        return False
+    try:
+        prepublish.private_tooling().stat()
+    except FileNotFoundError:
+        return True  # this server has no private rules
+    try:
+        prepublish.check_texts(slug, [text], environment={})
+    except prepublish.PublishBlocked:
+        return False
+    return True
+
+
+def label(record: Row, path: Path) -> tuple[str, bool]:
+    """The title without its state, and whether it is final. Titles leave the host, so doubt stays neutral."""
+    name = neutral(record["task_id"])
+    try:
+        public, private = registry()
+        classes = record.get("data_class"), (record.get("options") or {}).get("data_class")
+        if record.get("repo") not in public or any(c is not None and not c.startswith("public-") for c in classes):
+            return name, True
+        project, slug = public[record["repo"]]
+        name = neutral(record["task_id"], project)
+        text = heading(path)
+        if text and sendable(text, slug, private):
+            name = textwrap.shorten(f"{project}: {text}", _TITLE, placeholder="…", break_on_hyphens=False)
+        return name, True
+    except _UNAVAILABLE:
+        return name, False
 
 
 def questions(root: Path) -> dict[str, float]:
@@ -91,7 +161,9 @@ def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float) -> None:
     active = {}
     paths = {p.stem: p for p in tasks.iterdir() if p.suffix == ".json"}
     for row in rows.values():
-        if not row["finished"]:
+        if "plain" not in row:  # titled before plain words
+            row["name"] = neutral(row["task"])
+        if not row["finished"] or not row.get("plain"):
             paths.setdefault(row["task"], tasks / "archive" / (row["task"] + ".json"))
     for path in paths.values():
         if path.parent != tasks and path.parent.is_symlink():
@@ -111,7 +183,9 @@ def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float) -> None:
             elif status == "running" and not task.get("settling_at"):
                 state = "asks" if pending.get(tid, 0) >= int(started) else "runs"
             active[tid] = key
-            row = rows.setdefault(key, dict(task=tid, nonce=nonce, started=started, name=label(task, key)))
+            row = rows.setdefault(key, dict(task=tid, nonce=nonce, started=started))
+            if not row.get("plain"):
+                row["name"], row["plain"] = label(task, path)
             row.update(state=state, finished=finished)
             if state == "failed":
                 row.setdefault("failed_since", now)
@@ -216,7 +290,7 @@ class Feed:
         with closing(open_readonly(self.database)) as db:
             for key, row in list(rows.items()):
                 try:
-                    title = row["state"] + " · " + row["name"]
+                    title = ("" if row["state"] == "runs" else row["state"] + " · ") + row["name"]
                     if "thread" not in row:
                         thread = client.launch(digest(data["salt"], key), title, recover=off or key not in keep)
                         if thread is None:
@@ -315,7 +389,10 @@ class Feed:
             if not current or current["run_nonce"] != row["nonce"]:
                 return _ENDED
             if text.strip().lower() == "state":
-                return tail(self.tasks, tid)
+                state = current["status"] + (", settling" if current.get("settling_at") else "")
+                state += ", asks" if row["state"] == "asks" else ""
+                about = redact_text(f"Task {tid}\n\nState {state}")
+                return f"{about}\n\n{tail(self.tasks, tid)}"
             if current.get("settling_at") or current["status"] not in ("running", "spawning"):
                 return _ENDED
             from lu_machinery.fleet_comms.authority import AuthorityService
@@ -329,13 +406,20 @@ class Feed:
             return "delivered"
 
 
-def tail(tasks: Path, tid: str) -> str:
-    directory = os.open(tasks / "logs", os.O_DIRECTORY | os.O_NOFOLLOW)
+def open_beside(directory: Path, name: str) -> BinaryIO:
+    parent = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fd = safe_open_below(directory, tid + ".stdout.log", os.O_RDONLY)
+        return os.fdopen(safe_open_below(parent, name, os.O_RDONLY), "rb")
     finally:
-        os.close(directory)
-    with os.fdopen(fd, "rb") as stream:
+        os.close(parent)
+
+
+def tail(tasks: Path, tid: str) -> str:
+    try:
+        log = open_beside(tasks / "logs", tid + ".stdout.log")
+    except FileNotFoundError:
+        return "no recent output"
+    with log as stream:
         start = max(0, stream.seek(0, os.SEEK_END) - 65536)
         stream.seek(start)
         raw = stream.read(65536)
