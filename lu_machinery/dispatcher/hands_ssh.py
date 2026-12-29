@@ -39,7 +39,13 @@ from typing import Any, Literal, cast
 
 from lu_machinery.common import json_depth
 from lu_machinery.dispatcher import placement, placement_base
-from lu_machinery.dispatcher.hands_serve import PROTOCOL, REQUEST_MAX_BYTES, SAFE_PATH
+from lu_machinery.dispatcher.hands_serve import (
+    PRESSURE_FIELDS,
+    PRESSURE_REQUEST,
+    PROTOCOL,
+    REQUEST_MAX_BYTES,
+    SAFE_PATH,
+)
 from lu_machinery.dispatcher.placement import (
     CheckReply,
     HandsRefused,
@@ -79,11 +85,12 @@ _PRESSURE_HELLO_FIELDS = (
 # What the peer can run (#3162): model IDs, account labels and the origins it has a checkout of. None: it did not say.
 _CAPABILITY_HELLO_FIELDS = ("models", "accounts", "repositories")
 _LOAD_HELLO_FIELD = "load_per_cpu"  # the one-minute load average per processor (#2798). None: it did not say.
-HELLO_FIELDS = (
+LEGACY_HELLO_FIELDS = (
     "protocol_version", "wheel_sha256", "boot_id", "available_memory_bytes", "available_cpu",
     "ops_slice_memory_bytes", "runner_slice_memory_bytes", "sources_available",
     *_PRESSURE_HELLO_FIELDS, *_CAPABILITY_HELLO_FIELDS, _LOAD_HELLO_FIELD,
 )
+HELLO_FIELDS = (*LEGACY_HELLO_FIELDS, *PRESSURE_FIELDS)
 
 
 def _network(cidr: object) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
@@ -214,6 +221,8 @@ class SshHands:
         # ssh's request for a sign of life waits behind the data of an upload, so a slow link delays the answer of a
         # live server: an upload is bounded by its own timeout instead.
         alive = max(self.alive_count_max, math.ceil(seconds / self.alive_interval_s)) if stdin else None
+        if verb == "hello":
+            stdin = PRESSURE_REQUEST
         argv = self.argv(request, alive_count_max=alive)
         if cancel is None:
             returncode, out, authenticated = _run(argv, stdin, seconds, limit)
@@ -250,7 +259,12 @@ class SshHands:
         The peer must name itself as this server. Main compares the protocol and wheel with its configuration and
         refuses a mismatch; a reply of any other shape is ``placement_hello_invalid``.
         """
+        from lu_machinery.orchestration import server_full
+
         reply, _ = self._call("hello")
+        # Only the extension may degrade to unknown. Keep all v1 shape and value checks.
+        reply = {**reply, **{key: server_full.number(reply.get(key), percent=key != "sample_age_s")
+                            for key in PRESSURE_FIELDS}}
         if reply.get("server") != self.server:
             raise PlacementError("placement_hello_mismatch", "server")
         # Older peers omit sources_available, memory PSI pressure, capability and load fields.

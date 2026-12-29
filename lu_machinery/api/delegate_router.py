@@ -573,7 +573,7 @@ def _delegate_task_rows(
     task_generation: list[str] | None = None,
     tasks_dir: Path | None = None,
     row_limit: int | None = None,
-    raw_matches: list[tuple[_TaskMatch, str | None]] | None = None,
+    on_match: Callable[[_TaskMatch, str | None], None] | None = None,
     _catalog: Callable[[], dict[str, FleetRepo]] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """Return the matching count and public-safe task summaries in start order.
@@ -598,7 +598,7 @@ def _delegate_task_rows(
     with _TASK_SCAN_LOCK:
         return _delegate_task_rows_locked(
             statuses, repository=repository, ctx=ctx, task_generation=task_generation, tasks_dir=tasks_dir,
-            row_limit=row_limit, raw_matches=raw_matches, _catalog=_catalog,
+            row_limit=row_limit, on_match=on_match, _catalog=_catalog,
         )
 
 
@@ -685,17 +685,32 @@ def _sort_public_task_rows(rows: list[dict[str, Any]], limit: int | None = None)
 _TaskMatch = tuple[dict[str, Any], str, bool, float, Path | None]
 
 
-def _newest_public_rows(matches: list[_TaskMatch], limit: int | None) -> list[dict[str, Any]]:
-    """:func:`_sort_public_task_rows` over the rows of ``matches``, building only the rows it returns.
+class _NewestTasks:
+    """Count all matches but keep only the requested page. Earlier matches win timestamp ties."""
 
-    A row's ``started_at`` is its summary's, so the order is the same; a page of
-    ``limit`` rows no longer formats every matching record in the store.
-    """
-    matches.sort(
-        key=lambda match: _parse_iso_datetime(match[0].get("started_at")) or datetime.min.replace(tzinfo=UTC),
-        reverse=True,
-    )
-    return [_public_task_metadata(_task_summary_row(*match)) for match in islice(matches, limit)]
+    def __init__(self, limit: int | None, *, by_finish: bool = False) -> None:
+        self.limit = limit
+        self.by_finish = by_finish
+        self.total = 0
+        self._rows: list[tuple[datetime, int, _TaskMatch, str | None]] = []
+
+    def add(self, match: _TaskMatch, claimed: str | None) -> None:
+        self.total += 1
+        if self.limit is not None and self.limit <= 0:
+            return
+        summary = match[0]
+        stamp = _parse_iso_datetime(summary.get("finished_at")) if self.by_finish else None
+        stamp = stamp or _parse_iso_datetime(summary.get("started_at")) or datetime.min.replace(tzinfo=UTC)
+        if self.limit is None:
+            self._rows.append((stamp, -self.total, match, claimed))
+        elif len(self._rows) < self.limit:
+            heapq.heappush(self._rows, (stamp, -self.total, match, claimed))
+        elif stamp > self._rows[0][0]:
+            heapq.heapreplace(self._rows, (stamp, -self.total, match, claimed))
+
+    def newest(self) -> Iterator[tuple[_TaskMatch, str | None]]:
+        for _, _, match, claimed in sorted(self._rows, reverse=True):
+            yield match, claimed
 
 
 def _confirmed_slugs() -> set[str] | None:
@@ -764,34 +779,42 @@ def _coordinator_task_liveness(task: dict[str, Any], *, now: datetime) -> str:
 
 def _collect_coordinator_inventory(ctx: MonitorContext | None, *, _catalog: Callable[[], dict[str, FleetRepo]] | None = None) -> dict[str, Any]:
     tasks_dir, cutoff, repos = _tasks_dir(ctx), time.time() - 48 * 3600.0, (_catalog() if _catalog is not None else _fleet_catalog())
-    records: list[dict[str, Any]] = []
     errs: list[Any] = []
-    items: list[tuple[Any, float, bool]] = []
+    items: list[tuple[dict[str, Any], float, bool]] = []
     incomplete, available = False, True
+
+    def consider(data: dict[str, Any] | str | None, mt: float, hot: bool) -> None:
+        # Validate even old versions, but only allocate and sort rows the coordinator can use.
+        if isinstance(data, str):
+            errs.append(data)
+        elif isinstance(data, dict):
+            status = data.get("status")
+            if not isinstance(status, str) or not status:
+                errs.append("invalid_status")
+            elif mt >= cutoff or status in ACTIVE_TASK_STATUSES or "orchestrator" in data or data.get("delivery_pr") or data.get("delivery_prs"):
+                items.append((data, mt, hot))
+
     if (batch := collector_task_batch(tasks_dir)) is not None:
         dirs = batch.directories()
         available = tasks_dir in dirs and tasks_dir not in dirs[tasks_dir].failures
         for directory, listing in dirs.items():
             incomplete |= directory in listing.failures
             errs.extend(listing.failures)
-            items.extend((v.data, v.info.st_mtime, directory == tasks_dir) for v in listing.files.values())
+            hot = directory == tasks_dir
+            for version in listing.files.values():
+                consider(version.data, version.info.st_mtime, hot)
     elif tasks_dir.is_dir() and os.access(tasks_dir, os.R_OK | os.X_OK):
         for path, listed in iter_task_record_stats(tasks_dir, include_archive=True, on_error=lambda _p, _e: errs.append(1)):
             try:
                 mt = (listed or path.stat()).st_mtime
                 if path.parent == tasks_dir or mt >= cutoff:
-                    items.append((_read_task_state(str(path), tasks_dir=tasks_dir, raise_read_errors=True, retain=False), mt, path.parent == tasks_dir))
+                    consider(_read_task_state(str(path), tasks_dir=tasks_dir, raise_read_errors=True, retain=False), mt, path.parent == tasks_dir)
             except (OSError, ValueError):
                 errs.append(1)
     else:
         available = False
     items.sort(key=lambda it: (not it[2], -it[1]))
-    for data, mt, _ in items:
-        if isinstance(data, str) or (isinstance(data, dict) and (not isinstance(raw_st := data.get("status"), str) or not raw_st)):
-            incomplete = True
-            errs.append(data if isinstance(data, str) else "invalid_status")
-        elif isinstance(data, dict) and (raw_st in ACTIVE_TASK_STATUSES or "orchestrator" in data or data.get("delivery_pr") or data.get("delivery_prs") or mt >= cutoff):
-            records.append(_coord_rec(data, repos))
+    records = [_coord_rec(data, repos) for data, _, _ in items]
     return {"records": records if available else None, "incomplete": (not available) or incomplete or bool(errs), "unreadable": len(errs)}
 
 
@@ -810,7 +833,8 @@ def records_since(tasks_dir: Path, since: float, *, archive: bool = False) -> tu
             moving |= listing.moving
             stranded = listing.stranded
             failures.extend(listing.failures)
-            found.extend((path, version.data, version.info.st_mtime) for path, version in listing.files.items())
+            found.extend((path, version.data, version.info.st_mtime) for path, version in listing.files.items()
+                         if version.info.st_mtime >= since)
     else:
         try:
             with listed_task_store(tasks_dir) as store:
@@ -1000,7 +1024,7 @@ def _delegate_task_rows_locked(
     task_generation: list[str] | None = None,
     tasks_dir: Path | None = None,
     row_limit: int | None = None,
-    raw_matches: list[tuple[_TaskMatch, str | None]] | None = None,
+    on_match: Callable[[_TaskMatch, str | None], None] | None = None,
     _catalog: Callable[[], dict[str, FleetRepo]] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     global _TASK_STATE_CACHE, _LAST_TASKS_DIR_STR
@@ -1049,7 +1073,8 @@ def _delegate_task_rows_locked(
     allowed = _confirmed_slugs()
     catalog = _catalog if _catalog is not None else cache(_fleet_catalog)
 
-    rows: list[_TaskMatch] = []
+    rows = _NewestTasks(row_limit)
+    forwarded = 0
     if not tasks_dir.exists():
         if directory_cache is not None:
             directory_cache.clear()
@@ -1079,6 +1104,10 @@ def _delegate_task_rows_locked(
     seen_paths: set[str] = set()
 
     inventory = batch.directories() if batch is not None else None
+    # The iterator returns the index's original Path objects with cached hashes.
+    # Rebuilding path.parent for each match costs more than the lookup itself.
+    hot = inventory[tasks_dir].files if inventory is not None else {}
+    archived = inventory[tasks_dir / TASK_ARCHIVE_DIR_NAME].files if inventory is not None and include_archive else {}
     for path, listed in iter_task_record_stats(
         tasks_dir,
         include_archive=include_archive,
@@ -1090,7 +1119,8 @@ def _delegate_task_rows_locked(
 
         try:
             file_stat = listed or os.stat(path_str)
-            fingerprint = _task_file_fingerprint(path.name, file_stat)
+            if not collecting or gen_newest_mtime_ns is not None:
+                fingerprint = _task_file_fingerprint(path.name, file_stat)
         except OSError:
             gen_newest_mtime_ns = None
             continue
@@ -1106,7 +1136,7 @@ def _delegate_task_rows_locked(
 
         summary: dict[str, Any] | None
         if inventory is not None:
-            data = inventory[path.parent].files[path].data
+            data = (hot.get(path) or archived[path]).data
             if not isinstance(data, dict):
                 continue
             derived_status = str(data.get("status") or "")
@@ -1214,10 +1244,11 @@ def _delegate_task_rows_locked(
             continue
 
         match = (summary, derived_status, alive, file_stat.st_mtime, path if collecting else None)
-        if raw_matches is not None:
-            raw_matches.append((match, claimed_repo))
+        if on_match is None:
+            rows.add(match, claimed_repo)
         else:
-            rows.append(match)
+            on_match(match, claimed_repo)
+            forwarded += 1
 
     if task_generation is not None and gen_newest_mtime_ns is not None:
         task_generation.append(_format_inventory_token(gen_stamps, gen_newest_mtime_ns))
@@ -1233,9 +1264,9 @@ def _delegate_task_rows_locked(
     if persist_cache and (dirty_records or vanished):
         _TASK_CACHE_WRITER.submit(_save_task_cache_entries, tasks_dir_str, dirty_records, vanished, resolved)
 
-    if raw_matches is not None:
-        return len(raw_matches), []
-    return len(rows), _newest_public_rows(rows, row_limit)
+    if on_match is not None:
+        return forwarded, []
+    return rows.total, [_public_task_metadata(_task_summary_row(*match)) for match, _ in rows.newest()]
 
 
 def list_delegate_tasks(
@@ -1386,32 +1417,24 @@ def recent_finished_tasks(
     # Select only the top ``limit`` rows before formatting public metadata so
     # historical scans never OPSEC-redact tens of thousands of discarded rows.
     catalog = _catalog if _catalog is not None else cache(_fleet_catalog)
-    raw_matches: list[tuple[_TaskMatch, str | None]] = []
-    _delegate_task_rows(None, ctx=ctx, raw_matches=raw_matches, _catalog=catalog)
+    finished = _NewestTasks(limit, by_finish=True)
+    attention = _NewestTasks(limit)
+
+    def select(match: _TaskMatch, claimed: str | None) -> None:
+        if match[1] in RELEASED_TASK_STATUSES:
+            finished.add(match, claimed)
+        # Count current unresolved statuses, never the legacy needs_finalize flag.
+        elif match[1] in {"needs_finalize", "settling", "zombie"}:
+            attention.add(match, claimed)
+
+    _delegate_task_rows(None, ctx=ctx, on_match=select, _catalog=catalog)
     projects = config.monitor_projects()
-    epoch_min = datetime.min.replace(tzinfo=UTC)
-    finished = [item for item in raw_matches if item[0][1] in RELEASED_TASK_STATUSES]
-    top_finished = heapq.nlargest(
-        limit,
-        finished,
-        key=lambda item: _parse_iso_datetime(item[0][0].get("finished_at"))
-        or _parse_iso_datetime(item[0][0].get("started_at"))
-        or epoch_min,
-    )
-    # Count current unresolved statuses, never the legacy needs_finalize flag.
-    # settle-stale terminalizes provably empty records; they leave this decision list.
-    attention = [item for item in raw_matches if item[0][1] in {"needs_finalize", "settling", "zombie"}]
-    top_attention = heapq.nlargest(
-        limit,
-        attention,
-        key=lambda item: _parse_iso_datetime(item[0][0].get("started_at")) or epoch_min,
-    )
     return {
-        "total": len(finished),
-        "tasks": [_recent_public_row(match, claimed, catalog, projects) for match, claimed in top_finished],
+        "total": finished.total,
+        "tasks": [_recent_public_row(match, claimed, catalog, projects) for match, claimed in finished.newest()],
         "needs_attention": {
-            "total": len(attention),
-            "tasks": [_recent_public_row(match, claimed, catalog, projects) for match, claimed in top_attention],
+            "total": attention.total,
+            "tasks": [_recent_public_row(match, claimed, catalog, projects) for match, claimed in attention.newest()],
         },
     }
 

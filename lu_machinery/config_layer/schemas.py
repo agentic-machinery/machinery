@@ -1271,7 +1271,17 @@ def _validate_admission_limits(data: Any, file_path: Path) -> None:
     if root["schema_version"] != "admission-limits.v1":
         _fail(file_path, "schema_version", f"must be 'admission-limits.v1', got {root['schema_version']!r}")
     adm = _require_dict(root["admission"], file_path, "admission")
-    _check_keys(adm, file_path, "admission", required=_ADMISSION_KEYS, allowed=_ADMISSION_KEYS)
+    # A v1 replacement or last-good file from before the trial inherits packaged shadow settings.
+    _check_keys(adm, file_path, "admission", required=_ADMISSION_KEYS, allowed=_ADMISSION_KEYS | {"server_full"})
+    if "server_full" in adm:
+        trial = _require_dict(adm["server_full"], file_path, "admission.server_full")
+        keys = frozenset({"enforce", "load_per_cpu", "cpu_avg10", "cpu_avg60", "io_full_avg60"})
+        _check_keys(trial, file_path, "admission.server_full", required=keys, allowed=keys)
+        if type(trial["enforce"]) is not bool:
+            _fail(file_path, "admission.server_full.enforce", "must be true or false")
+        for key in keys - {"enforce"}:
+            _require_number(trial[key], file_path, f"admission.server_full.{key}", min_val=0,
+                            max_val=None if key == "load_per_cpu" else 100)  # not-a-parameter: PSI percentages
     if not isinstance(adm["queue_starts"], bool):
         _fail(file_path, "admission.queue_starts", "must be true or false")
     _require_int(adm["max_live_write_workers"], file_path, "admission.max_live_write_workers", min_val=0)

@@ -180,7 +180,14 @@ if __package__ in (None, ""):  # run as a file: put the repository root on sys.p
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from lu_machinery import config, config_layer
 from lu_machinery.common import admission_memory, json_depth, test_slots, user_config
-from lu_machinery.orchestration import admission_shadow, pool_headroom, product_policy, task_record_store, worktree_prep
+from lu_machinery.orchestration import (
+    admission_shadow,
+    pool_headroom,
+    product_policy,
+    server_full,
+    task_record_store,
+    worktree_prep,
+)
 from lu_machinery.orchestration.dispatch_isolation import SLICE_UNIT, slice_usage_clause
 
 # This package's import name, from the unresolved file location: never from __package__, which a
@@ -451,6 +458,18 @@ class WriteScalerConfig:
     cadence_s: int
 
 
+_PACKAGED = config._load_packaged_admission_defaults()
+
+
+def _full_limits(section: Mapping[str, Any]) -> server_full.Limits:
+    memory = section["memory_psi"]
+    return server_full.Limits(**section.get("server_full", _PACKAGED["server_full"]), memory_avg10=memory["max_avg10"],
+                              memory_avg60=memory["max_avg60"], age_s=memory["max_sample_age_s"])
+
+
+_DEFAULT_SERVER_FULL = _full_limits(_PACKAGED)
+
+
 @dataclass(frozen=True)
 class Thresholds:
     max_live_write_workers: int
@@ -493,6 +512,7 @@ class Thresholds:
     # lowering worker cold booking to p50 must keep write burst accounting anchored to the p95 baseline (#2960).
     burst_credit_ceilings: tuple[tuple[str, int], ...] = ()
     worker_burst_baselines: tuple[tuple[str, int], ...] = ()
+    server_full: server_full.Limits = _DEFAULT_SERVER_FULL
     _max_live_orchestrators_ceiling: int = field(
         default=config.DISPATCH_MAX_LIVE_ORCHESTRATORS, repr=False, compare=False
     )
@@ -1301,6 +1321,7 @@ def config_defaults(environ: Mapping[str, str] | None = None) -> Thresholds:
         max_live_write_workers=int(section["max_live_write_workers"]),
         min_mem_available_gib=float(section["min_mem_available_gib"]),
         max_load_per_cpu=float(section["max_load_per_cpu"]),
+        server_full=_full_limits(section),
         worker_mem_reserve_gib=float(section["worker_mem_reserve_gib"]),
         max_test_slot_queue=int(section["max_test_slot_queue"]),
         disk_reap_used_percent=float(disk["reap_pct"]),
@@ -1577,6 +1598,7 @@ def load_thresholds(
             env, ENV_MIN_MEM_AVAILABLE_GIB, defaults.min_mem_available_gib, integer=False
         ),
         max_load_per_cpu=_env_number(env, ENV_MAX_LOAD_PER_CPU, defaults.max_load_per_cpu, integer=False),
+        server_full=defaults.server_full,
         worker_mem_reserve_gib=_env_number(
             env, ENV_WORKER_MEM_RESERVE_GIB, defaults.worker_mem_reserve_gib, integer=False
         ),
@@ -4987,7 +5009,60 @@ def observe_pressure(
         }
 
 
-def precheck(mode: str, *, thresholds: Thresholds | None = None) -> AdmissionDecision | None:
+def server_check(
+    decision: AdmissionDecision, limits: Thresholds, pressure: Mapping[str, Any], started: float, *,
+    phase: str, record: bool, orchestrator: bool = False,
+) -> AdmissionDecision:
+    """Replace only load failures when enforcement is selected. Never mutate the legacy receipt."""
+    probe, memory = decision.probe, decision.memory_psi
+    now = time.monotonic()
+    age: float | None = now - started
+    if memory is not None:
+        sampled = server_full.number(memory.sampled_at)
+        age = None if sampled is None or sampled > now else max(now - started, now - sampled)
+    cpu = pressure.get("cpu.some", {})
+    mem = pressure.get("memory.some", {})
+    if memory is not None:
+        mem = {} if memory.error else {"avg10": memory.avg10, "avg60": memory.avg60}
+    sample = server_full.Readings(
+        probe.load_per_cpu if probe else None, cpu.get("avg10"), cpu.get("avg60"),
+        pressure.get("io.full", {}).get("avg60"), mem.get("avg10"), mem.get("avg60"), age,
+    )
+    shared = tuple(f for f in decision.failures if getattr(f, "limit", None) != "load")
+    cause = server_full.compare(
+        sample, limits.server_full, current=next(iter(decision.limits_hit), None),
+        shared=getattr(shared[0], "limit", "other") if shared else None, server="main",
+        phase=phase, kind="orchestrator" if orchestrator else decision.mode, record=record,
+    )
+    if not limits.server_full.enforce:
+        return decision
+    defer = decision.load_defer
+    if defer == LoadDefer.ABOVE_LIMIT:
+        defer = None
+    if cause and not decision.memory_pressure_refused and defer != LoadDefer.UNAVAILABLE:
+        unknown = cause.startswith("unknown:") or cause == "age_s"
+        shared += (LimitFailure("host_reading" if unknown else "load", f"server full: {cause}"),)
+        if decision.mode not in WRITE_CAPABLE_MODES:
+            defer = LoadDefer.UNAVAILABLE if unknown else LoadDefer.ABOVE_LIMIT
+    return replace(decision, admitted=not shared, failures=shared, load_defer=defer)
+
+
+def _observe_local(
+    decision: AdmissionDecision, limits: Thresholds, started: float, *, record: bool, orchestrator: bool,
+    trial_phase: str | None, pressure: dict[str, Any] | None = None,
+) -> AdmissionDecision:
+    shadow = observe_pressure(
+        decision.probe, limits, phase="evaluate", decision=decision, record=record,
+        pressure=pressure, mode=decision.mode, orchestrator=orchestrator, memory_psi=decision.memory_psi,
+    )
+    return server_check(
+        replace(decision, psi_shadow=shadow), limits, shadow.get("pressure", {}), started,
+        phase=trial_phase or "evaluate", record=record or trial_phase is not None, orchestrator=orchestrator,
+    )
+
+
+def precheck(mode: str, *, thresholds: Thresholds | None = None, record_trial: bool = True,
+             orchestrator: bool = False) -> AdmissionDecision | None:
     """A refusal when this host's memory or load already fails, else ``None`` (#10799).
 
     Refusal-only: it reads the thresholds, ``/proc`` and the disk usage,
@@ -5007,21 +5082,27 @@ def precheck(mode: str, *, thresholds: Thresholds | None = None) -> AdmissionDec
     if mode not in WRITE_CAPABLE_MODES:
         return None
     limits = thresholds or load_thresholds()
+    started = time.monotonic()
     probe = probe_host()
     failures = host_failures(probe, limits)
-    if not failures:
+    disk_used = probe_disk().used_percent if failures else None
+    disk_stop = disk_used is not None and disk_used >= limits.disk_refuse_used_percent
+    if not failures or disk_stop:
         load_product_policy()
-        observe_pressure(probe, limits, phase="precheck", mode=mode)
-        return None
-    disk_used = probe_disk().used_percent
-    if disk_used is not None and disk_used >= limits.disk_refuse_used_percent:
-        load_product_policy()
-        observe_pressure(probe, limits, phase="precheck", mode=mode)
-        return None
+    if disk_stop:
+        failures.insert(0, LimitFailure("disk", "disk refusal deferred to full evaluation"))
     decision = AdmissionDecision(
-        mode=mode, admitted=False, thresholds=limits, probe=probe, failures=tuple(failures)
+        mode=mode, admitted=not failures, thresholds=limits, probe=probe, failures=tuple(failures)
     )
-    return replace(decision, psi_shadow=observe_pressure(probe, limits, phase="precheck", decision=decision, mode=mode))
+    shadow = observe_pressure(probe, limits, phase="precheck",
+                              decision=decision if failures and not disk_stop else None, mode=mode)
+    checked = server_check(decision, limits, shadow.get("pressure", {}), started, phase="precheck",
+                           record=record_trial, orchestrator=orchestrator)
+    if disk_stop or checked.admitted:
+        if failures and not disk_stop:
+            load_product_policy()
+        return None
+    return replace(checked, psi_shadow=shadow)
 
 
 _ACTIVE_TAKEOVER_GRANT: contextvars.ContextVar[Any] = contextvars.ContextVar(
@@ -5415,6 +5496,7 @@ def evaluate(
     placed: bool = False,
     keeps_line: bool = False,
     update_write_limit: bool = False,
+    trial_phase: str | None = None,
 ) -> AdmissionDecision:
     """Decide whether a ``mode`` dispatch may start a worker on this host now.
 
@@ -5538,6 +5620,7 @@ def evaluate(
     # One reserve snapshot per decision (#2311): every pool consumer below reads the same measured reserves.
     pool_limits, reserve_basis = measured_class_reserves(limits, tasks_dir, now=clock)
     if not writer:
+        started = time.monotonic()
         probe, load_defer, load_failure = _read_only_load(limits)
         if load_defer is not None:
             failures.append(LimitFailure("load" if load_defer is LoadDefer.ABOVE_LIMIT else "host_reading", load_failure))
@@ -5589,20 +5672,8 @@ def evaluate(
             live_worker_ids=_worker_ids(scan.live_workers),
             **_pool_fields(outcome, pool_limits, reserve_basis),
         )
-        return replace(
-            ro_decision,
-            psi_shadow=observe_pressure(
-                probe,
-                limits,
-                phase="evaluate",
-                decision=ro_decision,
-                record=record_shadow,
-                mode=mode,
-                orchestrator=orchestrator,
-                placed=False,
-                memory_psi=memory_psi,
-            ),
-        )
+        return _observe_local(ro_decision, limits, started, record=record_shadow, orchestrator=orchestrator,
+                              trial_phase=trial_phase)
     sampling_started = time.monotonic()
     sample_clock = now or datetime.now(UTC)
     probe = probe_host()
@@ -5702,21 +5773,8 @@ def evaluate(
                          f"({setting}={limits.max_live_write_workers})"),
         )
         decision = replace(decision, admitted=False, failures=tuple(failures))
-    return replace(
-        decision,
-        psi_shadow=observe_pressure(
-            probe,
-            limits,
-            phase="evaluate",
-            decision=decision,
-            record=record_shadow,
-            pressure=pressure,
-            mode=mode,
-            orchestrator=orchestrator,
-            placed=False,
-            memory_psi=memory_psi,
-        ),
-    )
+    return _observe_local(decision, limits, sampling_started, record=record_shadow, orchestrator=orchestrator,
+                          trial_phase=trial_phase, pressure=pressure)
 
 
 def _meter_line(meter: str, budget: Mapping[str, Any] | None, now: datetime) -> dict[str, Any]:
@@ -5810,13 +5868,21 @@ def read_only_routes_admission(
     if (hold := release_hold_refusal(tasks_dir, limits, now=clock.timestamp(), holder_nonce=None)) is not None:
         unreadable = hold.startswith(RELEASE_HOLD_UNREADABLE)
         return LimitFailure("host_reading" if unreadable else "release_hold", hold), "release hold active"
-    _, load_defer, load_failure = _read_only_load(limits)
-    if load_defer is not None:
+    started = time.monotonic()
+    probe, load_defer, load_failure = _read_only_load(limits)
+    if load_defer is not None and (not limits.server_full.enforce or load_defer == LoadDefer.UNAVAILABLE):
         return LimitFailure("load" if load_defer is LoadDefer.ABOVE_LIMIT else "host_reading", load_failure), load_failure
-    psi_reason, psi_failure = check_memory_pressure(probe_memory_pressure(), limits)
+    memory_psi = probe_memory_pressure()
+    psi_reason, psi_failure = check_memory_pressure(memory_psi, limits)
     if psi_failure is not None:
         return LimitFailure("host_reading" if psi_reason == MEMORY_PRESSURE_UNKNOWN else "memory_pressure",
                             psi_failure), psi_failure
+    if limits.server_full.enforce:
+        gate = AdmissionDecision("read-only", True, probe=probe, memory_psi=memory_psi)
+        check = server_check(gate, limits, _pressure_with_memory_sample(memory_psi), started,
+                             phase="evaluate", record=False)
+        if check.failures:
+            return check.failures[0], check.failures[0]
     limits, _basis = measured_class_reserves(limits, tasks_dir, now=clock)
     reserves = [worker_reserve_for("read-only", agent, limits) for agent in agent_list]
     total = sum(gib for _class, gib in reserves)
@@ -6039,6 +6105,8 @@ def admission_lock(
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
+                    if name == LOCK_FILE_NAME:
+                        server_full.lock_timeout()
                     raise AdmissionLockTimeout(
                         f"another dispatch held {tasks_dir / name} for more than {timeout_s:g}s"
                     ) from None

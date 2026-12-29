@@ -146,8 +146,8 @@ def _inputs(monkeypatch, ctx, dirty):
     # listed PR row.
     node = {"number": 7, "title": dirty, "headRefName": "codex/unvetted " + dirty, "url": "https://github.com/" + dirty,
             "isDraft": False, "createdAt": STAMP, "mergeStateStatus": "CLEAN", "mergeQueueEntry": {"state": "QUEUED", "position": 1},
-            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"},
-                                              "status": {"context": {"state": "SUCCESS"}}}}]}}
+            "headRefOid": "abc", "headRef": {"target": {"oid": "abc", "statusCheckRollup": {"state": "SUCCESS"},
+                                                        "status": {"context": {"state": "SUCCESS"}}}}}
     monkeypatch.setattr(git_hygiene_router.github_client, "run", lambda *_args, **_kwargs: SimpleNamespace(
         returncode=0, stdout=json.dumps({"data": {f"r{i}": {"nameWithOwner": f"example-owner/{key}", "isPrivate": False,
                    "pullRequests": {"totalCount": 1, "nodes": [node]}} for i, key in enumerate(catalog)}})))

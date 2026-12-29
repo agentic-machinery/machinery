@@ -84,7 +84,6 @@ from lu_machinery.orchestration.task_record_causes import (
 from lu_machinery.orchestration.task_record_store import (
     ARCHIVE_DIR_NAME,
     TaskIdentityMismatch,
-    _is_dispatcher_sidecar,
     is_identical_copy,
     misnamed_record_refusal,
     parse_task_record,
@@ -115,6 +114,20 @@ class LineageRefused(recorder.RecordError):
     def __init__(self, detail: str) -> None:
         super().__init__(f"LINEAGE_REFUSED: {detail}")
         self.detail = detail
+
+
+class ReviewRecordsUnreadable(LineageRefused):
+    """Keep local diagnostics out of the one-line refusal sent to a placed reviewer."""
+
+    reason_code = "REVIEW_RECORDS_UNREADABLE"
+
+    def __init__(self, path: Path, detail: str) -> None:
+        super().__init__(detail)
+        name = path.name if path.name.isprintable() else ascii(path.name)
+        self.message = (
+            f"{self.reason_code}: cannot read review task records at {name}. "
+            "Restore the record or its read access and retry reviewer selection."
+        )
 
 
 def _is_review_task(task: Mapping[str, Any]) -> bool:
@@ -426,11 +439,17 @@ def _warn_identical_copies(copies: list[tuple[str, str]]) -> None:
 
 
 def _review_records(task_root: Path, *, repository: str) -> list[tuple[Path, dict[str, Any]]]:
-    paths = [
-        path
-        for path in (*sorted((task_root / ARCHIVE_DIR_NAME).glob("*.json")), *sorted(task_root.glob("*.json")))
-        if not _is_dispatcher_sidecar(path)
-    ]
+    from lu_machinery.orchestration.dispatch_admission import scan_record_candidates
+
+    # Path.glob suppresses directory errors. A denied archive must never look empty.
+    paths = []
+    for directory in (task_root / ARCHIVE_DIR_NAME, task_root):
+        try:
+            paths.extend(scan_record_candidates(directory))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ReviewRecordsUnreadable(directory, f"task ledger unavailable: {exc}") from None
     # The fleet catalog is cached by path. Pick up edits between scans, then resolve
     # each spelling once for both selection and validation in this scan.
     clear_repository_cache()
@@ -448,17 +467,17 @@ def _review_records(task_root: Path, *, repository: str) -> list[tuple[Path, dic
                 # exact copy of the named record is skipped; any other misnamed file refuses.
                 # The scan logs those copies once, after it finishes or refuses.
                 if not is_identical_copy(exc):
-                    raise LineageRefused(
-                        f"task record {path.name} has invalid task identity; {misnamed_record_refusal(path)}"
+                    raise ReviewRecordsUnreadable(
+                        path, f"task record {path.name} has invalid task identity; {misnamed_record_refusal(path)}"
                     ) from None
                 task_id = exc.record["task_id"]
                 if isinstance(task_id, str):
                     copies.append((str(path), task_id))
                 continue
             except PermissionError as exc:
-                raise LineageRefused(_denied(path, exc, task_root)) from None
-            except (OSError, ValueError) as exc:
-                raise LineageRefused(f"task record {path.name} unreadable: {exc}") from None
+                raise ReviewRecordsUnreadable(path, _denied(path, exc, task_root)) from None
+            except (OSError, ValueError, RecursionError) as exc:
+                raise ReviewRecordsUnreadable(path, f"task record {path.name} unreadable: {exc}") from None
             if not isinstance(record, dict):
                 continue
             if record.get("status") in ("dry_run", "dry-run"):
@@ -468,7 +487,10 @@ def _review_records(task_root: Path, *, repository: str) -> list[tuple[Path, dic
             if _repository_key(record["repository"], keys) not in (target_repository, None):
                 continue
             # An invalid repository or role cannot establish that this is another repository's work or a non-review.
-            _require_record_shape(_record_task_id(record, path.stem), record, keys=keys)
+            try:
+                _require_record_shape(_record_task_id(record, path.stem), record, keys=keys)
+            except LineageRefused as exc:
+                raise ReviewRecordsUnreadable(path, exc.detail) from None
             if _is_review_task(record):
                 records.append((path, record))
     finally:
@@ -563,13 +585,11 @@ def pr_safety_refused_families(
     norm_branch = _normalize_branch_name(branch)
     if number is None and norm_branch is None:
         return frozenset()
-    if not task_root.exists():
-        return frozenset()
     try:
         with task_archive_lock(task_root):
             records = _review_records(task_root, repository=repository)
     except OSError as exc:
-        raise LineageRefused(f"task ledger unavailable: {exc}") from None
+        raise ReviewRecordsUnreadable(task_root, f"task ledger unavailable: {exc}") from None
     refused: set[str] = set()
     for _path, record in records:
         if not recorder.is_pr_review_dispatch(record):

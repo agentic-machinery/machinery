@@ -414,3 +414,120 @@ def test_journal_records_refusal_reason_mode_and_psi_total_delta_for_readers_wri
     ]
     report = shadow.compare_day(journal, day_file.stem)
     assert report["samples"] == 4 and report["invalid_rows"] == 0
+
+
+def test_full_trial_replay_preserves_serialized_admission(host, tmp_path, monkeypatch):
+    """Replay the pre-trial writer, reader and locked decisions with both directions of disagreement."""
+    import hashlib
+
+    from lu_machinery.dispatcher import placement
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    journal, probe = host
+    monkeypatch.setattr(adm, "datetime", Frozen)
+    monkeypatch.setattr(shadow, "datetime", Frozen)
+    monkeypatch.setattr(adm, "probe_memory_pressure", lambda: adm.MemoryPressureSample(0, 0, 0, 0, adm.time.monotonic()))
+    limits = adm.replace(LIMITS, max_load_per_cpu=1)
+    records = []
+    tasks = tmp_path / "tasks"
+    for load, cpu in [(9, 0), (1, 41)]:
+        monkeypatch.setattr(adm, "probe_host", lambda load=load: adm.replace(probe, load1=load))
+        monkeypatch.setattr(shadow, "read_pressure", lambda _, cpu=cpu: {**pressure(), "cpu.some": pressure(cpu)["cpu.some"]})
+        early = adm.precheck("danger", thresholds=limits)
+        records.append(early.to_record() if early else None)
+        with adm.admission_lock(tasks):
+            for mode in ("danger", "read-only"):
+                records.append(adm.evaluate(mode, tasks, thresholds=limits).to_record())
+        snap = placement.Snapshot("peer", 1, True, 8, classes=frozenset({"review"}), load_per_cpu=load / 8,
+                                  memory_psi_some_avg10=0, memory_psi_some_avg60=0, memory_psi_age_s=0)
+        records.append(placement.place(
+            placement.PlacementSettings(enabled=True), task_class=placement.ClassReserve("review", 1),
+            snapshots=lambda snap=snap: {"peer": snap}, now=1, quarantined=lambda _: False, max_load_per_cpu=1,
+            server_full_limits=limits.server_full,
+        ).to_record())
+    # Canonical task and placement record bytes captured at 37d0280832eb with the clock held fixed.
+    assert hashlib.sha256(json.dumps(records, sort_keys=True).encode()).hexdigest() == "9c30a3ed515fbd0a823e938bd194ff0c01fbd954f301555a0a4afb63b39cf414"
+    rows = (journal / "server-full" / "decisions.jsonl").read_text().splitlines()
+    assert [json.loads(row)["server"] for row in rows] == ["main", "main", "main", "peer"] * 2
+
+
+@pytest.mark.parametrize(("field", "limit"), [
+    ("load_per_cpu", 1.5), ("cpu_avg10", 40), ("cpu_avg60", 30), ("io_full_avg60", 7),
+    ("memory_avg10", 20), ("memory_avg60", 15), ("age_s", 5),
+])
+def test_full_trial_closes_only_above_each_limit_or_on_invalid_readings(field, limit):
+    from lu_machinery.orchestration import server_full as full
+
+    limits = adm.load_thresholds({}).server_full
+    sample = full.Readings(0, 0, 0, 0, 0, 0, 0)
+    for value in (limit - 0.001, limit):
+        assert full.closed_by(sample._replace(**{field: value}), limits) is None
+    assert full.closed_by(sample._replace(**{field: limit + 0.001}), limits) == field
+    for value in (None, True, -0.01, float("nan"), float("inf"), "1", 10**999):
+        assert full.closed_by(sample._replace(**{field: value}), limits) == f"unknown:{field}"
+
+
+def test_full_trial_switch_keeps_other_refusals_and_observer_failure_is_harmless(host, tmp_path, monkeypatch):
+    journal, probe = host
+    limits = adm.replace(LIMITS, max_load_per_cpu=1)
+    monkeypatch.setattr(adm, "probe_host", lambda: adm.replace(probe, load1=9))
+    monkeypatch.setattr(shadow, "read_pressure", lambda _: pressure())
+    old = adm.evaluate("danger", tmp_path, thresholds=limits)
+    assert old.limits_hit == ("load",)
+    path = journal / "server-full" / "decisions.jsonl"
+    row = json.loads(path.read_text())
+    assert (row["current"], row["trial"], row["server"], row["kind"]) == ("load", None, "main", "danger")
+    active = adm.replace(limits, server_full=adm.replace(limits.server_full, enforce=True))
+    assert adm.precheck("danger", thresholds=active) is None
+    for mode in ("danger", "read-only"):
+        assert adm.evaluate(mode, tmp_path, thresholds=active).admitted
+        monkeypatch.setattr(adm, "probe_host", lambda: adm.replace(probe, load1=9, mem_available_bytes=1))
+        assert adm.evaluate(mode, tmp_path, thresholds=active).limits_hit == ("host_memory",)
+        monkeypatch.setattr(adm, "probe_host", lambda: adm.replace(probe, load1=9))
+    monkeypatch.setattr(shadow, "read_pressure", lambda _: pressure(80))
+    assert not adm.evaluate("read-only", tmp_path, thresholds=active).admitted
+    path.unlink()
+    path.mkdir()
+    assert adm.evaluate("danger", tmp_path, thresholds=limits).failures == old.failures
+
+
+def test_full_trial_report_accounts_for_lost_rows_and_correlates_only_prior_hour(host, tmp_path, monkeypatch, capsys):
+    from lu_machinery.orchestration import server_full as full
+
+    journal, _ = host
+    root = journal / "server-full"
+    start = NOW.timestamp()
+    monkeypatch.setattr(full, "_now", lambda: start)
+    adm.precheck("danger", thresholds=LIMITS)
+    monkeypatch.setattr(full, "_now", lambda: start + 3601)
+    adm.precheck("danger", thresholds=LIMITS)
+    tasks = tmp_path / "tasks"
+    monkeypatch.setattr(full, "_now", lambda: start + 3610)
+    with adm.admission_lock(tasks), pytest.raises(adm.AdmissionLockTimeout), adm.admission_lock(tasks, timeout_s=0):
+        pytest.fail("contended")
+    monkeypatch.setattr(full, "_now", lambda: start + 3620)
+    adm.precheck("danger", thresholds=LIMITS)
+    journal_file = root / "decisions.jsonl"
+    journal_file.write_bytes(journal_file.read_bytes().rsplit(b"\n", 2)[0] + b"\n{bad\n")
+    kernel = tmp_path / "kernel"
+    kernel.write_text(json.dumps({"__REALTIME_TIMESTAMP": str(int((start + 3605) * 1e6)),
+                                  "MESSAGE": "Out of memory: Killed process 1 (private)"}) + "\n")
+    empty = tmp_path / "empty"
+    empty.touch()
+    before = journal_file.read_bytes()
+    assert full.main(["--directory", str(root), "--since", NOW.isoformat(), "--hours", "2",
+                      "--main-kernel", str(kernel), "--peer-kernel", str(empty)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["decisions"] == report["current_open_trial_closed"] == 2
+    assert report["current_closed_trial_open"] == 0 and report["missing"] == 1
+    assert [event["event"] for event in report["events"]] == ["oom", "lock_timeout"]
+    for event in report["events"]:
+        assert [r["timestamp"] for r in event["prior_hour"]] == [start + 3601]
+    assert "private" not in json.dumps(report)
+    monkeypatch.setattr(full, "_now", lambda: start + 48 * 3600)
+    adm.precheck("danger", thresholds=LIMITS)
+    assert journal_file.read_bytes() == before

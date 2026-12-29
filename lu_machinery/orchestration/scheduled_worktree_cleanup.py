@@ -1411,11 +1411,13 @@ def cleanup_stale_origin_branches(
     apply: bool,
     fetch_ok: bool = True,
     github: GitHubReads | None = None,
+    results: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Delete origin heads only with merged/closed, ancestry, or remote-ref proof."""
     github = github or GitHubReads()
     checked_out = _checked_out_branches(repo_root) | github.kept_branches.get(repo_root, set())
-    results: list[dict[str, Any]] = []
+    if results is None:
+        results = []
     for branch, head_sha in _origin_heads(repo_root):
         if branch in checked_out:
             results.append(
@@ -1611,11 +1613,13 @@ def cleanup_gone_local_branches(
     apply: bool,
     fetch_ok: bool = True,
     github: GitHubReads | None = None,
+    results: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Delete gone-upstream branches only with containment proof, never by name."""
     github = github or GitHubReads()
     checked_out = _checked_out_branches(repo_root) | github.kept_branches.get(repo_root, set())
-    results: list[dict[str, Any]] = []
+    if results is None:
+        results = []
     for branch, head_sha, upstream in _gone_local_branches(repo_root):
         if branch in checked_out:
             results.append(
@@ -1770,6 +1774,7 @@ def cleanup_untracked_local_branches(
     apply: bool,
     fetch_ok: bool = True,
     github: GitHubReads | None = None,
+    results: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Delete local branches without a remote branch of their own only with containment proof.
 
@@ -1777,7 +1782,8 @@ def cleanup_untracked_local_branches(
     """
     github = github or GitHubReads()
     checked_out = _checked_out_branches(repo_root) | github.kept_branches.get(repo_root, set())
-    results: list[dict[str, Any]] = []
+    if results is None:
+        results = []
     for branch, head_sha in _untracked_local_branches(repo_root):
         if branch in checked_out:
             results.append(
@@ -2223,13 +2229,13 @@ def _repo_result_unlocked(repo_root: Path, *, apply: bool, github: GitHubReads |
         result["rescue"] = report_terminal_worktrees(repo_root)
         result["errors"].extend(row["error"] for row in result["rescue"]["tasks"] if row["action"] == "error")
 
+    # Append directly to the receipt so a late refusal cannot erase earlier actions.
+    origin_branches, branches = result["origin_branches"], result["branches"]
     try:
         if apply and not reaper:
-            origin_branches: list[dict[str, Any]] = []
-            branches: list[dict[str, Any]] = []
             result["reaper_disabled"] = True
         else:
-            origin_branches = cleanup_stale_origin_branches(repo_root, apply=apply, fetch_ok=fetch_ok, github=github)
+            cleanup_stale_origin_branches(repo_root, apply=apply, fetch_ok=fetch_ok, github=github, results=origin_branches)
             if apply:
                 if any(row.get("action") == "deleted" for row in origin_branches):
                     try:
@@ -2240,16 +2246,19 @@ def _repo_result_unlocked(repo_root: Path, *, apply: bool, github: GitHubReads |
                 github._ancestors.pop(repo_root, None)
                 if prune_after.returncode != 0:
                     result["errors"].append(f"post-origin prune failed ({_failure(prune_after)})")
-            branches = cleanup_gone_local_branches(repo_root, apply=apply, fetch_ok=fetch_ok, github=github) + (
-                cleanup_untracked_local_branches(repo_root, apply=apply, fetch_ok=fetch_ok, github=github)
-            )
+            cleanup_gone_local_branches(repo_root, apply=apply, fetch_ok=fetch_ok, github=github, results=branches)
+            cleanup_untracked_local_branches(repo_root, apply=apply, fetch_ok=fetch_ok, github=github, results=branches)
             # After the proven deletions, so an archive never bundles a branch they already removed.
             result["archive"] = archive_expired_branches(repo_root, apply=apply, github=github)
             if not result["archive"]["ok"]:
                 result["errors"].append(f"branch archive failed: {result['archive']['error']}")
+    except github_client.GitHubRateLimited:
+        raise
+    except RuntimeError as exc:
+        result["errors"].append(str(exc))
+        return result
+    finally:
         result["github_degraded"] = github.refusal
-        result["origin_branches"] = origin_branches
-        result["branches"] = branches
         result["classes"] = dict(
             Counter(f"origin:{_row_class(row)}" for row in origin_branches)
             + Counter(f"local:{_row_class(row)}" for row in branches)
@@ -2262,6 +2271,7 @@ def _repo_result_unlocked(repo_root: Path, *, apply: bool, github: GitHubReads |
         result["errors"].extend(
             f"{row['branch']}: {row.get('error') or row['reason']}" for row in branches if row["action"] == "error"
         )
+    try:
         result["orphans"] = find_orphaned_worktree_directories(repo_root)
         result["maintenance"] = {"action": "scheduled_separately", "ok": True, "detail": None}
         # These three scans have host roots, independent of the checkout. Record

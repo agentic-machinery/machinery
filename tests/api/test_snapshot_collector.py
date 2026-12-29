@@ -1900,7 +1900,7 @@ def test_githubs_limit_on_merge_states_withholds_no_public_view(tmp_path: Path, 
 
     def pull(number: int) -> dict[str, Any]:
         return {"number": number, "title": "t", "isDraft": False, "createdAt": "2030-01-01T00:00:00Z", "headRefName": "b",
-                "isCrossRepository": True, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "commits": {"nodes": []}}
+                "isCrossRepository": True, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "headRefOid": "abc", "headRef": None}
 
     def github_run(args: list[str], **_kwargs: Any) -> Any:
         data = {f"r{index}": {"nameWithOwner": f"org/{key}", "isPrivate": False,
@@ -1910,9 +1910,9 @@ def test_githubs_limit_on_merge_states_withholds_no_public_view(tmp_path: Path, 
             return SimpleNamespace(returncode=0, stdout=json.dumps({"data": data}))
         errors = []
         for alias, repo in data.items():  # as GitHub answers past the limit: the later nodes come back empty
-            repo["pullRequests"]["nodes"][1]["number"] = None
+            data[alias] = {"p1": repo["pullRequests"]["nodes"][0], "p2": None}
             errors.append({"type": "RESOURCE_LIMITS_EXCEEDED", "message": "Resource limits for this query exceeded.",
-                           "path": [alias, "pullRequests", "nodes", 1, "number"]})
+                           "path": [alias, "p2"]})
         return SimpleNamespace(returncode=1, stdout=json.dumps({"data": data, "errors": errors}))
 
     async def render(_spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
@@ -2866,8 +2866,8 @@ def test_collector_end_to_end_serves_coordinator_delivery_projection_writer_attr
     monkeypatch.setattr(delegate_router, "_coordinator_task_liveness", lambda _t, now: "alive")
 
     pr_nodes = [
-        {"number": 30, "title": "Same repo PR", "isDraft": False, "createdAt": in_win, "headRefName": "agy/writer-open", "isCrossRepository": False, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "commits": {"nodes": []}},
-        {"number": 31, "title": "Fork spoof PR", "isDraft": False, "createdAt": in_win, "headRefName": "agy/writer-open", "isCrossRepository": True, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "commits": {"nodes": []}},
+        {"number": 30, "title": "Same repo PR", "isDraft": False, "createdAt": in_win, "headRefName": "agy/writer-open", "isCrossRepository": False, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "headRefOid": "abc", "headRef": None},
+        {"number": 31, "title": "Fork spoof PR", "isDraft": False, "createdAt": in_win, "headRefName": "agy/writer-open", "isCrossRepository": True, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "headRefOid": "abc", "headRef": None},
     ]
     monkeypatch.setattr(git_hygiene_router.github_client, "run", lambda *_a, **_k: SimpleNamespace(returncode=0, stdout=json.dumps({"data": {"r0": {"nameWithOwner": pub_repo, "isPrivate": False, "pullRequests": {"totalCount": 2, "nodes": pr_nodes}}}}), stderr=""))
 

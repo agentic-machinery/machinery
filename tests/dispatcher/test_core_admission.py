@@ -2528,3 +2528,22 @@ def test_optional_model_reason_is_accepted_recorded_and_keeps_advisory_binding_u
     assert "model_reason" not in bound_without
     assert bound_with["model_reason"] == "caller-pin"
     assert digest_without != digest_with
+
+
+def test_trial_excludes_dry_runs_and_observes_locked_capacity_without_private_details(
+    admission_dispatch, tmp_path, monkeypatch,
+):
+    """A preview starts the clock, or the real locked check loses its second answer or leaks the job."""
+    from lu_machinery.orchestration import admission_shadow
+
+    journal = tmp_path / "shadow"
+    monkeypatch.setenv(admission_shadow.DIRECTORY_ENV, str(journal))
+    path = journal / "server-full" / "decisions.jsonl"
+    assert admission_dispatch.dispatch("--dry-run") == 0
+    assert not path.exists()
+    assert admission_dispatch.dispatch(task_id="private-job") == 0
+    data = path.read_text()
+    assert "private-job" not in data and "parser" not in data and str(tmp_path) not in data
+    rows = [json.loads(line) for line in data.splitlines()]
+    assert [row["phase"] for row in rows] == ["precheck", "evaluate", "locked"]
+    assert all(row["current"] is None and "trial" in row and "reading" in row for row in rows)

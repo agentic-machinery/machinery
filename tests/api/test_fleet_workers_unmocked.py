@@ -850,8 +850,11 @@ def test_an_archive_move_neither_hides_a_failure_nor_waits_for_the_page(work_sto
 
     def reading_while(change: Callable[[], object]) -> dict | None:
         @contextmanager
-        def listed(root: Path):
-            with listed_task_store(root) as listing:
+        def listed(root: Path, *, include_archive: bool = True):
+            with listed_task_store(root, include_archive=include_archive) as listing:
+                if not include_archive:  # the queue recheck runs after the move
+                    yield listing
+                    return
                 anchor = os.open(root, os.O_RDONLY)
                 try:
                     fcntl.flock(anchor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1167,3 +1170,64 @@ def test_ended_work_partitions_readable_runs_and_excludes_unreadable_records(
     assert sum(work[key] for key in ("total", "failed", "deferred", "not_started")) == len(work["items"])
     assert (by_id["deferred-cadence"]["result"], by_id["deferred-cadence"]["code"]) == ("deferred", "subscription_capacity")
     assert by_id["hard-disk-refusal"]["code"] == "disk_pressure"
+
+
+def test_queue_recheck_reuses_unchanged_records_and_sees_changes(work_store, monkeypatch) -> None:
+    """A queue change must not make the worker view reopen the whole hot store or keep obsolete rows."""
+    from lu_machinery.api import delegate_router, snapshot_collector
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch
+    from lu_machinery.dispatcher import queue
+    from lu_machinery.orchestration import task_record_store
+
+    root = work_store.tasks
+    index = snapshot_collector._SnapshotTaskIndex(root)
+    work_store.add("stable", 1)
+    work_store.add("changed", 2, status="timeout")
+    work_store.add("gone", 3)
+    work_store.add("damaged", 4)
+    archive = root / task_record_store.ARCHIVE_DIR_NAME
+    archive.mkdir()
+    (archive / "old.json").write_text('{"task_id":"old","status":"done"}')
+    with CollectorTaskBatch(index).use():
+        delegate_router._active_snapshot_tasks(work_store.ctx)
+
+    parsed = []
+    parse = task_record_store.parse_task_record
+
+    def counted(path, *args, **kwargs):
+        parsed.append(path.name)
+        return parse(path, *args, **kwargs)
+
+    scan = index._scan
+
+    def recheck(directory, *args):
+        assert directory == root
+        return scan(directory, *args)
+
+    monkeypatch.setattr(task_record_store, "parse_task_record", counted)
+    for change in (False, True):
+        batch = CollectorTaskBatch(index)
+        with batch.use():
+            pinned = delegate_router._active_snapshot_tasks(work_store.ctx)
+            assert parsed == []
+            if change:
+                changed = root / "changed.json"
+                before = changed.stat()
+                changed.write_text(changed.read_text().replace('"timeout"', '"running"'))
+                os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
+                assert changed.stat().st_size == before.st_size
+                work_store.add("new", 6)
+                (root / "gone.json").unlink()
+                (root / "damaged.json").write_text("{")
+            # A start has left the queue since the other job pinned its view.
+            assert batch.started_at is not None
+            os.utime(root / queue.DIRECTORY, (batch.started_at + 1, batch.started_at + 1))
+            with monkeypatch.context() as patch:
+                patch.setattr(index, "_scan", recheck)
+                work = workers_collect.running_work(work_store.ctx)
+            assert delegate_router._active_snapshot_tasks(work_store.ctx)["active_records"] == pinned["active_records"]
+        assert sorted(parsed) == (["changed.json", "damaged.json", "new.json"] if change else [])
+        assert work["complete"] is not change
+        assert {item["task_id"] for item in work["items"]} == (
+            {"stable", "changed", "new"} if change else {"stable", "gone", "damaged"}
+        )
