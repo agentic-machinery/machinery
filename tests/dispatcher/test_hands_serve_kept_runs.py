@@ -8,8 +8,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from lu_machinery.dispatcher import host_admission, worker
 from lu_machinery.dispatcher import placement as pl
-from lu_machinery.dispatcher import worker
 from lu_machinery.dispatcher.hands_ssh import SshHands
 from lu_machinery.orchestration import dead_worker_state
 from lu_machinery.orchestration import scheduled_worktree_cleanup as cleanup
@@ -131,22 +131,81 @@ class LeftRun:
         self.hands = pl.InProcessHands(SERVER, provider=lambda *_: provider)
         self.settings = pl.PlacementSettings(enabled=True, import_free_floor_bytes=1)
         self.index = pl.ChargeIndex(state)
-        self.index.open(pl.Charge(SERVER, TASK, NONCE, H, 1, "start"))
-        self.hands.add_run(TASK, NONCE)
-        self.run = pl.PlacementRun.create(state, task_record={}, task_id=TASK, nonce=NONCE, server=SERVER,
-                                          mode="read-only", hard_deadline=None, hands=self.hands, settings=self.settings,
-                                          result_root=self.tasks)
-        with self.run._locked() as record:
+        self.run = self.finished(TASK)
+
+    def finished(self, task: str) -> pl.PlacementRun:
+        h = self.hands.add_run(task, NONCE)
+        self.index.open(pl.Charge(SERVER, task, NONCE, h, 1, "start"))
+        run = pl.PlacementRun.create(self.index.durable_root, task_record={}, task_id=task, nonce=NONCE,
+                                     server=SERVER, mode="read-only", hard_deadline=None, hands=self.hands,
+                                     settings=self.settings, result_root=self.tasks)
+        with run._locked() as record:
             record["prepared"] = {"head": "a" * 40, "base": "a" * 40}
-        assert self.run.start(1, "inputs") is not None
-        with self.run._locked() as record:
+        assert run.start(1, "inputs") is not None
+        with run._locked() as record:
             record["status"] = "done"
+        return run
 
     def start_of_another_task(self) -> None:
         worker.reconcile_placement(self.tasks, self.hands, self.settings)
 
     def on_main(self) -> bytes:
         return (self.tasks / self.run.read()["artifacts"]["path"] / "notes").read_bytes()
+
+
+@pytest.mark.parametrize("damaged", ["charge", "task", "settings", "placement", "charge identity"])
+def test_damaged_record_keeps_only_its_run_and_sends_one_copy_alert(tmp_path, monkeypatch, damaged):
+    """One unreadable record must neither strand the next run nor make its own run a stray."""
+    from lu_machinery.fleet_comms import authority
+
+    left = LeftRun(tmp_path, monkeypatch)
+    later = left.finished("next")
+    plane = tmp_path / "plane"
+    monkeypatch.setattr(authority, "open_authority_service", lambda: authority.AuthorityService(root=plane))
+    task = left.tasks / f"{TASK}.json"
+    settings = tmp_path / "override.json"
+    if damaged == "settings":
+        task.write_text(json.dumps(dict(task_id=TASK, run_nonce=NONCE, status="done", placement={"server": SERVER},
+                                        placement_settings_file=str(settings))))
+    charge = left.index._path(SERVER, TASK, NONCE)
+    broken = {"task": task, "settings": settings, "placement": left.run.path}.get(damaged, charge)
+    if damaged == "charge identity":
+        broken.write_text(json.dumps({**json.loads(charge.read_text()), "h": pl.run_hash("next", NONCE)}))
+    else:
+        broken.write_text("{")
+    original = {path: path.read_bytes() for path in (broken, charge)}
+
+    def settle():
+        worker.reconcile_placement(left.tasks, left.hands, left.settings, settled_run=("next", NONCE))
+
+    settle()
+    assert (left.tasks / later.read()["artifacts"]["path"] / "notes").read_bytes() == b"proof"
+    assert left.hands.tombstones == {pl.run_hash("next", NONCE)}
+    settle()
+    assert left.index.count(SERVER) == 1 and all(path.read_bytes() == data for path, data in original.items())
+    assert left.hands.runs[H].units[1].provider.files["artifact-0"] == b"proof"
+    assert not left.hands.runs[H].fence and not left.index.quarantined(SERVER)
+    with authority.AuthorityService(root=plane) as service:
+        [mail] = service.claim_deliveries(authority.DURABLE_CTO_RECIPIENT, "test", lease_seconds=60, max_attempts=3)
+        body = service.read_message_body(mail.delivery.message_id)
+        reason = {"task": "task_record_invalid", "settings": "placement_settings_invalid",
+                  "placement": "placement_record_invalid"}.get(damaged, "placement_charge_invalid")
+        assert TASK in body and reason in body
+
+
+def test_a_damaged_charge_occupies_one_slot_without_blocking_a_spare(tmp_path, monkeypatch):
+    left = LeftRun(tmp_path, monkeypatch)
+    left.index._path(SERVER, TASK, NONCE).write_text("{")
+    left.start_of_another_task()
+    opened = left.index._path(SERVER, TASK, NONCE).stat().st_mtime
+    assert host_admission._recent_starts_by_server(left.tasks, left.index, now_epoch=opened) == {SERVER: 1}
+    held = Mock()
+    with pytest.raises(pl.PeerSlotLost):
+        pl.reserve_slot(left.tasks, SERVER, 1, "next", NONCE, held)
+    held.assert_not_called()
+    pl.reserve_slot(left.tasks, SERVER, 2, "next", NONCE, held)
+    held.assert_called_once_with()
+    assert left.index.count(SERVER) == 2 and H in left.hands.runs
 
 
 @pytest.mark.parametrize("suffix", [".collect", ".recover"])

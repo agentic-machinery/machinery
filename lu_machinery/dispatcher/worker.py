@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -4509,10 +4510,31 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
     def owner_alive(record: Mapping) -> bool:
         return bool(record.get("pid")) and worker_liveness(dict(record)) is not False
 
+    def damaged(task_id: str, nonce: str, reason: str) -> None:
+        # A later, ordinary copy failure has a different body and must still be deliverable.
+        key = store.digest(f"placed-artifacts-unreadable:{task_id}:{nonce}".encode())
+        try:
+            change_audit._alert(key, f"The artifact files of task {task_id} could not be copied from "
+                                     f"{hands.server} ({reason}). The run remains charged on that server. "
+                                     "See docs/runbooks/placement.md.")
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:  # an unavailable mailbox must not block other copies
+            logging.getLogger(__name__).warning("placed artifact alert for %s: %s", task_id, type(exc).__name__)
+
     def current(task_id: str, nonce: str) -> Mapping | None:
-        record = store.read(task_id, missing_ok=True, tasks_root=tasks)
-        if not record or record.get("run_nonce") != nonce:
+        try:
+            record = store.read(task_id, missing_ok=True, tasks_root=tasks)
+        except (OSError, ValueError) as exc:
+            raise placement.PlacementError("task_record_invalid") from exc
+        if record is None:
             return None
+        if (record.get("task_id") != task_id or not isinstance(record.get("run_nonce"), str)
+                or not isinstance(record.get("status"), str) or record["status"] not in store.ACTIVE | store.TERMINAL):
+            raise placement.PlacementError("task_record_invalid")
+        if record["run_nonce"] != nonce:
+            return None
+        location = record.get("placement_settings_file")
+        if location is not None and hands.server not in placement.PlacementConfiguration.load(location).servers:
+            raise placement.PlacementError("placement_settings_invalid")
         if settled_run is not None and record["status"] in store.ACTIVE and record.get("pid") and not owner_alive(record):
             # _observe recovers and mirrors the sidecar before ordinary terminal cleanup.
             record = _observe(record, placement_reconcile=False)
@@ -4555,7 +4577,7 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
     placement.reconcile(placement.ChargeIndex(placement.state_directory(tasks)), {hands.server: hands},
                         read_record=current, creator_alive=creator_alive,
                         supervisor_alive=owner_alive if settled_run is not None else lambda r: bool(r.get("pid")),
-                        collect=collect, start=settled_run is None)
+                        collect=collect, start=settled_run is None, on_damage=damaged if settled_run else None)
     if settled_run is None:
         from lu_machinery.telemetry.emit import emit_event
 
