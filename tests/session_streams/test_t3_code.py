@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -709,12 +710,31 @@ def test_a_new_set_replaces_the_old_one_and_a_damaged_one_is_repaired(project, t
     assert [item for item in (tmp_path / "seat").iterdir()] == [second] != [first]
 
 
-@pytest.mark.parametrize("fault", ["unpublished", "elsewhere", "no-ref", "no-settings"])
+@pytest.mark.parametrize("name", ["$CLAUDE_PROJECT_DIR", "${CLAUDE_PROJECT_DIR}"])
+@pytest.mark.parametrize(
+    "form", ["{}/.claude/hooks/guard.sh", '"{}"/.claude/hooks/guard.sh', '"{}/.claude/hooks/guard.sh"']
+)
+def test_every_way_of_quoting_a_check_runs_the_copy(project, tmp_path, name, form):
+    """A quote lost in the move makes a command that the shell cannot run, and such a check blocks nothing."""
+    root, publish = project
+    publish(form.format(name))
+    settings, folder, _ = t3_hooks.read(root, tmp_path / "a seat")
+    command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert subprocess.run(["/bin/sh", "-c", command], check=False).returncode == 2
+    assert shlex.split(command) == [str(folder / ".claude/hooks/guard.sh")]
+
+
+@pytest.mark.parametrize("fault", ["unpublished", "elsewhere", "relative", "no-ref", "no-settings"])
 def test_an_unreadable_hook_set_stops_the_start(project, tmp_path, fault):
     """A check that is not in Git, or no protected state at all, must be named and not skipped."""
     root, publish = project
     if fault != "no-ref":
-        publish({"unpublished": GUARD + "x", "elsewhere": '"$CLAUDE_PROJECT_DIR"/tools/guard.sh'}.get(fault, GUARD))
+        commands = {
+            "unpublished": GUARD + "x",
+            "elsewhere": '"$CLAUDE_PROJECT_DIR"/tools/guard.sh',
+            "relative": ".claude/hooks/guard.sh",
+        }
+        publish(commands.get(fault, GUARD))
     if fault == "no-settings":
         for args in (["rm", "-qf", "agents_extensions/claude/settings.json"], ["commit", "-qm", "gone"]):
             subprocess.run(
@@ -723,7 +743,7 @@ def test_an_unreadable_hook_set_stops_the_start(project, tmp_path, fault):
         subprocess.run(["git", "-C", str(root), "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
     with pytest.raises((t3_hooks.HookSetError, subprocess.CalledProcessError)) as refused:
         t3_hooks.read(root, tmp_path / "seat")
-    if fault in ("unpublished", "elsewhere"):
+    if fault in ("unpublished", "elsewhere", "relative"):
         assert "guard.sh" in str(refused.value)
 
 
@@ -920,6 +940,22 @@ def test_keeper_ends_an_orphan_and_leaves_a_living_launcher_alone(seat, manager,
     assert gate.store.session_state(STREAM, lease.session_id) is SessionState.ROLLING
 
 
+def test_a_coordinator_in_tmux_is_named_as_the_holder(seat):
+    """Its instance name is no conversation ID. Reading it as one gave the reason "badly formed"."""
+    gate, native = seat
+    gate.store.claim_remote_session(
+        stream_id=STREAM,
+        holder=LeaseHolder("claude", "tmux", "driver", process_id=os.getpid()),
+        lineage_id="driver",
+        ttl_seconds=900,
+        session_id="tmux",
+        lease_id="tmux",
+        now=native.now,
+    )
+    with pytest.raises(LeaseConflictError, match="another conversation"):
+        gate.admits(THREAD)
+
+
 def test_another_conversation_is_refused_without_waiting_for_the_living_one(seat, manager, monkeypatch, tmp_path):
     """The living launcher holds admission for hours. A wait would hang T3 and then settle a seat of others."""
     gate, native = seat
@@ -936,7 +972,7 @@ def test_another_conversation_is_refused_without_waiting_for_the_living_one(seat
         leases.append(gate.start(THREAD, str(uuid4())))
 
     monkeypatch.setattr(t3_unit.time, "sleep", wait)
-    with unit.admission(0), pytest.raises(LeaseConflictError, match="another T3 conversation"):
+    with unit.admission(0), pytest.raises(LeaseConflictError, match="another conversation"):
         t3_code._launch(gate, unit, tmp_path, tmp_path, "a", {}, [f"--session-id={uuid4()}"])
     assert fake.facts["ActiveState"] == "active"
     assert gate.store.session_state(STREAM, leases[0].session_id) is SessionState.OPEN
@@ -960,6 +996,7 @@ def test_the_seat_gets_the_host_values_of_a_coordinator_not_those_of_t3(manager,
     monkeypatch.setenv("LU_PRODUCT_ROOT", "/t3/copies")
     monkeypatch.setenv("PATH", "/t3/bin:/usr/bin:/bin")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/chosen/by/t3")
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/another/manager")
     own = dict([t3_code._pair("SESSION_EPIC=kubedojo"), t3_code._pair("FLEET_COMMS_ROOT=/mail=box")])
     calls = []
 
@@ -980,6 +1017,7 @@ def test_the_seat_gets_the_host_values_of_a_coordinator_not_those_of_t3(manager,
         assert given >= own.keys() and given.isdisjoint({"LU_PRODUCT_ROOT", "PATH"})
         assert {name: env[name] for name in own} == own
     assert calls[0][1]["CLAUDE_CONFIG_DIR"] == "/chosen/by/t3"
+    assert "DBUS_SESSION_BUS_ADDRESS" not in calls[0][1]
     assert "--setenv=CLAUDE_CONFIG_DIR" in calls[0][0]
 
 

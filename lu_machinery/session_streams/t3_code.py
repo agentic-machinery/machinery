@@ -236,11 +236,9 @@ class Seat:
         if not projection or projection[1] != "active":
             return
         lease = projection[0]
-        if (
-            lease.holder.task_id != holder(thread, lease.holder.instance_id).task_id
-            and parse_timestamp(lease.expires_at) > self.adapter.now()
-        ):
-            raise LeaseConflictError("another T3 conversation holds this seat")
+        own = lease.holder.harness == HARNESS and thread == f"mcp:{lease.holder.task_id}"
+        if not own and parse_timestamp(lease.expires_at) > self.adapter.now():
+            raise LeaseConflictError("another conversation holds this seat")
 
     def start(self, thread: str, native: str, *, resume: bool = False, asked: datetime | None = None) -> Lease:
         """Claim or continue the seat. ``asked`` is when T3 called, before any leftover was stopped."""

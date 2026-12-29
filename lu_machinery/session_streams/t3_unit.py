@@ -47,10 +47,10 @@ class SeatBusy(UnitError):
     """A launcher is alive for this seat."""
 
 
-def manager_environment() -> dict[str, str]:
+def manager_environment(source: Mapping[str, str] = os.environ) -> dict[str, str]:
     """T3's service has no session variables. Our user manager is always at this address."""
     runtime = f"/run/user/{os.getuid()}"  # not-a-parameter: fixed by systemd-logind for every user
-    env = {key: value for key, value in os.environ.items() if key != "DBUS_SESSION_BUS_ADDRESS"}
+    env = {key: value for key, value in source.items() if key != "DBUS_SESSION_BUS_ADDRESS"}
     return {**env, "XDG_RUNTIME_DIR": runtime}
 
 
@@ -266,7 +266,7 @@ class SeatUnit:
         ]  # fmt: skip
         # No shell. Every word before the Claude command is ours, and T3 Code chose that command already.
         child = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            argv, env={**env, "XDG_RUNTIME_DIR": manager_environment()["XDG_RUNTIME_DIR"]}
+            argv, env=manager_environment(env)
         )
         while (status := child.poll()) is None:
             received = signal.sigwait(STOP_SIGNALS | {signal.SIGCHLD})

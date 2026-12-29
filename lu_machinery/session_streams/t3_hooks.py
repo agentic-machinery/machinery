@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 PROTECTED = "refs/remotes/origin/main"
-_IN_PROJECT = re.compile(r"\"?\$\{?CLAUDE_PROJECT_DIR\}?\"?/\.claude/")
+_IN_PROJECT = re.compile(r"(\"?)\$\{?CLAUDE_PROJECT_DIR\}?(\"?)/\.claude/")
 
 
 class HookSetError(ValueError):
@@ -99,12 +99,15 @@ def read(project: Path, folder: Path) -> tuple[dict[str, Any], Path, str]:
 
 
 def _relocate(command: str, root: Path, known: Any, event: str) -> str:
-    moved = _IN_PROJECT.sub(lambda _: shlex.quote(str(root)) + "/.claude/", command)
+    # A quote that covers more than the folder must stay, or the shell cannot read the command.
+    moved, places = _IN_PROJECT.subn(
+        lambda found: shlex.quote(str(root)) + ("" if found[1] == found[2] else '"') + "/.claude/", command
+    )
     wanted = re.findall(r"\.claude/[\w./-]+", moved)
     if (
         "CLAUDE_PROJECT_DIR" in moved
         or any(path not in known for path in wanted)
-        or len(wanted) != command.count(".claude/")
+        or not len(wanted) == places == command.count(".claude/")
     ):
-        raise HookSetError(f"a {event} hook is not in Git: {command}")
+        raise HookSetError(f"a {event} hook is not in Git or not named by $CLAUDE_PROJECT_DIR: {command}")
     return moved
