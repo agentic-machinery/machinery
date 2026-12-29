@@ -1614,6 +1614,18 @@ def _panel_line(line: dict[str, Any] | None) -> dict[str, Any] | None:
     return {**codes, **panel_values.scalars(line, numbers=("used_pct", "line_pct"), times=("starts_at",))}
 
 
+def _panel_owner_place(wait: object) -> dict[str, Any]:
+    """Allow only task references and a timestamp from the local queue or a peer's report."""
+    if not isinstance(wait, dict):
+        return {}
+    holders = wait.get("holders")
+    return {"owner_place": {
+        "holders": [ref for value in holders[:queue.MAX_OWNER_TASKS] if (ref := panel_values.task_reference(value)) is not None]
+        if isinstance(holders, list) else [],
+        "since": panel_values.timestamp(wait.get("since")),
+    }}
+
+
 def _panel_queue(ctx: MonitorContext) -> list[dict[str, Any]]:
     """The starts that wait for host capacity, first in line first."""
     return [{
@@ -1625,7 +1637,8 @@ def _panel_queue(ctx: MonitorContext) -> list[dict[str, Any]]:
         "age_s": panel_values.observation_age_s(row["queued_at"]),
         "limits": [limit for limit in row["limits"] if re.fullmatch(r"[a-z_]{1,64}", limit)],  # codes, never free text
         "line": _panel_line(row["line"]),
-    } for row in queue.rows(_tasks_dir(ctx))]
+        **_panel_owner_place(row.get("owner_place")),
+    } for row in queue.rows(_tasks_dir(ctx), include_owner_places=True)]
 
 
 # Sync handlers run in the thread pool: a read that wakes a dormant snapshot

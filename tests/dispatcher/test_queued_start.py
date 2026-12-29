@@ -1059,6 +1059,40 @@ def _write_live_owner_record(task_id: str, *, mode: object = "workspace-write", 
     return record
 
 
+def test_monitor_distinguishes_owner_places_from_queue_order(tmp_path, monkeypatch, configured_roots):
+    """The two Monitor lists give an owner wait the same reason as an ordinary start behind another."""
+    from lu_machinery.api import delegate_router, fleet_workers_collect
+    from lu_machinery.dispatcher import store
+
+    host = _isolated_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(delegate_router.config, "BATCH_STATE_DIR", host.tasks.parent)
+    holders = [f"owner-{index}" for index in range(1, 5)]
+    for task_id in holders:
+        _write_live_owner_record(task_id)
+    _write_live_owner_record("coordinator", orchestrator={"stream": "epic:100"}, include_orchestrator=True)
+    owner = _queue_submit("owner-5", brief=b"owner 5", priority="owner", priority_reason="urgent",
+                          refusal=_capacity_refusal("load"))
+    assert isinstance(owner, queue.Queued)
+    before = "2026-12-29T15:21:00Z"
+    since = "2026-12-29T15:22:00Z"
+    # Simulate a ticket whose previous try stopped behind an older order, before all four places filled.
+    queue._save({**owner.ticket, "queued_at": before, "limits_since": before, "waiting_owner_cap": False})
+    with monkeypatch.context() as retry:
+        retry.setenv(queue.TICKET_ENV, f"{owner.ticket['file']}:{owner.ticket['run_nonce']}")
+        retry.setattr(store, "now", lambda: since)
+        retried = _queue_submit("owner-5", brief=b"owner 5", priority="owner", priority_reason="urgent")
+        assert isinstance(retried, queue.Queued) and retried.again
+    _queue_submit("first", brief=b"first", refusal=_capacity_refusal("load"))
+    later = _queue_submit("later", brief=b"later")
+    assert isinstance(later, queue.Queued) and later.ticket["limits"] == ["queue_order"]
+
+    for rows in (delegate_router._panel_queue(None), fleet_workers_collect.own_work()["items"]):
+        by_id = {row["task_id"]: row for row in rows}
+        assert by_id["owner-5"]["owner_place"] == {"holders": holders, "since": since}
+        assert "owner_place" not in by_id["later"]
+        assert by_id["later"]["limits"] == ["queue_order"]
+
+
 def test_orchestrator_turns_do_not_consume_or_hit_owner_cap_while_stream_lease_still_refuses(
     tmp_path, monkeypatch, configured_roots,
 ):
