@@ -713,6 +713,9 @@ def _reconcile_item_locked(
             return "started"
         rec_status = record.get("status")
         if isinstance(rec_status, str) and rec_status in store.ACTIVE:
+            if worker._placed_server(record) is not None and record.get("pid") is not None:
+                return "active"  # its server may answer late, and every start waits for this lock (#4015): the
+                # hourly cleanup, or whoever asks for its status, ends a run whose supervisor died
             with contextlib.suppress(OSError, ValueError):
                 record = worker._observe(record)
             if record.get("provider_started_at") is not None:

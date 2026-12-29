@@ -1737,8 +1737,8 @@ def test_placed_read_only_artifacts_survive_peer_release(world):
 
 
 def test_files_other_runs_left_are_copied_only_where_nobody_waits(world, monkeypatch):
-    """Defect class (#4015): a settling supervisor copied the files of other runs before it released its lead, or no
-    pass copied them at all once starts stopped doing it."""
+    """Defect class (#4015): a settling supervisor copied the files of other runs, and its lead's next turn waited for
+    its scope to end; or no pass copied them at all once starts stopped doing it."""
     world.enable()
     code, output = world.dispatch("--server", PEER)
     assert code == 0, output.err
@@ -1749,7 +1749,7 @@ def test_files_other_runs_left_are_copied_only_where_nobody_waits(world, monkeyp
         "others" if others else "own"))
     monkeypatch.setattr(worker, "_release_parent_stream_if_settled", lambda _record: order.append("lead"))
     assert world.supervise()["status"] == "done"
-    assert order[:3] == ["own", "lead", "others"]
+    assert order == ["own", "lead"]
     order.clear()
     worker.settle_left_worktrees()  # the hourly pass, for a server on which no run settles any more
     assert order[-1:] == ["others"]

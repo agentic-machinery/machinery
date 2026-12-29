@@ -232,13 +232,13 @@ read-only runs. The peer drops the checkout only with a clean recovery manifest 
 bundle covering all unfinished work. Unbundled files keep the checkout. The identity, seal and
 outputs stay until main confirms the copy.
 
-Main writes a `.kept` retry record beside the charge before asking the peer to retain the run.
-It survives removal of the charge without occupying a worker slot. The passes that copy
-other runs' files retry after `retry_interval_s`, doubling up to `import_seconds`; a start does not. A missing retained manifest, an omission or
-a digest mismatch keeps the original. Main retries a lost release reply after recording success.
-The hourly cleanup reports `kept_runs` with count, decimal GB and unknown sizes. On apply it
-notifies the active hygiene owner once per run older than a day, waiting for an active owner
-if necessary. It never expires results.
+Main writes a `.kept` retry record beside the charge before asking the peer to retain the run. It
+survives removal of the charge without occupying a worker slot. The hourly cleanup retries a copy
+that is due: after `retry_interval_s`, doubling up to `import_seconds`. A missing retained
+manifest, an omission or a digest mismatch keeps the original. Main retries a lost release reply
+after recording success. The hourly cleanup reports `kept_runs` with count, decimal GB and
+unknown sizes. On apply it notifies the active hygiene owner once per run older than a day,
+waiting for an active owner if necessary. It never expires results.
 
 Artifacts allow 2,048 regular single-link files and 1,024 directories, with depth 32 and
 the same 512 MiB import budget. Staged inputs still allow 128 files and 256 directories.
@@ -261,14 +261,14 @@ charged. Its calls for that share `start_reconcile_s` (5 seconds), because the p
 other request while it prepares a copy; what is left over waits for the next pass. A status or
 wait request for a run whose supervisor died recovers that run itself, its files included, unless
 another process is already copying them.
-Three passes copy files: a run's own supervisor before it writes the terminal record, a placed
-supervisor for all other runs after it has released its lead, and the hourly cleanup at its end.
-Only one process copies a run at a time; the others go on without it.
+A run's own supervisor copies its files before it writes the terminal record. What it leaves, the
+hourly cleanup copies at its end. Only one process copies a run at a time; the others go on
+without it.
 
 A copy that does not end within `import_seconds` is recorded as `kept` with `import_deadline`,
 which frees the slot.
 
-A peer that does not answer keeps the run and its charge, and the next of those passes that
+A peer that does not answer keeps the run and its charge, and the next hourly cleanup that
 reaches the peer copies the files. The task record was then written before the
 copy and has no `placement.artifacts`: look in `<task-id>.artifacts/placed-<run nonce>/`.
 

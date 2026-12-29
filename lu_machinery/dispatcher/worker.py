@@ -4409,9 +4409,10 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
                         settled_run: tuple[str, str] | None = None, others: bool = False) -> None:
     """Release what the server's settled runs still hold, and copy the files of ``settled_run`` first.
 
-    A copy can take minutes, so only a pass that nobody waits for copies the files of other runs (``others``): the
-    end of a supervisor and the hourly cleanup. A start releases runs whose files are here and leaves the rest
-    charged (#4015). Its calls share ``start_reconcile_s``: the server answers none while it prepares a copy.
+    A copy can take minutes, so only the hourly cleanup copies the files of other runs (``others``): nobody waits
+    for it, while a supervisor that copies on keeps its scope, and with it its lead's stream. A start releases runs
+    whose files are here and leaves the rest charged (#4015). Its calls share ``start_reconcile_s``: the server
+    answers none while it prepares a copy.
     """
     from lu_machinery.orchestration.dead_worker_state import worker_liveness
 
@@ -5010,8 +5011,6 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
         except Exception as write_error:
             logging.getLogger(__name__).warning("supervisor error not recorded: %s", type(write_error).__name__)
         raise
-    if _placed_server(record) is not None and "orchestrator" not in record:
-        collect_left_runs(path.parent)  # this run is settled and its lead's stream released: nobody waits here
 
 
 def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: float | None) -> None:

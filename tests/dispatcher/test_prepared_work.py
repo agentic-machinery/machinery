@@ -27,7 +27,7 @@ from typing import Any
 import pytest
 
 from lu_machinery.api import state_router
-from lu_machinery.dispatcher import checks, cli, host_admission, prepared_work, queue, store, worker
+from lu_machinery.dispatcher import checks, cli, host_admission, placement, prepared_work, queue, store, worker
 from lu_machinery.orchestration import dead_worker_state, dispatch_isolation
 from tests.dispatcher.conftest import CURRENT_SOL
 from tests.helpers.product_tree import configured_roots as configured_roots
@@ -423,6 +423,37 @@ def test_prepared_file_deleted_only_after_provider_started_at(prepared_env):
     r_done = prepared_work.sweep(budget=snap, config=ENABLED_CFG, now_fn=lambda: NOW, notify_fn=prepared_env.notify)
     assert any(row["outcome"] == "started" for row in r_done["reconciled"])
     assert prepared_work.list_prepared() == []
+
+
+def test_a_sweep_never_asks_another_server_while_it_holds_the_queue(prepared_env, monkeypatch):
+    """Defect class (#4015): the sweep recovered a dead placed run under the queue lock, and every start waited until
+    the run's server had finished a copy. Once somebody has ended the run, the sweep must decide on its job."""
+    item = _hand_in(task_id="prep-placed")["ticket"]
+    snap = _budget({"codex:b": _pool_row("codex:b", used=20.0, reset_hours=20.0, projected_expire_pct=60.0)})
+
+    def sweep():
+        return prepared_work.sweep(budget=snap, config=ENABLED_CFG, now_fn=lambda: NOW, notify_fn=prepared_env.notify)
+
+    nonce = sweep()["released"][0]["run_nonce"]
+    (prepared_env.tasks / queue.DIRECTORY / f"{item['key']}.json").unlink()
+    record = {
+        "schema_version": 2, "task_id": "prep-placed", "run_nonce": nonce, "status": "running",
+        "agent": "codex", "model": CURRENT_SOL, "mode": "workspace-write", "placement": {"server": "server2"},
+        "pid": 999999, "process_start": "gone", "provider_pgid": None, "provider_started_at": None, "usage": None,
+        "started_at": store.now(),
+    }
+    store._write(store.record_path("prep-placed"), record, exclusive=True)
+    monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda _record: False)
+    asked = []
+
+    def ask(*_args):
+        asked.append(nonce)
+        raise placement.PlacementError("placement_settings_invalid")  # an observer that cannot ask leaves the record
+
+    monkeypatch.setattr(worker, "_open_placed_run", ask)
+    assert [row["outcome"] for row in sweep()["reconciled"]] == ["active"] and not asked
+    store.replace({**record, "status": "crashed", "finished_at": store.now()})  # the hourly cleanup
+    assert [row["outcome"] for row in sweep()["reconciled"]] == ["held"]  # no proof that nothing ran there
 
 
 def test_prepared_ticket_sorts_last_never_holds_back_ordinary_starts_and_waiter_rechecks_condition(prepared_env, monkeypatch):
