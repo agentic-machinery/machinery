@@ -35,14 +35,14 @@ _PRINT_TIMEOUT_PARTIAL_RE = re.compile(r"print timeout after (?P<duration>\S+) w
 _GO_DURATION_RE = re.compile(r"(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|µs|μs|ms|s|m|h))+")
 _GO_DURATION_PART_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)(ns|us|µs|μs|ms|s|m|h)")
 _GO_DURATION_UNITS_S = {
-    "h": 3600.0,
-    "m": 60.0,
-    "s": 1.0,
-    "ms": 1e-3,
-    "us": 1e-6,
-    "µs": 1e-6,
-    "μs": 1e-6,
-    "ns": 1e-9,
+    "h": 3600.0,  # not-a-parameter: Go time.Duration hour conversion
+    "m": 60.0,  # not-a-parameter: Go time.Duration minute conversion
+    "s": 1.0,  # not-a-parameter: Go time.Duration second conversion
+    "ms": 1e-3,  # not-a-parameter: Go time.Duration millisecond conversion
+    "us": 1e-6,  # not-a-parameter: Go time.Duration microsecond conversion
+    "µs": 1e-6,  # not-a-parameter: Go time.Duration microsecond conversion
+    "μs": 1e-6,  # not-a-parameter: Go time.Duration microsecond conversion
+    "ns": 1e-9,  # not-a-parameter: Go time.Duration nanosecond conversion
 }
 # The model RPC is logged before it returns any conversation stream events.
 _MODEL_REQUEST_RE = re.compile(rb"\bstreamGenerateContent\b")
