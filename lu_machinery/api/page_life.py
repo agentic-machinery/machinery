@@ -2000,17 +2000,47 @@ def _evaluate_teacher_read(
     }
 
 
-def _valid_sound(fact: object, required: Sequence[str]) -> bool:
+def _checkout_vowel_table(root: Path) -> bytes | None:
+    """Only a committed exception counts. A preview must supply its own copy."""
+    if (proposal := _PROPOSAL.get()) is not None:
+        return _read_regular_bytes(proposal.root / page_state.VOWEL_TABLE)
+    try:
+        return subprocess.check_output(
+            ["git", "cat-file", "blob", f"HEAD:{page_state.VOWEL_TABLE}"],
+            cwd=root, env=sanitized_git_env(), timeout=_GIT_TIMEOUT_S, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _valid_sound(fact: object, required: Sequence[str], empty_said: Mapping[str, str] | None = None) -> bool:
     if not isinstance(fact, dict) or not all(k in fact for k in required):
         return False
+    word, said = fact.get("word"), fact.get("said")
+    if not isinstance(word, str) or not word.strip() or not isinstance(said, str):
+        return False
+    if not said.strip():
+        # Match vowels.letters: labels may include English instructions, capitals and stress marks.
+        plain = " ".join(re.findall(r"[а-щьюяєіїґ'-]+", re.sub("[’ʼ]", "'", word.replace("\u0301", "").lower())))
+        sha = fact.get("sha256")
+        if said != "" or not isinstance(sha, str) or not plain or not empty_said or empty_said.get(sha) != plain:
+            return False
     listener = " ".join(str(fact.get(k) or "") for k in ("listened_by", "listener", "listener_mode"))
     return (
-        all(isinstance(fact.get(k), str) and fact[k].strip() for k in ("word", "said"))
-        and isinstance(fact.get("instead"), str)
+        isinstance(fact.get("instead"), str)
         and all(type(fact.get(k)) in (int, float) for k in ("by", "away"))
         and all(isinstance(fact.get(k), list) for k in ("vowels", "stress"))
         and "transcript" not in listener.lower() and not _AGENT_LISTENER.search(listener)
     )
+
+
+def _valid_sounds(sound: dict[str, Any], required: Sequence[str] | None, read_table: Callable[[], bytes | None]) -> bool:
+    needs_table = any(clip.get("said") == "" for clip in sound.values())
+    # Older publication workflows have no field list. An explicit empty transcript still needs proof.
+    if required is None and not needs_table:
+        return True
+    empty_said = page_state.empty_said_rows(read_table()) if needs_table else None
+    return all(_valid_sound(clip, required or (), empty_said) for clip in sound.values())
 
 
 def _sound_digest(sound: object) -> str | None:
@@ -2079,8 +2109,8 @@ def _evaluate_a1_receipt(
     when = data.get("recorded_at")
     if is_sound:
         when = data.get("sound_recorded_at", when)
-        if older_err is None and (not isinstance(sound, dict) or not sound or not all(
-            _valid_sound(fact, proof_cfg.get("required_fields", ())) for fact in sound.values()
+        if older_err is None and (not isinstance(sound, dict) or not sound or not _valid_sounds(
+            sound, proof_cfg.get("required_fields", ()), lambda: _checkout_vowel_table(repo_root)
         )):
             older_err = "Every recording needs a complete sound check, including vowels and stress."
     if older_err is not None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import csv
 import hashlib
@@ -22,6 +23,7 @@ from lu_machinery.common.git_context import sanitized_git_env
 
 VERSIONED = re.compile(r"(?:(?:bio|hist)/[a-z0-9]+(?:-[a-z0-9]+)*|a1/lesson-[0-9]{2,})")
 DIGEST = re.compile("[a-f0-9]{64}")
+VOWEL_TABLE = "scripts/a1_course/vowels.py"
 SENTENCES = re.compile("[a-f0-9]{8}(?: [a-f0-9]{8})*")
 
 
@@ -561,6 +563,31 @@ def parse_units(raw: bytes | None) -> dict[str, str | None]:
     except (UnicodeDecodeError, csv.Error):
         return {}
     return units
+
+
+def empty_said_rows(raw: bytes | None) -> dict[str, str]:
+    """Read only the literal MISHEARD_SOUND table. Never import or execute the lesson script."""
+    if not raw or len(raw) > 512 * 1024:  # not-a-parameter: bound the source before parsing
+        return {}
+    try:
+        tree = ast.parse(raw.decode("utf-8"))
+        tables = [
+            node.value for node in tree.body
+            if isinstance(node, ast.Assign) and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "MISHEARD_SOUND"
+        ]
+        if len(tables) != 1 or not isinstance(table := tables[0], ast.Dict):
+            return {}
+        rows = ast.literal_eval(table)
+    except (ValueError, SyntaxError, TypeError, RecursionError, MemoryError):
+        return {}
+    if len(rows) != len(table.keys) or not all(
+        isinstance(key, str) and DIGEST.fullmatch(key) and isinstance(pair, tuple)
+        and len(pair) == 2 and all(isinstance(s, str) for s in pair)
+        for key, pair in rows.items()
+    ):
+        return {}
+    return {key: word for key, (word, heard) in rows.items() if heard == ""}
 
 
 def reading_change(data: Mapping[str, Any], *, max_depth: int) -> str | None:

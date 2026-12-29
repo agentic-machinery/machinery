@@ -565,9 +565,9 @@ class Runs:
         return Step(self.page, step, 1, reason)
 
 
-def _clean_story_reading(page, rec):
-    """Only an independent teacher's clean reading of a life or history lesson can count twice."""
-    if (not page_state.VERSIONED.fullmatch(page) or page.partition("/")[0] not in SWITCH
+def _clean_lesson_reading(page, rec):
+    """Only an independent teacher's clean reading of an A1, life or history lesson can count twice."""
+    if (not page_state.VERSIONED.fullmatch(page) or page.partition("/")[0] not in NEW_WORKFLOWS
             or page.endswith("/index") or rec.get("page") != page
             or page_state.reading_change(rec, max_depth=page_life._MAX_JSON_DEPTH) != "unchanged"):
         return False
@@ -682,7 +682,7 @@ def readings(page, rec, runs, required):
     times = rec.get("step_timestamps", {})
     first = times.get("teacher_read") or rec.get("recorded_at")
     if (len(proved) == 1 and "teacher_reread" in required and not points and rec.get("must_count") == 0
-            and _clean_story_reading(page, rec)
+            and _clean_lesson_reading(page, rec)
             and ("teacher_reread" not in times or (
                 first and page_state.timestamp(times["teacher_reread"]) == page_state.timestamp(first)))):
         if faults := wrong_time(page, "teacher_read", first, [proved[0].span]):
@@ -915,7 +915,7 @@ def review(page, step, rec, runs, get):
     return row
 
 
-def sound_check(page, rec, runs, receipt, spec):
+def sound_check(page, rec, runs, receipt, spec, read):
     page_state.record("a1_sound", receipt, page, {})
     meta = (receipt or {}).get("sound_check_run", {})
     run = rec.get("sound_check_run", {})
@@ -924,8 +924,8 @@ def sound_check(page, rec, runs, receipt, spec):
     at = page_life._parse_utc_ts(meta.get("recorded_at"))
     if (not section or not at or not run.get("run_id") or not run.get("runner")
             or ("sound_recorded_at" in receipt and page_state.timestamp(receipt["sound_recorded_at"]) != at)
-            or (spec.get("required_fields") and not all(
-                page_life._valid_sound(clip, spec["required_fields"]) for clip in section.values()))
+            or not page_life._valid_sounds(
+                section, spec.get("required_fields") or None, lambda: read.raw(page_state.VOWEL_TABLE))
             or any(meta.get(k) != run[k] for k in ("run_id", "runner"))
             or meta.get("sound_sha256") != rec.get("sound_sha256")
             or page_life._normalize_digest(rec.get("sound_sha256")) != digest(raw)):
@@ -2089,7 +2089,7 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
         if "sound" in required or "sound_check_run" in rec:
             step = "sound"
             receipt = read(sound_path)
-            yield sound_check(page, rec, runs, receipt, required.get("sound", {}))
+            yield sound_check(page, rec, runs, receipt, required.get("sound", {}), read)
             if a1:
                 times["sound"] = page_state.timestamp(receipt["sound_check_run"]["recorded_at"])
         if "source_check" in required:
@@ -2107,7 +2107,7 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
         head_time = max((row.approved_at for row in reviews if row.approved_at), default=None)
         if head_time:
             times["final_read"] = page_state.timestamp(head_time)
-        # A story always requires final approval, even when an older workflow omits its dependencies.
+        # A single run must finish before the final approval, even when the workflow omits that dependency.
         if single_end and "final_read" in times and times["final_read"] <= max(single_end, times["teacher_read"]):
             yield Step(page, "final_read", 1, "does not follow teacher_read")
         for sid, spec in steps.items():
@@ -2118,7 +2118,10 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
                 same_read = sid in {"teacher_repairs", "teacher_reread"} and times[sid] == times["teacher_read"]
                 if sid == "final_read" or same_read:
                     deps.discard("teacher_read")
-                if sid == "teacher_reread" and "teacher_repairs" in times:
+                # A1 can record all three steps at the time of the same clean reading.
+                if sid == "teacher_reread" and "teacher_repairs" in times and not (
+                    a1 and same_read and times["teacher_repairs"] == times["teacher_read"]
+                ):
                     deps.add("teacher_repairs")
             for dep in deps:
                 if (dep in times and (times[sid] < times[dep] or (
@@ -2793,6 +2796,8 @@ Related: docs/runbooks/publish-lesson-site.md, #3701""")
                 parser.error("expected kind/slug")
 
             def local(path):
+                if path == page_state.VOWEL_TABLE:
+                    return page_life._checkout_vowel_table(product_root())
                 try:
                     return store.read_regular_bytes(product_root() / path)
                 except FileNotFoundError:
