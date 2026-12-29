@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import uuid
@@ -111,6 +112,7 @@ def start(service, server, name="build", order=None, **fields):
     path = _write_task(service.tasks, name)
     change(path, started_at=(datetime.now(UTC) - timedelta(minutes=1)).isoformat(), **fields)
     if order is not None:
+        change(path, prompt_sha256=hashlib.sha256(order.encode()).hexdigest())
         path.with_suffix(".prompt").write_text(order)
     path.with_suffix(".json.lock").touch()
     assert service.tick(server)
@@ -301,6 +303,8 @@ def test_unreadable_private_lists_keep_the_heading_back(trial, monkeypatch, tmp_
     start(service, server, "review-1", "# Alarms", repo="machinery")
     assert titles(server) == ["Machinery: review"]
     (tmp_path / "rules").rmdir()
+    assert service.tick(server)
+    assert titles(server) == ["Machinery: review", "Machinery: Alarms"]
     names = tmp_path / "names.json"
     names.write_text("{")
     monkeypatch.setenv(ENV_NEEDLES_FILE, str(names))
@@ -309,6 +313,24 @@ def test_unreadable_private_lists_keep_the_heading_back(trial, monkeypatch, tmp_
     names.write_text('{"schema_version": 1}')
     assert service.tick(server)
     assert server.thread(tid)["title"] == "Machinery: Queue"
+
+
+def test_only_the_recorded_order_gives_the_title(trial):
+    service, server = trial
+    path, tid = start(service, server, "audit-1", repo="machinery")
+    order = path.with_suffix(".prompt")
+    change(path, prompt_sha256=hashlib.sha256(b"# Queue repair").hexdigest())
+    for partial in (None, "# Que"):
+        if partial:
+            order.write_text(partial)
+        assert service.tick(server)
+        assert server.thread(tid)["title"] == "Machinery: audit"
+    order.write_text("# Queue repair")
+    assert service.tick(server)
+    assert server.thread(tid)["title"] == "Machinery: Queue repair"
+    # A finished run whose order is gone settles on the neutral title instead of looking for it for ever.
+    start(service, server, "mail-1", repo="machinery", status="done", finished_at=datetime.now(UTC).isoformat())
+    assert all(row["plain"] for row in service.load()["rows"].values())
 
 
 def test_older_rows_are_renamed_once_and_never_launched_again(trial):
@@ -322,8 +344,7 @@ def test_older_rows_are_renamed_once_and_never_launched_again(trial):
     assert service.tick(server)
     archive = service.tasks / "archive"
     archive.mkdir()
-    for file in (ended, ended.with_suffix(".prompt")):
-        file.rename(archive / file.name)
+    ended.rename(archive / ended.name)  # the archiver leaves the order behind
     lost.unlink()
     data = service.load()
     for row in data["rows"].values():

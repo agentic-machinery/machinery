@@ -40,14 +40,13 @@ _PROVIDER = {"instanceId": "acpRegistry_worker", "model": "watch"}
 _PROTOCOL = "2026-07-28"
 _LOOPBACK = "127.0.0.1"  # not-a-parameter: bearer credentials must never leave IPv4 loopback
 _T3_DEPTH = 64  # not-a-parameter: parser bound for nested MCP, ACP and T3 projection objects
-_RECORD_BYTES = 4 << 20  # not-a-parameter: bound memory for a single task file before JSON decoding
+_RECORD_BYTES = 4 << 20  # not-a-parameter: bound memory for a single task record or order
 _FAILURES = {"failed", "timeout", "rate_limited", "cancelled", "crashed", "no_deliverable", "blocked"}
 _WORDS = {
     "api", "audit", "build", "check", "ci", "cleanup", "code", "docs", "feed", "fix", "git", "index", "lint",
     "mail", "merge", "monitor", "plan", "proof", "queue", "release", "repair", "review", "run", "scan", "search",
     "setup", "sync", "test", "tests", "tools", "update", "verify", "worker",
 }
-_ORDER_BYTES = 64 << 10  # not-a-parameter: bound memory for the heading search in one order
 _TITLE = 40  # not-a-parameter: what one line of the phone list shows
 # Address, path, link or domain, more than six digits (also grouped as in a phone number), IPv4 address.
 _PERSONAL = re.compile(r"[@/\\~]|[\w-]\.[^\W\d_]{2}|\d(?:[ .()-]{0,2}\d){6}|\d(?:\.\d+){3}")
@@ -95,12 +94,18 @@ def registry() -> tuple[dict[str, tuple[str, str]], tuple[str, ...]]:
     return public, tuple(private)
 
 
-def heading(path: Path) -> str:
-    """The first top-level heading of the order beside a task record, outside code blocks."""
-    with open_beside(path.parent, path.stem + ".prompt") as stream:
-        raw = stream.read(_ORDER_BYTES)
-    if len(raw) == _ORDER_BYTES:
-        raw = raw.rpartition(b"\n")[0]
+def heading(record: Row, tasks: Path) -> str:
+    """The first top-level heading of the recorded order, outside code blocks."""
+    try:
+        # The dispatcher writes the record before the order, and the archive takes only the record.
+        with open_beside(tasks, record["task_id"] + ".prompt") as stream:
+            raw = stream.read(_RECORD_BYTES)
+        if hashlib.sha256(raw).hexdigest() != record["prompt_sha256"]:
+            raise LookupError("not the recorded order")
+    except (FileNotFoundError, LookupError):
+        if record.get("finished_at"):
+            return ""
+        raise
     code = False
     for line in raw.decode(errors="replace").splitlines():
         if line.lstrip().startswith(("```", "~~~")):
@@ -124,12 +129,14 @@ def sendable(text: str, slug: str, private: tuple[str, ...]) -> bool:
         return True  # this server has no private rules
     try:
         prepublish.check_texts(slug, [text], environment={})
-    except prepublish.PublishBlocked:
-        return False
+    except prepublish.PublishBlocked as refusal:
+        if refusal.indices:
+            return False
+        raise  # the rules could not be read
     return True
 
 
-def label(record: Row, path: Path) -> tuple[str, bool]:
+def label(record: Row, tasks: Path) -> tuple[str, bool]:
     """The title without its state, and whether it is final. Titles leave the host, so doubt stays neutral."""
     name = neutral(record["task_id"])
     try:
@@ -139,7 +146,7 @@ def label(record: Row, path: Path) -> tuple[str, bool]:
             return name, True
         project, slug = public[record["repo"]]
         name = neutral(record["task_id"], project)
-        text = heading(path)
+        text = heading(record, tasks)
         if text and sendable(text, slug, private):
             name = textwrap.shorten(f"{project}: {text}", _TITLE, placeholder="…", break_on_hyphens=False)
         return name, True
@@ -185,7 +192,7 @@ def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float) -> None:
             active[tid] = key
             row = rows.setdefault(key, dict(task=tid, nonce=nonce, started=started))
             if not row.get("plain"):
-                row["name"], row["plain"] = label(task, path)
+                row["name"], row["plain"] = label(task, tasks)
             row.update(state=state, finished=finished)
             if state == "failed":
                 row.setdefault("failed_since", now)

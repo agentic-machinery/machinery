@@ -25,8 +25,9 @@ dropped whole, leaving `Machinery: review`, if it holds any of these:
   [private names file](../../lu_machinery/opsec/needles.py)
 - anything the private publication rules refuse, on a server that has them
 
-If a list cannot be read, or no primary checkout is configured, the heading
-stays back and the feed tries again on each pass. Restart the feed after
+If a list cannot be read, no primary checkout is configured, or the order does
+not match its record yet, the heading stays back and the feed tries again on
+each pass. A finished run whose order is gone keeps the short form. Restart the feed after
 changing the project list. Keep the T3 project and environment names neutral
 too.
 
