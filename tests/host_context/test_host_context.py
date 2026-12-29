@@ -173,6 +173,43 @@ def test_repo_not_primary_checkout_refused(host_layout, tmp_path):
     assert_refused(host_layout.check(), "repo_not_primary")
 
 
+def test_comparison_bases_written_by_t3_code_do_not_refuse_the_checkout(host_layout):
+    """T3 Code records where a branch started in the shared config; one such record refused every hook."""
+    checkout = Path(host_layout.data["repos"]["public"])
+    for branch in ("t3code/fix-1.2", "plain"):
+        git(checkout, "config", f"branch.{branch}.t3-merge-base", "main")
+        git(checkout, "config", f"branch.{branch}.t3-merge-base-ref", "refs/remotes/origin/main")
+        git(checkout, "config", f"branch.{branch}.gh-merge-base", "main")
+    result = host_layout.check()
+    assert result.returncode == 0, (result.stdout, result.stderr)
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("branch.x.t3-other", "main"),
+    ("branch.x.gh-other", "main"),
+    ("branch.x.t3-merge-base-other", "main"),
+    ("branch.x.description", "!touch /tmp/ran"),
+    ("core.hooksPath", "/tmp/hooks"),
+    ("core.sshCommand", "/tmp/ssh"),
+    ("remote.origin.pushurl", "https://example.invalid/other.git"),
+    ("url.https://example.invalid/.insteadOf", "https://github.com/"),
+    ("credential.helper", "/tmp/helper"),
+    ("remote.fork.url", "https://github.com/fork/machinery.git"),
+])
+def test_neighbours_of_the_comparison_bases_are_still_refused(tmp_path, key, value):
+    """Allowing the three comparison bases must not let in a program, an address or an unknown name."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    origin = "https://github.com/agentic-machinery/machinery.git"
+    git(checkout, "init", "--template=")
+    git(checkout, "remote", "add", "origin", origin)
+    host_context._check_repo(checkout, (origin,))
+    git(checkout, "config", key, value)
+    with pytest.raises(host_context.HostContextError, match="unsupported Git config") as refused:
+        host_context._check_repo(checkout, (origin,))
+    assert refused.value.code == "repo_origin_mismatch"
+
+
 def test_interpreter_version_mismatch_refused(host_layout):
     host_layout.data["runtime"]["lu_machinery"] = "99.2.0"
     host_layout.write()
