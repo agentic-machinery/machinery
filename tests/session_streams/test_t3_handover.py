@@ -146,6 +146,7 @@ def world(isolated_env, tmp_path, monkeypatch) -> World:
 
 
 def test_from_the_fourth_compaction_to_the_fresh_session(world):
+    """Fails for a wrong limit, a send into a running turn, mail before the first turn and a lost worker report."""
     world.full(3)
     world.ticks()
     assert world.take("driver") == []
@@ -187,6 +188,7 @@ def test_from_the_fourth_compaction_to_the_fresh_session(world):
 
 
 def test_the_first_message_asks_t3_for_a_fresh_context(world, monkeypatch):
+    """Without it T3 Code would go on with the full session."""
     seen = []
     call = world.t3.call
     monkeypatch.setattr(world.t3, "call", lambda name, **args: seen.append((name, args)) or call(name, **args))
@@ -276,6 +278,7 @@ def in_the_seat(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_ready_from_inside_the_seat_is_accepted(world, monkeypatch, capsys):
+    """Fails when the command looks for its seat in variables that the launcher does not set."""
     world.full()
     world.tick()
     world.note.write_text("Open work")
