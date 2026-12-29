@@ -863,12 +863,14 @@ def _comment(created_at, body, association="MEMBER"):
 _DIAGNOSIS = f"{pub.RETRY_DIAGNOSIS_MARKER}\nBoth attempts rebuilt every card; the third changes one source only.\n"
 _FIRST_CLOSED, _SECOND_CLOSED = _NOW - timedelta(days=40), _NOW - timedelta(days=30)
 _TWO_FAILED = [
-    _failed_pr(31, "feat: attempt one", "Refs #300\n", _FIRST_CLOSED),
-    _failed_pr(32, "feat: attempt two", "Closes #300\n", _SECOND_CLOSED),
+    _failed_pr(31, "[hold] feat: build the card (attempt 1)", "Refs #300\n", _FIRST_CLOSED),
+    _failed_pr(32, "feat: build the card (retry 2)", "Closes #300\n", _SECOND_CLOSED),
 ]
 
 
-def _open_pr(tmp_path, monkeypatch, timeline, *, title="feat: attempt three", body="Refs #300\n", catalog=None, **kwargs):
+def _open_pr(
+    tmp_path, monkeypatch, timeline, *, title="feat: build the card", body="Refs #300\n", catalog=None, **kwargs,
+):
     """Run pr-create against *timeline* of issue #300; a refusal must create nothing."""
     monkeypatch.setattr(gate, "check_texts", lambda *_a, **_kw: None)
     monkeypatch.setattr(pub, "_utc_now", lambda: _NOW)
@@ -894,31 +896,76 @@ def _open_pr(tmp_path, monkeypatch, timeline, *, title="feat: attempt three", bo
     [
         pytest.param([], id="no-diagnosis"),
         pytest.param([_comment(_SECOND_CLOSED - timedelta(days=1), _DIAGNOSIS)], id="before-second-closure"),
+        pytest.param([_comment(_SECOND_CLOSED, _DIAGNOSIS)], id="at-second-closure"),
         pytest.param([_comment(_NOW, _DIAGNOSIS, "NONE")], id="untrusted-author"),
         pytest.param([_comment(_NOW, pub.RETRY_DIAGNOSIS_MARKER + "\n")], id="marker-without-text"),
         pytest.param([_comment(_NOW, f"pr-create asks for `{pub.RETRY_DIAGNOSIS_MARKER}` here")], id="marker-quoted"),
     ],
 )
 def test_pr_create_refuses_third_pr_after_two_closed_unmerged_without_diagnosis(tmp_path, monkeypatch, extra) -> None:
-    """Defect class: a third PR for one issue opens although nobody wrote down why the first two failed."""
+    """Defect class: retry counters disguise two failed attempts at the same deliverable."""
     with pytest.raises(gate.PublishBlocked, match="PR_RETRY_REFUSED") as refused:
         _open_pr(tmp_path, monkeypatch, [*_TWO_FAILED, *extra])
     for named in ("#31", "#32", "#300", pub.RETRY_DIAGNOSIS_MARKER):
         assert named in str(refused.value)
 
 
-def test_pr_create_refuses_same_title_retry_until_a_diagnosis_follows_that_pr(tmp_path, monkeypatch) -> None:
-    """Defect class: one closed-unmerged PR is reopened under the same title, even after an older diagnosis."""
-    one_failed = _TWO_FAILED[:1]
-    with pytest.raises(gate.PublishBlocked, match=r"PR_RETRY_REFUSED.*#31"):
-        _open_pr(tmp_path, monkeypatch, one_failed, title="  Feat:  attempt ONE. ")
-    _open_pr(tmp_path, monkeypatch, [*one_failed, _comment(_NOW, _DIAGNOSIS)], title="feat: attempt one")
+def test_pr_create_allows_one_old_same_title_failure(tmp_path, monkeypatch) -> None:
+    """Defect class: one old failure triggers the diagnosis gate before two attempts have failed."""
+    _open_pr(tmp_path, monkeypatch, [
+        _failed_pr(31, "  Feat: build the card. ", "Refs #300\n", _FIRST_CLOSED),
+    ])
 
-    third = _failed_pr(33, "feat: attempt three", "Refs #300\n", _NOW - timedelta(days=20))
+
+def test_pr_create_requires_a_fresh_diagnosis_on_the_fifth_attempt(tmp_path, monkeypatch) -> None:
+    """Defect class: a diagnosis of the first pair also clears the next two failed attempts."""
+    third = _failed_pr(33, "feat: build the card (attempt 3)", "Refs #300\n", _NOW - timedelta(days=20))
+    fourth = _failed_pr(34, "feat: build the card (attempt 4)", "Refs #300\n", _NOW - timedelta(days=10))
     diagnosed_between = [*_TWO_FAILED, _comment(_NOW - timedelta(days=25), _DIAGNOSIS), third]
-    with pytest.raises(gate.PublishBlocked, match=r"PR_RETRY_REFUSED.*#33"):
-        _open_pr(tmp_path, monkeypatch, diagnosed_between)
-    _open_pr(tmp_path, monkeypatch, diagnosed_between, title="feat: attempt four")
+    _open_pr(tmp_path, monkeypatch, diagnosed_between, title="feat: build the card (attempt 4)")
+
+    before_fifth = [fourth, *diagnosed_between]
+    with pytest.raises(gate.PublishBlocked, match=r"PR_RETRY_REFUSED.*#33.*#34"):
+        _open_pr(tmp_path, monkeypatch, before_fifth, title="feat: build the card (attempt 5)")
+    _open_pr(tmp_path, monkeypatch, [
+        *before_fifth, _comment(_NOW, _DIAGNOSIS),
+    ], title="feat: build the card (attempt 5)")
+
+
+@pytest.mark.parametrize("title", ["docs(bio): source pack for Olha", "docs(a1): source pack for unit 2"])
+def test_pr_create_keeps_other_deliverables_on_the_same_ticket_separate(tmp_path, monkeypatch, title) -> None:
+    """Defect class: two failed attempts at another life or lesson unit block work on the same epic."""
+    other_title = {
+        "docs(bio): source pack for Olha": "docs(bio): source pack for Anna",
+        "docs(a1): source pack for unit 2": "docs(a1): source pack for unit 1",
+    }[title]
+    _open_pr(tmp_path, monkeypatch, [
+        _failed_pr(31, other_title, "Refs #300\n", _FIRST_CLOSED),
+        _failed_pr(32, other_title, "Refs #300\n", _SECOND_CLOSED),
+    ], title=title)
+
+
+@pytest.mark.parametrize("already_published", [False, True])
+def test_pr_create_does_not_count_a_documented_replacement_as_a_failure(tmp_path, monkeypatch, already_published) -> None:
+    """Defect class: a documented replacement chain counts both predecessor and successor, or neither."""
+    replacement = "Refs #300\nSupersedes #31\nReplacement reason: The base moved during a planned migration.\n"
+    if already_published:
+        successor = _failed_pr(34, "feat: finish the migration", replacement, _NOW, merged=True)
+        _open_pr(tmp_path, monkeypatch, [*_TWO_FAILED, successor])
+        failed_successor = _failed_pr(34, "feat: build the card (retry 3)", replacement, _NOW)
+        with pytest.raises(gate.PublishBlocked, match=r"PR_RETRY_REFUSED.*#32.*#34"):
+            _open_pr(tmp_path, monkeypatch, [*_TWO_FAILED, failed_successor])
+    else:
+        _open_pr(tmp_path, monkeypatch, _TWO_FAILED, body=replacement)
+        with pytest.raises(gate.PublishBlocked, match=r"PR_RETRY_REFUSED.*#31.*#32"):
+            _open_pr(tmp_path, monkeypatch, _TWO_FAILED, body="Refs #300\nSupersedes #31\n")
+
+
+def test_pr_create_retry_refusal_points_to_the_open_pr_first(tmp_path, monkeypatch) -> None:
+    """Defect class: the retry gate sends an author to create another PR while a correction can go in #35."""
+    open_pr = _failed_pr(35, "feat: build the card (retry 3)", "Refs #300\n", _NOW, state="open")
+    with pytest.raises(gate.PublishBlocked, match=r"PR_RETRY_REFUSED.*#35.*#31.*#32"):
+        _open_pr(tmp_path, monkeypatch, [*_TWO_FAILED, open_pr])
 
 
 def test_pr_create_retry_gate_counts_only_failed_attempts_at_the_linked_issue(tmp_path, monkeypatch) -> None:
@@ -926,10 +973,10 @@ def test_pr_create_retry_gate_counts_only_failed_attempts_at_the_linked_issue(tm
     _open_pr(tmp_path, monkeypatch, [*_TWO_FAILED, _comment(_NOW, _DIAGNOSIS)])
     _open_pr(tmp_path, monkeypatch, [
         _TWO_FAILED[0],
-        _failed_pr(34, "feat: landed", "Refs #300\n", _NOW, merged=True),
-        _failed_pr(35, "feat: running", "Refs #300\n", _NOW, state="open"),
-        _failed_pr(36, "feat: mentions it", "Closes #301, see #300\n", _NOW),
-        _failed_pr(37, "feat: elsewhere", "Refs unit/public#300\n", _NOW, repo="other/repo"),
+        _failed_pr(34, "feat: build the card", "Refs #300\n", _NOW, merged=True),
+        _failed_pr(35, "feat: build the card", "Refs #300\n", _NOW, state="open"),
+        _failed_pr(36, "feat: build the card", "Closes #301, see #300\n", _NOW),
+        _failed_pr(37, "feat: build the card", "Refs unit/public#300\n", _NOW, repo="other/repo"),
         {"event": "labeled"},
     ])
     tracked = {**_TEST_CATALOG, "public": {**_TEST_CATALOG["public"], "release_issue": "unit/public#300"}}
