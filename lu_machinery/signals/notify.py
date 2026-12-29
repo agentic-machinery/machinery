@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 import smtplib
 import ssl
 import subprocess
@@ -177,10 +178,7 @@ def render_opaque_external_alert(
         )
 
     try:
-        subj_findings = scan_text(subject, field_path="subject", canaries=canaries)
-        body_findings = scan_text(body, field_path="body", canaries=canaries)
-        subj_redacted = redact_text(subject)
-        body_redacted = redact_text(body)
+        clean = _clean_email(subject, body, canaries)
     except Exception:
         # Fail closed on any scanner error.
         fallback_subject = f"{lvl} | ops | {ref}"
@@ -192,7 +190,7 @@ def render_opaque_external_alert(
             fail_reason="scanner_error",
         )
 
-    if subj_findings or body_findings or subj_redacted != subject or body_redacted != body:
+    if not clean:
         fallback_subject = f"{lvl} | ops | {ref}"
         fallback_body = f"{lvl} | category=ops | case={ref} | {stamp} | open Monitor"
         return RenderedExternalAlert(
@@ -203,6 +201,11 @@ def render_opaque_external_alert(
         )
 
     return RenderedExternalAlert(subject=subject, body=body, failed_closed=False)
+
+
+def _clean_email(subject: str, body: str, canaries: object = ()) -> bool:
+    return all(not scan_text(value, field_path=field, canaries=canaries) and redact_text(value) == value
+               for field, value in (("subject", subject), ("body", body)))
 
 
 def resolve_lane_recipient(owner_lane: str) -> tuple[str, str]:
@@ -520,6 +523,29 @@ class StandaloneEmailNotifier:
     def is_configured(self) -> bool:
         return bool(self._host and self._mail_from and self._mail_to)
 
+    def send_sign_in(
+        self, *, account: str, server: str, since: datetime, hours: int | None, renewal: bool, key: str,
+    ) -> DeliveryReceipt:
+        """The sign-in watch supplies only page labels and dates. Never forward the inbox text or probe output."""
+        refused = DeliveryReceipt(False, "owner-email", "owner", None, "sign_in_email_blocked", failed_closed=True)
+        if account not in {"Claude a", "Claude b", "Codex a", "Codex b"} or not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", server):
+            return refused
+        subject = f"Action required: {account} sign-in on {server}"
+        if hours is None:
+            issue = "The renewal has needed attention" if renewal else "The sign-in has been unavailable"
+            action = ("Check the renewal timer and arrange a new sign-in before the end." if renewal
+                      else "Please sign in again on this server.")
+            detail = f"{issue} since {_fmt_utc(since)}."
+        else:
+            access = renewal and account.startswith("Claude")
+            what = "The eight-hour access" if access else "The sign-in"
+            end = _fmt_utc(since + timedelta(hours=hours))
+            detail = f"{what} ends at {end}. It has been within {hours} hours of expiry since {_fmt_utc(since)}."
+            action = "Check the renewal timer." if access else "Check the renewal timer and sign in before the end."
+        body = f"{account} on server {server}.\n{detail}\n{action}"
+        return self.send(alert=RenderedExternalAlert(subject, body, failed_closed=False),
+                         case_ref=f"SIG-{secrets.token_hex(6).upper()}", idempotency_key=key)
+
     def send(
         self,
         *,
@@ -547,46 +573,56 @@ class StandaloneEmailNotifier:
                 failed_closed=alert.failed_closed,
             )
         # F3: emit strictly opaque allowlisted headers only (never include internal idempotency/case_id).
-        msg = EmailMessage()
-        msg["Subject"] = alert.subject
-        msg["From"] = self._mail_from
-        msg["To"] = self._mail_to
-        msg["X-Signal-Case-Ref"] = _safe_case_ref(case_ref)
-        msg.set_content(alert.body)
+        sending = False
+        refused = None
         try:
+            # Opaque fallbacks already removed the candidate text. Screen other payloads at egress.
+            if not alert.failed_closed and not _clean_email(alert.subject, alert.body):
+                return DeliveryReceipt(False, "owner-email", "owner", None, "email_blocked", failed_closed=True)
+            msg = EmailMessage()
+            msg["Subject"] = alert.subject
+            msg["From"] = self._mail_from
+            msg["To"] = self._mail_to
+            msg["X-Signal-Case-Ref"] = _safe_case_ref(case_ref)
+            msg.set_content(alert.body)
             with smtplib.SMTP(self._host, self._port, timeout=self._timeout_s) as smtp:
                 if self._use_starttls:
                     tls_context = ssl.create_default_context()
                     smtp.starttls(context=tls_context)
                 if self._username:
                     smtp.login(self._username, self._password)
+                sending = True
                 refused = smtp.send_message(msg)
-            if refused:
+        except Exception as exc:
+            # A failed QUIT cannot undo a DATA receipt. A lost DATA reply is ambiguous.
+            if refused is None:
+                error = f"smtp_error:{type(exc).__name__}"
+                if sending and not isinstance(exc, (smtplib.SMTPResponseException, smtplib.SMTPRecipientsRefused)):
+                    error = "smtp_unconfirmed"
                 return DeliveryReceipt(
                     ok=False,
                     channel="owner-email",
                     recipient="owner",
                     receipt_id=None,
-                    error="smtp_recipient_refused",
+                    error=error,
                     failed_closed=alert.failed_closed,
                 )
-            return DeliveryReceipt(
-                ok=True,
-                channel="owner-email",
-                recipient="owner",
-                receipt_id=f"email:{idempotency_key[:40]}",
-                failed_closed=alert.failed_closed,
-            )
-        except Exception as exc:
-            # OPSEC: never leak SMTP host, credentials, or address in error messages.
+        if refused:
             return DeliveryReceipt(
                 ok=False,
                 channel="owner-email",
                 recipient="owner",
                 receipt_id=None,
-                error=f"smtp_error:{type(exc).__name__}",
+                error="smtp_recipient_refused",
                 failed_closed=alert.failed_closed,
             )
+        return DeliveryReceipt(
+            ok=True,
+            channel="owner-email",
+            recipient="owner",
+            receipt_id=f"email:{idempotency_key[:40]}",
+            failed_closed=alert.failed_closed,
+        )
 
 
 def ping_external_heartbeat(

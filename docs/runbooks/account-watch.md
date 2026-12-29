@@ -239,7 +239,7 @@ nothing, and a stop timeout of at least eight minutes.
 - **Alarm.** `claude-cto` gets one message per account, server and problem, with the time it began: at once, or after 30
   minutes when a check or a whole server gives no answer. No answer does not end a problem: only an answer about that
   login does. A login that breaks again is a new message, and a message that could not be sent is sent later. When
-  nothing tells since when (a missing login, a silent server, a full disk), a restart of the Monitor repeats the message.
+  nothing tells since when (a missing login, a silent server, a full disk), a restart of the Monitor can repeat the message.
   Only the collector of the installed Monitor sends messages: a test, or a Monitor that runs from a checkout or in legacy
   mode, sends none. In legacy mode, which is for tests, the Monitor asks only when `/api/runtime/logins` is read.
 - **Before the end.** `claude-cto` also gets one message when a known end is 24 hours away and one at 2 hours, for each
@@ -247,6 +247,21 @@ nothing, and a stop timeout of at least eight minutes.
   gets there only when the renewal did not happen. The eight-hour access of Claude is announced only at 2 hours, only
   when its renewal has a problem, and by that name: the timer needs a look, and nobody has to sign in for it alone.
   AGY and Grok tell no end, so for them only the alarm exists.
+- **Operator email.** The installed collector also uses the standalone Signals email for the seat listed under
+  `owner_sign_in_seats` in `health_round.yaml`. The CTO service's saved provider and account select the login on
+  main, even when the seat has stopped. If the selection is unreadable, the collector covers both Claude accounts
+  on main. A failed or missing sign-in, a failed or late renewal and each due reminder get their own message.
+  An unanswered probe alone leaves the previous incident open. Other accounts and dispatched turns use the inbox.
+  The email gives the page label, server, UTC time and next step. For a missing login the time is the first
+  observation. For a reminder it is when the end came within the stated window.
+- **Delivery.** The collector keeps the current incident and reminder receipts in its shared Monitor state.
+  A restart preserves them. Recovery clears the problem and a new end starts a new pair of reminders.
+  The Subscriptions page shows when owner email is unconfigured or refused. Check the collector's private Signals
+  SMTP settings and the provider's acceptance. The collector retries a definite failure on the next reading
+  while the warning is due. If the page says “unconfirmed”, check the operator inbox and mail provider first.
+  The collector reserved the attempt but could have lost the reply, so it avoids a duplicate. “Unavailable”
+  means the collector could not safely read or record delivery state. Check the Monitor state directory and
+  its permissions. Use the sign-in instructions below whenever the login itself needs repair.
 - **Placement.** A server offers a Codex subscription only while its login has not ended and the provider accepted it
   when it last answered. It reads the kept answer and never waits for the provider. An outage takes no account out. A new
   sign-in is offered after the next check, so within ten minutes. An updated server needs its first check too: until then

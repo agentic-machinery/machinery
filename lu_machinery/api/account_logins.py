@@ -70,6 +70,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from lu_machinery import state_paths
 from lu_machinery.agent_runtime.agy_accounts import (
     AGY_ACCOUNT_LABELS,
     AGY_NOT_HERE_CODES,
@@ -88,6 +89,7 @@ from lu_machinery.agent_runtime.attempt_boundary import (
     load_claude_account_binding,
 )
 from lu_machinery.agent_runtime.codex_accounts import (
+    _TRY_AGAIN_CODES,
     CODEX_SUBSCRIPTION_ACCOUNTS,
     DEFAULT_CODEX_ACCOUNT,
     NOT_HERE_CODES,
@@ -95,12 +97,14 @@ from lu_machinery.agent_runtime.codex_accounts import (
     SIGNED_OUT_CODES,
     claude_login_report,
     login_report,
+    resolve_codex_account_label,
 )
 from lu_machinery.common import json_depth, user_config
 from lu_machinery.common.repo_root import MachineryConfigError, project_interpreter
 from lu_machinery.common.scratch import ensure_scratch_root
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher import placement
+from lu_machinery.host_context import SandboxStateContext
 
 from .claude_account_usage import _CREDENTIALS, Facts, _await_exit, _facts, _ProbeFailed, child_env
 
@@ -127,6 +131,7 @@ _CLAUDE_SIGNED_OUT = {"claude_account_credentials_expired", "claude_account_cred
 _CLAUDE_SIGN_IN = _CLAUDE_SIGNED_OUT | {"claude_account_renewal_unknown", "claude_account_renewal_refused"}
 # What only a person repairs. No work waits for Grok, so its sign-in is told but not put on the first line.
 _SIGN_IN = SIGN_IN_CODES | _CLAUDE_SIGN_IN | AGY_SIGNED_OUT_CODES
+OWNER_EMAIL_ERRORS = frozenset({"unconfigured", "refused", "unconfirmed", "unavailable"})
 _NATIVE_SIGNED_OUT = AGY_SIGNED_OUT_CODES | {"grok_not_logged_in"}
 _ABSENT = NOT_HERE_CODES | AGY_NOT_HERE_CODES | {"claude_account_binding_missing", "grok_unbound"}
 _CLAUDE_TEXT_FIELDS = ("authMethod", "subscriptionType")
@@ -583,6 +588,22 @@ def _raise_alarms(answers: Mapping[str, list[dict[str, Any]]]) -> None:
     _unsent[:] = [message for message in _unsent if not _publish(message)]
 
 
+def _due_end(row: dict[str, Any], asked_at: float) -> int | None:
+    if row["ends_at"] is None:
+        return None
+    works, claude = _login_row(row)["logged_in"], row["account"] in _CLAUDE_NAMES
+    if works is False or (claude and works is None):
+        return None
+    end = datetime.fromisoformat(row["ends_at"]).timestamp()
+    if end <= time.time():
+        return None
+    for hours in _EARLY_HOURS:
+        if end - asked_at <= hours * 3600:
+            # Claude's eight-hour access gets only the later reminder.
+            return None if hours == _EARLY_HOURS[-1] and claude and row["code"] is not None else hours
+    return None
+
+
 def _warn_of_ends(answers: Mapping[str, list[dict[str, Any]]], asked_at: float) -> None:
     """One message when a known end was 24 hours away at ``asked_at`` and one at 2 hours, per server, account and end.
 
@@ -595,21 +616,134 @@ def _warn_of_ends(answers: Mapping[str, list[dict[str, Any]]], asked_at: float) 
     _told_ends.intersection_update({key for key in _told_ends if datetime.fromisoformat(key[2]).timestamp() > asked_at})
     for server, rows in answers.items():
         for row in _gravest(rows):
-            if row["ends_at"] is None:
-                continue  # no end is known, or the server is silent
-            works, claude = _login_row(row)["logged_in"], row["account"] in _CLAUDE_NAMES
-            if works is False or (claude and works is None):
-                continue  # the login is broken already and the alarm says so
-            end, access = datetime.fromisoformat(row["ends_at"]).timestamp(), claude and row["code"] is not None
-            hours = next((hours for hours in _EARLY_HOURS if end - asked_at <= hours * 3600), None)
-            if hours is None or end <= time.time() or (hours == _EARLY_HOURS[-1] and access):
+            hours = _due_end(row, asked_at)
+            if hours is None:
                 continue
+            claude = row["account"] in _CLAUDE_NAMES
+            access = claude and row["code"] is not None
             key = (server, row["account"], row["ends_at"], hours)
             section, what = "Claude" if claude else "Codex", "eight-hour access" if access else "sign-in"
             if key not in _told_ends and _publish(
                     f"{_LOGIN_NAMES[row['account']]} on server {server}: the {what} ends at {row['ends_at']}, in less than "
                     f"{hours} hours, and was not renewed. See docs/runbooks/account-watch.md, section {section} sign-ins.\n"):
                 _told_ends.add(key)
+
+
+def _owner_accounts() -> set[tuple[str, str]]:
+    """The service's saved choice survives a stopped seat. Use the same reader as the launcher."""
+    if not _is_service():
+        return set()
+    from lu_machinery.ops import cto_service  # noqa: PLC0415  # lazy-ok: only the installed collector reads the seat
+
+    seats = load_config_data("health_round.yaml").get("owner_sign_in_seats", {})
+    if not seats:
+        return set()
+    try:
+        ctx = cto_service.load_host_context(role="state")
+        if isinstance(ctx, SandboxStateContext):
+            raise ValueError("no seat selection in a state-only binding")
+        provider, account = cto_service.selection(ctx)
+        if provider == "codex":  # not-a-parameter: provider tag returned by cto_service.selection
+            account = resolve_codex_account_label(account)
+        labels = {account} if account in _PLACED_NAMES else set()
+    except (OSError, ValueError, cto_service.Refused):
+        labels = set(_CLAUDE_NAMES)
+    return {(server, label) for server in seats for label in labels}
+
+
+def _mail_for_login(server: str, label: str, rows: list[dict[str, Any]], asked_at: float) -> str | None:
+    """Keep only the current problems and the two stages of the current end, per account.
+
+    Reserve before SMTP. A crash with an unknown outcome is visible and never replays a possibly accepted message.
+    A definite refusal can be retried while the problem is current.
+    """
+    from lu_machinery.orchestration.task_family.storage import (  # noqa: PLC0415  # lazy-ok: collector only
+        advisory_lock,
+        atomic_write_json,
+    )
+    from lu_machinery.signals.notify import StandaloneEmailNotifier  # noqa: PLC0415  # lazy-ok: collector only
+
+    path = state_paths.batch_state_path("monitor-snapshots", "sign-in-mail", f"{server}-{label}.json")
+    with advisory_lock(path.with_suffix(".lock")):
+        try:
+            previous = json_depth.loads(path.read_bytes(), max_depth=4)  # not-a-parameter: bounded receipt shape
+        except FileNotFoundError:
+            previous = {}
+        if not isinstance(previous, dict) or any(
+            not isinstance(item, dict) or type(item.get("since")) is not int
+            or item.get("status") not in OWNER_EMAIL_ERRORS | {"sent"} for item in previous.values()
+        ):
+            return "unavailable"
+        if not rows:
+            return next((item["status"] for item in previous.values() if item["status"] != "sent"), None)
+        # A silent check can coexist with a definite fault or a locally known end.
+        # Only an answer that the login works clears earlier loss receipts.
+        row = rows[0]
+        silent = any(item["code"] in _SILENT for item in rows)
+        works = _login_row(row)["logged_in"] is True
+        current = previous.copy() if silent else {}
+        if not silent and not works:
+            current.update({code: item for code, item in previous.items()
+                            if code.startswith(("codex_account_", "claude_account_"))
+                            and item["status"] in {"sent", "unconfirmed"}})
+        due: dict[str, tuple[int, int | None, bool]] = {}
+        for item in rows:
+            code = item["code"]
+            if code is not None and code not in _SILENT and code not in _TRY_AGAIN_CODES:
+                since = item["since"] or previous.get(code, {}).get("since") or int(asked_at)
+                # Keep the inbox idempotency key stable too when the provider gives no date.
+                if item["since"] is None:
+                    _problems.setdefault((server, label, code), _Problem(None, since))
+                due[code] = (since, None, "_renewal_" in code)
+        hours = _due_end(row, asked_at)
+        # A Claude renewal report names the access end, not the sign-in end. Keep the
+        # sign-in receipts until an actual sign-in end replaces them or they expire.
+        access = label in _CLAUDE_NAMES and row["code"] is not None
+        end = int(datetime.fromisoformat(row["ends_at"]).timestamp()) if row["ends_at"] else None
+        for threshold in _EARLY_HOURS:
+            stage_key = str(threshold)
+            if stage_key in previous:
+                saved_end = previous[stage_key]["since"] + threshold * 3600
+                if saved_end > asked_at and (access or end is None or end == saved_end):
+                    current[stage_key] = previous[stage_key]
+                else:
+                    current.pop(stage_key, None)
+        if hours is not None and end is not None:
+            due["access" if access else str(hours)] = (end - hours * 3600, hours, row["code"] is not None)
+        for stage, (since, hours, renewal) in due.items():
+            saved = previous.get(stage, {})
+            if saved.get("since") == since and saved["status"] in {"sent", "unconfirmed"}:
+                current[stage] = saved
+                continue
+            current[stage] = {"since": since, "status": "unconfirmed"}
+            atomic_write_json(path, {**previous, **current})
+            receipt = StandaloneEmailNotifier().send_sign_in(
+                account=_LOGIN_NAMES[label], server=server, since=datetime.fromtimestamp(since, UTC),
+                hours=hours, renewal=renewal, key=f"{server}:{label}:{stage}:{since}")
+            status = "sent" if receipt.ok else {
+                "owner_email_unconfigured": "unconfigured",
+                "smtp_unconfirmed": "unconfirmed",
+            }.get(receipt.error or "", "refused")
+            current[stage]["status"] = status
+            atomic_write_json(path, {**previous, **current})
+        if current != previous:
+            atomic_write_json(path, current)
+        return next((item["status"] for item in current.values() if item["status"] != "sent"), None)
+
+
+def _mail_owners(
+    owners: set[tuple[str, str]], answers: Mapping[str, list[dict[str, Any]]], asked_at: float,
+) -> dict[tuple[str, str], str]:
+    errors = {}
+    for server, label in sorted(owners):
+        rows = [row for row in answers.get(server, []) if row["account"] == label]
+        try:
+            error = _mail_for_login(server, label, rows, asked_at)
+        except (OSError, ValueError, OverflowError, TypeError):
+            error = "unavailable"
+        if error:
+            errors[server, _LOGIN_NAMES[label]] = error
+    return errors
 
 
 def needed_sign_ins() -> tuple[datetime, list[dict[str, Any]]] | None:
@@ -626,6 +760,8 @@ def _refresh() -> None:
     try:
         read_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         started = time.monotonic()
+        owners = _owner_accounts()
+        _had.update(owners)  # a configured seat needs its login even on the first observation
         own = {placement.MAIN: _expected(placement.MAIN, _probe_all(_LOGIN_NAMES))}
         rows = _account_rows(own[placement.MAIN])
         with _lock:  # a server that is slow to answer does not hold up main's own rows
@@ -640,8 +776,18 @@ def _refresh() -> None:
                     for server, found in {**own, **others}.items() for row in found if row["code"] in _SIGN_IN]
         with _lock:
             _snapshot = {**_snapshot, "servers": servers, "sign_ins": sign_ins, "servers_read_at": read_at}
-        _raise_alarms({**own, **others})
-        _warn_of_ends({**own, **others}, asked_at)
+        answers = {**own, **others}
+        errors = _mail_owners(owners, answers, asked_at)
+        if errors:
+            with _lock:
+                for kind in ("accounts", "servers"):
+                    _snapshot[kind] = [
+                        {**row, "owner_email_error": error} if (error := errors.get(
+                            (row.get("server", placement.MAIN), row["account"]))) else row
+                        for row in _snapshot[kind]
+                    ]
+        _raise_alarms(answers)
+        _warn_of_ends(answers, asked_at)
     finally:
         with _lock:
             _refreshing = False

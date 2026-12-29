@@ -920,9 +920,17 @@
   };
 
   function subscriptionChips(subs, logins, href = "/subscriptions") {
-    if (!subs) return [];
-    const {redCount, amberCount, runsOut, unknownCount, signedOut} = summarizeSubscriptions(subs, logins);
     const out = [];
+    const mail = {unconfigured: "not configured", refused: "refused", unconfirmed: "unconfirmed", unavailable: "unavailable"};
+    for (const login of [logins?.accounts, logins?.servers].flatMap(rows => Array.isArray(rows) ? rows : [])) {
+      if (Object.hasOwn(mail, login.owner_email_error)) {
+        const server = login.server || "main";
+        out.push(chip(href, `${login.account} · ${server}`, `Owner email ${mail[login.owner_email_error]}`, "bad",
+          `owner-email-${login.account}-${server}`));
+      }
+    }
+    if (!subs) return out;
+    const {redCount, amberCount, runsOut, unknownCount, signedOut} = summarizeSubscriptions(subs, logins);
     const unspent = redCount + amberCount;
     const noun = unspent === 1 ? "pool unspent headroom" : "pools unspent headroom";
     const extras = [];

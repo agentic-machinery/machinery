@@ -16,6 +16,12 @@ catalog_notice_days: 7
 # more than `limit` times its average of the 7 days, or of the 30 days, before. The limits lie above everything seen in
 # the quiet days 9 to 14 December 2026. A card row that starts with `reading:<key>` names the owner, else default_owner.
 default_owner: claude-cto
+
+# Seat whose sign-in needs direct operator mail, by placement server. Read its current
+# account from the CTO service. Dispatched turns get the usual Fleet Comms alarm.
+owner_sign_in_seats:
+  main: cto
+
 # An average counts only with this many hourly samples: half of the last day, and half a week for the time before.
 min_hours_last_day: 12
 min_hours_before: 84
