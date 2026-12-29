@@ -173,7 +173,7 @@ def test_a_task_that_never_started_tries_the_next_pr_and_keeps_its_reason(tmp_pa
         return tr.run_seat(config, seat, "server-2", "peer", "t", slug="o/r", pulls=[tr.PullRequest(9, "agy"), tr.PullRequest(8, "claude")],
                            command=lambda argv, _timeout: GREEN_PR if argv[0] == "gh" else CommandResult(0, "", ""),
                            read_record=records.__getitem__,
-                           settings=tr.RunSettings())["tools"]["fleet"]
+                           settings=tr.RunSettings())["tools"]["github"]
 
     first, second = "t-server-2-reviewer-codex", "t-server-2-reviewer-codex-2"
     assert cell({first: dead, second: good})["reason"] == "tool_never_called"
@@ -253,8 +253,8 @@ def test_overlapping_runs_appended_out_of_timestamp_order_keep_published_transit
     assert rows[0]["last"] == tr.FAIL and rows[0]["open_cases"] == 1
 
 
-def test_late_unmeasured_run_completes_the_streak_without_rewriting_a_notice(tmp_path: Path) -> None:
-    """Defect class: a delayed first miss is ignored or changes the already sent message for the second run."""
+def test_late_unmeasured_run_never_opens_a_case_or_rewrites_a_notice(tmp_path: Path) -> None:
+    """Defect class: a delayed miss opens a false case or changes the already sent message for a newer failure."""
     sent: list[tuple[str, str]] = []
 
     def notify(_owner: str, message: str, key: str) -> bool:
@@ -264,17 +264,15 @@ def test_late_unmeasured_run_completes_the_streak_without_rewriting_a_notice(tmp
     newest = _run(2, github=tr.NOT_RUN, tests=tr.FAIL)
     tr.record_run(tmp_path, newest, notify=notify)
     assert len(sent) == 1 and sent[0][0] == "tool-readiness-r2" and "github" not in sent[0][1]
-    assert tr.record_run(tmp_path, _run(1, github=tr.NOT_RUN, tests=tr.PASS), notify=notify)["opened"] == [CASE]
+    assert tr.record_run(tmp_path, _run(1, github=tr.NOT_RUN, tests=tr.PASS), notify=notify)["opened"] == []
     cases, events = tr.replay(tr.read_runs(tmp_path).runs)
-    assert cases[CASE]["occurred_at"] == newest["finished_at"]
+    assert list(cases) == [CASE.replace("github", "tests")]
     assert [row["case_id"] for row in events["r2"]] == [CASE.replace("github", "tests")]
-    assert len(sent) == 2 and sent[1][0] == "tool-readiness-r1"
-    assert "OPEN" in sent[1][1] and "github" in sent[1][1] and "tests" not in sent[1][1]
+    assert len(sent) == 1
 
 
-@pytest.mark.parametrize("late_failure", [False, True])
-def test_removal_breaks_the_miss_streak_and_blocks_late_failures(tmp_path: Path, late_failure: bool) -> None:
-    """Defect class: a removed cell reopens on stale evidence or on its first miss after rejoining."""
+def test_removal_blocks_late_failures_and_never_reopens_on_later_misses(tmp_path: Path) -> None:
+    """Defect class: a removed cell reopens on stale evidence or on misses after rejoining."""
     sent: list[str] = []
 
     def record(number: int, **tools: str) -> list[str]:
@@ -283,11 +281,11 @@ def test_removal_breaks_the_miss_streak_and_blocks_late_failures(tmp_path: Path,
 
     record(1, github=tr.NOT_RUN)
     record(3, tests=tr.PASS)
-    if late_failure:
-        assert record(2, github=tr.FAIL) == []
+    assert record(2, github=tr.FAIL) == []
     assert record(4, github=tr.NOT_RUN) == []
-    assert record(5, github=tr.NOT_RUN) == [CASE]
-    assert sent == ["tool-readiness-r5"]
+    assert record(5, github=tr.NOT_RUN) == []
+    assert _open(tmp_path) == []
+    assert sent == []
 
 
 def _held(number: int, cause: str = "MODEL_HEADROOM", **tools: str) -> dict:
@@ -296,18 +294,16 @@ def _held(number: int, cause: str = "MODEL_HEADROOM", **tools: str) -> dict:
     return run
 
 
-def test_an_unchecked_cell_opens_and_closes_no_case_and_hides_no_lasting_miss() -> None:
-    """Defect class: a busy account opens a case, clears a real one, or resets the count of a refusal that stays."""
+def test_an_unchecked_cell_opens_and_closes_no_case_and_misses_never_open_one() -> None:
+    """Defect class: a busy account or refused start opens a case or clears a real failure."""
     def after(*runs: dict) -> list[str]:
         return list(tr.replay(runs)[0])
 
     assert after(_held(1), _held(2), _held(3)) == []
     assert after(_run(1, github=tr.FAIL), _held(2), _held(3)) == [CASE]
     assert after(_run(1, github=tr.FAIL), _held(2), _run(3, github=tr.PASS)) == []
-    assert after(_run(1, github=tr.NOT_RUN), _held(2), _run(3, github=tr.NOT_RUN)) == [CASE]
-    # Rows stored before this rule keep their case until a clean run.
-    old = [_run(1, github=tr.NOT_RUN), _run(2, github=tr.NOT_RUN)]
-    assert after(*old, _held(3)) == [CASE] and after(*old, _held(3), _run(4, github=tr.PASS)) == []
+    assert after(_run(1, github=tr.NOT_RUN), _held(2), _run(3, github=tr.NOT_RUN)) == []
+    assert after(_run(1, github=tr.NOT_RUN), _run(2, github=tr.NOT_RUN), _held(3)) == []
 
 
 def test_a_cell_unchecked_for_more_than_a_day_is_said_once_until_it_is_measured(tmp_path: Path) -> None:
@@ -354,13 +350,14 @@ def test_delayed_failure_still_opens_a_case_across_a_single_miss() -> None:
     assert (cases[CASE]["occurred_at"], cases[CASE]["reason"]) == (failed["finished_at"], "tool_failed")
 
 
-def test_late_intervening_snapshot_corrects_a_false_streak_without_changing_past_events() -> None:
-    """Defect class: a late removal between misses leaves a phantom case or erases a sent notice."""
-    runs = [_run(1, github=tr.NOT_RUN), _run(3, github=tr.NOT_RUN), _run(2, tests=tr.PASS)]
+def test_late_intervening_removal_closes_a_failure_without_changing_past_events() -> None:
+    """Defect class: a late removal between a failure and a miss leaves a phantom case or erases a sent notice."""
+    runs = [_run(1, github=tr.FAIL), _run(3, github=tr.NOT_RUN), _run(2, tests=tr.PASS)]
     cases, events = tr.replay(runs)
     assert not cases
     assert [(run_id, row["event"]) for run_id, rows in events.items() for row in rows] == [
-        ("r3", "observed"), ("r2", "resolved")]
+        ("r1", "observed"), ("r2", "resolved")]
+    assert events["r2"][0]["reason"] == "no_longer_checked"
 
 
 def test_a_failure_stored_just_before_a_crash_still_reaches_its_owner(tmp_path: Path) -> None:
@@ -413,14 +410,136 @@ def test_packaged_config_names_every_role_and_only_known_tools() -> None:
         assert all(tr.CHECKS[tool].command_has in text for tool in seat.tools if tool != tr.SOURCES)
 
 
-def test_a_seat_that_is_never_measured_opens_a_case_on_the_second_run(tmp_path: Path) -> None:
-    """Defect class: every launch is refused, each cell reads "not run" for weeks and nobody is told."""
-    record = [tr.record_run(tmp_path, _run(n, github=tr.NOT_RUN), notify=lambda *_: True) for n in (1, 2, 3)]
-    assert [row["opened"] for row in record] == [[], [CASE], []]
+def test_refused_starts_never_open_new_cases(tmp_path: Path) -> None:
+    """Defect class: refused or unmeasured starts open cases even though no tool was tried or failed."""
+    sent: list[tuple[str, str]] = []
+    reasons = ("launch_refused", "launch_deferred", "admission", "window_closed", "no_task_log", "pull_requests_unreadable")
+    for number, reason in enumerate(reasons, 1):
+        run = _run(number, github=tr.NOT_RUN)
+        run["cells"][0]["tools"]["github"]["reason"] = reason
+        outcome = tr.record_run(tmp_path, run, notify=lambda _to, body, key: sent.append((key, body)) is None)
+        assert outcome == {"opened": [], "resolved": []}
+    assert _open(tmp_path) == []
+    # Staying unmeasured for more than a day sends one UNCHECKED notice, never an OPEN or CLEARED case.
+    assert len(sent) == 1 and "UNCHECKED" in sent[0][1] and "OPEN" not in sent[0][1] and "CLEARED" not in sent[0][1]
+
+
+def test_real_failure_followed_by_multiple_misses_stays_open_until_pass(tmp_path: Path) -> None:
+    """Defect class (AC-02): multiple misses after a real failure close the open failure case."""
+    failed = _run(1, github=tr.FAIL)
+    failed["cells"][0]["tools"]["github"].update(reason="tool_failed", error="HTTP 500")
+    tr.record_run(tmp_path, failed, notify=lambda *_: True)
+    for number, reason in ((2, "launch_refused"), (3, "admission"), (4, "not_checked:MODEL_HEADROOM"), (5, "window_closed")):
+        miss = _run(number, github=tr.NOT_RUN)
+        miss["cells"][0]["tools"]["github"]["reason"] = reason
+        assert tr.record_run(tmp_path, miss, notify=lambda *_: True) == {"opened": [], "resolved": []}
+        cases, _ = tr.replay(tr.read_runs(tmp_path).runs)
+        assert list(cases) == [CASE]
+        assert (cases[CASE]["occurred_at"], cases[CASE]["reason"]) == (failed["finished_at"], "tool_failed")
+    assert tr.record_run(tmp_path, _run(6, github=tr.PASS), notify=lambda *_: True) == {"opened": [], "resolved": [CASE]}
+    assert _open(tmp_path) == []
+
+
+def test_four_recorded_runs_keep_only_real_failures_and_close_legacy_misses_with_one_message(tmp_path: Path) -> None:
+    """Defect class (AC-01): 40 never-measured legacy miss cases stay open forever instead of closing with one notice."""
+    # Exact shape of the 4 recorded runs on 2026-12-29: 76 checks across 2 servers:
+    # 4 real failures, 40 never-measured cells (launch_refused/launch_deferred/admission -> not_checked/launch_refused),
+    # 28 passing cells, and 4 declared-unmeasured (cto_seat_only) cells.
+    pre_reasons = ("launch_refused", "launch_deferred", "admission")
+    post_reasons = (
+        "not_checked:MODEL_HEADROOM",
+        "not_checked:load_above_aim",
+        "not_checked:start_deferred",
+        "not_checked:no_green_pull_request",
+        "launch_refused",
+    )
+
+    def make_run(number: int, *, post_3943: bool) -> dict:
+        cells = []
+        # 4 real failures (2 failing in every run, 2 failed in run 1 then unmeasured afterwards).
+        fail_tools = {}
+        for idx in range(4):
+            if number == 1 or idx < 2:
+                fail_tools[f"fail-{idx}"] = {"status": tr.FAIL, "reason": "tool_failed", "error": "boom"}
+            else:
+                fail_tools[f"fail-{idx}"] = {"status": tr.NOT_RUN, "reason": "not_checked:MODEL_HEADROOM", "error": "held"}
+        cells.append({"server": "main", "seat": "writer-codex", "role": "writer", "family": "openai",
+                      "mode": "workspace-write", "tools": fail_tools})
+        # 40 never-measured cells across both servers (20 per server).
+        for srv_idx, server in enumerate(("main", "peer-1")):
+            miss_tools = {}
+            for idx in range(20):
+                reason = post_reasons[(srv_idx * 20 + idx) % len(post_reasons)] if post_3943 else pre_reasons[(srv_idx * 20 + idx) % len(pre_reasons)]
+                miss_tools[f"miss-{idx}"] = {"status": tr.NOT_RUN, "reason": reason, "error": f"refused {reason}"}
+            cells.append({"server": server, "seat": "reviewer-claude", "role": "reviewer", "family": "anthropic",
+                          "mode": "read-only", "tools": miss_tools})
+        # 28 passing cells + 4 declared cto_seat_only cells = 32 cells.
+        cells.append({"server": "main", "seat": "writer-agy", "role": "writer", "family": "google",
+                      "mode": "workspace-write", "tools": {
+                          f"pass-{idx}": {"status": tr.PASS, "reason": None, "error": None} for idx in range(28)}})
+        cells.append({"server": "main", "seat": "coordinator-agy", "role": "coordinator", "family": "google",
+                      "mode": "orchestrator", "tools": {
+                          f"decl-{idx}": {"status": tr.NOT_RUN, "reason": "cto_seat_only", "error": None} for idx in range(4)}})
+        return {"schema": tr.RUN_SCHEMA, "run_id": f"r{number}", "owner": "claude-cto",
+                "finished_at": f"2026-12-{25 + number:02d}T05:00:00Z", "cells": cells}
+
+    four_runs = [make_run(1, post_3943=False), make_run(2, post_3943=False),
+                 make_run(3, post_3943=False), make_run(4, post_3943=True)]
+    assert sum(len(cell["tools"]) for cell in four_runs[-1]["cells"]) == 76
+    assert len(tr._legacy_open_cases(four_runs)) == 44
+
+    cases, _events = tr.replay(four_runs)
+    assert len(cases) == 4
+    assert all(":writer-codex:fail-" in cid for cid in cases)
+
+    closed = tr.legacy_closed_cases(four_runs)
+    assert len(closed) == 40
+    assert all(row["event"] == "resolved" and str(row["reason"]).startswith("never_measured:") for row in closed)
+    assert {row["reason"] for row in closed} == {
+        "never_measured:MODEL_HEADROOM",
+        "never_measured:load_above_aim",
+        "never_measured:start_deferred",
+        "never_measured:no_green_pull_request",
+        "never_measured:launch_refused",
+    }
+
+    rows = tr.panel_rows(four_runs, cases)
+    unmeasured_rows = [row for row in rows if row["seat"] == "reviewer-claude"]
+    assert len(unmeasured_rows) == 40
+    assert all(row["status"] == tr.NOT_RUN and row["change"] == "not_measured"
+               and row["case_open_since"] is None and row["last_measured_at"] is None for row in unmeasured_rows)
+
+    # Simulate pre-change store (runs 1-4 and legacy notices without policy) and confirm run 5 sends ONE closing notice.
+    store_dir = tmp_path / tr.STATE_DIR
+    store_dir.mkdir(parents=True)
+    (store_dir / tr.RUNS_FILE).write_text("".join(json.dumps(r) + "\n" for r in four_runs), encoding="utf-8")
+    legacy_notices = [{"schema": tr.NOTICE_SCHEMA, "event": "notified", "run_id": rid, "occurred_at": "2026-12-29T05:00:00Z"}
+                      for rid in ("r1", "r2", "r4")]
+    (store_dir / tr.NOTICES_FILE).write_text("".join(json.dumps(n) + "\n" for n in legacy_notices), encoding="utf-8")
+
+    sent: list[tuple[str, str, str]] = []
+    r5 = make_run(5, post_3943=True)
+    tr.record_run(tmp_path, r5, notify=lambda to, body, key: sent.append((to, key, body)) is None)
+    assert len(sent) == 1
+    assert (sent[0][0], sent[0][1]) == ("claude-cto", f"tool-readiness-{tr.LEGACY_CLOSE_NOTICE_ID}")
+    assert "CLEARED" in sent[0][2] and "never_measured:" in sent[0][2] and "Not measured is never a pass" in sent[0][2]
+    # Next run does not repeat the legacy closing message.
+    sent.clear()
+    tr.record_run(tmp_path, make_run(6, post_3943=True), notify=lambda to, body, key: sent.append((to, key, body)) is None)
+    assert sent == []
+
+
+def test_packaged_config_omits_tools_unused_by_seat() -> None:
+    """Defect class: seats check tools that no task of that seat uses today."""
+    by_id = {seat.id: set(seat.tools) for seat in tr.load_config().seats}
+    assert "sources" not in by_id["recon-claude"]
+    assert "browser" not in by_id["reviewer-agy"]
+    for reviewer in ("reviewer-claude", "reviewer-codex", "reviewer-agy"):
+        assert "fleet" not in by_id[reviewer]
 
 
 def _check(tmp_path: Path, codes: dict[str, list[int]], log: list[str],
-           refusal: str = "no room") -> tuple[dict, list[str]]:
+           refusal: str = "no room", *, seat: str = "recon-claude") -> tuple[dict, list[str]]:
     """One seat on one server. ``codes`` are the exit codes of its dry runs and launches; then each exits 0."""
     (tmp_path / "log").write_text("\n".join(log), encoding="utf-8")
     asked: list[str] = []
@@ -432,7 +551,7 @@ def _check(tmp_path: Path, codes: dict[str, list[int]], log: list[str],
         return CommandResult(code, "", f"chatter\n{refusal}" if code else "")
 
     run = tr.run_check(tr.load_config(), {"server-1": "main"}, slug="o/r", pulls=[tr.PullRequest(7, "claude")],
-                       command=command, only=["recon-claude"],
+                       command=command, only=[seat],
                        read_record=lambda _task: {"status": "done", "log_paths": {"stdout": str(tmp_path / "log")}})
     return run["cells"][0]["tools"], asked
 
@@ -442,7 +561,7 @@ def test_a_busy_server_is_asked_once_and_never_gets_a_refused_launch(tmp_path: P
     tools, asked = _check(tmp_path, {"dry": [3]}, [])
     assert {(row["status"], row["reason"], row["error"]) for row in tools.values()} == {(tr.NOT_RUN, "not_checked:start_deferred", "no room")}
     assert asked == ["dry"]
-    tools, asked = _check(tmp_path, {}, _claude("mcp__sources__translate_en_uk", {"query": "book"}, "книга: noun"))
+    tools, asked = _check(tmp_path, {}, _claude("mcp__sources__translate_en_uk", {"query": "book"}, "книга: noun"), seat="writer-claude")
     assert asked == ["dry", "launch", "wait"]
     assert tools["sources"]["status"] == tr.PASS and tools["github"]["reason"] == "tool_never_called"
 
@@ -464,7 +583,7 @@ def test_peer_refusal_shapes_cannot_expose_the_placement_name_in_history(tmp_pat
     stored = json.dumps(history.runs)
     assert "private-peer" not in stored and "alternate-candidate" not in stored
     rows = tr.panel_rows(history.runs, {})
-    assert {row["tool"] for row in rows} == {"sources", "github", "fleet"}
+    assert {row["tool"] for row in rows} == {"github", "fleet"}
     for row in rows:
         assert row["server"] == "peer-x" and row["reason"] == "launch_refused"
         assert row["error"]
@@ -655,6 +774,7 @@ def test_no_canary_starts_after_the_window(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(("record", "reason"), [
     ({"status": "failed", "error": "MODEL_HEADROOM: m is held for plan headroom"}, "not_checked:MODEL_HEADROOM"),
+    ({"status": "failed", "error": "allowance pacing: retry held (ahead)"}, "not_checked:allowance_pacing"),
     ({"status": "rate_limited", "error": "codex/m rate limited: r"}, "not_checked:rate_limited"),
     ({"status": "failed", "error": "MODEL_ROLE_BANNED: m"}, "task_failed"),
 ])

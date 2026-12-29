@@ -12,10 +12,10 @@ output. What the agent writes in its reply is never evidence.
   missing place, or no pull request a reviewer may read). That says nothing about a tool.
 
 Runs are appended to ``batch_state/tool-readiness/runs.jsonl``, the only record of results. Cases are replayed from it, so
-no crash can lose one: a failing cell opens one case, and so does a cell two runs in a row could not measure. A case
-closes when its cell passes again or leaves the check; ``not_run`` leaves it open. A ``not_checked:`` result opens and
-closes none; the owner is told once when its cell stays unchecked for more than a day. ``notices.jsonl`` beside it names
-the runs whose changes the owner was told. Case keys and event names are those of
+no crash can lose one: only a failing cell opens a case, and it stays open across any number of unmeasured runs until
+the tool passes again or leaves the check. An unmeasured cell (``not_run``, including refused or deferred starts) opens
+and closes no case; the owner is told once when a cell outside ``DECLARED_REASONS`` stays unmeasured for more than a
+day. ``notices.jsonl`` beside it names the runs whose changes the owner was told. Case keys and event names are those of
 ``docs/research/signal-handling-design-2026-12-20.md``, so the cases can move to its shared ledger.
 """
 
@@ -76,7 +76,7 @@ _PEER_FULL = re.compile(r"placement_server_ineligible: [^:]+: (memory_pressure_h
                         r"|disk_unknown)\b")
 # The dispatcher's codes for a start it refuses only for an account's pause or usage. An unreadable policy is a bad setting.
 _ACCOUNT_HELD = re.compile(r"(?<!\w)(MODEL_PAUSED|MODEL_HEADROOM(?:_USAGE_UNKNOWN|_MONITOR_UNAVAILABLE)?|credit_exhausted"
-                           r"|CREDIT_PERIOD_MODEL_REFUSED(?!.* is policy_error\b))(?=:|\s*$)")
+                           r"|CREDIT_PERIOD_MODEL_REFUSED(?!.* is policy_error\b)|allowance pacing)(?=:|\s*$)")
 # What names the cause of a start deferred by exit status. It never decides whether the start counts as checked.
 _DEFER_CAUSE = re.compile(r"((?:subscription_meter|load)_defer=[a-z_]+)|(memory_pressure_high|memory_pressure_unknown"
                           r"|release_hold_active|release_hold_unreadable|allowance pacing):|(rate limited)"
@@ -84,6 +84,9 @@ _DEFER_CAUSE = re.compile(r"((?:subscription_meter|load)_defer=[a-z_]+)|(memory_
 # The dispatcher's code for a check that turned red after ``is_green`` read it. Another PR may still do.
 _RED_PR = "REVIEW_REQUIRED_CHECK_FAILED"
 HELD = "not_checked:"  # begins the reason of a cell whose start was only refused for now; the cause's code follows
+NEVER_MEASURED = "never_measured:"  # begins the close reason of a legacy two-miss case that never had a real failure
+CASE_POLICY = "fail-only"
+LEGACY_CLOSE_NOTICE_ID = "close-unmeasured"
 UNCHECKED_AFTER = timedelta(days=1)  # not-a-parameter: "more than one day" is the promise of #3170
 # A finished task had its chance to call every tool. Any other end leaves an uncalled tool unmeasured.
 _FINISHED = frozenset({"done", "no_deliverable"})
@@ -465,75 +468,146 @@ def case_id(key: tuple[str, str, str]) -> str:
     return ":".join((SIGNAL_ID, *key))
 
 
+def _event(name: str, key: tuple[str, str, str], result: Mapping[str, Any], snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    return {"event": name, "case_id": case_id(key), "signal_id": SIGNAL_ID, "owner": snapshot.get("owner"),
+            "key": key, "reason": result.get("reason"), "error": result.get("error"), "occurred_at": snapshot["finished_at"]}
+
+
+def _finish(snapshot: Mapping[str, Any]) -> datetime:
+    return parse_time(snapshot["finished_at"]) or datetime.min.replace(tzinfo=UTC)
+
+
+def _missed(result: Mapping[str, Any]) -> bool:
+    reason = result.get("reason")
+    return result.get("status") == NOT_RUN and not (isinstance(reason, str) and reason in DECLARED_REASONS)
+
+
+def _unmeasured_close_reason(result: Mapping[str, Any] | None) -> str:
+    """Why a legacy two-miss case closed without a pass. Never reads as a pass."""
+    if result is None:
+        return "no_longer_checked"
+    reason = str(result.get("reason") or "not_measured")
+    cause = reason.removeprefix(HELD) if reason.startswith(HELD) else reason
+    return f"{NEVER_MEASURED}{cause}"
+
+
 def replay(runs: Sequence[Mapping[str, Any]]) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    """The cases open after the newest run, and each run's case events (``observed``, ``resolved``) by run ID.
+    """The cases open after the newest run, and each run's case events (``observed``, ``resolved``, ``unchecked``).
 
     Each append owns the transitions it reveals, so a delayed run cannot rewrite a published notice.
-    Each stored run is a complete snapshot. Only a cell's two latest results by finish time determine its case:
-    a failure opens one, and a single miss can continue a failure or complete a pair of misses.
-    Absence from either snapshot breaks the streak. A ``held`` result is no result, so it changes no case. When it leaves
-    a cell without a check for more than a day, the run gets one ``unchecked`` event for the cell.
+    Only a measured failure (``fail``) opens a case. It stays open across any number of unmeasured runs
+    (``not_run``, including refused or deferred starts) until a newer ``pass`` or removal closes it.
+    An unmeasured result outside ``DECLARED_REASONS`` opens no case; when it leaves a cell without a
+    measurement for more than a day, the run gets one ``unchecked`` event for the cell.
     """
     cases: dict[str, dict[str, Any]] = {}
     events: dict[str, list[dict[str, Any]]] = {}
-    window: list[Mapping[str, Any]] = []
-    # Each cell's two latest results, each with its run. ``None`` is a run without the cell.
-    seen: dict[tuple[str, str, str], list[tuple[Mapping[str, Any], dict[str, Any] | None]]] = {}
+    ordered: list[tuple[Mapping[str, Any], dict[tuple[str, str, str], dict[str, Any]]]] = []
+    seen: set[tuple[str, str, str]] = set()
     checked: dict[tuple[str, str, str], datetime] = {}  # when a cell was last measured, else first listed
     told: dict[tuple[str, str, str], datetime] = {}  # the finish time of the run that said a cell is unchecked
 
-    def missed(result: Mapping[str, Any]) -> bool:
-        return result.get("status") == NOT_RUN and result["reason"] not in DECLARED_REASONS
-
-    def event(name: str, key: tuple[str, str, str], result: Mapping[str, Any], snapshot: Mapping[str, Any]) -> dict[str, Any]:
-        return {"event": name, "case_id": case_id(key), "signal_id": SIGNAL_ID, "owner": snapshot.get("owner"),
-                "key": key, "reason": result.get("reason"), "error": result.get("error"), "occurred_at": snapshot["finished_at"]}
-
-    def finish(snapshot: Mapping[str, Any]) -> datetime:
-        return parse_time(snapshot["finished_at"]) or datetime.min.replace(tzinfo=UTC)
-
     for run in runs:
         changed = events.setdefault(run["run_id"], [])
-        found, finished = results(run), finish(run)
-        newest = not window or finished >= finish(window[-1])
-        for key in dict.fromkeys((*found, *seen)):
+        found, finished = results(run), _finish(run)
+        newest = not ordered or finished >= _finish(ordered[-1][0])
+        ordered.append((run, found))
+        ordered.sort(key=lambda item: _finish(item[0]))
+        keys = dict.fromkeys((*found, *seen))
+        seen.update(found)
+        for key in keys:
             result = found.get(key)
-            history = seen.setdefault(key, [(row, None) for row in window])
             if result is None:
                 if newest:
                     checked.pop(key, None)
                     told.pop(key, None)
             elif result["status"] != NOT_RUN:
-                checked[key] = max(finished, checked.get(key, finished))
-                if finished >= told.get(key, finished):  # a late, older result does not end the time already told
-                    told.pop(key, None)
-            else:
+                if all(key in snap for snap_run, snap in ordered if _finish(snap_run) > finished):
+                    checked[key] = max(finished, checked.get(key, finished))
+                    if finished >= told.get(key, finished):  # a late, older result does not end the time already told
+                        told.pop(key, None)
+            elif _missed(result):
                 since = checked.setdefault(key, finished)
-                if held(result):
-                    if newest and key not in told and finished - since > UNCHECKED_AFTER:
-                        told[key] = finished
-                        changed.append(event("unchecked", key, result, run))
-                    continue
-            seen[key] = history = sorted([*history, (run, result)], key=lambda item: finish(item[0]))[-2:]
+                if newest and key not in told and finished - since > UNCHECKED_AFTER and case_id(key) not in cases:
+                    told[key] = finished
+                    changed.append(_event("unchecked", key, result, run))
 
-            snapshot, latest = history[-1]
-            before = (history[0][1] or {}) if len(history) == 2 else {}
             case = case_id(key)
-            if latest is None:
-                if cases.pop(case, None):
-                    changed.append(event("resolved", key, {"reason": "no_longer_checked"}, snapshot))
-                continue
-            after_failure = missed(latest) and before.get("status") == FAIL
-            if latest["status"] == FAIL or after_failure or (missed(latest) and missed(before)):
+            active: tuple[Mapping[str, Any], dict[str, Any]] | None = None
+            closer: tuple[Mapping[str, Any], dict[str, Any]] | None = None
+            for snapshot, snap_results in reversed(ordered):
+                cell_result = snap_results.get(key)
+                if cell_result is None:
+                    closer = (snapshot, {"reason": "no_longer_checked"})
+                    break
+                if cell_result["status"] == PASS:
+                    closer = (snapshot, {})
+                    break
+                if cell_result["status"] == FAIL:
+                    active = (snapshot, cell_result)
+                    break
+            if active is not None:
                 if case not in cases:
-                    # Preserve a delayed failure's reason and start time across a single miss.
-                    first, cause = (history[0][0], before) if after_failure else (snapshot, latest)
-                    cases[case] = event("observed", key, cause, first)
+                    cases[case] = _event("observed", key, active[1], active[0])
                     changed.append(cases[case])
             elif cases.pop(case, None):
-                changed.append(event("resolved", key, {}, snapshot))
-        window = by_time([*window, run])[-2:]
+                snap, why = closer if closer is not None else (ordered[-1][0], {})
+                changed.append(_event("resolved", key, why, snap))
     return cases, events
+
+
+def _legacy_open_cases(runs: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str, str], dict[str, Any]]:
+    """Cells left open by the pre-#3973 two-miss rule, so they can be closed once with their reason."""
+    opened: dict[tuple[str, str, str], dict[str, Any]] = {}
+    window: list[Mapping[str, Any]] = []
+    seen: dict[tuple[str, str, str], list[tuple[Mapping[str, Any], dict[str, Any] | None]]] = {}
+    for run in runs:
+        found = results(run)
+        for key in dict.fromkeys((*found, *seen)):
+            result = found.get(key)
+            history = seen.setdefault(key, [(row, None) for row in window])
+            if result is not None and held(result):
+                continue
+            seen[key] = history = sorted([*history, (run, result)], key=lambda item: _finish(item[0]))[-2:]
+            _snapshot, latest = history[-1]
+            before = (history[0][1] or {}) if len(history) == 2 else {}
+            if latest is None:
+                opened.pop(key, None)
+                continue
+            after_failure = _missed(latest) and before.get("status") == FAIL
+            if latest["status"] == FAIL or after_failure or (_missed(latest) and _missed(before)):
+                opened.setdefault(key, latest)
+            else:
+                opened.pop(key, None)
+        window = by_time([*window, run])[-2:]
+    return opened
+
+
+def legacy_closed_cases(
+    runs: Sequence[Mapping[str, Any]],
+    *,
+    opened_in: Sequence[Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Legacy two-miss cases that have no real failure, each as a ``resolved`` event with its reason."""
+    if not runs:
+        return []
+    prior = _legacy_open_cases(runs if opened_in is None else opened_in)
+    if not prior:
+        return []
+    current_cases, _ = replay(runs)
+    newest = by_time(runs)[-1]
+    latest_results = results(newest)
+    closed: list[dict[str, Any]] = []
+    for key in prior:
+        if case_id(key) in current_cases:
+            continue
+        latest = latest_results.get(key)
+        if latest is not None and latest["status"] == PASS:
+            why: dict[str, Any] = {"reason": "passed", "error": None}
+        else:
+            why = {"reason": _unmeasured_close_reason(latest), "error": latest.get("error") if latest else None}
+        closed.append(_event("resolved", key, why, newest))
+    return closed
 
 
 Notify = Callable[[str, str, str], bool]
@@ -548,8 +622,9 @@ def _message(events: Sequence[Mapping[str, Any]]) -> str:
     causes: dict[tuple[str, str, str], list[Mapping[str, Any]]] = {}
     for row in events:
         reason = str(row["reason"] or "")
-        # The same error names each canary's own task. A refusal for now has its code, and its text differs by model.
-        error = "" if reason.startswith(HELD) else re.sub(r"toolcheck-[\w-]+", "<task>", str(row.get("error") or ""))
+        # The same error names each canary's own task. Held and never-measured causes carry their code; text varies by model.
+        error = ("" if reason.startswith((HELD, NEVER_MEASURED))
+                 else re.sub(r"toolcheck-[\w-]+", "<task>", str(row.get("error") or "")))
         causes.setdefault((str(row["event"]), reason, error), []).append(row)
     lines = []
     for (event, reason, _error), rows in causes.items():
@@ -563,8 +638,8 @@ def _message(events: Sequence[Mapping[str, Any]]) -> str:
         lines.append(f"{_EVENT_WORDS[event]} {len(rows)} cell{'s' if len(rows) > 1 else ''}"
                      + (f", {why}" if why else "") + f". Where: {where}")
     return ("Tool readiness: changes in the daily check, one line for each cause.\n" + "\n".join(lines)
-            + "\nDetails: GET /api/ops/v1/tool-readiness. A case closes when its tool passes again. UNCHECKED is no case: "
-            "there was no start to give.")
+            + "\nDetails: GET /api/ops/v1/tool-readiness. Only a tool failure opens a case; it closes when the tool "
+            "passes again or leaves the check. Not measured is never a pass.")
 
 
 def record_run(batch_state: Path, run: Mapping[str, Any], *, notify: Notify) -> dict[str, list[str]]:
@@ -574,15 +649,32 @@ def record_run(batch_state: Path, run: Mapping[str, Any], *, notify: Notify) -> 
     """
     with _locked(batch_state) as dir_fd:
         _append(dir_fd, RUNS_FILE, [run])
-        _cases, events = replay(read_runs(batch_state).runs)
-        told = {row["run_id"] for row in _rows(batch_state, NOTICES_FILE, NOTICE_SCHEMA).runs}
+        all_runs = read_runs(batch_state).runs
+        _cases, events = replay(all_runs)
+        notices = _rows(batch_state, NOTICES_FILE, NOTICE_SCHEMA).runs
+        told = {row["run_id"] for row in notices}
+        legacy_told = {row["run_id"] for row in notices if row.get("policy") != CASE_POLICY}
+        legacy_idx = max((idx for idx, row in enumerate(all_runs) if row["run_id"] in legacy_told), default=-1)
+        legacy_runs = {row["run_id"] for row in all_runs[:legacy_idx + 1]} if legacy_idx >= 0 else set()
+        blocked = False
+        if legacy_told and LEGACY_CLOSE_NOTICE_ID not in told:
+            closed = legacy_closed_cases(all_runs, opened_in=all_runs[:legacy_idx + 1]) if legacy_idx >= 0 else []
+            if closed:
+                if notify(str(closed[0]["owner"]), _message(closed), f"tool-readiness-{LEGACY_CLOSE_NOTICE_ID}"):
+                    _append(dir_fd, NOTICES_FILE, [{"schema": NOTICE_SCHEMA, "event": "notified",
+                                                    "run_id": LEGACY_CLOSE_NOTICE_ID, "policy": CASE_POLICY,
+                                                    "occurred_at": _utc(datetime.now(UTC))}])
+                else:
+                    blocked = True
         for run_id, changed in events.items():
-            if not changed or run_id in told:
+            if blocked:
+                break
+            if not changed or run_id in told or run_id in legacy_runs:
                 continue
             if not notify(str(changed[0]["owner"]), _message(changed), f"tool-readiness-{run_id}"):
                 break
             _append(dir_fd, NOTICES_FILE, [{"schema": NOTICE_SCHEMA, "event": "notified", "run_id": run_id,
-                                            "occurred_at": _utc(datetime.now(UTC))}])
+                                            "policy": CASE_POLICY, "occurred_at": _utc(datetime.now(UTC))}])
     return {name: [row["case_id"] for row in events[run["run_id"]] if row["event"] == event]
             for name, event in (("opened", "observed"), ("resolved", "resolved"))}
 
@@ -591,17 +683,23 @@ def record_run(batch_state: Path, run: Mapping[str, Any], *, notify: Notify) -> 
 
 
 def panel_rows(runs: Sequence[Mapping[str, Any]], cases: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """The newest run as role by server by tool, with each cell's change and since when its case is open."""
+    """The newest run as role by server by tool, with each cell's change, last measurement and open case time."""
     if not runs:
         return []
     ordered = by_time(runs)
     change, rows = changes(ordered), []
+    last_measured: dict[tuple[str, str, str], str] = {}
+    for run in ordered:
+        for key, result in results(run).items():
+            if result["status"] != NOT_RUN:
+                last_measured[key] = run["finished_at"]
     for cell in ordered[-1]["cells"]:
         for tool, result in cell["tools"].items():
             key = (cell["server"], cell["seat"], tool)
             rows.append({**{name: cell[name] for name in ("server", "seat", "role", "family", "mode")}, "tool": tool,
                          "status": result["status"], "reason": result["reason"], "error": result["error"],
-                         "change": change[key], "case_open_since": cases.get(case_id(key), {}).get("occurred_at")})
+                         "change": change[key], "case_open_since": cases.get(case_id(key), {}).get("occurred_at"),
+                         "last_measured_at": last_measured.get(key)})
     return rows
 
 
@@ -761,7 +859,7 @@ def _held_cause(text: str, code: int | None = None) -> str | None:
     Its codes and exit statuses decide. Wording only names the cause of a deferral that prints no code.
     """
     if known := _PEER_FULL.search(text) or _ACCOUNT_HELD.search(text):
-        return known[1]
+        return known[1].replace(" ", "_")
     if code == _DISK_FULL:
         return "disk_full"
     if code == _DEFERRED:
