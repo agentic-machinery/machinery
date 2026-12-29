@@ -2,7 +2,7 @@
 
 All GitHub I/O belongs here. Publishing admission still belongs to
 ``scripts.publish``; this module does not grant permission to publish.
-Conditional GETs follow GitHub's documented ETag protocol. No request is retried.
+Conditional GETs follow GitHub's documented ETag protocol. Only GET and HEAD may retry once on connection loss.
 Only fully modelled argv/JSON fields translate; other commands retain their
 native gh semantics through the same bounded, colour-safe process transport.
 Stale JSON reads require allow_stale=True; binary responses are never cached.
@@ -31,6 +31,7 @@ from __future__ import annotations
 import contextvars
 import email.utils
 import hashlib
+import http.client
 import io
 import itertools
 import json
@@ -38,6 +39,7 @@ import logging
 import math
 import os
 import re
+import select
 import sqlite3
 import stat
 import subprocess
@@ -52,7 +54,7 @@ from dataclasses import dataclass, field
 from datetime import UTC
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, quote_plus, urlencode, urlsplit
+from urllib.parse import quote, quote_plus, urlencode, urljoin, urlsplit
 
 from lu_machinery import state_paths
 from lu_machinery.common import github_usage, json_depth
@@ -1609,8 +1611,8 @@ def time_limit(seconds: float) -> Iterator[None]:
 def _transport_process(command, *, input, env, cwd, timeout, limit=None, framed=False, **_kwargs):
     """Bound one CLI process and its descendants without polling or retrying.
 
-    Standard output passes through one spool (:func:`_spool`); with a response ``limit`` at
-    most ``limit + 1`` bytes of body are kept (:class:`_Kept`), and under the limit they are
+    Small bounded unframed outputs stay in memory. Other outputs use :func:`_spool`. At
+    most ``limit + 1`` bytes of body are kept for bounded responses (:class:`_Kept`), and under the limit they are
     exactly what the process wrote. Signals are forwarded to the process group, which is killed
     only on a timeout or an exception, never after a completed wait.
     """
@@ -1624,13 +1626,17 @@ def _transport_process(command, *, input, env, cwd, timeout, limit=None, framed=
             raise subprocess.TimeoutExpired("gh", 0)
     deadline = None if timeout is None else time.monotonic() + timeout
     with (
-        _spool() as output,
-        subprocess.Popen(
+        _process_credentials(_without_tokens(os.environ) if env is None else env, cwd) as (environment, descriptors),
+        (io.BytesIO() if not framed and limit is not None and limit <= select.PIPE_BUF else _spool()) as output,
+        # Only the pinned gh executable with separate argv entries, never a shell.
+        # The one optional inherited descriptor is the read end of the account pipe.
+        subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             command,
             stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env=env,
+            env=environment,
+            pass_fds=descriptors,
             cwd=cwd,
             start_new_session=True,
         ) as child,
@@ -1665,6 +1671,374 @@ def _transport_process(command, *, input, env, cwd, timeout, limit=None, framed=
                 signal.signal(signum, handler)
 
 
+# One idle connection per process. A checkout removes it until the complete
+# response has been read. Overlapping readers never share an HTTP/1.1 stream.
+class _HTTPSState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.idle = None
+        self.auth_lock = threading.Lock()
+        self.tokens = {}
+
+    def take(self, key):
+        with self.lock:
+            if self.idle and self.idle[0] == key:
+                _, connection = self.idle
+                self.idle = None
+                return connection
+        return None
+
+    def keep(self, key, connection):
+        with self.lock:
+            previous, self.idle = self.idle, (key, connection)
+        if previous:
+            previous[1].close()
+
+
+_HTTPS = _HTTPSState()
+
+
+def _after_fork():
+    global _HTTPS
+    # Neither a lock held by a vanished thread nor the parent's TLS stream
+    # can be used in the child. Never shutdown() the parent's socket here.
+    if _HTTPS.idle:
+        _HTTPS.idle[1].close()
+    _HTTPS = _HTTPSState()
+
+
+os.register_at_fork(after_in_child=_after_fork)
+
+_TOKEN_NAMES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+
+
+def _without_tokens(env):
+    return {key: value for key, value in env.items() if key not in _TOKEN_NAMES}
+
+
+def _config_dir(env, cwd):
+    home = Path(env.get("HOME") or Path.home())
+    config = env.get("GH_CONFIG_DIR") or Path(env.get("XDG_CONFIG_HOME") or home / ".config") / "gh"
+    return (Path(cwd or ".") / config).absolute()
+
+
+def _env_token(env, host):
+    names = _TOKEN_NAMES[:2] if host in ("github.com", "github.localhost") or host.endswith(".ghe.com") else _TOKEN_NAMES[2:]
+    token = env.get(names[0]) or env.get(names[1])
+    return re.sub(r"^(?:Bearer|token)\s+", "", token, flags=re.IGNORECASE) if token else None
+
+
+@contextmanager
+def _process_credentials(env, cwd):
+    """Native gh and the rollback path still need the caller's account.
+
+    For environment credentials only, let gh read its hosts document from
+    an anonymous pipe. The private hosts.yml link carries no data. Neither
+    the token nor the document is written to a regular file or child env.
+    """
+    import tempfile
+
+    from lu_machinery.common.scratch import ensure_scratch_root
+
+    host = env.get("GH_HOST", "github.com")
+    token = _env_token(env, host)
+    clean = _without_tokens(env)
+    if not token:
+        yield clean, ()
+        return
+    # Include the account fields so gh does not start a migration query
+    # (or try to write back credentials) when there is no config.yml.
+    document = json.dumps({host: {"oauth_token": token, "user": "oauth", "users": {"oauth": {}}}}).encode()
+    if len(document) > select.PIPE_BUF:
+        raise ValueError("invalid GitHub credential")
+    with tempfile.TemporaryDirectory(dir=ensure_scratch_root()) as directory:
+        config = _config_dir(env, cwd) / "config.yml"
+        if config.is_file():
+            (Path(directory) / "config.yml").symlink_to(config)
+        read, write = os.pipe()
+        with os.fdopen(read, "rb") as stream:
+            with os.fdopen(write, "wb") as writer:
+                writer.write(document)
+            (Path(directory) / "hosts.yml").symlink_to(f"/dev/fd/{stream.fileno()}")
+            yield {**clean, "GH_CONFIG_DIR": directory}, (read,)
+
+
+def _remaining(deadline):
+    if deadline is None:
+        return None
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError
+    return left
+
+
+def _cli_token(client, executable, deadline):
+    """Ask the pinned CLI for its active account, once per configuration and host."""
+    env = _without_tokens(client.env)
+    key = (client.scope, executable, client._config, env.get("HOME"), env.get("DBUS_SESSION_BUS_ADDRESS"))
+    if not _HTTPS.auth_lock.acquire(timeout=_remaining(deadline) or -1):
+        raise TimeoutError
+    try:
+        # A concurrent 401 can evict an entry. Use the snapshot from
+        # this lookup, never a later index into the shared dictionary.
+        credential = _HTTPS.tokens.get(key)
+        if credential is None:
+            result = _transport_process(
+                [executable, "auth", "token", "--hostname", client.host],
+                env=env, cwd=_cwd(client), input=None, timeout=_remaining(deadline), limit=select.PIPE_BUF,
+            )
+            token = result.stdout.strip()
+            if result.returncode or len(result.stdout) > select.PIPE_BUF or not re.fullmatch(rb"[!-~]+", token):
+                raise ValueError
+            if client._credential_scope() != client.scope:
+                raise ValueError  # An account switch raced the lookup. No request was sent.
+            if len(_HTTPS.tokens) >= 16:
+                _HTTPS.tokens.pop(next(iter(_HTTPS.tokens)), None)
+            credential = token.decode("ascii")
+            _HTTPS.tokens[key] = credential
+        return key, credential
+    finally:
+        _HTTPS.auth_lock.release()
+
+
+def _api_url(host, endpoint):
+    if _canonical_endpoint(endpoint, host)[0] == "api":
+        return endpoint
+    path = endpoint.lstrip("/")
+    if host == "github.com" or host.endswith(".ghe.com"):
+        return f"https://api.{host}/{path}"  # not-a-parameter: GitHub cloud API hostname convention
+    prefix = "api" if re.split("[?#]", path, maxsplit=1)[0] == "graphql" else "api/v3"
+    return f"https://{host}/{prefix}/{path}"
+
+
+def _https_proxy(env, target):
+    """Go's ProxyFromEnvironment uses upper case first and bypasses loopback."""
+    import ipaddress
+
+    proxy = env.get("HTTPS_PROXY") or env.get("https_proxy")
+    host = target.hostname
+    if not proxy or host == "localhost":  # not-a-parameter: Go proxy loopback exclusion
+        return None
+    address = None
+    with suppress(ValueError):
+        address = ipaddress.ip_address(host)
+    # ipaddress exposes is_loopback as a boolean property.
+    if address and address.is_loopback:  # nosemgrep: python.lang.maintainability.is-function-without-parentheses
+        return None
+    for raw_entry in (env.get("NO_PROXY") or env.get("no_proxy") or "").lower().split(","):
+        entry = raw_entry.strip()
+        if entry == "*":
+            return None
+        if not entry:
+            continue
+        if address and "/" in entry:
+            with suppress(ValueError):
+                if address in ipaddress.ip_network(entry, strict=False):
+                    return None
+            continue
+        if entry == host:
+            return None
+        name, sep, port = entry.rpartition(":")
+        if sep and port.isdecimal() and (":" not in name or name.endswith("]")):
+            if int(port) != (target.port or 443):
+                continue
+            entry = name
+        domain = entry.strip("[]").removeprefix("*")
+        if host == domain or (not address and host.endswith("." + domain.lstrip("."))):
+            return None
+    return proxy if "://" in proxy else "http://" + proxy
+
+
+def _connect(target, proxy, cafile, capath, deadline):
+    import base64
+    import ssl
+    from urllib.parse import unquote
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if not cafile and not capath:
+        context.load_default_certs()
+    if cafile:
+        context.load_verify_locations(cafile=cafile)
+    # Go accepts ordinary PEM files here. OpenSSL's capath alone only
+    # recognises directories indexed with openssl rehash.
+    for directory in (capath or "").split(os.pathsep):
+        if directory:
+            with suppress(OSError):
+                for entry in Path(directory).iterdir():
+                    if entry.is_file():
+                        with suppress(OSError):
+                            context.load_verify_locations(cafile=entry)
+    route = urlsplit(proxy) if proxy else None
+    if route and (route.scheme != "http" or not route.hostname):
+        raise ValueError
+    # PROTOCOL_TLS_CLIENT requires certificate validation and hostname
+    # verification. For CONNECT, HTTPSConnection verifies the tunnel target.
+    connection = http.client.HTTPSConnection(  # nosemgrep: python.lang.security.audit.httpsconnection-detected
+        route.hostname if route else target.hostname,
+        (route.port or 80) if route else target.port,
+        context=context,
+        timeout=_remaining(deadline),
+    )
+    if not route:
+        return connection
+    headers = {}
+    if route.username is not None:
+        credentials = unquote(route.username) + ":" + unquote(route.password or "")
+        headers["Proxy-Authorization"] = "Basic " + base64.b64encode(credentials.encode()).decode()
+    connection.set_tunnel(target.hostname, target.port or 443, headers)
+    return connection
+
+
+def _unavailable():
+    return Response(599, {}, b'{"message":"github_transport_unavailable"}')
+
+
+class _HTTPSRequest:
+    """One absolute deadline includes lookup, DNS, handshake, redirects and the whole response.
+
+    A socket timeout alone allows an unbounded trickle of bytes and cannot
+    interrupt DNS. Only the waiting caller may return a socket for reuse.
+    """
+
+    def __init__(self, client, executable, timeout):
+        self.client = client
+        self.executable = executable
+        end = _REQUESTS_END.get()
+        if end is not None:
+            left = end - time.monotonic()
+            timeout = left if timeout is None else min(left, timeout)
+        self.timeout = timeout
+        self.deadline = None if timeout is None else time.monotonic() + timeout
+        self.cancelled = False
+        self.sock = None
+        self.idle = None
+
+    def send(self, method, url, headers, body):
+        import signal
+        import socket
+        from concurrent.futures import ThreadPoolExecutor
+
+        headers = {name.lower(): value for name, value in headers.items()}
+        headers.setdefault("user-agent", "lu-machinery")
+        if body is not None:
+            headers.setdefault("content-type", "application/json")
+        previous = {}
+        executor = ThreadPoolExecutor(max_workers=1)
+        future = None
+
+        class Cancelled(Exception):
+            pass
+
+        def cancel(_signum, _frame):
+            raise Cancelled
+
+        try:
+            _remaining(self.deadline)
+            key, token = None, self.client._token
+            if "authorization" not in headers:
+                if not token:
+                    key, token = _cli_token(self.client, self.executable, self.deadline)
+                if not re.fullmatch(r"[!-~]+", token):
+                    return _unavailable()
+                headers["authorization"] = "token " + token
+            secret = headers["authorization"].split()[-1] if headers["authorization"].strip() else ""
+            if threading.current_thread() is threading.main_thread():
+                for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                    previous[signum] = signal.signal(signum, cancel)
+            future = executor.submit(self._exchange, method, url, headers, body, secret)
+            response = future.result(timeout=_remaining(self.deadline))
+            _remaining(self.deadline)
+            if self.idle:
+                _HTTPS.keep(*self.idle)
+                self.idle = None
+            if key and response.status == 401:
+                _HTTPS.tokens.pop(key, None)
+            # Even a server reflecting Authorization cannot put it in a
+            # diagnostic, a persisted header or a cache row.
+            if secret:
+                response.headers = {k: v for k, v in response.headers.items() if secret not in v}
+                if secret.encode() in response.body:
+                    response.body = b'{"message":"github_response_redacted"}'
+            return response
+        except TimeoutError:
+            raise subprocess.TimeoutExpired("gh", self.timeout) from None
+        except (OSError, ValueError, http.client.HTTPException, Cancelled):
+            return _unavailable()
+        finally:
+            if future is None or not future.done():
+                self.cancelled = True
+                if self.sock is not None:
+                    with suppress(OSError):
+                        self.sock.shutdown(socket.SHUT_RDWR)
+            executor.shutdown(wait=False, cancel_futures=True)
+            if self.idle:
+                self.idle[1].close()
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
+
+    def _exchange(self, method, url, headers, body, secret):
+        import ssl
+
+        env = self.client.env
+        cafile, capath = env.get("SSL_CERT_FILE"), env.get("SSL_CERT_DIR")
+        can_retry = method in ("GET", "HEAD")
+        redirects = 0
+        while True:
+            if self.cancelled:
+                raise TimeoutError
+            target = urlsplit(url)
+            if target.scheme != "https" or not target.hostname or target.username is not None:
+                raise ValueError
+            authority = canonical_host(target.netloc)
+            path = quote(target.path or "/", safe="/%!$&'()*+,;=:@-._~")
+            if target.query:
+                path += "?" + quote(target.query, safe="/?%!$&'()*+,;=:@-._~")
+            proxy = _https_proxy(env, target)
+            key = self.client.scope, authority, proxy, cafile, capath
+            connection = _HTTPS.take(key)
+            try:
+                if connection is None:
+                    connection = _connect(target, proxy, cafile, capath, self.deadline)
+                    connection.set_debuglevel(0)
+                    connection.connect()
+                self.sock = connection.sock
+                self.sock.settimeout(_remaining(self.deadline))
+                if self.cancelled:
+                    raise TimeoutError
+                connection.request(method, path, body=body, headers=headers)
+                with connection.getresponse() as reply:
+                    fields = {k.lower(): v for k, v in reply.getheaders()}
+                    if (
+                        method in ("GET", "HEAD") and reply.status in (301, 302, 303, 307, 308)
+                        and fields.get("location") and redirects < 10
+                    ):
+                        if secret and secret in fields["location"]:
+                            return _unavailable()
+                        redirects += 1
+                        url = urljoin(url, fields["location"])
+                        if canonical_host(urlsplit(url).netloc) != authority:
+                            headers = {"user-agent": "lu-machinery"}
+                            body = None
+                        continue
+                    limit = self.client.max_response_bytes
+                    data = reply.read(None if limit is None else limit + 1)
+                    if limit is not None and len(data) > limit:
+                        return Response(reply.status, fields, data)
+                    if reply.length:
+                        raise http.client.IncompleteRead(data)
+                    if connection.sock and not self.cancelled and reply.isclosed():
+                        self.idle = key, connection
+                        connection = None
+                    return Response(reply.status, fields, data)
+            except (ConnectionError, ssl.SSLEOFError, http.client.IncompleteRead):
+                if not can_retry or self.cancelled:
+                    raise
+                can_retry = False
+            finally:
+                if connection:
+                    connection.close()
+
+
 def _open_cache(path):
     """The shared cache: a call waits up to five seconds for a lock another process holds."""
     return sqlite3.connect(path, timeout=5)
@@ -1684,6 +2058,27 @@ def _transient_lock(error):
         return True
     text = str(error).lower()
     return "database is locked" in text or "database is busy" in text
+
+
+def _with_current_account(request):
+    """Freeze a long-lived client's CLI scope for this call, even across gh auth switch."""
+    from copy import copy
+    from functools import wraps
+
+    @wraps(request)
+    def call(client, *args, **kwargs):
+        if client.transport is None and client.runner is None and not client._token:
+            cwd = _cwd(client)
+            config = _config_dir(client.env, cwd)
+            if config != client._config or client.scope != client._credential_scope():
+                # Do not change the account of another call in flight.
+                client = copy(client)
+                client.cwd = cwd
+                client._config = config
+                client.scope = client._credential_scope()
+        return request(client, *args, **kwargs)
+
+    return call
 
 
 class GitHubClient:
@@ -1731,23 +2126,18 @@ class GitHubClient:
         self.host = host
         self.env = {**self.env, "GH_HOST": host}
         # A digest isolates credentials without storing credentials or account IDs.
-        credential = (
-            self.env.get("GH_TOKEN") or self.env.get("GITHUB_TOKEN")
-            if self.host == "github.com" or self.host.endswith(".ghe.com")
-            else self.env.get("GH_ENTERPRISE_TOKEN") or self.env.get("GITHUB_ENTERPRISE_TOKEN")
-        )
-        if credential:
-            credential = re.sub(r"^(?:Bearer|token)\s+", "", credential, flags=re.IGNORECASE)
+        self._token = _env_token(self.env, host)
+        self._config = _config_dir(self.env, _cwd(self))
+        self.scope = self._credential_scope()
+
+    def _credential_scope(self):
+        credential = self._token
         if not credential:
-            config = Path(
-                self.env.get("GH_CONFIG_DIR")
-                or str(Path(self.env.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")) / "gh")
-            )
             try:
-                credential = hashlib.sha256((config / "hosts.yml").read_bytes()).hexdigest()
+                credential = hashlib.sha256((self._config / "hosts.yml").read_bytes()).hexdigest()
             except OSError:
                 credential = "unconfigured-cli"
-        self.scope = hashlib.sha256((self.host + "\0" + credential).encode()).hexdigest()
+        return hashlib.sha256((self.host + "\0" + credential).encode()).hexdigest()
 
     @contextmanager
     def _db(self, *, quick=False):
@@ -1873,10 +2263,31 @@ class GitHubClient:
         if self.runner is None:
             from lu_machinery.opsec.prepublish import PublishBlocked, real_gh
 
+            # A script injected in place of gh implements the command
+            # interface. It need not implement credential lookup at all.
             try:
                 executable = real_gh({**self.env, "AGENT_ORIGINAL_PATH": self.env.get("PATH", os.defpath)})
-            except PublishBlocked:
-                return Response(599, {}, b'{"message":"github_transport_unavailable"}')
+                with open(executable, "rb") as program:
+                    adapter = program.read(2) == b"#!"
+            except (PublishBlocked, OSError):
+                executable, adapter = None, False
+            # Remove the one-release fallback on 2027-01-29. Decide before
+            # sending anything. A failed exchange never falls through to gh.
+            authorization = any(name.lower() == "authorization" for name in headers)
+            if not adapter and self.env.get("LU_GITHUB_USE_GH") != "1" and self.host != "github.localhost":
+                if not (executable or self._token or authorization):
+                    return _unavailable()
+                url = _api_url(self.host, endpoint)
+                try:
+                    proxy = _https_proxy(self.env, urlsplit(url))
+                    supported = not proxy or urlsplit(proxy).scheme == "http"
+                except ValueError:
+                    return _unavailable()
+                if supported:
+                    exchange = _HTTPSRequest(self, executable, timeout)
+                    return self._bounded_response(exchange.send(method, url, headers, body))
+            if not executable or authorization:
+                return _unavailable()  # Never put a caller-supplied credential in argv.
         command = [executable, "api", "--include", "--method", method, endpoint]
         if self.host != "github.com":
             command.extend(["--hostname", self.host])
@@ -1904,7 +2315,7 @@ class GitHubClient:
             return self._bounded_response(Response(200 if proc.returncode == 0 else 500, {}, raw))
         framed = _frame(raw)
         if framed is None:
-            return Response(599, {}, b'{"message":"github_transport_unavailable"}')
+            return _unavailable()
         return self._bounded_response(framed[0])
 
     def _effective_budget(self) -> CallerBudget | None:
@@ -1924,6 +2335,7 @@ class GitHubClient:
             return Response(413, response.headers, b'{"message":"github_response_too_large"}')
         return response
 
+    @_with_current_account
     def request(
         self,
         method,
@@ -2082,7 +2494,7 @@ class GitHubClient:
                 response_core = resp_budget
         finally:
             if reserved_core_budget and budget_policy is not None:
-                # 304 Not Modified does not consume GitHub core quota; 599 never reached GitHub.
+                # 304 Not Modified does not consume GitHub core quota; 599 has no confirmed response.
                 budget_policy.release(
                     now,
                     charged=(sent_status not in (304, 599)),
@@ -2125,7 +2537,7 @@ class GitHubClient:
         value = result.value
         # Counted once the call's own writes are committed, in a transaction of its own: a row SQLite
         # refuses, or space it takes, can never cost the budget observation. 599 is this client's own
-        # transport failure: nothing reached GitHub. A landing call is not counted at all.
+        # transport failure without a confirmed response. A landing call is not counted at all.
         counted = response.status != 599 and normalized.settled_class() != "landing"
         # ``limited`` reconciled with the budgets other callers committed, read before this call's
         # own writes: what the refusal reports when those writes cannot get the writer lock. A
@@ -2224,7 +2636,9 @@ class GitHubClient:
 def _api_hosts(host):
     """Hosts whose absolute URLs are this client's own API endpoints."""
     host = canonical_host(host)
-    return {"api.github.com", "uploads.github.com", "github.com"} if host == "github.com" else {host}
+    if host == "github.com" or host.endswith(".ghe.com"):
+        return {host, "api." + host, "uploads." + host}
+    return {host}
 
 
 def _canonical_endpoint(endpoint, host="github.com"):
@@ -2256,7 +2670,7 @@ def _canonical_endpoint(endpoint, host="github.com"):
     path = parsed.path.lstrip("/")
     # gh sends absolute URLs unchanged; GHES uses /api/v3/ for REST
     # and /api/graphql for GraphQL. Never strip these on public hosts.
-    if hostname not in _api_hosts("github.com"):
+    if hostname not in _api_hosts("github.com") and not hostname.endswith(".ghe.com"):
         if path.startswith("api/v3/"):
             path = path.removeprefix("api/v3/")
         elif path == "api/graphql":
@@ -2386,7 +2800,7 @@ def _repo(options, client):
         return repo.removeprefix("github.com/")
     from lu_machinery.opsec.gh_snapshot import repository
 
-    value = repository(Path(_cwd(client) or Path.cwd()), client.env)
+    value = repository(Path(_cwd(client) or Path.cwd()), _without_tokens(client.env))
     if value == "unknown":
         raise ValueError("GitHub repository unresolved")
     return value.split("/", 1)[1]
@@ -2758,6 +3172,7 @@ def _read_command(client, kind, action, options, positional, *, timeout, fresh):
                 number
                 or subprocess.run(
                     ["git", "branch", "--show-current"],
+                    env=_without_tokens(os.environ),
                     cwd=_cwd(client),
                     capture_output=True,
                     text=True,
@@ -3576,7 +3991,7 @@ def _format_value(value, options, *, api=False):
         # A body or program jq rejects, a jq that outlives its timeout or cannot start is a typed refusal through
         # ``run``, never a traceback.
         try:
-            done = subprocess.run(["jq", "-r", expression], input=source, capture_output=True, check=False, timeout=5)
+            done = subprocess.run(["jq", "-r", expression], env=_without_tokens(os.environ), input=source, capture_output=True, check=False, timeout=5)
         except subprocess.TimeoutExpired as exc:
             raise ValueError("jq timed out on the response") from exc
         except OSError as exc:
@@ -4623,6 +5038,7 @@ def _run_command(args, *, runner=None, client=None, fresh=False, allow_stale=Fal
             except PublishBlocked:
                 return _result_process(args, Result(error="github_transport_unavailable"), {}, kwargs)
             args = [executable, *args[1:]]
+            kwargs["env"] = _without_tokens(environment)
         return (runner or subprocess.run)(args, **kwargs)
     limit = kwargs.pop("max_response_bytes", None)
     if limit is not None and (type(limit) is not int or limit < 0):
