@@ -4524,7 +4524,7 @@ def _mirror_copy(run: placement.PlacementRun) -> None:
             current["test_artifacts"] = tests
         if "recovery_tree" in outcome:
             _apply_placed_tree_state(current, outcome)
-            if current.get("worktree_disposition_reason") in ("unknown", "placed_dirty"):
+            if current.get("worktree_disposition_reason") in ("unknown", "placed_dirty", "placed_dirty_kept"):
                 current["worktree_disposition_reason"] = "clean"
             _apply_placed_worktree_disposition(current)
         store.replace(current, path, require_existing=True, settlement_retry=True)
