@@ -306,6 +306,32 @@ class SshHands:
         hello["available_cpu"] = float(cpu)
         return hello
 
+    def import_head(self, repo: Path, origin_url: str, head: str, *, limit: int) -> None:
+        """Send just the requested history since its fork from published main, without writing a ref or file."""
+        from lu_machinery.common.commit_id import is_commit_id
+        from lu_machinery.dispatcher import git
+
+        if not is_commit_id(head):
+            raise HandsRefused("commit_export_failed")
+        base = None
+        try:
+            # A new repository may have no origin/main yet. Even then the pipe has a hard output ceiling.
+            with contextlib.suppress(subprocess.CalledProcessError):
+                base = git._verification_git(repo, "merge-base", head, "refs/remotes/origin/main")
+            revisions = head + "\n" + (f"^{base}\n" if base else "")
+            code, pack, _ = _run(
+                [git.EXECUTION_SAFE_GIT, "--no-lazy-fetch", "--no-replace-objects", "-C", str(repo),
+                 "-c", "core.hooksPath=/dev/null", "-c", "core.alternateRefsCommand=", "pack-objects",
+                 "--stdout", "--revs", "--threads=1"], revisions.encode("ascii"), self.timeout_s, limit)
+        except (OSError, ValueError, subprocess.SubprocessError, HandsUnreachable):
+            raise HandsRefused("commit_export_failed") from None
+        if code != 0:
+            raise HandsRefused("commit_export_failed")
+        reply, _ = self._call("import_head", {"origin_url": origin_url, "head": head, "base": base,
+                                              "length": len(pack)}, stdin=pack)
+        if reply != {"ok": True, "head": head}:
+            raise HandsReplyLost("import_head")
+
     def can_run(self, origin_url: str, head: str, mode: str, push_gate: Mapping[str, str] | None = None,
                 branch: str | None = None) -> str | None:
         """Why the peer could not prepare this commit for a worker, or ``None`` when it can.
@@ -466,17 +492,15 @@ def _inventory_row(row: object) -> Any:
 
 def _run(argv: list[str], stdin: bytes, timeout: float, limit: int,
          cancel: threading.Event | None = None) -> tuple[int | None, bytes, bool]:
-    """Run ``ssh`` with one deadline over writing, reading and exit: its exit status (``None`` when the deadline
-    passes or stdout exceeds ``limit``), its stdout, and whether it logged a completed authentication. The process
-    group is killed before it is reaped on every path."""
+    """Run SSH or Git with one deadline over writing, reading and exit. Return status (None on timeout
+    or excessive output), stdout and the SSH authentication flag. Kill the group before reaping it."""
     deadline = time.monotonic() + timeout
     try:
-        # A fixed argv list built by ``SshHands.argv``; no shell. A minimal environment: no agent socket, no config.
         proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={"LC_ALL": "C"}, start_new_session=True, close_fds=True)
     except OSError:
-        raise HandsUnreachable("ssh could not start") from None  # nothing reached the server
+        raise HandsUnreachable("process could not start") from None  # nothing reached the server
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
     out = bytearray()
     pending = memoryview(stdin)

@@ -118,7 +118,7 @@ def build_parser() -> argparse.ArgumentParser:
         f"  .venv/bin/python {_DISPATCH} retain-worktree TASK --set\n"
         f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-opus-5-6 --mode orchestrator "
         "--stream epic:1122 --initiator claude-cto --prompt-file turn.md --worktree\n"
-        "Outputs: task JSON, prompt, result and logs; new branch/worktree on dispatch.\n"
+        "Outputs: task JSON, prompt, result and logs. A placed reader checks out only on its peer.\n"
         "Exit codes: 0 success, 1 terminal failure, 2 invalid/refused request,\n"
         "  3 host admission refused (retryable), 4 worktree disk full, 124 client timeout.\n"
         "Related: docs/design/dispatch-v2.md (C-2188).",
@@ -136,11 +136,11 @@ def build_parser() -> argparse.ArgumentParser:
         f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-opus-5-6 --mode workspace-write "
         "--prompt-file brief.md --owned-path docs/x.md --task-card '#583' --allow-open-dependency '#575' "
         "--refuse-on-overlap --dry-run\n"
-        "Outputs: task ID and nonce; task JSON, prompt, result, logs and dispatch worktree.\n"
+        "Outputs: task ID and nonce, task JSON, prompt, result and logs. A placed reader has no local worktree.\n"
         "  Workers must read and acknowledge stop orders before starting children, including reviews.\n"
         "  Muse supports read-only work only; other modes are refused with muse_worker_mode_refused.\n"
         "  Muse task JSON records the effective contributor_mode. --dry-run runs every start check, the target\n"
-        "  server's included, then prints the plan. It creates no task, worktree, branch or hold (it may fetch the base),\n"
+        "  server's included, then prints the plan. It creates no task, worktree, branch or hold (it may transfer Git objects),\n"
         "  so a later start can still be refused.\n"
         "Exit codes: 0 task started or plan printed, 1 hold publication failed, 2 invalid/refused request,\n"
         "  3 host admission refused (retryable), 4 worktree disk full.\n"
@@ -538,6 +538,20 @@ def build_parser() -> argparse.ArgumentParser:
                                   "result_unavailable. Placed authors use this for their own exact-head PR reviews "
                                   "through the main dispatcher "
                                   "(needs --run-nonce; default: the record only)")
+    session = subs.add_parser(
+        "session",
+        help="Inspect an ended task's recorded steps without showing sign-in data",
+        description="Show the actions and outcomes recorded for an ended Gemini, Codex or Claude task.\n"
+        "Run on the dispatcher that holds the task record, including for tasks placed on a peer.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"Examples:\n  .venv/bin/python {_DISPATCH} session audit-42\n"
+        f"  .venv/bin/python {_DISPATCH} session audit-42 --run-nonce NONCE\n"
+        "Outputs: numbered steps from the saved provider stream. No files written.\n"
+        "Exit codes: 0 printed, 2 invalid request, unfinished task or unavailable activity.\n"
+        "Related: status, docs/runbooks/continue-session.md.",
+    )
+    session.add_argument("task_id", help="Ended task ID, e.g. audit-42")
+    session.add_argument("--run-nonce", help="Expected run identity (default: current record)")
     sof = subs.add_parser(
         "status-or-fail",
         help="Exit 0 only for a confirmed running task",
@@ -1873,7 +1887,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                     raise placement.PlacementError("placement_takeover_base_ambiguous")
             prepare_placement = {"branch": branch, "origin_url": origin, "head": sha, "base": base_sha}
             placement_decision = host_admission.confirm_placement(
-                placement_decision, config=placement_config, server=server, origin=origin, head=sha, mode=args.mode,
+                placement_decision, config=placement_config, server=server, repo=repo, origin=origin, head=sha, mode=args.mode,
                 push_gate=push_gate, branch=branch)
         placed = placement_decision.server != placement.MAIN  # main's own capacity is then checked below
         gate_fields.update(server=placement_decision.server, placement=placement_decision.to_record())
@@ -2134,7 +2148,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             from lu_machinery.dispatcher import runtime_context
 
             argv = runtime_context.build(spec, _spec_env()).argv
-        plan = dict(worktree=str(worktree), start_sha=sha, argv=argv, record_path=str(path), **gate_fields)
+        plan = dict(worktree=None if placed and args.mode == "read-only" else str(worktree),
+                    start_sha=sha, argv=argv, record_path=str(path), **gate_fields)
         preview_hold = dict(linkage, run_nonce="preview")
         if orchestrator is not None:
             preview_hold["orchestrator"] = orchestrator
@@ -2300,7 +2315,12 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             prefetched_remote: str | None = None
             prefetched_refs: dict[str, object] | None = None
             prefetched_shadow: dict | None = None
-            if not args.cwd:
+            # Decide only after reserve_slot: even a confirmed review can lose its peer slot to another start.
+            peer_only = placed and args.mode == "read-only"
+            if peer_only:
+                # Preserve the same name collision checks as a dry run, without claiming a path or a branch.
+                git.create_worktree(repo, worktree, branch, sha, preview=True)
+            elif not args.cwd:
                 from concurrent.futures import ThreadPoolExecutor
 
                 # A repository that declares a worktree registry has the tree registered before it exists.
@@ -2350,7 +2370,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                     if refs_fut is not None:
                         refs_fut.result()
                         prefetched_refs = refs_box
-            record = store.new_record(spec, info, branch, sha, vars(args), binding=binding, admission_hold=hold)
+            record = store.new_record(spec, info, branch, sha, vars(args), binding=binding, admission_hold=hold,
+                                      peer_only=peer_only)
             if placed:
                 if takeover_base is not None:
                     record["worktree_base_sha"] = takeover_base
@@ -3021,6 +3042,11 @@ def main(
             )
         if placed and args.command == "status" and not turn_nonce:
             print(json.dumps(_writer_scope(task, args.run_nonce), indent=2))
+            return 0
+        if args.command == "session":
+            from lu_machinery.dispatcher.session_steps import timeline
+
+            print(timeline(args.task_id, args.run_nonce))
             return 0
         if args.command == "status-or-fail":
             return _status_or_fail(args)

@@ -562,7 +562,7 @@ def plan_placement(
 
 
 def confirm_placement(
-    decision: placement.Decision, *, config: placement.PlacementConfiguration, server: str | None, origin: str,
+    decision: placement.Decision, *, config: placement.PlacementConfiguration, server: str | None, repo: Path, origin: str,
     head: str, mode: str, push_gate: Mapping[str, str] | None = None, branch: str | None = None,
 ) -> placement.Decision:
     """Ask the chosen peer to check this exact commit with its own import code, before anything is reserved (#3162).
@@ -571,7 +571,12 @@ def confirm_placement(
     that refuses, or does not answer, leaves automatic work on main with the reason; an explicit peer is refused.
     """
     try:
-        reason = config.hands(decision.server).can_run(origin, head, mode, push_gate, branch)
+        hands = config.hands(decision.server)
+        reason = hands.can_run(origin, head, mode, push_gate, branch)
+        if mode == "read-only" and reason in {"commit_missing", "origin_fetch_unsupported"}:
+            # An unpublished pin may exist only in the registered primary. Importing it is never admission.
+            hands.import_head(repo, origin, head, limit=config.settings.upload_budget_bytes)
+            reason = hands.can_run(origin, head, mode, push_gate, branch)
     except placement.HandsRefused as exc:
         reason = exc.code
     except (placement.HandsUnreachable, placement.HandsReplyLost):
