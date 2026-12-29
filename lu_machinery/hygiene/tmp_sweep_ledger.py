@@ -22,6 +22,7 @@ import json
 import os
 import secrets
 import stat
+import zlib
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -29,7 +30,6 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery.common import json_depth
-from lu_machinery.common.jsonl import jsonl_lines
 
 SCHEMA = "tmp-sweep-ledger.v1"
 STATE_NAMESPACE = ("learn-ukrainian", "tmp-sweep")
@@ -152,9 +152,51 @@ class Entry:
 class LedgerPrefix:
     """Parsed complete lines private to one sweep. Sweep readers treat the records as read-only."""
 
-    raw: bytes = b""
+    size: int = 0
+    digest: bytes = b""
     records: list[dict[str, Any]] = field(default_factory=list)
     malformed: int = 0
+
+
+@dataclass
+class _PackedManifest:
+    """Keep the original nodes available for repeated verification without retaining millions of dicts."""
+
+    chunks: list[bytes]
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        for chunk in self.chunks:
+            yield from json_depth.loads(zlib.decompress(chunk), max_depth=json_depth.MAX_DEPTH_CEILING - 1)
+
+
+def _sweep_record(line: bytes) -> Any:
+    """Decode large writer-produced manifests in batches. Other layouts use the ordinary reader."""
+    marker = b',"manifest":['
+    start = line.find(marker)
+    end = line.rfind(b'],"newest_ctime":')
+    if start >= 0 and end > start + len(marker):
+        start += len(marker)
+        header = line[:start] + line[end:].removesuffix(b"\n").removesuffix(b"\r")
+        try:
+            record = json_depth.loads(header.decode("ascii"), max_depth=json_depth.MAX_DEPTH_CEILING)
+            # Round-trip the envelope to prove this is the unique top-level manifest.
+            if (isinstance(record, dict) and record.get("manifest") == [] and header.count(marker) == 1
+                    and json.dumps(record, sort_keys=True, separators=(",", ":")).encode() == header):
+                chunks = []
+                while start < end:
+                    boundary = line.find(b"},{", start + 32768, end)
+                    stop = end if boundary < 0 else boundary + 1
+                    chunk = b"[" + line[start:stop] + b"]"
+                    # Validate every batch even for terminal entries. A delimiter in a
+                    # string splits invalid JSON, so retry the original line below.
+                    json_depth.loads(chunk.decode("ascii"), max_depth=json_depth.MAX_DEPTH_CEILING - 1)
+                    chunks.append(zlib.compress(chunk, level=1))
+                    start = stop + 1
+                record["manifest"] = _PackedManifest(chunks)
+                return record
+        except (ValueError, RecursionError):
+            pass
+    return json_depth.loads(line.decode("utf-8", errors="replace"), max_depth=json_depth.MAX_DEPTH_CEILING)
 
 
 class Ledger:
@@ -264,46 +306,63 @@ class Ledger:
 
     def read(self) -> tuple[list[dict[str, Any]], int]:
         """Every well-formed record in file order, and the count of malformed lines (torn writes)."""
+        return self._read(None)
+
+    def _read(self, prefix: LedgerPrefix | None) -> tuple[list[dict[str, Any]], int]:
         try:
             fd = os.open(self.path, os.O_RDONLY | _FILE_FLAGS)
         except FileNotFoundError:
             return [], 0
         except OSError as error:
             raise LedgerError(f"ledger not readable: {error.strerror}") from error
-        try:
-            with os.fdopen(fd, "rb") as handle:
-                raw = handle.read()
-        except OSError as error:
-            raise LedgerError(f"ledger not readable: {error.strerror}") from error
         records: list[dict[str, Any]] = []
         malformed = 0
-        # Verify the bytes on every open, even under the writer lock. A torn last
-        # line can change meaning on append, so only reuse a newline-ended prefix.
-        prefix = self._prefix
-        offset = 0
-        if prefix is not None and raw.startswith(prefix.raw):
-            records = prefix.records.copy()
-            malformed = prefix.malformed
-            offset = len(prefix.raw)
-        for line in jsonl_lines(raw[offset:].decode("utf-8", errors="replace")):
-            if not line:
-                continue
-            try:
-                record = json_depth.loads(line, max_depth=512)
-            except ValueError:
-                malformed += 1
-                continue
-            if isinstance(record, dict) and isinstance(record.get("ledger_id"), str) and record.get("event"):
-                records.append(record)
-            else:
-                malformed += 1
-        if prefix is not None and raw.endswith(b"\n"):
-            prefix.raw, prefix.records, prefix.malformed = raw, records, malformed
+        digest = hashlib.sha256()
+        try:
+            with os.fdopen(fd, "rb") as handle:
+                # Check the entire prefix on every open, including under the writer
+                # lock. Size and timestamps cannot prove that the bytes still match.
+                if prefix is not None and prefix.size:
+                    remaining = prefix.size
+                    while remaining and (block := handle.read(min(remaining, 1 << 20))):
+                        digest.update(block)
+                        remaining -= len(block)
+                    if not remaining and digest.digest() == prefix.digest:
+                        records = prefix.records.copy()
+                        malformed = prefix.malformed
+                    else:
+                        handle.seek(0)
+                        digest = hashlib.sha256()
+                complete = True
+                for line in handle:
+                    if prefix is not None:
+                        digest.update(line)
+                        complete = line.endswith(b"\n")
+                    if line in (b"\n", b"\r\n", b"\r"):
+                        continue
+                    try:
+                        if prefix is not None and len(line) > 4096:
+                            record = _sweep_record(line)
+                        else:
+                            record = json_depth.loads(line.decode("utf-8", errors="replace"), max_depth=json_depth.MAX_DEPTH_CEILING)
+                    except ValueError:
+                        malformed += 1
+                        continue
+                    if isinstance(record, dict) and isinstance(record.get("ledger_id"), str) and record.get("event"):
+                        records.append(record)
+                    else:
+                        malformed += 1
+                # An append can change the meaning of an unterminated last line.
+                if prefix is not None and complete:
+                    prefix.size, prefix.digest = handle.tell(), digest.digest()
+                    prefix.records, prefix.malformed = records, malformed
+        except OSError as error:
+            raise LedgerError(f"ledger not readable: {error.strerror}") from error
         return records, malformed
 
     def entries(self) -> tuple[dict[str, Entry], int]:
         """Fold records into entries by ``ledger_id``; records without a ``quarantine`` intent count as malformed."""
-        records, malformed = self.read()
+        records, malformed = self._read(self._prefix)
         entries: dict[str, Entry] = {}
         for record in records:
             ledger_id, event = record["ledger_id"], record["event"]
