@@ -1247,7 +1247,7 @@ def test_placed_expiry_relaunches_once_on_the_same_peer(tmp_path, monkeypatch):
     monkeypatch.setattr(worker.store, "replace", lambda *_a, **_kw: None)
     monkeypatch.setattr(worker, "communicate", lambda *_a, **_kw: None)
     spec = TaskSpec("peer", "claude", "m", None, "read-only", tmp_path, tmp_path / "p", tmp_path / "f", "b")
-    worker._supervise_placed_provider(run, spec, {"placement_prepare": {}}, tmp_path / "task",
+    worker._supervise_placed_provider(run, spec, {"placement_prepare": {}, "run_nonce": "a" * 32}, tmp_path / "task",
                                      tmp_path / "stdout", tmp_path / "stderr", 100, None, lambda: False)
     assert [n for n, _ in starts] == [1, 2] and starts[0][1] == starts[1][1]
     assert len(failures) == 1 and _EXPIRED in failures[0]
