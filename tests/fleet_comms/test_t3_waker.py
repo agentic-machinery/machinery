@@ -24,6 +24,7 @@ class Server:
 
     def __init__(self) -> None:
         self.question = self.race = self.lose_reply = False
+        self.settled = self.archived = False
         self.calls: list[str] = []
         self.items: list[dict[str, Any]] = []
         self.receipts: dict[str, dict[str, Any]] = {}
@@ -34,7 +35,7 @@ class Server:
         if name == "t3_thread_read":
             active = next((r["runId"] for r in runs if r["status"] == "running"), None)
             return {
-                "thread": {"threadId": self.thread, "archived": False, "activeRunId": active,
+                "thread": {"threadId": self.thread, "archived": self.archived, "settled": self.settled, "activeRunId": active,
                            "status": "idle", "pendingRequestCount": int(self.question)},
                 "items": list(self.items), "recentRuns": runs,
             }
@@ -87,6 +88,37 @@ def test_an_hour_asleep_never_calls_t3(seat):
     start = clock.monotonic()
     assert waker.tick(timeout=3600, clock=clock.monotonic, sleep_fn=clock.sleep, utc_now=clock.utc_now) == "timeout"
     assert clock.monotonic() - start == 3600
+    assert not server.calls
+
+
+def test_settled_conversation_still_gets_mail(seat):
+    waker, server = seat
+    server.settled = True
+    did = mail(waker)
+    waker.tick(timeout=0)
+    assert [item["text"] for item in server.items] == [f"You have mail {did}"]
+
+
+def test_archived_conversation_reports_once_without_taking_mail_or_changing_threads(seat):
+    waker, server = seat
+    server.archived = True
+    did = mail(waker)
+    for _ in range(2):
+        assert replace(waker).tick(timeout=0) == "fault"
+    assert server.calls == ["t3_thread_read", "t3_thread_read"]
+    with AuthorityService(root=waker.root) as db:
+        assert db.get_delivery(did).state == "queued"
+        alerts = db.claim_deliveries("claude-cto", "observer", lease_seconds=300, max_attempts=3)
+        assert len(alerts) == 1 and did in db.read_message_body(alerts[0].delivery.message_id)
+
+
+def test_already_handled_delivery_skips_thread_lookup(seat):
+    waker, server = seat
+    did = mail(waker)
+    with AuthorityService(root=waker.root) as db:
+        lease = db.claim_next_delivery("driver", "holder")
+        db.acknowledge_delivery(did, worker_id="holder", fence_token=lease.fence_token)
+    assert waker.wake(did) == "handled"
     assert not server.calls
 
 

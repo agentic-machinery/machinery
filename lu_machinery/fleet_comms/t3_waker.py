@@ -6,25 +6,28 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
+import signal
 import sqlite3
 import sys
 from contextlib import closing
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from time import sleep
+from threading import Event
 from typing import Any, Protocol
 
 from lu_machinery.common import json_depth
 from lu_machinery.fleet_comms import peer_relay, seat_wait
-from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT, AuthorityService
+from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT, AuthorityDelivery, AuthorityService
 from lu_machinery.orchestration import pr_wait
 from lu_machinery.orchestration.task_family.storage import atomic_write_json
 
 _PROTOCOL = "2026-07-28"
-_POLL = 5.0
+_LOOPBACK = "127.0.0.1"  # not-a-parameter: bearer credentials must never leave IPv4 loopback
+_SENDER = "t3-waker"  # not-a-parameter: stable producer identity for Fleet idempotency
 _TERMINAL = {"completed", "failed", "interrupted", "cancelled", "rolled_back"}
 
 
@@ -42,6 +45,7 @@ class T3:
     port: int
     token_file: Path
     thread: str
+    timeout: float
 
     def call(self, name: str, **args: Any) -> dict[str, Any]:
         meta = {
@@ -59,12 +63,12 @@ class T3:
             "Authorization": "Bearer " + self.token_file.read_text().strip(),
         }
         # No proxy, redirects, provider environment, or response text in diagnostics.
-        with closing(HTTPConnection("127.0.0.1", self.port, timeout=15)) as conn:
+        with closing(HTTPConnection(_LOOPBACK, self.port, timeout=self.timeout)) as conn:
             conn.request("POST", "/mcp", json.dumps(request), headers)
             response = conn.getresponse()
             if response.status != 200:
                 raise RuntimeError("T3 unavailable")
-            envelope = json_depth.loads(response.read(), max_depth=64)
+            envelope = json_depth.loads(response.read(), max_depth=64)  # not-a-parameter: parser bound for nested MCP envelopes
         result = envelope["result"]
         if envelope["id"] != 1 or result.get("isError") or not isinstance(result.get("structuredContent"), dict):
             raise RuntimeError("T3 refused request")
@@ -87,7 +91,7 @@ class Waker:
         body = json.dumps(fact, sort_keys=True)
         with AuthorityService(root=self.root) as service:
             service.publish_message(
-                sender="t3-waker", recipients=[self.recipient], kind="seat-event", body=body,
+                sender=_SENDER, recipients=[self.recipient], kind="seat-event", body=body,
                 idempotency_key="seat-event-" + _digest(self.recipient, body),
             )
 
@@ -116,7 +120,7 @@ class Waker:
         with AuthorityService(root=self.root) as service:
             delivery = service.get_delivery(did)
         if delivery.recipient != self.recipient or delivery.state not in {"queued", "running"}:
-            return "settled"
+            return "handled"
         if delivery.state == "running" and (
             not delivery.lease_expires_at or delivery.lease_expires_at > seat_wait._iso_utc(seat_wait._utc_now())
         ):
@@ -125,10 +129,15 @@ class Waker:
         # A fresh fence means the previous turn took the mail but its lease
         # expired. The coordinator must recover its effect by delivery ID.
         key = _digest(self.t3.thread, did, str(delivery.fence_token))
-        page = self.t3.call("t3_thread_read", view="messages", limit=100, runLimit=50, maxCharsPerItem=256)
+        page = self.t3.call(
+            "t3_thread_read", view="messages",
+            limit=100, runLimit=50,  # not-a-parameter: full history window allowed by the v0.1.18 MCP schema
+        )
         thread = page["thread"]
-        if thread["threadId"] != self.t3.thread or thread["archived"]:
-            raise RuntimeError("wrong or archived thread")
+        if thread["threadId"] != self.t3.thread:
+            raise RuntimeError("wrong thread")
+        if thread["archived"]:
+            return self.fault(delivery, "archived-" + key, "The coordinator thread is archived.")
         if (thread["pendingRequestCount"] != 0 or thread.get("pendingQuestionRequestIds")
                 or thread["activeRunId"] is not None or thread["status"] not in _TERMINAL | {"idle", "queued"}):
             return "busy"
@@ -141,7 +150,7 @@ class Waker:
             receipt = self.root / "seat_wait_state" / f"t3-{base}.json"
             request = base
             try:
-                paused = json_depth.loads(receipt.read_text(), max_depth=2)
+                paused = json_depth.loads(receipt.read_text(), max_depth=1)  # not-a-parameter: flat receipt object
             except FileNotFoundError:
                 paused = None
             if paused is not None:
@@ -171,7 +180,7 @@ class Waker:
                 continue
             with AuthorityService(root=self.root) as service:
                 if service.get_delivery(did) != delivery:
-                    return "settled"
+                    return "handled"
             # Unlike the CLI, this tool has no answer branch even when a
             # question opens during the send. Replay uses the same server key.
             sent = self.t3.call("t3_thread_send", message=line, mode="queue", clientRequestId=request)
@@ -183,12 +192,15 @@ class Waker:
             if sent["status"] == "queued":
                 atomic_write_json(receipt, {"request": request, "run": sent["runId"]})
             return "sent"
+        return self.fault(delivery, key, "Two T3 turns ended without taking mail. Check the seat gate.")
+
+    def fault(self, delivery: AuthorityDelivery, key: str, reason: str) -> str:
         with AuthorityService(root=self.root) as service:
-            if service.get_delivery(did) != delivery:
-                return "settled"
+            if service.get_delivery(delivery.delivery_id) != delivery:
+                return "handled"
             service.publish_message(
-                sender="t3-waker", recipients=[DURABLE_CTO_RECIPIENT], kind="wake-fault",
-                body=f"Two T3 turns ended without taking {did} for {self.recipient}. Check the seat gate.",
+                sender=_SENDER, recipients=[DURABLE_CTO_RECIPIENT], kind="wake-fault",
+                body=f"{reason} Pending delivery {delivery.delivery_id} for {self.recipient}.",
                 idempotency_key="wake-fault-" + key,
             )
         return "fault"
@@ -212,13 +224,20 @@ def main(argv: list[str] | None = None) -> int:
     cto = not args.watch_parent and args.recipient == DURABLE_CTO_RECIPIENT
     try:
         root = seat_wait._resolve_plane_root(args.root)
-    except seat_wait.PlaneRootAnchorError:
-        parser.error("Fleet root unavailable")
-    waker = Waker(root, args.recipient, args.holder, T3(args.port, args.token_file, args.thread))
-    while True:
+        config = seat_wait.load_seat_wait_config()
+    except (seat_wait.PlaneRootAnchorError, ValueError, TypeError):
+        parser.error("Fleet root or configuration unavailable")
+    interval = config.poll_interval_seconds
+    if not math.isfinite(interval) or interval <= 0:
+        parser.error("Fleet polling interval must be finite and positive")
+    waker = Waker(root, args.recipient, args.holder, T3(args.port, args.token_file, args.thread, interval))
+    stopped = Event()
+    if not args.once:
+        signal.signal(signal.SIGTERM, lambda *_: stopped.set())
+    while not stopped.is_set():
         try:
             result = waker.tick(
-                timeout=0 if args.once else _POLL, tasks_dir=args.tasks_dir, prs=args.pr,
+                config=config, timeout=0 if args.once else interval, tasks_dir=args.tasks_dir, prs=args.pr,
                 watch_parent_task_id=args.watch_parent, watch_cto_tasks=cto,
                 watch_initiator=None if args.watch_parent or cto else args.recipient,
             )
@@ -229,7 +248,8 @@ def main(argv: list[str] | None = None) -> int:
             print(result)
             return 3 if result in {"unknown", "fault"} else 0
         if result not in {"timeout", "workers", "pr", "recheck"}:
-            sleep(_POLL)
+            stopped.wait(interval)
+    return 0
 
 
 if __name__ == "__main__":

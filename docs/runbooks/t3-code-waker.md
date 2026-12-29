@@ -62,6 +62,10 @@ still apply. Keep the coordinator's mailbox consumer exclusive to the holder.
   defers the wake. The waker uses only MCP queue-mode sends. The
   [CLI send command](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/cli/thread.ts)
   can answer a question and must never carry a wake.
+- A settled conversation wakes normally. An archived one leaves the delivery
+  pending, reports one fault to `claude-cto` for that delivery and fence, and
+  exits 3. The waiter never reopens or replaces a thread. The probe result
+  `handled` refers only to a delivery that changed or left the queue.
 - After a lost reply the waiter checks the local agent message and run, then
   reuses the same request ID for an uncertain send. A [paused queue](https://github.com/pingdotgg/t3code/blob/v0.1.18/docs/user/composer.md#queued-messages)
   can hide a wake from the timeline. Keep the `t3-fleet-*.json` receipts in
@@ -69,7 +73,8 @@ still apply. Keep the coordinator's mailbox consumer exclusive to the holder.
   that still-queued wake and replaces it after T3 confirms cancellation.
 - `held` means contention or a changed queue entry. `off` ends the waiter.
   `unknown` means the probe failed. Check the binding, mailbox, token, server
-  and receipts. The loop retries failures and a single failed probe exits 3.
+  and receipts. The loop uses Fleet's seat wait polling interval for retries
+  and the local HTTP timeout. A single failed probe exits 3.
 - Two finished wake turns with no claim on the same delivery fence send one
   `wake-fault` to `claude-cto` and exit 3. Check the gate and have the holder
   drain the pending mail before restarting. Never acknowledge a wake on the
