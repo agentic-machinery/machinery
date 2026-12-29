@@ -7,22 +7,47 @@ Git repository**. T3 can change Git settings. Never register a working checkout.
 
 ## Read and reply
 
-Read the first word of the title. T3's own completion badge describes the last
-composer turn. For example, `asks · docs 01957a · machinery` means the worker
-has an outstanding Fleet question. These rows are pinned. The name uses up to
-three approved work words from the task ID, a short run fingerprint and an
-approved project label. Unknown labels become `worker` or `project`. Keep the
-T3 project and environment names neutral too. Notifications can leave the host.
+A title names the project and then the work: `Machinery: Alarms for disk and
+memory`. The words come from the first `# ` heading of the order, cut at a word
+to 40 characters. A running worker shows nothing else. `asks`, `waits`, `failed`
+or `done` stands in front when it applies. Rows that ask are pinned. T3's own
+completion badge describes the last composer turn.
 
-- `runs` means the dispatcher reports a running worker. `waits` includes
+Titles and notifications can leave the host. A heading is used only if its
+project is public in `lu_machinery/config/fleet_repos.yaml` and the order has no
+private data class. Every other or unknown project reads `Private project:
+review`, with up to three approved work words from the task ID. A heading is
+dropped whole, leaving `Machinery: review`, if it holds any of these:
+
+- a secret, a mail address, a link or domain, or a slash, backslash or tilde
+- more than six digits, also grouped as in a phone number or a date
+- the name of a private project, or a run user from the
+  [private names file](../../lu_machinery/opsec/needles.py)
+- anything the private publication rules refuse, on a server that has them
+
+If a list cannot be read, no primary checkout is configured, or the order does
+not match its record yet, the heading stays back and the feed tries again on
+each pass. A finished run whose order is gone keeps the short form. Restart the feed after
+changing the project list. Keep the T3 project and environment names neutral
+too.
+
+**Coordinators above their workers.** Pin each coordinator conversation once in
+the app. The feed needs no setting for this. T3 lists pinned rows first and puts
+a new pin on top, so a worker that asks stands above the coordinators and
+running workers stand below. The feed does not place a worker under its own
+coordinator. T3's experimental thread groups (Labs) might allow that. They are
+untried here.
+
+- No state word means the dispatcher reports a running worker. `waits` includes
   startup, settlement, missing or damaged records and unknown states.
 - `done` requires an explicit successful result and finish time. It settles
   after ten minutes. `failed` settles after the next recorded open or 24 hours
   from finish. The feed keeps up to 200 rows, prioritizing live work and then
   the newest starts. It archives only its own older threads.
-- Send `state` to see up to 12 lines and 2,000 characters of stdout. The
-  provider reads a bounded tail, drops a partial first line and uses the
-  machinery secret redactor before shortening. Treat the result as private.
+- Send `state` to see the task number, the exact state and up to 12 lines and
+  2,000 characters of stdout. The provider reads a bounded tail, drops a partial
+  first line and uses the machinery secret redactor before shortening. Treat the
+  result as private.
 - Other composer text goes to Fleet as information from **owner's app, not
   verified**. It grants no approval. `delivered` means Fleet accepted the mail.
   The worker reads it on its next drain. `this worker has ended` means this
@@ -71,7 +96,8 @@ ignoring ACP prompt instructions. No model is needed.
 
 ## Recover or switch off
 
-Preserve the map, project, T3 home and authorization across restarts. The map
+The first pass after an upgrade renames older rows once and keeps their
+conversations. Preserve the map, project, T3 home and authorization across restarts. The map
 records each launch intent before the request. T3 scopes retry IDs to the
 client session. Resolve outstanding launches before rotating that session.
 If the map is lost, stop the feed and restore it from backup before restarting.
