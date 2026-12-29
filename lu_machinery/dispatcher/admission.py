@@ -568,7 +568,7 @@ def load_worker_memory_caps_gib(env: Mapping[str, str] | None = None) -> dict[st
 
 
 def worker_memory_cap_bytes(mode: str, env: Mapping[str, str] | None = None) -> int:
-    """Return the page-aligned cgroup ``memory.max`` byte limit for dispatch ``mode``."""
+    """Return the page-aligned deployment ceiling for dispatch ``mode``."""
     if mode not in WORKER_MEM_CAP_MODES:
         raise ValueError(f"unknown worker mode for memory cap: {mode!r}")
     gib = load_worker_memory_caps_gib(env)[mode]
@@ -583,10 +583,12 @@ def worker_scope_memory_limits(
     mode: str,
     env: Mapping[str, str] | None = None,
 ) -> dispatch_isolation.ScopeMemoryLimits:
-    """Build the per-worker cgroup limits: ``MemoryHigh == MemoryMax``, swap 0, ``OOMPolicy=continue`` and ``TasksMax``."""
+    """Keep high equal to max. Throttling anonymous memory without swap can stall the worker."""
     from lu_machinery.orchestration import dispatch_admission
 
     cap_bytes = worker_memory_cap_bytes(mode, env)
+    if mode != "orchestrator":
+        cap_bytes = min(cap_bytes, (4 if mode == "read-only" else 6) * _GIB)
     return dispatch_isolation.ScopeMemoryLimits(
         memory_max_bytes=cap_bytes,
         memory_high_bytes=cap_bytes,
