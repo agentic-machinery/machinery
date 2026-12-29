@@ -379,7 +379,10 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument(
         "--sparse-include", action="append", default=[], metavar="DIR",
         help="Keep a default-excluded tree; repeatable (default: inferred from owned paths). Example: --sparse-include curriculum. "
-        "Excluded: " + ", ".join(_SPARSE_EXCLUDE_DEFAULT),
+        "Excluded: " + ", ".join(_SPARSE_EXCLUDE_DEFAULT) + ". Lesson checkouts select courses by page or owned path. "
+        "Use --sparse-include site/src/data --sparse-include site/page-versions/blobs for all courses and editions. "
+        "Readers omit docs except workflow and runbooks, plans, registry/atlas, scripts/projects, site/public/audio and tests. "
+        "Use --full-checkout for site-wide checks.",
     )
     dispatch.add_argument(
         "--hard-timeout", type=finite_number, default=7200, help="Deadline seconds; 0 disables (default: 7200)"
@@ -1469,7 +1472,18 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
 
     raw_prompt = prompt
     prompt = order_docs.deliver(repo, args.mode, args.owned_path, prompt, orchestrator=orchestrator is not None)
-    excluded = git.sparse_excludes(args.sparse_include, [*args.owned_path, *args.research_owned_path])
+    lesson = info["key"] == "public"
+    sparse_paths = [*args.owned_path, *args.research_owned_path]
+    if lesson:
+        sparse_paths.extend(getattr(args, "read_path", []))
+    git.sparse_excludes(args.sparse_include, lesson=lesson)  # Validate even a dry run.
+    page_label = _dispatch_page(getattr(args, "page", None), brief)
+    pages = git.lesson_pages(sparse_paths, page_label) if lesson else set()
+    if pages and args.mode == "workspace-write" and not args.full_checkout and not args.cwd and not withheld:
+        # Put this in the worker's brief. A partial teacher_read check can succeed on fewer pages.
+        prompt += (b"\nIf this checkout is sparse, teacher_read check silently skips missing courses. "
+                   b"Before scripts.review.page_versions or teacher_read check, run "
+                   b"git sparse-checkout add -- '/site/src/data/**' '/site/page-versions/blobs/**'\n")
     if args.print_advisory_binding:
         print(checks.advisory_binding(args, prompt)[2])
         return 0
@@ -1715,7 +1729,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     if args.allow_open_dependency and not args.task_card:
         raise ValueError("--allow-open-dependency requires --task-card")
     gate_fields: dict[str, object] = {"ticket": _dispatch_ticket(args.task_card, brief, github)}
-    if (page_label := _dispatch_page(getattr(args, "page", None), brief)) is not None:
+    if page_label is not None:
         gate_fields["page"] = page_label
     if pace_override is not None:
         gate_fields["pace_override"] = pace_override
@@ -2398,8 +2412,9 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                     # so the SETUP refusal above records it.
                     try:
                         git.create_worktree(repo, worktree, branch, sha, full_checkout=args.full_checkout,
-                                            sparse_include=git.SPARSE_EXCLUDE_DEFAULT - set(excluded), registration=registration,
+                                            sparse_include=args.sparse_include, registration=registration,
                                             **exact_start, deploy_agents=args.mode == "workspace-write",
+                                            owned_paths=sparse_paths, lesson=lesson, reader=args.mode == "read-only", pages=pages,
                                             withheld_paths=withheld,
                                             on_reserved=None if hold is None else lambda: store.attribute_hold(hold, attribution))
                     except WorktreeLockError as exc:

@@ -42,7 +42,7 @@ from lu_machinery.common.repo_root import (
 )
 from lu_machinery.common.task_scratch import TaskScratchError, allocate, ensure_scratch_root
 from lu_machinery.common.task_store_paths import tasks_dir
-from lu_machinery.dispatcher import site_deps
+from lu_machinery.dispatcher import scope, site_deps
 from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.orchestration.execution_safe_git import GIT as EXECUTION_SAFE_GIT
 from lu_machinery.orchestration.execution_safe_git import run_git as execution_safe_git
@@ -315,37 +315,115 @@ def ownership_git(record: dict, head: str | None = None):
         yield run
 
 
-def sparse_excludes(includes=(), owned_paths=()) -> list[str]:
+# Only the lesson repository has these inputs. Even without sibling courses, a life plus
+# the shared tools exceeds 350 MB with the docs, test fixtures and Atlas data present.
+_COURSES = {"bio": "bio/entries", "hist": "history/lessons", "a1": "a1/lessons"}
+_DATA = "site/src/data"
+_VERSIONS = "site/page-versions"
+_BLOBS = f"{_VERSIONS}/blobs"
+_COURSE_DIRS = {f"{_DATA}/{path.split('/')[0]}" for path in _COURSES.values()}
+_READER_TREES = {"docs", "plans", "tests", "registry/atlas", "scripts/projects", "site/public/audio"}
+_PAGE_TREES = {"docs", "tests/fixtures", "registry/atlas", f"{_DATA}/etymology-manifest.json"}
+LESSON_TREES = _COURSE_DIRS | {_BLOBS} | _READER_TREES | _PAGE_TREES
+
+
+def lesson_pages(paths, label: str | None) -> set[str]:
+    """The version directory says hist, but the source directory says history."""
+    pages = {label} if label else set()
+    for path in paths:
+        root = scope._literal_root(path) or ""
+        for kind, source in _COURSES.items():
+            for prefix in (f"{_DATA}/{source}/", f"{_VERSIONS}/{kind}/"):
+                if root.startswith(prefix):
+                    pages.add(f"{kind}/{root.removeprefix(prefix).split('/')[0]}")
+    return {p for p in pages if re.fullmatch(r"(?:bio|hist|a1)/[a-z0-9-]+", p)}
+
+
+def sparse_excludes(includes=(), owned_paths=(), *, lesson=False, reader=False, pages=()) -> list[str]:
     includes = {name.strip().strip("/") for name in includes}
-    if includes - SPARSE_EXCLUDE_DEFAULT:
-        raise ValueError("--sparse-include must name a default-excluded tree: " + ", ".join(sorted(SPARSE_EXCLUDE_DEFAULT)))
-    for raw in owned_paths:
-        path = PurePosixPath(raw.strip().replace("\\", "/"))
-        if path.is_absolute() or ".." in path.parts:
-            continue
-        literal = []
-        for part in path.parts:
-            if any(char in part for char in "*?["):
-                break
-            literal.append(part)
-        if not literal:
-            continue
-        root = "/".join(literal)
-        includes.update(tree for tree in SPARSE_EXCLUDE_DEFAULT
+    allowed = SPARSE_EXCLUDE_DEFAULT | LESSON_TREES if lesson else SPARSE_EXCLUDE_DEFAULT
+    if includes - allowed:
+        raise ValueError("--sparse-include must name a default-excluded tree: " + ", ".join(sorted(allowed)))
+    roots = {root for path in owned_paths if (root := scope._literal_root(path))}
+    defaults = set(SPARSE_EXCLUDE_DEFAULT)
+    if lesson:
+        defaults.update(_COURSE_DIRS, {_BLOBS})
+        if reader:
+            defaults.update(_READER_TREES)
+        elif pages or any(root == d or root.startswith(d + "/") for root in roots for d in _COURSE_DIRS):
+            defaults.update(_PAGE_TREES)
+            roots.update(f"{_DATA}/{_COURSES[p.split('/')[0]]}" for p in pages)
+        # A page may own the blob directory for new editions. Keep its old blobs by digest below.
+        roots = {r for r in roots if not r.startswith(_BLOBS + "/") and not (pages and r == _BLOBS)}
+        roots.update(includes & (LESSON_TREES | {_DATA}))
+    for root in roots:
+        includes.update(tree for tree in defaults
                         if root == tree or root.startswith(tree + "/") or tree.startswith(root + "/"))
         for prefix, trees in OWNED_PATH_INPUTS.items():
             if root == prefix or root.startswith(prefix + "/"):
                 includes.update(trees)
-    return sorted(SPARSE_EXCLUDE_DEFAULT - includes)
+    return sorted(defaults - includes)
+
+
+def _page_blobs(run_git, path: Path, sha: str, pages, owned_paths) -> set[str]:
+    """Read the pinned tree, never the primary checkout. Later receipts can have their own named manifests."""
+    keep = {root for raw in owned_paths if (root := scope._literal_root(raw)) and root.startswith(_BLOBS + "/")}
+    for page in sorted(pages):
+        directory = f"{_VERSIONS}/{page}/"
+        names = run_git(path, "ls-tree", "-rz", "--name-only", sha, "--", directory, raw=True)
+        for name in names.split("\0"):
+            if not re.fullmatch(r"[a-f0-9]{64}/(?:manifest|[a-f0-9]{64})\.json", name.removeprefix(directory)):
+                continue
+            try:
+                manifest = json_depth.loads(run_git(path, "cat-file", "blob", f"{sha}:{name}"), max_depth=32)
+                for digest in manifest["files"].values():
+                    if re.fullmatch("[a-f0-9]{64}", digest):
+                        keep.add(f"{_BLOBS}/{digest}")
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                raise ValueError("Unreadable page version manifest. Use --full-checkout to repair it.") from None
+    return keep
+
+
+def _lesson_patterns(run_git, path: Path, sha: str, excluded: list[str], pages, reader: bool, owned_paths) -> list[str]:
+    """Exclude existing files only in the new writer cuts. Git refuses ordinary add under a negative directory."""
+    extra = set(excluded) & (LESSON_TREES | {_DATA})
+    patterns = [f"!/{name}/" for name in excluded if name not in extra]
+    if _DATA in extra:
+        extra -= _COURSE_DIRS
+    if reader:
+        patterns.extend(f"!/{name}/" for name in sorted(extra))
+        for page in sorted(pages):
+            kind, slug = page.split("/")
+            plans = {"bio": "bio-drafts", "hist": "history-drafts", "a1": "a1-course/lessons"}[kind]
+            patterns.extend((f"/{_DATA}/{_COURSES[kind]}/{slug}/", f"/plans/{plans}/{slug}/",
+                             f"/plans/{plans}/{slug}-sources/", f"/plans/teacher-reads/{page}.json",
+                             f"/{_DATA}/language-checks/{page}.json", f"/{_DATA}/source-checks/{page}.json"))
+            if kind == "a1":
+                patterns.append(f"/site/public/audio/{page}/")
+    keep = _page_blobs(run_git, path, sha, pages, owned_paths) if _BLOBS in extra else set()
+    if reader:
+        patterns.extend(f"/{name}" for name in sorted(keep) if re.fullmatch(_BLOBS + r"/[a-f0-9]{64}", name))
+    elif extra:
+        names = run_git(path, "ls-tree", "-rz", "--name-only", sha, "--", *sorted(extra), raw=True)
+        for name in names.split("\0"):
+            # Never let a Git filename introduce a wildcard or a new pattern. Leave unusual names present.
+            if name and name not in keep and not any(c in name for c in "\r\n*?[\\") and not name.endswith(" "):
+                patterns.append(f"!/{name}")
+    if "docs" in extra:
+        patterns.extend(("/docs/workflow/**", "/docs/runbooks/**"))
+    if _DATA not in excluded:
+        # Astro imports both redirect lists even for a single A1 unit test.
+        patterns.extend(("/site/src/data/bio/retired.mjs", "/site/src/data/history/retired.mjs"))
+    return patterns
 
 
 def _git(path: Path, *args: str, isolate: bool = False, strip: bool = True, env: dict | None = None,
-         raw: bool = False) -> str:
+         raw: bool = False, stdin: str | None = None) -> str:
     """Git's output as text. ``raw`` keeps every byte of file names: text mode folds CR and CRLF into LF."""
     output: str | bytes = subprocess.run(
         ["git", "-C", str(path), *args],
         capture_output=True,
-        text=not raw,
+        text=not raw, input=stdin,
         check=True,
         timeout=30,
         env={**(sanitized_git_env(strip_config_injection=True) if isolate else os.environ), "GIT_TERMINAL_PROMPT": "0",
@@ -609,6 +687,7 @@ def _worktree_config_enabled(repo: Path) -> bool:
 
 
 def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_checkout=False, sparse_include=(),
+                    owned_paths=(), lesson=False, reader=False, pages=(),
                     exact=False, registration: dict | None = None, creator_actor: str | None = None,
                     on_reserved=None, deploy_agents: bool = False, preview: bool = False,
                     branch_goes: bool = False, withheld_paths=()) -> None:
@@ -638,12 +717,12 @@ def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_check
                     repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}", isolate=True).splitlines():
                 raise ValueError(f"branch already exists: {branch}")
         return
-    excluded = sparse_excludes(sparse_include)
+    excluded = sparse_excludes(sparse_include, owned_paths, lesson=lesson, reader=reader, pages=pages)
     # A published start is checked out as that exact object, not a shared replacement.
     no_replace = ("--no-replace-objects",) if exact else ()
 
-    def run_git(where, *args):
-        return _git(where, *no_replace, *args, isolate=True)
+    def run_git(where, *args, **kwargs):
+        return _git(where, *no_replace, *args, isolate=True, **kwargs)
 
     path.parent.mkdir(parents=True, exist_ok=True)
     # Hold the per-worktree lock across creation; take the short repository lock only for shared .git metadata.
@@ -664,6 +743,10 @@ def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_check
                 run_git(repo, "worktree", "add", "--no-checkout", "--no-track", "-b", branch, str(path), sha)
             if full_checkout and not withheld_paths:
                 run_git(path, "sparse-checkout", "disable")
+            elif lesson and not full_checkout:
+                patterns = ["/*", *_lesson_patterns(run_git, path, sha, excluded, pages, reader, owned_paths)]
+                patterns.extend(f"!/{name}" for name in withheld_paths)
+                run_git(path, "sparse-checkout", "set", "--no-cone", "--stdin", stdin="\n".join(patterns) + "\n")
             else:
                 # Mandatory exclusions also cover files/symlinks at a withheld directory's name.
                 optional = [] if full_checkout else excluded
