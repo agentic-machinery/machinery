@@ -450,10 +450,10 @@ def test_snapshot_schema_v2_rejects_pre_upgrade_renders_and_serves_fresh_candida
     pr_nodes = [
         {"number": 10, "title": "Same repo PR", "isDraft": False, "createdAt": "2030-01-01T00:00:00Z",
          "headRefName": "agy/pub-task", "isCrossRepository": False, "mergeStateStatus": "CLEAN",
-         "mergeQueueEntry": None, "commits": {"nodes": []}},
+         "mergeQueueEntry": None, "headRefOid": "abc", "headRef": None},
         {"number": 12, "title": "Fork lookalike PR", "isDraft": False, "createdAt": "2030-01-01T00:00:00Z",
          "headRefName": "agy/pub-task", "isCrossRepository": True, "mergeStateStatus": "CLEAN",
-         "mergeQueueEntry": None, "commits": {"nodes": []}},
+         "mergeQueueEntry": None, "headRefOid": "abc", "headRef": None},
     ]
     monkeypatch.setattr(
         git_hygiene_router.github_client, "run",

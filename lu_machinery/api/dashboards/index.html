@@ -810,7 +810,8 @@ function renderRepoStatus(repoStatus, reading = null, now = Date.now()) {
   const repos = Array.isArray(repoStatus?.repositories) ? repoStatus.repositories : [];
   if (!repos.length) return unknown(repoStatus?.reason || "repository status unavailable");
   const st = sourceFreshness(repoStatus, briefElapsedSeconds(reading, now));
-  const degraded = st.state !== "fresh";
+  // A short PR list leaves the separately read default-branch CI current.
+  const degraded = st.state !== "fresh" && !(st.state === "partial" && st.boundS !== null);
   const qual = st.state === "stale" ? "stale" : st.ageS === null ? "age unknown" : "freshness unknown";
   const note = st.state === "stale"
     ? `<p class="warn">Stale (${escapeHtml(st.ageS !== null ? plainAge(st.ageS) : "age unknown")}) — default-branch CI below may be out of date.</p>`
@@ -820,15 +821,20 @@ function renderRepoStatus(repoStatus, reading = null, now = Date.now()) {
     const baseCi = r.main_ci ? ciTxt.replace(/^CI /, "") : (r.status === "ok" ? "none reported" : "?");
     const mainCi = r.status === "ok" && r.main_ci && degraded ? `${baseCi} (${qual})` : baseCi;
     const mainCiCls = r.status !== "ok" || degraded ? "warn" : ciCls;
-    const statusText = r.status !== "ok" ? (plainReason(r.reason) || "unknown")
+    const freshness = r.status !== "ok" ? (plainReason(r.reason) || "unknown")
       : st.state === "stale" ? `stale (${st.ageS !== null ? plainAge(st.ageS) : "age unknown"})`
-      : degraded ? qual : "ok";
-    const statusCls = r.status === "ok" && !degraded ? "ok" : "warn";
+      : degraded ? qual : "";
+    const statusText = [freshness, r.coverage_note].filter(Boolean).join(" · ") || "ok";
+    const statusCls = r.status === "ok" && !degraded && !r.coverage_note ? "ok" : "warn";
+    const count = (n, partial = r.missing) => r.status === "ok" && Number.isSafeInteger(n) ? `${n}${partial ? "+" : ""}` : "?";
+    const open = r.status === "ok" ? (r.open ?? "?") : "?";
+    const breakdown = r.status === "ok" && r.drafts !== undefined
+      ? ` (${count(r.drafts)} drafts, ${count(r.held)} held)` : "";
     return [
       text(r.name),
-      text(r.status === "ok" ? (r.open ?? "?") : "?", "num"),
-      text(r.status === "ok" ? r.queued : "?", "num"),
-      text(r.status === "ok" ? r.ci_red : "?", r.ci_red ? "num bad" : "num"),
+      text(`${open}${breakdown}`, "num"),
+      text(count(r.queued), "num"),
+      text(count(r.ci_red, r.missing || r.missing_heads), r.ci_red ? "num bad" : "num"),
       text(mainCi, mainCiCls),
       text(r.live_workers ?? "?", r.live_workers === null ? "num warn" : "num ok"),
       text(statusText, statusCls),
@@ -1366,7 +1372,8 @@ async function refreshBrief() {
     syncFoldDisclosure("alerts", brief.machinery?.alerts?.problem === true);
     syncFoldDisclosure("disk", brief.machinery?.disk?.problem === true);
     syncFoldDisclosure("tools", false);  // opened by hand only; while open it is read again here
-    syncFoldDisclosure("repo-status", brief.repo_status?.main_ci_problem === true);
+    syncFoldDisclosure("repo-status", brief.repo_status?.main_ci_problem === true
+      || brief.repo_status?.repositories?.some(r => r.coverage_note));
     // After first paint, populate the 24h Journal via the existing authorized read,
     // throttled to at most once per Journal freshness bound (no extra timer loop).
     void refreshJournal24h(brief, reading, Date.now());

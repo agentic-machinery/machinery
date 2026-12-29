@@ -510,7 +510,7 @@ def test_steering_slug_bound_visibility_routes_and_no_journal_id(tmp_path, monke
     assert milestones_router._resolve(registry["pub"], frozenset({("pub", "own/pub")})) == ("new/pub", True)
     # A rename GitHub followed: the canonical slug is not the one requested, so collection makes the row private.
     node = {"number": 7, "title": "public title", "isDraft": False, "createdAt": "2026-12-01T00:00:00Z",
-            "headRefName": "codex/x", "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "commits": {"nodes": []}}
+            "headRefName": "codex/x", "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "headRefOid": "abc", "headRef": None}
 
     def graphql(canonical: str):
         data = {"r0": {"nameWithOwner": canonical, "isPrivate": False, "pullRequests": {"totalCount": 1, "nodes": [node]}},
@@ -1029,6 +1029,36 @@ def test_monitor_brief_private_counts_only_no_wait_duplication_and_zero_decision
 
     with journal_router._JOURNAL_HTTP_CACHE_LOCK:
         journal_router._JOURNAL_HTTP_CACHE.clear()
+
+
+def test_brief_counts_all_open_but_only_ready_failures_and_conflicts_block(tmp_path, monkeypatch):
+    """Drafts and held PRs inflate Blocked, or a short page makes the breakdown look complete."""
+    ctx = fixture_context(tmp_path)
+    readers = orient_steering._readers()
+    monkeypatch.setattr(delegate_router, "active_snapshot", lambda _: SimpleNamespace(read_stored=lambda **_: None))
+    monitor = SimpleNamespace(hidden=frozenset(), named={}, active_slugs={})
+    row = {
+        "key": "public", "name": "Public", "repository": "org/public", "private": False, "status": "ok",
+        "open_total": 4, "pull_requests": [
+            {"number": 1, "title": "Work in progress", "draft": True, "ci": "failure"},
+            {"number": 2, "title": "[hold] Wait", "merge_state": "dirty", "queue": {"position": 1}},
+            {"number": 3, "title": "Failed checks", "ci": "error"},
+            {"number": 4, "title": "Conflict", "merge_state": "dirty"},
+        ],
+    }
+    payload = {"status": "ok", "observed_at": _z(_NOW), "repositories": [row]}
+    monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda *_a, **_kw: (payload, 0))
+    meta, items, private_count, status, _ = orient_steering._brief_prs_and_repos(ctx, readers, monitor, _NOW, set())
+    assert [item["ref_label"] for item in items] == ["#3", "#4"]
+    assert private_count == 0
+    counts = status["repositories"][0]
+    assert (counts["open"], counts["drafts"], counts["held"], counts["ci_red"], counts["queued"]) == (4, 1, 1, 2, 1)
+    assert meta["state"] == "fresh"
+
+    row["open_total"] = 9  # A snapshot written before the page limit changed.
+    meta, _, _, status, _ = orient_steering._brief_prs_and_repos(ctx, readers, monitor, _NOW, set())
+    assert meta["state"] == "partial"
+    assert status["repositories"][0]["missing"] == 5
 
 
 def test_monitor_brief_blocked_priority_sentence_cut_and_telemetry_work_health(tmp_path, monkeypatch, clean_caches):
