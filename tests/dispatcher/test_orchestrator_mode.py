@@ -1564,6 +1564,17 @@ def test_failed_turn_successor_refuses_unproven_takeover(
     assert not store.record_path("turn-refused").exists()
 
 
+def test_successor_refuses_a_claim_without_generation(turn_dispatch, failed_turn, monitor, monkeypatch):
+    """A missing generation must neither crash admission nor let an unproven successor start."""
+    dispatch, _ = turn_dispatch
+    _, _, link = failed_turn()
+    monkeypatch.setattr(host_admission, "claim_turn", lambda *a, **kw: {"lease": {"stream_id": STREAM}})
+    code, error = dispatch("turn-unproven", link)
+    assert code == 3 and "successor_lease_generation_invalid" in error, error
+    assert not store.record_path("turn-unproven").exists()
+    assert monitor.client.stream(STREAM)["lease"]["lease_digest"] == link.split()[-1]
+
+
 @pytest.mark.parametrize("receipt", [False, True])
 def test_refused_successor_can_retry_the_same_link(turn_dispatch, failed_turn, monitor, monkeypatch, receipt):
     """A refusal after lease release must not strand workers by treating the failed launch as adoption."""

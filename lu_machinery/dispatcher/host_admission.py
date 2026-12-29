@@ -1393,11 +1393,13 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
             prompt = spec.prompt_file.read_bytes() if spec is not None else b""
             turn_lease = claim_turn(orchestrator["stream"], task_id, run_nonce, agent=agent, ttl_s=turn_ttl_s,
                                     prompt=prompt, launch=launch)
-            if prompt and launch is not None:
+            if prompt.startswith(lineage._SUCCESSOR_LINE) and launch is not None:
                 from lu_machinery.dispatcher import worker
                 from lu_machinery.session_supervisor.remote import envelope_digest
 
-                generation = turn_lease["lease"]["generation"]
+                generation = turn_lease["lease"].get("generation")
+                if not _positive(generation):
+                    raise _lease_refused("successor_lease_generation_invalid")
                 if prior := launch.get("predecessor"):
                     # A contender could have both claimed and released between our release and retry.
                     if generation != prior[TURN_LEASE_KEY]["lease"]["generation"] + 1:
