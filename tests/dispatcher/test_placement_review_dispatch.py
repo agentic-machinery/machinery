@@ -613,12 +613,13 @@ def round_two(tmp_path, monkeypatch, capsys):
         "placement": {"server": "test-peer"}, "repo": "machinery", "repository": repository,
         "worktree_branch": BRANCH, "model": "gemini-4-neon-high",
     }), encoding="utf-8")
-    # Record a round-1 verdict requirement and its author label so dispatch_budget_check enters budget_check().
+    # Record a round-1 verdict requirement and its author label so dispatch_budget_check enters budget_check(),
+    # which it does only for a requirement that names a finding.
     model_stats_rows.record_finding_outcomes(batch_state, [
         model_stats_rows.verdict_outcome(
             task_id="review-round-1", repository=repository, pr=17, head=round1_head,
             started_at="2026-12-16T04:00:00Z", recorded_at="2026-12-16T04:05:00Z",
-            finding_ids=[], reviewer_model="claude-opus-5-6",
+            finding_ids=["F1"], reviewer_model="claude-opus-5-6",
         ),
         model_stats_rows.verdict_outcome(
             task_id="review-round-1", repository=repository, pr=17, head=round1_head,
@@ -908,6 +909,53 @@ def test_a_queued_review_starts_only_while_its_writer_may_still_ask_for_it(
     else:
         assert code not in (0, os.EX_TEMPFAIL) and round_two.started == []  # it ends, and does not wait on
         assert answer in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("comments_readable", [True, False])
+def test_a_queued_review_starts_from_the_task_store(round_two, full_host, monkeypatch, capsys, comments_readable):
+    """Defect class: the waiter starts a review in the task store, which is no repository, and the budget check looks
+    for the checkout there. Every review that waited is refused. A budget that cannot be read must still refuse."""
+    from contextlib import chdir
+
+    from lu_machinery.dispatcher import host_admission, queue
+    from lu_machinery.orchestration import dead_worker_state, dispatch_isolation
+    from lu_machinery.orchestration.integration_sweep import SweepError
+
+    class Pipe(io.BytesIO):
+        def close(self):
+            sent.append(self.getvalue())
+            super().close()
+
+    sent = []
+    monkeypatch.setattr(dead_worker_state, "INITIAL_PID_NAMESPACE", dead_worker_state._pid_namespace())
+    monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker",
+                        lambda *_a, **_k: (SimpleNamespace(pid=os.getpid(), stdin=Pipe()), None))
+    with monkeypatch.context() as busy:
+        busy.setattr(host_admission, "check", Mock(side_effect=full_host))
+        assert peer_relay.serve("test-peer", json.dumps(round_two.request), io.BytesIO(b"Round 2 review brief.")) == 0
+    [ticket] = queue.tickets()
+    assert round_two.started == []
+    capsys.readouterr()
+
+    def dispatch(command, *, input, cwd, env, **_kwargs):
+        """The waiter's child in this process, so that it keeps the fixture's GitHub."""
+        with monkeypatch.context() as child, chdir(cwd):
+            child.setattr(os, "environ", env)
+            child.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(input)))
+            return cli.main(command[command.index("lu_machinery.dispatch") + 1:], initialize_process=True)
+
+    if not comments_readable:
+        monkeypatch.setattr(record_cf_verdict.GitHubAdapter, "comments", Mock(side_effect=SweepError("unreadable")))
+    monkeypatch.setattr(host_admission, "evaluate", lambda *_a, **_k: SimpleNamespace(admitted=True))
+    monkeypatch.setenv(ownership.TASK_ID_ENV, TASK)
+    monkeypatch.setattr(queue, "subprocess", SimpleNamespace(run=dispatch))
+    code = queue._attempt(json.loads(sent[0]), b"Round 2 review brief.", f"{ticket['file']}:{ticket['run_nonce']}")
+    error = capsys.readouterr().err
+    if comments_readable:
+        assert code == 0 and round_two.started == [round_two.tasks], error
+    else:
+        assert code not in (0, os.EX_TEMPFAIL) and round_two.started == []
+        assert "comment lookup failed: unreadable" in error
 
 
 def test_review_dispatch_codex_b_sub_under_ssh_short_path_and_typed_refusals(tmp_path, monkeypatch, capsys):
