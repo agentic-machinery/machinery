@@ -3454,7 +3454,9 @@ _READ_ONLY_SEAT = {"GIT_ALLOW_PROTOCOL": "file", "LU_CLAUDE_READ_ONLY_GIT_PUSH_B
 # point into a main folder.
 _REDIRECTING_ENV = ("UV_WORKING_DIR", "UV_ENV_FILE")
 _IMPLICIT_ENV = {"HOME", "TMPDIR"}
-_EXPANSION_RE = re.compile(r"\$\{(\w+)[^}]*\}|\$(\w+)|\$\(|\$[@*#?$!-]|`")
+_EXPANSION_RE = re.compile(r"\$(\w+)|\$[{(]|\$[@*#?$!-]|`")
+# An innermost ${name...}, and its operand without the subscript and the ``:-`` kind of operator.
+_BRACED_RE = re.compile(r"\$\{(\w+)(?:\[[^]{}]*\])?(?::?[-=+?])?([^{}]*)\}")
 _CD_UP_RE = re.compile(r"\b(?:cd|pushd)[ \t]+([^\s;|&<>()]*)")
 # An escape in $'...' that can spell any path.
 _NUMERIC_ESCAPE_RE = re.compile(r"\$'(?:[^'\\]|\\[^0-7xuU])*\\[0-7xuU]")
@@ -3487,7 +3489,8 @@ def _reaches(path: str, wc, roots: tuple[Path, ...], *, written: bool = False) -
         return True
     pattern = re.sub(r"\0|[\[{].*", "*", parts[first])
     return (written or prefix != Path("/")) and any(
-        prefix in root.parents and _final_component_matches(pattern, root.relative_to(prefix).parts[0])
+        folder in root.parents and _final_component_matches(pattern, root.relative_to(folder).parts[0])
+        for folder in {prefix, wc.canonicalize(prefix)}
         for root in roots
     )
 
@@ -3500,15 +3503,30 @@ def _names_main_folder(command: str, cwd: Path, wc, roots: tuple[Path, ...]) -> 
     folder of a main folder, so ``cd /home; cd ops/main`` and ``B=/home/ops; rm $B/main/f`` count.
     """
     text = re.sub(r"\$\\*(?=['\"])|[\\'\"]", "", command.replace("\\\n", ""))
+    # ``cd`` without its options; ``cd -`` and ``~-`` go to OLDPWD, a bare ``cd`` goes home.
+    text = re.sub(r"\b(cd|pushd)(?:[ \t]+-(?:-|[LPen@]+)(?![^\s;&|)]))+", r"\1", text)
+    text = re.sub(r"\b(cd|pushd)[ \t]+-(?![^\s;&|)])", r"\1 $OLDPWD", text)
+    text = re.sub(r"(?<![^\s=:])~-(?![^\s/;&|)])", "$OLDPWD", text)
+    text = re.sub(r"\b(cd|pushd)[ \t]*(?=$|[;&|\n)])", r"\1 ~", text)
     # The shell's own PWD is ``cwd``.
     names = set(re.findall(r"[A-Za-z_]\w*", text)) - {"PWD"} | _IMPLICIT_ENV
     values = {name: value for name, value in os.environ.items() if name in names and value.startswith("/")}
-    if "git-common-dir" in text or any(_in_main_folder(Path(value), wc, roots) for value in values.values()):
+    if re.search(r"git-common-dir|git-dir\)/\.\.", text) or any(_in_main_folder(Path(value), wc, roots) for value in values.values()):
         return True
-    text = re.sub(r"\b(cd|pushd)[ \t]*(?=$|[;&|\n)])", r"\1 ~", text)
-    text = _EXPANSION_RE.sub(
-        lambda m: values.get(m[1] or m[2], "\0") + (" " if m[0] in {"$(", "`"} else ""), text
-    )
+    # The operand of ``${name:-operand}`` is a word of its own. Too deep a nesting is a doubt.
+    for _ in range(20):
+        operands = [match[2] for match in _BRACED_RE.finditer(text)]
+        if not operands:
+            break
+        # ``${PWD%/.worktrees/*}`` cuts a value down to a main folder above it.
+        cut = {match[1] for match in _BRACED_RE.finditer(text) if match[2].startswith(("%", "/"))}
+        above = (Path({**os.environ, "PWD": str(cwd)}.get(name, "/")).parents for name in cut)
+        if any(_in_main_folder(folder, wc, roots) for folders in above for folder in folders):
+            return True
+        text = " ".join([_BRACED_RE.sub(lambda m: values.get(m[1], "\0"), text), *operands])
+    else:
+        return True
+    text = _EXPANSION_RE.sub(lambda m: values.get(m[1], "\0") + (" " if m[0] in {"${", "$(", "`"} else ""), text)
     words = re.split(r"[\s;|&<>()=,:]+", text)
     # How far ``..`` can climb: every ``cd`` adds up, without a limit in a loop, and then one word.
     climbs = [word.split("/").count("..") for word in _CD_UP_RE.findall(text)]
@@ -3542,6 +3560,7 @@ def _names_main_folder(command: str, cwd: Path, wc, roots: tuple[Path, ...]) -> 
             return True
         seen |= paths
         known = {os.path.normpath(path) for path in paths if not re.search(r"[\0*?\[{]", path)}
+        known |= {str(wc.canonicalize(Path(path))) for path in known}
         worktrees = (Path(path) for path in known if climb and "/.worktrees/" in path)
         if any(_in_main_folder(parent, wc, roots) for path in worktrees for parent in path.parents[:climb]):
             return True

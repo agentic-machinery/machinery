@@ -3215,14 +3215,42 @@ _LOOP = "for f in a; do rm $f; done"
         "for f in a; do rm {repo}/.venv/$f; done",
         "for f in a; do rm {repo}/node_modules/$f; done",
         "for f in a; do rm link/$f; done",
+        # The operand of an expansion, nested ones too.
+        'rm "${TARGET:-{repo}}/curriculum/tracked.md"',
+        'rm "${TARGET:={repo}}/curriculum/tracked.md"',
+        'rm "${SCRATCH:+{repo}}/curriculum/tracked.md"',
+        'rm "${TARGET:-~/main}/curriculum/tracked.md"',
+        'rm "${TARGET-{parent}}/main/curriculum/tracked.md"',
+        'rm "${TARGET:-${HOME}/main}/curriculum/tracked.md"',
+        'rm "${TARGET:-${BASE:-{parent}}/main}/curriculum/tracked.md"',
+        'git -C "${TARGET:-{repo}}" add curriculum/tracked.md',
+        f"cd ${{D:-../../../..}}; {_LOOP}",
+        # A path cut down to the main folder, and a climb out of the Git folder.
+        'rm "${PWD%%/.worktrees/*}/curriculum/tracked.md"',
+        "D=${PWD/%.worktrees*/}; rm $D/curriculum/tracked.md",
+        'rm "$(git rev-parse --absolute-git-dir)/../../../curriculum/tracked.md"',
+        # The previous folder.
+        f"cd -; {_LOOP}",
+        f"cd -- -; {_LOOP}",
+        "cd -; echo x > curriculum/tracked.md",
+        "for f in a; do rm ~-/$f; done",
+        # Options of cd.
+        f"cd -P; cd main; {_LOOP}",
+        f"cd -- ..; cd -P ..; cd -L ..; cd -P -- ..; {_LOOP}",
+        "while [ ! -d .git ]; do cd -P ..; done; " + _LOOP,
+        # A parent folder behind a symlink.
+        f"cd parent-link; cd main; {_LOOP}",
+        "for f in a; do rm parent-link/$f/tracked.md; done",
     ],
 )
 def test_issue_3910_every_way_to_name_a_main_folder_is_refused(repo: Path, command: str):
     """Fails when one spelling of a main folder goes unseen, so an undecided write into it passes."""
     dispatch = repo / ".worktrees/dispatch/claude/task-1"
     (dispatch / "link").symlink_to(repo / "curriculum", target_is_directory=True)
+    (dispatch / "parent-link").symlink_to(repo.parent, target_is_directory=True)
     command = command.replace("{repo}", str(repo)).replace("{parent}", str(repo.parent))
-    result = _bash(repo, command, cwd=dispatch, env={"HOME": str(repo.parent), "MAIN_FOLDER": str(repo)})
+    env = {"HOME": str(repo.parent), "MAIN_FOLDER": str(repo), "OLDPWD": str(repo), "SCRATCH": "/nonexistent-3910"}
+    result = _bash(repo, command, cwd=dispatch, env=env)
     assert result.returncode == 2, command
 
 
@@ -3237,12 +3265,16 @@ def test_issue_3910_every_way_to_name_a_main_folder_is_refused(repo: Path, comma
         "for f in a; do echo x > $SCRATCH/$f; done",
         "S=$(mktemp -d); cp notes.md $S/",
         "for f in a; do rm ~/scratch/$f; done",
+        "for f in a; do rm ${OUT:-/nonexistent-3910}/${f%/*}/${f##*/}; done",
+        'for f in a; do rm "${OUT:-${SCRATCH}/x}/${f[@]}"; done',
+        "cd curriculum; cd -; " + _LOOP,
+        "cd -P curriculum; " + _LOOP,
     ],
 )
 def test_issue_3910_ordinary_worktree_commands_pass(repo: Path, command: str):
     """Fails when a command that only works in its worktree or scratch is refused again."""
     dispatch = repo / ".worktrees/dispatch/claude/task-1"
-    env = {"HOME": str(repo.parent), "SCRATCH": "/nonexistent-3910"}
+    env = {"HOME": str(repo.parent), "SCRATCH": "/nonexistent-3910", "OLDPWD": str(dispatch)}
     result = _bash(repo, command.replace("{repo}", str(repo)), cwd=dispatch, env=env)
     assert result.returncode == 0, result.stderr
 

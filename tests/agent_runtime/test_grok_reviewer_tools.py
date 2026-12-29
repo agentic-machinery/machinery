@@ -732,7 +732,8 @@ def test_grok_hook_bridge_primary_checkout_write_guard(agent_runtime_roots, monk
         f"UV_ENV_FILE=/dev/stdin env -u UV_WORKING_DIR uv run bash -c 'uv run tee {probe.name}'",
     ):
         cases.append(("run_terminal_command", {"command": unknown}, False))
-        cases.append(("run_terminal_command", {"command": f"cd {primary}; {unknown}"}, True, f"'{probe.name}'"))
+        reason = f"'{probe.name}' for Bash [undecidable_write_target_after_cd]"
+        cases.append(("run_terminal_command", {"command": f"ls {primary}; {unknown}"}, True, reason))
     for tool_name, tool_input, blocked, *shown in cases:
         event = {
             "hook_event_name": "PreToolUse",
