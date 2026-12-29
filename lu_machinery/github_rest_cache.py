@@ -94,7 +94,7 @@ class GitHubRestCache:
         self._caller_budget = caller_budget
         self._monitor_pr_version = monitor_pr_version
 
-    def for_listed_pull(self, raw: dict[str, Any], *, mergeability: bool = False) -> GitHubRestCache:
+    def for_listed_pull(self, raw: dict[str, Any]) -> GitHubRestCache:
         """Only a fresh, dated listing can validate this head's comments and reviews."""
         updated = raw.get("updated_at")
         head = raw["head"]["sha"]
@@ -108,11 +108,6 @@ class GitHubRestCache:
         except ValueError:
             return self
         version = f"{updated}:{head}"
-        if mergeability:
-            base = raw.get("base")
-            if not isinstance(base, dict) or not is_commit_id(base.get("sha")):
-                return self
-            version += f":{base['sha']}"
         return GitHubRestCache(self._client, caller_budget=self._caller_budget, monitor_pr_version=version)
 
     def get_json(self, path: str, *, timeout: float) -> RestResult:
@@ -596,8 +591,8 @@ def _detail_one(
         listed = _without_details(raw, comments=comments, comments_complete=comments_complete)
         if not detail_if(listed):
             return listed
-    merge = cache.for_listed_pull(raw, mergeability=True) if reuse_unchanged else cache
-    pull = merge.get_json(f"repos/{repo}/pulls/{number}", timeout=_time_left(deadline, timeout))
+    # A conflict can appear without changing any listed field, including base.sha.
+    pull = cache.get_json(f"repos/{repo}/pulls/{number}", timeout=_time_left(deadline, timeout))
     if pull.status not in {200, 304} or not isinstance(pull.body, dict):
         raise GitHubRestError(f"pull request {number} detail unavailable", status=pull.status)
     runs, checks_complete = _check_runs(cache, repo, sha, deadline=deadline, timeout=timeout)
@@ -660,7 +655,7 @@ def list_open_prs(
 
     ``detail_if`` sees each pull with its listed fields and comments. When it refuses one, the
     other five reads for that pull are skipped and its details stay unknown.
-    Only Monitor idle orientation opts into ``reuse_unchanged``. Commit checks,
+    Only Monitor idle orientation opts into ``reuse_unchanged``. Mergeability, commit checks,
     workflow names and status are always polled independently of PR activity.
 
     ``truncated`` is set when the pull list itself stopped early. An incomplete

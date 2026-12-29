@@ -1096,7 +1096,7 @@ def test_rest_cache_with_caller_budget_reuses_304_without_charging(make_cache):
 
 
 def test_idle_refresh_reuses_only_unchanged_pr_details(make_cache, monkeypatch):
-    """The list versions comments and reviews, never checks. A failed refresh must retry."""
+    """Unchanged list fields cannot hide new conflicts or failed checks. Failed reads must retry."""
     resources = _scripted_repo()
     listed = next(path for path in resources if "/pulls?" in path)
     pr = resources[listed][1][0]
@@ -1137,8 +1137,11 @@ def test_idle_refresh_reuses_only_unchanged_pr_details(make_cache, monkeypatch):
     first = refresh()
     assert [row["number"] for row in first] == [77]
     assert {comments, reviews, pull} <= sent.keys()
+    resources[pull] = ('"conflict"', {"mergeable_state": "dirty", "requested_reviewers": []})
+    assert refresh() == [] and sent[pull] == '"pull"'
+    assert not {comments, reviews} & sent.keys()
+    resources[pull] = ('"clean"', {"mergeable_state": "clean", "requested_reviewers": []})
     assert [row["number"] for row in refresh()] == [77]
-    assert not {comments, reviews, pull} & sent.keys()
     assert checks in sent and any(path.endswith("/status") for path in sent)
 
     resources[checks][1]["check_runs"][-1]["conclusion"] = "failure"
@@ -1150,8 +1153,6 @@ def test_idle_refresh_reuses_only_unchanged_pr_details(make_cache, monkeypatch):
     assert refresh() == [] and sent[reviews] == '"reviews"'
     projected = github_rest.list_open_prs(REPO, limit=10, timeout=2, include_comments=True, reuse_unchanged=True)
     assert projected[0]["reviews"][0]["state"] == "CHANGES_REQUESTED"
-    assert refresh() == [] and not {comments, reviews, pull} & sent.keys()
-    pr["base"]["sha"] = "c" * 40
     assert refresh() == [] and pull in sent
     assert not {comments, reviews} & sent.keys()
 

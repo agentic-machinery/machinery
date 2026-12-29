@@ -2013,7 +2013,7 @@ class GitHubClient:
         # existing scoped row, never on the wire. A local hit does not renew retention.
         if monitor_pr_version and not (
             cacheable and method == "GET" and not fresh
-            and re.fullmatch(r"repos/[^/]+/[^/]+/(?:issues/\d+/comments|pulls/\d+(?:/reviews)?)", resource_path)
+            and re.fullmatch(r"repos/[^/]+/[^/]+/(?:issues/\d+/comments|pulls/\d+/reviews)", resource_path)
         ):
             monitor_pr_version = None
         version_key = ":monitor-pr-version"  # not a legal HTTP header name
@@ -2054,12 +2054,7 @@ class GitHubClient:
                 # A corrupt document cannot satisfy a 304 either.
                 cached = None
             else:
-                if resource_path.endswith(("/comments", "/reviews")):
-                    usable = isinstance(saved, list) and all(isinstance(row, dict) for row in saved)
-                else:
-                    # GitHub can finish calculating mergeability after the list was read.
-                    usable = isinstance(saved, dict) and saved.get("mergeable_state") not in (None, "", "unknown")
-                if usable:
+                if isinstance(saved, list) and all(isinstance(row, dict) for row in saved):
                     self._count(template, None, pool=resource, outcome="cache_hit")
                     return Result(saved, headers=cached_headers)
         reserved_core_budget = False
