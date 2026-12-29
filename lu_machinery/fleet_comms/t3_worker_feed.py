@@ -170,7 +170,8 @@ def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float, recent: 
     for row in rows.values():
         if "plain" not in row:  # titled before plain words
             row["name"] = neutral(row["task"])
-        if not row["finished"] or not row.get("plain"):
+        # An older map calls a cancelled run failed. Its record may be in the archive by now.
+        if not row["finished"] or not row.get("plain") or (row["state"] == "failed" and not row.get("gone")):
             paths.setdefault(row["task"], tasks / "archive" / (row["task"] + ".json"))
     for path in paths.values():
         if path.parent != tasks and path.parent.is_symlink():
@@ -323,7 +324,9 @@ class Feed:
                     if "thread" not in row:
                         thread = client.launch(digest(data["salt"], key), title, recover=off or key not in keep)
                         if thread is None:
-                            del rows[key]
+                            # The launch can still be on its way. Look again, never launch again.
+                            if row["finished"] and now - row["finished"] >= self.recent():
+                                del rows[key]
                             continue
                         row["thread"] = thread
                         save()
@@ -345,8 +348,8 @@ class Feed:
         if item["id"] != thread or item["creationSource"] != "mcp":
             raise ValueError("wrong thread")
         if item["archivedAt"]:
-            if archive or off or row["finished"]:
-                return archive
+            if off or row["finished"]:
+                return bool(row["finished"])  # also after a lost reply, or it would hold a place unseen
             client.call("organize", threadId=thread, action="unarchive")
         if archive and not off:
             client.call("organize", threadId=thread, action="archive")

@@ -65,7 +65,8 @@ class Server:
         if operation in ("launch", "list"):
             key = args["clientRequestId"]
             if operation == "list":
-                return {"threads": [self.launches[key]], "total": 1}
+                found = [self.launches[key]] if key in self.launches else []
+                return {"threads": found, "total": len(found)}
             assert "message" not in args and "generateTitle" not in args
             if key not in self.launches:
                 self.launches[key] = dict(threadId=self.create(args["title"]), projectId=args["projectId"],
@@ -82,6 +83,8 @@ class Server:
             field = {"pin": "pinnedAt", "settle": "settledAt", "archive": "archivedAt"}[action.removeprefix("un")]
             item[field] = None if action.startswith("un") else datetime.now(UTC).isoformat()
         self.save(item)
+        if self.fault == f"lost {action}":
+            raise ConnectionResetError
         return dict(sequence=len(self.calls), threadId=item["id"], title=item["title"])
 
     def composer(self, tid, message, text, source="web"):
@@ -246,6 +249,65 @@ def test_rows_that_fall_out_are_archived_once_and_stay_out(trial):
     assert sorted(archived) == sorted(threads.values())
     assert not [args for _, args in server.calls if args.get("action") == "unarchive"]
     assert not server.thread(foreign)["archivedAt"] and len(server.launches) == 6
+
+
+def test_launch_that_arrives_after_a_cancellation_is_archived(trial):
+    service, server = trial
+    path = _write_task(service.tasks, "build")
+    server.fault = "offline"
+    assert not service.tick(server)
+    (_, launch), = [call for call in server.calls if call[0] == "launch"]
+    server.fault = None
+    server.calls.clear()
+    change(path, status="cancelled", finished_at=datetime.now(UTC).isoformat())
+    assert service.tick(server)
+    assert not server.launches  # T3 has not finished the first request yet
+    server.call("launch", **launch)
+    server.calls.clear()
+    for _ in range(2):
+        assert service.tick(server)
+    thread, = [item["threadId"] for item in server.launches.values()]
+    assert server.thread(thread)["archivedAt"]
+    assert not [operation for operation, _ in server.calls if operation == "launch"]
+
+
+@pytest.mark.parametrize("cause", ["lost reply", "wider window"])
+def test_archived_failure_does_not_hold_a_place(trial, cause):
+    service, server = trial
+    service = dataclasses.replace(service, limits={**service.limits, "max_failed": 1})
+    now = datetime.now(UTC)
+    path, first = start(service, server, "first")
+    change(path, status="failed", finished_at=(now - timedelta(minutes=70)).isoformat())
+    ended(service, "older", "failed", 80)
+    assert service.tick(server)
+    assert listed(service, server) == {"first"}
+    if cause == "lost reply":
+        newer = ended(service, "newer", "failed", 1)
+        server.fault = "lost archive"
+        assert not service.tick(server) and server.thread(first)["archivedAt"]
+        server.fault = None
+        change(newer, status="running", finished_at=None, run_nonce="b" * 32, started_at=now.isoformat())
+    else:
+        narrow = dataclasses.replace(service, limits={**service.limits, "recent_hours": 1})
+        for _ in range(3):
+            assert narrow.tick(server)
+        assert server.thread(first)["archivedAt"] and service.load()["rows"] == {}
+    for _ in range(3):
+        assert service.tick(server)
+    assert listed(service, server) == ({"newer", "older"} if cause == "lost reply" else {"older"})
+    assert server.thread(first)["archivedAt"]
+
+
+def test_upgrade_recognises_a_cancelled_run_in_the_task_archive(trial):
+    service, server = trial
+    path, tid = start(service, server, "build")
+    change(path, status="failed", finished_at=datetime.now(UTC).isoformat())
+    assert service.tick(server)  # what the earlier feed stored for a cancelled run
+    change(path, status="cancelled")
+    (service.tasks / "archive").mkdir()
+    path.rename(service.tasks / "archive" / path.name)
+    assert service.tick(server)
+    assert server.thread(tid)["archivedAt"]
 
 
 def test_failure_after_a_good_run_of_the_same_task_is_shown(trial):
