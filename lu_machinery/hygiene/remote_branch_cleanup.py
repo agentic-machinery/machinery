@@ -187,14 +187,15 @@ class GitHub:
 
     def open_pr_page(self, after: str | None) -> dict:
         owner, repo = self.repo.split("/")
+        connection = (
+            "pullRequests(states:OPEN,orderBy:{field:CREATED_AT,direction:ASC},first:100,after:$after)"
+            " {totalCount pageInfo {hasNextPage endCursor} nodes {number state headRefName headRefOid"
+            " headRepository {nameWithOwner} baseRefName baseRepository {nameWithOwner}}}"
+        )
         result = self._query(
             ["$owner:String!", "$repo:String!", "$after:String"],
             {"owner": owner, "repo": repo, "after": after},
-            [
-                "pullRequests(states:OPEN,orderBy:{field:CREATED_AT,direction:ASC},first:100,after:$after)"
-                " {totalCount pageInfo {hasNextPage endCursor} nodes {number state headRefName headRefOid"
-                " headRepository {nameWithOwner} baseRefName baseRepository {nameWithOwner}}}"
-            ],
+            [connection],
             {"databaseId", "nameWithOwner", "pullRequests"},
         )
         page = result["pullRequests"]
