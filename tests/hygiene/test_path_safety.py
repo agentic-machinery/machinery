@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from lu_machinery.common.repo_root import machinery_root
 from lu_machinery.hygiene import lint_raw_rm_rf
 from lu_machinery.path_safety import assert_delete_target
 from tests.helpers.product_tree import configured_roots  # noqa: F401
@@ -330,7 +331,10 @@ def test_directory_under_home_stays_approvable(
 
 def test_raw_rm_rf_lint_allowlists_scoped_shell_cleanups() -> None:
     """services.sh lockdirs/caches stay allowlisted; new unscoped hits fail."""
-    findings = lint_raw_rm_rf.find_raw_rm_rf()
+    # CI removes the checkout package. The configured product fixture has no machinery scripts.
+    root = machinery_root().parent
+    assert lint_raw_rm_rf.iter_scan_paths(root), "no packaged shell scripts scanned"
+    findings = lint_raw_rm_rf.find_raw_rm_rf(root)
     assert findings == [], f"unscoped raw rm -rf: {findings}"
 
 
@@ -377,7 +381,9 @@ def test_raw_rm_rf_lint_allowlist_keyed_by_content_not_line(tmp_path: Path) -> N
 def test_control_plane_sqlite_lint_allowlists_remaining_direct_opens() -> None:
     from lu_machinery.hygiene import lint_control_plane_sqlite
 
-    violations = lint_control_plane_sqlite.find_unallowlisted_connects()
+    root = machinery_root().parent
+    assert lint_control_plane_sqlite.iter_scan_paths(root), "no packaged Python files scanned"
+    violations = lint_control_plane_sqlite.find_unallowlisted_connects(root)
     assert violations == [], f"unallowlisted control-plane sqlite opens: {violations}"
 
 

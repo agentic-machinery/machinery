@@ -1200,6 +1200,91 @@ def test_changed_record_alone_is_checked_in_its_pull_request_but_stops_no_public
     assert publish({}, [path]) is None
 
 
+@pytest.mark.parametrize("page", [PERSON, "hist/story"])
+def test_only_a_whole_clean_story_run_can_supply_the_reread(site, page):
+    """A missing part, a declined point or a prior fingerprint still requires more evidence."""
+    root, record, _ = site
+    answer = json.loads(record["response"].splitlines()[-1])
+    del record["before_fingerprint"]
+    record.update(page=page, task=["last", "last"], must=[], must_count=0)
+    task = root / "tasks/last"
+    run = dict(json.loads(task.with_suffix(".json").read_text()), page=page)
+
+    def check(*, last=answer, result=None, **changes):
+        response = json.dumps(answer) + "\n" + json.dumps(last)
+        reply = response if result is None else result
+        route = changes.get("page", page)
+        task.with_suffix(".result").write_text(reply)
+        write(task.with_suffix(".json"), dict(run, page=route, result_sha256=sha(reply)))
+        rec = dict(record, response=response, response_sha256=sha(response), **changes)
+        rows = list(proof.readings(route, rec, proof.Runs(root, route), {"teacher_reread": {}}))
+        return {row.step: row.reason if row.code else row.outcome for row in rows}
+
+    complete = {"teacher_read": "proved", "teacher_repairs": "proved", "teacher_reread": "proved"}
+    assert check(last=dict(answer, could=["Optional edit"])) == complete
+    for other in (PAGE, "a2/lesson-01", "bio/index", "hist/index"):
+        assert check(page=other)["teacher_reread"] == "no second answer"
+    assert check(result=json.dumps(answer))["teacher_read"] == "no answer for record line 2"
+    assert check(task=["last", "absent", "missing"])["teacher_read"] == "invalid reading tasks"
+    assert check(fingerprint=OLD)["teacher_read"] == "wrong page version"
+    assert check(before_fingerprint=NEW)["teacher_reread"] == "no second answer"
+    point = {"place": "2", "issue": "wrong"}
+    assert check(last=dict(answer, must=[point]), must_count=1,
+                 must=[dict(point, status="declined", proof="source")])["teacher_reread"] == "no second answer"
+    assert check(last=dict(answer, page="hist/other"))["teacher_reread"] == "no second answer"
+    assert check(editor="gemini-4-hydrogen")["teacher_reread"] == "no second answer"
+    assert check(must_count=1)["teacher_repairs"] == "unsettled findings"
+    assert check(model=SOL)["teacher_read"] == "model differs"
+    run["status"] = "timeout"
+    assert check()["teacher_read"] == "run did not finish successfully"
+    run.update(status="done", model="claude-opus-5-6")
+    assert check(model=run["model"], writer="gemini-4-hydrogen") == complete
+    assert check(model=run["model"], writer=SOL)["teacher_reread"] == "no second answer"
+
+
+def test_one_story_run_proves_all_teacher_steps_but_must_precede_final_review(life, capsys):
+    """A missing reread proof blocks release, or its missing timestamp lets an early final review through."""
+    root, record, *_, prove = life
+    path = root / "plans/workflow/life.json"
+    workflow = json.loads(path.read_text())
+    workflow["steps"].append(dict(id="teacher_repairs", required_for_publish=True, proof={}, needs=["teacher_read"]))
+    for step in workflow["steps"]:
+        if step["id"] == "teacher_reread":
+            step["needs"] = ["teacher_repairs"]
+        if step["id"] == "final_read":
+            step["needs"] = ["teacher_reread"]
+    write(path, workflow)
+    reply = record["response"].splitlines()[-1]
+    del record["before_fingerprint"]
+    record.update(task="last", response=reply, response_sha256=sha(reply), must=[], must_count=0)
+    code, out = prove(capsys)
+    assert code == 0, out
+    for step in ("teacher_read", "teacher_repairs", "teacher_reread", "final_read"):
+        assert f"{PERSON}  {step}  proved" in out
+    teacher = root / f"plans/teacher-reads/{PERSON}.json"
+    teacher.unlink()
+    assert proof.main(["--page", PERSON]) == 1
+    assert "teacher_read  missing  page record or fingerprint" in capsys.readouterr().out
+    teacher.write_text("{")
+    assert proof.main(["--page", PERSON]) == 1
+    assert "teacher_read  missing  damaged JSON" in capsys.readouterr().out
+    times = record["step_timestamps"]
+    times.update(teacher_read=stamp(7), teacher_reread=stamp(7))
+    assert prove(capsys)[0] == 0
+    times["teacher_repairs"] = stamp(7)
+    assert "teacher_reread  missing  does not follow teacher_repairs" in prove(capsys)[1]
+    del times["teacher_repairs"]
+    times["teacher_reread"] = stamp(8)
+    assert "teacher_reread  missing" in prove(capsys)[1]
+    del times["teacher_reread"]
+    times["teacher_read"] = stamp(8)
+    assert "final_read  missing  does not follow teacher_read" in prove(capsys)[1]
+    del times["teacher_read"]
+    task = root / "tasks/last.json"
+    write(task, dict(json.loads(task.read_text()), finished_at=stamp(8)))
+    assert "final_read  missing  does not follow teacher_read" in prove(capsys)[1]
+
+
 def test_first_reading_cannot_take_the_time_of_the_second(life, capsys):
     """Defect class: two readings of an unchanged text share its fingerprint, so one run gives both times."""
     root, record, *_, prove = life
@@ -1252,7 +1337,9 @@ def test_one_repeated_reading_opens_a_page_from_before_the_records(life, capsys,
     check("gemini-4-neon", present, 2, day="2026-12-26")
     result, out = prove(capsys)
     assert result == code
-    assert ("teacher_reread  missing  no second answer" in out) == bool(code)
+    # The newer page owes a reread. Its one clean teacher run proves it, independently of the source quota.
+    assert ("teacher_reread  proved" in out) == bool(code)
+    assert "teacher_reread  missing" not in out
     assert ("source_check  missing  1 of 2 whole readings have a finished run" in out) == bool(code)
 
 

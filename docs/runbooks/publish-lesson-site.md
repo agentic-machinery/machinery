@@ -20,9 +20,15 @@ Resolve each reported point, restore any unreadable evidence marked `unknown`, a
 Keep every JSON answer from a teacher reply on its own line, unchanged and in order.
 Keep consecutive answers from one run together and on one page version. Name the run
 once in `task`, or list run IDs in order. Older lists can repeat an ID for each answer.
-Several answers from one run cannot supply a required rereading. If the check names
-missing answer digests, match each against the original reply and restore the missing
-lines. Keep prose notes separate from JSON answers.
+If the check names missing answer digests, match each against the original reply
+and restore the missing lines. Keep prose notes separate from JSON answers.
+
+For a life or history lesson, one finished run by an eligible teacher proves
+`teacher_read`, `teacher_repairs` and `teacher_reread` if it answers every named part
+for the current fingerprint, every answer has an empty `must` list and the record
+has no `before_fingerprint`. Leave the two extra times out and get a separate final
+review afterwards. In all other cases, including A1, several answers from one run
+cannot supply a required rereading.
 
 For a sentence in the teacher’s `must` list, copy the sentence exactly into the
 corresponding repair’s `issue`. For a structured finding, match both `place` and
