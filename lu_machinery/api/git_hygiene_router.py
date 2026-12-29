@@ -25,11 +25,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any, TypeGuard, cast
+from typing import Annotated, Any, Literal, TypedDict, TypeGuard, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import JSONResponse
-from pydantic import AfterValidator, BaseModel
+from pydantic import AfterValidator, AwareDatetime, BaseModel, Field
 
 from lu_machinery.api.config import monitor_projects
 from lu_machinery.common import github_client, json_depth
@@ -52,7 +52,7 @@ from lu_machinery.orchestration.task_record_store import (
 )
 from lu_machinery.telemetry import emit
 
-from . import panel_values
+from . import panel_values, snapshot_store
 from .delegate_router import _authoritative_task_repository, active_snapshot
 from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .opsec_sanitize import sanitize_text
@@ -774,21 +774,21 @@ def _connection(data: dict[str, Any], name: str) -> tuple[dict[str, Any], dict[s
 
 
 def _pages(
-    cwd: Path, query: str, connection_name: str, owner: str, name: str, **filters: str,
+    cwd: Path, query: str, connection_name: str, owner: str, name: str,
+    *, after: str | None = None, pages_read: int = 0, **filters: str,
 ) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
     """Each page's ``(repository, connection)``, in GitHub's order, up to the page limit."""
-    after: str | None = None
-    for _ in range(_PAGE_LIMIT):
+    for _ in range(pages_read, _PAGE_LIMIT):
         variables = {"owner": owner, "name": name, **filters}
         if after:
             variables["after"] = after
         repository, connection = _connection(_graphql(cwd, query, **variables), connection_name)
-        yield repository, connection
         after = connection["pageInfo"].get("endCursor")
+        if connection["pageInfo"]["hasNextPage"] and (not isinstance(after, str) or not after):
+            raise _ReadFailed("github_invalid_response")
+        yield repository, connection
         if not connection["pageInfo"]["hasNextPage"]:
             return
-        if not isinstance(after, str) or not after:
-            raise _ReadFailed("github_invalid_response")
     raise _ReadFailed("page_limit")
 
 
@@ -802,6 +802,7 @@ def _pull_request_record(node: object) -> dict[str, Any]:
     closing_nodes = closing.get("nodes") if isinstance(closing, dict) else None
     if (type(number) is not int or number < 1 or state is None or not isinstance(head, str)
             or not (oid is None or (isinstance(oid, str) and _SHA.fullmatch(oid))) or not isinstance(updated, str)
+            or not panel_values.timestamp(updated)
             or not isinstance(closing_nodes, list)
             or not all(isinstance(item, dict) and type(item.get("number")) is int for item in closing_nodes)):
         raise _ReadFailed("github_invalid_response")
@@ -811,9 +812,7 @@ def _pull_request_record(node: object) -> dict[str, Any]:
 
 @dataclass
 class _PrIndex:
-    """Every PR of one repository by number: the facts that decide a branch's class never change once
-    a PR is closed, so the index is read in full once per process and then kept current by reading only
-    the PRs updated since (newest first), not the whole history on every report.
+    """Every PR of one repository by number. Disk rows stay unpublished until refreshed.
 
     The published fields (everything but ``lock``) change together under ``state``, and ``rows`` is replaced
     whole, never edited in place, so a report reads one consistent snapshot while a fill or refresh runs.
@@ -837,19 +836,59 @@ class _PrIndex:
 # slug (lowercased) -> index. In-process, like ``_merged_memo``.
 _pr_indexes: dict[str, _PrIndex] = {}
 _pr_indexes_lock = threading.Lock()
+_full_read_lock = threading.Lock()
 
 
-def _read_pr_pages(cwd: Path, owner: str, name: str, *, since: str | None) -> tuple[list[dict[str, Any]], int]:
-    """Read all PRs in creation order, or the overlapping updates newest first, with GitHub's count."""
+class _SavedPr(TypedDict):
+    number: Annotated[int, Field(gt=0)]
+    state: Literal["open", "merged", "closed"]
+    head_ref: str
+    head_sha: Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")] | None
+    updated_at: str
+    issues: list[int]
+
+
+class _Checkpoint(BaseModel):
+    version: Literal["pr-index-v1"]
+    slug: str
+    rows: list[_SavedPr]
+    after: Annotated[str, Field(min_length=1)] | None
+    pages: Annotated[int, Field(ge=0, lt=_PAGE_LIMIT)]
+    watermark: AwareDatetime
+
+
+def _checkpoint_path(slug: str, ctx: MonitorContext | None) -> Path:
+    return snapshot_store.snapshot_dir(resolve_context(ctx)) / f"pr-index.{slug.lower().replace('/', '.')}.json"
+
+
+def _load_checkpoint(path: Path, slug: str) -> _Checkpoint | None:
+    try:
+        saved = _Checkpoint.model_validate_json(path.read_bytes(), strict=True)
+        if (saved.slug == slug.lower() and saved.watermark.year > 1 and bool(saved.after) == bool(saved.pages)
+                and all(panel_values.timestamp(row["updated_at"]) for row in saved.rows)):
+            return saved
+    except (ValueError, OSError):
+        pass
+    return None
+
+
+def _save_checkpoint(path: Path, slug: str, rows: list[dict[str, Any]], watermark: datetime,
+                     after: str | None = None, pages: int = 0) -> None:
+    snapshot_store._atomic_write_json(path, {
+        "version": "pr-index-v1", "slug": slug.lower(), "rows": rows, "watermark": _isoformat_z(watermark),
+        "after": after, "pages": pages,
+    })
+
+
+def _read_pr_pages(cwd: Path, owner: str, name: str, *, since: str) -> tuple[list[dict[str, Any]], int]:
+    """Read overlapping updates, newest first, with GitHub's count."""
     rows: list[dict[str, Any]] = []
     total = 0
-    # Updates can move a PR across the cursor while a long full read is in flight.
-    field, direction = ("CREATED_AT", "ASC") if since is None else ("UPDATED_AT", "DESC")
-    for _repository, connection in _pages(cwd, _PR_QUERY, "pullRequests", owner, name, field=field, direction=direction):
+    for _, connection in _pages(cwd, _PR_QUERY, "pullRequests", owner, name, field="UPDATED_AT", direction="DESC"):
         total = connection["totalCount"]
         page = [_pull_request_record(node) for node in connection["nodes"]]
         rows.extend(page)
-        if since is not None and page and page[-1]["updated_at"] < since:
+        if page and page[-1]["updated_at"] < since:
             break
     return rows, total
 
@@ -876,9 +915,43 @@ def _store_pr_rows(index: _PrIndex, rows: list[dict[str, Any]], total: int, *, r
         index.ready = True
 
 
-def fill_pr_index(slug: str, cwd: Path) -> None:
-    """Read the whole PR history of ``slug`` into its index (the one slow read of a process; also the
-    re-read of an index whose rows are not GitHub's count, for example after a PR was deleted)."""
+def _fill_history(index: _PrIndex, slug: str, cwd: Path, path: Path, saved: _Checkpoint | None) -> None:
+    owner, _, name = slug.partition("/")
+    rows: list[dict[str, Any]] = [dict(row) for row in saved.rows] if saved else []
+    watermark = saved.watermark if saved else datetime.now(UTC)
+    after, pages = (saved.after, saved.pages) if saved else (None, 0)
+    for _, connection in _pages(cwd, _PR_QUERY, "pullRequests", owner, name, after=after, pages_read=pages,
+                                field="CREATED_AT", direction="ASC"):
+        rows.extend(_pull_request_record(node) for node in connection["nodes"])
+        pages += 1
+        info = connection["pageInfo"]
+        if info["hasNextPage"]:
+            _save_checkpoint(path, slug, rows, watermark, info["endCursor"], pages)
+        else:
+            total = connection["totalCount"]
+            if pages > 1:
+                # Earlier pages may have changed during a long or interrupted fill.
+                _save_checkpoint(path, slug, rows, watermark)
+                updates, total = _read_pr_pages(cwd, owner, name, since=_overlap(watermark))
+                rows.extend(updates)
+            _store_pr_rows(index, rows, total, replace=True)
+
+
+def _overlap(watermark: datetime) -> str:
+    return _isoformat_z(watermark - timedelta(seconds=_PR_REFRESH_OVERLAP_S))
+
+
+def _persist_index(index: _PrIndex, path: Path, slug: str) -> None:
+    if index.complete:
+        watermark = datetime.fromisoformat(index.newest) if index.newest else datetime.now(UTC)
+        _save_checkpoint(path, slug, list(index.rows.values()), watermark)
+    else:
+        snapshot_store._atomic_write_json(path, {})  # discard a cursor that missed a deletion
+
+
+def fill_pr_index(slug: str, cwd: Path, ctx: MonitorContext | None = None) -> None:
+    """Refresh a disk snapshot, resume an interrupted fill or rebuild a mismatched index."""
+    path = _checkpoint_path(slug, ctx)
     owner, _, name = slug.partition("/")
     with _pr_indexes_lock:
         index = _pr_indexes.setdefault(slug.lower(), _PrIndex())
@@ -886,8 +959,16 @@ def fill_pr_index(slug: str, cwd: Path) -> None:
         with index.state:
             index.filling = True
         try:
-            rows, total = _read_pr_pages(cwd, owner, name, since=None)
-            _store_pr_rows(index, rows, total, replace=True)
+            saved = _load_checkpoint(path, slug)
+            if saved and saved.after is None and not index.ready:
+                updates, total = _read_pr_pages(cwd, owner, name, since=_overlap(saved.watermark))
+                _store_pr_rows(index, [dict(row) for row in saved.rows] + updates, total, replace=True)
+            else:
+                with index.state:
+                    index.ready = index.complete = False
+                with _full_read_lock:
+                    _fill_history(index, slug, cwd, path, saved if saved and saved.after else None)
+            _persist_index(index, path, slug)
         except _ReadFailed as exc:
             now = time.monotonic()
             with index.state:
@@ -900,21 +981,23 @@ def fill_pr_index(slug: str, cwd: Path) -> None:
                 index.filling = False
 
 
-def _refresh_pr_index(index: _PrIndex, slug: str, cwd: Path) -> None:
+def _refresh_pr_index(index: _PrIndex, slug: str, cwd: Path, ctx: MonitorContext | None) -> None:
     """Fold the PRs updated since the index's newest one (less an overlap) into it; a failure leaves it stale."""
     owner, _, name = slug.partition("/")
-    newest = datetime.fromisoformat(index.newest.replace("Z", "+00:00")) if index.newest else None
-    since = _isoformat_z(newest - timedelta(seconds=_PR_REFRESH_OVERLAP_S)) if newest else None
+    since = _overlap(datetime.fromisoformat(index.newest) if index.newest else datetime.now(UTC))
     try:
         rows, total = _read_pr_pages(cwd, owner, name, since=since)
+        previous = index.rows
         _store_pr_rows(index, rows, total, replace=False)
+        if not index.complete or index.rows != previous:
+            _persist_index(index, _checkpoint_path(slug, ctx), slug)
     except _ReadFailed as exc:
         with index.state:
             index.failure = f"pr_refresh_failed:{exc.reason}"
             index.refreshed_at = time.monotonic()
 
 
-def _pr_view(slug: str, cwd: Path) -> dict[str, Any]:
+def _pr_view(slug: str, cwd: Path, ctx: MonitorContext | None = None) -> dict[str, Any]:
     """The PR index as the report reads it: ``status`` ok or unavailable (with ``reason``), and lookups by tip and name.
 
     The first read of a repository starts the full fill in the background and answers ``warming``; a ready
@@ -933,11 +1016,13 @@ def _pr_view(slug: str, cwd: Path) -> dict[str, Any]:
         if start_fill:
             index.filling = True
         refresh = index.ready and not index.filling and refresh_due and index.lock.acquire(blocking=False)
+        if refresh:
+            index.failure = "pr_refresh_pending"
     if start_fill:
-        threading.Thread(target=bind_collector_batch(fill_pr_index), args=(slug, cwd), name="git-pr-index-fill", daemon=True).start()
+        threading.Thread(target=bind_collector_batch(fill_pr_index), args=(slug, cwd, ctx), name="git-pr-index-fill", daemon=True).start()
     if refresh:
         try:
-            _refresh_pr_index(index, slug, cwd)
+            _refresh_pr_index(index, slug, cwd, ctx)
         finally:
             index.lock.release()
     with index.state:
@@ -1094,6 +1179,7 @@ def _worktree_commit_times(records: list[dict[str, Any]], cwd: Path) -> dict[str
 
 def compute_repo_leftovers(
     project_root: Path, key: str, *, tasks_dir: Path | None = None, repos: dict[str, FleetRepo] | None = None,
+    ctx: MonitorContext | None = None,
 ) -> dict[str, Any]:
     """The leftovers report of one fleet repository.
 
@@ -1133,7 +1219,7 @@ def compute_repo_leftovers(
         worktree_future = pool.submit(_list_worktrees, checkout)
         branches = _list_local_branches(checkout)
         worktrees = worktree_future.result()
-        view = _pr_view(slug, checkout)
+        view = _pr_view(slug, checkout, ctx)
         remote_result = remote_future.result()
     if isinstance(remote_result, _ReadFailed):
         remote, default_branch, open_counts, remote_failure = None, None, None, remote_result.reason
@@ -2165,7 +2251,7 @@ def _default_cleanup(ctx: MonitorContext) -> CleanupReport | dict[str, Any]:
 
 
 def _repo_leftovers(ctx: MonitorContext, repo: str) -> dict[str, Any]:
-    return compute_repo_leftovers(ctx.roots.project_root, repo, tasks_dir=ctx.roots.batch_state_dir / "tasks")
+    return compute_repo_leftovers(ctx.roots.project_root, repo, tasks_dir=ctx.roots.batch_state_dir / "tasks", ctx=ctx)
 
 
 _default_cleanup_swr = swr_route("git-cleanup", GIT_CLEANUP_TTL_S)(_default_cleanup)
