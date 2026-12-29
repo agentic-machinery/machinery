@@ -846,11 +846,12 @@ def test_pr_create_refuses_duplicate_pr_by_normalized_title_without_replacement_
     assert all(call[:3] != ["gh", "pr", "create"] for call in rl_sent)
 
 
-def _failed_pr(number, title, body, closed_at, *, merged=False, state="closed", repo="unit/public"):
+def _failed_pr(number, title, body, closed_at, *, merged=False, state="closed", repo="unit/public", association="MEMBER"):
     return {
         "event": "cross-referenced",
         "source": {"type": "issue", "issue": {
             "number": number, "title": title, "body": body, "state": state, "closed_at": _iso(closed_at),
+            "author_association": association,
             "repository": {"full_name": repo}, "pull_request": {"merged_at": _iso(closed_at) if merged else None},
         }},
     }
@@ -945,20 +946,43 @@ def test_pr_create_keeps_other_deliverables_on_the_same_ticket_separate(tmp_path
     ], title=title)
 
 
-@pytest.mark.parametrize("already_published", [False, True])
-def test_pr_create_does_not_count_a_documented_replacement_as_a_failure(tmp_path, monkeypatch, already_published) -> None:
-    """Defect class: a documented replacement chain counts both predecessor and successor, or neither."""
+@pytest.mark.parametrize(
+    "merged, association, exempt",
+    [
+        pytest.param(True, "MEMBER", True, id="trusted-and-merged"),
+        pytest.param(True, "NONE", False, id="untrusted-replacement"),
+        pytest.param(False, "MEMBER", False, id="reworded-failed-retry"),
+    ],
+)
+def test_pr_create_counts_failures_unless_a_trusted_replacement_landed(tmp_path, monkeypatch, merged, association, exempt):
+    """Defect class: a replacement claim from a failed or untrusted PR clears an earlier failure."""
     replacement = "Refs #300\nSupersedes #31\nReplacement reason: The base moved during a planned migration.\n"
-    if already_published:
-        successor = _failed_pr(34, "feat: finish the migration", replacement, _NOW, merged=True)
+    successor = _failed_pr(
+        34, "feat: finish the migration", replacement, _NOW, merged=merged, association=association,
+    )
+    if exempt:
         _open_pr(tmp_path, monkeypatch, [*_TWO_FAILED, successor])
-        failed_successor = _failed_pr(34, "feat: build the card (retry 3)", replacement, _NOW)
-        with pytest.raises(gate.PublishBlocked, match=r"PR_RETRY_REFUSED.*#32.*#34"):
-            _open_pr(tmp_path, monkeypatch, [*_TWO_FAILED, failed_successor])
     else:
-        _open_pr(tmp_path, monkeypatch, _TWO_FAILED, body=replacement)
         with pytest.raises(gate.PublishBlocked, match=r"PR_RETRY_REFUSED.*#31.*#32"):
-            _open_pr(tmp_path, monkeypatch, _TWO_FAILED, body="Refs #300\nSupersedes #31\n")
+            _open_pr(tmp_path, monkeypatch, [*_TWO_FAILED, successor])
+
+
+def test_pr_create_duplicate_replacement_paperwork_does_not_clear_two_failed_retries(tmp_path, monkeypatch) -> None:
+    """Defect class: the same documentation required for recent duplicates clears the diagnosis gate."""
+    title = "feat: build the card"
+    reason = "Replacement reason: The updated card keeps the existing article links.\n"
+    second_body = f"Refs #300\nSupersedes #31\n{reason}"
+    third_body = f"Refs #300\nSupersedes #31, #32\n{reason}"
+    first = _failed_pr(31, title, "Refs #300\n", _NOW - timedelta(days=3))
+    second = _failed_pr(32, title, second_body, _NOW - timedelta(days=2))
+    closed = []
+    for event in (first, second):
+        pull = event["source"]["issue"]
+        closed.append(dict(pull, updated_at=pull["closed_at"], merged_at=None))
+    _open_pr(tmp_path, monkeypatch, [first], body=second_body, closed_prs=closed[:1])
+    with pytest.raises(gate.PublishBlocked, match=r"PR_RETRY_REFUSED.*#31.*#32"):
+        _open_pr(tmp_path, monkeypatch, [first, second], body=third_body, closed_prs=closed)
+    _open_pr(tmp_path, monkeypatch, [first, second, _comment(_NOW, _DIAGNOSIS)], body=third_body, closed_prs=closed)
 
 
 def test_pr_create_retry_refusal_points_to_the_open_pr_first(tmp_path, monkeypatch) -> None:

@@ -3070,7 +3070,6 @@ def _refuse_undiagnosed_retry(
     release_links = _pr_issue_links(f"Refs {tracker}", gh_repo) if tracker else []
     release_issues = {(repo_name.lower(), num) for repo_name, num, _ in release_links}
     retry_title = _pr_retry_title(title)
-    replacements = _documented_pr_replacements(body, gh_repo)
     for ref_repo, number, _is_closing in _pr_issue_links(body, gh_repo):
         key = (ref_repo.lower(), number)
         if key in release_issues:
@@ -3105,7 +3104,7 @@ def _refuse_undiagnosed_retry(
             raise gate.PublishBlocked(unreadable)
         failed: dict[int, datetime] = {}
         open_attempts: set[int] = set()
-        superseded = replacements.copy()
+        superseded: set[int] = set()
         diagnosed_at: list[datetime] = []
         try:
             pages = json_depth.loads(result.stdout, max_depth=512)
@@ -3127,14 +3126,20 @@ def _refuse_undiagnosed_retry(
                         continue
                     pull_number = pull["number"]
                     pull_body = pull["body"] or ""
-                    superseded.update(pr for pr in _documented_pr_replacements(pull_body, gh_repo) if pr < pull_number)
-                    if not retry_title or _pr_retry_title(pull["title"]) != retry_title:
-                        continue
                     if key not in {(name.lower(), num) for name, num, _ in _pr_issue_links(pull_body, gh_repo)}:
                         continue
-                    if pull["state"] == "open":
+                    state = pull["state"]
+                    if state == "closed" and pull["pull_request"]["merged_at"] is not None:
+                        if pull.get("author_association") in TRUSTED_ASSOCIATIONS:
+                            superseded.update(
+                                pr for pr in _documented_pr_replacements(pull_body, gh_repo) if pr < pull_number
+                            )
+                        continue
+                    if not retry_title or _pr_retry_title(pull["title"]) != retry_title:
+                        continue
+                    if state == "open":
                         open_attempts.add(pull_number)
-                    elif pull["state"] == "closed" and pull["pull_request"]["merged_at"] is None:
+                    elif state == "closed":
                         failed[pull_number] = _parse_utc_timestamp(pull["closed_at"])
         except (ValueError, TypeError, KeyError, AttributeError):
             raise gate.PublishBlocked(unreadable) from None

@@ -11,10 +11,11 @@ final punctuation, a leading `[hold]` and trailing counters such as `(attempt 3)
 Use a stable title for each deliverable. For example, two lesson units on one issue can each
 have their own title. Rewording a title can make the gate miss a retry.
 
-A documented replacement with both `Supersedes #N` and a `Replacement reason:` line of at least
-20 visible characters removes #N from the failure count. Its successor can still count when
-it closes without merging. The new PR body and other PRs visible on the issue timeline can
-document the replacement. Recent duplicates still go through the separate duplicate check.
+A merged PR from an owner, member or collaborator can remove the PR it replaced from the
+failure count. Its body must link the issue and include both `Supersedes #N` and a
+`Replacement reason:` line of at least 20 visible characters. An ordinary retry can use
+the same lines to meet the separate duplicate check. Its earlier failures still count
+until there is a diagnosis or a documented, merged successor.
 
 The configured `release_issue` in `lu_machinery/config/fleet_repos.yaml` is exempt.
 
