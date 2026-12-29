@@ -86,10 +86,10 @@ _KEYED_MUTATION_FAILOVER_ENABLED = False
 #
 # One typed concept: the Monitor **base URL** — ``scheme://host[:port]`` with
 # NO path. The client derives every endpoint URL by appending a path to a base
-# URL, so a base URL that smuggles in an endpoint path (the historical
-# ``AB_MONITOR_URL=http://localhost:8765/api/state/summary`` default leaking
-# into the multi-URL branch) concatenates into requests like
-# ``/api/state/summary/api/state/manifest``. Every accepted value is therefore
+# URL, so a base URL that smuggles in an endpoint path (a legacy
+# ``AB_MONITOR_URL=http://localhost:8765/api/...`` default leaking into the
+# multi-URL branch) would double-prefix requests such as
+# ``/api/.../api/state/manifest``. Every accepted value is therefore
 # normalized to its bare origin exactly once, here.
 #
 # ``MONITOR_API_URLS`` is the canonical env var; the rest are deprecated

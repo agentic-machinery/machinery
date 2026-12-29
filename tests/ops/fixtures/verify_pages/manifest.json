@@ -99,7 +99,7 @@
       "template": "product_home",
       "ready_selector": "body[data-ready='true']",
       "source_fixtures": {
-        "/api/dashboard/overview": {
+        "/api/product/overview": {
           "meta": {"age_s": 12, "stale_after_s": 60, "stale": false},
           "tracks": [
             {"id": "a1", "published_mdx": 14, "plan_reviewed": 0},
@@ -111,7 +111,7 @@
         {
           "row": "totals",
           "fact": "tracks",
-          "source_endpoint": "/api/dashboard/overview",
+          "source_endpoint": "/api/product/overview",
           "source_pointer": "count:tracks",
           "row_selector": "div[data-row='totals']",
           "cell_selector": "[data-fact='tracks']",
@@ -120,7 +120,7 @@
         {
           "row": "totals-published",
           "fact": "published",
-          "source_endpoint": "/api/dashboard/overview",
+          "source_endpoint": "/api/product/overview",
           "source_pointer": "sum:tracks.published_mdx",
           "row_selector": "div[data-row='totals-published']",
           "cell_selector": "[data-fact='published']",
@@ -129,7 +129,7 @@
         {
           "row": "totals-plan",
           "fact": "plan_reviewed",
-          "source_endpoint": "/api/dashboard/overview",
+          "source_endpoint": "/api/product/overview",
           "source_pointer": "sum:tracks.plan_reviewed",
           "row_selector": "div[data-row='totals-plan']",
           "cell_selector": "[data-fact='plan_reviewed']",
@@ -138,7 +138,7 @@
         {
           "row": "overview",
           "fact": "freshness",
-          "source_endpoint": "/api/dashboard/overview",
+          "source_endpoint": "/api/product/overview",
           "source_pointer": "meta.age_s",
           "row_selector": "#freshness",
           "cell_selector": ":self",

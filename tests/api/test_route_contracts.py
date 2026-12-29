@@ -1491,27 +1491,29 @@ def test_product_routes_join_the_index_of_the_app_that_serves_them(tmp_path: Pat
     """Defect class: the index is a fixed list that misses routes the product adds to the live app."""
     from lu_machinery.api.product_contribution import ProductContribution, RouterMount
 
-    state, site = APIRouter(), APIRouter()
+    state, hramatka = APIRouter(), APIRouter()
 
     @state.get("/module/{track}/slug/{slug}")
     def module_state(track: str, slug: str) -> dict[str, str]:
         """One module's live state."""
         return {"track": track, "slug": slug}
 
-    @site.get("/deployments")
-    def deployments() -> list[str]:
-        """Recent site deployments."""
+    @hramatka.get("/cards")
+    def cards() -> list[str]:
+        """Hramatka cards."""
         return []
 
-    product = ProductContribution(routers=(RouterMount(state, prefix="/api/state"), RouterMount(site, prefix="/api/site")))
+    product = ProductContribution(
+        routers=(RouterMount(state, prefix="/api/state"), RouterMount(hramatka, prefix="/api/hramatka"))
+    )
     index = _index_client(tmp_path, product).get("/api").json()
 
     groups = {group["name"]: group["routes"] for group in index["groups"]}
     assert {"method": "GET", "path": "/api/state/module/{track}/slug/{slug}",
             "summary": "One module's live state."} in groups["runtime"]
-    assert [route["path"] for route in groups[PRODUCT_GROUP]] == ["/api/site/deployments"]
+    assert [route["path"] for route in groups[PRODUCT_GROUP]] == ["/api/hramatka/cards"]
     assert index["groups"][-1]["name"] == PRODUCT_GROUP
-    assert group_of("/api/site/deployments") == PRODUCT_GROUP
+    assert group_of("/api/hramatka/cards") == PRODUCT_GROUP
 
 
 def test_index_never_publishes_a_docstring_line_the_opsec_scanner_flags(tmp_path: Path) -> None:

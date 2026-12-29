@@ -289,7 +289,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "docs, audit, and other approved artifact roots.",
         "No route cache; serves artifacts.html for browser requests and JSON/file listings on demand.",
         ("artifacts.html", "humans"),
-        "Shares artifact metadata with /api/artifacts/html.",
+        "Serves artifact metadata for artifacts.html and approved file listings.",
         "low",
         "keep",
     ),

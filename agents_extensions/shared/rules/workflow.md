@@ -546,13 +546,13 @@ the parameters and `/docs` is the interactive explorer. The primary routes:
 | Find a document, data store or research record | `GET /api/knowledge/find?q=<query>`, `GET /api/knowledge/manifest` |
 | Decisions waiting on the owner | `GET /api/state/owner-waits/v1` |
 
-The product adds curriculum routes, also listed by `GET /api` on a product Monitor. What its
-Monitor does not hold comes from a command in the product checkout:
+What the Monitor does not hold comes from a command in the product checkout (any
+product-specific routes that remain are listed by `GET /api` on a product Monitor):
 
 | Question | Source |
 | --- | --- |
-| The modules of one track | `GET /api/dashboard/track/{track_id}` |
-| One module's plan, content and gates | `GET /api/dashboard/module/{track_id}/{slug}` |
+| The modules of one track | `.venv/bin/python scripts/manifest_utils.py level <track>` |
+| One module's plan, content and gates | `.venv/bin/python -m scripts.build.verify_shippable <track> <slug>` (reads `curriculum/l2-uk-en/plans/<track>/<slug>.yaml` and `curriculum/l2-uk-en/<track>/<slug>/`) |
 | Is a module ready to build? | `.venv/bin/python -m lu_machinery.orchestration.curriculum_readiness --track <track> --slug <slug>` |
 | Recent site deployments | `gh run list --workflow deploy-pages.yml --limit 5` |
 

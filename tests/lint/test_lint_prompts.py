@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+
 import pytest
+
 from lu_machinery.lint_prompts import (
+    check_b2_prompt_contracts,
     extract_curriculum_level_keys,
     extract_curriculum_level_types,
 )
-
-
-
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -49,3 +49,27 @@ class TestOrchestratorSuiteContracts:
             "c1": "core",
             "lit-humor": "seminar",
         }
+
+    def test_b2_production_prompt_does_not_require_retired_telemetry_route(self, tmp_path: Path):
+        """Defect class: lint rejects B2 production prompts after the module-builds telemetry route retires."""
+        b2_dir = tmp_path / "b2"
+        b2_dir.mkdir()
+        (b2_dir / "production-build-orchestrator.md").write_text(
+            "\n".join(
+                [
+                    "## Helper Swarm Policy",
+                    "gpt-5.4-mini",
+                    "gpt-5.3-codex-spark",
+                    "Do not let helpers read secrets",
+                    "## Independent-Family Review Gate",
+                    "Claude Opus 4.8",
+                    "Gemini 3.1 Pro High",
+                    "unresolved findings are blockers",
+                    "pr_number",
+                    "pr_url",
+                    "reviewer identity",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        assert check_b2_prompt_contracts(tmp_path) == []
