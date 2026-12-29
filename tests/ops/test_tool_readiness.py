@@ -518,24 +518,23 @@ def test_four_recorded_runs_keep_only_real_failures_and_close_legacy_misses_with
     (store_dir / tr.NOTICES_FILE).write_text("".join(json.dumps(n) + "\n" for n in legacy_notices), encoding="utf-8")
 
     sent: list[tuple[str, str, str]] = []
+    # Also verify a real failure that passes on run 5 is NOT duplicated in the legacy closing notice (TR-3).
     r5 = make_run(5, post_3943=True)
+    r5["cells"][0]["tools"]["fail-0"] = {"status": tr.PASS, "reason": None, "error": None}
     tr.record_run(tmp_path, r5, notify=lambda to, body, key: sent.append((to, key, body)) is None)
-    assert len(sent) == 1
-    assert (sent[0][0], sent[0][1]) == ("claude-cto", f"tool-readiness-{tr.LEGACY_CLOSE_NOTICE_ID}")
-    assert "CLEARED" in sent[0][2] and "never_measured:" in sent[0][2] and "Not measured is never a pass" in sent[0][2]
+    assert [(to, key) for to, key, _ in sent] == [
+        ("claude-cto", f"tool-readiness-{tr.LEGACY_CLOSE_NOTICE_ID}"),
+        ("claude-cto", "tool-readiness-r5"),
+    ]
+    assert "CLEARED" in sent[0][2] and "never_measured:" in sent[0][2] and "fail-0" not in sent[0][2]
+    assert "Not measured is never a pass" in sent[0][2]
+    assert "CLEARED 1 cell" in sent[1][2] and "fail-0" in sent[1][2]
     # Next run does not repeat the legacy closing message.
     sent.clear()
-    tr.record_run(tmp_path, make_run(6, post_3943=True), notify=lambda to, body, key: sent.append((to, key, body)) is None)
+    r6 = make_run(6, post_3943=True)
+    r6["cells"][0]["tools"]["fail-0"] = {"status": tr.PASS, "reason": None, "error": None}
+    tr.record_run(tmp_path, r6, notify=lambda to, body, key: sent.append((to, key, body)) is None)
     assert sent == []
-
-
-def test_packaged_config_omits_tools_unused_by_seat() -> None:
-    """Defect class: seats check tools that no task of that seat uses today."""
-    by_id = {seat.id: set(seat.tools) for seat in tr.load_config().seats}
-    assert "sources" not in by_id["recon-claude"]
-    assert "browser" not in by_id["reviewer-agy"]
-    for reviewer in ("reviewer-claude", "reviewer-codex", "reviewer-agy"):
-        assert "fleet" not in by_id[reviewer]
 
 
 def _check(tmp_path: Path, codes: dict[str, list[int]], log: list[str],

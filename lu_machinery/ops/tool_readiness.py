@@ -502,17 +502,20 @@ def replay(runs: Sequence[Mapping[str, Any]]) -> tuple[dict[str, dict[str, Any]]
     """
     cases: dict[str, dict[str, Any]] = {}
     events: dict[str, list[dict[str, Any]]] = {}
-    ordered: list[tuple[Mapping[str, Any], dict[tuple[str, str, str], dict[str, Any]]]] = []
+    ordered: list[tuple[datetime, Mapping[str, Any], dict[tuple[str, str, str], dict[str, Any]]]] = []
     seen: set[tuple[str, str, str]] = set()
+    # Latest decisive state per cell: (FAIL | PASS | None-for-absent, snapshot, result).
+    state: dict[tuple[str, str, str], tuple[str | None, Mapping[str, Any], dict[str, Any]]] = {}
     checked: dict[tuple[str, str, str], datetime] = {}  # when a cell was last measured, else first listed
     told: dict[tuple[str, str, str], datetime] = {}  # the finish time of the run that said a cell is unchecked
 
     for run in runs:
         changed = events.setdefault(run["run_id"], [])
         found, finished = results(run), _finish(run)
-        newest = not ordered or finished >= _finish(ordered[-1][0])
-        ordered.append((run, found))
-        ordered.sort(key=lambda item: _finish(item[0]))
+        newest = not ordered or finished >= ordered[-1][0]
+        ordered.append((finished, run, found))
+        if not newest:
+            ordered.sort(key=lambda item: item[0])
         keys = dict.fromkeys((*found, *seen))
         seen.update(found)
         for key in keys:
@@ -522,7 +525,7 @@ def replay(runs: Sequence[Mapping[str, Any]]) -> tuple[dict[str, dict[str, Any]]
                     checked.pop(key, None)
                     told.pop(key, None)
             elif result["status"] != NOT_RUN:
-                if all(key in snap for snap_run, snap in ordered if _finish(snap_run) > finished):
+                if newest or all(key in snap for snap_t, _snap_run, snap in ordered if snap_t > finished):
                     checked[key] = max(finished, checked.get(key, finished))
                     if finished >= told.get(key, finished):  # a late, older result does not end the time already told
                         told.pop(key, None)
@@ -532,26 +535,37 @@ def replay(runs: Sequence[Mapping[str, Any]]) -> tuple[dict[str, dict[str, Any]]
                     told[key] = finished
                     changed.append(_event("unchecked", key, result, run))
 
+            if newest:
+                if result is None:
+                    state[key] = (None, run, {"reason": "no_longer_checked"})
+                elif result["status"] != NOT_RUN:
+                    state[key] = (result["status"], run, result)
+                decisive = state.get(key)
+            else:
+                decisive = None
+                for _snap_t, snapshot, snap_results in reversed(ordered):
+                    cell_result = snap_results.get(key)
+                    if cell_result is None:
+                        decisive = (None, snapshot, {"reason": "no_longer_checked"})
+                        break
+                    if cell_result["status"] == PASS:
+                        decisive = (PASS, snapshot, {})
+                        break
+                    if cell_result["status"] == FAIL:
+                        decisive = (FAIL, snapshot, cell_result)
+                        break
+                if decisive is None:
+                    state.pop(key, None)
+                else:
+                    state[key] = decisive
+
             case = case_id(key)
-            active: tuple[Mapping[str, Any], dict[str, Any]] | None = None
-            closer: tuple[Mapping[str, Any], dict[str, Any]] | None = None
-            for snapshot, snap_results in reversed(ordered):
-                cell_result = snap_results.get(key)
-                if cell_result is None:
-                    closer = (snapshot, {"reason": "no_longer_checked"})
-                    break
-                if cell_result["status"] == PASS:
-                    closer = (snapshot, {})
-                    break
-                if cell_result["status"] == FAIL:
-                    active = (snapshot, cell_result)
-                    break
-            if active is not None:
+            if decisive is not None and decisive[0] == FAIL:
                 if case not in cases:
-                    cases[case] = _event("observed", key, active[1], active[0])
+                    cases[case] = _event("observed", key, decisive[2], decisive[1])
                     changed.append(cases[case])
             elif cases.pop(case, None):
-                snap, why = closer if closer is not None else (ordered[-1][0], {})
+                snap, why = (decisive[1], decisive[2]) if decisive is not None else (ordered[-1][1], {})
                 changed.append(_event("resolved", key, why, snap))
     return cases, events
 
@@ -591,15 +605,18 @@ def legacy_closed_cases(
     """Legacy two-miss cases that have no real failure, each as a ``resolved`` event with its reason."""
     if not runs:
         return []
-    prior = _legacy_open_cases(runs if opened_in is None else opened_in)
+    prior_runs = runs if opened_in is None else opened_in
+    prior = _legacy_open_cases(prior_runs)
     if not prior:
         return []
+    prior_real_failures = replay(prior_runs)[0]
     current_cases, _ = replay(runs)
     newest = by_time(runs)[-1]
     latest_results = results(newest)
     closed: list[dict[str, Any]] = []
     for key in prior:
-        if case_id(key) in current_cases:
+        cid = case_id(key)
+        if cid in current_cases or cid in prior_real_failures:
             continue
         latest = latest_results.get(key)
         if latest is not None and latest["status"] == PASS:

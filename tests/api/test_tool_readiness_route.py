@@ -130,7 +130,9 @@ def test_home_page_tool_summary_separates_failed_and_unmeasured_tools() -> None:
     import re
     import subprocess
 
-    html = Path("lu_machinery/api/dashboards/index.html").read_text(encoding="utf-8")
+    from lu_machinery.common.repo_root import machinery_path
+
+    html = machinery_path("api/dashboards/index.html").read_text(encoding="utf-8")
     m_day = re.search(r"function toolMeasuredDay\([\s\S]*?\n\}", html)
     m_render = re.search(r"const TOOL_STATUS[\s\S]*?function renderTools\([\s\S]*?\n\}", html)
     assert m_day and m_render
