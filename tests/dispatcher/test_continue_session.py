@@ -802,3 +802,118 @@ def test_bound_review_attempt_boundary_exports_allowlisted_session_before_temp_c
     )
     temp_to.cleanup()
     assert res_to["status"] == "missing" and res_to["reason"] == "session_export_timeout"
+
+
+def test_claude_writer_projects_symlink_resolves_durable_transcript_path(tmp_path):
+    """Defect class: Claude write runs via claude_writer_config symlink view/projects -> login/projects and are wrongly recorded as missing (R2-1)."""
+    login_dir = tmp_path / "durable-claude-login"
+    wt = tmp_path / "worktree"
+    wt.mkdir()
+    slug = "-".join(str(wt.resolve()).lstrip("/").split("/"))
+    durable_transcript = login_dir / "projects" / f"-{slug}" / f"{_SID}.jsonl"
+    durable_transcript.parent.mkdir(parents=True)
+    durable_transcript.write_text('{"type":"system"}\n', encoding="utf-8")
+
+    # Simulate claude_writer_config temporary view under task scratch with projects symlink.
+    scratch_view = tmp_path / "task-scratch" / "claude-view"
+    scratch_view.mkdir(parents=True)
+    (scratch_view / "projects").symlink_to(login_dir / "projects")
+
+    stdout = tmp_path / "claude.stdout.log"
+    stdout.write_text(json.dumps({"type": "system", "subtype": "init", "session_id": _SID}) + "\n", encoding="utf-8")
+
+    res = session_retention.inspect_native_session(
+        "claude", account="b", env={"CLAUDE_CONFIG_DIR": str(scratch_view)},
+        stdout_path=stdout, worktree=wt, server="main",
+    )
+    assert res["status"] == "available" and res["id"] == _SID and res["kind"] == "native"
+    # Recorded place must be the durable transcript path, never the ephemeral scratch view symlink.
+    assert res["place"] == str(durable_transcript.resolve())
+
+
+def test_retried_agy_formal_review_exports_latest_conversation(tmp_path):
+    """Defect class: an AGY formal review retried inside one AttemptBoundary has two conversations and loses its session (R2-2)."""
+    dest_root = tmp_path / "dest"
+    wr = tmp_path / "runtime"
+    home = wr / "home"
+    app = home / ".gemini" / "antigravity-cli"
+    (app / "conversations").mkdir(parents=True)
+    old_cid = "11111111-1111-4111-8111-111111111111"
+    new_cid = "22222222-2222-4222-8222-222222222222"
+    old_db = app / "conversations" / f"{old_cid}.db"
+    new_db = app / "conversations" / f"{new_cid}.db"
+    old_db.write_bytes(b"failed-first-try")
+    new_db.write_bytes(b"succeeded-retry")
+    os.utime(old_db, (1_700_000_000, 1_700_000_000))
+    os.utime(new_db, (1_700_000_100, 1_700_000_100))
+
+    res = session_retention.export_attempt_home_session(
+        "agy", home, trusted_root=wr, task_id="review-retry", run_nonce="rn-retry",
+        account="b", dest_root=dest_root,
+    )
+    assert res["status"] == "available" and res["id"] == new_cid and res["kind"] == "kept"
+    place = Path(res["place"])
+    assert (place / "conversations" / f"{new_cid}.db").read_bytes() == b"succeeded-retry"
+    assert not (place / "conversations" / f"{old_cid}.db").exists()
+
+
+def test_observe_crashed_second_account_codex_and_claude_resolve_account_homes(tmp_path, monkeypatch):
+    """Defect class: dead-supervisor recovery (env=None) ignores second-account Codex/Claude homes (R2-3)."""
+    from lu_machinery.agent_runtime import attempt_boundary, codex_accounts
+
+    # Point ambient env at account-a directories to ensure env=None does not inherit them for second accounts.
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "wrong-codex-a"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "wrong-claude-a"))
+
+    # Second Codex account (b-sub)
+    codex_b = tmp_path / "codex-b-home"
+    rollout = codex_b / "sessions" / "2026" / "12" / "29" / f"rollout-2026-12-29-{_TID}.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text('{"type":"session_meta"}\n', encoding="utf-8")
+    monkeypatch.setattr(
+        codex_accounts, "load_codex_account_binding",
+        lambda _env=None, label="api": SimpleNamespace(codex_home=codex_b),
+    )
+    codex_out = tmp_path / "codex-b.stdout.log"
+    codex_out.write_text(json.dumps({"type": "thread.started", "thread_id": _TID}) + "\n", encoding="utf-8")
+    res_codex = session_retention.inspect_native_session(
+        "codex", account="b-sub", env=None, stdout_path=codex_out, server="main",
+    )
+    assert res_codex["status"] == "available" and res_codex["id"] == _TID and res_codex["place"] == str(rollout)
+
+    # Second Claude account (b)
+    claude_b = tmp_path / "claude-b-config"
+    wt = tmp_path / "wt-b"
+    wt.mkdir()
+    slug = "-".join(str(wt.resolve()).lstrip("/").split("/"))
+    transcript = claude_b / "projects" / f"-{slug}" / f"{_SID}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text('{"type":"system"}\n', encoding="utf-8")
+    monkeypatch.setattr(
+        attempt_boundary, "load_claude_account_binding",
+        lambda label, environ=None: SimpleNamespace(config_dir=claude_b),
+    )
+    claude_out = tmp_path / "claude-b.stdout.log"
+    claude_out.write_text(json.dumps({"type": "system", "subtype": "init", "session_id": _SID}) + "\n", encoding="utf-8")
+    res_claude = session_retention.inspect_native_session(
+        "claude", account="b", env=None, stdout_path=claude_out, worktree=wt, server="main",
+    )
+    assert res_claude["status"] == "available" and res_claude["id"] == _SID and res_claude["place"] == str(transcript)
+
+
+def test_empty_directory_fanout_aborts_on_dir_limit(tmp_path, monkeypatch):
+    """Defect class: many empty directories inside brain/<id>/ bypass file limits and export deadline (R2-4)."""
+    monkeypatch.setattr(session_retention, "MAX_SESSION_FILES", 3)
+    dest_root = tmp_path / "dest"
+    base = tmp_path / "agy-dirs"
+    app = base / "runtime" / "home" / ".gemini" / "antigravity-cli"
+    (app / "conversations").mkdir(parents=True)
+    (app / "conversations" / f"{_CID}.db").write_bytes(b"db")
+    brain = app / "brain" / _CID
+    for i in range(6):
+        (brain / f"empty_{i}").mkdir(parents=True)
+    res = session_retention.export_agy_session(
+        app, task_id="agy-dirs", run_nonce="rn-dirs", dest_root=dest_root, trusted_root=base,
+    )
+    assert res["status"] == "missing" and res["reason"] == "session_dir_limit_exceeded"
+    assert list((dest_root / session_retention.KEPT_DIR_NAME).iterdir()) == []

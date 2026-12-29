@@ -109,18 +109,31 @@ class _ExportAborted(RuntimeError):
 class _Budget:
     max_bytes: int
     max_files: int
+    max_dirs: int
     bytes_used: int = 0
     files_used: int = 0
+    dirs_used: int = 0
     deadline: float | None = None
 
     @classmethod
     def default(cls, *, max_duration_s: float | None = None) -> _Budget:
         deadline = (time.monotonic() + max_duration_s) if max_duration_s is not None else None
-        return cls(max_bytes=MAX_SESSION_BYTES, max_files=MAX_SESSION_FILES, deadline=deadline)
+        return cls(
+            max_bytes=MAX_SESSION_BYTES,
+            max_files=MAX_SESSION_FILES,
+            max_dirs=MAX_SESSION_FILES,
+            deadline=deadline,
+        )
 
     def _check_deadline(self) -> None:
         if self.deadline is not None and time.monotonic() > self.deadline:
             raise _ExportAborted("session_export_timeout")
+
+    def reserve_dir(self) -> None:
+        self._check_deadline()
+        if self.dirs_used + 1 > self.max_dirs:
+            raise _ExportAborted("session_dir_limit_exceeded")
+        self.dirs_used += 1
 
     def reserve_file(self, expected_size: int) -> None:
         self._check_deadline()
@@ -402,11 +415,13 @@ def _copy_tree_strict(
     depth: int = 0,
 ) -> None:
     """Recursively copy owned regular files below ``src_fd``, never following symlinks or crossing mounts."""
+    budget._check_deadline()
     if depth > MAX_SESSION_DEPTH:
         raise _ExportAborted("session_depth_limit_exceeded")
     with os.scandir(src_fd) as entries:
         names = sorted(entry.name for entry in entries)
     for name in names:
+        budget._check_deadline()
         if name in (".", "..") or not _SAFE_COMPONENT_RE.fullmatch(name):
             continue
         try:
@@ -418,6 +433,7 @@ def _copy_tree_strict(
         if stat.S_ISDIR(info.st_mode):
             if name in skip_dirs:
                 continue
+            budget.reserve_dir()
             try:
                 child_src, _, _ = _open_dir_strict(
                     name, src_fd, expected_dev=expected_dev, expected_mount=expected_mount, uid=uid,
@@ -632,9 +648,9 @@ def extract_claude_session_id(stdout_path: Path | None) -> str | None:
 # --- Sandboxed session exporters (positive allowlist only) ---
 
 
-def _sole_agy_conversation_in_dir(app_fd: int, *, expected_dev: int, expected_mount: int, uid: int) -> str | None:
-    """When a private sandbox holds exactly one AGY conversation file, recover its UUID."""
-    cids: set[str] = set()
+def _select_agy_conversation_in_dir(app_fd: int, *, expected_dev: int, expected_mount: int, uid: int) -> str | None:
+    """Recover the conversation UUID from a private sandbox (picking the latest on in-sandbox retries)."""
+    cids: dict[str, int] = {}
     with contextlib.suppress(OSError, _ExportAborted):
         conv_fd, _, _ = _open_dir_strict(
             "conversations", app_fd, expected_dev=expected_dev, expected_mount=expected_mount, uid=uid,
@@ -643,7 +659,13 @@ def _sole_agy_conversation_in_dir(app_fd: int, *, expected_dev: int, expected_mo
             with os.scandir(conv_fd) as entries:
                 for entry in entries:
                     if match := _AGY_CONV_STEM_RE.fullmatch(entry.name):
-                        cids.add(match.group("cid"))
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_dev == expected_dev:
+                            cid = match.group("cid")
+                            cids[cid] = max(cids.get(cid, -1), info.st_mtime_ns)
         finally:
             os.close(conv_fd)
     if not cids:
@@ -655,10 +677,17 @@ def _sole_agy_conversation_in_dir(app_fd: int, *, expected_dev: int, expected_mo
                 with os.scandir(brain_fd) as entries:
                     for entry in entries:
                         if _UUID_RE.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
-                            cids.add(entry.name)
+                            try:
+                                info = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if info.st_uid == uid and info.st_dev == expected_dev:
+                                cids[entry.name] = max(cids.get(entry.name, -1), info.st_mtime_ns)
             finally:
                 os.close(brain_fd)
-    return next(iter(cids)) if len(cids) == 1 else None
+    if not cids:
+        return None
+    return max(cids.items(), key=lambda item: (item[1], item[0]))[0]
 
 
 def _default_account(provider: str, account: str | None) -> str | None:
@@ -782,7 +811,7 @@ def export_agy_session(
             log_file=log_file, stdout_path=stdout_path, trusted_root=trusted_root,
         )
         if conv_id is None:
-            conv_id = _sole_agy_conversation_in_dir(
+            conv_id = _select_agy_conversation_in_dir(
                 app_fd, expected_dev=app_info.st_dev, expected_mount=app_mount, uid=uid,
             )
         if conv_id is None:
@@ -915,7 +944,7 @@ def export_codex_session(
     staging: Path | None = None
     try:
         # Walk strictly sessions/<YYYY>/<MM>/<DD>/rollout-*-<tid>.jsonl
-        found: list[tuple[tuple[str, str, str], str, str]] = []
+        found: list[tuple[tuple[str, str, str], str, str, int]] = []
         with contextlib.suppress(OSError, _ExportAborted):
             sessions_fd, _, _ = _open_dir_strict(
                 "sessions", home_fd, expected_dev=home_info.st_dev, expected_mount=home_mount, uid=uid,
@@ -947,9 +976,13 @@ def export_codex_session(
                                                 match = _CODEX_ROLLOUT_RE.fullmatch(entry.name)
                                                 if match is None:
                                                     continue
+                                                try:
+                                                    info = entry.stat(follow_symlinks=False)
+                                                except OSError:
+                                                    continue
                                                 tid = match.group("tid")
                                                 if expected_tid is None or tid == expected_tid:
-                                                    found.append(((year, month, day), entry.name, tid))
+                                                    found.append(((year, month, day), entry.name, tid, info.st_mtime_ns))
                                     finally:
                                         os.close(d_fd)
                             finally:
@@ -958,17 +991,19 @@ def export_codex_session(
                         os.close(y_fd)
             finally:
                 os.close(sessions_fd)
-        tids = {tid for _, _, tid in found}
         if not found:
             return missing_session(
                 _CODEX_FORMAT, server=server, account=resolved_account, session_id=expected_tid,
                 reason="no_rollout_created",
             )
-        if expected_tid is None and len(tids) != 1:
-            return missing_session(
-                _CODEX_FORMAT, server=server, account=resolved_account, reason="ambiguous_codex_threads",
-            )
-        thread_id = expected_tid or next(iter(tids))
+        if expected_tid is not None:
+            thread_id = expected_tid
+        else:
+            latest_by_tid: dict[str, int] = {}
+            for _, _, tid, mtime_ns in found:
+                latest_by_tid[tid] = max(latest_by_tid.get(tid, -1), mtime_ns)
+            thread_id = max(latest_by_tid.items(), key=lambda item: (item[1], item[0]))[0]
+            found = [item for item in found if item[2] == thread_id]
         root = kept_sessions_root(dest_root, create=True)
         dest = root / entry_name(task_id, run_nonce)
         if dest.is_dir() and not dest.is_symlink():
@@ -986,7 +1021,7 @@ def export_codex_session(
             try:
                 sessions_dst = _mkdir_and_open(stage_fd, "sessions")
                 try:
-                    for (year, month, day), filename, _ in found:
+                    for (year, month, day), filename, _, _ in found:
                         s_y, _, _ = _open_dir_strict(year, sessions_src, expected_dev=home_info.st_dev, expected_mount=home_mount, uid=uid)
                         try:
                             s_m, _, _ = _open_dir_strict(month, s_y, expected_dev=home_info.st_dev, expected_mount=home_mount, uid=uid)
@@ -1076,7 +1111,7 @@ def export_claude_session(
     staging: Path | None = None
     try:
         # Walk strictly projects/<slug>/<uuid>.jsonl (and optional <uuid>/subagents/*.jsonl).
-        matches: list[tuple[str, str]] = []
+        matches: list[tuple[str, str, int]] = []
         with contextlib.suppress(OSError, _ExportAborted):
             proj_fd, _, _ = _open_dir_strict(
                 "projects", dir_fd, expected_dev=dir_info.st_dev, expected_mount=dir_mount, uid=uid,
@@ -1100,23 +1135,29 @@ def export_claude_session(
                                     stem = entry.name[:-6]
                                     if not _UUID_RE.fullmatch(stem):
                                         continue
+                                    try:
+                                        info = entry.stat(follow_symlinks=False)
+                                    except OSError:
+                                        continue
                                     if expected_sid is None or stem == expected_sid:
-                                        matches.append((slug, stem))
+                                        matches.append((slug, stem, info.st_mtime_ns))
                         finally:
                             os.close(slug_fd)
             finally:
                 os.close(proj_fd)
-        sids = {sid for _, sid in matches}
         if not matches:
             return missing_session(
                 _CLAUDE_FORMAT, server=server, account=resolved_account, session_id=expected_sid,
                 reason="no_transcript_created",
             )
-        if expected_sid is None and len(sids) != 1:
-            return missing_session(
-                _CLAUDE_FORMAT, server=server, account=resolved_account, reason="ambiguous_claude_sessions",
-            )
-        session_id = expected_sid or next(iter(sids))
+        if expected_sid is not None:
+            session_id = expected_sid
+        else:
+            latest_by_sid: dict[str, int] = {}
+            for _, sid, mtime_ns in matches:
+                latest_by_sid[sid] = max(latest_by_sid.get(sid, -1), mtime_ns)
+            session_id = max(latest_by_sid.items(), key=lambda item: (item[1], item[0]))[0]
+            matches = [item for item in matches if item[1] == session_id]
         root = kept_sessions_root(dest_root, create=True)
         dest = root / entry_name(task_id, run_nonce)
         if dest.is_dir() and not dest.is_symlink():
@@ -1134,7 +1175,7 @@ def export_claude_session(
             try:
                 proj_dst = _mkdir_and_open(stage_fd, "projects")
                 try:
-                    for slug, sid in matches:
+                    for slug, sid, _ in matches:
                         s_slug, _, _ = _open_dir_strict(
                             slug, proj_src, expected_dev=dir_info.st_dev, expected_mount=dir_mount, uid=uid,
                         )
@@ -1225,16 +1266,56 @@ def export_claude_session(
 # --- Native session discovery (workspace-write runs on main or peer) ---
 
 
-def _native_agy_app_dir(account: str | None, env: Mapping[str, str]) -> Path:
+def _native_agy_app_dir(account: str | None, env: Mapping[str, str] | None) -> Path:
     from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT, agy_account_home
 
     if account and account != DEFAULT_AGY_ACCOUNT:
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(OSError, ValueError):
             return agy_account_home(account) / ".gemini" / "antigravity-cli"
-    if app_override := env.get("AGY_APP_DATA_DIR"):
+    if env is not None and (app_override := env.get("AGY_APP_DATA_DIR")):
         return Path(app_override)
-    home = Path(env.get("HOME") or str(Path.home()))
+    env_map = os.environ if env is None else env
+    home = Path(env_map.get("HOME") or str(Path.home()))
     return home / ".gemini" / "antigravity-cli"
+
+
+def _native_codex_home(account: str | None, env: Mapping[str, str] | None) -> Path:
+    from lu_machinery.agent_runtime.codex_accounts import (
+        DEFAULT_CODEX_ACCOUNT,
+        CodexAccountRefused,
+        default_codex_home,
+        load_codex_account_binding,
+    )
+
+    if env is not None and (override := env.get("CODEX_HOME")):
+        return Path(override)
+    env_map = os.environ if env is None else env
+    if account and account != DEFAULT_CODEX_ACCOUNT:
+        with contextlib.suppress(CodexAccountRefused, OSError, ValueError):
+            return load_codex_account_binding(env_map, label=account).codex_home
+    return default_codex_home(env_map)
+
+
+def _native_claude_dirs(account: str | None, env: Mapping[str, str] | None) -> list[Path]:
+    from lu_machinery.agent_runtime.attempt_boundary import (
+        DEFAULT_CLAUDE_ACCOUNT,
+        ClaudeAccountRefused,
+        load_claude_account_binding,
+    )
+
+    dirs: list[Path] = []
+    if env is not None and (override := env.get("CLAUDE_CONFIG_DIR")):
+        dirs.append(Path(override))
+    env_map = os.environ if env is None else env
+    durable: Path | None = None
+    if account and account != DEFAULT_CLAUDE_ACCOUNT:
+        with contextlib.suppress(ClaudeAccountRefused, OSError, ValueError):
+            durable = load_claude_account_binding(account, environ=env_map).config_dir
+    if durable is None:
+        durable = Path(env_map.get("HOME") or str(Path.home())) / ".claude"
+    if durable not in dirs:
+        dirs.append(durable)
+    return dirs
 
 
 def _agy_native_has_session(app_dir: Path, conv_id: str) -> bool:
@@ -1259,16 +1340,25 @@ def _find_codex_rollout(codex_home: Path, thread_id: str) -> Path | None:
 
 def _find_claude_transcript(claude_dir: Path, session_id: str, worktree: Path | None = None) -> Path | None:
     projects = claude_dir / "projects"
-    if not projects.is_dir() or projects.is_symlink():
+    # claude_writer_config projects <task-scratch>/claude-*/projects -> <durable-login>/projects.
+    # Follow only that owned top-level symlink so the recorded place is the durable transcript path.
+    try:
+        projects_dir = projects.resolve(strict=True) if projects.is_symlink() else projects
+        p_info = os.lstat(projects_dir)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(p_info.st_mode) or p_info.st_uid != os.geteuid():
         return None
     if worktree is not None:
-        slug = re.sub(r"[^A-Za-z0-9]", "-", str(worktree.resolve()))
-        candidate = projects / slug / f"{session_id}.jsonl"
-        if candidate.is_file() and not candidate.is_symlink():
-            return candidate
+        with contextlib.suppress(OSError):
+            slug = re.sub(r"[^A-Za-z0-9]", "-", str(worktree.resolve()))
+            slug_dir = projects_dir / slug
+            candidate = slug_dir / f"{session_id}.jsonl"
+            if not slug_dir.is_symlink() and candidate.is_file() and not candidate.is_symlink():
+                return candidate
     matches = sorted(
-        path for path in projects.glob(f"*/{session_id}.jsonl")
-        if path.is_file() and not path.is_symlink()
+        path for path in projects_dir.glob(f"*/{session_id}.jsonl")
+        if not path.parent.is_symlink() and path.is_file() and not path.is_symlink()
     )
     return matches[0] if len(matches) == 1 else None
 
@@ -1285,7 +1375,6 @@ def inspect_native_session(
     now: float | None = None,
 ) -> dict[str, Any]:
     """Locate and record a workspace-write run's native CLI session, or record why it is missing."""
-    env_map = os.environ if env is None else env
     retained_dt = _now_dt(now)
     expires_dt = retained_dt + timedelta(seconds=RETENTION_SECONDS)
     if agent == _AGY_FORMAT:
@@ -1293,7 +1382,7 @@ def inspect_native_session(
         conv_id = extract_agy_session_id(log_file=log_file, stdout_path=stdout_path)
         if conv_id is None:
             return missing_session(_AGY_FORMAT, server=server, account=resolved_account, reason="no_conversation_id_observed")
-        app_dir = _native_agy_app_dir(account, env_map)
+        app_dir = _native_agy_app_dir(account, env)
         if not _agy_native_has_session(app_dir, conv_id):
             return missing_session(
                 _AGY_FORMAT, server=server, account=resolved_account, session_id=conv_id,
@@ -1317,7 +1406,7 @@ def inspect_native_session(
         thread_id = extract_codex_session_id(stdout_path)
         if thread_id is None:
             return missing_session(_CODEX_FORMAT, server=server, account=resolved_account, reason="no_thread_id_observed")
-        codex_home = Path(env_map.get("CODEX_HOME") or Path(env_map.get("HOME") or str(Path.home())) / ".codex")
+        codex_home = _native_codex_home(account, env)
         rollout = _find_codex_rollout(codex_home, thread_id)
         if rollout is None:
             return missing_session(
@@ -1343,8 +1432,11 @@ def inspect_native_session(
         session_id = extract_claude_session_id(stdout_path)
         if session_id is None:
             return missing_session(_CLAUDE_FORMAT, server=server, account=resolved_account, reason="no_session_id_observed")
-        claude_dir = Path(env_map.get("CLAUDE_CONFIG_DIR") or Path(env_map.get("HOME") or str(Path.home())) / ".claude")
-        transcript = _find_claude_transcript(claude_dir, session_id, worktree=worktree)
+        transcript: Path | None = None
+        for claude_dir in _native_claude_dirs(account, env):
+            transcript = _find_claude_transcript(claude_dir, session_id, worktree=worktree)
+            if transcript is not None:
+                break
         if transcript is None:
             return missing_session(
                 _CLAUDE_FORMAT, server=server, account=resolved_account, session_id=session_id,
