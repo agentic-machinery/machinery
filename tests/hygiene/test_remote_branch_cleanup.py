@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import subprocess
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
@@ -74,7 +75,45 @@ def _keep(text: str = "main\n") -> dict:
 
 
 def _ref(name, head, date="2026-12-20T12:00:00Z"):
-    return {"name": name, "prefix": "refs/heads/", "target": {"oid": head, "committedDate": date}}
+    return {
+        "name": name,
+        "prefix": "refs/heads/",
+        "target": {"oid": head, "committedDate": date},
+        "branchProtectionRule": None,
+        "rules": {"totalCount": 0},
+    }
+
+
+def _advertisement(rows):
+    return "".join(f"{row['commit']['sha']}\trefs/heads/{row['name']}\n" for row in rows)
+
+
+def _open_pr_page(pages, after):
+    rows = [row for page in pages for row in page if row["number"] > int(after or 0)]
+    page = rows[:100]
+    return {
+        "totalCount": sum(map(len, pages)),
+        "pageInfo": {"hasNextPage": len(page) < len(rows), "endCursor": str(page[-1]["number"]) if page else None},
+        "nodes": [
+            {
+                "number": row["number"],
+                "state": row["state"].upper(),
+                "headRefName": row["head"]["ref"],
+                "headRefOid": row["head"]["sha"],
+                "headRepository": {"nameWithOwner": row["head"]["repo"]["full_name"]},
+                "baseRefName": row["base"]["ref"],
+                "baseRepository": {"nameWithOwner": row["base"]["repo"]["full_name"]},
+            }
+            for row in page
+        ],
+    }
+
+
+def _open_pr_response(pages, graphql):
+    assert "states:OPEN" in graphql["query"] and "after:$after" in graphql["query"]
+    assert "orderBy:{field:CREATED_AT,direction:ASC}" in graphql["query"]
+    page = _open_pr_page(pages, graphql["variables"]["after"])
+    return {"data": {"repository": {"databaseId": REPO_ID, "nameWithOwner": REPO, "pullRequests": page}}}
 
 
 class StubAPI(m.GitHub):
@@ -94,16 +133,26 @@ class StubAPI(m.GitHub):
             "pulls?state=open": [[]],
         }
         self.calls: list[str] = []
-        self.on_get = None
+        self.on_get: Callable[[str], tuple[object, str] | None] | None = None
         self.batches: list[list[str]] = []
+
+    def ls_remote(self):
+        self.calls.append("ls-remote")
+        return _advertisement(row for page in self.pages_by_endpoint["branches"] for row in page)
 
     def batch(self, names, cursors):
         self.batches.append(list(names))
         result = {}
         for i, name in enumerate(names):
-            head = self.objects[f"branches/{quote(name, safe='')}"]["commit"]["sha"]
+            branch = self.objects.get(f"branches/{quote(name, safe='')}")
+            if branch is None:
+                result[f"r{i}"] = None
+                continue
+            head = branch["commit"]["sha"]
             date = self.objects[f"git/commits/{head}"]["committer"]["date"]
             result[f"r{i}"] = _ref(name, head, date)
+            if branch.get("protected") is not False:
+                result[f"r{i}"]["rules"] = {"totalCount": 1} if branch.get("protected") else None
             if cursors is not None:
                 key = "pulls?state=closed&head=" + quote(f"{REPO.split('/')[0]}:{name}", safe="")
                 pages = self.pages_by_endpoint.get(key, [[]])
@@ -127,7 +176,10 @@ class StubAPI(m.GitHub):
                 }
         return result
 
-    def get(self, endpoint: str) -> tuple[object, str]:
+    def get(self, endpoint: str = "", *, graphql=None) -> tuple[object, str]:
+        if graphql:
+            self.calls.append("open PRs")
+            return _open_pr_response(self.pages_by_endpoint["pulls?state=open"], graphql), ""
         self.calls.append(endpoint)
         if self.on_get is not None:
             result = self.on_get(endpoint)
@@ -165,40 +217,113 @@ def _wire_source_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(m, "git", source_git)
 
 
-def test_open_pr_cross_page_pagination_shift_retries_and_recovers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class: concurrent PR open during multi-page pulls?state=open listing aborts with malformed open PR."""
+def test_branch_churn_keeps_complete_inventory_and_only_deletes_proven_old_head(monkeypatch):
+    """Insertion before a page boundary repeats a head and deletion after it hides another."""
+    _wire_source_env(monkeypatch)
+    api = StubAPI()
+    stable = [_branch("main", HEAD, True), *[_branch(f"kept-{i:03}", protected=True) for i in range(99)]]
+    unknown = _branch("unknown")
+    unknown.pop("protected")
+    original = [*stable, _branch("gone"), _branch("stale"), unknown]
+    changed = [_branch("added", HEAD), *stable, _branch("stale"), unknown]
+    api.objects["branches/unknown"] = unknown
+    api.objects["branches/added"] = changed[0]
+    api.objects[f"contents/{m.KEEP_PATH}?ref={HEAD}"] = _keep("\n".join(b["name"] for b in stable))
+    api.pages_by_endpoint["branches"] = [original]
+    reads = []
+
+    def ls_remote():
+        rows = api.pages_by_endpoint["branches"][0]
+        reads.append({row["name"] for row in rows})
+        api.pages_by_endpoint["branches"] = [changed]
+        return _advertisement(rows)
+
+    def moving_pages(endpoint):
+        if endpoint.startswith("branches?"):
+            if endpoint.endswith("page=1"):
+                return original[:100], f'<{m.API}/repos/{REPO}/branches?per_page=100&page=2>; rel="next"'
+            return changed[100:], ""
+        return None
+
+    monkeypatch.setattr(api, "ls_remote", ls_remote)
+    api.on_get = moving_pages
+    deleted = []
+    monkeypatch.setattr(m, "delete", deleted.append)
+    report = m.cleanup(api, NOW)
+    assert not report["failures"]
+    assert [c.name for c in deleted] == ["stale"]
+    assert {r["name"] for r in report["retained"]} == {row["name"] for row in original} - {"stale"}
+    assert reads[0] == {row["name"] for row in original}
+    assert api.batches == [["gone", "stale", "unknown"]]
+
+
+def test_open_pr_cursor_survives_open_and_close_before_boundary(monkeypatch):
+    """Closing a PR on the first page must not hide an open head on the second."""
     api = StubAPI()
     _wire_source_env(monkeypatch)
-    pr_100 = _pr(name="other-100", number=100)
-    pr_101 = _pr(name="other-101", number=101)
-    pr_new = _pr(name="new-102", number=102)
-    open_pr_reads = 0
+    first = [_pr(name=f"topic-{n}", number=n) for n in range(1, 101)]
+    last = _pr(name="stale", number=101)
+    api.pages_by_endpoint["pulls?state=open"] = [first, [last]]
+    original = api.get
 
-    def on_get(endpoint: str):
-        nonlocal open_pr_reads
-        if not endpoint.startswith("pulls?state=open"):
-            return None
-        page = int(endpoint.rsplit("page=", 1)[1])
-        if page == 1:
-            open_pr_reads += 1
-        link = f'<{m.API}/repos/{REPO}/pulls?state=open&per_page=100&page=2>; rel="next"'
-        if open_pr_reads == 1:
-            return ([pr_100], link) if page == 1 else ([pr_101], "")
-        if open_pr_reads == 2:
-            # Simulates PR #102 opening between page 1 and page 2, shifting #100 onto page 2.
-            return ([pr_100], link) if page == 1 else ([pr_100, pr_101], "")
-        return ([pr_new, pr_100], link) if page == 1 else ([pr_101], "")
+    def change_after_first_page(endpoint="", *, graphql=None):
+        if graphql is None:
+            if endpoint.startswith("pulls?") and endpoint.endswith("page=2"):
+                return [_pr(number=102, name="new")], ""
+            return original(endpoint)
+        data = original(endpoint, graphql=graphql)
+        api.pages_by_endpoint["pulls?state=open"] = [[*first[1:], last], [_pr(number=102, name="new")]]
+        return data
 
-    api.on_get = on_get
-    deleted: list[m.Candidate] = []
+    monkeypatch.setattr(api, "get", change_after_first_page)
+    deleted = []
     monkeypatch.setattr(m, "delete", deleted.append)
-
     report = m.cleanup(api, NOW)
-    assert report["failures"] == []
-    assert report["deleted"] == []
-    assert {"name": "stale", "reason": "eligibility evidence changed"} in report["retained"]
-    assert deleted == []
-    assert open_pr_reads == 3
+    # The old first page and the new second page now contain more PRs than totalCount.
+    assert report["failures"] and not deleted
+    assert not api.batches
+
+
+@pytest.mark.parametrize("protection", ["unknown", "ruleset", "classic"])
+def test_discovery_requires_explicit_absence_of_protection(monkeypatch, protection):
+    """A missing rule count or active protection in discovery vetoes a later unprotected REST response."""
+    _wire_source_env(monkeypatch)
+    api = StubAPI()
+
+    def protect(result):
+        ref = result["data"]["repository"]["r0"]
+        if protection == "unknown":
+            ref.pop("rules", None)
+        elif protection == "ruleset":
+            ref["rules"] = {"totalCount": 1}
+        else:
+            ref["branchProtectionRule"] = {"id": "protected"}
+
+    client, _ = _wire_http(monkeypatch, api, protect)
+    deleted = []
+    monkeypatch.setattr(m, "delete", deleted.append)
+    report = m.cleanup(client, NOW)
+    assert not report["failures"] and not deleted
+    assert "stale" in {r["name"] for r in report["retained"]}
+
+
+def test_open_pr_second_page_excludes_local_heads_and_bases(monkeypatch):
+    """The last open PR must veto its base and local head. A fork head alone must not veto a local ref."""
+    _wire_source_env(monkeypatch)
+    api = StubAPI()
+    api.pages_by_endpoint["branches"][0].append(_branch("base"))
+    api.objects["branches/base"] = _branch("base")
+    first = [_pr(name="stale", repo="other/machinery", number=n) for n in range(1, 101)]
+    last = _pr(name="stale", base_name="base", number=101)
+    api.pages_by_endpoint["pulls?state=open"] = [first, [last]]
+    deleted = []
+    monkeypatch.setattr(m, "delete", deleted.append)
+    report = m.cleanup(api, NOW)
+    assert not report["failures"] and not deleted
+    assert {row["name"] for row in report["retained"]} == {"main", "stale", "base"}
+    api.pages_by_endpoint["pulls?state=open"] = [first, [_pr(name="topic", base_name="base", number=101)]]
+    report = m.cleanup(api, NOW)
+    assert not report["failures"] and [candidate.name for candidate in deleted] == ["stale"]
 
 
 def test_open_pr_same_page_duplicate_still_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -214,48 +339,41 @@ def test_open_pr_same_page_duplicate_still_refuses(monkeypatch: pytest.MonkeyPat
     assert report["failures"] == [{"reason": "malformed open PR"}]
 
 
-def test_open_pr_persistent_cross_page_shift_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class: persistent cross-page pagination shift loops indefinitely or accepts unstable open PRs."""
+def test_open_pr_duplicate_across_cursors_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A repeated PR across cursor pages cannot prove the complete open set."""
     api = StubAPI()
     _wire_source_env(monkeypatch)
     p1 = _pr(name="other-1", number=1)
     p2 = _pr(name="other-2", number=2)
-    api.pages_by_endpoint["pulls?state=open"] = [[p1], [p1, p2]]
+    api.pages_by_endpoint["pulls?state=open"] = [[p1, p2]]
+    original = api.open_pr_page
+
+    def repeat(after):
+        page = original(after)
+        if after:
+            page["nodes"][0]["number"] = 1
+        else:
+            page["nodes"] = page["nodes"][:1]
+            page["pageInfo"] = {"hasNextPage": True, "endCursor": "1"}
+        return page
+
+    monkeypatch.setattr(api, "open_pr_page", repeat)
     monkeypatch.setattr(m, "delete", lambda _: pytest.fail("deletion after persistent pagination shift"))
 
     report = m.cleanup(api, NOW)
     assert report["deleted"] == []
-    assert report["failures"] == [{"reason": "open PR pagination shifted"}]
+    assert report["failures"] == [{"reason": "malformed open PR"}]
 
 
-def test_branch_cross_page_pagination_shift_retries_and_recovers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class: concurrent branch push during multi-page branches listing aborts with inconsistent inventory."""
+def test_duplicate_git_refs_refuse_deletion(monkeypatch):
+    """Duplicate branch names in one advertisement are contradictory evidence."""
     api = StubAPI()
     _wire_source_env(monkeypatch)
-    branch_reads = 0
-
-    def on_get(endpoint: str):
-        nonlocal branch_reads
-        if not endpoint.startswith("branches?"):
-            return None
-        page = int(endpoint.rsplit("page=", 1)[1])
-        if page == 1:
-            branch_reads += 1
-        link = f'<{m.API}/repos/{REPO}/branches?per_page=100&page=2>; rel="next"'
-        main_b = _branch("main", HEAD, True)
-        stale_b = _branch("stale", OLD, False)
-        if branch_reads == 1:
-            return ([main_b], link) if page == 1 else ([main_b, stale_b], "")
-        return ([main_b], link) if page == 1 else ([stale_b], "")
-
-    api.on_get = on_get
-    deleted: list[m.Candidate] = []
+    monkeypatch.setattr(api, "ls_remote", lambda: _advertisement(api.pages_by_endpoint["branches"][0]) * 2)
+    deleted = []
     monkeypatch.setattr(m, "delete", deleted.append)
-
     report = m.cleanup(api, NOW)
-    assert report["failures"] == []
-    assert report["deleted"] == [{"name": "stale", "sha": OLD}]
-    assert branch_reads == 3
+    assert report["failures"] and not deleted
 
 
 def test_private_repository_refused_by_default_and_allowed_with_flag(
@@ -441,21 +559,19 @@ def test_merge_queue_branches_skipped_before_read_and_reported(monkeypatch: pyte
     branch_list_reads = 0
 
     def on_get(endpoint: str):
-        nonlocal branch_list_reads
         if endpoint.startswith("branches/gh-readonly-queue"):
             raise AssertionError(f"merge queue branch must not be read: {endpoint}")
-        if endpoint.startswith("branches?"):
-            branch_list_reads += 1
-            if branch_list_reads == 1:
-                return [
-                    _branch("main", HEAD, True),
-                    _branch(queue_branch, HEAD, True),
-                    _branch("stale", OLD, False),
-                ], ""
-            # Queue branch disappears before the pre-delete evidence reread.
-            return [_branch("main", HEAD, True), _branch("stale", OLD, False)], ""
         return None
 
+    def ls_remote():
+        nonlocal branch_list_reads
+        branch_list_reads += 1
+        rows = [_branch("main", HEAD, True), _branch("stale")]
+        if branch_list_reads == 1:
+            rows.append(_branch(queue_branch, HEAD, True))
+        return _advertisement(rows)
+
+    monkeypatch.setattr(api, "ls_remote", ls_remote)
     api.on_get = on_get
     deleted: list[m.Candidate] = []
     monkeypatch.setattr(m, "delete", deleted.append)
@@ -496,6 +612,9 @@ def test_vanished_branch_404_ignored_while_other_errors_fail_closed(monkeypatch:
 
     def open_request(request, timeout):
         if request.full_url == f"{m.API}/graphql":
+            body = json.loads(request.data)
+            if "states:OPEN" in body["query"]:
+                return _response(_open_pr_response([[]], body))
             refs = {
                 f"r{i}": None if row["name"] == "vanished-first" else _ref(row["name"], row["commit"]["sha"])
                 for i, row in enumerate(branch_listing[1:])
@@ -521,6 +640,7 @@ def test_vanished_branch_404_ignored_while_other_errors_fail_closed(monkeypatch:
         return _response(payload, status)
 
     monkeypatch.setattr(client.opener, "open", open_request)
+    monkeypatch.setattr(client, "ls_remote", lambda: _advertisement(branch_listing))
     deleted: list[m.Candidate] = []
     monkeypatch.setattr(m, "delete", deleted.append)
 
@@ -558,7 +678,7 @@ def _response(payload, status=200, **headers):
     return response
 
 
-@pytest.mark.parametrize(("size", "requests"), [(149, 9), (300, 14)])
+@pytest.mark.parametrize(("size", "requests"), [(149, 8), (300, 11)])
 def test_discovery_does_not_spend_per_branch_calls_on_old_unmatched_heads(monkeypatch, size, requests):
     """Defect class: discovery spends O(branches) per-branch API calls and exhausts budget on large inventories."""
     _wire_source_env(monkeypatch)
@@ -577,7 +697,7 @@ def test_discovery_does_not_spend_per_branch_calls_on_old_unmatched_heads(monkey
 
 
 def test_exclusions_cost_no_individual_reads_or_batch_slots(monkeypatch):
-    """Defect class: statically excluded branches spend per-branch REST calls or GraphQL batch slots."""
+    """Static exclusions use no batch slots. Protection is checked in the exact ref batch."""
     _wire_source_env(monkeypatch)
     api = StubAPI()
     names = ["salvage/a", "claude/cto-opus56-seatX", "locked", "keep", "topic", "base", "gh-readonly-queue/q"]
@@ -585,10 +705,38 @@ def test_exclusions_cost_no_individual_reads_or_batch_slots(monkeypatch):
     api.pages_by_endpoint["pulls?state=open"] = [[_pr(name="topic", base_name="base")]]
     api.pages_by_endpoint["branches"] = [[_branch("main", HEAD), *[_branch(n, protected=n == "locked") for n in names]]]
     for name in names:
-        api.objects["branches/" + quote(name, safe="")] = _branch(name)
+        api.objects["branches/" + quote(name, safe="")] = _branch(name, protected=name == "locked")
     report = m.cleanup(api, NOW)
     assert not report["failures"] and len(report["retained"]) == len(names) + 1
-    assert not api.batches and len(api.calls) == 5
+    assert api.batches == [["locked"]] and len(api.calls) == 5
+
+
+@pytest.mark.parametrize("change", ["name", "head", "protection"])
+def test_default_change_stops_before_any_deletion(monkeypatch, change):
+    """A changed default ref or protection invalidates the source revision for the whole run."""
+    _wire_source_env(monkeypatch)
+    api = StubAPI()
+    reads = 0
+
+    def change_default(endpoint):
+        nonlocal reads
+        if endpoint == "":
+            reads += 1
+            if reads == 2:
+                default = "other" if change == "name" else "main"
+                revision = MOVED if change == "head" else HEAD
+                branch = _branch(default, revision, protected=change != "protection")
+                api.objects[""]["default_branch"] = default
+                api.objects[f"branches/{default}"] = branch
+                api.objects[f"contents/{m.KEEP_PATH}?ref={revision}"] = _keep()
+                api.pages_by_endpoint["branches"] = [[branch, _branch("stale")]]
+        return None
+
+    api.on_get = change_default
+    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("deletion after default changed"))
+    report = m.cleanup(api, NOW)
+    assert report["failures"] and not report["deleted"]
+    assert "branches/stale" not in api.calls
 
 
 def test_discovery_cannot_authorize_moved_head_or_closed_pr_that_no_longer_matches(monkeypatch):
@@ -622,10 +770,13 @@ def _wire_http(monkeypatch, api, mutate, remaining=1000):
         calls.append(request.full_url)
         if request.full_url == f"{m.API}/graphql":
             body = json.loads(request.data)
+            if "states:OPEN" in body["query"]:
+                return _response(_open_pr_response(api.pages_by_endpoint["pulls?state=open"], body))
             names = [
                 value.removeprefix("refs/heads/") for key, value in body["variables"].items() if key.startswith("ref")
             ]
             assert names and "committedDate" in body["query"]
+            assert "branchProtectionRule" in body["query"] and "rules(first:1)" in body["query"]
             cursors = {name: body["variables"].get(f"after{i}") for i, name in enumerate(names)}
             fields = api.batch(names, cursors if "pullRequests" in body["query"] else None)
             result = {"data": {"repository": {"databaseId": REPO_ID, "nameWithOwner": REPO, **fields}}}
@@ -638,6 +789,15 @@ def _wire_http(monkeypatch, api, mutate, remaining=1000):
 
     client = m.GitHub(REPO, "fixture")
     monkeypatch.setattr(client.opener, "open", open_request)
+
+    def git(*args):
+        if "ls-remote" in args:
+            calls.append("ls-remote")
+            return api.ls_remote()
+        return real_git(*args)
+
+    real_git = m.git
+    monkeypatch.setattr(m, "git", git)
     return client, calls
 
 
@@ -687,7 +847,7 @@ def test_partial_or_contradictory_batch_stops_before_any_deletion(monkeypatch, f
 def test_moved_head_between_listing_and_batch_retains_branch_and_continues(
     monkeypatch: pytest.MonkeyPatch, require_closed_pr: bool
 ) -> None:
-    """Defect class: concurrent push between REST listing and GraphQL batch aborts cleanup instead of retaining the moved branch."""
+    """A push between the Git advertisement and GraphQL batch must retain the moved branch."""
     _wire_source_env(monkeypatch)
     api = StubAPI()
     api.pages_by_endpoint["branches"][0].append(_branch("active", OLD, False))
