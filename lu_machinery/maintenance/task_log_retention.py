@@ -576,6 +576,7 @@ class _Handoffs:
     complete: bool = True
 
     def add(self, text: str, owner: str) -> None:
+        text = scratch.reference_text(text)
         if ".artifacts/" not in text:
             return
         for line in text.splitlines():
@@ -635,7 +636,7 @@ def _inventory(task_root: Path, fds: dict[str, int], mounts: frozenset[str], han
             if task_id and kind == ".prompt" and stat.S_ISREG(info.st_mode):
                 try:
                     handoffs.add(scratch.artifact_reference(fd, name), task_id)
-                except (OSError, ValueError):
+                except (OSError, ValueError, RecursionError):
                     handoffs.complete = False
             if (not task_id and parent != "logs" and stat.S_ISREG(info.st_mode)
                     and name.endswith((".artifacts.zip", ".artifacts.index")) and _task_id(name.rsplit(".", 2)[0])):
@@ -1028,10 +1029,10 @@ def _backfill_tests(
                     or (run.get("worktree_path") and not run.get("worktree_disposition"))):
                 result.test_deferred_by_reason["worktree_pending"] += 1
                 return
-            tests.references += "\n" + json.dumps(run, ensure_ascii=False)
-            tests.references += "\n" + scratch.artifact_reference(
+            answer = scratch.artifact_reference(
                 fds[parent], name.removesuffix(".json") + ".result", digest=run.get("result_sha256"),
             )
+            tests.references += "\n" + scratch.reference_text(json.dumps(run, ensure_ascii=False), answer)
         phase = "receipt_space"
         scratch.check_receipt_space(record)
         phase = "owner_changed"

@@ -810,6 +810,28 @@ def artifact_reference(fd: int, name: str, *, digest: str | None = None, limit: 
         return data.decode()
 
 
+def reference_text(*sources: str) -> str:
+    """Keep plain answers and include JSON strings with their real line breaks and path characters."""
+    parts = list(sources)
+
+    def collect(value: Any) -> None:
+        if isinstance(value, str):
+            parts.append(value)
+        elif isinstance(value, dict):
+            parts.extend(value)
+            for item in value.values():
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    for source in sources:
+        if "\\" in source and source.lstrip().startswith(("{", "[", '"')):
+            with contextlib.suppress(ValueError):
+                collect(json_depth.loads(source, max_depth=store._JSON_MAX_DEPTH))
+    return "\n".join(parts)
+
+
 @dataclass
 class TestArtifacts:
     """One rule for peer export, local settlement and retention. Count outer roots and logical leaf bytes."""

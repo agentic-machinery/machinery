@@ -718,7 +718,7 @@ def _artifact_references(output: int, parent: int) -> str:
             options = record.get("options") or {}
             schema: dict[str, Any] = {"output_schema": {}} if agent == "claude" and options.get("output_schema_path") else {}
             final = providers.load(agent).parse(raw, "", 0, None, **schema).text or raw
-    return "\n".join((final, task, delivery))
+    return scratch.reference_text(final, task, delivery)
 
 
 def _staged_files(root: Path, budget: int, *, artifacts: bool = False,

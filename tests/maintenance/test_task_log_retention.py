@@ -2453,7 +2453,7 @@ def test_settlement_prunes_only_unreferenced_test_trees_after_provider_exit(tmp_
     for path in ("tmp/node_modules", "keep/node_modules", "shared/__pycache__"):
         (folder / path).mkdir(parents=True)
         (folder / path / "proof").write_bytes(b"abc")
-    (tasks / "owner.result").write_text("See owner.artifacts/keep/node_modules/proof")
+    (tasks / "owner.result").write_text(json.dumps({"evidence": "See\nkeep/node_modules/proof"}))
     _write_record(tasks, "reader", old=now, status="running",
                   options={"input": str(folder / "shared/__pycache__/proof")})
     monkeypatch.setattr(worker, "_stop_task_services", lambda rec: None)
@@ -2520,15 +2520,15 @@ def test_backfill_counts_exact_roots_without_following_links_or_touching_live_hi
 
 def test_artifact_preview_excludes_handoffs_and_unsettled_retries_from_private_totals(tmp_path, monkeypatch, capsys):
     tasks, _, _, _, now, _ = _setup_store(tmp_path, monkeypatch)
-    _write_record(tasks, "reader", old=now, status="running")
+    _write_record(tasks, "reader", old=now, status="running", options={"input": "See\nshared.artifacts/run/node_modules"})
     (tasks / "reader.prompt").write_text("Inspect handoff.artifacts/run/node_modules/notes")
-    for task in ("handoff", "quoted", "retry", "free"):
+    for task in ("handoff", "shared", "quoted", "retry", "free"):
         _write_record(tasks, task, old=now - timedelta(minutes=5),
                       worktree_disposition_reason="borrowed_by_live_task" if task == "retry" else "clean")
         root = tasks / f"{task}.artifacts/run/node_modules"
         root.mkdir(parents=True)
         (root / "notes").write_bytes(b"keep")
-    (tasks / "quoted.result").write_text("The evidence is in quoted.artifacts/run.")
+    (tasks / "quoted.result").write_text(json.dumps({"evidence": ["See\trun."]}))
     _seed_stats(tasks)
     receipt = tmp_path / "receipt"
     assert task_log_retention.main(["--receipt", str(receipt), "--code-sha", "d" * 40]) == 0
@@ -2539,7 +2539,7 @@ def test_artifact_preview_excludes_handoffs_and_unsettled_retries_from_private_t
     assert details["deferred_by_reason"] == {"worktree_pending": 1}
     assert task_log_retention.main(["--apply"]) == 0
     assert not (tasks / "free.artifacts/run/node_modules").exists()
-    assert all((tasks / f"{task}.artifacts/run/node_modules/notes").is_file() for task in ("handoff", "quoted", "retry"))
+    assert all((tasks / f"{task}.artifacts/run/node_modules/notes").is_file() for task in ("handoff", "shared", "quoted", "retry"))
 
 
 def test_stale_settlement_cannot_clean_a_reused_artifact_root(tmp_path, monkeypatch):

@@ -3228,14 +3228,14 @@ def test_peer_excludes_virtualenv_before_budgets_and_delivers_every_other_file(w
     env.mkdir(parents=True)
     (env / "pyvenv.cfg").write_bytes(b"env")
     (env / "python").symlink_to(tmp_path)
-    expected = {"venv/report": b"data", "proof.whl": b"wheel", "saved/node_modules/file": b"answer"}
+    expected = {"venv/report": b"data", "proof.whl": b"wheel", "résumé/node_modules/file": b"answer"}
     for path, data in expected.items():
         (source / path).parent.mkdir(parents=True, exist_ok=True)
         (source / path).write_bytes(data)
     if quiet:
         assert finish(world) == 0
-    final = out / "final" if quiet else source.parent / "final"
-    final.write_text("See saved/node_modules/file")
+    final = out / pl.DELIVERY_BLOB if quiet else source.parent / "final"
+    final.write_text(json.dumps({"body": "See\nrésumé/node_modules/file"}))
     stage = tmp_path / "artifacts" if quiet else out
     stage.mkdir(exist_ok=True)
     monkeypatch.setattr(pl.PlacementSettings, "import_budget_bytes", sum(map(len, expected.values())))

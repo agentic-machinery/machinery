@@ -2592,11 +2592,11 @@ def _settle_test_artifacts(record: dict) -> None:
                             return
                     finally:
                         os.close(archive)
-            refs = scratch.artifact_reference(root, f"{task_id}.result", digest=current.get("result_sha256"))
-            refs += "\n" + json.dumps(record, ensure_ascii=False)
+            answer = scratch.artifact_reference(root, f"{task_id}.result", digest=current.get("result_sha256"))
+            refs = scratch.reference_text(answer, json.dumps(record, ensure_ascii=False))
             for other in store.list_tasks(active_only=True):
                 prompt = store.record_path(other["task_id"]).with_suffix(".prompt")
-                text = json.dumps(other, ensure_ascii=False) + "\n" + scratch.artifact_reference(root, prompt.name)
+                text = scratch.reference_text(json.dumps(other, ensure_ascii=False), scratch.artifact_reference(root, prompt.name))
                 if f"{task_id}.artifacts/" in text:
                     refs += "\n" + text
             tests = scratch.TestArtifacts(refs)
