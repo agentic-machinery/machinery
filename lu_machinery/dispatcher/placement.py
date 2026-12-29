@@ -126,6 +126,10 @@ class PlacementImportRefused(PlacementError):
         super().__init__(f"placement_import_refused:{reason}", detail)
 
 
+class CopyPending(Exception):
+    """A start must leave this run charged for a later settlement."""
+
+
 class HandsUnreachable(Exception):
     """No connection: nothing is known about what the server did."""
 
@@ -2018,6 +2022,29 @@ class PlacementRun:
         assert delivery is not None  # ``_promote`` settles a run that publishes nothing
         return self._publish(delivery)
 
+    @contextmanager
+    def _copy_lock(self, suffix: str) -> Iterator[None]:
+        """Probe the collector's task_state_lock, including its check for a retired inode."""
+        lock = self.path.with_name(self.path.name.removesuffix(".placement.json") + suffix + ".lock")
+        with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)) as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not os.path.samestat(os.fstat(stream.fileno()), lock.stat()):
+                raise CopyPending
+            yield
+
+    def copied(self) -> bool:
+        """A start can release only a run that needs neither transfer nor retention."""
+        with self._copy_lock(".collect"), self._copy_lock(".recover"):
+            record = self.read()
+            if record.get("current_launch") is None:
+                return isinstance(record["launches"], dict) and not record["launches"]
+            if record.get("artifacts", {}).get("state") not in ("promoted", "none"):
+                return False
+            if record["mode"] == "read-only" or record["status"] == "done":
+                return True
+            bundle = record.get("recovery_bundle", {})
+            return record.get("recovery_checked") is True and bundle.get("state", "none") in ("promoted", "none")
+
     def _retained(self, record: Mapping[str, Any]) -> bool:
         charge = ChargeIndex(self.path.parent)._path(record["server"], record["task_id"], record["nonce"])
         return charge.with_suffix(".kept").is_file() and not charge.exists()
@@ -3024,6 +3051,7 @@ def _reconcile_charge(
     creator_alive: Callable[[Charge], bool],
     supervisor_alive: Callable[[Mapping[str, Any]], bool],
     collect: Callable[[Charge], bool],
+    start: bool,
 ) -> str:
     """One index entry: ``released`` once the server confirmed the run's objects gone and the entry is deleted,
     ``kept`` on an answered pass that must keep it, ``incomplete`` when a remote call went unanswered.
@@ -3032,18 +3060,21 @@ def _reconcile_charge(
     creator is asked first and the record read only after its death: a handoff completed before that death is
     then visible. ``collect`` copies the quiet run's artifact files to main; when it answers False, the server
     keeps the run's files outside its inventory instead of deleting them.
+    On a start, collect only checks for completed copies. False leaves the charge untouched.
     """
     if creator_alive(charge):
         return "kept"
     record = read_record(charge.task_id, charge.nonce)
     if record is not None and record.get("status") not in TERMINAL and supervisor_alive(record):
         return "kept"
+    pending = index._path(charge.server, charge.task_id, charge.nonce).with_suffix(".kept")
     try:
+        if start and (not collect(charge) or pending.exists()):
+            return "kept"
         inventory = _inventory(hands).get(charge.h)
         if inventory is not None and not inventory.empty and not _quiesce(hands, charge.h):
             return "kept"
-        pending = index._path(charge.server, charge.task_id, charge.nonce).with_suffix(".kept")
-        if not pending.exists() and collect(charge):
+        if start or (not pending.exists() and collect(charge)):
             hands.release(charge.h)
         else:
             _retain(index, hands, charge)
@@ -3076,6 +3107,7 @@ def reconcile(
     creator_alive: Callable[[Charge], bool],
     supervisor_alive: Callable[[Mapping[str, Any]], bool],
     collect: Callable[[Charge], bool],
+    start: bool = False,
 ) -> ReconcileReport:
     """Index first, then remote inventory. Records are read without locks; no lock is held during a remote call.
 
@@ -3096,10 +3128,11 @@ def reconcile(
         complete = True
         pending = [f"{server}/{charge.task_id}.{charge.nonce}" for charge in scanned]
         try:
-            _retry_kept(index, hands, collect)
+            if not start:
+                _retry_kept(index, hands, collect)
             for charge in scanned:
                 outcome = _reconcile_charge(index, hands, charge, read_record, creator_alive, supervisor_alive,
-                                            collect)
+                                            collect, start)
                 label = pending.pop(0)
                 complete = complete and outcome != "incomplete"
                 (report.released if outcome == "released" else report.kept).append(label)

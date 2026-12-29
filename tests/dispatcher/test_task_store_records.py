@@ -273,7 +273,10 @@ def test_a_placed_review_whose_supervisor_died_is_recorded_when_it_is_recovered(
     released = []
 
     def reconcile(*_args, read_record, **_ports):
-        assert read_record("review-one", "run-1")["status"] == "done"
+        status = read_record("review-one", "run-1")["status"]
+        if status == "running":
+            return
+        assert status == "done"
         released.append(len(finished_review.comments))
 
     monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda _record: False)
@@ -289,6 +292,8 @@ def test_a_placed_review_whose_supervisor_died_is_recorded_when_it_is_recovered(
     finished_review.finish(status="running", pid=2**30, process_start="gone", placement={"server": "peer"})
     if found_by == "the placement of another task":
         worker.reconcile_placement(store.tasks_dir(), SimpleNamespace(server="peer"), None)
+        assert store.read("review-one")["status"] == "running" and not finished_review.comments
+        worker.reconcile_placement(store.tasks_dir(), SimpleNamespace(server="peer"), None, settled_run=("next", "other"))
         assert finished_review.comments == []
     worker._observe(store.read("review-one"))
     assert store.read("review-one")["verdict_record"]["state"] == "recorded"
