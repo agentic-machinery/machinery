@@ -2208,6 +2208,7 @@ def load_post_start_code(bound_review: bool = False) -> None:
             pr_ownership,
             preparation_evidence,
             reaper_lifecycle,
+            release_pause,
             slot_routing,
             task_record_causes,
             worker_leftovers,

@@ -14,6 +14,7 @@ import re
 import stat
 import subprocess
 import time
+import uuid
 import zipfile
 import zlib
 from bisect import bisect_left
@@ -1048,10 +1049,23 @@ def _backfill_tests(
             if (not _unchanged(fds, records)
                     or not os.path.samestat((task_root / parent).lstat(), os.fstat(fds[parent]))):
                 raise ValueError("artifact owner changed")
-            # The sweep already owns the inode lock. Reacquiring it via store.replace would deadlock.
+            # A historical receipt must not repeat settlement or acquire the pacing lock under the archive lock.
             phase = "receipt_write"
-            store._write_atomic(task_root / parent / name, dict(record, test_artifacts=tests.summary()),
-                                exclusive=False, emit_settlement=False)
+            data = store.bounded_record_json(dict(record, test_artifacts=tests.summary()), trailing_newline=True)
+            root = fds[parent]
+            temp = f".{uuid.uuid4().hex}.tmp"
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=root)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data.encode())
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temp, name, src_dir_fd=root, dst_dir_fd=root)
+                os.fsync(root)
+            except BaseException:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(temp, dir_fd=root)
+                raise
             current, digest = _read_record(fds[parent], name)
             if current is None or current.get("run_nonce") != record.get("run_nonce"):
                 raise ValueError("artifact owner changed")

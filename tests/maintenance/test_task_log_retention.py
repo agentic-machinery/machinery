@@ -2570,3 +2570,19 @@ def test_settlement_defers_if_receipt_would_exceed_record_budget(tmp_path, monke
     monkeypatch.setenv("LU_TASK_RECORD_MAX_BYTES", str(limit))
     worker._settle_test_artifacts(record)
     assert proof.is_file() and "test_artifacts" not in record
+
+
+def test_backfill_does_not_repeat_pacing_or_publish_duplicate_stats(tmp_path, monkeypatch):
+    tasks, archive, _, _, now, _ = _setup_store(tmp_path, monkeypatch)
+    for root, name in ((tasks, "hot"), (archive, "cold")):
+        _write_record(root, name, old=now - timedelta(hours=1),
+                      admission={"pacing": {"tracked": True, "pool": "fixture"}})
+        (root / f"{name}.artifacts/site-packages").mkdir(parents=True)
+    _seed_stats(tasks)
+    rows = model_stats_rows.rows_path(tasks.parent)
+    before = rows.read_bytes()
+    assert task_log_retention.main(["--apply"]) == 0
+    for root, name in ((tasks, "hot"), (archive, "cold")):
+        record = json.loads((root / f"{name}.json").read_bytes())
+        assert record["test_artifacts"] == {"folders": 1, "bytes": 0}
+    assert (list(tasks.rglob("allowance-pacing.v1*")), rows.read_bytes() == before) == ([], True)
