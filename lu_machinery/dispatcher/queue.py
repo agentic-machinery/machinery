@@ -1388,9 +1388,13 @@ def _still_waiting(ticket: Ticket, *, account_pinned: bool, closed: Mapping[str,
     """A hint to skip this tick only. Never grant capacity or rely on yesterday's peer list."""
     if ticket.get("writer_run") or ticket.get("prepared_file") or _own_record(ticket) is not None:
         return False
-    if ticket["server"] in (placement.closed_servers() if closed is None else closed):
+    if closed is None:
+        closed = placement.closed_servers()
+    if ticket["server"] in closed:
         # A full try clears any unplanned outage deadline when a planned closure takes over.
         return ticket.get("peer_retry_until") is None
+    if "server_closed" in ticket.get("limits", ()) and (ticket["server"] or placement.MAIN) not in closed:
+        return False  # refresh the reason once on reopening, even for a start behind another waiter
     if ticket.get("waiting_owner_cap"):
         return len(active_owner_tasks(
             exclude_task_id=ticket["task_id"], exclude_file=ticket["file"], before=ticket,

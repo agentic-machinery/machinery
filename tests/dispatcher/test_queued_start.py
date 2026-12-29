@@ -1671,6 +1671,42 @@ def test_closure_during_a_cheap_wait_replaces_the_old_warning_and_resets_its_age
     assert len(w.messages) == 1 and "snapshot_stale" in w.messages[0]["body"]
 
 
+def test_reopening_refreshes_the_reason_and_hour_notice_even_behind_an_earlier_waiter(tmp_path, monkeypatch):
+    """A later ticket sleeps behind the first with an expired closure and never gets its notice."""
+    from lu_machinery.dispatcher import placement, store
+
+    _isolated_queue(tmp_path, monkeypatch)
+    now = datetime.now(UTC)
+
+    def clock():
+        return now.isoformat()
+
+    monkeypatch.setattr(store, "now", clock)
+    closed = {"peer": (now + timedelta(minutes=5)).isoformat()}
+    monkeypatch.setattr(placement, "closed_servers", lambda: closed)
+    notices = []
+    monkeypatch.setattr(queue, "_notify", lambda t, event, reason: notices.append((t["task_id"], reason)) or True)
+    for task in ("first", "later"):
+        _queue_submit(task, "--server", "peer", brief=task.encode(), refusal=placement.PlacementError("server_closed"))
+        now += timedelta(seconds=1)
+    closed.clear()
+    now += timedelta(minutes=5)
+    _busy_peer(monkeypatch)
+    for ticket in queue.tickets():
+        if not queue._still_waiting(ticket, account_pinned=False):
+            task = ticket["task_id"]
+            monkeypatch.setenv(queue.TICKET_ENV, f"{ticket['file']}:{ticket['run_nonce']}")
+            busy = placement.PlacementError("placement_server_ineligible", "peer: load_above_aim")
+            _queue_submit(task, "--server", "peer", brief=task.encode(), refusal=busy,
+                          decision=placement.Decision("peer", "explicit"))
+    now += timedelta(hours=1)
+    for _ in range(2):
+        for ticket in queue.tickets():
+            assert queue._still_waiting(ticket, account_pinned=False)
+            queue._warn_if_due(ticket, closed)
+    assert notices == [("first", "load_above_aim"), ("later", "queue_order")]
+
+
 @pytest.mark.parametrize("reason", ["can_run_unknown", "can_run_timeout", "git_timeout", "commit_fetch_failed"])
 def test_a_missing_commit_answer_does_not_block_another_pinned_job(peer_wait, reason):
     from lu_machinery.dispatcher import placement, store
