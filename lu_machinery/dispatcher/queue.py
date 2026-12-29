@@ -10,7 +10,7 @@ capacity. A cheap reading can postpone a try, never admit a start. Placement and
 on each try. Of the brief, the ticket keeps the card
 when the work is public, so that a page can say what waits.
 
-Order is reviews first, then oldest first, among the tickets that wait for the same capacity on the same server. A
+Order is owner jobs first, then reviews, then ordinary jobs, oldest first within each group for the same capacity. A
 start gets its place when it joins the queue, so a new one is behind every ticket of its priority. A ticket held back
 by something else too (a subscription, a release hold) keeps its place but holds back nobody. One that waits only for
 its turn on a subscription (the launch interval, the cap on its writers, an account ahead of its even line) goes before
@@ -1133,14 +1133,74 @@ def _attempt(payload: Mapping[str, Any], brief: bytes, own: str) -> subprocess.C
     )
 
 
+def _blocked(ticket: Ticket, server: str) -> bool:
+    """A waiter needs one live predecessor, not a sorted list or a count of the whole queue."""
+    for path in directory().glob("*.json"):
+        other = _load(path)
+        if (other is not None and _precedes(other, ticket) and _blocks_capacity(other, ticket, {server})
+                and _own_record(other) is None and _alive(other)):
+            return True
+    return False
+
+
+def _peer_full(ticket: Ticket, server: str) -> bool:
+    """Only the first pinned start probes its peer. Let dispatch handle any change or failed hello."""
+    from lu_machinery.orchestration import dispatch_admission as admission
+
+    if not _PEER_FULL.intersection(ticket["limits"]):
+        return False
+    fleet = placement.PlacementConfiguration.load()
+    job = fleet.classes.get(f"{ticket['agent']}:{ticket['mode']}")
+    if not fleet.settings.enabled or server not in fleet.servers or job is None:
+        return False
+    try:
+        snapshot = fleet.snapshot(fleet.hands(server))
+    except (placement.HandsUnreachable, placement.HandsReplyLost, placement.HandsRefused):
+        return False
+    limits = admission.load_thresholds()
+    # Peer hello carries load and pressure. Disk is local to main.
+    if snapshot.load_per_cpu is None:
+        return False
+    try:
+        placement.place(
+            fleet.settings, server=server, task_class=job, snapshots=lambda: {server: snapshot}, now=time.monotonic(),
+            quarantined=placement.ChargeIndex(placement.state_directory(tasks_dir())).quarantined,
+            memory_psi_max_avg10=limits.memory_psi_max_avg10, memory_psi_max_avg60=limits.memory_psi_max_avg60,
+            memory_psi_max_age_s=limits.memory_psi_max_age_s, min_mem_available_bytes=int(limits.min_mem_available_gib * 1024**3),
+            max_load_per_cpu=limits.max_load_per_cpu, max_disk_used_pct=limits.disk_refuse_used_percent,
+        )
+    except placement.PlacementError as exc:
+        return bool(_limits(exc) == ticket["limits"])
+    return False
+
+
+def _known_host(decision: Any, *, write: bool) -> bool:
+    """A missing load or memory reading need not appear in a writer's list of failures."""
+    probe = decision.probe
+    load = probe.load_per_cpu if probe is not None else None
+    return (load is not None and math.isfinite(load) and load >= 0
+            and probe is not None and probe.mem_available_bytes is not None
+            and (not write or (decision.disk is not None and decision.disk.probe.used_percent is not None)))
+
+
 def _main_full(ticket: Ticket) -> bool:
     """Only renewable limits can save a try. A hard refusal must still reach dispatch and end the wait."""
     from lu_machinery.orchestration import dispatch_admission as admission
 
     limits = admission.load_thresholds()
-    # The first writer's locked check feeds the scaler even when pressure refuses the start.
+    # Take the first writer's pressure sample under the same lock as dispatch, without rebuilding the job.
     if ticket["write"] and limits.write_scaler is not None:
-        return bool(_ahead(ticket, [placement.MAIN]))
+        from lu_machinery.dispatcher import host_admission
+
+        if ticket["server"] is None and _blocked(ticket, placement.MAIN):
+            return True
+        if not ticket["holds_back"] or not ticket["waits_for"]:
+            return False  # the first refusal must establish which readers can pass
+        decision = host_admission.evaluate(
+            ticket["mode"], sweep=False, thresholds=limits, agent=ticket["agent"], model=ticket["model"],
+            update_write_limit=True,
+        )
+        return _known_host(decision, write=True) and set(decision.limits_hit) == set(ticket["waits_for"])
     probe = admission.probe_host()
     load = probe.load_per_cpu
     if load is None or not math.isfinite(load) or load < 0 or probe.mem_available_bytes is None:
@@ -1155,13 +1215,13 @@ def _main_full(ticket: Ticket) -> bool:
     if pressure is not None or admission.host_failures(probe, limits):
         # A first writer must record a newly shared limit before it can hold back later readers.
         if not ticket["holds_back"] or (ticket["write"] and _SHARED_LIMITS.isdisjoint(ticket["waits_for"])):
-            return bool(_ahead(ticket, [placement.MAIN]))
+            return _blocked(ticket, placement.MAIN)
         return True
     # Renew a shared limit before waiting on a writer-only one: readers may now pass this writer.
     if ticket["waits_for"] == ["write_workers"]:
         from lu_machinery.orchestration.dead_worker_state import worker_liveness
 
-        if _ahead(ticket, [placement.MAIN]):
+        if _blocked(ticket, placement.MAIN):
             return True
         now = datetime.now(UTC)
         workers = admission.scan_task_records(tasks_dir(), record_liveness=worker_liveness, now=now)
@@ -1184,59 +1244,94 @@ def _waiting_for_turn(ticket: Ticket, meter: str) -> bool:
     from lu_machinery.orchestration.dead_worker_state import worker_liveness
 
     limits = admission.load_thresholds()
-    if ticket["write"] and limits.write_scaler is not None:
-        return False  # subscription refusals also contribute a locked pressure sample
-    if _ahead_on_meter(ticket, meter):
+    local = ticket["server"] in (None, placement.MAIN)
+    scaled = local and ticket["write"] and limits.write_scaler is not None
+    # Scaled writers must each release their turn on the first overloaded tick, even in reverse wake order.
+    if not scaled and ticket.get("holds_turn") and _ahead_on_meter(ticket, meter):
         return True
     budget, error = host_admission._monitor_json(pool_selector.read_budget)
     if budget is None:
         return False
     now = datetime.now(UTC)
     keeps_line = ticket.get("keeps_line", True)
-    scan = admission.scan_task_records(tasks_dir(), record_liveness=worker_liveness, now=now, meter=meter,
-                                       min_interval_s=limits.min_meter_launch_interval_s)
-    if ticket["write"]:
+    if local and (scaled or not ticket.get("holds_turn")):
+        decision = host_admission.evaluate(
+            ticket["mode"], sweep=False, thresholds=limits, agent=ticket["agent"], model=ticket["model"],
+            meter=meter, budget=budget, keeps_line=keeps_line, record_shadow=scaled, update_write_limit=scaled,
+        )
+        # Dispatch must release or reclaim a turn whenever a second limit appears or clears.
+        if (not _known_host(decision, write=ticket["write"])
+                or not (_HOST_LIMITS | {"subscription"}).issuperset(decision.limits_hit)
+                or bool(ticket.get("holds_turn")) != (decision.limits_hit == ("subscription",))):
+            return False
+        check = decision.meter
+    elif ticket["write"] or not local:
+        if not ticket.get("holds_turn") and not (_blocked(ticket, ticket["server"]) or _peer_full(ticket, ticket["server"])):
+            return False
+        scan = admission.scan_task_records(tasks_dir(), record_liveness=worker_liveness, now=now, meter=meter,
+                                           min_interval_s=limits.min_meter_launch_interval_s)
         check = admission._worker_meter_check(meter, budget, error, now, limits, scan, False,
                                               agent=ticket["agent"], model=ticket["model"], keeps_line=keeps_line)
     else:
-        check = admission._read_only_meter_check(meter, budget, error, now, limits, scan,
+        # Local readers need the line and plan only. Neither depends on the active worker inventory.
+        check = admission._read_only_meter_check(meter, budget, error, now, limits, admission.WorkerScan((), ()),
                                                  agent=ticket["agent"], keeps_line=keeps_line)
     if check is None:
         return False
-    # Renew a changed opening time, a different kind of turn, or a permanent refusal in dispatch.
+    # Spending moves the opening time even when the same line still holds. Renew only that forecast.
     if _held_by_line(ticket):
-        return (check.defer == admission.MeterDefer.AHEAD_OF_LINE and check.line is not None
-                and check.line["starts_at"] == ticket["line"]["starts_at"])
+        if check.defer != admission.MeterDefer.AHEAD_OF_LINE or check.line is None:
+            return False
+        if check.line["starts_at"] != ticket["line"]["starts_at"]:
+            with _locked():
+                held = _held(ticket)
+                if held != ticket:
+                    return False
+                _save({**held, "line": {"meter": meter, **check.line}})
+        return True
     return (check.telemetry == "fresh" and check.cap > 0
             and check.defer in (admission.MeterDefer.CAP, admission.MeterDefer.CADENCE))
 
 
 def _still_waiting(ticket: Ticket, *, account_pinned: bool) -> bool:
-    """A hint to skip this tick only. Never grant capacity, edit a ticket or rely on yesterday's peer list."""
+    """A hint to skip this tick only. Never grant capacity or rely on yesterday's peer list."""
     if ticket.get("writer_run") or ticket.get("prepared_file") or _own_record(ticket) is not None:
         return False
     if ticket.get("waiting_owner_cap"):
         return len(active_owner_tasks(
             exclude_task_id=ticket["task_id"], exclude_file=ticket["file"], before=ticket,
         )) >= MAX_OWNER_TASKS
+    if ticket.get("turn") and ticket.get("refusal_reason") in (
+            store.RefusalReason.TURN_CHILD_CAP, store.RefusalReason.TURN_REVIEW_CHILD_CAP):
+        from lu_machinery.dispatcher import cli, host_admission
+
+        linkage = cli._parent_linkage(ticket["task_id"], ticket["turn"])
+        if linkage.get("parent_run_nonce") == ticket["turn"]:
+            try:
+                host_admission.check_turn_child_cap(linkage, mode=ticket["mode"], review=ticket["review"])
+            except host_admission.Refused as exc:
+                return exc.refusal_reason is store.REFUSAL_REASONS_BY_CODE.get(ticket["refusal_reason"])
+        return False
     if _needs_later_checks(ticket):
-        if account_pinned and ticket.get("holds_turn") and ticket.get("meter") and not ticket["unfit"]:
+        mixed = (_held_by_line(ticket) and _PACE in ticket["waits_for"]
+                 and (_FREED_BY_JOBS | {_PACE}).issuperset(ticket["waits_for"]))
+        if account_pinned and ticket.get("meter") and not ticket["unfit"] and (ticket.get("holds_turn") or mixed):
             return _waiting_for_turn(ticket, ticket["meter"])
         return False
     server = ticket["server"]
     if server is not None:
-        if _ahead(ticket, [server]):
+        if _blocked(ticket, server):
             return True
-        return server == placement.MAIN and _main_full(ticket)
+        return _main_full(ticket) if server == placement.MAIN else _peer_full(ticket, server)
 
     # A peer may have returned or been added. An unblocked peer needs full placement, even on a busy main.
     fleet = placement.PlacementConfiguration.load()
     if fleet.settings.enabled:
         job_class = f"{ticket['agent']}:{ticket['mode']}"
         for name, entry in fleet.servers.items():
-            if entry.weight != "manual_only" and job_class in entry.classes and not _ahead(ticket, [name]):
+            if entry.weight != "manual_only" and job_class in entry.classes and not _blocked(ticket, name):
                 return False
-    if (fleet.settings.enabled or fleet.settings_file is not None) and _ahead(ticket, [placement.MAIN]):
+    if (fleet.settings.enabled or fleet.settings_file is not None) and _blocked(ticket, placement.MAIN):
         return True
     # Without a placement file, keep automatic re-placement when the host has room.
     return _main_full(ticket)
