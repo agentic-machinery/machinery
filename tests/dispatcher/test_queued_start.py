@@ -1945,7 +1945,7 @@ def test_a_failed_notice_retries_without_resubmitting_the_start(peer_wait, monke
     assert attempts == [2] and len(w.messages) == 1 and not queue.tickets()
 
 
-@pytest.mark.parametrize("failure", ["supervisor", "waiter", "retry"])
+@pytest.mark.parametrize("failure", ["supervisor", "waiter", "retry", "interrupted"])
 def test_queued_failure_tells_the_successor_once_even_if_swept(peer_wait, monkeypatch, failure):
     """A competing sweep consumes a failed launch record or lost waiter without telling the new owner."""
     from lu_machinery.dispatcher import item_owner, lineage, store
@@ -1954,7 +1954,11 @@ def test_queued_failure_tells_the_successor_once_even_if_swept(peer_wait, monkey
     monkeypatch.setattr(item_owner, "_live", lambda name: name == "successor")
     monkeypatch.setattr(lineage, "adopter", lambda name: {"task_id": "successor"})
     store._write(store.record_path("orderer"), {"task_id": "orderer", "status": "done", "orchestrator": {}})
-    if failure == "waiter":
+    if failure == "interrupted":
+        # A watcher sees the initial ticket after the submitter dies before publishing its byte range.
+        assert not queue._ready(w.ticket, [w.ticket], True, {})
+        expected = "queue_waiter_lost"
+    elif failure == "waiter":
         queue._save({**w.ticket, "process_start": "gone"})
         expected = "queue_waiter_lost"
     else:

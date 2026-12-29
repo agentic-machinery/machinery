@@ -1757,8 +1757,13 @@ def _refresh(group: str, leader: Ticket) -> tuple[list[Ticket], list[Ticket]]:
 def _ready(ticket: Ticket, ordered: list[Ticket], queues: bool | None, closed: Mapping[str, str]) -> bool:
     if "offset" not in ticket:
         with _locked():
-            if _held(ticket) == ticket:
-                _settle(ticket, "queue_waiter_lost: interrupted submission")
+            if _held(ticket) != ticket:
+                return False
+            notice = None if ticket["cancelling"] or ticket.get("prepared_file") else "queue_waiter_lost"
+            if _settle(ticket, "queue_waiter_lost: interrupted submission", notice=notice):
+                return False
+        if ticket.get("failed_notice"):
+            _deliver_failure(ticket)
         return False
     if ticket["cancelling"] or ticket.get("failed_notice"):
         return True
