@@ -147,6 +147,11 @@ available. Otherwise it shows output timestamps until the redacted tool
 trace is written at settlement.
 The warning leaves the worker running with its original deadlines.
 
+The weekly count can miss a delivered message if the task record write
+fails just after Fleet accepts it and output resumes before the retry.
+Fleet rejects a changed message under the same run key. In that case the
+owner's inbox is the evidence of delivery.
+
 On the ordering dispatcher, run the seven-day report with
 
 ```bash
