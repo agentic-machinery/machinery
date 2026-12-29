@@ -1363,10 +1363,22 @@ launcher_driver_child_in_foreground() {
 # second leave room for the second liveness probe without another timer.
 launcher_driver_lease_slice() {
   local end=""
-  if IFS= read -r -t 0.25 -u 213 end; then
-    [[ "$end" =~ ^[1-9][0-9]{0,11}$ ]] && (( SECONDS < LC_DRIVER_DEADLINE )) || return 1
-    LC_DRIVER_DEADLINE=$end
-  fi
+  # A timed read can consume a prefix even when the writer sent one line.
+  # After a suspension, use the last queued confirmation. The renewer
+  # checks continuity against its previous deadline before every write.
+  while :; do
+    if IFS= read -r -t 0.25 -u 213 end; then
+      end="${LC_DRIVER_PARTIAL:-}$end"
+      LC_DRIVER_PARTIAL=""
+      [[ "$end" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
+      LC_DRIVER_DEADLINE=$end
+    elif (( $? > 128 )); then
+      LC_DRIVER_PARTIAL+="$end"
+    else
+      break
+    fi
+    read -r -t 0 -u 213 || break
+  done
   [ -z "$LC_DRIVER_RENEW_PID" ] ||
     { (( SECONDS < LC_DRIVER_DEADLINE )) && kill -0 "$LC_DRIVER_RENEW_PID" 2>/dev/null; }
 }
@@ -1390,6 +1402,7 @@ launcher_forward_driver_signal() {
   # that signal non-fatal until the client returns and EXIT cleanup is cleared;
   # otherwise EXIT can close again before the successful-close flag is set.
   trap '' "$signal"
+  LC_DRIVER_PENDING_SIGNAL=""
   if [ -n "${LC_DRIVER_CHILD_PID:-}" ] && kill -0 "$LC_DRIVER_CHILD_PID" 2>/dev/null; then
     # A foreground provider already has the terminal's INT; only the kernel
     # delivers it (#9624). The provider subshell refuses to start after an INT
@@ -1402,6 +1415,11 @@ launcher_forward_driver_signal() {
     # lease until it is actually gone, even during a terminal shutdown.
     if [ -n "${LC_DRIVER_DEADLINE:-}" ]; then
       while kill -0 "$LC_DRIVER_CHILD_PID" 2>/dev/null; do
+        case "$LC_DRIVER_PENDING_SIGNAL" in
+          TERM|HUP)
+            kill -s "$LC_DRIVER_PENDING_SIGNAL" "$LC_DRIVER_CHILD_PID" 2>/dev/null || true
+            LC_DRIVER_PENDING_SIGNAL="" ;;
+        esac
         if ! launcher_driver_lease_slice; then
           session_supervisor_stop_provider_for_wake
           break
@@ -1435,7 +1453,7 @@ launcher_exec_command() {
     return 1
   fi
 
-  local LC_DRIVER_DEADLINE=""
+  local LC_DRIVER_DEADLINE="" LC_DRIVER_PARTIAL=""
   local provider_rc=0 close_rc=0 stop_provider=0
   # Record the executable while the initial provider's PATH is still available.
   LC_DRIVER_PROVIDER_COMMAND="${1##*/}"
