@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import smtplib
 import subprocess
 import sys
 import threading
@@ -17,6 +18,8 @@ import pytest
 from lu_machinery.api import account_logins, runtime_router
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.dispatcher import placement
+from lu_machinery.ops import cto_service
+from lu_machinery.signals import notify
 
 
 def _completed(stdout: bytes = b"", returncode: int = 0) -> tuple[int, bytes]:
@@ -121,7 +124,7 @@ def _login(code=None, since=None, account="b-sub", ends_at=END):
 
 
 @pytest.fixture
-def fleet(monkeypatch):
+def fleet(monkeypatch, tmp_path):
     """Whole refreshes with invented answers: ``logins`` are main's by account, ``servers`` those of each server or
     ``None``, ``sent`` what Fleet Comms took, ``run(minutes)`` a refresh that much later."""
     state = SimpleNamespace(logins={"sub": [_login(account="sub")], "b-sub": [_login()]}, servers={}, sent=[], interpreters=[], takes=True, now=1.8e9)
@@ -161,6 +164,15 @@ def fleet(monkeypatch):
     monkeypatch.setattr(account_logins, "subprocess", SimpleNamespace(run=publish, SubprocessError=OSError))
     state.is_service = account_logins._is_service
     monkeypatch.setattr(account_logins, "_is_service", lambda: True)
+    monkeypatch.setenv("LU_STATE_ROOT", str(tmp_path))
+    monkeypatch.setattr(cto_service, "load_host_context", lambda **kwargs: SimpleNamespace(
+        cto=SimpleNamespace(config_dir=tmp_path)))
+    (tmp_path / "claude-account").write_text("a\n")
+    (tmp_path / "cto-provider").write_text("claude\n")
+    state.config = tmp_path
+    for key in (notify.SMTP_HOST_ENV, notify.SMTP_FROM_ENV, notify.SMTP_TO_ENV, notify.SMTP_USER_ENV, notify.SMTP_PASS_ENV):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(smtplib, "SMTP", lambda *args, **kwargs: pytest.fail("unexpected SMTP"))
     monkeypatch.delenv("LEARN_UKRAINIAN_PYTHON", raising=False)
     monkeypatch.setenv("LU_PYTHON", sys.executable)
     monkeypatch.setattr(account_logins, "time", SimpleNamespace(time=lambda: state.now, monotonic=time.monotonic))
@@ -170,6 +182,171 @@ def fleet(monkeypatch):
     state.shown = lambda: [(row["server"], row["account"], row["logged_in"], row.get("expires_at"), row["reason_code"])
                            for row in runtime_router._public_logins(account_logins._snapshot, {})["servers"]]
     return state
+
+
+@pytest.fixture
+def mail(fleet, monkeypatch):
+    sent = []
+
+    class SMTP:
+        def __init__(self, host, port, *, timeout):
+            self.host = host
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            if fleet.disconnect:
+                raise smtplib.SMTPServerDisconnected("private detail")
+
+        def starttls(self, *, context):
+            pass
+
+        def send_message(self, message):
+            sent.append(message)
+            if fleet.refuse:
+                raise smtplib.SMTPRecipientsRefused({"owner@example.invalid": (550, b"private detail")})
+            return {}
+
+    fleet.refuse = fleet.disconnect = False
+    monkeypatch.setattr(smtplib, "SMTP", SMTP)
+    monkeypatch.setenv(notify.SMTP_HOST_ENV, "smtp.example.invalid")
+    monkeypatch.setenv(notify.SMTP_FROM_ENV, "sender@example.invalid")
+    monkeypatch.setenv(notify.SMTP_TO_ENV, "owner@example.invalid")
+    return sent
+
+
+def _restart_collector():
+    account_logins._problems.clear()
+    account_logins._had.clear()
+    account_logins._told_ends.clear()
+    account_logins._unsent.clear()
+    account_logins._snapshot = None
+
+
+def test_rejected_seat_login_reaches_owner_and_inbox_only_on_the_selected_server(fleet, mail):
+    """A rejected login leaves the seat unable to read its own warning. A sibling and peer remain inbox-only."""
+    (fleet.config / "claude-account").write_text("b\n")
+    failure = "claude_account_login_rejected"
+    for label in ("a", "b"):
+        fleet.logins[label] = [_login(failure, int(fleet.now), label)]
+    fleet.servers["peer-x"] = fleet.logins["b"]
+    started = _end_in(fleet, 0)
+    assert fleet.run() == 3
+    fleet.run()
+    assert len(mail) == 1
+    body = mail[0].get_content()
+    assert all(value in body for value in ("Claude b", "main", started, "sign in again"))
+    assert all(value not in body for value in ("@", "/", failure, "peer-x", "Claude a"))
+    assert "Claude b" in mail[0]["Subject"]
+
+
+def test_missing_seat_login_survives_restart_and_a_new_loss_is_mailed(fleet, mail):
+    """A missing file has no timestamp. A restart must not create another loss or suppress a later one."""
+    fleet.logins["a"] = [_login("claude_account_binding_missing", account="a", ends_at=None)]
+    fleet.run()
+    _restart_collector()
+    fleet.run()
+    assert len(mail) == 1 and "Claude a" in mail[0].get_content()
+    assert len({key for key, _ in fleet.sent}) == 1  # Fleet Comms accepts each key once
+    fleet.logins["a"] = [_login(account="a")]
+    fleet.run()
+    fleet.logins["a"] = [_login("claude_account_credentials_missing", account="a", ends_at=None)]
+    fleet.run()
+    assert len(mail) == 2
+
+
+@pytest.mark.parametrize("hours", [24, 2])
+def test_owner_gets_each_expiry_stage_once_across_restart(fleet, mail, hours, monkeypatch):
+    """A known end must reach the owner at each boundary, including the later stage after a restart."""
+    end = _end_in(fleet, 25)
+    monkeypatch.setattr(account_logins, "_claude_row", lambda label: {"logged_in": True, "expires_at": end})
+    fleet.run(0)
+    assert not mail
+    fleet.run(60)
+    if hours == 2:
+        _restart_collector()
+        fleet.run(22 * 60)
+    assert len(mail) == (1 if hours == 24 else 2)
+    body = mail[-1].get_content()
+    assert all(value in body for value in ("Claude a", "main", end, f"{hours} hours", "sign in"))
+    assert any(f"{hours} hours" in message for _, message in fleet.sent)
+    _restart_collector()
+    fleet.run()
+    assert len(mail) == (1 if hours == 24 else 2)
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_mail_failure_is_visible_on_signed_out_page_until_delivery(fleet, mail, monkeypatch, configured):
+    """An SMTP refusal or absent configuration must remain visible through the real public projection and page."""
+    fleet.logins["a"] = [_login("claude_account_credentials_missing", account="a", ends_at=None)]
+    fleet.refuse = True
+    if not configured:
+        monkeypatch.delenv(notify.SMTP_TO_ENV)
+    assert fleet.run() == 1
+    logins = runtime_router._public_logins({"state": "ok", **account_logins._snapshot}, {})
+    assert "private detail" not in json.dumps(logins) and "example.invalid" not in json.dumps(logins)
+    script = """
+const page = require(process.argv[1]);
+const logins = JSON.parse(process.argv[2]);
+for (const subs of [{providers: []}, null]) {
+  const chips = page.subscriptionChips(subs, logins).join("");
+  if (!chips.includes("Claude a") || !chips.includes("main")) throw Error("missing account or server");
+  process.stdout.write(chips);
+}
+"""
+    shown = subprocess.run(["node", "-e", script, str(machinery_path("api/dashboards/machinery.js")), json.dumps(logins)],
+                           capture_output=True, text=True, timeout=15, check=True).stdout
+    assert shown.count("Owner email") == 2
+    assert shown.count("refused" if configured else "not configured") == 2
+    assert len(mail) == int(configured)
+    fleet.refuse = False
+    monkeypatch.setenv(notify.SMTP_TO_ENV, "owner@example.invalid")
+    assert fleet.run() == 1
+    assert len(mail) == int(configured) + 1
+    assert not any(row.get("owner_email_error") for row in account_logins._snapshot["accounts"])
+
+
+def test_unreadable_selection_covers_both_claude_logins_but_not_codex_or_silence(fleet, mail):
+    """An unreadable selection cannot leave the CTO unprotected or turn a probe outage into a sign-in failure."""
+    (fleet.config / "claude-account").write_text("invalid")
+    for label in ("a", "b"):
+        fleet.logins[label] = [_login("claude_account_credentials_missing", account=label, ends_at=None)]
+    fleet.logins["b-sub"] = [_login(REJECTED)]
+    fleet.run()
+    assert len(mail) == 2 and all("Claude" in message["Subject"] for message in mail)
+    fleet.logins["a"] = [_login("probe_failed", account="a", ends_at=None)]
+    fleet.run(40)
+    fleet.logins["a"] = [_login("claude_account_credentials_missing", account="a", ends_at=None)]
+    fleet.run()
+    assert len(mail) == 2
+
+
+def test_accepted_mail_is_not_replayed_when_smtp_quit_fails(fleet, mail):
+    """The provider accepted DATA. A lost QUIT reply must not send the same message after restart."""
+    fleet.disconnect = True
+    fleet.logins["a"] = [_login("claude_account_login_rejected", 7, "a")]
+    fleet.run()
+    _restart_collector()
+    fleet.run()
+    assert len(mail) == 1
+    assert not any(row.get("owner_email_error") for row in account_logins._snapshot["accounts"])
+
+
+def test_mail_failures_do_not_depend_on_the_inbox_and_scanner_errors_stop_egress(fleet, mail, monkeypatch):
+    """A broken inbox cannot silence the mail, and a failed scanner must never forward the alert."""
+    fleet.logins["a"] = [_login("claude_account_login_rejected", 7, "a")]
+    fleet.takes = False
+    with monkeypatch.context() as scanner:
+        scanner.setattr(notify, "scan_text", lambda *args, **kwargs: [object()])
+        fleet.run()
+        assert not mail
+        assert any(row.get("owner_email_error") for row in account_logins._snapshot["accounts"])
+    fleet.run()
+    assert len(mail) == 1 and not fleet.sent
+    fleet.takes = True
+    fleet.run()
+    assert len(mail) == len(fleet.sent) == 1
 
 
 def test_one_broken_login_is_one_message_that_names_account_and_server(fleet):

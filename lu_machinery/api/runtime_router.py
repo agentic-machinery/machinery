@@ -3201,6 +3201,9 @@ def _public_logins(raw: object, ends: object) -> dict[str, Any]:
             if name is None:
                 continue
             shown = {"server": server if opaque_host_id(server) else "another server"} if kind == "servers" else {}
+            mail_error = panel_values.choice(row.get("owner_email_error"), account_logins.OWNER_EMAIL_ERRORS)
+            if mail_error:
+                shown["owner_email_error"] = mail_error
             rows[kind].append({
                 "account": name, "provider": names[name], **shown,
                 **panel_values.scalars(row, flags=("logged_in", "expiry_reported"), times=("expires_at",)),

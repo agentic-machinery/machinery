@@ -2151,7 +2151,10 @@ def _validate_health_round(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     hours = ("min_hours_last_day", "min_hours_before")
     keys = frozenset({"schema_version", "card", "timeout_s", "max_lines", "catalog_notice_days", "default_owner", "readings", *hours})
-    _check_keys(root, file_path, "", required=keys, allowed=keys)
+    _check_keys(root, file_path, "", required=keys, allowed=keys | {"owner_sign_in_seats"})
+    for server, seat in _require_dict(root.get("owner_sign_in_seats", {}), file_path, "owner_sign_in_seats").items():
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", server) or seat != "cto":
+            _fail(file_path, "owner_sign_in_seats", "expected a placement server label mapped to cto")
     if root["schema_version"] != "health-round.v1":
         _fail(file_path, "schema_version", "expected health-round.v1")
     if not re.fullmatch(r"[\w.-]+/[\w.-]+#[1-9][0-9]*", _require_str(root["card"], file_path, "card")):
