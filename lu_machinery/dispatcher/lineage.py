@@ -192,15 +192,26 @@ def handed_off_by(
     started = store.parse_utc_timestamp(turn.get("started_at"))
     if started is None:
         raise LineageRefusal("turn_timing_invalid")
-    from lu_machinery.dispatcher.host_admission import _record_matches_turn_lease
+    from lu_machinery.dispatcher.host_admission import TURN_LEASE_KEY, _record_matches_turn_lease, _turn_lease
+    from lu_machinery.session_supervisor.remote import envelope_digest
 
     reason = turn.get("turn_lease_disposition_reason")
-    if retry_generation is not None and isinstance(reason, str) and reason.startswith("adoption_aborted:"):
-        # Only the immediately following generation can consume a proven pre-launch abort.
-        if turn.get("turn_lease_disposition") != "released" or reason != f"adoption_aborted:{retry_generation - 1}":
+    if retry_generation is not None and isinstance(reason, str) and (
+        reason == "adopted" or reason.startswith("adoption_aborted:")
+    ):
+        # "adopted" records release before the next claim. Only the next generation proves nobody claimed it.
+        if not stream or turn.get("turn_lease_disposition") != "released":
             raise LineageRefusal("predecessor_not_last_holder")
-        if _failed_turn(turn):
-            lease_digest = link_id
+        try:
+            _, lease = _turn_lease(turn.get(TURN_LEASE_KEY), stream=stream, **predecessor)
+        except (ValueError, TypeError):
+            raise LineageRefusal("predecessor_lease_mismatch") from None
+        if reason == "adopted":
+            if retry_generation != lease.generation + 1:
+                raise LineageRefusal("predecessor_already_adopted")
+        elif reason != f"adoption_aborted:{retry_generation - 1}":
+            raise LineageRefusal("predecessor_not_last_holder")
+        lease_digest = envelope_digest(turn[TURN_LEASE_KEY]["lease"])
     matched = stream and lease_digest and _record_matches_turn_lease(turn, stream, lease_digest)
     if not matched and reason == "adopted":
         raise LineageRefusal("predecessor_already_adopted")

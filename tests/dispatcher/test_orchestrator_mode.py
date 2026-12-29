@@ -1582,6 +1582,20 @@ def test_refused_successor_can_retry_the_same_link(turn_dispatch, failed_turn, m
         store.replace({**turn, "no_deliverable_reason": reason, "error": reason})
         link = f"Successor-of: {tid} {nonce} {receipt_id}\n"
 
+    claim = remote.RemoteEpicClient.claim
+
+    def outage_after_release(client, **kwargs):
+        if monitor.client.stream(STREAM)["lease"]["state"] == "released":
+            raise remote.RemoteUnreachableError("Monitor unavailable before claim")
+        return claim(client, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(remote.RemoteEpicClient, "claim", outage_after_release)
+        code, error = dispatch("turn-outage", link)
+        assert code == 3 and "orchestrator_lease_unknown" in error, error
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "released"
+    assert lineage.adopter(turn["task_id"]) is None
+
     def busy(*args, **kwargs):
         raise WorktreeLockError("busy")
 

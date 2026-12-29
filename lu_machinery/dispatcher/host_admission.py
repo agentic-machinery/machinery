@@ -1408,7 +1408,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                         prior = lineage.handed_off_by(prompt, orchestrator["stream"], retry_generation=generation)
                     except lineage.LineageRefusal as exc:
                         raise _lease_refused(f"invalid Successor-of first line ({exc})") from None
-                    if prior and prior.get("turn_lease_disposition_reason") == f"adoption_aborted:{generation - 1}":
+                    if prior and prior.get("turn_lease_disposition_reason") in ("adopted", f"adoption_aborted:{generation - 1}"):
                         launch["predecessor_lease_digest"] = envelope_digest(prior[TURN_LEASE_KEY]["lease"])
                         adopting = prior
                         worker._record_turn_lease_disposition(prior, "released", "adopted")

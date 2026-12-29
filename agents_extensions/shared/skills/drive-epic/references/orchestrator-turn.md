@@ -76,7 +76,8 @@ Enforcement starts no successor and changes no lease. The CTO dispatches the suc
 the claim, copy the exact `Successor-of` line from the refusal to the first line of the new brief. This also
 works after a missing receipt, a changed tree, orphaned children, an allowance limit or a timeout. Dispatch
 must prove the previous turn's processes are gone and win the next claim on that stream. The successor then
-adopts the live children. The previous turn keeps its recorded outcome.
+adopts the live children. The previous turn keeps its recorded outcome. If the last child finishes and the
+claim is released as `settled` before launch, remove the failed turn's line and start normally.
 
 ## What a turn may do
 
