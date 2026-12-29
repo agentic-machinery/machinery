@@ -499,6 +499,7 @@ tests/fleet_comms/test_peer_relay.py
 tests/fleet_comms/test_request_executor_exactly_once.py
 tests/fleet_comms/test_seat_wait.py
 tests/fleet_comms/test_t3_waker.py
+tests/fleet_comms/test_t3_worker_feed.py
 tests/githooks/test_owned_paths_hook.py
 tests/githooks/test_ownership_fail_closed.py
 tests/goal_driver/test_goal_driver_status_lines.py
