@@ -227,13 +227,9 @@ def test_active_refresh_completes_while_large_history_is_writing(tmp_path, monke
     tasks = tmp_path / "tasks"
     ctx = _pin_tasks_dir(monkeypatch, tasks)
     archive = tasks / delegate_router.TASK_ARCHIVE_DIR_NAME
-    archive.mkdir()
-    for index in range(17_490):
-        task_id = f"settled-{index}"
-        root = tasks if index < 5_886 else archive
-        (root / f"{task_id}.json").write_text(json.dumps({"task_id": task_id, "status": "done"}))
-    for index in range(13):
-        task_id = f"active-{index}"
+    _write_task(tasks / "settled.json", _task_payload("settled"))
+    _write_task(archive / "archived.json", _task_payload("archived"))
+    for task_id in ("finishing", "still-active"):
         _write_task(tasks / f"{task_id}.json", _task_payload(task_id, status="spawning", pid=None))
 
     saving = Event()
@@ -241,8 +237,9 @@ def test_active_refresh_completes_while_large_history_is_writing(tmp_path, monke
     save = delegate_router._save_task_cache_entries
 
     def hold_history_write(*args, **kwargs):
+        # Model a long history write without making the scan itself expensive.
         saving.set()
-        assert release.wait(10), "history writer was never released"
+        release.wait()
         return save(*args, **kwargs)
 
     monkeypatch.setattr(delegate_router, "_save_task_cache_entries", hold_history_write)
@@ -250,21 +247,20 @@ def test_active_refresh_completes_while_large_history_is_writing(tmp_path, monke
         history = workers.submit(delegate_router.recent_finished_tasks, ctx=ctx)
         try:
             assert saving.wait(10), "history scan did not reach its cache write"
-            _write_task(tasks / "active-0.json", _task_payload("active-0", status="done"))
+            _write_task(tasks / "finishing.json", _task_payload("finishing"))
             _write_task(tasks / "new-task.json", _task_payload("new-task", status="spawning", pid=None))
             active = workers.submit(delegate_router.active_snapshot(ctx).refresh)
             active.result(timeout=5)
             response = client.get("/api/delegate/active")
             assert response.status_code == 200
             result = response.json()
-            assert result["total"] == 13
-            assert {row["task_id"] for row in result["tasks"]} == {
-                "new-task", *(f"active-{index}" for index in range(1, 13)),
-            }
+            assert result["total"] == 2
+            assert {row["task_id"] for row in result["tasks"]} == {"new-task", "still-active"}
         finally:
             release.set()
-        assert history.result(timeout=5)["total"] == 17_490
-    delegate_router._TASK_CACHE_WRITER.submit(lambda: None).result(timeout=5)
+            history_result = history.result(timeout=5)
+            delegate_router._TASK_CACHE_WRITER.submit(lambda: None).result(timeout=5)
+    assert history_result["total"] == 2
 
 
 def test_task_state_path_stays_under_tasks_dir(tmp_path, monkeypatch):
