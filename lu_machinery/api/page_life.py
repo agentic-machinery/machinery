@@ -4155,7 +4155,28 @@ _KUBE_SIDEBAR_TOKEN_RE = re.compile(
 _KUBE_PLAN_SECTION_RE = re.compile(r"^\| \d+ \| ((?:prerequisites|linux)(?:/[\w-]+)*) \|", re.MULTILINE)
 _KUBE_FOUNDATION_SECTION_RE = re.compile(r"^\| \[[^]]+\]\(/(platform/foundations/[\w-]+)/\) \|", re.MULTILINE)
 _KUBE_NATURAL_RE = re.compile(r"([0-9]+)")
-_KUBE_SIDEBAR_ORDER_RE = re.compile(r"(?ms)^sidebar:\s*\n(?:[ \t]+[^\n]*\n)*?[ \t]+order:[ \t]*([0-9]+(?:\.[0-9]+)?)[ \t]*$")
+
+
+def _kube_sidebar_order(header: str) -> float | None:
+    """Extract numeric ``sidebar.order`` from YAML frontmatter without backtracking regex."""
+    in_sidebar = False
+    for line in header.splitlines():
+        if not in_sidebar:
+            if line.strip() == "sidebar:":
+                in_sidebar = True
+            continue
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            break
+        key, sep, val = line.strip().partition(":")
+        if sep and key.strip() == "order":
+            try:
+                num = float(val.strip())
+            except ValueError:
+                return None
+            return num if num >= 0 else None
+    return None
 
 
 def _by_path(data: Any, schema: str) -> dict[str, dict[str, Any]]:
@@ -5054,8 +5075,7 @@ def _add_kubedojo(
             header = (raw or b"")[:_MAX_TITLE_SCAN_BYTES].decode("utf-8", "replace").split("\n---", 1)[0]
             title = re.search(r"""(?m)^title:[ \t]*["']?(.+?)["']?[ \t]*$""", header)
             address = re.search(r"""(?m)^slug:[ \t]*["']?([^"'\s]+)""", header)
-            order_match = _KUBE_SIDEBAR_ORDER_RE.search(header)
-            sidebar_order = float(order_match[1]) if order_match else None
+            sidebar_order = _kube_sidebar_order(header)
             stem = Path(rel).with_suffix("").as_posix()
             route = address[1] if address else stem.removesuffix("/index")
             route = "" if route == "index" else route

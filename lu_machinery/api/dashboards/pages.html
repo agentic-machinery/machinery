@@ -44,8 +44,8 @@
   .pl-kd-card-head b { font-size: 15px; overflow-wrap: anywhere; }
   .pl-kd-card-sub { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .pl-kd-metrics { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 4px; }
-  .pl-kd-metrics .pl-kd-alert { color: #c93b3b; font-weight: 600; }
-  .pl-kd-metrics .pl-kd-warn { color: var(--warn); font-weight: 600; }
+  .pl-kd-metrics .pl-kd-danger { color: #c93b3b; font-weight: 600; }
+  .pl-kd-metrics .pl-kd-pending { color: var(--warn); font-weight: 600; }
   .pl-kd-drawer { margin-top: 16px; border: 1px solid var(--link); border-radius: 8px; padding: 14px 16px; background: var(--bg); min-width: 0; }
   .pl-kd-drawer-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 12px; margin-bottom: 10px; }
   .pl-kd-drawer-head h4 { margin: 0; font-size: 16px; }
@@ -590,11 +590,11 @@ function kdTrackMetrics(track, sources) {
       parts.push("<span>Findings: not checked</span>");
     } else {
       if (Number.isSafeInteger(track.dangerous_open)) {
-        const cls = track.dangerous_open > 0 ? ' class="pl-kd-alert"' : "";
+        const cls = track.dangerous_open > 0 ? ' class="pl-kd-danger"' : "";
         parts.push(`<span${cls}>Dangerous open <b>${track.dangerous_open}</b></span>`);
       }
       if (Number.isSafeInteger(track.dangerous_not_judged)) {
-        const cls = track.dangerous_not_judged > 0 ? ' class="pl-kd-warn"' : "";
+        const cls = track.dangerous_not_judged > 0 ? ' class="pl-kd-pending"' : "";
         parts.push(`<span${cls}>Not judged <b>${track.dangerous_not_judged}</b></span>`);
       }
       if (Number.isSafeInteger(track.dangerous_repaired)) {
