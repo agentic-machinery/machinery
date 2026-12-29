@@ -702,6 +702,7 @@
         ageHeader: headers ? headers.get("X-Snapshot-Age-S") : null,
         boundHeader: headers ? headers.get("X-Snapshot-Stale-After-S") : null,
         dateHeader: headers ? headers.get("Date") : null,
+        servedAt: headers ? headers.get("X-Snapshot-Served-At") : null,
         state,
         snapshot: true,
         receivedAt,

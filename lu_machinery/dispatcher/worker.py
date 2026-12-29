@@ -5854,8 +5854,9 @@ def wait(task_id: str, nonce: str | None = None, timeout: float = 0, poll_interv
     next_keepalive = started + keepalive_interval if keepalive_interval > 0 else None
     # Inside a write boundary (#423) the task store is read-only and host processes are in another PID namespace,
     # so a waiter there only reads: settling a crashed supervisor stays with the host's own observers.
-    # A waiter in another PID namespace without that boundary (the AGY sandbox) still observes: _observe
-    # settles nothing whose liveness its PID view cannot prove (#2502), and --reply stays available.
+    # A read-only AGY launch with a Fleet publication target also sets BROKER_ENV, so it only reads
+    # and cannot use --reply. AGY account launches use a separate broker. Without BROKER_ENV, --reply
+    # stays available and _observe settles only what it can prove from its PID view (#2502).
     inside = bool(os.environ.get(write_boundary.BROKER_ENV))
     seen: dict | None = None
     ticket: dict | None = None

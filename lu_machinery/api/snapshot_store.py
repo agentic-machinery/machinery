@@ -2301,6 +2301,7 @@ def build_snapshot_response(
             "x-snapshot-age-s",
             "x-snapshot-stale-after-s",
             "x-snapshot-state",
+            "x-snapshot-served-at",
             "x-request-duration-ms",
             VISIBILITY_DIGEST_HEADER,
             VISIBILITY_OBSERVED_AT_HEADER,
@@ -2308,6 +2309,8 @@ def build_snapshot_response(
             continue
         headers[k] = v
     headers.update(freshness)
+    if spec.key == "milestones:monitor":
+        headers["X-Snapshot-Served-At"] = panel_values.isoformat_z(datetime.fromtimestamp(current, UTC))
     headers["ETag"] = etag
     headers["X-Snapshot-Source"] = "store"
 

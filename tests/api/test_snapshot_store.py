@@ -74,6 +74,28 @@ def _snapshot_client(ctx: Any) -> TestClient:
     return TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
 
 
+def test_stored_milestones_use_the_time_of_each_response(tmp_path: Path, monkeypatch, public_registry) -> None:
+    """Defect class: the collection time or a cached Date keeps a past-deadline figure visible."""
+    ctx = fixture_context(tmp_path)
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    now = time.time()
+    digest = seed_public_proof(writer, now)
+    writer.write_snapshot(
+        key="milestones:monitor", status_code=200, content_type="application/json",
+        body=b'{"status":"ok","repositories":[],"stale":false}', collected_at=now,
+        stale_after_s=210, visibility_digest=digest, visibility_observed_at=now,
+        headers={"X-Snapshot-Served-At": "2000-01-01T00:00:00Z"},
+    )
+    writer.close()
+    with _snapshot_client(ctx) as client:
+        for offset in (10, 30):
+            monkeypatch.setattr(snapshot_store.time, "time", lambda at=now + offset: at)
+            response = client.get("/api/milestones?view=monitor")
+            assert response.status_code == 200
+            served = datetime.fromisoformat(response.headers["x-snapshot-served-at"])
+            assert served == datetime.fromtimestamp(now + offset, UTC)
+
+
 def test_mode_resolution_fails_closed_on_invalid_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: silent fallback on invalid mode or collector configuration."""
     ctx = fixture_context(tmp_path)
