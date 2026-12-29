@@ -873,6 +873,27 @@ def test_only_a_start_that_never_entered_is_repeated(manager, monkeypatch, enter
     assert fake.calls.count("reset-failed") == starts - 1
 
 
+@pytest.mark.parametrize(("flag", "limit"), [([], 6144), (["--memory-mb", "2048"], 2048)])
+def test_the_wrapper_can_lower_the_memory_of_one_seat(manager, monkeypatch, project, tmp_path, flag, limit):
+    """A flag that is lost on the way would leave a small host with the packaged limit."""
+    root, publish = project
+    publish(GUARD)
+    native = Native()
+    native.now = datetime.now(UTC)
+    native.turn(THREAD)
+    SessionStreamDatabase(tmp_path / "store.db").connect().close()
+    monkeypatch.setattr(t3_code, "_read_cli", lambda t3, project, *args: native.read(*args))
+    monkeypatch.setenv("T3CODE_THREAD_ID", THREAD)
+    limits = []
+    monkeypatch.setattr(SeatUnit, "run", lambda *_, memory, **__: limits.append(memory) or 0)
+    monkeypatch.setattr(t3_code.signal, "pthread_sigmask", lambda *_: None)
+    argv = ["t3_code", "--stream", STREAM, "--database", str(tmp_path / "store.db"), "--t3", "/t3"]
+    argv += ["--project", str(root), "--sign-in", "a", *flag, "--claude", "/claude", "--", f"--session-id={uuid4()}"]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert t3_code.main() == 0
+    assert limits == [limit]
+
+
 def test_seats_without_a_common_limit_do_not_start(manager, monkeypatch):
     """An uninstalled slice has no limit, and all seats together could take the server."""
     unit, fake = manager

@@ -34,7 +34,7 @@ After the first launch, run the keeper as a service outside T3's process tree. G
 
 ## What runs where
 
-Claude runs in the user service `lu-t3-seat-491.service`, joined to T3 Code by pipes. It has a memory limit of its own, and a seat that exceeds it ends alone. It stands outside the walls of the T3 service on purpose: a coordinator has exactly the rights of a coordinator in tmux. The owner's ordinary conversations stay inside the walls. The limit and the walls protect against accidents. Every program of our user can ask the user manager for a service.
+Claude runs in the user service `lu-t3-seat-491.service`, joined to T3 Code by pipes. It has a memory limit of its own, 6 GB or the value of `--memory-mb` in its wrapper. A seat that exceeds it ends alone. It stands outside the walls of the T3 service on purpose: a coordinator has exactly the rights of a coordinator in tmux. The owner's ordinary conversations stay inside the walls. The limit and the walls protect against accidents. Every program of our user can ask the user manager for a service.
 
 A folder `t3-seat-491` beside the store holds the seat's locks, the number of its latest start and its checks. It is private to our user. Each start reserves the next number, and only the starter with that number may become Claude. A request that arrives late is refused.
 

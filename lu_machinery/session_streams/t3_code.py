@@ -578,7 +578,14 @@ def _keep(seat: Seat, unit: SeatUnit, thread: str, stop: Event) -> None:
 
 
 def _launch(
-    seat: Seat, unit: SeatUnit, claude: Path, project: Path, sign_in: str, own: Mapping[str, str], args: list[str]
+    seat: Seat,
+    unit: SeatUnit,
+    claude: Path,
+    project: Path,
+    sign_in: str,
+    own: Mapping[str, str],
+    args: list[str],
+    memory: int | None = None,
 ) -> int:
     asked = seat.adapter.now()
     flags = [
@@ -616,7 +623,7 @@ def _launch(
                 command,
                 {**seat_environment(own), **environment(lease)},
                 sign_in=sign_in,
-                memory=policy["seat_memory_mb"],
+                memory=memory or policy["seat_memory_mb"],
             )
         finally:
             settle(seat, unit)
@@ -633,6 +640,7 @@ def main() -> int:
         "--instance", default="claudeAgent", help="T3 provider instance that belongs to this seat alone"
     )
     parser.add_argument("--slice", default=SLICE, help="Common slice of all seats, with a memory limit")
+    parser.add_argument("--memory-mb", type=int, help="Limit of this seat. Default: seat_memory_mb in t3_seats.yaml")
     parser.add_argument(
         "--env", type=_pair, action="append", default=[], metavar="NAME=VALUE", help="Set for Claude and for our mail"
     )
@@ -650,6 +658,8 @@ def main() -> int:
         parser.error("keeper takes no provider arguments")
     if options.claude is not None and options.sign_in is None:
         parser.error("name the Claude sign-in")
+    if options.memory_mb is not None and options.memory_mb <= 0:
+        parser.error("the memory limit must be positive")
     adapter = T3Code(lambda *args: _read_cli(options.t3, options.project, *args), instance=options.instance)
     seat = Seat(
         SessionStreamStore(SessionStreamDatabase(options.database)),
@@ -671,11 +681,12 @@ def main() -> int:
             parser.error("use an absolute Claude executable")
         if args in (["--version"], ["auth", "status", "--json"]):
             return subprocess.call(["claude", *args], executable=options.claude, timeout=timing()["command_seconds"])
-        return _launch(seat, unit, options.claude, options.project, options.sign_in, dict(options.env), args)
+        own = dict(options.env)
+        return _launch(seat, unit, options.claude, options.project, options.sign_in, own, args, options.memory_mb)
     except _FAILURES as exc:
         # Our own refusals carry fixed reasons. Other text could quote a private path or value.
-        own = isinstance(exc, (UnitError, T3ReadError, LeaseConflictError, t3_hooks.HookSetError))
-        reason = f" Reason: {exc}." if own else ""
+        ours = isinstance(exc, (UnitError, T3ReadError, LeaseConflictError, t3_hooks.HookSetError))
+        reason = f" Reason: {exc}." if ours else ""
         print(f"The T3 Code seat could not be verified.{reason}", file=sys.stderr)
         return 2
 
