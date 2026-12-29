@@ -20,21 +20,19 @@ RUFF = str(Path(sys.executable).with_name("ruff"))
 
 
 def check_plan(base: str, head: str, source: str, tests: str) -> None:
-    required = (tests,) if {source, tests}.intersection(changed_files(base, head)) else ()
-    record = plan(base, head, required_tests=required)
+    record = plan(base, head, required_tests=(tests,) if {source, tests}.intersection(changed_files(base, head)) else ())
     if record["guards_exceed_safe_budget"] or not record["run_files"] or not 1 <= len(record["shards"]) <= PR_SHARD_LIMIT:
         sys.exit("Invalid or over-budget PR selection")
 
 
-def commands(job: str, base: str, head: str, scope: dict[str, str]) -> dict[str, list[str]]:
+def commands(job: str, base: str, head: str, scope: dict[str, str], gate_yaml: bytes | None = None) -> dict[str, list[str]]:
     if job == "ruff":
         checks = {"Ruff check lu_machinery/": ["-m", "ruff", "check", "--no-cache", "--config", "pyproject.toml", "--output-format=concise", "lu_machinery"]}
-        gate = yaml.safe_load(Path(".github/workflows/ci-gate.yml").read_text())
+        gate = yaml.safe_load(Path(".github/workflows/ci-gate.yml").read_bytes() if gate_yaml is None else gate_yaml)
         for step in gate["jobs"][job]["steps"]:
             script = step.get("run", "")
             if script.startswith(("python -m lu_machinery.lint.", "python -m lu_machinery.release_cut check-changelog")) and len(script.splitlines()) == 1:
-                args = shlex.split(script)[1:]
-                checks[step["name"]] = [RUFF if a == "$RUNNER_TEMP/ruff-venv/bin/ruff" else a for a in args]
+                checks[step["name"]] = [RUFF if a == "$RUNNER_TEMP/ruff-venv/bin/ruff" else a for a in shlex.split(script)[1:]]
         return checks
     if job == "mypy":
         return {"Run the mypy ratchet over lu_machinery/": ["-m", "lu_machinery.lint.mypy_ratchet"]}
@@ -49,7 +47,8 @@ def run(name: str, argv: list[str], env: dict[str, str]) -> tuple[bool, str]:
     started = time.monotonic()
     print(f"Running {name}", flush=True)
     try:
-        proc = subprocess.run(["python", *argv], executable=sys.executable, env=env, check=False,
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        proc = subprocess.run([sys.executable, *argv], env=env, check=False,  # No shell. Workflow argv must match origin/main.
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, errors="replace", timeout=TIMEOUT_SECONDS)
         status = "passed"
@@ -68,10 +67,12 @@ def main() -> int:
     scope = yaml.safe_load(Path(".github/workflows/tests.yml").read_text())["env"]
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ, LU_PRODUCT_ROOT=str(Path.cwd()), PYTEST_ADDOPTS="")
-        trusted = dict(env, PYTHONPATH=tmp)
         tracked = Path(tmp, "tracked")
         base = head = problem = ""
+        ruff = commands("ruff", base, head, scope)
         try:
+            if ruff != commands("ruff", base, head, scope, git("show", "origin/main:.github/workflows/ci-gate.yml")):
+                raise ValueError("Ruff workflow commands differ from origin/main")
             if git("status", "--porcelain"):
                 raise ValueError("commit your changes first")
             git("cat-file", "-e", "origin/main:lu_machinery/lint/mypy_baseline.json")
@@ -86,16 +87,15 @@ def main() -> int:
             **commands("plan-pr", base, head, scope),
             "Test manifest": ["-I", "-B", "lu_machinery/ci/check_test_manifest.py", scope["MANIFEST"], str(tracked), f"{tmp}/files"],
             "Hardcoded parameters": ["-m", "pytest", "-q", "-o", "addopts=", "--tb=short", "tests/guards/test_no_hardcoded_parameters.py"],
-            **commands("ruff", base, head, scope),
+            **ruff,
             **commands("mypy", base, head, scope),
         }
         if problem:
             print(*(f"{name} (0s) not run ({problem})" for name in checks), sep="\n")
             return 1
         with ThreadPoolExecutor(max_workers=1) as pool:
-            readers = [name for name, args in checks.items() if "lu_machinery.lint.json_readers" in args]
-            pending = [pool.submit(run, name, checks.pop(name), env) for name in readers]
-            results = [run(name, args, trusted if "-P" in args else env) for name, args in checks.items()]
+            pending = [pool.submit(run, name, checks.pop(name), env) for name, args in list(checks.items()) if "lu_machinery.lint.json_readers" in args]
+            results = [run(name, args, dict(env, PYTHONPATH=tmp) if "-P" in args else env) for name, args in checks.items()]
             results.extend(future.result() for future in pending)
         print(*(line for _, line in results), sep="\n")
         return int(not all(ok for ok, _ in results))
