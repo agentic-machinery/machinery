@@ -521,8 +521,8 @@ def _safe_field_name(name: str | None, fallback_index: int) -> str:
 
 # Chunked scanning keeps peak memory bounded on large release payloads while catching
 # matches that cross chunk boundaries.
-_STREAM_TEXT_CHUNK_CHARS = 2 * 1024 * 1024
-_STREAM_TEXT_OVERLAP_CHARS = 4096
+_STREAM_TEXT_CHUNK_CHARS = 2 * 1024 * 1024  # not-a-parameter: fixed streaming scan window
+_STREAM_TEXT_OVERLAP_CHARS = 4096  # not-a-parameter: fixed chunk-boundary overlap window
 
 
 class _ScanSession:
@@ -533,28 +533,33 @@ class _ScanSession:
         destination: str,
         *,
         environment: dict[str, str] | None = None,
+        reason: str | None = None,
         tooling: Path | None = None,
         log_path: Path | None = None,
     ) -> None:
         self.destination = destination
-        self.environment = os.environ if environment is None else environment
-        self.reason = self.environment.pop(OVERRIDE, "")
+        if reason is None:
+            env = os.environ if environment is None else environment
+            self.reason = env.pop(OVERRIDE, "")
+        else:
+            self.reason = reason
         self.log_path = log_path
         self._private = is_private(destination)
         self._tooling = tooling
         self._private_pattern: re.Pattern[str] | None = None
+        self._private_checked = False
         self._loaded = None
-        self._initialized = False
+        self._matcher_loaded = False
         self.private_hits: set[int] = set()
         self.blocks: list[tuple[str, int]] = []
         self.locations: list[str] = []
         self.blocked: set[int] = set()
         self._item_count = 0
 
-    def _ensure_loaded(self) -> None:
-        if self._initialized or self._private:
+    def _ensure_private_pattern(self) -> None:
+        if self._private_checked or self._private:
             return
-        self._initialized = True
+        self._private_checked = True
         if (_PACKAGE / "common/git_credentials.py").is_file():
             from lu_machinery.common.git_credentials import private_name_pattern
 
@@ -562,6 +567,11 @@ class _ScanSession:
                 self._private_pattern = private_name_pattern()
             except ValueError:
                 raise PublishBlocked("OPSEC: private registry unavailable; write refused.") from None
+
+    def _ensure_matcher(self) -> None:
+        if self._matcher_loaded or self._private:
+            return
+        self._matcher_loaded = True
         self._tooling = self._tooling or private_tooling()
         self._loaded = _load_matcher(self._tooling)
 
@@ -570,11 +580,12 @@ class _ScanSession:
         self._item_count += 1
         if self._private:
             return
-        self._ensure_loaded()
+        self._ensure_private_pattern()
         normalized = normalize_for_scan(text)
         if self._private_pattern and self._private_pattern.search(normalized):
             self.private_hits.add(idx)
             return
+        self._ensure_matcher()
         self._scan_normalized_chunk(normalized, field_name=field_name, index=idx, line_offset=0)
 
     def scan_normalized_window(
@@ -587,11 +598,12 @@ class _ScanSession:
     ) -> None:
         if self._private:
             return
-        self._ensure_loaded()
+        self._ensure_private_pattern()
         normalized = normalize_for_scan(text)
         if self._private_pattern and self._private_pattern.search(normalized):
             self.private_hits.add(index)
             return
+        self._ensure_matcher()
         self._scan_normalized_chunk(normalized, field_name=field_name, index=index, line_offset=line_offset)
 
     def _scan_normalized_chunk(
@@ -680,11 +692,14 @@ def check_texts(
     That module (beside the private tooling) decides whether the reason is
     admitted and audits it durably first; without it no override is possible.
     """
-    session = _ScanSession(destination, environment=environment, tooling=tooling, log_path=log_path)
-    if not texts or session._private:
+    environment = os.environ if environment is None else environment
+    reason = environment.pop(OVERRIDE, "")
+    if not texts or is_private(destination):
         return
-    # Private repository name checks take precedence over rule matcher hits across all texts.
-    session._ensure_loaded()
+    session = _ScanSession(destination, reason=reason, tooling=tooling, log_path=log_path)
+    # Private repository name checks take precedence over rule matcher hits across all texts,
+    # even when the private matcher tooling is unavailable.
+    session._ensure_private_pattern()
     if session._private_pattern:
         hits = frozenset(
             i for i, text in enumerate(texts) if session._private_pattern.search(normalize_for_scan(text))
@@ -703,13 +718,13 @@ def check_texts(
 # Sized to comfortably pass the largest public release assets (e.g. atlas-tree-runtime.zip:
 # ~82 MB compressed, ~438 MB cumulative unpacked across 1,932 members at depth 2) while
 # refusing decompression bombs and deep recursion before memory or disk is exhausted.
-RELEASE_ARCHIVE_MAX_UNPACKED_BYTES = 1024 * 1024 * 1024  # 1 GiB
-RELEASE_ARCHIVE_MAX_MEMBERS = 10_000
-RELEASE_ARCHIVE_MAX_DEPTH = 4
-_ARCHIVE_READ_CHUNK = 1024 * 1024
-_ARCHIVE_PREFIX_BYTES = 512
-_GZIP_HEADER_MAX_BYTES = 64 * 1024
-_MPEG_AUDIO_SYNC_SECOND_BYTES = frozenset({0xFB, 0xFA, 0xF3, 0xF2, 0xE3, 0xE2})
+RELEASE_ARCHIVE_MAX_UNPACKED_BYTES = 1024 * 1024 * 1024  # not-a-parameter: fixed security scan bound (1 GiB)
+RELEASE_ARCHIVE_MAX_MEMBERS = 10_000  # not-a-parameter: fixed security scan bound
+RELEASE_ARCHIVE_MAX_DEPTH = 4  # not-a-parameter: fixed security scan bound
+_ARCHIVE_READ_CHUNK = 1024 * 1024  # not-a-parameter: fixed streaming IO buffer size
+_ARCHIVE_PREFIX_BYTES = 512  # not-a-parameter: tar header block size (POSIX ustar)
+_GZIP_HEADER_MAX_BYTES = 64 * 1024  # not-a-parameter: fixed RFC 1952 header buffer bound
+_MPEG_AUDIO_SYNC_PREFIXES = (b"\xff\xfb", b"\xff\xfa", b"\xff\xf3", b"\xff\xf2", b"\xff\xe3", b"\xff\xe2")
 _M4A_BRANDS = frozenset({b"M4A ", b"M4B ", b"isom", b"mp42", b"iso2"})
 
 
@@ -731,34 +746,48 @@ class ArchiveLimits:
 
 
 def _is_mp3_magic(head: bytes) -> bool:
-    return head.startswith(b"ID3") or (len(head) >= 2 and head[0] == 0xFF and head[1] in _MPEG_AUDIO_SYNC_SECOND_BYTES)
+    return head.startswith(b"ID3") or head.startswith(_MPEG_AUDIO_SYNC_PREFIXES)
 
 
 def _is_m4a_magic(head: bytes) -> bool:
     return len(head) >= 12 and head[4:8] == b"ftyp" and head[8:12] in _M4A_BRANDS
 
 
+def _is_riff_magic(brand: bytes) -> Callable[[bytes], bool]:
+    def check(head: bytes) -> bool:
+        return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == brand
+
+    return check
+
+
+def _has_prefix(*prefixes: bytes) -> Callable[[bytes], bool]:
+    def check(head: bytes) -> bool:
+        return head.startswith(prefixes)
+
+    return check
+
+
 # Short written allowlist of non-text release content types: extension + leading magic bytes.
 _ALLOWED_BINARY_TYPES: tuple[tuple[str, frozenset[str], Callable[[bytes], bool]], ...] = (
     # Pictures
-    ("png", frozenset({".png"}), lambda h: h.startswith(b"\x89PNG\r\n\x1a\n")),
-    ("jpeg", frozenset({".jpg", ".jpeg"}), lambda h: h.startswith(b"\xff\xd8\xff")),
-    ("gif", frozenset({".gif"}), lambda h: h.startswith((b"GIF87a", b"GIF89a"))),
-    ("webp", frozenset({".webp"}), lambda h: len(h) >= 12 and h[:4] == b"RIFF" and h[8:12] == b"WEBP"),
-    ("ico", frozenset({".ico"}), lambda h: h.startswith(b"\x00\x00\x01\x00")),
+    ("png", frozenset({".png"}), _has_prefix(b"\x89PNG\r\n\x1a\n")),
+    ("jpeg", frozenset({".jpg", ".jpeg"}), _has_prefix(b"\xff\xd8\xff")),
+    ("gif", frozenset({".gif"}), _has_prefix(b"GIF87a", b"GIF89a")),
+    ("webp", frozenset({".webp"}), _is_riff_magic(b"WEBP")),
+    ("ico", frozenset({".ico"}), _has_prefix(b"\x00\x00\x01\x00")),
     # Sound
     ("mp3", frozenset({".mp3"}), _is_mp3_magic),
-    ("wav", frozenset({".wav"}), lambda h: len(h) >= 12 and h[:4] == b"RIFF" and h[8:12] == b"WAVE"),
-    ("ogg", frozenset({".ogg", ".opus"}), lambda h: h.startswith(b"OggS")),
-    ("flac", frozenset({".flac"}), lambda h: h.startswith(b"fLaC")),
+    ("wav", frozenset({".wav"}), _is_riff_magic(b"WAVE")),
+    ("ogg", frozenset({".ogg", ".opus"}), _has_prefix(b"OggS")),
+    ("flac", frozenset({".flac"}), _has_prefix(b"fLaC")),
     ("m4a", frozenset({".m4a"}), _is_m4a_magic),
     # Fonts
-    ("woff2", frozenset({".woff2"}), lambda h: h.startswith(b"wOF2")),
-    ("woff", frozenset({".woff"}), lambda h: h.startswith(b"wOFF")),
-    ("ttf", frozenset({".ttf"}), lambda h: h.startswith((b"\x00\x01\x00\x00", b"true"))),
-    ("otf", frozenset({".otf"}), lambda h: h.startswith(b"OTTO")),
+    ("woff2", frozenset({".woff2"}), _has_prefix(b"wOF2")),
+    ("woff", frozenset({".woff"}), _has_prefix(b"wOFF")),
+    ("ttf", frozenset({".ttf"}), _has_prefix(b"\x00\x01\x00\x00", b"true")),
+    ("otf", frozenset({".otf"}), _has_prefix(b"OTTO")),
     # Compiled web modules
-    ("wasm", frozenset({".wasm"}), lambda h: h.startswith(b"\x00asm\x01\x00\x00\x00")),
+    ("wasm", frozenset({".wasm"}), _has_prefix(b"\x00asm\x01\x00\x00\x00")),
 )
 
 
