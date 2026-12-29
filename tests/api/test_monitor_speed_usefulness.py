@@ -374,29 +374,33 @@ assert.match(lastGood, /Last good reading, 1m old/);
 assert.match(lastGood, /needs an API key/);
 assert.doesNotMatch(lastGood, /STALE_LAST_GOOD|NEED_KEY/);
 assert.match(lastGood, /class="warn">Last good reading/);
-const known = {title: 'Approved change not merged', meaning: 'Held over 30 minutes.', next_step: 'The owner lands it.'};
-const pool = {title: 'Subscription pool will run out early', meaning: 'Ends before reset.', next_step: 'Work goes elsewhere.'};
+const known = {title: 'Approved change not merged', meaning: 'Held over 30 minutes.', next_step: 'The owner lands it.', owner: 'CTO'};
+const pool = {title: 'Subscription pool will run out early', meaning: 'Ends before reset.', next_step: 'Work goes elsewhere.', owner: 'Model, account and server routing'};
 const named = renderAlerts({status: 'ok', heartbeat: true, alerts: [
-  {alertname: 'UnrecognizedAlert', severity: 'warning', starts_at: '2026-11-01T00:00:00Z'},
+  {alertname: 'UnrecognizedAlert', severity: 'warning', starts_at: '2026-11-01T00:00:00Z', owner: null},
   {alertname: 'ApprovedNotLanded30m', severity: 'warning', starts_at: '2026-11-12T00:00:00Z', ...known},
   {alertname: 'ApprovedNotLanded30m', severity: 'warning', starts_at: '2026-11-11T00:00:00Z', ...known},
   {alertname: 'SubscriptionPoolRunsOutBeforeReset', severity: 'warning', subject: 'Codex b', ...pool},
   {alertname: 'SubscriptionPoolRunsOutBeforeReset', severity: 'warning', subject: 'AGY Claude/GPT', ...pool},
   {alertname: 'SubscriptionPoolRunsOutBeforeReset', severity: 'warning', subject: 'AGY Claude/GPT', ...pool},
-  {alertname: 'CliHealthBehind', severity: 'warning', starts_at: '2026-11-02T00:00:00Z'},
-  {alertname: 'CliHealthCheckFailed', severity: 'warning', subject: 'Claude', starts_at: '2026-11-06T00:00:00Z'},
-  {alertname: 'CliHealthCheckFailed', severity: 'critical', subject: 'Claude', starts_at: '2026-11-05T00:00:00Z'},
-  {alertname: 'CliHealthCheckFailed', severity: 'unknown', subject: 'Claude', starts_at: '2026-11-07T00:00:00Z'},
-  {alertname: 'SubscriptionPoolRunsOutBeforeReset', severity: 'warning', subject: 'Claude b', starts_at: '2026-11-08T00:00:00Z'},
-  {alertname: 'SomeFutureAlert', severity: 'critical', starts_at: '2026-11-03T00:00:00Z', title: null},
+  {alertname: 'CliHealthBehind', severity: 'warning', starts_at: '2026-11-02T00:00:00Z', owner: 'Technical debt and hygiene'},
+  {alertname: 'CliHealthCheckFailed', severity: 'warning', subject: 'Claude', starts_at: '2026-11-06T00:00:00Z', owner: 'Technical debt and hygiene'},
+  {alertname: 'CliHealthCheckFailed', severity: 'critical', subject: 'Claude', starts_at: '2026-11-05T00:00:00Z', owner: 'Technical debt and hygiene'},
+  {alertname: 'CliHealthCheckFailed', severity: 'unknown', subject: 'Claude', starts_at: '2026-11-07T00:00:00Z', owner: 'Technical debt and hygiene'},
+  {alertname: 'SubscriptionPoolRunsOutBeforeReset', severity: 'warning', subject: 'Claude b', starts_at: '2026-11-08T00:00:00Z', owner: 'Model, account and server routing'},
+  {alertname: 'SomeFutureAlert', severity: 'critical', starts_at: '2026-11-03T00:00:00Z', title: null, owner: null},
   {alertname: 'UsagePoolRestored', severity: 'info', subject: 'Grok bot', starts_at: '2026-11-04T00:00:00Z',
-   title: 'Pool allowance is back', meaning: 'Recovered.', next_step: 'No action needed.'}]});
+   title: 'Pool allowance is back', meaning: 'Recovered.', next_step: 'No action needed.', owner: 'Model, account and server routing'}]});
 const [problems, information] = named.split('<h3>Recent information</h3>');
 assert.match(problems, /Unknown alert \(name not listed\)/);
 assert.match(problems, /Unknown alert \(name not listed\): CliHealthBehind/);
 assert.match(problems, /Critical: Unknown alert \(name not listed\): SomeFutureAlert/);
 assert.doesNotMatch(named, /UnrecognizedAlert/);
 assert.match(problems, /Approved change not merged \(2 firing\)/);
+// Owner column shows configured Fleet area and flags unmapped alerts as "nobody yet" in problem colour.
+assert.match(problems, /<th>Owner<\/th>/);
+assert.match(problems, /Model, account and server routing/);
+assert.match(problems, /class="bad"[^>]*>nobody yet</);
 // Severity is per instance: one alert and subject is one row, at its highest severity and earliest start.
 assert.equal((problems.match(/CliHealthCheckFailed|Unknown alert \(name not listed\): CliHealthCheckFailed/g) || []).length, 1);
 assert.match(problems, /Critical: Unknown alert \(name not listed\): CliHealthCheckFailed: Claude \(3 firing\)/);
@@ -414,7 +418,9 @@ assert.ok(information, 'information block');
 assert.match(information, /Pool allowance is back: Grok bot/);
 assert.doesNotMatch(problems, /Pool allowance is back/);
 assert.match(renderAlerts({status: 'ok', heartbeat: true, alerts: []}), /Nothing firing\./);
-assert.match(problems, /<details class="brief-subfold" data-subfold-key="alerts-more" data-rendered-state="0"><summary>and 3 more<\/summary>/);
+// All warning groups are rendered directly with no hidden "and N more" fold.
+assert.doesNotMatch(problems, /alerts-more|and \d+ more/);
+assert.equal((problems.match(/<tbody>[\s\S]*?<\/tbody>/)[0].match(/<tr>/g) || []).length, 8);
 assert.equal(renderChips({machinery: {alerts: {firing: 0, critical: 0}}}), '');
 assert.match(renderChips({machinery: {alerts: {firing: 1, critical: 1}}}), /class="chip bad"[^>]*><b>1<\/b> alert firing/);
 assert.match(renderAlerts({status: 'ok', heartbeat: true, alerts: [

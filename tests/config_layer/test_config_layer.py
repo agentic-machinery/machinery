@@ -617,7 +617,7 @@ def test_write_boundary_mounts_explicit_override_dir_read_only_with_erofs_canary
 def _operating_readers():
     """Exercise the values consumed by each decision, including warm in-process caches."""
     from lu_machinery.agent_runtime import failover, target_admission
-    from lu_machinery.api import config, lesson_acceptance, provider_limits, state_router, subscriptions
+    from lu_machinery.api import config, lesson_acceptance, ops_router, provider_limits, state_router, subscriptions
     from lu_machinery.api.session_streams_router import _coordinator_roster, _expected_coordinators
     from lu_machinery.ci.stack_currency_report import load_pin_rows
     from lu_machinery.config_layer import packaged_config_path
@@ -658,6 +658,7 @@ def _operating_readers():
             packaged_config_path("agent_fallback_substitutions.yaml")
         )["claude"],
         "agent_runtime_failover.yaml": cooldown,
+        "alert_owners.yaml": lambda: ops_router.alert_owner("TokenDataStale"),
         "brief_clauses.yaml": lambda: brief_gate.standard_clauses()["NO-TMUX"],
         "contract_canary_accounts.yaml": lambda: contract_canary.configured_canary_plan(
             {"claude": "model"}
@@ -706,6 +707,8 @@ def _operating_readers():
         ("agent_runtime_failover.yaml",
          "chains: {codex: {cooldown_ttl_s: 125, routes: [{provider: codex}, {provider: codex, model: gpt-6.1-terra}]}}",
          125, "chains: {codex: {routes: []}}", "chains.codex.routes"),
+        ("alert_owners.yaml", "owners: {TokenDataStale: CTO}", "CTO",
+         "subjects: {host: {raw-box: bad.host.example}}", "subjects.host.raw-box"),
         ("brief_clauses.yaml", "clauses: {NO-TMUX: fixture}", "fixture", "clauses: {NO-TMUX: []}", "clauses.NO-TMUX"),
         ("contract_canary_accounts.yaml", "claude: a", "a", "claude: invalid", "claude"),
         ("coordinator_reporting.yaml", "streams: [{epic: 7994, name: Fixture, milestone: Sample}]", "Fixture",

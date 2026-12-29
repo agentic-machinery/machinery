@@ -934,7 +934,7 @@ def _reporting_alerts_reading(ctx: MonitorContext) -> dict[str, Any]:
         return {**base, "status": "unknown", "reason": reason or "alerts_unavailable", "heartbeat": None, "alerts": []}
     age_s = panel_values.observation_age_s(stored.get("observed_at"))
     stale = age_s is None or age_s > ops_router.ALERTS_STALE_AFTER_S
-    rows = [{**row, "owner": ops_router.alert_owner_role(str(row.get("alertname") or ""))}
+    rows = [{**row, "owner": row.get("owner") or ops_router.alert_owner(str(row.get("alertname") or ""))}
             for row in stored.get("alerts") or () if isinstance(row, dict)]
     return {**base, "status": "stale" if stale else "ok", "reason": "alerts_stale" if stale else None,
             "heartbeat": stored.get("heartbeat"), "alerts": rows}
@@ -945,7 +945,7 @@ def _token_freshness_reading(ctx: MonitorContext, caller: telemetry_query.Caller
     copy = ops_router.alert_copy("TokenDataStale") or {
         "alertname": "TokenDataStale", "title": "Token usage readings are stale",
         "meaning": "Token usage data has not been updated in time.",
-        "next_step": "The infrastructure lane checks the usage collector and restores reporting.", "owner": "Infrastructure lane",
+        "next_step": "The infrastructure lane checks the usage collector and restores reporting.", "owner": "Monitor: API and pages",
     }
     bound_s = model_stats_router.FRESHNESS_BOUND_SECONDS
     alert_firing = (any(r.get("alertname") == "TokenDataStale" for r in alerts.get("alerts") or ())
