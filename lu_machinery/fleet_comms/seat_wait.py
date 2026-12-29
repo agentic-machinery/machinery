@@ -56,6 +56,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
 from lu_machinery.config_layer.loader import ConfigLayerError, packaged_config_path, read_runtime_yaml
 from lu_machinery.dispatcher import queue as dispatch_queue
+from lu_machinery.dispatcher import seat_parent
 from lu_machinery.dispatcher import store as task_store
 from lu_machinery.fleet_comms.artifacts import ArtifactStore, ArtifactStoreError
 from lu_machinery.fleet_comms.authority import (
@@ -749,9 +750,14 @@ def _is_seat_worker(record: dict[str, Any]) -> bool:
 
 
 def _is_initiator_worker(record: dict[str, Any], initiator: str) -> bool:
-    """Match direct tasks launched by a lead seat (exact initiator or ``<seat>-<session>``)."""
+    """Match direct tasks launched by a lead seat (exact initiator or ``<seat>-<session>``).
+
+    A T3 Code seat also has the runs that a turn on its stream left to it.
+    """
     if record.get("status") == "spawning" and is_admission_hold_record(record):
         return False
+    if (stream := seat_parent.stream_of(initiator)) is not None and record.get("parent_stream") == stream:
+        return True
     if record.get("parent_task_id"):
         return False
     rec_init = record.get("initiator")

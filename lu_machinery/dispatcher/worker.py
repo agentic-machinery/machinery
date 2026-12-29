@@ -65,6 +65,7 @@ from lu_machinery.dispatcher import (
     queue,
     runtime_context,
     scratch,
+    seat_parent,
     session_retention,
     store,
     verdict_record,
@@ -700,6 +701,19 @@ def _guard_launch_cleanup(path: Path, spec: TaskSpec, record: dict, exc: BaseExc
                 "launch cleanup failed for %s: %s", spec.task_id, _launch_cleanup_text(again))
 
 
+def _take_over_from_seat(turn: dict) -> None:
+    """Give a starting turn the live runs that a T3 Code seat before it on the stream leaves. They need no parent field."""
+    try:
+        left = seat_parent.taken_over(turn["orchestrator"]["stream"])
+    except (OSError, ValueError, LookupError, TypeError, RuntimeError, sqlite3.Error) as exc:
+        # The turn must start. Its workers still end and report to whoever holds the stream.
+        print(f"dispatcher: the workers of the seat before this turn are unknown: {type(exc).__name__}", file=sys.stderr)
+        return
+    known = turn.get(lineage.ADOPTED_CHILDREN_KEY) or []
+    if new := [run for run in left if run not in known]:
+        turn[lineage.ADOPTED_CHILDREN_KEY] = [*known, *new]
+
+
 def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, progress: dict | None = None,
           scope_limits: tuple[int, int, float] | None = None,
           memory_limits: admission.dispatch_isolation.ScopeMemoryLimits | None = None) -> None:
@@ -734,6 +748,7 @@ def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, p
         predecessor = None
         if "orchestrator" in record:
             predecessor = lineage.adopt(record, prompt, lease_digest=(progress or {}).get("predecessor_lease_digest"))
+            _take_over_from_seat(record)
         try:
             store.create(record, prompt)
         except FileExistsError as exc:
@@ -6227,11 +6242,19 @@ def _own_child_reply(record: dict, nonce: str | None) -> dict:
     digest checked by the recorder) to a running task in the review's repository, at the reviewed head:
     - the task that ordered the review, whatever the PR's branch is called, or
     - the task that main's ownership ledger names as the PR's owner, whoever ordered the review.
+    A T3 Code seat has no task. It, and a turn that holds the stream after it, read through ``_stream_reply``.
     A review of the task's recorded branch is compared with its own worktree, any other with the PR's live head.
     ``--run-nonce`` is required. Bound attempts (#1812) and ordinary read-only children (#3035) use
     ``_direct_child_reply``. Anyone else gets a typed reason, no reply. Opt-in, so plain ``wait`` output stays an
     exact copy of the record (task_record_store.is_identical_copy).
     """
+    caller = _text(os.environ.get(ownership.TASK_ID_ENV))
+    try:
+        t3_seat = seat_parent.caller(os.environ)
+    except seat_parent.SeatRefused:
+        return {"result_unavailable": "seat_not_proved"}
+    if t3_seat is not None or (caller and seat_parent.KEY in record):
+        return _stream_reply(record, nonce, t3_seat)
     review_branch = _text(record.get("review_branch"))
     bound = not review_branch and _is_bound_attempt(record)
     ordinary = (record.get("schema_version") == 2 and record.get("mode") == "read-only"
@@ -6239,7 +6262,6 @@ def _own_child_reply(record: dict, nonce: str | None) -> dict:
                 and not any(key in record for key in ("review_branch", "review_attempt", "review_mode", "review_access")))
     if record.get("status") != "done" or not (review_branch or bound or ordinary):
         return {"result_unavailable": "not_a_done_review"}
-    caller = _text(os.environ.get(ownership.TASK_ID_ENV))
     parent_id = _text(record.get("parent_task_id"))
     if not caller or not parent_id:
         return {"result_unavailable": "caller_not_parent"}
@@ -6285,6 +6307,32 @@ def _own_child_reply(record: dict, nonce: str | None) -> dict:
         return {"result": reply}
     except (recorder.RecordError, OSError, ValueError) as exc:
         return {"result_unavailable": f"result_unreadable: {exc}"[:200]}
+
+
+def _stream_reply(record: dict, nonce: str | None, seat: seat_parent.Seat | None) -> dict:
+    """The sealed reply of any finished run of a stream, for the seat or turn that holds the stream now.
+
+    ``stage-result`` proves the caller and checks the result in the same way. A review of a branch must still name
+    the pull request's present commit.
+    """
+    from lu_machinery.dispatcher import task_inputs
+
+    if nonce is None:
+        return {"result_unavailable": "run_nonce_required"}
+    try:
+        caller = task_inputs.authorize_caller(os.environ, seat=seat)
+        reply = task_inputs.verify_source(record["task_id"], nonce, caller=caller, allow_no_changes=True).data
+        if record.get("review_branch"):
+            repo_id = _record_repo_id(record)
+            refusal = "review_not_of_parent_branch" if repo_id is None else _review_head_refusal(record, repo_id, "parent")
+            if refusal:
+                return {"result_unavailable": refusal}
+        return {"result": reply.decode("utf-8")}
+    except (OSError, UnicodeDecodeError) as exc:
+        return {"result_unavailable": f"result_unreadable: {type(exc).__name__}"}
+    except ValueError as exc:
+        code = task_inputs.refusal_code(exc)
+        return {"result_unavailable": "caller_not_parent" if code == "caller_not_source_starter" else code}
 
 
 def _is_bound_attempt(record: dict) -> bool:

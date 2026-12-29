@@ -48,6 +48,33 @@ Nothing asks the owner for permission. What is not allowed is refused at once, a
 
 The repository's own deny rules and hooks apply on top.
 
+## The coordinator and its workers
+
+The dispatcher treats a seat as the parent of the workers that it starts. No option is needed. Two things prove the seat at each command: its environment carries the exact current claim of its stream, and the kernel says that the command runs inside `lu-t3-seat-<number>.service`. A name or an environment alone proves nothing. A process inside that service is always this seat, whatever `--initiator` says.
+
+One claim allows one holder, so a worker belongs to whoever holds its stream now. After a change from a dispatched turn to a seat, or back, the new holder has the workers that still run. A turn that still runs keeps its own.
+
+| What | Dispatched turn | Seat | Test in `tests/dispatcher/test_t3_seat_parent.py` |
+| --- | --- | --- | --- |
+| Is named as the one who ordered | By its task | By its mailbox, also when the command says `claude-cto` | `test_a_seat_orders_reads_hands_on_and_hears_like_a_turn` |
+| Hears of a worker's end | Yes | In its mailbox. After the seat has ended, `claude-cto` hears | the same, `test_a_start_that_waited_keeps_its_seat` |
+| Reads the text with `wait --reply --run-nonce` | Finished read-only workers and reviews | Every finished worker, also one that writes | the same |
+| Hands a result on with `stage-result` | To its own running workers and to itself | To its own running workers that may write. One that only reads gets it at its start, with `--input-from-task`. A seat has no task folder, so it reads for itself with `wait --reply` | the same |
+| Limit of live workers and of reviews | For each turn | The same numbers, counted for the whole stream | `test_a_seat_has_the_limits_of_a_turn_for_its_whole_stream` |
+| A start that waited runs later for the same parent | Yes | Yes, also when the seat has ended meanwhile | `test_a_start_that_waited_keeps_its_seat` |
+| Takes over workers of the holder before it | From a turn with the proof in its order, from a seat always | From a turn that ended and from earlier sessions of the seat | `test_a_turn_takes_over_from_a_seat`, `test_a_seat_takes_over_from_a_turn_that_ended` |
+| Gives the owner's priority or starts a turn | No | No. Only the seat of the CTO's own stream does | `test_only_the_seat_of_the_ctos_stream_is_the_cto` |
+
+A stranger, an ended seat and the seat of another stream are refused. Each refusal is in the first test. `seat_not_proved` means that the claim or the service does not fit. `caller_not_parent` means that the worker belongs to another stream.
+
+The mailbox of a seat is `seat-<number>`. The seat of the CTO's stream keeps `claude-cto`. This command prints the name, and the seat role must use the same one for the waker:
+
+```sh
+/opt/machinery/bin/python -I -m lu_machinery.dispatcher.seat_parent epic:491
+```
+
+Mail to `seat-<number>` is accepted once that seat was started on this host, because its folder beside the store then exists. A mistyped number is refused. Mail stays when the seat ends and waits for its next start.
+
 ## The repository's checks
 
 At each start the launcher reads the project's hooks, their scripts, permissions and environment from `refs/remotes/origin/main`, together with the hooks of the installed release. It gives them to Claude in the launch settings beside our gate. A coordinator works in the folder given as `--project`, and the launcher refuses every other one, for example a worktree that T3 Code made for the conversation. Hooks and rules protect the folder in which Claude stands, so from a worktree the project itself would be open. Start the conversation in the project folder: leave out `--worktree` in `t3 thread start`, and pick the current checkout on T3 Code's page. The project folder may be read-only for the T3 service. Project and local settings are ignored because the seat could rewrite them. A changed copy of the checks denies every further tool call of the session.

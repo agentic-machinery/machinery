@@ -60,7 +60,7 @@ from typing import IO, Any, cast, overload
 from lu_machinery import config, config_layer
 from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import tasks_dir
-from lu_machinery.dispatcher import placement, store
+from lu_machinery.dispatcher import placement, seat_parent, store
 from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.orchestration.task_record_store import task_state_lock
 
@@ -875,9 +875,12 @@ class Submission:
         return None if self.ticket is None else self.ticket.get("turn")
 
     def ordered_by(self, linkage: Mapping[str, Any]) -> None:
-        """Keep the live turn that dispatches this start, for the tries that come after the turn has ended."""
+        """Keep the live turn or seat that dispatches this start, for the tries that come after it has ended."""
         if self.ticket is None and self.request is not None and linkage.get("parent_stream") is not None:
-            self.request["turn"] = linkage["parent_run_nonce"]
+            if seat_parent.KEY in linkage:
+                self.request[seat_parent.KEY] = linkage[seat_parent.KEY]
+            else:
+                self.request["turn"] = linkage["parent_run_nonce"]
             self.request["parent_stream"] = linkage["parent_stream"]
 
     @property
@@ -1623,12 +1626,13 @@ def _still_waiting(ticket: Ticket, *, account_pinned: bool, closed: Mapping[str,
         return len(active_owner_tasks(
             exclude_task_id=ticket["task_id"], exclude_file=ticket["file"], before=ticket,
         )) >= MAX_OWNER_TASKS
-    if ticket.get("turn") and ticket.get("refusal_reason") in (
+    seat = {key: ticket[key] for key in ("parent_stream", seat_parent.KEY)} if seat_parent.KEY in ticket else None
+    if (ticket.get("turn") or seat) and ticket.get("refusal_reason") in (
             store.RefusalReason.TURN_CHILD_CAP, store.RefusalReason.TURN_REVIEW_CHILD_CAP):
         from lu_machinery.dispatcher import cli, host_admission
 
-        linkage = cli._parent_linkage(ticket["task_id"], ticket["turn"])
-        if linkage.get("parent_run_nonce") == ticket["turn"]:
+        linkage = seat or cli._parent_linkage(ticket["task_id"], ticket["turn"])
+        if seat or linkage.get("parent_run_nonce") == ticket["turn"]:
             try:
                 host_admission.check_turn_child_cap(linkage, mode=ticket["mode"], review=ticket["review"])
             except host_admission.Refused as exc:
