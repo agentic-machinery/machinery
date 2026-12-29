@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -574,6 +575,232 @@ def test_peer_shortfall_cannot_be_covered_by_idle_main(world, monkeypatch, resou
     assert json.loads(output.out)["placement"]["refused"] == {PEER: expected_reason}
     code, output = world.dispatch("--server", PEER, "--dry-run")
     assert code == 2 and expected_reason in output.err
+
+
+@pytest.fixture
+def queued_peer(world, monkeypatch):
+    """Run a detached waiter's attempts on demand, using its original ticket and brief."""
+    world.enable(weight="normal")
+    monkeypatch.setattr(queue, "enabled", lambda: True)
+    monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker",
+                        lambda *_a, **_k: (SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), None))
+
+    monkeypatch.setenv("DISPATCH_MIN_METER_LAUNCH_INTERVAL_S", "0")
+    monkeypatch.delenv("LU_DISPATCH_CLOSED_SERVER_FILE", raising=False)
+
+    def attempt(task, *, retry=False, server=PEER):
+        flags = ("--server", server) if server else ()
+        with monkeypatch.context() as tr:
+            if retry:
+                ticket = next(t for t in queue.tickets() if t["task_id"] == task)
+                tr.setenv(queue.TICKET_ENV, f"{ticket['file']}:{ticket['run_nonce']}")
+                tr.setattr("sys.stdin", SimpleNamespace(buffer=io.BytesIO(task.encode())))
+            return world.dispatch(*flags, "--prompt", task, task=task, initialize_process=True)[0]
+
+    return attempt
+
+
+def _close(world, server=PEER, *, expired=False):
+    until = (datetime.now(UTC) + timedelta(hours=-1 if expired else 1)).isoformat()
+    path = world.tasks.parent / "cto" / "closed-server.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"server": server, "until": until, "reason": "restart"}))
+    return until
+
+
+def test_closure_override_is_reread_and_rejects_non_utc_or_empty_reason(world, queued_peer, monkeypatch, caplog):
+    """A worker caches a stale closure, or an invalid override silently changes placement."""
+    path = world.repo.parent / "override-closure"
+    monkeypatch.setenv("LU_DISPATCH_CLOSED_SERVER_FILE", str(path))
+    until = datetime.now(UTC) + timedelta(hours=1)
+    entry = {"server": PEER, "until": until.isoformat(), "reason": "restart"}
+    path.write_text(json.dumps(entry))
+    assert queued_peer("waiting") == 0 and queue.find("waiting")
+    for bad in ({"reason": " "}, {"until": until.replace(tzinfo=None).isoformat()}):
+        caplog.clear()
+        path.write_text(json.dumps({**entry, **bad}))
+        assert "server_closed" not in queue.find("waiting")["limits"]
+        assert any(r.name == placement.__name__ and r.levelname == "WARNING" for r in caplog.records)
+    path.unlink()
+    assert queued_peer("waiting", retry=True) == 0
+    assert store.read("waiting")["server"] == PEER
+
+
+def test_closed_server_queues_new_pin_but_flexible_work_runs_elsewhere(world, queued_peer):
+    """A closed peer is still probed and takes a new job, or stalls unrelated work."""
+    _close(world)
+    assert queued_peer("pinned") == 0
+    assert queue.find("pinned") and store.read("pinned", missing_ok=True) is None
+    assert queued_peer("flexible", server=None) == 0
+    assert store.read("flexible")["server"] == "main"
+    assert world.hands.hello_calls == world.index.count(PEER) == 0
+
+
+@pytest.mark.parametrize("later_server", [None, PEER])
+def test_closed_peer_keeps_flexible_waiter_first_when_main_is_full(world, queued_peer, monkeypatch, later_server):
+    """A later job takes the reopened peer ahead of a flexible job that waited through the closure."""
+    monkeypatch.setattr(dispatch_admission, "probe_host", lambda: dispatch_admission.HostProbe(
+        mem_available_bytes=1, load1=0, cpu_count=1, proc_available=True))
+    _close(world)
+    assert queued_peer("first", server=None) == 0
+    assert queued_peer("first", server=None, retry=True) == os.EX_TEMPFAIL
+    _close(world, expired=True)
+    assert queued_peer("later", server=later_server) == 0
+    assert queue.find("later") and store.read("later", missing_ok=True) is None
+    assert queued_peer("first", server=None, retry=True) == 0
+    assert store.read("first")["server"] == PEER
+
+
+def test_closed_peer_never_gives_automatic_waiter_a_manual_only_slot(world, queued_peer, monkeypatch):
+    """An automatic job claims a manual-only server during closure and blocks a pin on reopening."""
+    world.enable(weight="manual_only")
+    monkeypatch.setattr(dispatch_admission, "probe_host", lambda: dispatch_admission.HostProbe(
+        mem_available_bytes=1, load1=0, cpu_count=1, proc_available=True))
+    _close(world)
+    assert queued_peer("first", server=None) == 0 and queue.find("first")
+    _close(world, expired=True)
+    assert queued_peer("later") == 0 and store.read("later")["server"] == PEER
+
+
+@pytest.mark.parametrize("later_server", [None, PEER])
+def test_closed_main_never_takes_fallback_or_loses_peer_order(world, queued_peer, later_server):
+    """A closed main takes a fallback or lets a later job take the peer the first is waiting for."""
+    _close(world, "main")
+    world.hands.capabilities["load_per_cpu"] = 100.0
+    assert queued_peer("fallback", server=None) == 0
+    assert queue.find("fallback") and queue.find("fallback")["limits"] == ["server_closed"]
+    world.hands.capabilities.clear()
+    assert queued_peer("later", server=later_server) == 0
+    assert queue.find("later") and store.read("later", missing_ok=True) is None
+    assert queued_peer("fallback", server=None, retry=True) == 0
+    assert store.read("fallback")["server"] == PEER
+
+
+@pytest.mark.parametrize("later_server", [None, PEER])
+def test_closed_main_releases_peer_that_refused_the_waiting_commit(world, queued_peer, later_server):
+    """A fallback waiting on closed main holds back work on a peer that cannot run the first job."""
+    _close(world, "main")
+    world.hands.cannot_run = "placed_site_deps_invalid"
+    assert queued_peer("fallback", server=None) == 0
+    assert queued_peer("fallback", server=None, retry=True) == os.EX_TEMPFAIL
+    world.hands.cannot_run = None
+    assert queued_peer("later", server=later_server) == 0
+    assert queue.find("fallback") and store.read("later")["server"] == PEER
+
+
+def test_unreadable_closure_warns_and_leaves_peer_open(world, queued_peer, caplog):
+    """Bad operator data silently stops scheduling, or leaks private text into a warning."""
+    _close(world)
+    (world.tasks.parent / "cto" / "closed-server.json").write_text('{"private":')
+    assert queued_peer("open") == 0 and store.read("open")["server"] == PEER
+    assert any(r.name == placement.__name__ and r.levelname == "WARNING" for r in caplog.records)
+    assert "private" not in caplog.text
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_closed_peer_keeps_waiters_in_order_until_expiry(world, queued_peer, monkeypatch, capsys, offline):
+    """A free peer starts queued jobs during closure, or a reboot drops them before it expires."""
+    world.hands.capabilities["load_per_cpu"] = 100.0
+    assert queued_peer("early") == queued_peer("later") == 0
+    early, later = queue.tickets()
+    world.hands.capabilities.clear()
+    until = _close(world)
+    with monkeypatch.context() as restart:
+        if offline:
+            restart.setattr(world.hands, "hello", Mock(side_effect=placement.HandsUnreachable("hello")))
+        assert queued_peer("early", retry=True) == os.EX_TEMPFAIL
+        assert queue._still_waiting(later, account_pinned=False)
+        assert not world.index.quarantined(PEER)
+        assert cli.main(["status", "early"]) == 0
+        status = json.loads(capsys.readouterr().out)
+        first, second = queue.rows(world.tasks)
+        assert first == status and second["position"] == 2
+        assert all("server_closed" in row["limits"] and row["closed_until"] == until for row in (first, second))
+    _close(world, expired=True)
+    assert queue._still_waiting(later, account_pinned=False)
+    for ticket in (early, later):
+        assert not queue._still_waiting(queue._held(ticket), account_pinned=False)
+        task = ticket["task_id"]
+        assert queued_peer(task, retry=True) == 0
+        record = store.read(task)
+        assert (record["server"], record["run_nonce"]) == (PEER, ticket["run_nonce"])
+        assert Path(record["prompt_file"]).read_bytes() == task.encode()
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_closing_after_prepare_holds_first_launch_without_blocking_cancel(world, monkeypatch, cancel):
+    """A closure during setup lets a worker start, blocks cancellation or spends its publication deadline."""
+    world.enable()
+    assert world.dispatch("--server", PEER, "--hard-timeout", "3600")[0] == 0
+    start = placement.PlacementRun.start
+    ticks = []
+
+    def launch(run, n, digest):
+        _close(world)
+
+        def reopen(_seconds):
+            assert not ticks and not world.hands.count("start")
+            ticks.append(True)
+            if cancel:
+                run.cancel("client-1")
+            else:
+                _close(world, expired=True)
+
+        # A long restart exceeds both the run and import allowances before the first launch.
+        def elapsed():
+            return len(ticks) * 10800
+
+        run.clock = placement.Clock(now=lambda: time.monotonic() + elapsed(), wall=lambda: time.time() + elapsed(),
+                                    sleep=reopen)
+        return start(run, n, digest)
+
+    monkeypatch.setattr(placement.PlacementRun, "start", launch)
+    result = world.supervise()
+    assert ticks and result["status"] == ("cancelled" if cancel else "done")
+    assert world.hands.count("start") == int(not cancel)
+
+
+@pytest.mark.parametrize("stage", ["hello", "can_run", "reservation"])
+def test_close_between_plan_and_reservation_cannot_publish_a_peer_hold(world, queued_peer, monkeypatch, stage):
+    """A restart during a live probe drops a new pin, or a stale plan spends a slot after closure."""
+    confirm = world.hands.can_run
+
+    def close(*args):
+        _close(world)
+        if stage != "reservation":
+            raise placement.HandsUnreachable(stage)
+        return confirm(*args)
+
+    monkeypatch.setattr(world.hands, "hello" if stage == "hello" else "can_run", close)
+    assert queued_peer("race") == 0
+    assert queue.find("race") and world.index.count(PEER) == 0 and not world.index.quarantined(PEER)
+
+
+@pytest.mark.parametrize("stage", ["hello", "can_run"])
+def test_unreachable_open_peer_gets_one_bounded_grace_only_for_waiters(world, queued_peer, monkeypatch, stage):
+    """A brief outage spends a waiting start's name, or a permanent outage renews its wait forever."""
+    world.hands.capabilities["load_per_cpu"] = 100.0
+    assert queued_peer("waiting") == 0
+    [original] = queue.tickets()
+    world.hands.capabilities.clear()
+
+    def offline():
+        raise placement.HandsUnreachable("hello")
+
+    if stage == "hello":
+        monkeypatch.setattr(world.hands, "hello", offline)
+        assert queued_peer("new") == 2
+    else:
+        world.hands.cannot_run = placement.HandsReplyLost("can_run")
+    clock = SimpleNamespace(monotonic=lambda: now)
+    now = time.monotonic()
+    monkeypatch.setattr(queue, "time", clock)
+    assert queued_peer("waiting", retry=True) == os.EX_TEMPFAIL
+    now += 590
+    assert queued_peer("waiting", retry=True) == os.EX_TEMPFAIL
+    assert queue.find("waiting")["run_nonce"] == original["run_nonce"]
+    now += 11
+    assert queued_peer("waiting", retry=True) == 2
 
 
 def test_automatic_placement_leaves_a_peer_to_the_start_that_waits_for_it(world, monkeypatch):
@@ -4719,27 +4946,25 @@ def test_main_records_peer_silence_once_then_resumption_on_last_check(world, mon
     assert record["silence_alert"]["outcome"] == "resumed"
 
 
-@pytest.mark.parametrize("reason", ["snapshot_stale", "repositories_unreported", "hello_mismatch", "load_above_aim"])
-def test_a_pinned_start_keeps_its_turn_until_a_fresh_hello_allows_placement(world, monkeypatch, reason):
-    """The head retries full dispatch on every unchanged reading or loses its place and run identity."""
+@pytest.mark.parametrize(("reason", "closed"), [
+    ("snapshot_stale", True), ("snapshot_stale", False), ("repositories_unreported", False),
+    ("hello_mismatch", False), ("load_above_aim", False),
+])
+def test_a_pinned_start_keeps_its_turn_until_a_fresh_hello_allows_placement(world, queued_peer, monkeypatch, reason, closed):
+    """The head retries an unchanged reading or loses its place after load or a planned closure."""
     from dataclasses import replace
 
-    world.enable()
-    monkeypatch.setattr(queue, "enabled", lambda: True)
-    monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker",
-                        lambda *_a, **_k: (SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), None))
     snapshot = placement.PlacementConfiguration.snapshot
-    flags = ("--server", PEER)
-    with monkeypatch.context() as busy:
-        busy.setitem(world.hands.capabilities, "available_memory_bytes", 1)
-        code, output = world.dispatch(*flags, initialize_process=True)
-        assert code == 0, output.err
+    if closed:
+        until = _close(world)
+        assert queued_peer("first") == 0
+        assert queue.find("first")["closed_until"] == until
+        _close(world, expired=True)
+    else:
+        with monkeypatch.context() as busy:
+            busy.setitem(world.hands.capabilities, "available_memory_bytes", 1)
+            assert queued_peer("first") == 0
     [original] = queue.tickets()
-
-    def retry():
-        monkeypatch.setenv(queue.TICKET_ENV, f"{original['file']}:{original['run_nonce']}")
-        monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"Review this public checkout.")))
-        return world.dispatch(*flags, initialize_process=True)
 
     with monkeypatch.context() as refused:
         if reason == "snapshot_stale":
@@ -4751,17 +4976,15 @@ def test_a_pinned_start_keeps_its_turn_until_a_fresh_hello_allows_placement(worl
                 "hello_mismatch": {"protocol_version": 2},
                 "load_above_aim": {"load_per_cpu": 10.0},
             }[reason])
-        code, output = retry()
-        assert code == os.EX_TEMPFAIL, output.err
+        assert queued_peer("first", retry=True) == os.EX_TEMPFAIL
         [waiting] = queue.tickets()
         assert waiting["limits"] == [reason] and waiting["queued_at"] == original["queued_at"]
-        assert queue.find(TASK)["limits_since"] == waiting["limits_since"] >= original["queued_at"]
+        assert queue.find("first")["limits_since"] == waiting["limits_since"] >= original["queued_at"]
         assert queue._still_waiting(waiting, account_pinned=False)
         assert not world.hands.asked and not world.index.count(PEER)
-        assert store.read(TASK, missing_ok=True) is None
-        assert world.dispatch(*flags, "--prompt", "Another job.", task="next", initialize_process=True)[0] == 0
+        assert store.read("first", missing_ok=True) is None
+        assert queued_peer("next") == 0
         assert queue.find("next")["position"] == 2
     assert not queue._still_waiting(waiting, account_pinned=False)
-    code, output = retry()
-    assert code == 0, output.err
-    assert store.read(TASK, original["run_nonce"])["server"] == PEER and len(world.hands.asked) == 1
+    assert queued_peer("first", retry=True) == 0
+    assert store.read("first", original["run_nonce"])["server"] == PEER and len(world.hands.asked) == 1

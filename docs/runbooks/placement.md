@@ -609,12 +609,17 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
   The same rules apply when a queued start reaches its turn. A start can also wait for its turn on a
   subscription (`limit hit: subscription_pace`) because of the launch interval, the cap on live writers
   or an account ahead of its even line (next section).
-- **Peer notices.** The queue shows the last reason in `limits` and when it began in `limits_since`
-  (the original `queued_at` for older tickets). After an hour with the same peer reason, the waiter tells
-  the submitter once through Fleet Comms. This includes `queue_order` on either server. The start keeps
-  its position and has no expiry. A different reason starts a new hour. A permanent or unrecognized
-  peer refusal ends a queued start immediately and sends its reason to the submitter. If that seat has
-  ended, the usual item handover route applies.
+- **Temporary reading or planned closure.** Stale or unknown readings, a release mismatch, missing
+  inventory reports, capacity limits and a planned closure keep the start queued without expiry.
+  After an hour with the same reason the submitter gets one Fleet notice. This also covers
+  `queue_order` on either server. A new reason starts a new hour.
+- **No reply from an open peer.** An existing waiter gets ten minutes for `placement_unreachable`,
+  `can_run_unknown` or `can_run_timeout`. Repeated silence never extends the deadline. A reply
+  resets it, even if the reading is stale. After ten minutes the start fails and the submitter gets
+  the reason immediately. A new order without a ticket gets the refusal directly.
+- **Queue status.** `limits` shows the reason and `limits_since` when it began (the original `queued_at`
+  for older tickets). A permanent or unrecognized peer refusal ends a queued start immediately and
+  sends its reason to the submitter. If that seat has ended, the usual item handover route applies.
 - **What does not:** a full disk, a release pause, host state that cannot be read (`host_reading`), any other
   subscription limit or a release hold alone, and a writer cap of zero. If the subscription closes or is used up while a
   start waits only for its turn, that start ends as refused. Dry runs, orchestrator turns, direct in-process calls
