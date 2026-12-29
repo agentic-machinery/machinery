@@ -102,14 +102,51 @@ def test_a_cancelled_queued_start_never_runs_and_its_waiting_process_ends(host):
     assert (record["status"], record["run_nonce"]) == ("cancelled", nonce)
 
 
-def test_a_resumed_start_is_refused_at_once(host):
-    """Defect class: a release-pause resume, which reads its task's record at once, gets a queued start and cancels it."""
+def park_owner_on_main(tasks, monkeypatch):
+    """Keep the owner's waiter parked so the next dispatch reaches the free slot first."""
+    _queue_with_parked_waiters(tasks, monkeypatch)
+    owner = _queue_submit("owner", "--server", "main", priority="owner", priority_reason="urgent",
+                          refusal=_capacity_refusal("write_workers"))
+    assert queue.view(owner.ticket)["position"] == 1
+
+
+@pytest.mark.parametrize("no_queue", [False, True], ids=["continued-branch", "no-queue"])
+def test_expected_head_cannot_pass_an_owner_waiting_on_main(host, monkeypatch, no_queue):
+    """A branch start without a reserved takeover takes a free slot before the owner can retry."""
+    park_owner_on_main(host.tasks, monkeypatch)
     head = run_git(host.repo, "rev-parse", "main")
     run_git(host.remote, "branch", "paused", "main")
-    refused = host.cli("dispatch", "--agent", "sol", "--model", "echo", "--mode", "workspace-write", "--prompt", "x",
-                       "--branch", "paused", "--expected-head", head, expected=3)
-    assert "live write workers" in refused.stderr and refused.stdout == ""
-    assert not (host.tasks / "admission-queue").exists()
+    host.limit(1)
+    flags = ("--server", "main", "--branch", "paused", "--expected-head", head)
+    if no_queue:
+        refused = host.cli("dispatch", "--agent", "sol", "--model", "echo", "--mode", "workspace-write",
+                           "--prompt", "x", *flags, "--no-queue", expected=3)
+        assert "queue_order" in refused.stderr and refused.stdout == ""
+        assert [ticket["task_id"] for ticket in queue.tickets()] == ["owner"]
+    else:
+        task_id, nonce = _submit(host, *flags).stdout.split()
+        waiting = json.loads(host.cli("status", task_id, "--run-nonce", nonce).stdout)
+        assert waiting["status"] == "queued"
+        assert (waiting["position"], waiting["limits"]) == (2, ["queue_order"])
+        assert not (host.tasks / f"{task_id}.json").exists()
+        host.cli("cancel", "owner")
+        started = host.settle((task_id, nonce), expected=1)
+        assert started["status"] == "no_deliverable" and started["worktree_start_sha"] == head
+
+
+def test_queued_expected_head_refuses_a_branch_that_moved(host):
+    """A queued retry drops the expected head and runs on a different commit."""
+    head = run_git(host.repo, "rev-parse", "main")
+    run_git(host.remote, "branch", "paused", "main")
+    task_id, nonce = _submit(host, "--branch", "paused", "--expected-head", head).stdout.split()
+    assert json.loads(host.cli("status", task_id).stdout)["status"] == "queued"
+    run_git(host.repo, "commit", "--allow-empty", "-m", "advance branch")
+    run_git(host.remote, "fetch", str(host.repo), "main:refs/heads/paused")
+    host.limit(1)
+    failed = json.loads(host.cli("wait", task_id, "--run-nonce", nonce, "--timeout", "15",
+                                 "--poll-interval", "0.05", expected=1).stdout)
+    assert failed["status"] == "failed" and "expected_head_mismatch" in failed["error"]
+    assert failed["pid"] is None and failed["never_started_reason"]
 
 
 @pytest.mark.parametrize("kind", ["immediate", "queued", "review", "worktree", "cancel"])
@@ -212,14 +249,17 @@ def create_worktree(*args, **kwargs):
 
 
 def _isolated_queue(tmp_path, monkeypatch):
+    return _queue_with_parked_waiters(tmp_path / "tasks", monkeypatch)
+
+
+def _queue_with_parked_waiters(tasks, monkeypatch):
     """Real queue over a private task store without spawning external processes."""
     import io
     from types import SimpleNamespace
 
     from lu_machinery.orchestration import dead_worker_state, dispatch_isolation
 
-    tasks = tmp_path / "tasks"
-    tasks.mkdir()
+    tasks.mkdir(exist_ok=True)
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
     monkeypatch.delenv(queue.TICKET_ENV, raising=False)
     monkeypatch.setattr(queue, "enabled", lambda: True)

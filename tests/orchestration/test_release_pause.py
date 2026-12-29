@@ -19,6 +19,7 @@ from lu_machinery.dispatcher import cli as dispatch_cli
 from lu_machinery.dispatcher import git as dispatch_git
 from lu_machinery.dispatcher import headroom as dispatch_headroom
 from lu_machinery.dispatcher import host_admission as dispatch_host_admission
+from lu_machinery.dispatcher import queue
 from lu_machinery.dispatcher import store as dispatch_store
 from lu_machinery.dispatcher import worker as dispatch_worker
 from lu_machinery.dispatcher.types import StartRefusal
@@ -1019,7 +1020,7 @@ def test_resume_wrong_head_launch(
 
 @pytest.mark.parametrize(
     "start_path",
-    ["cli_dispatch", "review_dispatch", "orchestrator_child", "takeover_allowed"],
+    ["cli_dispatch", "review_dispatch", "orchestrator_child", "takeover_allowed", "takeover_full"],
 )
 def test_admission_during_pause(
     tmp_path: Path,
@@ -1028,7 +1029,7 @@ def test_admission_during_pause(
     capsys: pytest.CaptureFixture[str],
     start_path: str,
 ) -> None:
-    """Defect class: new work starts during an active release pause, or an authorized takeover resume is blocked."""
+    """New work starts during a pause, or a reserved takeover waits for an earlier start or a free slot."""
     del configured_roots
     tasks_dir, fleet_root = _setup_plane(tmp_path, monkeypatch)
     branch = "claude/w-paused"
@@ -1184,8 +1185,10 @@ def test_admission_during_pause(
         assert spawned == []
         return
 
-    # takeover_allowed: while pause is still active, authorized CTO takeover resume proceeds with proven head.
-    assert start_path == "takeover_allowed"
+    # A reserved takeover may pass the owner waiting on main, but cannot take a slot that isn't free.
+    from tests.dispatcher.test_queued_start import park_owner_on_main
+
+    park_owner_on_main(tasks_dir, monkeypatch)
     live_pr = {
         "state": "open",
         "draft": True,
@@ -1198,18 +1201,34 @@ def test_admission_during_pause(
     def real_cli_runner(argv: list[str]) -> tuple[int, str, str]:
         monkeypatch.setenv("SESSION_SEAT", "cto")
         cli_args = argv[argv.index("lu_machinery.dispatch") + 1 :]
-        rc = dispatch_cli.main(cli_args)
+        rc = dispatch_cli.main(cli_args, initialize_process=True)
         captured = capsys.readouterr()
+        if start_path == "takeover_allowed":
+            assert rc == 0, captured.err
+        else:
+            assert rc == 3 and not captured.out, captured.err
         return rc, captured.out, captured.err
 
-    resumed = rp.resume_pause(
-        pause_id="rp-admit-01",
-        tasks_dir=tasks_dir,
-        python_executable="/fake/python",
-        environ=CTO_ENV,
-        dispatch_runner=real_cli_runner,
-        pr_inspector=lambda _repo, _pr: live_pr,
-    )
+    def resume():
+        return rp.resume_pause(
+            pause_id="rp-admit-01",
+            tasks_dir=tasks_dir,
+            python_executable="/fake/python",
+            environ=CTO_ENV,
+            dispatch_runner=real_cli_runner,
+            pr_inspector=lambda _repo, _pr: live_pr,
+        )
+
+    if start_path == "takeover_full":
+        monkeypatch.setenv("DISPATCH_MAX_LIVE_WRITE_WORKERS", "0")
+        with pytest.raises(rp.ReleasePauseError) as refused:
+            resume()
+        assert refused.value.details["failed"][0]["returncode"] == 3
+        assert [ticket["task_id"] for ticket in queue.tickets()] == ["owner"]
+        assert spawned == []
+        return
+
+    resumed = resume()
     assert resumed["ok"] is True
     assert len(resumed["dispatched"]) == 1
     assert resumed["dispatched"][0]["state"] == "dispatched"

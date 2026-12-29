@@ -2266,6 +2266,7 @@ def resume_pause(
                 str(entry["branch"]),
                 "--expected-head",
                 str(entry["pushed_head"]),
+                "--no-queue",  # The task record must prove the start head as soon as dispatch returns.
                 "--task-id",
                 takeover_id,
                 "--prompt-file",
