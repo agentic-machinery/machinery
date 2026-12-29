@@ -1807,7 +1807,12 @@ def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_o
         assert store.read(TASK)["status"] == "running"
         monkeypatch.setattr(worker, "_identity", lambda _pid: None)
         monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda *_a, **_kw: False)
-        record = worker.wait(TASK, timeout=1)[0]
+        reads = world.hands.count("get")
+        worker.reconcile_placement(world.tasks, world.hands, placement.PlacementConfiguration.load().settings)
+        assert store.read(TASK)["status"] == "running" and world.index.count(PEER) == 1
+        assert world.hands.count("get") == reads
+        worker.settle_left_worktrees()
+        record = store.read(TASK)
     else:
         record = world.supervise()
     expected = {"done": "done", "copy_failed": "done", "timeout": "timeout", "cancelled": "cancelled",

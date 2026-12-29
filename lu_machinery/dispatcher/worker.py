@@ -4411,7 +4411,7 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
         record = store.read(task_id, missing_ok=True, tasks_root=tasks)
         if not record or record.get("run_nonce") != nonce:
             return None
-        if record["status"] in store.ACTIVE and record.get("pid") and not owner_alive(record):
+        if settled_run is not None and record["status"] in store.ACTIVE and record.get("pid") and not owner_alive(record):
             # _observe recovers and mirrors the sidecar before ordinary terminal cleanup.
             return _observe(record, placement_reconcile=False)
         return record
@@ -4426,16 +4426,20 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
         if not path.exists():
             return True  # PlacementRun.create precedes prepare and start: nothing ran
         try:
-            return _collect_placed_artifacts(placement.PlacementRun(path, hands, settings, result_root=tasks))
+            run = placement.PlacementRun(path, hands, settings, result_root=tasks)
+            return run.copied() if settled_run is None else _collect_placed_artifacts(run)
         except (placement.HandsReplyLost, placement.HandsUnreachable, placement.HandsRefused):
             raise
         except Exception as exc:  # local: an unsent alert or an unreadable record. The charge stays; ask again.
+            if settled_run is None and isinstance(exc, (placement.CopyPending, BlockingIOError)):
+                return False
             logging.getLogger(__name__).warning("placed artifacts of %s: %s", charge.task_id, type(exc).__name__)
             raise placement.HandsReplyLost("collect") from exc
 
     placement.reconcile(placement.ChargeIndex(placement.state_directory(tasks)), {hands.server: hands},
-                        read_record=current, creator_alive=creator_alive, supervisor_alive=owner_alive,
-                        collect=collect)
+                        read_record=current, creator_alive=creator_alive,
+                        supervisor_alive=owner_alive if settled_run is not None else lambda r: bool(r.get("pid")),
+                        collect=collect, start=settled_run is None)
 
 
 def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
