@@ -610,9 +610,10 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
   or an account ahead of its even line (next section).
 - **Peer notices.** The queue shows the last reason in `limits` and when it began in `limits_since`
   (the original `queued_at` for older tickets). After an hour with the same peer reason, the waiter tells
-  the submitter once through Fleet Comms. The start keeps its position and has no expiry. A different
-  reason starts a new hour. A permanent or unrecognized peer refusal ends a queued start immediately
-  and sends its reason to the submitter. If that seat has ended, the usual item handover route applies.
+  the submitter once through Fleet Comms. This includes `queue_order` on either server. The start keeps
+  its position and has no expiry. A different reason starts a new hour. A permanent or unrecognized
+  peer refusal ends a queued start immediately and sends its reason to the submitter. If that seat has
+  ended, the usual item handover route applies.
 - **What does not:** a full disk, a release pause, host state that cannot be read (`host_reading`), any other
   subscription limit or a release hold alone, and a writer cap of zero. If the subscription closes or is used up while a
   start waits only for its turn, that start ends as refused. Dry runs, orchestrator turns, direct in-process calls

@@ -1603,7 +1603,14 @@ def test_a_lost_notice_receipt_reuses_the_fleet_key_and_a_new_wait_gets_its_own(
     with monkeypatch.context() as lost:
         lost.setattr(queue, "_save", lambda *_: (_ for _ in ()).throw(OSError("lost receipt")))
         w.tick()
-    w.tick()
+    # Fleet already delivered to the original seat. Resolving a successor must not leave the replay pending.
+    with monkeypatch.context() as changed:
+        from lu_machinery.dispatcher import item_owner
+
+        changed.setattr(item_owner, "seat_for", lambda *_: "successor")
+        changed.setattr(authority, "_load_roster", lambda: (frozenset({"orderer", "successor"}), True))
+        w.tick()
+    assert queue.tickets()[0]["wait_notified"]
     assert len(deliveries()) == 1
     assert w.refuse("load_above_aim") == os.EX_TEMPFAIL
     w.tick()
@@ -1639,3 +1646,33 @@ def test_a_failed_notice_retries_without_resubmitting_the_start(peer_wait, monke
         queue._sweep()  # another submission sees the failed record before the notice succeeds
     w.tick(ends=True)
     assert attempts == [2] and len(w.messages) == 1 and not queue.tickets()
+
+
+@pytest.mark.parametrize("brief", [b"work", b"corrected"])
+def test_resubmission_during_failure_notice_does_not_join_the_ended_run(peer_wait, monkeypatch, brief):
+    """Reusing a failed id while Fleet is busy loses the new order when the old waiter cleans up."""
+    from lu_machinery.dispatcher import store
+    from lu_machinery.fleet_comms import authority
+
+    w = peer_wait
+    monkeypatch.setattr(queue, "_still_waiting", lambda *a, **k: False)
+    service = authority.open_authority_service
+    replacements = []
+
+    def attempt(*_):
+        assert w.refuse("repository_missing") == 2
+        return subprocess.CompletedProcess([], 2, b"", b"repository_missing")
+
+    def while_delivering():
+        assert store.read("pinned")["status"] == "failed"
+        replacements.append(_queue_submit("pinned", "--server", "peer", "--initiator", "orderer", brief=brief,
+                                          refusal=_capacity_refusal()))
+        return service()
+
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    monkeypatch.setattr(authority, "open_authority_service", while_delivering)
+    w.tick(ends=True)
+    [replacement] = replacements
+    assert not replacement.joined and replacement.ticket["run_nonce"] != w.ticket["run_nonce"]
+    assert queue.waiting("pinned") == replacement.ticket
+    assert len(w.messages) == 1 and "repository_missing" in w.messages[0]["body"]

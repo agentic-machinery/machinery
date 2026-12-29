@@ -559,13 +559,16 @@ def _record_unstarted(ticket: Ticket, status: str, error: str) -> None:
     store._write(store.record_path(ticket["task_id"]), record, exclusive=True)
 
 
-def _sweep() -> list[Ticket]:
+def _sweep(*, retiring: str | None = None) -> list[Ticket]:
     """Every ticket that is still open, after settling the answered ones and those whose process is gone. Under the lock."""
     still_open = []
     for ticket in tickets():
         try:
-            if ticket.get("failed_notice") and _alive(ticket) and _answered(_own_record(ticket)):
-                continue  # the waiter still owes a message, but this start no longer holds a place
+            # Retiring the failed record must remove its ticket too, or a retry can join the ended run.
+            # The live waiter keeps its own copy of the pending notice.
+            if (ticket.get("failed_notice") and ticket["run_nonce"] != retiring
+                    and _alive(ticket) and _answered(_own_record(ticket))):
+                continue
             if ((_answered(_own_record(ticket)) or not _alive(ticket))
                     and _settle(ticket, "queue_waiter_lost: the process that held this queued start is gone; dispatch it again")):
                 continue
@@ -645,7 +648,8 @@ def retire(previous: dict[str, Any]) -> None:
 
     if directory().is_dir():
         with _locked():
-            if any(ticket["run_nonce"] == previous.get("run_nonce") for ticket in _sweep()):
+            nonce = previous.get("run_nonce")
+            if any(ticket["run_nonce"] == nonce for ticket in _sweep(retiring=nonce)):
                 raise ValueError(_ID_TAKEN)
     worker.retire_unspawned_run(previous)
 
@@ -1396,7 +1400,7 @@ def _still_waiting(ticket: Ticket, *, account_pinned: bool) -> bool:
 def _notify(ticket: Ticket, event: str, reason: str) -> bool:
     """Publish outside the queue lock. Fleet deduplicates a replay after publication but before the ticket write."""
     from lu_machinery.dispatcher import item_owner
-    from lu_machinery.fleet_comms.authority import open_authority_service
+    from lu_machinery.fleet_comms.authority import AuthorityServiceError, open_authority_service
 
     recipient = item_owner.seat_for({"task_id": ticket["task_id"], "parent_task_id": ticket.get("submitter")})
     key = store.digest(f"{ticket['run_nonce']}:{event}".encode())
@@ -1410,6 +1414,9 @@ def _notify(ticket: Ticket, event: str, reason: str) -> bool:
             )
         return True
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        # A successor may now own the item. Fleet already committed this run's event to the old seat.
+        if isinstance(exc, AuthorityServiceError) and str(exc) == "idempotency_key_reused_with_different_payload":
+            return True
         logging.getLogger(__name__).warning("queue notice for %s failed: %s", ticket["task_id"], type(exc).__name__)
         return False
 
