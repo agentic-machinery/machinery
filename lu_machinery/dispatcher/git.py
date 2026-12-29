@@ -375,7 +375,7 @@ def _page_blobs(run_git, path: Path, sha: str, pages, owned_paths) -> set[str]:
             if not re.fullmatch(r"[a-f0-9]{64}/(?:manifest|[a-f0-9]{64})\.json", name.removeprefix(directory)):
                 continue
             try:
-                manifest = json_depth.loads(run_git(path, "cat-file", "blob", f"{sha}:{name}"), max_depth=32)
+                manifest = json_depth.loads(run_git(path, "cat-file", "blob", f"{sha}:{name}"), max_depth=json_depth.MAX_DEPTH_CEILING)
                 for digest in manifest["files"].values():
                     if re.fullmatch("[a-f0-9]{64}", digest):
                         keep.add(f"{_BLOBS}/{digest}")
