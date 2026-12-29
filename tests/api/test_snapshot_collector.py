@@ -969,7 +969,7 @@ def test_one_pass_collection_saves_the_lesson_report_it_read(tmp_path: Path, mon
 def test_cold_start_slow_later_wave_counts_early_wave_next_due_from_wave_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect class: cold-start run_once seeding _next_due from pass end delays early-wave refreshes."""
+    """Defect class: cold-start delays early-wave or metrics refreshes, or a busy sibling blocks its wave."""
     ctx = fixture_context(tmp_path)
     now_mono = 1000.0
     metrics_calls = 0
@@ -997,7 +997,7 @@ def test_cold_start_slow_later_wave_counts_early_wave_next_due_from_wave_start(
 
     async def _exercise() -> None:
         nonlocal now_mono
-        early_refreshed, release_early, late_refreshed, stop_event = (asyncio.Event() for _ in range(4))
+        early_refreshed, release_early, later_refreshed, late_refreshed, stop_event = (asyncio.Event() for _ in range(5))
 
         async def runner(spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
             nonlocal now_mono
@@ -1005,6 +1005,8 @@ def test_cold_start_slow_later_wave_counts_early_wave_next_due_from_wave_start(
             if spec.key == "early:due" and calls[spec.key] == 2:
                 early_refreshed.set()
                 await release_early.wait()
+            elif spec.key == "early:later" and calls[spec.key] == 2:
+                later_refreshed.set()
             elif spec.key == "late:slow" and calls[spec.key] == 1:
                 now_mono += 50.0
             elif spec.key == "late:slow" and calls[spec.key] == 2:
@@ -1017,10 +1019,10 @@ def test_cold_start_slow_later_wave_counts_early_wave_next_due_from_wave_start(
             await asyncio.wait_for(early_refreshed.wait(), timeout=2.0)
             assert collector._next_due["early:later"] == 1120.0
             assert collector._next_due["late:slow"] == 1120.0
-            assert collector._next_metrics_due == 1050.0 + snapshot_collector._METRICS_INTERVAL_S
+            assert collector._next_metrics_due == 1060.0 + snapshot_collector._METRICS_INTERVAL_S
             now_mono = 1130.0
-            await asyncio.wait_for(late_refreshed.wait(), timeout=5.0)
-            assert calls == {"early:due": 2, "early:later": 1, "late:slow": 2}
+            await asyncio.wait_for(asyncio.gather(late_refreshed.wait(), later_refreshed.wait()), timeout=5.0)
+            assert calls == {"early:due": 2, "early:later": 2, "late:slow": 2}
         finally:
             release_early.set()
             stop_event.set()
@@ -3933,3 +3935,323 @@ def test_idle_views_wake_once_and_regular_reads_keep_their_interval(tmp_path, mo
     assert [t for key, t in calls if key == idle.key] == [1000]
     assert (warm.key, 87400) in calls
     assert [t for key, t in calls if key == opened.key] == [1000, 87401, 87521, 87641]
+
+
+def test_quick_views_refresh_on_interval_while_slow_statistics_job_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (AC-01): blocking startup pass or shared slots let a 60 s statistics job starve quick and composite views."""
+    from lu_machinery.api import snapshot_store
+
+    ctx = fixture_context(tmp_path)
+    now = 1000.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now, perf_counter=time.perf_counter)
+    monkeypatch.setattr(snapshot_collector, "time", clock)
+    monkeypatch.setattr(snapshot_store, "time", clock)
+    specs = (
+        SNAPSHOT_SPECS_BY_KEY["ops:alerts"],
+        SNAPSHOT_SPECS_BY_KEY["fleet:workers"],
+        SNAPSHOT_SPECS_BY_KEY["model-stats:7d:page"],
+        SNAPSHOT_SPECS_BY_KEY["monitor:brief:v1"],
+    )
+    calls: list[tuple[str, float]] = []
+
+    async def exercise() -> None:
+        nonlocal now
+        stats_started = asyncio.Event()
+        release_stats = asyncio.Event()
+        stats_done = asyncio.Event()
+        stats_bg: asyncio.Task[Any] | None = None
+
+        async def runner(spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
+            if spec.key == "model-stats:7d:page":
+                stats_started.set()
+                await release_stats.wait()
+                calls.append((spec.key, now))
+                stats_done.set()
+                return 200, {"content-type": "application/json"}, b'{"status":"ok","age_seconds":0}'
+            calls.append((spec.key, now))
+            return 200, {"content-type": "application/json"}, b'{"status":"ok"}'
+
+        collector = SnapshotCollector(ctx, specs=specs, concurrency=2, include_metrics=False, job_runner=runner)
+        stop = asyncio.Event()
+        steps = iter([1030.0, 1060.0])
+
+        async def tick() -> None:
+            nonlocal now, stats_bg
+            await asyncio.wait_for(stats_started.wait(), timeout=2.0)
+            if stats_bg is None:
+                stats_bg = next(t for t in collector._bg_tasks if "analytics" in str(t.get_coro()))
+            while other := [t for t in collector._bg_tasks if t is not stats_bg and not t.done()]:
+                await asyncio.gather(*other)
+            next_now = next(steps, None)
+            if next_now is None:
+                assert not release_stats.is_set()
+                assert not stats_done.is_set()
+                release_stats.set()
+                await asyncio.wait_for(stats_done.wait(), timeout=2.0)
+                await stats_bg
+                stop.set()
+                return
+            now = next_now
+
+        monkeypatch.setattr(stop, "wait", tick)
+        monkeypatch.setattr(collector, "_heartbeat_loop", lambda _: asyncio.Event().wait())
+        try:
+            await asyncio.wait_for(collector.run_forever(stop_event=stop), timeout=3.0)
+        finally:
+            release_stats.set()
+            stop.set()
+            collector.close()
+
+    asyncio.run(exercise())
+    assert [t for k, t in calls if k == "ops:alerts"] == [1000.0, 1030.0, 1060.0]
+    assert [t for k, t in calls if k == "fleet:workers"] == [1000.0, 1030.0, 1060.0]
+    assert [t for k, t in calls if k == "monitor:brief:v1"] == [1000.0, 1060.0]
+    assert [t for k, t in calls if k == "model-stats:7d:page"] == [1060.0]
+    # Composite wave 4 ran after its wave 0 prerequisites on the first pass.
+    first_order = [k for k, t in calls if t == 1000.0]
+    assert first_order.index("monitor:brief:v1") > first_order.index("ops:alerts")
+    assert first_order.index("monitor:brief:v1") > first_order.index("fleet:workers")
+
+
+def test_first_pass_failure_retries_with_growing_backoff_before_slow_job_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (AC-02): a first-pass failure waits for the slowest job or spins without growing backoff."""
+    from lu_machinery.api import snapshot_store
+
+    ctx = fixture_context(tmp_path)
+    now = 1000.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now, perf_counter=time.perf_counter)
+    monkeypatch.setattr(snapshot_collector, "time", clock)
+    monkeypatch.setattr(snapshot_store, "time", clock)
+    specs = (
+        SNAPSHOT_SPECS_BY_KEY["runtime:logins"],
+        SNAPSHOT_SPECS_BY_KEY["ops:alerts"],
+        SNAPSHOT_SPECS_BY_KEY["model-stats:7d:page"],
+    )
+    login_attempts: list[float] = []
+
+    async def exercise() -> None:
+        nonlocal now
+        stats_started = asyncio.Event()
+        release_stats = asyncio.Event()
+        stats_done = asyncio.Event()
+        logins_recovered = asyncio.Event()
+        stats_bg: asyncio.Task[Any] | None = None
+
+        async def runner(spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
+            if spec.key == "model-stats:7d:page":
+                stats_started.set()
+                await release_stats.wait()
+                stats_done.set()
+                return 200, {"content-type": "application/json"}, b'{"status":"ok","age_seconds":0}'
+            if spec.key == "runtime:logins":
+                login_attempts.append(now)
+                if len(login_attempts) <= 2:
+                    return 503, {"content-type": "application/json"}, b'{"detail":"login probe failed"}'
+                logins_recovered.set()
+                return 200, {"content-type": "application/json"}, b'{"state":"ok","accounts":[],"servers":[]}'
+            return 200, {"content-type": "application/json"}, b'{"status":"ok"}'
+
+        collector = SnapshotCollector(ctx, specs=specs, concurrency=2, include_metrics=False, job_runner=runner)
+        stop = asyncio.Event()
+
+        async def tick() -> None:
+            nonlocal now, stats_bg
+            await asyncio.wait_for(stats_started.wait(), timeout=2.0)
+            if stats_bg is None:
+                stats_bg = next(t for t in collector._bg_tasks if "analytics" in str(t.get_coro()))
+            while other := [t for t in collector._bg_tasks if t is not stats_bg and not t.done()]:
+                await asyncio.gather(*other)
+            if logins_recovered.is_set():
+                assert not stats_done.is_set()
+                assert collector._next_due["runtime:logins"] == login_attempts[-1] + specs[0].interval_s
+                release_stats.set()
+                await asyncio.wait_for(stats_done.wait(), timeout=2.0)
+                await stats_bg
+                stop.set()
+                return
+            if now >= 1020.0:
+                release_stats.set()
+                stop.set()
+                return
+            now += 1.0
+
+        monkeypatch.setattr(stop, "wait", tick)
+        monkeypatch.setattr(collector, "_heartbeat_loop", lambda _: asyncio.Event().wait())
+        try:
+            await asyncio.wait_for(collector.run_forever(stop_event=stop), timeout=3.0)
+        finally:
+            release_stats.set()
+            stop.set()
+            collector.close()
+
+    asyncio.run(exercise())
+    assert len(login_attempts) == 3
+    gaps = [login_attempts[i + 1] - login_attempts[i] for i in range(len(login_attempts) - 1)]
+    assert gaps[0] >= 1.0 and gaps[1] > gaps[0]
+    assert login_attempts[-1] - login_attempts[0] < specs[0].interval_s
+    reader = SnapshotStoreReader(snapshot_db_path(ctx))
+    try:
+        rec = reader.read_snapshot("runtime:logins")
+        assert rec is not None and rec.status_code == 200 and not rec.unavailable
+    finally:
+        reader.close()
+
+
+def test_slow_job_in_same_wave_does_not_block_quick_neighbour_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: wave_in_flight lets a slow wave-0 sibling hold back ops:alerts on its 30 s interval."""
+    from lu_machinery.api import snapshot_store
+
+    ctx = fixture_context(tmp_path)
+    now = 1000.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now, perf_counter=time.perf_counter)
+    monkeypatch.setattr(snapshot_collector, "time", clock)
+    monkeypatch.setattr(snapshot_store, "time", clock)
+    specs = (
+        SNAPSHOT_SPECS_BY_KEY["ops:alerts"],
+        SNAPSHOT_SPECS_BY_KEY["runtime:logins"],
+    )
+    calls: list[tuple[str, float]] = []
+
+    async def exercise() -> None:
+        nonlocal now
+        slow_started = asyncio.Event()
+        release_slow = asyncio.Event()
+        slow_done = asyncio.Event()
+        slow_bg: asyncio.Task[Any] | None = None
+
+        async def runner(spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
+            calls.append((spec.key, now))
+            if spec.key == "runtime:logins":
+                slow_started.set()
+                await release_slow.wait()
+                slow_done.set()
+                return 200, {"content-type": "application/json"}, b'{"state":"ok","accounts":[],"servers":[]}'
+            return 200, {"content-type": "application/json"}, b'{"status":"ok"}'
+
+        collector = SnapshotCollector(ctx, specs=specs, concurrency=2, include_metrics=False, job_runner=runner)
+        stop = asyncio.Event()
+        steps = iter([1030.0, 1060.0])
+
+        async def tick() -> None:
+            nonlocal now, slow_bg
+            await asyncio.wait_for(slow_started.wait(), timeout=2.0)
+            if slow_bg is None:
+                # Identify the single task that remains pending after ops:alerts finishes.
+                for t in list(collector._bg_tasks):
+                    if not t.done():
+                        await asyncio.wait({t}, timeout=0.05)
+                pending_bg = [t for t in collector._bg_tasks if not t.done()]
+                assert len(pending_bg) == 1
+                slow_bg = pending_bg[0]
+            while other := [t for t in collector._bg_tasks if t is not slow_bg and not t.done()]:
+                await asyncio.gather(*other)
+            next_now = next(steps, None)
+            if next_now is None:
+                assert not slow_done.is_set()
+                release_slow.set()
+                await asyncio.wait_for(slow_done.wait(), timeout=2.0)
+                await slow_bg
+                stop.set()
+                return
+            now = next_now
+
+        monkeypatch.setattr(stop, "wait", tick)
+        monkeypatch.setattr(collector, "_heartbeat_loop", lambda _: asyncio.Event().wait())
+        try:
+            await asyncio.wait_for(collector.run_forever(stop_event=stop), timeout=3.0)
+        finally:
+            release_slow.set()
+            stop.set()
+            collector.close()
+
+    asyncio.run(exercise())
+    assert [t for k, t in calls if k == "ops:alerts"] == [1000.0, 1030.0, 1060.0]
+    assert [t for k, t in calls if k == "runtime:logins"] == [1000.0]
+
+
+def test_restart_keeps_stored_quiet_statistics_asleep_until_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: restarting the collector rebuilds quiet statistics views that already have a stored snapshot."""
+    from lu_machinery.api import snapshot_store
+
+    ctx = fixture_context(tmp_path)
+    now = 2000.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now, perf_counter=time.perf_counter)
+    monkeypatch.setattr(snapshot_collector, "time", clock)
+    monkeypatch.setattr(snapshot_store, "time", clock)
+
+    # Seed persisted snapshots from before the restart, including a stale quiet statistics view.
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    writer.write_snapshot(
+        key="model-stats:7d:page",
+        status_code=200,
+        content_type="application/json",
+        body=b'{"status":"ok","age_seconds":0}',
+        collected_at=now - 1000.0,
+        stale_after_s=SNAPSHOT_SPECS_BY_KEY["model-stats:7d:page"].stale_after_s,
+    )
+    writer.write_snapshot(
+        key="ops:alerts",
+        status_code=200,
+        content_type="application/json",
+        body=b'{"status":"ok"}',
+        collected_at=now - 60.0,
+        stale_after_s=SNAPSHOT_SPECS_BY_KEY["ops:alerts"].stale_after_s,
+    )
+    writer.close()
+
+    specs = (
+        SNAPSHOT_SPECS_BY_KEY["ops:alerts"],
+        SNAPSHOT_SPECS_BY_KEY["model-stats:7d:page"],
+    )
+    calls: list[tuple[str, float]] = []
+
+    async def runner(spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
+        calls.append((spec.key, now))
+        return 200, {"content-type": "application/json"}, b'{"status":"ok","age_seconds":0}'
+
+    async def exercise() -> None:
+        nonlocal now
+        collector = SnapshotCollector(ctx, specs=specs, concurrency=2, include_metrics=False, job_runner=runner)
+        stop = asyncio.Event()
+        client = TestClient(
+            create_app(ctx, snapshot_mode="snapshot", collector_mode="external"),
+            base_url="http://127.0.0.1:8765",
+            client=("127.0.0.1", 50000),
+        )
+        steps = iter([(1.0, True), (400.0, False)])
+
+        async def tick() -> None:
+            nonlocal now
+            if collector._bg_tasks:
+                await asyncio.gather(*collector._bg_tasks)
+            step = next(steps, None)
+            if step is None:
+                stop.set()
+                return
+            delta, trigger_read = step
+            if trigger_read:
+                resp = client.get("/api/fleet/model-stats?window=7d&view=page")
+                assert resp.status_code == 200
+                assert resp.headers["X-Snapshot-State"] == "stale"
+                assert float(resp.headers["X-Snapshot-Age-S"]) >= 1000.0
+            now += delta
+
+        monkeypatch.setattr(stop, "wait", tick)
+        monkeypatch.setattr(collector, "_heartbeat_loop", lambda _: asyncio.Event().wait())
+        try:
+            with client:
+                await asyncio.wait_for(collector.run_forever(stop_event=stop), timeout=3.0)
+        finally:
+            collector.close()
+
+    asyncio.run(exercise())
+    assert [t for k, t in calls if k == "ops:alerts"] == [2000.0, 2401.0]
+    assert [t for k, t in calls if k == "model-stats:7d:page"] == [2001.0]
