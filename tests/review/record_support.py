@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from lu_machinery.dispatcher import git as dispatcher_git
 from lu_machinery.orchestration.fleet_repos import FleetRepo
 from lu_machinery.review import record_cf_verdict as recorder
 from tests.helpers import current_sol
@@ -118,6 +119,7 @@ def setup_record(monkeypatch, tmp_path, *, head=SHA, branch=BRANCH, families=Non
     catalog = {**recorder.load_fleet_repos(), "unit": FleetRepo("unit", REPOSITORY, "unit", "test")}
     monkeypatch.setattr(recorder, "load_fleet_repos", lambda: catalog)
     monkeypatch.setattr(recorder, "resolve_review_repository", lambda root, _key, **_kwargs: root)
+    monkeypatch.setattr(dispatcher_git, "resolve_repo", lambda _key: (Path(__file__).resolve().parents[2], {}))
 
     def fake_json(args, *, input_text=None):
         from lu_machinery.publish.github import Request
