@@ -77,6 +77,8 @@ _HOST_LIMITS = frozenset({"load", "host_memory", "memory_pressure", "worker_memo
 _PACE = "subscription_pace"
 # The line moves about half a point an hour, so a start that waits for it looks again only this often.
 _LINE_PAUSE_S = 300.0  # not-a-parameter: only spares the host repeated checks during a wait of hours
+_NOTICE_AFTER = timedelta(hours=1)  # not-a-parameter: the queue promises a notice after 60 minutes with the same reason
+_SENDER = "dispatcher"  # not-a-parameter: this component's own name on its messages
 # No other job's end clears these. ``host_reading``: the host's state cannot be read, so nobody knows that it is full.
 _HARD_LIMITS = frozenset({"disk", "release_pause", "host_reading"})
 # Only pre-launch placement refusals. Unknown codes (including a newer peer's) always fail.
@@ -1402,9 +1404,9 @@ def _notify(ticket: Ticket, event: str, reason: str) -> bool:
     try:
         with open_authority_service() as service:
             service.publish_message(
-                sender="dispatcher", recipients=[recipient], idempotency_key=f"queue-{key}",
+                sender=_SENDER, recipients=[recipient], idempotency_key=f"queue-{key}",
                 body=f"Task {ticket['task_id']} {action} ({reason}).",
-                provenance={"Source": "dispatcher", "Agent": "dispatcher", "Via": "fleet-comms"},
+                provenance={"Source": _SENDER, "Agent": _SENDER, "Via": "fleet-comms"},
             )
         return True
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
@@ -1416,7 +1418,7 @@ def _warn_if_due(ticket: Ticket) -> None:
     if ticket.get("wait_notified") or not _PEER_WAIT.intersection(ticket.get("limits", ())):
         return
     since = store.parse_utc_timestamp(ticket.get("limits_since", ticket["queued_at"]))
-    if since is None or datetime.fromisoformat(store.now()) - since < timedelta(hours=1):
+    if since is None or datetime.fromisoformat(store.now()) - since < _NOTICE_AFTER:
         return
     if _notify(ticket, since.isoformat(), ", ".join(ticket["limits"])):
         with _locked():
