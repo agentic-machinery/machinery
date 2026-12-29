@@ -1281,7 +1281,7 @@ def _validate_admission_limits(data: Any, file_path: Path) -> None:
             _fail(file_path, "admission.server_full.enforce", "must be true or false")
         for key in keys - {"enforce"}:
             _require_number(trial[key], file_path, f"admission.server_full.{key}", min_val=0,
-                            max_val=None if key == "load_per_cpu" else 100)
+                            max_val=None if key == "load_per_cpu" else 100)  # not-a-parameter: PSI percentages
     if not isinstance(adm["queue_starts"], bool):
         _fail(file_path, "admission.queue_starts", "must be true or false")
     _require_int(adm["max_live_write_workers"], file_path, "admission.max_live_write_workers", min_val=0)

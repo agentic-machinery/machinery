@@ -17,7 +17,7 @@ from typing import Any, NamedTuple
 from lu_machinery.common import json_depth
 from lu_machinery.orchestration import admission_shadow
 
-HOUR = 3600
+HOUR = 3600  # not-a-parameter: seconds per hour
 DURATION = 48 * HOUR  # not-a-parameter: observation window decided in #3993
 _STAMP = struct.Struct("!d")
 _MAX_BYTES = 256 * 1024 * 1024  # not-a-parameter: journal safety bound
@@ -133,7 +133,7 @@ def _kernel_events(path: Path, server: str, since: float, end: float) -> list[di
     events = []
     with path.open("rb") as stream:
         for raw in stream:
-            doc = json_depth.loads(raw, max_depth=8)
+            doc = json_depth.loads(raw, max_depth=8)  # not-a-parameter: kernel export parser bound
             message = doc["MESSAGE"]
             if isinstance(message, str) and "Killed process " in message:
                 stamp = int(doc["__REALTIME_TIMESTAMP"]) / 1_000_000
@@ -174,7 +174,7 @@ def report(directory: Path, since: float | None, hours: int, main_kernel: Path, 
         with details.open("rb") as stream:
             for raw in stream:
                 try:
-                    row = json_depth.loads(raw, max_depth=4)
+                    row = json_depth.loads(raw, max_depth=4)  # not-a-parameter: journal parser bound
                     stamp = number(row["timestamp"])
                     server = row["server"]
                     if stamp is None or server not in _SERVERS:
