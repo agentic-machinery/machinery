@@ -1389,8 +1389,8 @@ class Host:
                            checkout: Path, deadline: float | None = None) -> None:
         """Run one ``site_deps`` step for a checkout that has a site; its refusals are ``placed_site_deps_invalid``.
 
-        The clone's own install comes first. When that does not match the checkout, the step gets the manifests of
-        the origin's current main commit instead (#3193)."""
+        After the clone's own install, use reviewed manifests from main (#3193), including a previous
+        revision for a branch pinned before the latest site lock change (#3170)."""
         from lu_machinery.dispatcher import site_deps
 
         if not (checkout / site_deps.SITE / "package-lock.json").is_file():
@@ -1407,8 +1407,11 @@ class Host:
 
         try:
             with tempfile.TemporaryDirectory(prefix="hands-main-") as temp:
-                _export_manifests(primary, head, Path(temp), vendored=True)
+                source = _site_install_commit(primary, head, checkout)
+                _export_manifests(primary, source, Path(temp), vendored=True)
                 step(primary, checkout, Path(temp))
+        except site_deps.LockMismatch as exc:
+            raise Refusal(f"placed_site_deps_invalid: {exc}. Do not retry this head") from exc
         except (*invalid, subprocess.SubprocessError, agy_sandbox.Refused) as exc:
             raise Refusal("placed_site_deps_invalid") from exc
 
@@ -1661,6 +1664,35 @@ class Host:
                  *(("product_clone", clone) for clone in self.settings.repositories.values()),
                  ("runtime", Path(sys.prefix)), ("home", Path(os.path.expanduser("~")))]
         return next((name for name, root in roots if root.is_absolute() and path.is_relative_to(root)), "other")
+
+
+def _site_install_commit(primary: Path, main: str, checkout: Path) -> str:
+    """Find a reviewed snapshot of both projects. Root and site locks can change independently."""
+    from lu_machinery.dispatcher import site_deps, write_boundary
+
+    paths = [(project / name).as_posix() for project in (Path(), Path(site_deps.SITE))
+             for name in site_deps.INSTALL_INPUTS[:2]]
+    if (checkout / site_deps.SITE).is_symlink() or any((checkout / path).is_symlink() for path in paths):
+        raise site_deps.NotCacheable("linked npm input")
+    git = write_boundary._plain_git
+    env = write_boundary._NO_LAZY_FETCH
+    wanted = git(primary, "hash-object", "--no-filters", "--", *(str(checkout / p) for p in paths),
+                 env=env).splitlines()
+
+    def match(commits: list[str]) -> str | None:
+        requests = "".join(f"{commit}:{path}\n" for commit in commits for path in paths)
+        blobs = git(primary, "cat-file", "--batch-check=%(objectname)", data=requests.encode(), env=env).splitlines()
+        for index, commit in enumerate(commits):
+            if blobs[index * len(paths):(index + 1) * len(paths)] == wanted:
+                return commit
+        return None
+
+    if match([main]):
+        return main
+    # Ask only about commits touching these four files. No branch code, npm config or archives
+    # enter the install. On a miss retain the original per-project clone/main checks and refusal.
+    changes = git(primary, "rev-list", "--first-parent", main, "--", *paths, env=env)
+    return match(changes.decode("ascii").splitlines()) or main
 
 
 def _export_manifests(primary: Path, head: str, target: Path, *, vendored: bool = False) -> None:

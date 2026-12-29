@@ -99,6 +99,10 @@ class NotCacheable(Exception):
     """The installed tree cannot be shared without breaking worktree isolation."""
 
 
+class LockMismatch(NotCacheable):
+    """A permanent mismatch. Only fixed, public-safe causes may reach the placement reply."""
+
+
 class NodeToolchainError(ValueError):
     """A worktree's pinned Node/npm toolchain is invalid, conflicting, or unavailable."""
 
@@ -1345,9 +1349,13 @@ def _check_existing_links(modules: Path, links: Mapping[str, str]) -> None:
 
 
 def _same_inputs(project: Path, source: Path) -> None:
-    for name in INSTALL_INPUTS[:2]:
-        if ((project / name).is_symlink() or (source / name).is_symlink()
-                or _sha256(project / name) != _sha256(source / name)):
+    # Report the lock mismatch even when package.json changed in the same commit.
+    for name in ("package-lock.json", "package.json"):
+        if (project / name).is_symlink() or (source / name).is_symlink():
+            raise NotCacheable("linked install input")
+        if _sha256(project / name) != _sha256(source / name):
+            if name == "package-lock.json":
+                raise LockMismatch("package-lock.json checksum differs from reviewed main history")
             raise NotCacheable("install inputs differ")
 
 
@@ -1389,6 +1397,8 @@ def _install_trusted(store: Path, trusted: Path, relative: Path, target: Path) -
             _run(["npm", "ci", "--ignore-scripts", "--prefer-offline", "--no-audit", "--no-fund",
                   f"--cache={env['npm_config_cache']}"], site, env=env, timeout=INSTALL_TIMEOUT)
     except subprocess.SubprocessError as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and "EINTEGRITY" in (exc.stderr or ""):
+            raise LockMismatch("npm package checksum mismatch") from exc
         raise NotCacheable(f"trusted install failed: {type(exc).__name__}") from exc
     return site / "node_modules"
 
@@ -1397,7 +1407,7 @@ def provision_placed(repo: Path, worktree: Path, trusted: Path | None = None) ->
     """Seed both isolated installs from the registered clone. Never run checkout npm scripts on the host.
 
     Nothing updates the clone when main's lock changes. ``trusted`` holds the manifests of the origin's reviewed
-    main commit: a checkout with the same inputs is then installed from those, once per lock (#3193)."""
+    main history: a checkout with the same inputs is then installed from those, once per lock (#3193)."""
     store = store_root(repo)
     for project, primary in _placed_projects(repo, worktree, trusted):
         destination = project / "node_modules"
@@ -1429,8 +1439,11 @@ def provision_placed(repo: Path, worktree: Path, trusted: Path | None = None) ->
                     links = _placed_packages(project, snapshot)
                     tree = _ingest(store, snapshot, workspace_links=links)
                     _write_manifest(store, key, facts, tree)
+            else:
+                # Pruning by creation time would evict a shared root after a few site-only updates.
+                os.utime(manifest, None)
             materialize(repo, project, key)
-    if _prune_cadence_due(store):
+    if sum(1 for _ in (store / "trees").glob("*.json")) > KEEP_TREES or _prune_cadence_due(store):
         prune(repo, blocking=False)
 
 
