@@ -1068,6 +1068,8 @@ def test_large_read_only_artifact_tree_survives_seal_and_quiet_collection(tmp_pa
         assert finish(world) == 0
         assert world.run.commit(world.final) == "done"
         assert world.final.read_bytes() == world.provider.files["final"]
+        assert not root.exists()
+        assert world.run.collect_artifacts()["state"] == "promoted"
     assert {path: (root / path).read_bytes() for path in expected} == expected
 
 
@@ -1115,15 +1117,17 @@ def test_artifact_integrity_and_disk_limits_fail_closed(world: World, case: str,
     def disk(_path):
         return SimpleNamespace(total=10000, used=9000, free=1000)
 
-    if case == "before-promotion":
-        assert finish(world) == 0
-        monkeypatch.setattr(pl.shutil, "disk_usage", disk)
-        assert world.run.commit(world.final) == "failed"
-        assert world.record()["error"] == "placement_import_refused:import_disk_floor"
-    else:
+    if case in {"before-promotion", "before-import"}:
         if case == "before-import":
             monkeypatch.setattr(pl.shutil, "disk_usage", disk)
-        reason = {"budget": "import_budget", "before-import": "import_disk_floor"}.get(case, "artifacts_invalid")
+        assert finish(world) == 0
+        monkeypatch.setattr(pl.shutil, "disk_usage", disk)
+        assert world.run.commit(world.final) == "done"
+        assert world.run.collect_artifacts()["error"] == "placement_import_refused:import_disk_floor"
+        assert world.final.exists() and not (world.state / f"{TASK}.artifacts").exists()
+        return
+    else:
+        reason = {"budget": "import_budget"}.get(case, "artifacts_invalid")
         with pytest.raises(pl.PlacementImportRefused, match=reason):
             finish(world)
     assert not (world.state / f"{TASK}.artifacts").exists() and not world.fleet.messages
@@ -1150,37 +1154,44 @@ def test_artifacts_belong_only_to_the_verified_commit(world: World, case: str, m
     assert finish(world) == 0
     root = world.state / f"{TASK}.artifacts"
     assert not root.exists()
-    if case == "changed":
-        (world.run.import_root / "1" / "artifact-0").write_bytes(b"other")
-        assert world.run.commit(world.final) == "failed"
-        assert world.record()["error"] == "placement_import_changed" and not root.exists()
-    elif case == "foreign":
-        root.symlink_to(world.state, target_is_directory=True)
-        assert world.run.commit(world.final) == "failed"
-        assert world.record()["error"] == "placement_artifacts_exist" and not (world.state / "nested").exists()
+    assert not (world.run.import_root / "1" / "artifact-0").exists()
+    if case in {"changed", "foreign"}:
+        assert world.run.commit(world.final) == "done"
+        if case == "changed":
+            world.provider.files["artifact-0"] = b"other"
+        else:
+            root.symlink_to(world.state, target_is_directory=True)
+        assert world.run.collect_artifacts()["state"] == "kept"
+        assert world.final.exists() and not (root / "nested").exists()
+        return
     elif case == "cancel":
         assert world.run.cancel("client-1") == "cancel_marked"
         assert world.run.commit(world.final) == "cancelled" and not root.exists()
     elif case == "publish-failed":
         world.fleet.mode = "refuse"
         assert world.run.commit(world.final) == "failed"
-        assert world.record()["artifacts"]["state"] == "promoted"
+        assert world.run.collect_artifacts()["state"] == "promoted"
         assert (root / "nested/result").read_bytes() == b"proof"
     else:
-        promote = world.run._promote_artifacts
+        assert world.run.commit(world.final) == "done"
+        rename = pl.os.rename
 
-        def crash(record: Mapping) -> None:
+        def crash(src, dest, **kwargs):
+            if Path(dest) != root:
+                return rename(src, dest, **kwargs)
             if case == "after-rename":
-                promote(record)
+                rename(src, dest, **kwargs)
             raise Killed
 
         with monkeypatch.context() as scoped:
-            scoped.setattr(world.run, "_promote_artifacts", crash)
+            scoped.setattr(pl.os, "rename", crash)
             with pytest.raises(Killed):
-                world.run.commit(world.final)
+                world.run.collect_artifacts()
         assert root.exists() == (case == "after-rename")
-        assert world.run.recover_after_supervisor_death() == "crashed"
+        assert world.run.collect_artifacts()["state"] == "promoted"
         assert (root / "nested/result").read_bytes() == b"proof"
+        assert len(world.fleet.messages) == 1
+        return
     assert not world.fleet.messages
 
 

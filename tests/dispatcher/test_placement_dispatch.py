@@ -2091,16 +2091,29 @@ def test_placed_reader_settles_only_the_checkout_its_launcher_created(world, mon
     assert run_git(world.repo, "rev-parse", "HEAD") == current != head
 
 
-def test_placed_read_only_artifacts_survive_peer_release(world):
+def test_placed_read_only_artifacts_survive_peer_release(world, monkeypatch):
     """Placement-dependent artifact loss. Nested binary output must reach main even with a protocol name."""
     world.enable()
     world.hands.artifacts = {"nested/plan.md": b"plan", "final": b"\x00\xff"}
+    get = world.hands.get
+    verdict = Mock()
+    monkeypatch.setattr(worker.verdict_record, "settle", verdict)
+    observed = []
+
+    def observe(h, n, name, *args, **kwargs):
+        if name == "artifact-0":
+            current = store.read(TASK)
+            observed.append((current["status"], Path(current["result_file"]).exists(), verdict.called))
+        return get(h, n, name, *args, **kwargs)
+
+    monkeypatch.setattr(world.hands, "get", observe)
     code, output = world.dispatch("--server", PEER)
     assert code == 0, output.err
     record = world.supervise()
     assert record["status"] == "done", record.get("error")
     assert world.hands.count("release") == 1
     root = store.record_path(TASK).with_suffix(".artifacts")
+    assert observed == [("done", True, True)]
     summary = record["placement"]["artifacts"]
     assert (summary["state"], summary["count"], summary["bytes"]) == ("promoted", 2, 6)
     assert {name: (root / name).read_bytes() for name in world.hands.artifacts} == world.hands.artifacts
@@ -2111,8 +2124,8 @@ def test_placed_read_only_artifacts_survive_peer_release(world):
                                     "supervisor_killed", "copy_failed"])
 def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_origin, tmp_path, monkeypatch, ending):
     """Defect class (#3362): only a read-only run that exited 0 exported its artifact files, so the release of the run
-    directory deleted the hand-off of every write run and of every run that failed. The files must be on main before
-    the terminal record is, and a copy that fails must leave them on the peer and say so once."""
+    directory deleted the hand-off of every write run and of every run that failed. The terminal record must precede
+    the file copy, and a copy that fails must leave them on the peer and say so once."""
     from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
     from lu_machinery.dispatcher import change_audit
 
@@ -2161,6 +2174,15 @@ def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_o
         pass
 
     real_communicate = worker.communicate
+    get = world.hands.get
+    observed = []
+
+    def observe(h, n, name, *args, **kwargs):
+        if name == "artifact-0":
+            observed.append(store.read(TASK)["status"])
+        return get(h, n, name, *args, **kwargs)
+
+    monkeypatch.setattr(world.hands, "get", observe)
 
     def running(*args, **kwargs):  # main waits on the running unit
         if ending == "timeout":
@@ -2174,7 +2196,7 @@ def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_o
         from lu_machinery.orchestration import dead_worker_state
 
         with monkeypatch.context() as dying:
-            dying.setattr(worker, "_collect_placed_artifacts", Mock(side_effect=SupervisorDied))
+            dying.setattr(worker.verdict_record, "mark", Mock(side_effect=SupervisorDied))
             with pytest.raises(SupervisorDied):
                 world.supervise()
         assert store.read(TASK)["status"] == "running"
@@ -2190,7 +2212,8 @@ def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_o
         with ThreadPoolExecutor(max_workers=1) as pool, store.task_state_lock(staged):
             pool.submit(worker.reconcile_placement, world.tasks, world.hands, run.settings,
                         settled_run=("next", "b" * 32)).result(timeout=2)
-            assert store.read(TASK)["status"] == "running" and world.index.count(PEER) == 1
+            assert store.read(TASK)["status"] == "done" and world.index.count(PEER) == 1
+        worker.reconcile_placement(world.tasks, world.hands, run.settings, settled_run=("next", "b" * 32))
         worker.settle_left_worktrees()
         record = store.read(TASK)
     else:
@@ -2202,7 +2225,8 @@ def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_o
     peer_state = world.hands.peer.root
     summary = worker._open_placed_run(store.record_path(TASK), record).read()["artifacts"]
     assert world.index.count(PEER) == 0 and not world.hands.peer.run_dir(h).exists()
-    assert record["placement"]["artifacts"] == summary  # copied before the terminal record: its reader finds the files
+    assert observed == [expected]
+    assert record["placement"]["artifacts"] == summary
     root = world.tasks / f"{TASK}.artifacts"
     if ending == "copy_failed":
         assert summary["state"] == "kept" and summary["count"] == len(files)

@@ -288,9 +288,10 @@ keep their main checkout for landing, ownership verification and recovery.
 
 A worker on a peer writes its artifact files (a hand-off, a patch, a PR body) to
 `$LU_TASKS_DIR/<task-id>.artifacts/`, which is inside the run directory on that peer. Main
-copies them when the run is over, whether it succeeded, failed, timed out or was cancelled,
-and checks each file against the digest the peer listed. Only then does the peer delete the
-run directory. The task record says where the files are, under `placement.artifacts`:
+records the answer and settles the verdict before fetching the files, including on cancellation.
+After reading the manifest it requests one `artifacts` stream. Either older endpoint works
+with `get` per file. A retry rechecks staged files and requests only missing or damaged ones.
+Main installs the verified tree in one rename. Check the task's `placement.artifacts` after copying.
 
 | `state` | Meaning |
 | --- | --- |
@@ -306,10 +307,30 @@ outputs stay until main confirms the copy.
 Main writes a `.kept` retry record beside the charge before asking the peer to retain the run.
 It survives removal of the charge without occupying a worker slot. Reconcile retries after
 `retry_interval_s`, doubling up to `import_seconds`. A missing retained manifest, an omission or
-a digest mismatch keeps the original. Main retries a lost release reply after recording success.
+a digest mismatch keeps the original. A copy missing only refused entries is final, even for
+old journals. Main retries a lost release reply after recording success.
 The hourly cleanup reports `kept_runs` with count, decimal GB and unknown sizes. On apply it
 notifies the active hygiene owner once per run older than a day, waiting for an active owner
 if necessary. It never expires results.
+
+Main automatically copies trees up to 1,200 files and 64 MiB. Both cover the observed
+1,039 files and 37 MB. Above either limit the whole tree stays together on the peer.
+The receipt has `deferred: true`, `count`, `bytes`, `server` and `run`. To fetch it on main
+with the same safety checks, use the task ID and run nonce from the terminal record.
+
+```bash
+"$LU_PYTHON" -I -c 'import sys; from lu_machinery.dispatcher.worker import fetch_placed_artifacts as fetch; print(fetch(*sys.argv[1:]))' "$TASK" "$NONCE"
+```
+
+For today's longest start lock check in seconds and largest promoted copy, use main's UTC
+dispatcher events. A null value means no sample. The lock check includes reading the receipt.
+
+```bash
+jq -s '{max_wait_s: ([.[] | select(.event_type=="placement_start").collect_wait_s] | max),
+        largest: ([.[] | select(.event_type=="placement_copy" and .state=="promoted")] |
+                  max_by(.count) | if . then {count,bytes,seconds,connections} else null end)}' \
+  "$("$LU_PYTHON" -I -c 'from lu_machinery.telemetry.emit import _event_file; print(_event_file())')"
+```
 
 Artifacts allow 2,048 regular single-link files and 1,024 directories, with depth 32 and
 the same 512 MiB import budget. Staged inputs still allow 128 files and 256 directories.
