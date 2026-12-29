@@ -546,7 +546,7 @@ def plan_placement(
         memory_psi_max_avg10=limits.memory_psi_max_avg10,
         memory_psi_max_avg60=limits.memory_psi_max_avg60,
         memory_psi_max_age_s=limits.memory_psi_max_age_s,
-        min_mem_available_bytes=floor_bytes, max_load_per_cpu=None if forced else limits.max_load_per_cpu,
+        min_mem_available_bytes=floor_bytes, max_load_per_cpu=limits.max_load_per_cpu, force_load=forced,
         max_disk_used_pct=limits.disk_refuse_used_percent, main_refusal=main_refusal,
         server_full_limits=limits.server_full, record_trial=not dry_run, trial_now=time.monotonic(),
     )

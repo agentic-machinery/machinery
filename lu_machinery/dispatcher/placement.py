@@ -934,6 +934,7 @@ def place(
     max_load_per_cpu: float | None = None,
     max_disk_used_pct: float | None = None,
     main_refusal: str | None = None,
+    force_load: bool = False,
     server_full_limits: server_full.Limits | None = None,
     record_trial: bool = True,
     trial_phase: str = "placement",
@@ -1011,12 +1012,14 @@ def place(
         local = snap.server == MAIN
         current = shared or (None if local and snap.load_per_cpu is None else load_refusal(snap, max_load_per_cpu))
         if server_full_limits is None:
-            return current
+            return shared if force_load else current
         cause = server_full.compare(
             snap.readings(now if trial_now is None else trial_now), server_full_limits,
             current=current, shared=shared, server="main" if local else "peer",
             phase=trial_phase, kind=task_class.name.rsplit(":", 1)[-1], record=record_trial,
         )
+        if force_load:  # Both answers above precede the override. Only the live gate honors it.
+            return shared
         if not server_full_limits.enforce or shared or max_load_per_cpu is None:
             return current
         if not cause:
