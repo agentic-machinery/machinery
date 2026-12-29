@@ -43,11 +43,14 @@ At each turn end and at session end:
 "$LU_PYTHON" -I -m lu_machinery.fleet_comms seat-wait
 ```
 
-It files routine mail and wakes on the first of: real mail (with body and fence token), an ended worker
-(adopted take-overs included), or a watched PR event (red check, green and approved, rejection, merge-queue
-ejection, merged, closed). Its answer names the event plus one line for every watched worker and PR
-(status, head, checks, verdict, queue, merge commit), so no `gh pr view` or `dispatch status` is needed
-after it. On `timeout`, start it again.
+It files routine mail and wakes for real mail (with body and fence token), an ended worker, or a new
+watched PR event. Every watched PR can wake the lead when it leaves the merge queue by ejection, merges,
+or closes. Red checks, green checks with approval, and rejected verdicts wake the lead only when the PR
+has no live worker. Running, starting, and queued workers count, including adopted workers. Its answer
+names the event plus one line per watched worker and PR with their current status, head, checks, verdict,
+queue, and merge commit. If GitHub is unavailable, an unknown PR number (`#*`) stays in the answer only
+while its task is still open. On `timeout`, start the wait again. Previously reported events for the same
+head and state stay reported across restarts.
 
 For an explicit step-boundary drain (or on a placed lead with `LU_FLEET_COMMS_RELAY`), read and ack directly:
 
