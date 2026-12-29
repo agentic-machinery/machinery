@@ -316,7 +316,7 @@ def load_seat_wait_config() -> SeatWaitConfig:
     return SeatWaitConfig(
         file_routine_mail=bool(section["file_routine_mail"]),
         min_ack_delay_seconds=float(section["min_ack_delay_seconds"]),
-        poll_interval_seconds=float(section.get("poll_interval_seconds", 4.0)),
+        poll_interval_seconds=float(section.get("poll_interval_seconds", 1.0)),
         max_body_bytes=int(section.get("max_body_bytes", 16384)),
         lease_seconds=int(section.get("lease_seconds", 300)),
         journal_project=default_project,
