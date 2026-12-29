@@ -96,6 +96,7 @@ emit_context() {
 if [ "$CTO_COMPACT" = 0 ] && { [ -n "${GROK_AGENT:-}" ] || [ "${SESSION_HANDOFF_AGENT:-}" = "grok" ] \
   || [ "${SESSION_HANDOFF_AGENT:-}" = "grok-build" ]; }; then
   _grok_ctx="KEY REMINDERS (Grok post-compact, thin path):
+  - In Machinery, only GPT-6.3 Astra at high writes concurrency, launcher and security code (#2699). For security tooling in other repositories, use Opus 5.6, Sol 6.2 or Neon High.
   - Fleet driver: dispatch with ROUTING_CARD_V1; default code author = Claude (Opus 5.6), reviewed by the resolver's pick; Ukrainian content authored by Sol 6.2; use the review-loop Ukrainian profile for independent Sources-backed review by Neon High, Sol or native Opus 5.6; Sol at high is an eligible code worker only when the routing card says why; explicit Luna/Flash bounded routes require a Sol advisory envelope.
   - Heavy atlas compute on VPS (atlas-runner), not the Mac.
   - Tool-backed claims only; breadth report before handoff.
@@ -302,6 +303,7 @@ KEY REMINDERS:
   - Legacy module word targets are MINIMUMS (check config.py); core fresh-build lessons: non-negotiable-rules.md rule 4
   - Edit agents_extensions/shared/, not .claude/ directly
   - Project interpreter only: $BOUNDED_PYTHON
+  - In Machinery, only GPT-6.3 Astra at high writes concurrency, launcher and security code (#2699). For security tooling in other repositories, use Opus 5.6, Sol 6.2 or Neon High.
   - Pre-commit: ruff + /simplify + cross-family code review (non-Gemini seat)
   - Read audit/ and review/ files before fixing modules
   - MEMORY: $MEMORY_BASE/projects/$CLAUDE_PROJECT_KEY/memory/MEMORY.md"
