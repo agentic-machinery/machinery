@@ -716,7 +716,7 @@ def _artifact_references(output: int, parent: int) -> str:
                 raise ValueError("unknown artifact provider")
             agent = record["agent"]
             options = record.get("options") or {}
-            schema: dict[str, Any] = {"output_schema": {}} if agent == "claude" and options.get("output_schema_path") else {}
+            schema: dict[str, Any] = {"output_schema": {}} if agent in {"agy", "claude"} and options.get("output_schema_path") else {}
             final = providers.load(agent).parse(raw, "", 0, None, **schema).text or raw
     return scratch.reference_text(final, task, delivery)
 

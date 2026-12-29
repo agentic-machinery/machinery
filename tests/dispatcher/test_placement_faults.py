@@ -3221,7 +3221,9 @@ def test_full_trial_peer_age_old_hello_and_live_switch(settings, tmp_path, monke
 
 
 @pytest.mark.parametrize("quiet", [False, True])
-def test_peer_excludes_virtualenv_before_budgets_and_delivers_every_other_file(world, tmp_path, quiet, monkeypatch):
+@pytest.mark.parametrize("agy", [False, True])
+def test_peer_excludes_virtualenv_before_budgets_and_delivers_every_other_file(world, tmp_path, quiet, agy, monkeypatch):
+    """A structured reply must protect the named file even if AGY emits a separate preamble."""
     out = tmp_path / "out"
     source = out / ".task" / f"{TASK}.artifacts"
     env = source / "tmp/runner"
@@ -3234,8 +3236,16 @@ def test_peer_excludes_virtualenv_before_budgets_and_delivers_every_other_file(w
         (source / path).write_bytes(data)
     if quiet:
         assert finish(world) == 0
-    final = out / pl.DELIVERY_BLOB if quiet else source.parent / "final"
-    final.write_text(json.dumps({"body": "See\nrésumé/node_modules/file"}))
+    answer = {"body": "See\nrésumé/node_modules/file"}
+    if agy:
+        (source.parent / "task.json").write_text(json.dumps({"agent": "agy", "options": {"output_schema_path": "schema"}}))
+        result = {"status": "SUCCESS", "response": "preamble" if quiet else "",
+                  "structured_output": {"payload": answer, "changes": "none"}}
+        (out / "stdout").write_text(json.dumps({"event": "init", "model": "gemini-4-neon-high"}) + "\n"
+                                    + json.dumps({"event": "result", "result": result}))
+    else:
+        final = out / pl.DELIVERY_BLOB if quiet else source.parent / "final"
+        final.write_text(json.dumps(answer))
     stage = tmp_path / "artifacts" if quiet else out
     stage.mkdir(exist_ok=True)
     monkeypatch.setattr(pl.PlacementSettings, "import_budget_bytes", sum(map(len, expected.values())))
