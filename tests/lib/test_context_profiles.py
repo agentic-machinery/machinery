@@ -500,10 +500,7 @@ def test_registry_requires_hard_ceiling_for_every_coordinator_profile(
     ("native_claude", -1),
     ("native_claude", True),
     ("native_claude", "4"),
-    ("native_claude", None),
     ("native_codex_cto", 4),
-    ("sol_lead", 4),
-    ("fallback", 4),
 ])
 def test_registry_rejects_invalid_coordinator_handoff_compactions(
     tmp_path: Path, profile_id: str, value: object

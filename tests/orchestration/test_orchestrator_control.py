@@ -963,7 +963,7 @@ def test_enforce_running_turn_grace_window_hard_ceiling_and_receipt_exemption(
     mid = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 120.0, plane_root=plane_root)
     assert mid["action"] == "handoff" and mid["duplicate"] is True and "notification" not in mid
 
-    # Hard ceiling (460K for Claude/AGY; 260K for Codex) reached after prior handoff request -> terminates cleanly.
+    # Hard ceiling (660K for Claude, 460K for AGY, 260K for Codex) reached after prior handoff request -> terminates cleanly.
     turn(agent, model, hard_ceiling)
     ceiling = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 130.0, plane_root=plane_root)
     assert ceiling["action"] == "terminate"
