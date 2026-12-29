@@ -366,10 +366,11 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                     verdict_record.mark(current)
                 if _placed_server(current):
                     current["provider_pgid"] = None  # there was never a local provider process
-                if current.get("session") is None and current.get("agent") in session_retention.SUPPORTED_PROVIDERS:
+                crashed_agent = current.get("agent")
+                if current.get("session") is None and isinstance(crashed_agent, str) and crashed_agent in session_retention.SUPPORTED_PROVIDERS:
                     if placed_srv := _placed_server(current):
                         current["session"] = session_retention.missing_session(
-                            str(current["agent"]),
+                            crashed_agent,
                             server=str(placed_srv),
                             account=_session_account(current),
                             reason="supervisor_crashed_before_placement_recovery",

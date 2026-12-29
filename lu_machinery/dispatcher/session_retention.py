@@ -586,7 +586,6 @@ def extract_agy_session_id(
             if isinstance(found, str) and _UUID_RE.fullmatch(found):
                 return found
     return None
-    return None
 
 
 def extract_codex_session_id(stdout_path: Path | None) -> str | None:
