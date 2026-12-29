@@ -96,44 +96,6 @@ TEST = re.compile(r"tests/(?:[^/]+/)*test_[^/]+\.py")
 NODE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)?")
 
 
-# These tests enumerate files (sometimes through a helper or in the installed
-# wheel). Individual names need not occur in the test. Match the diff, including
-# removals, even when an infrastructure edit turns off the import scan.
-_FOLDER_READERS = {
-    "tests/hygiene/test_path_safety.py": (
-        "lu_machinery/**/*.sh", "lu_machinery/**/*.bash", "scripts/**/*.sh", "scripts/**/*.bash", "services.sh",
-        "lu_machinery/**/*.py", "scripts/**/*.py",
-    ),
-    "tests/lint/test_state_path_literals.py": ("lu_machinery/**/*.py",),
-    "tests/imports/test_installed_wheel_imports.py": ("lu_machinery/**/*.py",),
-    "tests/common/test_commit_id.py": (
-        "lu_machinery/ai_agent_bridge/**/*.py", "lu_machinery/dispatcher/**/*.py",
-        "lu_machinery/publish/**/*.py", "lu_machinery/review/**/*.py",
-    ),
-    "tests/security/test_alerts.py": ("lu_machinery/security/*.py",),
-    "tests/config_layer/test_config_layer.py": ("lu_machinery/config/*",),
-    "tests/dispatcher/test_codex_read_only_scratch.py": ("lu_machinery/schemas/*.schema.json",),
-    "tests/agents_extensions/test_skill_instruction_routes.py": (
-        "agents_extensions/shared/skills/**/*.md", "agents_extensions/shared/prompts/**/*.md",
-        "agents_extensions/shared/rules/*.md",
-    ),
-    "tests/dispatcher/test_drive_epic_review_docs.py": (
-        "agents_extensions/shared/skills/**/*.md", "agents_extensions/shared/rules/**/*.md",
-    ),
-    "tests/packaging/test_release_resources.py": ("agents_extensions/shared/**",),
-    "tests/lib/test_launcher_contract.py::test_real_launcher_deploy_is_confined_to_temporary_checkout": (
-        "agents_extensions/shared/skills/**",
-    ),
-    "tests/lib/test_handoff_slot_registry.py": ("tests/fixtures/product_tree/start-*-driver.sh",),
-    "tests/api/test_b0_contract_trace.py": ("lu_machinery/api/dashboards/*.html", "lu_machinery/api/dashboards/*.js"),
-    "tests/api/test_route_contracts.py": ("lu_machinery/api/dashboards/*.html",),
-    "tests/api/test_fleet_dashboard_contract.py": ("lu_machinery/api/dashboards/*.html",),
-    "tests/api/test_telemetry_query_api.py": ("lu_machinery/api/dashboards/*.html",),
-    "tests/packaging/test_systemd_templates.py": ("packaging/systemd/*",),
-    "tests/drill/test_clean_machine_kit.py": ("drill/clean-machine/**",),
-}
-
-
 def guard_file(entry: str) -> str:
     return entry.split("::", 1)[0]
 
@@ -910,6 +872,44 @@ def infrastructure_changed(changed: list[str]) -> bool:
         or p == "tests/flake_quarantine.yaml"
         for p in changed
     )
+
+
+# These tests enumerate files (sometimes through a helper or in the installed
+# wheel). Individual names need not occur in the test. Match the diff, including
+# removals, even when an infrastructure edit turns off the import scan.
+_FOLDER_READERS = {
+    "tests/hygiene/test_path_safety.py": (
+        "lu_machinery/**/*.sh", "lu_machinery/**/*.bash", "scripts/**/*.sh", "scripts/**/*.bash", "services.sh",
+        "lu_machinery/**/*.py", "scripts/**/*.py",
+    ),
+    "tests/lint/test_state_path_literals.py": ("lu_machinery/**/*.py",),
+    "tests/imports/test_installed_wheel_imports.py": ("lu_machinery/**/*.py",),
+    "tests/common/test_commit_id.py": (
+        "lu_machinery/ai_agent_bridge/**/*.py", "lu_machinery/dispatcher/**/*.py",
+        "lu_machinery/publish/**/*.py", "lu_machinery/review/**/*.py",
+    ),
+    "tests/security/test_alerts.py": ("lu_machinery/security/*.py",),
+    "tests/config_layer/test_config_layer.py": ("lu_machinery/config/*",),
+    "tests/dispatcher/test_codex_read_only_scratch.py": ("lu_machinery/schemas/*.schema.json",),
+    "tests/agents_extensions/test_skill_instruction_routes.py": (
+        "agents_extensions/shared/skills/**/*.md", "agents_extensions/shared/prompts/**/*.md",
+        "agents_extensions/shared/rules/*.md",
+    ),
+    "tests/dispatcher/test_drive_epic_review_docs.py": (
+        "agents_extensions/shared/skills/**/*.md", "agents_extensions/shared/rules/**/*.md",
+    ),
+    "tests/packaging/test_release_resources.py": ("agents_extensions/shared/**",),
+    "tests/lib/test_launcher_contract.py::test_real_launcher_deploy_is_confined_to_temporary_checkout": (
+        "agents_extensions/shared/skills/**",
+    ),
+    "tests/lib/test_handoff_slot_registry.py": ("tests/fixtures/product_tree/start-*-driver.sh",),
+    "tests/api/test_b0_contract_trace.py": ("lu_machinery/api/dashboards/*.html", "lu_machinery/api/dashboards/*.js"),
+    "tests/api/test_route_contracts.py": ("lu_machinery/api/dashboards/*.html",),
+    "tests/api/test_fleet_dashboard_contract.py": ("lu_machinery/api/dashboards/*.html",),
+    "tests/api/test_telemetry_query_api.py": ("lu_machinery/api/dashboards/*.html",),
+    "tests/packaging/test_systemd_templates.py": ("packaging/systemd/*",),
+    "tests/drill/test_clean_machine_kit.py": ("drill/clean-machine/**",),
+}
 
 
 def _plan(base: str, candidate: str, *, importers: bool, required_tests: tuple[str, ...] | None) -> dict:
