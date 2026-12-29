@@ -483,6 +483,105 @@ assert.doesNotMatch(overviewTile({...pods,url:'javascript:bad()'},'ready'),/java
 """)
 
 
+def test_two_project_overview_renders_kubedojo_track_cards_live_counts_and_course_order_drawer(tmp_path: Path) -> None:
+    """Defect class (AC-02/AC-05): public KubeDojo pages without review records appear as in work, tracks lack visual bars/drill-down, or unknown sources repeat per card."""
+    _run(tmp_path, r"""
+const luLive = page('lesson-01', {title: 'Hello!', steps: [step('write', 'done')], attention_steps: [], next_action: null,
+  release: {ready: true, verdict: 'proved', missing: []}, versions: {selected: {version: '1.0', date: '2026-12-27', change: 'First'}}});
+const kdDeployedUnreviewed = {
+  kind: 'kubedojo-en', kind_title: 'KubeDojo · English', slug: 'cka-1-1', title: 'Module 1.1: Control Plane',
+  plan_status: 'coverage', page_class: 'lesson', track: 'k8s/cka', checked: false, lab_proven: false,
+  segment: 'not_checked', missing_words: ['Not checked yet', 'Lab run'], sweep: null,
+  url: 'https://kube-dojo.github.io/k8s/cka/part1/module-1.1-control-plane/',
+  places: {repository: {state: 'present'}, public_site: {public: true, state: 'deployed'}},
+  release: {ready: false, verdict: 'unknown', missing: ['technical_source', 'acceptance']},
+  steps: [step('page_presence', 'done'), step('structural_checks', 'done'), step('acceptance', 'unknown')],
+};
+const kdDangerous = {
+  kind: 'kubedojo-en', kind_title: 'KubeDojo · English', slug: 'cka-5-4', title: 'Module 5.4: Worker Nodes',
+  plan_status: 'coverage', page_class: 'lesson', track: 'k8s/cka', checked: true, lab_proven: true,
+  segment: 'dangerous_open', missing_words: ['1 dangerous finding open', '2 dangerous findings not judged yet'],
+  sweep: {dangerous_open: 1, dangerous_not_judged: 2, dangerous_repaired: 3},
+  url: 'https://kube-dojo.github.io/k8s/cka/part5/module-5.4-worker-nodes/',
+  places: {repository: {state: 'present'}, public_site: {public: true, state: 'deployed'}},
+  release: {ready: false, verdict: 'unknown', missing: ['acceptance']},
+  steps: [step('page_presence', 'done'), step('lab_execution', 'done'), step('acceptance', 'unknown')],
+};
+const kdLinux = {
+  kind: 'kubedojo-en', kind_title: 'KubeDojo · English', slug: 'linux-2-1', title: 'Module 2.1: Namespaces',
+  plan_status: 'coverage', page_class: 'lesson', track: 'linux', checked: true, lab_proven: true,
+  segment: 'ready', missing_words: [], sweep: null,
+  url: 'https://kube-dojo.github.io/linux/foundations/container-primitives/module-2.1-namespaces/',
+  places: {repository: {state: 'present'}, public_site: {public: true, state: 'public'}},
+  release: {ready: true, verdict: 'proved', missing: []},
+  steps: [step('page_presence', 'done'), step('acceptance', 'done')],
+};
+const kdUk = {
+  kind: 'kubedojo-uk', kind_title: 'KubeDojo · Ukrainian', slug: 'uk-linux-2-1', title: 'Модуль 2.1',
+  plan_status: 'coverage', page_class: 'parked_uk', track: null,
+  url: 'https://kube-dojo.github.io/uk/linux/foundations/container-primitives/module-2.1-namespaces/',
+  places: {repository: {state: 'present'}, public_site: {public: true, state: 'deployed'}},
+  release: {ready: false, verdict: 'unknown', missing: ['translation_fidelity']},
+  steps: [step('page_presence', 'done')],
+};
+
+// Public KubeDojo page without a review record MUST count as live (not "work").
+assert.equal(overviewGroup(kdDeployedUnreviewed, false), 'live');
+
+const data = {
+  availability: 'ok', stale: false, collected_at: '2026-12-29T12:45:00Z',
+  pages: [luLive, kdDeployedUnreviewed, kdDangerous, kdLinux, kdUk],
+  kubedojo: {
+    sources: {navigation: 'ok', deployment: 'ok', reviews: 'ok', coverage: 'ok', sweep: 'ok', sweep_updated_at: '2026-12-29T12:45:00Z'},
+    totals: {lessons: 3, public: 3, checked: 2, lab_proven: 2, accepted: 1, sweep_checked: 1,
+      dangerous_open: 1, dangerous_not_judged: 2, dangerous_repaired: 3,
+      segments: {ready: 1, needs_work: 0, dangerous_open: 1, not_checked: 1}},
+    tracks: [
+      {id: 'linux', title: 'Linux', lessons: 1, public: 1, checked: 1, lab_proven: 1, accepted: 1,
+        sweep_checked: 0, dangerous_open: null, dangerous_not_judged: null, dangerous_repaired: null,
+        segments: {ready: 1, needs_work: 0, dangerous_open: 0, not_checked: 0}, lesson_slugs: ['linux-2-1']},
+      {id: 'k8s/cka', title: 'CKA: K8s Administrator', lessons: 2, public: 2, checked: 1, lab_proven: 1, accepted: 0,
+        sweep_checked: 1, dangerous_open: 1, dangerous_not_judged: 2, dangerous_repaired: 3,
+        segments: {ready: 0, needs_work: 0, dangerous_open: 1, not_checked: 1}, lesson_slugs: ['cka-1-1', 'cka-5-4']},
+    ],
+    excluded: {index: 165, error: 1, other: 28, parked_uk: 562, parked_uk_public: 562},
+  },
+};
+
+const html = renderList(data, none, new Set(), 'k8s/cka');
+const plain = visible(html).replace(/\s+/g, ' ');
+// Two project bars on top, each with its own headline.
+assert.match(plain, /Learn Ukrainian[\s\S]*1 page is live\. 1 is fully ready\./);
+assert.match(plain, /KubeDojo[\s\S]*3 lessons are live\. 1 is good\./);
+// Track cards show Linux (not checked in sweep -> "not checked", never 0) and CKA (dangerous open + not judged + repaired).
+assert.match(plain, /Linux[\s\S]*1 lesson[\s\S]*Public 1[\s\S]*Findings: not checked/);
+assert.match(plain, /CKA: K8s Administrator[\s\S]*2 lessons[\s\S]*Public 2[\s\S]*Dangerous open 1[\s\S]*Not judged 2[\s\S]*Repaired 3/);
+// Drawer lists CKA lessons in course order (1.1 before 5.4) with plain-words missing text.
+assert.match(plain, /Module 1\.1: Control Plane[\s\S]*Missing: Not checked yet · Lab run[\s\S]*Module 5\.4: Worker Nodes[\s\S]*Missing: 1 dangerous finding open · 2 dangerous findings not judged yet/);
+// Excluded index/error/other and parked Ukrainian stand apart.
+assert.match(plain, /Not counted as lessons: 165 index pages · 1 error page · 28 other pages/);
+assert.match(html, /Parked Ukrainian pages \(562, 562 public\)/);
+
+// When sweep file is missing, "not known" appears ONCE, not on every track card.
+const noSweep = {
+  ...data,
+  kubedojo: {
+    ...data.kubedojo,
+    sources: {...data.kubedojo.sources, sweep: 'missing', deployment: 'unknown'},
+    totals: {...data.kubedojo.totals, public: null, dangerous_open: null, dangerous_not_judged: null, dangerous_repaired: null},
+    tracks: data.kubedojo.tracks.map(t => ({...t, public: null, sweep_checked: null, dangerous_open: null, dangerous_not_judged: null, dangerous_repaired: null})),
+  },
+};
+const unknownHtml = visible(renderList(noSweep, none));
+assert.equal((unknownHtml.match(/Not known:/g) || []).length, 1);
+assert.match(unknownHtml, /3 lessons\. Live count is not known\./);
+
+// Stale snapshot never claims KubeDojo lessons are "good".
+const stalePlain = visible(renderList({...data, stale: true}, none));
+assert.match(stalePlain, /3 lessons are live\. None is good\./);
+""")
+
+
 def test_an_open_page_shows_the_new_version_and_each_change_without_a_reload(tmp_path: Path) -> None:
     """Defect class: a version in work is hidden or mixed with the public one, a change waits for a reload, a quiet look
     rebuilds the page, or an older stored answer replaces a live one."""

@@ -3872,6 +3872,246 @@ def test_kubedojo_independent_build_and_lab_proofs_work_without_acceptance_and_i
     assert steps_edited["Module 1.4: Kustomize"]["lab_execution"] == "unknown"
 
 
+def test_kubedojo_public_deployed_page_without_review_record_counts_as_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (AC-02/AC-05): a public KubeDojo page without a review record is counted as not live / in work, or non-lessons pollute track counts."""
+    from lu_machinery.api import lesson_acceptance
+
+    root = tmp_path / "content"
+    _populate_sample_repo(root)
+    ctx = fixture_context(tmp_path)
+    repo_spec = telemetry_emit.load_fleet_repos()[lesson_acceptance.PROJECT_KEY]
+    kd = tmp_path / repo_spec.local_name
+    _init_git_repo(kd)
+    docs = kd / "src/content/docs"
+
+    (kd / "astro.config.mjs").write_text(
+        """export default defineConfig({
+  integrations: [
+    starlight({
+      sidebar: [
+        {
+          label: 'Linux',
+          items: [
+            { label: 'Linux Hub', link: '/linux/' },
+            { label: 'Container Primitives', items: [{ autogenerate: { directory: 'linux/foundations/container-primitives' } }] },
+          ],
+        },
+        {
+          label: 'Certifications',
+          items: [
+            { label: 'Certifications Hub', link: '/k8s/' },
+            {
+              label: 'Core Kubernetes',
+              items: [
+                { label: 'CKA: K8s Administrator', items: [{ autogenerate: { directory: 'k8s/cka' } }] },
+                { label: 'CKAD: App Developer', items: [{ autogenerate: { directory: 'k8s/ckad' } }] },
+              ],
+            },
+          ],
+        },
+      ],
+    }),
+  ],
+});
+""",
+        encoding="utf-8",
+    )
+
+    files_to_write = {
+        "404.md": "---\ntitle: Not Found\n---\n",
+        "linux/index.md": "---\ntitle: Linux Hub\n---\n",
+        "linux/foundations/container-primitives/module-2.2-cgroups.md": "---\ntitle: Module 2.2: cgroups\n---\nBody.\n",
+        "linux/foundations/container-primitives/module-2.1-namespaces.md": "---\ntitle: Module 2.1: Namespaces\n---\nBody.\n",
+        "k8s/cka/index.md": "---\ntitle: CKA Hub\n---\n",
+        "k8s/cka/part1-cluster/module-1.1-control-plane.md": "---\ntitle: Module 1.1: Control Plane\n---\nBody.\n",
+        "k8s/cka/part1-cluster/part1-cumulative-quiz.md": "---\ntitle: Part 1 Quiz\n---\nQuiz.\n",
+        "k8s/ckad/part1-design/module-1.1-images.md": "---\ntitle: Module 1.1: Images\n---\nBody.\n",
+        "uk/linux/foundations/container-primitives/module-2.1-namespaces.md": "---\ntitle: Модуль 2.1\n---\nТіло.\n",
+    }
+    for rel, content in files_to_write.items():
+        path = docs / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    # No page-reviews.json entry at all; coverage service offline.
+    monkeypatch.setattr(lesson_acceptance, "_fetch", lambda: None)
+    deployed_sha = _git_commit_all(kd, "deploy initial kubedojo lessons")
+
+    # Add a brand-new undeployed lesson after the deployment commit.
+    undeployed = docs / "k8s/ckad/part1-design/module-1.2-jobs.md"
+    undeployed.write_text("---\ntitle: Module 1.2: Jobs\n---\nNew lesson.\n", encoding="utf-8")
+
+    # Newest deployment SHA is not yet fetched locally; reader must fall back to deployed_sha (ancestor of HEAD).
+    unfetched_sha = "f" * 40
+
+    def fake_gh(repo_slug: str, endpoint: str) -> Any:
+        assert repo_slug == repo_spec.github
+        if endpoint.startswith("deployments?environment=github-pages"):
+            return [{"id": 99, "sha": unfetched_sha}, {"id": 98, "sha": deployed_sha}]
+        if endpoint.startswith("deployments/99/statuses"):
+            return [{"state": "success"}]
+        if endpoint.startswith("deployments/98/statuses"):
+            return [{"state": "success"}]
+        if endpoint.startswith("actions/workflows/lab-pilot.yml/runs"):
+            return {"workflow_runs": []}
+        raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+    monkeypatch.setattr(page_life, "_kube_github_reader", lambda _ctx: fake_gh, raising=False)
+
+    snapshot = page_life.collect_page_life_snapshot(ctx, repo_root=root)
+    kd_summary = snapshot["kubedojo"]
+    assert kd_summary is not None
+    assert kd_summary["sources"]["navigation"] == "ok"
+    assert kd_summary["sources"]["deployment"] == "ok"
+    assert kd_summary["sources"]["sweep"] == "missing"
+
+    # Excluded pages never pollute English lesson counts.
+    assert kd_summary["excluded"] == {
+        "index": 2, "error": 1, "other": 1, "parked_uk": 1, "parked_uk_public": 1,
+    }
+    tracks = {tr["id"]: tr for tr in kd_summary["tracks"]}
+    assert list(tracks) == ["linux", "k8s/cka", "k8s/ckad"]
+    assert tracks["linux"]["lessons"] == 2 and tracks["linux"]["public"] == 2
+    assert tracks["k8s/cka"]["lessons"] == 1 and tracks["k8s/cka"]["public"] == 1
+    assert tracks["k8s/ckad"]["lessons"] == 2 and tracks["k8s/ckad"]["public"] == 1
+
+    # Course order places Module 2.1 before Module 2.2 even though 2.2 was written first.
+    linux_titles = [snapshot["pages"][f"kubedojo-en/{slug}"]["title"] for slug in tracks["linux"]["lesson_slugs"]]
+    assert linux_titles == ["Module 2.1: Namespaces", "Module 2.2: cgroups"]
+
+    # Every deployed page without a review record is LIVE (published=True, public_site.public=True, state="deployed").
+    ns_page = snapshot["pages"][f"kubedojo-en/{tracks['linux']['lesson_slugs'][0]}"]
+    assert ns_page["published"] is True
+    assert ns_page["places"]["public_site"] == {"public": True, "state": "deployed"}
+    assert ns_page["release"]["ready"] is False
+
+    # Undeployed lesson is not public yet.
+    jobs_page = snapshot["pages"][f"kubedojo-en/{tracks['k8s/ckad']['lesson_slugs'][1]}"]
+    assert jobs_page["published"] is False
+    assert jobs_page["places"]["public_site"] == {"public": False, "state": "not_public"}
+
+    # Editing a deployed page keeps it live ("stale") while invalidating structural_checks.
+    (docs / "linux/foundations/container-primitives/module-2.1-namespaces.md").write_text(
+        "---\ntitle: Module 2.1: Namespaces\n---\nEdited locally.\n", encoding="utf-8",
+    )
+    edited_snap = page_life.collect_page_life_snapshot(ctx, repo_root=root)
+    ns_edited = edited_snap["pages"][f"kubedojo-en/{tracks['linux']['lesson_slugs'][0]}"]
+    assert ns_edited["published"] is True
+    assert ns_edited["places"]["public_site"] == {"public": True, "state": "stale"}
+    assert {s["id"]: s["status"] for s in ns_edited["steps"]}["structural_checks"] == "unknown"
+
+
+def test_kubedojo_sweep_state_reports_dangerous_findings_and_distinguishes_not_checked_from_not_known(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: unchecked tracks show 0 dangerous findings instead of not-checked, or corrupt sweep files claim known counts."""
+    from lu_machinery.api import lesson_acceptance
+
+    root = tmp_path / "content"
+    _populate_sample_repo(root)
+    ctx = fixture_context(tmp_path)
+    repo_spec = telemetry_emit.load_fleet_repos()[lesson_acceptance.PROJECT_KEY]
+    kd = tmp_path / repo_spec.local_name
+    docs = kd / "src/content/docs"
+    for rel, title in (
+        ("k8s/cka/part5-troubleshooting/module-5.4-worker-nodes.md", "CKA 5.4"),
+        ("k8s/ckad/part1-design/module-1.2-jobs.md", "CKAD 1.2"),
+        ("linux/foundations/container-primitives/module-2.1-namespaces.md", "Linux 2.1"),
+    ):
+        p = docs / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"---\ntitle: {title}\n---\nBody.\n", encoding="utf-8")
+    monkeypatch.setattr(lesson_acceptance, "_fetch", lambda: None)
+
+    # 1. Missing sweep file -> sources.sweep == "missing", all dangerous counts None ("not known").
+    snap_missing = page_life.collect_page_life_snapshot(ctx, repo_root=root)
+    kd_missing = snap_missing["kubedojo"]
+    assert kd_missing["sources"]["sweep"] == "missing"
+    assert kd_missing["totals"]["dangerous_open"] is None
+    assert kd_missing["totals"]["dangerous_not_judged"] is None
+    assert kd_missing["totals"]["dangerous_repaired"] is None
+
+    # 2. Malformed sweep file (negative count) fails closed as "unreadable".
+    sweep_path = kd / "docs/content-upgrade/sweep-state.json"
+    _write_json(sweep_path, {
+        "schema": "kubedojo.sweep.v1",
+        "updated_at": "2026-12-29T12:45:00Z",
+        "pages": [{
+            "path": "k8s/cka/part5-troubleshooting/module-5.4-worker-nodes.md",
+            "findings": {
+                "not_judged": {"P1": -1, "P2": 0, "P3": 0},
+                "open": {"P1": 0, "P2": 0, "P3": 0},
+                "repaired": {"P1": 0, "P2": 0, "P3": 0},
+                "refuted": {"P1": 0, "P2": 0, "P3": 0},
+            },
+        }],
+    })
+    snap_bad = page_life.collect_page_life_snapshot(ctx, repo_root=root)
+    assert snap_bad["kubedojo"]["sources"]["sweep"] == "unreadable"
+    assert snap_bad["kubedojo"]["totals"]["dangerous_open"] is None
+
+    # 3. Valid sweep file covering CKA (1 open, 2 not_judged, 3 repaired) and CKAD (0 open, 0 not_judged, 8 repaired); Linux absent.
+    _write_json(sweep_path, {
+        "schema": "kubedojo.sweep.v1",
+        "updated_at": "2026-12-29T12:45:00Z",
+        "pages": [
+            {
+                "path": "k8s/cka/part5-troubleshooting/module-5.4-worker-nodes.md",
+                "read_at": "2026-12-29T12:40:00Z",
+                "read_by": ["Anthropic", "Google"],
+                "findings": {
+                    "not_judged": {"P1": 2, "P2": 1, "P3": 0},
+                    "open": {"P1": 1, "P2": 0, "P3": 0},
+                    "repaired": {"P1": 3, "P2": 2, "P3": 0},
+                    "refuted": {"P1": 0, "P2": 0, "P3": 0},
+                },
+                "repairs": [5086, 5087],
+                "lab_run": "https://github.com/kube-dojo/kube-dojo.github.io/actions/runs/52494332784",
+            },
+            {
+                "path": "k8s/ckad/part1-design/module-1.2-jobs.md",
+                "read_at": "2026-12-29T10:37:00Z",
+                "read_by": ["Anthropic"],
+                "findings": {
+                    "not_judged": {"P1": 0, "P2": 0, "P3": 0},
+                    "open": {"P1": 0, "P2": 0, "P3": 0},
+                    "repaired": {"P1": 8, "P2": 16, "P3": 0},
+                    "refuted": {"P1": 1, "P2": 0, "P3": 0},
+                },
+                "repairs": [5083],
+                "lab_run": None,
+            },
+        ],
+    })
+    snap_ok = page_life.collect_page_life_snapshot(ctx, repo_root=root)
+    kd_ok = snap_ok["kubedojo"]
+    assert kd_ok["sources"]["sweep"] == "ok"
+    assert kd_ok["sources"]["sweep_updated_at"] == "2026-12-29T12:45:00Z"
+    assert kd_ok["totals"]["dangerous_open"] == 1
+    assert kd_ok["totals"]["dangerous_not_judged"] == 2
+    assert kd_ok["totals"]["dangerous_repaired"] == 11
+    tracks = {tr["id"]: tr for tr in kd_ok["tracks"]}
+    assert tracks["k8s/cka"]["dangerous_open"] == 1
+    assert tracks["k8s/cka"]["dangerous_not_judged"] == 2
+    assert tracks["k8s/cka"]["dangerous_repaired"] == 3
+    assert tracks["k8s/cka"]["segments"]["dangerous_open"] == 1
+    assert tracks["k8s/ckad"]["dangerous_open"] == 0
+    assert tracks["k8s/ckad"]["dangerous_repaired"] == 8
+    # Linux is absent from sweep-state.json -> sweep_checked == 0 and dangerous_* stay None (not checked, never 0).
+    assert tracks["linux"]["sweep_checked"] == 0
+    assert tracks["linux"]["dangerous_open"] is None
+    assert tracks["linux"]["dangerous_not_judged"] is None
+    assert tracks["linux"]["dangerous_repaired"] is None
+
+    # Compact dashboard projection preserves kubedojo summary and per-page sweep.
+    dash = page_life.project_dashboard_list(snap_ok)
+    assert dash["kubedojo"]["totals"]["dangerous_open"] == 1
+    cka_row = next(p for p in dash["pages"] if p["title"] == "CKA 5.4")
+    assert cka_row["sweep"]["dangerous_open"] == 1
+
+
 @pytest.mark.parametrize("listed", [True, False])
 def test_page_of_the_old_courses_never_comes_back_into_the_page_history(tmp_path: Path, listed: bool) -> None:
     """Defect class: a retired page returns through the public baseline, its public file or an unreadable course list."""

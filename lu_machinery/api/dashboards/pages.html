@@ -14,22 +14,60 @@
   .pl-search { font: inherit; font-size: 13px; width: 100%; color: var(--fg); background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; }
   .pl-search, .filters select { min-height: 32px; }
   #pages-filters[hidden] { display: none; }
-  .pl-overview { max-width: 62rem; margin: 20px auto 36px; overflow-wrap: anywhere; font-size: 16px; }
+  .pl-overview { max-width: 72rem; margin: 20px auto 36px; overflow-wrap: anywhere; font-size: 16px; }
   .pl-overview .pl-total { font-size: clamp(1.35rem, 3vw, 1.75rem); line-height: 1.25; margin: 0 0 6px; }
   .pl-overview .pl-ready { --swatch: #279562; }
   .pl-overview .pl-live { --swatch: #daa132; }
+  .pl-overview .pl-danger { --swatch: #c93b3b; }
   .pl-overview .pl-decision { --swatch: #468bd2; }
   .pl-overview .pl-last { --swatch: #849bb6; }
   .pl-overview .pl-work { --swatch: #818980; }
   .pl-overview ul { display: grid; padding: 0; list-style: none; }
-  .pl-bar { display: flex; height: 22px; gap: 3px; margin: 20px 0 16px; }
+  .pl-projects { display: grid; gap: 22px; }
+  .pl-top-bars { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr)); gap: 16px; }
+  .pl-project { border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; background: var(--card); min-width: 0; }
+  .pl-project-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
+  .pl-project-head h3 { margin: 0; padding: 0; border: 0; font-size: 18px; }
+  .pl-bar { display: flex; height: 22px; gap: 3px; margin: 14px 0 14px; }
   .pl-bar i { min-width: 6px; background: var(--swatch); border-radius: 3px; }
-  .pl-legend { grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: 12px 24px; }
+  .pl-kd-bar { height: 12px; margin: 8px 0; }
+  .pl-legend { grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 10px 20px; }
+  .pl-top-bars .pl-legend { grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: 8px 14px; }
   .pl-legend li, .pl-overview h4 { display: flex; align-items: flex-start; gap: 9px; }
   .pl-legend li::before, .pl-overview h4::before { content: ""; flex: none; width: 14px; height: 14px; border-radius: 3px; background: var(--swatch); margin-top: 4px; }
+  .pl-kd-note { margin: 10px 0 0; font-size: 14px; color: var(--muted); }
+  .pl-kd-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 17.5rem), 1fr)); gap: 10px; margin: 16px 0 0; }
+  .pl-kd-card { display: flex; flex-direction: column; text-align: left; font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; min-height: 44px; min-width: 0; cursor: pointer; box-sizing: border-box; width: 100%; }
+  .pl-kd-card:hover { border-color: var(--link); }
+  .pl-kd-card[aria-pressed="true"] { border-color: var(--link); box-shadow: 0 0 0 2px color-mix(in srgb, var(--link) 28%, transparent); }
+  .pl-kd-card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 10px; }
+  .pl-kd-card-head b { font-size: 15px; overflow-wrap: anywhere; }
+  .pl-kd-card-sub { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .pl-kd-metrics { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 4px; }
+  .pl-kd-metrics .pl-kd-alert { color: #c93b3b; font-weight: 600; }
+  .pl-kd-metrics .pl-kd-warn { color: var(--warn); font-weight: 600; }
+  .pl-kd-drawer { margin-top: 16px; border: 1px solid var(--link); border-radius: 8px; padding: 14px 16px; background: var(--bg); min-width: 0; }
+  .pl-kd-drawer-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 12px; margin-bottom: 10px; }
+  .pl-kd-drawer-head h4 { margin: 0; font-size: 16px; }
+  .pl-kd-drawer-head h4::before { display: none; }
+  .pl-kd-lessons { list-style: none; margin: 0; padding: 0; }
+  .pl-kd-lessons li { display: grid; grid-template-columns: 12px minmax(0, 1fr); gap: 4px 10px; padding: 9px 0; border-top: 1px solid var(--line); align-items: start; }
+  .pl-kd-lessons li:first-child { border-top: 0; }
+  .pl-kd-dot { width: 10px; height: 10px; border-radius: 3px; background: var(--swatch); margin-top: 6px; }
+  .pl-kd-lesson-top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+  .pl-kd-lesson-top a { font-weight: 600; overflow-wrap: anywhere; }
+  .pl-kd-lesson-open { font-size: 13px; font-weight: 400; }
+  .pl-kd-lesson-miss { margin: 2px 0 0; font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
+  .pl-kd-apart { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 14px; color: var(--muted); }
+  .pl-kd-apart details { margin-top: 6px; }
   .pl-overview small { display: block; color: var(--muted); font-size: 14px; margin-top: 2px; }
-  .pl-overview h3 { margin: 30px 0 0; padding-top: 16px; border-top: 1px solid var(--line); font-size: 20px; }
+  .pl-overview h3 { margin: 26px 0 0; padding-top: 16px; border-top: 1px solid var(--line); font-size: 20px; }
+  .pl-overview .pl-project > h3:first-child, .pl-overview .pl-project-head h3 { margin-top: 0; padding-top: 0; border-top: 0; }
   .pl-overview h4 { margin: 16px 0 8px; font-size: 16px; }
+  @media (max-width: 640px) {
+    .pl-project { padding: 12px; }
+    .pl-kd-drawer { padding: 12px; }
+  }
   .pl-tiles { grid-template-columns: repeat(auto-fill, minmax(min(100%, 14.5rem), 1fr)); gap: 8px; margin: 0; }
   .pl-tiles li { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); }
   .pl-tiles a { padding: 10px 12px; min-height: 44px; }
@@ -503,6 +541,159 @@ const OVERVIEW = [
   ["work", "In work", "Planned or still being made."],
 ];
 
+const KD_PARTS = [
+  ["ready", "pl-ready", "Good", "All required checks passed for the live edition."],
+  ["needs_work", "pl-live", "Needs work", "Checked or worked on, with open items or missing checks."],
+  ["dangerous_open", "pl-danger", "Dangerous finding open", "A confirmed dangerous command or claim is still open."],
+  ["not_checked", "pl-work", "Not checked yet", "No current check or lab proof recorded yet."],
+];
+
+function kdMeter(segments, title, extraClass = "") {
+  const parts = KD_PARTS.map(([key, cls, label]) => [key, cls, label, Number(segments?.[key] || 0)]);
+  const aria = `${title}: ${parts.map(([, , label, n]) => `${label} ${n}`).join(", ")}`;
+  const bars = parts.filter(([, , , n]) => n > 0)
+    .map(([, cls, label, n]) => `<i class="${cls}" style="flex:${n}" title="${escapeHtml(`${label}: ${n}`)}"></i>`).join("");
+  return `<div class="pl-bar${extraClass ? ` ${extraClass}` : ""}" role="img" aria-label="${escapeHtml(aria)}">${bars}</div>`;
+}
+
+function kdSegmentsFor(segments, stale) {
+  const base = {
+    ready: Number(segments?.ready || 0),
+    needs_work: Number(segments?.needs_work || 0),
+    dangerous_open: Number(segments?.dangerous_open || 0),
+    not_checked: Number(segments?.not_checked || 0),
+  };
+  if (stale && base.ready > 0) {
+    base.needs_work += base.ready;
+    base.ready = 0;
+  }
+  return base;
+}
+
+function kdUnknownSourcesNote(sources) {
+  const missing = [];
+  if (sources?.deployment !== "ok") missing.push("live status");
+  if (sources?.reviews !== "ok" && sources?.sweep !== "ok") missing.push("checked counts");
+  if (sources?.sweep !== "ok") missing.push("dangerous findings");
+  if (sources?.navigation !== "ok") missing.push("site navigation order");
+  if (!missing.length) return "";
+  return `<p class="pl-kd-note">Not known: ${escapeHtml(names(missing))} (source unavailable or not yet recorded).</p>`;
+}
+
+function kdTrackMetrics(track, sources) {
+  const parts = [];
+  if (Number.isSafeInteger(track.public)) parts.push(`<span>Public <b>${track.public}</b></span>`);
+  if (Number.isSafeInteger(track.checked)) parts.push(`<span>Checked <b>${track.checked}</b></span>`);
+  if (Number.isSafeInteger(track.lab_proven)) parts.push(`<span>Lab proven <b>${track.lab_proven}</b></span>`);
+  if (sources?.sweep === "ok") {
+    if (track.sweep_checked === 0) {
+      parts.push("<span>Findings: not checked</span>");
+    } else {
+      if (Number.isSafeInteger(track.dangerous_open)) {
+        const cls = track.dangerous_open > 0 ? ' class="pl-kd-alert"' : "";
+        parts.push(`<span${cls}>Dangerous open <b>${track.dangerous_open}</b></span>`);
+      }
+      if (Number.isSafeInteger(track.dangerous_not_judged)) {
+        const cls = track.dangerous_not_judged > 0 ? ' class="pl-kd-warn"' : "";
+        parts.push(`<span${cls}>Not judged <b>${track.dangerous_not_judged}</b></span>`);
+      }
+      if (Number.isSafeInteger(track.dangerous_repaired)) {
+        parts.push(`<span>Repaired <b>${track.dangerous_repaired}</b></span>`);
+      }
+    }
+  }
+  return `<div class="pl-kd-metrics">${parts.join("")}</div>`;
+}
+
+function renderKdDrawer(track, pageBySlug, sources, stale) {
+  const lessons = list(track.lesson_slugs).map(slug => pageBySlug.get(slug)).filter(object);
+  const items = lessons.map(lesson => {
+    const seg = stale && lesson.segment === "ready" ? "needs_work" : (lesson.segment || "not_checked");
+    const segMeta = KD_PARTS.find(([k]) => k === seg) || KD_PARTS[3];
+    const missing = list(lesson.missing_words);
+    const missText = missing.length ? `Missing: ${missing.join(" · ")}`
+      : (stale ? "Release proof unverified while snapshot is old." : "All checks passed.");
+    const sw = object(lesson.sweep);
+    const badges = [];
+    if (lesson.lab_proven) badges.push("Lab proven");
+    if (sources?.sweep === "ok") {
+      if (!sw) badges.push("Not checked in sweep");
+      else if (sw.dangerous_repaired > 0) badges.push(`${count(sw.dangerous_repaired, "dangerous repaired", "dangerous repaired")}`);
+    }
+    const liveUrl = isPublic(lesson) ? publicAddress(lesson) : null;
+    return `<li class="${segMeta[1]}"><span class="pl-kd-dot" title="${escapeHtml(segMeta[2])}" aria-hidden="true"></span><div>`
+      + `<div class="pl-kd-lesson-top"><a href="${escapeHtml(pageAddress(lesson))}">${titleHtml(pageTitle(lesson))}</a>`
+      + (liveUrl ? `<a class="pl-kd-lesson-open" href="${escapeHtml(liveUrl)}" target="_blank" rel="noopener">Open live page ↗</a>` : "")
+      + badges.map(tag => `<span class="pl-tag">${escapeHtml(tag)}</span>`).join("")
+      + `</div><p class="pl-kd-lesson-miss">${escapeHtml(missText)}</p></div></li>`;
+  }).join("");
+  return `<div class="pl-kd-drawer" id="kd-track-drawer" tabindex="-1"><div class="pl-kd-drawer-head">`
+    + `<h4>${escapeHtml(track.title)} · ${escapeHtml(count(lessons.length, "lesson", "lessons"))} (course order)</h4>`
+    + `<button type="button" class="retry" data-kd-close="1">Close</button></div>`
+    + (items ? `<ol class="pl-kd-lessons">${items}</ol>` : "<p>No lessons match the current filter.</p>")
+    + `</div>`;
+}
+
+function renderKubeDojoBar(kd, data) {
+  const sources = object(kd.sources) || {};
+  const totals = object(kd.totals) || {};
+  const segs = kdSegmentsFor(totals.segments, data.stale);
+  const lessonsTotal = Number(totals.lessons || 0);
+  const pubTotal = totals.public;
+  const headline = Number.isSafeInteger(pubTotal)
+    ? `${pubTotal === lessonsTotal ? count(pubTotal, "lesson is", "lessons are") : `${pubTotal} of ${count(lessonsTotal, "lesson", "lessons")} ${pubTotal === 1 ? "is" : "are"}`} live. `
+      + `${segs.ready || "None"} ${segs.ready > 1 ? "are" : "is"} good.`
+    : `${count(lessonsTotal, "lesson", "lessons")}. Live count is not known.`;
+  const legend = KD_PARTS.map(([key, cls, label, info]) => {
+    const val = key === "dangerous_open" && sources.sweep !== "ok" ? "—" : segs[key];
+    return `<li class="${cls}"><div>${label} <b>${val}</b><small>${info}</small></div></li>`;
+  }).join("");
+  const allTracks = list(kd.tracks).filter(object);
+  const sweepAge = sources.sweep === "ok" && sources.sweep_updated_at ? ` · Sweep ${day(sources.sweep_updated_at) || sources.sweep_updated_at}` : "";
+  return `<section class="pl-project" aria-label="KubeDojo"><div class="pl-project-head"><h3>KubeDojo</h3>`
+    + `<span class="muted">${escapeHtml(`${count(allTracks.length, "track", "tracks")}${sweepAge}`)}</span></div>`
+    + `<p class="pl-total">${escapeHtml(headline)}</p>`
+    + kdMeter(segs, "KubeDojo lessons")
+    + `<ul class="pl-legend">${legend}</ul>`
+    + kdUnknownSourcesNote(sources) + `</section>`;
+}
+
+function renderKubeDojoTracks(kd, shownKd, data, selectedTrack) {
+  const sources = object(kd.sources) || {};
+  const excluded = object(kd.excluded) || {};
+  const pageBySlug = new Map(shownKd.filter(p => p.kind === "kubedojo-en").map(p => [p.slug, p]));
+  const allTracks = list(kd.tracks).filter(object);
+  const activeTrack = selectedTrack ? allTracks.find(t => t.id === selectedTrack) : null;
+  const cards = allTracks.map(track => {
+    const tSegs = kdSegmentsFor(track.segments, data.stale);
+    const pressed = activeTrack?.id === track.id;
+    const sub = count(track.lessons, "lesson", "lessons");
+    return `<button type="button" class="pl-kd-card" data-kd-track="${escapeHtml(track.id)}" aria-pressed="${pressed}">`
+      + `<div class="pl-kd-card-head"><b>${escapeHtml(track.title)}</b><span class="pl-kd-card-sub">${escapeHtml(sub)}</span></div>`
+      + kdMeter(tSegs, track.title, "pl-kd-bar")
+      + kdTrackMetrics(track, sources)
+      + `</button>`;
+  }).join("");
+  const drawer = activeTrack ? renderKdDrawer(activeTrack, pageBySlug, sources, data.stale) : "";
+  const nonLessonBits = [
+    excluded.index ? count(excluded.index, "index page", "index pages") : "",
+    excluded.error ? count(excluded.error, "error page", "error pages") : "",
+    excluded.other ? count(excluded.other, "other page", "other pages") : "",
+  ].filter(Boolean);
+  const ukPages = shownKd.filter(p => p.kind === "kubedojo-uk");
+  const ukCount = Number.isSafeInteger(excluded.parked_uk) ? excluded.parked_uk : ukPages.length;
+  const ukSummary = ukCount
+    ? `<details data-detail-key="kd-parked-uk"><summary>Parked Ukrainian pages (${ukCount}${Number.isSafeInteger(excluded.parked_uk_public) ? `, ${excluded.parked_uk_public} public` : ""})</summary>`
+      + `<p>Ukrainian pages on KubeDojo are on hold and stand apart from the English lesson totals.</p></details>`
+    : "";
+  const apart = (nonLessonBits.length || ukSummary)
+    ? `<div class="pl-kd-apart">${nonLessonBits.length ? `<p>Not counted as lessons: ${escapeHtml(nonLessonBits.join(" · "))}.</p>` : ""}${ukSummary}</div>`
+    : "";
+  return `<section class="pl-kd-section" aria-label="KubeDojo tracks"><h3>KubeDojo tracks</h3>`
+    + (cards ? `<div class="pl-kd-grid">${cards}</div>` : "<p>No tracks found.</p>")
+    + drawer + apart + `</section>`;
+}
+
 function overviewGroup(page, stale) {
   if (isPublic(page)) {
     return !stale && ["public", "deployed"].includes(publicSite(page).state) && page.release?.ready === true ? "ready" : "live";
@@ -536,10 +727,10 @@ function overviewTile(page, group) {
     + `<small>${isCoverage(page) ? "" : escapeHtml(version ? "v" + version : "Version unknown") + " · "}${escapeHtml([note,work].filter(Boolean).join(" · "))}</small></a>${link}</li>`;
 }
 
-function overview(shown, data) {
+function renderLearnUkrainianParts(luPages, data, time, showProjectTitle) {
   const totals = new Map(OVERVIEW.map(([key]) => [key, 0]));
   const kinds = new Map();
-  for (const page of shown) {
+  for (const page of luPages) {
     const key = overviewGroup(page, data.stale);
     totals.set(key, totals.get(key) + 1);
     if (!kinds.has(page.kind)) kinds.set(page.kind, {title: page.kind_title || page.kind, groups: new Map()});
@@ -548,9 +739,6 @@ function overview(shown, data) {
     groups.get(key).push(page);
   }
   const ready = totals.get("ready"), live = ready + totals.get("live");
-  const moment = toDate(data.collected_at);
-  const time = moment ? new Intl.DateTimeFormat("en-GB", {timeZone:"Europe/Budapest", day:"numeric",
-    month:"short", year:"numeric", hour:"2-digit", minute:"2-digit", hourCycle:"h23"}).format(moment) + " Budapest time" : "Time unknown";
   const bar = OVERVIEW.map(([key]) => totals.get(key) ? `<i class="pl-${key}" style="flex:${totals.get(key)}"></i>` : "").join("");
   const legend = OVERVIEW.map(([key, title, info]) =>
     `<li class="pl-${key}"><div>${title} <b>${totals.get(key)}</b><small>${info}</small></div></li>`).join("");
@@ -561,26 +749,60 @@ function overview(shown, data) {
       return `<h4 class="pl-${key}">${label} <span class="muted">${pages.length}</span></h4>`
         + `<ul class="pl-tiles">${pages.map(page => overviewTile(page, key)).join("")}</ul>`;
     }).join("")).join("");
-  return `<div class="pl-overview"><p class="pl-total">${count(live, "page is", "pages are")} live. `
-    + `${ready || "None"} ${ready > 1 ? "are" : "is"} fully ready.</p><span class="muted">${escapeHtml(time)}</span>`
-    + `<div class="pl-bar" aria-hidden="true">${bar}</div><ul class="pl-legend">${legend}</ul>${tracks}</div>`;
+  const head = showProjectTitle
+    ? `<div class="pl-project-head"><h3>Learn Ukrainian</h3><span class="muted">${escapeHtml(time)}</span></div>`
+    : `<span class="muted">${escapeHtml(time)}</span>`;
+  const summaryBar = `<section class="pl-project" aria-label="Learn Ukrainian">${head}`
+    + `<p class="pl-total">${count(live, "page is", "pages are")} live. `
+    + `${ready || "None"} ${ready > 1 ? "are" : "is"} fully ready.</p>`
+    + `<div class="pl-bar" aria-hidden="true">${bar}</div><ul class="pl-legend">${legend}</ul></section>`;
+  return {summaryBar, tracks};
 }
 
-function renderList(data, filter, opened = new Set()) {
+function overview(shown, data, filter = {kind: "", state: "", text: ""}, selectedTrack = null) {
+  const moment = toDate(data.collected_at);
+  const time = moment ? new Intl.DateTimeFormat("en-GB", {timeZone:"Europe/Budapest", day:"numeric",
+    month:"short", year:"numeric", hour:"2-digit", minute:"2-digit", hourCycle:"h23"}).format(moment) + " Budapest time" : "Time unknown";
+  const kdData = object(data.kubedojo);
+  const kdPages = shown.filter(isCoverage);
+  const luPages = shown.filter(page => !isCoverage(page));
+  const showKd = kdData && (!filter.kind || filter.kind.startsWith("kubedojo")) && !filter.state && !filter.text.trim();
+  const showLu = luPages.length > 0 || (!showKd && shown.length > 0);
+  const bars = [];
+  let luTracks = "";
+  if (showLu) {
+    const lu = renderLearnUkrainianParts(showKd ? luPages : shown, data, time, Boolean(showKd));
+    bars.push(lu.summaryBar);
+    luTracks = lu.tracks;
+  }
+  if (showKd) bars.push(renderKubeDojoBar(kdData, data));
+  const details = [];
+  if (showKd) details.push(renderKubeDojoTracks(kdData, kdPages, data, selectedTrack));
+  if (luTracks) details.push(`<div class="pl-lu-tracks">${luTracks}</div>`);
+  return `<div class="pl-overview"><div class="pl-projects"><div class="pl-top-bars">${bars.join("")}</div>${details.join("")}</div></div>`;
+}
+
+function renderList(data, filter, opened = new Set(), selectedTrack = null) {
   const shown = activePages(data).filter(page => object(page) && matches(page, filter)).sort(byNeed);
   if (!shown.length) return "<p>No page fits this choice.</p>";
+  const kdData = object(data.kubedojo);
+  const filteringKd = Boolean(filter.kind?.startsWith("kubedojo") || filter.state || filter.text?.trim());
+  const historyPages = kdData && !filteringKd ? shown.filter(page => !isCoverage(page)) : shown;
   const groups = new Map(GROUP_ORDER.map(id => [id, []]));
-  for (const page of shown) groups.get(groupOf(page)).push(page);
-  return overview(shown, data) + "<h3>Step history</h3>" + KEY + GROUP_ORDER.filter(id => groups.get(id).length).map(id => {
-    const pages = groups.get(id);
-    const label = GROUPS.find(([group]) => group === id)[1];
-    const all = opened.has(id) || pages.length <= ROWS_PER_GROUP;
-    const button = pages.length <= ROWS_PER_GROUP ? ""
-      : `<p><button type="button" class="retry" id="group-${id}" data-group="${id}" aria-expanded="${all}">${all ? `Show the first ${ROWS_PER_GROUP}` : `Show all ${pages.length}`}</button></p>`;
-    // Without a button the heading has its id, so a refresh that takes the button away moves the focus here.
-    const heading = button ? "" : ` id="group-${id}" tabindex="-1"`;
-    return `<h3 class="pl-group"${heading}>${label} (${pages.length})</h3><ul class="pl-rows">${pages.slice(0, all ? undefined : ROWS_PER_GROUP).map(renderRow).join("")}</ul>${button}`;
-  }).join("");
+  for (const page of historyPages) groups.get(groupOf(page)).push(page);
+  const historyHtml = historyPages.length
+    ? "<h3>Step history</h3>" + KEY + GROUP_ORDER.filter(id => groups.get(id).length).map(id => {
+      const pages = groups.get(id);
+      const label = GROUPS.find(([group]) => group === id)[1];
+      const all = opened.has(id) || pages.length <= ROWS_PER_GROUP;
+      const button = pages.length <= ROWS_PER_GROUP ? ""
+        : `<p><button type="button" class="retry" id="group-${id}" data-group="${id}" aria-expanded="${all}">${all ? `Show the first ${ROWS_PER_GROUP}` : `Show all ${pages.length}`}</button></p>`;
+      // Without a button the heading has its id, so a refresh that takes the button away moves the focus here.
+      const heading = button ? "" : ` id="group-${id}" tabindex="-1"`;
+      return `<h3 class="pl-group"${heading}>${label} (${pages.length})</h3><ul class="pl-rows">${pages.slice(0, all ? undefined : ROWS_PER_GROUP).map(renderRow).join("")}</ul>${button}`;
+    }).join("")
+    : "";
+  return overview(shown, data, filter, selectedTrack) + historyHtml;
 }
 
 // ---- One page ----
@@ -1170,7 +1392,7 @@ function sourceUrl(address, base = DETAIL_URL) {
   return `${base}/${encodeURIComponent(kind)}/${encodeURIComponent(slug.join("/"))}`;
 }
 
-function render(address, data, reading, opened, failure = null) {
+function render(address, data, reading, opened, failure = null, selectedTrack = null) {
   const notice = noticeHtml(data, reading, failure);
   if (data.availability !== "ok") return notice;
   // The runner can retain a once-fresh answer after its age limit or a failed refresh.
@@ -1180,7 +1402,7 @@ function render(address, data, reading, opened, failure = null) {
     data = {...data, stale: true, page: unverified(data.page), pages: list(data.pages).map(unverified)};
   }
   const body = address.view === "page" ? renderPage(data) : address.view === "steps" ? renderSteps(data)
-    : address.view === "plan" ? renderPlan(data) : renderList(data, address.filter, opened);
+    : address.view === "plan" ? renderPlan(data) : renderList(data, address.filter, opened, selectedTrack);
   return notice + body;
 }
 
@@ -1202,6 +1424,7 @@ function boot() {
   let stored = false;   // the page has no live view: no step file names its kind
   let taken = null;   // an answer that the live look already has, for the next painting
   let first = isPage, activity = null;
+  let selectedTrack = new URLSearchParams(location.search).get("track") || null;
 
   element("pages-heading").textContent = {all: "All pages", page: "One page", steps: "The steps", plan: "The plan"}[address.view];
   element("pages-views").innerHTML = [["all", "/pages", isPage ? "← All pages" : "All pages"], ["steps", "/pages?view=steps", "The steps"], ["plan", "/pages?view=plan", "The plan"]]
@@ -1229,7 +1452,7 @@ function boot() {
   function repaint() {
     if (!last) return;
     paintFilters(last.data);
-    replaceHtmlPreservingFocus(element("pages-content"), render(address, last.data, last, opened, failure));
+    replaceHtmlPreservingFocus(element("pages-content"), render(address, last.data, last, opened, failure, selectedTrack));
   }
 
   function paintLive(silent = null) {
@@ -1328,16 +1551,16 @@ function boot() {
       render: (data, readings) => {
         failure = data.availability === "ok" ? null : `The Monitor has no newer records: ${sentenceReason(data.reason)}.`;
         if (!failure) last = readings[0];
-        else if (last) return render(address, last.data, last, opened, failure);
+        else if (last) return render(address, last.data, last, opened, failure, selectedTrack);
         if (isPage && object(data.page)) document.title = `${pageTitle(data.page)} — How each page was made — Machinery`;
         paintFilters(data);
         if (isPage) paintLive();
-        return render(address, data, readings[0], opened);
+        return render(address, data, readings[0], opened, null, selectedTrack);
       },
       renderError: error => {
         failure = failureText(error, isPage);
         if (isPage) paintLive(failure);
-        if (last) return render(address, last.data, last, opened, failure);
+        if (last) return render(address, last.data, last, opened, failure, selectedTrack);
         return `<p class="warn">${escapeHtml(failure)}</p>${isPage ? '<p><a href="/pages">Look for it in all pages</a></p>' : ""}`;
       },
       retry: data => data.availability === "warming",
@@ -1362,6 +1585,19 @@ function boot() {
         repaint();
         element("pages-status").textContent = "Request recorded. The page history has been updated.";
       });
+      return;
+    }
+    const kdCard = event.target.closest("button[data-kd-track]");
+    if (kdCard?.dataset.kdTrack) {
+      const next = kdCard.dataset.kdTrack;
+      selectedTrack = selectedTrack === next ? null : next;
+      repaint();
+      if (selectedTrack) element("kd-track-drawer")?.focus?.();
+      return;
+    }
+    if (event.target.closest("button[data-kd-close]")) {
+      selectedTrack = null;
+      repaint();
       return;
     }
     const group = event.target.closest("button[data-group]")?.dataset.group;
