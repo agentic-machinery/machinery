@@ -283,7 +283,6 @@ def test_alerts_fifteen_warnings_show_subject_owner_next_step_age_and_dedup(
     conn = SimpleNamespace(request=lambda *_a, **_kw: None, close=lambda: None,
                            getresponse=lambda: SimpleNamespace(status=200, read=lambda _n: json.dumps(raw_alerts).encode()))
     monkeypatch.setattr(ops_router.http.client, "HTTPConnection", lambda *_a, **_kw: conn)
-    ops_router._ALERTS_VISIBILITY.clear()
 
     resp = client.get("/api/ops/v1/alerts")
     cache_invalidate()
@@ -335,7 +334,6 @@ def test_alerts_drop_out_of_set_labels_and_hide_private_repo_from_public_reader(
                            getresponse=lambda: SimpleNamespace(status=200, read=lambda _n: json.dumps(raw_alerts).encode()))
     monkeypatch.setattr(ops_router.http.client, "HTTPConnection", lambda *_a, **_kw: conn)
     cache_invalidate()
-    ops_router._ALERTS_VISIBILITY.clear()
 
     with telemetry_reader.public_visibility(frozenset({("machinery", "agentic-machinery/machinery")})):
         resp = client.get("/api/ops/v1/alerts")
@@ -357,7 +355,6 @@ def test_alerts_drop_out_of_set_labels_and_hide_private_repo_from_public_reader(
 
     monkeypatch.setattr(ops_router.http.client, "HTTPConnection", boom)
     cache_invalidate()
-    ops_router._ALERTS_VISIBILITY.clear()
     down = client.get("/api/ops/v1/alerts").json()
     assert (down["status"], down["reason_code"], down["alerts"]) == ("unknown", "alertmanager_unreachable", [])
 
@@ -367,9 +364,129 @@ def test_alerts_drop_out_of_set_labels_and_hide_private_repo_from_public_reader(
         lambda: {"status": "ok", "reason_code": None, "observed_at": "2030-01-08T00:00:00Z", "heartbeat": True, "alerts": []},
     )
     cache_invalidate()
-    ops_router._ALERTS_VISIBILITY.clear()
     seam = client.get("/api/ops/v1/alerts")
     assert seam.status_code == 200 and seam.json()["status"] == "ok"
+
+
+def test_alerts_preserve_distinct_facts_when_distinguishing_label_is_unlisted_or_unshown(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class (F2): deduplication collapses distinct alerts whose differentiating label is unlisted or unshown."""
+    from lu_machinery.api import ops_router
+    from lu_machinery.api.state_helpers import cache_invalidate
+    from lu_machinery.telemetry import reader as telemetry_reader
+
+    raw_alerts = [
+        {"labels": {"alertname": "SecretRotationOverdue", "severity": "warning", "credential": "cred-a"}, "annotations": {}, "startsAt": "2030-01-08T00:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SecretRotationOverdue", "severity": "warning", "credential": "cred-b"}, "annotations": {}, "startsAt": "2030-01-08T01:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SecretRotationOverdue", "severity": "warning", "credential": "cred-c"}, "annotations": {}, "startsAt": "2030-01-08T02:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "MonitorApiSlowRoute", "severity": "warning", "route": "/api/a"}, "annotations": {}, "startsAt": "2030-01-08T03:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "MonitorApiSlowRoute", "severity": "warning", "route": "/api/b"}, "annotations": {}, "startsAt": "2030-01-08T04:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SystemdUnitFailed", "severity": "warning", "host": "server-1", "unit": "unlisted-a.service"}, "annotations": {}, "startsAt": "2030-01-08T05:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SystemdUnitFailed", "severity": "warning", "host": "server-1", "unit": "unlisted-b.service"}, "annotations": {}, "startsAt": "2030-01-08T06:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "HostCheckFailed", "severity": "warning", "host": "unmapped-a.internal"}, "annotations": {}, "startsAt": "2030-01-08T07:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "HostCheckFailed", "severity": "warning", "host": "unmapped-b.internal"}, "annotations": {}, "startsAt": "2030-01-08T08:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "PRNeedsOwner", "severity": "warning", "repo": "kube-dojo", "pr": "101"}, "annotations": {}, "startsAt": "2030-01-08T09:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "PRNeedsOwner", "severity": "warning", "repo": "kube-dojo", "pr": "102"}, "annotations": {}, "startsAt": "2030-01-08T10:00:00Z", "status": {"state": "active"}},
+        # Same fact from two exporters must still collapse to one row.
+        {"labels": {"alertname": "TempRootBytesHigh", "severity": "critical", "host": "server-1", "job": "exp-a", "instance": "10.0.0.1:9100"}, "annotations": {}, "startsAt": "2030-01-08T12:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "TempRootBytesHigh", "severity": "warning", "host": "server-1", "job": "exp-b", "instance": "10.0.0.1:9101"}, "annotations": {}, "startsAt": "2030-01-08T11:00:00Z", "status": {"state": "active"}},
+    ]
+    conn = SimpleNamespace(request=lambda *_a, **_kw: None, close=lambda: None,
+                           getresponse=lambda: SimpleNamespace(status=200, read=lambda _n: json.dumps(raw_alerts).encode()))
+    monkeypatch.setattr(ops_router.http.client, "HTTPConnection", lambda *_a, **_kw: conn)
+    cache_invalidate()
+
+    with telemetry_reader.public_visibility(frozenset({("kube-dojo", "kube-dojo/kube-dojo.github.io")})):
+        resp = client.get("/api/ops/v1/alerts")
+    cache_invalidate()
+    assert resp.status_code == 200
+    for secret in ("cred-a", "cred-b", "cred-c", "/api/a", "/api/b",
+                   "unlisted-a.service", "unlisted-b.service", "unmapped-a.internal", "unmapped-b.internal"):
+        assert secret not in resp.text
+    rows = resp.json()["alerts"]
+    assert len(rows) == 12
+    counts: dict[str, int] = {}
+    for row in rows:
+        counts[row["alertname"]] = counts.get(row["alertname"], 0) + 1
+    assert counts == {
+        "SecretRotationOverdue": 3,
+        "MonitorApiSlowRoute": 2,
+        "SystemdUnitFailed": 2,
+        "HostCheckFailed": 2,
+        "PRNeedsOwner": 2,
+        "TempRootBytesHigh": 1,
+    }
+    assert [r["subject"] for r in rows if r["alertname"] == "SystemdUnitFailed"] == ["server-1", "server-1"]
+    assert [r["subject"] for r in rows if r["alertname"] == "SecretRotationOverdue"] == [None, None, None]
+
+
+def test_stored_alerts_and_overlapping_reads_mask_revoked_repository(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class (F1): stored_alerts or an overlapping cached read leaks a repository name after visibility revocation."""
+    from datetime import UTC, datetime
+
+    from lu_machinery.api import git_hygiene_router, ops_router, telemetry_router
+    from lu_machinery.api.state_helpers import cache_invalidate, cache_set
+    from lu_machinery.telemetry import reader as telemetry_reader
+
+    ctx = client.app.state.ctx
+    now = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    pr_key = git_hygiene_router._pull_requests_cache_key(ctx)
+    raw_alerts = [
+        {"labels": {"alertname": "SecurityAlertsOpen", "severity": "warning", "repo": "kube-dojo"}, "annotations": {}, "startsAt": "2030-01-08T00:00:00Z", "status": {"state": "active"}},
+    ]
+    conn = SimpleNamespace(request=lambda *_a, **_kw: None, close=lambda: None,
+                           getresponse=lambda: SimpleNamespace(status=200, read=lambda _n: json.dumps(raw_alerts).encode()))
+    monkeypatch.setattr(ops_router.http.client, "HTTPConnection", lambda *_a, **_kw: conn)
+
+    def set_repo_public(is_public: bool) -> None:
+        cache_set(pr_key, {
+            "observed_at": now,
+            "repositories": [
+                {"key": "kube-dojo", "repository": "kube-dojo/kube-dojo.github.io", "status": "ok",
+                 "private": not is_public, "pull_requests": []},
+            ],
+        })
+
+    cache_invalidate()
+    set_repo_public(True)
+    # Warm cache while kube-dojo is confirmed public.
+    first = client.get("/api/ops/v1/alerts")
+    assert first.status_code == 200 and first.json()["alerts"][0]["subject"] == "KubeDojo"
+
+    # Revoke via scoped public_visibility: stored_alerts and telemetry_router.monitor_readings must mask it.
+    with telemetry_reader.public_visibility(frozenset()):
+        stored = ops_router.stored_alerts(ctx)
+        assert stored is not None and stored["alerts"][0]["subject"] == "a private repository"
+        readings = telemetry_router.monitor_readings(ctx, public=True)
+        assert readings.alerts["alerts"][0]["subject"] == "a private repository"
+        assert "KubeDojo" not in json.dumps(readings.alerts)
+
+    # Revoke in the PR cache: stored_alerts and firing_alerts must mask the still-cached reading.
+    set_repo_public(False)
+    stored_after = ops_router.stored_alerts(ctx)
+    assert stored_after is not None and stored_after["alerts"][0]["subject"] == "a private repository"
+    second = client.get("/api/ops/v1/alerts")
+    assert second.status_code == 200 and second.json()["alerts"][0]["subject"] == "a private repository"
+
+    # Overlapping in-flight read started before revocation finishes after revocation: must still mask.
+    cache_invalidate()
+    set_repo_public(True)
+    real_read = ops_router._read_alerts_with_visibility
+
+    def slow_read_revoked_midflight(confirmed: frozenset[tuple[str, str]]) -> dict:
+        result = real_read(confirmed)
+        set_repo_public(False)  # Visibility revoked before the in-flight read returns.
+        return result
+
+    monkeypatch.setattr(ops_router, "_read_alerts_with_visibility", slow_read_revoked_midflight)
+    raced = client.get("/api/ops/v1/alerts")
+    followup = client.get("/api/ops/v1/alerts")
+    cache_invalidate()
+    assert raced.status_code == 200 and raced.json()["alerts"][0]["subject"] == "a private repository"
+    assert followup.status_code == 200 and followup.json()["alerts"][0]["subject"] == "a private repository"
 
 
 @pytest.mark.parametrize(("unpublishable", "status"), [(None, "ok"), ("Peer_1", "incomplete")])

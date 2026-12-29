@@ -1151,6 +1151,79 @@ def test_a_stored_brief_names_a_task_and_its_project_only_while_the_repository_i
     assert second["title_withheld"] is False
 
 
+@pytest.mark.usefixtures("public_registry")
+@pytest.mark.parametrize(("confirmed", "decision_age", "withdrawn", "shown"), [
+    ({"machinery", "kubedojo-labs"}, 5, False, True),
+    ({"kubedojo-labs"}, 5, False, False),  # GitHub's latest reading no longer calls it public
+    ({"machinery", "kubedojo-labs"}, VISIBILITY_FRESHNESS_BOUND_S + 1, False, False),  # confirmation expired
+    ({"machinery", "kubedojo-labs"}, 5, True, False),  # collector withdrew the decision
+    (None, 0, False, False),  # no decision yet
+])
+def test_a_stored_alerts_snapshot_names_a_repository_only_while_confirmed_public(
+    tmp_path: Path, confirmed: set[str] | None, decision_age: float, withdrawn: bool, shown: bool,
+) -> None:
+    """Defect class (F1): a stored ops:alerts snapshot keeps naming a repository after visibility is revoked or expired."""
+    ctx = fixture_context(tmp_path)
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    now = time.time()
+    registry = snapshot_store.registry_public_pairs()
+    assert registry is not None
+    full_pairs = frozenset(pair for pair in registry if pair[0] in {"machinery", "kubedojo-labs"})
+    alerts_payload = {
+        "status": "ok",
+        "reason_code": None,
+        "observed_at": "2030-01-08T00:00:00Z",
+        "heartbeat": True,
+        "stale_after_s": 60,
+        "alerts": [
+            {
+                "alertname": "SecurityAlertsOpen", "severity": "warning", "title": "Security alerts are open",
+                "meaning": "GitHub reported an open security alert.", "next_step": "Open the security tab.",
+                "subject": "machinery", "owner": "Servers and security", "starts_at": "2030-01-08T00:00:00Z",
+            },
+            {
+                "alertname": "TempRootBytesHigh", "severity": "warning", "title": "Temporary storage use is high",
+                "meaning": "Temporary storage is above the warning threshold.", "next_step": "Inspect temporary storage.",
+                "subject": "server-1", "owner": "Technical debt and hygiene", "starts_at": "2030-01-08T00:00:00Z",
+            },
+        ],
+    }
+    writer.write_snapshot(
+        key="ops:alerts", status_code=200, content_type="application/json", body=json.dumps(alerts_payload).encode(),
+        collected_at=now, stale_after_s=60.0,
+    )
+    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+    try:
+        with TestClient(app, base_url="http://127.0.0.1:8765", client=("198.51.100.1", 50000)) as public:
+            before_etag = ""
+            if confirmed is not None:
+                writer.publish_visibility(snapshot_store.VisibilityProof(registry, full_pairs, now - 2))
+                before = public.get("/api/ops/v1/alerts")
+                assert before.status_code == 200 and before.json()["alerts"][0]["subject"] == "machinery"
+                before_etag = before.headers["ETag"]
+                pairs = frozenset(pair for pair in registry if pair[0] in confirmed)
+                writer.publish_visibility(snapshot_store.VisibilityProof(registry, pairs, now - decision_age))
+            if withdrawn:
+                writer.publish_visibility(None)
+
+            headers = {"If-None-Match": before_etag} if before_etag else {}
+            after = public.get("/api/ops/v1/alerts", headers=headers)
+            if shown:
+                assert after.status_code == 304
+                fresh = public.get("/api/ops/v1/alerts")
+                assert fresh.status_code == 200 and fresh.json()["alerts"][0]["subject"] == "machinery"
+            else:
+                assert after.status_code == 200
+                rows = after.json()["alerts"]
+                assert rows[0]["subject"] == "a private repository"
+                assert rows[1]["subject"] == "server-1"
+                assert "machinery" not in after.text
+                if before_etag:
+                    assert after.headers["ETag"] != before_etag
+    finally:
+        writer.close()
+
+
 # Invented values: every setting of monitor_schedule.yaml outside the snapshot rows and lesson_report.
 _INVENTED_SCHEDULE: dict[str, dict[str, Any]] = {
     "visibility": {"stale_after_s": 201, "future_skew_s": 3},

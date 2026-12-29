@@ -24,7 +24,7 @@ from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher import placement
 from lu_machinery.hygiene import disk_census
 from lu_machinery.ops import tool_readiness
-from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, load_fleet_repos
+from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError
 from lu_machinery.telemetry import reader as telemetry_reader
 
 from . import config as api_config
@@ -36,7 +36,6 @@ from .state_helpers import (
     cache_get_or_compute,
     cache_get_or_compute_async,
     cache_get_stored,
-    cache_set,
     ctx_scoped_ttl_key,
 )
 from .subscriptions import POOL_IDS
@@ -656,7 +655,7 @@ _CLI_LABELS = {
     "cursor-agent": "Cursor agent", "grok": "Grok", "opencode": "OpenCode",
 }
 _SEVERITY_RANK = {"critical": 4, "warning": 3, "info": 2, "none": 1, "unknown": 0}
-_ALERTS_VISIBILITY: dict[str, frozenset[tuple[str, str]]] = {}
+_EXPORTER_LABELS = frozenset({"instance", "job", "severity"})
 
 
 def _confirmed_public(ctx: MonitorContext | None) -> frozenset[tuple[str, str]]:
@@ -664,6 +663,56 @@ def _confirmed_public(ctx: MonitorContext | None) -> frozenset[tuple[str, str]]:
     if (pairs := telemetry_reader.confirmed_public_pairs()) is not None:
         return pairs
     return frozenset() if ctx is None else git_hygiene_router.confirmed_public_by_key(ctx)
+
+
+def _is_repo_alert(alertname: object) -> bool:
+    entry = _ALERT_TEXT.get(alertname) if isinstance(alertname, str) else None
+    if entry is None or entry[3] is None:
+        return False
+    return entry[3] == "repo" or (isinstance(entry[3], tuple) and "repo" in entry[3])
+
+
+def _confirmed_public_repo_names(confirmed: frozenset[tuple[str, str]]) -> frozenset[str]:
+    """Current public display names for repositories in ``confirmed`` that still pass registry visibility."""
+    if not confirmed:
+        return frozenset()
+    try:
+        repos = git_hygiene_router.load_fleet_repos()
+    except FleetRepoError:
+        return frozenset()
+    projects = api_config.monitor_projects()
+    names: set[str] = set()
+    for key, _slug in confirmed:
+        repo = repos.get(key)
+        if repo is None or key in projects.hidden or not git_hygiene_router.registry_public(repo):
+            continue
+        names.add(projects.named[key].name if key in projects.named else repo.local_name)
+    return frozenset(names)
+
+
+def redact_unconfirmed_alert_repos(payload: dict[str, Any], confirmed: frozenset[tuple[str, str]]) -> bool:
+    """Mask any repository subject in ``payload`` whose name is not currently confirmed public."""
+    rows = payload.get("alerts")
+    if not isinstance(rows, list):
+        return False
+    allowed = _confirmed_public_repo_names(confirmed)
+    changed = False
+    for row in rows:
+        if not isinstance(row, dict) or not _is_repo_alert(row.get("alertname")):
+            continue
+        subject = row.get("subject")
+        if isinstance(subject, str) and subject != "a private repository" and subject not in allowed:
+            row["subject"] = "a private repository"
+            changed = True
+    return changed
+
+
+def _project_alerts(reading: dict[str, Any], confirmed: frozenset[tuple[str, str]]) -> dict[str, Any]:
+    """Return a copy of ``reading`` whose repository subjects obey ``confirmed`` right now."""
+    rows = reading.get("alerts")
+    copied = {**reading, "alerts": [dict(row) if isinstance(row, dict) else row for row in rows]} if isinstance(rows, list) else dict(reading)
+    redact_unconfirmed_alert_repos(copied, confirmed)
+    return copied
 
 
 def _alert_subject_tables(cfg: Mapping[str, Any]) -> tuple[dict[str, dict[str, str]], dict[str, FleetRepo], api_config.MonitorProjects]:
@@ -683,7 +732,7 @@ def _alert_subject_tables(cfg: Mapping[str, Any]) -> tuple[dict[str, dict[str, s
             subjects["reason"].setdefault(reason, reason.replace("_", " "))
     repo_index: dict[str, FleetRepo] = {}
     with contextlib.suppress(FleetRepoError):
-        for repo in load_fleet_repos().values():
+        for repo in git_hygiene_router.load_fleet_repos().values():
             for alias in (repo.key, repo.local_name, *repo.slugs):
                 repo_index[alias] = repo
     return subjects, repo_index, api_config.monitor_projects()
@@ -693,12 +742,13 @@ def _resolve_subject(
     labels: Mapping[str, Any], subject_kind: str | tuple[str, ...] | None, *,
     subjects: Mapping[str, Mapping[str, str]], repo_index: Mapping[str, FleetRepo],
     projects: api_config.MonitorProjects, confirmed_keys: frozenset[str],
-) -> tuple[str | None, tuple[tuple[str, str], ...]]:
-    """Extract allow-listed subject text and canonical dedup key parts from untrusted alert labels."""
+) -> tuple[str | None, tuple[tuple[str, str], ...], frozenset[str]]:
+    """Extract allow-listed subject text, canonical dedup parts, and resolved label names."""
     if subject_kind is None:
-        return None, ()
+        return None, (), frozenset()
     primary: tuple[str, str, str] | None = None
     host_part: tuple[str, str] | None = None
+    resolved_labels: set[str] = set()
     for kind in ((subject_kind,) if isinstance(subject_kind, str) else subject_kind):
         raw = labels.get("host") if kind == "host" and "host" in labels else labels.get("server" if kind == "host" else kind)
         if not isinstance(raw, str):
@@ -717,13 +767,16 @@ def _resolve_subject(
             continue
         if kind == "host":
             host_part = (key, val)
+            resolved_labels.update(("host", "server"))
         elif primary is None:
             primary = (kind, key, val)
+            resolved_labels.add(kind)
+    names = frozenset(resolved_labels)
     if primary is not None and host_part is not None:
-        return f"{primary[2]} on {host_part[1]}", ((primary[0], primary[1]), ("host", host_part[0]))
+        return f"{primary[2]} on {host_part[1]}", ((primary[0], primary[1]), ("host", host_part[0])), names
     if primary is not None:
-        return primary[2], ((primary[0], primary[1]),)
-    return (host_part[1], (("host", host_part[0]),)) if host_part is not None else (None, ())
+        return primary[2], ((primary[0], primary[1]),), names
+    return (host_part[1], (("host", host_part[0]),), names) if host_part is not None else (None, (), names)
 
 
 def _start_key(starts_at: str | None) -> datetime:
@@ -769,7 +822,7 @@ def _alerts_reading() -> dict:
     cfg = load_config_data("alert_owners.yaml")
     subjects, repo_index, projects = _alert_subject_tables(cfg)
     owners = cfg.get("owners") if isinstance(cfg.get("owners"), Mapping) else {}
-    deduped: dict[tuple[str, tuple[tuple[str, str], ...]], dict] = {}
+    deduped: dict[tuple[str, tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]], dict] = {}
     heartbeat = False
     for item in raw:
         labels = item.get("labels") if isinstance(item, dict) else None
@@ -796,7 +849,7 @@ def _alerts_reading() -> dict:
         normalized = _STATE_ROOT_DISK_GROWTH if raw_alertname.startswith(_STATE_ROOT_DISK_GROWTH) else raw_alertname
         alertname = panel_values.choice(normalized, _ALERT_TEXT, "UnrecognizedAlert")
         title, meaning, next_step, subject_kind = _ALERT_TEXT.get(alertname, (None, None, None, None))
-        subject, subject_keys = _resolve_subject(
+        subject, subject_keys, resolved_labels = _resolve_subject(
             labels, subject_kind, subjects=subjects, repo_index=repo_index,
             projects=projects, confirmed_keys=confirmed_keys,
         )
@@ -804,7 +857,13 @@ def _alerts_reading() -> dict:
         owner = raw_owner if isinstance(raw_owner, str) and raw_owner else None
         severity = panel_values.choice(labels.get("severity"), {"critical", "warning", "info", "none"}, "unknown")
         starts_at = panel_values.timestamp(item.get("startsAt"))
-        dedup_key = (raw_alertname, subject_keys)
+        # Keep every non-exporter distinguishing label in the server-side dedup key (never echoed).
+        extra_labels = tuple(
+            (str(k), v if isinstance(v, str) else repr(v))
+            for k, v in sorted(labels.items())
+            if k not in _EXPORTER_LABELS and k not in resolved_labels
+        )
+        dedup_key = (raw_alertname, subject_keys, extra_labels)
         existing = deduped.get(dedup_key)
         if existing is not None:
             if _SEVERITY_RANK[severity] > _SEVERITY_RANK[existing["severity"]]:
@@ -835,11 +894,6 @@ def _read_alerts_with_visibility(confirmed: frozenset[tuple[str, str]]) -> dict:
 
 def _alerts_cache_read(ctx: MonitorContext, confirmed: frozenset[tuple[str, str]]) -> dict:
     key = ctx_scoped_ttl_key(ctx, "ops", "alerts")
-    if _ALERTS_VISIBILITY.get(key) != confirmed:
-        reading = _read_alerts_with_visibility(confirmed)
-        cache_set(key, reading)
-        _ALERTS_VISIBILITY[key] = confirmed
-        return reading
     return cache_get_or_compute(key, ALERTS_TTL_S, lambda: _read_alerts_with_visibility(confirmed))
 
 
@@ -855,6 +909,8 @@ async def firing_alerts(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
         reading = await asyncio.to_thread(_read_alerts_with_visibility, confirmed)
     else:
         reading = await asyncio.to_thread(_alerts_cache_read, ctx, confirmed)
+    # Re-project against live visibility after reading so an in-flight read never outlives a revocation.
+    reading = _project_alerts(reading, _confirmed_public(ctx))
     # The bound travels in the body too, so a reader that loses the headers still judges the age.
     payload = {**reading, "stale_after_s": ALERTS_STALE_AFTER_S}
     return JSONResponse(content=payload, headers=panel_values.snapshot_headers(
@@ -869,9 +925,9 @@ def warm_alerts(ctx: MonitorContext) -> None:
 
 
 def stored_alerts(ctx: MonitorContext) -> dict | None:
-    """The last alerts reading, never a new one; None before the first."""
+    """The last alerts reading, projected against current public visibility; None before the first."""
     stored = cache_get_stored(ctx_scoped_ttl_key(ctx, "ops", "alerts"))
-    return stored[0] if stored is not None and isinstance(stored[0], dict) else None
+    return _project_alerts(stored[0], _confirmed_public(ctx)) if stored is not None and isinstance(stored[0], dict) else None
 
 
 # The host Prometheus, also loopback only. It scrapes every server's node exporter,

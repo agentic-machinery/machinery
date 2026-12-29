@@ -1067,7 +1067,7 @@ def _spec(key: str, path: str, **fields: Any) -> SnapshotSpec:
 def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
     specs: list[SnapshotSpec] = [
         # Wave 0: fast core local readings (seconds to warm, highest caller frequency)
-        _spec("ops:alerts", "/api/ops/v1/alerts", wave=0),
+        _spec("ops:alerts", "/api/ops/v1/alerts", aging_kind="alerts", wave=0),
         _spec("ops:disk", "/api/ops/v1/disk", wave=0),
         _spec("ops:tool-readiness", "/api/ops/v1/tool-readiness", wave=0),
         _spec("comms:metrics", "/api/comms/v1/metrics", wave=0),
@@ -1945,6 +1945,15 @@ def _apply_dynamic_aging(
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
         return body, compute_etag(body), False
 
+    if spec.aging_kind == "alerts":
+        from lu_machinery.api import ops_router  # noqa: PLC0415  # lazy-ok: other readers stay light
+
+        data = _load_json_dict(record.body)
+        if data is None or not ops_router.redact_unconfirmed_alert_repos(data, options.get("confirmed_public") or frozenset()):
+            return record.body, record.etag, False
+        body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        return body, compute_etag(body), False
+
     if spec.aging_kind == "logins":
         from lu_machinery.api import account_logins  # noqa: PLC0415  # lazy-ok: other readers stay light
 
@@ -2456,8 +2465,8 @@ class SnapshotServeMiddleware:
             )
         else:
             extra_options = {**options, "trusted": is_trusted}
-            if spec.aging_kind == "monitor_brief":
-                decided = reader.current_visibility()  # None: GitHub confirms nothing now, so no title is served
+            if spec.aging_kind in {"monitor_brief", "alerts"}:
+                decided = reader.current_visibility()  # None: GitHub confirms nothing now, so unconfirmed names are withheld
                 extra_options["confirmed_public"] = decided.confirmed if decided is not None else frozenset()
             injected_telemetry = False
             if spec.aging_kind == "orient":
