@@ -455,26 +455,34 @@ def plan_placement(
     passes a peer's load aim, as it passes main's.
     """
     no_room: tuple[int, frozenset[str]] = (0, frozenset())
+    closed = placement.closed_servers()
+
+    def main_only(reason: str) -> tuple[placement.Decision, tuple[int, frozenset[str]]]:
+        placement.require_open(placement.MAIN, closed)
+        return placement.Decision(placement.MAIN, reason), no_room
+
     if config.missing_default is not None and server not in (None, placement.MAIN):
         raise placement.PlacementError("placement_disabled", f"no settings file at {config.missing_default}")
     if not config.settings.enabled or server == placement.MAIN:
         decision = placement.place(
             config.settings, task_class=placement.ClassReserve(job_class, 1), snapshots=dict,
-            quarantined=lambda _: False, now=time.monotonic(), server=server,
+            quarantined=lambda _: False, now=time.monotonic(), server=server, closed=frozenset(closed),
         )
         return (decision if config.settings.enabled else None), no_room
     task_class = config.classes.get(job_class)
     if not eligible or task_class is None:
         if server is not None:
             raise placement.PlacementError("placement_class_unsupported", job_class)
-        return placement.Decision(placement.MAIN, "class not placeable"), no_room
+        return main_only("class not placeable")
     if reason := placement.main_only_reason(record_path, takeover=takeover, budget=config.settings.upload_budget_bytes,
                                             check_upload=check_upload):
         if server is not None:
             raise placement.PlacementError("placement_requires_main", reason)
-        return placement.Decision(placement.MAIN, reason), no_room
+        return main_only(reason)
     if server is not None and server not in config.servers:
         raise placement.PlacementError("placement_server_ineligible", f"{server}: unknown")
+    if server is not None:
+        placement.require_open(server, closed)
     repository = None
     if origin is not None:
         try:
@@ -482,7 +490,7 @@ def plan_placement(
         except (OSError, ValueError, subprocess.SubprocessError):
             if server is not None:
                 raise
-            return placement.Decision(placement.MAIN, "origin unverified"), no_room
+            return main_only("origin unverified")
 
     from lu_machinery.dispatcher import worker
 
@@ -494,6 +502,11 @@ def plan_placement(
     for name, entry in config.servers.items():
         if server is not None and name != server:
             continue
+        if name in closed:
+            # Only remember a place in line for peers that accept automatic work of this class.
+            if entry.weight != "manual_only" and job_class in entry.classes:
+                snapshots[name] = None
+            continue
         if entry.weight == "manual_only" and server is None:
             snapshots[name] = placement.Snapshot(name, 0, False, 0, weight=entry.weight)
             continue
@@ -502,6 +515,12 @@ def plan_placement(
         try:
             snapshot = config.snapshot(hands)
         except (placement.HandsUnreachable, placement.HandsReplyLost):
+            # A restart may have begun while hello was in flight.
+            if name in placement.closed_servers():
+                if server == name:
+                    raise placement.PlacementError("server_closed", name) from None
+                snapshots[name] = None
+                continue
             if not dry_run:
                 placement.quarantine(tasks, name)
             if server == name:
@@ -542,7 +561,7 @@ def plan_placement(
     decision = placement.place(
         config.settings, task_class=task_class, snapshots=lambda: snapshots,
         quarantined=index.quarantined, now=now_mono, server=server, requires_sources=requires_sources,
-        origin=repository, model=model, account=account, awaited=awaited,
+        origin=repository, model=model, account=account, awaited=awaited, closed=frozenset(closed),
         memory_psi_max_avg10=limits.memory_psi_max_avg10,
         memory_psi_max_avg60=limits.memory_psi_max_avg60,
         memory_psi_max_age_s=limits.memory_psi_max_age_s,
@@ -584,10 +603,14 @@ def confirm_placement(
     if reason is None:
         return decision
     if server is not None:
+        placement.require_open(server, placement.closed_servers())
         raise placement.PlacementError("placement_server_ineligible", f"{decision.server}: {reason}")
-    return placement.Decision(
+    fallback = placement.Decision(
         placement.MAIN, "main fallback", {name: score for name, score in decision.scores.items() if name != decision.server},
         {**decision.refused, decision.server: reason})
+    if placement.MAIN in placement.closed_servers():
+        raise placement.MainClosed(fallback, head)
+    return fallback
 
 
 def _runs_on(agent: str, model: str | None, account: str | None) -> tuple[str, str | None]:
@@ -1497,6 +1520,9 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     with task_state_lock(path):
                         if store.read(task_id, missing_ok=True) is not None:
                             raise ValueError(taken)
+                        # The peer checks and admission scan may have outlasted the plan.
+                        placement.require_open(placement_decision.server if placed else placement.MAIN,
+                                               placement.closed_servers())
                         if placed:
                             room, covered = peer_room
                             placement.reserve_slot(path.parent, placement_decision.server, room, task_id, nonce,

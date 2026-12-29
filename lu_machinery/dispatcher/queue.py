@@ -80,15 +80,17 @@ _HARD_LIMITS = frozenset({"disk", "release_pause", "host_reading"})
 _PEER_FULL = frozenset({"does_not_fit", "below_memory_floor", "memory_pressure_high", "load_above_aim"})
 # The peer's own state, not a mismatch with the job: the job can run there once this clears.
 _PEER_FOR_NOW = _PEER_FULL | {"pressure_unknown", "load_unknown", "snapshot_missing", "snapshot_stale", "hello_mismatch",
-                              "quarantined", "queue_order"}
-_FREED_BY_JOBS = _HOST_LIMITS | _PEER_FULL
+                              "quarantined", "queue_order", "server_closed"}
+_CAPACITY_WAITS = _HOST_LIMITS | _PEER_FULL | {"server_closed"}
 # Allowance pacing, the last check of all: it runs once the full check admitted the start, and names no limit.
 _PACING = "allowance"
 # A peer that did not answer in time said nothing about the commit it was asked to run.
 _NO_ANSWER = frozenset({"can_run_unknown", "can_run_timeout"})
+# Cover a short reboot, but never let repeated lost replies renew the same outage.
+_PEER_GRACE_S = 600.0  # not-a-parameter: maximum outage tolerated by an existing waiter
 # What writers and readers both need on main; a peer has no other room. A writer that waits only for a writer's slot
 # on main holds back no reader there.
-_SHARED_LIMITS = frozenset({"load", "host_memory", "memory_pressure", "worker_memory_pool"})
+_SHARED_LIMITS = frozenset({"load", "host_memory", "memory_pressure", "worker_memory_pool", "server_closed"})
 # The options that do not say what runs: names, reasons and how to start. A repeat that differs in one of these joins the
 # first start; in any other option, also one added later, it is another job. ``bind`` adds account and brief as resolved.
 _NOT_THE_JOB = frozenset({"command", "task_id", "prompt", "prompt_file", "initiator", "account_reason", "model_reason",
@@ -123,8 +125,11 @@ class Queued(Exception):
             return os.EX_TEMPFAIL
         task_id = self.ticket["task_id"]
         priority_note = ", priority: owner" if _priority(self.ticket) == OWNER_PRIORITY else ""
-        print(f"dispatcher: {'already queued' if self.joined else 'queued'} at position {view(self.ticket)['position']} "
-              f"(limit hit: {', '.join(self.ticket['limits'])}{priority_note}){_line_text(self.ticket)}; {task_id} starts by itself when "
+        shown = view(self.ticket)
+        until = f" until {shown['closed_until']}" if "closed_until" in shown else ""
+        limit = ", ".join(shown["limits"]) or "rechecking"
+        print(f"dispatcher: {'already queued' if self.joined else 'queued'} at position {shown['position']} "
+              f"(limit hit: {limit}{until}{priority_note}){_line_text(self.ticket)}; {task_id} starts by itself when "
               f"capacity frees; "
               f"`dispatch cancel {task_id}` drops it", file=sys.stderr)
         print(task_id, self.ticket["run_nonce"], sep="\n")
@@ -377,8 +382,9 @@ def _ahead(ticket: Ticket, servers: Iterable[str], tasks: Path | None = None) ->
     return _earlier(ticket, lambda other: _blocks_capacity(other, ticket, wanted), tasks)
 
 
-def _blocks_meter(other: Ticket, ticket: Ticket, meter: str) -> bool:
+def _blocks_meter(other: Ticket, ticket: Ticket, meter: str, closed: Mapping[str, str]) -> bool:
     return (bool(other.get("holds_turn")) and other.get("meter") == meter
+            and other.get("server") not in closed
             and (ticket.get("keeps_line", True) or not _held_by_line(other)))
 
 
@@ -387,7 +393,10 @@ def _ahead_on_meter(ticket: Ticket, meter: str | None, tasks: Path | None = None
 
     A start that the even line does not hold passes those that wait for the line, and no others.
     """
-    return [] if meter is None else _earlier(ticket, lambda other: _blocks_meter(other, ticket, meter), tasks)
+    if meter is None:
+        return []
+    closed = placement.closed_servers()
+    return _earlier(ticket, lambda other: _blocks_meter(other, ticket, meter, closed), tasks)
 
 
 def _precedes(other: Ticket, ticket: Ticket) -> bool:
@@ -402,7 +411,7 @@ def _earlier(ticket: Ticket, blocks: Callable[[Ticket], bool], tasks: Path | Non
 
 def _needs_later_checks(ticket: Ticket) -> bool:
     """Whether only the later checks can renew what it remembers: a subscription, or a refused commit that may have moved."""
-    return not _FREED_BY_JOBS.issuperset(ticket["waits_for"]) or (bool(ticket["unfit"]) and ticket["pinned_head"] is None)
+    return not _CAPACITY_WAITS.issuperset(ticket["waits_for"]) or (bool(ticket["unfit"]) and ticket["pinned_head"] is None)
 
 
 def taken(task_id: str) -> bool:
@@ -420,10 +429,10 @@ def view(ticket: Ticket, tasks: Path | None = None) -> dict[str, Any]:
     """The ticket as ``status`` and ``wait`` show it."""
     alive = _alive(ticket)
     position = len(_ahead(ticket, ticket["servers"], tasks)) + len(_ahead_on_meter(ticket, ticket.get("meter"), tasks)) + 1
-    return _view(ticket, alive, position)
+    return _view(ticket, alive, position, placement.closed_servers())
 
 
-def _view(ticket: Ticket, alive: bool, position: int) -> dict[str, Any]:
+def _view(ticket: Ticket, alive: bool, position: int, closed: Mapping[str, str]) -> dict[str, Any]:
     priority = _priority(ticket)
     shown: dict[str, Any] = {
         **{name: ticket[name] for name in ("task_id", "run_nonce", "agent", "model", "mode", "repo", "server", "submitter",
@@ -431,6 +440,12 @@ def _view(ticket: Ticket, alive: bool, position: int) -> dict[str, Any]:
         "status": "queued", "waiter_alive": alive, "priority": priority, "position": position,
         "writer_run": ticket.get("writer_run"), "line": ticket.get("line"),
     }
+    # Even a waiter sleeping behind an older ticket must show the current closure.
+    server = ticket["server"] or placement.MAIN
+    if server in closed and (ticket["server"] or "server_closed" in ticket["limits"]):
+        shown.update(limits=["server_closed"], closed_server=server, closed_until=closed[server])
+    elif "server_closed" in ticket["limits"]:
+        shown["limits"] = []
     if priority == OWNER_PRIORITY:
         shown["priority_reason"] = ticket.get("priority_reason")
         if ticket.get("priority_inherited"):
@@ -444,6 +459,7 @@ def rows(tasks: Path) -> list[dict[str, Any]]:
 
     # Share observations only within this listing. Admission and single-ticket views still read fresh state.
     ordered = tickets(tasks)
+    closed = placement.closed_servers()
     visible = []
     contenders = []
     for ticket in ordered:
@@ -464,9 +480,9 @@ def rows(tasks: Path) -> list[dict[str, Any]]:
             if _precedes(other, ticket):
                 if _blocks_capacity(other, ticket, wanted) and waiting:
                     position += 1
-                if meter is not None and _blocks_meter(other, ticket, meter) and waiting:
+                if meter is not None and _blocks_meter(other, ticket, meter, closed) and waiting:
                     position += 1
-        live.append(_view(ticket, alive, position))
+        live.append(_view(ticket, alive, position, closed))
     active_prepared = {ticket["prepared_file"] for ticket in ordered if ticket.get("prepared_file")}
     prepared = [prepared_work.view(item) for item in prepared_work.list_prepared(tasks)
                 if item["file"] not in active_prepared and not prepared_work.has_answered_record(item, tasks=tasks)]
@@ -649,7 +665,7 @@ def _limits(exc: BaseException) -> list[str]:
 def _host_full(exc: BaseException) -> bool:
     limits = _limits(exc)
     if isinstance(exc, placement.PlacementError):
-        return exc.code == "placement_server_ineligible" and _PEER_FULL.issuperset(limits)
+        return exc.code == "server_closed" or (exc.code == "placement_server_ineligible" and _PEER_FULL.issuperset(limits))
     # Its turn on a subscription queues a start only by itself: a release hold beside it still refuses at once.
     return limits == [_PACE] or (bool(_HOST_LIMITS.intersection(limits)) and not _HARD_LIMITS.intersection(limits))
 
@@ -943,7 +959,7 @@ class Submission:
         request = cast("Ticket", self.request)
         request["line"] = line
         if request["waits_for"] != [_PACE]:  # which is a start's place on its subscription until it has started
-            request["waits_for"] = sorted((_FREED_BY_JOBS | {_PACING}).intersection(request["waits_for"]))  # the rest was admitted
+            request["waits_for"] = sorted((_CAPACITY_WAITS | {_PACING}).intersection(request["waits_for"]))  # the rest was admitted
         with _locked():
             if self.ticket is None:
                 self._join(request)
@@ -974,8 +990,25 @@ class Submission:
         full = _host_full(exc)
         if self.ticket is None and (self.request is None or self.at_once or not full):
             return False
+        if isinstance(exc, placement.MainClosed):
+            if exc.head is None:
+                self._can_use(exc.decision)
+            else:
+                self.confirmed(exc.decision, exc.head)
         limits = _limits(exc) or [str(reason or bucket)]
         before = cast("Ticket", self.ticket or self.request)
+        unreachable = isinstance(exc, placement.PlacementError) and (
+            exc.code == "placement_unreachable"
+            or (exc.code == "placement_server_ineligible" and limits[0] in _NO_ANSWER)
+        )
+        deadline = before.get("peer_retry_until")
+        if unreachable:
+            now = time.monotonic()
+            if deadline is None:
+                deadline = now + _PEER_GRACE_S
+            full = now < deadline
+        elif self.decides or _PEER_FULL.intersection(limits) or "server_closed" in limits:
+            deadline = None
         known = set(before["waits_for"])
         # Only its turn put it in the queue, and now the subscription is closed or used up: refused, as a new start is.
         turn_lost = bool(before.get("for_turn")) and "subscription" in limits and not full
@@ -984,7 +1017,7 @@ class Submission:
         seen = set(_limits(exc)) - {"queue_order", "release_pause"}
         if not _limits(exc) and reason is store.RefusalReason.SUBSCRIPTION_CAPACITY:
             seen = {_PACING}
-        if seen and (full or self.decides):
+        if seen and (full or self.decides) and not unreachable:
             known = seen | (known & {_PACING} if self.decides else known)
         waits_for = sorted(known)
         meter = before.get("meter")
@@ -1004,7 +1037,7 @@ class Submission:
         holds_back = (
             (not is_prepared) and (not waiting_owner_cap)
             and (full or (learned_nothing and bool(waits_for)))
-            and _FREED_BY_JOBS.issuperset(waits_for)
+            and _CAPACITY_WAITS.issuperset(waits_for)
         )
         # The same for the subscription: a try that ended anywhere else, as at its turn's child cap, could not use it.
         holds_turn = (
@@ -1028,6 +1061,7 @@ class Submission:
                 fallback = ({"server": placement.MAIN, "review_main_account": self.ticket["review_main_account"]}
                             if "review_main_account" in self.ticket else {})
                 _save({**held, **fallback,
+                       "peer_retry_until": deadline,
                        "limits": limits, "waits_for": waits_for, "holds_back": holds_back,
                        "holds_turn": holds_turn, "waiting_owner_cap": waiting_owner_cap,
                        "meter": meter, "line": line,
@@ -1035,7 +1069,8 @@ class Submission:
                        "tries": held["tries"] + 1, "never_started_reason": str(bucket),
                        "refusal_reason": None if reason is None else str(reason)})
         # Host state that could be read when the wait began may not be readable now. That is no wait for capacity.
-        if full or (reason is not None and reason.retryable and "host_reading" not in limits and not turn_lost):
+        if full or (not unreachable and reason is not None and reason.retryable
+                    and "host_reading" not in limits and not turn_lost):
             raise Queued(self.ticket, again=True) from None
         return True
 
@@ -1307,6 +1342,9 @@ def _still_waiting(ticket: Ticket, *, account_pinned: bool) -> bool:
     """A hint to skip this tick only. Never grant capacity or rely on yesterday's peer list."""
     if ticket.get("writer_run") or ticket.get("prepared_file") or _own_record(ticket) is not None:
         return False
+    if ticket["server"] in placement.closed_servers():
+        # A full try clears any unplanned outage deadline when a planned closure takes over.
+        return ticket.get("peer_retry_until") is None
     if ticket.get("waiting_owner_cap"):
         return len(active_owner_tasks(
             exclude_task_id=ticket["task_id"], exclude_file=ticket["file"], before=ticket,
@@ -1324,7 +1362,7 @@ def _still_waiting(ticket: Ticket, *, account_pinned: bool) -> bool:
         return False
     if _needs_later_checks(ticket):
         mixed = (_held_by_line(ticket) and _PACE in ticket["waits_for"]
-                 and (_FREED_BY_JOBS | {_PACE}).issuperset(ticket["waits_for"]))
+                 and (_CAPACITY_WAITS | {_PACE}).issuperset(ticket["waits_for"]))
         if account_pinned and ticket.get("meter") and not ticket["unfit"] and (ticket.get("holds_turn") or mixed):
             return _waiting_for_turn(ticket, ticket["meter"])
         return False
