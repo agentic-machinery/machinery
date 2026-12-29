@@ -225,6 +225,7 @@ class PendingAck:
     journal_entry_id: int | None
 
 
+EventSink = Callable[[dict[str, Any]], None]
 JournalWriter = Callable[[JournalRecord], int]
 ClockFn = Callable[[], float]
 SleepFn = Callable[[float], None]
@@ -1580,7 +1581,7 @@ class _WorkerWatcher:
                         return status
         return "missing"
 
-    def poll_ended(self) -> list[dict[str, str]]:
+    def poll_ended(self, *, before_report: EventSink | None = None) -> list[dict[str, str]]:
         """Discover new active workers and return unreported terminal workers, persisting reported ones."""
         changed_files = self._changed_files()
         if self._parent_task_id is not None:
@@ -1672,6 +1673,8 @@ class _WorkerWatcher:
                     ended[key] = status
             if ended:
                 for key in sorted(ended):
+                    if before_report is not None:
+                        before_report({"event": "worker-ended", "task_id": key[0], "run_nonce": key[1]})
                     self._watched.discard(key)
                     if key not in self._reported_set:
                         self._reported.append(key)
@@ -2873,6 +2876,7 @@ class _PRWatcher:
         now_mono: float,
         now_utc: float,
         consume_events: bool = True,
+        before_report: EventSink | None = None,
         predecessor_state_paths: Sequence[Path] = (),
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Refresh watched PRs (at most once per repo per interval) and return ``(events, all_prs)``."""
@@ -3121,6 +3125,8 @@ class _PRWatcher:
                     seen_facts = self._reported_facts.get(pr_id, [])
                     for event_kind, fact_token in candidate_events:
                         if fact_token not in seen_facts:
+                            if before_report is not None:
+                                before_report({"event": event_kind, "repo": repo, "number": num, "fact": fact_token})
                             wake_events.append({
                                 "repo": repo,
                                 "number": num,
@@ -3235,12 +3241,17 @@ def run_seat_wait(
     pr_poll_interval_s: float = pr_wait.DEFAULT_PR_POLL_INTERVAL_S,
     repo_pr_reader: RepoPRReader | None = None,
     verdict_login: str | None = None,
+    before_report: EventSink | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Wait until seat-waking mail arrives, a watched worker ends, a watched PR wakes, or timeout expires.
 
     When ``deliver_mail`` is True, real (non-routine) deliveries are claimed under
     ``worker_id`` and returned with their body and fence token in the same wake while
     routine deliveries are filed and settled silently.
+
+    An external waiter can durably forward worker and PR facts with ``before_report``.
+    The sink must be idempotent. It runs before marking a fact reported, so a
+    failure leaves the fact eligible for replay on the next wait.
 
     Returns ``(payload, ok)`` where ``ok`` is True for ``mail``, ``workers``, ``pr``, and ``timeout``,
     and False for ``unknown``.
@@ -3458,7 +3469,7 @@ def run_seat_wait(
             workers_snap: list[dict[str, Any]] = []
             if watcher is not None:
                 try:
-                    ended = watcher.poll_ended()
+                    ended = watcher.poll_ended(before_report=before_report)
                 except WorkerWatcherError as exc:
                     err_payload = {
                         "content_included": False,
@@ -3512,6 +3523,7 @@ def run_seat_wait(
                     now_mono=clock(),
                     now_utc=utc_now().timestamp(),
                     consume_events=True,
+                    before_report=before_report,
                     predecessor_state_paths=_predecessor_pr_paths(),
                 )
                 if pr_events:
