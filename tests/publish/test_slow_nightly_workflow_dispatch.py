@@ -103,6 +103,90 @@ def test_design_preview_starts_only_on_kubedojo_main_without_inputs(dispatch_cal
     assert calls == []
 
 
+@pytest.fixture
+def lab_pilot(dispatch_calls):
+    calls, send = dispatch_calls
+    reads = []
+    repo = "kube-dojo/kube-dojo.github.io"
+    workflow = "lab-pilot.yml"
+    endpoint = f"repos/{repo}/contents/.github/workflows/{workflow}?ref=main"
+
+    def run(*, target=repo, ref="main", inputs=None, extended=True, readable=True):
+        declarations = {
+            "control": {"type": "choice", "options": ["default-control", "test-control"], "default": "default-control"},
+        }
+        if extended:
+            declarations.update({
+                "runner": {"type": "choice", "options": ["test-stable", "test-next"], "default": "test-stable"},
+                "proofs": {"type": "choice", "options": ["test-all", "test-subset"], "default": "test-all"},
+            })
+        document = {"on": {"workflow_dispatch": {"inputs": declarations}}}
+
+        def runner(argv, **kwargs):
+            if argv[:3] == ["gh", "api", "--method"]:
+                reads.append(argv[:5])
+                assert argv[3:5] == ["GET", endpoint]
+                return subprocess.CompletedProcess(argv, 0, json.dumps(document), "") if readable else (
+                    subprocess.CompletedProcess(argv, 1, "", "HTTP 404")
+                )
+            return send(argv, **kwargs)
+
+        args = ["workflow-run", "--repo", target, "--workflow", workflow, "--ref", ref]
+        if inputs is not None:
+            args += ["--inputs", json.dumps(inputs)]
+        return pub.main(args, runner=runner)
+
+    return run, reads, calls
+
+
+@pytest.mark.parametrize("extended", [False, True], ids=["control-only", "three-inputs"])
+def test_lab_pilot_dispatches_declared_inputs_and_allows_workflow_defaults(lab_pilot, extended):
+    """Each version of the workflow supplies the allowed choices and the omitted-input defaults."""
+    run, reads, calls = lab_pilot
+    inputs = {"control": "test-control"}
+    if extended:
+        inputs.update({"runner": "test-next", "proofs": "test-subset"})
+    assert run(inputs=inputs, extended=extended) == 0
+    assert run(extended=extended) == 0
+    assert len(reads) == 2
+    dispatch = [
+        "gh", "workflow", "run", "lab-pilot.yml",
+        "--repo", "kube-dojo/kube-dojo.github.io", "--ref=main",
+    ]
+    assert calls == [[*dispatch, *(f"--raw-field={key}={value}" for key, value in inputs.items())], dispatch]
+
+
+@pytest.mark.parametrize(("extended", "inputs"), [
+    (True, {"undeclared": "test-control"}),
+    (True, {"runner": "outside-options"}),
+    (False, {"runner": "test-next"}),
+    (False, {"proofs": "test-subset"}),
+    (False, {"control": "outside-options"}),
+])
+def test_lab_pilot_refuses_input_or_choice_absent_from_main(lab_pilot, extended, inputs):
+    run, reads, calls = lab_pilot
+    assert run(inputs=inputs, extended=extended) == 2
+    assert len(reads) == 1
+    assert calls == []
+
+
+@pytest.mark.parametrize("target", [
+    {"target": "agentic-machinery/machinery"},
+    {"ref": "feature/lab-pilot"},
+], ids=["other-repository", "other-ref"])
+def test_lab_pilot_refuses_other_repo_or_ref_before_reading_or_dispatching(lab_pilot, target):
+    run, reads, calls = lab_pilot
+    assert run(**target) == 2
+    assert reads == calls == []
+
+
+def test_lab_pilot_refuses_unreadable_main_workflow_even_with_no_inputs(lab_pilot):
+    run, reads, calls = lab_pilot
+    assert run(readable=False) == 2
+    assert len(reads) == 1
+    assert calls == []
+
+
 def test_repo_fork_scans_source_and_sends_only_the_authenticated_user_request(
     monkeypatch, synthetic_opsec, tmp_path, capsys,
 ):

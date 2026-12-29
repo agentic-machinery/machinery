@@ -217,6 +217,7 @@ _RELEASE_PROOF = "release-proof.yml"
 _WORKSPACE_SMOKE = "personal-workspace-smoke.yml"
 # Builds a downloadable preview and never deploys. Its file is only trusted on that repository's main.
 _DESIGN_PREVIEW = "design-preview-artifact.yml"
+_LAB_PILOT = "lab-pilot.yml"
 _NO_INPUT_WORKFLOWS = frozenset({
     _DESIGN_PREVIEW,
     "publish-machinery-shfmt.yml",
@@ -227,6 +228,7 @@ _NO_INPUT_WORKFLOWS = frozenset({
 WORKFLOWS = frozenset({
     _WORKSPACE_SMOKE,
     _RELEASE_PROOF,
+    _LAB_PILOT,
     "ci.yml",
     "deploy-pages.yml",
     "pytest-slow-nightly.yml",
@@ -383,6 +385,10 @@ def _workflow_input_schema(workflow: str, *, product_root: Path | None = None) -
         document = yaml.load(path.read_text(encoding="utf-8"), Loader=_WORKFLOW_YAML_LOADER)
     except (OSError, UnicodeError, yaml.YAMLError):
         return None
+    return _workflow_dispatch_schema(document)
+
+
+def _workflow_dispatch_schema(document: object) -> dict[str, tuple[object, bool]] | None:
     if not isinstance(document, dict):
         return None
     triggers = document.get("on")
@@ -419,6 +425,15 @@ def _workflow_input_accepted(kind: object, raw: object) -> bool:
         and kind in PATTERNS
         and isinstance(raw, str)
         and re.fullmatch(PATTERNS[kind], raw) is not None
+    )
+
+
+def _workflow_inputs_accepted(value, schema: dict[str, tuple[object, bool]] | None) -> bool:
+    if not isinstance(value, dict) or schema is None or set(value) - schema.keys():
+        return False
+    return all(
+        _workflow_input_accepted(kind, value[name]) if name in value else not required
+        for name, (kind, required) in schema.items()
     )
 
 
@@ -516,19 +531,16 @@ def _validate(verb, fields):
             valid = isinstance(value, (list, tuple)) and all(isinstance(x, str) for x in value)
         elif kind == "workflow_inputs":
             workflow = fields["workflow"]
-            input_schema = (
-                _workflow_input_schema(workflow) if isinstance(workflow, str) and workflow in WORKFLOWS else None
-            )
-            if workflow == "deploy-pages.yml" and input_schema == _PAGES_COMMIT:
-                input_schema = {}  # Only the publisher supplies the proved SHA, never the caller.
-            valid = isinstance(value, dict) and input_schema is not None and set(value) <= set(input_schema)
-            if valid:
-                required_inputs = {name for name, (_, is_required) in input_schema.items() if is_required}
-                valid = required_inputs <= set(value) and all(
-                    _workflow_input_accepted(input_kind, value[name])
-                    for name, (input_kind, _) in input_schema.items()
-                    if name in value
+            if workflow == _LAB_PILOT:
+                # Check the schema after verifying the destination and ref.
+                valid = isinstance(value, dict)
+            else:
+                input_schema = (
+                    _workflow_input_schema(workflow) if isinstance(workflow, str) and workflow in WORKFLOWS else None
                 )
+                if workflow == "deploy-pages.yml" and input_schema == _PAGES_COMMIT:
+                    input_schema = {}  # Only the publisher supplies the proved SHA, never the caller.
+                valid = _workflow_inputs_accepted(value, input_schema)
         elif kind == "assets":
             valid = isinstance(value, (list, tuple)) and bool(value) and all(isinstance(x, Asset) for x in value)
         elif kind in ENUMS:
@@ -6874,7 +6886,7 @@ def publish(
         # The CTO seat in safe mode lands nothing; dispatched workers keep landing their own PRs.
         raise gate.PublishBlocked(refusal)
     if (
-        verb == "workflow-run" and fields.get("workflow") in (_WORKSPACE_SMOKE, _RELEASE_PROOF)
+        verb == "workflow-run" and fields.get("workflow") in (_WORKSPACE_SMOKE, _RELEASE_PROOF, _LAB_PILOT)
         and isinstance(fields.get("inputs"), dict)
     ):
         fields["inputs"] = dict(fields["inputs"])
@@ -7404,11 +7416,25 @@ def publish(
                 row = _fleet_catalog_row(dest, env=environment, repos=_catalog_fleet_repos(gate._packaged_catalog()))
                 if row is None or row.repo.key != "machinery" or fields["ref"] != "main":
                     raise gate.PublishBlocked("OPSEC: release proof runs only on main of the machinery repository.")
-            if fields["workflow"] == _DESIGN_PREVIEW:
+            if fields["workflow"] in (_DESIGN_PREVIEW, _LAB_PILOT):
                 # The packaged registry: a profile cannot relabel another repository as KubeDojo.
                 row = _fleet_catalog_row(dest, env=environment, repos=_catalog_fleet_repos(gate._packaged_catalog()))
                 if row is None or row.repo.key != "kube-dojo" or fields["ref"] != "main":
-                    raise gate.PublishBlocked("OPSEC: the design preview runs only on main of the KubeDojo repository.")
+                    name = "the design preview" if fields["workflow"] == _DESIGN_PREVIEW else _LAB_PILOT
+                    raise gate.PublishBlocked(f"OPSEC: {name} runs only on main of the KubeDojo repository.")
+            if fields["workflow"] == _LAB_PILOT:
+                endpoint = f"repos/{gh_repo}/contents/.github/workflows/{_LAB_PILOT}?ref=main"
+                try:
+                    source = _dismiss_get(readiness_runner, endpoint, cwd, environment, raw=True)
+                    loader = _WORKFLOW_YAML_LOADER(source)
+                    try:
+                        lab_schema = _workflow_dispatch_schema(loader.get_single_data())
+                    finally:
+                        loader.dispose()
+                except (ValueError, RecursionError, OSError, subprocess.SubprocessError, yaml.YAMLError):
+                    lab_schema = None
+                if not _workflow_inputs_accepted(fields.get("inputs", {}), lab_schema):
+                    raise gate.PublishBlocked("OPSEC: invalid publisher field inputs.")
             argv.insert(3, fields["workflow"])
             option("ref")
             for name, value in fields.get("inputs", {}).items():
@@ -7894,7 +7920,8 @@ def _parse_args(argv):
                 "release-proof.yml runs only on machinery main. Supply commit_sha and product_commit (40 hex),\n"
                 "wheel_sha256 (64 hex), proof_nonce (16 to 64 hex), baseline_tag (vX.Y.Z), and shards (1 to 12).\n"
                 "All six values must be strings. Use lowercase hex.\n"
-                "design-preview-artifact.yml runs only on main of the KubeDojo repository and takes no inputs."
+                "design-preview-artifact.yml runs only on main of the KubeDojo repository and takes no inputs.\n"
+                "lab-pilot.yml runs only on main of the KubeDojo repository and uses the inputs declared there."
             )
             sub.formatter_class = argparse.RawDescriptionHelpFormatter
             sub.epilog = (
@@ -8435,7 +8462,7 @@ def _parse_args(argv):
     if args["verb"] == "workflow-run" and "inputs" in args:
         values = args["inputs"]
         try:
-            if args.get("workflow") in (_WORKSPACE_SMOKE, _RELEASE_PROOF):
+            if args.get("workflow") in (_WORKSPACE_SMOKE, _RELEASE_PROOF, _LAB_PILOT):
                 if len(values) != 1:
                     parser.error("repeated workflow inputs")
                 args["inputs"] = github_client.loads_strict_json(values[0], max_depth=512)
