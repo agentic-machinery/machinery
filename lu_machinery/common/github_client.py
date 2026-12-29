@@ -1626,17 +1626,14 @@ def _transport_process(command, *, input, env, cwd, timeout, limit=None, framed=
             raise subprocess.TimeoutExpired("gh", 0)
     deadline = None if timeout is None else time.monotonic() + timeout
     with (
-        _process_credentials(_without_tokens(os.environ) if env is None else env, cwd) as (environment, descriptors),
         (io.BytesIO() if not framed and limit is not None and limit <= select.PIPE_BUF else _spool()) as output,
         # Only the pinned gh executable with separate argv entries, never a shell.
-        # The one optional inherited descriptor is the read end of the account pipe.
         subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             command,
             stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env=environment,
-            pass_fds=descriptors,
+            env=env,
             cwd=cwd,
             start_new_session=True,
         ) as child,
@@ -1736,41 +1733,6 @@ def _env_token(env, host):
     names = _TOKEN_NAMES[:2] if host in ("github.com", "github.localhost") or host.endswith(".ghe.com") else _TOKEN_NAMES[2:]
     token = env.get(names[0]) or env.get(names[1])
     return re.sub(r"^(?:Bearer|token)\s+", "", token, flags=re.IGNORECASE) if token else None
-
-
-@contextmanager
-def _process_credentials(env, cwd):
-    """Native gh and the rollback path still need the caller's account.
-
-    For environment credentials only, let gh read its hosts document from
-    an anonymous pipe. The private hosts.yml link carries no data. Neither
-    the token nor the document is written to a regular file or child env.
-    """
-    import tempfile
-
-    from lu_machinery.common.scratch import ensure_scratch_root
-
-    host = env.get("GH_HOST", "github.com")
-    token = _env_token(env, host)
-    clean = _without_tokens(env)
-    if not token:
-        yield clean, ()
-        return
-    # Include the account fields so gh does not start a migration query
-    # (or try to write back credentials) when there is no config.yml.
-    document = json.dumps({host: {"oauth_token": token, "user": "oauth", "users": {"oauth": {}}}}).encode()
-    if len(document) > select.PIPE_BUF:
-        raise ValueError("invalid GitHub credential")
-    with tempfile.TemporaryDirectory(dir=ensure_scratch_root()) as directory:
-        config = _config_dir(env, cwd) / "config.yml"
-        if config.is_file():
-            (Path(directory) / "config.yml").symlink_to(config)
-        read, write = os.pipe()
-        with os.fdopen(read, "rb") as stream:
-            with os.fdopen(write, "wb") as writer:
-                writer.write(document)
-            (Path(directory) / "hosts.yml").symlink_to(f"/dev/fd/{stream.fileno()}")
-            yield {**clean, "GH_CONFIG_DIR": directory}, (read,)
 
 
 def _remaining(deadline):
@@ -1926,21 +1888,21 @@ class _HTTPSRequest:
     def send(self, method, url, headers, body):
         import signal
         import socket
-        from concurrent.futures import ThreadPoolExecutor
 
         headers = {name.lower(): value for name, value in headers.items()}
         headers.setdefault("user-agent", "lu-machinery")
         if body is not None:
             headers.setdefault("content-type", "application/json")
         previous = {}
-        executor = ThreadPoolExecutor(max_workers=1)
-        future = None
+        executor = future = None
+        cleaning_up = False
 
         class Cancelled(Exception):
             pass
 
         def cancel(_signum, _frame):
-            raise Cancelled
+            if not cleaning_up:
+                raise Cancelled
 
         try:
             _remaining(self.deadline)
@@ -1955,7 +1917,14 @@ class _HTTPSRequest:
             if threading.current_thread() is threading.main_thread():
                 for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                     previous[signum] = signal.signal(signum, cancel)
-            future = executor.submit(self._exchange, method, url, headers, body, secret)
+            try:
+                from concurrent.futures import ThreadPoolExecutor
+
+                executor = ThreadPoolExecutor(max_workers=1)
+                future = executor.submit(self._exchange, method, url, headers, body, secret)
+            except RuntimeError:
+                # At interpreter exit both the first import and submission can be refused.
+                return _unavailable()
             response = future.result(timeout=_remaining(self.deadline))
             _remaining(self.deadline)
             if self.idle:
@@ -1975,12 +1944,14 @@ class _HTTPSRequest:
         except (OSError, ValueError, http.client.HTTPException, Cancelled):
             return _unavailable()
         finally:
+            cleaning_up = True
             if future is None or not future.done():
                 self.cancelled = True
                 if self.sock is not None:
                     with suppress(OSError):
                         self.sock.shutdown(socket.SHUT_RDWR)
-            executor.shutdown(wait=False, cancel_futures=True)
+            if executor is not None:
+                executor.shutdown(wait=False, cancel_futures=True)
             if self.idle:
                 self.idle[1].close()
             for signum, handler in previous.items():
@@ -5048,7 +5019,6 @@ def _run_command(args, *, runner=None, client=None, fresh=False, allow_stale=Fal
             except PublishBlocked:
                 return _result_process(args, Result(error="github_transport_unavailable"), {}, kwargs)
             args = [executable, *args[1:]]
-            kwargs["env"] = _without_tokens(environment)
         return (runner or subprocess.run)(args, **kwargs)
     limit = kwargs.pop("max_response_bytes", None)
     if limit is not None and (type(limit) is not int or limit < 0):

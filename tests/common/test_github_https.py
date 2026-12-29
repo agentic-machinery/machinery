@@ -320,20 +320,44 @@ def test_cli_account_rotation_and_401_invalidate_cached_token(api, tmp_path):
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_native_and_rollback_keep_environment_credential_out_of_child(api, legacy, tmp_path):
+def test_native_and_rollback_preserve_gh_environment(api, legacy, tmp_path):
     api.env["GH_ENTERPRISE_TOKEN"] = TOKEN
     if legacy:
         api.env["LU_GITHUB_USE_GH"] = "1"
     with (tmp_path / "api").open("w") as helper:
         helper.write(
             "#!/bin/sh\n"
-            'test -z "$GH_ENTERPRISE_TOKEN" || exit 1\n'
-            'test -p "$GH_CONFIG_DIR/hosts.yml" || exit 2\n'
-            'grep -q "fixture-credential" "$GH_CONFIG_DIR/hosts.yml" || exit 3\n'
+            'test "$GH_CONFIG_DIR" = "$PWD" || exit 1\n'
+            'sh -c \'test "$GH_ENTERPRISE_TOKEN" = fixture-credential\' || exit 2\n'
             'printf "HTTP/2 200 OK\\n\\n{}"\n'
         )
     result = gh.run(["gh", "api", "user"], client=api.client(), native=not legacy, capture_output=True)
     assert result.returncode == 0 and result.stdout.endswith(b"{}")
+
+
+def test_signal_during_cleanup_preserves_reply_and_restores_handler(api, monkeypatch):
+    shutdown = ThreadPoolExecutor.shutdown
+
+    def interrupt(*args, **kwargs):
+        shutdown(*args, **kwargs)
+        signal.raise_signal(signal.SIGHUP)
+
+    monkeypatch.setattr(ThreadPoolExecutor, "shutdown", interrupt)
+    previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        assert api.client().request("GET", "user").status == 200
+        assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, previous)
+
+
+def test_executor_shutdown_returns_unavailable_without_sending(api, monkeypatch):
+    def stopped(*args, **kwargs):
+        raise RuntimeError("interpreter shutdown")
+
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", stopped)
+    assert api.client().request("GET", "user").status == 599
+    assert not api.calls
 
 
 def test_proxy_bypass_respects_subdomain_wildcard_and_port():
