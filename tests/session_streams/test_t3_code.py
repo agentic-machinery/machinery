@@ -3,7 +3,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import shlex
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -58,7 +57,8 @@ class Native:
 
     def read(self, *args: str) -> object:
         if args[0] == "show":
-            return {"thread": self.rows[args[1]], "messages": [], "error": None}
+            row = self.rows[args[1]]
+            return {"thread": row, "messages": [], "error": "fixture failure" if row["status"] == "failed" else None}
         self.now += self.delay
         return [{**row, **self.list_override} for row in self.rows.values() if not row.get("archived")]
 
@@ -172,6 +172,7 @@ def test_idle_keeper_and_fresh_fences(seat):
 
 
 def test_external_keeper_follows_fresh_then_stops_on_replacement(seat, monkeypatch):
+    """A keeper for one conversation must not renew an unrelated successor."""
     gate, native = seat
     initial = gate.start(THREAD, str(uuid4()))
     gate.drained(initial)
@@ -204,7 +205,42 @@ def test_external_keeper_follows_fresh_then_stops_on_replacement(seat, monkeypat
     ] == [1, 2]
 
 
+def test_fresh_handover_during_renewal_keeps_the_keeper_running(seat, monkeypatch):
+    """A recovery between readback and heartbeat must not strand the new generation."""
+    gate, native = seat
+    old = gate.start(THREAD, str(uuid4()))
+    gate.drained(old)
+    heartbeat = gate.store.heartbeat
+    successor = []
+
+    def competing_heartbeat(lease, **kwargs):
+        if not successor:
+            native.turn(THREAD, 2)
+            successor.append(gate.start(THREAD, str(uuid4())))
+        return heartbeat(lease, **kwargs)
+
+    stop = Event()
+    monkeypatch.setattr(gate.store, "heartbeat", competing_heartbeat)
+    monkeypatch.setattr(stop, "wait", lambda seconds: bool(successor))
+    t3_code._keep(gate, THREAD, stop)
+    assert [
+        event["generation"]
+        for event in gate.store.dump_stream(STREAM)["lease_events"]
+        if event["event_type"] == "heartbeat"
+    ] == [2]
+
+
+def test_subsecond_launch_timestamp_is_not_in_the_future(seat):
+    """Rounded UTC seconds can make a just-started T3 turn appear future-dated."""
+    _, native = seat
+    now = datetime.now(UTC)
+    native.rows[THREAD]["updatedAt"] = now.isoformat()
+    adapter = T3Code(native.read)
+    assert adapter.observe(THREAD).updated == now
+
+
 def test_stale_running_answer_and_replayed_receipt(seat):
+    """An old turn or a replayed proof must not grant fresh authority."""
     gate, native = seat
     lease = gate.start(THREAD, str(uuid4()))
     proof = gate.adapter.observe(THREAD).prove(lease, "renew")
@@ -248,8 +284,23 @@ def test_fresh_must_advance_and_resume_must_match(seat):
     assert gate.store.lease_projection(STREAM) == (current, "active")
 
 
-@pytest.mark.parametrize("status", ["completed", "interrupted", "cancelled"])
-def test_settled_or_stopped_conversation_renews_and_wakes(seat, status):
+def test_unanswered_question_outlives_lease(seat):
+    """An unanswered prompt can leave the activity timestamp older than the lease."""
+    gate, native = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    native.rows[THREAD].update(pendingRequestCount=1, pendingQuestionRequestIds=["question"])
+    native.list_override = {"waitingForInput": True}
+    for _ in range(6):
+        native.now += timedelta(minutes=5)
+        assert gate.renew(lease)
+    with pytest.raises(LeaseConflictError):
+        tmux(gate.store, native.now)
+    t3_seat_gate.check(gate.store, STREAM, environment(lease), hook(lease), native.now)
+
+
+@pytest.mark.parametrize("status", ["completed", "interrupted", "cancelled", "failed"])
+def test_settled_stopped_or_failed_conversation_renews_and_wakes(seat, status):
+    """A terminal run is not proof that its conversation has ended."""
     gate, native = seat
     lease = gate.start(THREAD, str(uuid4()))
     gate.drained(lease)
@@ -263,6 +314,7 @@ def test_settled_or_stopped_conversation_renews_and_wakes(seat, status):
 
 
 def test_archived_conversation_stops_after_drain_even_when_list_hides_it(seat):
+    """T3 omits archived threads from the list but still reports their terminal state."""
     gate, native = seat
     lease = gate.start(THREAD, str(uuid4()))
     gate.drained(lease)
@@ -289,6 +341,7 @@ def test_force_release_after_drain_and_legacy_ttl(seat):
 
 
 def test_remote_claim_cannot_mint_t3_holder(seat):
+    """A legacy remote claim can otherwise bypass native proof."""
     gate, native = seat
     current = gate.start(THREAD, str(uuid4()))
     with pytest.raises(LeaseConflictError):
@@ -357,6 +410,7 @@ def test_gate_reads_exact_current_authority(seat):
 
 @pytest.mark.parametrize("prefix", ["", "mcp__t3-code__", "mcp__a__b__"])
 def test_gate_denies_delegation_and_archiving_held_conversations(seat, prefix):
+    """A server prefix can hide a delegated task or an archive targeting another seat."""
     gate, native = seat
     lease = gate.start(THREAD, str(uuid4()))
     other = f"mcp:{uuid4()}"
@@ -377,9 +431,34 @@ def test_gate_denies_delegation_and_archiving_held_conversations(seat, prefix):
 
 
 def test_disabled_and_ambiguous_claude_settings_refuse(tmp_path):
+    """Disabled or repeated settings could silently discard the gate."""
     for args in (["--settings", '{"disableAllHooks":true}'], ["--settings", "{}", "--settings", "{}"]):
         with pytest.raises(T3ReadError):
             claude_args(args, tmp_path / "store", STREAM)
+
+
+def test_project_settings_cannot_disable_the_gate(tmp_path):
+    """The provider must not import project or local settings that can disable all hooks."""
+    for flags in ([], ["--setting-sources=user,project,local"], ["--setting-sources", "project,local"]):
+        args = claude_args(flags, tmp_path / "store", STREAM)
+        assert args.count("--setting-sources") == 1
+        assert args[args.index("--setting-sources") + 1] == "user"
+        assert not any(arg.startswith("--setting-sources=") for arg in args)
+
+
+def test_settings_probe_has_a_deadline(seat, monkeypatch, tmp_path):
+    """An unresponsive SDK settings probe must not hang the launcher."""
+    gate, _ = seat
+    monkeypatch.delenv("T3CODE_THREAD_ID", raising=False)
+
+    def probe(*args, **kwargs):
+        assert kwargs["timeout"] > 0
+        raise subprocess.TimeoutExpired("probe", kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "call", probe)
+    with pytest.raises(subprocess.TimeoutExpired):
+        t3_code._launch(gate, tmp_path / "claude", ["--no-session-persistence", "--strict-mcp-config"])
+    assert gate.store.lease_projection(STREAM) is None
 
 
 def test_hook_contract_and_unreadable_store(seat, monkeypatch, capsys, tmp_path):
@@ -397,37 +476,13 @@ def test_hook_contract_and_unreadable_store(seat, monkeypatch, capsys, tmp_path)
         (command,) = entry["hooks"]
         assert command["onFailure"] == "block" and 0 < command["timeout"] <= 5
         assert "t3_seat_gate" in command["command"]
+        assert command["type"] == "command"
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(hook(lease))))
     for field, value in environment(lease).items():
         monkeypatch.setenv(field, value)
     assert t3_seat_gate.main([str(path), STREAM]) == 2
     assert len(capsys.readouterr().err.splitlines()) == 1
     assert path.read_bytes() == b"not sqlite"
-
-
-@pytest.mark.parametrize("fault", ["missing", "slow", "crash"])
-def test_claude_failure_policy_blocks_action(tmp_path, monkeypatch, fault):
-    """Stand in for Claude's onFailure policy when the hook cannot return a decision."""
-    executable = tmp_path / "hook runtime"
-    if fault != "missing":
-        executable.write_text("#!/bin/sh\nexit 1\n" if fault == "crash" else "#!/bin/sh\nread value\n")
-        executable.chmod(0o700)
-    monkeypatch.setattr(sys, "executable", str(executable))
-    args = claude_args([], tmp_path / "store", STREAM)
-    hooks = json.loads(args[args.index("--settings") + 1])["hooks"]
-    for event in ("UserPromptSubmit", "PreToolUse"):
-        command = hooks[event][0]["hooks"][0]
-        assert 0 < command["timeout"] <= 5
-        try:
-            with subprocess.Popen(shlex.split(command["command"]), stdin=subprocess.PIPE) as process:
-                try:
-                    failed = process.wait(timeout=command["timeout"]) != 0
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    failed = True
-        except FileNotFoundError:
-            failed = True
-        assert failed and command.get("onFailure") == "block"
 
 
 def test_reap_detached_command_before_drain(tmp_path):

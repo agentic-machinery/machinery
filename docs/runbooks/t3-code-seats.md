@@ -16,6 +16,8 @@ exec /opt/machinery/bin/python -I -m lu_machinery.session_streams.t3_code \
 
 Start the conversation with `t3 thread start` using the Claude provider. Use the default `claudeAgent` instance and a thread created through the CLI. Keep hooks enabled in Claude's effective settings. The wrapper adds the same blocking command to UserPromptSubmit and PreToolUse with a three-second timeout. Claude's [hook failure policy](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails) covers missing commands, crashes and timeouts. A store read failure or a mismatched holder exits 2. Leave ordinary providers and tmux launchers on their existing paths.
 
+The seat provider loads Claude user settings and the launch settings supplied by T3. Project and local settings are excluded because a writable project could disable every hook. Place required host policy in trusted user or managed settings before opting in.
+
 ## What holds the seat
 
 The wrapper checks the exact `mcp:<uuid>` in both `t3 thread show` and the project's `t3 thread list`. It binds the UUID to the store's app-thread task and the Claude session ID to its instance. It checks the turn, provider and timestamps. Each read pair must finish within ten seconds. An idle conversation may have an old last activity time. A new launch needs a recent running turn.
@@ -30,6 +32,8 @@ After the first launch, run the keeper in a separate operator process outside T3
 ```
 
 The keeper reads T3 every minute and renews the exact 900-second lease. The timing settings live in `lu_machinery/config/t3_seats.yaml`. The keeper follows fresh provider sessions in that conversation and stops on replacement by another conversation or expiry. A missing or contradictory answer cannot renew the lease. Settled conversations and turns stopped by the owner keep their seat. A new message can wake a settled conversation. An archived conversation stops renewal and closes after drain. T3 omits archived conversations from the project list, so the keeper requires the matching archived thread in `show` and its absence from `list`.
+
+An unanswered question can leave the turn running with a pending request. The keeper renews that turn and a failed turn with no active run. A transient preparing, queued or starting state can miss a renewal. The keeper retries with a fresh pair of readings before expiry. Unknown states supply no proof.
 
 The gate blocks `delegate_task` because stopping a coordinator would also stop its delegated tasks. It also blocks `t3_thread_organize` with `archive` for any conversation holding a seat in the store. Settling stays available.
 

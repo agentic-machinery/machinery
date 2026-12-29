@@ -12,7 +12,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
 from uuid import UUID, uuid4
@@ -32,7 +32,6 @@ from .model import (
     isoformat_z,
     parse_timestamp,
     sha256_text,
-    utc_now,
 )
 from .store import T3_HOLDER_HARNESS, LeaseConflictError, SessionStreamStore
 
@@ -119,7 +118,7 @@ class Snapshot:
 @dataclass(frozen=True)
 class T3Code:
     read: Callable[..., object]
-    now: Callable[[], datetime] = utc_now
+    now: Callable[[], datetime] = lambda: datetime.now(UTC)
 
     def observe(self, thread: str) -> Snapshot:
         """Read both views. updatedAt is last activity, even for an idle but live thread."""
@@ -154,7 +153,7 @@ class T3Code:
             or not isinstance(run, str)
             or not run.startswith(prefix)
             or not run[len(prefix) :].isdigit()
-            or row["status"] not in ("running", "completed", "interrupted", "cancelled")
+            or row["status"] not in ("running", "completed", "interrupted", "cancelled", "failed")
             or "activeRunId" not in row
             or "error" not in detail
             or (row["status"] in ("running", "completed") and detail["error"] is not None)
@@ -325,6 +324,17 @@ class Seat:
 def claude_args(args: list[str], database: Path, stream: str) -> list[str]:
     """Merge into the SDK's flag settings so the gate travels with this provider only."""
     args = args.copy()
+    # Project and local settings are writable by Claude. Neither may disable the gate.
+    sources = [i for i, arg in enumerate(args) if arg.partition("=")[0] == "--setting-sources"]
+    if len(sources) > 1:
+        raise T3ReadError("ambiguous Claude settings sources")
+    if sources:
+        start = sources[0]
+        end = start + (1 if "=" in args[start] else 2)
+        if end > len(args) or (end == start + 2 and args[end - 1].startswith("--")):
+            raise T3ReadError("missing Claude settings sources")
+        del args[start:end]
+    args.extend(["--setting-sources", "user"])
     if args.count("--settings") > 1 or any(arg.startswith("--settings=") for arg in args):
         raise T3ReadError("ambiguous Claude settings")
     if "--settings" not in args:
@@ -410,12 +420,20 @@ def _keep(seat: Seat, thread: str, stop: Event) -> None:
         if lease.holder != holder(thread, lease.holder.instance_id):
             return
         try:
-            if not seat.renew(lease):
-                return
+            renewed = seat.renew(lease)
+        except LeaseConflictError:
+            # A fresh provider can recover between our read and the fenced write.
+            renewed = False
         except subprocess.SubprocessError, ValueError, OSError:
             # A turn can change between show and list. Retry with a fresh pair only.
             if seat.adapter.now() >= parse_timestamp(lease.expires_at):
                 return
+            renewed = True
+        if not renewed:
+            current = seat.store.lease_projection(seat.stream)
+            if not current or current[1] != "active" or current[0].lease_id == lease.lease_id:
+                return
+            continue
         if stop.wait(timing()["renew_seconds"]):
             return
 
@@ -435,6 +453,7 @@ def _launch(seat: Seat, claude: Path, args: list[str]) -> int:
         return subprocess.call(
             ["claude", *args],
             executable=claude,
+            timeout=timing()["command_seconds"],
             env={k: v for k, v in os.environ.items() if not k.startswith("SESSION_STREAM_")},
         )
     command = [str(claude), *claude_args(args, seat.store.database.path, seat.stream)]
