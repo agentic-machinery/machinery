@@ -903,8 +903,10 @@ class Host:
                 }
                 if sample := _output_sample(self.launch_dir(h, n), h):
                     output[str(n)] = sample
+            # Launches that a T3 Code conversation shows (``t3_backend``). An older main ignores the key.
+            shown = [int(n) for n in launches if (self.root / "t3" / f"{h}-{n}.json").exists()]
             return {"fence": self._tombstoned(h) or self._fenced(h), "launches": launches,
-                    **({"output": output} if output else {})}
+                    **({"output": output} if output else {}), **({"conversations": shown} if shown else {})}
 
     def watch(self, h: str, n: int) -> dict[str, bool]:
         """Main saw a live cgroup. Wait for it to disappear without holding the lock needed by stop.

@@ -40,6 +40,8 @@ untried here.
 
 - No state word means the dispatcher reports a running worker. `waits` includes
   startup, settlement, missing or damaged records and unknown states.
+- A run with a conversation of its own, see the [worker layer](../t3-code/worker-layer.md),
+  is left out here. A row that it had is archived.
 - `done` requires an explicit successful result and finish time. It settles
   after ten minutes. `failed` settles after the next recorded open or 24 hours
   from finish. The feed keeps up to 200 rows, prioritizing live work and then

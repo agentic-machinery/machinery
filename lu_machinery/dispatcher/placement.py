@@ -254,6 +254,7 @@ class CheckReply:
     launches: Mapping[int, LaunchState]
     # Advisory only. Older peers and unreadable samples provide no times.
     output: Mapping[int, tuple[str, str | None]] = field(default_factory=dict)
+    conversations: frozenset[int] = frozenset()  # launches that have a T3 Code conversation of their own
 
 
 @dataclass(frozen=True)
@@ -3049,6 +3050,7 @@ class RemoteChild:
         self._next_wait_check = run.clock.now()
         self._watch: LaunchWatch | None = None
         self.on_output_sample: Callable[[int, str, str | None], None] | None = None
+        self.conversation = False  # T3 Code shows this launch, so the worker view must not
 
     def poll(self) -> int | None:
         if self.returncode is not None:
@@ -3101,6 +3103,7 @@ class RemoteChild:
         if not _check_reply_valid(reply):
             self.run._quarantine("check_invalid")  # the same evidence reconciliation treats as invalid
             raise PlacementImportRefused("check_invalid")
+        self.conversation = self.conversation or self.n in reply.conversations
         state = reply.launches.get(self.n)
         if state is None:
             # The server no longer knows a started launch: no evidence can ever arrive, so end typed.

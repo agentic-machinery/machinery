@@ -605,6 +605,13 @@ def _stream_attestation(source: str, model: str | None) -> dict:
                 resolved_model_source=source if model is not None else "pending")
 
 
+def _record_session_model(record: dict) -> None:
+    """Codex names its model only in its session file. Without one the record makes no claim, as before."""
+    session = record.get("session")
+    if isinstance(session, dict) and session.get("provider") == "codex" and session.get("model"):  # not-a-parameter: provider name
+        record.update(_stream_attestation("codex-rollout", session["model"]))
+
+
 def _submitted_prompt_already_published(record: dict, prompt: bytes, failed: str | None) -> bool:
     """True when exclusive prompt publication collided with the submitted bytes.
 
@@ -3743,7 +3750,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                         peer_state: Path, blobs: Mapping[str, bytes],
                         put_quota_bytes: int = placement.PlacementSettings.upload_budget_bytes) -> int:
     """Peer unit entry point. Build the provider launch from the verified upload."""
-    from lu_machinery.dispatcher import checks, hands_serve, output_schema
+    from lu_machinery.dispatcher import checks, hands_serve, output_schema, t3_backend
 
     request = placement.validate_request(blobs, task_id, run_nonce, put_quota_bytes=put_quota_bytes)
     needs_sources = agy_sandbox.placed_sources_required(request["agent"], request["options"], prompt=blobs["prompt"])
@@ -3854,7 +3861,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             placement._write_json(path, record, root=run_dir)
         if launch_number == 1:  # A Claude login retry keeps this checkout and its already seeded transcript.
             _prepare_native_session(spec)
-        invocation = _admit_invocation(spec, _build_invocation(spec, placed_tasks=state_dir), record)
+        invocation = admitted = _admit_invocation(spec, _build_invocation(spec, placed_tasks=state_dir), record)
         launch_env = dict(invocation.env)
         if start is None:
             if refusal := providers.read_only_refusal(spec.agent, invocation.env):
@@ -3870,6 +3877,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
         stdout_path = run_dir / "stdout"
         initial = _read_own_cgroup_memory_stats()
         runaway_check = _runaway_check(initial["oom_kill"] if initial else None)
+        conversation = t3_backend.open_run(peer_state, spec, record, launch_number, admitted)
         with (tempfile.TemporaryFile(dir=ensure_scratch_root()) as stdin, stdout_path.open("xb") as out,
               (run_dir / "stderr").open("xb") as err):
             stdin.write(invocation.stdin or b"")
@@ -3940,6 +3948,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             finally:
                 if child.returncode is None:
                     _end_lingering(child, spec)
+                if conversation is not None:
+                    conversation.close()
     finally:
         _mark_provider_ended(record, path)
         retain_sources = spec.mode == "read-only" and providers.is_ukrainian_content_task(spec.options)
@@ -4476,6 +4486,7 @@ def _project_placement(record: dict, outcome: dict) -> None:
             validated = session_retention.validate_session_record(raw_session)
             if validated is not None:
                 record["session"] = {**validated, "server": server, "account": account}
+                _record_session_model(record)
             else:
                 record["session"] = session_retention.missing_session(
                     agent, server=server, account=account, reason="placed_session_not_reported",
@@ -5036,6 +5047,10 @@ def _supervise_placed_provider(run: placement.PlacementRun, spec: TaskSpec, reco
         def checkpoint():
             if cancelled():
                 raise _Cancelled()
+            if remote is not None and remote.conversation and not record.get("t3_conversation"):
+                record["t3_conversation"] = True  # ``t3_worker_feed`` leaves this run out
+                with contextlib.suppress(OSError, ValueError):
+                    store.replace(record, path, require_existing=True)
 
         silence = dispatch_settle.SilenceWatch(spec.task_id, record["run_nonce"], spec.agent)
 
@@ -5072,6 +5087,8 @@ def _supervise_placed_provider(run: placement.PlacementRun, spec: TaskSpec, reco
                 if not run.cancel_marked():
                     run.cancel(record["run_nonce"])
                 return
+            if remote.conversation:  # a short run can end before the next checkpoint
+                record["t3_conversation"] = True
             _settle_placed_provider(run, spec, record, remote, stdout, stderr, schema)
             if remote.n != 1 or not record.get("claude_login_retry"):
                 return
@@ -5962,6 +5979,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                     )
                     if settled_session is not None:
                         record["session"] = settled_session
+                        _record_session_model(record)
             elif spec.agent in session_retention.SUPPORTED_PROVIDERS and "session" not in record:
                 record["session"] = session_retention.missing_session(
                     spec.agent, server=placed_server, account=_session_account(record),

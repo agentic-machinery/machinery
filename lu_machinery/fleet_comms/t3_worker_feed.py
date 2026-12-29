@@ -190,6 +190,10 @@ def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float) -> None:
             elif status == "running" and not task.get("settling_at"):
                 state = "asks" if pending.get(tid, 0) >= int(started) else "runs"
             active[tid] = key
+            if task.get("t3_conversation"):  # ``dispatcher.t3_backend`` shows this run in its own conversation
+                if key in rows:
+                    rows[key]["shown_elsewhere"] = True
+                continue
             row = rows.setdefault(key, dict(task=tid, nonce=nonce, started=started))
             if not row.get("plain"):
                 row["name"], row["plain"] = label(task, tasks)
@@ -289,6 +293,7 @@ class Feed:
                 pending = {r["task"]: r["started"] for r in rows.values() if r["state"] == "asks"}
             scan(self.tasks, rows, pending, now)
         keep = set(sorted(rows, key=lambda k: (not rows[k]["finished"], rows[k]["started"]), reverse=True)[:200])
+        keep = {k for k in keep if not rows[k].get("shown_elsewhere")}
         for key in list(rows.keys() - keep):
             if key not in saved["rows"]:
                 del rows[key]

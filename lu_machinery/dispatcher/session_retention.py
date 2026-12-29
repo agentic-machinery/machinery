@@ -95,8 +95,9 @@ _FORBIDDEN_SUFFIXES = (".key", ".pem", ".p12", ".pfx")
 _SESSION_RECORD_KEYS = frozenset({
     "schema", "provider", "id", "account", "server", "status", "kind", "place",
     "files", "bytes", "retained_at", "expires_at", "disposition", "disposition_reason",
-    "expired_at", "reason", "dev", "ino",
+    "expired_at", "reason", "dev", "ino", "model",
 })
+_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 
 
 class _ExportAborted(RuntimeError):
@@ -1011,9 +1012,9 @@ def export_codex_session(
         root = kept_sessions_root(dest_root, create=True)
         dest = root / entry_name(task_id, run_nonce)
         if dest.is_dir() and not dest.is_symlink():
-            return _existing_kept_record(
+            return _with_codex_model(_existing_kept_record(
                 dest, provider=_CODEX_FORMAT, session_id=thread_id, account=resolved_account, server=server,
-            )
+            ))
         staging = root / f".staging-{task_id}-{uuid.uuid4().hex}"
         staging.mkdir(mode=0o700)
         budget = _Budget.default(max_duration_s=max_duration_s)
@@ -1071,7 +1072,7 @@ def export_codex_session(
             server=server, task_id=task_id, run_nonce=run_nonce, budget=budget, now=now,
         )
         staging = None
-        return record
+        return _with_codex_model(record)
     except _ExportAborted as exc:
         return missing_session(_CODEX_FORMAT, server=server, account=resolved_account, session_id=expected_tid, reason=exc.reason)
     except (OSError, ValueError) as exc:
@@ -1345,6 +1346,30 @@ def _find_codex_rollout(codex_home: Path, thread_id: str) -> Path | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def _with_codex_model(record: dict[str, Any]) -> dict[str, Any]:
+    """Add the model that the session's turns name. Codex's output stream does not name it.
+
+    It is the model the CLI used for each turn, not proof of what the vendor served. Without exactly one, the
+    record says nothing.
+    """
+    if record["status"] != "available":
+        return record
+    place, models = Path(record["place"]), set()
+    kept = place.glob(f"sessions/*/*/*/rollout-*-{record['id']}.jsonl")
+    try:
+        for rollout in kept if record["kind"] == "kept" else (place,):
+            with rollout.open("rb") as stream:
+                for line in stream:
+                    if b'"turn_context"' in line:
+                        event = json_depth.loads(line, max_depth=json_depth.MAX_DEPTH_CEILING)
+                        if event["type"] == "turn_context":
+                            models.add(event["payload"]["model"])
+        model, = models
+    except (OSError, ValueError, LookupError, TypeError, RecursionError):
+        return record
+    return {**record, "model": model} if isinstance(model, str) and _MODEL_RE.fullmatch(model) else record
+
+
 def _find_claude_transcript(claude_dir: Path, session_id: str, worktree: Path | None = None) -> Path | None:
     projects = claude_dir / "projects"
     # claude_writer_config projects <task-scratch>/claude-*/projects -> <durable-login>/projects.
@@ -1420,7 +1445,7 @@ def inspect_native_session(
                 _CODEX_FORMAT, server=server, account=resolved_account, session_id=thread_id,
                 reason="native_rollout_not_found",
             )
-        return {
+        return _with_codex_model({
             "schema": SCHEMA,
             "provider": _CODEX_FORMAT,
             "id": thread_id,
@@ -1433,7 +1458,7 @@ def inspect_native_session(
             "retained_at": retained_dt.isoformat(),
             "expires_at": expires_dt.isoformat(),
             "disposition": "native",
-        }
+        })
     if agent == _CLAUDE_FORMAT:
         resolved_account = _default_account(_CLAUDE_FORMAT, account)
         session_id = extract_claude_session_id(stdout_path)
@@ -1484,6 +1509,10 @@ def validate_session_record(raw: object) -> dict[str, Any] | None:
             if value is not None and (not isinstance(value, str) or len(value) > 1024):
                 return None
             cleaned[key] = value
+    if "model" in raw:
+        if not isinstance(raw["model"], str) or not _MODEL_RE.fullmatch(raw["model"]):
+            return None
+        cleaned["model"] = raw["model"]
     for key in ("files", "bytes", "dev", "ino"):
         if key in raw:
             value = raw[key]

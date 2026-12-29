@@ -135,6 +135,22 @@ def test_recover_lost_launch_and_refuse_foreign_receipt(trial):
     assert not server.thread(foreign)["settledAt"]
 
 
+def test_a_run_with_its_own_conversation_is_not_shown_a_second_time(trial):
+    """Defect class: a worker that ``dispatcher.t3_backend`` shows also gets, or keeps, a row of this view."""
+    service, server = trial
+    # The flag reaches the record some seconds after the start, so a row can exist already.
+    path, thread = start(service, server)
+    change(path, t3_conversation=True)
+    other, _ = start(service, server, "deploy")
+    late = _write_task(service.tasks, "review")
+    change(late, started_at=json.loads(other.read_text())["started_at"], t3_conversation=True)
+    for _ in range(2):  # a row is forgotten once its archive was seen
+        assert service.tick(server)
+    assert server.thread(thread)["archivedAt"]
+    assert [row["task"] for row in service.load()["rows"].values()] == ["deploy"]
+    assert len(server.launches) == 2
+
+
 def test_damaged_and_unknown_states_wait_without_blocking_neighbors(trial):
     service, server = trial
     path, tid = start(service, server)

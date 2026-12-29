@@ -154,6 +154,33 @@ def test_codex_session_export_keeps_only_rollout_and_drops_auth_and_config(tmp_p
     }
 
 
+@pytest.mark.parametrize("kind", ["kept", "native"])
+@pytest.mark.parametrize("models, known", [(["gpt-a", "gpt-a"], "gpt-a"), (["gpt-a", "gpt-b"], None), ([], None), ([7], None)])
+def test_a_codex_record_names_the_one_model_its_session_names(tmp_path, kind, models, known):
+    """Defect class: a Codex record lacks the model that ran, or claims one that the session does not prove."""
+    home = tmp_path / "codex-home"
+    rollout = home / "sessions/2026/12/28" / f"rollout-2026-12-28T10-00-00-{_TID}.jsonl"
+    rollout.parent.mkdir(parents=True)
+    events = [{"type": "session_meta", "payload": {"id": _TID}},
+              {"type": "response_item", "payload": {"text": '"turn_context"', "model": "gpt-quoted"}},
+              *({"type": "turn_context", "payload": {"model": model}} for model in models)]
+    rollout.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+    stdout = tmp_path / "stdout.log"
+    stdout.write_text(json.dumps({"type": "thread.started", "thread_id": _TID}) + "\n", encoding="utf-8")
+    if kind == "kept":
+        session = session_retention.export_codex_session(
+            home, task_id="run", run_nonce="n", stdout_path=stdout, dest_root=tmp_path / "peer")
+    else:
+        session = session_retention.inspect_native_session("codex", env={"CODEX_HOME": str(home)}, stdout_path=stdout)
+    # The way every route takes: over the wire, through validation, into the task record.
+    record = {"session": session_retention.validate_session_record(json.loads(json.dumps(session)))}
+    assert record["session"]["status"] == "available"
+    worker._record_session_model(record)
+    assert record.get("resolved_model") == known
+    assert record.get("resolved_model_known", False) is (known is not None)
+    assert session_retention.validate_session_record({**session, "model": "a b"}) is None
+
+
 def test_claude_session_export_keeps_only_transcript_and_subagents_and_drops_credentials(tmp_path):
     """Defect class: read-only Claude session export copies .credentials.json, settings.json or .claude.json."""
     claude_dir = tmp_path / "claude-login"
