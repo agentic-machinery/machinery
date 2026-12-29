@@ -1149,3 +1149,37 @@ def test_sweep_decodes_unchanged_ledger_prefix_once_but_observes_rewrites(box, m
     assert ledger.read()[1] == 1
     ledger.path.write_bytes(original)
     assert ledger.read() == (box.records(), 0)
+
+
+def test_sweep_limits_decode_size_and_replays_every_manifest_node(tmp_path, monkeypatch):
+    writer = ledger_mod.Ledger(tmp_path)
+    nodes = [
+        {"path": f'{i}/"name\\\u2028', "mtime_ns": i, "size": 1, "type": "file", "sha256": "a" * 64}
+        for i in range(5000)
+    ]
+    writer.append({"event": "quarantine", "ledger_id": "large", "manifest": nodes, "newest_ctime": "old"})
+    writer.append({"event": "quarantined", "ledger_id": "large"})
+    reader = ledger_mod.Ledger(tmp_path, prefix=ledger_mod.LedgerPrefix())
+    decode = ledger_mod.json_depth.loads
+    sizes = []
+
+    def observe(data, **options):
+        sizes.append(len(data))
+        return decode(data, **options)
+
+    monkeypatch.setattr(ledger_mod.json_depth, "loads", observe)
+    entries, malformed = reader.entries()
+    assert not malformed
+    held = entries["large"]
+    assert held.state == "quarantined"
+    for _ in range(2):  # screening and the final check both need the full manifest
+        assert list(held.intent["manifest"]) == nodes
+    assert max(sizes) < 128 * 1024
+
+    raw = writer.path.read_bytes()
+    writer.path.write_bytes(raw.replace(b'"size":1', b'"size":2'))
+    assert list(reader.entries()[0]["large"].intent["manifest"])[-1]["size"] == 2
+    writer.path.write_bytes(raw.replace(b'"size":1', b'"size":?', 1))
+    assert reader.entries() == ({}, 2)
+    writer.path.write_bytes(raw)
+    assert reader.read() == ([json.loads(line) for line in raw.split(b"\n") if line], 0)

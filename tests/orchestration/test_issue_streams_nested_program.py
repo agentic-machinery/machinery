@@ -126,6 +126,20 @@ def test_videos_epic_and_its_native_child_resolve_to_one_stream():
     }
 
 
+def test_t3_code_epic_and_its_native_child_resolve_to_one_stream():
+    """Detect an unregistered t3-code epic or a membership check that rejects its child."""
+    epic, child = 15125, 15199
+    report = _audit_report({epic: [child]}, [epic, child])
+    report["generated_at"] = int(time.time())
+    assert report["effective_membership"][str(child)] == {
+        "epics": [epic],
+        "streams": ["t3-code"],
+        "via": "native",
+        "unique_stream": True,
+    }
+    assert make_membership_resolver(report)(child, epic) is True
+
+
 def test_membership_and_issue_resolvers_accept_program_child_only_under_its_epic():
     report = _audit_report({LIVE: [PARENT], PARENT: [PROGRAM], PROGRAM: [CHILD]}, [PARENT, PROGRAM, CHILD])
     report["generated_at"] = int(time.time())

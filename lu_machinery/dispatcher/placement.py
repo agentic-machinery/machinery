@@ -37,7 +37,7 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -87,6 +87,8 @@ DELIVERY_BLOB = "final-delivery"
 SESSION_BLOB = "session"
 ARTIFACT_MANIFEST = "artifact-manifest"
 TEST_ARTIFACTS_BLOB = "test-artifacts"
+AUTO_ARTIFACT_FILES = 1200  # not-a-parameter: headroom over the 1,039-file incident
+AUTO_ARTIFACT_BYTES = 64 * 1024**2  # not-a-parameter: automatic copies only, below the hard import budget
 MAX_ARTIFACT_FILES = 2048  # not-a-parameter: shared wire limit for numbered artifact blobs
 _MAX_ARTIFACT_DIRS = 1024  # not-a-parameter: shared tree limit for peer export and main validation
 _MAX_ARTIFACT_OMISSIONS = MAX_ARTIFACT_FILES + _MAX_ARTIFACT_DIRS
@@ -105,6 +107,7 @@ RECENT_START_WINDOW_S = 60.0  # not-a-parameter: 1-minute kernel loadavg lag win
 RECENT_START_LOAD_STEP = 0.30  # not-a-parameter: immediate per-start load credit before loadavg rises (#3584)
 SERVER_BALANCE_MARGIN = 0.25  # not-a-parameter: anti-flapping margin preferring peer near equal load (#3584)
 PLACED_AGENTS = frozenset({"agy", "claude", "codex", "cursor", "grok", "opencode"})
+PLACED_DEADLINES = ("hard_timeout", "silence_timeout", "initial_response_timeout")
 # Agents whose workspace-write run may be placed: the peer runs them as main runs a write worker, in a checkout of
 # the start head, and main lands their commits (``worker._land_placed_commits``).
 PLACED_WRITE_AGENTS = frozenset({"agy", "claude", "codex"})
@@ -1401,13 +1404,20 @@ def launch_blobs(spec, record: Mapping[str, Any], *,
     return pack_launch(spec, record, staged, budget)
 
 
+def _check_deadlines(record: Mapping[str, Any]) -> None:
+    for name in PLACED_DEADLINES:
+        if not _number(record.get(name)):
+            raise PlacementError(f"placement_invalid_{name}")
+
+
 def pack_launch(spec, record: Mapping[str, Any], staged: dict[str, bytes], budget: int) -> dict[str, bytes]:
     """Use the same wire representation to price the upload at admission and to launch it."""
     target = write_boundary._final_delivery(dict(record), spec.task_id, record["run_nonce"])
     request = {name: getattr(spec, name) for name in (
         "task_id", "mode", "agent", "model", "effort", "provider", "claude_account", "codex_account",
     )}
-    request.update({name: record[name] for name in ("run_nonce", "hard_timeout", "silence_timeout", "initial_response_timeout")})
+    _check_deadlines(record)
+    request.update({name: record[name] for name in ("run_nonce", *PLACED_DEADLINES)})
     options = {name: value for name, value in spec.options.items() if name in PLACED_OPTIONS}
     # Legacy peers enforce an exact option allowlist. Keep their wire format for ordinary work.
     if "rules" in options or "rules_sha256" in options:
@@ -1499,8 +1509,9 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
         raise PlacementError("placement_request_invalid", "invalid input document") from exc
     if not isinstance(request, dict):
         raise PlacementError("placement_request_invalid")
+    _check_deadlines(request)
     required = {"version", "task_id", "run_nonce", "mode", "agent", "model", "effort", "provider", "claude_account",
-                "codex_account", "recipient", "options", "hard_timeout", "silence_timeout", "initial_response_timeout"}
+                "codex_account", "recipient", "options", *PLACED_DEADLINES}
     extra = set(blobs) - {"spec", "prompt", "output-schema"}
     required.update(request.keys() & {"owned_paths", "staged_inputs", "orchestrator"})
     _owned_paths(request)
@@ -1532,8 +1543,7 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
                    for name in ("effort", "provider", "claude_account", "codex_account", "recipient"))
             or not isinstance(request["options"], dict) or not set(request["options"]) <= PLACED_OPTIONS
             or any(not isinstance(value, str) for value in request["options"].values())
-            or not request["options"].get("placement_github_networks")
-            or not all(_number(request[name]) for name in ("hard_timeout", "silence_timeout", "initial_response_timeout"))):
+            or not request["options"].get("placement_github_networks")):
         raise PlacementError("placement_request_invalid")
     if request["recipient"] is not None and (not _ID.fullmatch(request["recipient"]) or request["recipient"] == task_id):
         raise PlacementError("placement_request_invalid", "invalid recipient")
@@ -1780,6 +1790,8 @@ class PlacementRun:
         self.clock = clock or Clock()
         self.publisher = publisher
         self.result_root = result_root if result_root is not None else path.parent
+        self.copy_connections = 0
+        self.wait_for_copy = True
 
     @staticmethod
     def record_path(state_dir: Path, task_id: str, nonce: str) -> Path:
@@ -2113,9 +2125,6 @@ class PlacementRun:
                 delivery = self._verified_delivery(record, launch, staged)
                 if no_changes:
                     delivery = None
-                paths = _artifact_paths(launch["files"], staged, bounded=record["mode"] == "read-only")
-                if paths:
-                    self._prepare_artifacts(record, staged, paths, launch["files"])
                 if delivery is not None and self.publisher is None:
                     raise PlacementError("placement_publisher_missing")
                 if final_dest is not None and (response is not None or "final" in launch["files"]):
@@ -2182,7 +2191,10 @@ class PlacementRun:
         """Probe the collector's task_state_lock, including its check for a retired inode."""
         lock = self.path.with_name(self.path.name.removesuffix(".placement.json") + suffix + ".lock")
         with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)) as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise CopyPending from exc
             if not os.path.samestat(os.fstat(stream.fileno()), lock.stat()):
                 raise CopyPending
             yield
@@ -2204,7 +2216,7 @@ class PlacementRun:
         charge = ChargeIndex(self.path.parent)._path(record["server"], record["task_id"], record["nonce"])
         return charge.with_suffix(".kept").is_file() and not charge.exists()
 
-    def collect_artifacts(self) -> dict[str, Any]:
+    def collect_artifacts(self, *, on_demand: bool = False) -> dict[str, Any]:
         """Copy the worker's artifact files off the quiet server before its run directory goes, however the run
         ended (#3362). Only an uncharged, journalled retention retries a failed copy.
 
@@ -2213,21 +2225,31 @@ class PlacementRun:
         still runs, raises ``HandsReplyLost`` or ``HandsUnreachable`` and records nothing: the caller asks again.
         """
         staged = self.path.with_name(self.path.name.removesuffix(".placement.json") + ".collect")
-        # Its own lock, never the record's: a second collector waits for the first and then reads its outcome.
-        with task_state_lock(staged):
+        with task_state_lock(staged) if self.wait_for_copy else self._copy_lock(".collect"):
             record = self.read()
             outcome: dict[str, Any] | None = record.get("artifacts")
-            if outcome is None or (outcome["state"] == "kept" and self._retained(record)):
+            # An omission receipt (including one written before streams) proves every safe
+            # file was installed. Always decide *after* taking the per-run lock.
+            if outcome is None or (outcome["state"] == "kept" and
+                                   (on_demand if outcome.get("deferred") else
+                                    not outcome.get("omitted") and self._retained(record))):
+                from lu_machinery.telemetry.emit import emit_event
+
+                started = self.clock.now()
+                self.copy_connections = 0
                 n = record.get("current_launch")
                 try:
-                    outcome = {"state": "none"} if n is None else self._collect(record, n, staged)
+                    outcome = {"state": "none"} if n is None else self._collect(record, n, staged, on_demand)
                 except (PlacementError, OSError) as exc:
                     code = exc.code if isinstance(exc, PlacementError) else "placement_artifact_store_unavailable"
-                    outcome = {"state": "kept", "error": code, "server": record["server"], "run": record["h"]}
-                finally:
+                    outcome = {**(outcome or {}), "state": "kept", "error": code, "server": record["server"], "run": record["h"]}
+                if outcome["state"] != "kept" or outcome.get("omitted") or not any(staged.glob("artifact-[0-9]*")):
                     shutil.rmtree(staged, ignore_errors=True)
                 with self._locked() as record:
                     record["artifacts"] = outcome
+                emit_event("placement_copy", {"seconds": self.clock.now() - started, "connections": self.copy_connections,
+                                              "bytes": outcome.get("bytes"), "count": outcome.get("count"),
+                                              "state": outcome["state"]})
             return outcome
 
     def collect_recovery(self) -> dict[str, Any]:
@@ -2241,7 +2263,7 @@ class PlacementRun:
         or had unbundled files (private/secret/nested/hidden) so the peer keeps ``trash/<h>``.
         """
         staged = self.path.with_name(self.path.name.removesuffix(".placement.json") + ".recover")
-        with task_state_lock(staged):
+        with task_state_lock(staged) if self.wait_for_copy else self._copy_lock(".recover"):
             record = self.read()
             retrying = self._retained(record)
             if not retrying and (record.get("mode") != "workspace-write" or (
@@ -2391,25 +2413,91 @@ class PlacementRun:
             }, tree_state
         return {"state": "none"}, tree_state
 
-    def _collect(self, record: Mapping[str, Any], n: int, staged: Path) -> dict[str, Any]:
-        """Fetch, verify and install one launch's artifact files as ``<task>.artifacts/placed-<nonce>/``: a directory
-        of its own, because the relay and the settlement write into ``<task>.artifacts`` too."""
+    def _fetch_artifacts(self, h: str, n: int, staged: Path, entries: list[dict[str, Any]], deadline: float) -> None:
+        """Only complete verified files survive a disconnect. The peer never supplies a local name."""
+        shutil.rmtree(staged / "tree", ignore_errors=True)
+        missing = []
+        for index, entry in enumerate(entries):
+            blob = staged / f"artifact-{index}"
+            if os.path.lexists(blob):
+                info = blob.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == entry["size"]:
+                    with suppress(PlacementError):
+                        _verify_file(blob, entry)
+                        continue
+                blob.unlink()
+            missing.append(index)
+        _check_artifact_space(self.result_root, sum(entries[i]["size"] for i in missing),
+                              self.settings.import_free_floor_bytes)
+        if not missing:
+            return
+
+        pending = bytearray()
+        position = 0
+
+        def receive(block: bytes) -> None:
+            nonlocal position
+            pending.extend(block)
+            while pending:
+                if position == len(missing):
+                    raise PlacementImportRefused("oversize")
+                index = missing[position]
+                entry = entries[index]
+                if len(pending) < 8:
+                    break
+                if int.from_bytes(pending[:8]) != entry["size"]:
+                    raise PlacementImportRefused("size_mismatch")
+                end = 8 + entry["size"]
+                if len(pending) < end:
+                    break
+                data = bytes(memoryview(pending)[8:end])
+                if _sha256(data) != entry["sha256"]:
+                    raise PlacementImportRefused("digest_mismatch")
+                agy_sandbox._write_private(staged / f"artifact-{index}", data)
+                del pending[:end]
+                position += 1
+
+        stream = getattr(self.hands, "stream_artifacts", None)
+        if stream is not None:
+            selected = ["0"] * len(entries)
+            for i in missing:
+                selected[i] = "1"
+            try:
+                self.copy_connections += 1
+                stream(h, n, "".join(selected), receive, timeout=max(0, deadline - self.clock.now()))
+                if position != len(missing):
+                    raise HandsReplyLost("artifacts")
+                if self.clock.now() > deadline:
+                    raise PlacementImportRefused("import_deadline")
+                return
+            except HandsRefused as exc:
+                if exc.code != "verb_unknown" or position or pending:
+                    raise PlacementImportRefused(f"get_{exc.code}") from None
+        for index in missing:
+            entry = entries[index]
+            name = f"artifact-{index}"
+            (staged / f"{name}.part").unlink(missing_ok=True)
+            self._get_all(h, n, name, entry, entry["size"], deadline, staged=staged, settled=True)
+
+    def _collect(self, record: Mapping[str, Any], n: int, staged: Path, on_demand: bool) -> dict[str, Any]:
+        """Preserve the sealed reader's original destination. Other copies share the root with the relay."""
         h, deadline = record["h"], self.clock.now() + self.settings.import_seconds
-        shutil.rmtree(staged, ignore_errors=True)  # a killed collector's leftover
-        _mkdir_durable(staged, self.path.parent)
+        launch = record["launches"].get(str(n), {})
+        sealed = launch.get("files", {}).get(ARTIFACT_MANIFEST)
+        # Sealed exports report the counts at import. Quiet collection carries them on the manifest.
+        tests: dict[str, int] = dict(launch.get("test_artifacts", {}))
         try:
-            raw = self._get_all(h, n, ARTIFACT_MANIFEST, None, self.settings.artifact_manifest_bytes, deadline,
-                                staged=staged, settled=True)
+            raw = self._get_all(h, n, ARTIFACT_MANIFEST, sealed, self.settings.artifact_manifest_bytes, deadline,
+                                settled=True)
         except PlacementImportRefused as exc:
             reason = exc.code.rpartition(":")[2]
-            if record.get("artifacts", {}).get("state") == "kept":
+            if sealed or staged.exists() or record.get("artifacts", {}).get("state") == "kept":
                 raise  # a missing retained manifest never proves an empty run
             if reason in {"get_not_listed", "get_released"}:  # the launch left no file, or never existed there
-                return {"state": "none"}
+                return {"state": "none", "test_artifacts": tests} if tests else {"state": "none"}
             if reason == "get_not_collected":
                 raise HandsReplyLost("get") from None
             raise
-        tests: dict[str, int] = {}
         manifest, omitted = _collection_manifest(raw, tests)
         files: dict[str, dict[str, Any]] = {}
         try:
@@ -2423,6 +2511,12 @@ class PlacementRun:
         if total > self.settings.import_budget_bytes:
             raise PlacementImportRefused("import_budget")
         outcome: dict[str, Any] = {"state": "promoted", "count": len(paths), "bytes": total, "manifest_sha256": _sha256(raw)}
+        if os.path.lexists(staged) and not stat.S_ISDIR(staged.lstat().st_mode):
+            raise PlacementError("placement_import_changed")
+        marker = staged / ("manifest-" + outcome["manifest_sha256"])
+        previous = record.get("artifacts", {}).get("manifest_sha256")
+        if (previous and previous != outcome["manifest_sha256"]) or (any(staged.glob("manifest-*")) and not marker.exists()):
+            raise PlacementImportRefused("digest_mismatch")
         if tests:
             outcome["test_artifacts"] = tests
             if not paths and not omitted:
@@ -2432,37 +2526,47 @@ class PlacementRun:
                            error="placement_import_refused:get_placement_artifacts_invalid_" + ",".join(sorted(omitted)))
             if not paths:
                 return outcome
-        _check_artifact_space(self.result_root, total, self.settings.import_free_floor_bytes)
-        for index, entry in enumerate(entries):
-            self._get_all(h, n, f"artifact-{index}", entry, entry["size"], deadline, staged=staged, settled=True)
-        tree, name = staged / "tree", f"placed-{record['nonce']}"
-        self._link_artifacts(tree, staged, paths, files)
+        if not on_demand and (len(paths) > AUTO_ARTIFACT_FILES or total > AUTO_ARTIFACT_BYTES):
+            return {**outcome, "state": "kept", "deferred": True, "server": record["server"], "run": h,
+                    "error": "placement_artifacts_on_demand"}
         task = self.result_root / f"{record['task_id']}.json"
-        with _record_artifact_directory(task, create=True) as target:
-            compare = self._retained(record)
-            try:
-                os.rename(tree, name, dst_dir_fd=target)
-            except OSError as exc:
-                if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
-                    raise
-                compare = True
-            if compare:
-                # A collector may have died after rename. Verify the tree we keep, not just the new staging copy.
-                shutil.rmtree(staged)  # drop staging links before the single-link check
-                installed = _staged_files(task.with_suffix(".artifacts") / name, total, artifacts=True)
+        direct = sealed and record["committed"]
+        dest = task.with_suffix(".artifacts")
+        if not direct:
+            dest /= f"placed-{record['nonce']}"
+        tree = staged / "tree"
+        installed_before = os.path.lexists(dest)
+        if not installed_before:
+            _mkdir_durable(staged, self.path.parent)
+            if not marker.exists():
+                agy_sandbox._write_private(marker, b"")
+            self._fetch_artifacts(h, n, staged, entries, deadline)
+            self._link_artifacts(tree, staged, paths, files)
+            _check_artifact_space(self.result_root, 0, self.settings.import_free_floor_bytes)
+        with nullcontext(None) if direct else _record_artifact_directory(task, create=True) as target:
+            if not installed_before:
+                os.rename(tree, dest if direct else dest.name, dst_dir_fd=target)
+            if installed_before or self._retained(record):
+                # A collector may have died after rename. Recheck the installed bytes without refetching.
+                shutil.rmtree(staged, ignore_errors=True)  # drop staging links before the single-link check
+                installed = _staged_files(dest, total, artifacts=True)
                 if installed.keys() != set(paths) or any(
                     len(installed[path]) != entry["size"] or _sha256(installed[path]) != entry["sha256"]
                     for path, entry in zip(paths, entries, strict=True)
                 ):
                     raise PlacementError("placement_artifact_tree_changed")
-            os.fsync(target)
-        outcome["path"] = f"{task.with_suffix('.artifacts').name}/{name}"
+            if target is None:
+                _fsync_dir(self.result_root)
+            else:
+                os.fsync(target)
+        outcome["path"] = str(dest.relative_to(self.result_root))
         return outcome
 
     @staticmethod
     def _link_artifacts(tree: Path, staged: Path, paths: list[str], files: Mapping[str, Any]) -> None:
         """Rebuild the worker's tree from its verified blobs."""
         tree.mkdir(mode=0o700)
+        directories = {tree}
         for index, path in enumerate(paths):
             name = f"artifact-{index}"
             source = staged / name
@@ -2470,26 +2574,16 @@ class PlacementRun:
                 raise PlacementError("placement_import_changed")
             _verify_file(source, files[name])
             target = tree / path
-            _mkdir_durable(target.parent, tree)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            directories.update(parent for parent in target.parents if parent.is_relative_to(tree))
             os.link(source, target, follow_symlinks=False)
-            _fsync_dir(target.parent)
+        # Batch creation before syncing, so a thousand files can share a journal commit.
+        for index in range(len(paths)):
+            with (staged / f"artifact-{index}").open("rb") as stream:
+                os.fsync(stream.fileno())
+        for directory in directories:
+            _fsync_dir(directory)
         _fsync_dir(staged)
-
-    def _prepare_artifacts(self, record: dict, staged: Path, paths: list[str], files: Mapping[str, Any]) -> None:
-        """Build the whole tree in private staging before the claim. Only a fresh directory may receive it."""
-        dest = self.result_root / f"{record['task_id']}.artifacts"
-        if os.path.lexists(dest):
-            raise PlacementError("placement_artifacts_exist")
-        tree = staged / f".artifacts-{uuid.uuid4().hex}"
-        try:
-            self._link_artifacts(tree, staged, paths, files)
-            # The rename consumes no second copy. Recheck after the transfer and directory allocation.
-            _check_artifact_space(self.result_root, 0, self.settings.import_free_floor_bytes)
-            record["artifact_tree"] = {"name": tree.name, "inode": tree.stat().st_ino, "count": len(paths),
-                                       "bytes": sum(files[f"artifact-{i}"]["size"] for i in range(len(paths))),
-                                       "manifest_sha256": files[ARTIFACT_MANIFEST]["sha256"]}
-        except OSError as exc:
-            raise PlacementError("placement_artifact_store_unavailable") from exc
 
     def _promote_artifacts(self, record: dict[str, Any]) -> None:
         """One atomic rename after the durable claim. Recovery may find that same tree already installed."""
@@ -2507,8 +2601,6 @@ class PlacementRun:
         _fsync_dir(staged.parent)
         record["artifacts"] = {"state": "promoted", "count": tree["count"], "bytes": tree["bytes"],
                                "manifest_sha256": tree["manifest_sha256"]}
-        if tests := record["launches"][str(record["commit"]["launch"])].get("test_artifacts"):
-            record["artifacts"]["test_artifacts"] = tests
 
     def _promote(self, record: dict[str, Any], staged: Path, delivery: Mapping[str, str] | None) -> str | None:
         """Install the claimed result and settle locally unless a publication is outstanding."""
@@ -2674,13 +2766,12 @@ class PlacementRun:
             if (name in (RECEIPT_BLOB, DELIVERY_BLOB, AUDIT_BLOB, SESSION_BLOB, TEST_ARTIFACTS_BLOB)
                     and entry["size"] > self.settings.control_doc_bytes):
                 raise PlacementImportRefused("control_doc_too_large", name)
-            total += entry["size"]
+            if not name.startswith("artifact-") or name == ARTIFACT_MANIFEST:
+                total += entry["size"]
         # Main's own budget, checked before the first blob byte is written.
         if total > self.settings.import_budget_bytes:
             raise PlacementImportRefused("import_budget", f"{total} > {self.settings.import_budget_bytes}")
-        if ARTIFACT_MANIFEST in files:
-            _check_artifact_space(staged, total, self.settings.import_free_floor_bytes)
-        elif shutil.disk_usage(staged).free - total < self.settings.import_free_floor_bytes:
+        if shutil.disk_usage(staged).free - total < self.settings.import_free_floor_bytes:
             raise PlacementImportRefused("import_disk_floor")
         exit_status = seal.get("exit_status")
         if isinstance(exit_status, bool) or not isinstance(exit_status, int):
@@ -2691,6 +2782,8 @@ class PlacementRun:
                 value is None or _number(value, integer=True) for value in tasks.values())):
             raise PlacementImportRefused("seal_invalid", "tasks")
         for name, entry in sorted(files.items()):
+            if name.startswith("artifact-") and name != ARTIFACT_MANIFEST:
+                continue  # the verified manifest binds them, settlement fetches them after the verdict
             self._get_all(h, n, name, entry, entry["size"], deadline, staged=staged)
         capture = (_load_json((staged / AUDIT_BLOB).read_bytes(), "change_audit_invalid")
                    if AUDIT_BLOB in files else None)
@@ -2789,6 +2882,8 @@ class PlacementRun:
             if remaining <= 0:
                 raise PlacementImportRefused("import_deadline", name)
             try:
+                if settled and name.startswith("artifact-"):
+                    self.copy_connections += 1
                 chunk = self.hands.get(h, n, name, len(data), self.settings.chunk_bytes, timeout=remaining)
             except HandsRefused as exc:
                 if name == "seal" and exc.code == "absent":
@@ -2822,6 +2917,8 @@ class PlacementRun:
                 if part is not None:
                     part.unlink(missing_ok=True)
                 raise PlacementImportRefused("digest_mismatch", name)
+            if staged is None:  # verify a sealed manifest in memory
+                return bytes(data)
             assert part is not None and staged is not None
             os.replace(part, staged / name)
             _fsync_dir(staged)
@@ -3203,7 +3300,8 @@ def _retry_kept(index: ChargeIndex, hands: Hands, collect: Callable[[Charge], bo
                         or h != run_hash(task, nonce)):
                     continue
                 delay = min(row["delay"] * 2, row["budget"])
-                _write_json(path, dict(row, due=time.time() + delay, delay=delay), root=index.durable_root)
+                claimed = dict(row, due=time.time() + delay, delay=delay)
+                _write_json(path, claimed, root=index.durable_root)
             if "bytes" not in row:
                 _measure_kept(index, hands, path, h)
             sidecar = PlacementRun.record_path(index.durable_root, task, nonce)
@@ -3211,7 +3309,16 @@ def _retry_kept(index: ChargeIndex, hands: Hands, collect: Callable[[Charge], bo
             if ((record["server"], record["task_id"], record["nonce"], record["h"]) != (hands.server, task, nonce, h)
                     or not row["launch"] or record["current_launch"] != row["launch"] or not record.get("artifacts")):
                 continue
-            if not collect(Charge(hands.server, task, nonce, h, 0, "")):
+            if ((record["artifacts"].get("omitted") or record["artifacts"].get("deferred"))
+                    and not record.get("recovery_bundle", {}).get("error")):
+                continue  # no retry can copy a refused entry or authorize a larger transfer
+            try:
+                if not collect(Charge(hands.server, task, nonce, h, 0, "")):
+                    continue
+            except CopyPending:
+                with task_state_lock(path):
+                    if (current := _read_json(path))["due"] == claimed["due"]:  # no later retry claimed it
+                        _write_json(path, dict(current, due=row["due"], delay=row["delay"]), root=index.durable_root)
                 continue
             # The ordinary collector treats a missing sidecar as never started. Require positive proof here.
             proof = _read_json(sidecar)
@@ -3314,8 +3421,11 @@ def reconcile(
             if not start:
                 _retry_kept(index, hands, collect)
             for charge in scanned:
-                outcome = _reconcile_charge(index, hands, charge, read_record, creator_alive, supervisor_alive,
-                                            collect, start)
+                try:
+                    outcome = _reconcile_charge(index, hands, charge, read_record, creator_alive, supervisor_alive,
+                                                collect, start)
+                except CopyPending:
+                    outcome = "kept"
                 label = pending.pop(0)
                 complete = complete and outcome != "incomplete"
                 (report.released if outcome == "released" else report.kept).append(label)

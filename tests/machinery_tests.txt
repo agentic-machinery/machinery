@@ -529,6 +529,7 @@ tests/hygiene/test_home_session_retention_check.py
 tests/hygiene/test_inventory_home_sessions.py
 tests/hygiene/test_issue_upkeep.py
 tests/hygiene/test_lane_disk_retention.py
+tests/hygiene/test_lesson_sources.py
 tests/hygiene/test_lint_source_db_writable_connects.py
 tests/hygiene/test_lint_source_db_writable_connects_speed.py
 tests/hygiene/test_lint_tmp_paths.py
@@ -690,6 +691,7 @@ tests/session_canary/test_session_canary_handoff_select.py
 tests/session_canary/test_session_canary_muse_lane.py
 tests/session_canary/test_session_canary_stream_resolution.py
 tests/session_canary/test_shared_hydration.py
+tests/storage/test_lesson_sources_backup.py
 tests/storage/test_needs_artifact_hook.py
 tests/storage/test_paths_product_root.py
 tests/storage/test_reactivation.py

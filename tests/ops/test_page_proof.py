@@ -379,17 +379,20 @@ def test_missing_answers_name_run_and_digest_without_task_and_list_all_at_once(s
     assert mode != "private" or "of run first " not in output
 
 
-def test_two_answers_from_one_run_cannot_supply_a_reread(site):
-    """Counting answers instead of runs lets the first reading prove its own reread."""
+def test_two_answers_from_one_run_cannot_supply_a_reread_after_a_declined_must(site):
+    """A clean last answer in the same run cannot erase a mandatory point in its first answer."""
     root, record, _ = site
     last = record["response"].splitlines()[-1]
-    reply = f"{last}\n{last}"
+    point = {"place": "1", "issue": "wrong"}
+    first = json.dumps(dict(json.loads(last), must=[point]))
+    reply = f"{first}\n{last}"
     task = root / "tasks/last"
     task.with_suffix(".result").write_text(reply)
     run = json.loads(task.with_suffix(".json").read_text())
     write(task.with_suffix(".json"), dict(run, result_sha256=sha(reply)))
     del record["before_fingerprint"]
-    record.update(task=["last", "last"], response=reply, response_sha256=sha(reply), must=[], must_count=0)
+    record.update(task=["last", "last"], response=reply, response_sha256=sha(reply),
+                  must=[dict(point, status="declined", proof="source checked")], must_count=1)
     rows = list(proof.readings(PAGE, record, proof.Runs(root, PAGE), {"teacher_reread": {}}))
     assert [row.step for row in rows if row.run] == ["teacher_read"]
     assert any(row.step == "teacher_reread" and row.code for row in rows)
@@ -423,6 +426,47 @@ def test_unreadable_is_unknown_and_never_exposes_a_private_error(site, lost, cap
         path.write_text("private")
     assert proof.main(["--page", PAGE]) == 2
     assert "private" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("table", "accepted"), [
+    ('{"HASH": ("и", "")}', True),
+    (None, False),
+    ("{}", False),
+    ('{"HASH": ("і", "")}', False),
+    ('{"OTHER": ("и", "")}', False),
+    ('{"HASH": ("и", "і")}', False),
+    ('{"HASH": ("и", ""), "HASH": ("і", "")}', False),
+    ('{"HASH": ("и", missing)}', False),
+])
+def test_empty_said_needs_the_exact_literal_row_at_the_judged_head(site, capsys, table, accepted):
+    """A local or base-branch exception cannot fill a missing, different or unreadable row on the PR."""
+    root, record, api = site
+    path = "scripts/a1_course/vowels.py"
+    clip = dict(word="Play the vowel И", said="", instead="", by=0, away=0.1, vowels=[], stress=[], sha256=NEW)
+    sound = {"vowel-y.mp3": clip}
+    digest = sha(json.dumps(sound, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    record["sound_sha256"] = digest
+    receipt = dict(sound=sound, sound_check_run=dict(**record["sound_check_run"], recorded_at=stamp(1), sound_sha256=digest))
+    (root / "tasks/sound.result").write_text(f"Sound run: nonce-sound {digest}")
+    task = root / "tasks/sound.json"
+    write(task, dict(json.loads(task.read_text()), result_sha256=sha(f"Sound run: nonce-sound {digest}")))
+    workflow = json.loads((root / "plans/workflow/a1.json").read_text())
+    workflow["steps"][0]["proof"] = {"required_fields": list(clip)}
+    for name, data in [("plans/workflow/a1.json", workflow), (RECORD, record), (SOUND, receipt)]:
+        api[f"contents/{name}?ref={HEAD}"] = {"content": base64.b64encode(json.dumps(data).encode()).decode()}
+    local = root / path
+    local.parent.mkdir(parents=True)
+    local.write_text(f'MISHEARD_SOUND = {{"{NEW}": ("и", "")}}')
+    api[f"contents/{path}?ref={BASE}"] = {"content": base64.b64encode(local.read_bytes()).decode()}
+    if table is not None:
+        rows = table.replace("HASH", NEW).replace("OTHER", OLD)
+        source = f'raise RuntimeError("never execute this file")\nMISHEARD_SOUND = {rows}\n'
+        api[f"contents/{path}?ref={HEAD}"] = {"content": base64.b64encode(source.encode()).decode()}
+    api["pulls/42"] = {"head": {"sha": HEAD}, "changed_files": 1}
+    api["pulls/42/files?per_page=100&page=1"] = [{"filename": PATH, "status": "modified"}]
+    proof.main(["--pr", "42"])
+    result = [line.split()[2] for line in capsys.readouterr().out.splitlines() if line.startswith(f"{PAGE}  sound  ")]
+    assert result == ["proved" if accepted else "missing"]
 
 
 def test_pr_reads_its_head_even_when_the_local_record_is_complete(site, capsys):
@@ -1200,8 +1244,8 @@ def test_changed_record_alone_is_checked_in_its_pull_request_but_stops_no_public
     assert publish({}, [path]) is None
 
 
-@pytest.mark.parametrize("page", [PERSON, "hist/story"])
-def test_only_a_whole_clean_story_run_can_supply_the_reread(site, page):
+@pytest.mark.parametrize("page", [PERSON, "hist/story", PAGE])
+def test_only_a_whole_clean_lesson_run_can_supply_the_reread(site, page):
     """A missing part, a declined point or a prior fingerprint still requires more evidence."""
     root, record, _ = site
     answer = json.loads(record["response"].splitlines()[-1])
@@ -1222,7 +1266,7 @@ def test_only_a_whole_clean_story_run_can_supply_the_reread(site, page):
 
     complete = {"teacher_read": "proved", "teacher_repairs": "proved", "teacher_reread": "proved"}
     assert check(last=dict(answer, could=["Optional edit"])) == complete
-    for other in (PAGE, "a2/lesson-01", "bio/index", "hist/index"):
+    for other in ("a1/index", "a1/other", "a2/lesson-01", "bio/index", "hist/index"):
         assert check(page=other)["teacher_reread"] == "no second answer"
     assert check(result=json.dumps(answer))["teacher_read"] == "no answer for record line 2"
     assert check(task=["last", "absent", "missing"])["teacher_read"] == "invalid reading tasks"
@@ -1240,6 +1284,30 @@ def test_only_a_whole_clean_story_run_can_supply_the_reread(site, page):
     run.update(status="done", model="claude-opus-5-6")
     assert check(model=run["model"], writer="gemini-4-hydrogen") == complete
     assert check(model=run["model"], writer=SOL)["teacher_reread"] == "no second answer"
+
+
+@pytest.mark.parametrize("same_time", [False, True])
+def test_one_clean_a1_run_covers_repairs_and_reread_but_final_must_follow(site, capsys, same_time):
+    """A clean A1 reading can leave both times out or date both steps at the first reading."""
+    root, record, api = site
+    reply = record["response"].splitlines()[-1]
+    del record["before_fingerprint"]
+    record.update(task="last", response=reply, response_sha256=sha(reply), must=[], must_count=0)
+    _language_verdict(site, MODEL, NEW, 4)
+    times = record["step_timestamps"]
+    times["teacher_read"] = stamp(6)
+    if same_time:
+        times.update(teacher_repairs=stamp(6), teacher_reread=stamp(6))
+    write(root / RECORD, record)
+    assert proof.main(["--page", PAGE]) == 0, capsys.readouterr().out
+    assert "teacher_reread  proved" in capsys.readouterr().out
+    # Even a final approval after the recorded time cannot coincide with the end of the run.
+    times["final_read"] = api["issues/comments/8"]["created_at"] = stamp(7)
+    task = root / "tasks/final_read.json"
+    write(task, dict(json.loads(task.read_text()), started_at=stamp(7)))
+    write(root / RECORD, record)
+    assert proof.main(["--page", PAGE]) == 1
+    assert "final_read  missing" in capsys.readouterr().out
 
 
 def test_one_story_run_proves_all_teacher_steps_but_must_precede_final_review(life, capsys):

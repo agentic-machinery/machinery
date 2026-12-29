@@ -5245,7 +5245,9 @@ def _dismiss_sarif_result(document, number):
             if rule["id"] != result["ruleId"]:
                 raise ValueError("unknown rule")
 
-            def resolve(value, run=run):
+            paths = set()
+
+            def resolve(value, run=run, paths=paths):
                 if isinstance(value, list):
                     return [resolve(item) for item in value]
                 if not isinstance(value, dict):
@@ -5254,6 +5256,9 @@ def _dismiss_sarif_result(document, number):
                     artifact = value["artifactLocation"]
                     uri = artifact.get("uri") or run["artifacts"][artifact["index"]]["location"]["uri"]
                     # Never follow URLs or paths from SARIF. They are evidence only.
+                    if not isinstance(uri, str) or not uri:
+                        raise _DismissalRefused("scan file identity is unreadable")
+                    paths.add(uri)
                     value = {**value, "artifactLocation": {key: item for key, item in artifact.items() if key != "index"}}
                     value["artifactLocation"]["uri"] = uri
                 return {key: resolve(item) for key, item in value.items()}
@@ -5264,7 +5269,7 @@ def _dismiss_sarif_result(document, number):
             if not evidence.get("message") or not evidence.get("locations"):
                 raise ValueError("unknown location or flow")
             matches.append({
-                "result": evidence, "rule": rule,
+                "result": evidence, "rule": rule, "paths": paths,
                 "tool": {key: driver.get(key) for key in ("name", "version", "semanticVersion")},
                 "rule_component": {key: rule_component.get(key) for key in ("name", "version", "semanticVersion")},
             })
@@ -5275,6 +5280,85 @@ def _dismiss_sarif_result(document, number):
 
 class _DismissalRefused(ValueError):
     """Fail-closed dismissal refusal carrying a fixed, OPSEC-safe reason."""
+
+
+@contextlib.contextmanager
+def _dismiss_reading(description):
+    """Report the failed read without disclosing response bodies or exception text."""
+    try:
+        yield
+    except (_DismissalRefused, github_client.GitHubRateLimited):
+        raise
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, OSError, subprocess.SubprocessError):
+        raise _DismissalRefused(f"{description} is unreadable") from None
+
+
+def _dismiss_main_commits(get, merge, head):
+    # A previous commit's scan can finish after the merge. Walk first parents
+    # from the pinned main head so neither that scan nor a side branch qualifies.
+    with _dismiss_reading("main commit history"):
+        comparison = get(f"compare/{merge}...{head}")
+        commits = comparison["commits"]
+        if (comparison["status"] != "ahead" or comparison["merge_base_commit"]["sha"] != merge
+                or not isinstance(commits, list) or type(comparison["total_commits"]) is not int
+                or comparison["total_commits"] != len(commits)):
+            raise _DismissalRefused("main commit history is incomplete")
+        parents = {item["sha"]: item["parents"][0]["sha"] for item in commits}
+        if len(parents) != len(commits):
+            raise _DismissalRefused("main commit history contains duplicate commits")
+        later = set()
+        while head != merge:
+            if head in later or not COMMIT_ID.fullmatch(head):
+                raise _DismissalRefused("main commit history is inconsistent")
+            later.add(head)
+            head = parents[head]
+        return later
+
+
+def _dismiss_blobs(get, sha, paths):
+    # Never construct a request from a reported file path or follow symlinks.
+    with _dismiss_reading(f"alert file at commit {sha}"):
+        tree = get(f"git/trees/{sha}?recursive=1")
+        if tree["sha"] != sha or tree["truncated"] is not False or not isinstance(tree["tree"], list):
+            raise _DismissalRefused(f"alert file at commit {sha} is unreadable")
+        blobs = {}
+        for item in tree["tree"]:
+            path = item["path"]
+            if path not in paths:
+                continue
+            if (path in blobs or item["type"] != "blob" or item["mode"] not in {"100644", "100755"}
+                    or not COMMIT_ID.fullmatch(item["sha"])):
+                raise _DismissalRefused(f"alert file at commit {sha} is unreadable")
+            blobs[path] = item["sha"]
+        if blobs.keys() != paths:
+            raise _DismissalRefused(f"alert file at commit {sha} is unreadable")
+        return blobs
+
+
+def _same_scan(analysis, instance):
+    return all(analysis.get(key) == instance.get(key) for key in ("analysis_key", "environment", "category"))
+
+
+def _dismiss_later_scan(get, rows, merge, head, instance):
+    missing = f"no scan of commit {merge}"
+    if not rows or head == merge:
+        raise _DismissalRefused(missing)
+    later = _dismiss_main_commits(get, merge, head)
+    candidates = []
+    with _dismiss_reading("main scan history"):
+        for scan in rows:
+            if scan["commit_sha"] not in later or not _same_scan(scan, instance):
+                continue
+            if scan["ref"] != "refs/heads/main" or not isinstance(scan["error"], str):
+                raise _DismissalRefused("main scan history is unreadable")
+            if not scan["error"]:
+                candidates.append((_parse_utc_timestamp(scan["created_at"]), scan))
+    if not candidates:
+        raise _DismissalRefused(f"{missing} or later finished scan on main")
+    earliest, first = min(candidates, key=lambda pair: pair[0])
+    if sum(created == earliest for created, _ in candidates) != 1:
+        raise _DismissalRefused("first finished scan on main is ambiguous")
+    return first
 
 
 def _dismiss_absent(runner, endpoint, cwd, environment, *, raw_http=False):
@@ -5444,10 +5528,10 @@ def _dismiss_preflight(fields, gh_repo, dest, runner, cwd, environment, *, temp=
     # Require an explanation in addition to an exact alert identifier and PR URL.
     identifier = rf"(?i)\balert\s+#{number}\b"
     if not re.search(identifier, comment):
-        raise ValueError("comment must identify its alert")
+        raise _DismissalRefused("comment must identify its alert")
     known = _repository_slugs(gh_repo)
     if not known:
-        raise ValueError("the repository is not an exact owner/name or the fleet registry is unreadable")
+        raise _DismissalRefused("the repository is not an exact owner/name or the fleet registry is unreadable")
 
     links: list[str] = []
     prose: list[str] = []
@@ -5506,7 +5590,7 @@ def _dismiss_preflight(fields, gh_repo, dest, runner, cwd, environment, *, temp=
                 )
     html.close()
 
-    invalid_comment = "comment needs an explanation and one same-repository merged PR"
+    invalid_comment = "comment needs an explanation and one same-repository PR"
     github_prefix = "https://github.com/"
     prs: set[int] = set()
     for link in links:
@@ -5519,20 +5603,24 @@ def _dismiss_preflight(fields, gh_repo, dest, runner, cwd, environment, *, temp=
         segment = parts[3] if len(parts) >= 4 else ""
         pr_number = parse_ascii_positive_int(segment)
         if pr_number is None:
-            raise ValueError(invalid_comment)
+            raise _DismissalRefused(invalid_comment)
         if len(parts) == 4 or parts[4] in {"files", "commits"}:
             prs.add(pr_number)
 
     explanation = re.sub(identifier, "", " ".join(prose))
     if dest.partition("/")[0] != "github.com" or len(prs) != 1 or not any(char.isalpha() for char in explanation):
-        raise ValueError(invalid_comment)
+        raise _DismissalRefused(invalid_comment)
     root = f"repos/{gh_repo}"
 
     def get(suffix, **options):
         return _dismiss_get(runner, f"{root}/{suffix}", cwd, environment, raw_http=raw_graphql, **options)
 
+    def read(label, suffix, **options):
+        with _dismiss_reading(label):
+            return get(suffix, **options)
+
     pr_number = prs.pop()
-    pr = get(f"pulls/{pr_number}")
+    pr = read("linked PR", f"pulls/{pr_number}")
     if not isinstance(pr, dict):
         raise _DismissalRefused("linked PR is unreadable")
     if pr.get("html_url") not in _repository_urls(gh_repo, f"pull/{pr_number}"):
@@ -5545,13 +5633,12 @@ def _dismiss_preflight(fields, gh_repo, dest, runner, cwd, environment, *, temp=
     head_sha = None
     base_sha = None
     if merged_pr:
-        merge = pr["merge_commit_sha"]
+        merge = pr.get("merge_commit_sha")
         if not isinstance(merge, str) or not re.fullmatch(PATTERNS["sha"], merge):
             raise _DismissalRefused("merged PR has no valid merge commit SHA")
-        merge_cutoff = (
-            _parse_utc_timestamp(pr["merged_at"]) - _DISMISS_ANALYSIS_CLOCK_SKEW
-            if "merged_at" in pr else None
-        )
+        if "merged_at" in pr:
+            with _dismiss_reading("triage merge time"):
+                merge_cutoff = _parse_utc_timestamp(pr["merged_at"]) - _DISMISS_ANALYSIS_CLOCK_SKEW
         triage_ref = merge
         base = pr.get("base")
         base_ref = base.get("ref") if isinstance(base, dict) else None
@@ -5560,23 +5647,26 @@ def _dismiss_preflight(fields, gh_repo, dest, runner, cwd, environment, *, temp=
     else:
         head_sha, base_ref, base_sha = _validate_open_pr(pr, pr_number=pr_number, gh_repo=gh_repo)
         triage_ref = head_sha
-    files = get(f"pulls/{pr_number}/files?per_page=100", pages=True)
+    files = read("linked PR file list", f"pulls/{pr_number}/files?per_page=100", pages=True)
     if not merged_pr:
         from lu_machinery.orchestration.integration_sweep import PR_FILES_LIMIT
 
         if not isinstance(files, list) or len(files) >= PR_FILES_LIMIT:
             raise _DismissalRefused("open PR file list is truncated or unreadable")
+    if any(not isinstance(item, dict) for item in files):
+        raise _DismissalRefused("linked PR file list is unreadable")
     triage_files = [item for item in files if item.get("filename") == _DISMISS_TRIAGE_PATH and item.get("status") in {"added", "modified"}]
     if len(triage_files) != 1:
         raise _DismissalRefused("linked PR does not contain triage")
-    triage = get(f"contents/{_DISMISS_TRIAGE_PATH}?ref={triage_ref}", raw=True)
+    triage = read("reviewed triage file", f"contents/{_DISMISS_TRIAGE_PATH}?ref={triage_ref}", raw=True)
     rows = [line.split("|")[1:-1] for line in triage.splitlines() if line.startswith("|") and line.endswith("|")]
     rows = [row for row in rows if len(row) == 4 and row[0].strip() == str(number)]
     if len(rows) != 1 or not rows[0][3].strip():
         raise _DismissalRefused("triage does not cover this alert")
     row = rows[0]
     triage_line = "|" + "|".join(row) + "|"
-    patch = (triage_files[0].get("patch") or "").splitlines()
+    with _dismiss_reading("triage diff"):
+        patch = (triage_files[0].get("patch") or "").splitlines()
     if "+" + triage_line not in patch or "-" + triage_line in patch:
         raise _DismissalRefused("linked PR did not review this triage row")
     head_endpoint = None
@@ -5584,16 +5674,17 @@ def _dismiss_preflight(fields, gh_repo, dest, runner, cwd, environment, *, temp=
     comments = None
     if merged_pr:
         head_endpoint = f"git/ref/heads/{quote(base_ref, safe='')}"
-        head_reference = get(head_endpoint)
-        if head_reference["ref"] != f"refs/heads/{base_ref}" or head_reference["object"]["type"] != "commit":
-            raise _DismissalRefused("unknown current triage branch")
-        current_head = head_reference["object"]["sha"]
-        if not re.fullmatch(PATTERNS["sha"], current_head):
+        head_reference = read("current triage branch", head_endpoint)
+        with _dismiss_reading("current triage branch"):
+            if head_reference["ref"] != f"refs/heads/{base_ref}" or head_reference["object"]["type"] != "commit":
+                raise _DismissalRefused("unknown current triage branch")
+            current_head = head_reference["object"]["sha"]
+        if not isinstance(current_head, str) or not COMMIT_ID.fullmatch(current_head):
             raise _DismissalRefused("unknown current triage head")
         current_triage = (
             triage
             if current_head.lower() == merge.lower()
-            else get(f"contents/{_DISMISS_TRIAGE_PATH}?ref={current_head}", raw=True)
+            else read("current triage file", f"contents/{_DISMISS_TRIAGE_PATH}?ref={current_head}", raw=True)
         )
         current_rows = [line for line in current_triage.splitlines() if "|" in line
                         and line.strip().removeprefix("|").split("|", 1)[0].strip() == str(number)]
@@ -5611,7 +5702,7 @@ def _dismiss_preflight(fields, gh_repo, dest, runner, cwd, environment, *, temp=
             ):
                 raise _DismissalRefused("triage file already existed at the open PR base commit")
         else:
-            base_triage = get(f"contents/{_DISMISS_TRIAGE_PATH}?ref={base_sha}", raw=True)
+            base_triage = read("base triage file", f"contents/{_DISMISS_TRIAGE_PATH}?ref={base_sha}", raw=True)
             if triage_line in base_triage.splitlines():
                 raise _DismissalRefused("triage row was already present at the open PR base commit")
         entry = _fleet_catalog_entry(dest, environment)
@@ -5620,12 +5711,13 @@ def _dismiss_preflight(fields, gh_repo, dest, runner, cwd, environment, *, temp=
             not isinstance(configured_login, str) or not re.fullmatch(r"\S+", configured_login)
         ):
             raise _DismissalRefused("verdict recorder login configuration is invalid")
-        identity = _dismiss_get(runner, "user", cwd, environment, raw_http=raw_graphql)
+        with _dismiss_reading("authenticated login"):
+            identity = _dismiss_get(runner, "user", cwd, environment, raw_http=raw_graphql)
         login = identity.get("login") if isinstance(identity, dict) else None
         if not isinstance(login, str) or not re.fullmatch(r"\S+", login):
             raise _DismissalRefused("authenticated login is unavailable")
         verdict_login = configured_login or login
-        comments = get(f"issues/{pr_number}/comments?per_page=100", pages=True)
+        comments = read("PR review history", f"issues/{pr_number}/comments?per_page=100", pages=True)
         _verify_open_pr_cross_family_approval(comments, head_sha, verdict_login)
     disposition = row[3].strip().lower()
     if fields["reason"] == "won't fix":
@@ -5636,7 +5728,7 @@ def _dismiss_preflight(fields, gh_repo, dest, runner, cwd, environment, *, temp=
             justified = justified and row[2].strip().startswith("`tests/")
     if not justified:
         raise _DismissalRefused("reason does not match written triage")
-    alert = get(f"code-scanning/alerts/{number}")
+    alert = read("alert", f"code-scanning/alerts/{number}")
     if not isinstance(alert, dict) or type(alert.get("number")) is not int or alert["number"] != number:
         raise _DismissalRefused("alert identity or state changed")
     if merged_pr:
@@ -5652,6 +5744,8 @@ def _dismiss_preflight(fields, gh_repo, dest, runner, cwd, environment, *, temp=
             or alert["fixed_at"] is not None
         ):
             raise _DismissalRefused("alert is already dismissed, fixed, or missing required state fields")
+    if not isinstance(alert.get("rule"), dict) or not isinstance(alert["rule"].get("id"), str):
+        raise _DismissalRefused("alert rule is unreadable")
     if row[1].strip() != f"`{alert['rule']['id']}`":
         raise _DismissalRefused("rule changed")
     tool_query = ""
@@ -5661,7 +5755,7 @@ def _dismiss_preflight(fields, gh_repo, dest, runner, cwd, environment, *, temp=
         if not isinstance(tool_name, str) or not tool_name.strip() or any(ord(c) < 32 or ord(c) == 127 for c in tool_name):
             raise _DismissalRefused("invalid alert tool")
         tool_query = f"&tool_name={quote(tool_name, safe='')}"
-    get_instances = get(f"code-scanning/alerts/{number}/instances?per_page=100", pages=True)
+    get_instances = read("alert instance list", f"code-scanning/alerts/{number}/instances?per_page=100", pages=True)
     if not isinstance(get_instances, list) or any(
         not isinstance(item, dict)
         or "state" not in item
@@ -5677,28 +5771,26 @@ def _dismiss_preflight(fields, gh_repo, dest, runner, cwd, environment, *, temp=
 
     def match_analysis(rows, sha, instance):
         for analysis in rows:
-            if (
-                analysis["commit_sha"] == sha
-                and all(analysis.get(key) == instance.get(key) for key in ("analysis_key", "environment", "category"))
-            ):
+            if analysis["commit_sha"] == sha and _same_scan(analysis, instance):
                 return analysis
         return None
 
-    def evidence(ref, sha, instance, *, not_before=None):
-        if not re.fullmatch(PATTERNS["sha"], sha) or not re.fullmatch(PATTERNS["ref"], ref):
-            raise ValueError("invalid analysis identity")
+    def evidence(ref, sha, instance, *, not_before=None, baseline_head=None):
+        if not isinstance(sha, str) or not COMMIT_ID.fullmatch(sha) or not re.fullmatch(PATTERNS["ref"], ref):
+            raise _DismissalRefused("invalid analysis identity")
         state = analyses.setdefault(ref, {"rows": [], "next_page": 1, "exhausted": False, "oldest_created_at": None})
         analysis = match_analysis(state["rows"], sha, instance)
         while analysis is None and not state["exhausted"] and state["next_page"] <= _DISMISS_ANALYSIS_MAX_PAGES:
             if not_before is not None and state["oldest_created_at"] is not None and state["oldest_created_at"] < not_before:
                 break
             page_num = state["next_page"]
-            page = get(
+            page = read(
+                f"scan history for commit {sha}",
                 f"code-scanning/analyses?ref={quote(ref, safe='')}{tool_query}"
                 f"&per_page={_DISMISS_ANALYSIS_PER_PAGE}&page={page_num}"
             )
             if not isinstance(page, list) or any(not isinstance(item, dict) for item in page):
-                raise ValueError("dismissal pagination unavailable")
+                raise _DismissalRefused("scan history is unreadable")
             state["next_page"] += 1
             if not page:
                 state["exhausted"] = True
@@ -5712,23 +5804,39 @@ def _dismiss_preflight(fields, gh_repo, dest, runner, cwd, environment, *, temp=
                     or not isinstance(item.get("environment"), str)
                     or ("category" in item and item["category"] is not None and not isinstance(item["category"], str))
                 ):
-                    raise ValueError("invalid analysis identity")
+                    raise _DismissalRefused("invalid analysis identity")
                 if "created_at" in item:
-                    created = _parse_utc_timestamp(item["created_at"])
+                    with _dismiss_reading("scan creation time"):
+                        created = _parse_utc_timestamp(item["created_at"])
                     if state["oldest_created_at"] is None or created < state["oldest_created_at"]:
                         state["oldest_created_at"] = created
             state["rows"].extend(page)
             analysis = match_analysis(page, sha, instance)
         if analysis is None:
-            raise ValueError("analysis evidence unavailable")
-        # GitHub lists newest first; never use an older scan of this commit.
+            if baseline_head is None or ref != "refs/heads/main":
+                raise _DismissalRefused(f"no scan of commit {sha}")
+            oldest = state["oldest_created_at"]
+            if not state["exhausted"] and (not_before is None or oldest is None or oldest >= not_before):
+                raise _DismissalRefused(f"scan history for commit {sha} is incomplete")
+            analysis = _dismiss_later_scan(get, state["rows"], sha, baseline_head, instance)
+        requested_sha = sha
+        sha = analysis["commit_sha"]
         aid = analysis.get("id")
-        if type(aid) is not int or aid <= 0 or analysis.get("error"):
-            raise ValueError("analysis failed")
+        if type(aid) is not int or aid <= 0 or analysis.get("ref", ref) != ref:
+            raise _DismissalRefused(f"scan identity is unreadable for commit {sha}")
+        if analysis.get("error") != "":
+            raise _DismissalRefused(f"scan failed or has unknown status for commit {sha}")
         if aid not in results:
-            results[aid] = _dismiss_sarif_result(get(f"code-scanning/analyses/{aid}", sarif=True), number)
+            with _dismiss_reading(f"scan result for commit {sha}"):
+                results[aid] = _dismiss_sarif_result(get(f"code-scanning/analyses/{aid}", sarif=True), number)
+        if sha != requested_sha:
+            # The fallback must also bind files referenced by intermediate flow steps.
+            paths = results[aid]["paths"] | {instance["location"]["path"]}
+            if _dismiss_blobs(get, requested_sha, paths) != _dismiss_blobs(get, sha, paths):
+                raise _DismissalRefused("alert or flow file changed between triage and the first finished scan on main")
         return results[aid]
 
+    @_dismiss_reading("PR state for an alert instance")
     def pull_states(pr_numbers):
         owner, repo_name = gh_repo.split("/", 1)
         ordered = sorted(set(pr_numbers))
@@ -5804,6 +5912,22 @@ def _dismiss_preflight(fields, gh_repo, dest, runner, cwd, environment, *, temp=
                     states[n] = (state, merged)
         return states
 
+    @_dismiss_reading("alert instance location or message")
+    def instance_location(instance):
+        location = instance["location"]
+        if row[2].strip() != f"`{location['path']}:{location['start_line']}`":
+            raise _DismissalRefused("alert location changed")
+        if not instance.get("message", {}).get("text"):
+            raise _DismissalRefused("alert message is missing")
+        return location
+
+    @_dismiss_reading("scan location")
+    def check_location(current, location):
+        physical = current["result"]["locations"][0]["physicalLocation"]
+        if (physical["artifactLocation"]["uri"] != location["path"]
+                or physical["region"]["startLine"] != location["start_line"]):
+            raise _DismissalRefused("scan location differs from alert location")
+
     if merged_pr:
         baseline_ref = f"refs/heads/{base_ref}"
         if not any(instance.get("ref") == baseline_ref for instance in instances):
@@ -5826,22 +5950,23 @@ def _dismiss_preflight(fields, gh_repo, dest, runner, cwd, environment, *, temp=
                 if state in {"CLOSED", "MERGED"} or merged:
                     skipped_prs[pr_num] = (state, merged)
                     continue
-            location = instance["location"]
-            if (row[2].strip() != f"`{location['path']}:{location['start_line']}`"
-                    or not instance.get("message", {}).get("text")):
-                raise _DismissalRefused("location or flow unknown or changed")
-            before = evidence(baseline_ref, merge, instance, not_before=merge_cutoff)
-            current = evidence(instance_ref, instance["commit_sha"], instance)
-            if before != current or current["result"]["ruleId"] != alert["rule"]["id"]:
-                raise _DismissalRefused("rule, location or flow changed")
-            physical = current["result"]["locations"][0]["physicalLocation"]
-            if (physical["artifactLocation"]["uri"] != location["path"]
-                    or physical["region"]["startLine"] != location["start_line"]):
-                raise _DismissalRefused("instance does not match SARIF")
+            location = instance_location(instance)
+            before = evidence(baseline_ref, merge, instance, not_before=merge_cutoff, baseline_head=current_head)
+            current = evidence(instance_ref, instance.get("commit_sha"), instance)
+            if current["result"]["ruleId"] != alert["rule"]["id"] or before["rule"] != current["rule"]:
+                raise _DismissalRefused("rule changed")
+            if before["tool"] != current["tool"] or before["rule_component"] != current["rule_component"]:
+                raise _DismissalRefused("scan tool or rule component changed")
+            for key, label in (("locations", "location"), ("codeFlows", "flow"), ("message", "message")):
+                if before["result"].get(key) != current["result"].get(key):
+                    raise _DismissalRefused(f"alert {label} changed")
+            if before != current:
+                raise _DismissalRefused("other scan result evidence changed")
+            check_location(current, location)
         # Close the evidence/read race before the one write, without retrying.
-        if (get(f"code-scanning/alerts/{number}") != alert
-                or get(f"code-scanning/alerts/{number}/instances?per_page=100", pages=True) != get_instances
-                or get(head_endpoint) != head_reference
+        if (read("alert", f"code-scanning/alerts/{number}") != alert
+                or read("alert instance list", f"code-scanning/alerts/{number}/instances?per_page=100", pages=True) != get_instances
+                or read("current triage branch", head_endpoint) != head_reference
                 or (skipped_prs and pull_states(skipped_prs) != skipped_prs)):
             raise _DismissalRefused("alert or triage evidence changed during preflight")
         return alert
@@ -5876,27 +6001,22 @@ def _dismiss_preflight(fields, gh_repo, dest, runner, cwd, environment, *, temp=
         raise _DismissalRefused("alert has no open instance on the linked open PR")
     commit_cache = {}
     for instance in pr_instances:
-        location = instance["location"]
-        if (row[2].strip() != f"`{location['path']}:{location['start_line']}`"
-                or not instance.get("message", {}).get("text")):
-            raise _DismissalRefused("location or flow unknown or changed")
-        _open_pr_instance_matches_head(get, instance, head_sha, commit_cache)
+        location = instance_location(instance)
+        with _dismiss_reading("alert instance commit"):
+            _open_pr_instance_matches_head(get, instance, head_sha, commit_cache)
         current = evidence(instance["ref"], instance["commit_sha"], instance)
         if current["result"]["ruleId"] != alert["rule"]["id"]:
-            raise _DismissalRefused("rule, location or flow changed")
-        physical = current["result"]["locations"][0]["physicalLocation"]
-        if (physical["artifactLocation"]["uri"] != location["path"]
-                or physical["region"]["startLine"] != location["start_line"]):
-            raise _DismissalRefused("instance does not match SARIF")
+            raise _DismissalRefused("rule changed")
+        check_location(current, location)
     # Close the evidence/read race before the one write, verifying the PR last.
     if (
-        get(f"code-scanning/alerts/{number}") != alert
-        or get(f"code-scanning/alerts/{number}/instances?per_page=100", pages=True) != get_instances
-        or get(f"issues/{pr_number}/comments?per_page=100", pages=True) != comments
+        read("alert", f"code-scanning/alerts/{number}") != alert
+        or read("alert instance list", f"code-scanning/alerts/{number}/instances?per_page=100", pages=True) != get_instances
+        or read("PR review history", f"issues/{pr_number}/comments?per_page=100", pages=True) != comments
         or (skipped_prs and pull_states(skipped_prs) != skipped_prs)
     ):
         raise _DismissalRefused("alert or review evidence changed during preflight")
-    fresh_pr = get(f"pulls/{pr_number}")
+    fresh_pr = read("linked PR", f"pulls/{pr_number}")
     _validate_open_pr(
         fresh_pr,
         pr_number=pr_number,
@@ -5917,10 +6037,10 @@ def _publish_code_scanning_dismiss(
     except github_client.GitHubRateLimited:
         raise
     except _DismissalRefused as exc:
-        raise gate.PublishBlocked(f"DISMISSAL_TRIAGE_REFUSED: {exc}; nothing was sent.") from None
+        raise gate.PublishBlocked(f"DISMISSAL_TRIAGE_REFUSED: alert #{fields['number']}: {exc}; nothing was sent.") from None
     except Exception:
         raise gate.PublishBlocked(
-            "DISMISSAL_TRIAGE_REFUSED: reviewed triage or unchanged rule, location and flow evidence unavailable; nothing was sent."
+            f"DISMISSAL_TRIAGE_REFUSED: alert #{fields['number']}: unexpected error reading dismissal evidence; nothing was sent."
         ) from None
     endpoint = f"repos/{gh_repo}/code-scanning/alerts/{fields['number']}"
     payload = {"state": "dismissed", "dismissed_reason": fields["reason"], "dismissed_comment": fields["comment"]}

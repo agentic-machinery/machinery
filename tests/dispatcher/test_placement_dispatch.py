@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -2090,16 +2091,29 @@ def test_placed_reader_settles_only_the_checkout_its_launcher_created(world, mon
     assert run_git(world.repo, "rev-parse", "HEAD") == current != head
 
 
-def test_placed_read_only_artifacts_survive_peer_release(world):
+def test_placed_read_only_artifacts_survive_peer_release(world, monkeypatch):
     """Placement-dependent artifact loss. Nested binary output must reach main even with a protocol name."""
     world.enable()
     world.hands.artifacts = {"nested/plan.md": b"plan", "final": b"\x00\xff"}
+    get = world.hands.get
+    verdict = Mock()
+    monkeypatch.setattr(worker.verdict_record, "settle", verdict)
+    observed = []
+
+    def observe(h, n, name, *args, **kwargs):
+        if name == "artifact-0":
+            current = store.read(TASK)
+            observed.append((current["status"], Path(current["result_file"]).exists(), verdict.called))
+        return get(h, n, name, *args, **kwargs)
+
+    monkeypatch.setattr(world.hands, "get", observe)
     code, output = world.dispatch("--server", PEER)
     assert code == 0, output.err
     record = world.supervise()
     assert record["status"] == "done", record.get("error")
     assert world.hands.count("release") == 1
     root = store.record_path(TASK).with_suffix(".artifacts")
+    assert observed == [("done", True, True)]
     summary = record["placement"]["artifacts"]
     assert (summary["state"], summary["count"], summary["bytes"]) == ("promoted", 2, 6)
     assert {name: (root / name).read_bytes() for name in world.hands.artifacts} == world.hands.artifacts
@@ -2110,8 +2124,8 @@ def test_placed_read_only_artifacts_survive_peer_release(world):
                                     "supervisor_killed", "copy_failed"])
 def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_origin, tmp_path, monkeypatch, ending):
     """Defect class (#3362): only a read-only run that exited 0 exported its artifact files, so the release of the run
-    directory deleted the hand-off of every write run and of every run that failed. The files must be on main before
-    the terminal record is, and a copy that fails must leave them on the peer and say so once."""
+    directory deleted the hand-off of every write run and of every run that failed. The terminal record must precede
+    the file copy, and a copy that fails must leave them on the peer and say so once."""
     from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
     from lu_machinery.dispatcher import change_audit
 
@@ -2165,6 +2179,15 @@ def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_o
         pass
 
     real_communicate = worker.communicate
+    get = world.hands.get
+    observed = []
+
+    def observe(h, n, name, *args, **kwargs):
+        if name == "artifact-0":
+            observed.append(store.read(TASK)["status"])
+        return get(h, n, name, *args, **kwargs)
+
+    monkeypatch.setattr(world.hands, "get", observe)
 
     def running(*args, **kwargs):  # main waits on the running unit
         if ending == "timeout":
@@ -2178,7 +2201,7 @@ def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_o
         from lu_machinery.orchestration import dead_worker_state
 
         with monkeypatch.context() as dying:
-            dying.setattr(worker, "_collect_placed_artifacts", Mock(side_effect=SupervisorDied))
+            dying.setattr(worker.verdict_record, "mark", Mock(side_effect=SupervisorDied))
             with pytest.raises(SupervisorDied):
                 world.supervise()
         assert store.read(TASK)["status"] == "running"
@@ -2188,6 +2211,14 @@ def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_o
         worker.reconcile_placement(world.tasks, world.hands, placement.PlacementConfiguration.load().settings)
         assert store.read(TASK)["status"] == "running" and world.index.count(PEER) == 1
         assert world.hands.count("get") == reads
+        # Another settlement used to block in _observe before it even reached the charge's collector.
+        run = worker._open_placed_run(store.record_path(TASK), store.read(TASK))
+        staged = run.path.with_name(run.path.name.removesuffix(".placement.json") + ".collect")
+        with ThreadPoolExecutor(max_workers=1) as pool, store.task_state_lock(staged):
+            pool.submit(worker.reconcile_placement, world.tasks, world.hands, run.settings,
+                        settled_run=("next", "b" * 32)).result(timeout=2)
+            assert store.read(TASK)["status"] == "done" and world.index.count(PEER) == 1
+        worker.reconcile_placement(world.tasks, world.hands, run.settings, settled_run=("next", "b" * 32))
         worker.settle_left_worktrees()
         record = store.read(TASK)
     else:
@@ -2199,7 +2230,8 @@ def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_o
     peer_state = world.hands.peer.root
     summary = worker._open_placed_run(store.record_path(TASK), record).read()["artifacts"]
     assert world.index.count(PEER) == 0 and not world.hands.peer.run_dir(h).exists()
-    assert record["placement"]["artifacts"] == summary  # copied before the terminal record: its reader finds the files
+    assert observed == [expected]
+    assert record["placement"]["artifacts"] == summary
     root = world.tasks / f"{TASK}.artifacts"
     if ending == "copy_failed":
         assert summary["state"] == "kept" and summary["count"] == len(files)
@@ -3199,7 +3231,7 @@ def test_codex_turn_is_never_placed_on_a_peer(world, monkeypatch):
 def test_agy_peer_preserves_account_and_delivers(
     world, local_origin, account_b, tmp_path, monkeypatch, mode, account, dispatch_slice_probe,
 ):
-    """Defect class: placement-dependent artifact loss, double sandboxing, wrong login or missing inputs."""
+    """Defect class: placement loses the ordered AGY deadline, account, inputs or artifacts."""
     from lu_machinery.agent_runtime import agy_accounts
     from lu_machinery.orchestration import dispatch_isolation
     from lu_machinery.orchestration.issue_stream_audit import load_registry
@@ -3243,6 +3275,10 @@ def test_agy_peer_preserves_account_and_delivers(
     provider = tools / "agy"
     provider.write_text(f"""#!/bin/sh
 set -eu
+case " $* " in
+    *" --print-timeout {"660s" if turn else "21660s"} "*) ;;
+    *) echo "wrong AGY deadline: $*" >&2; exit 1 ;;
+esac
 test "$(cat "$HOME/.gemini/antigravity-cli/antigravity-oauth-token")" = fixture-login-{account}
 request=$(cat)
 echo "$request" | grep -q 'Review this public checkout'
@@ -3338,9 +3374,10 @@ printf '%s\\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"Pla
     if mode == "read-only":
         world.bind_state()
     world.enable(("agy:workspace-write" if turn else f"agy:{mode}",))
-    extra = ["--hard-timeout", "600"] if turn else ["--owned-path", "example.py"]
+    extra = ["--hard-timeout", "600" if turn else "21600"]
+    if mode == "workspace-write":
+        extra.extend(("--owned-path", "example.py"))
     if mode == "read-only":
-        extra = []
         for name in ("first", "second"):
             (tmp_path / name).write_text(name)
             extra.extend(("--input", str(tmp_path / name)))
@@ -3468,9 +3505,14 @@ def test_agy_peer_refuses_unavailable_login_and_does_not_substitute_the_default(
     assert not (tmp_path / "private").exists()
 
 
-@pytest.mark.parametrize(("mode", "expected_gib"), [("read-only", 8), ("workspace-write", 8)])
+@pytest.mark.parametrize(("mode", "ceiling", "expected_gib"), [
+    ("read-only", None, 4),
+    ("workspace-write", None, 6),
+    ("workspace-write", "2.5", 2.5),
+    (None, None, 4),
+])
 def test_peer_hands_serve_emits_memory_cap_properties_and_seals_cgroup_memory(
-    tmp_path, monkeypatch, mode, expected_gib
+    tmp_path, monkeypatch, mode, ceiling, expected_gib
 ):
     """Defect class: peer systemd-run launch omits per-worker memory cap properties or seal drops OOM/peak evidence."""
     from lu_machinery.dispatcher import hands_serve as hs
@@ -3478,10 +3520,13 @@ def test_peer_hands_serve_emits_memory_cap_properties_and_seals_cgroup_memory(
 
     peer = PeerHost(tmp_path / f"peer-{mode}", monkeypatch)
     spec_doc = {"version": 1, "task_id": "cto-test-run", "mode": mode}
-    started = peer.launch(1, inputs={"spec": json.dumps(spec_doc).encode()})
+    if ceiling is not None:
+        monkeypatch.setenv("DISPATCH_WORKER_MEM_CAP_WORKSPACE_WRITE_GIB", ceiling)
+    spec = json.dumps(spec_doc).encode() if mode is not None else b"{"
+    started = peer.launch(1, inputs={"spec": spec})
     assert started["ok"], started
 
-    expected_bytes = expected_gib * 1024**3
+    expected_bytes = int(expected_gib * 1024**3)
     systemd_run_calls = [call for call in peer.calls() if call[0] == "systemd-run"]
     assert len(systemd_run_calls) == 1
     argv = systemd_run_calls[0]
@@ -4951,3 +4996,47 @@ def test_main_records_peer_silence_once_then_resumption_on_last_check(world, mon
     assert first in sent.call_args.kwargs["body"] and "/launches/1/out/stdout" in sent.call_args.kwargs["body"]
     assert record["last_output_at"] == recent
     assert record["silence_alert"]["outcome"] == "resumed"
+
+
+@pytest.mark.parametrize(("reason", "closed"), [
+    ("snapshot_stale", True), ("snapshot_stale", False), ("repositories_unreported", False),
+    ("hello_mismatch", False), ("load_above_aim", False),
+])
+def test_a_pinned_start_keeps_its_turn_until_a_fresh_hello_allows_placement(world, queued_peer, monkeypatch, reason, closed):
+    """The head retries an unchanged reading or loses its place after load or a planned closure."""
+    from dataclasses import replace
+
+    snapshot = placement.PlacementConfiguration.snapshot
+    if closed:
+        until = _close(world)
+        assert queued_peer("first") == 0
+        assert queue.find("first")["closed_until"] == until
+        _close(world, expired=True)
+    else:
+        with monkeypatch.context() as busy:
+            busy.setitem(world.hands.capabilities, "available_memory_bytes", 1)
+            assert queued_peer("first") == 0
+    [original] = queue.tickets()
+
+    with monkeypatch.context() as refused:
+        if reason == "snapshot_stale":
+            refused.setattr(placement.PlacementConfiguration, "snapshot",
+                            lambda *args: replace(snapshot(*args), taken_at=time.monotonic() - 3600))
+        else:
+            refused.setattr(world.hands, "capabilities", {
+                "repositories_unreported": {"repositories": None},
+                "hello_mismatch": {"protocol_version": 2},
+                "load_above_aim": {"load_per_cpu": 10.0},
+            }[reason])
+        assert queued_peer("first", retry=True) == os.EX_TEMPFAIL
+        [waiting] = queue.tickets()
+        assert waiting["limits"] == [reason] and waiting["queued_at"] == original["queued_at"]
+        assert queue.find("first")["limits_since"] == waiting["limits_since"] >= original["queued_at"]
+        assert queue._still_waiting(waiting, account_pinned=False)
+        assert not world.hands.asked and not world.index.count(PEER)
+        assert store.read("first", missing_ok=True) is None
+        assert queued_peer("next") == 0
+        assert queue.find("next")["position"] == 2
+    assert not queue._still_waiting(waiting, account_pinned=False)
+    assert queued_peer("first", retry=True) == 0
+    assert store.read("first", original["run_nonce"])["server"] == PEER and len(world.hands.asked) == 1

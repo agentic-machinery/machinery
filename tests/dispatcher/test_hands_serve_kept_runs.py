@@ -36,6 +36,8 @@ def test_kept_copy_survives_lost_retain_reply_and_retries_or_alerts_once(tmp_pat
     monkeypatch.setattr(worker.change_audit, "_alert", Mock())
 
     def call(verb, fields=None, **kwargs):
+        if verb == "artifacts":
+            raise pl.HandsRefused("verb_unknown")  # old peer, including after retention
         header, data = peer.call(verb, **(fields or {}))
         if not header["ok"]:
             raise pl.HandsRefused(header["code"])
@@ -80,6 +82,11 @@ def test_kept_copy_survives_lost_retain_reply_and_retries_or_alerts_once(tmp_pat
     now += 7
     worker.reconcile_placement(tasks, hands, settings)
     assert len(attempts) == 1 and kept.exists()  # a start leaves even a due retry for settlement
+    staged = run.path.with_name(run.path.name.removesuffix(".placement.json") + ".collect")
+    with ThreadPoolExecutor(max_workers=1) as pool, pl.task_state_lock(staged):
+        pool.submit(worker.reconcile_placement, tasks, hands, settings,
+                    settled_run=("next", NONCE)).result(timeout=2)
+        assert len(attempts) == 1 and kept.exists()
     reconcile()
     assert len(attempts) == 2 and kept.exists()
     assert (tasks / run.read()["recovery_bundle"]["path"]).is_file()
@@ -143,6 +150,48 @@ class LeftRun:
 
 
 @pytest.mark.parametrize("suffix", [".collect", ".recover"])
+def test_settlement_finishes_while_another_runs_copy_is_busy(tmp_path, monkeypatch, suffix):
+    """A busy collector used to stall the whole server's settlement until it let go."""
+    left = LeftRun(tmp_path, monkeypatch)
+    if suffix == ".recover":
+        left.run.collect_artifacts()
+        with left.run._locked() as record:
+            record.update(mode="workspace-write", status="failed")
+            record["launches"]["1"]["change_capture"] = {"dirty": []}
+    before = left.run.read()
+    task = "next"
+    h = left.hands.add_run(task, NONCE)
+    left.index.open(pl.Charge(SERVER, task, NONCE, h, 1, "start"))
+    current = pl.PlacementRun.create(left.run.path.parent, task_record={}, task_id=task, nonce=NONCE,
+                                     server=SERVER, mode="workspace-write", hard_deadline=None,
+                                     hands=left.hands, settings=left.settings, result_root=left.tasks)
+    with current._locked() as record:
+        record["prepared"] = before["prepared"]
+    provider = pl.FakeProvider({"final": b"answer"})
+    left.hands.provider = lambda *_: provider
+    child = current.start(1, "inputs")
+    assert child is not None and child.wait(timeout=5) == 0
+    answer = left.tasks / "answer"
+    assert current.commit(answer) == "done"
+    provider.files.update(left.hands.runs[H].units[1].provider.files)
+
+    def settle():
+        worker.reconcile_placement(left.tasks, left.hands, left.settings, settled_run=(task, NONCE))
+
+    staged = left.run.path.with_name(left.run.path.name.removesuffix(".placement.json") + suffix)
+    with ThreadPoolExecutor(max_workers=1) as pool, pl.task_state_lock(staged):
+        pool.submit(settle).result(timeout=2)
+        assert left.hands.tombstones == {h} and answer.read_bytes() == b"answer"
+        assert (left.tasks / current.read()["artifacts"]["path"] / "notes").read_bytes() == b"proof"
+        assert left.index.lookup(SERVER, TASK, NONCE) and left.run.read() == before
+    settle()
+    assert left.on_main() == b"proof" and left.hands.tombstones == {h, H}
+    assert not left.index.count(SERVER)
+    if suffix == ".recover":
+        assert left.run.read()["recovery_checked"]
+
+
+@pytest.mark.parametrize("suffix", [".collect", ".recover"])
 def test_a_start_skips_a_busy_copy_then_releases_the_completed_run(tmp_path, monkeypatch, suffix):
     """A start waited indefinitely even if the copier had already recorded its result."""
     left = LeftRun(tmp_path, monkeypatch)
@@ -196,3 +245,307 @@ def test_a_start_defers_release_if_retention_replaces_the_copy_lock(tmp_path, mo
     monkeypatch.setattr(pl.fcntl, "flock", retire)
     left.start_of_another_task()
     assert retired.exists() and left.index.count(SERVER) == 1 and not left.hands.count("release")
+
+
+class Transfer:
+    """The real request parser, peer and SSH client with an in-memory pipe in place of ssh."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        import io
+
+        from lu_machinery.dispatcher import hands_serve, hands_ssh
+        from tests.dispatcher.test_hands_ssh import _BARE_SPEC, _bare_host
+
+        self.peer = _bare_host(tmp_path / "peer", monkeypatch)
+        self.peer.prepare(H, TASK, NONCE, _BARE_SPEC)
+        self.launch = self.peer.launch_dir(H, 1)
+        self.source = self.launch / "out" / ".task" / f"{TASK}.artifacts"
+        self.source.mkdir(parents=True)
+        self.calls = []
+        self.old = False
+        self.cut = None
+        self.during = lambda: None
+        self.hands = SshHands(SERVER, address=LOOPBACK, host_key_alias="peer", identity_file="/k", known_hosts_file="/h",
+                              bind_address=LOOPBACK, private_network_subnet_cidr="127.0.0.0/8")
+
+        def transport(argv, stdin, timeout, limit, *, on_data=None):
+            request = json.loads(argv[-1])
+            self.calls.append(request)
+            if self.old and request["verb"] == "artifacts":
+                return 0, b'{"ok":false,"code":"verb_unknown"}\n', True
+
+            class Pipe(io.BytesIO):
+                def write(pipe, block):
+                    if on_data and pipe.tell() and block:
+                        self.during()
+                        if self.cut is not None:
+                            on_data(block[:self.cut])
+                            self.cut -= len(block)
+                            if self.cut <= 0:
+                                self.cut = None
+                                raise pl.HandsReplyLost("artifacts")
+                        else:
+                            on_data(block)
+                        return len(block)
+                    return super().write(block)
+
+            out = Pipe()
+            code = hands_serve.serve(self.peer, argv[-1], io.BytesIO(stdin), out)
+            return code, out.getvalue(), True
+
+        monkeypatch.setattr(hands_ssh, "_run", transport)
+        self.tasks = tmp_path / "tasks"
+        state = pl.state_directory(self.tasks)
+        state.mkdir(parents=True)
+        self.settings = pl.PlacementSettings(enabled=True, import_free_floor_bytes=1)
+        self.run = pl.PlacementRun.create(state, task_record={}, task_id=TASK, nonce=NONCE, server=SERVER,
+                                          mode="read-only", hard_deadline=None, hands=self.hands, settings=self.settings,
+                                          result_root=self.tasks)
+        with self.run._locked() as record:
+            record.update(current_launch=1, status="cancelled")
+        self.target = self.tasks / f"{TASK}.artifacts" / f"placed-{NONCE}"
+
+
+def test_thousand_artifacts_in_one_stream(tmp_path, monkeypatch):
+    """The old collector opened an SSH connection per file, including for a cancelled review."""
+    import time
+
+    data = b"evidence\0" * 4111 + b"!"
+    for old in (True, False):
+        transfer = Transfer(tmp_path / ("legacy" if old else "stream"), monkeypatch)
+        for i in range(1000):
+            (transfer.source / str(i)).write_bytes(data)
+        transfer.old = old
+        started = time.monotonic()
+        result = transfer.run.collect_artifacts()
+        elapsed = time.monotonic() - started
+        assert result["state"] == "promoted" and result["bytes"] == 37_000_000
+        assert all((transfer.target / str(i)).read_bytes() == data for i in range(1000))
+        print("legacy" if old else "stream", len(transfer.calls), elapsed)
+        if old:
+            assert sum(c["verb"] == "get" for c in transfer.calls) >= 1000
+        else:
+            assert len(transfer.calls) <= 3 and elapsed < 15
+
+
+def test_cut_stream_resumes_only_missing_files(tmp_path, monkeypatch):
+    """Even a clean EOF in a file must never install the prefix or fetch verified files again."""
+    transfer = Transfer(tmp_path, monkeypatch)
+    for name in ("a", "b", "c"):
+        (transfer.source / name).write_bytes(name.encode() * 5)
+    transfer.cut = 23  # one 8-byte length and 5 bytes, then the next length and two bytes
+    with pytest.raises(pl.HandsReplyLost):
+        transfer.run.collect_artifacts()
+    assert not transfer.target.exists() and "artifacts" not in transfer.run.read()
+    (transfer.launch / "artifacts/artifact-0").unlink()
+    assert transfer.run.collect_artifacts()["state"] == "promoted"
+    assert {p.name: p.read_bytes() for p in transfer.target.iterdir()} == {c: c.encode() * 5 for c in "abc"}
+
+
+@pytest.mark.parametrize("reason", ["digest", "escape", "disk", "link"])
+def test_stream_never_installs_a_bad_tree(tmp_path, monkeypatch, reason):
+    """An untrusted export or a disk refusal must leave the original on the peer."""
+    transfer = Transfer(tmp_path, monkeypatch)
+    (transfer.source / "good").write_bytes(b"right")
+    exported = transfer.peer._exported_artifacts(H, transfer.launch)
+    if reason == "digest":
+        (exported / "artifact-0").write_bytes(b"wrong")
+    elif reason == "link":
+        (tmp_path / "link").hardlink_to(exported / "artifact-0")
+    elif reason == "escape":
+        manifest = exported / pl.ARTIFACT_MANIFEST
+        manifest.write_bytes(manifest.read_bytes().replace(b"good", b"../escape"))
+    else:
+        monkeypatch.setattr(pl.shutil, "disk_usage", lambda _: Mock(free=0))
+    assert transfer.run.collect_artifacts()["state"] == "kept"
+    assert not transfer.target.exists() and not (transfer.target.parent / "escape").exists()
+    assert (transfer.source / "good").read_bytes() == b"right"
+    if reason == "digest":
+        assert any(c["verb"] == "artifacts" for c in transfer.calls)
+    if reason in {"escape", "disk"}:
+        assert not any(c.get("selected") or c.get("name") == "artifact-0" for c in transfer.calls)
+
+
+@pytest.mark.parametrize("bound", ["count", "bytes"])
+def test_over_limit_copy_waits_for_explicit_fetch(tmp_path, monkeypatch, bound):
+    """Unusually large trees must remain recoverable without an unbounded automatic transfer."""
+    transfer = Transfer(tmp_path, monkeypatch)
+    count = 1201 if bound == "count" else 1
+    size = 1 if bound == "count" else 64 * 1024**2 + 1
+    for i in range(count):
+        with (transfer.source / str(i)).open("wb") as stream:
+            stream.truncate(size)
+    result = transfer.run.collect_artifacts()
+    assert result["state"] == "kept" and result["run"] == H and result["server"] == SERVER
+    assert (result["count"], result["bytes"]) == (count, count * size)
+    assert not transfer.target.exists()
+    calls = len(transfer.calls)
+    assert transfer.run.collect_artifacts() == result and len(transfer.calls) == calls
+    monkeypatch.setenv("LU_TASKS_DIR", str(transfer.tasks))
+    path = transfer.tasks / f"{TASK}.json"
+    path.write_text(json.dumps({"task_id": TASK, "run_nonce": NONCE, "status": "cancelled",
+                                "schema_version": 2, "placement": {"server": SERVER}}))
+    monkeypatch.setattr(pl.PlacementConfiguration, "load", lambda _: Mock(settings=transfer.settings,
+                                                                          hands=lambda _: transfer.hands))
+    with transfer.run._locked() as state:
+        state["nonce"] = "b" * 32
+    with pytest.raises(ValueError, match="placement identity mismatch"):
+        worker.fetch_placed_artifacts(TASK, NONCE)
+    assert len(transfer.calls) == calls
+    with transfer.run._locked() as state:
+        state["nonce"] = NONCE
+    result = worker.fetch_placed_artifacts(TASK, NONCE)
+    assert result["state"] == "promoted" and json.loads(path.read_text())["placement"]["artifacts"] == result
+    assert sum(p.stat().st_size for p in transfer.target.iterdir()) == count * size
+
+
+def test_waiting_collectors_and_ten_retries_leave_refusals_final(tmp_path, monkeypatch):
+    """Two blocked collectors with an already journalled copy must both reread the first collector's receipt."""
+    import os
+    import subprocess
+    import sys
+
+    transfer = Transfer(tmp_path, monkeypatch)
+    (transfer.source / "good").write_bytes(b"safe")
+    (transfer.source / "link").symlink_to("good")
+    os.mkfifo(transfer.source / "fifo")
+    run = transfer.run
+    index = pl.ChargeIndex(run.path.parent)
+    journal = index._path(SERVER, TASK, NONCE).with_suffix(".kept")
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    row = dict(task=TASK, nonce=NONCE, h=H, launch=1, artifacts="kept", due=0, delay=1, budget=10, bytes=4)
+    journal.write_text(json.dumps(row))
+    staged = run.path.with_name(run.path.name.removesuffix(".placement.json") + ".collect")
+    child = """
+import sys, fcntl
+from pathlib import Path
+from unittest.mock import Mock
+from lu_machinery.dispatcher import placement as pl
+real = fcntl.flock
+def signal(fd, op):
+    if op == fcntl.LOCK_EX:
+        try:
+            real(fd, op | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("waiting", flush=True)
+    real(fd, op)
+fcntl.flock = signal
+hands = Mock()
+hands.get.side_effect = AssertionError("copied twice")
+run = pl.PlacementRun(Path(sys.argv[1]), hands, pl.PlacementSettings())
+assert run.collect_artifacts()["state"] == "kept" and not hands.mock_calls
+"""
+    with pl.task_state_lock(staged):
+        waiters = [subprocess.Popen([sys.executable, "-c", child, str(run.path)], stdout=subprocess.PIPE)
+                   for _ in range(2)]
+        for process in waiters:
+            assert process.stdout.readline() == b"waiting\n"
+        outcome = run.collect_artifacts()
+        assert outcome["state"] == "kept" and set(outcome["omitted"]) == {"symlink", "special_file"}
+        assert (transfer.target / "good").read_bytes() == b"safe"
+    assert [p.wait(timeout=10) for p in waiters] == [0, 0]
+    calls = len(transfer.calls)
+    for _ in range(10):
+        journal.write_text(json.dumps(row))
+        pl._retry_kept(index, transfer.hands, lambda _: run.collect_artifacts()["state"] != "kept")
+    assert len(transfer.calls) == calls and journal.exists()
+
+
+def test_start_settlement_and_relay_pass_a_live_stream(tmp_path, monkeypatch):
+    """Stalling a peer write cannot hold up admission, another settlement or a live writer's relay."""
+    import io
+    import threading
+
+    from lu_machinery.fleet_comms import authority, peer_relay
+    from lu_machinery.telemetry import emit
+
+    transfer = Transfer(tmp_path, monkeypatch)
+    (transfer.source / "good").write_bytes(b"safe")
+    monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda _: False)
+    monkeypatch.setenv("LU_TASKS_DIR", str(transfer.tasks))
+    monkeypatch.delenv(peer_relay.RELAY_ENV, raising=False)
+    monkeypatch.setattr(authority, "unread_stop", lambda _: None)
+    events = []
+    monkeypatch.setattr(emit, "emit_event", lambda kind, fields: events.append((kind, fields)))
+    other = "next"
+    writer = {"schema_version": 2, "task_id": "writer", "run_nonce": NONCE, "mode": "workspace-write",
+              "status": "running", "placement": {"server": SERVER}}
+    (transfer.tasks / "writer.json").write_text(json.dumps(writer))
+    index = pl.ChargeIndex(transfer.run.path.parent)
+    for task in (TASK, other):
+        index.open(pl.Charge(SERVER, task, NONCE, pl.run_hash(task, NONCE), 1, "start"))
+    pl.PlacementRun.create(transfer.run.path.parent, task_record={}, task_id=other, nonce=NONCE, server=SERVER,
+                           mode="read-only", hard_deadline=None, hands=transfer.hands, settings=transfer.settings)
+    started, resume = threading.Event(), threading.Event()
+
+    def hold():
+        started.set()
+        assert resume.wait(10)
+
+    transfer.during = hold
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        copy = pool.submit(transfer.run.collect_artifacts)
+        try:
+            assert started.wait(5)
+            args = (transfer.tasks, transfer.hands, transfer.settings)
+            pool.submit(worker.reconcile_placement, *args, settled_run=(other, NONCE)).result(timeout=5)
+            assert index.lookup(SERVER, other, NONCE) is None
+            pool.submit(worker.reconcile_placement, *args).result(timeout=5)
+            assert index.lookup(SERVER, TASK, NONCE)
+            raw = json.dumps({"verb": "scope", "task": "writer"})
+            assert pool.submit(peer_relay.serve, SERVER, raw, io.BytesIO()).result(timeout=5) == 0
+            assert not copy.done()
+        finally:
+            resume.set()
+        assert copy.result()["state"] == "promoted"
+    assert any(k == "placement_start" and d["collect_wait_s"] < 5 for k, d in events)
+    assert any(k == "placement_copy" and d["connections"] <= 3 and d["bytes"] == 4 for k, d in events)
+
+
+def test_binary_frames_cross_real_ssh_reader(tmp_path, monkeypatch):
+    """One read can contain part of the header, part of a length or several bodies including empty files."""
+    import sys
+
+    from lu_machinery.dispatcher import hands_ssh
+
+    run = hands_ssh._run
+    transfer = Transfer(tmp_path, monkeypatch)
+    monkeypatch.setattr(hands_ssh, "_run", run)
+    # Execute the forced command locally, with only systemd's quiet verdict stubbed.
+    program = """
+import sys
+from pathlib import Path
+from lu_machinery.dispatcher import hands_serve as hs
+host = hs.Host(hs.ServeSettings("peer", Path(sys.argv[1]), "a"*64), Path("settings"))
+host._launch_busy = lambda *_: False
+sys.exit(hs.serve(host, sys.argv[2], sys.stdin.buffer, sys.stdout.buffer))
+"""
+    verbs = []
+
+    def argv(raw, **kwargs):
+        verbs.append(json.loads(raw)["verb"])
+        return [sys.executable, "-c", program, str(transfer.peer.root), raw]
+
+    monkeypatch.setattr(transfer.hands, "argv", argv)
+    files = {"first": bytes(range(256)) * 2048, "second": b"", "third": b'{"ok":true}\n'}
+    for name, data in files.items():
+        (transfer.source / name).write_bytes(data)
+    assert transfer.run.collect_artifacts()["state"] == "promoted"
+    assert verbs.count("artifacts") == 1
+    assert {p.name: p.read_bytes() for p in transfer.target.iterdir()} == files
+
+
+@pytest.mark.parametrize("vanished", [False, True])
+def test_interrupted_copy_rejects_a_changed_or_missing_manifest(tmp_path, monkeypatch, vanished):
+    """No manifest after a disconnect cannot mean the peer never had files."""
+    transfer = Transfer(tmp_path, monkeypatch)
+    (transfer.source / "good").write_bytes(b"safe")
+    transfer.cut = 9
+    with pytest.raises(pl.HandsReplyLost):
+        transfer.run.collect_artifacts()
+    manifest = transfer.launch / "artifacts" / pl.ARTIFACT_MANIFEST
+    if vanished:
+        manifest.unlink()
+    else:
+        manifest.write_bytes(manifest.read_bytes().replace(b"good", b"else"))
+    assert transfer.run.collect_artifacts()["state"] == "kept" and not transfer.target.exists()

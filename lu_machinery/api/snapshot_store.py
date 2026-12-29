@@ -64,6 +64,7 @@ VISIBILITY_FRESHNESS_BOUND_S = float(_SCHEDULE["visibility"]["stale_after_s"])
 # This is the age of the data only: the visibility gate keeps its own bound.
 MILESTONES_STALE_AFTER_S = float(_SCHEDULE["milestones"]["stale_after_s"])
 _PAGES_KEY = "state:pages:v1"
+_PAGE_RECHECKED = "x-page-rechecked-at"
 SEAT_ENDED_KEY = "monitor:brief:v1:seat-ended"  # Internal only, with the brief's collection time.
 _VISIBILITY_KEY = "visibility:current"
 _CONFIRMED_PAIRS = "confirmed-public-pairs"
@@ -438,16 +439,35 @@ def compute_etag(body: bytes) -> str:
 class PageBatch:
     index: bytes
     views: list[tuple[str, str, bytes, str]]
+    source: bytes | None = None
+    rechecked_at: str | None = None
 
 
-def collect_page_batch(ctx: MonitorContext) -> PageBatch:
+def _page_source(snapshot: dict[str, Any]) -> bytes:
+    """Compare every input to the projections, including prompts and history absent from the filter index."""
+    metadata = {k: v for k, v in snapshot.items() if k not in {"pages", "collected_at"}}
+    digest = hashlib.sha256(json.dumps(metadata, ensure_ascii=False).encode())
+    # Bound temporary storage to one page, even with tens of MB of history.
+    for item in snapshot["pages"].items():
+        digest.update(json.dumps(item, ensure_ascii=False).encode())
+    return digest.digest()
+
+
+def collect_page_batch(ctx: MonitorContext, writer: SnapshotStoreWriter | None = None) -> PageBatch:
     """Prepare separate records in the collector thread. No HTTP response carries the combined histories."""
     from lu_machinery.api import opsec_sanitize, page_life  # noqa: PLC0415  # lazy-ok: page_life uses the store
 
-    snapshot = opsec_sanitize.sanitize_document(page_life.collect_page_life_snapshot(ctx))
+    snapshot = page_life.collect_page_life_snapshot(ctx)
+    source = None
+    stamp = snapshot.get("collected_at")
+    if writer and snapshot.get("availability") == "ok" and isinstance(stamp, str):
+        source = _page_source(snapshot)
+        if (index := writer.unchanged_pages(source)) is not None:
+            return PageBatch(index, [], source, opsec_sanitize.sanitize_text(stamp))
+    snapshot = opsec_sanitize.sanitize_document(snapshot)
     index = bytes(JSONResponse(page_life.page_filter_index(snapshot)).body)
     views = _page_views(snapshot, compute_etag(index)) if snapshot.get("availability") == "ok" else []
-    return PageBatch(index, views)
+    return PageBatch(index, views, source)
 
 
 def _page_views(snapshot: dict[str, Any], etag: str) -> list[tuple[str, str, bytes, str]]:
@@ -480,6 +500,16 @@ class SnapshotStoreWriter:
         self.db_path = db_path
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
+        self._page_source: tuple[bytes, int] | None = None
+
+    def unchanged_pages(self, source: bytes) -> bytes | None:
+        """Only reuse this writer's own committed projections. Any other writer invalidates the proof."""
+        with self._lock:
+            conn = self._conn
+            if conn is None or self._page_source != (source, conn.execute("PRAGMA data_version").fetchone()[0]):
+                return None
+            row = conn.execute("SELECT body FROM snapshots WHERE key = ?", (_PAGES_KEY,)).fetchone()
+            return row[0] if row else None
 
     def open(self) -> None:
         with self._lock:
@@ -514,6 +544,7 @@ class SnapshotStoreWriter:
                     self._conn.close()
                 finally:
                     self._conn = None
+                    self._page_source = None
 
     def publish_visibility(self, proof: VisibilityProof | None) -> None:
         """Publish the latest decision before rendering. Never replace last-good view bytes on failure."""
@@ -555,6 +586,10 @@ class SnapshotStoreWriter:
             except (ValueError, RecursionError) as exc:
                 raise SnapshotStoreWriteError("invalid_snapshot_json") from exc
         merged_headers = dict(headers or {})
+        rechecked_at = page_batch.rechecked_at if key == _PAGES_KEY and page_batch else None
+        rechecked = rechecked_at is not None
+        if rechecked_at is not None:
+            merged_headers[_PAGE_RECHECKED] = rechecked_at
         if visibility_digest is not None:
             merged_headers[VISIBILITY_DIGEST_HEADER] = visibility_digest
         if visibility_observed_at is not None and math.isfinite(float(visibility_observed_at)):
@@ -568,7 +603,24 @@ class SnapshotStoreWriter:
             conn = self._ensure_open()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                page_source = None
+                if key == _PAGES_KEY and page_batch and page_batch.source and not unavailable:
+                    page_source = (page_batch.source, conn.execute("PRAGMA data_version").fetchone()[0])
+                if rechecked and (page_source is None or self._page_source != page_source):
+                    raise sqlite3.IntegrityError("page store changed during collection")
                 for name, payload, digest in entries:
+                    if rechecked or name in {"coordinators:trusted", "coordinators:details:trusted"}:
+                        # Keep the payload and its strong ETag. Even identical bytes get the new age and status.
+                        if conn.execute(
+                            """UPDATE snapshots SET collected_at=?, observed_at=?, stale_after_s=?, headers_json=?,
+                                      collect_ms=?, unavailable=?, status_code=?, content_type=?
+                               WHERE key=? AND schema_version=? AND etag=? AND body=?""",
+                            (collected_at, observed_at, stale_after_s, headers_json, collect_ms, int(unavailable),
+                             status_code, content_type, name, schema_version, digest, payload),
+                        ).rowcount:
+                            continue
+                        if rechecked:
+                            raise sqlite3.IntegrityError("page index changed during collection")
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO snapshots (
@@ -595,10 +647,12 @@ class SnapshotStoreWriter:
                     )
                 if key == "monitor:brief:v1" and seat_ended is None:
                     conn.execute("DELETE FROM snapshots WHERE key = ?", (SEAT_ENDED_KEY,))
-                if key == _PAGES_KEY:
+                if key == _PAGES_KEY and not rechecked:
                     conn.execute("DELETE FROM page_views")
                     conn.executemany("INSERT INTO page_views (name, source_etag, body, etag) VALUES (?, ?, ?, ?)", views)
                 conn.execute("COMMIT")
+                if key == _PAGES_KEY:
+                    self._page_source = page_source
             except (OSError, sqlite3.Error) as exc:
                 with suppress(sqlite3.Error):
                     conn.execute("ROLLBACK")
@@ -2248,6 +2302,8 @@ def build_snapshot_response(
         body, etag, force_stale = (raw := json.dumps(detail, separators=(",", ":")).encode("utf-8")), compute_etag(raw), False
     elif record.page_view is not None:
         projected = _load_json_dict(record.body) or {}
+        if _PAGE_RECHECKED in record.headers:
+            projected["collected_at"] = record.headers[_PAGE_RECHECKED]
         force_stale = not record.unavailable and age_s > record.stale_after_s
         projected.update(
             age_s=None if record.unavailable else round(age_s, 1),
@@ -2261,6 +2317,8 @@ def build_snapshot_response(
 
         data = _load_json_dict(record.body) or {}
         expired = not record.unavailable and age_s > record.stale_after_s
+        if _PAGE_RECHECKED in record.headers:
+            data["collected_at"] = record.headers[_PAGE_RECHECKED]
         projected = page_life.project_dashboard_list(
             data,
             kind=pl_list.get("kind"),
@@ -2339,6 +2397,7 @@ def build_snapshot_response(
             "x-request-duration-ms",
             VISIBILITY_DIGEST_HEADER,
             VISIBILITY_OBSERVED_AT_HEADER,
+            _PAGE_RECHECKED,
         }:
             continue
         headers[k] = v

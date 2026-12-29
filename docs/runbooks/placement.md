@@ -82,6 +82,30 @@ to verify that the peer is eligible.
 A successful plan shows the peer in `placement.server`. The dry run creates no task or
 worker reservation.
 
+**Provider time limits.** The version 1 launch request carries `hard_timeout`,
+`silence_timeout` and `initial_response_timeout` in seconds at the top level. The peer
+copies all three into the provider options and uses the same values for its watchdog.
+Zero disables that limit. The peer refuses a missing or invalid value with
+`placement_invalid_<field>` and a lost or changed provider option with
+`placement_provider_<field>_mismatch` before starting the provider.
+
+| Provider | Before the repair | After the repair |
+| --- | --- | --- |
+| AGY | Watchdog enforced all three. AGY used a 7,260 s print deadline for every order. | Watchdog enforces all three. AGY uses the hard limit rounded up plus 60 s, or `0s` when disabled. |
+| Claude, Codex, Cursor, Grok, OpenCode | Watchdog enforced all three. Provider options omitted all three. | Watchdog enforces all three. Each provider receives all three options and needs no additional CLI flag. |
+
+For a six-hour order, check for `--print-timeout 21660s` in the AGY arguments.
+The peer builds those arguments at launch. A peer running the older dispatcher
+can still use `7260s` even when main shows `hard_timeout=21600`. The updated
+peer can read existing version 1 requests. Running processes keep their arguments.
+If AGY reaches its own print deadline, the task records `status=timeout` and
+`kill_reason=print_timeout`. A message about terminating background tasks alone
+does not establish that the deadline expired.
+
+A lead's turn runs on the main server because it needs main's records, disk and sign-ins and uses little CPU.
+The workers it starts run on both servers.
+The dispatcher can place a Gemini lead's turn using sign-in `b` on the second server as an exception.
+
 Automatic placement keeps workspace writes with `--branch` or `--pr` on main.
 For an explicit takeover, dispatch with `--server <peer> --branch <PR head branch>`.
 Use `--expected-head <SHA>` to check the remote branch tip. A write with
@@ -154,8 +178,9 @@ thread). Main reads it for itself and for each peer, so set it on main only. A p
 gets no new start (`load_above_aim`), and neither does one that does not report its load
 (`load_unknown`). Automatic work then goes to main when main is below the aim, and otherwise
 [waits](#starts-that-wait-for-capacity) for whichever server falls below it first. The load is
-judged once, at placement: it can rise before the start launches. A start that waits for one named
-peer ends as refused when that peer does not answer, does not report its load or is quarantined.
+judged once, at placement: it can rise before the start launches. A start pinned to one peer keeps its place
+while that peer does not answer, omits its load or remains quarantined. It can start only after
+a full placement check admits it.
 Running work is never stopped.
 `--force-admission "<reason>"` lets one start pass the aim on either server; the reason is in
 the task record under `admission.force_reason`, with `admission.forced` true when the start
@@ -206,10 +231,12 @@ inputs need correcting before retrying that head.
 
 When the peer refuses, automatic work runs on main if main has room. The task record shows
 `placement.reason` as `main fallback` and the peer's reason under `placement.refused`. A peer
-that does not answer within its `systemd_timeout_s` counts as `can_run_unknown`. An explicit
-`--server <peer>` fails with `placement_server_ineligible: <peer>: <reason>`. To give the work
-back to the peer, fix the named cause there: refresh the checkout and its `node_modules`, or
-create the repository's `.venv`.
+that does not answer the commit check in time reports `can_run_timeout` or `can_run_unknown`.
+An explicit `--server <peer>` [waits](#starts-that-wait-for-capacity) for a temporary refusal.
+For a permanent refusal, read `placement_server_ineligible: <peer>: <reason>` and correct the
+named cause before submitting again. For example, `placed_site_deps_invalid` means the peer
+could not verify the required install against trusted inputs. Check the manifests, locks, package
+checksums and installed versions. A new reading of server load cannot validate those inputs.
 
 A placed run that ends with `hands_serve: exec_failed: ValueError` names the check that refused it:
 `code=` is the check's own code, and `check=` is the function when it has none. For example,
@@ -261,9 +288,10 @@ keep their main checkout for landing, ownership verification and recovery.
 
 A worker on a peer writes its artifact files (a hand-off, a patch, a PR body) to
 `$LU_TASKS_DIR/<task-id>.artifacts/`, which is inside the run directory on that peer. Main
-copies them when the run is over, whether it succeeded, failed, timed out or was cancelled,
-and checks each file against the digest the peer listed. Only then does the peer delete the
-run directory. The task record says where the files are, under `placement.artifacts`:
+records the answer and settles the verdict before fetching the files, including on cancellation.
+After reading the manifest it requests one `artifacts` stream. Either older endpoint works
+with `get` per file. A retry rechecks staged files and requests only missing or damaged ones.
+Main installs the verified tree in one rename. Check the task's `placement.artifacts` after copying.
 
 | `state` | Meaning |
 | --- | --- |
@@ -279,10 +307,30 @@ outputs stay until main confirms the copy.
 Main writes a `.kept` retry record beside the charge before asking the peer to retain the run.
 It survives removal of the charge without occupying a worker slot. Reconcile retries after
 `retry_interval_s`, doubling up to `import_seconds`. A missing retained manifest, an omission or
-a digest mismatch keeps the original. Main retries a lost release reply after recording success.
+a digest mismatch keeps the original. A copy missing only refused entries is final, even for
+old journals. Main retries a lost release reply after recording success.
 The hourly cleanup reports `kept_runs` with count, decimal GB and unknown sizes. On apply it
 notifies the active hygiene owner once per run older than a day, waiting for an active owner
 if necessary. It never expires results.
+
+Main automatically copies trees up to 1,200 files and 64 MiB. Both cover the observed
+1,039 files and 37 MB. Above either limit the whole tree stays together on the peer.
+The receipt has `deferred: true`, `count`, `bytes`, `server` and `run`. To fetch it on main
+with the same safety checks, use the task ID and run nonce from the terminal record.
+
+```bash
+"$LU_PYTHON" -I -c 'import sys; from lu_machinery.dispatcher.worker import fetch_placed_artifacts as fetch; print(fetch(*sys.argv[1:]))' "$TASK" "$NONCE"
+```
+
+For today's longest start lock check in seconds and largest promoted copy, use main's UTC
+dispatcher events. A null value means no sample. The lock check includes reading the receipt.
+
+```bash
+jq -s '{max_wait_s: ([.[] | select(.event_type=="placement_start").collect_wait_s] | max),
+        largest: ([.[] | select(.event_type=="placement_copy" and .state=="promoted")] |
+                  max_by(.count) | if . then {count,bytes,seconds,connections} else null end)}' \
+  "$("$LU_PYTHON" -I -c 'from lu_machinery.telemetry.emit import _event_file; print(_event_file())')"
+```
 
 Artifacts allow 2,048 regular single-link files and 1,024 directories, with depth 32 and
 the same 512 MiB import budget. Staged inputs still allow 128 files and 256 directories.
@@ -300,6 +348,7 @@ path bytes by rule. A skipped directory stands for its entire subtree. More than
 stops the export with `omission_count`. No skipped name or link target enters the alert.
 
 A start skips busy or incomplete copies and releases runs with all files on main or none to copy.
+Settlement waits for its own copies and leaves a busy copy of another run to its holder or a later pass.
 The next placed run's settlement copies outstanding files. Hourly cleanup copies them when it
 recovers a run whose supervisor died. If the peer did not answer, the task record predates the
 copy and has no `placement.artifacts`: look in `<task-id>.artifacts/placed-<run nonce>/`.
@@ -600,8 +649,23 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
 
 - **What waits:** a refusal for load (a peer's: `load_above_aim`), host memory, memory pressure, the worker memory pool,
   the write-worker cap or test slots, also when a subscription limit is hit at the same time, and a pinned peer without
-  room. Also a start that only waits for its turn on a subscription (`limit hit: subscription_pace`): the launch
-  interval, the cap on that subscription's live writers, or an account ahead of its even line (next section).
+  room. A pinned start also waits for a fresh, compatible peer reading, a missing inventory or a reply
+  to a commit check. For example, `repositories_unreported` waits, but `repository_missing` ends the start.
+  A start waiting for its own commit check keeps its place without blocking other commits on that peer.
+  The same rules apply when a queued start reaches its turn. A start can also wait for its turn on a
+  subscription (`limit hit: subscription_pace`) because of the launch interval, the cap on live writers
+  or an account ahead of its even line (next section).
+- **Temporary reading or planned closure.** Stale or unknown readings, a release mismatch, missing
+  inventory reports, capacity limits and a planned closure keep the start queued without expiry.
+  After an hour with the same reason the submitter gets one Fleet notice. This also covers
+  `queue_order` on either server. A new reason starts a new hour.
+- **No reply from an open peer.** An existing waiter gets ten minutes for `placement_unreachable`,
+  `can_run_unknown` or `can_run_timeout`. Repeated silence never extends the deadline. A reply
+  resets it, even if the reading is stale. After ten minutes the start fails and the submitter gets
+  the reason immediately. A new order without a ticket gets the refusal directly.
+- **Queue status.** `limits` shows the reason and `limits_since` when it began (the original `queued_at`
+  for older tickets). A permanent or unrecognized peer refusal ends a queued start immediately and
+  sends its reason to the submitter. If that seat has ended, the usual item handover route applies.
 - **What does not:** a full disk, a release pause, host state that cannot be read (`host_reading`), any other
   subscription limit or a release hold alone, and a writer cap of zero. If the subscription closes or is used up while a
   start waits only for its turn, that start ends as refused. Dry runs, orchestrator turns and direct in-process calls
@@ -686,15 +750,17 @@ between tries for the larger of the packaged `min_meter_launch_interval_s` and `
 does not change that pause. With the packaged settings a waiter checks for host capacity every 30 seconds.
 
 Before running dispatch again, the waiter checks for earlier starts using the same capacity. It reads the current
-placement settings so a newly available peer can take the job. A peer with no earlier start needs a full placement
-check. On main, the waiter can skip a try while load, available memory, memory pressure or a fixed writer cap still
-blocks the start. A writer waiting only for a slot checks that it still fits the shared memory pool before skipping
+placement settings so a newly available peer can take the job. For a pinned peer only the first
+start in line checks its hello. The same temporary reading can postpone another full try.
+A change or a check that depends on the exact commit goes back to dispatch. On main, the waiter can skip
+a try while load, available memory, memory pressure or a fixed writer cap still blocks the start.
+A writer waiting only for a slot checks that it still fits the shared memory pool before skipping
 a try. If a writer now needs capacity it shares with readers, a full try records that change so later
 readers wait their turn. With the optional write scaler, the first writer still makes a full try so the locked check can
 lower the cap under pressure. A full disk goes to dispatch for a final refusal. A pinned account can wait for an earlier
 turn or a fresh reading that still holds it. Dispatch chooses an unpinned account again.
 
-These checks only postpone a try. They leave the ticket and its try count alone. An unknown reading falls back to
+These checks only postpone a try. They leave the try count alone. A newly unknown reading falls back to
 dispatch. Each full try still runs placement and admission, including the final order check under the queue lock.
 
 A malformed `admission_limits.json` leaves the last good limits in force. Without them, or while the file is untrusted, nothing starts and nothing is lost: waiting starts go on once it is mended.

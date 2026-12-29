@@ -349,9 +349,6 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                 return record  # An observer without a peer binding cannot prove it is quiet.
             if placed_run is not None:
                 placed_run.recover_after_supervisor_death()
-                # As in ``_supervise``: the files first, then the record that says the run is over.
-                with contextlib.suppress(Exception):
-                    _collect_placed_artifacts(placed_run)
                 recovered = placed_run.read()
         settled: dict | None = None
         with store.task_state_lock(path):
@@ -413,6 +410,7 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
         record.clear()
         record.update(settled)
         if placed_run is not None and placement_reconcile:
+            verdict_record.settle(record)
             reconcile_placement(path.parent, placed_run.hands, placed_run.settings,
                                 settled_run=(record["task_id"], record["run_nonce"]))
             if scratch.pending(record):
@@ -2023,7 +2021,7 @@ def _agy_follow_up(spec: TaskSpec, record: dict, parsed: ParsedResult, started: 
     """
     from lu_machinery.dispatcher.providers.agy import CONTINUATION_LIMIT, conversation_id
 
-    if spec.agent != "agy" or spec.mode != "workspace-write":
+    if spec.agent != "agy" or spec.mode != "workspace-write" or parsed.error == "print_timeout":
         return None, parsed
     incomplete = parsed.incomplete or parsed.error == "agy: incomplete run"
     if "orchestrator" in record and (
@@ -3807,7 +3805,12 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
     record = {**request, "options": options, "schema_version": 2, "status": "running",
               "parent_task_id": request["recipient"], "prompt_file": str(path.with_suffix(".prompt")),
               "result_file": str(state_dir / "final"), "worktree_path": str(worktree), "started_at": store.now()}
-    spec = _spec(record, options)
+    # Version 1 carries deadlines only at the top level. Providers read string options, as on main.
+    spec = _spec(record, {name: str(record[name]) for name in placement.PLACED_DEADLINES})
+    for name in placement.PLACED_DEADLINES:
+        if spec.options.get(name) != str(record[name]):
+            raise placement.PlacementError(f"placement_provider_{name}_mismatch")
+    hard_timeout, silence_timeout, initial_response_timeout = deadlines(spec.options)
     placement._write_json(path, record, root=run_dir, exclusive=True)
     with spec.prompt_file.open("xb") as stream:
         stream.write(prompt)
@@ -3876,7 +3879,6 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             )
             _raise_child_oom_score_adj(getattr(child, "pid", None))
             observer = getattr(providers.load(spec.agent), "terminal_result_observer", None)
-            hard_timeout, silence_timeout, initial_response_timeout = deadlines(record)
             silence = _silence_watch(spec, run_nonce)
 
             def output(at: str) -> None:
@@ -4425,6 +4427,8 @@ def _finalize_local_session(
 
 def _project_placement(record: dict, outcome: dict) -> None:
     record.update(status=outcome["status"], error=outcome["error"])
+    if outcome["status"] == "timeout" and outcome["error"] == "print_timeout":
+        record["kill_reason"] = "print_timeout"
     if _peer_only_reader(record):
         # PlacementRun persists this only after check_prepare verifies the actual linked checkout.
         prepared = outcome.get("prepared")
@@ -4511,7 +4515,9 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
             return None
         if settled_run is not None and record["status"] in store.ACTIVE and record.get("pid") and not owner_alive(record):
             # _observe recovers and mirrors the sidecar before ordinary terminal cleanup.
-            return _observe(record, placement_reconcile=False)
+            record = _observe(record, placement_reconcile=False)
+        if settled_run and (task_id, nonce) != settled_run and record.get(verdict_record.KEY) == {"state": verdict_record.PENDING}:
+            raise placement.CopyPending  # leave GitHub and then the copy to that review's supervisor or observer
         return record
 
     def creator_alive(charge: placement.Charge) -> bool:
@@ -4519,18 +4525,30 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
             return False  # this supervisor published the exact terminal record
         return owner_alive({"schema_version": 2, "pid": charge.creator_pid, "process_start": charge.creator_start})
 
+    longest_wait = 0.0
+
     def collect(charge: placement.Charge) -> bool:
+        nonlocal longest_wait
         path = placement.PlacementRun.record_path(placement.state_directory(tasks), charge.task_id, charge.nonce)
         if not path.exists():
             return True  # PlacementRun.create precedes prepare and start: nothing ran
         try:
             run = placement.PlacementRun(path, hands, settings, result_root=tasks)
-            return run.copied() if settled_run is None else _collect_placed_artifacts(run)
+            run.wait_for_copy = (charge.task_id, charge.nonce) == settled_run
+            if settled_run is None:
+                started = time.monotonic()
+                try:
+                    return run.copied()
+                finally:
+                    longest_wait = max(longest_wait, time.monotonic() - started)
+            return _collect_placed_artifacts(run)
         except (placement.HandsReplyLost, placement.HandsUnreachable, placement.HandsRefused):
             raise
         except Exception as exc:  # local: an unsent alert or an unreadable record. The charge stays; ask again.
             if settled_run is None and isinstance(exc, (placement.CopyPending, BlockingIOError)):
                 return False
+            if isinstance(exc, placement.CopyPending):
+                raise
             logging.getLogger(__name__).warning("placed artifacts of %s: %s", charge.task_id, type(exc).__name__)
             raise placement.HandsReplyLost("collect") from exc
 
@@ -4538,6 +4556,49 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
                         read_record=current, creator_alive=creator_alive,
                         supervisor_alive=owner_alive if settled_run is not None else lambda r: bool(r.get("pid")),
                         collect=collect, start=settled_run is None)
+    if settled_run is None:
+        from lu_machinery.telemetry.emit import emit_event
+
+        emit_event("placement_start", {"collect_wait_s": longest_wait})
+
+
+def _mirror_copy(run: placement.PlacementRun) -> None:
+    """Update only the exact terminal run, preserving verdict and concurrent cleanup receipts."""
+    path = run.result_root / f"{run.read()['task_id']}.json"
+    if not path.exists():
+        return
+    with store.task_state_lock(path):
+        outcome = run.read()
+        current = store.read(outcome["task_id"], missing_ok=True, tasks_root=run.result_root)
+        if (not current or current.get("run_nonce") != outcome["nonce"] or not _finished(current)
+                or _placed_server(current) != outcome["server"]):
+            return
+        for key in ("artifacts", "recovery_bundle"):
+            if key in outcome:
+                current["placement"][key] = outcome[key]
+        if tests := outcome.get("artifacts", {}).get("test_artifacts"):
+            current["test_artifacts"] = tests
+        if "recovery_tree" in outcome:
+            _apply_placed_tree_state(current, outcome)
+            if current.get("worktree_disposition_reason") in ("unknown", "placed_dirty"):
+                current["worktree_disposition_reason"] = "clean"
+            _apply_placed_worktree_disposition(current)
+        store.replace(current, path, require_existing=True, settlement_retry=True)
+
+
+def fetch_placed_artifacts(task: str, nonce: str) -> dict:
+    """Explicitly collect a deferred tree within the original hard safety limits."""
+    record = store.read(task, nonce)
+    if not record or not _finished(record) or not _placed_server(record):
+        raise ValueError("expected a settled placed run")
+    run = _open_placed_run(store.record_path(task), record)
+    state = run.read()
+    if (state["task_id"], state["nonce"], state["server"], state["h"]) != (
+            task, nonce, _placed_server(record), placement.run_hash(task, nonce)):
+        raise ValueError("placement identity mismatch")
+    result = run.collect_artifacts(on_demand=True)
+    _mirror_copy(run)
+    return result
 
 
 def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
@@ -4563,6 +4624,7 @@ def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
         change_audit._alert(key, f"The unfinished work of task {record['task_id']} could not be copied from "
                                  f"{recovery['server']} ({recovery['error']}). That server keeps the run directory as "
                                  f"trash/{recovery['run']} in its state root. See docs/runbooks/placement.md.")
+    _mirror_copy(run)
     return not keep
 
 
@@ -4758,14 +4820,15 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             raise placement.PlacementImportRefused("sources_capture_mismatch")
         destination = write_boundary.sources_capture_path(spec.final_file.parent, spec.task_id, record["run_nonce"])
         agy_sandbox._write_private(destination, capture)
-    if code == 124:
+    if code == 124 or (spec.agent == "agy" and parsed.error == "print_timeout"):
+        reason = "placed provider deadline exceeded" if code == 124 else "print_timeout"
         if placed_oom_kill > 0:
             _apply_oom_attribution(
-                record, "timeout", "placed provider deadline exceeded",
+                record, "timeout", reason,
                 oom_kill_delta=placed_oom_kill, cap_bytes=placed_cap_bytes, peak_bytes=placed_peak_bytes,
                 provider_failed=False,
             )
-        run.abandon("timeout", "placed provider deadline exceeded")
+        run.abandon("timeout", reason)
         return
     if parsed.rate_limited and code >= 0:
         if placed_oom_kill > 0:
@@ -5701,6 +5764,10 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             if parsed.start_refusal is not None:
                 status, error, start_refusal = "failed", parsed.error, parsed.start_refusal
                 return
+        if spec.agent == "agy" and parsed.error == "print_timeout":
+            status, error = "timeout", parsed.error
+            record["kill_reason"] = error
+            return
         if parsed.rate_limited and exit_code >= 0:
             # Before the schema check, which would record the same terminal failure as invalid output.
             status, error = "rate_limited", parsed.error
@@ -5848,11 +5915,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                 if placed_outcome["committed"] and placed_outcome["status"] in store.ACTIVE:
                     # The commit owner unwound before the public record was written. It cannot publish again.
                     placed_run.recover_after_supervisor_death()
-                # Before the terminal record, so its reader finds the files. Reconciliation repeats what fails here
-                # and releases the run directory only after it.
-                with contextlib.suppress(Exception):
-                    _collect_placed_artifacts(placed_run)
-                placed_outcome = placed_run.read()
+                    placed_outcome = placed_run.read()
                 _project_placement(record, placed_outcome)
                 status, error, returncode, usage = record["status"], record["error"], record.get("returncode"), record.get("usage")
                 if record.get("provider_started_at") is not None:
@@ -6020,6 +6083,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                     record_lost = True
                 item_owner.hand_over([record])  # still under the lock, so wait() reads the new owner
             if placed_run is not None:
+                if not record_lost:
+                    verdict_record.settle(record)
                 reconcile_placement(path.parent, placed_run.hands, placed_run.settings,
                                     settled_run=(record["task_id"], record["run_nonce"]))
                 if scratch.pending(record):
@@ -6032,7 +6097,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             # A child of a settled turn re-runs that turn's release. The turn's own release stays last.
             if "orchestrator" not in record:
                 _release_parent_stream_if_settled(record)
-            if not record_lost:
+            if not record_lost and placed_run is None:
                 verdict_record.settle(record)  # the run is over: no lock, slot or stream waits for GitHub
             if "orchestrator" in record:
                 # Last, outside the task-state lock (admission's lock order): nothing may follow the release.

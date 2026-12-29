@@ -23,6 +23,13 @@
       "reason": "The corpus database is the source of truth for dictionary text."
     },
     {
+      "path": "data/raw/lesson-sources",
+      "kind": "tree",
+      "required": false,
+      "action": "keep",
+      "reason": "Private lesson source files and their citation index may be the only copies."
+    },
+    {
       "path": "data/sum20_slovnyk_staging.db",
       "kind": "file",
       "required": false,
