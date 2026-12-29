@@ -561,6 +561,7 @@ def test_marker_past_ttl_not_live() -> None:
 
 
 def test_delegate_adapter_liveness_matrix(tmp_path: Path) -> None:
+    """Defect class: a dead or finished dispatch is listed as live, or a starting one is dropped."""
     tasks = tmp_path / "tasks"
     tasks.mkdir()
     now = datetime.now(UTC)
@@ -582,7 +583,7 @@ def test_delegate_adapter_liveness_matrix(tmp_path: Path) -> None:
                 "schema_version": 2,
                 "agent": "cursor",
                 "status": "running",
-                "pid": 999999,
+                "pid": 2**31 - 1,
                 "started_at": now.isoformat(),
             },
             "zombie",
@@ -713,6 +714,7 @@ def test_driver_opaque_host_claim_not_unattributed(tmp_path: Path) -> None:
 
 
 def test_marker_kind_normalization(tmp_path: Path) -> None:
+    """Defect class: a foundry marker is dropped or published under a kind the workers contract does not have."""
     root = tmp_path / "markers"
     root.mkdir()
     payload = {
