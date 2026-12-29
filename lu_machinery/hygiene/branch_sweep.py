@@ -135,11 +135,14 @@ class IssueClosure:
 IssueLookup = Callable[[Path, int], tuple[IssueClosure | None, str | None]]
 
 
+_LinearHistory = tuple[dict[str, int], dict[str, tuple[str, str]]]
+
+
 @dataclass
 class _EvidenceCache:
     """Patch-ids and the one issue read, reused when ``--apply`` rechecks a branch."""
 
-    comparisons: dict[tuple[str, str], tuple[str, bool]] = field(default_factory=dict)
+    history: _LinearHistory | None = None
     patch_ids: dict[str, str | None] = field(default_factory=dict)
     issues: dict[int, tuple[IssueClosure | None, str | None]] = field(default_factory=dict)
     pr_commits: dict[int, list[str]] | None = None
@@ -359,6 +362,45 @@ def _valid(name: str, repo: Path) -> bool:
 _TaskRecords = list[tuple[Path, dict[str, object]]]
 
 
+_TaskReads = dict[Path, tuple[bytes, dict[str, object] | None]]
+_TASK_READS: contextvars.ContextVar[_TaskReads | None] = contextvars.ContextVar("branch_task_reads", default=None)
+
+
+@contextmanager
+def shared_task_reads() -> Iterator[None]:
+    """Share decoding across one fleet receipt, never across runs."""
+    token = _TASK_READS.set({})
+    try:
+        yield
+    finally:
+        _TASK_READS.reset(token)
+
+
+def settlement_record(path: Path, raw: bytes) -> dict[str, object] | None:
+    """Settlement needs the complete record. Branch guards need only its names, dates and status."""
+    state = parse_task_record(path, raw)
+    if (reads := _TASK_READS.get()) is not None:
+        digest = hashlib.sha256(raw).digest()
+        projected = None
+        if state is not None:
+            keys = ("status", "finished_at", "updated_at", "task_id", "agent", "worktree_branch", "branch", "worktree_prep")
+            projected = {key: state[key] for key in keys if key in state}
+            # Preserve the archive guard on changes to *any* field.
+            projected["record_sha256"] = digest.hex()
+        reads[path] = digest, projected
+    return state
+
+
+def _branch_record(path: Path, raw: bytes) -> dict[str, object] | None:
+    reads = _TASK_READS.get()
+    if reads is None:
+        return parse_task_record(path, raw)
+    hit = reads.get(path)
+    if hit is None or hit[0] != hashlib.sha256(raw).digest():
+        settlement_record(path, raw)
+    return reads[path][1]
+
+
 def _task_records(repo: Path, *, salvage: set[str] | None = None) -> _TaskRecords:
     def refuse(_path: Path, error: OSError) -> None:
         raise error
@@ -376,7 +418,7 @@ def _task_records(repo: Path, *, salvage: set[str] | None = None) -> _TaskRecord
                 continue
             try:
                 path, raw = read_task_record_bytes(path, tasks_dir=task_dir)
-                state = parse_task_record(path, raw)
+                state = _branch_record(path, raw) if salvage is None else parse_task_record(path, raw)
             except (OSError, ValueError) as exc:
                 raise RuntimeError(f"cannot inspect task state {path.name}: {exc}") from exc
             if state is not None:
@@ -547,14 +589,34 @@ def _load_patch_ids(repo: Path, cache: dict[str, str | None], shas: list[str]) -
             cache[sha] = found.get(sha)
 
 
-def _patch_equivalent(
-    repo: Path, cache: _EvidenceCache, base: str, tip: str, main: str = "refs/remotes/origin/main",
-) -> bool:
-    """True when every commit since ``base`` has a stable patch-id on ``origin/main`` since ``base``."""
-    unique = _rev_list(repo, f"{base}..{tip}")
-    if not unique:
+def _linear_history(repo: Path, main: str) -> _LinearHistory:
+    """The first linear stretch on main and single-parent commits outside it."""
+    positions: dict[str, int] = {}
+    sides: dict[str, tuple[str, str]] = {}
+    try:
+        # Without a merge, following parents back to main yields the merge base
+        # and both rev-list ranges. Leave merges and missing commits to Git.
+        for line in _checked(repo, "rev-list", "--parents", main).splitlines():
+            sha, *parents = line.split()
+            positions[sha] = len(positions)
+            if len(parents) != 1:
+                break
+        fields = _checked(repo, "log", "-z", "--format=%H%x00%P%x00%B", "--branches", "--remotes=origin", "--not", main).split("\0")
+        if fields[-1] or len(fields) % 3 != 1:
+            return {}, {}
+        for i in range(0, len(fields) - 1, 3):
+            sha, parent, message = fields[i:i + 3]
+            if SHA_RE.fullmatch(sha) and SHA_RE.fullmatch(parent):
+                sides[sha] = parent, message
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError):
+        return {}, {}
+    return positions, sides
+
+
+def _patch_equivalent(repo: Path, cache: _EvidenceCache, unique: list[str], on_main: list[str]) -> bool:
+    """True when every unique commit has a stable patch-id on main since the merge base."""
+    if not unique or not on_main:
         return False
-    on_main = _rev_list(repo, f"{base}..{main}")
     _load_patch_ids(repo, cache.patch_ids, unique + on_main)
     main_ids = {cache.patch_ids[sha] for sha in on_main if cache.patch_ids.get(sha)}
     return all(cache.patch_ids.get(sha) in main_ids for sha in unique)
@@ -874,18 +936,27 @@ def _try_evidence(
         )
 
     try:
-        # During discovery two names at one tip have the same history. A merge base
-        # equal to the tip also answers the ancestry question. Apply passes no snapshot.
+        # Only archival discovery uses the bulk history. Apply always asks Git anew.
         main = screen_main or "refs/remotes/origin/main"
-        comparison = cache.comparisons.get((main, tip)) if screen_main else None
-        if comparison is None:
+        if screen_main and cache.history is None:
+            cache.history = _linear_history(repo, main)
+        positions, sides = cache.history if screen_main and cache.history else ({}, {})
+        base = tip
+        unique: list[str] = []
+        while base in sides and base not in unique:
+            unique.append(base)
+            base = sides[base][0]
+        if base in positions:
+            on_main = list(positions)[:positions[base]]
+            messages = [sides[sha][1] for sha in unique]
+        else:
             base = _checked(repo, "merge-base", main, tip).strip()
             if not SHA_RE.fullmatch(base):
                 return decided("report-only", "evidence check failed: merge-base is not a SHA")
-            comparison = base, base != tip and _patch_equivalent(repo, cache, base, tip, main)
-            if screen_main:
-                cache.comparisons[main, tip] = comparison
-        base, equivalent = comparison
+            unique = _rev_list(repo, f"{base}..{tip}")
+            on_main = _rev_list(repo, f"{base}..{main}") if unique else []
+            messages = None
+        equivalent = _patch_equivalent(repo, cache, unique, on_main)
         if screen_main and base == tip:
             return decided("delete-ancestor", "branch tip is an ancestor of origin/main", evidence_kind="ancestor")
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
@@ -900,7 +971,8 @@ def _try_evidence(
     if _rescue(branch.name):
         return decided("report-only", "rescue branch requires patch-id evidence on origin/main")
     try:
-        messages = [] if len(_numbers(_ISSUE_NUMBER_RE, branch.name)) == 1 else _commit_messages(repo, base, tip)
+        if messages is None:
+            messages = [] if len(_numbers(_ISSUE_NUMBER_RE, branch.name)) == 1 else _commit_messages(repo, base, tip)
         issue = _issue_number(branch.name, messages)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         return decided("report-only", f"evidence check failed: {exc}")

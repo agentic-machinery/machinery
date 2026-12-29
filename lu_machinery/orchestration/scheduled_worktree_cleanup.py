@@ -349,7 +349,7 @@ def _branch_is_origin_main_ancestor(repo_root: Path, head_sha: str) -> bool:
     return proc.returncode == 0
 
 
-def _git_proven_origin_reason(repo_root: Path, branch: str, head_sha: str, *, fetch_ok: bool) -> str | None:
+def _git_proven_origin_reason(repo_root: Path, branch: str, head_sha: str, *, fetch_ok: bool, github: GitHubReads) -> str | None:
     """Skip the screening pull-request read only when Git already proves a delete reason.
 
     Ancestry is a local merge-base. Scratch containment asks the live remote,
@@ -360,7 +360,7 @@ def _git_proven_origin_reason(repo_root: Path, branch: str, head_sha: str, *, fe
     """
     if not fetch_ok:
         return None
-    ancestor = _branch_is_origin_main_ancestor(repo_root, head_sha)
+    ancestor = github.ancestor(repo_root, head_sha)
     scratch_contained = False
     if not ancestor and _is_agent_scratch_branch(branch):
         scratch_contained = _tip_on_other_origin_ref(repo_root, head_sha, branch)
@@ -509,7 +509,8 @@ def _stale_ref_delete_reason(
     head_sha: str,
     kind: str,
     fetch_ok: bool = True,
-    closed_gate: Callable[[int], tuple[str | None, str] | None],
+    github: GitHubReads,
+    index: PullIndex | None,
 ) -> tuple[str | None, str | None]:
     """Return ``(delete_reason, skip_reason)`` for a candidate stale ref.
 
@@ -536,7 +537,7 @@ def _stale_ref_delete_reason(
     )
     if exact_merged is not None:
         return f"{kind}; exact head of MERGED PR #{exact_merged.number}", None
-    if fetch_ok and _branch_is_origin_main_ancestor(repo_root, head_sha):
+    if fetch_ok and github.ancestor(repo_root, head_sha):
         return f"{kind}; branch HEAD is an ancestor of origin/main", None
     contained = _merged_pr_contains_head(repo_root, head_sha, prs) if fetch_ok else None
     if contained is not None:
@@ -548,7 +549,7 @@ def _stale_ref_delete_reason(
     closed_not_durable = False
     closed_kept: str | None = None
     if exact_closed is not None and exact_closed.number is not None:
-        gate = closed_gate(exact_closed.number)
+        gate = github.closed_gate(repo_root, index, exact_closed.number, head_sha)
         if gate is not None:
             settled, kept = gate
             if settled is not None:
@@ -681,7 +682,7 @@ def _ref_delete_reason(
     index, _error = github.pull_index(repo_root)
     reason, skip_reason = _stale_ref_delete_reason(
         repo_root, branch=branch, prs=prs, head_sha=head_sha, kind=kind, fetch_ok=fetch_ok,
-        closed_gate=lambda number: github.closed_gate(repo_root, index, number, head_sha),
+        github=github, index=index,
     )
     if reason is not None or any(pr.state == "OPEN" for pr in prs):
         return reason, skip_reason, None
@@ -1141,6 +1142,7 @@ class GitHubReads:
         self.refusal: str | None = None
         self._seen = github_client._LAST_REFUSAL.get()
         self._keys: dict[Path, str] = {}
+        self._ancestors: dict[Path, set[str] | None] = {}
         self._kept_heads: dict[Path, dict[str, str] | None] = {}
         self._indexes: dict[str, tuple[PullIndex | None, str | None]] = {}
         self._protected: dict[str, tuple[frozenset[str] | None, str | None]] = {}
@@ -1155,6 +1157,21 @@ class GitHubReads:
         """A screening key must never transfer evidence to a different origin."""
         if repo in self._keys and self._keys[repo] != _repository_key(repo):
             raise RuntimeError("origin changed during cleanup")
+
+    def ancestor(self, repo: Path, sha: str) -> bool:
+        """One negative filter per checkout. A positive always needs the current merge-base check."""
+        if repo not in self._ancestors:
+            self._ancestors[repo] = None
+            try:
+                result = _run_git(repo, "rev-list", "origin/main")
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            else:
+                history = set(result.stdout.splitlines())
+                if not result.returncode and not result.stderr and history and all(map(_HEAD_SHA_RE.fullmatch, history)):
+                    self._ancestors[repo] = history
+        ancestors = self._ancestors[repo]
+        return (ancestors is None or sha in ancestors) and _branch_is_origin_main_ancestor(repo, sha)
 
     def closed_gate(
         self, repo: Path, index: PullIndex | None, number: int, sha: str,
@@ -1325,7 +1342,7 @@ def settle_terminal_worktrees(*, apply: bool, github: GitHubReads) -> dict[str, 
     for _, record in iter_indexed_task_records(
         root, include_archive=False, strict=False, inventory=TaskInventory(damaged, include_sidecars=True),
         match_index=lambda row: bool(row.worktree_path) and os.path.isdir(row.worktree_path),
-        on_error=listing_error,
+        on_error=listing_error, parse_record=branch_sweep.settlement_record,
     ):
         path = record.get("worktree_path")
         if (record.get("schema_version") != 2 or not worker._finished(record)
@@ -1413,7 +1430,7 @@ def cleanup_stale_origin_branches(
         # Apply only. A failed fetch is not proof, and a dry run still reads
         # pull-request state so an OPEN pull request is not reported as
         # would_delete. The uncached read below remains the veto.
-        git_reason = _git_proven_origin_reason(repo_root, branch, head_sha, fetch_ok=fetch_ok) if apply else None
+        git_reason = _git_proven_origin_reason(repo_root, branch, head_sha, fetch_ok=fetch_ok, github=github) if apply else None
         if git_reason is None:
             prs, pr_error = github.pr_states(repo_root, branch)
             if prs is None:
@@ -2220,6 +2237,7 @@ def _repo_result_unlocked(repo_root: Path, *, apply: bool, github: GitHubReads |
                     except Exception as exc:
                         result["errors"].append(f"post-origin fetch refspec reconcile failed: {exc}")
                 prune_after = _fetch_origin(repo_root)
+                github._ancestors.pop(repo_root, None)
                 if prune_after.returncode != 0:
                     result["errors"].append(f"post-origin prune failed ({_failure(prune_after)})")
             branches = cleanup_gone_local_branches(repo_root, apply=apply, fetch_ok=fetch_ok, github=github) + (
@@ -2323,6 +2341,7 @@ def _repo_result(repo_root: Path, *, apply: bool, github: GitHubReads | None = N
         return result
 
 
+@branch_sweep.shared_task_reads()
 def build_receipt(
     repo_roots: list[Path],
     *,
@@ -2644,6 +2663,9 @@ def batch_state_retention_reports(repo_roots: list[Path], *, apply: bool) -> lis
     from lu_machinery.maintenance.batch_state_retention import plan_retention
 
     reports: list[dict[str, Any]] = []
+    # Only the private inventory needs whole-tree sizes. Selection and all
+    # reclaimable-byte figures stay hourly, including the actual JUnit pass.
+    measure_sizes = datetime.fromisoformat(utc_now()).hour == 3
     for repo_root in repo_roots:
         batch_state = state_paths.batch_state_dir(Path(repo_root))
         try:
@@ -2652,10 +2674,10 @@ def batch_state_retention_reports(repo_roots: list[Path], *, apply: bool) -> lis
             continue
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             continue
-        dry = plan_retention(batch_state, apply=False)
+        dry = plan_retention(batch_state, apply=False, measure_sizes=measure_sizes)
         entry: dict[str, Any] = {"dry_run": dry}
         if apply:
-            entry["apply"] = plan_retention(batch_state, apply=True, apply_snapshots=False)
+            entry["apply"] = plan_retention(batch_state, apply=True, apply_snapshots=False, measure_sizes=measure_sizes)
         reports.append(entry)
     return reports
 

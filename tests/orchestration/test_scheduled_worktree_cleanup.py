@@ -2648,6 +2648,8 @@ def test_closed_heads_share_diagnostic_read_but_deletion_needs_live_pull_ref(tmp
     reads = []
 
     def remote(_root, *args):
+        if args[0] == "rev-list":
+            return subprocess.CompletedProcess(args, 1, "", "")
         assert args[:2] == ("ls-remote", "origin")
         reads.append(args[2:])
         lines = [f"{pull.head_sha}\trefs/pull/{pull.number}/head" for pull in pulls]
@@ -2732,3 +2734,25 @@ def test_host_sweeps_run_once_for_fleet_and_retry_an_incomplete_pass(tmp_path, m
     assert len(calls) == len(reviews) == len(recoveries) == 2
     assert "task_scratch_recovery" in results[1]
     assert "task_scratch_recovery" not in results[2]
+
+
+def test_ancestor_screen_skips_negative_probes_but_moved_main_vetoes_deletion(tmp_path, monkeypatch):
+    heads = [(f"topic-{n}", str(n) * 40) for n in (1, 2, 3)]
+    monkeypatch.setattr(cleanup, "_read_pull_index", lambda _: (cleanup.PullIndex("o/r", []), None))
+    monkeypatch.setattr(cleanup, "_running_task_branches", lambda _: (frozenset(), None))
+    monkeypatch.setattr(cleanup, "_checked_out_branches", lambda _: set())
+    monkeypatch.setattr(cleanup, "_untracked_local_branches", lambda _: heads)
+    monkeypatch.setattr(cleanup, "_delete_local_branch", lambda *a, **kw: pytest.fail("stale ancestry"))
+    probes = []
+
+    def history(root, *args):
+        probes.append(args)
+        if args[0] == "rev-list":
+            return subprocess.CompletedProcess(args, 0, heads[2][1] + "\n", "")
+        assert args[0] == "merge-base"
+        return subprocess.CompletedProcess(args, 1, "", "")
+
+    monkeypatch.setattr(cleanup, "_run_git", history)
+    rows = cleanup.cleanup_untracked_local_branches(tmp_path, apply=True)
+    assert [row["action"] for row in rows] == ["skipped"] * 3
+    assert [args[2] for args in probes if args[0] == "merge-base"] == [heads[2][1]]

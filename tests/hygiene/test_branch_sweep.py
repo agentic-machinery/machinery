@@ -753,7 +753,7 @@ def test_archive_scan_compares_shared_tips_once_and_rechecks_before_bundling(tmp
     assert {row.branch: row.classification for row in rows if row.branch.startswith("codex/")} == {
         "codex/ancestor": "delete-ancestor", "codex/one": "archive-expired", "codex/two": "archive-expired",
     }
-    assert len(probes) == 2
+    assert not probes
 
     apply_archive = sweep._apply_archive
 
@@ -764,3 +764,37 @@ def test_archive_scan_compares_shared_tips_once_and_rechecks_before_bundling(tmp
     monkeypatch.setattr(sweep, "_apply_archive", move_main)
     sweep.sweep(repo, apply=True, **options)
     assert all(git(repo, "rev-parse", name) == tip for name in ("codex/one", "codex/two"))
+
+
+def test_settlement_and_branch_guards_share_decoding_but_even_unrelated_task_edits_veto_archive(tmp_path, monkeypatch):
+    monkeypatch.setenv("LU_STATE_ROOT", str(tmp_path))
+    tasks = tmp_path / "batch_state" / "tasks"
+    tasks.mkdir(parents=True)
+    record = tasks / "work.json"
+    name = "codex/work"
+    data = dict(status="done", task_id="work", agent="codex", finished_at="2020-01-01T00:00:00Z", note="one")
+    record.write_text(json.dumps(data))
+    branch_row = sweep.Branch(name=name, local_sha="a" * 40)
+    parsed = []
+    original = sweep.parse_task_record
+
+    def observe(path, raw):
+        parsed.append(path)
+        return original(path, raw)
+
+    def snapshot():
+        return sweep._archive_local_snapshot(tmp_path, branches=[branch_row], worktrees=[])
+
+    monkeypatch.setattr(sweep, "parse_task_record", observe)
+    with sweep.shared_task_reads():
+        assert sweep.settlement_record(record, record.read_bytes()) == data
+        before = snapshot()
+        assert name not in sweep._active_tasks(tmp_path)
+        assert parsed == [record]
+        record.write_text(json.dumps(data | {"note": "two"}))
+        assert snapshot() != before
+        record.write_text(json.dumps(data | {"status": "running"}))
+        assert name in sweep._active_tasks(tmp_path)
+        record.write_text("{")
+        with pytest.raises(RuntimeError, match="cannot inspect task state"):
+            snapshot()

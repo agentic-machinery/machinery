@@ -55,7 +55,7 @@ import sys
 import tarfile
 import time
 from collections import Counter
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1028,6 +1028,12 @@ def _host_worktrees(worktree_root: Path, *, include_host_repos: bool) -> tuple[s
             repos.extend(p for c in (ctx.repos.values() if isinstance(ctx, HostContext) else ()) if (p := c.resolve()) not in repos and (p / ".git").exists())
     parts = [registered_worktrees(r) for r in repos]
     return (None, ()) if any(p is None for p in parts) else (set().union(*(p for p in parts if p)), tuple(r / ".git" for r in repos if (r / ".git").is_dir()))
+
+
+_Alternates = tuple[list[tuple[Path, Path]], bool]
+_BorrowerCheck = _Alternates | Callable[[], _Alternates] | None
+
+
 def borrowed_object_targets(root: Path, extra_roots: tuple[Path, ...] = ()) -> tuple[list[tuple[Path, Path]], bool]:
     """Read ``objects/info/alternates`` below ``root`` and ``extra_roots``; unreadable own-user entries fail closed."""
     pairs: list[tuple[Path, Path]] = []
@@ -1653,7 +1659,7 @@ def classify_path(
     min_age_s: float,
     scratch: ScratchPolicy | None = None,
     batch_state: bool = False,
-    alternates: tuple[list[tuple[Path, Path]], bool] | None = None,
+    alternates: _BorrowerCheck = None,
     agy: bool = False,
 ) -> dict[str, Any]:
     """Return a privacy-safe inventory row and the proof used by the apply recheck.
@@ -1712,12 +1718,12 @@ def classify_path(
     row["bytes"], newest, changed, tree_reason = (
         tree_facts(path, task_scratch=True) if recorded_scratch else tree_facts(path)
     )
-    if not batch_state and row["kind"] == "directory" and tree_reason in {None, "git_metadata"}:
-        if tree_reason == "git_metadata" or recorded_scratch:
-            git_repos, git_reason = _find_git_repos(path, allow_stub=recorded_scratch)
-            tree_reason = git_reason or ("borrowed_objects_unknown" if git_repos and alternates and not alternates[1] else None)
-            row |= {"git_repos": [repo.relative_to(path).as_posix() for repo in git_repos]} if git_repos else {}
-        tree_reason = tree_reason or ("borrowed_git_objects" if _is_borrowed(resolved, alternates) else None)
+    if not batch_state and row["kind"] == "directory" and (
+        tree_reason == "git_metadata" or (recorded_scratch and tree_reason is None)
+    ):
+        git_repos, tree_reason = _find_git_repos(path, allow_stub=recorded_scratch)
+        if git_repos:
+            row["git_repos"] = [repo.relative_to(path).as_posix() for repo in git_repos]
     row["newest_mtime"] = newest
     row["newest_change"] = changed
     row["age_hours"] = round(max(0, now - newest) / 3600, 2)
@@ -1794,6 +1800,15 @@ def classify_path(
                 row["decision"] = "would_reap"
             else:
                 reason = "task_inventory_unknown"
+    # A borrower can veto a candidate, but cannot change a prior hold. An
+    # alternate may point at a plain directory, not just one named "objects".
+    if row["decision"] == "would_reap" and row["kind"] == "directory" and not batch_state:
+        if callable(alternates):
+            alternates = alternates()
+        if row.get("git_repos") and alternates and not alternates[1]:
+            return row | {"decision": "preserve", "reason": "borrowed_objects_unknown"}
+        if _is_borrowed(resolved, alternates):
+            return row | {"decision": "preserve", "reason": "borrowed_git_objects"}
     row["reason"] = reason
     return row
 
@@ -2367,7 +2382,7 @@ def _batches(
         yield batch
 
 
-def purge_problem(entry: Entry, task_root: Path, *, alternates: tuple[list[tuple[Path, Path]], bool] | None = None) -> str | None:
+def purge_problem(entry: Entry, task_root: Path, *, alternates: _BorrowerCheck = None) -> str | None:
     """Re-check a retained entry past its window; return a keep reason, or ``None`` when deletion is safe.
 
     The same predicates as the quarantine boundary, against the quarantined
@@ -2385,6 +2400,8 @@ def purge_problem(entry: Entry, task_root: Path, *, alternates: tuple[list[tuple
     when ``purge_retry_problem`` proves its tree untouched.
     """
     location = entry.location
+    if callable(alternates):
+        alternates = alternates()
     inventory = load_tasks(task_root)
     if not inventory.complete:
         return "purge_task_inventory_unknown"
@@ -2511,7 +2528,7 @@ def purge_quarantine(
     task_root: Path,
     repo_root: Path,
     apply: bool,
-    alternates: tuple[list[tuple[Path, Path]], bool] | None = None,
+    alternates: _BorrowerCheck = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Delete retained entries past the window that pass ``purge_problem``; returns ``(rows, errors)``.
 
@@ -2602,6 +2619,7 @@ def sweep(
     recovery_dir: Path | None = None,
     agy: bool = False,
     _prefix: LedgerPrefix | None = None,
+    _preview: dict[frozenset[Path], _Alternates] | None = None,
 ) -> dict[str, Any]:
     """Inventory top-level unmanaged entries; on ``apply``, purge expired quarantine, then quarantine proven ones.
 
@@ -2665,6 +2683,7 @@ def sweep(
             batch_state=batch_state,
             settled_task_only=settled_task_only,
             recovery_dir=resolved_recovery,
+            preview={} if _preview is None else _preview,
         )
         report = run(root)
         if agy and scratch and not batch_state:
@@ -2702,6 +2721,7 @@ def _sweep_locked(
     *,
     tasks: Path,
     repo_root: Path,
+    preview: dict[frozenset[Path], _Alternates],
     worktree_root: Path,
     include_host_repos: bool = False,
     min_age_s: float,
@@ -2734,7 +2754,19 @@ def _sweep_locked(
         worktrees, host_alt = _host_worktrees(worktree_root, include_host_repos=include_host_repos)
         sa = {x.resolve() for x in SYSTEM_TEMP_AREAS if x.is_dir()}
         extra_alt = (*host_alt, *(a for a in sorted(sa) if root in sa and a != root))
-        alternates = ([], True) if batch_state else borrowed_object_targets(root, extra_alt)
+
+        def check_borrowers() -> _Alternates:
+            if batch_state:
+                return [], True
+            if apply:
+                return borrowed_object_targets(root, extra_alt)
+            # The two system temp roots cover each other. Share only dry-run
+            # answers for identical coverage, never proof for a mutation.
+            roots = frozenset((root, *extra_alt))
+            if roots not in preview:
+                preview[roots] = borrowed_object_targets(root, extra_alt)
+            return preview[roots]
+
         purge_entries = (
             {key: entry for key, entry in local.items() if entry.intent.get("reason") == "dead_attributed_task"}
             if settled_task_only else local
@@ -2748,15 +2780,13 @@ def _sweep_locked(
             task_root=tasks,
             repo_root=repo_root,
             apply=apply,
-            alternates=alternates,
+            alternates=check_borrowers,
         )
         rows += purged
         errors += purge_errors
         inventory = load_tasks(tasks)
         references, complete, probe = liveness_snapshot(root)
         managed = protected_roots()
-        if apply and not batch_state and purged:
-            alternates = borrowed_object_targets(root, extra_alt)
         candidates: list[tuple[int, Path, dict[str, Any]]] = []
         for path in sorted(agy_scratch_paths(root) if agy else root.iterdir()):
             if path.name.startswith(QUARANTINE_PREFIX):
@@ -2775,7 +2805,7 @@ def _sweep_locked(
                     min_age_s=min_age_s,
                     scratch=scratch, agy=agy,
                     batch_state=batch_state,
-                    alternates=alternates,
+                    alternates=None if apply else check_borrowers,
                 )
                 if apply and row["decision"] == "would_reap":
                     candidates.append((len(rows), path, row))
@@ -2786,9 +2816,9 @@ def _sweep_locked(
         for batch in _batches(candidates):
             # Every pre-rename fingerprint of the batch is taken before its fresh proof, so
             # any write after it differs at the post-rename comparison.
+            fresh_alt = check_borrowers() if any(row["kind"] == "directory" for _, _, row, _ in batch) else None
             fresh_refs, fresh_complete, _probe = liveness_snapshot(root)
             fresh_worktrees, _ = _host_worktrees(worktree_root, include_host_repos=include_host_repos)
-            fresh_alt = ([], True) if batch_state else borrowed_object_targets(root, extra_alt)
             moved: list[tuple[int, Path, dict[str, tuple[Any, ...]], str | None]] = []
             for index, path, row, before in batch:
                 try:
@@ -2805,6 +2835,9 @@ def _sweep_locked(
                         batch_state=batch_state,
                         alternates=fresh_alt,
                     )
+                    if fresh["reason"] in {"borrowed_objects_unknown", "borrowed_git_objects"}:
+                        rows[index] = fresh
+                        continue
                     if before is None or fresh["decision"] != "would_reap" or proof_digest(fresh) != proof_digest(row):
                         rows[index] = fresh | {"decision": "preserve", "reason": "proof_changed"}
                         continue
@@ -3311,6 +3344,7 @@ def _scheduled(argv: list[str]) -> int:
     parser.add_argument("--apply", action="store_true", help="Apply eligible cleanups. The week-old preview stays read-only.")
     args = parser.parse_args(argv)
     prefix = LedgerPrefix()
+    preview: dict[frozenset[Path], _Alternates] = {}
     failed = False
     week = 7 * 86400
     passes: dict[str, dict[str, Any]] = {
@@ -3322,7 +3356,7 @@ def _scheduled(argv: list[str]) -> int:
     for part, options in passes.items():
         apply = args.apply and part != "worker-scratch-preview"
         try:
-            summary = _scheduled_summary(part, **options, apply=apply, _prefix=prefix)
+            summary = _scheduled_summary(part, **options, apply=apply, _prefix=prefix, _preview=preview)
         except RuntimeError as exc:
             # Separate ExecStart lines used to isolate failures. A failed pass cannot earn a mark.
             summary = {"errors": 1, "error": str(exc), "process_probe_complete": False,

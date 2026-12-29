@@ -1234,7 +1234,7 @@ def test_process_snapshot_collapses_repeated_mappings_per_holder(tmp_path):
     assert sorted(pid for pid, path in refs if path == held) == [11, 12]
 
 
-def test_purge_preview_shares_one_alternates_walk_but_apply_refreshes(inventory, monkeypatch):
+def test_purge_checks_borrowers_once_without_a_second_walk_for_empty_discovery(inventory, monkeypatch):
     inventory.make()
     assert inventory.run(apply=True)["quarantined_entries"] == 1
     monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 8 * 86400))
@@ -1250,7 +1250,7 @@ def test_purge_preview_shares_one_alternates_walk_but_apply_refreshes(inventory,
     assert scans == [inventory.root]
     scans.clear()
     assert inventory.run(apply=True)["purged_entries"] == 1
-    assert scans == [inventory.root, inventory.root]
+    assert scans == [inventory.root]
 
 
 def test_scheduled_sweep_keeps_all_four_results_after_failure(monkeypatch, capsys):
@@ -1273,3 +1273,32 @@ def test_scheduled_sweep_keeps_all_four_results_after_failure(monkeypatch, capsy
     assert calls[1]["settled_task_only"] and calls[1]["temp_root"] == calls[2]["temp_root"] == Path("/var/tmp")
     assert calls[2]["scratch"] == sweep.ScratchPolicy(7 * 86400, 7 * 86400)
     assert calls[3]["batch_state"]
+
+
+def test_no_borrower_scan_for_held_tree_but_apply_checks_plain_donor_after_fingerprint(inventory, monkeypatch):
+    donor = inventory.make()
+    held = [(1, donor)]
+    monkeypatch.setattr(sweep, "process_snapshot", lambda: (list(held), True))
+    scans = []
+    original = sweep.borrowed_object_targets
+    borrower = inventory.root / "borrower" / "objects" / "info" / "alternates"
+
+    def observe(root, extra_roots):
+        scans.append(root)
+        return original(root, extra_roots)
+
+    monkeypatch.setattr(sweep, "borrowed_object_targets", observe)
+    assert inventory.run()["rows"][0]["reason"] == "live_process"
+    assert scans == []
+    held.clear()
+    fingerprint = sweep.tree_fingerprint
+
+    def start_borrowing(path):
+        result = fingerprint(path)
+        borrower.parent.mkdir(parents=True, exist_ok=True)
+        borrower.write_text(str(donor) + "\n")
+        return result
+
+    monkeypatch.setattr(sweep, "tree_fingerprint", start_borrowing)
+    assert inventory.run(apply=True)["rows"][0]["reason"] == "borrowed_git_objects"
+    assert donor.is_dir() and scans == [inventory.root]
