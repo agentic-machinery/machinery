@@ -1494,6 +1494,32 @@ def _a1_workflow() -> dict[str, Any]:
     return workflow
 
 
+def test_empty_said_needs_a_committed_row_even_when_the_checkout_has_one(tmp_path: Path) -> None:
+    """Uncommitted edits cannot supply a missing exception for an empty transcript."""
+    _init_git_repo(tmp_path)
+    spec = next(s["proof"] for s in _a1_workflow()["steps"] if s["id"] == "sound")
+    receipt = "plans/a1-course/lessons/lesson-01/receipt.json"
+    checksum = hashlib.sha256(b"recording").hexdigest()
+    clip = dict(word="И́", said="", instead="", by=0, away=0.1, vowels=[], stress=[], sha256=checksum)
+    _write_json(tmp_path / receipt, {"sound": {"vowel-y.mp3": clip}})
+    _git_commit_all(tmp_path, "Sound receipt")
+    table = tmp_path / "scripts/a1_course/vowels.py"
+    table.parent.mkdir(parents=True)
+    table.write_text(f'MISHEARD_SOUND = {{"{checksum}": ("и", "")}}')
+
+    def proved() -> bool:
+        return bool(page_life._evaluate_a1_receipt(
+            tmp_path, spec, kind="a1", slug="lesson-01", file_commits={},
+        )["proved"])
+
+    assert not proved()
+    _git_commit_all(tmp_path, "Proof of the empty transcript")
+    assert proved()
+    table.write_text("MISHEARD_SOUND = {}")
+    _git_commit_all(tmp_path, "Withdraw the exception")
+    assert not proved()
+
+
 def test_legacy_audio_cannot_credit_sound_or_hide_lesson_and_lives(tmp_path: Path) -> None:
     repo = tmp_path / "content"
     _populate_sample_repo(repo)
