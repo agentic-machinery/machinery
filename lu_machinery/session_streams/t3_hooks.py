@@ -162,6 +162,9 @@ def commits_in(project: Path, command: str, cwd: str) -> bool:
 
     # The release's write guard already follows cd, -C and wrappers. A second shell reader would disagree with it.
     shell = importlib.import_module("agents_extensions.shared.hooks.guard-primary-checkout-write")
+    if not os.environ.get("CDPATH"):
+        # That reader follows "cd .worktrees/..." only when it can see that CDPATH does not redirect it.
+        command = f"CDPATH=\n{command}"
     for segment, folder, _ in shell._segments_with_cwd(command, cwd, inherit=True):
         words = shell._without_redirects(segment)
         name, index = shell._command_word(words)

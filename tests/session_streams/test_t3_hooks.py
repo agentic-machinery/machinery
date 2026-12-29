@@ -100,14 +100,17 @@ def test_only_a_proved_absence_counts_as_no_descriptor(project, tmp_path, fault,
         ('cd "$(cat folder)" && git commit -m unknown', 2),
         ("git -C {worktree} commit -m work", 0),
         ("cd {worktree} && git commit -m work", 0),
+        ("cd .worktrees/dispatch/claude/work && git commit -m work", 0),
+        ("cd docs && git commit -m direct", 2),
         ("git log --grep commit", 0),
         ("echo 'git commit -m x'", 0),
         ("git status", 0),
     ],
 )
-def test_the_seat_refuses_a_commit_on_main_of_its_project_only(project, tmp_path, command, code):
+def test_the_seat_refuses_a_commit_on_main_of_its_project_only(project, tmp_path, monkeypatch, command, code):
     """The release has no check against a direct commit to main. Work in a worktree must stay possible."""
-    worktree = tmp_path / "worktree"
+    worktree = project / ".worktrees/dispatch/claude/work"
+    (project / "docs").mkdir()
     git(project, "worktree", "add", "-q", "-b", "work", str(worktree))
     settings, _, _ = t3_hooks.read(project, tmp_path / "seat")
     (hook,) = [
@@ -118,6 +121,7 @@ def test_the_seat_refuses_a_commit_on_main_of_its_project_only(project, tmp_path
     ]
     assert hook["onFailure"] == "block"
     payload = {"cwd": str(project), "tool_input": {"command": command.format(project=project, worktree=worktree)}}
+    monkeypatch.delenv("CDPATH", raising=False)
     # -I drops the checkout from the import path, so the command's own module is named again here.
     ran = subprocess.run(
         ["/bin/sh", "-c", hook["command"].replace(" -I ", " ", 1)],
