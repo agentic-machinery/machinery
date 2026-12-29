@@ -885,7 +885,13 @@ def test_unknown_or_aliased_gh_subcommands_are_refused(group, subcommand, repo):
 )
 def test_unknown_or_aliased_nested_gh_subcommands_are_refused(parent, repo):
     """Defect class: unknown or nested-alias subcommands under nested gh parent commands pass through as reads."""
-    for args in ([*parent, "landit"], [*parent], [*parent, "--unknown-bool", "add", "list"]):
+    for args in (
+        [*parent, "landit"],
+        [*parent],
+        [*parent, "--unknown-bool", "add", "list"],
+        [*parent, "-h", "list", "landit"],
+        [*parent, "--help=false", "list", "landit"],
+    ):
         with pytest.raises(PublishBlocked) as refused:
             admit(args, cwd=".", environment={"GH_REPO": repo}, reader=lambda *a, **k: pytest.fail("no execution"))
         message = str(refused.value)

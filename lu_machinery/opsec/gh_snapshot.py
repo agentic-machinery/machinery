@@ -670,9 +670,9 @@ def admit(argv, *, cwd, environment, reader=subprocess.run):
         nested_allowed = _NESTED_READ_SUBCOMMANDS.get(key)
         nested_action = None
         if nested_allowed is not None:
-            # Only skip the parent command's own persistent flags (--repo/-R and --help/-h)
-            # before the nested action; any unknown flag before the action fails closed so a
-            # child boolean flag cannot shift which token we inspect as nested_action.
+            # Only skip the parent command's own persistent flags (--repo/-R and exact --help)
+            # before the nested action; -h and any unknown flag before the action fail closed so
+            # Cobra's command-lookup flag handling cannot shift which token runs as nested_action.
             index = start + 2
             while index < len(argv):
                 token = argv[index]
@@ -684,7 +684,7 @@ def admit(argv, *, cwd, environment, reader=subprocess.run):
                 flag, equal, _ = token.partition("=")
                 if flag in REPO:
                     index += 1 if equal else 2
-                elif (token.startswith("-R") and token != "-R") or flag in {"--help", "-h"}:
+                elif (token.startswith("-R") and token != "-R") or token == "--help":
                     index += 1
                 else:
                     break
