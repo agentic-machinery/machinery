@@ -969,14 +969,17 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[
     return {"schema_version": "coordinator-status.v1", "registry_available": roster is not None, "reporting_policy_available": policy_available, **({"attribution_summary": attr_summary} if owner_view else {}), "coordinators": rows}, details, aliases, headers, ledgers
 
 
-def _coordinator_views(ctx: MonitorContext, *, owner_view: bool, include_ledger: bool) -> tuple[
+def _coordinator_views(ctx: MonitorContext, *, owner_view: bool, include_ledger: bool, timeout_s: float | None = None) -> tuple[
     dict[str, Any], dict[str, dict[str, Any]], dict[str, str], dict[str, str],
 ]:
     # Only the trusted pair shares an observation. Finish it before reading any
     # historical reports so a stalled ledger cannot hold up the roster.
     batch = collector_task_batch(ctx.roots.resolved_tasks_dir) if owner_view else None
     build = partial(_build_coordinators, ctx, owner_view=owner_view)
-    roster, details, aliases, headers, ledgers = batch.once("trusted-coordinators", build) if batch else build()
+    # A slow sibling still has the full collection budget, including on cold start.
+    roster, details, aliases, headers, ledgers = (
+        batch.once("trusted-coordinators", build, timeout=timeout_s) if batch and timeout_s is not None else build()
+    )
     if include_ledger:
         with ExitStack() as stack:
             @cache
@@ -1001,7 +1004,9 @@ def coordinator_status(request: Request, ctx: MonitorContext = Depends(get_ctx),
     owner_view = local_body_read_access_refusal(request) is None
     if view == "details" and (refusal := local_body_read_refusal_response(request)) is not None:
         return refusal
-    roster_payload, details, aliases, headers = _coordinator_views(ctx, owner_view=owner_view, include_ledger=(view == "details"))
+    roster_payload, details, aliases, headers = _coordinator_views(
+        ctx, owner_view=owner_view, include_ledger=(view == "details"), timeout_s=request.scope.get("snapshot_timeout_s"),
+    )
     return JSONResponse({"schema_version": "coordinator-details.v1", "details": details, "aliases": aliases} if view == "details" else roster_payload, headers=headers)
 
 
