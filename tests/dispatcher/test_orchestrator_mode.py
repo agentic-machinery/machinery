@@ -1430,18 +1430,10 @@ def test_settled_turn_releases_stream_claim_when_its_last_blocking_child_is_term
         {"orphaned_child_tasks": "not-a-list"}, clear_scan) == "children_unsettled: malformed_child_state"
 
 
-def test_a_verified_successor_starts_at_once_and_adopts_live_children(
-    task_store, monitor, cto_seat, dispatch_slice_probe, tmp_path, monkeypatch, capsys, request,
-):
-    """Defect class: a coordinator that handed off keeps its stream until its last worker ends, so its successor is
-    refused for hours and the workers report to a settled turn that nobody reads (turn-kd-opus3); or a missing,
-    misplaced, or invalid Successor-of first line is silently ignored without showing the exact line needed (#3494)."""
-    from lu_machinery.dispatcher import checks, cli, headroom, lineage, pool_selector
-    from lu_machinery.fleet_comms import authority
-    from lu_machinery.orchestration import coordinator_handoff
+@pytest.fixture
+def turn_dispatch(task_store, monitor, cto_seat, dispatch_slice_probe, tmp_path, monkeypatch, capsys):
+    from lu_machinery.dispatcher import checks, cli, headroom, pool_selector
 
-    notes = {f"note-turn-{name}": _fresh_note(f"note-turn-{name}") for name in ("first", "second", "third")}
-    monkeypatch.setenv(store.DRIVER_STATE_CLI_ENV, str(_fake_driver_state_cli(tmp_path, notes)))
     monkeypatch.setattr(worker, "_provider_alive", lambda record: record["status"] in store.ACTIVE)
     dispatch_slice_probe["ready"] = True
     # Keep the real dispatch command, claim, record and settlement. Git, the account meter and the turns' own
@@ -1460,9 +1452,9 @@ def test_a_verified_successor_starts_at_once_and_adopts_live_children(
     monkeypatch.setattr(worker.admission, "spawn_supervisor", lambda *_a, **_k: (
         SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), {"launch_mode": "scope"}))
 
-    def dispatch(task_id, brief, *flags):
+    def dispatch(task_id, brief, *flags, stream=STREAM):
         code = cli.main(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "orchestrator",
-                         "--stream", STREAM, "--initiator", "claude-cto", "--hard-timeout", "600",
+                         "--stream", stream, "--initiator", "claude-cto", "--hard-timeout", "600",
                          "--task-id", task_id, "--prompt", brief, *flags])
         return code, capsys.readouterr().err
 
@@ -1472,6 +1464,217 @@ def test_a_verified_successor_starts_at_once_and_adopts_live_children(
         store.replace(record := {**store.read(task_id), "status": "running"}, store.record_path(task_id))
         return record
 
+    return dispatch, start
+
+
+@pytest.fixture
+def failed_turn(turn_dispatch, monitor):
+    _, start = turn_dispatch
+
+    def settle(status="no_deliverable", reason="orchestrator_handoff_receipt_missing", count=1):
+        turn = start("turn-a1-lead3", "Drive the stream.\n")
+        runs = []
+        for index in range(count):
+            run = {"task_id": f"worker-{index}", "run_nonce": uuid.uuid4().hex}
+            _write(dict(schema_version=2, **run, agent="claude", mode="workspace-write", status="running",
+                        parent_task_id=turn["task_id"], parent_run_nonce=turn["run_nonce"], parent_stream=STREAM,
+                        pid=os.getpid(), process_start=worker._identity(os.getpid())))
+            runs.append(run)
+        turn.update(status=status, error=reason, finished_at=store.now(), launch_mode="scope",
+                    launch_unit="lu-worker-turn-a1-lead3", provider_pgid=None)
+        if status == "no_deliverable":
+            turn["no_deliverable_reason"] = reason
+        if reason.startswith("orchestrator_product_write"):
+            turn["worktree_dirty_on_exit"] = True
+        store.replace(turn)
+        assert not worker._release_stream(turn, evidence_lost=False)
+        assert turn["turn_lease_disposition_reason"].startswith("children_unsettled: live=")
+        digest = monitor.client.stream(STREAM)["lease"]["lease_digest"]
+        link = f"Successor-of: {turn['task_id']} {turn['run_nonce']} {digest}\n"
+        return turn, runs, link
+
+    return settle
+
+
+@pytest.mark.parametrize(("status", "reason", "count"), [
+    ("no_deliverable", "orchestrator_handoff_receipt_missing", 1),
+    ("no_deliverable", "orchestrator_product_write: the turn's worktree left its start commit", 7),
+    ("no_deliverable", "orchestrator_orphaned_children: child state blocks completion (live=worker-0)", 1),
+    ("rate_limited", "allowance exhausted", 1),
+    ("timeout", "process deadline exceeded", 1),
+])
+def test_failed_turn_successor_adopts_live_runs_without_erasing_fault(
+    turn_dispatch, failed_turn, monitor, status, reason, count,
+):
+    """A failed lead strands live workers (turn-a1-lead3 had seven), or recovery certifies a false handoff."""
+    from lu_machinery.dispatcher import lineage
+
+    dispatch, start = turn_dispatch
+    turn, runs, link = failed_turn(status, reason, count)
+    for flags in ([], ["--dry-run"]):
+        code, error = dispatch("turn-unlinked", "Continue.\n", *flags)
+        assert code == 3 and link.strip() in error, error
+    successor = start("turn-next", link + "Continue.\n")
+    assert monitor.client.stream(STREAM)["lease"]["holder"]["task_id"] == successor["task_id"]
+    assert successor[lineage.ADOPTED_CHILDREN_KEY] == runs
+    assert lineage.adopter(turn["task_id"])["run_nonce"] == successor["run_nonce"]
+    prior = store.read(turn["task_id"])
+    for key in ("status", "error", "no_deliverable_reason", store.HANDOFF_RECEIPT_KEY):
+        assert prior.get(key) == turn.get(key)
+    assert prior["turn_lease_disposition_reason"] == "adopted"
+    with pytest.raises(lineage.LineageRefusal):
+        lineage.handed_off_by(link.encode(), STREAM)
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("running", "predecessor_not_terminal"),
+    ("other_stream", "stream_binding_mismatch"),
+    ("unreadable", "unreadable task record turn-a1-lead3.json"),
+    ("wrong_digest", "predecessor_lease_mismatch"),
+    ("live", "provider_processes_alive"),
+    ("unknown", "provider_liveness_unknown"),
+    ("worker", "orchestrator_entry_refused"),
+    ("second", "predecessor_already_adopted"),
+])
+def test_failed_turn_successor_refuses_unproven_takeover(
+    turn_dispatch, failed_turn, monitor, monkeypatch, case, reason,
+):
+    """A copied first line must never displace a holder without fresh authority and settlement proof."""
+    dispatch, start = turn_dispatch
+    turn, _, link = failed_turn()
+    kwargs = {}
+    if case == "running":
+        store.replace({**turn, "status": "running"})
+    elif case == "other_stream":
+        kwargs["stream"] = OTHER_STREAM
+    elif case == "unreadable":
+        store.record_path(turn["task_id"]).write_text("{")
+    elif case == "wrong_digest":
+        link = link.replace(link.split()[-1], "0" * 64)
+    elif case in ("live", "unknown"):
+        monkeypatch.setattr(worker, "_provider_alive", lambda _record: True if case == "live" else None)
+    elif case == "worker":
+        monkeypatch.setenv(TASK_ENV, "worker-0")
+    elif case == "second":
+        start("turn-next", link)
+    before = monitor.client.stream(STREAM)["lease"]["lease_digest"]
+    code, error = dispatch("turn-refused", link, **kwargs)
+    assert code in (2, 3) and reason in error, error
+    assert monitor.client.stream(STREAM)["lease"]["lease_digest"] == before
+    assert not store.record_path("turn-refused").exists()
+
+
+def test_successor_refuses_a_claim_without_generation(turn_dispatch, failed_turn, monitor, monkeypatch):
+    """A missing generation must neither crash admission nor let an unproven successor start."""
+    dispatch, _ = turn_dispatch
+    _, _, link = failed_turn()
+    monkeypatch.setattr(host_admission, "claim_turn", lambda *a, **kw: {"lease": {"stream_id": STREAM}})
+    code, error = dispatch("turn-unproven", link)
+    assert code == 3 and "successor_lease_generation_invalid" in error, error
+    assert not store.record_path("turn-unproven").exists()
+    assert monitor.client.stream(STREAM)["lease"]["lease_digest"] == link.split()[-1]
+
+
+@pytest.mark.parametrize("receipt", [False, True])
+def test_refused_successor_can_retry_the_same_link(turn_dispatch, failed_turn, monitor, monkeypatch, receipt):
+    """A refusal after lease release must not strand workers by treating the failed launch as adoption."""
+    from lu_machinery.dispatcher import lineage
+    from lu_machinery.orchestration.worktree_claims import WorktreeLockError
+
+    dispatch, start = turn_dispatch
+    turn, runs, link = failed_turn()
+    if receipt:
+        reason = "orchestrator_handoff: turn handed off (handoff_ref=note)"
+        tid, nonce = turn["task_id"], turn["run_nonce"]
+        receipt_id = store.handoff_receipt_id(STREAM, tid, nonce, "note", "handoff")
+        turn[store.HANDOFF_RECEIPT_KEY] = dict(
+            schema=store.HANDOFF_RECEIPT_SCHEMA, receipt_id=receipt_id, stream=STREAM, task_id=tid,
+            run_nonce=nonce, handoff_ref="note", outcome="handoff", recorded_at=turn["finished_at"])
+        store.replace({**turn, "no_deliverable_reason": reason, "error": reason})
+        link = f"Successor-of: {tid} {nonce} {receipt_id}\n"
+
+    claim = remote.RemoteEpicClient.claim
+
+    def outage_after_release(client, **kwargs):
+        if monitor.client.stream(STREAM)["lease"]["state"] == "released":
+            raise remote.RemoteUnreachableError("Monitor unavailable before claim")
+        return claim(client, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(remote.RemoteEpicClient, "claim", outage_after_release)
+        code, error = dispatch("turn-outage", link)
+        assert code == 3 and "orchestrator_lease_unknown" in error, error
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "released"
+    assert lineage.adopter(turn["task_id"]) is None
+
+    def busy(*args, **kwargs):
+        raise WorktreeLockError("busy")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(git, "create_worktree", busy)
+        code, error = dispatch("turn-abort", link)
+        assert code and "busy" in error, error
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "released"
+    assert lineage.adopter(turn["task_id"]) is None
+    successor = start("turn-retry", link)
+    assert successor[lineage.ADOPTED_CHILDREN_KEY] == runs
+    assert lineage.adopter(turn["task_id"])["run_nonce"] == successor["run_nonce"]
+
+
+def test_failed_turn_successor_cannot_replay_link_on_a_free_stream(turn_dispatch, failed_turn, monitor):
+    """The first successor's release must not make an old takeover line reusable."""
+    from lu_machinery.dispatcher import lineage
+
+    dispatch, start = turn_dispatch
+    turn, runs, link = failed_turn()
+    successor = start("turn-next", link)
+    child = store.read(runs[0]["task_id"])
+    child.update(status="done", launch_mode="scope", launch_unit="lu-worker-child", worktree_disposition="removed")
+    store.replace(child)
+    successor.update(status="done", launch_mode="scope", launch_unit="lu-worker-turn-next", finished_at=store.now())
+    store.replace(successor)
+    assert worker._release_stream(successor, evidence_lost=False)
+    code, error = dispatch("turn-replay", link)
+    assert code == 3 and "predecessor_already_adopted" in error, error
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "released"
+    assert lineage.adopter(turn["task_id"])["run_nonce"] == successor["run_nonce"]
+
+
+def test_failed_turn_successor_cannot_skip_a_holder(turn_dispatch, failed_turn, monitor, monkeypatch):
+    """Another claim can win and end between the predecessor release and this launcher's one retry."""
+    from lu_machinery.dispatcher import lineage
+
+    dispatch, _ = turn_dispatch
+    turn, _, link = failed_turn()
+    release = host_admission.release_turn
+
+    def intervening_claim(envelope, **kwargs):
+        result = release(envelope, **kwargs)
+        if kwargs["task_id"] == turn["task_id"]:
+            lease, _ = _legacy_claim(monitor.client)
+            monitor.client.release(lease)
+        return result
+
+    monkeypatch.setattr(host_admission, "release_turn", intervening_claim)
+    code, error = dispatch("turn-late", link)
+    assert code == 3 and "predecessor_not_last_holder" in error, error
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "released"
+    assert lineage.adopter(turn["task_id"]) is None
+
+
+def test_a_verified_successor_starts_at_once_and_adopts_live_children(
+    task_store, monitor, turn_dispatch, tmp_path, monkeypatch, request,
+):
+    """Defect class: a coordinator that handed off keeps its stream until its last worker ends, so its successor is
+    refused for hours and the workers report to a settled turn that nobody reads (turn-kd-opus3); or a missing,
+    misplaced, or invalid Successor-of first line is silently ignored without showing the exact line needed (#3494)."""
+    from lu_machinery.dispatcher import lineage
+    from lu_machinery.fleet_comms import authority
+    from lu_machinery.orchestration import coordinator_handoff
+
+    notes = {f"note-turn-{name}": _fresh_note(f"note-turn-{name}") for name in ("first", "second", "third")}
+    monkeypatch.setenv(store.DRIVER_STATE_CLI_ENV, str(_fake_driver_state_cli(tmp_path, notes)))
+    dispatch, start = turn_dispatch
     processes = {}
     for name in ("worker-a", "worker-b"):  # two workers that really run
         processes[name] = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)

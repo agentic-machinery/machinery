@@ -701,7 +701,9 @@ def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, p
         # A borrowed tree attaches here under the repository lock. For a new tree, the
         # reservation already persisted in the admission hold takes precedence at create().
         record["worktree_reserved_at"] = store.now()
-        predecessor = lineage.adopt(record, prompt) if "orchestrator" in record else None
+        predecessor = None
+        if "orchestrator" in record:
+            predecessor = lineage.adopt(record, prompt, lease_digest=(progress or {}).get("predecessor_lease_digest"))
         try:
             store.create(record, prompt)
         except FileExistsError as exc:

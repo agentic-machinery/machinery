@@ -160,14 +160,25 @@ def _verify_handoff(
         raise LineageRefusal("turn_timing_invalid")
 
 
-def handed_off_by(prompt: bytes, stream: str | None) -> dict[str, Any] | None:
-    """The settled turn that a launch brief's ``Successor-of`` line names; None for a brief without that line.
+def _failed_turn(turn: dict[str, Any]) -> bool:
+    """Only these settlement faults permit a lease-bound link instead of a receipt."""
+    status = turn.get("status")
+    reason = turn.get("no_deliverable_reason")
+    return status in ("rate_limited", "timeout") or (
+        status == "no_deliverable" and isinstance(reason, str) and (
+            reason == "orchestrator_handoff_receipt_missing"
+            or reason.startswith(("orchestrator_product_write:", "orchestrator_orphaned_children:"))
+        )
+    )
 
-    Refuse with ``LineageRefusal`` unless that turn ran on ``stream`` and settled with exactly the named handoff receipt.
-    """
+
+def handed_off_by(
+    prompt: bytes, stream: str | None, *, lease_digest: str | None = None, retry_generation: int | None = None,
+) -> dict[str, Any] | None:
+    """Verify a receipt, or for live adoption only, the exact lease in this launch's Monitor conflict."""
     if not prompt.startswith(_SUCCESSOR_LINE):
         return None
-    predecessor, receipt_id = _predecessor(prompt)
+    predecessor, link_id = _predecessor(prompt)
     try:
         root = store.tasks_dir()
         with task_archive_lock(root):
@@ -176,39 +187,67 @@ def handed_off_by(prompt: bytes, stream: str | None) -> dict[str, Any] | None:
         raise LineageRefusal("task_store_or_result_unreadable") from None
     if _stream(turn) != stream:
         raise LineageRefusal("stream_binding_mismatch")
+    if not isinstance(turn.get("status"), str) or turn["status"] not in store.TERMINAL:
+        raise LineageRefusal("predecessor_not_terminal")
     started = store.parse_utc_timestamp(turn.get("started_at"))
     if started is None:
         raise LineageRefusal("turn_timing_invalid")
-    _verify_handoff(turn, started, datetime.now(UTC), receipt_id)
+    from lu_machinery.dispatcher.host_admission import TURN_LEASE_KEY, _record_matches_turn_lease, _turn_lease
+    from lu_machinery.session_supervisor.remote import envelope_digest
+
+    reason = turn.get("turn_lease_disposition_reason")
+    if retry_generation is not None and isinstance(reason, str) and (
+        reason == "adopted" or reason.startswith("adoption_aborted:")
+    ):
+        # "adopted" records release before the next claim. Only the next generation proves nobody claimed it.
+        if not stream or turn.get("turn_lease_disposition") != "released":
+            raise LineageRefusal("predecessor_not_last_holder")
+        try:
+            _, lease = _turn_lease(turn.get(TURN_LEASE_KEY), stream=stream, **predecessor)
+        except (ValueError, TypeError):
+            raise LineageRefusal("predecessor_lease_mismatch") from None
+        if reason == "adopted":
+            if retry_generation != lease.generation + 1:
+                raise LineageRefusal("predecessor_already_adopted")
+        elif reason != f"adoption_aborted:{retry_generation - 1}":
+            raise LineageRefusal("predecessor_not_last_holder")
+        lease_digest = envelope_digest(turn[TURN_LEASE_KEY]["lease"])
+    matched = stream and lease_digest and _record_matches_turn_lease(turn, stream, lease_digest)
+    if not matched and reason == "adopted":
+        raise LineageRefusal("predecessor_already_adopted")
+    if lease_digest is not None and not matched:
+        raise LineageRefusal("predecessor_lease_mismatch")
+    if _failed_turn(turn):
+        if link_id != lease_digest:
+            raise LineageRefusal("predecessor_lease_mismatch")
+        finished = store.parse_utc_timestamp(turn.get("finished_at"))
+        if finished is None or not started <= finished <= datetime.now(UTC):
+            raise LineageRefusal("turn_timing_invalid")
+        if store.handoff_receipt_refusal(turn) == "orchestrator_handoff_receipt_invalid":
+            raise LineageRefusal("orchestrator_handoff_receipt_invalid")
+    else:
+        _verify_handoff(turn, started, datetime.now(UTC), link_id)
     return turn
 
 
-def continues(prompt: bytes, stream: str, turn: dict[str, Any]) -> bool:
-    """Whether ``prompt`` proves its turn is the successor ``turn`` handed off to; an invalid link says why it is not."""
-    try:
-        predecessor = handed_off_by(prompt, stream)
-    except LineageRefusal as exc:
-        print(f"dispatcher: the brief's Successor-of line adopts no children: {exc}", file=sys.stderr)
-        return False
-    return predecessor is not None and all(predecessor[key] == turn.get(key) for key in ("task_id", "run_nonce"))
-
-
-def successor_line(turn: dict[str, Any]) -> str | None:
-    """The exact first line a successor brief needs to adopt ``turn``'s live children, or None if not receipted."""
-    if store.handoff_receipt_refusal(turn) is not None:
+def successor_line(turn: dict[str, Any], *, lease_digest: str | None = None) -> str | None:
+    """The first line for a verified handoff or a failed holder matched by Monitor's digest."""
+    refusal = store.handoff_receipt_refusal(turn)
+    if refusal and (not _failed_turn(turn) or refusal != "orchestrator_handoff_receipt_missing"):
         return None
     tid = turn.get("task_id")
     nonce = turn.get("run_nonce")
-    receipt = turn.get(store.HANDOFF_RECEIPT_KEY)
-    receipt_id = receipt.get("receipt_id") if isinstance(receipt, dict) else None
+    receipt_id = lease_digest if _failed_turn(turn) else turn[store.HANDOFF_RECEIPT_KEY]["receipt_id"]
     if isinstance(tid, str) and _TASK_ID_RE.fullmatch(tid) and _hex(nonce, 32) and _hex(receipt_id, 64):
         return f"Successor-of: {tid} {nonce} {receipt_id}"
     return None
 
 
-def successor_adoption_hint(prompt: bytes, stream: str, turn: dict[str, Any]) -> str | None:
+def successor_adoption_hint(
+    prompt: bytes, stream: str, turn: dict[str, Any], *, lease_digest: str,
+) -> str | None:
     """Why ``prompt`` did not adopt ``turn``'s live children and the exact first line required, or None if valid."""
-    expected = successor_line(turn)
+    expected = successor_line(turn, lease_digest=lease_digest)
     if expected is None:
         return None
     if not prompt:
@@ -221,7 +260,7 @@ def successor_adoption_hint(prompt: bytes, stream: str, turn: dict[str, Any]) ->
             )
         return f"missing Successor-of first line; first line must be: {expected}"
     try:
-        predecessor = handed_off_by(prompt, stream)
+        predecessor = handed_off_by(prompt, stream, lease_digest=lease_digest)
     except LineageRefusal as exc:
         return f"invalid Successor-of first line ({exc}); first line must be: {expected}"
     if predecessor is None or not all(predecessor[key] == turn.get(key) for key in ("task_id", "run_nonce")):
@@ -229,12 +268,18 @@ def successor_adoption_hint(prompt: bytes, stream: str, turn: dict[str, Any]) ->
     return None
 
 
-def adopt(successor: dict[str, Any], prompt: bytes) -> dict[str, Any] | None:
+def adopt(
+    successor: dict[str, Any], prompt: bytes, *, lease_digest: str | None = None,
+) -> dict[str, Any] | None:
     """List the predecessor's live children in ``successor``'s record; that predecessor, or None without a valid link."""
     try:
-        predecessor = handed_off_by(prompt, _stream(successor))
+        predecessor = handed_off_by(prompt, _stream(successor), lease_digest=lease_digest)
     except LineageRefusal:
-        return None  # an invalid link adopts nothing (``continues``)
+        if lease_digest is not None:
+            raise
+        return None
+    if lease_digest is not None and predecessor is None:
+        raise LineageRefusal("successor_link_missing_or_invalid")
     if predecessor is not None and (children := live_children(predecessor)):
         successor[ADOPTED_CHILDREN_KEY] = children
     return predecessor
