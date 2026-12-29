@@ -2736,9 +2736,10 @@ def format_owner_orders_digest(
         else "none"
     )
     legacy_done = int(disp.get("finished_without_later_proof") or 0)
+    prefix = f"Owner orders {day} {slot}: {unproven_total} unproven, {overdue} overdue"
+    awaiting = f"{len(waits)} awaiting answers"
     headline = (
-        f"Owner orders {day} {slot}: {unproven_total} unproven, {overdue} overdue "
-        f"({disp['red_standing_steps']} checks), {len(waits)} awaiting answers · "
+        f"{prefix} ({disp['red_standing_steps']} checks), {awaiting} · "
         f"messages not looked at for orders: {msg_count}, oldest {oldest_msg_day} · "
         f"finished without the later proof: {legacy_done}"
     )
@@ -2772,6 +2773,7 @@ def format_owner_orders_digest(
         "source_key": f"owner-orders-digest:{day}",
         "journal_type": "escalation" if unproven_total > 0 else "note",
         "headline": headline,
+        "journal_headline": f"{prefix}, {awaiting}",
         "fleet_body": fleet_body,
         "messages": [fleet_body],
         "journal_body": fleet_body[:2000],
@@ -2815,6 +2817,20 @@ def owner_orders_digest(
         result["journal_id"] = previous["id"]
         return result
 
+    journal_args = argparse.Namespace(
+        occurred_at=timestamp(report["as_of"]),
+        project="fleet",
+        type=digest["journal_type"],
+        headline=digest["journal_headline"],
+        body=digest["journal_body"],
+        link=[],
+        author_seat=resolved_sender,
+        source_key=digest["source_key"],
+        source_item=None,
+        corrects=None,
+    )
+    _validate_journal_text(journal_args)
+
     # Fleet's daily key also covers overlapping runs. A failed send must not consume the day.
     lead_lane, lead_recipient = _lead_lane_and_recipient()
     cmd = [
@@ -2852,18 +2868,6 @@ def owner_orders_digest(
     if completed.returncode != 0 and not recovered:
         raise ValueError(f"fleet_comms publish failed with exit code {completed.returncode}")
 
-    journal_args = argparse.Namespace(
-        occurred_at=timestamp(report["as_of"]),
-        project="fleet",
-        type=digest["journal_type"],
-        headline=digest["headline"],
-        body=digest["journal_body"],
-        link=[],
-        author_seat=resolved_sender,
-        source_key=digest["source_key"],
-        source_item=None,
-        corrects=None,
-    )
     if recovered:
         # The conflict proves delivery, but gives neither its body nor its snapshot time.
         # Use the earliest possible cutoff so the next digest cannot miss intervening work.
@@ -3692,6 +3696,13 @@ def news_parser(subs: argparse._SubParsersAction) -> None:
     news_store.add_news_subparsers(commands)
 
 
+def _validate_journal_text(args: argparse.Namespace) -> None:
+    if not 1 <= len(args.headline) <= 140:
+        raise ValueError("--headline must contain 1 to 140 characters")
+    if len(args.body) > 2000:
+        raise ValueError("--body must contain at most 2000 characters")
+
+
 def validate_journal(args: argparse.Namespace) -> None:
     max_bigint = (1 << 63) - 1
     if args.journal_verb == "list":
@@ -3704,10 +3715,7 @@ def validate_journal(args: argparse.Namespace) -> None:
         if not 0 <= args.offset <= max_bigint:
             raise ValueError("--offset must be a nonnegative bigint")
         return
-    if not 1 <= len(args.headline) <= 140:
-        raise ValueError("--headline must contain 1 to 140 characters")
-    if len(args.body) > 2000:
-        raise ValueError("--body must contain at most 2000 characters")
+    _validate_journal_text(args)
     if len(args.link) > 10:
         raise ValueError("at most 10 --link values are allowed")
     if args.occurred_at is not None:
@@ -3725,6 +3733,7 @@ def add_journal(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> 
     import psycopg
     from psycopg.types.json import Jsonb
 
+    _validate_journal_text(args)
     # In READ COMMITTED, the lookup after a conflict sees the winning insert.
     conn.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
     try:
