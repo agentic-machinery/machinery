@@ -4333,7 +4333,7 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
                         rate_limited=False,
                         safety_refusal=SafetyFilterRefusal(
                             cause=task_record_causes.SUBJECT_POLICY_REFUSAL_CAUSE,
-                            provider="openai",
+                            provider="openai",  # not-a-parameter: closed provider family label
                         ),
                     )
     tail = ""
@@ -5293,7 +5293,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                     rate_limited=False,
                     safety_refusal=SafetyFilterRefusal(
                         cause=task_record_causes.SUBJECT_POLICY_REFUSAL_CAUSE,
-                        provider="openai",
+                        provider="openai",  # not-a-parameter: closed provider family label
                     ),
                 )
                 text = None

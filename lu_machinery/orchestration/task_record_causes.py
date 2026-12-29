@@ -778,7 +778,7 @@ SAFETY_FILTER_REFUSAL_CAUSES = frozenset({
     SUBJECT_POLICY_REFUSAL_CAUSE,
     OUTPUT_CONTENT_FILTER_CAUSE,
 })
-SAFETY_FILTER_REFUSAL_PROVIDERS = frozenset({"openai", "google"})
+SAFETY_FILTER_REFUSAL_PROVIDERS = frozenset({"openai", "google"})  # not-a-parameter: closed provider family labels
 
 _CODEX_POLICY_REFUSAL_ERROR_RE = re.compile(
     r"^codex: provider_policy_refusal(?: \((?:cyber_policy|bio_policy|misalignment_policy_violation)\))?$"

@@ -598,7 +598,10 @@ def parse(
         and terminal_error.startswith(_OUTPUT_COPYRIGHT_FILTER_PREFIX)
     ):
         attested = one_model(models)
-        refusal = SafetyFilterRefusal(cause=OUTPUT_CONTENT_FILTER_CAUSE, provider="google")
+        refusal = SafetyFilterRefusal(
+            cause=OUTPUT_CONTENT_FILTER_CAUSE,
+            provider="google",  # not-a-parameter: closed provider family label
+        )
         if output_schema is not None:
             return AgyParsedResult(
                 None,

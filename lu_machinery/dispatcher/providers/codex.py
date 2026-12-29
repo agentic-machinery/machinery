@@ -679,7 +679,10 @@ def parse(
             policy_refusal_error(policy_code),
             rate_limited=False,
             sources_mcp_call_count=len(sources_calls),
-            safety_refusal=SafetyFilterRefusal(cause=SUBJECT_POLICY_REFUSAL_CAUSE, provider="openai"),
+            safety_refusal=SafetyFilterRefusal(
+                cause=SUBJECT_POLICY_REFUSAL_CAUSE,
+                provider="openai",  # not-a-parameter: closed provider family label
+            ),
         )
     if returncode:
         error = f"codex: exited with status {returncode}"
