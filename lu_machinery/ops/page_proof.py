@@ -573,8 +573,10 @@ def _clean_story_reading(page, rec):
         return False
     # Match the two teacher roles in the lesson checker. It also checks the stand-in's edit notes.
     models = load_model_catalog()["models"]
-    teacher, regular = rec["model"], "gemini-4-neon"
-    if teacher not in (regular, "claude-opus-5-6") or any(
+    teacher = rec["model"]
+    regular = "gemini-4-neon"  # not-a-parameter: TEACHER_MODEL in the lesson site's teacher record format
+    stand_in = "claude-opus-5-6"  # not-a-parameter: STAND_IN_TEACHER_MODEL in the same format
+    if teacher not in (regular, stand_in) or any(
         name not in models for name in (teacher, regular, rec.get("writer"), rec.get("editor"))
     ):
         return False
