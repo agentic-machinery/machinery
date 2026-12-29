@@ -135,9 +135,12 @@ records during a request; the settlement command performs that work.
 
 ## Silent running workers
 
-For #3936, the provider watchdog checks for a quarter hour without stdout or
-a live command. A waiting child counts as work. The dispatcher sends one
-Fleet message per run to the ordering seat or its live successor. Use the
+The provider watchdog checks for one stall interval without stdout or
+a live command. The interval comes from `stall_ladder.step_s` in
+`signals.yaml` and defaults to a quarter hour. An unreadable interval
+disables the alert for that launch. A waiting child counts as work.
+The dispatcher sends one Fleet message per run to the ordering seat or
+its live successor. Use the
 message's tail command on the indicated machine. Bound reviews keep raw
 output private. Their command shows the provider diagnostic log when
 available. Otherwise it shows output timestamps until the redacted tool

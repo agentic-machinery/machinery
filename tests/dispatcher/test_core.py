@@ -2147,3 +2147,21 @@ def test_silent_bound_review_names_its_live_diagnostic_log(tmp_path, monkeypatch
     assert "private stream" not in body and "diagnostic line" not in body
     assert str(tmp_path / "agy.log") in body
     assert store.read("bound")["silence_alert"]["outcome"] == "pending"
+
+
+def test_silence_uses_one_configured_stall_step_and_skips_missing_policy(monkeypatch):
+    """The watchdog and signal ladder must not diverge when the stall interval changes."""
+    from datetime import UTC, datetime, timedelta
+
+    from lu_machinery import config_layer, dispatch_settle
+
+    now = datetime.now(UTC)
+    at = (now - timedelta(minutes=16)).isoformat()
+    monkeypatch.setattr(dispatch_settle, "provider_idle", lambda *_: True)
+    policy = {"stall_ladder": {"step_s": 1200}}
+    monkeypatch.setattr(config_layer, "load_config_data", lambda name: policy)
+    watch = dispatch_settle.SilenceWatch("worker", "b" * 32, "codex")
+    assert not watch.due(123, at, now)
+    assert watch.due(123, at, now + timedelta(minutes=4))
+    policy.clear()
+    assert not dispatch_settle.SilenceWatch("worker", "b" * 32, "codex").due(123, at, now)

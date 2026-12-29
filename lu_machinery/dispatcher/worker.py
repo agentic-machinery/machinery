@@ -4609,7 +4609,8 @@ def _supervise_placed_provider(run: placement.PlacementRun, spec: TaskSpec, reco
                 with contextlib.suppress(OSError, ValueError):
                     store.replace(record, path, require_existing=True)
             idle = store.parse_utc_timestamp(idle_at)
-            if idle and timedelta(0) <= now - idle <= timedelta(seconds=30) and not cancelled():
+            freshness = timedelta(seconds=30)  # not-a-parameter: two 15s peer watchdog samples, including transit
+            if idle and timedelta(0) <= now - idle <= freshness and not cancelled():
                 silence.notify(output, now, peer_launch=n)
 
         started, remaining = time.monotonic(), hard_timeout

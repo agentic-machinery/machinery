@@ -22,6 +22,11 @@ its index. Use `git --no-optional-locks` to look without a write.
 
 ### Logs at settlement
 
+If a [silent worker alert](stalled-work.md#silent-running-workers) arrives,
+use its tail command while the provider is running. The alert leaves the
+worktree in use. Settlement keeps the alert and its outcome on the task
+record even after the log is compressed or removed.
+
 Look for either a raw log or its `.gz` sibling as soon as the task ends.
 The dispatcher attempts compression at settlement after checking liveness
 and retention holds. It uses `compression.min_bytes` in

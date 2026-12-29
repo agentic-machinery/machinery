@@ -16,9 +16,9 @@ from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from lu_machinery import config_layer
 from lu_machinery.dispatcher import store
 
-SILENCE = timedelta(minutes=15)
 _LOG = logging.getLogger(__name__)
 
 
@@ -67,18 +67,26 @@ class SilenceWatch:
         self.busy_at: datetime | None = None
         self.sent = False
         self.latest: str | None = None
+        self.window: timedelta | None = None
+        try:
+            step = config_layer.load_config_data("signals.yaml")["stall_ladder"]["step_s"]
+            if type(step) is not int or step <= 0:
+                raise ValueError
+            self.window = timedelta(seconds=step)
+        except (OSError, ValueError, TypeError, LookupError, OverflowError, RuntimeError):
+            _LOG.warning("No silence alert for %s without signals.yaml stall_ladder.step_s", task_id)
 
     def observe(self, at: str) -> None:
         self.latest = at
 
     def due(self, pid: int, output: str | None, now: datetime) -> bool:
         last = store.parse_utc_timestamp(output)
-        if self.sent or last is None or last > now:
+        if self.sent or self.window is None or last is None or last > now:
             return False
         if not provider_idle(pid, self.agent, self.wrapped):
             self.busy_at = now
             return False
-        return now - max(last, self.busy_at or last) >= SILENCE
+        return now - max(last, self.busy_at or last) >= self.window
 
     def check(self, pid: int, output: str | None, now: datetime) -> None:
         if self.due(pid, output, now):
@@ -86,14 +94,14 @@ class SilenceWatch:
 
     def notify(self, output: str | None, now: datetime, *, peer_launch: int | None = None) -> None:
         last = store.parse_utc_timestamp(output)
-        if self.sent or last is None or now - last < SILENCE:
+        if self.sent or self.window is None or last is None or now - last < self.window:
             return
         try:
             from lu_machinery.dispatcher import item_owner
             from lu_machinery.dispatcher.placement_base import run_hash
             from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT
             from lu_machinery.fleet_comms.bottleneck_alerts import ALERT_CHANNEL
-            from lu_machinery.signals.notify import FleetCommsNotifier
+            from lu_machinery.signals.notify import FleetCommsNotifier, resolve_lane_recipient
 
             path = store.record_path(self.task_id)
             with store.task_state_lock(path):
@@ -121,8 +129,9 @@ class SilenceWatch:
                     command = (f"On {record['placement']['server']} from the hands state directory, run\n"
                                f"tail -n 20 -- {shlex.quote(log)}")
                 key = "dispatch-silent-" + run_hash(self.task_id, self.nonce)
+                destination = resolve_lane_recipient("cto")[0] if owner == DURABLE_CTO_RECIPIENT else ALERT_CHANNEL
                 receipt = FleetCommsNotifier().send(
-                    recipient=owner, channel="cto" if owner == DURABLE_CTO_RECIPIENT else ALERT_CHANNEL,
+                    recipient=owner, channel=destination,
                     body=f"Worker {self.task_id} has been silent since {output}.\n{command}",
                     idempotency_key=key, correlation_id=key,
                 )
@@ -139,7 +148,7 @@ class SilenceWatch:
 
 def weekly_counts(now: datetime) -> dict:
     """Count by notification time, and measure output coverage separately by end time."""
-    start = now - timedelta(days=7)
+    start = now - timedelta(weeks=1)  # not-a-parameter: calendar week named by the seven-day report
     outcomes = dict.fromkeys(("resumed", "ended", "cancelled", "pending"), 0)
     unknown: Counter[str] = Counter()
     ended = 0
