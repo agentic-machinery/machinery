@@ -3361,7 +3361,7 @@ _BRACED_RE = re.compile(r"\$\{(\w+|[@*#?$!-])(?:\[[^]{}]*\])?(:?[-=+?])?([^{}]*)
 _UNKNOWN_RE = re.compile(r"[\0*?\[{}]")
 # A folder that a command goes to (the first group) or that Git works in.
 _FOLDER_RE = re.compile(
-    r"(?:\b(cd|pushd)|(?<!\S)-C|--(?:work-tree|git-dir|directory|chdir)|\bGIT_\w+)[ \t=]*([^\s;|&<>()]*)"
+    r"(?:\b(cd|pushd|popd)|(?<!\S)-C|--(?:work-tree|git-dir|directory|chdir)|\bGIT_\w+)[ \t=]*([^\s;|&<>()]*)"
 )
 # A write into the tools below a main folder: beside a segment that stopped the parser, or through a
 # list (``for f in .venv/x; do rm $f``, ``echo .venv/x | xargs rm``).
@@ -3447,11 +3447,14 @@ def _names_main_folder(command: str, cwd: Path, wc, roots: tuple[Path, ...], *, 
     return False
 
 
-def _visited(text: str, cwd: Path) -> tuple[set[Path], int]:
+def _visited(text: str, words: list[str], cwd: Path) -> tuple[set[Path], int]:
     """The folders that ``cd`` and Git's folder options may lead to, and how far they climb in all."""
     top = next((parent for parent in (cwd, *cwd.parents) if (parent / ".git").exists()), cwd)
-    # An unknown folder may be any plain ``../..`` of the command.
-    plain = max((word.count("..") for word in re.findall(r"(?<![^\s=:])\.\.(?:/+\.\.)*(?![^\s;&|)/])", text)), default=0)
+    # An unknown folder may be any folder the command mentions, also one that ends in ``..`` after an
+    # unknown part: ``D=../../claude; cd $D``, ``D=$PWD/..``, ``$(...)/..``.
+    mentioned = {word for word in words if ("/" in word or word == "..") and not _UNKNOWN_RE.search(word)}
+    ending = re.findall(r"[^\s=:;|&<>()]*\.\.(?=/*(?:[\s;&|)]|$))", text)
+    plain = max((word.split("/").count("..") for word in ending), default=0)
     places, visited = {cwd}, {cwd, top}
     at = depth = climbed = 0
     looped = nested = False
@@ -3466,16 +3469,21 @@ def _visited(text: str, cwd: Path) -> tuple[set[Path], int]:
         if rise and looped:
             rise = len(cwd.parents)
         climbed += rise
+        targets: set[Path] = set()
         if looped or _UNKNOWN_RE.search(folder):
             targets = {parent for place in (*places, top) for parent in place.parents[:rise]}
-        else:
-            targets = {Path(os.path.normpath(place / folder)) for place in places}
-            targets = {target for target in targets if rise or target.is_dir()}
+        for name in mentioned if "\0" in folder else {folder}:
+            if name in {"", "-"}:  # back to a folder of before
+                targets |= visited
+            else:
+                literal = {Path(os.path.normpath(place / name)) for place in places}
+                targets |= {target for target in literal if ".." in name or target.is_dir()}
         visited |= targets
         if match[1]:
             # Only a plain statement surely moves the shell; any other leaves it in either folder.
-            sure = not nested and not depth and before.rstrip(" \t")[-1:] in {"", ";", "\n"}
-            sure = sure and not re.match(r"[^;&|\n]*(?:\|(?!\|)|&(?!&))", text[at : at + 200])
+            alone = before.rstrip(" \t")[-1:] in {"", ";", "\n"} and not nested and not depth
+            piped = re.match(r"[^;&|\n]*(?:\|(?!\|)|&(?!&))", text[at : at + 200])
+            sure = alone and not piped and folder not in {"", "-"} and "\0" not in folder
             places = targets if sure and targets else places | targets
     return visited, climbed
 
@@ -3489,8 +3497,8 @@ def _text_reaches(text: str, values: dict, cwd: Path, wc, roots: tuple[Path, ...
     # ``cd`` without its options; ``cd -`` goes to OLDPWD, a bare ``cd`` goes home.
     text = re.sub(r"\b(cd|pushd)(?:[ \t]+-(?:-|[LPen@]+)(?![^\s;&|)]))+", r"\1", text)
     previous = os.environ.get("OLDPWD", "\0")
-    text = re.sub(r"\b(cd|pushd)[ \t]+-(?![^\s;&|)])", lambda m: f"{m[1]} {previous}", text)
-    text = re.sub(r"\b(cd|pushd)[ \t]*(?=$|[;&|\n)])", r"\1 ~", text)
+    text = re.sub(r"\b(cd|pushd)[ \t]+-(?![^\s;&|)])", lambda m: f"{m[1]} - {previous}", text)
+    text = re.sub(r"\b(cd)[ \t]*(?=$|[;&|\n)])", r"\1 ~", text)
     ends = {"${": " ", "$(": " (", "`": " ("}
     text = _EXPANSION_RE.sub(lambda m: values.get(m[1], "\0") + ends.get(m[0], ""), text)
     words = re.split(r"[\s;|&<>()=,:]+", text)
@@ -3498,7 +3506,7 @@ def _text_reaches(text: str, values: dict, cwd: Path, wc, roots: tuple[Path, ...
     climb = max(word.split("/").count("..") for word in words)
     if climb and re.search(r"\w=\.\.(?:[\s;/&|)]|$)", text):
         climb *= max(1, *(word.count("\0") for word in words))
-    visited, climbed = _visited(text, cwd)
+    visited, climbed = _visited(text, words, cwd)
     if any(_in_main_folder(place, wc, roots, **counts) for place in visited) or any(
         _in_main_folder(parent, wc, roots) for place in visited for parent in place.parents[:climb]
     ):

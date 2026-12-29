@@ -3254,6 +3254,11 @@ _LOOP = "for f in a; do rm $f; done"
         "D=..; git -C $D reset --hard",
         "cd {repo}/.worktrees/dispatch; git stash pop; $TOOL -m tool",
         'V="$(cd .. && pwd)"; git -C "$V" checkout -b oops',
+        'cd "$(git rev-parse --show-toplevel)/.."; git stash pop; $TOOL -m tool',
+        'D=$PWD/..; cd "$D"; git stash pop; $TOOL -m tool',
+        "D=../../claude; pushd $D; git merge --ff-only other",
+        "pushd curriculum; popd; cd ..; git add -A; $TOOL -m tool",
+        "go() { cd {repo}/.worktrees; }; go; for f in a; do rm ../curriculum/$f; done",
         # A write into the tools beside a segment that stops the parser, or through a list.
         'rm {repo}/.venv/bin/python; timeout 590 "$TOOL" notes.txt',
         'timeout 590 "$TOOL" notes.txt; rm {repo}/.venv/$f',
