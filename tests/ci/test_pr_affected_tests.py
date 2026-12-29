@@ -1,4 +1,4 @@
-"""PR selection keeps importers of a changed module, for every import form.
+"""PR selection covers folder readers and importers of a changed module.
 
 Defect class: importers bound through ``from package import submodule`` and the
 other denominator forms (``import a.b.c``, ``from a.b.c import name``, and a
@@ -64,6 +64,34 @@ def _repo(tmp_path: Path, module: str, importer: str, source: str) -> tuple[str,
     _git(root, "add", ".")
     _git(root, "commit", "-m", "change the module")
     return base, _git(root, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize(("changed", "reader"), [
+    ("lu_machinery/ci/cloud_tests.sh", "tests/hygiene/test_path_safety.py"),
+    ("lu_machinery/lib/new.bash", "tests/hygiene/test_path_safety.py"),
+    ("lu_machinery/config/new.yaml", "tests/config_layer/test_config_layer.py"),
+    ("agents_extensions/shared/skills/new/references/example.md", "tests/dispatcher/test_drive_epic_review_docs.py"),
+    ("agents_extensions/shared/prompts/new.md", "tests/agents_extensions/test_skill_instruction_routes.py"),
+    ("lu_machinery/sub/new.py", "tests/lint/test_state_path_literals.py"),
+    ("lu_machinery/schemas/new.schema.json", "tests/dispatcher/test_codex_read_only_scratch.py"),
+    ("lu_machinery/api/dashboards/new.html", "tests/api/test_route_contracts.py"),
+    ("packaging/systemd/new.timer", "tests/packaging/test_systemd_templates.py"),
+    ("drill/clean-machine/fixtures/new.txt", "tests/drill/test_clean_machine_kit.py"),
+])
+def test_folder_reader_runs_in_pr_shards_even_for_infrastructure_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str, reader: str,
+) -> None:
+    """A file discovered by enumeration has no import or literal dependency on its reader."""
+    from lu_machinery.ci.pr_affected_tests import plan
+
+    for name in list(os.environ):
+        if name.startswith("GIT_"):
+            monkeypatch.delenv(name)
+    base, head = _repo(tmp_path, changed, reader, "def test_sweep(): pass\n")
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(tmp_path / "repo"))
+    record = plan(base, head, required_tests=())
+    assert sum(shard.count(reader) for shard in record["shards"]) == 1
+    assert reader not in plan(head, head, required_tests=())["run_files"]
 
 
 @pytest.mark.parametrize("path", ["tests/test_guard.py", "tests/pkg/test_mod.py"])
