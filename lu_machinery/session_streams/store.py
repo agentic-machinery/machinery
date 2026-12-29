@@ -47,6 +47,7 @@ MAX_TTL_SECONDS = 86_400
 # The holder harness of every orchestrator turn's stream lease (DRIVERS-1122): the dispatcher claims with it, and
 # no claim or PID force close supersedes an active lease when either side names it.
 TURN_HOLDER_HARNESS = "dispatch-turn"
+T3_HOLDER_HARNESS = "t3-code"
 # The stable prefix of a turn conflict, in the error and in the claim route's 409 detail.
 TURN_CONFLICT_PREFIX = "turn_lease_uncleared"
 SECRET_PATTERNS = (
@@ -242,6 +243,21 @@ def _turn_conflict(predecessor_harness: str, candidate_harness: str) -> TurnLeas
         f"{TURN_CONFLICT_PREFIX}: an active lease is never superseded when it or its successor is a dispatch turn; "
         "only the exact holder's release or an attributed force release clears it"
     )
+
+
+def _t3(holder: LeaseHolder) -> bool:
+    return holder.harness == T3_HOLDER_HARNESS and holder.holder_kind is HolderKind.APP_THREAD
+
+
+def _require_t3_drain(row: sqlite3.Row) -> None:
+    # A T3 provider opens before spawning Claude, and rolls only after reaping its entire tree.
+    # Check inside the writer transaction: an idle provider can resume between a read and a claim.
+    if (
+        row["holder_harness"] == T3_HOLDER_HARNESS
+        and row["holder_kind"] == HolderKind.APP_THREAD
+        and row["session_state"] != SessionState.ROLLING
+    ):
+        raise LeaseConflictError("T3 Claude and its commands have not drained")
 
 
 class LifecycleError(SessionStreamError):
@@ -684,6 +700,8 @@ class SessionStreamStore:
         if not stream_id.startswith("epic:"):
             raise ValueError("remote claims require an epic:<positive-number> stream")
         holder.validate()
+        if _t3(holder):
+            raise LeaseConflictError("T3 claims require native lifecycle proof")
         self._validate_identity("lineage_id", lineage_id)
         self._validate_identity("session_id", session_id)
         self._validate_identity("lease_id", lease_id)
@@ -709,6 +727,7 @@ class SessionStreamStore:
                 if same_identity and projection["state"] == "active":
                     return current, "replayed"
                 if projection["state"] == "active":
+                    _require_t3_drain(projection)
                     if conflict := _turn_conflict(current.holder.harness, holder.harness):
                         raise conflict
                     expires = parse_timestamp(str(projection["expires_at"]))
@@ -943,6 +962,7 @@ class SessionStreamStore:
             ).fetchone()
             if row is None or row["state"] != "active":
                 raise LeaseConflictError("stream has no active lease to force-release")
+            _require_t3_drain(row)
             lease = self._lease_from_row(row)
             proof = {
                 "kind": "remote_epic_force_release.v1",
@@ -1025,6 +1045,7 @@ class SessionStreamStore:
                 raise LeaseConflictError("supplied remote lease is not the current fenced lease")
             if row["state"] == "released":
                 return self._lease_from_row(row)
+            _require_t3_drain(row)
             release_proof = {
                 "kind": "remote_epic_release.v1",
                 "session_id": lease.session_id,
@@ -1104,7 +1125,7 @@ class SessionStreamStore:
         )
         timestamp = isoformat_z(current_time)
         with self._transaction(now=current_time) as connection:
-            row = self._require_current_lease(connection, lease)
+            row = self._require_current_lease(connection, lease, require_valid_at=current_time if _t3(lease.holder) else None)
             projection_state = str(row["state"])
             session_state = str(row["session_state"])
             if current_time < parse_timestamp(str(row["heartbeat_at"])):
@@ -1168,13 +1189,15 @@ class SessionStreamStore:
         now: datetime | None = None,
         app_proof: VerifiedAppLifecycleProof | None = None,
     ) -> SessionState:
-        """Move open↔rolling under a currently valid lease."""
+        """Move open↔rolling. A T3 drain can also record the last exit after expiry."""
         if to_state not in {SessionState.OPEN, SessionState.ROLLING}:
             raise LifecycleError("transition_session only supports open and rolling")
+        draining = _t3(lease.holder) and to_state == SessionState.ROLLING
         current_time = now or utc_now()
         self._require_app_proof(
             app_proof,
             operation="transition",
+            state="terminal" if draining else "active",
             holder=lease.holder,
             stream_id=lease.stream_id,
             session_id=lease.session_id,
@@ -1185,7 +1208,7 @@ class SessionStreamStore:
         )
         timestamp = isoformat_z(current_time)
         with self._transaction(now=current_time) as connection:
-            row = self._require_current_lease(connection, lease, require_valid_at=current_time)
+            row = self._require_current_lease(connection, lease, require_valid_at=None if draining else current_time)
             session = self._session_row(connection, lease.stream_id, lease.session_id)
             from_state = SessionState(str(session["state"]))
             allowed = (from_state, to_state) in {
@@ -1242,6 +1265,7 @@ class SessionStreamStore:
         self._require_app_proof(
             app_proof,
             operation="close",
+            state="terminal" if _t3(lease.holder) else "active",
             holder=lease.holder,
             stream_id=lease.stream_id,
             session_id=lease.session_id,
@@ -1316,6 +1340,7 @@ class SessionStreamStore:
                     return SessionState.CLOSED
                 raise LeaseConflictError("closed session does not match the supplied historical lease")
             row = self._require_current_lease(connection, lease)
+            _require_t3_drain(row)
             proof = {
                 "kind": "session_stream_clean_exit.v1",
                 "holder_instance_id": lease.holder.instance_id,
@@ -1625,6 +1650,7 @@ class SessionStreamStore:
                     return recovered
                 raise LeaseConflictError("idempotent recovery lacks exact immutable receipt evidence")
             row = self._require_current_lease(connection, predecessor)
+            _require_t3_drain(row)
             old_session = self._session_row(connection, predecessor.stream_id, predecessor.session_id)
             generation = int(row["generation"]) + 1
             fencing_token = int(row["fencing_token"]) + 1

@@ -1,0 +1,461 @@
+"""Opt-in T3 Code v0.1.18 Claude launcher, lifecycle proof and independent lease keeper."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from uuid import UUID, uuid4
+
+from .app_lifecycle import VerifiedAppLifecycleProof, make_receipt
+from .db import SessionStreamDatabase
+from .model import (
+    HolderKind,
+    Lease,
+    LeaseHolder,
+    SessionState,
+    canonical_json,
+    isoformat_z,
+    parse_timestamp,
+    sha256_text,
+    utc_now,
+)
+from .store import T3_HOLDER_HARNESS, LeaseConflictError, SessionStreamStore
+
+HARNESS = T3_HOLDER_HARNESS
+TTL = 900
+WINDOW = timedelta(seconds=10)
+
+
+def _uuid(value: str) -> str:
+    if not isinstance(value, str) or str(UUID(value)) != value:
+        raise ValueError("invalid native UUID")
+    return value
+
+
+def holder(thread: str, native: str) -> LeaseHolder:
+    if not isinstance(thread, str) or not thread.startswith("mcp:"):
+        raise ValueError("expected an MCP thread")
+    return LeaseHolder("claude", HARNESS, _uuid(native), task_id=_uuid(thread[4:]), holder_kind=HolderKind.APP_THREAD)
+
+
+def environment(lease: Lease) -> dict[str, str]:
+    return {
+        "T3CODE_THREAD_ID": f"mcp:{lease.holder.task_id}",
+        "SESSION_STREAM_ID": lease.stream_id,
+        "SESSION_STREAM_SESSION_ID": lease.session_id,
+        "SESSION_STREAM_LEASE_ID": lease.lease_id,
+        "SESSION_STREAM_GENERATION": str(lease.generation),
+        "SESSION_STREAM_FENCING_TOKEN": str(lease.fencing_token),
+        "SESSION_STREAM_AGENT": lease.holder.agent,
+        "SESSION_STREAM_HARNESS": lease.holder.harness,
+        "SESSION_STREAM_HOLDER_KIND": lease.holder.holder_kind.value,
+        "SESSION_STREAM_INSTANCE_ID": lease.holder.instance_id,
+        "SESSION_STREAM_TASK_ID": str(lease.holder.task_id),
+    }
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    thread: str
+    ordinal: int
+    updated: datetime
+    observed: datetime
+    digest: str
+    terminal: bool
+    running: bool
+
+    def prove(
+        self, lease: Lease, operation: str, *, rollover: str | None = None, replaced: bool = False
+    ) -> VerifiedAppLifecycleProof:
+        if self.thread != f"mcp:{lease.holder.task_id}" or lease.holder != holder(
+            self.thread, lease.holder.instance_id
+        ):
+            raise ValueError("proof belongs to another holder")
+        receipt = make_receipt(
+            operation=operation,
+            provider=HARNESS,
+            adapter_version="0.1.18",
+            holder=lease.holder,
+            state="terminal" if self.terminal or replaced else "active",
+            observed_at=isoformat_z(self.observed),
+            valid_until=isoformat_z(self.observed + WINDOW),
+            source_schema_digest=sha256_text("t3-code/0.1.18/thread-show+list"),
+            source_authority="t3 thread show/list",
+            readback_digest=self.digest,
+            stream_id=lease.stream_id,
+            session_id=lease.session_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            fencing_token=lease.fencing_token,
+            rollover_id=rollover,
+        )
+        return VerifiedAppLifecycleProof(receipt, "t3-code/0.1.18")
+
+
+@dataclass(frozen=True)
+class T3Code:
+    read: Callable[..., object]
+    now: Callable[[], datetime] = utc_now
+
+    def observe(self, thread: str) -> Snapshot:
+        """Read both views. updatedAt is last activity, even for an idle but live thread."""
+        observed = self.now()
+        detail = self.read("show", thread, "--messages", "0")
+        rows = self.read("list")
+        if not isinstance(detail, dict) or not isinstance(rows, list) or detail.get("messages") != []:
+            raise ValueError("incomplete T3 answer")
+        row = detail.get("thread")
+        matches = [item for item in rows if isinstance(item, dict) and item.get("threadId") == thread]
+        if not isinstance(row, dict) or row.get("threadId") != thread or len(matches) != 1:
+            raise ValueError("T3 thread missing or ambiguous")
+        fields = ("threadId", "projectId", "providerInstanceId", "latestRunId", "status", "settled", "updatedAt")
+        if any(key not in row or key not in matches[0] or row[key] != matches[0][key] for key in fields):
+            raise ValueError("T3 views disagree")
+        run = row["latestRunId"]
+        prefix = f"run:thread:{thread.replace(':', '%3A')}:ordinal:"
+        if (
+            row["providerInstanceId"] != "claudeAgent"
+            or not row["projectId"]
+            or row.get("parentThreadId", False) is not None
+            or type(row.get("archived")) is not bool
+            or type(row["settled"]) is not bool
+            or not isinstance(run, str)
+            or not run.startswith(prefix)
+            or not run[len(prefix) :].isdigit()
+            or row["status"] not in ("running", "completed")
+            or "activeRunId" not in row
+            or detail.get("error") is not None
+        ):
+            raise ValueError("unsupported T3 thread")
+        running = row["status"] == "running"
+        terminal = row["archived"] or row["settled"]
+        if row["activeRunId"] != (run if running else None) or (running and terminal):
+            raise ValueError("contradictory T3 run")
+        updated = parse_timestamp(row["updatedAt"])
+        finished = self.now()
+        if not observed <= finished < observed + WINDOW or updated > finished:
+            raise ValueError("stale or future T3 answer")
+        evidence = {key: row[key] for key in (*fields, "archived", "activeRunId")}
+        ordinal = int(run[len(prefix) :])
+        if ordinal < 1:
+            raise ValueError("invalid run ordinal")
+        return Snapshot(thread, ordinal, updated, observed, sha256_text(canonical_json(evidence)), terminal, running)
+
+
+def _first_run(lease: Lease) -> int:
+    # A CLI answer can be recent but refer to a run before this provider was launched.
+    return int(lease.lease_id.rsplit("-", 1)[1])
+
+
+@dataclass(frozen=True)
+class Seat:
+    store: SessionStreamStore
+    stream: str
+    adapter: T3Code
+    alert: Callable[[str], None]
+
+    def start(self, thread: str, native: str, *, resume: bool = False) -> Lease:
+        candidate = holder(thread, native)
+        snapshot = self.adapter.observe(thread)
+        if not snapshot.running or self.adapter.now() - snapshot.updated >= WINDOW:
+            raise ValueError("no fresh Claude turn")
+        projection = self.store.lease_projection(self.stream)
+        prior = projection[0] if projection else None
+        active = prior if projection and projection[1] == "active" else None
+        if resume:
+            if active is None or active.holder != candidate:
+                raise LeaseConflictError("resume lost its seat")
+            if snapshot.ordinal <= _first_run(active):
+                raise LeaseConflictError("resume did not advance the turn")
+            self.store.transition_session(
+                active,
+                to_state=SessionState.OPEN,
+                reason="T3 Claude resume",
+                app_proof=snapshot.prove(active, "transition"),
+                now=self.adapter.now(),
+            )
+            return active
+        lease = Lease(
+            self.stream,
+            f"t3-{native}",
+            f"lease-{uuid4().hex}-{snapshot.ordinal}",
+            prior.generation + 1 if prior else 1,
+            prior.fencing_token + 1 if prior else 1,
+            candidate,
+            "",
+            "",
+            TTL,
+            0,
+        )
+        lineage = f"t3-{candidate.task_id}"
+        if active is None:
+            return self.store.open_session(
+                stream_id=self.stream,
+                holder=candidate,
+                app_proof=snapshot.prove(lease, "acquire"),
+                now=self.adapter.now(),
+                lineage_id=lineage,
+                ttl_seconds=TTL,
+                session_id=lease.session_id,
+                lease_id=lease.lease_id,
+            )
+        if (
+            active.holder.harness != HARNESS
+            or active.holder.holder_kind != HolderKind.APP_THREAD
+            or active.holder == candidate
+        ):
+            raise LeaseConflictError("seat already held")
+        same_thread = active.holder.task_id == candidate.task_id
+        if not same_thread and parse_timestamp(active.expires_at) > self.adapter.now():
+            raise LeaseConflictError("another T3 conversation holds this seat")
+        try:
+            if same_thread and snapshot.ordinal <= _first_run(active):
+                raise LeaseConflictError("a second provider cannot claim the same turn")
+            if self.store.session_state(self.stream, active.session_id) != SessionState.ROLLING:
+                raise LeaseConflictError("previous Claude process has not drained")
+            old = snapshot if same_thread else self.adapter.observe(f"mcp:{active.holder.task_id}")
+            if not same_thread and (old.running or old.ordinal < _first_run(active)):
+                raise LeaseConflictError("previous turn may still be running")
+            rollover = f"rollover-{uuid4().hex}"
+            return self.store.recover_app_session(
+                predecessor=active,
+                successor=candidate,
+                rollover_id=rollover,
+                predecessor_proof=old.prove(active, "recover", rollover=rollover, replaced=True),
+                successor_proof=snapshot.prove(lease, "recover", rollover=rollover),
+                now=self.adapter.now(),
+                lineage_id=lineage,
+                ttl_seconds=TTL,
+                session_id=lease.session_id,
+                lease_id=lease.lease_id,
+            )
+        except Exception:
+            self.alert(self.stream)
+            raise
+
+    def drained(self, lease: Lease) -> None:
+        # A fresh turn can already be visible in T3 by the time the last child exits.
+        # Only the subreaper can attest to the old tree. This proof authorizes no work.
+        now = self.adapter.now()
+        receipt = make_receipt(
+            operation="transition",
+            provider=HARNESS,
+            adapter_version="0.1.18",
+            holder=lease.holder,
+            state="terminal",
+            observed_at=isoformat_z(now),
+            valid_until=isoformat_z(now + WINDOW),
+            source_schema_digest=sha256_text("linux/subreaper/waitpid"),
+            source_authority="linux waitpid",
+            readback_digest=sha256_text(f"{lease.lease_id}:ECHILD"),
+            stream_id=lease.stream_id,
+            session_id=lease.session_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            fencing_token=lease.fencing_token,
+        )
+        self.store.transition_session(
+            lease,
+            to_state=SessionState.ROLLING,
+            reason="T3 Claude and descendants exited",
+            app_proof=VerifiedAppLifecycleProof(receipt, "linux-subreaper"),
+            now=self.adapter.now(),
+        )
+
+    def renew(self, lease: Lease) -> bool:
+        projection = self.store.lease_projection(self.stream)
+        if not projection or projection[1] != "active" or projection[0].lease_id != lease.lease_id:
+            return False
+        if self.adapter.now() >= parse_timestamp(projection[0].expires_at):
+            return False
+        snapshot = self.adapter.observe(f"mcp:{lease.holder.task_id}")
+        if snapshot.ordinal < _first_run(lease):
+            raise ValueError("T3 read predates the holder")
+        if snapshot.terminal:
+            if self.store.session_state(self.stream, lease.session_id) == SessionState.ROLLING:
+                self.store.close_session(
+                    lease,
+                    app_proof=snapshot.prove(lease, "close"),
+                    now=self.adapter.now(),
+                    reason="T3 conversation ended",
+                )
+            else:
+                self.alert(self.stream)
+            return False
+        self.store.heartbeat(lease, now=self.adapter.now(), app_proof=snapshot.prove(lease, "renew"))
+        return True
+
+
+def claude_args(args: list[str], database: Path, stream: str) -> list[str]:
+    """Merge into the SDK's flag settings so the gate travels with this provider only."""
+    args = args.copy()
+    if args.count("--settings") > 1 or any(arg.startswith("--settings=") for arg in args):
+        raise ValueError("ambiguous Claude settings")
+    if "--settings" not in args:
+        args.extend(["--settings", "{}"])
+    index = args.index("--settings") + 1
+    settings = json.loads(args[index])
+    if not isinstance(settings, dict) or settings.get("disableAllHooks", False) is not False:
+        raise ValueError("Claude hooks disabled")
+    command = shlex.join([sys.executable, "-I", "-m", "lu_machinery.hooks.t3_seat_gate", str(database), stream])
+    gate = {"type": "command", "command": command, "timeout": 3, "onFailure": "block"}
+    hooks = settings.setdefault("hooks", {})
+    for event in ("UserPromptSubmit", "PreToolUse"):
+        hooks.setdefault(event, []).append({"hooks": [gate]})
+    args[index] = canonical_json(settings)
+    return args
+
+
+def supervise(command: list[str], env: Mapping[str, str], *, pass_fds: tuple[int, ...] = ()) -> int:
+    """A Linux subreaper owns even a detached grandchild. A killed wrapper leaves the seat open."""
+    if sys.platform != "linux" or ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:
+        raise RuntimeError("child supervision unavailable")
+    with subprocess.Popen(command, env=env, pass_fds=pass_fds) as child:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, lambda signum, frame: child.send_signal(signum))
+        status = child.wait()
+        while True:
+            try:
+                os.waitpid(-1, 0)
+            except ChildProcessError:
+                return status
+
+
+def _alert(stream: str) -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-m",
+            "lu_machinery.fleet_comms",
+            "channel",
+            "publish",
+            "cto",
+            "-",
+            "--sender",
+            "t3-code",
+            "--source",
+            "cto",
+            "--recipient",
+            "claude-cto",
+            "--kind",
+            "message",
+            "--idempotency-key",
+            f"t3-drain-{stream}-{uuid4().hex}",
+        ],
+        input=f"The T3 Code seat for {stream} needs a check before hand-over. The previous turn or its commands may still be running.",
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=True,
+    )
+
+
+def _read_cli(executable: Path, project: Path, *args: str) -> object:
+    command = [str(executable), "thread", *args, "--json"]
+    if args[0] == "list":
+        command.extend(["--project", str(project)])
+    result = subprocess.run(command, capture_output=True, timeout=4, check=True)
+    return json.loads(result.stdout)
+
+
+def _keep(seat: Seat, thread: str) -> None:
+    """Run outside T3's process tree. Each tick binds to a single current fence."""
+    while True:
+        projection = seat.store.lease_projection(seat.stream)
+        if not projection or projection[1] != "active":
+            return
+        lease = projection[0]
+        if lease.holder != holder(thread, lease.holder.instance_id):
+            return
+        try:
+            if not seat.renew(lease):
+                return
+        except subprocess.SubprocessError, ValueError, OSError:
+            # A turn can change between show and list. Retry with a fresh pair only.
+            if seat.adapter.now() >= parse_timestamp(lease.expires_at):
+                return
+        time.sleep(60)
+
+
+def _launch(seat: Seat, claude: Path, args: list[str]) -> int:
+    flags = [
+        (i, arg.partition("=")) for i, arg in enumerate(args) if arg.partition("=")[0] in ("--session-id", "--resume")
+    ]
+    if (
+        not flags
+        and "--no-session-persistence" in args
+        and "--strict-mcp-config" in args
+        and "T3CODE_THREAD_ID" not in os.environ
+        and "--model" not in args
+    ):
+        # T3's hook-disabled settings/usage probe has no thread and no seat credentials.
+        return subprocess.call(
+            [str(claude), *args], env={k: v for k, v in os.environ.items() if not k.startswith("SESSION_STREAM_")}
+        )
+    command = [str(claude), *claude_args(args, seat.store.database.path, seat.stream)]
+    ((index, (flag, equals, value)),) = flags
+    resume = flag == "--resume"
+    lease = seat.start(os.environ["T3CODE_THREAD_ID"], value if equals else args[index + 1], resume=resume)
+    # T3's launcher may already have children, including its group watchdog.
+    # Start with a clean process tree so only Claude's descendants count.
+    pid = os.fork()
+    if pid == 0:
+        try:
+            result = supervise(command, {**os.environ, **environment(lease)})
+            seat.drained(lease)
+        except Exception:
+            os._exit(2)
+        os._exit(result if result >= 0 else 128 - result)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda signum, frame: os.kill(pid, signum))
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stream", required=True)
+    parser.add_argument("--database", type=Path, required=True)
+    parser.add_argument("--t3", type=Path, required=True)
+    parser.add_argument("--project", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--claude", type=Path)
+    mode.add_argument("--keep", metavar="MCP_THREAD")
+    parser.add_argument("provider_args", nargs=argparse.REMAINDER)
+    options = parser.parse_args()
+    args = options.provider_args
+    if args[:1] == ["--"]:
+        args = args[1:]
+    if not all(path.is_absolute() for path in (options.database, options.t3, options.project)):
+        parser.error("use absolute paths")
+    if options.keep is not None and args:
+        parser.error("keeper takes no provider arguments")
+    adapter = T3Code(lambda *args: _read_cli(options.t3, options.project, *args))
+    seat = Seat(SessionStreamStore(SessionStreamDatabase(options.database)), options.stream, adapter, _alert)
+    try:
+        if options.keep is not None:
+            _keep(seat, options.keep)
+            return 0
+        if not options.claude.is_absolute():
+            parser.error("use an absolute Claude executable")
+        if args in (["--version"], ["auth", "status", "--json"]):
+            return subprocess.call([str(options.claude), *args])
+        return _launch(seat, options.claude, args)
+    except Exception:
+        print("The T3 Code seat could not be verified.", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

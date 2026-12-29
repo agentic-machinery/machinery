@@ -1,0 +1,436 @@
+from __future__ import annotations
+
+import io
+import json
+import os
+import shlex
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from threading import Barrier
+from uuid import uuid4
+
+import pytest
+
+from lu_machinery.hooks import t3_seat_gate
+from lu_machinery.session_streams import (
+    LeaseHolder,
+    SessionState,
+    SessionStreamDatabase,
+    SessionStreamStore,
+    t3_code,
+)
+from lu_machinery.session_streams.model import isoformat_z, parse_timestamp
+from lu_machinery.session_streams.store import LeaseConflictError, LifecycleError
+from lu_machinery.session_streams.t3_code import Seat, T3Code, claude_args, environment
+
+STREAM = "epic:491"
+PROJECT = str(uuid4())
+THREAD = f"mcp:{uuid4()}"
+NOW = datetime(2026, 12, 29, tzinfo=UTC)
+
+
+class Native:
+    def __init__(self) -> None:
+        self.now = NOW
+        self.rows: dict[str, dict] = {}
+        self.delay = timedelta()
+        self.list_override: dict = {}
+        self.alerts: list[str] = []
+
+    def turn(self, thread: str, ordinal: int = 1) -> None:
+        run = f"run:thread:{thread.replace(':', '%3A')}:ordinal:{ordinal}"
+        self.rows[thread] = {
+            "threadId": thread,
+            "projectId": PROJECT,
+            "providerInstanceId": "claudeAgent",
+            "latestRunId": run,
+            "activeRunId": run,
+            "status": "running",
+            "archived": False,
+            "settled": False,
+            "updatedAt": isoformat_z(self.now),
+            "parentThreadId": None,
+        }
+
+    def read(self, *args: str) -> object:
+        if args[0] == "show":
+            return {"thread": self.rows[args[1]], "messages": [], "error": None}
+        self.now += self.delay
+        return [{**row, **self.list_override} for row in self.rows.values()]
+
+
+@pytest.fixture
+def seat(tmp_path: Path) -> tuple[Seat, Native]:
+    native = Native()
+    native.turn(THREAD)
+    db = SessionStreamDatabase(tmp_path / "store.db")
+    db.connect().close()
+    adapter = T3Code(native.read, lambda: native.now)
+    return Seat(SessionStreamStore(db), STREAM, adapter, native.alerts.append), native
+
+
+def tmux(store: SessionStreamStore, now: datetime) -> None:
+    store.claim_remote_session(
+        stream_id=STREAM,
+        holder=LeaseHolder("claude", "tmux", "driver", process_id=os.getpid()),
+        lineage_id="driver",
+        ttl_seconds=900,
+        session_id="tmux",
+        lease_id="tmux",
+        now=now,
+    )
+
+
+@pytest.mark.parametrize("other", ["t3", "tmux"])
+def test_one_writer_for_simultaneous_starts(seat, other):
+    """A competing process must lose the store transaction without a lease event."""
+    original, native = seat
+    second = f"mcp:{uuid4()}"
+    native.turn(second)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for index in range(20):
+            stream = f"epic:{500 + index}"
+            start = Barrier(2)
+
+            def claim(thread, start=start, stream=stream, index=index):
+                store = SessionStreamStore(original.store.database)
+                start.wait(timeout=5)
+                try:
+                    if thread == "tmux":
+                        store.claim_remote_session(
+                            stream_id=stream,
+                            holder=LeaseHolder("claude", "tmux", "driver", process_id=os.getpid()),
+                            lineage_id="driver",
+                            ttl_seconds=900,
+                            session_id=f"tmux-{index}",
+                            lease_id=f"tmux-{index}",
+                            now=native.now,
+                        )
+                    else:
+                        replace(original, store=store, stream=stream).start(thread, str(uuid4()))
+                    return True
+                except LifecycleError, LeaseConflictError:
+                    return False
+
+            first = pool.submit(claim, THREAD)
+            rival = pool.submit(claim, second if other == "t3" else "tmux")
+            assert sorted([first.result(), rival.result()]) == [False, True]
+            assert len(original.store.dump_stream(stream)["lease_events"]) == 1
+    assert native.alerts == []
+
+
+@pytest.mark.parametrize("fault", ["wrong", "missing", "stale", "conflict", "codex", "future"])
+def test_bad_native_evidence_cannot_open_or_extend(seat, fault):
+    """A bad read cannot write either the initial grant or a heartbeat."""
+    gate, native = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    if fault == "wrong":
+        native.rows[THREAD]["threadId"] = f"mcp:{uuid4()}"
+    elif fault == "missing":
+        native.rows[THREAD].pop("updatedAt")
+    elif fault == "stale":
+        native.delay = timedelta(seconds=60)
+    elif fault == "conflict":
+        native.list_override = {"settled": True}
+    elif fault == "codex":
+        native.rows[THREAD]["providerInstanceId"] = "codex"
+    else:
+        native.rows[THREAD]["updatedAt"] = isoformat_z(NOW + timedelta(hours=1))
+    with pytest.raises(ValueError):
+        gate.renew(lease)
+    with pytest.raises(ValueError):
+        replace(gate, stream="epic:492").start(THREAD, str(uuid4()))
+    assert gate.store.lease_projection(STREAM) == (lease, "active")
+    assert gate.store.lease_projection("epic:492") is None
+
+
+def test_idle_keeper_and_fresh_fences(seat):
+    """An idle thread survives multiple TTLs, but its old Claude sessions cannot resume."""
+    gate, native = seat
+    current = gate.start(THREAD, str(uuid4()))
+    native.rows[THREAD].update(status="completed", activeRunId=None)
+    gate.drained(current)
+    for _ in range(8):
+        native.now += timedelta(minutes=5)
+        assert gate.renew(current)
+        assert parse_timestamp(gate.store.lease_projection(STREAM)[0].expires_at) > native.now
+    for ordinal in range(2, 5):
+        native.turn(THREAD, ordinal)
+        before = current
+        current = gate.start(THREAD, str(uuid4()))
+        assert current.fencing_token == before.fencing_token + 1
+        assert gate.store.session_state(STREAM, before.session_id) is SessionState.CLOSED
+        assert not gate.renew(before)
+        with pytest.raises(LeaseConflictError):
+            gate.start(THREAD, before.holder.instance_id, resume=True)
+        assert gate.store.lease_projection(STREAM) == (current, "active")
+        gate.drained(current)
+
+
+def test_external_keeper_follows_fresh_then_stops_on_replacement(seat, monkeypatch):
+    gate, native = seat
+    initial = gate.start(THREAD, str(uuid4()))
+    gate.drained(initial)
+    next_thread = f"mcp:{uuid4()}"
+    ticks = []
+
+    def tick(seconds):
+        native.now += timedelta(seconds=seconds)
+        ticks.append(gate.store.lease_projection(STREAM)[0].generation)
+        if len(ticks) == 1:
+            native.turn(THREAD, 2)
+            gate.drained(gate.start(THREAD, str(uuid4())))
+        elif len(ticks) == 2:
+            gate.store.force_release_remote_session(
+                stream_id=STREAM, actor_agent="operator", actor_host_id="local", reason="test", now=native.now
+            )
+            native.turn(next_thread)
+            gate.start(next_thread, str(uuid4()))
+        else:
+            pytest.fail("keeper must stop when its conversation loses the seat")
+
+    monkeypatch.setattr(t3_code.time, "sleep", tick)
+    t3_code._keep(gate, THREAD)
+    assert ticks == [1, 2]
+    assert [
+        event["generation"]
+        for event in gate.store.dump_stream(STREAM)["lease_events"]
+        if event["event_type"] == "heartbeat"
+    ] == [1, 2]
+
+
+def test_stale_running_answer_and_replayed_receipt(seat):
+    gate, native = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    proof = gate.adapter.observe(THREAD).prove(lease, "renew")
+    native.now += timedelta(minutes=2)
+    with pytest.raises(LeaseConflictError):
+        gate.store.heartbeat(lease, now=native.now, app_proof=proof)
+    with pytest.raises(ValueError):
+        replace(gate, stream="epic:492").start(THREAD, str(uuid4()))
+    assert gate.store.lease_projection(STREAM) == (lease, "active")
+
+
+def test_killed_keeper_expires_without_revival(seat):
+    """A late keeper cannot resurrect an expired session or prevent a new holder."""
+    gate, native = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    native.rows[THREAD].update(status="completed", activeRunId=None)
+    gate.drained(lease)
+    native.now += timedelta(seconds=900)
+    assert not gate.renew(lease)
+    native.turn(THREAD, 2)
+    successor = gate.start(THREAD, str(uuid4()))
+    assert successor.generation == lease.generation + 1
+    assert not gate.renew(lease)
+
+
+def test_fresh_must_advance_and_resume_must_match(seat):
+    """Two provider starts for the same run cannot recycle the idle holder."""
+    gate, native = seat
+    first = gate.start(THREAD, str(uuid4()))
+    gate.drained(first)
+    with pytest.raises(LeaseConflictError):
+        gate.start(THREAD, str(uuid4()))
+    native.turn(THREAD, 2)
+    resumed = gate.start(THREAD, first.holder.instance_id, resume=True)
+    assert resumed.lease_id == first.lease_id
+    gate.drained(resumed)
+    current = gate.start(THREAD, str(uuid4()))
+    native.turn(THREAD, 1)
+    with pytest.raises(ValueError):
+        gate.renew(current)
+    assert gate.store.lease_projection(STREAM) == (current, "active")
+
+
+@pytest.mark.parametrize("ended", ["settled", "archived"])
+def test_end_stops_keeper_and_closes_only_after_drain(seat, ended):
+    gate, native = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    gate.drained(lease)
+    native.rows[THREAD].update(status="completed", activeRunId=None)
+    native.rows[THREAD][ended] = True
+    assert not gate.renew(lease)
+    assert gate.store.lease_projection(STREAM)[1] == "released"
+    assert gate.store.session_state(STREAM, lease.session_id) == SessionState.CLOSED
+
+
+def test_force_release_after_drain_and_legacy_ttl(seat):
+    """The T3 interlock must clear after drain and leave process TTL recovery intact."""
+    gate, native = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    gate.drained(lease)
+    released = gate.store.force_release_remote_session(
+        stream_id=STREAM, actor_agent="operator", actor_host_id="local", reason="test", now=native.now
+    )
+    assert released.lease_id == lease.lease_id
+    assert gate.store.lease_projection(STREAM)[1] == "released"
+    tmux(gate.store, native.now)
+    process = gate.store.lease_projection(STREAM)[0]
+    assert gate.store.heartbeat(process, now=native.now + timedelta(seconds=901)).lease_id == process.lease_id
+
+
+def test_remote_claim_cannot_mint_t3_holder(seat):
+    gate, native = seat
+    current = gate.start(THREAD, str(uuid4()))
+    with pytest.raises(LeaseConflictError):
+        gate.store.claim_remote_session(
+            stream_id="epic:492",
+            holder=current.holder,
+            lineage_id="driver",
+            ttl_seconds=900,
+            session_id="unproven",
+            lease_id="unproven",
+            now=native.now,
+        )
+    assert gate.store.lease_projection("epic:492") is None
+
+
+def test_expiry_during_command_blocks_handover_and_next_step(seat):
+    """A command that survives lease expiry prevents a takeover, including a remote claim."""
+    gate, native = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    native.now += timedelta(seconds=900)
+    native.turn(THREAD, 2)
+    with pytest.raises(LeaseConflictError):
+        gate.start(THREAD, str(uuid4()))
+    assert native.alerts
+    with pytest.raises(LeaseConflictError):
+        tmux(gate.store, native.now)
+    with pytest.raises(LeaseConflictError):
+        gate.store.release_remote_session(lease, now=native.now)
+    with pytest.raises(LeaseConflictError):
+        gate.store.force_release_remote_session(
+            stream_id=STREAM, actor_agent="operator", actor_host_id="local", reason="test", now=native.now
+        )
+    with pytest.raises(LeaseConflictError):
+        t3_seat_gate.check(gate.store, STREAM, environment(lease), hook(lease), native.now)
+    gate.drained(lease)
+    tmux(gate.store, native.now)
+    assert gate.store.lease_projection(STREAM)[0].holder.harness == "tmux"
+
+
+def hook(lease):
+    return {"hook_event_name": "PreToolUse", "session_id": lease.holder.instance_id}
+
+
+def test_gate_reads_exact_current_authority(seat):
+    """A valid thread ID alone cannot authorize a different Claude session or stale fence."""
+    gate, native = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    env = environment(lease)
+    for event in ("UserPromptSubmit", "PreToolUse"):
+        t3_seat_gate.check(gate.store, STREAM, env, {**hook(lease), "hook_event_name": event}, native.now)
+    for field in (
+        "T3CODE_THREAD_ID",
+        "SESSION_STREAM_LEASE_ID",
+        "SESSION_STREAM_FENCING_TOKEN",
+        "SESSION_STREAM_GENERATION",
+        "SESSION_STREAM_SESSION_ID",
+    ):
+        with pytest.raises((ValueError, LeaseConflictError)):
+            t3_seat_gate.check(gate.store, STREAM, {**env, field: "99"}, hook(lease), native.now)
+    with pytest.raises((ValueError, LeaseConflictError)):
+        t3_seat_gate.check(gate.store, STREAM, env, {**hook(lease), "session_id": str(uuid4())}, native.now)
+    gate.drained(lease)
+    with pytest.raises(LeaseConflictError):
+        t3_seat_gate.check(gate.store, STREAM, env, hook(lease), native.now)
+
+
+def test_disabled_and_ambiguous_claude_settings_refuse(tmp_path):
+    for args in (["--settings", '{"disableAllHooks":true}'], ["--settings", "{}", "--settings", "{}"]):
+        with pytest.raises(ValueError):
+            claude_args(args, tmp_path / "store", STREAM)
+
+
+def test_hook_contract_and_unreadable_store(seat, monkeypatch, capsys, tmp_path):
+    """The actual settings must deny missing, slow and crashed commands, and a bad store must exit 2."""
+    gate, _ = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    path = tmp_path / "invalid.db"
+    path.write_bytes(b"not sqlite")
+    args = claude_args(["--settings", '{"hooks":{"PreToolUse":[]},"other":true}'], path, STREAM)
+    settings = json.loads(args[args.index("--settings") + 1])
+    assert settings["other"]
+    for event in ("PreToolUse", "UserPromptSubmit"):
+        entry = settings["hooks"][event][-1]
+        assert "matcher" not in entry
+        (command,) = entry["hooks"]
+        assert command["onFailure"] == "block" and 0 < command["timeout"] <= 5
+        assert "t3_seat_gate" in command["command"]
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(hook(lease))))
+    for field, value in environment(lease).items():
+        monkeypatch.setenv(field, value)
+    assert t3_seat_gate.main([str(path), STREAM]) == 2
+    assert len(capsys.readouterr().err.splitlines()) == 1
+    assert path.read_bytes() == b"not sqlite"
+
+
+@pytest.mark.parametrize("fault", ["missing", "slow", "crash"])
+def test_claude_failure_policy_blocks_action(tmp_path, monkeypatch, fault):
+    """Stand in for Claude's onFailure policy when the hook cannot return a decision."""
+    executable = tmp_path / "hook runtime"
+    if fault != "missing":
+        executable.write_text("#!/bin/sh\nexit 1\n" if fault == "crash" else "#!/bin/sh\nread value\n")
+        executable.chmod(0o700)
+    monkeypatch.setattr(sys, "executable", str(executable))
+    args = claude_args([], tmp_path / "store", STREAM)
+    hooks = json.loads(args[args.index("--settings") + 1])["hooks"]
+    for event in ("UserPromptSubmit", "PreToolUse"):
+        command = hooks[event][0]["hooks"][0]
+        assert 0 < command["timeout"] <= 5
+        try:
+            with subprocess.Popen(shlex.split(command["command"]), stdin=subprocess.PIPE) as process:
+                try:
+                    failed = process.wait(timeout=command["timeout"]) != 0
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    failed = True
+        except FileNotFoundError:
+            failed = True
+        assert failed and command.get("onFailure") == "block"
+
+
+def test_reap_detached_command_before_drain(tmp_path):
+    """The native process can exit before a detached grandchild finishes."""
+    ready, child_ready = os.pipe()
+    done, release = os.pipe()
+    child = """
+import os,sys
+if os.fork() == 0:
+    os.setsid()
+    os.write(int(sys.argv[1]), b'1')
+    os.read(int(sys.argv[2]), 1)
+    os._exit(0)
+os._exit(0)
+"""
+    script = """
+from lu_machinery.session_streams.t3_code import supervise
+import os,sys
+wait = os.waitpid
+def observe(pid, flags):
+    if pid == -1:
+        os.write(int(sys.argv[2]), b'w')
+    return wait(pid, flags)
+os.waitpid = observe
+supervise([sys.executable, "-c", sys.argv[1], *sys.argv[2:]], os.environ, pass_fds=tuple(map(int, sys.argv[2:])))
+os.write(int(sys.argv[2]), b'x')
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", script, child, str(child_ready), str(done)], pass_fds=(child_ready, done)
+    ) as wrapper:
+        os.close(child_ready)
+        os.close(done)
+        try:
+            assert {os.read(ready, 1), os.read(ready, 1)} == {b"1", b"w"}
+            assert wrapper.poll() is None
+        finally:
+            os.close(release)
+        try:
+            assert wrapper.wait(timeout=5) == 0
+        finally:
+            os.close(ready)
