@@ -22,6 +22,7 @@ from lu_machinery.session_streams.model import LeaseHolder
 from lu_machinery.session_streams.store import SessionStreamStore
 from tests.epics_monitor_stub import epics_monitor_stub
 from tests.epics_monitor_stub import isolated_monitor_state as isolated_monitor_state
+from tests.wait_helpers import wait_until
 
 
 @pytest.fixture
@@ -165,7 +166,12 @@ exec sleep 60
             svc.clear(seat)
             svc.clear(seat)
             assert svc._live_pane() is None
-            assert "CTO restarting" in tmux("capture-pane", "-pt", pane)
+            # The old launcher can exit before tmux reads the replacement process's output.
+            wait_until(
+                lambda: "CTO restarting" in tmux("capture-pane", "-pt", pane),
+                timeout=5,
+                message=f"restart notice in pane {pane}",
+            )
             assert tmux("list-clients", "-F", "#{client_pid} #{session_name}") == f"{client.pid} cto"
             for pid in (parent, launcher):
                 with pytest.raises(ProcessLookupError):
