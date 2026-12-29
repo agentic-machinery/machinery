@@ -1018,7 +1018,7 @@ fi
 [ -n "$REQUESTED_PROFILE_ID" ] && GATE_ARGS+=(--profile-id "$REQUESTED_PROFILE_ID")
 # The launcher holds the CTO stream. Its native identity binds to the
 # launcher capsule, independently of other lanes' rollover state.
-if [ "$_SS_CODEX_CTO" != 1 ] && ! { [ "${SESSION_SEAT:-}" = cto ] && [ "${SESSION_STREAM_HARNESS:-}" = claude-code ] \
+if [ "$_SS_CODEX_CTO" != 1 ] && ! { [ "${SESSION_SEAT:-}" = cto ] && { [ "${SESSION_STREAM_HARNESS:-}" = claude-code ] || [ "${SESSION_STREAM_HARNESS:-}" = t3-code ]; } \
   && [ -n "$WORKSPACE_PROJECT" ]; }; then
   case "$GATE_AGENT" in
     claude|claude-*) GATE_ARGS+=(--claim-lease) ;;

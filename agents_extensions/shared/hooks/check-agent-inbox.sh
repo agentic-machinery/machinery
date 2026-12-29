@@ -35,7 +35,7 @@ fi
 INBOX_PYTHON="$CONTEXT_PROJECT_PYTHON"
 INBOX_WORKER="$RECIPIENT"
 SESSION_ID="${LEARN_UK_HOOK_SESSION_ID:-${LEARN_UKRAINIAN_SESSION_ID:-${CODEX_THREAD_ID:-${CODEX_SESSION_ID:-}}}}"
-if [ "${SESSION_SEAT:-}" = cto ] && [ "${SESSION_STREAM_HARNESS:-}" = claude-code ] \
+if [ "${SESSION_SEAT:-}" = cto ] && { [ "${SESSION_STREAM_HARNESS:-}" = claude-code ] || [ "${SESSION_STREAM_HARNESS:-}" = t3-code ]; } \
   && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ]; then
   # claude-epics is the rollover slot. Fleet retires the native session's consumer.
   RECIPIENT=claude-cto

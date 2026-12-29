@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,10 +18,12 @@ from uuid import UUID, uuid4
 import pytest
 
 from lu_machinery.agent_deploy import plan
+from lu_machinery.common import repo_root
 from lu_machinery.dispatcher.providers import claude
 from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.hooks import t3_seat_gate
-from lu_machinery.ops import driver_lanes
+from lu_machinery.host_context import hook_environment, load_host_context
+from lu_machinery.ops import cto_service, driver_lanes
 from lu_machinery.session_streams import (
     LeaseHolder,
     SessionState,
@@ -36,7 +39,14 @@ from lu_machinery.session_streams.model import isoformat_z, parse_timestamp
 from lu_machinery.session_streams.store import LeaseConflictError, LifecycleError
 from lu_machinery.session_streams.t3_code import Seat, T3Code, T3ReadError, claude_args, environment
 from lu_machinery.session_streams.t3_unit import SeatUnit, UnitError
+from lu_machinery.session_supervisor import cto_start_policy
+from tests.epics_monitor_stub import isolated_monitor_state  # noqa: F401 - fixture
 from tests.helpers.product_tree import configured_roots  # noqa: F401 - fixture
+from tests.lib.test_start_cto_wrappers import (  # noqa: F401 - fixture
+    _installed_cto_launch,
+    _render_workspace_template,
+    cto_monitor,
+)
 
 STREAM = "epic:491"
 PROJECT = str(uuid4())
@@ -707,7 +717,7 @@ def test_hook_contract_and_unreadable_store(seat, monkeypatch, capsys, tmp_path)
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(hook(lease))))
     for field, value in environment(lease).items():
         monkeypatch.setenv(field, value)
-    assert t3_seat_gate.main([str(path), STREAM, str(required.folder), required.digest]) == 2
+    assert t3_seat_gate.main([str(path), STREAM, str(required.folder), required.digest, t3_code.MODE]) == 2
     assert len(capsys.readouterr().err.splitlines()) == 1
     assert path.read_bytes() == b"not sqlite"
 
@@ -724,7 +734,9 @@ def test_gate_denies_after_a_change_of_the_repository_checks(seat, monkeypatch, 
 
     def ask() -> int:
         monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(hook(lease))))
-        return t3_seat_gate.main([str(gate.store.database.path), STREAM, str(required.folder), required.digest])
+        return t3_seat_gate.main(
+            [str(gate.store.database.path), STREAM, str(required.folder), required.digest, t3_code.MODE]
+        )
 
     for field, value in environment(lease).items():
         monkeypatch.setenv(field, value)
@@ -1417,3 +1429,294 @@ def test_only_the_named_sign_in_starts(tmp_path, monkeypatch, label, folder, acc
     else:
         with pytest.raises(t3_start.WrongSignIn):
             t3_start.check(label, env)
+
+
+CTO_STREAM = "epic:10453"
+BYPASS = "--dangerously-skip-permissions"
+
+
+@pytest.fixture
+def cto_folder(tmp_path, cto_monitor, configured_roots, monkeypatch):  # noqa: F811 - fixtures
+    """An invented host that starts its CTO as ours do, in a deployed folder outside Git."""
+    launch, deploy, workspace, account = _installed_cto_launch(tmp_path, cto_monitor)
+    # The helper keeps its launcher, environment and host to itself.
+    kept = {
+        name: cell.cell_contents
+        for call in (launch, deploy)
+        for name, cell in zip(call.__code__.co_freevars, call.__closure__, strict=True)
+    }
+    env, layout, launcher = kept["env"], kept["layout"], kept["wrapper"]
+    trusted = {"hasCompletedOnboarding": True, "projects": {str(workspace): {"hasTrustDialogAccepted": True}}}
+    (account / ".claude.json").write_text(json.dumps(trusted))
+    (account / ".credentials.json").write_text("{}")
+    agent = workspace / "agents_extensions/claude/agents/cto.md"
+    agent.parent.mkdir()
+    agent.write_text("---\nname: cto\ndescription: Leads.\n---\nLead the fleet.\n")
+    deploy()
+    config = tmp_path / "cto-config"
+    config.mkdir()
+    (config / "CTO-ROLE-PROMPT.txt").write_text("The role of this host.\n")
+    profile = tmp_path / "profile"
+    profile.write_text(f"export LU_FLEET_REPO_SELECTOR_FILE={layout.data['selector_file']}\n")
+    _render_workspace_template(
+        tmp_path / "starter",
+        **{name: str(workspace if name == "REPO" else account) for name in ("REPO", "ACCOUNT_A", "ACCOUNT_B")},
+        **{"CFG": str(config), "LAUNCHER": str(launcher), "SELECTOR_PROFILE": str(profile)},
+        **{"MODEL": "unused", "EFFORT": "max", "KICK": "Begin with the inbox."},
+    )
+    layout.data["cto"] |= {
+        "workspace": str(workspace),
+        "starter": str(tmp_path / "starter"),
+        "config_dir": str(config),
+    }
+    layout.write()
+    # Our user manager has no value of the host. The start itself must bring them.
+    missing = ("LC_WORKSPACE_ROOT", "CLAUDE_CONFIG_DIR", "LU_CTO_INVOCATION", "LU_PYTHON", "LU_STATE_ROOT")
+    missing += ("LU_PRIMARY_REPO_ROOT", "LU_PRODUCT_ROOT", "FAKE_CTO_PANE")
+    manager = {key: value for key, value in env.items() if key not in missing}
+
+    def beside(command, project, own):
+        return subprocess.run(
+            command, cwd=project, env={**manager, **own}, capture_output=True, timeout=60, check=False
+        )
+
+    monkeypatch.setattr(t3_code, "_beside", beside)
+    monkeypatch.setattr(repo_root, "machinery_path", lambda name: launcher.parent / name)
+    return workspace, manager, launcher
+
+
+def old_start(tmp_path: Path, manager: dict[str, str], launcher: Path) -> tuple[dict[str, str], list[str]]:
+    """The environment and the words that the CTO service gives to Claude, taken from a stand-in for Claude."""
+    dump = tmp_path / "dump"
+    (tmp_path / "scope-bin/claude").write_text(
+        """#!/bin/sh\nif [ "$1" = auth ]; then echo '{"loggedIn": true}'; exit; fi\n"""
+        f"{{ /usr/bin/env -0; printf '@@\\0'; printf '%s\\0' \"$@\"; }} > {dump}\n"
+    )
+    (tmp_path / "scope-bin/logger").write_text("#!/bin/sh\n")
+    (tmp_path / "scope-bin/logger").chmod(0o755)
+    policy = cto_start_policy(tmp_path / "starter")
+    env = {**manager, **{key: value for key, value in policy.items() if not key.startswith("ACCOUNT_")}}
+    env |= hook_environment(load_host_context(env=env))
+    env |= {"CLAUDE_CONFIG_DIR": policy["ACCOUNT_A"], "TERM": "tmux-256color", "COLORTERM": "truecolor"}
+    env["LU_CTO_INVOCATION"] = "1234567890abcdef" * 2  # what the stand-in for systemd answers
+    # The launcher asks for the terminal's process as its parent. This shell becomes it.
+    pane = ["bash", "-c", 'export FAKE_CTO_PANE=$$; exec bash --noprofile --norc -c "$@"', "pane"]
+    ran = subprocess.run(
+        [*pane, cto_service._PANE, "cto", str(launcher.parent), "claude", "a"],
+        cwd=policy["REPO"], env=env, capture_output=True, text=True, timeout=60, check=False,
+    )  # fmt: skip
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    pairs, words = dump.read_text().split("@@\0")
+    found = dict(pair.split("=", 1) for pair in pairs.split("\0")[:-1])
+    del found["FAKE_CTO_PANE"]  # belongs to the stand-in for tmux
+    return found, words.split("\0")[:-1]
+
+
+class Service:
+    """Takes what the launcher would give to systemd."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        self.given: tuple = ()
+        folder.mkdir()
+
+    def admission(self, *_):
+        return nullcontext()
+
+    def refuse_barred(self) -> None:
+        pass
+
+    def end(self) -> str:
+        return "success"
+
+    def run(self, command, env, **_) -> int:
+        self.given = command, env
+        return 0
+
+
+# Everything in which the seat differs from the old start, and why. A new difference fails the test.
+SEAT_DIFFERS = {
+    "SESSION_SUPERVISOR_CAPSULE_PATH": "the capsule records a claim of the tmux launcher",
+    "LU_MONITOR_HOST_ID": "names the host of a claim made through Monitor. The seat claims in the store itself",
+    "LU_DRIVER_SCOPE_PID": "the seat runs in its own service, not in the scope of the tmux start",
+    "LU_DRIVER_SCOPE_UNIT": "the same",
+    "PYTEST_XDIST_AUTO_NUM_WORKERS": "set by that scope for its memory limit",
+    "XDG_RUNTIME_DIR": "the user manager sets it in the seat's service",
+    "PATH": "the folder of our commands stands in it once instead of twice",
+    "LU_CTO_INVOCATION": "names the run of the service that owns the tmux terminal",
+    "TERM": "that terminal",
+    "COLORTERM": "that terminal",
+    "PWD": "the shell's own",
+    "OLDPWD": "the shell's own",
+    "SHLVL": "the shell's own",
+    "_": "the shell's own",
+}
+
+
+def test_the_cto_seat_starts_as_the_old_launcher_starts_it(cto_folder, seat, tmp_path, monkeypatch):
+    """Whatever the old start gives to Claude and the seat silently leaves out changes how the CTO works."""
+    workspace, manager, launcher = cto_folder
+    old, words = old_start(tmp_path, manager, launcher)
+    model, effort, rules, prompt = (words[i] for i in (1, 3, 8, 9))
+    assert words == [
+        "--model",
+        model,
+        "--effort",
+        "max",
+        "--agent",
+        "cto",
+        BYPASS,
+        "--append-system-prompt",
+        rules,
+        prompt,
+    ]
+    assert rules.startswith("<rules-core ") and rules.endswith("The role of this host.")
+    assert "Begin with the inbox." in prompt
+
+    gate, _ = seat
+    unit = Service(tmp_path / "unit")
+    monkeypatch.setenv("T3CODE_THREAD_ID", THREAD)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", old["CLAUDE_CONFIG_DIR"])  # from T3's provider instance
+    for key in SEAT_DIFFERS.keys() - {"PATH"}:
+        monkeypatch.delenv(key, raising=False)  # a value of the test's own shell could equal the old start's by chance
+    t3_words = ["--output-format", "stream-json", "--model=page", "--effort", "low", "--append-system-prompt", "T3"]
+    t3_words += ["--permission-mode=plan", "--setting-sources=user,project,local", f"--session-id={uuid4()}"]
+    status = t3_code._launch(
+        replace(gate, stream=CTO_STREAM), unit, Path("/claude"), workspace, "a", {}, t3_words, None, "cto"
+    )
+    assert status == 0
+    command, new = unit.given
+
+    # The environment, key by key. An empty value is what the seat's service has for a removed one.
+    # Each start has a claim of its own. The seat's names a conversation and is read from the store at each tool.
+    claim = {key for key in old.keys() | new.keys() if key.startswith("SESSION_STREAM_")}
+    assert new["SESSION_STREAM_ID"] == old["SESSION_STREAM_ID"] == CTO_STREAM
+    assert (old["SESSION_STREAM_HARNESS"], new["SESSION_STREAM_HARNESS"]) == ("claude-code", "t3-code")
+    changed = {key for key in manager.keys() | old.keys() if old.get(key, "") != manager.get(key, "")}
+    assert {key for key in changed - claim if old.get(key, "") != new.get(key, "")} == set(SEAT_DIFFERS)
+    assert list(dict.fromkeys(old["PATH"].split(":"))) == new["PATH"].split(":")
+
+    # The arguments. T3's own choice of model, effort, prompt and rights is gone.
+    settings = json.loads(command.pop(command.index("--settings") + 1))
+    agents = json.loads(next(word for word in command if word.startswith("--agents=")).partition("=")[2])
+    assert [word for word in command if not word.startswith(("--agents=", "--session-id="))] == [
+        *("/claude", "--output-format", "stream-json", f"--model={model}", f"--effort={effort}", "--agent=cto", BYPASS),
+        "--disallowedTools=mcp__t3-code",
+        "--setting-sources=user,project",
+        "--settings",
+    ]
+    # T3 replaces an added system prompt and Claude ignores a prompt argument there, so the agent carries both.
+    text = agents["cto"].pop("prompt")
+    assert agents == {"cto": {"description": "Leads."}}
+    assert text.startswith("Lead the fleet.") and rules in text and text.endswith(prompt)
+    # The hooks come from the folder, as before. The launcher adds the gate for the lane's mode and nothing else.
+    assert settings["disableAllHooks"] is False
+    assert settings["hooks"].keys() == {"UserPromptSubmit", "PreToolUse"}
+    for groups in settings["hooks"].values():
+        ((hook_command,),) = [group["hooks"] for group in groups]
+        assert shlex.split(hook_command["command"])[-1] == "bypassPermissions"
+
+
+def test_a_changed_folder_or_one_inside_git_starts_no_cto(cto_folder, tmp_path):
+    """The old launcher trusts the folder's hooks and texts only while they equal their deployment."""
+    workspace, _, _ = cto_folder
+
+    def start():
+        return t3_code.lane_start("cto", CTO_STREAM, workspace, tmp_path, {}, "a")
+
+    settings = workspace / ".claude/settings.json"
+    before = settings.stat().st_mode & 0o777
+    settings.chmod(0o666)
+    with pytest.raises(UnitError, match="differs from its deployment"):
+        start()
+    settings.chmod(before)
+    for place in (workspace.parent, workspace):
+        (place / ".git").mkdir()
+        with pytest.raises(UnitError, match=r"CTO start cannot be read|differs from its deployment"):
+            start()
+        (place / ".git").rmdir()
+    assert start().agent == "cto"
+
+
+RULES = "<rules-core seat=core>...</rules-core>\n\nRole."
+WORDS = ["claude", "--model", "m", "--effort", "high", "--agent", "cto", BYPASS, "--append-system-prompt", RULES, "Go."]
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({}, None),
+        ({"own": {"LANE": "1"}}, None),
+        ({"own": {"LANE": "2"}}, "Leave it out"),
+        ({"own": {"HOST": "2"}}, "Leave it out"),
+        ({"stream": "epic:1"}, "for this stream"),
+        ({"status": 1}, "for this stream"),
+        ({"folder": "/another"}, "not the folder"),
+        ({"launcher": "/another"}, "not the folder"),
+        ({"words": [word for word in WORDS if word != BYPASS]}, "another form"),
+        ({"words": [*WORDS[:-1], "--add-dir=/", "Go."]}, "another form"),
+        ({"words": [*WORDS[:-3], "Go."]}, "another form"),
+        ({"words": [*WORDS[:-2], "Role.", "Go."]}, "another form"),
+    ],
+)
+def test_only_the_known_form_of_the_old_start_is_repeated(tmp_path, monkeypatch, change, reason):
+    """A start that changed its arguments or its folder would give a CTO without a part of them."""
+    (tmp_path / ".claude/agents").mkdir(parents=True)
+    (tmp_path / ".claude/agents/cto.md").write_text("---\nname: cto\ndescription: x\n---\nLead.\n")
+    launcher = str(repo_root.machinery_path("start-claude-cto.sh"))
+    policy = {"REPO": str(tmp_path), "LAUNCHER": launcher, "ACCOUNT_A": "/a"} | (
+        {"LAUNCHER": change["launcher"]} if "launcher" in change else {}
+    )
+    host = json.dumps([change.get("folder", str(tmp_path)), {"HOST": "1"}, policy]).encode()
+    said = f"A=1\0@@seat@@would claim lease stream={change.get('stream', CTO_STREAM)} \n@@seat@@A=1\0LANE=1\0HOST=1\0"
+
+    def beside(command, project, own):
+        if command[0] != "bash":
+            return subprocess.CompletedProcess(command, 0, host, b"")
+        Path(command[5] + ".words").write_text("".join(f"{word}\0" for word in change.get("words", WORDS)))
+        return subprocess.CompletedProcess(command, change.get("status", 0), said.encode(), b"")
+
+    monkeypatch.setattr(t3_code, "_beside", beside)
+    own = change.get("own", {})
+    if reason is None:
+        found = t3_code.lane_start("cto", CTO_STREAM, tmp_path, tmp_path, own, "a")
+        assert (found.prompt, found.environment) == ("Go.", {"LANE": "1", "HOST": "1"})
+        assert not list(tmp_path.glob("listen-*"))  # the role text stays nowhere
+        return
+    with pytest.raises(UnitError, match=reason):
+        t3_code.lane_start("cto", CTO_STREAM, tmp_path, tmp_path, own, "a")
+
+
+def test_no_other_lane_and_no_other_rights_start_this_way(tmp_path, monkeypatch):
+    """The rights of a lane come from its data. Unknown ones have no mode for the gate."""
+    monkeypatch.setattr(t3_code, "_beside", lambda *_: pytest.fail("asked the old launcher"))
+    registry = driver_lanes.load_registry()
+    for name in ("nobody", next(lane.name for lane in registry.lanes if lane.name != "cto")):
+        with pytest.raises(UnitError, match="no lane"):
+            t3_code.lane_start(name, CTO_STREAM, tmp_path, tmp_path, {}, "a")
+    lanes = [replace(lane, provider_args=("--permission-mode=plan",)) for lane in registry.lanes if lane.name == "cto"]
+    monkeypatch.setattr(driver_lanes, "load_registry", lambda: replace(registry, lanes=lanes))
+    with pytest.raises(UnitError, match="no lane"):
+        t3_code.lane_start("cto", CTO_STREAM, tmp_path, tmp_path, {}, "a")
+
+
+@pytest.mark.parametrize("words", [["--lane", "cto"], ["--outside-git"]])
+def test_a_folder_outside_git_and_its_lane_are_named_together(tmp_path, monkeypatch, capsys, words):
+    """One without the other would give a seat the wrong checks or the wrong rights."""
+    folders = ["--database", str(tmp_path / "store.db"), "--t3", "/t3", "--project", str(tmp_path)]
+    seat_words = ["--stream", CTO_STREAM, "--sign-in", "a", "--claude", "/claude"]
+    monkeypatch.setattr(sys, "argv", ["t3_code", *seat_words, *folders, *words])
+    with pytest.raises(SystemExit):
+        t3_code.main()
+    assert "belong together" in capsys.readouterr().err
+
+
+def test_the_gate_allows_the_mode_of_its_own_seat_only(seat):
+    """The CTO's mode is wider. It must work there and stay refused in every other seat, and the reverse."""
+    gate, native = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    for own, other in ((t3_code.MODE, "bypassPermissions"), ("bypassPermissions", t3_code.MODE)):
+        payload = {**hook(lease), "permission_mode": own}
+        t3_seat_gate.check(gate.store, STREAM, environment(lease), payload, native.now, own)
+        with pytest.raises(t3_seat_gate.ToolDenied, match="rights"):
+            t3_seat_gate.check(gate.store, STREAM, environment(lease), payload, native.now, other)
