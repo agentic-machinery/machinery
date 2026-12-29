@@ -125,7 +125,8 @@ assert.match(decisions, /needs_finalize/);
 assert.match(decisions, /zombie/);
 assert.match(renderDecisions({needs_attention: {total: 0, tasks: []}}), /No task records need a keep\/close decision/);
 assert.doesNotMatch(renderDecisions({needs_attention: {total: null}}), /No task records/);
-const recent = renderRecent(payload);
+const recent = renderRecent({ended: {state: 'fresh', age_s: 1, bound_s: 90, window_hours: 12, total: 1, failed: 0,
+  items: [{task_id: 'finished', result: 'finished'}]}});
 assert.match(recent, /finished/);
 assert.doesNotMatch(recent, /needs_finalize|zombie|keep\/close/);
 assert.doesNotMatch(renderWorkers({tasks: []}), /unfinished|zombie/);
@@ -2254,7 +2255,7 @@ const section = extra => ({source: 'task_store', state: 'fresh', age_s: 5, bound
     row({result: 'failed', code: 'other', private: true, title: null}), ...Array.from({length: 28}, () => row({}))], ...extra});
 const html = renderBriefEnded(section({}));
 const rows = html.split('<li ').slice(1);
-assert.match(html, /Past 12 hours: <strong>30<\/strong> finished or stopped · <strong class="bad">2<\/strong> failed/);
+assert.match(html, /Past 12 hours: <strong>29<\/strong> finished · <strong>1<\/strong> stopped · <strong class="bad">2<\/strong> failed/);
 assert.match(rows[0], />Failed<[\s\S]*outside owned paths<\/strong>: Repair the &lt;queue&gt;[\s\S]*Claude b[\s\S]*1h/);
 assert.match(rows[1], />Failed<[\s\S]*other<\/strong>: Private work/);
 assert.match(rows[2], /Finished[\s\S]*Repair the/);
@@ -2266,13 +2267,54 @@ const unread = renderBriefEnded({source: 'task_store', state: 'unknown', reason:
 assert.match(unread, /Unknown what finished or failed: task store unreadable/);
 assert.doesNotMatch(unread, /<\/strong> failed/);
 assert.match(renderBriefEnded(undefined), /Unknown what finished or failed/);  // a brief of an older release
-assert.match(renderBriefEnded(section({state: 'partial'})), /Not complete[\s\S]*at least <strong>30[\s\S]*at least <strong class="bad">2/);
+assert.match(renderBriefEnded(section({state: 'partial'})), /Not complete[\s\S]*at least <strong>29[\s\S]*at least <strong class="bad">2/);
 assert.match(renderBriefEnded(section({age_s: 200})), /Old reading/);
 assert.doesNotMatch(renderBriefEnded(section({age_s: 200})), /at least/);
 const short = {reason: 'some_task_records_unreadable', failed: 0, items: []};
 for (const old of [renderBriefEnded(section({...short, state: 'partial'}), {ageHeader: '240', receivedAt: Date.now()}), renderBriefEnded(section({...short, state: 'stale', age_s: 200}))]) {
   assert.match(old, /Old reading[\s\S]*Not complete[\s\S]*at least <strong class="">0/);
 }
+""")
+
+
+def test_home_and_fleet_show_the_same_outcomes_and_name_untitled_jobs():
+    """A refused start appears as a failure, a run ID replaces the job description, or Fleet uses a different window."""
+    home = _page_script("index.html", until="\nconst FOLD_PANELS = {")
+    fleet = _page_script("fleet.html", until="\nconst runner =")
+    _node(_DOM + _machinery_js_prelude() + f"const home = new Function('Machinery', {json.dumps(home)} + '\\nreturn renderBriefEnded')(Machinery);\n"
+          + fleet + r"""
+const id = 'a'.repeat(32);
+const row = (result, code = null, extra = {}) => ({task_id: id, title: null, agent: 'codex', result, code, ...extra});
+const ended = {source: 'task_store', state: 'fresh', age_s: 5, bound_s: 90, window_hours: 12, other_servers: [],
+  total: 2, failed: 1, items: [
+    row('finished', null, {private: true, title: 'Private title'}),
+    row('stopped', null, {title: 'Check the <queue>'}),
+    row('failed', 'other', {research_role: 'researcher'}),
+    row('deferred', 'subscription_capacity'),
+    row('not_started', 'disk_pressure'),
+    row('not_started', 'route_eligibility'),
+    row('not_started', 'route_eligibility'),
+  ]};
+const recent = PANELS.find(panel => panel.id === 'recent');
+assert.equal(recent.urls[0], '/api/monitor/brief/v1');
+const fleet = (section, age = 0) => recent.render({ended: section}, [{ageHeader: String(age)}], Date.now());
+const visible = html => html.replace(/<[^>]*>/g, '').replace(/\s+/g, ' ');
+for (const render of [home, fleet]) {
+  const html = render(ended);
+  const words = visible(html);
+  for (const outcome of ['1 finished', '1 stopped', '1 failed', '1 deferred', '3 not started']) {
+    assert.ok(words.includes(outcome), words);
+  }
+  assert.match(words, /12 hours.*most common.*route eligibility.*2/i);
+  assert.match(words, /Research/);
+  assert.match(words, /Private work/);
+  assert.match(html, /Check the &lt;queue&gt;/);
+  assert.doesNotMatch(html, /Private title|a{32}/);
+  assert.match(visible(render({...ended, state: 'partial'})), /at least 3 not started/);
+  assert.match(visible(render({...ended, age_s: 120})), /Old reading/);
+  assert.doesNotMatch(visible(render({...ended, state: 'unknown'})), /1 failed/);
+}
+assert.match(fleet(ended, 100), /Old reading/);
 """)
 
 
@@ -2293,7 +2335,7 @@ const section = {
   ],
 };
 const html = renderBriefEnded(section);
-assert.match(html, /Past 12 hours: <strong>1<\/strong> finished or stopped · <strong class="bad">1<\/strong> failed · <strong>1<\/strong> deferred/);
+assert.match(html, /Past 12 hours: <strong>1<\/strong> finished · <strong>0<\/strong> stopped · <strong class="bad">1<\/strong> failed · <strong>1<\/strong> deferred/);
 assert.match(html, /<span class="run-state ">Deferred<\/span><span class="run-title"><strong>subscription capacity<\/strong>: Queue cadence work/);
 // Backward compatibility: older API snapshots without a top-level `deferred` count still derive it from items.
 const withoutTopCount = {...section};

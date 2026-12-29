@@ -10,6 +10,7 @@ import re
 import sqlite3
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import closing
 from contextvars import Context
@@ -58,7 +59,7 @@ from lu_machinery.dispatcher import placement, queue
 from lu_machinery.dispatcher.admission import review_typed
 from lu_machinery.dispatcher.providers.opencode import GEMINI_ENDPOINTS, OPENAI_ENDPOINTS
 from lu_machinery.lib.readonly_sqlite import open_readonly
-from lu_machinery.orchestration.dispatch_admission import _ACTIVE_STATUS_MARKERS, is_admission_deferred
+from lu_machinery.orchestration.dispatch_admission import _ACTIVE_STATUS_MARKERS, classify_never_started_refusal
 from lu_machinery.orchestration.dispatch_admission import (
     ACTIVE_STATUSES as _DELEGATE_ACTIVE_STATUSES,
 )
@@ -881,7 +882,7 @@ def _work_rows() -> Callable[..., dict[str, Any]]:
     catalog = cache(delegate_router._fleet_catalog)
     projects = config.monitor_projects()
 
-    def row(record: Mapping[str, Any], *, review: bool) -> dict[str, Any]:
+    def row(record: Mapping[str, Any], *, review: bool, ended: bool = False) -> dict[str, Any]:
         claimed = delegate_router._authoritative_task_repository(dict(record)) or record.get("repo")
         if claimed in catalog():  # a queue ticket holds the registry key alone
             claimed = catalog()[claimed].local_name
@@ -890,7 +891,10 @@ def _work_rows() -> Callable[..., dict[str, Any]]:
         card = record.get("ticket")
         return {
             **{name: shown[name] for name in ("task_id", "agent", "model", "observed_model", "project",
-                                             "claude_account", "agy_account")},
+                                             "claude_account", "agy_account", "research_role")},
+            "mode": panel_values.choice(record.get("mode"), {"read-only", "workspace-write", "orchestrator"}),
+            **({name: shown.get(name) for name in ("change_audit_alert", "duration_s", "delivery_pr")}
+               if ended and not private else {}),
             # The panel names the default account where the record names none.
             "codex_account": shown["codex_account"] if record.get("codex_account") is not None else None,
             "endpoint": panel_values.choice(record.get("provider"), {*OPENAI_ENDPOINTS, *GEMINI_ENDPOINTS}),
@@ -1137,19 +1141,18 @@ def cloud_work(ctx: MonitorContext) -> dict[str, Any]:
 
 
 _ENDED_WINDOW = timedelta(hours=12)  # not-a-parameter: what the page calls the past hours
-_FAILED = ("failed", "timeout", "blocked", "crashed", "no_deliverable", "needs_finalize", "rate_limited")
+_ENDED_STATUSES = {"done", "cancelled", "failed", "timeout", "blocked", "crashed", "no_deliverable", "needs_finalize", "rate_limited"}
 _FAILURE_CODES = ("refusal_reason", "never_started_reason", "timeout_code", "settle_cause")  # the most exact one first
 
 
-def _failure_code(record: Mapping[str, Any]) -> str:
+def _failure_code(event: Mapping[str, Any]) -> str:
     """The code that the dispatcher recorded for a failure, as its event log publishes it, else the status it settled
     with. A task that says no more than that it failed is ``other``. The text of an error is never shown."""
-    event = telemetry_emit.settlement_event(record)
-    return next((str(event[name]) for name in _FAILURE_CODES if event.get(name)), "other" if record["status"] == "failed" else record["status"])
+    return next((str(event[name]) for name in _FAILURE_CODES if event.get(name)), "other" if event["status"] == "failed" else event["status"])
 
 
 def ended_work(ctx: MonitorContext) -> dict[str, Any]:
-    """What ended in the past hours, the latest first: one row for each finished, stopped or failed task.
+    """What ended in the past hours, the latest first: one row per run, including deferred and refused starts.
 
     Like :func:`running_work` this is for the local-only brief. A stop on request is no failure, and neither is a
     coordinator's turn that handed over, which settles without a deliverable.
@@ -1175,25 +1178,35 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
                 ended = at.timestamp()
             if ended < since:
                 continue
-            if status == "done" or (status == "no_deliverable" and not counts_as_lost_work(record, record_path=path)):
-                result, code = "finished", None
+            if status not in _ENDED_STATUSES:
+                raise ValueError(status)
+            # A refusal marker can survive a launch. The dispatcher checks the launch
+            # evidence, and telemetry supplies only validated reason and deferral codes.
+            pre_launch, contradiction = classify_never_started_refusal(record)
+            if contradiction:
+                raise ValueError("never_started_reason")
+            event = telemetry_emit.settlement_event(record) if pre_launch or status not in {"done", "cancelled"} else {}
+            if "never_started_reason" in event.get("invalid_fields", ()):
+                raise ValueError("never_started_reason")
+            if pre_launch:
+                result = "deferred" if event.get("admission_class") == "deferred" else "not_started"
+                code = _failure_code(event)
             elif status == "cancelled":
                 result, code = "stopped", None
-            elif is_admission_deferred(record):
-                result, code = "deferred", _failure_code(record)
-            elif status in _FAILED:
-                result, code = "failed", _failure_code(record)
+            elif counts_as_lost_work(record, record_path=path):
+                result, code = "failed", _failure_code(event)
             else:
-                raise ValueError(status)
-            items.append({**titled(shown(record, review=review_typed(record))), "result": result, "code": code,
+                result, code = "finished", None
+            row = titled(shown(record, review=review_typed(record), ended=True))
+            items.append({**row, "result": result, "code": code,
                           "ended_at": datetime.fromtimestamp(ended, UTC).isoformat()})
         except (TypeError, ValueError, AttributeError, OverflowError):  # a damaged field costs this task, not the others
             complete = False
-    failed = sum(item["result"] == "failed" for item in items)
-    deferred = sum(item["result"] == "deferred" for item in items)
+    counts = Counter(item["result"] for item in items)
     return {
         "readable": found is not None, "complete": complete, "read_at": read_at.isoformat(), "window_hours": round(_ENDED_WINDOW.total_seconds() / 3600),
-        "other_servers": _other_servers(), "total": len(items) - failed - deferred, "failed": failed, "deferred": deferred,
+        "other_servers": _other_servers(), "total": counts["finished"] + counts["stopped"],
+        "failed": counts["failed"], "deferred": counts["deferred"], "not_started": counts["not_started"],
         "items": sorted(items, key=lambda item: (item["ended_at"], item["task_id"] or ""), reverse=True),
     }
 

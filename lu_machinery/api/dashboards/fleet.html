@@ -14,7 +14,7 @@
   <div class="header-top">
     <div class="title">
       <h1>Fleet</h1>
-      <p class="purpose">Who owns each area and how it goes, who is working now, recently finished work, and folded cleanup decisions, Comms counters, seats, and ACP discussions.</p>
+      <p class="purpose">Who owns each area and how it goes, who is working now, task outcomes, and folded cleanup decisions, Comms counters, seats, and ACP discussions.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -31,7 +31,7 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
-  <!-- Area owners first, then active workers and recently finished; cleanup decisions, Comms counters and seats fold unless they need action. -->
+  <!-- Area owners first, then active workers and task outcomes; cleanup decisions, Comms counters and seats fold unless they need action. -->
   <section class="wide stacked" id="owners">
     <h2>Owners <span class="age" id="owners-age">Loading…</span></h2>
     <p id="owners-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
@@ -44,7 +44,7 @@
     <div id="workers-content">Loading…</div>
   </section>
   <section class="wide stacked" id="finished">
-    <h2>Recently finished <span class="age" id="recent-age">Loading…</span></h2>
+    <h2>Task outcomes <span class="age" id="recent-age">Loading…</span></h2>
     <p id="recent-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="recent-content">Loading…</div>
   </section>
@@ -91,14 +91,14 @@
 <script>
 "use strict";
 const {
+  sourceFreshness, workLabel, ROLE_WORDS, ENDED_LABELS, endedSummary,
   escapeHtml, fetchJson, span, utc, relative, table, td, text, unknown, chip,
   displayAgent, taskAccountPool, ciLabel, prLink, prSnapshotFresh, panelAgeSeconds, panelBoundSeconds, DEFAULT_OPTIONAL, createPanelRunner,
 } = Machinery;
 
-const ACTIVE = new Set(["spawning", "running", "settling", "needs_finalize"]);
-
 let latestPrsReading = null;
 let latestWorkerInputs = null;
+let recentStateAtPaint = null;
 
 function currentPrs(now = Date.now()) {
   return latestPrsReading && prSnapshotFresh(latestPrsReading, now) ? latestPrsReading.data : null;
@@ -129,11 +129,6 @@ function ownPr(task, index) {
   return id ? index.find(pr => pr.task_reference === id) || null : null;
 }
 
-const ROLE_WORDS = {
-  author: "Writing code", implementer: "Writing code", reviewer: "Reviewing",
-  driver: "Leading stream", orchestrator: "Leading stream", recon: "Researching",
-  researcher: "Researching", quality: "Checking quality",
-};
 const WORKER_KIND_WORDS = {driver: "Live driver session", job: "Running job", service: "Background service"};
 
 function shortTitle(value, max = 48) {
@@ -199,7 +194,7 @@ function renderQueued(queued) {
   if (!Array.isArray(queued) || !queued.length) return "";
   return "<h3>Waiting for capacity</h3>" + table(["Task", "Agent", "Model", "Priority", "Position", "Waiting", "Limit hit"],
     queued.map(row => [
-      text(row.task_id), text(displayAgent(row.agent)), text(row.model),
+      text(workLabel(row)), text(displayAgent(row.agent)), text(row.model),
       text(row.priority, row.priority === "owner" ? "warn" : ""), text(row.position, "num"),
       text(span(row.age_s), "num"),
       text(row.waiter_alive ? row.limits.join(", ").replaceAll("_", " ") + lineText(row.line) : "Waiting process gone", row.waiter_alive ? "" : "bad"),
@@ -264,7 +259,7 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
       const task = worker.source === "delegate" ? taskDetails.get(worker.id) : null;
       const doingNow = task ? doing(task) : (WORKER_KIND_WORDS[worker.kind] || `${worker.kind} · ${worker.state}`);
       rows.push([
-        text(worker.task_id || worker.epic || worker.id),
+        text(workLabel(task || {task_id: worker.task_id || worker.epic || worker.id, agent: worker.agent})),
         text(doingNow),
         text(projectOf(task)),
         text(displayAgent(worker.agent)),
@@ -315,28 +310,29 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
     + table(["Server", "Live agents", "Freshness"], summaries, true);
 }
 
-const OUTCOME_CLASS = {
-  done: "ok", failed: "bad", crashed: "bad", timeout: "bad",
-  no_deliverable: "warn", cancelled: "muted", rate_limited: "warn",
-};
+function recentState(brief, reading, now) {
+  const age = reading ? panelAgeSeconds({...reading, ageHeader: reading.ageHeader ?? "0"}, now) : 0;
+  return sourceFreshness(brief?.ended, age);
+}
 
-const OUTCOME_LABEL = {
-  done: "Done", failed: "Failed", crashed: "Crashed", timeout: "Timed out",
-  no_deliverable: "No deliverable", cancelled: "Cancelled", rate_limited: "Rate limited",
-};
-
-function renderRecent(list) {
-  const tasks = (Array.isArray(list.tasks) ? list.tasks : []).filter(task => !ACTIVE.has(task.status));
-  return table(["Task", "Project", "Model", "Outcome", "Changes", "Finished", "Took", "PR"], tasks.map(task => [
-    text(task.task_id),
-    text(projectOf(task)),
-    text(modelOf(task) || displayAgent(task.agent)),
-    text(OUTCOME_LABEL[task.status] || task.status, OUTCOME_CLASS[task.status] || "bad"),
-    task.change_audit_alert === true ? text("Audit alert", "bad") : text(task.change_audit_alert === false ? "No alert" : "Unknown", "muted"),
-    text(task.finished_at ? relative(task.finished_at) : null, "num"),
-    text(span(task.duration_s), "num"),
-    text(task.delivery_pr || null, task.delivery_pr ? "" : "muted"),
-  ]), true);
+function renderRecent(brief, [reading] = [], now = Date.now()) {
+  const section = brief?.ended;
+  const st = recentState(brief, reading, now);
+  const summary = endedSummary(section, st);
+  if (st.state === "unknown" || !section?.items?.length) return summary;
+  const recent = section.items.slice(0, 20);
+  const rows = recent.map(task => {
+    const [label, cls] = ENDED_LABELS[task.result] || ["Unknown", "warn"];
+    return [
+      text(workLabel(task)), text(projectOf(task)), text(modelOf(task) || displayAgent(task.agent)),
+      text(task.code ? `${label} · ${task.code.replaceAll("_", " ")}` : label, cls),
+      task.change_audit_alert === true ? text("Audit alert", "bad") : text(task.change_audit_alert === false ? "No alert" : "Unknown", "muted"),
+      text(task.ended_at ? relative(task.ended_at) : null, "num"), text(span(task.duration_s), "num"),
+      text(task.delivery_pr || null, task.delivery_pr ? "" : "muted"),
+    ];
+  });
+  const limit = section.items.length > recent.length ? `<p class="muted">Showing the latest ${recent.length} of ${section.items.length} tasks.</p>` : "";
+  return summary + limit + table(["Task", "Project", "Model", "Outcome", "Changes", "Ended", "Took", "PR"], rows, true);
 }
 
 // A missing or malformed count is unknown, never "nothing to decide".
@@ -350,7 +346,7 @@ function renderDecisions(list) {
   }
   const pending = Array.isArray(attention.tasks) ? attention.tasks : [];
   return `<p class="warn">${escapeHtml(total)} unfinished task records need a keep/close decision. Showing up to ${pending.length}.</p>`
-    + table(["Task", "Project", "Model", "State"], pending.map(task => [text(task.task_id),
+    + table(["Task", "Project", "Model", "State"], pending.map(task => [text(workLabel(task)),
       text(projectOf(task)), text(modelOf(task) || displayAgent(task.agent)), text(task.status, "bad")]), true);
 }
 
@@ -947,7 +943,15 @@ const PANELS = [
     },
     onTick: expireWorkerReadings,
     onError: () => { latestPrsReading = null; latestWorkerInputs = null; }},
-  {id: "recent", label: "Recently finished", urls: ["/api/delegate/recent"], render: renderRecent},
+  {id: "recent", label: "Task outcomes", urls: ["/api/monitor/brief/v1"], withReadings: true, render: renderRecent,
+    onData: ([brief], _latest, [reading], now) => { recentStateAtPaint = recentState(brief, reading, now).state; },
+    onTick: (panel, latest, _updateChips, now) => {
+      if (!panel.readings) return;
+      const state = recentState(latest.recent, panel.readings[0], now).state;
+      if (state === recentStateAtPaint) return;
+      recentStateAtPaint = state;
+      Machinery.replaceHtmlPreservingFocus(document.getElementById("recent-content"), renderRecent(latest.recent, panel.readings, now));
+    }},
   {id: "outside", label: "Outside our servers", urls: [SEATS_URL], render: renderOutside},
   {id: "own-computers", label: "Owner’s computers", urls: [`${SEATS_URL}?view=own-computers`], withReadings: true,
     render: (payload, [reading], now) => renderOwnComputers(payload?.own_computers, reading, now),

@@ -720,6 +720,8 @@ signals:
       - {kind: ui_predicate, ref: "machinery.js:monitorCatalogNotice"}
       - {kind: ui_predicate, ref: "machinery.js:prChips"}
       - {kind: ui_predicate, ref: "machinery.js:prSnapshotExpired"}
+      - {kind: ui_predicate, ref: "machinery.js:workLabel"}
+      - {kind: ui_predicate, ref: "machinery.js:endedSummary"}
       - {kind: ui_predicate, ref: "comms.html:renderDeadLetterTable"}
       - {kind: ui_predicate, ref: "comms.html:renderUnresolved"}
       - {kind: ui_predicate, ref: "comms.html:renderChips"}
