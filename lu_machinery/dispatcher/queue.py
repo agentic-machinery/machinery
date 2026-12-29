@@ -4,7 +4,7 @@
 
 A start the admission checks refuse for host capacity becomes a ticket: one JSON file in the task store's
 ``admission-queue`` directory, named by its brief and request, so a repeated submission joins the first. The ticket
-fixes the task id and run nonce the task will have. One small detached process per ticket keeps the submitted
+fixes the task id and run nonce the task will have. One detached watcher with a sleeping spare keeps each
 command, brief and environment in memory only, and runs that same dispatch again until it is not refused for
 capacity. A cheap reading can postpone a try, never admit a start. Placement and every admission check run again
 on each try. Of the brief, the ticket keeps the card
@@ -33,24 +33,28 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import contextlib
+import fcntl
 import functools
 import io
 import json
 import logging
 import math
+import mmap
 import os
 import re
 import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import IO, Any, cast
+from typing import IO, Any, cast, overload
 
 from lu_machinery import config, config_layer
 from lu_machinery.common import json_depth
@@ -375,6 +379,10 @@ def tickets(tasks: Path | None = None) -> list[Ticket]:
 
 
 def _alive(ticket: Ticket) -> bool:
+    return _alive_member(ticket) or ("spare" in ticket and _alive_member(ticket["spare"]))
+
+
+def _alive_member(ticket: Ticket) -> bool:
     from lu_machinery.orchestration.dead_worker_state import worker_liveness
 
     # Unknown (a sandbox with its own process view) is not dead: only proof may end someone else's wait.
@@ -1152,6 +1160,7 @@ class Submission:
             ticket["queued_at"] = store.now()  # its place in line, given under the lock
             if store.read(ticket["task_id"], missing_ok=True) is not None:
                 raise Conflict(_ID_SPENT)
+            ticket.update(account_pinned=self.account_pinned, first_check=time.monotonic() + _delay(ticket))
             process = _spawn(ticket)
             ticket.update(pid=process.pid, process_start=_identity(process.pid))
             _save(ticket)
@@ -1164,20 +1173,110 @@ class Submission:
         return ticket
 
 
-def _spawn(ticket: Ticket | None = None, *, env: Mapping[str, str] | None = None) -> subprocess.Popen[bytes]:
-    """Only a waiter changes directory and drops the caller's output streams."""
+def _watch_command(group: str) -> list[str]:
+    return [sys.executable, "-I", "-m", "lu_machinery.dispatcher.queue", "watch", group]
+
+
+def _member(pid: int) -> Ticket:
+    from lu_machinery.dispatcher.worker import _identity
+
+    start = _identity(pid)
+    if start is None:
+        raise OSError("queue waiter did not start")
+    return {"pid": pid, "process_start": start}
+
+
+class _Inbox(contextlib.AbstractContextManager["_Inbox"]):
+    """The same write-once pipe interface for ordinary and prepared starts, under the queue lock."""
+
+    def __init__(self, fd: int, ticket: Ticket, env: Mapping[str, str]) -> None:
+        self.fd, self.ticket, self.env = fd, ticket, env
+        self.pid = ticket["pid"]
+        self.stdin = self
+
+    def write(self, payload: bytes) -> None:
+        # Only the two watchers retain this anonymous file. No environment or command enters the task store.
+        data = json.dumps([self.ticket["run_nonce"], dict(self.env)]).encode() + b"\n" + payload
+        offset = os.fstat(self.fd).st_size
+        if os.pwrite(self.fd, data, offset) != len(data):
+            raise OSError("incomplete queue submission")
+        os.ftruncate(self.fd, _page_end(offset + len(data)))
+        self.ticket.update(offset=offset, length=len(data))
+        _save(self.ticket)
+
+    def __exit__(self, *exc: object) -> None:
+        os.close(self.fd)
+
+
+def _page_end(size: int) -> int:
+    return (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
+
+
+def _watchers(ticket: Ticket, env: Mapping[str, str]) -> _Inbox | subprocess.Popen[bytes]:
+    """Join only this release's watcher. A new release drains beside the old, in the same order."""
     from lu_machinery.dispatcher import admission
     from lu_machinery.orchestration import dispatch_isolation
 
-    args = ["first"] if ticket is None else [ticket["file"], ticket["run_nonce"]]
-    output = None if ticket is None else subprocess.DEVNULL
-    process, _launch = dispatch_isolation.spawn_detached_worker(
-        [sys.executable, "-I", "-m", "lu_machinery.dispatcher.queue", *args],
-        task_id="queue-first" if ticket is None else f"queue-{ticket['task_id']}",
-        run_nonce=uuid.uuid4().hex if ticket is None else ticket["run_nonce"],
-        popen=functools.partial(subprocess.Popen, cwd=None if ticket is None else tasks_dir()),
-        env=dict(os.environ if env is None else env),
-        stdin=subprocess.PIPE, stdout=output, stderr=output, allow_fallback=not admission.is_managed_host(),
+    # Do not let a different placement or admission setup postpone this caller's full checks.
+    settings = {k: v for k, v in env.items() if k.startswith("DISPATCH_") or k in
+                ("LU_CONFIG_DIR", "LU_PLACEMENT_SETTINGS", "LU_DISPATCH_CLOSED_SERVER_FILE", "LU_STATE_ROOT")}
+    release = store.digest(json.dumps([str(Path(__file__).resolve()), settings], sort_keys=True).encode())
+    for other in tickets():
+        if other.get("release") != release:
+            continue
+        for member in (other, other["spare"]):
+            if not _alive_member(member):
+                continue
+            with (contextlib.suppress(FileNotFoundError, ProcessLookupError),
+                  open(f"/proc/{member['pid']}/fd/0", "r+b") as shared):
+                info = os.fstat(shared.fileno())
+                if [info.st_dev, info.st_ino] != other["inbox"] or not _alive_member(member):
+                    continue
+                ticket.update({k: other[k] for k in ("release", "inbox", "group", "pid", "process_start", "spare")})
+                return _Inbox(os.dup(shared.fileno()), ticket, env)
+
+    group = uuid.uuid4().hex
+    with os.fdopen(os.memfd_create("queue"), "r+b") as box:
+        os.fchmod(box.fileno(), 0o600)
+        info = os.fstat(box.fileno())
+        fcntl.flock(box, fcntl.LOCK_EX)
+
+        def launch(stream: IO[bytes]) -> subprocess.Popen[bytes]:
+            process, _ = dispatch_isolation.spawn_detached_worker(
+                _watch_command(group), task_id="queue-watch", run_nonce=group,
+                popen=functools.partial(subprocess.Popen, cwd=tasks_dir()), env=dict(env),
+                stdin=stream, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, allow_fallback=not admission.is_managed_host(),
+            )
+            return process
+
+        leader = launch(box)
+        if leader.stdin is not None:  # an isolation backend supplying its own input pipe
+            return leader
+        with open(f"/proc/self/fd/{box.fileno()}", "r+b") as independent:
+            spare = launch(independent)
+        ticket.update(**_member(leader.pid), spare=_member(spare.pid), group=group, release=release,
+                      inbox=[info.st_dev, info.st_ino])
+        return _Inbox(os.dup(box.fileno()), ticket, env)
+
+
+@overload
+def _spawn(ticket: None = None, *, env: Mapping[str, str] | None = None) -> subprocess.Popen[bytes]: ...
+
+
+@overload
+def _spawn(ticket: Ticket, *, env: Mapping[str, str] | None = None) -> _Inbox | subprocess.Popen[bytes]: ...
+
+
+def _spawn(ticket: Ticket | None = None, *, env: Mapping[str, str] | None = None) -> _Inbox | subprocess.Popen[bytes]:
+    from lu_machinery.dispatcher import admission
+    from lu_machinery.orchestration import dispatch_isolation
+
+    if ticket is not None:
+        return _watchers(ticket, os.environ if env is None else env)
+    process, _ = dispatch_isolation.spawn_detached_worker(
+        [sys.executable, "-I", "-m", "lu_machinery.dispatcher.queue", "first"],
+        task_id="queue-first", run_nonce=uuid.uuid4().hex, env=dict(os.environ),
+        stdin=subprocess.PIPE, allow_fallback=not admission.is_managed_host(),
     )
     return process
 
@@ -1213,10 +1312,9 @@ def _attempt(payload: Mapping[str, Any], brief: bytes, own: str) -> subprocess.C
     )
 
 
-def _blocked(ticket: Ticket, server: str) -> bool:
+def _blocked(ticket: Ticket, server: str, ordered: list[Ticket] | None = None) -> bool:
     """A waiter needs one live predecessor, not a sorted list or a count of the whole queue."""
-    for path in directory().glob("*.json"):
-        other = _load(path)
+    for other in ordered if ordered is not None else (_load(p) for p in directory().glob("*.json")):
         if (other is not None and _precedes(other, ticket) and _blocks_capacity(other, ticket, {server})
                 and _own_record(other) is None and _alive(other)):
             return True
@@ -1328,7 +1426,7 @@ def _main_full(ticket: Ticket) -> bool:
     return False
 
 
-def _waiting_for_turn(ticket: Ticket, meter: str) -> bool:
+def _waiting_for_turn(ticket: Ticket, meter: str, ordered: list[Ticket] | None = None) -> bool:
     """Only for a pinned account. An automatic choice may change on the next try."""
     from lu_machinery.dispatcher import host_admission, pool_selector
     from lu_machinery.orchestration import dispatch_admission as admission
@@ -1338,8 +1436,12 @@ def _waiting_for_turn(ticket: Ticket, meter: str) -> bool:
     local = ticket["server"] in (None, placement.MAIN)
     scaled = local and ticket["write"] and limits.write_scaler is not None
     # Scaled writers must each release their turn on the first overloaded tick, even in reverse wake order.
-    if not scaled and ticket.get("holds_turn") and _ahead_on_meter(ticket, meter):
-        return True
+    if not scaled and ticket.get("holds_turn"):
+        closed = placement.closed_servers()
+        if any(_precedes(other, ticket) and _blocks_meter(other, ticket, meter, closed)
+               and _own_record(other) is None and _alive(other)
+               for other in (tickets() if ordered is None else ordered)):
+            return True
     budget, error = host_admission._monitor_json(pool_selector.read_budget)
     if budget is None:
         return False
@@ -1385,7 +1487,8 @@ def _waiting_for_turn(ticket: Ticket, meter: str) -> bool:
             and check.defer in (admission.MeterDefer.CAP, admission.MeterDefer.CADENCE))
 
 
-def _still_waiting(ticket: Ticket, *, account_pinned: bool, closed: Mapping[str, str] | None = None) -> bool:
+def _still_waiting(ticket: Ticket, *, account_pinned: bool, closed: Mapping[str, str] | None = None,
+                   ordered: list[Ticket] | None = None) -> bool:
     """A hint to skip this tick only. Never grant capacity or rely on yesterday's peer list."""
     if ticket.get("writer_run") or ticket.get("prepared_file") or _own_record(ticket) is not None:
         return False
@@ -1417,11 +1520,11 @@ def _still_waiting(ticket: Ticket, *, account_pinned: bool, closed: Mapping[str,
         mixed = (_held_by_line(ticket) and _PACE in ticket["waits_for"]
                  and (_ORDER_LIMITS | {_PACE}).issuperset(ticket["waits_for"]))
         if account_pinned and ticket.get("meter") and not ticket["unfit"] and (ticket.get("holds_turn") or mixed):
-            return _waiting_for_turn(ticket, ticket["meter"])
+            return _waiting_for_turn(ticket, ticket["meter"], ordered)
         return False
     server = ticket["server"]
     if server is not None:
-        if _blocked(ticket, server):
+        if _blocked(ticket, server, ordered):
             return True
         return _main_full(ticket) if server == placement.MAIN else _peer_full(ticket, server)
 
@@ -1430,9 +1533,10 @@ def _still_waiting(ticket: Ticket, *, account_pinned: bool, closed: Mapping[str,
     if fleet.settings.enabled:
         job_class = f"{ticket['agent']}:{ticket['mode']}"
         for name, entry in fleet.servers.items():
-            if entry.weight != "manual_only" and job_class in entry.classes and not _blocked(ticket, name):
+            if entry.weight != "manual_only" and job_class in entry.classes and not _blocked(ticket, name, ordered):
                 return False
-    if (fleet.settings.enabled or fleet.settings_file is not None) and _blocked(ticket, placement.MAIN):
+    if ((ordered is not None or fleet.settings.enabled or fleet.settings_file is not None)
+            and _blocked(ticket, placement.MAIN, ordered)):
         return True
     # Without a placement file, keep automatic re-placement when the host has room.
     return _main_full(ticket)
@@ -1483,18 +1587,152 @@ def _warn_if_due(ticket: Ticket, closed: Mapping[str, str]) -> None:
                 _save({**ticket, "wait_notified": True})
 
 
-def _pause(ticket: Ticket | None = None) -> None:
+def _delay(ticket: Ticket | None = None) -> float:
     # No start may follow another sooner, and no try can learn more than a new pressure sample tells.
     pause = max(config.DISPATCH_MIN_METER_LAUNCH_INTERVAL_S, config.DISPATCH_MEMORY_PSI_MAX_AGE_S)
     if ticket is not None and _held_by_line(ticket):
         with contextlib.suppress(TypeError, ValueError):
             remaining = (datetime.fromisoformat(ticket["line"]["starts_at"]) - datetime.now(UTC)).total_seconds()
             pause = max(pause, min(_LINE_PAUSE_S, remaining))
-    time.sleep(pause)
+    return pause
+
+
+def _pause(ticket: Ticket | None = None) -> None:
+    time.sleep(_delay(ticket))
+
+
+def _reclaim(line: list[Ticket]) -> None:
+    """Discard pages of retired requests without moving a surviving request during a takeover."""
+    ranges = sorted((t["offset"], _page_end(t["offset"] + t["length"])) for t in line if "offset" in t)
+    end = ranges[-1][1] if ranges else 0
+    os.ftruncate(0, end)
+    if end:
+        with mmap.mmap(0, end) as pages:
+            cursor = 0
+            for start, stop in ranges:
+                if start > cursor:
+                    pages.madvise(mmap.MADV_REMOVE, cursor, start - cursor)
+                cursor = stop
+
+
+def _launch_try(ticket: Ticket) -> subprocess.Popen[bytes]:
+    """The child owns one full try through settlement, even if its parent dies."""
+    raw = os.pread(0, ticket["length"], ticket["offset"])
+    header, payload = raw.split(b"\n", 1)
+    nonce, env = json_depth.loads(header, max_depth=placement._JSON_MAX_DEPTH)
+    if nonce != ticket["run_nonce"] or len(raw) != ticket["length"]:
+        raise ValueError("wrong queue request")
+    with os.fdopen(os.memfd_create("queue-try"), "w+b") as pipe:
+        pipe.write(payload)
+        pipe.seek(0)
+        command = [sys.executable, "-I", "-m", "lu_machinery.dispatcher.queue", "once",
+                   ticket["file"], nonce, str(ticket["tries"])]
+        return subprocess.Popen(command, stdin=pipe, env=env)
+
+
+def _refresh(group: str, leader: Ticket) -> tuple[list[Ticket], list[Ticket]]:
+    with _locked():
+        ordered = tickets()
+        line = [t for t in ordered if t.get("group") == group]
+        if not line:
+            return ordered, line
+        spare = next((t["spare"] for t in line if t["spare"] != leader and _alive_member(t["spare"])), None)
+        if spare is None:
+            with open("/proc/self/fd/0", "r+b") as independent:
+                spare = _member(subprocess.Popen(_watch_command(group), stdin=independent).pid)
+        for t in line:
+            if t["pid"] != leader["pid"] or t["spare"] != spare:
+                t.update(**leader, spare=spare)
+                _save(t)
+        _reclaim(line)
+        return ordered, line
+
+
+def _ready(ticket: Ticket, ordered: list[Ticket], queues: bool | None, closed: Mapping[str, str]) -> bool:
+    if "offset" not in ticket:
+        with _locked():
+            if _held(ticket) == ticket:
+                _settle(ticket, "queue_waiter_lost: interrupted submission")
+        return False
+    if ticket["cancelling"] or ticket.get("failed_notice"):
+        return True
+    with contextlib.suppress(OSError, ValueError):
+        _warn_if_due(ticket, closed)
+    if queues is None:
+        return False
+    with contextlib.suppress(OSError, ValueError):
+        if queues and _still_waiting(ticket, account_pinned=ticket.get("account_pinned", False),
+                                      closed=closed, ordered=ordered):
+            return False
+    return True
+
+
+def _watch(group: str) -> int:
+    # Each watcher has its own open file description. The spare sleeps until the kernel drops the lock.
+    fcntl.flock(0, fcntl.LOCK_EX)
+    leader = _member(os.getpid())
+    due: dict[str, float] = {}
+    running: dict[str, subprocess.Popen[bytes]] = {}
+    # A slow hello from a pinned peer must not delay the first local start.
+    checking: dict[str, concurrent.futures.Future[bool]] = {}
+    sampled = threading.Event()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as probes:
+        while True:
+            try:
+                ordered, line = _refresh(group, leader)
+                if not line:
+                    return 0
+                running = {key: p for key, p in running.items() if p.poll() is None}
+                now = time.monotonic()
+                due = {t["run_nonce"]: due.get(t["run_nonce"], t.get("first_check", 0.0)) for t in line}
+                checking = {k: f for k, f in checking.items() if k in due}
+                queues, closed = _setting(), placement.closed_servers()
+                for ticket in line:
+                    key = ticket["run_nonce"]
+                    try:
+                        if key in checking:
+                            if not checking[key].done():
+                                continue
+                            ready = checking.pop(key).result()
+                        else:
+                            if due[key] > now or key in running:
+                                continue
+                            if ticket.get("trying") and _alive_member(ticket["trying"]):
+                                continue
+                            due[key] = now + _delay(ticket)
+                            if ticket.get("server") not in (None, placement.MAIN):
+                                checking[key] = probes.submit(_ready, ticket, ordered, queues, closed)
+                                checking[key].add_done_callback(lambda _: sampled.set())
+                                continue
+                            ready = _ready(ticket, ordered, queues, closed)
+                        if ready:
+                            running[key] = _launch_try(ticket)
+                    except (OSError, ValueError, KeyError, TypeError) as exc:
+                        logging.getLogger(__name__).warning("queue tick for %s failed: %s", key, type(exc).__name__)
+                # Reap tries and notice new prepared starts between samples. Never spin on an in-flight try.
+                wake = min((when for when in due.values() if when > now), default=now + 1)
+                sampled.wait(max(0, min(1.0, wake - time.monotonic())))
+                sampled.clear()
+            except (OSError, ValueError):
+                _pause()  # a temporarily unreadable task store must not cost the line its only copy
 
 
 def main(argv: Sequence[str]) -> int:
-    """One initial attempt, or the process behind one ticket until it settles."""
+    """Initial dispatch, shared watcher, one claimed try or a legacy single-ticket waiter."""
+    if argv[:1] == ["watch"]:
+        return _watch(argv[1])
+    once = argv[:1] == ["once"]
+    if once:
+        # A takeover can fork a second child between Popen and this claim. The first live
+        # claimant, a changed retry count or an expired nonce disqualifies the other.
+        _, name, run_nonce, tries_at_launch = argv
+        with _locked():
+            claimed = _load(directory() / name, run_nonce)
+            if (claimed is None or claimed["tries"] != int(tries_at_launch)
+                    or (claimed.get("trying") and _alive_member(claimed["trying"]))):
+                return 0
+            _save({**claimed, "trying": _member(os.getpid())})
+        argv = [name, run_nonce]
     payload = json_depth.loads(sys.stdin.read(), max_depth=placement._JSON_MAX_DEPTH)
     brief = base64.b64decode(payload["brief"])
     if argv == ["first"]:
@@ -1510,7 +1748,7 @@ def main(argv: Sequence[str]) -> int:
     while True:
         current = _load(directory() / name, run_nonce)
         # A freshly released prepared ticket has not tried yet; attempt immediately before pausing on retries.
-        if not (first_try and current is not None and current.get("prepared_file") and current.get("tries", 0) == 0):
+        if not once and not (first_try and current is not None and current.get("prepared_file") and current.get("tries", 0) == 0):
             _pause(current)
         first_try = False
         if (ticket := _load(directory() / name, run_nonce)) is None:
@@ -1530,15 +1768,19 @@ def main(argv: Sequence[str]) -> int:
         with contextlib.suppress(OSError, ValueError):
             _warn_if_due(ticket, closed)
         if (queues := _setting()) is None:
+            if once:
+                return 0
             continue
         # Unknown readings leave the full try in charge.
         with contextlib.suppress(OSError, ValueError):
-            if queues and _still_waiting(ticket, account_pinned=payload.get("account_pinned", False), closed=closed):
+            if not once and queues and _still_waiting(ticket, account_pinned=payload.get("account_pinned", False), closed=closed):
                 continue
         tried = _attempt(payload, brief, f"{name}:{run_nonce}")
         if tried.returncode != os.EX_TEMPFAIL:
             error = (tried.stderr.decode(errors="replace").strip().splitlines() or [error])[-1]
             break
+        if once:
+            return 0
     tries = ticket["tries"]
     pending: Ticket | None = None
     while True:

@@ -722,10 +722,15 @@ job now, cancel it and dispatch it again with `--pace-override`.
 
 ### Behind the queue
 
-One small process per queued start holds the command, brief and environment in memory. The ticket in `admission-queue/`
-under the task store holds neither the brief nor any environment value. The process pauses
-between tries for the larger of the packaged `min_meter_launch_interval_s` and `memory_psi.max_sample_age_s`; an override
-does not change that pause. With the packaged settings a waiter checks for host capacity every 30 seconds.
+One watcher scans the line for each release and admission configuration. Its sleeping spare holds the same anonymous
+Linux memory file. Only a possible start gets a fresh process. The private command, brief and environment remain
+in memory. A ticket in `admission-queue/` identifies its byte range and its two holders. Neither the brief nor an
+environment value goes into that directory. Prepared work still has its own private submission record.
+
+The retry interval is unchanged. Before and after the switch, the next capacity check is due within the larger of
+the packaged `min_meter_launch_interval_s` and `memory_psi.max_sample_age_s` (30 seconds with these defaults,
+five seconds with a five-second interval and sample age). Runtime overrides do not change that clock. The watcher
+also checks for newly prepared work and completed tries within a second. Pinned peer probes run separately.
 
 Before running dispatch again, the waiter checks for earlier starts using the same capacity. It reads the current
 placement settings so a newly available peer can take the job. For a pinned peer only the first
@@ -743,9 +748,41 @@ dispatch. Each full try still runs placement and admission, including the final 
 
 A malformed `admission_limits.json` leaves the last good limits in force. Without them, or while the file is untrusted, nothing starts and nothing is lost: waiting starts go on once it is mended.
 
-If a reboot or a kill ends that process, the start is recorded as failed with `queue_waiter_lost` by the next
-submission that could wait, or by a `status` or `wait` for that task. Dispatch it again. While the task store cannot be
-written, the ticket stays and the next look tries again.
+An old single-ticket waiter can remain for hours across a release switch. Leave it running. Both releases use the
+same ticket order, run nonce and locked publication check. Cancellation still ends a waiting ticket immediately.
+During a reservation it marks the ticket for the dispatcher and supervisor. If a tree exists, the setup refusal
+records the cancellation and keeps the tree's owner. Once a supervisor answers, cancel the task as usual.
+
+Previously a killed waiter lost its private input. Now the spare takes over on lock release, replaces the spare
+and keeps the rank of every ticket. A try already running keeps its claim. After a reboot, losing both holders,
+or killing a legacy waiter, the next submission, `status` or `wait` records `queue_waiter_lost` for an unanswered
+start. Resubmit that failed order. While the store cannot be written the ticket stays for the next look.
+
+In the first hour the servers lead samples a stable waiting line with the release interpreter. At 130 tickets,
+look for at most 300 MB and 0.1 processors combined. Count both holders and the allocated request pages once.
+Legacy waiters count until they drain. If a holder exits during the minute, repeat the sample.
+
+```bash
+"$LU_PYTHON" -I - <<'PY'
+import os, time, psutil
+from lu_machinery.dispatcher import queue
+def sample():
+    line = queue.tickets()
+    people = {m["pid"]: m["process_start"] for t in line for m in (t, t.get("spare", t))}
+    assert line and all(queue._alive({"pid": p, "process_start": s}) for p, s in people.items())
+    watchers = [psutil.Process(p) for p in people]
+    shared = {t["group"]: t["pid"] for t in line if "group" in t}
+    size = sum(p.memory_info().rss for p in watchers)
+    size += sum(os.stat(f"/proc/{p}/fd/0").st_blocks * 512 for p in shared.values())
+    cpu = sum(sum(p.cpu_times()[:2]) for p in watchers)
+    return len(line), people, time.monotonic(), size, cpu
+n, ids, start, size, cpu = sample()
+time.sleep(60)
+m, other, stop, end, used = sample()
+assert (m, other) == (n, ids), "repeat with a stable line"
+print(n, "tickets", max(size, end) / 1e6, "MB", (used - cpu) / (stop - start), "processors")
+PY
+```
 
 To turn the queue off, set `{"admission": {"queue_starts": false}}` in the `admission_limits.json` override; no restart
 is needed. New starts are then refused as before. Those that already wait still run; `dispatch cancel` drops one.

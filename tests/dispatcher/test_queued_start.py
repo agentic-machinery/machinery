@@ -1890,3 +1890,57 @@ def test_resubmission_during_failure_notice_does_not_join_the_ended_run(peer_wai
     assert not replacement.joined and replacement.ticket["run_nonce"] != w.ticket["run_nonce"]
     assert queue.waiting("another" if brief is None else "pinned") == replacement.ticket
     assert len(w.messages) == 1 and "repository_missing" in w.messages[0]["body"]
+
+
+def test_shared_waiter_survives_kill_during_try_and_cancel_on_either_side_of_a_hold(host):
+    """Losing one poller must not drop its line, repeat an in-flight try or undo cancellation."""
+    root = host.repo.parent
+    gate, ready, launches = root / "gate", root / "ready", root / "launches"
+    with (host.repo / "lu_machinery/dispatcher/git.py").open("a") as overlay:
+        overlay.write(f"""
+_create = create_worktree
+def create_worktree(*args, **kwargs):
+    import fcntl
+    _create(*args, **kwargs)
+    with open({str(gate)!r}) as lock:
+        Path({str(ready)!r}).touch()
+        fcntl.flock(lock, fcntl.LOCK_SH)
+""")
+    provider = host.repo / "lu_machinery/dispatcher/providers/codex.py"
+    provider.write_text(provider.read_text().replace("def main():", f"""def main():
+    with open({str(launches)!r}, "a") as launched:
+        print(os.getpid(), file=launched)"""))
+
+    def line():
+        return queue.tickets(host.tasks)
+
+    tasks = []
+    for name in ("during", "waiting", "next", "last"):
+        tasks.append(tuple(host.cli("dispatch", "--agent", "sol", "--model", "echo", "--mode", "workspace-write",
+                                    "--task-id", name, "--prompt", "-", stdin=f"work for {name}").stdout.split()))
+    assert len({t["pid"] for t in line()}) == 1
+    pid = line()[0]["pid"]
+    assert json.loads(host.cli("cancel", "waiting").stdout)["status"] == "cancelled"
+    with gate.open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        host.limit(2)
+        wait_until(ready.exists, timeout=30)
+        assert json.loads((host.tasks / "during.json").read_text())["status"] == "spawning"
+        # A second slot can be taken while the first is still preparing its tree.
+        wait_until(lambda: (host.tasks / "next.json").exists(), timeout=20)
+        assert not (host.tasks / "last.json").exists()
+        os.kill(pid, signal.SIGKILL)
+        wait_until(lambda: bool(line()) and all(t["pid"] != pid for t in line()), timeout=20)
+        host.cli("cancel", "during")
+    for task, nonce in tasks:
+        result = json.loads(host.cli("wait", task, "--run-nonce", nonce, "--timeout", "20",
+                                     "--poll-interval", "0.05", expected=1).stdout)
+        assert result["run_nonce"] == nonce
+        if task == "during":
+            # A tree already exists. The setup refusal keeps the record that owns it.
+            assert result["status"] == "failed" and queue._CANCELLED in result["error"]
+        else:
+            assert result["status"] == ("cancelled" if task == "waiting" else "no_deliverable"), result.get("error")
+    assert len(launches.read_text().splitlines()) == 2
+    assert (host.tasks / "next.prompt").read_text().strip().endswith("work for next")
+    assert (host.tasks / "last.prompt").read_text().strip().endswith("work for last")
