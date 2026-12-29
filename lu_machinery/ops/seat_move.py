@@ -40,12 +40,23 @@ def require(ok: bool, reason: str) -> None:
         raise Refused(reason)
 
 
-def command(*args: str, payload: str = "", timeout: float = 5) -> str:
+def command(executable: str, *args: str, payload: str = "", timeout: float = 5) -> str:
     require(timeout > 0, "deadline reached")
     try:
+        if executable == CONTROL and not args:
+            return subprocess.run(
+                ["/usr/libexec/lu-seat-control"],
+                input=payload,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=timeout,
+                check=True,
+            ).stdout
+        require(executable == "/usr/bin/systemctl" and not payload, "unsupported local command")
         return subprocess.run(
-            args,
-            input=payload,
+            ["/usr/bin/systemctl", *args],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
