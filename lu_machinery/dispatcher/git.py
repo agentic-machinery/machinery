@@ -406,8 +406,8 @@ def _lesson_patterns(run_git, path: Path, sha: str, excluded: list[str], pages, 
     elif extra:
         names = run_git(path, "ls-tree", "-rz", "--name-only", sha, "--", *sorted(extra), raw=True)
         for name in names.split("\0"):
-            # Never let a Git filename introduce a wildcard or a new pattern. Leave unusual names present.
-            if name and name not in keep and not any(c in name for c in "\r\n*?[\\") and not name.endswith(" "):
+            # Leave wildcards, controls and undecodable Git bytes (surrogate escapes) out of the text rules.
+            if name and name not in keep and name.isprintable() and not any(c in name for c in "*?[\\") and not name.endswith(" "):
                 patterns.append(f"!/{name}")
     if "docs" in extra:
         patterns.extend(("/docs/workflow/**", "/docs/runbooks/**"))

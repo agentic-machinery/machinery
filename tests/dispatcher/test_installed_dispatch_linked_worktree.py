@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -94,6 +95,31 @@ def test_lesson_checkout_keeps_the_page_and_its_versions_without_another_course(
     finally:
         (sandbox.tasks / f"{task[0]}.release").touch()
         sandbox.settle(task, expected=0 if reader else 1)
+
+
+def test_course_writer_can_expand_for_site_checks_despite_non_utf8_filenames(sandbox):
+    """A raw Git name broke pattern encoding, and course orders without a slug lacked the expansion command."""
+    unusual = sandbox.repo / "docs" / os.fsdecode(b"old-\xe9.md")
+    history = Path("site/src/data/history/lessons/kyiv/lesson.json")
+    for path in (unusual, sandbox.repo / history):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fixture")
+    _git(sandbox.repo, "add", ".")
+    _git(sandbox.repo, "commit", "-qm", "course and legacy filename")
+    _git(sandbox.repo, "push", "origin", "main")
+    task = sandbox.dispatch("blocked", "--mode", "workspace-write", "--owned-path", "site/src/data/bio/**")
+    await_file(sandbox.tasks / f"{task[0]}.started")
+    try:
+        tree = Path(json.loads((sandbox.tasks / f"{task[0]}.json").read_text())["cwd"])
+        assert not (tree / history).exists()
+        brief = (sandbox.tasks / f"{task[0]}.prompt").read_text()
+        command = re.search(r"git sparse-checkout add .*", brief)
+        assert command
+        _git(tree, *shlex.split(command[0])[1:])
+        assert (tree / history).is_file()
+    finally:
+        (sandbox.tasks / f"{task[0]}.release").touch()
+        sandbox.settle(task, expected=1)
 
 
 def test_installed_dispatch_from_linked_product_worktree_stays_installed(tmp_path):

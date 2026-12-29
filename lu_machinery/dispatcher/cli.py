@@ -1476,10 +1476,10 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     sparse_paths = [*args.owned_path, *args.research_owned_path]
     if lesson:
         sparse_paths.extend(getattr(args, "read_path", []))
-    git.sparse_excludes(args.sparse_include, lesson=lesson)  # Validate even a dry run.
     page_label = _dispatch_page(getattr(args, "page", None), brief)
     pages = git.lesson_pages(sparse_paths, page_label) if lesson else set()
-    if pages and args.mode == "workspace-write" and not args.full_checkout and not args.cwd and not withheld:
+    excluded = git.sparse_excludes(args.sparse_include, sparse_paths, lesson=lesson, pages=pages)
+    if lesson and "site/src/data" not in excluded and args.mode == "workspace-write" and not args.full_checkout and not args.cwd and not withheld:
         # Put this in the worker's brief. A partial teacher_read check can succeed on fewer pages.
         prompt += (b"\nIf this checkout is sparse, teacher_read check silently skips missing courses. "
                    b"Before scripts.review.page_versions or teacher_read check, run "
