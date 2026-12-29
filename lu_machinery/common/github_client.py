@@ -5134,6 +5134,25 @@ def _run_command(args, *, runner=None, client=None, fresh=False, allow_stale=Fal
     return _result_process(args, result, options, kwargs, api=args[1] == "api")
 
 
+@dataclass
+class CommandFailure:
+    status: int | None = None
+    reset_at: int | None = None
+
+
+_COMMAND_FAILURE: contextvars.ContextVar[CommandFailure | None] = contextvars.ContextVar(
+    "github_command_failure", default=None
+)
+
+
+@contextmanager
+def observe_command_failure() -> Iterator[CommandFailure]:
+    """Keep one wrapped command's status and reset when its caller discards the result."""
+    failure = CommandFailure()
+    with _COMMAND_FAILURE.set(failure):
+        yield failure
+
+
 def run(args, *, runner=None, client=None, fresh=False, allow_stale=False, **kwargs):
     """Return command/configuration errors through the subprocess contract.
 
@@ -5144,6 +5163,10 @@ def run(args, *, runner=None, client=None, fresh=False, allow_stale=False, **kwa
     try:
         with _landing_operation(_argv_landing_flow(args) if args else None):
             return _run_command(args, runner=runner, client=client, fresh=fresh, allow_stale=allow_stale, **kwargs)
+    except (subprocess.TimeoutExpired, TimeoutError, ConnectionError):
+        if (failure := _COMMAND_FAILURE.get()) is not None:
+            failure.status = 599  # Same transport failure as _unavailable().
+        raise
     except ValueError:
         return _result_process(args, Result(error="github_invalid_command"), {}, kwargs)
     finally:
@@ -5867,6 +5890,10 @@ def _graphql_error_detail(value):
 
 def _result_process(args, result, options, kwargs, *, api=True):
     if result.error:
+        if (observed := _COMMAND_FAILURE.get()) is not None:
+            observed.status = result.status
+            # On other responses this is a budget observation, not a retry instruction.
+            observed.reset_at = result.reset_at if result.error == "github_rate_limited" else None
         detail = {"error": result.error, "reset_at": result.reset_at}
         if result.error == "github_rate_limited":
             detail["reason"] = result.reason

@@ -949,6 +949,15 @@ def _check_artifact_space(root: Path, incoming: int, floor: int) -> None:
         raise PlacementImportRefused("import_disk_floor")
 
 
+class GitHubNetworksPending(PlacementError):
+    """A temporary refusal while pricing an upload must reach admission with its reset intact."""
+
+    def __init__(self, reset_at: int | None = None) -> None:
+        super().__init__("placement_github_networks_unavailable",
+                         "GitHub could not supply its address ranges in time to start this task.")
+        self.reset_at = reset_at
+
+
 def main_only_reason(record_path: Path, *, takeover: bool, budget: int = PlacementSettings.upload_budget_bytes,
                      check_upload: Callable[[dict[str, bytes]], None] | None = None) -> str | None:
     """Dependencies that launch_blobs and the live task's relay cannot provide on a peer."""
@@ -958,6 +967,8 @@ def main_only_reason(record_path: Path, *, takeover: bool, budget: int = Placeme
         staged = _staged_files(record_path.with_suffix(".inputs"), budget)
         if check_upload is not None:
             check_upload(staged)
+    except GitHubNetworksPending:
+        raise  # This is an outage, not a dependency that requires main.
     except PlacementError as exc:
         return str(exc)
     return None
@@ -1428,10 +1439,17 @@ def pack_launch(spec, record: Mapping[str, Any], staged: dict[str, bytes], budge
     if "rules" not in options and not providers.is_ukrainian_content_task(options):
         for key in _SOURCES_OPTIONS:
             options.pop(key, None)
-    # The existing shared client runs on main. The peer receives the public egress policy data, not a login.
+    # The boundary deliberately discards command details. Observe only this lookup's
+    # typed failure so a damaged success can never inherit a previous rate limit.
+    from lu_machinery.common import github_client
+
     try:
-        options["placement_github_networks"] = " ".join(map(str, write_boundary.github_networks()))
+        with github_client.observe_command_failure() as failure:
+            options["placement_github_networks"] = " ".join(map(str, write_boundary.github_networks()))
     except write_boundary.Refused:
+        status = failure.status
+        if status is not None and (status in (408, 429) or 500 <= status <= 599):
+            raise GitHubNetworksPending(failure.reset_at) from None
         raise PlacementError("placement_github_networks_unavailable") from None
     request.update(version=1, recipient=target[0] if target else None, options=options)
     blobs = {"prompt": spec.prompt_file.read_bytes()}
