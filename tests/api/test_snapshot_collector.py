@@ -4444,6 +4444,110 @@ def test_slow_run_realigns_onto_common_grid_sharing_one_task_batch(
     assert refresh_calls == 4
 
 
+def test_pending_meter_cannot_erase_stored_daily_counts(tmp_path):
+    """The provider probe runs in the background. Until it answers, stored numbers keep their age."""
+    ctx = fixture_context(tmp_path)
+    spec = SNAPSHOT_SPECS_BY_KEY["provider-limits:v1"]
+    old = time.time() - 10
+    previous = b'{"limits":[{"used_today":12,"left":88}]}'
+    collector = SnapshotCollector(ctx, specs=[spec], include_metrics=False)
+    reader = SnapshotStoreReader(collector.db_path)
+    try:
+        collector.writer.write_snapshot(key=spec.key, status_code=200, content_type="application/json",
+                                        body=previous, collected_at=old, stale_after_s=spec.stale_after_s)
+        # Exercise the actual cold route without starting the provider probe.
+        asyncio.run(collector.collect_one(spec))
+        row = reader.read_snapshot(spec.key)
+        assert row and (row.body, row.collected_at) == (previous, old)
+    finally:
+        reader.close()
+        collector.close()
+
+
+@pytest.mark.timeout(20)
+@pytest.mark.usefixtures("public_registry")
+@pytest.mark.parametrize("fifo", [False, True])
+def test_first_pass_never_replaces_complete_views_with_cold_cache_gaps(tmp_path, monkeypatch, fifo):
+    """Exercise the full registry with spare slots so incidental queue order cannot warm a reader's inputs."""
+    ctx = fixture_context(tmp_path)
+    state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(ctx), _public_reading())
+    specs = snapshot_collector.SNAPSHOT_SPECS
+    reader = SnapshotStoreReader(snapshot_db_path(ctx))
+    old = time.time() - 10
+    started = set()
+    release = asyncio.Event()
+
+    async def render(spec):
+        started.add(spec.key)
+        if fifo and spec.key in {"model-stats:planning:monitor", "telemetry:tasks:public"}:
+            await release.wait()
+        # Model the cache-only parts of the HTTP projections, independently of collector waves.
+        inputs = set()
+        if spec.path in {"/api/state/pace/v1", "/api/git/pull-requests", "/api/fleet/model-stats/planning"}:
+            inputs.add("delegate:active")
+        if spec.path == "/api/state/pace/v1":
+            inputs.add("routing-budget:dispatch:subs")
+        if spec.path == "/api/state/owner-orders/v1" or spec.request_target == "/api/milestones?view=monitor":
+            inputs.add("model-stats:planning:monitor")
+        if spec.request_target == "/api/milestones?view=monitor":
+            inputs.update({"delegate:active", "milestones:default"})
+        if spec.path in {"/api/monitor/brief/v1", "/api/orient"}:
+            inputs.update({"delegate:active", "ops:alerts", "model-stats:planning:monitor", "milestones:default"})
+        if spec.path == "/api/monitor/brief/v1":
+            inputs.update({"fleet:workers", "ai-accounts:v1", "routing-budget:dispatch:subs"})
+        if spec.key == "orient:steering":
+            inputs.add("telemetry:errors:6h:public")
+        if spec.path == "/api/telemetry/v1/errors" and "view=monitor" in spec.query:
+            inputs.update({"ops:alerts", "milestones:default", "model-stats:planning:monitor"})
+        missing = [k for k in sorted(inputs) if reader.read_snapshot(k).collected_at == old]
+        return 200, {"content-type": "application/json"}, json.dumps({"missing": missing}).encode()
+
+    collector = SnapshotCollector(ctx, concurrency=len(specs), include_metrics=False, job_runner=render)
+    stop = asyncio.Event()
+    first_jobs = None
+
+    async def tick():
+        nonlocal first_jobs
+        if fifo and first_jobs is None:
+            first_jobs = list(collector._bg_tasks)
+            # Wake quiet views while planning and the first public batch are busy.
+            # Steering itself requests public errors, which must wait for the next batch.
+            for spec in specs:
+                if spec.key != "telemetry:errors:6h:public":
+                    reader.read_snapshot(spec.key)
+            return
+        if fifo and not release.is_set():
+            release.set()
+            await asyncio.gather(*first_jobs)
+            return
+        await _drain_bg(collector, per_round_s=5)
+        stop.set()
+
+    monkeypatch.setattr(stop, "wait", tick)
+    monkeypatch.setattr(collector, "_heartbeat_loop", lambda _: asyncio.Event().wait())
+    try:
+        for spec in specs:
+            collector.writer.write_snapshot(key=spec.key, status_code=200, content_type="application/json",
+                                            body=b'{"missing":[]}', collected_at=old, stale_after_s=spec.stale_after_s)
+        reads = collector._open_reads() if fifo else None
+        monkeypatch.setattr(collector, "_open_reads", lambda: reads)
+        if fifo:
+            assert reads is not None
+            reader.read_snapshot("telemetry:tasks:public")
+        asyncio.run(asyncio.wait_for(collector.run_forever(stop_event=stop), timeout=10))
+        assert started == set(SNAPSHOT_SPECS_BY_KEY)
+        gaps = {}
+        for key in started:
+            row = reader.read_snapshot(key)
+            assert row and row.collected_at > old and not row.unavailable, key
+            if missing := json.loads(row.body)["missing"]:
+                gaps[key] = missing
+        assert gaps == {}
+    finally:
+        reader.close()
+        collector.close()
+
+
 @pytest.mark.timeout(20)
 @pytest.mark.usefixtures("public_registry")
 def test_restart_keeps_stored_metrics_until_first_public_statistics_ends(
@@ -4703,10 +4807,10 @@ def test_unconfirmed_visibility_does_not_multiply_pull_request_refreshes(
 
 @pytest.mark.timeout(20)
 @pytest.mark.usefixtures("public_registry")
-def test_visibility_gated_view_waits_for_inflight_pull_request_prep_on_startup(
+def test_views_wait_for_inflight_pull_request_prep_on_startup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect class: startup visibility-gated view skips waiting for in-flight prep:pull-requests and fails closed."""
+    """Defect class: cold visibility drops projects from local views or makes gated views fail closed."""
     from lu_machinery.api import snapshot_store
 
     ctx = fixture_context(tmp_path)
@@ -4733,6 +4837,7 @@ def test_visibility_gated_view_waits_for_inflight_pull_request_prep_on_startup(
     specs = (
         SNAPSHOT_SPECS_BY_KEY["git:pull-requests"],
         SNAPSHOT_SPECS_BY_KEY["milestones:monitor"],
+        SNAPSHOT_SPECS_BY_KEY["journal:monitor:24h:100"],
     )
     executed: list[tuple[str, bool]] = []
 
@@ -4776,6 +4881,7 @@ def test_visibility_gated_view_waits_for_inflight_pull_request_prep_on_startup(
 
     asyncio.run(exercise())
     assert ("milestones:monitor", True) in executed
+    assert ("journal:monitor:24h:100", True) in executed
     reader = SnapshotStoreReader(snapshot_db_path(ctx))
     try:
         rec = reader.read_snapshot("milestones:monitor")
