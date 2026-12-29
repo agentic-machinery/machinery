@@ -33,8 +33,10 @@ _RAW_API_REFUSAL = (
     f" or python -m {_PUBLISHER} read <name>."
 )
 
+_PR_READ_SUBCOMMANDS = frozenset({"checks", "diff", "list", "ls", "status", "view"})
 _PR_MERGE_SUBCOMMANDS = frozenset({"enqueue", "queue", "auto-merge", "automerge", "land"})
 _PR_REVIEW_SUBCOMMANDS = frozenset({"approve"})
+_PR_UNKNOWN_REFUSAL = f"OPSEC: raw gh pr subcommand refused; use a typed publisher verb (python -m {_PUBLISHER} <verb>)."
 _GRAPHQL_MERGE_MUTATIONS = frozenset({"mergePullRequest", "enqueuePullRequest", "enablePullRequestAutoMerge"})
 _GRAPHQL_REVIEW_MUTATIONS = frozenset({"addPullRequestReview", "submitPullRequestReview"})
 _ALLOWED_REVIEW_EVENTS = frozenset({"COMMENT", "REQUEST_CHANGES"})
@@ -53,6 +55,8 @@ _PRIVATE_PULLS_ALLOWED_RE = re.compile(
     r"|/[1-9][0-9]*/comments"
     r"|/[1-9][0-9]*/comments/[1-9][0-9]*/replies"
     r"|/comments/[1-9][0-9]*"
+    r"|/comments/[1-9][0-9]*/reactions"
+    r"|/comments/[1-9][0-9]*/reactions/[1-9][0-9]*"
     r"|/[1-9][0-9]*/requested_reviewers"
     r"|/[1-9][0-9]*/reviews"
     r"|/[1-9][0-9]*/reviews/[1-9][0-9]*"
@@ -129,7 +133,7 @@ def _graphql_document_from_call(call, github_client, *, cwd, allow_file_read: bo
     return github_client._json_body(body) if isinstance(body, bytes) else None
 
 
-def _graphql_query_refusal(document, github_client) -> str | None:
+def _graphql_query_refusal(document, github_client, *, endpoint: str = "") -> str | None:
     """Return the exact typed-publisher refusal for PR merge, queue, or review GraphQL mutations."""
     items = document if isinstance(document, list) else [document]
     queries: list[str] = []
@@ -147,6 +151,8 @@ def _graphql_query_refusal(document, github_client) -> str | None:
         return _PR_MERGE_REFUSAL
     if fields & _GRAPHQL_REVIEW_MUTATIONS:
         return _PR_REVIEW_REFUSAL
+    if "?" in endpoint or "#" in endpoint:
+        queries.append(unquote(endpoint))
     for query in queries:
         if any(name in query for name in _GRAPHQL_MERGE_MUTATIONS):
             return _PR_MERGE_REFUSAL
@@ -518,7 +524,7 @@ def admit(argv, *, cwd, environment, reader=subprocess.run):
         ]
         norm_path = _normalized_api_path(path or "")
         if norm_path in {"graphql", "api/graphql"}:
-            if not sources and path == "graphql":
+            if not sources and path == "graphql" and "?" not in call.endpoint and "#" not in call.endpoint:
                 if call.method == "POST":
                     body = call.body()
                     if (
@@ -533,7 +539,7 @@ def admit(argv, *, cwd, environment, reader=subprocess.run):
                     if doc is not None and github_client._graphql_request(doc)[0] == "query":
                         return FrozenCommand(list(argv), "unknown", False)
             doc = _graphql_document_from_call(call, github_client, cwd=cwd, allow_file_read=True)
-            refusal = _graphql_query_refusal(doc, github_client)
+            refusal = _graphql_query_refusal(doc, github_client, endpoint=call.endpoint)
             raise PublishBlocked(refusal or _RAW_API_REFUSAL)
         if not sources and call.method in {"GET", "HEAD", "OPTIONS"}:
             return FrozenCommand(list(argv), "unknown", False)
@@ -640,6 +646,8 @@ def admit(argv, *, cwd, environment, reader=subprocess.run):
                 raise PublishBlocked(_PR_MERGE_REFUSAL)
             if key[1] in _PR_REVIEW_SUBCOMMANDS:
                 raise PublishBlocked(_PR_REVIEW_REFUSAL)
+            if key[1] not in _PR_READ_SUBCOMMANDS:
+                raise PublishBlocked(_PR_UNKNOWN_REFUSAL)
         nested_action = None
         if key in {("repo", "autolink"), ("repo", "deploy-key"), ("repo", "custom-property"), ("issue", "type")}:
             # Cobra finds the first non-flag command, skipping option values.

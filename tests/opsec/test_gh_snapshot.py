@@ -856,6 +856,40 @@ def test_gh_entry_refuses_closed_commands_without_running_gh(monkeypatch, tmp_pa
 
 
 @pytest.mark.usefixtures("_private_public_catalog")
+@pytest.mark.parametrize("repo", ["unit/private", "unit/public"])
+@pytest.mark.parametrize("subcommand", ["landit", "merge-when-ready", "unit-unknown", "custom-alias"])
+def test_unknown_or_aliased_gh_pr_subcommands_are_refused(subcommand, repo):
+    """Defect class: unknown or nested-alias gh pr subcommands pass through as reads and can execute pr merge."""
+    for args in (["pr", subcommand, "1"], ["-R", repo, "pr", subcommand, "1"]):
+        with pytest.raises(PublishBlocked) as refused:
+            admit(args, cwd=".", environment={"GH_REPO": repo}, reader=lambda *a, **k: pytest.fail("no execution"))
+        message = str(refused.value)
+        assert "\n" not in message and "\r" not in message
+        assert "python -m lu_machinery.publish" in message
+
+
+@pytest.mark.usefixtures("_private_public_catalog")
+@pytest.mark.parametrize("repo", ["unit/private", "unit/public"])
+@pytest.mark.parametrize(
+    "args,verb",
+    [
+        (['api', 'graphql?query=mutation{mergePullRequest(input:{pullRequestId:"PR_1"}){clientMutationId}}'], "pr-merge"),
+        (['api', 'graphql#mutation{enqueuePullRequest(input:{pullRequestId:"PR_1"}){clientMutationId}}'], "pr-merge"),
+        (
+            ['api', 'graphql?query=mutation{mergePullRequest(input:{pullRequestId:"PR_1"}){clientMutationId}}', "-f", "query=query{viewer{login}}"],
+            "pr-merge",
+        ),
+        (['api', 'graphql?query=mutation{addPullRequestReview(input:{pullRequestId:"PR_1",event:APPROVE}){clientMutationId}}'], "pr-review"),
+    ],
+)
+def test_graphql_endpoint_query_string_or_fragment_is_refused(args, verb, repo):
+    """Defect class: GraphQL endpoint carrying a URL query string or fragment bypasses body inspection."""
+    with pytest.raises(PublishBlocked) as refused:
+        admit(args, cwd=".", environment={"GH_REPO": repo}, reader=lambda *a, **k: pytest.fail("no execution"))
+    _assert_one_line_publisher_refusal(str(refused.value), verb)
+
+
+@pytest.mark.usefixtures("_private_public_catalog")
 def test_allowed_non_approval_and_disarm_commands_still_work(tmp_path):
     """Limits: comments, non-approving reviews, labels, edits, reads and --disable-auto remain admitted."""
     private_env = {"GH_REPO": "unit/private"}
@@ -879,6 +913,8 @@ def test_allowed_non_approval_and_disarm_commands_still_work(tmp_path):
         ["api", "repos/unit/private/pulls/1/reviews/99/events", "-f", "event=COMMENT", "-f", "body=note"],
         ["api", "repos/unit/private/pulls/1/reviews/99/events", "-f", "event=REQUEST_CHANGES", "-f", "body=fix"],
         ["api", "repos/unit/private/issues/1/comments", "-f", "body=note"],
+        ["api", "repos/unit/private/pulls/comments/9/reactions", "-f", "content=+1"],
+        ["api", "-X", "DELETE", "repos/unit/private/pulls/comments/9/reactions/42"],
         ["api", "-X", "PATCH", "repos/unit/private/pulls/1", "-f", "title=updated"],
     ]
     for args in allowed_private_writes:
@@ -894,6 +930,10 @@ def test_allowed_non_approval_and_disarm_commands_still_work(tmp_path):
     # Allowed reads (including GET on /pulls/1/merge and /pulls/1/reviews, and GraphQL queries).
     allowed_reads = [
         ["pr", "view", "1"],
+        ["pr", "list"],
+        ["pr", "ls"],
+        ["pr", "status"],
+        ["pr", "diff", "1"],
         ["pr", "checks", "1"],
         ["api", "repos/unit/private/pulls/1/merge"],
         ["api", "repos/unit/public/pulls/1/merge"],
@@ -905,6 +945,19 @@ def test_allowed_non_approval_and_disarm_commands_still_work(tmp_path):
     for args in allowed_reads:
         frozen = admit(args, cwd=tmp_path, environment=private_env)
         assert frozen.write is False
+
+    # pr checkout remains admitted inside a verified dispatch worktree.
+    import subprocess
+
+    dispatch_worktree = tmp_path / ".worktrees/dispatch/unit/task"
+    dispatch_worktree.mkdir(parents=True)
+    checkout_frozen = admit(
+        ["pr", "checkout", "1"],
+        cwd=dispatch_worktree,
+        environment=private_env,
+        reader=lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, str(dispatch_worktree), ""),
+    )
+    assert checkout_frozen.write is False
 
 
 @pytest.mark.usefixtures("_private_public_catalog")
