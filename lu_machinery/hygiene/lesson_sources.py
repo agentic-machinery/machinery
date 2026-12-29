@@ -32,8 +32,10 @@ INDEX = "index.jsonl"
 UNKNOWN = "unknown"
 CITATION_KEYS = ("url", "archive_url", "pages")
 FILE_BUFFER = 1024 * 1024
-SNIFF_BYTES = 64 * 1024
-METADATA_DEPTH = 8
+SNIFF_BYTES = 64 * 1024  # not-a-parameter: fixed prefix supplied to the file signature reader.
+METADATA_DEPTH = 8  # not-a-parameter: nesting bound for the fixed index and citation schemas.
+SNIFF_TIMEOUT_SECONDS = 10  # not-a-parameter: watchdog for classifying the fixed-size byte prefix.
+TEXT_LAYER_TIMEOUT_SECONDS = 30  # not-a-parameter: fixed effort for advisory text extraction before recording unknown.
 SUFFIXES = {
     "application/pdf": ".pdf",
     "image/vnd.djvu": ".djvu",
@@ -154,7 +156,7 @@ def _geojson(stream: io.BufferedReader) -> bool:
 def _media_type(stream: io.BufferedReader) -> str:
     result = subprocess.run(
         ["file", "--brief", "--mime-type", "-"], input=stream.read(SNIFF_BYTES),
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=10,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=SNIFF_TIMEOUT_SECONDS,
     )
     media_type = result.stdout.decode("ascii").strip()
     stream.seek(0)
@@ -180,16 +182,22 @@ def _media_type(stream: io.BufferedReader) -> str:
 
 
 def _text_layer(stream: io.BufferedRandom, media_type: str) -> bool | str:
-    fd = stream.fileno()
-    if media_type == "application/pdf":
-        command = ["pdftotext", f"/proc/self/fd/{fd}", "-"]
-    elif media_type == "image/vnd.djvu":
-        command = ["djvutxt", f"/proc/self/fd/{fd}"]
-    else:
+    if media_type not in {"application/pdf", "image/vnd.djvu"}:
         return False if media_type.startswith("image/") and media_type != "image/svg+xml" else UNKNOWN
+    fd = stream.fileno()
+    path = f"/proc/self/fd/{fd}"
     try:
         with tempfile.TemporaryFile() as output:
-            subprocess.run(command, pass_fds=(fd,), stdout=output, stderr=subprocess.DEVNULL, timeout=30, check=True)
+            if media_type == "application/pdf":
+                subprocess.run(
+                    ["pdftotext", path, "-"], pass_fds=(fd,), stdout=output,
+                    stderr=subprocess.DEVNULL, timeout=TEXT_LAYER_TIMEOUT_SECONDS, check=True,
+                )
+            else:
+                subprocess.run(
+                    ["djvutxt", path], pass_fds=(fd,), stdout=output,
+                    stderr=subprocess.DEVNULL, timeout=TEXT_LAYER_TIMEOUT_SECONDS, check=True,
+                )
             output.seek(0)
             return any(block.strip() for block in iter(lambda: output.read(FILE_BUFFER), b""))
     except (OSError, subprocess.SubprocessError):
