@@ -30,6 +30,7 @@ from lu_machinery.config_layer.loader import CONFIG_DIR_ENV, clear_runtime_cache
 from lu_machinery.dispatcher import admission as dispatcher_admission
 from lu_machinery.dispatcher import cli, environment, git, hands_serve, placement, queue, store, worker, write_boundary
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
+from lu_machinery.dispatcher.write_boundary import github_networks
 from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.ops import verify_run
 from lu_machinery.orchestration import dispatch_admission, dispatch_isolation
@@ -599,6 +600,153 @@ def queued_peer(world, monkeypatch):
             return world.dispatch(*flags, "--prompt", task, task=task, initialize_process=True)[0]
 
     return attempt
+
+
+@pytest.fixture
+def meta_reply(world, monkeypatch):
+    """Drive the real boundary with typed results from the shared client, entirely offline."""
+    from lu_machinery.common import github_client
+
+    root = world.tasks / f"{TASK}.inputs"
+    root.mkdir()
+    (root / "input").write_bytes(b"data")
+    monkeypatch.setattr(write_boundary, "github_networks", github_networks)
+    complete = {name: ["192.0.2.0/24"] for name in ("web", "api", "git", "packages")}
+    replies = []
+
+    def run(args, **kwargs):
+        assert args == ["gh", "api", "meta"]
+        result = replies.pop(0) if replies else github_client.Result(complete)
+        if isinstance(result, BaseException):
+            raise result
+        return github_client._result_process(args, result, {}, kwargs)
+
+    monkeypatch.setattr(github_client, "_run_command", run)
+    return replies
+
+
+@pytest.mark.parametrize("already_waiting", [False, True])
+def test_github_holds_keep_the_start_until_each_reset(world, queued_peer, meta_reply, monkeypatch, already_waiting):
+    """Two rate limits must neither consume a name nor trigger a full attempt before either reset."""
+    from lu_machinery.common import github_client
+
+    now = int(time.time())
+    elapsed = 0
+    monkeypatch.setattr(queue, "time", SimpleNamespace(monotonic=lambda: elapsed, time=lambda: now + elapsed))
+    if already_waiting:
+        world.hands.capabilities["load_per_cpu"] = 100.0
+        assert queued_peer(TASK) == 0
+        world.hands.capabilities.clear()
+        [original] = queue.tickets()
+    meta_reply.extend(github_client.Result(status=429, error="github_rate_limited", reason="secondary_hold",
+                                          reset_at=now + delay) for delay in (60, 170))
+    assert queued_peer(TASK, retry=already_waiting) == (os.EX_TEMPFAIL if already_waiting else 0)
+    if not already_waiting:
+        [original] = queue.tickets()
+    ticks = iter([59, 60, 169, 170])
+    attempts = []
+
+    def pause(ticket):
+        nonlocal elapsed
+        elapsed = next(ticks)
+        assert not store.list_tasks()
+        assert queue.view(ticket)["position"] == 1
+        # The shared watcher should leave the payload parked until the same ticks as a legacy waiter.
+        assert queue._ready({**ticket, "offset": 0}, [ticket], True, {}) == (elapsed in (60, 170))
+        for key in ("run_nonce", "queued_at", "priority", "task_id"):
+            assert ticket[key] == original[key]
+
+    def attempt(*_):
+        attempts.append(elapsed)
+        return subprocess.CompletedProcess([], queued_peer(TASK, retry=True), b"", b"")
+
+    monkeypatch.setattr(queue, "_pause", pause)
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"brief": ""}'))
+    assert queue.main([original["file"], original["run_nonce"]]) == 0
+    assert attempts == [60, 170]
+    assert not queue.tickets()
+    record = world.supervise()
+    assert record["status"] == "done" and record["run_nonce"] == original["run_nonce"]
+    assert [r["status"] for r in store.list_tasks()] == ["done"]
+
+
+def test_recovered_github_does_not_let_later_orders_pass_a_busy_peer_wait(world, queued_peer, meta_reply):
+    """A stale GitHub failure loses queue priority and forces full retries while the peer is busy."""
+    from lu_machinery.common import github_client
+
+    meta_reply.append(github_client.Result(status=503, error="github_http_error"))
+    assert queued_peer(TASK) == 0
+    world.hands.capabilities["load_per_cpu"] = 100.0
+    assert queued_peer(TASK, retry=True) == os.EX_TEMPFAIL
+    [waiting] = queue.tickets()
+    can_skip = queue._still_waiting(waiting, account_pinned=False)
+    world.hands.capabilities.clear()
+    assert queued_peer("later") == 0
+    assert store.read("later", missing_ok=True) is None
+    assert queue.find("later")["position"] == 2 and can_skip
+    assert queued_peer(TASK, retry=True) == 0
+    assert store.read(TASK)["run_nonce"] == waiting["run_nonce"]
+
+
+@pytest.mark.parametrize("status", [503, 599, "timeout"])
+def test_unreachable_github_spends_one_grace_from_first_order(world, queued_peer, meta_reply, monkeypatch, status):
+    """A missing reset must neither drop the initial order nor renew its outage on each retry."""
+    from lu_machinery.common import github_client
+
+    elapsed = 0
+    monkeypatch.setattr(queue, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    failure = (subprocess.TimeoutExpired("gh", 60) if status == "timeout"
+               else github_client.Result(status=status, error="github_http_error"))
+    meta_reply.extend([failure] * 3)
+    assert queued_peer(TASK) == 0
+    elapsed = 599
+    assert queued_peer(TASK, retry=True) == os.EX_TEMPFAIL
+    assert not store.list_tasks()
+    elapsed = 600
+    assert queued_peer(TASK, retry=True) == 2
+
+
+def test_github_reset_beyond_grace_ends_without_an_early_attempt(world, queued_peer, meta_reply, monkeypatch):
+    """The outage limit must still settle the ticket and notify when a hold forbids even a final probe."""
+    from lu_machinery.common import github_client
+    from lu_machinery.fleet_comms import authority
+
+    now = int(time.time())
+    elapsed = 0
+    monkeypatch.setattr(queue, "time", SimpleNamespace(monotonic=lambda: elapsed, time=lambda: now + elapsed))
+    meta_reply.append(github_client.Result(status=429, error="github_rate_limited", reason="retry_after",
+                                          reset_at=now + 900))
+    assert queued_peer(TASK) == 0
+    [original] = queue.tickets()
+    ticks = iter([599, 600])
+    notices = []
+
+    def pause(_):
+        nonlocal elapsed
+        elapsed = next(ticks)
+
+    monkeypatch.setattr(queue, "_pause", pause)
+    monkeypatch.setattr(queue, "_attempt", lambda *_: pytest.fail("retried before reset"))
+    monkeypatch.setattr(authority, "open_authority_service", lambda: contextlib.nullcontext(
+        SimpleNamespace(publish_message=lambda **kw: notices.append(kw["body"]) or SimpleNamespace(message_id="sent"))))
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"brief": ""}'))
+    assert queue.main([original["file"], original["run_nonce"]]) == 0
+    [record] = store.list_tasks()
+    assert elapsed == 600 and record["status"] == "failed" and record["run_nonce"] == original["run_nonce"]
+    assert "placement_github_networks_unavailable" in record["error"]
+    assert len(notices) == 1 and not queue.tickets()
+    assert TASK in notices[0] and "GitHub" in notices[0] and "address ranges" in notices[0]
+
+
+def test_missing_package_ranges_still_refuse_the_start(world, queued_peer, meta_reply):
+    """An incomplete HTTP 200 must never wait, fall through to a peer launch or use previous ranges."""
+    from lu_machinery.common import github_client
+
+    meta_reply.append(github_client.Result({name: ["192.0.2.0/24"] for name in ("web", "api", "git")}))
+    assert queued_peer(TASK) == 2
+    assert not queue.tickets() and not world.hands.hello_calls
+    assert not world.index.count(PEER)
 
 
 def _close(world, server=PEER, *, expired=False):

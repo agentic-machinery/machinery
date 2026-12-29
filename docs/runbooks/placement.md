@@ -663,6 +663,12 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
   `can_run_unknown` or `can_run_timeout`. Repeated silence never extends the deadline. A reply
   resets it, even if the reading is stale. After ten minutes the start fails and the submitter gets
   the reason immediately. A new order without a ticket gets the refusal directly.
+- **GitHub address ranges.** When admission prices a peer upload, a rate limit, timeout or server
+  error reading `gh api meta` puts even a new order in the queue. It keeps its name, nonce and
+  place under `placement_github_networks_unavailable` for the same ten-minute outage window.
+  The waiter tries again on its usual ticks, never before a named reset. If the reset is still
+  ahead at expiry, it ends the start without another request. A reply with missing or invalid
+  ranges still fails validation. Every launch needs a fresh, complete list.
 - **Queue status.** `limits` shows the reason and `limits_since` when it began (the original `queued_at`
   for older tickets). A permanent or unrecognized peer refusal ends a queued start immediately and
   sends its reason to the submitter. If that seat has ended, the usual item handover route applies.
@@ -709,6 +715,22 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
   A release-pause resume uses `--no-queue` because it checks the started task's record immediately.
   Only a resume that matches a reserved takeover receipt for the active pause may pass waiting orders this way.
   It continues work interrupted by the release. If there is no room, it gets an immediate refusal.
+
+### Other GitHub reads before the provider starts
+
+The queue itself makes no GitHub request. A full attempt repeats the applicable checks below.
+An unresolved refusal ends the attempt and any queued start unless the row says otherwise.
+
+| Read | What happens when unavailable |
+| --- | --- |
+| `cli._write_plan` checks for an open PR on a base or borrowed branch. Structured writes verify the publish PR head. | An unverified base or publish PR stops the write. A borrowed branch gets a warning. |
+| `checks.check_task_card` reads the issue body and each dependency's state. | An unreadable card stops the start. Only an explicit dependency override permits an unreadable dependency. |
+| Git advertises branch tips and fetches the published SHA, review SHA or default branch for checkout and authorship. | A required fetch or lookup failure stops the start. The separate write attribution snapshot of remote refs can fail with a warning and no commit credit. |
+| The peer checks and fetches the requested commit. | Automatic placement can use main. A pinned start waits for `git_timeout` or `commit_fetch_failed`. A missing commit after any permitted import still refuses. |
+| Review admission reads the PR branch and head, changed files for tier, and rechecks a Low head. It can read a commit to verify an app author. | Unreadable files withhold Low eligibility. An unverified head or unresolved author refuses the review. |
+| Review budgets resolve the open PR, head, creation time, commit list, files, authenticated identity and verdict comments as needed. | A required budget lookup failure stops a review. A write warns and continues on unavailable evidence. A proven spent budget refuses both. |
+| Required checks read the PR head and rollup. Duplicate checks or infrastructure exceptions can require check runs, Actions runs, jobs, comments and identity. | Unverifiable checks or missing proof of an infrastructure failure refuse review. Pending checks alone allow it. |
+| The supervisor packs the actual peer launch. Local read-only boundaries and the AGY sandbox also request address ranges where needed. | These reads occur after the queue hands off the run. Failure stops launch. A peer job without admission upload pricing may first request the list here. |
 
 ### Waiting for the account's even line
 

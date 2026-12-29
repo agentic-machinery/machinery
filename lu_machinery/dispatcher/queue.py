@@ -759,6 +759,8 @@ def _limits(exc: BaseException) -> list[str]:
 
 
 def _can_wait(exc: BaseException) -> bool:
+    if isinstance(exc, placement.GitHubNetworksPending):
+        return True  # Even a new order may wait for GitHub.
     limits = _limits(exc)
     if isinstance(exc, placement.PlacementError):
         return exc.code in {"placement_server_ineligible", "server_closed"} and limits[0] in _NOTICE_WAITS
@@ -1095,8 +1097,11 @@ class Submission:
                 self.confirmed(exc.decision, exc.head)
         limits = _limits(exc) or [str(reason or bucket)]
         before = cast("Ticket", self.ticket or self.request)
-        unreachable = isinstance(exc, placement.PlacementError) and limits[0] in _OUTAGES
+        reset_at = exc.reset_at if isinstance(exc, placement.GitHubNetworksPending) else None
+        unreachable = isinstance(exc, placement.GitHubNetworksPending) or (
+            isinstance(exc, placement.PlacementError) and limits[0] in _OUTAGES)
         deadline = before.get("peer_retry_until")
+        known = set(before["waits_for"])
         if unreachable:
             now = time.monotonic()
             if deadline is None:
@@ -1105,7 +1110,7 @@ class Submission:
         elif self.decides or self.asked != placement.MAIN or (_PEER_WAIT.intersection(limits) and "queue_order" not in limits):
             # A peer selected by arrive() already answered, even if an earlier order takes the slot.
             deadline = None
-        known = set(before["waits_for"])
+            known.discard("placement_github_networks_unavailable")  # A busy peer can hold its place again.
         # Only its turn put it in the queue, and now the subscription is closed or used up: refused, as a new start is.
         turn_lost = bool(before.get("for_turn")) and "subscription" in limits and not full
         if hold is not None:
@@ -1144,6 +1149,8 @@ class Submission:
         if self.ticket is None:
             try:
                 ticket = self._enqueue({**cast("Ticket", self.request), "limits": limits, "waits_for": waits_for,
+                                         **({"peer_retry_until": deadline, "github_reset_at": reset_at,
+                                             "never_started_reason": str(bucket)} if unreachable else {}),
                                          "holds_back": holds_back, "holds_turn": holds_turn,
                                          "waiting_owner_cap": waiting_owner_cap, "meter": meter,
                                          "for_turn": limits == [_PACE], "line": line})
@@ -1160,7 +1167,7 @@ class Submission:
                 if limits != held["limits"]:
                     held.update(limits_since=store.now(), wait_notified=False)
                 _save({**held, **fallback,
-                       "peer_retry_until": deadline,
+                       "peer_retry_until": deadline, "github_reset_at": reset_at,
                        "limits": limits, "waits_for": waits_for, "holds_back": holds_back,
                        "holds_turn": holds_turn, "waiting_owner_cap": waiting_owner_cap,
                        "meter": meter, "line": line,
@@ -1649,11 +1656,15 @@ def publish_notice(ticket: Mapping[str, Any], recipient: str, event: str, reason
 
     key = store.digest(f"{ticket['run_nonce']}:{event}".encode())
     action = "failed before starting" if event == "failed" else "has waited 60 minutes and remains queued"
+    if event == "failed" and reason == "placement_github_networks_unavailable":
+        action = "failed before starting because GitHub could not supply its address ranges in time"
+    else:
+        action = f"{action} ({reason})"
     try:
         with open_authority_service() as service:
             receipt = service.publish_message(
                 sender=_SENDER, recipients=[recipient], idempotency_key=f"queue-{key}",
-                body=f"Task {ticket['task_id']} {action} ({reason}).",
+                body=f"Task {ticket['task_id']} {action}.",
                 provenance={"Source": _SENDER, "Agent": _SENDER, "Via": "fleet-comms"},
             )
         return receipt.message_id
@@ -1754,6 +1765,17 @@ def _refresh(group: str, leader: Ticket) -> tuple[list[Ticket], list[Ticket]]:
         return ordered, line
 
 
+def _github_hold(ticket: Ticket) -> str | None:
+    """A wall-clock reset forbids a probe even when the monotonic outage window ends."""
+    reset = ticket.get("github_reset_at")
+    if type(reset) is not int or time.time() >= reset:
+        return None
+    deadline = ticket.get("peer_retry_until")
+    if deadline is not None and placement._number(deadline) and time.monotonic() < deadline:
+        return "wait"
+    return "expired"
+
+
 def _ready(ticket: Ticket, ordered: list[Ticket], queues: bool | None, closed: Mapping[str, str]) -> bool:
     if "offset" not in ticket:
         with _locked():
@@ -1767,6 +1789,8 @@ def _ready(ticket: Ticket, ordered: list[Ticket], queues: bool | None, closed: M
         return False
     if ticket["cancelling"] or ticket.get("failed_notice"):
         return True
+    if (hold := _github_hold(ticket)) is not None:
+        return hold == "expired" or bool(ticket.get("prepared_file"))  # check prepared validity in the child
     with contextlib.suppress(OSError, ValueError):
         _warn_if_due(ticket, closed)
     if queues is None:
@@ -1866,6 +1890,7 @@ def main(argv: Sequence[str]) -> int:
     [name, run_nonce] = argv
     error = "queued dispatch ended without an answer"
     first_try = True
+    expired = False
     while True:
         current = _load(directory() / name, run_nonce)
         # A freshly released prepared ticket has not tried yet; attempt immediately before pausing on retries.
@@ -1885,6 +1910,15 @@ def main(argv: Sequence[str]) -> int:
                         (directory() / name).unlink(missing_ok=True)
                         prepared_work.clear_active_waiter_locked(held)
                 return 0
+        hold = _github_hold(ticket)
+        if hold == "wait":
+            if once:
+                return 0
+            continue
+        if hold == "expired":
+            expired = True
+            error = str(placement.GitHubNetworksPending())
+            break
         closed = placement.closed_servers() if ticket.get("server") or "server_closed" in ticket.get("limits", ()) else {}
         with contextlib.suppress(OSError, ValueError):
             _warn_if_due(ticket, closed)
@@ -1918,12 +1952,12 @@ def main(argv: Sequence[str]) -> int:
         with contextlib.suppress(OSError, ValueError), _locked():  # else keep the answer until a record can be written
             if (ticket := _load(directory() / name, run_nonce)) is None:
                 return 0
-            if ticket["tries"] == tries and not ticket.get("failed_notice"):
+            if not expired and ticket["tries"] == tries and not ticket.get("failed_notice"):
                 # Outside record_refusal, the previous limit does not explain the failure. Never send stderr.
                 ticket.update(never_started_reason=str(StartRefusal.SETUP), refusal_reason=None)
             notice = None
             if not (ticket["cancelling"] or ticket.get("prepared_file")):
-                notice = ticket["limits"][0] if ticket["tries"] != tries else ticket["never_started_reason"]
+                notice = ticket["limits"][0] if expired or ticket["tries"] != tries else ticket["never_started_reason"]
                 if error.startswith("queue_retry_failed:"):
                     notice = "queue_retry_failed"
             if _settle(ticket, error, notice=notice):
