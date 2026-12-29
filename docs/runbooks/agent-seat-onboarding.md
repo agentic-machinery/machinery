@@ -176,6 +176,12 @@ establish cross-family independence. Same-family helpers, design panels, and
 channel chat do not satisfy the review gate. Required CI and the exact-head
 cross-family verdict must pass before the accountable owner merges.
 
+When reviewer selection returns `REVIEW_RECORDS_UNREADABLE`, restore the named
+task record or its read access before retrying. When it returns
+`PROVIDER_SAFETY_REFUSAL_NO_ALTERNATE`, wait for another qualified family to
+become available. A new head on the same pull request keeps the earlier
+family exclusion.
+
 ### Delegate is execution, not coordination
 
 #### Shared Python environment
