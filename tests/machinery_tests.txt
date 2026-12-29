@@ -696,6 +696,7 @@ tests/session_canary/test_session_canary_muse_lane.py
 tests/session_canary/test_session_canary_stream_resolution.py
 tests/session_canary/test_shared_hydration.py
 tests/session_streams/test_t3_code.py
+tests/session_streams/test_t3_hooks.py
 tests/storage/test_lesson_sources_backup.py
 tests/storage/test_needs_artifact_hook.py
 tests/storage/test_paths_product_root.py
