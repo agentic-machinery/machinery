@@ -549,3 +549,45 @@ def test_interrupted_copy_rejects_a_changed_or_missing_manifest(tmp_path, monkey
     else:
         manifest.write_bytes(manifest.read_bytes().replace(b"good", b"else"))
     assert transfer.run.collect_artifacts()["state"] == "kept" and not transfer.target.exists()
+
+
+def test_refusal_after_first_frame_exits_without_appending_json(tmp_path, monkeypatch):
+    """A missing later file used to mix an error header into an already successful binary reply."""
+    import io
+
+    from lu_machinery.dispatcher import hands_serve
+
+    transfer = Transfer(tmp_path, monkeypatch)
+    for name in ("a", "b"):
+        (transfer.source / name).write_bytes(b"first")
+    exported = transfer.peer._exported_artifacts(H, transfer.launch)
+    (exported / "artifact-1").unlink()
+    out = io.BytesIO()
+    monkeypatch.setattr(hands_serve, "sys", Mock(stdout=Mock(buffer=out), stderr=io.StringIO()))
+    monkeypatch.setattr(hands_serve.ServeSettings, "load", lambda _: transfer.peer.settings)
+    monkeypatch.setattr(hands_serve, "Host", lambda *_: transfer.peer)
+    monkeypatch.setenv("SSH_ORIGINAL_COMMAND", json.dumps({
+        "v": hands_serve.PROTOCOL, "verb": "artifacts", "h": H, "n": 1, "selected": "11",
+    }))
+    assert hands_serve.main(["--settings", "/settings"]) != 0
+    assert out.getvalue() == b'{"ok":true}\n' + (5).to_bytes(8) + b"first"
+
+
+def test_recovery_retry_replaces_kept_disposition_on_the_terminal_task(tmp_path, monkeypatch):
+    """A successful recovery retry used to leave the task's worktree disposition stuck at kept."""
+    transfer = Transfer(tmp_path, monkeypatch)
+    monkeypatch.setenv("LU_TASKS_DIR", str(transfer.tasks))
+    path = transfer.tasks / f"{TASK}.json"
+    path.write_text(json.dumps({"task_id": TASK, "run_nonce": NONCE, "status": "failed", "schema_version": 2,
+                                "placement": {"server": SERVER}, "worktree_disposition_reason": "unknown"}))
+    with transfer.run._locked() as state:
+        state.update(mode="workspace-write", status="failed", recovery_tree={"dirty": True},
+                     recovery_bundle={"state": "kept", "error": "placement_recovery_failed"})
+    worker._mirror_copy(transfer.run)
+    assert json.loads(path.read_text())["worktree_disposition_reason"] == "placed_dirty_kept"
+    with transfer.run._locked() as state:
+        state["recovery_bundle"] = {"state": "promoted", "path": f"{TASK}.artifacts/placed-{NONCE}.bundle"}
+    worker._mirror_copy(transfer.run)
+    task = json.loads(path.read_text())
+    assert task["worktree_disposition_reason"] == "placed_dirty_recovered"
+    assert task["placement"]["recovery_bundle"]["state"] == "promoted"

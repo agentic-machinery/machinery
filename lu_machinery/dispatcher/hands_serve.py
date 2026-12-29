@@ -180,8 +180,8 @@ class Refusal(Exception):
 
 class NoAnswer(Exception):
     """A passing condition about which this server proves nothing: the host lock held too long, a systemd or git
-    call that timed out, a user manager out of reach, or a start or stop whose outcome is unknown. It sends no
-    reply, so main reads a lost reply and asks again, never a refusal an operator must clear."""
+    call that timed out, a user manager out of reach, a start or stop whose outcome is unknown, or an interrupted
+    stream. The command exits without a complete reply so main can ask again."""
 
 
 # --------------------------------------------------------------------------------------------------- settings
@@ -1067,21 +1067,26 @@ class Host:
         sealed = isinstance(files, dict) and "artifact-manifest" in files
         root = launch / "out" if sealed else launch / "artifacts"
         started = False
-        for index, bit in enumerate(selected):
-            if bit == "0":
-                continue
-            name = f"artifact-{index}"
-            if sealed and isinstance(files, dict) and name not in files:
-                raise Refusal("not_listed")
-            with os.fdopen(_open_regular(root, name), "rb") as source:
-                info = os.fstat(source.fileno())
-                if info.st_nlink != 1 or info.st_uid != os.geteuid():
-                    raise Refusal("artifact_changed")
-                if not started:
-                    stdout.write(b'{"ok":true}\n')
-                    started = True
-                stdout.write(info.st_size.to_bytes(8))
-                shutil.copyfileobj(source, stdout)
+        try:
+            for index, bit in enumerate(selected):
+                if bit == "0":
+                    continue
+                name = f"artifact-{index}"
+                if sealed and isinstance(files, dict) and name not in files:
+                    raise Refusal("not_listed")
+                with os.fdopen(_open_regular(root, name), "rb") as source:
+                    info = os.fstat(source.fileno())
+                    if info.st_nlink != 1 or info.st_uid != os.geteuid():
+                        raise Refusal("artifact_changed")
+                    if not started:
+                        stdout.write(b'{"ok":true}\n')
+                        started = True
+                    stdout.write(info.st_size.to_bytes(8))
+                    shutil.copyfileobj(source, stdout)
+        except Refusal as exc:
+            if started:
+                raise NoAnswer(exc.code) from exc  # a second header would be read as a frame length
+            raise
         if not started:
             raise Refusal("request_invalid")
         stdout.flush()
