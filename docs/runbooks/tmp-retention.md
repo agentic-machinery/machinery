@@ -629,7 +629,10 @@ at a time; a restore during a sweep is refused with exit code 1.
 large manifests in batches and keeps them compressed in memory. Each
 verification can replay the full sequence of nodes. No cache survives
 the command. Restore and ledger inspection still read the original JSON
-lines. An unreadable ledger stops the pass.
+lines. An unreadable ledger stops the pass. If a scheduled preview loses
+its directory watch, later passes verify the previous bytes again. The
+writer lock always disables preview reuse, even when the file looks
+unchanged.
 
 **Durability.** `fsync` on a file does not persist the directory entry that
 names it, so every change to a directory entry is followed by an `fsync` of
