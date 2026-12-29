@@ -1188,7 +1188,7 @@ def test_ended_work_partitions_readable_runs_and_excludes_unreadable_records(
 
 
 def test_monitor_brief_wire_size_for_a_busy_window(work_store, monkeypatch) -> None:
-    """Measure the actual response with the same task files on either revision."""
+    """Refused starts push the brief past 150,000 bytes, or trimming it drops a failure or recent task."""
     from lu_machinery.api.main import create_app
 
     now = datetime.now(UTC)
