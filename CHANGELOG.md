@@ -9,6 +9,42 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.175"></a>
+## [0.1.175] - 2026-12-29
+
+### Added
+
+- Report silent workers to the ordering seat ([#4001](https://github.com/agentic-machinery/machinery/pull/4001))
+- Retain ended AGY, Codex and Claude sessions for 48 hours ([#3984](https://github.com/agentic-machinery/machinery/pull/3984))
+- Hand off Claude leads after 4th compaction with 600K/660K safety net ([#4012](https://github.com/agentic-machinery/machinery/pull/4012))
+
+### Changed
+
+- Refresh quiet statistics when a reader asks ([#4004](https://github.com/agentic-machinery/machinery/pull/4004))
+- Reuse unchanged pull details and share owner readings ([#4006](https://github.com/agentic-machinery/machinery/pull/4006))
+- Cut repeated hourly temp and worktree scans ([#4003](https://github.com/agentic-machinery/machinery/pull/4003))
+- Halve task history and worker preparation CPU in a fixed replay ([#4023](https://github.com/agentic-machinery/machinery/pull/4023))
+- Reuse SSH logins for placed worker mail ([#4025](https://github.com/agentic-machinery/machinery/pull/4025))
+
+### Fixed
+
+- Refuse undecided commands only when they can reach a main folder ([#3985](https://github.com/agentic-machinery/machinery/pull/3985))
+- Email the operator when a coordinator sign-in fails or nears expiry ([#3996](https://github.com/agentic-machinery/machinery/pull/3996))
+- Renew publication proof after shared reader or list changes ([#4007](https://github.com/agentic-machinery/machinery/pull/4007))
+- Count refused starts separately from failed work ([#4008](https://github.com/agentic-machinery/machinery/pull/4008))
+- Resolve real alert subjects and trim guessed allow-lists ([#4018](https://github.com/agentic-machinery/machinery/pull/4018))
+- Show a healthy brief when every reading succeeds ([#4013](https://github.com/agentic-machinery/machinery/pull/4013))
+- Keep drivers within their confirmed leases ([#4010](https://github.com/agentic-machinery/machinery/pull/4010))
+- Name provider safety-filter refusals and rotate away from refusing family ([#4005](https://github.com/agentic-machinery/machinery/pull/4005))
+- Count open pull requests and exclude drafts and holds from Blocked ([#4022](https://github.com/agentic-machinery/machinery/pull/4022))
+- Name unreadable task records and count safety-filter endings ([#4024](https://github.com/agentic-machinery/machinery/pull/4024))
+- Recheck slow purges, preserve cleanup receipts and shorten tmpfs holds ([#4026](https://github.com/agentic-machinery/machinery/pull/4026))
+- Refuse local Semgrep scans outside CI without a failed run ([#4027](https://github.com/agentic-machinery/machinery/pull/4027))
+
+### Removed
+
+- Remove rollovers section from /api/orient ([#4019](https://github.com/agentic-machinery/machinery/pull/4019))
+
 <a id="v0.1.174"></a>
 ## [0.1.174] - 2026-12-29
 
@@ -4338,7 +4374,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.174...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.175...HEAD
+[0.1.175]: https://github.com/agentic-machinery/machinery/compare/v0.1.174...v0.1.175
 [0.1.174]: https://github.com/agentic-machinery/machinery/compare/v0.1.173...v0.1.174
 [0.1.173]: https://github.com/agentic-machinery/machinery/compare/v0.1.172...v0.1.173
 [0.1.172]: https://github.com/agentic-machinery/machinery/compare/v0.1.171...v0.1.172
