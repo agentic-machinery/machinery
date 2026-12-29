@@ -1508,7 +1508,11 @@ def peer_wait(tmp_path, monkeypatch):
     monkeypatch.setattr(authority, "open_authority_service", lambda: contextlib.nullcontext(
         SimpleNamespace(publish_message=lambda **kw: state.messages.append(kw))))
     monkeypatch.setattr(queue, "_still_waiting", lambda *a, **k: True)
-    monkeypatch.setattr(store, "now", lambda: (state.start + timedelta(seconds=state.elapsed)).isoformat())
+
+    def now():
+        return (state.start + timedelta(seconds=state.elapsed)).isoformat()
+
+    monkeypatch.setattr(store, "now", now)
 
     def refuse(code):
         monkeypatch.setenv(queue.TICKET_ENV, f"{first['file']}:{first['run_nonce']}")
