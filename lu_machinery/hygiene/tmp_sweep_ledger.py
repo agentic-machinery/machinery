@@ -166,7 +166,7 @@ class _PackedManifest:
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
         for chunk in self.chunks:
-            yield from json_depth.loads(zlib.decompress(chunk), max_depth=511)
+            yield from json_depth.loads(zlib.decompress(chunk), max_depth=json_depth.MAX_DEPTH_CEILING - 1)
 
 
 def _sweep_record(line: bytes) -> Any:
@@ -178,7 +178,7 @@ def _sweep_record(line: bytes) -> Any:
         start += len(marker)
         header = line[:start] + line[end:].removesuffix(b"\n").removesuffix(b"\r")
         try:
-            record = json_depth.loads(header.decode("ascii"), max_depth=512)
+            record = json_depth.loads(header.decode("ascii"), max_depth=json_depth.MAX_DEPTH_CEILING)
             # Round-trip the envelope to prove this is the unique top-level manifest.
             if (isinstance(record, dict) and record.get("manifest") == [] and header.count(marker) == 1
                     and json.dumps(record, sort_keys=True, separators=(",", ":")).encode() == header):
@@ -189,14 +189,14 @@ def _sweep_record(line: bytes) -> Any:
                     chunk = b"[" + line[start:stop] + b"]"
                     # Validate every batch even for terminal entries. A delimiter in a
                     # string splits invalid JSON, so retry the original line below.
-                    json_depth.loads(chunk.decode("ascii"), max_depth=511)
+                    json_depth.loads(chunk.decode("ascii"), max_depth=json_depth.MAX_DEPTH_CEILING - 1)
                     chunks.append(zlib.compress(chunk, level=1))
                     start = stop + 1
                 record["manifest"] = _PackedManifest(chunks)
                 return record
         except (ValueError, RecursionError):
             pass
-    return json_depth.loads(line.decode("utf-8", errors="replace"), max_depth=512)
+    return json_depth.loads(line.decode("utf-8", errors="replace"), max_depth=json_depth.MAX_DEPTH_CEILING)
 
 
 class Ledger:
@@ -344,7 +344,7 @@ class Ledger:
                         if prefix is not None and len(line) > 4096:
                             record = _sweep_record(line)
                         else:
-                            record = json_depth.loads(line.decode("utf-8", errors="replace"), max_depth=512)
+                            record = json_depth.loads(line.decode("utf-8", errors="replace"), max_depth=json_depth.MAX_DEPTH_CEILING)
                     except ValueError:
                         malformed += 1
                         continue
