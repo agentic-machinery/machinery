@@ -87,5 +87,3 @@ Identity-less lease-v2 packets receive deterministic conservative backfill
 with migration provenance. Lease-v1 still requires its explicit migration.
 Multiple live packets remain fail-closed: list every exact candidate and a
 safe exact-ID next action; never choose by directory order, age, or title.
-Monitor `/api/orient` exposes this read-only projection as `rollovers`; it does
-not select a packet or maintain a separate registry.
