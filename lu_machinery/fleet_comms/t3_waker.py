@@ -20,10 +20,12 @@ from threading import Event
 from typing import Any, Protocol
 
 from lu_machinery.common import json_depth
+from lu_machinery.config_layer import load_config_data
 from lu_machinery.fleet_comms import peer_relay, seat_wait
 from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT, AuthorityDelivery, AuthorityService
 from lu_machinery.orchestration import pr_wait
 from lu_machinery.orchestration.task_family.storage import atomic_write_json
+from lu_machinery.session_streams.model import parse_timestamp
 
 _PROTOCOL = "2026-07-28"
 _LOOPBACK = "127.0.0.1"  # not-a-parameter: bearer credentials must never leave IPv4 loopback
@@ -145,6 +147,15 @@ class Waker:
         runs = {run["runId"]: run["status"] for run in page["recentRuns"]}
         if self.stopped(page):
             return "stopped"
+        # A wake that waits in the queue or was cancelled there is no turn yet. Its key must stay the same.
+        turns = [run for run in page["recentRuns"] if run["status"] not in {"queued", "cancelled"}]
+        latest = max(turns, key=lambda run: run["ordinal"], default=None)
+        if latest is not None and latest["status"] == "failed":
+            # At a usage limit each wake fails at once. Try again now and then, each time with a new key.
+            ended = parse_timestamp(latest["completedAt"] or latest["requestedAt"])
+            if (seat_wait._utc_now() - ended).total_seconds() < load_config_data("t3_seats.yaml")["retry_seconds"]:
+                return "failed"
+            key = _digest(key, latest["runId"])
         # Queue entries have no visible user_message until started. Keep only
         # their run receipts so cancellation survives a lost response/restart.
         for attempt in range(2):

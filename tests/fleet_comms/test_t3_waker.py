@@ -68,6 +68,11 @@ class Server:
             raise ConnectionResetError
         return receipt
 
+    def fail(self, minutes_ago: int) -> None:
+        """The latest turn ended in a failure, for example at a usage limit."""
+        ended = (datetime.now(UTC) - timedelta(minutes=minutes_ago)).isoformat()
+        next(reversed(self.receipts.values())).update(status="failed", completedAt=ended, requestedAt=ended)
+
     def turn(self, by: str, status: str = "completed") -> str:
         """A turn that the waker did not ask for."""
         ordinal = len(self.receipts)
@@ -225,6 +230,38 @@ def test_crash_after_effect_before_ack_reclaims_without_repeating_effect(seat):
         db.acknowledge_delivery(did, worker_id="successor", fence_token=recovered.fence_token)
     server.finish()
     assert replace(waker).tick(timeout=0) == "timeout"
+
+
+def test_after_a_failed_turn_the_mail_wakes_again_until_one_works(seat):
+    """At a usage limit both wakes failed within seconds, and the mail waited for ever after the reset."""
+    waker, server = seat
+    did = mail(waker)
+    assert waker.tick(timeout=0) == "sent"
+    for wakes in (1, 2, 3):
+        server.fail(minutes_ago=5)
+        for _ in range(2):
+            assert replace(waker).tick(timeout=0) == "failed"
+        assert len(server.items) == wakes
+        server.fail(minutes_ago=31)
+        assert replace(waker).tick(timeout=0) == "sent"
+        assert len(server.items) == wakes + 1
+    assert {item["text"] for item in server.items} == {f"You have mail {did}"}
+    assert alerts(waker) == []
+
+
+def test_a_wake_in_the_queue_after_a_failed_turn_is_not_sent_twice(seat):
+    """A queued wake is the newest run. Taking it for the last turn gave the same mail a second wake."""
+    waker, server = seat
+    mail(waker)
+    server.turn("user")
+    server.fail(minutes_ago=31)
+    server.race = True
+    assert waker.tick(timeout=0) == "sent"
+    server.race = server.question = False
+    with pytest.raises(ConnectionResetError):
+        replace(waker).tick(timeout=0)
+    assert replace(waker).tick(timeout=0) == "sent"
+    assert [run["status"] for run in server.receipts.values()] == ["failed", "cancelled", "running"]
 
 
 def alerts(waker: t3_waker.Waker) -> list[str]:

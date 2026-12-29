@@ -71,7 +71,14 @@ pause:
   needs no restart.
 
 T3 v0.1.18 marks only a stopped run as `interrupted`. A crash of T3 Code gives
-`cancelled` and a failed start gives `failed`. Neither pauses the waking.
+`cancelled` and does not pause the waking.
+
+## After a failed turn
+
+At a usage limit or with a refused sign-in every turn fails at once. The probe
+answers `failed`, and the waiter tries again half an hour after the last failure
+(`retry_seconds` in `t3_seats.yaml`). So the waiting mail wakes the coordinator
+soon after the reset. The seat's keeper tells claude-cto about the failure.
 
 ## Recovery
 

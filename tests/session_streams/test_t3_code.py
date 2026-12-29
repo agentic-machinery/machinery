@@ -51,6 +51,7 @@ class Native:
         self.delay = timedelta()
         self.list_override: dict = {}
         self.alerts: list[tuple[str, str]] = []
+        self.error: object = "fixture failure"
 
     def turn(self, thread: str, ordinal: int = 1) -> None:
         run = f"run:thread:{thread.replace(':', '%3A')}:ordinal:{ordinal}"
@@ -70,7 +71,7 @@ class Native:
     def read(self, *args: str) -> object:
         if args[0] == "show":
             row = self.rows[args[1]]
-            return {"thread": row, "messages": [], "error": "fixture failure" if row["status"] == "failed" else None}
+            return {"thread": row, "messages": [], "error": self.error if row["status"] == "failed" else None}
         self.now += self.delay
         return [{**row, **self.list_override} for row in self.rows.values() if not row.get("archived")]
 
@@ -384,6 +385,45 @@ def test_a_long_silent_turn_is_reported_once_and_not_stopped(seat):
     native.rows[THREAD]["updatedAt"] = isoformat_z(native.now)
     assert gate.renew(lease)
     assert len(native.alerts) == 2
+
+
+@pytest.mark.parametrize(
+    ("error", "kind"),
+    [
+        ("You’ve hit your limit. Your usage limit resets later.", "usage limit is reached (resets later)"),
+        ("You've hit your limit · resets 3pm (Europe/Kyiv)", "usage limit is reached (resets 3pm (Europe/Kyiv))"),
+        ("Failed to authenticate: OAuth session expired", "sign-in was refused"),
+        ("cannot read /home/private/key", "see its conversation"),
+        ({"message": "new shape"}, "see its conversation"),
+        ("", "see its conversation"),
+    ],
+)
+def test_a_failed_turn_is_reported_once_and_keeps_the_seat(seat, error, kind):
+    """A coordinator at its usage limit stood still and nobody heard of it."""
+    gate, native = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    native.error = error
+    keys = set()
+    for ordinal in (1, 2):
+        native.turn(THREAD, ordinal)
+        native.rows[THREAD].update(status="failed", activeRunId=None)
+        native.alerts.clear()
+        seen = []
+        for _ in range(4):
+            native.now += timedelta(minutes=2)
+            assert gate.renew(lease)
+            seen.append(len(native.alerts))
+        # T3 can still repair a short failure by itself. Fleet keeps one message for each key.
+        assert seen == [0, 0, 1, 2]
+        ((key, text),) = set(native.alerts)
+        assert kind in text and "private" not in text
+        keys.add(key)
+    # The waker's next try at the same limit is no new event. An unknown failure may be another one.
+    assert len(keys) == (2 if "conversation" in kind else 1)
+    native.turn(THREAD, 3)
+    native.now += timedelta(minutes=10)
+    native.alerts.clear()
+    assert gate.renew(lease) and native.alerts == []
 
 
 def test_unanswered_question_outlives_lease(seat):
@@ -1092,6 +1132,14 @@ def test_an_unproved_end_keeps_the_seat_and_tells_the_cto(seat, manager):
         t3_code.settle(gate, unit)
     assert gate.store.session_state(STREAM, lease.session_id) is SessionState.OPEN
     assert [key for key, _ in native.alerts] == [lease.lease_id]
+
+
+def test_a_seat_commits_under_the_name_of_every_other_claude(monkeypatch):
+    """Git refused a coordinator's commit with "Author identity unknown"."""
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Chosen by T3")
+    given = t3_code.seat_environment({"GIT_COMMITTER_NAME": "Chosen by the wrapper"})
+    assert given["GIT_AUTHOR_NAME"] == "Claude" and given["GIT_AUTHOR_EMAIL"] == "claude@local.invalid"
+    assert given["GIT_COMMITTER_NAME"] == "Chosen by the wrapper"
 
 
 def test_the_seat_gets_the_host_values_of_a_coordinator_not_those_of_t3(manager, monkeypatch):

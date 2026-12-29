@@ -2228,7 +2228,7 @@ def _validate_t3_seats(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     keys = frozenset({
         "lease_seconds", "renew_seconds", "proof_seconds", "read_seconds", "hook_seconds", "command_seconds", "json_depth",
-        "seat_memory_mb", "stop_seconds", "quiet_seconds", "end_seconds",
+        "seat_memory_mb", "stop_seconds", "quiet_seconds", "failed_seconds", "retry_seconds", "end_seconds",
     })
     _check_keys(root, file_path, "", required=keys, allowed=keys)
     for name in keys:
@@ -2241,6 +2241,8 @@ def _validate_t3_seats(data: Any, file_path: Path) -> None:
         _fail(file_path, "hook_seconds", "hook must time out within the proof window")
     if root["quiet_seconds"] <= root["lease_seconds"]:
         _fail(file_path, "quiet_seconds", "a quiet turn is reported only after more than one lease")
+    if root["failed_seconds"] + 2 * root["renew_seconds"] >= root["retry_seconds"]:
+        _fail(file_path, "retry_seconds", "a failed turn is reported before the next wake")
     if root["end_seconds"] <= 3 * root["stop_seconds"] + 7 * root["command_seconds"]:
         _fail(file_path, "end_seconds", "the way back needs time for one try with a hanging user manager")
 
