@@ -71,9 +71,11 @@ Add `--apply` only for the scheduled cleanup. This option replaces the
 settled-only worker pass and the seven-day preview with one worker pass.
 It sets the age and quiet thresholds for unattributed worker scratch.
 The task age, quarantine windows and system temp policy stay unchanged.
-Use it only where the unit reads the three JSON lines and marks each
-successful part independently under the same checks above. A single
-exit status cannot replace the three marks.
+The deployment records each of the three parts as successful only after
+the command exits 0. This mode exits 1 if any part reports errors or
+either completeness flag is missing or false. Each JSON line identifies
+its part and reports both flags. To roll back, resume the three separate
+commands with their existing thresholds and success checks.
 
 The passes share the watched task inventory. A watch failure forces a
 full scan. They also share parsed ledger records, after verifying the

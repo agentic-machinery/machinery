@@ -137,3 +137,19 @@ def test_receipt_paths_need_one_decode_but_still_protect_an_unsettled_task(tmp_p
     assert len(parsed) == 1
     receipt.write_text('{"schema":"receipt","task_id":"example","bad":NaN}')
     assert not sweep.load_tasks(tmp_path).complete
+
+
+def test_three_part_command_withholds_success_on_each_incomplete_probe(monkeypatch, capsys):
+    """The unit uses exit zero to mark all three parts, so a failed probe must block the marks."""
+    for field in ("process_probe_complete", "task_inventory_complete"):
+        def incomplete(part, *, missing=field, **kwargs):
+            result = {"errors": 0, "task_inventory_complete": True, "process_probe_complete": True}
+            if part == "worker-scratch":
+                result[missing] = False
+            return result
+
+        monkeypatch.setattr(sweep, "_scheduled_summary", incomplete)
+        assert sweep.main(["scheduled", "--worker-scratch-hours", "23", "--apply"]) == 1
+        rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert [row["part"] for row in rows] == ["temp", "worker-scratch", "batch-scratch"]
+        assert [row[field] for row in rows] == [True, False, True]

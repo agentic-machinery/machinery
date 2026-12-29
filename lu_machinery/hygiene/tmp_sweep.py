@@ -3529,6 +3529,10 @@ def _scheduled(argv: list[str]) -> int:
             summary = {"errors": 1, "error": str(exc), "process_probe_complete": False,
                        "task_inventory_complete": False}
         failed |= bool(summary["errors"])
+        if args.worker_scratch_hours is not None:
+            # The three-part unit records success for all parts only on exit zero.
+            failed |= (summary.get("process_probe_complete") is not True
+                       or summary.get("task_inventory_complete") is not True)
         print(json.dumps({"part": part, **summary}, sort_keys=True), flush=True)
     return int(failed)
 
