@@ -6,8 +6,8 @@ this module with its settings file. sshd then runs that command whatever the cli
 client's text in ``SSH_ORIGINAL_COMMAND`` (sshd(8), "AUTHORIZED_KEYS FILE FORMAT").
 
 That text is one bounded JSON request checked against a strict per-verb schema. Data travels on stdin (``put``'s
-chunk, ``stage``'s file) and stdout (one JSON header line, then ``get``'s bytes). No shell runs and nothing calls
-``sudo``: every child is an argv list (``systemd-run --user``, ``systemctl --user``, ``git``).
+chunk, ``stage``'s file, ``import_head``'s Git pack) and stdout (one JSON header line, then ``get``'s bytes).
+No shell runs and nothing calls ``sudo``: every child is an argv list (``systemd-run --user``, ``systemctl --user``, ``git``).
 
 Each launch is the transient user unit ``placement.unit_name(h, n)``, started with ``systemd-run --user --collect``.
 Its ``ExecStartPre`` is the gate: no fence, and the launch digest recomputed from the run's identity, this server's
@@ -337,6 +337,7 @@ _FIELD: dict[str, Callable[[object], bool]] = {
     "launch_digest": _matches(placement_base._SHA256), "total": _is_size, "offset": _is_size, "length": _is_size,
     "limit": _is_size, "n": _is_launch, "linger": _is_bool, "spec": _is_spec,
     "origin_url": _matches(_URL), "head": _matches(_COMMIT),
+    "base": lambda value: value is None or _matches(_COMMIT)(value),
     "source_task_id": _matches(placement_base._ID), "source_nonce": _matches(placement_base._NONCE),
     "mode": _is_mode, "push_gate": _is_push_gate, "branch": _is_optional_branch,
 }
@@ -346,6 +347,7 @@ SCHEMA: dict[str, frozenset[str]] = {
     "logins": frozenset(),
     "codex_logins": frozenset(),  # asked by a main that does not know ``logins`` yet; it refuses rows of other accounts
     "can_run": frozenset({"origin_url", "head", "mode", "push_gate", "branch"}),
+    "import_head": frozenset({"origin_url", "head", "base", "length"}),
     "prepare": frozenset({"h", "task_id", "nonce", "spec"}),
     "put": frozenset({"h", "name", "sha256", "total", "offset", "length"}),
     "stage": frozenset({"h", "source_task_id", "source_nonce", "sha256", "length"}),
@@ -608,6 +610,22 @@ class Host:
                 return {"reason": "can_run_timeout"}
             raise NoAnswer("can_run_unconfirmed")
         return reply
+
+    def import_head(self, origin_url: str, head: str, base: str | None, pack: bytes) -> dict[str, str]:
+        """Accept a bounded pack only into the registered object store. No branch or checkout is updated."""
+        primary = self.settings.repositories.get(origin_url)
+        if primary is None:
+            raise Refusal("origin_unknown")
+        timeout = self.settings.git_timeout_s
+        if base and not _has_commit(primary, base, timeout):
+            result = _fetch_commits(primary, origin_url, [base], timeout)
+            if result != "fetched":
+                raise Refusal(result)
+        done = _git(primary, "--no-replace-objects", "index-pack", "--stdin", "--strict",
+                    "--threads=1", timeout=timeout, data=pack)
+        if done.returncode or not _has_commit(primary, head, timeout):
+            raise Refusal("commit_import_failed")
+        return {"head": head}
 
     def prepare(self, h: str, task_id: str, nonce: str, spec: Mapping[str, str]) -> dict[str, Any]:
         if placement_base.run_hash(task_id, nonce) != h:
@@ -1922,14 +1940,14 @@ def _sync_partial(fd: int, part: Path) -> int:
     return os.fstat(fd).st_size
 
 
-def _git(repository: Path, *args: str, timeout: float) -> subprocess.CompletedProcess[bytes]:
+def _git(repository: Path, *args: str, timeout: float, data: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
     """Git with no inherited ``GIT_*`` redirection; a fixed argv list, no shell. A call past ``timeout`` may have
     changed the checkout, so it is ``NoAnswer``: main reads a lost reply, never a refusal."""
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     try:
         return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             ["git", "--no-lazy-fetch", "-C", str(repository), *args], capture_output=True, check=False, env=env,
-            stdin=subprocess.DEVNULL, timeout=timeout)
+            stdin=subprocess.DEVNULL if data is None else None, input=data, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise NoAnswer("git_timeout") from None
 
@@ -2068,8 +2086,8 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
                                   request["branch"])
         elif verb == "prepare":
             header = host.prepare(request["h"], request["task_id"], request["nonce"], request["spec"])
-        elif verb in ("put", "stage"):
-            limit = host.settings.chunk_bytes
+        elif verb in ("put", "stage", "import_head"):
+            limit = host.settings.put_quota_bytes if verb == "import_head" else host.settings.chunk_bytes
             if verb == "stage":  # one whole file, so main's limit for an input applies, not the size of a chunk
                 from lu_machinery.dispatcher import agy_sandbox
 
@@ -2079,7 +2097,9 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
             chunk = stdin.read(request["length"] + 1)  # one byte more proves nothing follows the chunk
             if len(chunk) != request["length"]:
                 raise Refusal("request_invalid")
-            if verb == "stage":
+            if verb == "import_head":
+                header = host.import_head(request["origin_url"], request["head"], request["base"], chunk)
+            elif verb == "stage":
                 header = host.stage(request["h"], request["source_task_id"], request["source_nonce"],
                                     request["sha256"], chunk)
             else:

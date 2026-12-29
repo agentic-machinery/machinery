@@ -235,7 +235,7 @@ class Hands(placement.InProcessHands):
         peer_run, launch = peer.run_dir(h), peer.launch_dir(h, n)
         worktree, out = peer_run / "checkout", launch / "out"
         if self.write is None:
-            worktree.mkdir(parents=True)
+            worktree.mkdir(parents=True, exist_ok=True)  # a real Hands prepare may have checked out the tree
         else:  # hands_serve.prepare's checkout: a linked worktree of the peer's clone at the start head
             run_git(self.scratch / "repo", "worktree", "add", "--detach", str(worktree), self.prepared["head"])
         out.mkdir(parents=True)
@@ -410,6 +410,7 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
     monkeypatch.setattr(cli.host_admission, "check_credit", lambda *a: None)
     monkeypatch.setattr(worker, "_trace_refusal", lambda *a: None)
     monkeypatch.setattr(worker, "_allowance", lambda *a: {})
+    reap = worker._reap_settled
     monkeypatch.setattr(worker, "_reap_settled", lambda *a, **k: None)
     build = worker.runtime_context.build
     monkeypatch.setattr(worker.runtime_context, "build", lambda *a, **k: Invocation(["local-provider"], b"", {}, None))
@@ -462,7 +463,7 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
         worker.supervise(tasks / f"{task}.json", **json.loads(supervisor.getvalue()))
         return worker.wait(task, timeout=1)[0]
 
-    return SimpleNamespace(tasks=tasks, hands=hands, enable=enable, dispatch=dispatch, supervise=supervise,
+    return SimpleNamespace(tasks=tasks, hands=hands, reap=reap, enable=enable, dispatch=dispatch, supervise=supervise,
                            index=index, messages=messages, metadata=metadata, repo=repo,
                            default_config=default_config, bind_state=bind_state, build=build)
 
@@ -1716,6 +1717,150 @@ def test_an_unverifiable_origin_keeps_automatic_work_on_main(world):
     code, output = world.dispatch("--server", PEER)
     assert code == 2 and "URL rewrites cannot be verified" in output.err
     assert not world.hands.hello_calls and store.read(TASK, missing_ok=True) is None
+
+
+@pytest.mark.parametrize("fault", [None, "corrupt", "refused_after_import"])
+def test_unpublished_reader_head_reaches_a_separate_clone_before_admission(world, tmp_path, monkeypatch, fault):
+    """Origin lacks this object. Only an intact transfer and a second successful probe can admit this reader."""
+    from lu_machinery.dispatcher import hands_ssh
+
+    world.enable(weight="normal")
+    peer = tmp_path / "separate"
+    run_git(tmp_path, "clone", "--no-local", str(world.repo), str(peer))
+    run_git(peer, "remote", "set-url", "origin", ORIGIN)
+    base = run_git(world.repo, "rev-parse", "HEAD")
+    run_git(world.repo, "update-ref", "refs/remotes/origin/main", base)
+    (world.repo / "readme").write_text("only on main")
+    run_git(world.repo, "add", "readme")
+    run_git(world.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "Unpublished")
+    head = run_git(world.repo, "rev-parse", "HEAD")
+    run_git(world.repo, "reset", "--soft", base)  # No ref names the requested commit.
+    (tmp_path / "peer-state").mkdir(mode=0o700)
+    host = hands_serve.Host(hands_serve.ServeSettings(PEER, tmp_path / "peer-state", WHEEL, repositories={ORIGIN: peer}),
+                            tmp_path / "unused.json")
+    probes = []
+
+    def probe(origin, target, mode, *_args):
+        probes.append(target)
+        assert origin == ORIGIN and mode == "read-only"
+        if not hands_serve._has_commit(peer, target, 10):
+            return {"reason": "commit_missing"}
+        return {"reason": "review_test_environment_unavailable" if fault == "refused_after_import" else None}
+
+    run = hands_ssh._run
+
+    def ssh(argv, stdin, _timeout, _limit):
+        if argv[0] == git.EXECUTION_SAFE_GIT:
+            return run(argv, stdin, _timeout, _limit)
+        if fault == "corrupt" and stdin:
+            stdin = stdin[:-1] + bytes([stdin[-1] ^ 1])
+        out = io.BytesIO()
+        return hands_serve.serve(host, argv[-1], io.BytesIO(stdin), out), out.getvalue(), True
+
+    client = hands_ssh.SshHands(PEER, address="127.0.0.1", host_key_alias="fixture", identity_file="/k",
+                                known_hosts_file="/h", bind_address="127.0.0.1", private_network_subnet_cidr="127.0.0.0/8")
+    monkeypatch.setattr(host, "can_run", probe)
+    monkeypatch.setattr(hands_ssh, "_run", ssh)
+    monkeypatch.setattr(world.hands, "can_run", client.can_run)
+    monkeypatch.setattr(world.hands, "import_head", client.import_head, raising=False)
+    code, output = world.dispatch("--pinned-head", head)
+    assert code == 0, output.err
+    record = store.read(TASK)
+    if fault:
+        reason = "commit_import_failed" if fault == "corrupt" else "review_test_environment_unavailable"
+        assert record["server"] == "main" and record["placement"]["refused"][PEER] == reason
+        assert run_git(Path(record["worktree_path"]), "rev-parse", "HEAD") == head
+        return
+    assert record["server"] == PEER and probes == [head, head]
+    assert not (world.repo / ".worktrees").exists()
+    nonce = record["run_nonce"]
+    h = placement.run_hash(TASK, nonce)
+    prepare = world.hands.prepare
+
+    def real_checkout(*args):
+        prepare(*args)  # initialize the in-process launch transport
+        return client.prepare(*args)
+
+    monkeypatch.setattr(world.hands, "prepare", real_checkout)
+    settled = world.supervise()
+    assert settled["status"] == "done" and settled["head_sha"] == head, settled.get("error")
+    assert run_git(peer, "rev-parse", "HEAD") == base
+    assert (host.run_dir(h) / "checkout" / "readme").read_text() == "only on main"
+
+
+@pytest.mark.parametrize("when", ["before_prepare", "after_prepare"])
+def test_a_stale_placement_head_never_proves_a_reader_ran_at_the_pin(world, monkeypatch, when):
+    """Refuse a changed launch request or a stale durable prepare receipt before crediting a review."""
+    world.enable()
+    head = run_git(world.repo, "rev-parse", "HEAD")
+    code, output = world.dispatch("--server", PEER, "--pinned-head", head, "--branch", "topic")
+    assert code == 0, output.err
+    if when == "before_prepare":
+        record = store.read(TASK)
+        record["placement_prepare"]["head"] = "b" * 40
+        store.replace(record, store.record_path(TASK))
+    else:
+        project = worker._project_placement
+
+        def stale(record, outcome):
+            outcome["prepared"]["head"] = "b" * 40
+            project(record, outcome)
+
+        monkeypatch.setattr(worker, "_project_placement", stale)
+    settled = world.supervise()
+    assert settled["status"] == "failed" and settled["head_sha"] is None
+    if when == "before_prepare":
+        assert world.hands.provider_execs == 0
+
+
+def test_only_fallback_materializes_the_planned_reader_checkout(world):
+    """The initial peer plan must leave no tree, but a subsequent main reservation needs the pinned files."""
+    world.enable(weight="normal")
+    head = run_git(world.repo, "rev-parse", "HEAD")
+    args = ("--pinned-head", head)
+    code, output = world.dispatch(*args, "--dry-run")
+    assert code == 0, output.err
+    plan = json.loads(output.out)
+    assert plan["server"] == PEER and plan["worktree"] is None
+    world.hands.cannot_run = "commit_unreadable"
+    code, output = world.dispatch(*args)
+    assert code == 0, output.err
+    record = store.read(TASK)
+    assert record["server"] == placement.MAIN and record["placement"]["refused"] == {PEER: "commit_unreadable"}
+    tree = Path(record["worktree_path"])
+    assert (tree / ".git").is_file() and run_git(tree, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_placed_reader_settles_only_the_checkout_its_launcher_created(world, monkeypatch, legacy):
+    """A release change must neither strand an old reader's tree nor inspect the primary in place of a new one."""
+    world.enable()
+    monkeypatch.setattr(worker, "_reap_settled", world.reap)
+    monkeypatch.setattr(worker, "_provider_alive", lambda _: False)
+    monkeypatch.setattr(worker, "_end_own_scope", lambda _: None)
+    head = run_git(world.repo, "rev-parse", "HEAD")
+    code, output = world.dispatch("--server", PEER, "--pinned-head", head, "--branch", "topic")
+    assert code == 0, output.err
+    record = store.read(TASK)
+    tree = world.repo / ".worktrees" / "dispatch" / "codex" / TASK
+    branch = f"codex/{TASK}"
+    assert not tree.exists() and not run_git(world.repo, "branch", "--list", branch)
+    assert "worktree_path" not in record and "cwd" not in record and record.get("worktree_reserved_at") is None
+    if legacy:
+        # Reconstruct the previous launcher's durable v2 record and real linked checkout before supervision.
+        git.create_worktree(world.repo, tree, branch, head)
+        record.update(worktree_path=str(tree), cwd=str(tree), worktree_reserved_at=store.now())
+        store.replace(record, store.record_path(TASK))
+    run_git(world.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "commit", "--allow-empty", "-m", "Unrelated change")
+    current = run_git(world.repo, "rev-parse", "HEAD")
+    settled = world.supervise()
+    assert settled["status"] == "done", settled.get("error")
+    assert settled["head_sha"] == settled["worktree_start_sha"] == settled["worktree_base_sha"] == head
+    assert settled["pinned_head"] == world.hands.prepared["head"] == head
+    assert settled["worktree_disposition"] == ("removed" if legacy else "absent")
+    assert not tree.exists() and not run_git(world.repo, "branch", "--list", branch)
+    assert run_git(world.repo, "rev-parse", "HEAD") == current != head
 
 
 def test_placed_read_only_artifacts_survive_peer_release(world):
