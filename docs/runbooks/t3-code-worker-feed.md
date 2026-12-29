@@ -104,8 +104,10 @@ ignoring ACP prompt instructions. No model is needed.
 
 The first pass after an upgrade renames older rows once and keeps their
 conversations. Preserve the map, project, T3 home and authorization across restarts. The map
-records each launch intent before the request. T3 scopes retry IDs to the
-client session. Resolve outstanding launches before rotating that session.
+records each launch intent before the request. An unanswered request is repeated
+until T3 answers, also for a run that has ended, and its row is then archived.
+T3 v0.1.18 returns the same thread for a repeated ID, also when it is archived.
+It scopes retry IDs to the client session. Resolve outstanding launches before rotating that session.
 If the map is lost, stop the feed and restore it from backup before restarting.
 A wrong reply, missing database or failed call yields an incomplete cycle.
 Check local permissions, the token, the project and T3 availability. Never
@@ -114,7 +116,8 @@ repair a row by matching a title.
 The feed reads v0.1.18's thread, message and run projections in read-only mode.
 It uses the recorded open time because the read watermark can change on rename.
 All T3 changes use MCP. Before an upgrade, repeat the isolated trial including
-an open after failure, a lost reply and a restart.
+an open after failure, a lost reply, a repeated launch of an archived thread and a
+restart.
 
 To switch off, stop supervision, wait for the polling process to exit and run
 the same command with `off` in place of `run`. It disables replies in the map,

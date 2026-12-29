@@ -235,17 +235,15 @@ class Local:
             raise RuntimeError("T3 refused request")
         return dict(result["structuredContent"])
 
-    def launch(self, key: str, title: str, *, recover: bool) -> str | None:
+    def launch(self, key: str, title: str) -> str:
+        """The one thread of this key. T3 answers a repeated request with the same thread, also an archived one."""
         target = dict(projectId=self.project, clientRequestId=key)
-        receipt = None if recover else self.call("launch", **target, title=title, modelSelection=_PROVIDER)
+        receipt = self.call("launch", **target, title=title, modelSelection=_PROVIDER)
         # A foreign receipt must never become a capability to rename or archive.
-        page = self.call("list", **target)
-        if recover and page["threads"] == [] and page["total"] == 0:
-            return None
-        item, = page["threads"]
+        item, = self.call("list", **target)["threads"] or self.call("list", **target, archived=True)["threads"]
         thread = item["threadId"]
-        if receipt is not None and (receipt["runId"] is not None or receipt["modelSelection"] != _PROVIDER
-                                    or receipt["projectId"] != self.project or receipt["threadId"] != thread):
+        if (receipt["runId"] is not None or receipt["modelSelection"] != _PROVIDER
+                or receipt["projectId"] != self.project or receipt["threadId"] != thread):
             raise ValueError("wrong launch")
         if (item["providerInstanceId"] != _PROVIDER["instanceId"] or item["creationSource"] != "mcp"
                 or item["projectId"] != self.project or not re.fullmatch("mcp:launch:[a-f0-9]{64}", thread)):
@@ -322,13 +320,8 @@ class Feed:
                 try:
                     title = ("" if row["state"] == "runs" else row["state"] + " · ") + row["name"]
                     if "thread" not in row:
-                        thread = client.launch(digest(data["salt"], key), title, recover=off or key not in keep)
-                        if thread is None:
-                            # The launch can still be on its way. Look again, never launch again.
-                            if row["finished"] and now - row["finished"] >= self.recent():
-                                del rows[key]
-                            continue
-                        row["thread"] = thread
+                        # An earlier request can still be on its way, so also a row that has to go needs its thread.
+                        row["thread"] = client.launch(digest(data["salt"], key), title)
                         save()
                     if self.sync(db, client, row, title, now, off, key not in keep):
                         row["gone"] = True  # remember it while its record could bring it back

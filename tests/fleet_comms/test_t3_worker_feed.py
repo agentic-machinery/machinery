@@ -65,7 +65,9 @@ class Server:
         if operation in ("launch", "list"):
             key = args["clientRequestId"]
             if operation == "list":
-                found = [self.launches[key]] if key in self.launches else []
+                # T3 lists either active or archived threads, never both.
+                found = [item for item in [self.launches.get(key)]
+                         if item and bool(self.thread(item["threadId"])["archivedAt"]) == args.get("archived", False)]
                 return {"threads": found, "total": len(found)}
             assert "message" not in args and "generateTitle" not in args
             if key not in self.launches:
@@ -251,24 +253,36 @@ def test_rows_that_fall_out_are_archived_once_and_stay_out(trial):
     assert not server.thread(foreign)["archivedAt"] and len(server.launches) == 6
 
 
-def test_launch_that_arrives_after_a_cancellation_is_archived(trial):
+@pytest.mark.parametrize("fault", ["offline", "lost"])
+@pytest.mark.parametrize("hours", [2, 0])
+def test_unanswered_launch_of_a_cancelled_run_leaves_no_open_thread(trial, fault, hours):
     service, server = trial
     path = _write_task(service.tasks, "build")
+    server.fault = fault
+    assert not service.tick(server)
+    (_, request), = [call for call in server.calls if call[0] == "launch"]
+    change(path, status="cancelled", finished_at=datetime.now(UTC).isoformat())
+    service = dataclasses.replace(service, limits={**service.limits, "recent_hours": hours})
+    assert not service.tick(server) and len(service.load()["rows"]) == 1
+    server.fault = None
+    for _ in range(3):
+        assert service.tick(server)
+    server.call("launch", **request)  # the first request arrives at last
+    assert service.tick(server)
+    launched, = server.launches.values()
+    assert server.thread(launched["threadId"])["archivedAt"]
+
+
+def test_off_is_complete_only_after_an_unanswered_launch_is_settled(trial):
+    service, server = trial
+    _write_task(service.tasks, "build")
     server.fault = "offline"
     assert not service.tick(server)
-    (_, launch), = [call for call in server.calls if call[0] == "launch"]
+    assert not service.tick(server, off=True)
     server.fault = None
-    server.calls.clear()
-    change(path, status="cancelled", finished_at=datetime.now(UTC).isoformat())
-    assert service.tick(server)
-    assert not server.launches  # T3 has not finished the first request yet
-    server.call("launch", **launch)
-    server.calls.clear()
-    for _ in range(2):
-        assert service.tick(server)
-    thread, = [item["threadId"] for item in server.launches.values()]
-    assert server.thread(thread)["archivedAt"]
-    assert not [operation for operation, _ in server.calls if operation == "launch"]
+    assert service.tick(server, off=True)
+    launched, = server.launches.values()
+    assert server.thread(launched["threadId"])["settledAt"]
 
 
 @pytest.mark.parametrize("cause", ["lost reply", "wider window"])
