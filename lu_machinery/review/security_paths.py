@@ -34,7 +34,6 @@ SECURITY_SENSITIVE_PATHS = (
     "run-dispatcher.sh",
     "services.sh",
     f"{_MACHINERY}/start-*.sh",
-    f"{_MACHINERY}/session_start.sh",
     f"{_MACHINERY}/install_git_hooks.sh",
     f"{_MACHINERY}/launchers/**",
     f"{_MACHINERY}/lib/*.sh",

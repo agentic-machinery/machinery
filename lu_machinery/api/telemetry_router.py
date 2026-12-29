@@ -1,10 +1,7 @@
 """FastAPI router for local telemetry persistence.
 
 This router owns per-tool timing telemetry from local hooks and the caller-scoped ``/api/telemetry/v1`` queries of
-the ``telemetry-event.v2`` log (``lu_machinery.telemetry.query``). Module-build token telemetry
-(``/api/telemetry/module-builds*``) is a product route in
-``scripts.project_api.module_builds`` under the same prefix (Monitor split,
-C-4687).
+the ``telemetry-event.v2`` log (``lu_machinery.telemetry.query``).
 """
 
 from __future__ import annotations

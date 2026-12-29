@@ -448,7 +448,6 @@ ROUTED = (
     "lu_machinery/ops/smoketest_bridge_stdout_only.sh",
     "lu_machinery/orchestration/run_project_state_reporter.sh",
     "lu_machinery/orchestration/run_scheduled_worktree_cleanup.sh",
-    "lu_machinery/session_start.sh",
     "lu_machinery/wt.sh",
     "lu_machinery/agent_runtime/shims/gh",
     "lu_machinery/agent_runtime/shims/git",

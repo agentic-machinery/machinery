@@ -442,10 +442,9 @@ def _machinery_version() -> str | None:
 #
 # A TTL of ``0`` means "no freshness window at the orient layer": a stored
 # value is never labelled current, so every read refreshes it. Use it for
-# sections that already carry their own downstream cache (e.g. ``pipeline``
-# wraps ``/api/state/summary`` which has its own 60 s TTL — an orient-layer
-# window on top would stack the two and label up-to-119 s old data as
-# fresh, reviewer BLOCKER #1309).
+# sections that already carry their own downstream cache (e.g. a product
+# collector with its own 60 s TTL — an orient-layer window on top would stack
+# the two and label up-to-119 s old data as fresh, reviewer BLOCKER #1309).
 #
 # The section deadlines bound what the request waits for. A collector runs
 # on its own thread, including async collectors with their own event loops.
@@ -496,9 +495,8 @@ _REVIEW_HEAD_RE = re.compile(
 # Machinery sections only. The product contribution adds pipeline, wiki and
 # governance (``ProductContribution.orient_sections``); ``_orient_layout``
 # composes both in the response order the endpoint always had. Pipeline has
-# TTL 0 on purpose: its collector wraps ``/api/state/summary``, which has its
-# own 60 s cache, and stacking both labelled up-to-119 s old data as fresh
-# (reviewer BLOCKER #1309 / B2).
+# TTL 0 on purpose: its collector carries its own 60 s cache, and stacking
+# both labelled up-to-119 s old data as fresh (reviewer BLOCKER #1309 / B2).
 ORIENT_SECTION_KEYS: tuple[str, ...] = tuple(ORIENT_SECTION_TTLS.keys())
 
 # Lean cold-start preset (``?lean=true``): the small, lane-agnostic sections an agent needs to
