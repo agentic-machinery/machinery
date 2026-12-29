@@ -71,13 +71,13 @@ def _run(tmp_path: Path, used: float, publish: _Recorder, stamp: str, *, limits:
 def _setup_hygiene_lease(
     project_root: Path,
     *,
-    stream_id: str = "epic:5703",
+    stream_id: str = "epic:6943",
     holder_agent: str = "codex",
     holder_harness: str = "dispatch-turn",
     holder_task_id: str | None = "turn-hygiene-heldout",
     holder_nonce: str | None = "a" * 32,
     task_status: str | None = "running",
-    task_stream: str | None = "epic:5703",
+    task_stream: str | None = "epic:6943",
     settling_at: str | None = None,
     liveness: str | None = None,
     expires_delta: timedelta = timedelta(hours=1),
@@ -446,6 +446,32 @@ def test_an_unreadable_disk_changes_nothing(tmp_path: Path) -> None:
     assert json.loads(state.read_text())["state"] == "above" and publish.calls == []
 
 
+@pytest.mark.parametrize("registry_available", [True, False], ids=["registry-available", "registry-unavailable"])
+def test_disk_warning_reaches_the_lead_named_in_the_fleet_hygiene_roster(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registry_available: bool
+) -> None:
+    """The Fleet hygiene lead receives the warning even when the issue-stream registry is unavailable."""
+    from lu_machinery.api.session_streams_router import _coordinator_roster, _expected_coordinators
+    from lu_machinery.orchestration import issue_stream_audit
+
+    roster = _coordinator_roster()
+    assert roster is not None and _expected_coordinators(roster)
+    (hygiene_anchor,) = (anchor for anchor, area in roster.items() if area["name"] == "Technical debt and hygiene")
+    now = datetime(2026, 12, 27, 12, 0, 0, tzinfo=UTC)
+    _setup_hygiene_lease(tmp_path, stream_id=hygiene_anchor, task_stream=hygiene_anchor, now=now)
+
+    def registry_unavailable() -> dict[str, list[int]]:
+        raise OSError("issue-stream registry unavailable")
+
+    if not registry_available:
+        monkeypatch.setattr(issue_stream_audit, "load_registry", registry_unavailable)
+    recorder = _RecipientRecorder()
+    watermark.check_and_alert(
+        tmp_path / "state", tmp_path, limits=_LIMITS, probe=_disk(75.0), publish_to=recorder, now=now.isoformat()
+    )
+    assert [recipients for _, _, recipients in recorder.calls] == [("turn-hygiene-heldout",)]
+
+
 def test_active_hygiene_turn_receives_pre_80_warning_and_reap_preserves_cto_visibility(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -505,7 +531,7 @@ def test_active_hygiene_turn_receives_pre_80_warning_and_reap_preserves_cto_visi
         (
             "legacy-seat",
             {"holder_harness": "tmux-launcher", "holder_agent": "codex", "holder_task_id": None, "task_status": None},
-            "codex-devops",
+            "codex-infra",
             True,
         ),
         (
