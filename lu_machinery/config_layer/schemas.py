@@ -2256,11 +2256,7 @@ def _validate_t3_seats(data: Any, file_path: Path) -> None:
 def _validate_task_log_retention(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     keys = frozenset({"schema_version", "compression", "task_storage"})
-    _check_keys(root, file_path, "", required=keys, allowed=keys | {"artifact_index_bytes", "pack_artifacts", "retire_refusals", "refused_age_days"})
-    if "artifact_index_bytes" in root:
-        _require_int(root["artifact_index_bytes"], file_path, "artifact_index_bytes", min_val=1)
-    if "pack_artifacts" in root:
-        _require_bool(root["pack_artifacts"], file_path, "pack_artifacts")
+    _check_keys(root, file_path, "", required=keys, allowed=keys | {"retire_refusals", "refused_age_days"})
     if "retire_refusals" in root:
         _require_bool(root["retire_refusals"], file_path, "retire_refusals")
     if "refused_age_days" in root:

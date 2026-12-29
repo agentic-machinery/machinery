@@ -27,7 +27,7 @@ git show HEAD:lu_machinery/packaging/systemd/learn-ukrainian-tmp-sweep.service |
 ```
 
 - The [task retention pass](#dispatch-stdout-and-stderr-log-expiry-1206) checks
-  its own schedule. With packing disabled, for a nonempty `<task-id>.artifacts/` directory, expiry
+  its own schedule. For a nonempty `<task-id>.artifacts/` directory, expiry
   also needs proof that every file is published or reproducible. One unique
   file or a failed check keeps the directory. Inspect the dry-run reasons
   before deciding what still needs publication.
@@ -979,17 +979,6 @@ These totals are separate from whole-entry expiry. Apply uses the existing
 retention switch and also runs normal expiry. Removed test folders have no
 recovery copy.
 
-#### Packing settled task artifacts (#3198)
-
-Keep `pack_artifacts: false` until lesson tooling owners check external readers.
-With packing enabled, omit `--apply` to preview `packs` and `pack_net_gb` (allocated
-blocks excluding external links). Holds and program references protect loose files.
-Only settled records past seven days and the payload floor qualify.
-Read `<id>.artifacts.index` by original path. Verify size and SHA-256 after reading
-the ZIP `member` (shared for hard links) from `<id>.artifacts.zip`, or use the
-`git` triple with `git -C REPOSITORY show COMMIT:PATH`. Retries verify the original
-ZIP and embedded `index.json`. Preserve both copies on `artifact_pack_withheld`.
-
 #### Lossless compression of settled logs (#3169)
 
 [Check the settlement result](worktree-cleanup.md#logs-at-settlement) first.
@@ -998,7 +987,7 @@ A task can already have compressed logs before the maintenance pass.
 An open tracker entry (`driver_state`) alone allows the sweep to compress
 settled stdout and stderr logs under the usual age, size and checksum checks.
 Any other hold keeps them raw. The tracker blocks expiry and keeps artifacts
-loose because a pack can depend on Git references. The one exception is
+loose. The one exception is
 staged `.inputs`, which still expire on their own schedule. The
 `task-retention-tracker` line and the private receipt count eligible logs
 and their allocated bytes before compression. A log can qualify even if gzip
