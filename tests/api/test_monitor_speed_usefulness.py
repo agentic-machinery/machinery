@@ -1289,6 +1289,21 @@ globalThis.fetch = async (url) => {
     )
 
 
+def test_home_marks_incomplete_pr_counts_beside_the_open_total():
+    """The home table can silently present a page of CI and queue counts as the whole repository."""
+    _node(_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nconst FOLD_PANELS = {") + r"""
+const html = renderRepoStatus({
+  state: 'partial', age_s: 4, bound_s: 210,
+  repositories: [{name: 'Public', status: 'ok', open: 107, missing: 7, drafts: 9, held: 3, queued: 2, ci_red: 37,
+                  coverage_note: 'Showing 100 of 107 open pull requests. 7 missing. Counts incomplete.'}],
+});
+const visible = html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+assert.match(visible, /107 .*9\+ drafts.*3\+ held/);
+assert.match(visible, /2\+ 37\+/);
+assert.match(visible, /100 of 107.*7 missing.*incomplete/);
+""")
+
+
 def test_overview_projects_table_drops_unactionable_pin_column():
     """Defect class: home brief leaks private titles, hides unreadable repos, or drops/unqualifies folded Main CI and Live workers."""
     overview_script = _page_script("index.html", until="\nconst FOLD_PANELS = {")

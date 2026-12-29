@@ -1341,7 +1341,7 @@ PULL_REQUESTS_TTL_S = 120.0
 # plus collection/HTTP margin fit within this display bound.
 PULL_REQUESTS_FRESHNESS_BOUND_S = PULL_REQUESTS_TTL_S + 90.0
 PULL_REQUESTS_TIMEOUT_S = 20.0
-PULL_REQUESTS_PER_REPOSITORY = 50
+PULL_REQUESTS_PER_REPOSITORY = 100
 # GitHub's own title limit: a longer value is not a GitHub PR title and is withheld.
 PR_TITLE_MAX = 256
 REVIEW_STATUS_CONTEXT = "fleet/cross-family-review"
@@ -1358,10 +1358,12 @@ LIVE_WORKERS_MAX_AGE_S = 60.0
 # its consecutive failed readings in this process. The first good reading clears it, and a Monitor
 # restart starts it again.
 _UNKNOWN_SINCE: dict[str, str] = {}
+# A commits connection per PR charges for every requested slot, even in an empty repository.
+# Read the head directly and check its oid against the PR before using its CI and review states.
 _PR_FIELDS = (
     "number title isDraft createdAt headRefName isCrossRepository"
     " mergeQueueEntry { position state }"
-    " commits(last: 1) { nodes { commit { statusCheckRollup { state }"
+    " headRefOid headRef { target { ... on Commit { oid statusCheckRollup { state }"
     f' status {{ context(name: "{REVIEW_STATUS_CONTEXT}") {{ state }} }} }} }} }}'
 )
 
@@ -1378,26 +1380,39 @@ _OPEN_PULLS = (
 )
 
 
-def _merge_states(project_root: Path, repositories: list[tuple[str, str, str] | None], *,
+def _merge_states(project_root: Path, repositories: list[tuple[str, str, str] | None], data: dict[str, Any], *,
                   timeout: float) -> dict[tuple[str, int], object]:
     """GitHub's merge state by repository alias and PR number; a state it did not give is absent.
 
-    GitHub computes this field for each PR, and a fleet's worth exceeds its limit for one query. It is
-    read apart, so that the limit costs merge states and never the public-visibility reading.
+    GitHub computes this field for each PR. Ask only for listed candidates for landing and keep
+    the read separate, so hitting the limit never costs the public-visibility reading.
     """
     if timeout <= 0:  # the first read used the time; the client would take 0 as its own default of 30 s
         return {}
-    query = "query { " + " ".join(
-        f'r{index}: repository(owner: "{entry[1]}", name: "{entry[2]}") {{ {_OPEN_PULLS} {{ nodes {{ number mergeStateStatus }} }} }}'
-        for index, entry in enumerate(repositories) if entry is not None
-    ) + " }"
+    blocks = []
+    for index, entry in enumerate(repositories):
+        if entry is None:
+            continue
+        pulls = _mapping(_mapping(data.get(f"r{index}")).get("pullRequests")).get("nodes")
+        if not isinstance(pulls, list):
+            continue
+        numbers = {pr["number"] for pr in pulls[:PULL_REQUESTS_PER_REPOSITORY]
+                   if isinstance(pr, dict) and _graphql_int(pr.get("number"), 1)
+                   and pr.get("isDraft") is False and not _held_title(pr.get("title"))}
+        fields = [f'p{n}: pullRequest(number: {n}) {{ number mergeStateStatus }}' for n in sorted(numbers)]
+        if fields:
+            blocks.append(f'r{index}: repository(owner: "{entry[1]}", name: "{entry[2]}") {{ {" ".join(fields)} }}')
+    if not blocks:
+        return {}
+    query = "query { " + " ".join(blocks) + " }"
     try:
-        data = _mapping(_graphql_document(project_root, query, timeout=timeout)[0]).get("data")
+        result = _mapping(_graphql_document(project_root, query, timeout=timeout)[0]).get("data")
         return {
             (alias, node["number"]): node["mergeStateStatus"]
-            for alias, repo in _mapping(data).items()
-            for node in _mapping(_mapping(repo).get("pullRequests")).get("nodes") or []
+            for alias, repo in _mapping(result).items()
+            for key, node in _mapping(repo).items()
             if isinstance(node, dict) and _graphql_int(node.get("number"), 1)
+            and key == f'p{node["number"]}'
             and _enum(node.get("mergeStateStatus"), _MERGE_STATE_ENUM)
         }
     except (subprocess.TimeoutExpired, OSError, TypeError):
@@ -1459,11 +1474,8 @@ def _mapping(value: object) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _last_commit(node: dict[str, Any]) -> dict[str, Any]:
-    # PullRequestCommitConnection.nodes is a list of nullable commits.
-    nodes = _mapping(node.get("commits")).get("nodes")
-    last = nodes[-1] if isinstance(nodes, list) and nodes else None
-    return _mapping(_mapping(last).get("commit"))
+def _held_title(value: object) -> bool:
+    return isinstance(value, str) and value.lower().startswith("[hold]")
 
 
 def _recorded_task_reference(
@@ -1516,7 +1528,7 @@ def _recorded_task_reference(
 def _pull_request_row(
     node: dict[str, Any], *, private: bool, repository: str, slugs: frozenset[str], tasks_dir: Path,
 ) -> dict[str, Any]:
-    commit = _last_commit(node)
+    commit = _mapping(_mapping(node.get("headRef")).get("target"))
     rollup = _mapping(commit.get("statusCheckRollup"))
     review = _mapping(_mapping(commit.get("status")).get("context"))
     queue = node.get("mergeQueueEntry") if isinstance(node.get("mergeQueueEntry"), dict) else None
@@ -1542,6 +1554,7 @@ def _pull_request_row(
         "url": f"https://github.com/{repository}/pull/{number}" if number is not None and not private else None,
         "task_reference": task_ref,
         "draft": node.get("isDraft") is True,
+        "held": _held_title(title),
         "created_at": None if private else panel_values.timestamp(node.get("createdAt")),
         "merge_state": panel_values.choice(_lower(node.get("mergeStateStatus")), {
             "behind", "blocked", "clean", "dirty", "draft", "has_hooks", "unknown", "unstable",
@@ -1675,7 +1688,7 @@ _GRAPHQL_INT_MAX = 2**31 - 1
 _DATETIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 
 
-def _graphql_int(value: object, low: int) -> bool:
+def _graphql_int(value: object, low: int) -> TypeGuard[int]:
     return type(value) is int and low <= value <= _GRAPHQL_INT_MAX
 
 
@@ -1685,7 +1698,7 @@ def _enum(value: object, names: frozenset[str]) -> TypeGuard[str]:
 
 
 # Keys every PR node, its commit and its queue entry carry when GitHub answers the query as asked.
-_PR_NODE_KEYS = {"number", "title", "isDraft", "createdAt", "headRefName", "mergeQueueEntry", "commits"}
+_PR_NODE_KEYS = {"number", "title", "isDraft", "createdAt", "headRefName", "mergeQueueEntry", "headRef", "headRefOid"}
 
 
 def _complete_pull_request(node: object) -> bool:
@@ -1704,19 +1717,20 @@ def _complete_pull_request(node: object) -> bool:
             or not isinstance(node["headRefName"], str)
             or not isinstance(created, str) or not _DATETIME.fullmatch(created) or panel_values.timestamp(created) is None):
         return False
-    queue, commits = node["mergeQueueEntry"], node["commits"]
+    queue, head = node["mergeQueueEntry"], node["headRef"]
     # A queue entry, rollup or review context that is present carries a value of GitHub's own type
     # and set; a malformed one must not read as "not queued", "no CI yet" or "none".
     if queue is not None and not (isinstance(queue, dict) and _enum(queue.get("state"), _QUEUE_ENUM)
                                   and _graphql_int(queue.get("position"), 0)):
         return False
-    nodes = commits.get("nodes") if isinstance(commits, dict) else None
-    if not isinstance(nodes, list) or not all(item is None or isinstance(item, dict) for item in nodes):
+    if not isinstance(node["headRefOid"], str) or not node["headRefOid"]:
         return False
-    if not nodes or nodes[-1] is None:
+    if head is None:
         return True
-    commit = nodes[-1].get("commit")
-    if not isinstance(commit, dict) or not commit.keys() >= {"statusCheckRollup", "status"}:
+    commit = _mapping(head).get("target")
+    if not isinstance(commit, dict) or not commit.keys() >= {"oid", "statusCheckRollup", "status"}:
+        return False
+    if commit["oid"] != node["headRefOid"]:
         return False
     rollup, status = commit["statusCheckRollup"], commit["status"]
     if rollup is not None and not (isinstance(rollup, dict) and _enum(rollup.get("state"), _CI_ENUM)):
@@ -1727,6 +1741,21 @@ def _complete_pull_request(node: object) -> bool:
         return False
     context = status["context"]
     return context is None or (isinstance(context, dict) and _enum(context.get("state"), _CI_ENUM))
+
+
+def _pull_coverage(total: int, pulls: list[Any]) -> dict[str, Any]:
+    missing = total - len(pulls)
+    missing_heads = sum(isinstance(pr, dict) and pr.get("headRef") is None and "headRef" in pr for pr in pulls)
+    notes = []
+    if missing:
+        notes.append(f"Showing {len(pulls)} of {total} open pull requests. {missing} missing. Counts incomplete.")
+    if missing_heads:
+        notes.append(f"CI count incomplete. Unavailable PR heads: {missing_heads}.")
+    return {
+        "missing": missing,
+        "missing_heads": missing_heads,
+        "coverage_note": " ".join(notes) or None,
+    }
 
 
 def compute_pull_requests(project_root: Path, *, tasks_dir: Path | None = None) -> dict[str, Any]:
@@ -1793,7 +1822,7 @@ def compute_pull_requests(project_root: Path, *, tasks_dir: Path | None = None) 
     errored = _errored_fields(document, {f"r{index}" for index, ok in enumerate(valid) if ok})
     if errored is None:
         return unknown("github_unavailable" if returncode != 0 else "github_invalid_response")
-    merge_states = _merge_states(project_root, repositories, timeout=deadline - time.monotonic())
+    merge_states = _merge_states(project_root, repositories, data, timeout=deadline - time.monotonic())
     rows = []
     for index, (key, owner, name, display) in enumerate(targets):
         repo = data.get(f"r{index}")
@@ -1822,16 +1851,19 @@ def compute_pull_requests(project_root: Path, *, tasks_dir: Path | None = None) 
         # A missing or null PR node would silently read as fewer open PRs, and a count that is not an
         # integer at least the number of PRs listed is no reading of the open PRs at all.
         if (not isinstance(nodes, list) or not all(_complete_pull_request(node) for node in nodes)
+                or len({node["number"] for node in nodes}) != len(nodes)
                 or not _graphql_int(total, len(nodes))):
             rows.append(_unreadable_row(entry, "github_invalid_response", observed_at, private=private))
             continue
         _UNKNOWN_SINCE.pop(entry["key"], None)
+        nodes = nodes[:PULL_REQUESTS_PER_REPOSITORY]
         rows.append({
             **entry,
             "status": "ok",
             "reason": None,
             "private": private,
             "open_total": total,
+            **_pull_coverage(total, nodes),
             "default_branch": _default_branch_ci(repo, errored="defaultBranchRef" in failed),
             "pin": _pin(repo, private=private, errored="pin" in failed, own=key == SELF_KEY),
             "unknown_since": None,
@@ -1843,7 +1875,7 @@ def compute_pull_requests(project_root: Path, *, tasks_dir: Path | None = None) 
                                   private=private, repository=f"{owner}/{name}",
                                   slugs=frozenset(slug.casefold() for slug in catalog[index].slugs if slug.isascii()),
                                   tasks_dir=records)
-                for node in nodes[:PULL_REQUESTS_PER_REPOSITORY]
+                for node in nodes
             ],
         })
     if returncode != 0 and not any(row["status"] == "ok" for row in rows):
@@ -1901,9 +1933,15 @@ def _with_live_workers(payload: dict[str, Any], counts: dict[str, int] | None) -
         catalog = {}
     seen = 0
     out = []
-    for row in rows:
+    for cached in rows:
+        row = cached
         key = row.get("key") if isinstance(row, dict) else None
         repo = catalog.get(key) if isinstance(key, str) else None
+        # Older cached rows have the total and the list but no explicit coverage.
+        if isinstance(row, dict) and "missing" not in row:
+            pulls, total = row.get("pull_requests"), row.get("open_total")
+            if isinstance(pulls, list) and _graphql_int(total, len(pulls)):
+                row = {**row, **_pull_coverage(total, pulls)}
         if counts is None or repo is None:
             out.append({**row, "live_workers": None} if isinstance(row, dict) else row)
             continue

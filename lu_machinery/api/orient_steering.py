@@ -328,6 +328,12 @@ def _workers_section(ctx: Any, now: datetime) -> dict[str, Any]:
                     unknown_attribution=unknown, placement_complete=placement_complete)
 
 
+def _held(pr: Mapping[str, Any]) -> bool:
+    # Older snapshots only have the public title. New readings carry the flag even when the title is withheld.
+    title = pr.get("title")
+    return pr.get("held") is True or (isinstance(title, str) and title.lower().startswith("[hold]"))
+
+
 def _pull_requests_section(ctx: Any, now: datetime) -> dict[str, Any]:
     prs = _readers().prs
     counts = prs._live_workers(ctx, cache_only=True)
@@ -342,19 +348,25 @@ def _pull_requests_section(ctx: Any, now: datetime) -> dict[str, Any]:
         public = row.get("private") is False
         entry: dict[str, Any] = {"key": key, "status": _token(row.get("status")) or "unknown",
                                  "open": _count(row.get("open_total")), "live_workers": _count(row.get("live_workers"))}
-        failing, queued, blocked, refs = 0, 0, 0, []
+        failing, queued, blocked, drafts, held, refs = 0, 0, 0, 0, 0, []
         for pr in row.get("pull_requests") or []:
             if not isinstance(pr, Mapping):
                 continue
             bad = pr.get("ci") in {"failure", "error"}
             failing += bad
             queued += isinstance(pr.get("queue"), Mapping)
+            draft, on_hold = pr.get("draft") is True, _held(pr)
+            drafts += draft
+            held += on_hold
+            if draft or on_hold:
+                continue
             stuck = pr.get("merge_state") in {"blocked", "dirty", "behind"}
             blocked += stuck
             number = _count(pr.get("number"))
             if public and number and (bad or stuck) and (ref := _ref(f"{row.get('repository')}#{number}")):
                 refs.append(ref)
-        entry.update(ci_failing=failing, queued=queued, blocked=blocked, refs=refs[:5])
+        entry.update(ci_failing=failing, queued=queued, blocked=blocked, drafts=drafts, held=held,
+                     missing=_count(row.get("missing")), coverage_note=row.get("coverage_note"), refs=refs[:5])
         repos.append(entry)
     reason = None if payload.get("status") == "ok" else f"pull_requests_{_token(payload.get('reason')) or 'unknown'}"
     return _section(payload.get("observed_at"), prs.PULL_REQUESTS_FRESHNESS_BOUND_S, now, reason=reason,
@@ -753,18 +765,29 @@ def _brief_prs_and_repos(
         label, main_ci = _repo_label(key, row.get("name"), private, monitor, readers), _token(_map(row.get("default_branch")).get("ci"))
         main_ci_problem = main_ci_problem or main_ci in {"failure", "error"}
         pr_list = row.get("pull_requests") or []
-        repo_rows.append({"name": label, "private": private, "status": _token(row.get("status")) or "unknown",
-                          "reason": _token(row.get("reason")), "unknown_since": _stamp(row.get("unknown_since")),
-                          "open": _count(row.get("open_total")), "queued": sum(1 for p in pr_list if isinstance(p, Mapping) and p.get("queue")),
-                          "ci_red": sum(1 for p in pr_list if isinstance(p, Mapping) and p.get("ci") in {"failure", "error"}),
-                          "main_ci": main_ci, "live_workers": _count(row.get("live_workers"))})
+        summary = {
+            "name": label, "private": private, "status": _token(row.get("status")) or "unknown",
+            "reason": _token(row.get("reason")), "unknown_since": _stamp(row.get("unknown_since")),
+            "open": _count(row.get("open_total")), "missing": _count(row.get("missing")),
+            "coverage_note": row.get("coverage_note"), "missing_heads": _count(row.get("missing_heads")), "main_ci": main_ci,
+            "ci_red": sum(1 for p in pr_list if isinstance(p, Mapping) and p.get("ci") in {"failure", "error"}),
+            "live_workers": _count(row.get("live_workers")),
+        }
+        repo_rows.append(summary)
         if row.get("status") != "ok":
             unreadable.append(label)
             continue
+        drafts = held = queued = 0
         for pr in pr_list:
             if not isinstance(pr, Mapping):
                 continue
             ci_bad, ms = pr.get("ci") in {"failure", "error"}, pr.get("merge_state")
+            draft, on_hold = pr.get("draft") is True, _held(pr)
+            drafts += draft
+            held += on_hold
+            queued += bool(pr.get("queue"))
+            if draft or on_hold:
+                continue
             if not (ci_bad or ms in {"blocked", "dirty", "behind"}):
                 continue
             if private:
@@ -777,24 +800,27 @@ def _brief_prs_and_repos(
                 auto_deps.append((label, ci_bad))
                 continue
             why = "checks failed" if ci_bad else {"dirty": "merge conflict", "behind": "behind main"}.get(str(ms), "cannot merge")
-            items.append({"_tier": 3 if ci_bad else 4, "_draft": pr.get("draft") is True,
+            items.append({"_tier": 3 if ci_bad else 4,
                           "kind": "pull_request", "source": "pull_requests",
                           "title": _clean_text(pr.get("title"), readers, max_len=110) or f"PR #{num}",
                           "ref_label": f"#{num}" if num else None, "project_name": label,
                           "who": "PR author" if ci_bad or ms in {"dirty", "behind"} else "Reviewer / PR author",
-                          "detail": f"draft · {why}" if pr.get("draft") else why,
+                          "detail": why,
                           "url": _safe_url(pr.get("url")) or "/pull-requests", "since": _stamp(pr.get("created_at"))})
+        summary.update(drafts=drafts, held=held, queued=queued)
     if auto_deps:
         dep_repos = list(dict.fromkeys(r for r, _ in auto_deps))
         n = len(auto_deps)
         any_ci, any_merge = any(ci for _, ci in auto_deps), any(not ci for _, ci in auto_deps)
         dep_why = "checks failed / cannot merge" if any_ci and any_merge else ("checks failed" if any_ci else "cannot merge")
-        items.append({"_tier": 6, "_draft": False, "kind": "dependency_updates", "source": "pull_requests", "count": n,
+        items.append({"_tier": 6, "kind": "dependency_updates", "source": "pull_requests", "count": n,
                       "title": f"{n} automated dependency update{'s' if n != 1 else ''}", "ref_label": None,
                       "project_name": dep_repos[0] if len(dep_repos) == 1 else None,
                       "who": "PR author", "detail": dep_why, "url": "/pull-requests", "since": None})
-    state = "partial" if unreadable or payload.get("coverage_partial") else None
-    meta = _brief_src("pull_requests", payload.get("observed_at"), bound, now, state=state, reason="some_repositories_unreadable" if state else None)
+    reason = "some_repositories_unreadable" if unreadable or payload.get("coverage_partial") else None
+    if not reason and any(row["coverage_note"] for row in repo_rows):
+        reason = "pull_request_counts_incomplete"
+    meta = _brief_src("pull_requests", payload.get("observed_at"), bound, now, state="partial" if reason else None, reason=reason)
     return meta, items, private_count, {"repositories": repo_rows, "unattributed_workers": _count(payload.get("live_workers_unattributed")), "main_ci_problem": main_ci_problem}, unreadable
 
 
@@ -1212,7 +1238,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
     login_meta, login_items = safe("sign_ins", lambda: _brief_sign_ins(readers, now), lambda r: (_brief_src("sign_ins", None, 1200, now, reason=r), []))
     blk_sources = {"coordinators": {**coord_meta, "problem": coord_prob}, "pull_requests": pr_meta, "planning": plan_meta, "sign_ins": login_meta}
     raw_blk = [*login_items, *coord_items, *plan_items, *pr_items]
-    raw_blk.sort(key=lambda i: (i.get("_tier", 9), i.get("_weight", 0), i.get("_direct", 0), 1 if i.get("_draft") else 0, i.get("since") or ""))
+    raw_blk.sort(key=lambda i: (i.get("_tier", 9), i.get("_weight", 0), i.get("_direct", 0), i.get("since") or ""))
     blk_items = [{k: v for k, v in item.items() if not k.startswith("_")} for item in raw_blk]
     blk_priv = pr_priv + plan_priv
     blk_total = sum(int(i.get("count", 1)) for i in blk_items) + blk_priv
@@ -1434,6 +1460,8 @@ def _lines(packet: Mapping[str, Any], *, detail: int, profile: str, include_free
     for row in repos:
         refs = [ref for ref in row.get("refs") or [] if _ref(ref)]
         part = f"{row['key']} open={_n(row.get('open'))} fail={_n(row.get('ci_failing'))} queued={_n(row.get('queued'))}"
+        if missing := _count(row.get("missing")):
+            part += f" ({missing} missing, counts incomplete)"
         if detail:
             part += f" blocked={_n(row.get('blocked'))}" + (f" {' '.join(refs[:keep])}" if refs and keep else "")
         parts.append(part)
