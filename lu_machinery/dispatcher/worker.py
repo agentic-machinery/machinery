@@ -3854,6 +3854,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
         if launch_number == 1:  # A Claude login retry keeps this checkout and its already seeded transcript.
             _prepare_native_session(spec)
         invocation = _admit_invocation(spec, _build_invocation(spec, placed_tasks=state_dir), record)
+        admitted = invocation
         launch_env = dict(invocation.env)
         if start is None:
             if refusal := providers.read_only_refusal(spec.agent, invocation.env):
@@ -3869,10 +3870,16 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
         stdout_path = run_dir / "stdout"
         initial = _read_own_cgroup_memory_stats()
         runaway_check = _runaway_check(initial["oom_kill"] if initial else None)
-        with (tempfile.TemporaryFile(dir=ensure_scratch_root()) as stdin, stdout_path.open("xb") as out,
+        with (contextlib.ExitStack() as stack, tempfile.TemporaryFile(dir=ensure_scratch_root()) as stdin,
+              stdout_path.open("xb") as out,
               (run_dir / "stderr").open("xb") as err):
             stdin.write(invocation.stdin or b"")
             stdin.seek(0)
+            conversation = None
+            if (peer_state / "t3").is_dir():
+                from lu_machinery.dispatcher import t3_backend
+
+                conversation = t3_backend.open_run(stack, peer_state, spec, record, admitted, stdout_path)
             child = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                 invocation.argv, stdin=stdin, stdout=out, stderr=err, cwd=worktree, env=invocation.env,
                 start_new_session=True,
@@ -3893,6 +3900,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
 
             def checkpoint() -> None:
                 runaway_check()
+                if conversation is not None:
+                    conversation.checkpoint()
                 report(record.get("last_output_at"))
 
             def sample() -> None:
@@ -3914,6 +3923,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 assert child.returncode is not None  # communicate or _end_lingering collected the exit status
                 _mark_provider_ended(record, path)
                 status = 0 if lingered else child.returncode
+                if conversation is not None:
+                    conversation.finish(status)
                 if status == _PLACED_RUNAWAY_EXIT:
                     # Preserve a provider's own exit code but never accept its last line as our stop report.
                     err.write(b"\n\n")
