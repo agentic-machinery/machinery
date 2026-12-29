@@ -613,6 +613,9 @@ def predecessors(
             result.add("teacher_read")
         elif sid == "teacher_reread" and change == "unchanged":
             result.discard("teacher_repairs")
+            if a1:
+                # Monitor can already have replaced the empty repairs step with its prerequisite.
+                result.discard("ukrainian_check")
             result.add("teacher_read")
         elif sid == "final_read":
             result.add("ukrainian_check")
