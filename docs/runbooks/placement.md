@@ -302,8 +302,17 @@ Main installs the verified tree in one rename. Check the task's `placement.artif
 If main cannot read the charge, task record, recorded settings or placement record, it leaves
 the run and its files on the peer. The charge still counts. Settlement sends one copy alert
 per run to `claude-cto` naming the unreadable record and continues with the other runs.
+
+| Alert reason | What to check on main |
+| --- | --- |
+| `placement_charge_invalid` | Check the charge against its filename, task ID, nonce and run hash. |
+| `task_record_invalid` | Check the task record in the active store or archive. |
+| `placement_settings_invalid` | Check the settings file named by `placement_settings_file` and its entry for this peer. |
+| `placement_record_invalid` | Check the per-run `.placement.json` record and launch history. |
+
 Restore the affected record from a trusted copy for that task and nonce before retrying.
-Keep the charge in place until the peer confirms release.
+Keep the charge in place until the peer confirms release. The existing
+[worktree and scratch cleanup rules](worktree-cleanup.md) still apply.
 
 Before retention, the peer checks the final launch's recovery export even for successful and
 read-only runs. The peer drops the checkout only with a clean recovery manifest or a verified
