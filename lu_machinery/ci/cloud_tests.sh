@@ -21,7 +21,7 @@ set -euo pipefail
 
 case "${1:-}" in
   in-container | as-runner) readonly state=/work ;; # the same folder; some tests hide /tmp
-  *) readonly state=/tmp/cloud-tests ;;             # not-a-parameter: a folder of the throwaway session machine
+  *) readonly state=/tmp/cloud-tests-v2 ;;          # not-a-parameter: a folder of the throwaway session machine
 esac
 readonly ca_bundle=/etc/ssl/certs/ca-certificates.crt # not-a-parameter: Ubuntu's own path
 readonly local_bin=/usr/local/bin                     # not-a-parameter: setup_bubblewrap.sh installs there
@@ -47,6 +47,8 @@ run_host() {
   local commit="$1" origin ca variable
   local -a passed=()
   origin="$(git remote get-url origin)"
+  # Mount only these children. The session state itself stays private to the host user.
+  mkdir "$state/repo" "$state/runner"
   git init --quiet "$state/repo"
   git -C "$state/repo" remote add origin "$origin"
   git -C "$state/repo" fetch --quiet --depth 1 origin "$commit"
@@ -66,7 +68,8 @@ run_host() {
   local -a temporary=(--volume "$state/tmp:/tmp" --volume "$state/var-tmp:/var/tmp") # not-a-parameter: Linux's own paths
   docker run --rm --cidfile "$state/container" --privileged --network host --pid host --ulimit "nofile=$(ulimit -Hn)" "${passed[@]}" \
     "${temporary[@]}" --volume "$browsers:$browsers:ro" \
-    --volume "$state:/work" --volume "$self:/cloud_tests.sh:ro" --volume "$ca:/session-ca.crt:ro" \
+    --volume "$state/repo:/work/repo" --volume "$state/runner:/work/runner" \
+    --volume "$self:/cloud_tests.sh:ro" --volume "$ca:/session-ca.crt:ro" \
     "$image" bash /cloud_tests.sh in-container "$@"
 }
 
@@ -74,7 +77,6 @@ run_host() {
 run_container() {
   export DEBIAN_FRONTEND=noninteractive RUNNER_TEMP="$state/runner"
   export LEARN_UKRAINIAN_CP_PG_DSN=postgresql://postgres:postgres@localhost:5432/lu
-  mkdir -p "$RUNNER_TEMP"
   apt-get update -qq
   apt-get install -qq -y --no-install-recommends bubblewrap ca-certificates curl file gh git git-lfs jq libatomic1 lsof make \
     openssh-client openssh-server postgresql procps python3 rsync shellcheck strace sudo tmux unzip xz-utils zip \
@@ -114,12 +116,14 @@ run_tests() {
   local commit="$1" shard="$2" shards="$3" venv="$RUNNER_TEMP/test-venv" work="$RUNNER_TEMP/pytest"
   local dist="$RUNNER_TEMP/dist" prefix path started code=0
   shift 3
+  [[ "$RUNNER_TEMP" == "$state/runner" ]]
   cd "$state/repo"
   export UV_PYTHON_PREFERENCE=only-managed UV_PYTHON_INSTALL_MIRROR="$python_url"
   UV_PROJECT_ENVIRONMENT="$venv" uv sync --quiet --locked --no-build --no-install-project --all-extras \
     --group test --group typecheck
   UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/build-venv" uv sync --quiet --locked --no-build --only-group build
-  mkdir -p "$RUNNER_TEMP/src" "$work/home" "$work/tmp" "$work/toolchain"
+  mkdir "$RUNNER_TEMP/src"
+  mkdir -p "$work/home" "$work/tmp" "$work/toolchain"
   git archive --format=tar HEAD | tar -x -C "$RUNNER_TEMP/src"
   "$RUNNER_TEMP/build-venv/bin/python" -I -m build --wheel --no-isolation --outdir "$dist" "$RUNNER_TEMP/src" > /dev/null
   "$venv/bin/python" -I -m pip install --quiet --no-index --no-deps "$dist"/*.whl
@@ -162,7 +166,8 @@ run_tests() {
   fi
 
   ln -s "$RUNNER_TEMP/node/bin/node" "$RUNNER_TEMP/node/bin/npm" "$local_bin/bwrap" "$work/toolchain/"
-  rm -rf lu_machinery "$RUNNER_TEMP/src"
+  # Only the fresh clone and archive made for this container can shadow the installed wheel.
+  rm -r -- lu_machinery "$RUNNER_TEMP/src"
   started=$SECONDS
   local -a limits=(-o timeout=120 -o timeout_method=thread -o xfail_strict=true) # not-a-parameter: the values of tests.yml
   env -i PATH="$work/toolchain:/usr/bin:/bin:$RUNNER_TEMP/trufflehog" HOME="$work/home" TMPDIR="$work/tmp" \
@@ -263,9 +268,24 @@ case "${1:-}" in
     # A new run ID starts a new run; the same one asks for the next part of its result.
     run="$1"
     shift
-    if [ "$(cat "$state/run" 2> /dev/null)" != "$run" ]; then
-      rm -rf "$state"
-      mkdir "$state"
+    # Reuse only private state created by this script. Older sessions used a different,
+    # unmarked directory. Never adopt it or follow a pre-existing link under /tmp.
+    previous=
+    if [[ -e "$state" || -L "$state" ]]; then
+      if [[ -L "$state" || ! -d "$state" || ! -O "$state" || "$(stat -c %a -- "$state")" != 700 ||
+            ! -f "$state/.cloud-tests" || -L "$state/.cloud-tests" || ! -f "$state/run" || -L "$state/run" ]]; then
+        echo "refusing to reuse unrecognized cloud test state" >&2
+        exit 1
+      fi
+      previous="$(cat "$state/run")"
+      [[ "$previous" =~ ^run-[0-9a-f]{12}$ ]]
+      if [ "$previous" != "$run" ]; then
+        rm -r -- "$state"
+      fi
+    fi
+    if [ "$previous" != "$run" ]; then
+      mkdir -m 700 "$state"
+      touch "$state/.cloud-tests"
       echo "$run" > "$state/run"
       date +%s > "$state/started"
       setsid nohup bash "$self" detached "$@" > /dev/null 2>&1 < /dev/null &

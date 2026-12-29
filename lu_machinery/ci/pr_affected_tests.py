@@ -96,6 +96,44 @@ TEST = re.compile(r"tests/(?:[^/]+/)*test_[^/]+\.py")
 NODE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)?")
 
 
+# These tests enumerate files (sometimes through a helper or in the installed
+# wheel). Individual names need not occur in the test. Match the diff, including
+# removals, even when an infrastructure edit turns off the import scan.
+_FOLDER_READERS = {
+    "tests/hygiene/test_path_safety.py": (
+        "lu_machinery/**/*.sh", "lu_machinery/**/*.bash", "scripts/**/*.sh", "scripts/**/*.bash", "services.sh",
+        "lu_machinery/**/*.py", "scripts/**/*.py",
+    ),
+    "tests/lint/test_state_path_literals.py": ("lu_machinery/**/*.py",),
+    "tests/imports/test_installed_wheel_imports.py": ("lu_machinery/**/*.py",),
+    "tests/common/test_commit_id.py": (
+        "lu_machinery/ai_agent_bridge/**/*.py", "lu_machinery/dispatcher/**/*.py",
+        "lu_machinery/publish/**/*.py", "lu_machinery/review/**/*.py",
+    ),
+    "tests/security/test_alerts.py": ("lu_machinery/security/*.py",),
+    "tests/config_layer/test_config_layer.py": ("lu_machinery/config/*",),
+    "tests/dispatcher/test_codex_read_only_scratch.py": ("lu_machinery/schemas/*.schema.json",),
+    "tests/agents_extensions/test_skill_instruction_routes.py": (
+        "agents_extensions/shared/skills/**/*.md", "agents_extensions/shared/prompts/**/*.md",
+        "agents_extensions/shared/rules/*.md",
+    ),
+    "tests/dispatcher/test_drive_epic_review_docs.py": (
+        "agents_extensions/shared/skills/**/*.md", "agents_extensions/shared/rules/**/*.md",
+    ),
+    "tests/packaging/test_release_resources.py": ("agents_extensions/shared/**",),
+    "tests/lib/test_launcher_contract.py::test_real_launcher_deploy_is_confined_to_temporary_checkout": (
+        "agents_extensions/shared/skills/**",
+    ),
+    "tests/lib/test_handoff_slot_registry.py": ("tests/fixtures/product_tree/start-*-driver.sh",),
+    "tests/api/test_b0_contract_trace.py": ("lu_machinery/api/dashboards/*.html", "lu_machinery/api/dashboards/*.js"),
+    "tests/api/test_route_contracts.py": ("lu_machinery/api/dashboards/*.html",),
+    "tests/api/test_fleet_dashboard_contract.py": ("lu_machinery/api/dashboards/*.html",),
+    "tests/api/test_telemetry_query_api.py": ("lu_machinery/api/dashboards/*.html",),
+    "tests/packaging/test_systemd_templates.py": ("packaging/systemd/*",),
+    "tests/drill/test_clean_machine_kit.py": ("drill/clean-machine/**",),
+}
+
+
 def guard_file(entry: str) -> str:
     return entry.split("::", 1)[0]
 
@@ -900,24 +938,34 @@ def _plan(base: str, candidate: str, *, importers: bool, required_tests: tuple[s
             for entry in (*closures[label], *files) for path in changed)
         for name in tests
     })
+    paths = [PurePosixPath(path) for path in changed]
+    folder_readers = {
+        test for test, patterns in _FOLDER_READERS.items()
+        if guard_file(test) in selectable and any(path.full_match(pattern) for path in paths for pattern in patterns)
+    }
     required = set(required_tests or ())
     if not required <= set(selectable):
         raise ValueError("required selector test is not a test file the pytest job runs")
-    mandatory = sorted(set(guards) | set(contracts) | required)
-    for name in {guard_file(g) for g in guards} | set(tests) | contract_files | required:
+    mandatory = set(guards) | set(contracts) | required
+    # Sharded runs admit these with the partition's full budget. Charging them
+    # to the single-job guard limit would reject mixed changes that easily fit.
+    if required_tests is None:
+        mandatory.update(folder_readers)
+    pinned = set(guards) | folder_readers
+    for name in {guard_file(g) for g in pinned} | set(tests) | contract_files | required:
         if not TEST.fullmatch(name) or entries.get(name) not in {"100644", "100755"}:
             raise ValueError("test is not a tracked regular file")
         path = Path(name)
         if not path.is_file() or any(p.is_symlink() for p in (path, *path.parents)):
             raise ValueError("missing test or symlinked test path")
-    for entry in guards:
+    for entry in pinned:
         if "::" in entry:
             validate_node(entry)
     durations = json_depth.loads(product_tree_path(*DURATIONS.parts).read_text(encoding="utf-8"), max_depth=512)
     if not isinstance(durations, dict):
         raise ValueError("invalid duration record")
     # A pinned id always runs: its whole file may be deferred by cost even when it changed.
-    selected = sorted(set(mandatory) | set(tests))
+    selected = sorted(mandatory | set(tests))
     unknown = [p for p in selected if p not in durations and "::" not in p]
     for p in selected:
         value = durations.get(p)
@@ -947,7 +995,7 @@ def _plan(base: str, candidate: str, *, importers: bool, required_tests: tuple[s
 
     estimate = 60 + sum(cost(p) for p in selected)
     infrastructure = infrastructure_changed(changed)
-    guard_estimate = 60 + sum(cost(p, set(mandatory)) for p in mandatory)
+    guard_estimate = 60 + sum(cost(p, mandatory) for p in sorted(mandatory))
     reason = (
         "pytest infrastructure changed"
         if infrastructure
@@ -957,12 +1005,12 @@ def _plan(base: str, candidate: str, *, importers: bool, required_tests: tuple[s
         if estimate > SAFE_SECONDS
         else None
     )
-    run = set(mandatory) if reason else set(selected)
+    run = mandatory.copy() if reason else set(selected)
     if reason and not infrastructure:
         # Over the safe budget: changed tests fill what the guards and contract tests
         # leave, cheapest first, so the same rule bounds the mandatory selection and the importers.
         used = guard_estimate
-        for p in sorted(set(tests) - set(mandatory), key=lambda p: (cost(p), p)):
+        for p in sorted(set(tests) - mandatory, key=lambda p: (cost(p), p)):
             if used + cost(p) <= SAFE_SECONDS:
                 run.add(p)
                 used += cost(p)
@@ -1025,6 +1073,7 @@ def _plan(base: str, candidate: str, *, importers: bool, required_tests: tuple[s
         "guards": guards,
         "changed_test_files": tests,
         "contract_test_files": contracts,
+        "folder_reading_tests": sorted(folder_readers),
         "importing_test_files": imported,
         "text_reading_test_files": readers,
         "indirect_importing_test_files": indirect,
@@ -1041,11 +1090,12 @@ def _plan(base: str, candidate: str, *, importers: bool, required_tests: tuple[s
         ),
     }
     if required_tests is not None:
+        mandatory.update(folder_readers)
         executed = execution_tests(sources, selectable) if sources else set()
         try:
-            record = partition_pr_tests(record, executed, durations, default, set(mandatory))
+            record = partition_pr_tests(record, executed, durations, default, mandatory)
         except _ShardLimitError as exc:
-            advice = _split_advice(record, sources, executed, set(mandatory), selectable, durations, default)
+            advice = _split_advice(record, sources, executed, mandatory, selectable, durations, default)
             raise ValueError(f"{exc}{advice}") from None
         # The one-job fill above never sees the six-shard budget. Put back direct importers
         # it deferred, while that budget still holds, without dropping what the partition kept.
