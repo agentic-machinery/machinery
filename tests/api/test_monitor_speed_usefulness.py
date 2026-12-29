@@ -2341,6 +2341,35 @@ assert.match(fleet(ended, 100), /Old reading/);
 """)
 
 
+def test_home_and_fleet_count_compact_outcomes_beyond_the_visible_rows():
+    """A short list must not turn omitted work or refused starts into zeroes."""
+    home = _page_script("index.html", until="\nconst FOLD_PANELS = {")
+    fleet = _page_script("fleet.html", until="\nconst runner =")
+    _node(_DOM + _machinery_js_prelude() + f"const home = new Function('Machinery', {json.dumps(home)} + '\\nreturn renderBriefEnded')(Machinery);\n"
+          + fleet + r"""
+const row = (result, title) => ({result, title, agent: 'codex', ended_at: new Date().toISOString()});
+const ended = {state: 'fresh', age_s: 1, bound_s: 90, window_hours: 12, other_servers: [],
+  total: 40, stopped: 3, failed: 1, deferred: 5, not_started: 12,
+  start_reasons: {deferred: {admission_capacity: 5}, not_started: {route_eligibility: 9, disk_pressure: 3}},
+  items: [...Array.from({length: 20}, (_, i) => row('finished', 'Job ' + i)), row('failed', 'Older failure')]};
+const fleet = section => renderRecent({ended: section});
+for (const render of [home, fleet]) {
+  const words = render(ended).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ');
+  for (const label of ['37 finished', '3 stopped', '1 failed', '5 deferred', '12 not started',
+                       'admission capacity', 'route eligibility', 'disk pressure']) {
+    assert.ok(words.includes(label), words);
+  }
+  assert.match(render({...ended, state: 'partial'}), /at least <strong>37/);
+  assert.doesNotMatch(render({...ended, state: 'unknown'}), /route eligibility/);
+}
+assert.match(home(ended), /Older failure/);
+assert.match(home(ended), /20 more finished or stopped/);
+assert.doesNotMatch(fleet(ended), /Older failure/);
+assert.match(fleet(ended), /21 more tasks/);
+assert.match(fleet(ended), /latest 20 of 41/);
+""")
+
+
 def test_home_renders_deferred_starts_without_crashing_and_separates_their_count():
     """Defect class (#3325 / PR #3940 F1): endedRow throws TypeError on result='deferred', stopping the home page
     from painting, or counts deferred starts in the 'finished or stopped' total."""
