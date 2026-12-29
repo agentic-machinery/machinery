@@ -436,14 +436,17 @@ def enqueue_prepared(
             if task_id in {existing["task_id"], existing.get("current_task_id")}:
                 raise queue.Conflict(queue._ID_TAKEN)
         # Conflict check against active ordinary admission-queue tickets.
-        for ticket in queue._sweep():
+        # A failed ordinary run may still be sending its notice. Retire its ticket with its record.
+        prior = store.read(task_id, missing_ok=True)
+        retiring = prior.get("run_nonce") if prior and is_unspawned_terminal_record(prior) else None
+        for ticket in queue._sweep(retiring=retiring):
             if ticket["file"] == f"{job_digest}.json":
                 raise queue.Conflict(
                     f"start_already_queued: {ticket['task_id']} is already queued for this job"
                 )
             if ticket["task_id"] == task_id:
                 raise queue.Conflict(queue._ID_TAKEN)
-        # Existing task record by name counts as already started unless it is a provably unspawned terminal run.
+        # The sweep can settle a dead waiter, so read the record again before deciding whether to reuse the id.
         previous = store.read(task_id, missing_ok=True)
         if previous is not None:
             if is_unspawned_terminal_record(previous):
