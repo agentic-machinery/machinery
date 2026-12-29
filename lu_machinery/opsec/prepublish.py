@@ -9,16 +9,24 @@ owns destination admission, blocking policy and masked diagnostics.
 
 from __future__ import annotations
 
+import codecs
 import importlib.util
+import io
 import os
 import re
+import stat
 import subprocess
 import sys
+import tarfile
 import unicodedata
-from collections.abc import Mapping
-from functools import wraps
+import zipfile
+import zlib
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from functools import cache, wraps
 from itertools import pairwise
 from pathlib import Path
+from typing import IO
 
 # The directory holding the package, put on sys.path so a short ``opsec.prepublish`` import can
 # still import ``lu_machinery``; an import bootstrap only, never a root for files or state.
@@ -358,10 +366,44 @@ def _map_decimal_digit(ch: str) -> str:
         return ch
 
 
+@cache
+def _normalize_tables() -> tuple[dict[int, str | None], dict[int, None]]:
+    """Build C-speed str.translate tables matching _map_decimal_digit and _is_ignorable_or_format."""
+    strip_table: dict[int, None] = {}
+    map_and_strip_table: dict[int, str | None] = {}
+    category = unicodedata.category
+    decimal = unicodedata.decimal
+    for cp in range(0x110000):
+        if 0xD800 <= cp <= 0xDFFF:
+            continue
+        ch = chr(cp)
+        if (
+            category(ch) == "Cf"
+            or cp in (0x034F, 0x115F, 0x1160, 0x3164, 0xFFA0, 0x17B4, 0x17B5, 0x2065, 0x2800)
+            or 0x180B <= cp <= 0x180F
+            or 0xFE00 <= cp <= 0xFE0F
+            or 0xFFF0 <= cp <= 0xFFF8
+            or 0xE0000 <= cp <= 0xE0FFF
+        ):
+            strip_table[cp] = None
+            map_and_strip_table[cp] = None
+        elif cp > 0x7F:
+            digit = decimal(ch, -1)
+            if digit != -1:
+                map_and_strip_table[cp] = str(digit)
+    return map_and_strip_table, strip_table
+
+
 def normalize_for_scan(text: str) -> str:
     """Normalize text: map decimal digits, strip format/ignorable chars, apply NFKC."""
     if not text or text.isascii():
         return text
+    if len(text) > 1024:
+        map_and_strip_table, strip_table = _normalize_tables()
+        stripped = text.translate(map_and_strip_table)
+        if unicodedata.is_normalized("NFKC", stripped):
+            return stripped
+        return unicodedata.normalize("NFKC", stripped).translate(strip_table)
     mapped_digits = "".join(_map_decimal_digit(ch) for ch in text)
     stripped = "".join(ch for ch in mapped_digits if not _is_ignorable_or_format(ch))
     normalized = unicodedata.normalize("NFKC", stripped)
@@ -471,6 +513,156 @@ def _matches(text: str, tooling: Path) -> list[dict]:
     return _scan(text, _load_matcher(tooling))
 
 
+def _safe_field_name(name: str | None, fallback_index: int) -> str:
+    if name and re.fullmatch(r"[A-Za-z0-9_.\[\]-]{1,80}", name):
+        return name
+    return f"text[{fallback_index + 1}]"
+
+
+# Chunked scanning keeps peak memory bounded on large release payloads while catching
+# matches that cross chunk boundaries.
+_STREAM_TEXT_CHUNK_CHARS = 2 * 1024 * 1024
+_STREAM_TEXT_OVERLAP_CHARS = 4096
+
+
+class _ScanSession:
+    """Single-publish OPSEC scan accumulating hits across texts and streamed release assets."""
+
+    def __init__(
+        self,
+        destination: str,
+        *,
+        environment: dict[str, str] | None = None,
+        tooling: Path | None = None,
+        log_path: Path | None = None,
+    ) -> None:
+        self.destination = destination
+        self.environment = os.environ if environment is None else environment
+        self.reason = self.environment.pop(OVERRIDE, "")
+        self.log_path = log_path
+        self._private = is_private(destination)
+        self._tooling = tooling
+        self._private_pattern: re.Pattern[str] | None = None
+        self._loaded = None
+        self._initialized = False
+        self.private_hits: set[int] = set()
+        self.blocks: list[tuple[str, int]] = []
+        self.locations: list[str] = []
+        self.blocked: set[int] = set()
+        self._item_count = 0
+
+    def _ensure_loaded(self) -> None:
+        if self._initialized or self._private:
+            return
+        self._initialized = True
+        if (_PACKAGE / "common/git_credentials.py").is_file():
+            from lu_machinery.common.git_credentials import private_name_pattern
+
+            try:
+                self._private_pattern = private_name_pattern()
+            except ValueError:
+                raise PublishBlocked("OPSEC: private registry unavailable; write refused.") from None
+        self._tooling = self._tooling or private_tooling()
+        self._loaded = _load_matcher(self._tooling)
+
+    def scan_text(self, text: str, *, field_name: str | None = None, index: int | None = None) -> None:
+        idx = self._item_count if index is None else index
+        self._item_count += 1
+        if self._private:
+            return
+        self._ensure_loaded()
+        normalized = normalize_for_scan(text)
+        if self._private_pattern and self._private_pattern.search(normalized):
+            self.private_hits.add(idx)
+            return
+        self._scan_normalized_chunk(normalized, field_name=field_name, index=idx, line_offset=0)
+
+    def scan_normalized_window(
+        self,
+        text: str,
+        *,
+        field_name: str | None,
+        index: int,
+        line_offset: int,
+    ) -> None:
+        if self._private:
+            return
+        self._ensure_loaded()
+        normalized = normalize_for_scan(text)
+        if self._private_pattern and self._private_pattern.search(normalized):
+            self.private_hits.add(index)
+            return
+        self._scan_normalized_chunk(normalized, field_name=field_name, index=index, line_offset=line_offset)
+
+    def _scan_normalized_chunk(
+        self,
+        normalized: str,
+        *,
+        field_name: str | None,
+        index: int,
+        line_offset: int,
+    ) -> None:
+        loaded = self._loaded
+        if loaded is None:
+            raise PublishBlocked("OPSEC: private matcher unavailable; write refused.")
+        findings = [
+            {"rule_id": rule, "class": level, "start": start, "line": line_offset + normalized.count("\n", 0, start) + 1}
+            for rule, level, start, _ in _validated_matcher_hits(normalized, loaded)
+        ]
+        try:
+            for match in CREDENTIAL_TOKEN_PATTERN.finditer(normalized):
+                start = match.start()
+                findings.append(
+                    {
+                        "rule_id": "5-credential-token",
+                        "class": 5,
+                        "start": start,
+                        "line": line_offset + normalized.count("\n", 0, start) + 1,
+                    }
+                )
+        except (re.error, TypeError, ValueError):
+            raise PublishBlocked("OPSEC: private matcher result incompatible; write refused.") from None
+        safe_name = _safe_field_name(field_name, index)
+        for finding in findings:
+            rule, level = finding["rule_id"], finding["class"]
+            if level <= 5 or rule in loaded[2]:
+                self.blocks.append((rule, level))
+                self.blocked.add(index)
+                location = f"rule={rule} class={level} field={safe_name} line={finding['line']}"
+                if location not in self.locations:
+                    self.locations.append(location)
+
+    def reserve_index(self) -> int:
+        idx = self._item_count
+        self._item_count += 1
+        return idx
+
+    def finish(self) -> None:
+        if self._private:
+            return
+        if self.private_hits:
+            error = PublishBlocked("OPSEC blocked: public text names a private repository.")
+            error.indices = frozenset(self.private_hits)
+            raise error
+        if not self.blocks:
+            return
+        message = (
+            f"OPSEC blocked: {'; '.join(self.locations)}. Remove the flagged detail; for a false positive, "
+            "set LU_OPSEC_OVERRIDE to a reason for this command only."
+        )
+        if self.reason.strip():
+            if self._tooling is not None:
+                authority = _load_override(self._tooling)
+                if authority is not None and _override_admitted(
+                    authority, self.destination, self.blocks, self.reason, self.log_path
+                ):
+                    return
+            message += " The override was not admitted: private override tooling is absent or incompatible."
+        error = PublishBlocked(message)
+        error.indices = frozenset(self.blocked)
+        raise error
+
+
 def check_texts(
     destination: str,
     texts: list[str],
@@ -488,56 +680,748 @@ def check_texts(
     That module (beside the private tooling) decides whether the reason is
     admitted and audits it durably first; without it no override is possible.
     """
-    environment = os.environ if environment is None else environment
-    reason = environment.pop(OVERRIDE, "")
-    if not texts or is_private(destination):
+    session = _ScanSession(destination, environment=environment, tooling=tooling, log_path=log_path)
+    if not texts or session._private:
         return
-    if (_PACKAGE / "common/git_credentials.py").is_file():
-        from lu_machinery.common.git_credentials import private_name_pattern
-
-        try:
-            pattern = private_name_pattern()
-        except ValueError:
-            raise PublishBlocked("OPSEC: private registry unavailable; write refused.") from None
-        if pattern:
-            hits = frozenset(i for i, text in enumerate(texts) if pattern.search(normalize_for_scan(text)))
-            if hits:
-                error = PublishBlocked("OPSEC blocked: public text names a private repository.")
-                error.indices = hits
-                raise error
-    tooling = tooling or private_tooling()
-    loaded = _load_matcher(tooling)
-    blocks = []
-    locations = []
-    blocked = set()
+    # Private repository name checks take precedence over rule matcher hits across all texts.
+    session._ensure_loaded()
+    if session._private_pattern:
+        hits = frozenset(
+            i for i, text in enumerate(texts) if session._private_pattern.search(normalize_for_scan(text))
+        )
+        if hits:
+            error = PublishBlocked("OPSEC blocked: public text names a private repository.")
+            error.indices = hits
+            raise error
     for index, text in enumerate(texts):
-        for finding in _scan(text, loaded):
-            rule, level = finding["rule_id"], finding["class"]
-            if level <= 5 or rule in loaded[2]:
-                blocks.append((rule, level))
-                blocked.add(index)
-                # Names come from option/JSON keys, never from field values.
-                name = field_names[index] if field_names and index < len(field_names) else f"text[{index + 1}]"
-                if not re.fullmatch(r"[A-Za-z0-9_.\[\]-]{1,80}", name):
-                    name = f"text[{index + 1}]"
-                line = finding["line"]
-                location = f"rule={rule} class={level} field={name} line={line}"
-                if location not in locations:
-                    locations.append(location)
-    if not blocks:
-        return
-    message = (
-        f"OPSEC blocked: {'; '.join(locations)}. Remove the flagged detail; for a false positive, "
-        "set LU_OPSEC_OVERRIDE to a reason for this command only."
-    )
-    if reason.strip():
-        authority = _load_override(tooling)
-        if authority is not None and _override_admitted(authority, destination, blocks, reason, log_path):
+        name = field_names[index] if field_names and index < len(field_names) else None
+        session.scan_text(text, field_name=name, index=index)
+    session.finish()
+
+
+# Fixed release archive scan bounds (S3-B-01).
+# Sized to comfortably pass the largest public release assets (e.g. atlas-tree-runtime.zip:
+# ~82 MB compressed, ~438 MB cumulative unpacked across 1,932 members at depth 2) while
+# refusing decompression bombs and deep recursion before memory or disk is exhausted.
+RELEASE_ARCHIVE_MAX_UNPACKED_BYTES = 1024 * 1024 * 1024  # 1 GiB
+RELEASE_ARCHIVE_MAX_MEMBERS = 10_000
+RELEASE_ARCHIVE_MAX_DEPTH = 4
+_ARCHIVE_READ_CHUNK = 1024 * 1024
+_ARCHIVE_PREFIX_BYTES = 512
+_GZIP_HEADER_MAX_BYTES = 64 * 1024
+_MPEG_AUDIO_SYNC_SECOND_BYTES = frozenset({0xFB, 0xFA, 0xF3, 0xF2, 0xE3, 0xE2})
+_M4A_BRANDS = frozenset({b"M4A ", b"M4B ", b"isom", b"mp42", b"iso2"})
+
+
+@dataclass(frozen=True, slots=True)
+class BinaryMember:
+    """One non-text release member admitted only after checking its magic bytes."""
+
+    path: str
+    kind: str
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveLimits:
+    """Bounds enforced while unpacking and scanning release assets."""
+
+    max_unpacked_bytes: int = RELEASE_ARCHIVE_MAX_UNPACKED_BYTES
+    max_members: int = RELEASE_ARCHIVE_MAX_MEMBERS
+    max_depth: int = RELEASE_ARCHIVE_MAX_DEPTH
+
+
+def _is_mp3_magic(head: bytes) -> bool:
+    return head.startswith(b"ID3") or (len(head) >= 2 and head[0] == 0xFF and head[1] in _MPEG_AUDIO_SYNC_SECOND_BYTES)
+
+
+def _is_m4a_magic(head: bytes) -> bool:
+    return len(head) >= 12 and head[4:8] == b"ftyp" and head[8:12] in _M4A_BRANDS
+
+
+# Short written allowlist of non-text release content types: extension + leading magic bytes.
+_ALLOWED_BINARY_TYPES: tuple[tuple[str, frozenset[str], Callable[[bytes], bool]], ...] = (
+    # Pictures
+    ("png", frozenset({".png"}), lambda h: h.startswith(b"\x89PNG\r\n\x1a\n")),
+    ("jpeg", frozenset({".jpg", ".jpeg"}), lambda h: h.startswith(b"\xff\xd8\xff")),
+    ("gif", frozenset({".gif"}), lambda h: h.startswith((b"GIF87a", b"GIF89a"))),
+    ("webp", frozenset({".webp"}), lambda h: len(h) >= 12 and h[:4] == b"RIFF" and h[8:12] == b"WEBP"),
+    ("ico", frozenset({".ico"}), lambda h: h.startswith(b"\x00\x00\x01\x00")),
+    # Sound
+    ("mp3", frozenset({".mp3"}), _is_mp3_magic),
+    ("wav", frozenset({".wav"}), lambda h: len(h) >= 12 and h[:4] == b"RIFF" and h[8:12] == b"WAVE"),
+    ("ogg", frozenset({".ogg", ".opus"}), lambda h: h.startswith(b"OggS")),
+    ("flac", frozenset({".flac"}), lambda h: h.startswith(b"fLaC")),
+    ("m4a", frozenset({".m4a"}), _is_m4a_magic),
+    # Fonts
+    ("woff2", frozenset({".woff2"}), lambda h: h.startswith(b"wOF2")),
+    ("woff", frozenset({".woff"}), lambda h: h.startswith(b"wOFF")),
+    ("ttf", frozenset({".ttf"}), lambda h: h.startswith((b"\x00\x01\x00\x00", b"true"))),
+    ("otf", frozenset({".otf"}), lambda h: h.startswith(b"OTTO")),
+    # Compiled web modules
+    ("wasm", frozenset({".wasm"}), lambda h: h.startswith(b"\x00asm\x01\x00\x00\x00")),
+)
+
+
+def _match_allowed_binary(name: str, head: bytes) -> str | None:
+    """Return the allowed binary type id iff both extension and magic bytes match."""
+    suffix = Path(name).suffix.lower()
+    if not suffix:
+        return None
+    for kind, extensions, matcher in _ALLOWED_BINARY_TYPES:
+        if suffix in extensions and matcher(head):
+            return kind
+    return None
+
+
+def _validate_archive_member_path(name: str) -> None:
+    """Refuse absolute paths, Windows drives/separators, control/bidi chars, or '..' segments."""
+    if (
+        not isinstance(name, str)
+        or not name
+        or name.startswith("/")
+        or "\\" in name
+        or re.match(r"^[A-Za-z]:", name) is not None
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"} for ch in name)
+    ):
+        raise PublishBlocked("OPSEC: release archive member path escapes archive root; write refused.")
+    if any(part == ".." for part in name.split("/")):
+        raise PublishBlocked("OPSEC: release archive member path escapes archive root; write refused.")
+
+
+def _looks_like_tar(prefix: bytes) -> bool:
+    """Detect a POSIX ustar or GNU tar header by magic bytes and valid octal checksum."""
+    if len(prefix) < tarfile.BLOCKSIZE:
+        return False
+    if prefix[257:263] not in (b"ustar\x00", b"ustar "):
+        return False
+    raw_chksum = prefix[148:156].rstrip(b"\x00 ").lstrip(b" ")
+    if not raw_chksum:
+        return False
+    try:
+        expected = int(raw_chksum, 8)
+    except ValueError:
+        return False
+    computed = sum(prefix[:148]) + (8 * 32) + sum(prefix[156:512])
+    return computed == expected
+
+
+def _detect_archive_kind(name: str, prefix: bytes) -> str | None:
+    """Identify gzip, zip/wheel, or tar from magic bytes and filename extension."""
+    lower = name.lower()
+    is_gz_magic = prefix.startswith(b"\x1f\x8b")
+    is_zip_magic = prefix.startswith((b"PK\x03\x04", b"PK\x05\x06"))
+    if lower.endswith((".gz", ".tgz")):
+        if not is_gz_magic:
+            raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.")
+        return "gzip"
+    if lower.endswith((".zip", ".whl")):
+        if not is_zip_magic:
+            raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.")
+        return "zip"
+    if lower.endswith(".tar"):
+        return "tar"
+    if is_gz_magic:
+        return "gzip"
+    if is_zip_magic:
+        return "zip"
+    if _looks_like_tar(prefix):
+        return "tar"
+    return None
+
+
+def _gzip_inner_name(name: str) -> str:
+    lower = name.lower()
+    if lower.endswith(".tgz"):
+        return name[:-4] + ".tar"
+    if lower.endswith(".gz"):
+        return name[:-3] or "content"
+    return name
+
+
+class _ArchiveBudget:
+    def __init__(self, limits: ArchiveLimits) -> None:
+        self.limits = limits
+        self.unpacked_bytes = 0
+        self.members = 0
+        self.stage_seq = 0
+
+    def charge_bytes(self, count: int) -> None:
+        if count <= 0:
             return
-        message += " The override was not admitted: private override tooling is absent or incompatible."
-    error = PublishBlocked(message)
-    error.indices = frozenset(blocked)
-    raise error
+        self.unpacked_bytes += count
+        if self.unpacked_bytes > self.limits.max_unpacked_bytes:
+            raise PublishBlocked(
+                f"OPSEC: release archive unpacked size exceeds limit of {self.limits.max_unpacked_bytes} bytes; "
+                "write refused."
+            )
+
+    def charge_member(self) -> int:
+        self.members += 1
+        if self.members > self.limits.max_members:
+            raise PublishBlocked(
+                f"OPSEC: release archive member count exceeds limit of {self.limits.max_members}; write refused."
+            )
+        return self.members
+
+    def check_depth(self, depth: int) -> None:
+        if depth >= self.limits.max_depth:
+            raise PublishBlocked(
+                f"OPSEC: release archive nesting depth exceeds limit of {self.limits.max_depth}; write refused."
+            )
+
+
+class _PrefixedBinaryStream(io.RawIOBase):
+    """Stream yielding an already-read prefix followed by the remaining underlying stream."""
+
+    def __init__(self, prefix: bytes, rest: IO[bytes]) -> None:
+        super().__init__()
+        self._prefix = prefix
+        self._rest = rest
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        if self._prefix:
+            count = min(len(buffer), len(self._prefix))
+            buffer[:count] = self._prefix[:count]
+            self._prefix = self._prefix[count:]
+            return count
+        data = self._rest.read(len(buffer))
+        if not data:
+            return 0
+        buffer[: len(data)] = data
+        return len(data)
+
+
+class _BoundedMemberReader(io.RawIOBase):
+    """Wrap an archive member stream, charging decoded bytes and verifying exact length."""
+
+    def __init__(
+        self,
+        source: IO[bytes],
+        budget: _ArchiveBudget,
+        *,
+        expected_size: int | None = None,
+        charge: bool = True,
+    ) -> None:
+        super().__init__()
+        self._source = source
+        self._budget = budget
+        self._expected_size = expected_size
+        self._charge = charge
+        self.bytes_read = 0
+        self._eof = False
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        if self._eof:
+            return 0
+        try:
+            data = self._source.read(len(buffer))
+        except (OSError, EOFError, ValueError, RuntimeError, zlib.error, zipfile.BadZipFile, tarfile.TarError):
+            raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.") from None
+        if not data:
+            self._eof = True
+            if self._expected_size is not None and self.bytes_read != self._expected_size:
+                raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.")
+            return 0
+        self.bytes_read += len(data)
+        if self._charge:
+            self._budget.charge_bytes(len(data))
+        if self._expected_size is not None and self.bytes_read > self._expected_size:
+            raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.")
+        buffer[: len(data)] = data
+        return len(data)
+
+
+def _parse_gzip_header_metadata(buf: bytes) -> tuple[bool, str | None, str | None]:
+    """Parse RFC 1952 gzip header to extract FNAME and FCOMMENT without consuming bytes.
+
+    Returns ``(complete, fname, fcomment)``. Raises ``PublishBlocked`` on malformed header.
+    """
+    if len(buf) < 10:
+        return False, None, None
+    if buf[0] != 0x1F or buf[1] != 0x8B or buf[2] != 0x08:
+        raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.")
+    flg = buf[3]
+    if flg & 0xE0:
+        raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.")
+    pos = 10
+    if flg & 0x04:  # FEXTRA
+        if len(buf) < pos + 2:
+            return False, None, None
+        xlen = int.from_bytes(buf[pos : pos + 2], "little")
+        pos += 2 + xlen
+        if len(buf) < pos:
+            return False, None, None
+    fname: str | None = None
+    if flg & 0x08:  # FNAME
+        end = buf.find(b"\x00", pos)
+        if end < 0:
+            return False, None, None
+        fname = buf[pos:end].decode("latin-1")
+        pos = end + 1
+    fcomment: str | None = None
+    if flg & 0x10:  # FCOMMENT
+        end = buf.find(b"\x00", pos)
+        if end < 0:
+            return False, None, None
+        fcomment = buf[pos:end].decode("latin-1")
+        pos = end + 1
+    if flg & 0x02 and len(buf) < pos + 2:  # FHCRC
+        return False, None, None
+    return True, fname, fcomment
+
+
+class _BoundedGzipReader(io.RawIOBase):
+    """Stream-decompress one or more concatenated gzip members with strict bounds and integrity checks."""
+
+    def __init__(
+        self,
+        source: IO[bytes],
+        budget: _ArchiveBudget,
+        *,
+        on_member_header: Callable[[int, str | None, str | None], None],
+    ) -> None:
+        super().__init__()
+        self._source = source
+        self._budget = budget
+        self._on_member_header = on_member_header
+        self._input = b""
+        self._source_done = False
+        self._decoder: zlib._Decompress | None = None
+        self._between = True
+        self._members_started = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def _read_more(self) -> bool:
+        if self._source_done:
+            return False
+        raw = self._source.read(_ARCHIVE_READ_CHUNK)
+        if not raw:
+            self._source_done = True
+            return False
+        self._input += raw
+        return True
+
+    def _start_member(self) -> bool:
+        while len(self._input) < 10 and self._read_more():
+            pass
+        if not self._input:
+            if self._members_started == 0:
+                raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.")
+            return False
+        if not self._input.startswith(b"\x1f\x8b"):
+            raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.")
+        while True:
+            complete, fname, fcomment = _parse_gzip_header_metadata(self._input)
+            if complete:
+                break
+            if len(self._input) >= _GZIP_HEADER_MAX_BYTES or not self._read_more():
+                raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.")
+        member_num = self._budget.charge_member()
+        self._members_started += 1
+        self._on_member_header(member_num, fname, fcomment)
+        self._decoder = zlib.decompressobj(31)
+        self._between = False
+        return True
+
+    def readinto(self, buffer) -> int:
+        size = len(buffer)
+        if not size:
+            return 0
+        while True:
+            if self._between and not self._start_member():
+                return 0
+            decoder = self._decoder
+            if decoder is None:
+                raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.")
+            try:
+                out = decoder.decompress(self._input, size)
+            except zlib.error:
+                raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.") from None
+            if decoder.eof:
+                self._input = decoder.unused_data
+                self._between = True
+            else:
+                self._input = decoder.unconsumed_tail
+            if out:
+                self._budget.charge_bytes(len(out))
+                buffer[: len(out)] = out
+                return len(out)
+            if self._between:
+                continue
+            if self._input:
+                raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.")
+            if not self._read_more():
+                raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.")
+
+
+_TAR_EOF_HEADER_ERROR: type[BaseException] = getattr(tarfile, "EOFHeaderError", tarfile.HeaderError)
+
+
+class _StrictTarInfo(tarfile.TarInfo):
+    """Keep malformed tar headers from becoming tarfile's silent iteration end."""
+
+    @classmethod
+    def fromtarfile(cls, archive: tarfile.TarFile) -> _StrictTarInfo:
+        try:
+            member = super().fromtarfile(archive)
+        except _TAR_EOF_HEADER_ERROR:
+            raise
+        except tarfile.HeaderError as exc:
+            raise tarfile.ReadError(f"invalid tar header: {exc}") from exc
+        if member.size < 0:
+            raise tarfile.ReadError("negative size in tar header")
+        return member
+
+
+class _ReleaseAssetInspector:
+    """Recursively inspect release assets, scanning text and gating non-text binaries."""
+
+    def __init__(
+        self,
+        session: _ScanSession,
+        budget: _ArchiveBudget,
+        stage_dir: Path,
+    ) -> None:
+        self.session = session
+        self.budget = budget
+        self.stage_dir = stage_dir
+        self.binary_members: list[BinaryMember] = []
+
+    def inspect_top_level(self, asset_index: int, public_name: str, frozen_path: Path) -> None:
+        with frozen_path.open("rb") as handle:
+            self._inspect_stream(
+                handle,
+                asset_index=asset_index,
+                logical_name=public_name,
+                display_path=public_name,
+                field_base=f"asset[{asset_index}].content",
+                depth=0,
+                seekable_path=frozen_path,
+            )
+
+    def _inspect_stream(
+        self,
+        stream: IO[bytes],
+        *,
+        asset_index: int,
+        logical_name: str,
+        display_path: str,
+        field_base: str,
+        depth: int,
+        seekable_path: Path | None = None,
+    ) -> None:
+        prefix = self._read_exact_prefix(stream, _ARCHIVE_PREFIX_BYTES)
+        kind = _detect_archive_kind(logical_name, prefix)
+        if kind is not None:
+            self.budget.check_depth(depth)
+            if kind == "gzip":
+                self._inspect_gzip(
+                    io.BufferedReader(_PrefixedBinaryStream(prefix, stream)),
+                    asset_index=asset_index,
+                    logical_name=logical_name,
+                    display_path=display_path,
+                    depth=depth,
+                )
+            elif kind == "zip":
+                self._inspect_zip(
+                    prefix,
+                    stream,
+                    asset_index=asset_index,
+                    display_path=display_path,
+                    depth=depth,
+                    seekable_path=seekable_path,
+                )
+            else:
+                self._inspect_tar(
+                    io.BufferedReader(_PrefixedBinaryStream(prefix, stream)),
+                    asset_index=asset_index,
+                    display_path=display_path,
+                    depth=depth,
+                )
+            return
+        self._inspect_leaf(
+            prefix,
+            stream,
+            logical_name=logical_name,
+            display_path=display_path,
+            field_base=field_base,
+        )
+
+    @staticmethod
+    def _read_exact_prefix(stream: IO[bytes], size: int) -> bytes:
+        chunks = []
+        remaining = size
+        while remaining > 0:
+            chunk = stream.read(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    def _inspect_gzip(
+        self,
+        stream: IO[bytes],
+        *,
+        asset_index: int,
+        logical_name: str,
+        display_path: str,
+        depth: int,
+    ) -> None:
+        first_member = 0
+
+        def on_header(member_num: int, fname: str | None, fcomment: str | None) -> None:
+            nonlocal first_member
+            if first_member == 0:
+                first_member = member_num
+            if fname:
+                _validate_archive_member_path(fname)
+                self.session.scan_text(fname, field_name=f"asset[{asset_index}].member[{member_num}].name")
+            if fcomment:
+                self.session.scan_text(fcomment, field_name=f"asset[{asset_index}].member[{member_num}].meta")
+
+        reader = _BoundedGzipReader(stream, self.budget, on_member_header=on_header)
+        inner_name = _gzip_inner_name(logical_name)
+        self._inspect_stream(
+            io.BufferedReader(reader),
+            asset_index=asset_index,
+            logical_name=inner_name,
+            display_path=display_path,
+            field_base=f"asset[{asset_index}].member[{first_member or self.budget.members + 1}].content",
+            depth=depth + 1,
+        )
+
+    def _inspect_zip(
+        self,
+        prefix: bytes,
+        rest: IO[bytes],
+        *,
+        asset_index: int,
+        display_path: str,
+        depth: int,
+        seekable_path: Path | None,
+    ) -> None:
+        if seekable_path is not None:
+            zip_path = seekable_path
+        else:
+            self.budget.stage_seq += 1
+            zip_path = self.stage_dir / f"stage-{self.budget.stage_seq}.zip"
+        try:
+            if seekable_path is None:
+                with zip_path.open("wb") as staged:
+                    staged.write(prefix)
+                    while chunk := rest.read(_ARCHIVE_READ_CHUNK):
+                        staged.write(chunk)
+            with zipfile.ZipFile(zip_path, "r") as archive:
+                if archive.comment:
+                    try:
+                        comment_text = archive.comment.decode("utf-8")
+                    except UnicodeError:
+                        raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.") from None
+                    self.session.scan_text(comment_text, field_name=f"asset[{asset_index}].meta")
+                for info in archive.infolist():
+                    member_num = self.budget.charge_member()
+                    _validate_archive_member_path(info.filename)
+                    self.session.scan_text(
+                        info.filename, field_name=f"asset[{asset_index}].member[{member_num}].name"
+                    )
+                    if info.comment:
+                        try:
+                            entry_comment = info.comment.decode("utf-8")
+                        except UnicodeError:
+                            raise PublishBlocked(
+                                "OPSEC: release archive is damaged or unreadable; write refused."
+                            ) from None
+                        self.session.scan_text(
+                            entry_comment, field_name=f"asset[{asset_index}].member[{member_num}].meta"
+                        )
+                    if info.flag_bits & 0x1:
+                        raise PublishBlocked(
+                            "OPSEC: release archive contains encrypted or unsupported member; write refused."
+                        )
+                    unix_mode = stat.S_IFMT(info.external_attr >> 16)
+                    if unix_mode not in (0, stat.S_IFREG, stat.S_IFDIR):
+                        raise PublishBlocked(
+                            "OPSEC: release archive contains unsupported or unsafe member type; write refused."
+                        )
+                    if info.is_dir():
+                        continue
+                    with archive.open(info, "r") as raw_member:
+                        bounded = _BoundedMemberReader(
+                            raw_member, self.budget, expected_size=info.file_size, charge=True
+                        )
+                        self._inspect_stream(
+                            io.BufferedReader(bounded),
+                            asset_index=asset_index,
+                            logical_name=info.filename,
+                            display_path=f"{display_path}!{info.filename}",
+                            field_base=f"asset[{asset_index}].member[{member_num}].content",
+                            depth=depth + 1,
+                        )
+        except PublishBlocked:
+            raise
+        except (OSError, EOFError, ValueError, RuntimeError, NotImplementedError, zlib.error, zipfile.BadZipFile):
+            raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.") from None
+        finally:
+            if seekable_path is None:
+                zip_path.unlink(missing_ok=True)
+
+    def _inspect_tar(
+        self,
+        stream: IO[bytes],
+        *,
+        asset_index: int,
+        display_path: str,
+        depth: int,
+    ) -> None:
+        # bufsize=BLOCKSIZE ensures tarfile reads one 512-byte header/data block at a time so
+        # no trailing non-zero bytes hide inside tarfile's internal record buffer.
+        counted = _BoundedMemberReader(stream, self.budget, charge=False)
+        try:
+            with tarfile.open(
+                fileobj=counted, mode="r|", tarinfo=_StrictTarInfo, bufsize=tarfile.BLOCKSIZE
+            ) as archive:
+                for member in archive:
+                    member_num = self.budget.charge_member()
+                    _validate_archive_member_path(member.name)
+                    self.session.scan_text(
+                        member.name, field_name=f"asset[{asset_index}].member[{member_num}].name"
+                    )
+                    for meta_value in (member.uname, member.gname):
+                        if meta_value:
+                            self.session.scan_text(
+                                meta_value, field_name=f"asset[{asset_index}].member[{member_num}].meta"
+                            )
+                    if member.isdir():
+                        continue
+                    if not member.isreg():
+                        raise PublishBlocked(
+                            "OPSEC: release archive contains unsupported or unsafe member type; write refused."
+                        )
+                    extracted = archive.extractfile(member)
+                    if extracted is None:
+                        raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.")
+                    with extracted:
+                        bounded = _BoundedMemberReader(
+                            extracted, self.budget, expected_size=member.size, charge=True
+                        )
+                        self._inspect_stream(
+                            io.BufferedReader(bounded),
+                            asset_index=asset_index,
+                            logical_name=member.name,
+                            display_path=f"{display_path}!{member.name}",
+                            field_base=f"asset[{asset_index}].member[{member_num}].content",
+                            depth=depth + 1,
+                        )
+        except PublishBlocked:
+            raise
+        except (OSError, EOFError, ValueError, tarfile.TarError):
+            raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.") from None
+        if counted.bytes_read < tarfile.BLOCKSIZE:
+            raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.")
+        while trailing := counted.read(_ARCHIVE_READ_CHUNK):
+            if any(trailing):
+                raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.")
+
+    def _inspect_leaf(
+        self,
+        prefix: bytes,
+        rest: IO[bytes],
+        *,
+        logical_name: str,
+        display_path: str,
+        field_base: str,
+    ) -> None:
+        binary_kind = _match_allowed_binary(logical_name, prefix)
+        decoder = codecs.getincrementaldecoder("utf-8")("strict")
+        text_index = self.session.reserve_index()
+        pending_text = ""
+        line_offset = 0
+
+        def drain_as_binary() -> None:
+            if binary_kind is None:
+                raise PublishBlocked("OPSEC: release asset contains disallowed non-text content; write refused.")
+            while rest.read(_ARCHIVE_READ_CHUNK):
+                pass
+            self.binary_members.append(BinaryMember(path=display_path, kind=binary_kind))
+
+        def feed_bytes(chunk: bytes, *, final: bool) -> bool:
+            nonlocal pending_text, line_offset
+            if b"\x00" in chunk:
+                return False
+            try:
+                decoded = decoder.decode(chunk, final)
+            except UnicodeError:
+                return False
+            if decoded:
+                pending_text += decoded
+            while len(pending_text) >= _STREAM_TEXT_CHUNK_CHARS:
+                window = pending_text[:_STREAM_TEXT_CHUNK_CHARS]
+                self.session.scan_normalized_window(
+                    window, field_name=field_base, index=text_index, line_offset=line_offset
+                )
+                advance = _STREAM_TEXT_CHUNK_CHARS - _STREAM_TEXT_OVERLAP_CHARS
+                line_offset += pending_text[:advance].count("\n")
+                pending_text = pending_text[advance:]
+            if final and pending_text:
+                self.session.scan_normalized_window(
+                    pending_text, field_name=field_base, index=text_index, line_offset=line_offset
+                )
+                pending_text = ""
+            return True
+
+        if not feed_bytes(prefix, final=False):
+            drain_as_binary()
+            return
+        while chunk := rest.read(_ARCHIVE_READ_CHUNK):
+            if not feed_bytes(chunk, final=False):
+                drain_as_binary()
+                return
+        if not feed_bytes(b"", final=True):
+            drain_as_binary()
+
+
+def check_release_publish(
+    destination: str,
+    texts: Sequence[str],
+    assets: Sequence[tuple[int, str, Path]],
+    *,
+    stage_dir: Path,
+    environment: dict[str, str] | None = None,
+    tooling: Path | None = None,
+    log_path: Path | None = None,
+    field_names: Sequence[str] | None = None,
+    limits: ArchiveLimits | None = None,
+) -> tuple[BinaryMember, ...]:
+    """Scan release text fields and frozen release assets in one combined OPSEC session.
+
+    Unpacks gzip, zip, wheel and tar archives (including nested archives) within fixed
+    limits, refuses damaged archives, path traversal, unsafe member types and disallowed
+    binaries, and returns every non-text member allowed by magic bytes.
+    """
+    session = _ScanSession(destination, environment=environment, tooling=tooling, log_path=log_path)
+    effective_limits = limits or ArchiveLimits(
+        max_unpacked_bytes=RELEASE_ARCHIVE_MAX_UNPACKED_BYTES,
+        max_members=RELEASE_ARCHIVE_MAX_MEMBERS,
+        max_depth=RELEASE_ARCHIVE_MAX_DEPTH,
+    )
+    budget = _ArchiveBudget(effective_limits)
+    inspector = _ReleaseAssetInspector(session, budget, stage_dir)
+    for index, text in enumerate(texts):
+        name = field_names[index] if field_names and index < len(field_names) else None
+        session.scan_text(text, field_name=name, index=index)
+    for asset_index, public_name, frozen_path in assets:
+        inspector.inspect_top_level(asset_index, public_name, frozen_path)
+    session.finish()
+    return tuple(inspector.binary_members)
 
 
 def _load_override(tooling: Path):

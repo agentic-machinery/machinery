@@ -2002,3 +2002,415 @@ def test_agent_github_identity_refuses_non_ascii_owner_and_repo():
             repo_name="ma\u212achinery",
             api_base_url="https://api.github.com",
         )
+
+
+def _make_gzip_bytes(payload: bytes, *, filename: str = "") -> bytes:
+    import gzip
+
+    buf = io.BytesIO()
+    with gzip.GzipFile(filename=filename, mode="wb", fileobj=buf, mtime=0) as gz:
+        gz.write(payload)
+    return buf.getvalue()
+
+
+def _make_zip_bytes(entries: list[tuple[str, bytes]], *, comment: bytes = b"") -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.comment = comment
+        for name, data in entries:
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def _make_tar_gz_bytes(entries: list[tuple[str, bytes]]) -> bytes:
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data in entries:
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+@pytest.mark.usefixtures("catalog", "synthetic_opsec")
+@pytest.mark.parametrize(
+    "case",
+    ["gzip-content", "gzip-header-name", "zip-content", "zip-member-name", "zip-comment",
+     "wheel-content", "wheel-member-name", "tar-gz-content", "tar-gz-member-name",
+     "nested-gz-in-zip", "nested-zip-in-tar-gz", "nested-gz-in-gz", "magic-without-ext"],
+)
+def test_release_asset_refuses_marker_in_archives(case, tmp_path):
+    """Defect class (S3-B-01 / AC-01): markers inside gzip, zip, wheel, tar.gz or nested archives bypass release scan."""
+    from tests.opsec_fixtures import TOKEN
+
+    marker = f"fixture {TOKEN} marker\n".encode()
+    clean = b'{"ok": true}\n'
+    if case == "gzip-content":
+        path = tmp_path / "manifest.json.gz"
+        path.write_bytes(_make_gzip_bytes(marker))
+    elif case == "gzip-header-name":
+        path = tmp_path / "manifest.json.gz"
+        path.write_bytes(_make_gzip_bytes(clean, filename=f"{TOKEN}.json"))
+    elif case == "zip-content":
+        path = tmp_path / "bundle.zip"
+        path.write_bytes(_make_zip_bytes([("data/payload.json", marker)]))
+    elif case == "zip-member-name":
+        path = tmp_path / "bundle.zip"
+        path.write_bytes(_make_zip_bytes([(f"data/{TOKEN}.txt", clean)]))
+    elif case == "zip-comment":
+        path = tmp_path / "bundle.zip"
+        path.write_bytes(_make_zip_bytes([("ok.txt", clean)], comment=marker))
+    elif case == "wheel-content":
+        path = tmp_path / "pkg-0.1.0-py3-none-any.whl"
+        path.write_bytes(_make_zip_bytes([("pkg/__init__.py", marker), ("pkg-0.1.0.dist-info/METADATA", b"Name: pkg\n")]))
+    elif case == "wheel-member-name":
+        path = tmp_path / "pkg-0.1.0-py3-none-any.whl"
+        path.write_bytes(_make_zip_bytes([(f"pkg/{TOKEN}.py", b"x = 1\n")]))
+    elif case == "tar-gz-content":
+        path = tmp_path / "pkg-0.1.0.tar.gz"
+        path.write_bytes(_make_tar_gz_bytes([("pkg-0.1.0/src.py", marker)]))
+    elif case == "tar-gz-member-name":
+        path = tmp_path / "pkg-0.1.0.tar.gz"
+        path.write_bytes(_make_tar_gz_bytes([(f"pkg-0.1.0/{TOKEN}.py", b"x = 1\n")]))
+    elif case == "nested-gz-in-zip":
+        path = tmp_path / "runtime.zip"
+        path.write_bytes(_make_zip_bytes([("entries/p00.json.gz", _make_gzip_bytes(marker))]))
+    elif case == "nested-zip-in-tar-gz":
+        path = tmp_path / "outer.tar.gz"
+        path.write_bytes(_make_tar_gz_bytes([("inner/bundle.zip", _make_zip_bytes([("note.txt", marker)]))]))
+    elif case == "nested-gz-in-gz":
+        path = tmp_path / "double.gz"
+        path.write_bytes(_make_gzip_bytes(_make_gzip_bytes(marker)))
+    else:
+        path = tmp_path / "opaque.dat"
+        path.write_bytes(_make_gzip_bytes(marker))
+
+    sent = []
+
+    def send(argv, **kwargs):
+        sent.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    with pytest.raises(gate.PublishBlocked, match="OPSEC blocked"):
+        pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(path)], env={}, runner=send)
+    assert sent == []
+    with pytest.raises(gate.PublishBlocked, match="OPSEC blocked"):
+        pub.publish(
+            "release-create", repo="unit/public", tag="v1", notes="clean", assets=[pub.Asset(path)], env={}, runner=send
+        )
+    assert sent == []
+
+
+@pytest.mark.usefixtures("catalog", "synthetic_opsec")
+def test_release_asset_passes_real_release_shapes_and_reports_binaries(tmp_path, capsys):
+    """Defect class (S3-B-01 / AC-02): real release shapes fail or allowed binaries leave without being named."""
+    # Real release shapes across our public repositories:
+    manifest_gz = tmp_path / "lexicon-manifest.json.gz"
+    manifest_gz.write_bytes(_make_gzip_bytes('{"word": "слово", "count": 1}\n'.encode()))
+
+    atlas_zip = tmp_path / "atlas-tree-runtime.zip"
+    atlas_zip.write_bytes(
+        _make_zip_bytes([
+            ("atlas/current.json", b'{"version": "v1"}\n'),
+            ("atlas/entries/p00.json.gz", _make_gzip_bytes('{"lemma": "мова"}\n'.encode())),
+        ])
+    )
+
+    wheel = tmp_path / "lu_machinery-0.1.0-py3-none-any.whl"
+    wheel.write_bytes(
+        _make_zip_bytes([
+            ("lu_machinery/__init__.py", b'__version__ = "0.1.0"\n'),
+            ("lu_machinery-0.1.0.dist-info/METADATA", b"Metadata-Version: 2.1\nName: lu-machinery\n"),
+        ])
+    )
+
+    sdist = tmp_path / "lu_machinery-0.1.0.tar.gz"
+    sdist.write_bytes(
+        _make_tar_gz_bytes([
+            ("lu_machinery-0.1.0/pyproject.toml", b'[project]\nname = "lu-machinery"\n'),
+            ("lu_machinery-0.1.0/lu_machinery/__init__.py", b"VALUE = 1\n"),
+        ])
+    )
+
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe"
+    jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\xff\xd9"
+    gif_bytes = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff"
+    woff2_bytes = b"wOF2\x00\x01\x00\x00\xff\xfe\xfd"
+    trace_zip = tmp_path / "scouting-trace.zip"
+    trace_zip.write_bytes(
+        _make_zip_bytes([
+            ("trace.json", b'{"step": 1}\n'),
+            ("resources/shot.jpeg", jpeg_bytes),
+            ("resources/pixel.gif", gif_bytes),
+            ("resources/font.woff2", woff2_bytes),
+        ])
+    )
+    shot_png = tmp_path / "landing.png"
+    shot_png.write_bytes(png_bytes)
+    sums = tmp_path / "SHA256SUMS"
+    sums.write_text("0" * 64 + "  lu_machinery-0.1.0.tar.gz\n", encoding="utf-8")
+
+    # Verify scanned bytes equal sent bytes and allowed binaries are reported.
+    all_assets = [manifest_gz, atlas_zip, wheel, sdist, trace_zip, shot_png, sums]
+    expected_bytes = {p.name: p.read_bytes() for p in all_assets}
+    sent_payloads: dict[str, bytes] = {}
+
+    def send(argv, **kwargs):
+        tail = argv[argv.index("--") + 2 :]
+        for frozen in tail:
+            frozen_path = Path(frozen)
+            sent_payloads[frozen_path.name] = frozen_path.read_bytes()
+        return subprocess.CompletedProcess(argv, 0, "https://github.com/unit/public/releases/tag/v1\n", "")
+
+    result = pub.publish(
+        "release-create",
+        repo="unit/public",
+        tag="v1",
+        notes="Release notes",
+        assets=[pub.Asset(p) for p in all_assets],
+        env={},
+        runner=send,
+    )
+    assert result.returncode == 0
+    assert sent_payloads == expected_bytes
+    reported = {(item.path, item.kind) for item in result.unscanned_binary_members}
+    assert reported == {
+        ("scouting-trace.zip!resources/shot.jpeg", "jpeg"),
+        ("scouting-trace.zip!resources/pixel.gif", "gif"),
+        ("scouting-trace.zip!resources/font.woff2", "woff2"),
+        ("landing.png", "png"),
+    }
+    err = capsys.readouterr().err
+    for member_name in (
+        "scouting-trace.zip!resources/shot.jpeg",
+        "scouting-trace.zip!resources/pixel.gif",
+        "scouting-trace.zip!resources/font.woff2",
+        "landing.png",
+    ):
+        assert member_name in err
+
+    # Disallowed binary types and forged magic bytes on an allowed extension are refused.
+    for bad_name, bad_bytes in (
+        ("payload.bin", b"\x7fELF\x02\x01\x01\x00\xff\xfe"),
+        ("fake.png", b"\xff\xfe\xfdnot-a-png"),
+        ("program.exe", b"MZ\x90\x00\xff\xfe"),
+        ("archive.zip", _make_zip_bytes([("hidden.bin", b"\xff\xfe\xfd\xfc")])),
+        ("forged.zip", _make_zip_bytes([("bad.jpeg", b"\x00\x01\x02\xff\xfe")])),
+    ):
+        bad_path = tmp_path / bad_name
+        bad_path.write_bytes(bad_bytes)
+        with pytest.raises(gate.PublishBlocked, match="disallowed non-text"):
+            pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(bad_path)], env={}, runner=send)
+
+    # Every allowed binary category (pictures, sound, fonts, compiled wasm) passes with valid magic and is named.
+    allowed_samples = [
+        ("img.webp", b"RIFF\x10\x00\x00\x00WEBP\xff\xfe", "webp"),
+        ("icon.ico", b"\x00\x00\x01\x00\x01\x00\xff\xfe", "ico"),
+        ("clip.mp3", b"ID3\x03\x00\x00\xff\xfe", "mp3"),
+        ("tone.wav", b"RIFF\x24\x00\x00\x00WAVE\xff\xfe", "wav"),
+        ("voice.ogg", b"OggS\x00\x02\xff\xfe", "ogg"),
+        ("audio.flac", b"fLaC\x00\x00\x00\x22\xff\xfe", "flac"),
+        ("track.m4a", b"\x00\x00\x00\x18ftypM4A \xff\xfe", "m4a"),
+        ("ui.woff", b"wOFF\x00\x01\x00\x00\xff\xfe", "woff"),
+        ("body.ttf", b"\x00\x01\x00\x00\x00\x0f\xff\xfe", "ttf"),
+        ("head.otf", b"OTTO\x00\x0c\xff\xfe", "otf"),
+        ("mod.wasm", b"\x00asm\x01\x00\x00\x00\xff\xfe", "wasm"),
+    ]
+    media_zip = tmp_path / "media-bundle.zip"
+    media_zip.write_bytes(_make_zip_bytes([(name, raw) for name, raw, _ in allowed_samples]))
+    assert pub.main(["release-upload", "--repo", "unit/public", "--tag", "v1", "--assets", str(media_zip)], runner=send) == 0
+    cli_err = capsys.readouterr().err
+    for name, _, kind in allowed_samples:
+        assert f"media-bundle.zip!{name} ({kind})" in cli_err
+
+
+@pytest.mark.usefixtures("catalog", "synthetic_opsec")
+def test_release_asset_refuses_damaged_archives_limits_and_path_traversal(tmp_path, monkeypatch):
+    """Defect class (S3-B-01 / AC-03): damaged archives, bombs above limits, or escaping member paths slip through."""
+    import tarfile
+
+    sent = []
+
+    def send(argv, **kwargs):
+        sent.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    # 1. Damaged archives: truncated gzip, trailing garbage, wrong magic, bad zip, bad tar, encrypted zip.
+    damaged_cases = [
+        ("truncated.json.gz", b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03abc"),
+        ("trailing.json.gz", _make_gzip_bytes(b"ok") + b"junk"),
+        ("wrong-magic.gz", b"\xffunit"),
+        ("corrupt.zip", b"PK\x03\x04not-a-valid-zip"),
+        ("sfx.zip", b"#!/bin/sh\n" + _make_zip_bytes([("ok.txt", b"ok")])),
+        ("corrupt.tar.gz", _make_gzip_bytes(b"not-a-tar-header" + b"\x01" * 600)),
+        ("empty.tar", b""),
+        ("trailing.tar.gz", _make_gzip_bytes(b"\x00" * 1024 + b"extra-nonzero")),
+    ]
+    for name, payload in damaged_cases:
+        p = tmp_path / name
+        p.write_bytes(payload)
+        with pytest.raises(gate.PublishBlocked, match=r"damaged|unreadable"):
+            pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(p)], env={}, runner=send)
+
+    # Encrypted zip member
+    enc_zip = tmp_path / "encrypted.zip"
+    raw_zip = bytearray(_make_zip_bytes([("secret.txt", b"hello")]))
+    # Flip general-purpose bit 0 (encrypted flag) in local header and central directory header.
+    raw_zip[6] |= 0x01
+    cd_offset = raw_zip.index(b"PK\x01\x02")
+    raw_zip[cd_offset + 8] |= 0x01
+    enc_zip.write_bytes(bytes(raw_zip))
+    with pytest.raises(gate.PublishBlocked, match=r"encrypted|unsupported|unsafe"):
+        pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(enc_zip)], env={}, runner=send)
+
+    # 2. Above unpacked-size limit (message names the limit; production default accommodates our largest release).
+    assert gate.RELEASE_ARCHIVE_MAX_UNPACKED_BYTES == 1024 * 1024 * 1024
+    test_size_limit = 64 * 1024
+    with monkeypatch.context() as sized:
+        sized.setattr(gate, "RELEASE_ARCHIVE_MAX_UNPACKED_BYTES", test_size_limit)
+        bomb_path = tmp_path / "bomb.json.gz"
+        bomb_path.write_bytes(_make_gzip_bytes(b"0" * (test_size_limit + 1024)))
+        with pytest.raises(gate.PublishBlocked, match=str(test_size_limit)):
+            pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(bomb_path)], env={}, runner=send)
+        # Binary-disguised bomb inside a zip still hits the unpacked-size limit.
+        png_bomb = tmp_path / "png-bomb.zip"
+        png_bomb.write_bytes(_make_zip_bytes([("huge.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * (test_size_limit + 1024))]))
+        with pytest.raises(gate.PublishBlocked, match=str(test_size_limit)):
+            pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(png_bomb)], env={}, runner=send)
+
+    # 3. Above member-count limit (message names the limit).
+    member_limit = gate.RELEASE_ARCHIVE_MAX_MEMBERS
+    many_zip = tmp_path / "many.zip"
+    with zipfile.ZipFile(many_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+        for i in range(member_limit + 1):
+            zf.writestr(f"f{i}.txt", b"")
+    with pytest.raises(gate.PublishBlocked, match=str(member_limit)):
+        pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(many_zip)], env={}, runner=send)
+
+    # 4. Above nesting-depth limit (message names the limit).
+    depth_limit = gate.RELEASE_ARCHIVE_MAX_DEPTH
+    nested = b"clean\n"
+    for _ in range(depth_limit + 1):
+        nested = _make_gzip_bytes(nested)
+    deep_gz = tmp_path / "deep.gz"
+    deep_gz.write_bytes(nested)
+    with pytest.raises(gate.PublishBlocked, match=str(depth_limit)):
+        pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(deep_gz)], env={}, runner=send)
+
+    # 5. Escaping member paths and links (zip and tar): refused and nothing written outside.
+    sentinel_outside = tmp_path / "escaped.txt"
+    for escape_name in (
+        "../escaped.txt",
+        "/etc/passwd",
+        "a/../../escaped.txt",
+        "..\\escaped.txt",
+        "C:escaped.txt",
+        "bidi\u202e.txt",
+    ):
+        esc_zip = tmp_path / "escape.zip"
+        esc_zip.write_bytes(_make_zip_bytes([(escape_name, b"pwned")]))
+        with pytest.raises(gate.PublishBlocked, match=r"escapes|path"):
+            pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(esc_zip)], env={}, runner=send)
+        esc_tar = tmp_path / "escape.tar.gz"
+        esc_tar.write_bytes(_make_tar_gz_bytes([(escape_name, b"pwned")]))
+        with pytest.raises(gate.PublishBlocked, match=r"escapes|path"):
+            pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(esc_tar)], env={}, runner=send)
+
+    # Symlink in tar and zip refused.
+    sym_tar = tmp_path / "symlink.tar.gz"
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo("link.txt")
+        info.type = tarfile.SYMTYPE
+        info.linkname = "../outside"
+        tf.addfile(info)
+    sym_tar.write_bytes(buf.getvalue())
+    with pytest.raises(gate.PublishBlocked, match=r"unsafe|unsupported"):
+        pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(sym_tar)], env={}, runner=send)
+
+    sym_zip = tmp_path / "symlink.zip"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zinfo = zipfile.ZipInfo("link.txt")
+        zinfo.external_attr = 0o120777 << 16
+        zf.writestr(zinfo, "../outside")
+    sym_zip.write_bytes(buf.getvalue())
+    with pytest.raises(gate.PublishBlocked, match=r"unsafe|unsupported"):
+        pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(sym_zip)], env={}, runner=send)
+
+    assert not sentinel_outside.exists()
+    assert sent == []
+
+
+@pytest.mark.usefixtures("catalog", "synthetic_opsec")
+def test_gist_and_ordinary_text_release_assets_keep_existing_behavior(tmp_path, monkeypatch):
+    """Defect class (S3-B-01 / AC-04): release archive scanning regresses gist UTF-8 refusal, chunk boundary scan, or plain text scanning."""
+    from tests.opsec_fixtures import TOKEN
+
+    sent = []
+
+    def send(argv, **kwargs):
+        sent.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    # Gist: valid UTF-8 passes, marker blocked, non-UTF-8 (even valid PNG or gzip) refused with original gist error.
+    clean_txt = tmp_path / "note.txt"
+    clean_txt.write_text("clean text\n", encoding="utf-8")
+    assert pub.publish("gist-create", files=[pub.Asset(clean_txt)], env={}, runner=send).returncode == 0
+    assert len(sent) == 1
+
+    bad_txt = tmp_path / "secret.txt"
+    bad_txt.write_text(f"has {TOKEN}\n", encoding="utf-8")
+    with pytest.raises(gate.PublishBlocked, match="OPSEC blocked"):
+        pub.publish("gist-create", files=[pub.Asset(bad_txt)], env={}, runner=send)
+
+    valid_png = tmp_path / "pic.png"
+    valid_png.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe")
+    with pytest.raises(gate.PublishBlocked, match=r"OPSEC: gist content must be UTF-8\."):
+        pub.publish("gist-create", files=[pub.Asset(valid_png)], env={}, runner=send)
+
+    valid_gz = tmp_path / "data.json.gz"
+    valid_gz.write_bytes(_make_gzip_bytes(b'{"ok": true}\n'))
+    with pytest.raises(gate.PublishBlocked, match=r"OPSEC: gist content must be UTF-8\."):
+        pub.publish("gist-create", files=[pub.Asset(valid_gz)], env={}, runner=send)
+
+    # Ordinary text release asset: clean passes with no binary members, marker refused.
+    res = pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(clean_txt)], env={}, runner=send)
+    assert res.returncode == 0
+    assert res.unscanned_binary_members == ()
+    with pytest.raises(gate.PublishBlocked, match="OPSEC blocked"):
+        pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(bad_txt)], env={}, runner=send)
+
+    # Chunk-boundary marker inside a streamed gzip payload is still caught by the overlap window.
+    with monkeypatch.context() as chunked:
+        chunked.setattr(gate, "_STREAM_TEXT_CHUNK_CHARS", 64)
+        chunked.setattr(gate, "_STREAM_TEXT_OVERLAP_CHARS", 32)
+        boundary_gz = tmp_path / "boundary.json.gz"
+        boundary_gz.write_bytes(_make_gzip_bytes(("a" * 58 + TOKEN + "b" * 40).encode()))
+        with pytest.raises(gate.PublishBlocked, match="OPSEC blocked"):
+            pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(boundary_gz)], env={}, runner=send)
+
+    # LU_OPSEC_OVERRIDE is consumed once for a flagged release archive publish.
+    override_gz = tmp_path / "override.json.gz"
+    override_gz.write_bytes(_make_gzip_bytes(f"has {TOKEN}\n".encode()))
+    override_env = {gate.OVERRIDE: "synthetic-release-false-positive"}
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setenv("LU_STATE_ROOT", str(state_dir))
+    override_res = pub.publish(
+        "release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(override_gz)], env=override_env, runner=send
+    )
+    assert override_res.returncode == 0
+    # Reusing the same command-scoped override reason is refused.
+    with pytest.raises(gate.PublishBlocked, match="already consumed"):
+        pub.publish(
+            "release-upload",
+            repo="unit/public",
+            tag="v1",
+            assets=[pub.Asset(override_gz)],
+            env={gate.OVERRIDE: "synthetic-release-false-positive"},
+            runner=send,
+        )
+
