@@ -95,6 +95,9 @@ Zero disables that limit. The peer refuses a missing or invalid value with
 | Claude, Codex, Cursor, Grok, OpenCode | Watchdog enforced all three. Provider options omitted all three. | Watchdog enforces all three. Each provider receives all three options and needs no additional CLI flag. |
 
 For a six-hour order, check for `--print-timeout 21660s` in the AGY arguments.
+The peer builds those arguments at launch. A peer running the older dispatcher
+can still use `7260s` even when main shows `hard_timeout=21600`. The updated
+peer can read existing version 1 requests. Running processes keep their arguments.
 If AGY reaches its own print deadline, the task records `status=timeout` and
 `kill_reason=print_timeout`. A message about terminating background tasks alone
 does not establish that the deadline expired.
