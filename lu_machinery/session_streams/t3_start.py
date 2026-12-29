@@ -63,7 +63,8 @@ def main() -> int:
         # The name, timeouts and slice of the service are the launcher's business. Only the record counts here.
         SeatUnit(Path(folder).name.removeprefix("t3-seat-"), Path(folder), LOCK_SECONDS, 0).enter(int(number))
         check(sign_in, os.environ)
-        os.execv(claude, ["claude", *args])
+        # The operator's wrapper names this program. The arguments go to it unread and without a shell.
+        os.execv(claude, ["claude", *args])  # nosemgrep: python.lang.security.audit.dangerous-os-exec-audit
     except (WrongSignIn, ClaudeAccountRefused, UnitError, KeyError, OSError, TypeError, ValueError) as exc:
         reason = str(exc) if isinstance(exc, (WrongSignIn, ClaudeAccountRefused, UnitError)) else "unreadable"
         print(f"This seat did not start Claude: {reason}.", file=sys.stderr)

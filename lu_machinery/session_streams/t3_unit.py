@@ -103,7 +103,8 @@ def _lock(path: Path, wait: float, allowed: Callable[[], None] = lambda: None) -
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise SeatBusy("seat already has a launcher") from None
-                time.sleep(0.05)  # flock has no timed wait
+                # flock has no timed wait, so this polls up to the deadline.
+                time.sleep(0.05)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
         yield
     finally:
         os.close(fd)
@@ -218,7 +219,8 @@ class SeatUnit:
                 pass  # unknown is never gone
             if time.monotonic() >= deadline:
                 raise UnitError("the service of this seat has not ended")
-            time.sleep(0.05)
+            # The kernel empties a process group a moment after systemd's answer. Bounded by the deadline.
+            time.sleep(0.05)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
 
     def run(self, command: list[str], env: Mapping[str, str], *, sign_in: str, memory: int) -> int:
         """Run once after end(). The caller blocks STOP_SIGNALS and SIGCHLD, and calls end() afterwards.
@@ -257,7 +259,10 @@ class SeatUnit:
             "--", sys.executable, "-I", "-m", "lu_machinery.session_streams.t3_start",
             str(self.folder), str(self._reserve()), sign_in, *command,
         ]  # fmt: skip
-        child = subprocess.Popen(argv, env={**env, "XDG_RUNTIME_DIR": manager_environment()["XDG_RUNTIME_DIR"]})
+        # No shell. Every word before the Claude command is ours, and T3 Code chose that command already.
+        child = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            argv, env={**env, "XDG_RUNTIME_DIR": manager_environment()["XDG_RUNTIME_DIR"]}
+        )
         while (status := child.poll()) is None:
             received = signal.sigwait(STOP_SIGNALS | {signal.SIGCHLD})
             if received in STOP_SIGNALS:
