@@ -27,13 +27,10 @@ git show HEAD:lu_machinery/packaging/systemd/learn-ukrainian-tmp-sweep.service |
 ```
 
 - The [task retention pass](#dispatch-stdout-and-stderr-log-expiry-1206) checks
-  its own schedule. With packing disabled, for a nonempty `<task-id>.artifacts/` directory, expiry
+  its own schedule. For a nonempty `<task-id>.artifacts/` directory, expiry
   also needs proof that every file is published or reproducible. One unique
   file or a failed check keeps the directory. Inspect the dry-run reasons
   before deciding what still needs publication.
-- Use `--preview-packs` for a separate, read-only estimate of old task results.
-  This option cannot run in the timer or apply changes. See the reader
-  inventory and the packing instructions below.
 - The batch state report measures staleness. Only the separate
   `--batch-state` sweep expires explicitly covered scratch.
 - The system temp sweep purges expired quarantine entries, quarantines newly
@@ -982,63 +979,6 @@ These totals are separate from whole-entry expiry. Apply uses the existing
 retention switch and also runs normal expiry. Removed test folders have no
 recovery copy.
 
-#### Packing settled task artifacts (#3198)
-
-Packing is off (`pack_artifacts: false`). From the checkout under review,
-use its Python module with the usual task store and keep sources available.
-
-```sh
-"$LU_PYTHON" -m lu_machinery.maintenance.task_log_retention --preview-packs --summary
-```
-
-This command refuses `--apply` and `--scheduled`. It reads and verifies packs
-using temporary files. It leaves the configured switch, loose files and any
-existing ZIP and index alone. Wait for `status=complete`. On a withheld or
-partial pass, resolve the reported source or error before using the numbers.
-
-Read `old_tasks_before_after_loose_gb` and each `pack_by_kind` row as four
-colon-separated values. They give distinct task IDs, allocated GB before,
-estimated GB after (including retained folders), and GB still loose.
-A task must have settled more than seven days ago across its entire history.
-A reused ID can occur in several groups. A folder with several kinds appears
-once under `mixed`. `unknown_age_gb` is separate and includes missing records,
-unresolved holds and unproven settlement. Check it before claiming a target.
-`pack_held_gb` gives loose GB by reason. The optional private receipt has
-byte counts under `packing`. Keep that receipt private.
-
-For images, audio and PDFs the preview checks each member's compressed
-size. Savings below 10% keep the entire folder loose, even in a mixed tree.
-`low_savings_media_gb` gives the logical GB of those members by kind, counting
-a shared ZIP member once. It excludes folders already held for another reason.
-Git-backed files need no ZIP member. `pack_net_gb` accounts for the archive,
-index and external hard links. Keep existing test folders inside a candidate
-until pack verification completes.
-
-#### Who still needs loose results
-
-The table covers the task store, including archived records. A yes means
-the reader can need an old file even if the usual handoff happens sooner.
-
-| Reader | Old artifact files? | Effect and protection |
-| --- | --- | --- |
-| `dispatcher/store.py`, `change_audit.py`, `worker.py`, `fleet/ignored_task_output.py`, `regenerable_output.py`, `hygiene/preserved_retention.py`, `orchestration/lifecycle_observation.py` | Yes | A missing or altered external row list fails verification. Keep record paths and digest-named JSON files. Inline rows need no folder. |
-| `coordinator_handoff.py`, `dispatcher/lineage.py`, `fleet_comms/seat_wait.py`, `release_pause.py` | Yes | A missing link breaks adoption or resume. Keep coordinator runs, context handoffs, adoption markers and active pause targets. |
-| `ops/page_proof.py`, `api/page_life.py`, `api/page_history.py` | Yes for proof | History can name an artifact. Proof also searches top-level attachments by size and SHA-256 after checking the packet store and original path. Keep named paths and matching prompt digests. Preserve indexed records, prompts and answers for page checks. A damaged history withholds the pass. |
-| `dispatcher/placement.py`, `hands_serve.py`, `cli.py`, `write_boundary.py`, `agy_sandbox.py`, `providers/claude.py`, `scratch.py` | No routine old read | Launch, transport, settlement and accounting use live files. Missing or unsettled owners cannot qualify. Cross-task prompt and record references hold the source. |
-| Lesson `scripts/audit/grounding_shadow_compare.py`, `layerb_derivation.py`, `layerb_differential_replay.py`, `layerb_label_union.py`, `layerb_shadow.py`, `lexicon/runner/finalize.py` | Only on explicit input | They scan a supplied directory. A missing directory can fail or yield no rows. Hold a task used for replay or restore verified files into a separate directory first. |
-| Lesson `scripts/build/fresh/assemble.py`, `runner.py`, `writer.py`, `review_binding.py`, `scripts/review/record.py` | No | Step objects, JSON records and separate `.result` files do not move into a pack. |
-| Lesson `source_completeness_manifest.py` | Yes for the recorded replay | The A1 completeness ledger names a specific input folder. Keep its producer loose. |
-| Operations `desk.py`, `route.py`, `start-task.py`, `laptop-patch.py`, `lu_cto_publish.py`, `startq.py` | No routine old read | Fleet message bodies use a separate store. Queue ownership comes from a brief path and a live record. |
-| Operations `leadkeep.py`, `shifts.py`, `successors.py`, `lu_delivery_metrics.py`, `evidence_store.py` | Yes | Globs and optional copies can silently skip a packed file. Hold coordinators, shift and page predecessors, installation reports and folders with top-level `.tar.gz` evidence. |
-
-For a future reader, resolve the original relative path in
-`<id>.artifacts.index`. Read the ZIP `member` from `<id>.artifacts.zip`, or
-use the `git` repository, commit and path with `git -C REPOSITORY show COMMIT:PATH`.
-Compare size and SHA-256 with the index before use. Reject missing or stale
-objects. Retries verify the original ZIP and embedded `index.json`. Preserve
-both copies on `artifact_pack_withheld`. The preview grants no permission
-to enable the scheduled switch.
-
 #### Lossless compression of settled logs (#3169)
 
 [Check the settlement result](worktree-cleanup.md#logs-at-settlement) first.
@@ -1047,7 +987,7 @@ A task can already have compressed logs before the maintenance pass.
 An open tracker entry (`driver_state`) alone allows the sweep to compress
 settled stdout and stderr logs under the usual age, size and checksum checks.
 Any other hold keeps them raw. The tracker blocks expiry and keeps artifacts
-loose because a pack can depend on Git references. The one exception is
+loose. The one exception is
 staged `.inputs`, which still expire on their own schedule. The
 `task-retention-tracker` line and the private receipt count eligible logs
 and their allocated bytes before compression. A log can qualify even if gzip

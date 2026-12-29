@@ -15,8 +15,6 @@ import stat
 import subprocess
 import time
 import uuid
-import zipfile
-import zlib
 from bisect import bisect_left
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
@@ -27,8 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery import state_paths
-from lu_machinery.api import model_stats_rows, page_history
-from lu_machinery.common.nofollow_walk import ComponentOpenError
+from lu_machinery.api import model_stats_rows
 from lu_machinery.common.task_log_io import (
     COMPRESS_TMP_RE as _COMPRESS_TMP_RE,
 )
@@ -47,7 +44,6 @@ from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.fleet import regenerable_output
 from lu_machinery.fleet.pr_owner_check import fetch_open_prs
 from lu_machinery.hygiene.batch_state_retention import RETENTION_LIST, load_holds
-from lu_machinery.maintenance import task_artifact_pack
 from lu_machinery.orchestration import (
     dispatch_admission,
     fleet_repos,
@@ -505,10 +501,6 @@ class Entry:
     compress_eligible: bool = False
     tracker_compressible: bool = False
     compress_reason: str = "not_applicable"
-    pack_net: int = 0
-    artifact_kinds: set[str] | None = None
-    old_artifacts: bool = False
-    packed_files: dict[str, tuple[int, ...]] | None = None
     artifact_fingerprint: tuple[tuple[str, tuple[int, ...]], ...] | None = None
 
     @property
@@ -526,7 +518,7 @@ def _is_raw_stream_log(entry: Entry) -> bool:
 
 def _measure_tree(
     fd: int, path: Path, mounts: frozenset[str], seen: set[tuple[int, int]], root: os.stat_result,
-    *, orphan_mount: int | None = None, kinds: set[str] | None = None,
+    *, orphan_mount: int | None = None,
 ) -> tuple[int, int, int, float]:
     """Measure without following links and refuse trees containing a mount."""
     allocated = count = logical = 0
@@ -537,8 +529,6 @@ def _measure_tree(
             raise OSError("task tree contains a mount")
         if orphan_mount is not None and not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
             raise OSError("orphan task tree contains an unsafe entry type")
-        if kinds is not None and stat.S_ISREG(info.st_mode):
-            kinds.add(task_artifact_pack.MEDIA.get(Path(name).suffix.lower(), "other"))
         newest_mtime = max(newest_mtime, info.st_mtime)
         allocated += _allocated(info, seen)
         count += 1
@@ -553,7 +543,7 @@ def _measure_tree(
                     if _entry_identity(held) != _entry_identity(info) or fd_mount_id(child) != orphan_mount:
                         raise OSError("task tree changed or crossed a mount")
                 size, inodes, content, mtime = _measure_tree(
-                    child, path / name, mounts, seen, info, orphan_mount=orphan_mount, kinds=kinds,
+                    child, path / name, mounts, seen, info, orphan_mount=orphan_mount,
                 )
                 allocated += size
                 count += inodes
@@ -577,41 +567,7 @@ class _Handoffs:
     """Collect cross-task references once during inventory, before expiry can remove a prompt."""
 
     by_task: dict[str, list[str]] = field(default_factory=dict)
-    packing: bool = False
     complete: bool = True
-    packet_digests: set[str] = field(default_factory=set)
-    pages: int = 0
-    page_refs: set[str] = field(default_factory=set)
-    page_tasks: set[str] = field(default_factory=set)
-
-    def read_pages(self, batch: Path) -> None:
-        """Page history can retain a path long after the original prompt has expired."""
-        root = batch / page_history.DIR_NAME
-        try:
-            folders = list(root.iterdir())
-        except FileNotFoundError:
-            return
-        if not stat.S_ISDIR(root.lstat().st_mode):
-            raise ValueError("unsafe page history")
-        for folder in folders:
-            if folder.is_symlink():
-                raise ValueError("unsafe page folder")
-            if not folder.is_dir():
-                continue
-            for path in folder.iterdir():
-                if path.suffix == ".json":
-                    if not stat.S_ISREG(path.lstat().st_mode):
-                        raise ValueError("unsafe page record")
-                    page = page_history.read(batch, f"{folder.name}/{path.stem}")
-                    self.pages += 1
-                    self.page_tasks.update(row["task_id"] for row in page["tasks"] if _task_id(row.get("task_id")))
-                    # Scan decoded fields. JSON escapes can join a newline or tab to the task ID.
-                    for token in _json_references(page):
-                        stem, _, suffix = token.rpartition(".")
-                        if suffix == "result" and _task_id(stem):
-                            self.page_tasks.add(stem)
-                        elif suffix == "artifacts" and _task_id(stem):
-                            self.page_refs.add(stem)
 
     def add(self, text: str, owner: str) -> None:
         text = scratch.reference_text(text)
@@ -627,23 +583,6 @@ class _Handoffs:
                     sources.add(match[1])
             for source in sources:
                 self.by_task.setdefault(source, []).append(line)
-
-
-def _reader_hold(task_id: str, records: dict[tuple[str, str], tuple[dict, str]], handoffs: _Handoffs) -> str | None:
-    if not records:
-        return "task_record_missing"
-    if not handoffs.complete:
-        return "artifact_references_unavailable"
-    for record, _ in records.values():
-        role = record.get("orchestrator")
-        if role is not None and (not isinstance(role, dict) or role.get("stream")):
-            return "coordinator"
-    # Installation metrics, shift successors and the documented lesson ledger replay.
-    if (task_id in handoffs.by_task or task_id in handoffs.page_refs
-            or task_id.startswith(("cto-install", "cto-opus56-install", "cto-shipper", "cto-finish-"))
-            or task_id == "turn-cards-1-ledger-sol"):
-        return "artifact_reader"
-    return None
 
 
 def _classify(parent: str, fd: int, name: str, handoffs: _Handoffs) -> tuple[str, str | None]:
@@ -690,17 +629,10 @@ def _inventory(task_root: Path, fds: dict[str, int], mounts: frozenset[str], han
             entry = Entry(parent, name, kind, task_id, info, _allocated(info, seen))
             if task_id and kind == ".prompt" and stat.S_ISREG(info.st_mode):
                 try:
-                    prompt = scratch.artifact_reference(fd, name)
-                    handoffs.add(prompt, task_id)
-                    # page_proof.TaskFiles._packet searches by digest even when the path is gone.
-                    if handoffs.packing:
-                        handoffs.packet_digests.update(re.findall(r"[a-f0-9]{64}", prompt))
+                    handoffs.add(scratch.artifact_reference(fd, name), task_id)
                 except (OSError, ValueError, RecursionError):
                     handoffs.complete = False
-            if (not task_id and parent != "logs" and stat.S_ISREG(info.st_mode)
-                    and name.endswith((".artifacts.zip", ".artifacts.index")) and _task_id(name.rsplit(".", 2)[0])):
-                entry.kind, entry.state, entry.reason = "artifact_pack", "held", "packed_deliverable"
-            elif kind == _LOCK:
+            if kind == _LOCK:
                 entry.state, entry.reason = "held", "stable_lock"
             elif task_id is not None:
                 expected_type = stat.S_ISDIR if kind in _SIDE_DIRS else stat.S_ISREG
@@ -722,11 +654,7 @@ def _inventory(task_root: Path, fds: dict[str, int], mounts: frozenset[str], han
                         child = _open_child(fd, name, stack)
                         if child is None:
                             raise FileNotFoundError(name)
-                        if kind == ".artifacts" and handoffs.packing:
-                            entry.artifact_kinds = set()
-                        size, count, logical, _ = _measure_tree(
-                            child, path, mounts, seen, info, kinds=entry.artifact_kinds,
-                        )
+                        size, count, logical, _ = _measure_tree(child, path, mounts, seen, info)
                     entry.allocated += size
                     entry.inodes += count
                     entry.logical += logical
@@ -973,9 +901,6 @@ def _apply_family(
                         raise ValueError("task tree changed or crossed a mount")
                     if entry.artifact_fingerprint is not None and regenerable_output.artifact_tree_fingerprint(child, device=held.st_dev, mount_id=mount) != entry.artifact_fingerprint:
                         raise ValueError("artifact tree changed under lock")
-                    for suffix, identity in (entry.packed_files or {}).items():
-                        if _entry_identity(os.stat(entry.name + suffix, dir_fd=fd, follow_symlinks=False)) != identity:
-                            raise ValueError("verified archive changed")
                     _rmtree_fd(child, device=held.st_dev, mount_id=mount)
                     _rmdir_held(fd, entry.name, held_fd=child, held_st=held)
             else:
@@ -1060,13 +985,6 @@ class SweepResult:
     compressed_before_bytes: int = 0
     compressed_after_bytes: int = 0
     cleaned_tmp: int = 0
-    packing: bool = False
-    low_savings_media: Counter[str] = field(default_factory=Counter)
-    page_records: int = 0
-    page_references: int = 0
-    page_tasks: int = 0
-    pack_bytes: int = 0
-    packs: int = 0
     tests: scratch.TestArtifacts = field(default_factory=scratch.TestArtifacts)
     test_deferred_by_reason: Counter[str] = field(default_factory=Counter)
     test_tasks: Counter[str] = field(default_factory=Counter)
@@ -1078,7 +996,7 @@ class SweepResult:
 
 def _backfill_tests(
     task_root: Path, family: list[Entry], records: dict[tuple[str, str], tuple[dict, str]], fds: dict[str, int],
-    result: SweepResult, *, apply: bool, handoffs: str, packing: bool = False,
+    result: SweepResult, *, apply: bool, handoffs: str,
 ) -> None:
     """Only under both locks and after the entire family has passed settlement and hold checks."""
     key = max(records, key=lambda k: datetime.fromisoformat(records[k][0]["finished_at"]))
@@ -1101,10 +1019,6 @@ def _backfill_tests(
                 fds[parent], name.removesuffix(".json") + ".result", digest=run.get("result_sha256"),
             )
             tests.references += "\n" + scratch.reference_text(json.dumps(run, ensure_ascii=False), answer)
-        # A pack candidate must stay intact through verification, including
-        # test folders left by older workers. Never prune a damaged pack's source.
-        if packing:
-            return
         phase = "receipt_space"
         scratch.check_receipt_space(record)
         phase = "owner_changed"
@@ -1200,7 +1114,6 @@ def sweep(
         roots.callback(os.close, tasks_fd)
         keep = _keep_set(task_root, apply=apply)
         artifact_roots = keep.published_roots if published_roots is None else published_roots
-        published = task_artifact_pack.Published(artifact_roots)
         fds = {"": tasks_fd}
         for parent in (ARCHIVE_DIR_NAME, "logs"):
             if (child := _open_child(tasks_fd, parent, roots)) is not None:
@@ -1213,18 +1126,9 @@ def sweep(
         def check_orphan_compress(entry: Entry) -> str | None:
             return _orphan_entry_reason(entry, fds, task_root, mounts, compress_floor)
 
-        packing = settings.get("pack_artifacts") is True
-        handoffs = _Handoffs(packing=packing)
+        handoffs = _Handoffs()
         entries = _inventory(task_root, fds, mounts, handoffs)
-        result = SweepResult(entries, keep.withheld, withheld_error=keep.withheld_error, packing=packing)
-        if packing:
-            try:
-                handoffs.read_pages(task_root.parent)
-            except (OSError, ValueError, page_history.HistoryError, RecursionError) as error:
-                result.withheld, result.withheld_error, result.errors = "page_history", _error_code(error), 1
-                return result
-            result.page_records, result.page_references = handoffs.pages, len(handoffs.page_refs)
-            result.page_tasks = len(handoffs.page_tasks)
+        result = SweepResult(entries, keep.withheld, withheld_error=keep.withheld_error)
         families: dict[str, list[Entry]] = defaultdict(list)
         for entry in entries:
             if entry.task_id is not None:
@@ -1293,20 +1197,13 @@ def sweep(
                     elif reason is None:
                         reason = keep.reference_reason(task_id)
                     unsafe = any(entry.task_id and entry.state == "unknown" and entry.kind != _LOCK for entry in family)
-                    old_artifacts = bool(has_artifacts and newest
-                                         and newest.timestamp() < now - DEFAULT_MIN_AGE_DAYS * 86400)
-                    reader_hold = _reader_hold(task_id, records, handoffs) if packing and has_artifacts else None
-                    deferred = result.test_deferred
                     if (has_artifacts and not reason and records and not unsafe
                             and not _recorded_hold(task_id, records, keep, too_recent=False)):
                         if not handoffs.complete:  # an unreadable prompt could name any task
                             result.test_deferred_by_reason["handoff_unreadable"] += 1
                         else:
                             _backfill_tests(task_root, family, records, fds, result, apply=apply,
-                                            handoffs="\n".join(handoffs.by_task.get(task_id, [])),
-                                            packing=packing and (old_artifacts or bool(reader_hold)))
-                    if result.test_deferred != deferred:
-                        reader_hold = reader_hold or "artifact_check_deferred"
+                                            handoffs="\n".join(handoffs.by_task.get(task_id, [])))
                     uid = os.geteuid()
                     for entry in family:
                         if entry.kind == _LOCK:
@@ -1315,7 +1212,6 @@ def sweep(
                             entry.reason = reason or "stale_compress_tmp"
                         elif entry.state == "held":
                             entry.newest = newest.isoformat() if newest else None
-                            entry.old_artifacts = old_artifacts and entry.kind == ".artifacts"
                             hold = reason
                             if hold is None and records:
                                 hold = inputs_hold if entry.kind == ".inputs" else payload_hold
@@ -1323,34 +1219,9 @@ def sweep(
                                     hold = "unsafe_family_entry" if unsafe else (None if old_anchors else "anchor_too_recent")
                             elif hold is None:
                                 hold = check_orphan(entry)
-                            if task_id in handoffs.page_tasks and entry.kind in {_RECORD, _RESULT, ".prompt"}:
-                                hold = hold or "page_history"
-                            # Require a verified archive or publication proof for nonempty artifacts.
+                            # Require publication proof for nonempty artifacts.
                             eligible_reason = "past_floor"
-                            if hold is None and entry.kind == ".artifacts" and entry.inodes > 1 and packing:
-                                hold = reader_hold or "artifact_reader"
-                                if (not reader_hold and not unsafe and entry.old_artifacts and newest
-                                        and newest.timestamp() < cutoff
-                                        and not any(entry.name + "/" in json.dumps(r) for r, _ in records.values())):
-                                    try:
-                                        with ExitStack() as opened:
-                                            fd = fds[entry.parent]
-                                            child = _open_child(fd, entry.name, opened)
-                                            if child is None:
-                                                raise FileNotFoundError(entry.name)
-                                            entry.artifact_fingerprint, entry.pack_net, entry.packed_files = task_artifact_pack.pack(
-                                                fd, entry.name, child, published, apply=apply,
-                                                index_bytes=settings.get("artifact_index_bytes", _MAX_RECORD_BYTES),
-                                                packet_digests=handoffs.packet_digests,
-                                            )
-                                        hold, eligible_reason = None, "packed"
-                                    except task_artifact_pack.KeepLoose as exc:
-                                        result.low_savings_media.update(exc.media)
-                                        hold = str(exc)
-                                    except (OSError, ValueError, RecursionError, ComponentOpenError, subprocess.SubprocessError,
-                                            KeyError, TypeError, zipfile.BadZipFile, RuntimeError, zlib.error, EOFError):
-                                        hold = "artifact_pack_withheld"
-                            elif hold is None and entry.kind == ".artifacts" and entry.inodes > 1:
+                            if hold is None and entry.kind == ".artifacts" and entry.inodes > 1:
                                 root_mount = fd_mount_id(fds[entry.parent])
                                 proof = regenerable_output.prove_reclaimable_artifacts(
                                     fds[entry.parent], entry.name, task_root / entry.path, roots=artifact_roots,
@@ -1381,12 +1252,6 @@ def sweep(
                                 entry.compress_reason = "past_compress_floor"
                             else:
                                 entry.compress_reason = c_hold
-                    if packing and any(
-                        e.kind == ".artifacts" and e.state == "held" for e in family
-                    ):
-                        for anchor in family:
-                            if anchor.kind == _RECORD and anchor.state == "eligible":
-                                anchor.state, anchor.reason = "held", "artifact_anchor"
                     if retire and reason is None and (not records or len(family) <= 2):
                         _retire(task_id, family, names, keep, records, newest, refusal_floor)
                     if apply and any(entry.state == "eligible" for entry in family):
@@ -1401,10 +1266,7 @@ def sweep(
                                 if entry.state == "eligible" and entry.reason != "deleted":
                                     entry.state, entry.reason = "held", "family_apply_interrupted"
                     for entry in family:
-                        if entry.packed_files and entry.reason == ("deleted" if apply else "packed"):
-                            result.pack_bytes += entry.pack_net
-                            result.packs += 1
-                        entry.artifact_fingerprint = entry.packed_files = None
+                        entry.artifact_fingerprint = None
                     # Clean orphan staging links after expiry unlink so unlinking a hard-linked tmp
                     # never bumps a doomed .gz file's ctime before _apply_family checks it (#3718 F3).
                     # Settlement itself stages .compress.*.tmp files, so default --apply cleans them too (#3859 F1).
@@ -1461,54 +1323,6 @@ def _tracker_compression(result: SweepResult) -> dict[str, int | str]:
     }
 
 
-def _packing(result: SweepResult) -> dict[str, Any]:
-    """Count hot and archived trees once each, and a reused ID once per group."""
-    totals = Counter(before_bytes=0, after_bytes=0, loose_bytes=0, unknown_age_bytes=0)
-    groups: dict[str, Counter[str]] = defaultdict(Counter)
-    ids: dict[str, set[str]] = defaultdict(set)
-    held: Counter[str] = Counter()
-    for entry in result.entries:
-        if entry.kind != ".artifacts" or not entry.task_id:
-            continue
-        if not entry.old_artifacts:
-            if not entry.newest:
-                totals["unknown_age_bytes"] += entry.allocated
-            continue
-        kinds = entry.artifact_kinds or set()
-        kind = next(iter(kinds)) if len(kinds) == 1 else "mixed" if kinds else "directories"
-        released = entry.state == "eligible"
-        loose = 0 if released else entry.allocated
-        if loose:
-            held[entry.reason] += loose
-        sizes = Counter(before_bytes=entry.allocated, loose_bytes=loose,
-                        after_bytes=entry.allocated - entry.pack_net if released and entry.inodes > 1 else loose)
-        totals.update(sizes)
-        groups[kind].update(sizes)
-        ids[kind].add(entry.task_id)
-        ids["all"].add(entry.task_id)
-    return {**totals, "tasks": len(ids["all"]), "held_bytes": held, "low_savings_media_bytes": result.low_savings_media,
-            "by_kind": {k: {**v, "tasks": len(ids[k])} for k, v in groups.items()}}
-
-
-def _packing_journal(result: SweepResult) -> str:
-    if result.withheld != "none":
-        return "packing=unknown"
-    if not result.packing:
-        return "packing=off"
-    summary = _packing(result)
-
-    def sizes(row: dict[str, Any]) -> str:
-        return ":".join([str(row["tasks"]), *(f"{row.get(key, 0) / 1e9:.9f}"
-                         for key in ("before_bytes", "after_bytes", "loose_bytes"))])
-
-    kinds = ",".join(f"{key}:{sizes(row)}" for key, row in sorted(summary["by_kind"].items()))
-    held = ",".join(f"{key}:{value / 1e9:.9f}" for key, value in sorted(summary["held_bytes"].items()))
-    media = ",".join(f"{key}:{value / 1e9:.9f}" for key, value in sorted(result.low_savings_media.items()))
-    return (f"low_savings_media_gb={media or 'none'} old_tasks_before_after_loose_gb={sizes(summary)} pack_by_kind={kinds or 'none'} "
-            f"pack_held_gb={held or 'none'} unknown_age_gb={summary.get('unknown_age_bytes', 0) / 1e9:.9f} "
-            f"page_records={result.page_records} page_tasks={result.page_tasks} page_artifact_refs={result.page_references}")
-
-
 def _receipt(
     result: SweepResult, as_of: datetime, code_sha: str | None, settings: dict[str, Any],
 ) -> dict[str, Any]:
@@ -1541,8 +1355,6 @@ def _receipt(
     return {
         "as_of": as_of.isoformat(),
         "code_sha": code_sha,
-        "pack_net_bytes": result.pack_bytes, "packs": result.packs,
-        "packing": _packing(result) if result.packing and result.withheld == "none" else None,
         "test_artifacts": {
             **result.tests.summary(), "by_kind": result.tests.kinds, "bytes_by_kind": result.tests.sizes,
             "largest": result.test_tasks.most_common(10), "deferred": result.test_deferred,
@@ -1605,7 +1417,6 @@ def _journal(result: SweepResult, *, apply: bool, started: float) -> None:
         f"test_bytes={result.tests.size if result.withheld == 'none' else 'unknown'} "
         f"test_by_kind={kinds if result.withheld == 'none' else 'unknown'} test_deferred={result.test_deferred} "
         f"test_deferred_by_reason={deferred if result.withheld == 'none' else 'unknown'} "
-        f"packs={result.packs} pack_net_gb={result.pack_bytes / 1e9:.9f} {_packing_journal(result)} "
         f"compressed_entries={result.compressed} "
         f"compressed_before_bytes={result.compressed_before_bytes} "
         f"compressed_after_bytes={result.compressed_after_bytes} "
@@ -1642,8 +1453,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--compress-logs", action="store_true",
                         help="Compress eligible settled raw stdout/stderr logs when --apply is set (off by default).")
     parser.add_argument("--apply", action="store_true", help="Unlink eligible entries. Default is report-only.")
-    parser.add_argument("--preview-packs", action="store_true",
-                        help="Measure verified artifact packs without enabling them. Report-only, unscheduled runs only.")
     parser.add_argument("--summary", action="store_true", help="Print the public summary (the default).")
     parser.add_argument("--scheduled", action="store_true",
                         help="Run at the configured UTC hour. Use LU_TASK_RETENTION_APPLY=1 (and LU_TASK_LOG_COMPRESS=1 for compression).")
@@ -1656,16 +1465,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("floors must be finite and at least 7 and 30 days, with the record floor at least the payload floor")
     if not math.isfinite(args.inputs_age_days) or args.inputs_age_days < DEFAULT_INPUTS_AGE_DAYS:
         parser.error("--inputs-age-days must be finite and at least 1 day")
-    if args.preview_packs and (args.apply or args.scheduled):
-        parser.error("--preview-packs requires an unscheduled report")
     if args.receipt and (args.apply or args.scheduled or not re.fullmatch(r"[a-f0-9]{40}", args.code_sha or "")):
         parser.error("--receipt requires an unscheduled report and a full --code-sha")
     as_of = datetime.now(UTC)
     started = time.monotonic()
     try:
         settings = load_config("task_log_retention.yaml").data
-        if args.preview_packs:
-            settings = {**settings, "pack_artifacts": True}
         comp_cfg = compression_settings(settings)
     except ConfigLayerError:
         _journal(SweepResult(withheld="settings", errors=1), apply=False, started=started)
@@ -1725,7 +1530,6 @@ def main(argv: list[str] | None = None) -> int:
                 receipt_settings = {
                     "policy": _POLICY, "payload_days": args.min_age_days, "record_days": args.record_age_days,
                     "refused_age_days": settings.get("refused_age_days", 1),
-                    "pack_artifacts": settings.get("pack_artifacts", False),
                     "retire_refusals": settings.get("retire_refusals", False),
                     "compress_tracker_logs": comp_cfg.get("compress_tracker_logs", True),
                     "inputs_days": args.inputs_age_days, "compress_days": compress_age_days,
