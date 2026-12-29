@@ -349,13 +349,6 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                 return record  # An observer without a peer binding cannot prove it is quiet.
             if placed_run is not None:
                 placed_run.recover_after_supervisor_death()
-                # As in ``_supervise``: the files first, then the record that says the run is over.
-                placed_run.wait_for_copy = placement_reconcile
-                try:
-                    _collect_placed_artifacts(placed_run)
-                except Exception as exc:
-                    if isinstance(exc, placement.CopyPending):
-                        raise  # defer the terminal record too, until the other collector finishes
                 recovered = placed_run.read()
         settled: dict | None = None
         with store.task_state_lock(path):
@@ -417,6 +410,7 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
         record.clear()
         record.update(settled)
         if placed_run is not None and placement_reconcile:
+            verdict_record.settle(record)
             reconcile_placement(path.parent, placed_run.hands, placed_run.settings,
                                 settled_run=(record["task_id"], record["run_nonce"]))
             if scratch.pending(record):
@@ -4465,7 +4459,9 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
             return None
         if settled_run is not None and record["status"] in store.ACTIVE and record.get("pid") and not owner_alive(record):
             # _observe recovers and mirrors the sidecar before ordinary terminal cleanup.
-            return _observe(record, placement_reconcile=False)
+            record = _observe(record, placement_reconcile=False)
+        if settled_run and (task_id, nonce) != settled_run and record.get(verdict_record.KEY) == {"state": verdict_record.PENDING}:
+            raise placement.CopyPending  # leave GitHub and then the copy to that review's supervisor or observer
         return record
 
     def creator_alive(charge: placement.Charge) -> bool:
@@ -4473,14 +4469,23 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
             return False  # this supervisor published the exact terminal record
         return owner_alive({"schema_version": 2, "pid": charge.creator_pid, "process_start": charge.creator_start})
 
+    longest_wait = 0.0
+
     def collect(charge: placement.Charge) -> bool:
+        nonlocal longest_wait
         path = placement.PlacementRun.record_path(placement.state_directory(tasks), charge.task_id, charge.nonce)
         if not path.exists():
             return True  # PlacementRun.create precedes prepare and start: nothing ran
         try:
             run = placement.PlacementRun(path, hands, settings, result_root=tasks)
             run.wait_for_copy = (charge.task_id, charge.nonce) == settled_run
-            return run.copied() if settled_run is None else _collect_placed_artifacts(run)
+            if settled_run is None:
+                started = time.monotonic()
+                try:
+                    return run.copied()
+                finally:
+                    longest_wait = max(longest_wait, time.monotonic() - started)
+            return _collect_placed_artifacts(run)
         except (placement.HandsReplyLost, placement.HandsUnreachable, placement.HandsRefused):
             raise
         except Exception as exc:  # local: an unsent alert or an unreadable record. The charge stays; ask again.
@@ -4495,6 +4500,49 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
                         read_record=current, creator_alive=creator_alive,
                         supervisor_alive=owner_alive if settled_run is not None else lambda r: bool(r.get("pid")),
                         collect=collect, start=settled_run is None)
+    if settled_run is None:
+        from lu_machinery.telemetry.emit import emit_event
+
+        emit_event("placement_start", {"collect_wait_s": longest_wait})
+
+
+def _mirror_copy(run: placement.PlacementRun) -> None:
+    """Update only the exact terminal run, preserving verdict and concurrent cleanup receipts."""
+    path = run.result_root / f"{run.read()['task_id']}.json"
+    if not path.exists():
+        return
+    with store.task_state_lock(path):
+        outcome = run.read()
+        current = store.read(outcome["task_id"], missing_ok=True, tasks_root=run.result_root)
+        if (not current or current.get("run_nonce") != outcome["nonce"] or not _finished(current)
+                or _placed_server(current) != outcome["server"]):
+            return
+        for key in ("artifacts", "recovery_bundle"):
+            if key in outcome:
+                current["placement"][key] = outcome[key]
+        if tests := outcome.get("artifacts", {}).get("test_artifacts"):
+            current["test_artifacts"] = tests
+        if "recovery_tree" in outcome:
+            _apply_placed_tree_state(current, outcome)
+            if current.get("worktree_disposition_reason") in ("unknown", "placed_dirty"):
+                current["worktree_disposition_reason"] = "clean"
+            _apply_placed_worktree_disposition(current)
+        store.replace(current, path, require_existing=True, settlement_retry=True)
+
+
+def fetch_placed_artifacts(task: str, nonce: str) -> dict:
+    """Explicitly collect a deferred tree within the original hard safety limits."""
+    record = store.read(task, nonce)
+    if not record or not _finished(record) or not _placed_server(record):
+        raise ValueError("expected a settled placed run")
+    run = _open_placed_run(store.record_path(task), record)
+    state = run.read()
+    if (state["task_id"], state["nonce"], state["server"], state["h"]) != (
+            task, nonce, _placed_server(record), placement.run_hash(task, nonce)):
+        raise ValueError("placement identity mismatch")
+    result = run.collect_artifacts(on_demand=True)
+    _mirror_copy(run)
+    return result
 
 
 def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
@@ -4520,6 +4568,7 @@ def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
         change_audit._alert(key, f"The unfinished work of task {record['task_id']} could not be copied from "
                                  f"{recovery['server']} ({recovery['error']}). That server keeps the run directory as "
                                  f"trash/{recovery['run']} in its state root. See docs/runbooks/placement.md.")
+    _mirror_copy(run)
     return not keep
 
 
@@ -5810,11 +5859,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                 if placed_outcome["committed"] and placed_outcome["status"] in store.ACTIVE:
                     # The commit owner unwound before the public record was written. It cannot publish again.
                     placed_run.recover_after_supervisor_death()
-                # Before the terminal record, so its reader finds the files. Reconciliation repeats what fails here
-                # and releases the run directory only after it.
-                with contextlib.suppress(Exception):
-                    _collect_placed_artifacts(placed_run)
-                placed_outcome = placed_run.read()
+                    placed_outcome = placed_run.read()
                 _project_placement(record, placed_outcome)
                 status, error, returncode, usage = record["status"], record["error"], record.get("returncode"), record.get("usage")
                 if record.get("provider_started_at") is not None:
@@ -5982,6 +6027,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                     record_lost = True
                 item_owner.hand_over([record])  # still under the lock, so wait() reads the new owner
             if placed_run is not None:
+                if not record_lost:
+                    verdict_record.settle(record)
                 reconcile_placement(path.parent, placed_run.hands, placed_run.settings,
                                     settled_run=(record["task_id"], record["run_nonce"]))
                 if scratch.pending(record):
@@ -5994,7 +6041,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             # A child of a settled turn re-runs that turn's release. The turn's own release stays last.
             if "orchestrator" not in record:
                 _release_parent_stream_if_settled(record)
-            if not record_lost:
+            if not record_lost and placed_run is None:
                 verdict_record.settle(record)  # the run is over: no lock, slot or stream waits for GitHub
             if "orchestrator" in record:
                 # Last, outside the task-state lock (admission's lock order): nothing may follow the release.
