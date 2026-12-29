@@ -723,7 +723,7 @@ def test_agy_waits_for_background_work_until_after_the_dispatcher_deadline(tmp_p
 @pytest.mark.parametrize(
     ("stderr", "error"),
     [
-        ("print timeout after 120m with turn in progress", "agy: incomplete run"),
+        ("print timeout after 120m with turn in progress", "agy: ended by its time limit after 7200 seconds"),
         ("terminating 1 background task(s)", "agy: incomplete run"),
         ("terminating 0 background task(s)\nterminating 2 background task(s)", "agy: incomplete run"),
         ("terminating 0 background task(s)", None),

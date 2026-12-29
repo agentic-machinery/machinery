@@ -1518,6 +1518,11 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
         except RefusalError as exc:
             raise PlacementError(exc.refusal_reason.value) from exc
         options["owned_path"] = json.dumps(paths)
+    # Restore validated top-level deadlines into rebuilt options without changing the wire allowlist (#3170).
+    request["options"].update({
+        name: str(request[name])
+        for name in ("hard_timeout", "silence_timeout", "initial_response_timeout")
+    })
     return request
 
 

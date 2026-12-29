@@ -31,7 +31,19 @@ MODEL_SOURCE = "agy-stream-json"
 
 _AGY_UUID_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _BACKGROUND_TERMINATED_RE = re.compile(r"terminating (?P<count>\d+) background task\(s\)")
-_PRINT_TIMEOUT_PARTIAL_RE = re.compile(r"print timeout after \S+ with turn in progress")
+_PRINT_TIMEOUT_PARTIAL_RE = re.compile(r"print timeout after (?P<duration>\S+) with turn in progress")
+_GO_DURATION_RE = re.compile(r"(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|µs|μs|ms|s|m|h))+")
+_GO_DURATION_PART_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)(ns|us|µs|μs|ms|s|m|h)")
+_GO_DURATION_UNITS_S = {
+    "h": 3600.0,
+    "m": 60.0,
+    "s": 1.0,
+    "ms": 1e-3,
+    "us": 1e-6,
+    "µs": 1e-6,
+    "μs": 1e-6,
+    "ns": 1e-9,
+}
 # The model RPC is logged before it returns any conversation stream events.
 _MODEL_REQUEST_RE = re.compile(rb"\bstreamGenerateContent\b")
 # The provider log records the RPC in a glog record from its HTTP helper.
@@ -480,6 +492,23 @@ def _schema_refused(stderr: str) -> bool:
     return any(line.startswith("Error: invalid --json-schema:") for line in stderr.split("\n"))
 
 
+def _print_timeout_seconds(match: re.Match[str] | None) -> int | None:
+    """Parse AGY's Go duration token into bounded integer seconds, or None if malformed."""
+    if match is None:
+        return None
+    token = match.group("duration")
+    if len(token) > 64 or _GO_DURATION_RE.fullmatch(token) is None:
+        return None
+    total = sum(
+        float(amount) * _GO_DURATION_UNITS_S[unit]
+        for amount, unit in _GO_DURATION_PART_RE.findall(token)
+    )
+    if not math.isfinite(total) or total <= 0 or total > _USAGE_MAX:
+        return None
+    seconds = round(total)
+    return seconds if seconds > 0 else None
+
+
 def _unsuccessful(result: dict) -> str:
     """The failure with AGY's terminal status and error class, so a transport fault is told from a model one.
 
@@ -557,13 +586,19 @@ def parse(
     text = result.get("response")
     text = text if isinstance(text, str) and text.strip() else None
     usage = _usage(result.get("usage"))
+    print_timeout_match = _PRINT_TIMEOUT_PARTIAL_RE.search(stderr)
     incomplete = bool(
         (open_at_result if open_at_result is not None else open_steps)
-        or _PRINT_TIMEOUT_PARTIAL_RE.search(stderr)
+        or print_timeout_match
         or any(int(match["count"]) > 0 for match in _BACKGROUND_TERMINATED_RE.finditer(stderr))
     )
-    if incomplete:
-        error = error or "agy: incomplete run"
+    if incomplete and error is None:
+        seconds = _print_timeout_seconds(print_timeout_match)
+        error = (
+            f"agy: ended by its time limit after {seconds} seconds"
+            if seconds is not None
+            else "agy: incomplete run"
+        )
     terminal_error = result.get("error")
     terminal_error = terminal_error if isinstance(terminal_error, str) and terminal_error.strip() else None
     if (

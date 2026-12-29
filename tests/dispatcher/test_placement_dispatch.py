@@ -4944,3 +4944,233 @@ def test_main_records_peer_silence_once_then_resumption_on_last_check(world, mon
     assert first in sent.call_args.kwargs["body"] and "/launches/1/out/stdout" in sent.call_args.kwargs["body"]
     assert record["last_output_at"] == recent
     assert record["silence_alert"]["outcome"] == "resumed"
+
+
+@pytest.mark.parametrize(
+    ("hard_timeout", "silence_timeout", "initial_response_timeout", "expected_print_timeout", "mode"),
+    [
+        pytest.param(21600.0, 5400.0, 1200.0, "21660s", "workspace-write", id="write-6h-and-custom-deadlines"),
+        pytest.param(0.0, 0.0, 0.0, "0s", "workspace-write", id="write-unlimited"),
+        pytest.param(14400.0, 1800.0, 900.0, "14460s", "read-only", id="readonly-review-4h"),
+    ],
+)
+def test_placed_agy_command_line_uses_order_deadlines(
+    tmp_path, monkeypatch, hard_timeout, silence_timeout, initial_response_timeout, expected_print_timeout, mode,
+):
+    """Defect class (#3170): placed AGY runs dropped request deadlines when rebuilding options on the peer,
+    so providers/agy._print_timeout fell back to 7260s and cut 4h/6h/unlimited runs after two hours."""
+    from lu_machinery.agent_runtime import agy_accounts as runtime_agy_accounts
+    from lu_machinery.dispatcher import agy_sandbox
+    from lu_machinery.dispatcher import checks as dispatcher_checks
+    from lu_machinery.dispatcher import providers as dispatcher_providers
+    from lu_machinery.dispatcher.watchdog import deadlines
+
+    worktree = tmp_path / "checkout"
+    peer_state = tmp_path / "peer-state"
+    run_dir = peer_state / "runs" / "h" / "launches" / "1" / "out"
+    worktree.mkdir()
+    run_dir.mkdir(parents=True)
+    prompt_file = tmp_path / "order.prompt"
+    prompt_file.write_text("Finish the assigned work.", encoding="utf-8")
+
+    task_id = "placed-agy-deadlines"
+    run_nonce = "e" * 32
+    spec = TaskSpec(
+        task_id=task_id,
+        agent="agy",
+        model="gemini-4-neon-high",
+        effort="high",
+        mode=mode,
+        worktree=worktree,
+        prompt_file=prompt_file,
+        final_file=tmp_path / "order.final",
+        options={
+            "hard_timeout": str(hard_timeout),
+            "silence_timeout": str(silence_timeout),
+            "initial_response_timeout": str(initial_response_timeout),
+        },
+        agy_account="a",
+    )
+    record = {
+        "task_id": task_id,
+        "run_nonce": run_nonce,
+        "recipient": "claude-cto",
+        "owned_paths": [],
+        "repo": "machinery",
+        "hard_timeout": hard_timeout,
+        "silence_timeout": silence_timeout,
+        "initial_response_timeout": initial_response_timeout,
+    }
+    monkeypatch.setattr(write_boundary, "github_networks", lambda: ["140.82.112.0/20"])
+    blobs = placement.pack_launch(spec, record, {}, placement.PlacementSettings.upload_budget_bytes)
+
+    wire = json.loads(blobs["spec"])
+    assert not ({"hard_timeout", "silence_timeout", "initial_response_timeout"} & wire["options"].keys())
+    assert (wire["hard_timeout"], wire["silence_timeout"], wire["initial_response_timeout"]) == (
+        hard_timeout, silence_timeout, initial_response_timeout,
+    )
+
+    seen: dict[str, object] = {}
+    real_build_invocation = worker._build_invocation
+
+    def spy_build_invocation(rebuilt_spec, *, placed_tasks=None, **kwargs):
+        seen["spec_deadlines"] = deadlines(rebuilt_spec.options)
+        return real_build_invocation(rebuilt_spec, placed_tasks=placed_tasks, **kwargs)
+
+    def fake_popen(argv, **kwargs):
+        seen["argv"] = list(argv)
+        return SimpleNamespace(pid=12345, returncode=0)
+
+    def fake_communicate(child, invocation, stdout_path, hard, silence, initial, **kwargs):
+        seen["watch_deadlines"] = (hard, silence, initial)
+        child.returncode = 0
+        return False
+
+    monkeypatch.setattr(runtime_agy_accounts, "default_state_projected", lambda: False)
+    monkeypatch.setattr(agy_sandbox, "placed_sources_required", lambda *_a, **_kw: False)
+    monkeypatch.setattr(agy_sandbox, "launcher", lambda _spec, argv: argv)
+    monkeypatch.setattr(dispatcher_checks, "check_model_admission", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dispatcher_providers, "read_only_refusal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dispatcher_providers, "workspace_sources_refusal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dispatcher_providers, "has_ambient_sources_config", lambda *_a, **_kw: False)
+    monkeypatch.setattr(worker, "_placed_write_start", lambda *_a, **_kw: "a" * 40)
+    monkeypatch.setattr(worker, "_push_gate_refusal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker, "_prepare_native_session", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker, "_admit_invocation", lambda _spec, inv, _rec: inv)
+    monkeypatch.setattr(worker, "_boundary_invocation", lambda _spec, inv, *_a, **_kw: inv)
+    monkeypatch.setattr(worker, "_placed_write_invocation", lambda inv, _wt: inv)
+    monkeypatch.setattr(worker, "_build_invocation", spy_build_invocation)
+    monkeypatch.setattr(worker, "_finish_placed_write", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker.scratch, "start", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(worker, "_raise_child_oom_score_adj", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker, "communicate", fake_communicate)
+    monkeypatch.setattr(worker.runtime_context, "build", lambda built_spec, built_env, **_kw: (
+        dispatcher_providers.load("agy").build(built_spec, built_env)
+    ))
+
+    rc = worker.run_placed_provider(
+        task_id=task_id,
+        run_nonce=run_nonce,
+        launch_number=1,
+        worktree=worktree,
+        run_dir=run_dir,
+        peer_state=peer_state,
+        blobs=blobs,
+        put_quota_bytes=1024 * 1024,
+    )
+    assert rc == 0
+    argv = seen["argv"]
+    assert isinstance(argv, list)
+    assert argv[argv.index("--print-timeout") + 1] == expected_print_timeout
+    assert seen["spec_deadlines"] == (hard_timeout, silence_timeout, initial_response_timeout)
+    assert seen["watch_deadlines"] == (hard_timeout, silence_timeout, initial_response_timeout)
+
+
+@pytest.mark.parametrize(
+    ("stderr", "expected_error"),
+    [
+        ("print timeout after 2h1m0s with turn in progress", "agy: ended by its time limit after 7260 seconds"),
+        ("print timeout after 6h1m0s with turn in progress", "agy: ended by its time limit after 21660 seconds"),
+        ("print timeout after 120m with turn in progress", "agy: ended by its time limit after 7200 seconds"),
+        ("print timeout after 30s with turn in progress", "agy: ended by its time limit after 30 seconds"),
+        ("print timeout after 1h30m15.2s with turn in progress", "agy: ended by its time limit after 5415 seconds"),
+        (
+            "print timeout after 2h1m0s with turn in progress\nterminating 1 background task(s)",
+            "agy: ended by its time limit after 7260 seconds",
+        ),
+        ("print timeout after unparseable with turn in progress", "agy: incomplete run"),
+        ("print timeout after 0s with turn in progress", "agy: incomplete run"),
+    ],
+)
+def test_agy_print_timeout_reports_seconds_instead_of_generic_incomplete_run(stderr, expected_error):
+    """Defect class (#3170): an AGY run cut by --print-timeout was reported as generic 'agy: incomplete run',
+    hiding that AGY's own time limit ended it and after how many seconds."""
+    from lu_machinery.dispatcher.providers import agy as agy_provider
+
+    stdout = '{"event":"result","result":{"status":"SUCCESS","response":"Interim.","usage":{"input_tokens":7,"output_tokens":3}}}\n'
+    parsed = agy_provider.parse(stdout, f"private stderr\n{stderr}\nprivate stderr", 0, None)
+    assert parsed.error == expected_error
+    assert parsed.incomplete is True
+    assert parsed.text == "Interim."
+
+
+def test_placement_deadline_wire_compatibility_both_directions(tmp_path, monkeypatch):
+    """Defect class (#3170): rolling upgrade between 0.1.175 and the fixed release must keep the wire
+    request unchanged so old sender -> new receiver restores all deadlines and new sender -> old receiver
+    stays within the 0.1.175 allowlist."""
+    from lu_machinery.dispatcher import providers as dispatcher_providers
+    from lu_machinery.dispatcher.providers import agy as agy_provider
+    from lu_machinery.dispatcher.watchdog import deadlines
+
+    task_id = "compat-agy-deadlines"
+    run_nonce = "f" * 32
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("Check wire compatibility.", encoding="utf-8")
+
+    # 1. Old 0.1.175 request (deadlines only as top-level fields, not in options) -> new receiver.
+    for hard, silence, initial, expected_flag in (
+        (21600.0, 5400.0, 1200.0, "21660s"),
+        (0.0, 0.0, 0.0, "0s"),
+    ):
+        legacy_wire = {
+            "version": 1,
+            "task_id": task_id,
+            "run_nonce": run_nonce,
+            "mode": "workspace-write",
+            "agent": "agy",
+            "model": "gemini-4-neon-high",
+            "effort": "high",
+            "provider": None,
+            "claude_account": None,
+            "codex_account": None,
+            "agy_account": "a",
+            "agy_inputs": [],
+            "recipient": "claude-cto",
+            "hard_timeout": hard,
+            "silence_timeout": silence,
+            "initial_response_timeout": initial,
+            "options": {"placement_github_networks": "140.82.112.0/20"},
+        }
+        legacy_blobs = {"spec": json.dumps(legacy_wire).encode(), "prompt": b"Check wire compatibility."}
+        rebuilt = placement.validate_request(legacy_blobs, task_id, run_nonce)
+        assert deadlines(rebuilt["options"]) == (hard, silence, initial)
+
+        monkeypatch.setattr(dispatcher_providers, "workspace_sources_refusal", lambda *_a, **_kw: None)
+        monkeypatch.setattr(dispatcher_providers, "has_ambient_sources_config", lambda *_a, **_kw: False)
+        spec = TaskSpec(
+            task_id, "agy", "gemini-4-neon-high", "high", "workspace-write",
+            tmp_path, prompt_file, tmp_path / "final.txt", options=rebuilt["options"], agy_account="a",
+        )
+        argv = agy_provider.build(spec, {}).argv
+        assert argv[argv.index("--print-timeout") + 1] == expected_flag
+
+    # 2. New sender (pack_launch with deadlines in spec.options and record) -> old 0.1.175 receiver contract.
+    monkeypatch.setattr(write_boundary, "github_networks", lambda: ["140.82.112.0/20"])
+    spec = TaskSpec(
+        task_id, "agy", "gemini-4-neon-high", "high", "workspace-write",
+        tmp_path, prompt_file, tmp_path / "final.txt",
+        options={"hard_timeout": "21600.0", "silence_timeout": "5400.0", "initial_response_timeout": "1200.0"},
+        agy_account="a",
+    )
+    record = {
+        "task_id": task_id,
+        "run_nonce": run_nonce,
+        "recipient": "claude-cto",
+        "owned_paths": [],
+        "repo": "machinery",
+        "hard_timeout": 21600.0,
+        "silence_timeout": 5400.0,
+        "initial_response_timeout": 1200.0,
+    }
+    packed = placement.pack_launch(spec, record, {}, placement.PlacementSettings.upload_budget_bytes)
+    wire = json.loads(packed["spec"])
+    legacy_required_keys = {
+        "version", "task_id", "run_nonce", "mode", "agent", "model", "effort", "provider",
+        "claude_account", "codex_account", "agy_account", "agy_inputs", "recipient", "options",
+        "hard_timeout", "silence_timeout", "initial_response_timeout",
+    }
+    assert set(wire) == legacy_required_keys
+    assert set(wire["options"]) == {"placement_github_networks"}
+    assert all(isinstance(v, str) for v in wire["options"].values())
+    assert (wire["hard_timeout"], wire["silence_timeout"], wire["initial_response_timeout"]) == (21600.0, 5400.0, 1200.0)
