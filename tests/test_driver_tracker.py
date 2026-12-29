@@ -1500,6 +1500,23 @@ def test_owner_orders_list_counts_reduces_joins_and_turns_stale_standing_step_re
     assert "/home/ops/secret" not in c10["summary"]
 
 
+@pytest.mark.parametrize(
+    ("field", "text"), [("headline", ""), ("headline", "x" * 141), ("body", "x" * 2001)],
+    ids=["empty-headline", "long-headline", "long-body"],
+)
+def test_add_journal_rejects_bad_lengths_without_cli_validation(field, text):
+    """Direct callers must get the offending field before any SQL runs."""
+    conn = _OrderFakeConn()
+    args = argparse.Namespace(
+        occurred_at=conn.now, project="fleet", type="note", headline="Progress", body="", link=[],
+        author_seat="fixture-seat", source_key=None, source_item=None, corrects=None,
+    )
+    setattr(args, field, text)
+    with pytest.raises(ValueError, match=field):
+        tracker.add_journal(conn, args)
+    assert not conn.journal
+
+
 @pytest.mark.parametrize(("slot", "rows"), [("morning", 6), ("evening", 7)])
 def test_owner_orders_digest_formats_max_10_lines_and_publishes_idempotently(monkeypatch, slot, rows):
     """Headings, reminder and full-list command must fit within the ten delivered lines."""
