@@ -382,48 +382,54 @@ def collect_delegate_workers(
             if stamp is not None:
                 settled[path_str] = stamp
             continue
-        alive = _derived_task_status(task)[1]
-        mapped = _delegate_state(stored, alive=alive, pid=task.get("pid"))
-        if mapped is None:
-            continue
-        name = str(task.get("task_id") or entry.stem)
-        task_id = _worker_id_token(_short_id(name) if shorten_ids else name, tally=tally)
-        agent = _agent_token(task.get("agent"))
-        if task_id is None or agent is None:
-            continue
-        nonce = task.get("run_nonce")
-        nonce = nonce if isinstance(nonce, str) else None
-        run_id = compute_run_id(nonce)
-        row = _make_worker_row(
-            tally,
-            kind="delegate",
-            agent=agent,
-            harness=_harness_token(task.get("harness")),
-            id=task_id,
-            run_id=run_id,
-            epic=_epic_token(task.get("epic")),
-            state=mapped,
-            age_s=_age_seconds(task.get("started_at"), now=clock),
-        )
-        if row is None:
-            continue
-        rows.append(
-            CollectedWorker(
-                source="delegate",
-                row=row,
-                # A placed run's server; None for a run on this host (the server reading the dispatch store).
-                host_id=run_host_id(task),
-                identity=WorkerIdentity("delegate", "delegate", task_id, run_id),
-                task_id=task_id,
-                dispatch_nonce=nonce,
-            )
-        )
+        worker = _delegate_row(entry, task, stored, clock, tally, shorten_ids)
+        if worker is not None:
+            rows.append(worker)
     if tasks_root is not None:
         with _SETTLED_TASK_STAMPS_LOCK:
             for stale_dir in [key for key in _SETTLED_TASK_STAMPS if key != tasks_root and not os.path.isdir(key)]:
                 _SETTLED_TASK_STAMPS.pop(stale_dir, None)
             _SETTLED_TASK_STAMPS[tasks_root] = settled
     return rows
+
+
+def _delegate_row(
+    entry: Path, task: dict[str, Any], stored: str, clock: datetime, tally: SkipTally | None, shorten_ids: bool,
+) -> CollectedWorker | None:
+    alive = _derived_task_status(task)[1]
+    mapped = _delegate_state(stored, alive=alive, pid=task.get("pid"))
+    if mapped is None:
+        return None
+    name = str(task.get("task_id") or entry.stem)
+    task_id = _worker_id_token(_short_id(name) if shorten_ids else name, tally=tally)
+    agent = _agent_token(task.get("agent"))
+    if task_id is None or agent is None:
+        return None
+    nonce = task.get("run_nonce")
+    nonce = nonce if isinstance(nonce, str) else None
+    run_id = compute_run_id(nonce)
+    row = _make_worker_row(
+        tally,
+        kind="delegate",
+        agent=agent,
+        harness=_harness_token(task.get("harness")),
+        id=task_id,
+        run_id=run_id,
+        epic=_epic_token(task.get("epic")),
+        state=mapped,
+        age_s=_age_seconds(task.get("started_at"), now=clock),
+    )
+    if row is None:
+        return None
+    return CollectedWorker(
+        source="delegate",
+        row=row,
+        # A placed run's server; None for a run on this host (the server reading the dispatch store).
+        host_id=run_host_id(task),
+        identity=WorkerIdentity("delegate", "delegate", task_id, run_id),
+        task_id=task_id,
+        dispatch_nonce=nonce,
+    )
 
 
 def _driver_holder_host_id(raw: Any) -> str | None:
@@ -748,6 +754,20 @@ def collect_local_workers_for_reporter(
 ) -> list[dict[str, Any]] | None:
     clock = now or datetime.now(UTC)
     store = tasks_dir or delegate_router._tasks_dir()
+    # A standalone reporter starts with cold in-memory caches. Reuse the same
+    # stat-checked index as own_work, keeping pinned Monitor batches on their
+    # own inventory and the original error handling on an incomplete scan.
+    if collector_task_batch(store) is None and not store.is_symlink():
+        try:
+            active, complete = _own_active_records(store)
+        except OSError:
+            return None
+        if complete:
+            workers = [
+                worker for entry, task in active
+                if (worker := _delegate_row(entry, task, task["status"], clock, None, True)) is not None
+            ]
+            return [worker_row_dict(item.row) for item in workers[:200]]
     failures: list[OSError] = []
     workers = collect_delegate_workers(store, now=clock, on_error=lambda _path, error: failures.append(error), shorten_ids=True)
     if not os.access(store, os.R_OK | os.X_OK) or any(not isinstance(error, FileNotFoundError) for error in failures):

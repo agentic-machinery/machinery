@@ -1414,3 +1414,43 @@ def test_backoff_skips_unrelated_settled_reads_without_losing_held_turn_errors(h
         "missing": "missing_turn_record_expired",
     }
     assert set(reads) == {"broken", "held", "old"}
+
+
+def test_full_scan_skips_expired_records_but_sees_settlement_and_damaged_index(host, monkeypatch):
+    from lu_machinery.orchestration import task_record_store as store
+
+    archive = host.tasks / "archive"
+    archive.mkdir()
+    expired = (NOW - timedelta(days=14)).isoformat()
+    for folder in (host.tasks, archive):
+        for i in range(store._TASK_INDEX_MIN_FILES):
+            path = folder / f"{folder.name}-{i}.json"
+            path.write_text(json.dumps({"task_id": path.stem, "status": "done", "finished_at": expired}))
+            os.utime(path, (1, 1))
+    # A skipped hot task must still shadow a recent archived run of the same name.
+    host.record("shadow").rename(archive / "shadow.json")
+    os.utime(host.record("shadow", status="done", finished_at=expired), (1, 1))
+    host.record("working", status="running", finished_at=expired)
+    host.facts.local_branches["codex/fix"] = LOCAL
+    assert host.scan()["rows"] == []
+
+    reads = []
+    original = store._read_regular_with_stat
+
+    def counted(path, *args, **kwargs):
+        reads.append(path.stem)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(store, "_read_regular_with_stat", counted)
+    host.record("working", status="needs_finalize")
+    os.utime(host.record("tasks-0", status="failed"), (1, 1))
+    report = host.scan()
+    assert [(row["task_id"], row["kind"]) for row in report["rows"]] == [
+        ("tasks-0", "unpushed"), ("working", "unpushed"),
+    ]
+    assert "tasks-1" not in reads and "archive-1" not in reads
+    for archived in (False, True):
+        store._task_index_path(host.tasks, is_archive=archived).write_bytes(b"broken")
+    reads.clear()
+    assert host.scan() == report
+    assert {"tasks-1", "archive-1"} <= set(reads)

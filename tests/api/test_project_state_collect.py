@@ -2,28 +2,36 @@
 
 from __future__ import annotations
 
-import subprocess
-from pathlib import Path
-import pytest
-from lu_machinery.api import project_state_collect as collect_mod
-from lu_machinery.api.project_state_collect import SERVICE_DEFINITIONS, classify_serving_root, collect_local_document, collect_primary_state, collect_service_row, resolve_primary_repo_root
-from lu_machinery.api.project_state_sanitize import validate_report_document
-from lu_machinery.common.release_layout import MANIFEST_NAME
 import io
 import json
 import os
 import signal
 import socket
+import subprocess
 import sys
 import tarfile
 import time
 import urllib.error
+from pathlib import Path
+
+import pytest
+
+from lu_machinery.api import project_state_collect as collect_mod
 from lu_machinery.api import release_snapshot
+from lu_machinery.api.project_state_collect import (
+    SERVICE_DEFINITIONS,
+    classify_serving_root,
+    collect_local_document,
+    collect_primary_state,
+    collect_service_row,
+    resolve_primary_repo_root,
+)
+from lu_machinery.api.project_state_sanitize import validate_report_document
 from lu_machinery.common.git_context import sanitized_git_env
-from lu_machinery.common.release_layout import is_release_root
+from lu_machinery.common.release_layout import MANIFEST_NAME, is_release_root
 from lu_machinery.path_safety import safe_join
-from tests.helpers.python import project_python as project_python
 from tests.helpers.product_tree import configured_roots as configured_roots
+from tests.helpers.python import project_python as project_python
 
 SHA_MAIN = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 SHA_HEAD = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -1095,3 +1103,44 @@ def test_extract_archive_says_so_when_git_does_not_exit_after_kill(monkeypatch, 
         for process in spawned:
             os.kill(process.pid, signal.SIGKILL)
             process.wait(timeout=5)
+
+
+def test_reporter_skips_settled_payloads_and_tracks_new_and_ending_workers(tmp_path, monkeypatch):
+    from lu_machinery.api import fleet_workers_collect as workers
+    from lu_machinery.orchestration import task_record_store as store
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+
+    def write(name, status):
+        path = tasks / f"{name}.json"
+        path.write_text(json.dumps({"task_id": name, "agent": "codex", "status": status, "pid": os.getpid(), "history": ["running"]}))
+        return path
+
+    for i in range(store._TASK_INDEX_MIN_FILES):
+        os.utime(write(f"worker-{i}", "done"), (1, 1))
+    list(store.iter_indexed_task_records(tasks, include_archive=False, strict=False))
+    read = []
+    original = workers.delegate_router._read_task_state
+
+    def counted(path, **kwargs):
+        read.append(Path(path).stem)
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(workers.delegate_router, "_read_task_state", counted)
+
+    def report():
+        read.clear()
+        rows = workers.collect_local_workers_for_reporter(tasks_dir=tasks)
+        return [(row["id"], row["state"]) for row in rows]
+
+    write("just-started", "spawning")
+    os.utime(write("worker-1", "running"), (1, 1))
+    assert report() == [("just-started", "starting"), ("worker-1", "live")]
+    assert "worker-2" not in read
+    write("worker-1", "done")
+    assert report() == [("just-started", "starting")]
+    store._task_index_path(tasks, is_archive=False).write_bytes(b"bad index")
+    assert report() == [("just-started", "starting")]
+    assert "worker-2" in read
+    assert workers.collect_local_workers_for_reporter(tasks_dir=tasks / "missing") is None

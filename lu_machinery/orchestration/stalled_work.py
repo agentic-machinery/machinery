@@ -24,7 +24,6 @@ from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.journal_severity import prefix_lines
 from lu_machinery.common.repo_root import MachineryConfigError, state_root
 from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
-from lu_machinery.fleet.ignored_task_output import succession_streams
 from lu_machinery.fleet.pr_identity import RecordRepositoryRefusal, record_repository
 from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.fleet_comms.review_publication import DEFAULT_STATUS_CONTEXT
@@ -37,17 +36,11 @@ from lu_machinery.orchestration.fleet_repos import (
     resolve_active_fleet_repo,
     resolve_fleet_repo,
 )
-from lu_machinery.orchestration.fleet_taxonomy import load_fleet_taxonomy
 from lu_machinery.orchestration.integration_sweep import GitHubAdapter, SweepError, lookup_verdict
 from lu_machinery.orchestration.task_record_store import (
+    TaskIndexRow,
     TaskInventory,
     iter_indexed_task_records,
-    iter_task_records,
-    read_task_record,
-)
-from lu_machinery.orchestration.validate_fleet_taxonomy import (
-    load_validated_assignments,
-    validate_area_assignments_parity,
 )
 from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
 from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
@@ -165,6 +158,14 @@ def review_status(commit: Mapping[str, Any]) -> str | None:
 
 def owner_lanes() -> dict[str, str]:
     """Resolve current slots and retired initiators through their registered stream."""
+    # Most minute ticks return at the cadence check without routing any work.
+    from lu_machinery.fleet.ignored_task_output import succession_streams
+    from lu_machinery.orchestration.fleet_taxonomy import load_fleet_taxonomy
+    from lu_machinery.orchestration.validate_fleet_taxonomy import (
+        load_validated_assignments,
+        validate_area_assignments_parity,
+    )
+
     raw_assignments = load_validated_assignments()["assignments"]
     areas = load_fleet_taxonomy().areas
     validate_area_assignments_parity(areas, raw_assignments)
@@ -215,38 +216,31 @@ def abandoned(record: dict[str, Any]) -> bool:
 
 
 def _records(
-    tasks: Path, errors: list[str], turn_ids: set[str] | None,
+    tasks: Path, errors: list[str], now: datetime, turn_ids: set[str] | None,
 ) -> Iterator[tuple[Path, dict[str, Any]]]:
-    if turn_ids is not None:
-        # A skipped hot record still shadows its archived namesake, even if damaged or too old.
-        def shadowed(path: Path) -> bool:
-            return path.parent != tasks and (tasks / path.name).is_file()
+    cutoff = now - timedelta(days=MAX_AGE_DAYS)
 
-        def damaged(path: Path, exc: OSError | ValueError) -> None:
-            if not shadowed(path):
-                errors.append(f"task record {path.name}: {type(exc).__name__}")
+    def needed(row: TaskIndexRow) -> bool:
+        if turn_ids is not None:
+            return row.task_id in turn_ids
+        # The file mtime decides when finished_at is absent or invalid. Read those
+        # records and all live claims, even when their last write was long ago.
+        finished_at = stale._parse_ts(row.finished_at)
+        return row.status not in TERMINAL or finished_at is None or finished_at > cutoff
 
-        for path, indexed in iter_indexed_task_records(
-            tasks, include_archive=True, strict=False, inventory=TaskInventory(damaged),
-            match_index=lambda row: row.task_id in turn_ids,
-        ):
-            if not shadowed(path):
-                yield path, indexed
-        return
+    # A skipped hot record still shadows its archived namesake, even if damaged or too old.
+    def shadowed(path: Path) -> bool:
+        return path.parent != tasks and (tasks / path.name).is_file()
 
-    seen = set()
-    for path in iter_task_records(tasks, include_archive=True):
-        # Hot slots win even when malformed or excluded by the lookback filter.
-        if path.name in seen:
-            continue
-        seen.add(path.name)
-        try:
-            record = read_task_record(path)
-        except (OSError, ValueError) as exc:
+    def damaged(path: Path, exc: OSError | ValueError) -> None:
+        if not shadowed(path):
             errors.append(f"task record {path.name}: {type(exc).__name__}")
-            continue
-        if record is not None:
-            yield path, record
+
+    for path, indexed in iter_indexed_task_records(
+        tasks, include_archive=True, strict=False, inventory=TaskInventory(damaged), match_index=needed,
+    ):
+        if not shadowed(path):
+            yield path, indexed
 
 
 def load_records(
@@ -254,7 +248,7 @@ def load_records(
 ) -> tuple[list[stale.Candidate], list[str]]:
     records: list[stale.Candidate] = []
     errors: list[str] = []
-    for path, record in _records(tasks, errors, turn_ids):
+    for path, record in _records(tasks, errors, now, turn_ids):
         try:
             status = record.get("status")
             if status is not None and not isinstance(status, str):
