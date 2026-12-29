@@ -2458,3 +2458,124 @@ def test_deployed_owner_approval_before_final_read_cannot_use_itself_as_the_prev
     files = {name: (root / name).read_text() for name in (RECORD, SOUND)}
     assert publish({**files, plan: json.dumps(workflow), path: json.dumps(owner)}, [], base=HEAD) is None
     assert page_history.read(root, PAGE)["publication"] == old
+
+
+READER = "site/src/trail-post/shell/StoryReader.astro"
+
+
+@pytest.fixture
+def finished_life(life, capsys):
+    root, _, api, *_, prove = life
+    assert prove(capsys)[0] == 0
+    tree_api(api, LIFE)
+    index = f"site/page-versions/{PERSON}/index.json"
+    files = {path: (root / path).read_text() for path in (
+        LIFE, SOURCES, f"plans/teacher-reads/{PERSON}.json", index, "plans/workflow/life.json")}
+    edition = json.loads(files[index])
+    edition["selected"]["version"] = "0.9"
+    files[index] = json.dumps(edition)
+    old = page_history.publication_result(BASE, [("teacher_read", "proved"), ("obsolete", "proved")])
+    page_history.add(root, PERSON, {}, publication=old)
+    history = root / page_history.DIR_NAME / f"{PERSON}.json"
+    return root, api, files, history
+
+
+@pytest.mark.parametrize("shared", [READER, "site/src/data/bio/people.json"])
+def test_shared_change_renews_from_current_proof_even_after_deployment(finished_life, publish, shared):
+    """The last deployment can already include the shared edit. Neither its diff nor old steps prove this page."""
+    root, api, files, _ = finished_life
+    api[f"compare/{BASE}...{HEAD}?per_page=1"] = {"status": "ahead", "files": [{"filename": shared, "status": "modified"}]}
+    assert publish(files, [], base=HEAD) is None
+    receipt = page_history.read(root, PERSON)["publication"]
+    assert receipt["head"] == HEAD
+    assert "obsolete" not in receipt["steps"]
+    assert receipt["verdict"] == receipt["steps"]["final_read"] == receipt["steps"]["source_check"] == "proved"
+
+
+@pytest.mark.parametrize(("fault", "step"), [("lost run", "teacher_read"), ("unreadable", "version")])
+def test_shared_change_cannot_reuse_old_success_or_block_publication(finished_life, publish, capsys, fault, step):
+    root, _, files, history = finished_life
+    before = history.read_bytes()
+    if fault == "lost run":
+        (root / "tasks/first.result").write_text("different answer")
+    else:
+        files[f"site/page-versions/{PERSON}/index.json"] = "{"
+    assert publish(files, [READER]) is None
+    assert history.read_bytes() == before
+    line, = capsys.readouterr().err.splitlines()
+    assert PERSON in line and step in line and line.split(step)[-1].strip()
+
+
+def test_main_moving_during_renewal_discards_the_proof(finished_life, publish, monkeypatch):
+    _, api, files, history = finished_life
+    before = history.read_bytes()
+    judged = proof.judged
+
+    def move(get, head, pages, **kwargs):
+        yield from judged(get, head, pages, **kwargs)
+        if PERSON in pages:
+            api["commits/main"] = {"sha": "e" * 40}
+
+    monkeypatch.setattr(proof, "judged", move)
+    assert "main moved" in (publish(files, [READER]) or "")
+    assert history.read_bytes() == before
+
+
+def test_late_renewal_must_wait_for_another_publication(finished_life, publish, monkeypatch, capsys):
+    _, _, files, history = finished_life
+    before = history.read_bytes()
+    clock = [0]
+    judged = proof.judged
+
+    def late(get, head, pages, **kwargs):
+        yield from judged(get, head, pages, **kwargs)
+        if PERSON in pages:
+            clock[0] += 1000
+
+    monkeypatch.setattr(proof, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(proof, "judged", late)
+    assert publish(files, [READER]) is None
+    assert history.read_bytes() == before
+    line, = capsys.readouterr().err.splitlines()
+    assert "next publication" in line
+    monkeypatch.setattr(proof, "judged", judged)
+    assert publish({}, [READER]) is None
+    assert json.loads(history.read_bytes())["publication"]["head"] == HEAD
+
+
+def test_renewal_preview_and_publisher_select_only_unchanged_finished_stories(site, publish, monkeypatch):
+    """Diagnosing stale receipts must neither write nor schedule proofs for ineligible pages."""
+    root, _, api = site
+    plan = json.dumps({"steps": [
+        {"id": "teacher_read", "required_for_publish": True, "proof": {}},
+        {"id": "publish", "required_for_publish": True, "proof": {"path": "site/src/data/history/lessons/{slug}/lesson.json"}},
+    ]})
+    files = {"plans/workflow/history.json": plan, "plans/workflow/life.json": plan}
+    old = page_history.publication_result(BASE, [("teacher_read", "proved")])
+    for page in ("hist/event", "hist/finished", "hist/draft", "hist/hidden", "hist/baseline", "hist/changed", "bio/person"):
+        kind, slug = page.split("/")
+        page_history.add(root, page, {}, publication=old)
+        files[proof.SWITCH[kind].format(slug)] = json.dumps({"published": slug != "hidden"})
+        version = {"finished": "1.0", "draft": "draft of 1.1"}.get(slug, "0.9")
+        files[f"site/page-versions/{page}/index.json"] = json.dumps({"selected": {"version": version}})
+        if slug != "baseline":
+            files[f"plans/teacher-reads/{page}.json"] = json.dumps({"page": page})
+    api["commits/main"] = {"sha": HEAD}
+    api["deployments?environment=github-pages&per_page=100"][0]["sha"] = HEAD
+    api[f"compare/{HEAD}...{HEAD}?per_page=1"] = {"status": "identical", "files": []}
+    api[f"compare/{BASE}...{HEAD}?per_page=1"] = {"status": "ahead", "files": [
+        {"filename": path, "status": "modified"} for path in ("site/src/data/history/eras.json", proof.SWITCH["hist"].format("changed"))]}
+    for path, text in files.items():
+        api[f"contents/{path}?ref={HEAD}"] = {"content": base64.b64encode(text.encode()).decode()}
+    checked = []
+
+    def judge(get, head, pages, **kwargs):
+        checked.extend(pages)
+        return [[proof.Step(page, "teacher_read", 1, "missing run")] for page in pages]
+
+    monkeypatch.setattr(proof, "judged", judge)
+    monkeypatch.setattr(page_history, "add", lambda *_args, **_kwargs: pytest.fail("unexpected write"))
+    assert proof.renewal_pages() == ["hist/event"]
+    assert checked == []
+    assert publish({}, [], base=HEAD) is None
+    assert checked == ["hist/event"]
