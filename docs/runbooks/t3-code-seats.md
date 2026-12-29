@@ -1,46 +1,70 @@
 # T3 Code seats
 
-Use this opt-in launcher for a Claude coordinator in T3 Code v0.1.18 on Linux. Assign one epic stream to one trusted T3 project and use the same local SQLite store as Monitor and the tmux launcher. The store must already exist and have current migrations. Use a dedicated Claude provider for that seat with an installed machinery runtime and Claude Code 2.1.358. The launcher assumes a trusted local provider, runtime, settings and store. Keep them outside the agent's writable project.
+Use this opt-in launcher for a Claude coordinator in T3 Code v0.1.18 on Linux with cgroup v2. Assign one epic stream to one trusted T3 project and use the same local SQLite store as Monitor and the tmux launcher. The store must already exist and have current migrations. Use a dedicated Claude provider instance for that seat with an installed machinery runtime and Claude Code 2.1.358. The launcher assumes a trusted local provider, runtime, settings and store. Keep them outside the agent's writable project.
 
 ## Enable a seat
 
-Point the dedicated T3 Claude provider's executable at an operator-owned executable wrapper. Replace the example absolute paths and epic with the seat's values. Keep the final separator so all SDK flags reach Claude. Use the same T3 data directory as the running server.
+The host needs a slice for the user manager that all seats share. It must have a finite `MemoryMax`, otherwise every start is refused. Its name is `lu-t3-seats.slice`.
+
+Point the dedicated T3 Claude provider's executable at an operator-owned executable wrapper. Replace the example absolute paths, the epic, the instance and the sign-in with the seat's values. Keep the final separator so all SDK flags reach Claude.
 
 ```sh
 #!/bin/sh
 exec /opt/machinery/bin/python -I -m lu_machinery.session_streams.t3_code \
   --stream epic:491 --database /srv/machinery/streams.sqlite3 \
-  --project /srv/seat/project --t3 /opt/t3/t3 \
+  --project /srv/seat/project --t3 /opt/t3/t3 --instance seat-491 \
+  --sign-in b --env SESSION_EPIC=example \
   --claude /opt/claude/claude -- "$@"
 ```
 
-Start the conversation with `t3 thread start` using the Claude provider. Use the default `claudeAgent` instance and a thread created through the CLI. Keep hooks enabled in Claude's effective settings. The wrapper adds the same blocking command to UserPromptSubmit and PreToolUse with a three-second timeout. Claude's [hook failure policy](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails) covers missing commands, crashes and timeouts. A store read failure or a mismatched holder exits 2. Leave ordinary providers and tmux launchers on their existing paths.
+`--sign-in` names the Claude account, `a` or `b`. For `b` the provider instance also needs that account's folder as its home path. A start with another account, with a key in the environment or without a sign-in is refused before Claude runs.
 
-The seat provider loads Claude user settings and the launch settings supplied by T3. Project and local settings are excluded because a writable project could disable every hook. Place required host policy in trusted user or managed settings before opting in.
+`--env NAME=VALUE` may be repeated. The launcher hands on what T3 Code set for the conversation, except `PATH` and every `LU_` variable, because the T3 service has host values of its own. The seat gets those of our user manager, like a coordinator in tmux. State anything else the old launcher set with `--env`. Command lines are visible to other users, so no secrets.
 
-## What holds the seat
+Start the conversation with `t3 thread start` using that provider instance. Settled conversations and turns stopped by the owner keep their seat. Leave ordinary providers and tmux launchers on their existing paths.
 
-The wrapper checks the exact `mcp:<uuid>` in both `t3 thread show` and the project's `t3 thread list`. It binds the UUID to the store's app-thread task and the Claude session ID to its instance. It checks the turn, provider and timestamps. Each read pair must finish within ten seconds. An idle conversation may have an old last activity time. A new launch needs a recent running turn.
-
-After the first launch, run the keeper in a separate operator process outside T3's provider tree. Set `T3CODE_THREAD_ID` in that process to the thread ID printed by `t3 thread start`.
+After the first launch, run the keeper as a service outside T3's process tree. Give it `Restart=always`, a few seconds of `RestartSec` and `T3CODE_HOME` with the data folder of the running server. It ends whenever the conversation holds no claim, so it needs that restart. Repeat every `--env` value that our mail needs.
 
 ```sh
 /opt/machinery/bin/python -I -m lu_machinery.session_streams.t3_code \
   --stream epic:491 --database /srv/machinery/streams.sqlite3 \
-  --project /srv/seat/project --t3 /opt/t3/t3 \
-  --keep "$T3CODE_THREAD_ID"
+  --project /srv/seat/project --t3 /opt/t3/t3 --instance seat-491 \
+  --keep "$MCP_THREAD"
 ```
 
-The keeper reads T3 every minute and renews the exact 900-second lease. The timing settings live in `lu_machinery/config/t3_seats.yaml`. The keeper follows fresh provider sessions in that conversation and stops on replacement by another conversation or expiry. A missing or contradictory answer cannot renew the lease. Settled conversations and turns stopped by the owner keep their seat. A new message can wake a settled conversation. An archived conversation stops renewal and closes after drain. T3 omits archived conversations from the project list, so the keeper requires the matching archived thread in `show` and its absence from `list`.
+## What runs where
 
-An unanswered question can leave the turn running with a pending request. The keeper renews that turn and a failed turn with no active run. A transient preparing, queued or starting state can miss a renewal. The keeper retries with a fresh pair of readings before expiry. Unknown states supply no proof.
+Claude runs in the user service `lu-t3-seat-491.service`, joined to T3 Code by pipes. It has a memory limit of its own, 6 GB or the value of `--memory-mb` in its wrapper. A seat that exceeds it ends alone. It stands outside the walls of the T3 service on purpose: a coordinator has exactly the rights of a coordinator in tmux. The owner's ordinary conversations stay inside the walls. The limit and the walls protect against accidents. Every program of our user can ask the user manager for a service.
 
-The gate blocks `delegate_task` because stopping a coordinator would also stop its delegated tasks. It also blocks `t3_thread_organize` with `archive` for any conversation holding a seat in the store. Settling stays available.
+A folder `t3-seat-491` beside the store holds the seat's locks, the number of its latest start and its checks. It is private to our user. Each start reserves the next number, and only the starter with that number may become Claude. A request that arrives late is refused.
 
-The store records `open` before Claude starts. A Linux subreaper waits for Claude and every descendant, including a detached command, before marking the session `rolling`. A resume returns the same holder to `open`. A fresh turn with a new Claude session ID needs an advanced T3 run and a drained predecessor. The store checks the predecessor again inside the recovery transaction and advances the generation and fence together. Each hook checks the current store row, the full launch identity and the remaining TTL.
+A seat has ended when no start is admitted, systemd calls the service inactive or failed with no pending job, and the kernel finds its process group empty or gone. Any other answer, or none, means not ended. The next start waits up to 100 seconds for that proof. A second conversation is refused at once while another one holds the seat. If the launcher dies, its Claude runs on until the keeper or the next start ends it. If T3 Code dies, the same holds, and T3 Code continues the turn after its restart.
+
+## The repository's checks
+
+At each start the launcher reads the project's hooks, their scripts, permissions and environment from `refs/remotes/origin/main`, together with the hooks of the installed release. It gives them to Claude in the launch settings beside our gate. The project folder may be read-only for the T3 service. Project and local settings are ignored because the seat could rewrite them. A changed copy of the checks denies every further tool call of the session.
+
+A hook that names a script outside Git stops the start and is named. Move that script into the project's `agents_extensions`. A project without `agents_extensions/deployment.v1.json` cannot run a seat. The project's Git hooks work as before. They live in the main folder and are no part of this set. A seat that rewrites its local copy of `origin/main` could change what the next start reads. The next fetch puts that right.
+
+The gate runs on UserPromptSubmit and PreToolUse with a three-second timeout. Claude's [hook failure policy](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails) covers missing commands, crashes and timeouts. The gate checks the current store row, the full launch identity and the remaining lease. A store read failure or a mismatched holder exits 2. It blocks `delegate_task` because stopping a coordinator would also stop its delegated tasks. It also blocks `t3_thread_organize` with `archive` for any conversation holding a seat. Settling stays available.
+
+## What holds the seat
+
+The launcher checks the exact `mcp:<uuid>` in both `t3 thread show` and the project's `t3 thread list`. It binds the UUID to the store's app-thread task and the Claude session ID to its instance. It checks the turn, provider instance and timestamps. Each read pair must finish within ten seconds. A message that waits behind a running turn is no fault. A new launch needs a recent running turn. Claude may start again later in a turn of the conversation that already holds the seat.
+
+The keeper reads T3 every minute and renews the exact 900-second lease. The timing settings and the limits live in `lu_machinery/config/t3_seats.yaml`. The keeper follows fresh provider sessions in that conversation. A missing or contradictory answer cannot renew the lease. An archived conversation stops renewal and closes after its end is proved. A turn that shows no new sign for 30 minutes and has no open question is reported once to claude-cto. Nobody stops it, because a long test looks the same.
+
+The store records `open` before Claude starts and `rolling` after the proved end. A resume returns the same holder to `open`. When its lease has expired, the old claim is closed with that proof and a new one is taken. A fresh turn with a new Claude session ID advances the generation and fence together.
 
 ## Hand-over and recovery
 
-Use `t3 thread send <thread> --fresh <message>` after the previous turn has ended. If the launcher cannot establish drain during recovery, it refuses the successor and reports the seat to claude-cto through Fleet. The old command can finish. A later prompt or tool needs a valid lease.
+Use `t3 thread send <thread> --fresh <message>` for a hand-over in the same conversation. The claim never lapses in between.
 
-Inspect the stream with `python -I -m lu_machinery.session_streams --db /srv/machinery/streams.sqlite3 handoff-status --stream epic:491`. A killed keeper lets the lease expire. A drained holder can then give way to a fresh session or an ordinary remote claim. A crashed supervisor can leave `open` behind. Expiry alone supplies no evidence that the commands ended. Escalate that seat to claude-cto with the stream and the supervisor evidence. The operator's force-release is available after a recorded drain. To disable the integration, have the operator release a drained seat, confirm release and restore the provider executable before the next start.
+When a start fails, T3 Code shows only that Claude ended. The launcher prints the reason to its standard error, also when the seat ran out of memory. If the end of the last Claude cannot be proved, the start is refused and claude-cto gets one message. Find the reason first:
+
+```sh
+systemctl --user status lu-t3-seat-491.service
+python -I -m lu_machinery.session_streams --db /srv/machinery/streams.sqlite3 handoff-status --stream epic:491
+```
+
+To end a seat by hand, stop the keeper and `lu-t3-seat-491.service`. The next start or the keeper then records the end. A killed keeper lets the lease expire. Expiry alone supplies no evidence that the commands ended. The operator's force-release is available after a recorded end. To disable the integration, have the operator release the ended seat, confirm the release and restore the provider executable before the next start.

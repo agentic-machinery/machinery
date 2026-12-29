@@ -5,3 +5,6 @@ read_seconds: 4
 hook_seconds: 3
 command_seconds: 10
 json_depth: 64
+seat_memory_mb: 6144
+stop_seconds: 90
+quiet_seconds: 1800
