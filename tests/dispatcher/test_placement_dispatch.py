@@ -4717,3 +4717,51 @@ def test_main_records_peer_silence_once_then_resumption_on_last_check(world, mon
     assert first in sent.call_args.kwargs["body"] and "/launches/1/out/stdout" in sent.call_args.kwargs["body"]
     assert record["last_output_at"] == recent
     assert record["silence_alert"]["outcome"] == "resumed"
+
+
+@pytest.mark.parametrize("reason", ["snapshot_stale", "repositories_unreported", "hello_mismatch", "load_above_aim"])
+def test_a_pinned_start_keeps_its_turn_until_a_fresh_hello_allows_placement(world, monkeypatch, reason):
+    """The head retries full dispatch on every unchanged reading or loses its place and run identity."""
+    from dataclasses import replace
+
+    world.enable()
+    monkeypatch.setattr(queue, "enabled", lambda: True)
+    monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker",
+                        lambda *_a, **_k: (SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), None))
+    snapshot = placement.PlacementConfiguration.snapshot
+    flags = ("--server", PEER)
+    with monkeypatch.context() as busy:
+        busy.setitem(world.hands.capabilities, "available_memory_bytes", 1)
+        code, output = world.dispatch(*flags, initialize_process=True)
+        assert code == 0, output.err
+    [original] = queue.tickets()
+
+    def retry():
+        monkeypatch.setenv(queue.TICKET_ENV, f"{original['file']}:{original['run_nonce']}")
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"Review this public checkout.")))
+        return world.dispatch(*flags, initialize_process=True)
+
+    with monkeypatch.context() as refused:
+        if reason == "snapshot_stale":
+            refused.setattr(placement.PlacementConfiguration, "snapshot",
+                            lambda *args: replace(snapshot(*args), taken_at=time.monotonic() - 3600))
+        else:
+            refused.setattr(world.hands, "capabilities", {
+                "repositories_unreported": {"repositories": None},
+                "hello_mismatch": {"protocol_version": 2},
+                "load_above_aim": {"load_per_cpu": 10.0},
+            }[reason])
+        code, output = retry()
+        assert code == os.EX_TEMPFAIL, output.err
+        [waiting] = queue.tickets()
+        assert waiting["limits"] == [reason] and waiting["queued_at"] == original["queued_at"]
+        assert queue.find(TASK)["limits_since"] == waiting["limits_since"] >= original["queued_at"]
+        assert queue._still_waiting(waiting, account_pinned=False)
+        assert not world.hands.asked and not world.index.count(PEER)
+        assert store.read(TASK, missing_ok=True) is None
+        assert world.dispatch(*flags, "--prompt", "Another job.", task="next", initialize_process=True)[0] == 0
+        assert queue.find("next")["position"] == 2
+    assert not queue._still_waiting(waiting, account_pinned=False)
+    code, output = retry()
+    assert code == 0, output.err
+    assert store.read(TASK, original["run_nonce"])["server"] == PEER and len(world.hands.asked) == 1

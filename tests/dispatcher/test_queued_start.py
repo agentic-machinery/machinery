@@ -1412,3 +1412,226 @@ def test_scaled_writer_does_not_keep_a_meter_turn_when_load_also_blocks_it(
     assert not queue._still_waiting(mixed, account_pinned=True)
     write_scaler.inputs.load = None
     assert not queue._still_waiting(job, account_pinned=True)
+
+
+# Each case goes through the queue's refusal hook and the detached waiter's normal pause.
+_WAIT = (
+    "does_not_fit", "below_memory_floor", "memory_pressure_high", "load_above_aim", "pressure_unknown",
+    "load_unknown", "disk_unknown", "snapshot_missing", "snapshot_stale", "hello_mismatch", "quarantined",
+    "repositories_unreported", "models_unreported", "accounts_unreported", "queue_order",
+    "can_run_unknown", "can_run_timeout", "git_timeout", "commit_fetch_failed", "placement_unreachable",
+)
+_FAIL = (
+    "placement_disabled", "placement_hello_refused", "placement_class_unsupported", "placement_requires_main",
+    "placement_sources_unavailable", "placement_weight_invalid", "placement_canary_refused", "placement_settings_invalid",
+    "placement_request_invalid", "placement_creator_identity_unavailable", "systemd_unavailable",
+    "unknown", "manual_only", "class_not_placeable", "sources_unavailable", "disk_full", "repository_missing",
+    "model_missing", "account_binding_missing", "placed_site_deps_invalid", "commit_missing", "commit_unreadable",
+    "origin_unknown", "origin_fetch_unsupported", "commit_import_failed", "commit_export_failed",
+    "interpreter_path_unsafe", "verb_unknown", "review_test_environment_unavailable", "review_test_environment_stale",
+    "push_gate_missing", "push_gate_unreadable", "push_gate_not_executable", "push_gate_differs",
+)
+
+
+def test_every_peer_placement_reason_has_one_queue_policy():
+    """Adding a rejection to the placement decision without deciding what its waiter should do goes unnoticed."""
+    import ast
+    import inspect
+    import textwrap
+
+    from lu_machinery.dispatcher import git, hands_serve, hands_ssh, host_admission, placement
+
+    # Inspect the emitters independently of the queue. Include conditional returns, formatted
+    # details, refusals at reservation, and the peer's exact-commit check.
+    reasons = set()
+
+    def collect(value):
+        if isinstance(value, ast.IfExp):
+            collect(value.body)
+            collect(value.orelse)
+        elif isinstance(value, ast.JoinedStr):
+            for part in value.values:
+                if isinstance(part, ast.Constant):
+                    collect(part)
+                    break
+        elif isinstance(value, ast.Constant) and isinstance(value.value, str):
+            if code := value.value.removeprefix(": ").partition(":")[0]:
+                reasons.add(code)
+
+    host = hands_serve.Host
+    for function in (placement.place, placement._missing_capability, placement._snapshot_pressure_refusal,
+                     placement.load_refusal, placement.disk_refusal, placement.reserve_slot,
+                     host_admission.plan_placement, host_admission.confirm_placement,
+                     host.can_run, host._systemd, host.check_can_run, host._site_dependencies, host.import_head,
+                     hands_serve._fetch_commits, hands_ssh.SshHands.import_head, git.push_gate_refusal, git._hooks_refusal):
+        for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(function)))):
+            if isinstance(node, ast.Assign):
+                target = node.targets[0]
+                if ((isinstance(target, ast.Name) and target.id in {"shared", "reason"})
+                        or (isinstance(target, ast.Subscript) and ast.unparse(target.value) == "refused")):
+                    collect(node.value)
+            elif isinstance(node, ast.Return):
+                collect(node.value)
+            elif isinstance(node, ast.Dict):
+                for key, value in zip(node.keys, node.values, strict=True):
+                    if isinstance(key, ast.Constant) and key.value == "reason":
+                        collect(value)
+            elif isinstance(node, ast.Call) and node.args:
+                name = ast.unparse(node.func).split(".")[-1]
+                if name in {"PlacementError", "PeerSlotLost", "Refusal", "HandsRefused", "unavailable"}:
+                    collect(node.args[0])
+                    if isinstance(node.args[0], ast.Constant) and node.args[0].value == "placement_server_ineligible":
+                        collect(node.args[1])
+    wait, fail = queue.PEER_REFUSALS["wait"], queue.PEER_REFUSALS["fail"]
+    assert reasons - {"placement_server_ineligible", "fetched"} <= wait | fail
+    assert wait.isdisjoint(fail)
+    assert wait | fail == set(_WAIT + _FAIL)
+
+
+@pytest.fixture
+def peer_wait(tmp_path, monkeypatch):
+    """Run the same waiter again from disk, with deterministic ticks and isolated mail."""
+    import contextlib
+    import io
+    import sys
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from lu_machinery.dispatcher import admission, cli, item_owner, placement, store
+    from lu_machinery.dispatcher.types import StartRefusal
+    from lu_machinery.fleet_comms import authority
+
+    isolated = _isolated_queue(tmp_path, monkeypatch)
+    first = _queue_submit("pinned", "--server", "peer", "--initiator", "orderer", refusal=_capacity_refusal()).ticket
+    state = SimpleNamespace(ticket=first, messages=[], elapsed=0, start=queue.datetime.now(queue.UTC))
+    monkeypatch.setattr(item_owner, "_live", lambda name: name == "orderer")
+    monkeypatch.setattr(authority, "open_authority_service", lambda: contextlib.nullcontext(
+        SimpleNamespace(publish_message=lambda **kw: state.messages.append(kw))))
+    monkeypatch.setattr(queue, "_still_waiting", lambda *a, **k: True)
+    monkeypatch.setattr(store, "now", lambda: (state.start + timedelta(seconds=state.elapsed)).isoformat())
+
+    def refuse(code):
+        monkeypatch.setenv(queue.TICKET_ENV, f"{first['file']}:{first['run_nonce']}")
+        submission = queue.Submission([])
+        args = cli.build_parser().parse_args(["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol"])
+        try:
+            with admission.record_refusal(args, "codex", StartRefusal.ELIGIBILITY, submission=submission):
+                if code.startswith("placement_"):
+                    raise placement.PlacementError(code)
+                raise placement.PlacementError("placement_server_ineligible", f"peer: {code}")
+        except queue.Queued as queued:
+            return queued.report()
+        except placement.PlacementError:
+            return 2
+
+    def tick(*, ends=False):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(isolated.spawned[0].stdin.sent.decode()))
+        pauses = iter([None])
+        monkeypatch.setattr(queue, "_pause", lambda *_: next(pauses))
+        with contextlib.nullcontext() if ends else pytest.raises(StopIteration):
+            queue.main([first["file"], first["run_nonce"]])
+
+    state.refuse, state.tick = refuse, tick
+    return state
+
+
+@pytest.mark.parametrize("reason", _WAIT)
+def test_same_peer_refusal_waits_in_place_and_notifies_once_after_an_hour(peer_wait, reason):
+    """A placement retry drops the start, resets its age or never warns while cheap checks skip dispatch."""
+    from lu_machinery.dispatcher import store
+
+    w = peer_wait
+    w.elapsed = 90
+    assert w.refuse(reason) == os.EX_TEMPFAIL
+    w.elapsed += 3599
+    assert w.refuse(reason) == os.EX_TEMPFAIL
+    w.tick()
+    assert not w.messages
+    w.elapsed += 1
+    w.tick()
+    w.tick()  # a fresh waiter, with only the saved ticket to tell it the message was sent
+    [message] = w.messages
+    assert message["recipients"] == ["orderer"] and reason in message["body"] and "pinned" in message["body"]
+    [ticket] = queue.tickets()
+    assert ticket["queued_at"] == w.ticket["queued_at"] and ticket["run_nonce"] == w.ticket["run_nonce"]
+    assert ticket["tries"] == 2 and ticket["limits"] == [reason] and ticket["holds_back"]
+    assert store.list_tasks() == []
+
+
+@pytest.mark.parametrize("reason", (*_FAIL, "new_code: load_above_aim",
+                                    "placed_site_deps_invalid: package-lock.json checksum differs. Do not retry this head"))
+def test_hard_peer_refusal_ends_and_tells_the_submitter_once(peer_wait, monkeypatch, reason):
+    """The queue silently drops an invalid order, or treats a diagnostic's last word as a temporary refusal."""
+    from lu_machinery.dispatcher import store
+
+    w = peer_wait
+    monkeypatch.setattr(queue, "_still_waiting", lambda *a, **k: False)
+
+    def attempt(*_):
+        assert w.refuse(reason) == 2
+        return subprocess.CompletedProcess([], 2, b"", f"dispatcher: {reason}".encode())
+
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    w.tick(ends=True)
+    assert not queue.tickets()
+    [record] = store.list_tasks()
+    assert record["status"] == "failed" and reason in record["error"]
+    [message] = w.messages
+    assert message["recipients"] == ["orderer"] and reason.partition(":")[0] in message["body"]
+
+
+def test_a_lost_notice_receipt_reuses_the_fleet_key_and_a_new_wait_gets_its_own(peer_wait, monkeypatch, tmp_path):
+    """A ticket write lost after Fleet committed either duplicates the alert or silences later waits."""
+    from lu_machinery.fleet_comms import authority
+
+    def mailbox():
+        return authority.AuthorityService(root=tmp_path / "mail")
+
+    def deliveries():
+        with mailbox() as service:
+            return service.claim_deliveries("orderer", "reader", lease_seconds=60, max_attempts=3)
+
+    monkeypatch.setattr(authority, "_load_roster", lambda: (frozenset({"orderer"}), True))
+    monkeypatch.setattr(authority, "open_authority_service", mailbox)
+    w = peer_wait
+    assert w.refuse("snapshot_stale") == os.EX_TEMPFAIL
+    w.elapsed += 3600
+    with monkeypatch.context() as lost:
+        lost.setattr(queue, "_save", lambda *_: (_ for _ in ()).throw(OSError("lost receipt")))
+        w.tick()
+    w.tick()
+    assert len(deliveries()) == 1
+    assert w.refuse("load_above_aim") == os.EX_TEMPFAIL
+    w.tick()
+    assert len(deliveries()) == 1
+    w.elapsed += 3600
+    w.tick()
+    assert len(deliveries()) == 2
+
+
+def test_a_failed_notice_retries_without_resubmitting_the_start(peer_wait, monkeypatch):
+    """Fleet can be unavailable when the queued start fails. Its terminal record must already be visible."""
+    from lu_machinery.dispatcher import store
+    from lu_machinery.fleet_comms import authority
+
+    w = peer_wait
+    monkeypatch.setattr(queue, "_still_waiting", lambda *a, **k: False)
+    attempts = []
+    service = authority.open_authority_service
+
+    def attempt(*_):
+        attempts.append(w.refuse("repository_missing"))
+        return subprocess.CompletedProcess([], 2, b"", b"repository_missing")
+
+    def flaky_mail():
+        assert store.read("pinned")["status"] == "failed"
+        monkeypatch.setattr(authority, "open_authority_service", service)
+        raise OSError("temporarily unavailable")
+
+    monkeypatch.setattr(authority, "open_authority_service", flaky_mail)
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    w.tick()
+    with queue._locked():
+        queue._sweep()  # another submission sees the failed record before the notice succeeds
+    w.tick(ends=True)
+    assert attempts == [2] and len(w.messages) == 1 and not queue.tickets()

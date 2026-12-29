@@ -154,8 +154,9 @@ thread). Main reads it for itself and for each peer, so set it on main only. A p
 gets no new start (`load_above_aim`), and neither does one that does not report its load
 (`load_unknown`). Automatic work then goes to main when main is below the aim, and otherwise
 [waits](#starts-that-wait-for-capacity) for whichever server falls below it first. The load is
-judged once, at placement: it can rise before the start launches. A start that waits for one named
-peer ends as refused when that peer does not answer, does not report its load or is quarantined.
+judged once, at placement: it can rise before the start launches. A start pinned to one peer keeps its place
+while that peer does not answer, omits its load or remains quarantined. It can start only after
+a full placement check admits it.
 Running work is never stopped.
 `--force-admission "<reason>"` lets one start pass the aim on either server; the reason is in
 the task record under `admission.force_reason`, with `admission.forced` true when the start
@@ -206,10 +207,12 @@ inputs need correcting before retrying that head.
 
 When the peer refuses, automatic work runs on main if main has room. The task record shows
 `placement.reason` as `main fallback` and the peer's reason under `placement.refused`. A peer
-that does not answer within its `systemd_timeout_s` counts as `can_run_unknown`. An explicit
-`--server <peer>` fails with `placement_server_ineligible: <peer>: <reason>`. To give the work
-back to the peer, fix the named cause there: refresh the checkout and its `node_modules`, or
-create the repository's `.venv`.
+that does not answer the commit check in time reports `can_run_timeout` or `can_run_unknown`.
+An explicit `--server <peer>` [waits](#starts-that-wait-for-capacity) for a temporary refusal.
+For a permanent refusal, read `placement_server_ineligible: <peer>: <reason>` and correct the
+named cause before submitting again. For example, `placed_site_deps_invalid` means the peer
+could not verify the required install against trusted inputs. Check the manifests, locks, package
+checksums and installed versions. A new reading of server load cannot validate those inputs.
 
 A placed run that ends with `hands_serve: exec_failed: ValueError` names the check that refused it:
 `code=` is the check's own code, and `check=` is the function when it has none. For example,
@@ -600,8 +603,16 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
 
 - **What waits:** a refusal for load (a peer's: `load_above_aim`), host memory, memory pressure, the worker memory pool,
   the write-worker cap or test slots, also when a subscription limit is hit at the same time, and a pinned peer without
-  room. Also a start that only waits for its turn on a subscription (`limit hit: subscription_pace`): the launch
-  interval, the cap on that subscription's live writers, or an account ahead of its even line (next section).
+  room. A pinned start also waits for a fresh, compatible peer reading, a missing inventory or a reply
+  to a commit check. For example, `repositories_unreported` waits, but `repository_missing` ends the start.
+  The same rules apply when a queued start reaches its turn. A start can also wait for its turn on a
+  subscription (`limit hit: subscription_pace`) because of the launch interval, the cap on live writers
+  or an account ahead of its even line (next section).
+- **Peer notices.** The queue shows the last reason in `limits` and when it began in `limits_since`
+  (the original `queued_at` for older tickets). After an hour with the same peer reason, the waiter tells
+  the submitter once through Fleet Comms. The start keeps its position and has no expiry. A different
+  reason starts a new hour. A permanent or unrecognized peer refusal ends a queued start immediately
+  and sends its reason to the submitter. If that seat has ended, the usual item handover route applies.
 - **What does not:** a full disk, a release pause, host state that cannot be read (`host_reading`), any other
   subscription limit or a release hold alone, and a writer cap of zero. If the subscription closes or is used up while a
   start waits only for its turn, that start ends as refused. Dry runs, orchestrator turns, direct in-process calls
@@ -681,15 +692,17 @@ between tries for the larger of the packaged `min_meter_launch_interval_s` and `
 does not change that pause. With the packaged settings a waiter checks for host capacity every 30 seconds.
 
 Before running dispatch again, the waiter checks for earlier starts using the same capacity. It reads the current
-placement settings so a newly available peer can take the job. A peer with no earlier start needs a full placement
-check. On main, the waiter can skip a try while load, available memory, memory pressure or a fixed writer cap still
-blocks the start. A writer waiting only for a slot checks that it still fits the shared memory pool before skipping
+placement settings so a newly available peer can take the job. For a pinned peer only the first
+start in line checks its hello. The same temporary reading can postpone another full try.
+A change or a check that depends on the exact commit goes back to dispatch. On main, the waiter can skip
+a try while load, available memory, memory pressure or a fixed writer cap still blocks the start.
+A writer waiting only for a slot checks that it still fits the shared memory pool before skipping
 a try. If a writer now needs capacity it shares with readers, a full try records that change so later
 readers wait their turn. With the optional write scaler, the first writer still makes a full try so the locked check can
 lower the cap under pressure. A full disk goes to dispatch for a final refusal. A pinned account can wait for an earlier
 turn or a fresh reading that still holds it. Dispatch chooses an unpinned account again.
 
-These checks only postpone a try. They leave the ticket and its try count alone. An unknown reading falls back to
+These checks only postpone a try. They leave the try count alone. A newly unknown reading falls back to
 dispatch. Each full try still runs placement and admission, including the final order check under the queue lock.
 
 A malformed `admission_limits.json` leaves the last good limits in force. Without them, or while the file is untrusted, nothing starts and nothing is lost: waiting starts go on once it is mended.
