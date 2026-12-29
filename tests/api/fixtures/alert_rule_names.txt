@@ -134,6 +134,8 @@ SourcesSelectionVerificationFailed
 SourcesSelectionVerificationMissing
 SourcesSelectionVerificationStale
 SreWatchTimerMissed
+StartStandstill
+StartStandstillProbeFailed
 StateRootDiskGrowth*
 StateRootUsageCollectionDown
 StateRootUsageTelemetryStale
