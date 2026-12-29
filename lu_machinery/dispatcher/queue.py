@@ -671,7 +671,8 @@ def waiting(task_id: str, run_nonce: str | None = None, seen: Ticket | None = No
     if ticket is not None and not _answered(_own_record(ticket)) and _alive(ticket):
         return ticket
     ticket = _find(task_id, run_nonce)
-    if ticket is not None and not _alive(ticket):
+    if (ticket is not None and (not _answered(record := _own_record(ticket)) or start_failure(record or {}))
+            and not _alive(ticket)):
         with contextlib.suppress(OSError), _locked():  # a worker's sandbox may only read the store
             _sweep()
         ticket = _find(task_id, run_nonce)
@@ -1233,7 +1234,12 @@ def _retry_argv(argv: Sequence[str]) -> list[str]:
                 continue
             value = words[index]
         if value and not (option == "--task-card" and _ISSUE_REF.fullmatch(value.strip())):
-            words[index] = (option + equals if equals else "") + os.path.abspath(value)
+            path = Path(value).expanduser() if option == "--input" else Path(value)
+            # Consume only leading parents. Normalizing link/../card could select a different card.
+            base = Path.cwd()
+            while path.parts[:1] == ("..",):
+                base, path = base.parent, Path(*path.parts[1:])
+            words[index] = (option + equals if equals else "") + str(base / path)
     return words
 
 

@@ -9,6 +9,7 @@ import os
 import signal
 import subprocess
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -381,9 +382,11 @@ def test_retry_stays_in_the_store_even_when_the_old_directory_is_reused(tmp_path
     host = _isolated_queue(tmp_path, monkeypatch)
     turn = tmp_path / "turn"
     turn.mkdir()
+    (tmp_path / "cards" / "nested").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "cards" / "nested")
     with monkeypatch.context() as caller:
         caller.chdir(turn)
-        _queue_submit("next", "--worktree=../tree", "--task-card", "../card", refusal=_capacity_refusal())
+        _queue_submit("next", "--worktree=../tree", "--task-card", "../link/../card", refusal=_capacity_refusal())
     turn.rmdir()
     turn.mkdir()
     payload = json.loads(host.spawned[0].stdin.sent)
@@ -392,7 +395,7 @@ def test_retry_stays_in_the_store_even_when_the_old_directory_is_reused(tmp_path
     assert kwargs["cwd"] == host.tasks
     args = cli.build_parser().parse_args(cmd[cmd.index("dispatch"):])
     assert os.path.abspath(args.worktree) == str(tmp_path / "tree")
-    assert os.path.abspath(args.task_card) == str(tmp_path / "card")
+    assert Path(args.task_card).resolve() == tmp_path / "cards" / "card"
 
 
 def test_closed_peer_releases_a_shared_subscription_then_resumes_on_expiry(tmp_path, monkeypatch):
