@@ -966,6 +966,86 @@ def test_dismissal_current_triage_requires_the_exact_branch_commit_reference(dis
     assert not any(any("commits/main" in item for item in argv) for argv in calls)
 
 
+@pytest.mark.parametrize(("fault", "refusal"), [
+    (None, None),
+    ("changed-blob", "file changed"),
+    ("changed-flow-blob", "file changed"),
+    ("unreadable-tree", "file.*unreadable"),
+    ("truncated-tree", "file.*unreadable"),
+    ("broken-history", "history"),
+    ("flow", "flow changed"),
+    ("failed-merge", "scan failed"),
+    ("no-scan", "no scan.*aaaaaaaa"),
+    ("unreadable-scan", "scan.*unreadable"),
+])
+def test_dismissal_binds_first_finished_main_scan_to_reviewed_blob(dismissal_transport, fault, refusal):
+    """Late scans of older commits, failed scans and newer clean scans cannot replace the first usable baseline."""
+    documents, writes, calls, _, sender, comment = dismissal_transport
+    merge, first, head = "a" * 40, "c" * 40, "b" * 40
+    documents["pulls/2"]["merged_at"] = "2026-11-21T01:00:00Z"
+    prefix = "code-scanning/analyses?ref=refs%2Fheads%2Fmain&per_page=100&page="
+    current, reviewed = documents[prefix + "1"]
+    scan = dict(reviewed, ref="refs/heads/main", commit_sha=first, created_at="2026-11-21T01:06:00Z")
+    documents[prefix + "1"] = [dict(current, ref="refs/heads/main", created_at="2026-11-21T01:10:00Z")]
+    documents[prefix + "2"] = [
+        scan,
+        dict(scan, id=8, category="other", created_at="2026-11-21T01:05:00Z"),
+        dict(scan, id=9, error="failed", created_at="2026-11-21T01:04:00Z"),
+        dict(scan, id=10, commit_sha="d" * 40, created_at="2026-11-21T01:03:00Z"),
+        dict(scan, id=11, commit_sha="e" * 40, created_at="2026-11-21T00:40:00Z"),
+    ]
+    history = documents[f"compare/{merge}...{head}"] = {
+        "status": "ahead", "merge_base_commit": {"sha": merge}, "total_commits": 2,
+        "commits": [{"sha": first, "parents": [{"sha": merge}]}, {"sha": head, "parents": [{"sha": first}]}],
+    }
+    for sha in (merge, first):
+        documents[f"git/trees/{sha}?recursive=1"] = {
+            "sha": sha, "truncated": False,
+            "tree": [{"path": "sample.py", "type": "blob", "mode": "100644", "sha": "f" * 40}],
+        }
+    tree = f"git/trees/{first}?recursive=1"
+    if fault == "changed-blob":
+        documents[tree]["tree"][0]["sha"] = "e" * 40
+    elif fault == "changed-flow-blob":
+        # Identical scan results can describe a flow introduced after triage.
+        for aid, sha, blob in ((2, merge, "d" * 40), (3, first, "e" * 40)):
+            run = documents[f"code-scanning/analyses/{aid}"]["runs"][0]
+            run["artifacts"] = [{"location": {"uri": "helper.py"}}]
+            step = run["results"][0]["codeFlows"][0]["threadFlows"][0]["locations"][0]["location"]
+            step["physicalLocation"] = {"artifactLocation": {"index": 0}}
+            documents[f"git/trees/{sha}?recursive=1"]["tree"].append(
+                {"path": "helper.py", "type": "blob", "mode": "100644", "sha": blob}
+            )
+    elif fault == "unreadable-tree":
+        documents[tree] = "private malformed reply"
+    elif fault == "truncated-tree":
+        documents[tree]["truncated"] = True
+    elif fault == "broken-history":
+        history["commits"][0]["parents"][0]["sha"] = "d" * 40
+    elif fault == "flow":
+        documents["code-scanning/analyses/2"]["runs"][0]["results"][0]["codeFlows"] = []
+    elif fault == "failed-merge":
+        documents[prefix + "2"].append(dict(reviewed, error="failed"))
+    elif fault == "no-scan":
+        documents[prefix + "1"] = []
+    elif fault == "unreadable-scan":
+        documents["code-scanning/analyses/2"] = "private malformed reply"
+
+    def dismiss():
+        return pub.publish("code-scanning-dismiss", repo="unit/public", number=1, reason="false positive",
+                           comment=comment, runner=sender, capture_output=True, text=True)
+
+    if refusal:
+        with pytest.raises(gate.PublishBlocked, match=refusal) as blocked:
+            dismiss()
+        assert "private" not in str(blocked.value)
+        assert not writes
+    else:
+        assert dismiss().returncode == 0
+        assert len(writes) == 1
+        assert any("repos/unit/public/code-scanning/analyses/2" in call for call in calls)
+
+
 def test_dismissal_paginates_analyses_until_match_on_page_n(dismissal_transport):
     """Defect class: unbounded history fetch or missed match when the commit analysis is on page N."""
     documents, writes, _, _, sender, comment = dismissal_transport
