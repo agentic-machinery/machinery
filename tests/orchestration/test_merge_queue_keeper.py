@@ -494,11 +494,11 @@ class SlowTransport:
             "read-identity": {"login": "driver"},
             "read-comments": [[approval] if number in self.hangs else []],
             "read-pr-files": [[{"filename": "scripts/tool.py", "status": "modified", "additions": 1, "deletions": 0}]],
-            "read-checks": {"total_count": len(self.workflow_runs), "check_runs": [
-                {**checks(head, self.conclusion)[0], "name": "CI Gate" if run == 0 else f"job {run}",
+            "read-checks": [{"total_count": len(self.workflow_runs), "check_runs": [
+                {**checks(head, self.conclusion)[0], "id": run + 1, "name": "CI Gate" if run == 0 else f"job {run}",
                  "app": {"id": 15368, "slug": "github-actions"}, "check_suite": {"id": 5},
                  "details_url": f"https://github.com/unit/public/actions/runs/{number * 100 + run}/job/1"}
-                for run in self.workflow_runs]},
+                for run in self.workflow_runs]}],
             "read-head-runs": [{"workflow_runs": [self.run_row(number * 100 + run) for run in self.listed or ()]}],
             "read-run": self.run_row(number),
             "read-membership": {"data": {"repository": {"pullRequest": {"isInMergeQueue": number in self.accepted}}}},

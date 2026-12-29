@@ -74,6 +74,7 @@ from lu_machinery.orchestration.integration_sweep import (
     pr_file_paths,
     verdict_detail,
 )
+from lu_machinery.orchestration.pr_wait import complete_check_runs
 from lu_machinery.publish import recovery
 from lu_machinery.publish.github import Request, request_run
 from lu_machinery.review.tiers import ReviewTier, classify_pr_files, landing_review, review_satisfied
@@ -401,21 +402,16 @@ class GitHub:
         return pr_file_paths(self.pr_file_rows(number))
 
     def checks(self, head: str) -> list[dict[str, Any]]:
-        data = self.json(Request("read-checks", repo=self.repository, sha=head))
-        if (
-            not isinstance(data, dict)
-            or not isinstance(data.get("total_count"), int)
-            or not isinstance(data.get("check_runs"), list)
-            or data["total_count"] != len(data["check_runs"])
-        ):
+        pages = self.json(Request("read-checks", repo=self.repository, sha=head, paginate=True, slurp=True))
+        if (checks := complete_check_runs(pages)) is None:
             raise KeeperError("check-runs page incomplete")
         repo = self.repository.removeprefix("github.com/")
-        located = {actions_run_id(row, repo) for row in data["check_runs"] if isinstance(row, dict)} - {None}
+        located = {actions_run_id(row, repo) for row in checks} - {None}
         if not located <= self._run_reads.keys():
             with contextlib.suppress(KeeperError):  # the binding below then reads each run by itself
                 self._read_head_runs(head)
         # The rows are fresh. A run's head, suite and workflow never change, so one read of it binds them all pass.
-        rows = bind_workflow_runs(data["check_runs"], head, repo, self.run)
+        rows = bind_workflow_runs(checks, head, repo, self.run)
         if rows is None:
             raise KeeperError("check workflow provenance unknown")
         return rows
