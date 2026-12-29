@@ -25,6 +25,7 @@ mappings:
   lu_machinery/dispatcher/checks.py: [docs/runbooks/agent-seat-onboarding.md]
   lu_machinery/agent_runtime/bounded_advisory.py: [docs/runbooks/agent-seat-onboarding.md]
   lu_machinery/dispatcher/pool_pace.py: [docs/runbooks/claude-account-routing.md]
+  lu_machinery/dispatch_settle.py: [docs/runbooks/stalled-work.md]
   lu_machinery/dispatcher/worker.py: [docs/runbooks/worktree-cleanup.md]
   lu_machinery/maintenance/task_log_retention.py: [docs/runbooks/tmp-retention.md, docs/runbooks/worktree-cleanup.md]
   lu_machinery/ops/page_proof.py: [docs/runbooks/publish-lesson-site.md]

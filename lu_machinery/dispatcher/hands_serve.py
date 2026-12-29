@@ -852,6 +852,7 @@ class Host:
     def check(self, h: str) -> dict[str, Any]:
         with self.locked():
             launches = {}
+            output = {}
             for n in self.launches(h):
                 # Active first, then the cgroup, then the seal: each later read can only find the launch quieter.
                 active = self.unit_active(placement_base.unit_name(h, n))
@@ -862,7 +863,10 @@ class Host:
                     "loaded": active, "cgroup_present": cgroup, "gate": None if gate is None else gate.get("gate"),
                     "seal_present": _synced(self.launch_dir(h, n) / "seal"),
                 }
-            return {"fence": self._tombstoned(h) or self._fenced(h), "launches": launches}
+                if sample := _output_sample(self.launch_dir(h, n), h):
+                    output[str(n)] = sample
+            return {"fence": self._tombstoned(h) or self._fenced(h), "launches": launches,
+                    **({"output": output} if output else {})}
 
     def watch(self, h: str, n: int) -> dict[str, bool]:
         """Main saw a live cgroup. Wait for it to disappear without holding the lock needed by stop.
@@ -1801,6 +1805,29 @@ def _open_regular(directory: Path, name: str) -> int:
         os.close(fd)
         raise Refusal("not_listed")
     return fd
+
+
+def _output_sample(launch: Path, h: str) -> tuple[str, str | None] | None:
+    """Only two UTC times may travel before seal. A damaged or old record cannot fail check."""
+    def stamp(value: object) -> str | None:
+        return value if isinstance(value, str) and re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?\+00:00", value,
+        ) else None
+
+    try:
+        with os.fdopen(_open_regular(launch / "out" / ".task", "task.json"), "rb") as stream:
+            record = json_depth.loads(stream.read(256 * 1024), max_depth=placement_base._JSON_MAX_DEPTH)
+        if not isinstance(record, dict):
+            return None
+        task, nonce = record.get("task_id"), record.get("run_nonce")
+        if not isinstance(task, str) or not isinstance(nonce, str) or placement_base.run_hash(task, nonce) != h:
+            return None
+        if at := stamp(record.get("last_output_at")):
+            live = record.get("status") == "running" and not record.get("settling_at")
+            return at, stamp(record.get("silent_checked_at")) if live else None
+    except (OSError, ValueError, RecursionError, Refusal):
+        pass
+    return None
 
 
 def _fd_digest(fd: int) -> dict[str, Any]:

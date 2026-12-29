@@ -373,7 +373,16 @@ class SshHands:
         if isinstance(launches, dict):
             launches = {_launch_key(key): _launch_state(value) for key, value in launches.items()}
         fence: Any = reply.get("fence")
-        return CheckReply(fence, launches)  # values as sent: placement._check_reply_valid decides
+        output = {}
+        # Separate from the strict launch schema so older clients can ignore this evidence.
+        samples = reply.get("output")
+        if isinstance(samples, dict) and isinstance(launches, dict):
+            for n in launches:
+                row = samples.get(str(n))
+                if (isinstance(row, list) and len(row) == 2 and isinstance(row[0], str)
+                        and (row[1] is None or isinstance(row[1], str))):
+                    output[n] = (row[0], row[1])
+        return CheckReply(fence, launches, output)  # placement._check_reply_valid checks launch state
 
     def watch(self, h: str, n: int) -> placement.LaunchWatch:
         """One bounded call across the watchdog's short waits. A failed watch leaves polling in charge."""

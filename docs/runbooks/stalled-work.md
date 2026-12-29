@@ -132,3 +132,40 @@ The machinery page counts current unresolved statuses. Settled records move
 to recent outcomes and leave the keep/close warning, even if an old boolean
 flag still says `needs_finalize`. The page does not run a Git census or write
 records during a request; the settlement command performs that work.
+
+## Silent running workers
+
+The provider watchdog checks for one stall interval without stdout or
+a live command. The interval comes from `stall_ladder.step_s` in
+`signals.yaml` and defaults to a quarter hour. An unreadable interval
+disables the alert for that launch. A waiting child counts as work.
+The dispatcher sends one Fleet message per run to the ordering seat or
+its live successor. Use the
+message's tail command on the indicated machine. Bound reviews keep raw
+output private. Their command shows the provider diagnostic log when
+available. Otherwise it shows output timestamps until the redacted tool
+trace is written at settlement.
+The warning leaves the worker running with its original deadlines.
+
+The weekly count can miss a delivered message if the task record write
+fails just after Fleet accepts it and output resumes before the retry.
+Fleet rejects a changed message under the same run key. In that case the
+owner's inbox is the evidence of delivery.
+
+On the ordering dispatcher, run the seven-day report with
+
+```bash
+"$LU_PYTHON" -I -m lu_machinery.dispatch_settle
+```
+
+* `alerts` groups notifications sent in the window by the first outcome
+  recorded in `silence_alert`. Later stdout means `resumed`, a cancellation
+  means `cancelled`, another terminal state means `ended`, and `pending`
+  means the run has yet to do any of those.
+* `ended_runs` counts runs finished in that window, including archived
+  records. `not_known` and `unknown_by_route` count those without a usable
+  `last_output_at`. Starts, log modification times and stderr never supply
+  missing observations. Old placed runs lack this evidence because the
+  peer used to forward its stdout only at settlement. Current peers send
+  observation times on the existing launch check. Missing or stale evidence
+  cannot trigger an alert.

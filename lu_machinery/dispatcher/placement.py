@@ -236,6 +236,8 @@ class LaunchWatch:
 class CheckReply:
     fence: bool
     launches: Mapping[int, LaunchState]
+    # Advisory only. Older peers and unreadable samples provide no times.
+    output: Mapping[int, tuple[str, str | None]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -2678,6 +2680,7 @@ class RemoteChild:
         self._stop_since: float | None = None  # when this child stopped the unit or first read the cancel mark
         self._next_wait_check = run.clock.now()
         self._watch: LaunchWatch | None = None
+        self.on_output_sample: Callable[[int, str, str | None], None] | None = None
 
     def poll(self) -> int | None:
         if self.returncode is not None:
@@ -2725,6 +2728,10 @@ class RemoteChild:
             # The server no longer knows a started launch: no evidence can ever arrive, so end typed.
             raise PlacementImportRefused("launch_missing")
         marked = self.run.cancel_marked()  # read after the reply: a cancel that landed meanwhile counts
+        if self.on_output_sample and (sample := reply.output.get(self.n)):
+            live = (state.loaded and state.cgroup_present and state.gate == "passed" and not state.seal_present
+                    and not marked and not reply.fence and self._stop_since is None)
+            self.on_output_sample(self.n, sample[0], sample[1] if live else None)
         if not state.quiet:
             if marked:
                 self._stopping()

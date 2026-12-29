@@ -2153,8 +2153,14 @@ def _execute_invocation_once(
             write_record(record)
             raise AgentUnavailableError(f"{agent_name!r} Popen failed: {type(exc).__name__}: {exc}") from exc
 
+        silence = None
         if report_output is not None and tool_config is not None:
+            from lu_machinery.dispatch_settle import SilenceWatch
             from lu_machinery.dispatcher.store import update_bound_provider
+
+            if task_id and isinstance(nonce := tool_config.get("run_nonce"), str):
+                silence = SilenceWatch(task_id, nonce, agent_name, wrapped=True)
+                next_check = time.monotonic() + 15
 
             provider_started_at = datetime.now(UTC).isoformat()
             provider_log = None
@@ -2259,6 +2265,10 @@ def _execute_invocation_once(
                 deadline_output_at = getattr(watchdog_state, "last_output_at", None)
                 _kill_process_tree(proc)
                 break
+
+            if silence is not None and time.monotonic() >= next_check:
+                next_check = time.monotonic() + 15
+                silence.check(proc.pid, watchdog_state.last_output_at, datetime.now(UTC))
 
             if tree_watch is not None:
                 escaped_primary.extend(tree_watch.maybe_check())
