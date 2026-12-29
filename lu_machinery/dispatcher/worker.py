@@ -2023,7 +2023,7 @@ def _agy_follow_up(spec: TaskSpec, record: dict, parsed: ParsedResult, started: 
     """
     from lu_machinery.dispatcher.providers.agy import CONTINUATION_LIMIT, conversation_id
 
-    if spec.agent != "agy" or spec.mode != "workspace-write":
+    if spec.agent != "agy" or spec.mode != "workspace-write" or parsed.error == "print_timeout":
         return None, parsed
     incomplete = parsed.incomplete or parsed.error == "agy: incomplete run"
     if "orchestrator" in record and (
@@ -3753,7 +3753,12 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
     record = {**request, "options": options, "schema_version": 2, "status": "running",
               "parent_task_id": request["recipient"], "prompt_file": str(path.with_suffix(".prompt")),
               "result_file": str(state_dir / "final"), "worktree_path": str(worktree), "started_at": store.now()}
-    spec = _spec(record, options)
+    # Version 1 carries deadlines only at the top level. Providers read string options, as on main.
+    spec = _spec(record, {name: str(record[name]) for name in placement.PLACED_DEADLINES})
+    for name in placement.PLACED_DEADLINES:
+        if spec.options.get(name) != str(record[name]):
+            raise placement.PlacementError(f"placement_provider_{name}_mismatch")
+    hard_timeout, silence_timeout, initial_response_timeout = deadlines(spec.options)
     placement._write_json(path, record, root=run_dir, exclusive=True)
     with spec.prompt_file.open("xb") as stream:
         stream.write(prompt)
@@ -3822,7 +3827,6 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             )
             _raise_child_oom_score_adj(getattr(child, "pid", None))
             observer = getattr(providers.load(spec.agent), "terminal_result_observer", None)
-            hard_timeout, silence_timeout, initial_response_timeout = deadlines(record)
             silence = _silence_watch(spec, run_nonce)
 
             def output(at: str) -> None:
@@ -4371,6 +4375,8 @@ def _finalize_local_session(
 
 def _project_placement(record: dict, outcome: dict) -> None:
     record.update(status=outcome["status"], error=outcome["error"])
+    if outcome["status"] == "timeout" and outcome["error"] == "print_timeout":
+        record["kill_reason"] = "print_timeout"
     if _peer_only_reader(record):
         # PlacementRun persists this only after check_prepare verifies the actual linked checkout.
         prepared = outcome.get("prepared")
@@ -4702,14 +4708,15 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             raise placement.PlacementImportRefused("sources_capture_mismatch")
         destination = write_boundary.sources_capture_path(spec.final_file.parent, spec.task_id, record["run_nonce"])
         agy_sandbox._write_private(destination, capture)
-    if code == 124:
+    if code == 124 or (spec.agent == "agy" and parsed.error == "print_timeout"):
+        reason = "placed provider deadline exceeded" if code == 124 else "print_timeout"
         if placed_oom_kill > 0:
             _apply_oom_attribution(
-                record, "timeout", "placed provider deadline exceeded",
+                record, "timeout", reason,
                 oom_kill_delta=placed_oom_kill, cap_bytes=placed_cap_bytes, peak_bytes=placed_peak_bytes,
                 provider_failed=False,
             )
-        run.abandon("timeout", "placed provider deadline exceeded")
+        run.abandon("timeout", reason)
         return
     if parsed.rate_limited and code >= 0:
         if placed_oom_kill > 0:
@@ -5645,6 +5652,10 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             if parsed.start_refusal is not None:
                 status, error, start_refusal = "failed", parsed.error, parsed.start_refusal
                 return
+        if spec.agent == "agy" and parsed.error == "print_timeout":
+            status, error = "timeout", parsed.error
+            record["kill_reason"] = error
+            return
         if parsed.rate_limited and exit_code >= 0:
             # Before the schema check, which would record the same terminal failure as invalid output.
             status, error = "rate_limited", parsed.error

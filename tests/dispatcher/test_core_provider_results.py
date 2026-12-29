@@ -307,6 +307,33 @@ def supervise_agy(tmp_path, monkeypatch):
     return run
 
 
+@pytest.mark.parametrize("placed", [True, False])
+@pytest.mark.parametrize(("terminal", "stderr"), [
+    ({}, "print timeout after 2h1m0s while the agent was waiting on background task(s)\nterminating 1 background task(s)"),
+    ({"finished_reason": "print_timeout"}, ""),
+    ({"reason": "print_timeout"}, ""),
+    ({}, "print timeout after 120m with turn in progress"),
+])
+def test_agy_print_timeout_never_delivers_an_interim_success(supervise_agy, tmp_path, placed, terminal, stderr):
+    """AGY can exit zero with a partial response when its own print deadline expires."""
+    stdout = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "Waiting.", **terminal}})
+    if placed:
+        run = Mock()
+        run.imported_output.side_effect = lambda _, name: {"stdout": stdout.encode(), "stderr": stderr.encode()}.get(name)
+        result = tmp_path / "final"
+        spec = TaskSpec("placed-timeout", "agy", "gemini-4-neon-high", None, "workspace-write", tmp_path,
+                        tmp_path / "prompt", result)
+        record = {"agent": "agy", "placement": {}}
+        worker._settle_placed_provider(run, spec, record, Mock(n=1, returncode=0), tmp_path / "out", tmp_path / "err", None)
+        run.abandon.assert_called_once_with("timeout", "print_timeout")
+        status, error = run.abandon.call_args.args
+        worker._project_placement(record, {"status": status, "error": error})
+    else:
+        record, result = supervise_agy(f"import sys\nprint({stdout!r})\nsys.stderr.write({stderr!r})")
+    assert (record["status"], record["error"], record["kill_reason"]) == ("timeout", "print_timeout", "print_timeout")
+    assert not result.exists()
+
+
 @pytest.mark.parametrize(("status_code", "expected_status", "terminal_error", "stderr", "diagnostic"), [
     (
         3, "rate_limited", "API error: capacity limit",
