@@ -1,4 +1,4 @@
-"""End a T3 Code seat, prove it, release its claim and print the start in tmux.
+"""End a T3 Code seat, prove it, release its claim and print the old way to start it.
 
 Asks neither T3 Code nor a model, so it works when both are away. The seat
 stays closed for T3 Code, also after a reboot, until ``--open``. Repeating it
@@ -65,13 +65,17 @@ def old_start(session: str) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("stream", metavar="epic:N")
-    parser.add_argument("--lane", help="tmux session of the coordinator in driver_lanes.json. Needed to end a seat")
-    parser.add_argument("--open", action="store_true", help="Let T3 Code start this seat again. Starts nothing")
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--lane", help="End the seat. Print the tmux start of this session from driver_lanes.json")
+    action.add_argument(
+        "--way-back", metavar="TEXT", help="End the seat. Print this text, for a coordinator without a lane"
+    )
+    action.add_argument("--open", action="store_true", help="Let T3 Code start this seat again. Starts nothing")
     parser.add_argument("--database", type=Path, help="Default: the store of this host")
     parser.add_argument("--env", type=_pair, action="append", default=[], metavar="NAME=VALUE", help="Set for our mail")
     options = parser.parse_args()
-    if options.open == (options.lane is not None):
-        parser.error("use either --lane or --open")
+    if options.way_back is not None and not options.way_back.strip():
+        parser.error("--way-back needs the text that starts this coordinator again. Nothing was ended")
     policy = timing()
     database = options.database or default_database_path()
     if not database.is_file():
@@ -80,7 +84,10 @@ def main() -> int:
     with contextlib.suppress(*_FAILURES):  # A store that cannot be read must still not keep the seat running.
         if store.lease_projection(options.stream) is None:
             parser.error(f"{database} has never had a claim of {options.stream}. Nothing was ended")
-    unit = SeatUnit.of(options.stream, database, policy["command_seconds"], policy["stop_seconds"])
+    try:
+        unit = SeatUnit.of(options.stream, database, policy["command_seconds"], policy["stop_seconds"])
+    except UnitError as exc:
+        parser.error(f"{exc}: {options.stream}")
     if options.open:
         unit.unbar()
         print(
@@ -88,7 +95,7 @@ def main() -> int:
         )
         return 0
     try:
-        start = old_start(options.lane)
+        start = old_start(options.lane) if options.way_back is None else options.way_back
     except KeyError:
         parser.error(f"no coordinator {options.lane!r} in driver_lanes.json. Nothing was ended")
     except (driver_lanes.LaneConfigError, MachineryConfigError) as exc:
@@ -108,7 +115,7 @@ def main() -> int:
         print(f"NOT ENDED: {exc}. Do not start this coordinator anywhere else.", file=sys.stderr)
         return 3
     print(f"{options.stream} ended and released after {time.monotonic() - begun:.1f} s. T3 Code cannot start it.")
-    print(f"Start it in tmux from its note:\n{start}")
+    print(f"Start it the old way, from its note:\n{start}")
     return 0
 
 

@@ -904,9 +904,9 @@ def test_only_a_start_that_never_entered_is_repeated(manager, monkeypatch, enter
     assert fake.calls.count("reset-failed") == starts - 1
 
 
-@pytest.mark.parametrize(("flag", "limit"), [([], 6144), (["--memory-mb", "2048"], 2048)])
-def test_the_wrapper_can_lower_the_memory_of_one_seat(manager, monkeypatch, project, tmp_path, flag, limit):
-    """A flag that is lost on the way would leave a small host with the packaged limit."""
+@pytest.fixture
+def launcher(manager, monkeypatch, project, tmp_path):
+    """The command as the operator's wrapper runs it. Only the start of the service is caught, with its memory limit."""
     root, publish = project
     publish(GUARD)
     native = Native()
@@ -915,13 +915,38 @@ def test_the_wrapper_can_lower_the_memory_of_one_seat(manager, monkeypatch, proj
     SessionStreamDatabase(tmp_path / "store.db").connect().close()
     monkeypatch.setattr(t3_code, "_read_cli", lambda t3, project, *args: native.read(*args))
     monkeypatch.setenv("T3CODE_THREAD_ID", THREAD)
-    limits = []
-    monkeypatch.setattr(SeatUnit, "run", lambda *_, memory, **__: limits.append(memory) or 0)
-    argv = ["t3_code", "--stream", STREAM, "--database", str(tmp_path / "store.db"), "--t3", "/t3"]
-    argv += ["--project", str(root), "--sign-in", "a", *flag, "--claude", "/claude", "--", f"--session-id={uuid4()}"]
-    monkeypatch.setattr(sys, "argv", argv)
-    assert t3_code.main() == 0
-    assert limits == [limit]
+    started = []
+    monkeypatch.setattr(SeatUnit, "run", lambda *_, memory, **__: started.append(memory) or 0)
+
+    def run(folder: Path, *flag: str) -> int:
+        argv = ["t3_code", "--stream", STREAM, "--database", str(tmp_path / "store.db"), "--t3", "/t3"]
+        argv += ["--project", str(root), "--sign-in", "a", *flag]
+        monkeypatch.setattr(sys, "argv", [*argv, "--claude", "/claude", "--", f"--session-id={uuid4()}"])
+        monkeypatch.chdir(folder)
+        return t3_code.main()
+
+    return run, root, started
+
+
+@pytest.mark.parametrize(("flag", "limit"), [([], 6144), (["--memory-mb", "2048"], 2048)])
+def test_the_wrapper_can_lower_the_memory_of_one_seat(launcher, flag, limit):
+    """A flag that is lost on the way would leave a small host with the packaged limit."""
+    run, root, started = launcher
+    assert run(root, *flag) == 0
+    assert started == [limit]
+
+
+def test_a_coordinator_starts_only_in_the_folder_that_its_checks_protect(launcher, tmp_path, capsys):
+    """T3 can open a worktree for each conversation. From there Claude could write into the project unchecked."""
+    run, root, started = launcher
+    worktree = tmp_path / "worktree"
+    subprocess.run(["git", "-C", str(root), "worktree", "add", "-q", "--detach", str(worktree), "HEAD"], check=True)
+    for folder in (worktree, root / "agents_extensions"):
+        assert run(folder) == 2
+        assert "current checkout" in capsys.readouterr().err
+    assert started == []
+    (tmp_path / "link").symlink_to(root)
+    assert run(root, "--project", str(tmp_path / "link")) == 0
 
 
 def test_seats_without_a_common_limit_do_not_start(manager, monkeypatch):
@@ -1166,6 +1191,52 @@ def test_a_wrong_lane_ends_nothing(end, seat, manager):
     assert fake.facts["ActiveState"] == "active" and mails == []
     assert seat[0].store.lease_projection(STREAM) == (lease, "active")
     unit.refuse_barred()
+
+
+def test_a_coordinator_without_a_lane_gets_its_own_way_back(end, seat, manager, monkeypatch, capsys):
+    """Coordinators that the dispatcher starts have no lane. A refusal would leave them without a way out of T3 Code."""
+    run, _ = end
+    _, fake = manager
+    seat[0].start(THREAD, str(uuid4()))
+    fake.facts["ActiveState"] = "active"
+    monkeypatch.setattr(t3_end, "old_start", lambda _: pytest.fail("the lane register was asked"))
+    text = "dispatch --stream epic:491 --note '$HOME/{note}'\n  second line"
+    assert run("--way-back", text) == 0
+    assert fake.facts["ActiveState"] == "inactive"
+    assert seat[0].store.lease_projection(STREAM)[1] == "released"
+    assert capsys.readouterr().out.endswith(f":\n{text}\n")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        (),
+        ("--way-back", ""),
+        ("--way-back", " \n"),
+        ("--way-back", "x", "--lane", "kube-dojo"),
+        ("--way-back", "x", "--open"),
+    ],
+)
+def test_an_unclear_order_ends_nothing(end, seat, manager, args):
+    """The seat would be gone and nobody would know how to start the coordinator again."""
+    run, mails = end
+    unit, fake = manager
+    lease = seat[0].start(THREAD, str(uuid4()))
+    fake.facts["ActiveState"] = "active"
+    with pytest.raises(SystemExit) as refused:
+        run(*args)
+    assert refused.value.code == 2
+    assert fake.facts["ActiveState"] == "active" and mails == []
+    assert seat[0].store.lease_projection(STREAM) == (lease, "active")
+    unit.refuse_barred()
+
+
+def test_a_malformed_seat_name_is_a_wrong_argument(end, monkeypatch, tmp_path):
+    SessionStreamDatabase(tmp_path / "store.db").connect().close()
+    monkeypatch.setattr(sys, "argv", ["t3_end", "491", "--database", str(tmp_path / "store.db"), "--way-back", "x"])
+    with pytest.raises(SystemExit) as refused:
+        t3_end.main()
+    assert refused.value.code == 2
 
 
 def test_unreadable_lane_data_does_not_stop_the_way_back(end, seat, monkeypatch, capsys, tmp_path):

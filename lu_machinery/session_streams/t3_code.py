@@ -695,6 +695,11 @@ def main() -> int:
             parser.error("use an absolute Claude executable")
         if args in (["--version"], ["auth", "status", "--json"]):
             return subprocess.call(["claude", *args], executable=options.claude, timeout=timing()["command_seconds"])
+        # Hooks and rules protect the folder in which Claude stands. From a worktree the project itself is open.
+        if not Path.cwd().samefile(options.project):
+            raise UnitError(
+                "a coordinator works in its project folder. Start its conversation in the current checkout, not in a worktree"
+            )
         own = dict(options.env)
         return _launch(seat, unit, options.claude, options.project, options.sign_in, own, args, options.memory_mb)
     except _FAILURES as exc:
