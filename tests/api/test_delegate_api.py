@@ -1824,3 +1824,40 @@ def test_active_task_api_shows_owner_and_deputy(tmp_path, monkeypatch):
     assert (row["owner"], row["deputy"]) == ("work", "claude-infra")
     projected = snapshot_collector._project_task(record)
     assert (projected["owner"], projected["deputy"]) == ("work", "claude-infra")
+
+
+def test_collector_history_uses_listed_versions_without_rebuilding_parent_paths(tmp_path, monkeypatch):
+    """A warm history query must not reconstruct a parent path to look up every already listed version."""
+    from lu_machinery.api import snapshot_collector
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch
+
+    parents = []
+
+    class TaskPath(type(tmp_path)):
+        @property
+        def parent(self):
+            if self.name.endswith(".json"):
+                parents.append(self.name)
+            return super().parent
+
+    root = TaskPath(tmp_path / "tasks")
+    ctx = _pin_tasks_dir(monkeypatch, root)
+    now = datetime.now(UTC)
+    for directory, name, stamp in (
+        (root, "hot", now),
+        (root / "archive", "also-tied", now),
+        (root / "archive", "newest", now + timedelta(seconds=1)),
+    ):
+        _write_task(directory / f"{name}.json", _task_payload(name, started_at=_iso(stamp), finished_at=_iso(stamp)))
+    index = snapshot_collector._SnapshotTaskIndex(root)
+    with CollectorTaskBatch(index).use():
+        delegate_router.recent_finished_tasks(ctx=ctx)
+    parents.clear()
+    with CollectorTaskBatch(index).use():
+        recent = delegate_router.recent_finished_tasks(ctx=ctx, limit=2)
+        listed = delegate_router.list_delegate_tasks(ctx=ctx, limit=2)
+    for result in (recent, listed):
+        # The hot row won this tie before the newer archive entry displaced the other tied row.
+        assert result["total"] == 3
+        assert [row["task_id"] for row in result["tasks"]] == ["newest", "hot"]
+    assert parents == []

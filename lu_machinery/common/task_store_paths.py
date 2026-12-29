@@ -89,7 +89,7 @@ _STRANDED = re.compile(r"(?:\.(.+\.json)\.\d+\.[0-9a-f]{32}\.moving|(.+\.json)\.
 
 
 @contextmanager
-def listed_task_store(root: Path) -> Iterator[TaskStoreListing]:
+def listed_task_store(root: Path, *, include_archive: bool = True) -> Iterator[TaskStoreListing]:
     """The open hot directory and archive with the names of their records.
 
     In the middle of a move a record has neither name. This takes ``task_archive_lock``, but never waits for it, and
@@ -123,6 +123,10 @@ def listed_task_store(root: Path) -> Iterator[TaskStoreListing]:
         except OSError:
             listing.moving = True
         listing.directories[root] = root_fd, names(root_fd)
+        if not include_archive:
+            fcntl.flock(root_fd, fcntl.LOCK_UN)
+            yield listing
+            return
         private.clear()  # they are made in the archive alone
         try:
             archive_fd = os.open(ARCHIVE_DIR_NAME, flags, dir_fd=root_fd)
@@ -195,7 +199,7 @@ class CollectorTaskIndex:
                 result.failures[path] = exc.with_traceback(None)
         return result
 
-    def refresh(self) -> dict[Path, _Directory]:
+    def refresh(self, *, hot_only: bool = False) -> dict[Path, _Directory]:
         from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME, _flush_foreign_reports
 
         # Overlapping batches serialize publication, never mutate an older batch.
@@ -206,7 +210,7 @@ class CollectorTaskIndex:
             archive = self.root / ARCHIVE_DIR_NAME
             result = {self.root: _Directory(), archive: _Directory()}
             try:
-                with listed_task_store(self.root) as listing:
+                with listed_task_store(self.root, include_archive=not hot_only) as listing:
                     result[archive].failures.update(listing.failures)
                     for directory, (fd, names) in listing.directories.items():
                         result[directory] = self._scan(directory, fd, names)
@@ -214,6 +218,10 @@ class CollectorTaskIndex:
                     result[archive].stranded = listing.stranded
             except OSError as exc:
                 result[self.root].failures[self.root] = exc.with_traceback(None)
+            if hot_only:
+                # Keep the archive versions for the next full scan. Never edit a published batch.
+                self._previous = {**self._previous, self.root: result[self.root]}
+                return {self.root: result[self.root]}
             self._previous = result
             return result
         finally:
@@ -258,6 +266,15 @@ class CollectorTaskBatch:
             return self.index.refresh()
 
         return self.once("tasks", load)
+
+    @contextmanager
+    def recheck_hot(self) -> Iterator[None]:
+        """Recheck hot tasks after a queue change without advancing other readers' observations."""
+        fresh = CollectorTaskBatch(self.index)
+        fresh.started_at = self.started_at
+        fresh.once("tasks", lambda: {**self.directories(), **self.index.refresh(hot_only=True)})
+        with fresh.use():
+            yield
 
     def matching(self, statuses: frozenset[str], *, archive: bool) -> Iterator[tuple[Path, dict[str, Any]]]:
         for directory, listing in self.directories().items():
