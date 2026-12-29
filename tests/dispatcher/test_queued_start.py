@@ -16,6 +16,9 @@ import pytest
 from lu_machinery.dispatcher import queue, worker
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 from tests.dispatcher.conftest import run_git
+from tests.dispatcher.test_core import classification as classification
+from tests.dispatcher.test_core import private_repos as private_repos
+from tests.dispatcher.test_core import spec as spec
 from tests.dispatcher.test_core_admission import write_scaler as write_scaler
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.wait_helpers import wait_until
@@ -396,6 +399,25 @@ def test_retry_stays_in_the_store_even_when_the_old_directory_is_reused(tmp_path
     args = cli.build_parser().parse_args(cmd[cmd.index("dispatch"):])
     assert os.path.abspath(args.worktree) == str(tmp_path / "tree")
     assert Path(args.task_card).resolve() == tmp_path / "cards" / "card"
+
+
+@pytest.mark.parametrize("source", [["--prompt-file", "brief"], ["--prompt-f=brief"]])
+def test_retry_cannot_reclassify_a_private_prompt_as_public(source, private_repos, spec, monkeypatch):
+    """Reading the brief from the queue pipe must not erase the file's private origin."""
+    import dataclasses
+
+    from lu_machinery.dispatcher import checks, cli
+
+    private, _ = private_repos
+    with monkeypatch.context() as caller:
+        caller.chdir(private)
+        Path("brief").write_bytes(spec.prompt_file.read_bytes())
+        argv = queue._retry_argv(["dispatch", "--agent", "opencode", "--model", "test", *source])
+    monkeypatch.chdir(spec.prompt_file.parent)
+    args = cli.build_parser().parse_args(argv)
+    retry = dataclasses.replace(spec, agent=args.agent, options={"prompt_file": args.prompt_file})
+    with pytest.raises(ValueError, match="private prompt file"):
+        checks.check_private_input(retry, "public")
 
 
 def test_closed_peer_releases_a_shared_subscription_then_resumes_on_expiry(tmp_path, monkeypatch):

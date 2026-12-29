@@ -1220,26 +1220,34 @@ class Submission:
 
 
 def _retry_argv(argv: Sequence[str]) -> list[str]:
-    """Anchor explicit file arguments before leaving the caller's directory. The prompt travels as bytes."""
+    """Keep the original paths for admission checks, including the origin of the submitted prompt bytes."""
     from lu_machinery.dispatcher.checks import _ISSUE_REF
 
+    paths = ("--input", "--cwd", "--worktree", "--review-attempt", "--task-card", "--prompt-file")
     words = list(argv)
     for position, word in enumerate(words):
         option, equals, value = word.partition("=")
-        if option not in {"--input", "--cwd", "--worktree", "--review-attempt", "--task-card"}:
+        # argparse accepted unambiguous abbreviations. --pr and --prompt are separate, exact options.
+        if not option.startswith("--") or option in ("--pr", "--prompt"):
+            continue
+        flag = next((name for name in paths if name.startswith(option)), None)
+        if flag is None:
             continue
         index = position if equals else position + 1
         if not equals:
             if index == len(words) or words[index].startswith("--"):  # bare --worktree
                 continue
             value = words[index]
-        if value and not (option == "--task-card" and _ISSUE_REF.fullmatch(value.strip())):
-            path = Path(value).expanduser() if option == "--input" else Path(value)
-            # Consume only leading parents. Normalizing link/../card could select a different card.
-            base = Path.cwd()
-            while path.parts[:1] == ("..",):
-                base, path = base.parent, Path(*path.parts[1:])
-            words[index] = (option + equals if equals else "") + str(base / path)
+        if not value or (flag == "--prompt-file" and value == "-") or (
+            flag == "--task-card" and _ISSUE_REF.fullmatch(value.strip())
+        ):
+            continue
+        path = Path(value).expanduser() if flag == "--input" else Path(value)
+        # Consume only leading parents. Normalizing link/../card could select a different card.
+        base = Path.cwd()
+        while path.parts[:1] == ("..",):
+            base, path = base.parent, Path(*path.parts[1:])
+        words[index] = (option + equals if equals else "") + str(base / path)
     return words
 
 
