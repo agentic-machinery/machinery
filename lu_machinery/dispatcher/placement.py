@@ -944,7 +944,7 @@ def closed_servers() -> dict[str, str]:
             data = stream.read(_SETTINGS_MAX_BYTES + 1)
         if len(data) > _SETTINGS_MAX_BYTES:
             raise ValueError
-        row = _fields(json_depth.loads(data, max_depth=4), "server until reason")
+        row = _fields(json_depth.loads(data, max_depth=_JSON_MAX_DEPTH), "server until reason")
         server, reason = row["server"], row["reason"]
         if not isinstance(server, str) or not _ID.fullmatch(server) or not isinstance(reason, str) or not reason.strip():
             raise ValueError
