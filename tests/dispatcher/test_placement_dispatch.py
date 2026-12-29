@@ -3474,9 +3474,14 @@ def test_agy_peer_refuses_unavailable_login_and_does_not_substitute_the_default(
     assert not (tmp_path / "private").exists()
 
 
-@pytest.mark.parametrize(("mode", "expected_gib"), [("read-only", 8), ("workspace-write", 8)])
+@pytest.mark.parametrize(("mode", "ceiling", "expected_gib"), [
+    ("read-only", None, 4),
+    ("workspace-write", None, 6),
+    ("workspace-write", "2.5", 2.5),
+    (None, None, 4),
+])
 def test_peer_hands_serve_emits_memory_cap_properties_and_seals_cgroup_memory(
-    tmp_path, monkeypatch, mode, expected_gib
+    tmp_path, monkeypatch, mode, ceiling, expected_gib
 ):
     """Defect class: peer systemd-run launch omits per-worker memory cap properties or seal drops OOM/peak evidence."""
     from lu_machinery.dispatcher import hands_serve as hs
@@ -3484,10 +3489,13 @@ def test_peer_hands_serve_emits_memory_cap_properties_and_seals_cgroup_memory(
 
     peer = PeerHost(tmp_path / f"peer-{mode}", monkeypatch)
     spec_doc = {"version": 1, "task_id": "cto-test-run", "mode": mode}
-    started = peer.launch(1, inputs={"spec": json.dumps(spec_doc).encode()})
+    if ceiling is not None:
+        monkeypatch.setenv("DISPATCH_WORKER_MEM_CAP_WORKSPACE_WRITE_GIB", ceiling)
+    spec = json.dumps(spec_doc).encode() if mode is not None else b"{"
+    started = peer.launch(1, inputs={"spec": spec})
     assert started["ok"], started
 
-    expected_bytes = expected_gib * 1024**3
+    expected_bytes = int(expected_gib * 1024**3)
     systemd_run_calls = [call for call in peer.calls() if call[0] == "systemd-run"]
     assert len(systemd_run_calls) == 1
     argv = systemd_run_calls[0]
