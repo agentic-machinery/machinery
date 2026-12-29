@@ -1166,3 +1166,34 @@ def test_junit_retention_preserves_in_window_process_report_causes(
         "unknown": 0,
         "check: Ruff": 1,
     }
+
+
+def test_hourly_cleanup_defers_unrelated_sizes_without_losing_junit_or_claiming_zero(tmp_path, monkeypatch):
+    from lu_machinery.orchestration import scheduled_worktree_cleanup as cleanup
+
+    root = _batch(tmp_path)
+    payload = root / "unrelated"
+    payload.mkdir()
+    (payload / "large").write_bytes(b"x" * 1024)
+    attempt = _write_junit_attempt(root / "telemetry" / "junit", "pub", "1001", "1",
+                                   {"pr-affected.xml": b"<testsuite/>"}, age_days=20)
+    full = retention.plan_retention(root)
+    assert full["totals"]["bytes"] >= 1024 and full["totals"]["reclaimable_bytes"] > 0
+    monkeypatch.setattr(cleanup, "utc_now", lambda: "2026-12-29T03:01:00Z")
+    daily = cleanup.batch_state_retention_reports([tmp_path], apply=False)[0]["dry_run"]
+    assert daily["totals"] == full["totals"]
+    monkeypatch.setattr(cleanup, "utc_now", lambda: "2026-12-29T04:01:00Z")
+    original = retention._tree_bytes_at
+
+    def observe(fd):
+        assert os.fstat(fd).st_ino != payload.stat().st_ino
+        return original(fd)
+
+    monkeypatch.setattr(retention, "_tree_bytes_at", observe)
+    receipt = cleanup.batch_state_retention_reports([tmp_path], apply=True)[0]
+    for part in ("dry_run", "apply"):
+        report = receipt[part]
+        assert report["totals"]["bytes"] is None
+        assert report["totals"]["reclaimable_bytes"] == full["totals"]["reclaimable_bytes"]
+        assert next(row for row in report["subtrees"] if row["name"] == "unrelated")["bytes"] is None
+    assert not attempt.exists()

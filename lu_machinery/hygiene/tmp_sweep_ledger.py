@@ -148,13 +148,23 @@ class Entry:
         return parse_iso(confirmed[-1]["at"]) if confirmed else None
 
 
+@dataclass
+class LedgerPrefix:
+    """Parsed complete lines private to one sweep. Sweep readers treat the records as read-only."""
+
+    raw: bytes = b""
+    records: list[dict[str, Any]] = field(default_factory=list)
+    malformed: int = 0
+
+
 class Ledger:
     """The JSONL ledger file plus the lock that serializes every writer (apply runs and restores)."""
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, *, prefix: LedgerPrefix | None = None) -> None:
         self.directory = directory
         self.path = directory / LEDGER_NAME
         self._synced = False
+        self._prefix = prefix
 
     def ensure_directory(self) -> None:
         """Create the directory (owner-only) and any missing ancestor; sync the chain before the first record.
@@ -262,12 +272,20 @@ class Ledger:
             raise LedgerError(f"ledger not readable: {error.strerror}") from error
         try:
             with os.fdopen(fd, "rb") as handle:
-                text = handle.read().decode("utf-8", errors="replace")
+                raw = handle.read()
         except OSError as error:
             raise LedgerError(f"ledger not readable: {error.strerror}") from error
         records: list[dict[str, Any]] = []
         malformed = 0
-        for line in jsonl_lines(text):
+        # Verify the bytes on every open, even under the writer lock. A torn last
+        # line can change meaning on append, so only reuse a newline-ended prefix.
+        prefix = self._prefix
+        offset = 0
+        if prefix is not None and raw.startswith(prefix.raw):
+            records = prefix.records.copy()
+            malformed = prefix.malformed
+            offset = len(prefix.raw)
+        for line in jsonl_lines(raw[offset:].decode("utf-8", errors="replace")):
             if not line:
                 continue
             try:
@@ -279,6 +297,8 @@ class Ledger:
                 records.append(record)
             else:
                 malformed += 1
+        if prefix is not None and raw.endswith(b"\n"):
+            prefix.raw, prefix.records, prefix.malformed = raw, records, malformed
         return records, malformed
 
     def entries(self) -> tuple[dict[str, Entry], int]:

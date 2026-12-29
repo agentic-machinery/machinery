@@ -2608,3 +2608,151 @@ def test_scheduled_cleanup_reports_live_task_overrun_on_either_host_and_preserve
     scratch.settle(settled := {**rec, "status": "done", "task_scratch": scratch_id}, lambda: True)
     assert settled["task_scratch_disposition"] == "removed" and not (scratch_base / tid).exists()
     assert cleanup.main(argv) == 0 and json.loads(capsys.readouterr().out)["task_storage"]["overruns"] == 0 and not (tmp_path / "alerts" / cleanup.TASK_STORAGE_ALERT_STATE_NAME).exists()
+
+
+def test_screening_reads_origin_once_and_refuses_a_retargeted_delete(tmp_path, monkeypatch):
+    origins = []
+    current = "o/first"
+
+    def identity(root):
+        origins.append(root)
+        return current
+
+    monkeypatch.setattr(cleanup, "_repository_key", identity)
+    monkeypatch.setattr(cleanup, "_checked_out_branches", lambda _: set())
+    monkeypatch.setattr(cleanup, "_untracked_local_branches", lambda _: [("codex/test", "a" * 40)])
+    monkeypatch.setattr(cleanup, "_running_task_branches", lambda _: (frozenset(), None))
+    merged = cleanup.worktree_git.PullRequestState(9, "MERGED", "a" * 40)
+    monkeypatch.setattr(cleanup.worktree_git, "_query_pr_states", lambda *_: ([merged], None))
+    monkeypatch.setattr(cleanup, "_delete_local_branch", lambda *a, **kw: pytest.fail("origin changed"))
+    github = cleanup.GitHubReads()
+    assert cleanup.cleanup_untracked_local_branches(tmp_path, apply=False, github=github)[0]["action"] == "would_delete"
+    assert origins == [tmp_path]
+    current = "o/second"
+    with pytest.raises(RuntimeError, match="origin changed"):
+        cleanup.cleanup_untracked_local_branches(tmp_path, apply=True, github=github)
+
+
+def test_closed_heads_share_diagnostic_read_but_deletion_needs_live_pull_ref(tmp_path, monkeypatch):
+    heads = [(f"topic-{n}", str(n) * 40) for n in (1, 2, 3)]
+    pulls = [cleanup.PullRecord(n, "CLOSED", name, sha, (("o/r", n, "CLOSED" if n == 3 else "OPEN"),), True, False)
+             for n, (name, sha) in enumerate(heads, 1)]
+    index = cleanup.PullIndex("o/r", pulls)
+    monkeypatch.setattr(cleanup, "_read_pull_index", lambda _: (index, None))
+    monkeypatch.setattr(cleanup, "_query_protected_branches", lambda _: (frozenset(), None))
+    monkeypatch.setattr(cleanup, "_running_task_branches", lambda _: (frozenset(), None))
+    monkeypatch.setattr(cleanup, "_checked_out_branches", lambda _: set())
+    monkeypatch.setattr(cleanup, "_untracked_local_branches", lambda _: heads)
+    monkeypatch.setattr(cleanup, "_branch_is_origin_main_ancestor", lambda *_: False)
+    monkeypatch.setattr(cleanup, "_delete_local_branch", lambda *a, **kw: pytest.fail("pull ref disappeared"))
+    reads = []
+
+    def remote(_root, *args):
+        if args[0] == "rev-list":
+            return subprocess.CompletedProcess(args, 1, "", "")
+        assert args[:2] == ("ls-remote", "origin")
+        reads.append(args[2:])
+        lines = [f"{pull.head_sha}\trefs/pull/{pull.number}/head" for pull in pulls]
+        return subprocess.CompletedProcess(args, 0, "\n".join(lines) if len(reads) == 1 else "", "")
+
+    monkeypatch.setattr(cleanup, "_run_git", remote)
+    rows = cleanup.cleanup_untracked_local_branches(tmp_path, apply=True)
+    assert [row["action"] for row in rows] == ["skipped"] * 3
+    assert reads[1:] and set(reads[1:]) == {("refs/pull/3/head",)}
+
+
+def test_closed_heads_fall_back_to_exact_read_when_bulk_times_out(tmp_path, monkeypatch):
+    reads = []
+
+    def remote(root, *args):
+        reads.append(args[-1])
+        if "*" in args[-1]:
+            raise subprocess.TimeoutExpired(args, 120)
+        return subprocess.CompletedProcess(args, 0, f"{'a' * 40}\t{args[-1]}\n", "")
+
+    monkeypatch.setattr(cleanup, "_run_git", remote)
+    github = cleanup.GitHubReads()
+    for number in (7, 8):
+        gate = github.closed_gate(tmp_path, None, number, "a" * 40)
+        assert gate is not None and gate[0] is None
+    assert reads == ["refs/pull/*/head", "refs/pull/7/head", "refs/pull/8/head"]
+
+
+def test_gone_upstreams_screened_together_and_rechecked_on_delete(tmp_path, monkeypatch):
+    _git(tmp_path, "init", "-b", "main")
+    _git(tmp_path, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "base")
+    _git(tmp_path, "remote", "add", "origin", ".")
+    for name in ("live", "gone", "back"):
+        _git(tmp_path, "branch", name)
+        _git(tmp_path, "config", f"branch.{name}.remote", "origin")
+        _git(tmp_path, "config", f"branch.{name}.merge", f"refs/heads/{name}")
+    _git(tmp_path, "update-ref", "refs/remotes/origin/live", "HEAD")
+    sha = _git(tmp_path, "rev-parse", "HEAD")
+    calls = []
+    original = cleanup._run_git
+
+    def observe(root, *args):
+        calls.append(args[0])
+        return original(root, *args)
+
+    monkeypatch.setattr(cleanup, "_run_git", observe)
+    assert [row[0] for row in cleanup._gone_local_branches(tmp_path)] == ["back", "gone"]
+    assert "show-ref" not in calls
+
+    def merged(root, branch):
+        _git(root, "update-ref", "refs/remotes/origin/back", "HEAD")
+        return [cleanup.worktree_git.PullRequestState(9, "MERGED", sha)], None
+
+    monkeypatch.setattr(cleanup.worktree_git, "_query_pr_states", merged)
+    monkeypatch.setattr(cleanup, "_running_task_branches", lambda _: (frozenset(), None))
+    result = cleanup.cleanup_gone_local_branches(tmp_path, apply=True)
+    assert {row["branch"]: row["action"] for row in result} == {"back": "skipped", "gone": "deleted"}
+    assert _git(tmp_path, "rev-parse", "back") == sha
+
+
+def test_host_sweeps_run_once_for_fleet_and_retry_an_incomplete_pass(tmp_path, monkeypatch):
+    calls = []
+    reviews = []
+    recoveries = []
+    _stub_repo_hooks(monkeypatch, leak_sweep_calls=calls)
+    monkeypatch.setattr(cleanup, "_fetch_origin", lambda _: subprocess.CompletedProcess([], 0, "", ""))
+    monkeypatch.setattr(cleanup, "settle_unrecorded_worktrees", lambda *a, **kw: [])
+    monkeypatch.setattr(cleanup, "report_terminal_worktrees", lambda _: {"tasks": []})
+    monkeypatch.setattr(cleanup, "archive_expired_branches", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(cleanup.fetch_refspecs, "reconcile_fetch_refspecs", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(cleanup, "sweep_review_temp_orphans", lambda: reviews.append(1) or {"errors": 0})
+    monkeypatch.setattr(cleanup, "configured_state_root", lambda: None)
+    monkeypatch.setattr(cleanup, "recover_task_scratch",
+                        lambda **kw: recoveries.append(kw["root"]) or {"errors": int(len(recoveries) == 1)})
+    github = cleanup.GitHubReads()
+    results = []
+    for i in range(3):
+        repo = tmp_path / str(i)
+        (repo / ".git").mkdir(parents=True)
+        results.append(cleanup._repo_result_unlocked(repo, apply=True, github=github))
+    assert [len(row["errors"]) for row in results] == [1, 0, 0]
+    assert len(calls) == len(reviews) == len(recoveries) == 2
+    assert "task_scratch_recovery" in results[1]
+    assert "task_scratch_recovery" not in results[2]
+
+
+def test_ancestor_screen_skips_negative_probes_but_moved_main_vetoes_deletion(tmp_path, monkeypatch):
+    heads = [(f"topic-{n}", str(n) * 40) for n in (1, 2, 3)]
+    monkeypatch.setattr(cleanup, "_read_pull_index", lambda _: (cleanup.PullIndex("o/r", []), None))
+    monkeypatch.setattr(cleanup, "_running_task_branches", lambda _: (frozenset(), None))
+    monkeypatch.setattr(cleanup, "_checked_out_branches", lambda _: set())
+    monkeypatch.setattr(cleanup, "_untracked_local_branches", lambda _: heads)
+    monkeypatch.setattr(cleanup, "_delete_local_branch", lambda *a, **kw: pytest.fail("stale ancestry"))
+    probes = []
+
+    def history(root, *args):
+        probes.append(args)
+        if args[0] == "rev-list":
+            return subprocess.CompletedProcess(args, 0, heads[2][1] + "\n", "")
+        assert args[0] == "merge-base"
+        return subprocess.CompletedProcess(args, 1, "", "")
+
+    monkeypatch.setattr(cleanup, "_run_git", history)
+    rows = cleanup.cleanup_untracked_local_branches(tmp_path, apply=True)
+    assert [row["action"] for row in rows] == ["skipped"] * 3
+    assert [args[2] for args in probes if args[0] == "merge-base"] == [heads[2][1]]

@@ -687,3 +687,114 @@ def test_closed_pr_lease_and_bundle_verification_prevent_loss(repo, closed_branc
     result = archive.by_name(archive.run(repo, states=states, apply=True))[name]
     assert hits == [archive.remote_sha(repo, name)] and not result.remote_deleted
     assert bool(archive.receipt_rows(repo)) == race
+
+
+def test_archive_screen_reads_each_task_once_and_refreshes_next_run(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "local"
+    repo.mkdir()
+    monkeypatch.setenv("LU_STATE_ROOT", str(repo))
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "config", "user.email", "test@example.invalid")
+    git(repo, "commit", "--allow-empty", "-m", "base")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    name = "codex/worker"
+    branch(repo, name, remote=False)
+    tasks = repo / "batch_state" / "tasks"
+    tasks.mkdir(parents=True)
+    record = tasks / "worker.json"
+    record.write_text(json.dumps({"worktree_branch": name, "status": "running"}))
+    reads = []
+    read = sweep.read_task_record_bytes
+
+    def observe(path, **kwargs):
+        reads.append(path)
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(sweep, "read_task_record_bytes", observe)
+
+    def classify():
+        decisions = sweep.sweep(repo, archive_only=True, pr_lookup=lookup(), protected_lookup=lambda _: set())
+        return next(item.classification for item in decisions if item.branch == name)
+
+    assert classify() == "skipped-live-task"
+    assert reads == [record]
+    record.write_text(json.dumps({"worktree_branch": name, "status": "done"}))
+    assert classify() == "delete-ancestor"
+    assert reads == [record, record]
+    record.write_text("{")
+    with pytest.raises(sweep.SweepError, match="cannot inspect task state"):
+        classify()
+
+
+def test_archive_scan_compares_shared_tips_once_and_rechecks_before_bundling(tmp_path, monkeypatch):
+    repo = tmp_path / "local"
+    repo.mkdir()
+    monkeypatch.setenv("LU_STATE_ROOT", str(repo))
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "config", "user.email", "test@example.invalid")
+    git(repo, "commit", "--allow-empty", "-m", "base")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(repo, "branch", "codex/ancestor")
+    tip = branch(repo, "codex/one", unique=True, remote=False)
+    git(repo, "branch", "codex/two", tip)
+    probes = []
+    original = sweep._git
+
+    def observe(root, *args, **kwargs):
+        if args[0] == "merge-base":
+            probes.append(args)
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(sweep, "_git", observe)
+    options = dict(archive_only=True, archive_after_days=0, protected_lookup=lambda _: set(), pr_lookup=lookup())
+    rows = sweep.sweep(repo, **options)
+    assert {row.branch: row.classification for row in rows if row.branch.startswith("codex/")} == {
+        "codex/ancestor": "delete-ancestor", "codex/one": "archive-expired", "codex/two": "archive-expired",
+    }
+    assert not probes
+
+    apply_archive = sweep._apply_archive
+
+    def move_main(root, *args, **kwargs):
+        git(root, "update-ref", "refs/remotes/origin/main", tip)
+        return apply_archive(root, *args, **kwargs)
+
+    monkeypatch.setattr(sweep, "_apply_archive", move_main)
+    sweep.sweep(repo, apply=True, **options)
+    assert all(git(repo, "rev-parse", name) == tip for name in ("codex/one", "codex/two"))
+
+
+def test_settlement_and_branch_guards_share_decoding_but_even_unrelated_task_edits_veto_archive(tmp_path, monkeypatch):
+    monkeypatch.setenv("LU_STATE_ROOT", str(tmp_path))
+    tasks = tmp_path / "batch_state" / "tasks"
+    tasks.mkdir(parents=True)
+    record = tasks / "work.json"
+    name = "codex/work"
+    data = dict(status="done", task_id="work", agent="codex", finished_at="2020-01-01T00:00:00Z", note="one")
+    record.write_text(json.dumps(data))
+    branch_row = sweep.Branch(name=name, local_sha="a" * 40)
+    parsed = []
+    original = sweep.parse_task_record
+
+    def observe(path, raw):
+        parsed.append(path)
+        return original(path, raw)
+
+    def snapshot():
+        return sweep._archive_local_snapshot(tmp_path, branches=[branch_row], worktrees=[])
+
+    monkeypatch.setattr(sweep, "parse_task_record", observe)
+    with sweep.shared_task_reads():
+        assert sweep.settlement_record(record, record.read_bytes()) == data
+        before = snapshot()
+        assert name not in sweep._active_tasks(tmp_path)
+        assert parsed == [record]
+        record.write_text(json.dumps(data | {"note": "two"}))
+        assert snapshot() != before
+        record.write_text(json.dumps(data | {"status": "running"}))
+        assert name in sweep._active_tasks(tmp_path)
+        record.write_text("{")
+        with pytest.raises(RuntimeError, match="cannot inspect task state"):
+            snapshot()

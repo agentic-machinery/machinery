@@ -47,6 +47,34 @@ example when that pass exceeds its own `TimeoutStartSec=3600` timer, which
 records the result `timeout`), do not assume the later passes ran. Read each
 pass's own lines in the journal to see how it ended.
 
+The optional combined command runs the four temp passes after the log check
+and the batch state report. Use it only with a unit that handles one JSON
+summary per line. The individual commands remain available.
+
+```sh
+python -m lu_machinery.hygiene.tmp_sweep scheduled          # preview all four
+python -m lu_machinery.hygiene.tmp_sweep scheduled --apply
+```
+
+Read each line as it arrives. Its `part` is `temp`, `worker-scratch`,
+`worker-scratch-preview` or `batch-scratch`, in that order. The preview
+always stays read-only and reports the seven-day thresholds. Skip its mark.
+For the other three, pass the part name to `lu-cleanup-mark` only when
+`errors` is zero and both `process_probe_complete` and
+`task_inventory_complete` are true on that line of an apply run.
+
+When `held_trees_skipped` is true the command stops at the first sufficient
+reason to keep a directory. Its `bytes_by_reason` counts only measured
+entries. The 03 UTC run and standalone commands inventory held trees too.
+A second reason such as collected files in a young task directory may
+appear up to 23 hours later. Candidate counts and reclaimable bytes still
+cover all eligible entries every hour.
+
+A failed pass still emits a summary and later passes run. The command exits
+with status 1 if any pass fails. A missing line earns no mark. Keep the
+hourly schedule and allow enough time for all four passes under the unit's
+start timeout.
+
 The unit does not set `RestrictAddressFamilies=`. In a user manager every
 seccomp setting forces `NoNewPrivileges=yes`, and sudo then refuses to run.
 The holder-probe assignment is one quoted line,

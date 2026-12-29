@@ -1120,3 +1120,32 @@ def test_cli_help_documents_subcommands(capsys):
         assert exc.value.code == 0
         text = capsys.readouterr().out
         assert "Example" in text and "Exit codes" in text and "Related:" in text and "Use " in text
+
+
+def test_sweep_decodes_unchanged_ledger_prefix_once_but_observes_rewrites(box, monkeypatch):
+    box.tree()
+    assert box.run(apply=True)["quarantined_entries"] == 1
+    box.at(8)
+    loads = ledger_mod.json_depth.loads
+    decoded = []
+
+    def observe(line, **kwargs):
+        row = loads(line, **kwargs)
+        if isinstance(row, dict) and "ledger_id" in row:
+            decoded.append(row["event"])
+        return row
+
+    monkeypatch.setattr(ledger_mod.json_depth, "loads", observe)
+    assert box.run(apply=True)["purged_entries"] == 1
+    assert decoded == [row["event"] for row in box.records()]
+    ledger = ledger_mod.Ledger(box.state, prefix=ledger_mod.LedgerPrefix())
+    original = ledger.path.read_bytes()
+    assert ledger.read() == (box.records(), 0)
+    rewritten = original.replace(b'"purged"', b'"failed"')
+    assert rewritten != original
+    ledger.path.write_bytes(rewritten)
+    assert ledger.read()[0][-1]["event"] == "failed"
+    ledger.path.write_bytes(original[:-4])
+    assert ledger.read()[1] == 1
+    ledger.path.write_bytes(original)
+    assert ledger.read() == (box.records(), 0)
