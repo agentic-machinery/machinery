@@ -261,7 +261,13 @@ def test_panel_response_never_echoes_unvetted_provider_values(panel_client, monk
     elif route.endswith("alerts"):
         assert data["status"] == "ok" and len(data["alerts"]) == 9
         assert any(row["alertname"] == "UnrecognizedAlert" for row in data["alerts"])
-        assert all(row["subject"] is None for row in data["alerts"])
+        for row in data["alerts"]:
+            if row["alertname"] == "UnrecognizedAlert":
+                assert row["subject"] is None
+            else:
+                assert isinstance(row["subject"], str)
+                assert "(name not listed)" in row["subject"]
+                assert "private" not in row["subject"].lower()
     else:
         assert data["deliveries"] == {"queued": 2, "unknown": 3}
         dl_window = data["failure_windows"]["24h"]["dead_letters"]

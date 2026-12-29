@@ -157,11 +157,14 @@ def test_alerts_route_emits_only_allowlisted_fields(client: TestClient, monkeypa
     assert (unknown["title"], unknown["meaning"], unknown["next_step"], unknown["subject"], unknown["owner"]) == (
         None, None, None, None, None
     )
-    # Without PR visibility confirmation, a public repo label stays fail-closed as a private repository.
-    assert by_name["ApprovedNotLanded30m"][0]["subject"] == "a private repository"
+    # Without PR visibility confirmation, a public-registry repo stays unconfirmed rather than claiming private.
+    assert by_name["ApprovedNotLanded30m"][0]["subject"] == "a repository (visibility not confirmed yet)"
     assert by_name["ApprovedNotLanded30m"][0]["owner"] == "CTO"
-    # A pool or tool subject is the fixed label; a value outside its set or of the wrong type is dropped.
-    assert [row["subject"] for row in by_name["SubscriptionPoolRunsOutBeforeReset"]] == ["Claude b", None]
+    # A pool or tool subject is the fixed label; an unlisted string states its kind without echoing, wrong type is dropped.
+    assert [row["subject"] for row in by_name["SubscriptionPoolRunsOutBeforeReset"]] == [
+        "Claude b",
+        "a subscription pool (name not listed)",
+    ]
     assert by_name["CliHealthBehind"][0]["subject"] == "AGY"
     assert by_name["UsagePoolRestored"][0]["subject"] is None
     assert by_name["UsagePoolReadingStale"][0]["subject"] == "Codex a"
@@ -379,11 +382,11 @@ def test_alerts_resolve_five_missing_live_subjects_and_unit_suffix_rule(
     assert by_name["SystemdUnitFailed"][0]["subject"] == "learn-ukrainian-git-maintenance on server-1"
 
 
-def test_alerts_unknown_values_give_no_subject_and_do_not_repeat_value(
+def test_alerts_unknown_values_give_kind_not_listed_and_do_not_repeat_value(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Defect class (AC-02): unknown label values (including double suffixes, non-service/timer suffixes,
-    unknown incidents, or unknown secret reasons) produce a subject or echo raw values."""
+    unknown incidents, or unknown secret reasons) echo raw values or omit what kind of thing they are."""
     from lu_machinery.api import ops_router
     from lu_machinery.api.state_helpers import cache_invalidate
 
@@ -403,7 +406,7 @@ def test_alerts_unknown_values_give_no_subject_and_do_not_repeat_value(
          "annotations": {}, "startsAt": "2030-01-08T06:00:00Z", "status": {"state": "active"}},
         {"labels": {"alertname": "DiskCensusCategoryGrowth", "severity": "warning", "category": "unknown_cat_xyz"},
          "annotations": {}, "startsAt": "2030-01-08T07:00:00Z", "status": {"state": "active"}},
-        # Trimmed guessed values that never occur in real alerts must also produce no subject.
+        # Trimmed guessed values that never occur in real alerts must also stay unlisted.
         {"labels": {"alertname": "ScorecardSourceDown", "severity": "warning", "source": "owner_orders"},
          "annotations": {}, "startsAt": "2030-01-08T08:00:00Z", "status": {"state": "active"}},
         {"labels": {"alertname": "DiskCensusCategoryOverLimit", "severity": "warning", "category": "worktrees"},
@@ -421,9 +424,20 @@ def test_alerts_unknown_values_give_no_subject_and_do_not_repeat_value(
                       "lu-stale-pr-watch.socket", "unknown_reason_xyz", "UnknownAlertXyz", "unknown_cat_xyz",
                       "owner_orders", "worktrees"):
         assert forbidden not in resp.text
+    assert "private" not in resp.text.lower()
     rows = resp.json()["alerts"]
     assert len(rows) == len(raw_alerts)
-    assert all(row["subject"] is None for row in rows)
+    assert [row["subject"] for row in rows] == [
+        "an alert (name not listed)",
+        "a source (name not listed)",
+        "a service (name not listed)",
+        "a service (name not listed)",
+        "a service (name not listed)",
+        "a reason (name not listed)",
+        "a storage category (name not listed)",
+        "a source (name not listed)",
+        "a storage category (name not listed)",
+    ]
 
 
 def test_alerts_drop_out_of_set_labels_and_hide_private_repo_from_public_reader(
@@ -458,10 +472,17 @@ def test_alerts_drop_out_of_set_labels_and_hide_private_repo_from_public_reader(
         assert forbidden not in resp.text
     rows = resp.json()["alerts"]
     sec_subjects = [r["subject"] for r in rows if r["alertname"] == "SecurityAlertsOpen"]
-    assert sec_subjects == ["a private repository", None]
-    for name in ("TempRootBytesHigh", "ScorecardSourceDown", "CtoWatchCheckFailing",
-                 "DiskCensusCategoryOverLimit", "DiskCensusIncomplete", "SecretAgeUnknown"):
-        assert next(r["subject"] for r in rows if r["alertname"] == name) is None
+    assert sec_subjects == ["a private repository", "a repository (name not listed)"]
+    expected_subjects = {
+        "TempRootBytesHigh": "a server (name not listed)",
+        "ScorecardSourceDown": "a source (name not listed)",
+        "CtoWatchCheckFailing": "a service (name not listed)",
+        "DiskCensusCategoryOverLimit": "a storage category (name not listed) on a server (name not listed)",
+        "DiskCensusIncomplete": "a reason (name not listed)",
+        "SecretAgeUnknown": None,
+    }
+    for name, expected in expected_subjects.items():
+        assert next(r["subject"] for r in rows if r["alertname"] == name) == expected
 
     # Unreachable Alertmanager still reads as unknown, never as "nothing firing".
     def boom(*_a, **_kw):
@@ -531,7 +552,10 @@ def test_alerts_preserve_distinct_facts_when_distinguishing_label_is_unlisted_or
         "PRNeedsOwner": 2,
         "TempRootBytesHigh": 1,
     }
-    assert [r["subject"] for r in rows if r["alertname"] == "SystemdUnitFailed"] == ["server-1", "server-1"]
+    assert [r["subject"] for r in rows if r["alertname"] == "SystemdUnitFailed"] == [
+        "a service (name not listed) on server-1",
+        "a service (name not listed) on server-1",
+    ]
     assert [r["subject"] for r in rows if r["alertname"] == "SecretRotationOverdue"] == [None, None, None]
 
 
@@ -570,20 +594,24 @@ def test_stored_alerts_and_overlapping_reads_mask_revoked_repository(
     first = client.get("/api/ops/v1/alerts")
     assert first.status_code == 200 and first.json()["alerts"][0]["subject"] == "KubeDojo"
 
-    # Revoke via scoped public_visibility: stored_alerts and telemetry_router.monitor_readings must mask it.
+    # Revoke via scoped public_visibility: stored_alerts and telemetry_router.monitor_readings must mask it
+    # without falsely calling a public-registry repository "private".
     with telemetry_reader.public_visibility(frozenset()):
         stored = ops_router.stored_alerts(ctx)
-        assert stored is not None and stored["alerts"][0]["subject"] == "a private repository"
+        assert stored is not None
+        assert stored["alerts"][0]["subject"] == "a repository (visibility not confirmed yet)"
         readings = telemetry_router.monitor_readings(ctx, public=True)
-        assert readings.alerts["alerts"][0]["subject"] == "a private repository"
+        assert readings.alerts["alerts"][0]["subject"] == "a repository (visibility not confirmed yet)"
         assert "KubeDojo" not in json.dumps(readings.alerts)
 
     # Revoke in the PR cache: stored_alerts and firing_alerts must mask the still-cached reading.
     set_repo_public(False)
     stored_after = ops_router.stored_alerts(ctx)
-    assert stored_after is not None and stored_after["alerts"][0]["subject"] == "a private repository"
+    assert stored_after is not None
+    assert stored_after["alerts"][0]["subject"] == "a repository (visibility not confirmed yet)"
     second = client.get("/api/ops/v1/alerts")
-    assert second.status_code == 200 and second.json()["alerts"][0]["subject"] == "a private repository"
+    assert second.status_code == 200
+    assert second.json()["alerts"][0]["subject"] == "a repository (visibility not confirmed yet)"
 
     # Overlapping in-flight read started before revocation finishes after revocation: must still mask.
     cache_invalidate()
@@ -599,8 +627,266 @@ def test_stored_alerts_and_overlapping_reads_mask_revoked_repository(
     raced = client.get("/api/ops/v1/alerts")
     followup = client.get("/api/ops/v1/alerts")
     cache_invalidate()
-    assert raced.status_code == 200 and raced.json()["alerts"][0]["subject"] == "a private repository"
-    assert followup.status_code == 200 and followup.json()["alerts"][0]["subject"] == "a private repository"
+    assert raced.status_code == 200
+    assert raced.json()["alerts"][0]["subject"] == "a repository (visibility not confirmed yet)"
+    assert followup.status_code == 200
+    assert followup.json()["alerts"][0]["subject"] == "a repository (visibility not confirmed yet)"
+
+
+def test_alerts_live_cases_units_exported_host_dedup_and_unconfirmed_public_repos(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class (AC-01): owner-orders-digest or packaged unit loses subject, two jobs differing in
+    job/exported_host double-count TempRootBytesHigh, or unconfirmed public repos claim to be private."""
+    from lu_machinery.api import ops_router
+    from lu_machinery.api.state_helpers import cache_invalidate
+    from lu_machinery.telemetry import reader as telemetry_reader
+
+    raw_alerts = [
+        # Case 1: learn-ukrainian-owner-orders-digest and a wheel-packaged unit (not hand-listed in alert_owners.yaml).
+        {"labels": {"alertname": "SystemdUnitFailed", "severity": "warning",
+                    "unit": "learn-ukrainian-owner-orders-digest.service"},
+         "annotations": {}, "startsAt": "2030-01-08T01:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SystemdUnitFailed", "severity": "warning",
+                    "unit": "learn-ukrainian-tmp-sweep.service", "host": "server-1"},
+         "annotations": {}, "startsAt": "2030-01-08T01:05:00Z", "status": {"state": "active"}},
+        # Case 2: same server reported by two jobs differing only in job and exported_host -> join, keeping older start.
+        {"labels": {"alertname": "TempRootBytesHigh", "severity": "warning", "host": "server-1",
+                    "job": "node-exporter", "exported_host": "raw-box-private-01"},
+         "annotations": {}, "startsAt": "2030-01-08T02:30:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "TempRootBytesHigh", "severity": "warning", "host": "server-1",
+                    "job": "alloy-host"},
+         "annotations": {}, "startsAt": "2030-01-08T02:00:00Z", "status": {"state": "active"}},
+        # Two different causes on the same server must remain two rows.
+        {"labels": {"alertname": "DiskAlmostFull", "severity": "warning", "host": "server-1", "mountpoint": "/"},
+         "annotations": {}, "startsAt": "2030-01-08T02:10:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "DiskAlmostFull", "severity": "warning", "host": "server-1", "mountpoint": "/data"},
+         "annotations": {}, "startsAt": "2030-01-08T02:20:00Z", "status": {"state": "active"}},
+        # exported_host naming a different known server must not collapse into server-1.
+        {"labels": {"alertname": "TempRootBytesHigh", "severity": "warning", "host": "server-1",
+                    "job": "relay-job", "exported_host": "server-2"},
+         "annotations": {}, "startsAt": "2030-01-08T02:40:00Z", "status": {"state": "active"}},
+        # Case 3: two public repositories before restart visibility confirmation, plus one known private repo.
+        {"labels": {"alertname": "SecurityAlertsOpen", "severity": "warning", "repo": "machinery"},
+         "annotations": {}, "startsAt": "2030-01-08T03:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SecurityAlertsOpen", "severity": "warning", "repo": "public"},
+         "annotations": {}, "startsAt": "2030-01-08T03:10:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SecurityAlertsOpen", "severity": "warning", "repo": "infra-private"},
+         "annotations": {}, "startsAt": "2030-01-08T03:20:00Z", "status": {"state": "active"}},
+    ]
+    conn = SimpleNamespace(request=lambda *_a, **_kw: None, close=lambda: None,
+                           getresponse=lambda: SimpleNamespace(status=200, read=lambda _n: json.dumps(raw_alerts).encode()))
+    monkeypatch.setattr(ops_router.http.client, "HTTPConnection", lambda *_a, **_kw: conn)
+
+    # Before visibility confirmation (cold start after restart): public repos are unconfirmed, never "private".
+    cache_invalidate()
+    with telemetry_reader.public_visibility(frozenset()):
+        cold = client.get("/api/ops/v1/alerts")
+    assert cold.status_code == 200
+    for hidden in ("raw-box-private-01", "machinery", "Learn Ukrainian", "infra-private", "machinery-infra"):
+        assert hidden not in cold.text
+    by_name: dict[str, list[dict]] = {}
+    for row in cold.json()["alerts"]:
+        by_name.setdefault(row["alertname"], []).append(row)
+    assert [r["subject"] for r in by_name["SystemdUnitFailed"]] == [
+        "learn-ukrainian-owner-orders-digest",
+        "learn-ukrainian-tmp-sweep on server-1",
+    ]
+    # Two jobs on server-1 merged to one (keeping older 02:00:00Z start); distinct exported_host=server-2 stayed separate.
+    assert [(r["subject"], r["starts_at"]) for r in by_name["TempRootBytesHigh"]] == [
+        ("server-1", "2030-01-08T02:00:00Z"),
+        ("server-1", "2030-01-08T02:40:00Z"),
+    ]
+    assert len(by_name["DiskAlmostFull"]) == 2
+    assert [r["subject"] for r in by_name["SecurityAlertsOpen"]] == [
+        "a repository (visibility not confirmed yet)",
+        "a repository (visibility not confirmed yet)",
+        "a private repository",
+    ]
+
+    # Once visibility is confirmed, the two public repositories are named while the private one stays masked.
+    cache_invalidate()
+    with telemetry_reader.public_visibility(frozenset({
+        ("machinery", "agentic-machinery/machinery"),
+        ("public", "learn-ukrainian/learn-ukrainian.github.io"),
+    })):
+        warm = client.get("/api/ops/v1/alerts")
+    cache_invalidate()
+    assert warm.status_code == 200
+    assert "infra-private" not in warm.text
+    assert "machinery-infra" not in warm.text
+    warm_sec = [r["subject"] for r in warm.json()["alerts"] if r["alertname"] == "SecurityAlertsOpen"]
+    assert warm_sec == ["machinery", "Learn Ukrainian", "a private repository"]
+
+
+def test_alerts_unlisted_private_names_never_appear_anywhere_in_answer(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class (AC-02): an unlisted private name leaks into the alerts response or is falsely called private."""
+    from lu_machinery.api import ops_router
+    from lu_machinery.api.state_helpers import cache_invalidate
+
+    secrets = {
+        "unit": "priv-unit-sentinel-99.service",
+        "repo": "priv-repo-sentinel-99",
+        "host": "priv-host-sentinel-99.internal",
+        "exported_host": "priv-exported-sentinel-99.internal",
+        "source": "priv-source-sentinel-99",
+        "category": "priv-category-sentinel-99",
+        "reason": "priv-reason-sentinel-99",
+        "pool": "priv-pool-sentinel-99",
+        "cli": "priv-cli-sentinel-99",
+        "incident": "PrivIncidentSentinel99",
+    }
+    raw_alerts = [
+        {"labels": {"alertname": "SystemdUnitFailed", "severity": "warning", "unit": secrets["unit"]},
+         "annotations": {}, "startsAt": "2030-01-08T01:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SecurityAlertsOpen", "severity": "warning", "repo": secrets["repo"]},
+         "annotations": {}, "startsAt": "2030-01-08T02:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "TempRootBytesHigh", "severity": "warning", "host": secrets["host"],
+                    "exported_host": secrets["exported_host"]},
+         "annotations": {}, "startsAt": "2030-01-08T03:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "ScorecardSourceDown", "severity": "warning", "source": secrets["source"]},
+         "annotations": {}, "startsAt": "2030-01-08T04:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "DiskCensusCategoryOverLimit", "severity": "warning", "category": secrets["category"]},
+         "annotations": {}, "startsAt": "2030-01-08T05:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SecretAgeUnknown", "severity": "warning", "reason": secrets["reason"]},
+         "annotations": {}, "startsAt": "2030-01-08T06:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "SubscriptionPoolRunsOutBeforeReset", "severity": "warning", "pool": secrets["pool"]},
+         "annotations": {}, "startsAt": "2030-01-08T07:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "CliHealthBehind", "severity": "warning", "cli": secrets["cli"]},
+         "annotations": {}, "startsAt": "2030-01-08T08:00:00Z", "status": {"state": "active"}},
+        {"labels": {"alertname": "CtoCriticalIncident", "severity": "critical", "incident": secrets["incident"]},
+         "annotations": {}, "startsAt": "2030-01-08T09:00:00Z", "status": {"state": "active"}},
+    ]
+    conn = SimpleNamespace(request=lambda *_a, **_kw: None, close=lambda: None,
+                           getresponse=lambda: SimpleNamespace(status=200, read=lambda _n: json.dumps(raw_alerts).encode()))
+    monkeypatch.setattr(ops_router.http.client, "HTTPConnection", lambda *_a, **_kw: conn)
+    cache_invalidate()
+
+    resp = client.get("/api/ops/v1/alerts")
+    cache_invalidate()
+    assert resp.status_code == 200
+    for token in secrets.values():
+        assert token not in resp.text
+        assert token.removesuffix(".service") not in resp.text
+    assert "private" not in resp.text.lower()
+    rows = resp.json()["alerts"]
+    assert [row["subject"] for row in rows] == [
+        "an alert (name not listed)",
+        "a service (name not listed)",
+        "a repository (name not listed)",
+        "a server (name not listed)",
+        "a source (name not listed)",
+        "a storage category (name not listed)",
+        "a reason (name not listed)",
+        "a subscription pool (name not listed)",
+        "a tool (name not listed)",
+    ]
+
+
+def test_packaged_systemd_units_and_alert_rule_unit_check_prevent_drift(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: a packaged systemd unit (including targets) or a unit named in an alert rule escapes
+    ops_router or signals validate --private-rule, or malformed rule entries pass silently."""
+    from lu_machinery.api.state_helpers import cache_invalidate
+    from lu_machinery.signals import cli as signals_cli
+
+    repo_root = Path(__file__).resolve().parents[2]
+
+    # Packaged loopback target resolves in ops_router as well as being covered by the directory scan (F4).
+    raw_target = [
+        {"labels": {"alertname": "SystemdUnitFailed", "severity": "warning",
+                    "unit": "learn-ukrainian-loopback.target"},
+         "annotations": {}, "startsAt": "2030-01-08T01:00:00Z", "status": {"state": "active"}},
+    ]
+    conn = SimpleNamespace(request=lambda *_a, **_kw: None, close=lambda: None,
+                           getresponse=lambda: SimpleNamespace(status=200, read=lambda _n: json.dumps(raw_target).encode()))
+    monkeypatch.setattr(ops_router.http.client, "HTTPConnection", lambda *_a, **_kw: conn)
+    cache_invalidate()
+    resp = client.get("/api/ops/v1/alerts")
+    cache_invalidate()
+    assert resp.status_code == 200
+    assert resp.json()["alerts"][0]["subject"] == "learn-ukrainian-loopback.target"
+
+    # Supported production audit entry point (`lu_machinery.signals validate --private-rule`) enforces unit coverage
+    # across packaged systemd directories and private Prometheus alert rule files (F1, F2).
+    clean_rules = tmp_path / "clean-rules.yml"
+    clean_rules.write_text(
+        "groups:\n"
+        "  - name: units\n"
+        "    rules:\n"
+        "      - record: job:systemd:failed\n"
+        '        expr: node_systemd_unit_state{name="recording-only-unit.service",state="failed"} == 1\n'
+        "      - alert: SystemdUnitFailed\n"
+        '        expr: node_systemd_unit_state{name=~"(learn-ukrainian-owner-orders-digest|learn-ukrainian-tmp-sweep)\\\\.(service|timer)",state="failed"} == 1\n'
+        "        labels:\n"
+        '          unit: "{{ $labels.name }}"\n'
+        "      - alert: SystemdUnitCrashLooping\n"
+        '        expr: node_systemd_unit_state{name=~"learn-ukrainian-.*\\\\.service"} == 1\n',
+        encoding="utf-8",
+    )
+    rc_clean = signals_cli.main(["validate", "--repo-root", str(repo_root), "--private-rule", str(clean_rules), "--json"])
+    clean_payload = json.loads(capsys.readouterr().out)
+    assert rc_clean == 0
+    assert clean_payload["coverage"]["ok"] is True
+    assert clean_payload["coverage"]["errors"] == []
+
+    # Unlisted units (regex alternation, dotted literal label, dotted exact matcher, single-quoted, backtick) fail validate.
+    missing_rules = tmp_path / "missing-units.yml"
+    missing_rules.write_text(
+        "groups:\n"
+        "  - name: units\n"
+        "    rules:\n"
+        "      - alert: SystemdUnitFailed\n"
+        '        expr: node_systemd_unit_state{name=~"(learn-ukrainian-owner-orders-digest|brand-new-missing-unit)\\\\.(service|timer)",state="failed"} == 1\n'
+        "      - alert: SystemdUnitFailed\n"
+        "        expr: up == 0\n"
+        "        labels:\n"
+        "          unit: example.agent.service\n"
+        "      - alert: SystemdUnitFailed\n"
+        '        expr: node_systemd_unit_state{name="exact.dotted.service"} == 1\n'
+        "      - alert: SystemdUnitFailed\n"
+        "        expr: node_systemd_unit_state{name='single-quoted-job.service'} == 1\n"
+        "      - alert: CleanupJobStale\n"
+        "        expr: lu_cleanup_age{unit=`backtick-job.timer`} > 1\n",
+        encoding="utf-8",
+    )
+    rc_missing = signals_cli.main(["validate", "--repo-root", str(repo_root), "--private-rule", str(missing_rules), "--json"])
+    missing_payload = json.loads(capsys.readouterr().out)
+    assert rc_missing == 1
+    assert missing_payload["coverage"]["errors"] == [
+        "unlisted_alert_unit:backtick-job",
+        "unlisted_alert_unit:brand-new-missing-unit",
+        "unlisted_alert_unit:exact.dotted",
+        "unlisted_alert_unit:example.agent",
+        "unlisted_alert_unit:single-quoted-job",
+    ]
+
+    # Malformed rule entries, invalid UTF-8, and invalid YAML dates fail closed into unreadable_inputs (F3).
+    null_rule = tmp_path / "null-rule.yml"
+    null_rule.write_text("groups:\n  - name: g\n    rules: [null]\n", encoding="utf-8")
+    list_unit = tmp_path / "list-unit.yml"
+    list_unit.write_text(
+        "groups:\n  - name: g\n    rules:\n      - alert: SystemdUnitFailed\n        expr: up == 0\n        labels:\n          unit: [a, b]\n",
+        encoding="utf-8",
+    )
+    rc_bad = signals_cli.main([
+        "validate", "--repo-root", str(repo_root),
+        "--private-rule", str(null_rule), "--private-rule", str(list_unit), "--json",
+    ])
+    bad_payload = json.loads(capsys.readouterr().out)
+    assert rc_bad == 1
+    assert any("null-rule.yml: groups[0].rules[0]" in msg for msg in bad_payload["coverage"]["unreadable_inputs"])
+    assert any("list-unit.yml: groups[0].rules[0]: 'labels.unit'" in msg for msg in bad_payload["coverage"]["unreadable_inputs"])
+
+    bad_utf8 = tmp_path / "bad-utf8.yml"
+    bad_utf8.write_bytes(b"\xff\xfe\x00")
+    bad_date = tmp_path / "bad-date.yml"
+    bad_date.write_text("groups: [2026-02-31]\n", encoding="utf-8")
+    _, unreadable_boundary = ops_router.missing_alert_units(rule_files=[bad_utf8, bad_date, tmp_path / "absent.yml"])
+    assert len(unreadable_boundary) == 3
 
 
 @pytest.mark.parametrize(("unpublishable", "status"), [(None, "ok"), ("Peer_1", "incomplete")])

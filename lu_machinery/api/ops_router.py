@@ -11,15 +11,17 @@ import math
 import re
 import time
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import yaml
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
 
 from lu_machinery.common import json_depth, test_slots
+from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher import placement
 from lu_machinery.hygiene import disk_census
@@ -656,6 +658,28 @@ _CLI_LABELS = {
 }
 _SEVERITY_RANK = {"critical": 4, "warning": 3, "info": 2, "none": 1, "unknown": 0}
 _EXPORTER_LABELS = frozenset({"instance", "job", "severity"})
+_PRIVATE_REPO_SUBJECT = "a private repository"
+_UNCONFIRMED_REPO_SUBJECT = "a repository (visibility not confirmed yet)"
+_UNLISTED_SUBJECT: dict[str, str] = {
+    "repo": "a repository (name not listed)",
+    "host": "a server (name not listed)",
+    "unit": "a service (name not listed)",
+    "source": "a source (name not listed)",
+    "category": "a storage category (name not listed)",
+    "reason": "a reason (name not listed)",
+    "pool": "a subscription pool (name not listed)",
+    "cli": "a tool (name not listed)",
+    "incident": "an alert (name not listed)",
+}
+_SAFE_REPO_FALLBACKS = frozenset({
+    _PRIVATE_REPO_SUBJECT,
+    _UNCONFIRMED_REPO_SUBJECT,
+    _UNLISTED_SUBJECT["repo"],
+})
+_UNIT_PROMQL_MATCHER = re.compile(
+    r"""\b(name|unit)\s*(=~|=)\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`)"""
+)
+_REGEX_UNESCAPED_META = re.compile(r"(?<!\\)[.*+?\[\]{}()^$]")
 
 
 def _confirmed_public(ctx: MonitorContext | None) -> frozenset[tuple[str, str]]:
@@ -701,8 +725,8 @@ def redact_unconfirmed_alert_repos(payload: dict[str, Any], confirmed: frozenset
         if not isinstance(row, dict) or not _is_repo_alert(row.get("alertname")):
             continue
         subject = row.get("subject")
-        if isinstance(subject, str) and subject != "a private repository" and subject not in allowed:
-            row["subject"] = "a private repository"
+        if isinstance(subject, str) and subject not in _SAFE_REPO_FALLBACKS and subject not in allowed:
+            row["subject"] = _UNCONFIRMED_REPO_SUBJECT
             changed = True
     return changed
 
@@ -723,6 +747,166 @@ def _unit_stem(name: str) -> str:
     return name
 
 
+def _packaged_systemd_units() -> dict[str, str]:
+    """Unit names shipped inside ``lu_machinery/packaging/systemd/`` (unit files and loopback Requires=)."""
+    units: dict[str, str] = {}
+    try:
+        unit_dir = machinery_path("packaging/systemd")
+    except (OSError, ValueError):
+        return units
+    if not unit_dir.is_dir():
+        return units
+    for pattern in ("*.service", "*.timer"):
+        for path in sorted(unit_dir.glob(pattern)):
+            if stem := _unit_stem(path.name):
+                units[stem] = stem
+    for path in sorted(unit_dir.glob("*.target")):
+        units[path.name] = path.name
+    target = unit_dir / "learn-ukrainian-loopback.target"
+    if target.is_file():
+        with contextlib.suppress(OSError):
+            for line in target.read_text(encoding="utf-8").splitlines():
+                if line.startswith("Requires="):
+                    for token in line.partition("=")[2].split():
+                        stem = _unit_stem(token)
+                        if stem and stem != token:
+                            units[stem] = stem
+    return units
+
+
+def _is_single_group(pattern: str) -> bool:
+    """True when ``pattern`` has no top-level ``|`` outside parentheses."""
+    depth = 0
+    for ch in pattern:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+        elif ch == "|" and depth == 0:
+            return False
+    return depth == 0
+
+
+def _decode_promql_matcher(match: re.Match[str]) -> tuple[str, str, str]:
+    label, op = match.group(1), match.group(2)
+    if (double := match.group(3)) is not None:
+        return label, op, double.replace(r"\"", '"').replace("\\\\", "\\")
+    if (single := match.group(4)) is not None:
+        return label, op, single.replace(r"\'", "'").replace("\\\\", "\\")
+    return label, op, match.group(5)
+
+
+def _extract_rule_units(rule: Mapping[str, Any], *, context: str) -> tuple[set[str], list[str]]:
+    """Extract unit names from one Prometheus alert rule; ignore recording rules and report malformed fields."""
+    found: set[str] = set()
+    errors: list[str] = []
+    if "alert" not in rule:
+        if "record" in rule:
+            return found, errors
+        return found, [f"{context}: missing 'alert' or 'record'"]
+    if not isinstance(rule["alert"], str) or not rule["alert"].strip():
+        errors.append(f"{context}: 'alert' must be a non-empty string")
+    labels = rule.get("labels")
+    if labels is not None:
+        if not isinstance(labels, Mapping):
+            errors.append(f"{context}: 'labels' must be a mapping")
+        elif "unit" in labels:
+            raw_unit = labels["unit"]
+            if not isinstance(raw_unit, str) or not raw_unit.strip():
+                errors.append(f"{context}: 'labels.unit' must be a non-empty string")
+            elif "{{" not in raw_unit:
+                found.add(_unit_stem(raw_unit.strip()))
+    expr = rule.get("expr")
+    if not isinstance(expr, str) or not expr.strip():
+        errors.append(f"{context}: 'expr' must be a non-empty string")
+        return found, errors
+    for match in _UNIT_PROMQL_MATCHER.finditer(expr):
+        label, op, raw = _decode_promql_matcher(match)
+        if op == "=":
+            cleaned = raw.strip()
+            if cleaned and (label == "unit" or cleaned.endswith((".service", ".timer", ".target"))):
+                found.add(_unit_stem(cleaned))
+            continue
+        pat = raw.strip()
+        if pat.startswith("^"):
+            pat = pat[1:]
+        if pat.endswith("$"):
+            pat = pat[:-1]
+        has_unit_suffix = False
+        for suffix in (
+            r"\.(service|timer)", r"\.(?:service|timer)",
+            r"\.(timer|service)", r"\.(?:timer|service)",
+            r"\.service", r"\.timer", r"\.target",
+        ):
+            if pat.endswith(suffix) and _is_single_group(pat[: -len(suffix)]):
+                pat = pat[: -len(suffix)]
+                has_unit_suffix = True
+                break
+        if pat.startswith("(?:") and pat.endswith(")") and _is_single_group(pat):
+            pat = pat[3:-1]
+        elif pat.startswith("(") and pat.endswith(")") and _is_single_group(pat):
+            pat = pat[1:-1]
+        for branch in pat.split("|"):
+            raw_branch = branch.strip()
+            if not raw_branch or _REGEX_UNESCAPED_META.search(raw_branch):
+                continue
+            token = raw_branch.replace(r"\.", ".")
+            if label == "name" and not has_unit_suffix and not token.endswith((".service", ".timer", ".target")):
+                continue
+            if stem := _unit_stem(token):
+                found.add(stem)
+    return found, errors
+
+
+def missing_alert_units(
+    *,
+    rule_files: Sequence[Path] = (),
+    systemd_dirs: Sequence[Path] = (),
+    cfg: Mapping[str, Any] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Return ``(missing_units, unreadable_inputs)`` for units named in systemd dirs or Prometheus alert rule files."""
+    allowed = set(_alert_subject_tables(load_config_data("alert_owners.yaml") if cfg is None else cfg)[0]["unit"])
+    referenced: set[str] = set()
+    unreadable: list[str] = []
+    for unit_dir in systemd_dirs:
+        if not unit_dir.is_dir():
+            unreadable.append(f"systemd_dir:{unit_dir}: directory not found")
+            continue
+        try:
+            for pattern in ("*.service", "*.timer"):
+                for path in sorted(unit_dir.glob(pattern)):
+                    if stem := _unit_stem(path.name):
+                        referenced.add(stem)
+            for path in sorted(unit_dir.glob("*.target")):
+                referenced.add(path.name)
+        except OSError as exc:
+            unreadable.append(f"systemd_dir:{unit_dir}: {exc}")
+    for rule_file in rule_files:
+        try:
+            doc = yaml.safe_load(rule_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
+            unreadable.append(f"rule_file:{rule_file.name}: {exc}")
+            continue
+        if not isinstance(doc, Mapping) or not isinstance(doc.get("groups"), list):
+            unreadable.append(f"rule_file:{rule_file.name}: missing top-level 'groups' list")
+            continue
+        for idx, group in enumerate(doc["groups"]):
+            if not isinstance(group, Mapping) or not isinstance(group.get("rules"), list):
+                unreadable.append(f"rule_file:{rule_file.name}: groups[{idx}] missing 'rules' list")
+                continue
+            for r_idx, rule in enumerate(group["rules"]):
+                context = f"rule_file:{rule_file.name}: groups[{idx}].rules[{r_idx}]"
+                if not isinstance(rule, Mapping):
+                    unreadable.append(f"{context}: rule entry must be a mapping")
+                    continue
+                units, rule_errors = _extract_rule_units(rule, context=context)
+                referenced.update(units)
+                unreadable.extend(rule_errors)
+    return sorted(referenced - allowed), unreadable
+
+
 def _alert_subject_tables(cfg: Mapping[str, Any]) -> tuple[dict[str, dict[str, str]], dict[str, FleetRepo], api_config.MonitorProjects]:
     raw = cfg.get("subjects")
     subjects: dict[str, dict[str, str]] = {
@@ -736,11 +920,13 @@ def _alert_subject_tables(cfg: Mapping[str, Any]) -> tuple[dict[str, dict[str, s
     with contextlib.suppress(placement.PlacementError):
         host_map.update({s: s for s in placement.PlacementConfiguration.load().servers if opaque_host_id(s)})
     subjects["host"] = host_map
-    subjects["unit"] = {
+    unit_map = _packaged_systemd_units()
+    unit_map.update({
         stem: v
         for k, v in subjects["unit"].items()
         if isinstance(k, str) and isinstance(v, str) and (stem := _unit_stem(k))
-    }
+    })
+    subjects["unit"] = unit_map
     for reason in disk_census.REASONS:
         if reason != disk_census.REASON_NONE:
             subjects["reason"].setdefault(reason, reason.replace("_", " "))
@@ -757,24 +943,36 @@ def _resolve_subject(
     subjects: Mapping[str, Mapping[str, str]], repo_index: Mapping[str, FleetRepo],
     projects: api_config.MonitorProjects, confirmed_keys: frozenset[str],
 ) -> tuple[str | None, tuple[tuple[str, str], ...], frozenset[str]]:
-    """Extract allow-listed subject text, canonical dedup parts, and resolved label names."""
+    """Extract allow-listed subject text, canonical dedup parts, and resolved label names.
+
+    Unlisted or unconfirmed label values are never echoed: a generic kind label is shown instead
+    (never claiming "private" unless the repository registry marks it private), and unlisted
+    labels stay out of ``resolved_labels`` so distinct unlisted causes do not collapse.
+    """
     if subject_kind is None:
         return None, (), frozenset()
     primary: tuple[str, str, str] | None = None
+    unlisted_primary: str | None = None
     host_part: tuple[str, str] | None = None
+    unlisted_host: str | None = None
     resolved_labels: set[str] = set()
     for kind in ((subject_kind,) if isinstance(subject_kind, str) else subject_kind):
         raw = labels.get("host") if kind == "host" and "host" in labels else labels.get("server" if kind == "host" else kind)
-        if not isinstance(raw, str):
+        if not isinstance(raw, str) or not raw.strip():
             continue
-        key: str | None
-        val: str | None
+        key: str | None = None
+        val: str | None = None
         if kind == "repo":
-            if (repo := repo_index.get(raw)) is None:
-                continue
-            key = repo.key
-            val = (projects.named[repo.key].name if repo.key in projects.named else repo.local_name) if (
-                repo.key in confirmed_keys and repo.key not in projects.hidden) else "a private repository"
+            if (repo := repo_index.get(raw)) is not None:
+                key = repo.key
+                if not git_hygiene_router.registry_public(repo):
+                    val = _PRIVATE_REPO_SUBJECT
+                elif repo.key in projects.hidden:
+                    val = _UNLISTED_SUBJECT["repo"]
+                elif repo.key in confirmed_keys:
+                    val = projects.named[repo.key].name if repo.key in projects.named else repo.local_name
+                else:
+                    val = _UNCONFIRMED_REPO_SUBJECT
         elif kind == "unit":
             stem = _unit_stem(raw)
             val = subjects.get("unit", {}).get(stem)
@@ -785,19 +983,38 @@ def _resolve_subject(
         else:
             key = val = subjects.get(kind, {}).get(raw)
         if val is None or key is None:
+            if kind == "host":
+                if unlisted_host is None:
+                    unlisted_host = _UNLISTED_SUBJECT["host"]
+            elif unlisted_primary is None:
+                unlisted_primary = _UNLISTED_SUBJECT.get(kind)
             continue
         if kind == "host":
             host_part = (key, val)
             resolved_labels.update(("host", "server"))
+            # Prometheus honor_labels:false renames a colliding metric host label to exported_host;
+            # ignore it in dedup unless it explicitly names a different known server.
+            exported = labels.get("exported_host")
+            exported_mapped = subjects.get("host", {}).get(exported) if isinstance(exported, str) else None
+            if exported is None or (isinstance(exported, str) and (exported_mapped is None or exported_mapped == key)):
+                resolved_labels.add("exported_host")
         elif primary is None:
             primary = (kind, key, val)
             resolved_labels.add(kind)
     names = frozenset(resolved_labels)
-    if primary is not None and host_part is not None:
-        return f"{primary[2]} on {host_part[1]}", ((primary[0], primary[1]), ("host", host_part[0])), names
-    if primary is not None:
-        return primary[2], ((primary[0], primary[1]),), names
-    return (host_part[1], (("host", host_part[0]),), names) if host_part is not None else (None, (), names)
+    subject_keys = tuple(
+        part
+        for part in ((primary[0], primary[1]) if primary is not None else None,
+                     ("host", host_part[0]) if host_part is not None else None)
+        if part is not None
+    )
+    primary_text = primary[2] if primary is not None else unlisted_primary
+    host_text = host_part[1] if host_part is not None else unlisted_host
+    if primary_text is not None and host_text is not None:
+        return f"{primary_text} on {host_text}", subject_keys, names
+    if primary_text is not None:
+        return primary_text, subject_keys, names
+    return (host_text, subject_keys, names) if host_text is not None else (None, subject_keys, names)
 
 
 def _start_key(starts_at: str | None) -> datetime:
