@@ -72,10 +72,10 @@ Use the product-bound runtime or pass `--project-root` with the absolute
 product checkout. The command accepts files from one folder or a folder with
 optional paths relative to it. It uses `file` to identify formats from their
 bytes and uses `pdftotext` and `djvutxt` when available to check for extractable
-text in PDFs and DjVu scans. Output contains only the counts of new, known and
-refused inputs. Exit 1 means at least one input was refused. Exit 2 means the
-command could not use the given arguments or store. The command leaves the
-input files in place.
+text in PDFs and DjVu scans. GeoJSON inputs have a 64 MiB parsing limit.
+Output contains only counts of new, known and refused inputs. Exit 1 means
+at least one input was refused. Exit 2 means the command could not use the
+given arguments or store. The command leaves the input files in place.
 
 An optional `sources.jsonl` in the input folder has one row per citation.
 Use `path` relative to the input folder, `url` exactly as cited,

@@ -2,6 +2,8 @@ import hashlib
 import json
 import struct
 import subprocess
+import sys
+from decimal import InvalidOperation
 
 import pytest
 
@@ -57,10 +59,10 @@ def test_repeated_digest_keeps_one_copy_and_one_index_row(intake, capsys):
     }
     assert row["text_layer"] == "unknown"
 
-    subprocess.run(["git", "init", "-q", project], check=True)
+    subprocess.run(["git", "init", "-q", project], check=True, timeout=30)
     ignored = subprocess.run(
         ["git", "-C", project, "check-ignore", str(vault / "index.jsonl"), str(vault / f"{digest}.pdf")],
-        capture_output=True, check=True, text=True,
+        capture_output=True, check=True, text=True, timeout=30,
     )
     assert len(ignored.stdout.splitlines()) == 2
 
@@ -162,7 +164,7 @@ def test_stores_supported_types_by_content_and_records_missing_metadata(intake, 
             "audio/x-wav",
         ),
         "html": (b"<html><body>sample</body></html>", "text/html"),
-        "txt": (b"A plain source.\n", "text/plain"),
+        "txt": (b"{A plain source.}\n", "text/plain"),
         "geojson": (b'{"type":"Point","coordinates":[0,0]}', "application/geo+json"),
     }
     for ending, (payload, _) in cases.items():
@@ -221,3 +223,77 @@ def test_retry_recovers_the_text_status_of_an_object_without_an_index(intake):
     assert run(project, incoming) == 0
     assert json.loads(index.read_text())["text_layer"] is False
     assert len(list(vault.glob("*.gif"))) == 1
+
+
+@pytest.mark.parametrize("error", [InvalidOperation, RuntimeError])
+def test_parser_failure_refuses_one_file_and_indexes_the_batch(intake, capsys, monkeypatch, error):
+    project, incoming, vault = intake
+    (incoming / "book.raw").write_bytes(PDF)
+    (incoming / "map.raw").write_text('{"type":"Point","coordinates":[0,0]}')
+
+    def decoder_error(stream, *, use_float):
+        assert use_float is True
+        raise error
+
+    monkeypatch.setattr(sources.json_backend, "basic_parse", decoder_error)
+    assert run(project, incoming) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "new=1 known=0 refused=1\n"
+    assert captured.err == ""
+    [line] = (vault / "index.jsonl").read_text().splitlines()
+    row = json.loads(line)
+    assert (vault / f"{row['sha256']}.pdf").read_bytes() == PDF
+
+
+def test_invalid_maps_leave_the_surrounding_sources_indexed(intake, capsys):
+    project, incoming, vault = intake
+    good = {"00-start.raw": b"First valid source.\n", "99-end.raw": b"Last valid source.\n"}
+    for name, payload in good.items():
+        (incoming / name).write_bytes(payload)
+    invalid = {
+        "01-nesting.raw": b'{"type":"FeatureCollection","features":[],"extra":' + b"[" * 70 + b"0" + b"]" * 70 + b"}",
+        "02-exponent.raw": b'{"type":"Point","coordinates":[1e309,0]}',
+        "03-integer.raw": b'{"type":"Point","coordinates":[' + b"1" * 5000 + b',0]}',
+        "04-encoding.raw": b'{"type":"Point","coordinates":[0,0],"label":"\xff"}',
+        "05-cutoff.raw": b'{"type":"Point","coordinates":[0,0]',
+    }
+    for name, payload in invalid.items():
+        (incoming / name).write_bytes(payload)
+
+    assert run(project, incoming) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "new=2 known=0 refused=5\n"
+    assert captured.err == ""
+    rows = [json.loads(line) for line in (vault / "index.jsonl").read_text().splitlines()]
+    assert {row["sha256"] for row in rows} == {hashlib.sha256(payload).hexdigest() for payload in good.values()}
+    assert len(list(vault.glob("*.txt"))) == 2
+    assert not list(vault.glob("*.geojson"))
+
+
+def test_map_byte_limit_refuses_input_without_an_unraisable_decoder_error(intake, capsys, monkeypatch):
+    project, incoming, vault = intake
+    (incoming / "map.raw").write_text('{"type":"Point","coordinates":[0,0]}')
+    monkeypatch.setattr(sources, "GEOJSON_BYTES", 16)
+    unraisable = []
+    monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
+
+    assert run(project, incoming, "--dry-run") == 1
+    captured = capsys.readouterr()
+    assert captured.out == "new=0 known=0 refused=1\n"
+    assert captured.err == ""
+    assert not unraisable
+    assert not vault.parent.exists()
+
+
+def test_index_refuses_a_digest_with_the_wrong_type(intake, capsys):
+    project, incoming, vault = intake
+    (incoming / "book.raw").write_bytes(PDF)
+    assert run(project, incoming) == 0
+    capsys.readouterr()
+    index = vault / "index.jsonl"
+    entry = json.loads(index.read_text())
+    entry["sha256"] = 0
+    index.write_text(json.dumps(entry) + "\n")
+
+    assert run(project, incoming, "--dry-run") == 2
+    assert capsys.readouterr().out == "new=0 known=0 refused=1\n"

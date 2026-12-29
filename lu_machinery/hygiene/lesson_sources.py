@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -19,7 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Never
 
-import ijson
+from ijson.backends import python as json_backend
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component, open_leaf_descriptor
@@ -35,6 +36,7 @@ FILE_BUFFER = 1024 * 1024
 SNIFF_BYTES = 64 * 1024  # not-a-parameter: fixed prefix supplied to the file signature reader.
 METADATA_DEPTH = 8  # not-a-parameter: nesting bound for the fixed index and citation schemas.
 GEOJSON_DEPTH = 64  # not-a-parameter: fixed nesting bound for the geographic JSON parser.
+GEOJSON_BYTES = 64 * 1024 * 1024  # not-a-parameter: bounds a geographic JSON document's parser input.
 SNIFF_TIMEOUT_SECONDS = 10  # not-a-parameter: watchdog for classifying the fixed-size byte prefix.
 TEXT_LAYER_TIMEOUT_SECONDS = 30  # not-a-parameter: fixed effort for advisory text extraction before recording unknown.
 SUFFIXES = {
@@ -140,11 +142,14 @@ def _input_file(parent: int, name: str, device: int) -> Iterator[io.BufferedRead
 
 
 def _geojson(stream: io.BufferedReader) -> bool:
+    data = stream.read(GEOJSON_BYTES + 1)
+    if len(data) > GEOJSON_BYTES:
+        raise Refused
     depth = 0
     key = None
     kind = None
     fields = set()
-    for event, value in ijson.basic_parse(stream):
+    for event, value in json_backend.basic_parse(data, use_float=True):
         if depth == 1 and event == "map_key":
             key = value
             continue
@@ -178,18 +183,19 @@ def _media_type(stream: io.BufferedReader) -> str:
         # A first-byte sample of a large GeoJSON file can look like plain text.
         prefix = stream.read(SNIFF_BYTES).lstrip()
         stream.seek(0)
-        if prefix.startswith(b"{"):
+        json_object = prefix.startswith(b"{") and prefix[1:].lstrip().startswith(b'"')
+        if media_type != "text/plain" or json_object:
             try:
                 geojson = _geojson(stream)
-            except ijson.JSONError:
-                if media_type != "text/plain":
-                    raise Refused from None
-            else:
-                if not geojson:
-                    raise Refused
-                media_type = "application/geo+json"
+            except Exception as error:
+                # The decoder only reads this input. Its errors refuse this file
+                # and leave the batch free to publish other verified objects.
+                raise Refused from error
             finally:
                 stream.seek(0)
+            if not geojson:
+                raise Refused
+            media_type = "application/geo+json"
     if media_type not in SUFFIXES:
         raise Refused
     return media_type
@@ -241,8 +247,13 @@ def _read_index(directory: int | None) -> dict[str, dict]:
         entries = {}
         for line in stream:
             row = json_depth.loads(line, max_depth=METADATA_DEPTH)
-            digest = row["sha256"]
-            if digest in entries or row["type"] not in SUFFIXES or not isinstance(row["citations"], list):
+            if not isinstance(row, dict):
+                raise Refused
+            digest = row.get("sha256")
+            if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None or digest in entries:
+                raise Refused
+            media_type = row.get("type")
+            if not isinstance(media_type, str) or media_type not in SUFFIXES or not isinstance(row.get("citations"), list):
                 raise Refused
             entries[digest] = row
         return entries
