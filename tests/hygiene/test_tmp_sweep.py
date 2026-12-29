@@ -287,6 +287,8 @@ def inventory(tmp_path, tmp_path_factory, monkeypatch):
     # The pre-push gate runs pytest with a basetemp outside /tmp. The sweep
     # only accepts a real system temp, so the fixture root cannot be tmp_path.
     root = Path(tempfile.mkdtemp(prefix="impl-8755-temp-", dir="/tmp"))
+    # Default to disk even on tmpfs hosts. The filesystem cases override this probe.
+    monkeypatch.setattr(sweep.topology, "_fs_type_for_path", lambda _: "ext4")
     tasks = tmp_path / "tasks"
     tasks.mkdir()
     # Never the user's real ledger (#9887).
@@ -1437,3 +1439,50 @@ def test_due_purges_share_only_a_fresh_batch_of_borrower_and_holder_proofs(inven
         assert held[-1].is_dir() and report["rows"][-1]["reason"] == "purge_live_process"
     assert report["purged_entries"] == (20 if event == "one_batch" else 19)
     assert walks == probes == ([0, 601] if event == "expired_batch" else [0])
+
+
+def test_purge_keeps_write_during_borrower_refresh_after_slow_manifest(inventory, monkeypatch):
+    path = inventory.make()
+    assert inventory.run(apply=True)["quarantined_entries"] == 1
+    held = next(inventory.root.glob(sweep.QUARANTINE_PREFIX + "*")) / path.name
+    clock = 0
+    manifest = sweep.build_manifest
+
+    def slow_manifest(location, **kwargs):
+        nonlocal clock
+        result = manifest(location, **kwargs)
+        clock = 601
+        return result
+
+    def borrowers(*args):
+        if clock:
+            (held / "payload").write_text("new work")
+        return [], True
+
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 8 * 86400))
+    monkeypatch.setattr(sweep, "monotonic", lambda: clock)
+    monkeypatch.setattr(sweep, "build_manifest", slow_manifest)
+    monkeypatch.setattr(sweep, "borrowed_object_targets", borrowers)
+    report = inventory.run(apply=True)
+    assert report["purged_entries"] == 0
+    assert (held / "payload").read_text() == "new work"
+    assert report["rows"][0]["reason"] in {"purge_recent_write", "purge_manifest_changed"}
+
+
+@pytest.mark.parametrize("filesystem,days", [("tmpfs", 1), ("ext4", 7), (None, 7)])
+def test_quarantine_at_25_hours_uses_its_filesystem(inventory, monkeypatch, capsys, filesystem, days):
+    from lu_machinery.storage import topology
+
+    inventory.make()
+    assert inventory.run(apply=True)["quarantined_entries"] == 1
+    monkeypatch.setattr(topology, "_fs_type_for_path", lambda root: filesystem if root == inventory.root else None)
+    now = time.time() + 25 * 3600
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: now))
+    assert sweep.main(["quarantine", "--json"]) == 0
+    row, = json.loads(capsys.readouterr().out)
+    assert sweep.parse_iso(row["purge_after"]) - sweep.parse_iso(row["quarantined_at"]) == days * 86400
+    assert inventory.run(quarantine_s=7 * 86400)["purgeable_entries"] == 0
+    preview = inventory.run()
+    assert preview["quarantine_days"] == days
+    assert preview["purgeable_entries"] == (1 if days == 1 else 0)
+    assert inventory.run(apply=True)["purged_entries"] == preview["purgeable_entries"]

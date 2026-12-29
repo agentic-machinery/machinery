@@ -6,10 +6,11 @@ that has gone quiet. It also deletes inactive pytest scratch (see
 [Inactive pytest scratch](#inactive-pytest-scratch)) and prints a report of
 stale `batch_state/` directories. The report never deletes anything.
 
-Removal of system-temp scratch is recoverable (#9887): the sweep moves an
-entry into a quarantine, records it in an append-only ledger first, and
-deletes it only after 7 days, when the same checks still pass. The recorded
-scratch of a settled task does not wait: the next hourly run deletes it (see
+The sweep records system-temp scratch in an append-only ledger before moving
+it into quarantine (#9887). By default it waits 24 hours on tmpfs and 7 days
+elsewhere, then repeats the safety checks before deletion. A restart can clear
+tmpfs sooner. The next hourly run can delete a settled task's recorded scratch
+without this wait (see
 [Dispatched task scratch](#dispatched-task-scratch)). Until then
 `tmp_sweep restore <ledger-id>` puts it back. See
 [Deletion ledger and quarantine](#deletion-ledger-and-quarantine). Inactive
@@ -325,10 +326,10 @@ scratch this means:
   is recorded and asked again every hour.
 - The sweep takes what settlement left once nothing in it changed for 12 hours:
   settlement may still be at work, or could not prove the provider or one of its
-  services gone. The 7-day window does not apply. One run moves the folder into
-  quarantine, the next run repeats every check and deletes it. An entry that an
-  older sweep, or a manual run with a shorter `--min-age-hours`, put into
-  quarantine keeps its 7 days.
+  services gone. One run moves the folder into quarantine and the next run
+  repeats every check before deleting it. Entries from an older sweep or a
+  manual run with a shorter `--min-age-hours` still wait for the usual
+  quarantine window on their filesystem.
 - Audio, PDFs and e-books of 1 KiB or more, outside package and build cache
   directories (`site-packages`, `node_modules`, `.git`, `.astro`, `__pycache__`,
   `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.npm`, `npm-cache`,
@@ -652,12 +653,21 @@ before anything is written into it.
 
 A dry run changes nothing and lists such entries as `ledger_unreconciled`.
 
-**Purge.** Before scanning for new candidates, each apply run looks at
-retained entries older than `--quarantine-days` (default 7), and at every entry
-whose ledger record says `purge_next_run` (a settled task's recorded scratch).
-Each one is
-re-checked under the same predicates as the boundary, against its quarantine
-location: a complete task inventory naming neither path, a complete process
+**Purge.** Before scanning for new candidates, each apply run checks entries
+whose quarantine window has elapsed. The sweep and the `quarantine` listing
+use the original ledger timestamp, including for entries already held. The
+default window is 24 hours when the quarantine root is on tmpfs and 7 days
+on disk or when the filesystem type is unknown. An explicit
+`--quarantine-days` overrides that default. An entry marked `purge_next_run`
+skips the wait. The separate 14-day retention of saved Git work is unchanged.
+
+If a manifest check outlasts the batch, the sweep repeats the borrower and
+holder checks and verifies the content again before deletion. It refreshes
+once. If this final verification also takes more than ten minutes, the
+holder snapshot can be older than ten minutes when deletion starts.
+
+Each entry must pass the same checks at its quarantine location. These include
+a complete task inventory naming neither path, a complete process
 scan with no holder, the tree safety facts, and every node still there
 equal to its recorded manifest with no change time after the `quarantined`
 record. The system's own temp cleaner also ages files out of the quarantine:
@@ -816,8 +826,8 @@ tracked files, Git metadata, live processes, active task references and the
 existing hard exclusions protect it. Writes or metadata changes after expiry
 also retain it. A malformed hold list refuses the entire batch pass.
 
-Eligible scratch enters the existing recoverable quarantine, then waits its
-seven-day window before purge. Current holds, exact owner record, expiry
+Eligible scratch enters recoverable quarantine and waits for the window on
+that filesystem. Current holds, exact owner record, expiry
 metadata, tracked files, liveness and tree integrity are checked again before
 deletion through the existing guarded remover. The existing ledger commands
 support inspection and restoration. Reports count allocated bytes, not file

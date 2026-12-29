@@ -2756,3 +2756,31 @@ def test_ancestor_screen_skips_negative_probes_but_moved_main_vetoes_deletion(tm
     rows = cleanup.cleanup_untracked_local_branches(tmp_path, apply=True)
     assert [row["action"] for row in rows] == ["skipped"] * 3
     assert [args[2] for args in probes if args[0] == "merge-base"] == [heads[2][1]]
+
+
+def test_receipt_keeps_deleted_branch_when_origin_changes_mid_pass(tmp_path, monkeypatch):
+    _git(tmp_path, "init", "-b", "main")
+    sha = "a" * 40
+    branches = [("codex/first", sha), ("codex/second", sha)]
+    merged = cleanup.worktree_git.PullRequestState(9, "MERGED", sha)
+    monkeypatch.setattr(cleanup.fetch_refspecs, "reconcile_fetch_refspecs", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(cleanup, "_fetch_origin", lambda _: subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(cleanup, "_worktree_prune", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(cleanup, "report_terminal_worktrees", lambda _: {"tasks": []})
+    monkeypatch.setattr(cleanup, "_checked_out_branches", lambda _: set())
+    monkeypatch.setattr(cleanup, "_origin_heads", lambda _: [])
+    monkeypatch.setattr(cleanup, "_gone_local_branches", lambda _: [])
+    monkeypatch.setattr(cleanup, "_untracked_local_branches", lambda _: branches)
+    monkeypatch.setattr(cleanup.worktree_git, "_query_pr_states", lambda *_: ([merged], None))
+    monkeypatch.setattr(cleanup, "_running_task_branches", lambda _: (frozenset(), None))
+    monkeypatch.setattr(cleanup, "settle_terminal_worktrees", lambda **kw: {"error": None, "trees": [], "complete": True})
+    deleted = []
+    monkeypatch.setattr(cleanup, "_repository_key", lambda _: "o/second" if deleted else "o/first")
+    monkeypatch.setattr(cleanup, "_delete_local_branch", lambda _, *, branch, expected_head: deleted.append(branch))
+
+    receipt = cleanup.build_receipt([tmp_path], apply=True, observed_at="2026-01-01T00:00:00Z")
+    result = receipt["repositories"][0]
+    assert "origin changed during cleanup" in result["errors"]
+    assert deleted == ["codex/first"]
+    assert [(row["branch"], row["action"]) for row in result["branches"]] == [("codex/first", "deleted")]
+    assert receipt["summary"]["branches_deleted"] == sum(result["classes"].values()) == 1
