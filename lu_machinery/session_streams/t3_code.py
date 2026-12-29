@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import json
 import os
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
-import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Event
 from uuid import UUID, uuid4
+
+from lu_machinery.common import json_depth
 
 from .app_lifecycle import VerifiedAppLifecycleProof, make_receipt
 from .db import SessionStreamDatabase
@@ -32,20 +34,26 @@ from .model import (
 )
 from .store import T3_HOLDER_HARNESS, LeaseConflictError, SessionStreamStore
 
+
+class T3ReadError(ValueError):
+    """The native thread, provider or effective settings could not be verified."""
+
+
 HARNESS = T3_HOLDER_HARNESS
+_FAILURES = (RuntimeError, ValueError, LookupError, TypeError, OSError, sqlite3.Error, subprocess.SubprocessError)
 TTL = 900
 WINDOW = timedelta(seconds=10)
 
 
 def _uuid(value: str) -> str:
     if not isinstance(value, str) or str(UUID(value)) != value:
-        raise ValueError("invalid native UUID")
+        raise T3ReadError("invalid native UUID")
     return value
 
 
 def holder(thread: str, native: str) -> LeaseHolder:
     if not isinstance(thread, str) or not thread.startswith("mcp:"):
-        raise ValueError("expected an MCP thread")
+        raise T3ReadError("expected an MCP thread")
     return LeaseHolder("claude", HARNESS, _uuid(native), task_id=_uuid(thread[4:]), holder_kind=HolderKind.APP_THREAD)
 
 
@@ -81,7 +89,7 @@ class Snapshot:
         if self.thread != f"mcp:{lease.holder.task_id}" or lease.holder != holder(
             self.thread, lease.holder.instance_id
         ):
-            raise ValueError("proof belongs to another holder")
+            raise T3ReadError("proof belongs to another holder")
         receipt = make_receipt(
             operation=operation,
             provider=HARNESS,
@@ -114,14 +122,14 @@ class T3Code:
         detail = self.read("show", thread, "--messages", "0")
         rows = self.read("list")
         if not isinstance(detail, dict) or not isinstance(rows, list) or detail.get("messages") != []:
-            raise ValueError("incomplete T3 answer")
+            raise T3ReadError("incomplete T3 answer")
         row = detail.get("thread")
         matches = [item for item in rows if isinstance(item, dict) and item.get("threadId") == thread]
         if not isinstance(row, dict) or row.get("threadId") != thread or len(matches) != 1:
-            raise ValueError("T3 thread missing or ambiguous")
+            raise T3ReadError("T3 thread missing or ambiguous")
         fields = ("threadId", "projectId", "providerInstanceId", "latestRunId", "status", "settled", "updatedAt")
         if any(key not in row or key not in matches[0] or row[key] != matches[0][key] for key in fields):
-            raise ValueError("T3 views disagree")
+            raise T3ReadError("T3 views disagree")
         run = row["latestRunId"]
         prefix = f"run:thread:{thread.replace(':', '%3A')}:ordinal:"
         if (
@@ -137,19 +145,19 @@ class T3Code:
             or "activeRunId" not in row
             or detail.get("error") is not None
         ):
-            raise ValueError("unsupported T3 thread")
+            raise T3ReadError("unsupported T3 thread")
         running = row["status"] == "running"
         terminal = row["archived"] or row["settled"]
         if row["activeRunId"] != (run if running else None) or (running and terminal):
-            raise ValueError("contradictory T3 run")
+            raise T3ReadError("contradictory T3 run")
         updated = parse_timestamp(row["updatedAt"])
         finished = self.now()
         if not observed <= finished < observed + WINDOW or updated > finished:
-            raise ValueError("stale or future T3 answer")
+            raise T3ReadError("stale or future T3 answer")
         evidence = {key: row[key] for key in (*fields, "archived", "activeRunId")}
         ordinal = int(run[len(prefix) :])
         if ordinal < 1:
-            raise ValueError("invalid run ordinal")
+            raise T3ReadError("invalid run ordinal")
         return Snapshot(thread, ordinal, updated, observed, sha256_text(canonical_json(evidence)), terminal, running)
 
 
@@ -169,7 +177,7 @@ class Seat:
         candidate = holder(thread, native)
         snapshot = self.adapter.observe(thread)
         if not snapshot.running or self.adapter.now() - snapshot.updated >= WINDOW:
-            raise ValueError("no fresh Claude turn")
+            raise T3ReadError("no fresh Claude turn")
         projection = self.store.lease_projection(self.stream)
         prior = projection[0] if projection else None
         active = prior if projection and projection[1] == "active" else None
@@ -281,7 +289,7 @@ class Seat:
             return False
         snapshot = self.adapter.observe(f"mcp:{lease.holder.task_id}")
         if snapshot.ordinal < _first_run(lease):
-            raise ValueError("T3 read predates the holder")
+            raise T3ReadError("T3 read predates the holder")
         if snapshot.terminal:
             if self.store.session_state(self.stream, lease.session_id) == SessionState.ROLLING:
                 self.store.close_session(
@@ -301,13 +309,13 @@ def claude_args(args: list[str], database: Path, stream: str) -> list[str]:
     """Merge into the SDK's flag settings so the gate travels with this provider only."""
     args = args.copy()
     if args.count("--settings") > 1 or any(arg.startswith("--settings=") for arg in args):
-        raise ValueError("ambiguous Claude settings")
+        raise T3ReadError("ambiguous Claude settings")
     if "--settings" not in args:
         args.extend(["--settings", "{}"])
     index = args.index("--settings") + 1
-    settings = json.loads(args[index])
+    settings = json_depth.loads(args[index], max_depth=64)
     if not isinstance(settings, dict) or settings.get("disableAllHooks", False) is not False:
-        raise ValueError("Claude hooks disabled")
+        raise T3ReadError("Claude hooks disabled")
     command = shlex.join([sys.executable, "-I", "-m", "lu_machinery.hooks.t3_seat_gate", str(database), stream])
     gate = {"type": "command", "command": command, "timeout": 3, "onFailure": "block"}
     hooks = settings.setdefault("hooks", {})
@@ -321,7 +329,7 @@ def supervise(command: list[str], env: Mapping[str, str], *, pass_fds: tuple[int
     """A Linux subreaper owns even a detached grandchild. A killed wrapper leaves the seat open."""
     if sys.platform != "linux" or ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:
         raise RuntimeError("child supervision unavailable")
-    with subprocess.Popen(command, env=env, pass_fds=pass_fds) as child:
+    with subprocess.Popen(["claude", *command[1:]], executable=command[0], env=env, pass_fds=pass_fds) as child:
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda signum, frame: child.send_signal(signum))
         status = child.wait()
@@ -335,7 +343,7 @@ def supervise(command: list[str], env: Mapping[str, str], *, pass_fds: tuple[int
 def _alert(stream: str) -> None:
     subprocess.run(
         [
-            sys.executable,
+            "python",
             "-I",
             "-m",
             "lu_machinery.fleet_comms",
@@ -354,6 +362,7 @@ def _alert(stream: str) -> None:
             "--idempotency-key",
             f"t3-drain-{stream}-{uuid4().hex}",
         ],
+        executable=sys.executable,
         input=f"The T3 Code seat for {stream} needs a check before hand-over. The previous turn or its commands may still be running.",
         text=True,
         capture_output=True,
@@ -363,14 +372,14 @@ def _alert(stream: str) -> None:
 
 
 def _read_cli(executable: Path, project: Path, *args: str) -> object:
-    command = [str(executable), "thread", *args, "--json"]
+    command = ["thread", *args, "--json"]
     if args[0] == "list":
         command.extend(["--project", str(project)])
-    result = subprocess.run(command, capture_output=True, timeout=4, check=True)
-    return json.loads(result.stdout)
+    result = subprocess.run(["t3", *command], executable=executable, capture_output=True, timeout=4, check=True)
+    return json_depth.loads(result.stdout, max_depth=64)
 
 
-def _keep(seat: Seat, thread: str) -> None:
+def _keep(seat: Seat, thread: str, stop: Event) -> None:
     """Run outside T3's process tree. Each tick binds to a single current fence."""
     while True:
         projection = seat.store.lease_projection(seat.stream)
@@ -386,7 +395,8 @@ def _keep(seat: Seat, thread: str) -> None:
             # A turn can change between show and list. Retry with a fresh pair only.
             if seat.adapter.now() >= parse_timestamp(lease.expires_at):
                 return
-        time.sleep(60)
+        if stop.wait(60):
+            return
 
 
 def _launch(seat: Seat, claude: Path, args: list[str]) -> int:
@@ -402,7 +412,9 @@ def _launch(seat: Seat, claude: Path, args: list[str]) -> int:
     ):
         # T3's hook-disabled settings/usage probe has no thread and no seat credentials.
         return subprocess.call(
-            [str(claude), *args], env={k: v for k, v in os.environ.items() if not k.startswith("SESSION_STREAM_")}
+            ["claude", *args],
+            executable=claude,
+            env={k: v for k, v in os.environ.items() if not k.startswith("SESSION_STREAM_")},
         )
     command = [str(claude), *claude_args(args, seat.store.database.path, seat.stream)]
     ((index, (flag, equals, value)),) = flags
@@ -415,7 +427,7 @@ def _launch(seat: Seat, claude: Path, args: list[str]) -> int:
         try:
             result = supervise(command, {**os.environ, **environment(lease)})
             seat.drained(lease)
-        except Exception:
+        except _FAILURES:
             os._exit(2)
         os._exit(result if result >= 0 else 128 - result)
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -445,14 +457,16 @@ def main() -> int:
     seat = Seat(SessionStreamStore(SessionStreamDatabase(options.database)), options.stream, adapter, _alert)
     try:
         if options.keep is not None:
-            _keep(seat, options.keep)
+            stop = Event()
+            signal.signal(signal.SIGTERM, lambda signum, frame: stop.set())
+            _keep(seat, options.keep, stop)
             return 0
         if not options.claude.is_absolute():
             parser.error("use an absolute Claude executable")
         if args in (["--version"], ["auth", "status", "--json"]):
-            return subprocess.call([str(options.claude), *args])
+            return subprocess.call(["claude", *args], executable=options.claude, timeout=10)
         return _launch(seat, options.claude, args)
-    except Exception:
+    except _FAILURES:
         print("The T3 Code seat could not be verified.", file=sys.stderr)
         return 2
 

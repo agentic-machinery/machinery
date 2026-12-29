@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from uuid import uuid4
 
 import pytest
@@ -25,7 +25,7 @@ from lu_machinery.session_streams import (
 )
 from lu_machinery.session_streams.model import isoformat_z, parse_timestamp
 from lu_machinery.session_streams.store import LeaseConflictError, LifecycleError
-from lu_machinery.session_streams.t3_code import Seat, T3Code, claude_args, environment
+from lu_machinery.session_streams.t3_code import Seat, T3Code, T3ReadError, claude_args, environment
 
 STREAM = "epic:491"
 PROJECT = str(uuid4())
@@ -140,9 +140,9 @@ def test_bad_native_evidence_cannot_open_or_extend(seat, fault):
         native.rows[THREAD]["providerInstanceId"] = "codex"
     else:
         native.rows[THREAD]["updatedAt"] = isoformat_z(NOW + timedelta(hours=1))
-    with pytest.raises(ValueError):
+    with pytest.raises(T3ReadError):
         gate.renew(lease)
-    with pytest.raises(ValueError):
+    with pytest.raises(T3ReadError):
         replace(gate, stream="epic:492").start(THREAD, str(uuid4()))
     assert gate.store.lease_projection(STREAM) == (lease, "active")
     assert gate.store.lease_projection("epic:492") is None
@@ -193,8 +193,9 @@ def test_external_keeper_follows_fresh_then_stops_on_replacement(seat, monkeypat
         else:
             pytest.fail("keeper must stop when its conversation loses the seat")
 
-    monkeypatch.setattr(t3_code.time, "sleep", tick)
-    t3_code._keep(gate, THREAD)
+    stop = Event()
+    monkeypatch.setattr(stop, "wait", tick)
+    t3_code._keep(gate, THREAD, stop)
     assert ticks == [1, 2]
     assert [
         event["generation"]
@@ -210,7 +211,7 @@ def test_stale_running_answer_and_replayed_receipt(seat):
     native.now += timedelta(minutes=2)
     with pytest.raises(LeaseConflictError):
         gate.store.heartbeat(lease, now=native.now, app_proof=proof)
-    with pytest.raises(ValueError):
+    with pytest.raises(T3ReadError):
         replace(gate, stream="epic:492").start(THREAD, str(uuid4()))
     assert gate.store.lease_projection(STREAM) == (lease, "active")
 
@@ -242,7 +243,7 @@ def test_fresh_must_advance_and_resume_must_match(seat):
     gate.drained(resumed)
     current = gate.start(THREAD, str(uuid4()))
     native.turn(THREAD, 1)
-    with pytest.raises(ValueError):
+    with pytest.raises(T3ReadError):
         gate.renew(current)
     assert gate.store.lease_projection(STREAM) == (current, "active")
 
@@ -343,7 +344,7 @@ def test_gate_reads_exact_current_authority(seat):
 
 def test_disabled_and_ambiguous_claude_settings_refuse(tmp_path):
     for args in (["--settings", '{"disableAllHooks":true}'], ["--settings", "{}", "--settings", "{}"]):
-        with pytest.raises(ValueError):
+        with pytest.raises(T3ReadError):
             claude_args(args, tmp_path / "store", STREAM)
 
 

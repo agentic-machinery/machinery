@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import os
+import sqlite3
 import sys
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 
+from lu_machinery.common import json_depth
 from lu_machinery.session_streams import SessionState, SessionStreamDatabase, SessionStreamStore
 from lu_machinery.session_streams.hooks import lease_from_environment
 from lu_machinery.session_streams.model import parse_timestamp, utc_now
@@ -36,8 +37,8 @@ def main(argv: list[str] | None = None) -> int:
         if not Path(path).is_absolute():
             raise ValueError("absolute store path required")
         store = SessionStreamStore(SessionStreamDatabase(path))
-        check(store, stream, os.environ, json.load(sys.stdin), utc_now())
-    except Exception:
+        check(store, stream, os.environ, json_depth.load(sys.stdin, max_depth=64), utc_now())
+    except RuntimeError, ValueError, LookupError, TypeError, OSError, sqlite3.Error:
         print(DENIED, file=sys.stderr)
         return 2
     return 0
