@@ -1795,8 +1795,10 @@ class SnapshotCollector:
         pending = b""
         # Shared visibility-gated URLs have no ungated loopback copy. Their proof must
         # stay current even for the first local GET. Metrics also read the PR proof.
+        # Admission and capacity-pick must decide on the first read, even after a quiet night.
+        consumers = OWNER_PAGE_READS | {"routing-budget:dispatch", "routing-budget:acp"}
         required = {s.key for s in self.specs
-                    if s.key in OWNER_PAGE_READS or (s.visibility_gated and s.scope == "public" and not s.query)}
+                    if s.key in consumers or (s.visibility_gated and s.scope == "public" and not s.query)}
         schedule = list(self.specs)
         if self._job_runner is None:
             for summary in _SUMMARIES.values():

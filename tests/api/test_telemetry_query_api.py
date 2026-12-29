@@ -2218,9 +2218,21 @@ const cases = {
     assert.match(els['last-refresh'].textContent, /stale/i);
     assert.ok(timers[0]?.delay < 60000);
     timers[0].fn(); await settle();
-    await answer('/tasks', tasks('today'));
+    const fail = (status, headers = {}) => open.splice(open.findIndex(r => r.url.includes('/tasks')), 1)[0].resolve({
+      ok: false, status, headers: new Headers(headers), text: async () => '{}',
+    });
+    timers.length = 0;
+    fail(502); await settle();
+    assert.match(els['tasks-content'].innerHTML, /yesterday/);
+    assert.match(els['last-refresh'].textContent, /failed/i);
+    timers[0].fn(); await settle();
+    await answer('/tasks', tasks('today'), new Headers({'X-Snapshot-Source': 'store'}));
     assert.match(els['tasks-content'].innerHTML, /today/);
     assert.equal(pending('/errors').length, 1, 'a retry must leave other queries alone');
+    timers.at(-1).fn(); await settle();
+    fail(503, {'X-Snapshot-Source': 'store-empty', 'Retry-After': '9'}); await settle();
+    assert.doesNotMatch(els['tasks-content'].innerHTML, /today/, 'a withdrawn view must be cleared');
+    assert.equal(timers.at(-1).delay, 9000);
   },
   async hanging_source() {
     ui.loadWindow(); await settle();
@@ -2284,7 +2296,7 @@ cases[process.argv[2]]().then(() => { finished = true; process.exit(0); }, err =
 def test_telemetry_page_requests_do_not_wait_for_or_overwrite_each_other(case: str) -> None:
     """Defect classes: one source that hangs keeps the other tables empty; a hanging process report holds a click on a
     task; a window that is not prepared starts several event-log scans at once; a late reply for the old window is
-    painted; a retry fails to replace stale data, loses stale status on pagination or displaces a filtered list."""
+    painted; a retry fails to replace stale data, loses stale status on pagination or clears a good reading on a transient error."""
     script = str(machinery_path("api/dashboards") / "machinery.js")
     ran = subprocess.run(["node", "-e", _PAGE_REQUESTS_SCRIPT, script, case], capture_output=True, text=True,
                          check=False, timeout=30)

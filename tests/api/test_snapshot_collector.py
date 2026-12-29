@@ -3874,19 +3874,25 @@ def test_analytics_children_skip_only_superseded_rows_in_their_own_scope(tmp_pat
 
 
 def test_idle_views_wake_once_and_regular_reads_keep_their_interval(tmp_path, monkeypatch):
-    """An unopened sibling must not run on the clock, even when its wave has a regular reader."""
+    """Unopened views sleep, but the first dispatch after a quiet day must still have a usable budget."""
+    from lu_machinery.api import snapshot_store
+
     ctx = fixture_context(tmp_path)
     now = 1000.0
-    monkeypatch.setattr(snapshot_collector, "time", SimpleNamespace(
-        monotonic=lambda: now, time=time.time, perf_counter=time.perf_counter))
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now, perf_counter=time.perf_counter)
+    monkeypatch.setattr(snapshot_collector, "time", clock)
+    monkeypatch.setattr(snapshot_store, "time", clock)
     specs = [SNAPSHOT_SPECS_BY_KEY[f"telemetry:{name}:trusted"] for name in ("tasks", "capacity")]
     opened, idle = specs
     warm = SNAPSHOT_SPECS_BY_KEY["fleet:seats"]
-    specs.append(warm)
+    budgets = [SNAPSHOT_SPECS_BY_KEY[f"routing-budget:{kind}"] for kind in ("dispatch", "acp")]
+    specs.extend([warm, *budgets])
     calls = []
 
     async def render(spec):
         calls.append((spec.key, now))
+        if spec in budgets:
+            return 200, {"content-type": "application/json"}, b'{"agents":{"example":{"eligible":true}}}'
         return 200, {"content-type": "application/json"}, b'{"ok":true}'
 
     async def exercise():
@@ -3906,6 +3912,11 @@ def test_idle_views_wake_once_and_regular_reads_keep_their_interval(tmp_path, mo
                 stop.set()
                 return
             delta, read = step
+            if now == 87400:
+                for spec in budgets:
+                    response = client.get(spec.request_target)
+                    assert response.headers["X-Snapshot-State"] == "fresh"
+                    assert response.json()["agents"]["example"]["eligible"] is True
             now += delta
             if read:
                 assert client.get(opened.path).status_code == 200

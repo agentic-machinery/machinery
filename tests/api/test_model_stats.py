@@ -7153,7 +7153,7 @@ assert.doesNotMatch(api.renderQualityContent(contentZero), /Top content/);
 
 def test_model_stats_period_failure_and_missing_tokens_clear_every_period_figure():
     """Defect class (#2597 F2): keeping stale previous-period figures or Loading placeholders in detail groups,
-    drawer titles, or answers after failed, incomplete or stale period reads, including a missed automatic retry."""
+    drawer titles, or answers after failed, incomplete or stale period reads, including a transient error that stops automatic retries."""
     node_code = r"""
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -7288,10 +7288,20 @@ function okPayload(withTokens = true) {
   await api.load();
   assert.match(getEl("age").textContent, /42 settled tasks.*stale/);
   assert.ok(retries[0]?.ms < 60000);
+  const good = globalThis.fetch;
+  globalThis.fetch = async () => ({ok: false, status: 502, headers: new Headers()});
+  await retries.shift().fn();
+  assert.match(getEl("age").textContent, /42 settled tasks.*stale/);
+  assert.match(getEl("last-refresh").textContent, /failed/i);
+  globalThis.fetch = good;
   stale = false;
-  await retries[0].fn();
+  await retries.shift().fn();
   assert.match(getEl("age").textContent, /43 settled tasks/);
   assert.doesNotMatch(getEl("age").textContent, /stale/);
+  globalThis.fetch = async () => ({ok: false, status: 503,
+    headers: new Headers({"X-Snapshot-Source": "store-empty", "Retry-After": "9"})});
+  await retries.shift().fn();
+  assert.match(getEl("tokens-answer").innerHTML, /Unknown/, "a withdrawn view must be cleared");
 
   // 5. Pending collection clears previous-period figures too.
   getEl("window").value = "30d";
