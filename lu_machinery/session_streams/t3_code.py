@@ -115,10 +115,15 @@ class Snapshot:
         return VerifiedAppLifecycleProof(receipt, "t3-code/0.1.18")
 
 
+def _activity_clock() -> datetime:
+    """T3 activity timestamps include fractions of a second."""
+    return datetime.now(UTC)
+
+
 @dataclass(frozen=True)
 class T3Code:
     read: Callable[..., object]
-    now: Callable[[], datetime] = lambda: datetime.now(UTC)
+    now: Callable[[], datetime] = _activity_clock
 
     def observe(self, thread: str) -> Snapshot:
         """Read both views. updatedAt is last activity, even for an idle but live thread."""
