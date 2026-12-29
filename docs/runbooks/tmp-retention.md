@@ -662,7 +662,9 @@ on disk or when the filesystem type is unknown. An explicit
 skips the wait. The separate 14-day retention of saved Git work is unchanged.
 
 If a manifest check outlasts the batch, the sweep repeats the borrower and
-holder checks and verifies the content again before deletion.
+holder checks and verifies the content again before deletion. It refreshes
+once. If this final verification also takes more than ten minutes, the
+holder snapshot can be older than ten minutes when deletion starts.
 
 Each entry must pass the same checks at its quarantine location. These include
 a complete task inventory naming neither path, a complete process

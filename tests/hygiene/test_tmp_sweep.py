@@ -287,6 +287,8 @@ def inventory(tmp_path, tmp_path_factory, monkeypatch):
     # The pre-push gate runs pytest with a basetemp outside /tmp. The sweep
     # only accepts a real system temp, so the fixture root cannot be tmp_path.
     root = Path(tempfile.mkdtemp(prefix="impl-8755-temp-", dir="/tmp"))
+    # Default to disk even on tmpfs hosts. The filesystem cases override this probe.
+    monkeypatch.setattr(sweep.topology, "_fs_type_for_path", lambda _: "ext4")
     tasks = tmp_path / "tasks"
     tasks.mkdir()
     # Never the user's real ledger (#9887).
