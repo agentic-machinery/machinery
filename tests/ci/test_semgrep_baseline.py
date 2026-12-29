@@ -153,6 +153,12 @@ def test_pr_selection_keeps_changed_and_renamed_python_and_excludes_deletions(tm
     config.unlink()
     _commit(repo, _BASE_TEXT)
     assert scan_args() == [b"full", b"."]
+    assert scan_args("--changed-only") == [
+        b"changed-files",
+        rb"--include=/changed \[x]\*\?.py",
+        b"--include=/renamed.py",
+        b".",
+    ]
 
 
 def test_recorded_error_in_untouched_lines_of_a_changed_file_passes(tmp_path: Path, repo: Path) -> None:
@@ -372,6 +378,10 @@ def test_cleanup_removes_write_protected_work_dir_under_pty_without_prompting(tm
         "HOME": str(home_dir),
         "RUNNER_TEMP": str(runner_temp),
         "TMPDIR": str(runner_temp),
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_RUN_ID": "12345",
+        "GITHUB_REPOSITORY": "agentic-machinery/machinery",
+        "GITHUB_WORKFLOW": "CI Gate",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": str(gitconfig),
         "TEST_SEMGREP_RESULTS": str(empty_results),
@@ -390,3 +400,497 @@ def test_cleanup_removes_write_protected_work_dir_under_pty_without_prompting(tm
         assert rc == expected_rc, output
         assert list(runner_temp.iterdir()) == [sentinel], output
         assert sentinel.read_text(encoding="utf-8") == "keep\n"
+
+
+def _setup_scan_harness(tmp_path: Path, repo: Path) -> dict[str, Path | str]:
+    rules_origin = tmp_path / "rules-origin"
+    rules_origin.mkdir()
+    _git(rules_origin, "init", "-q")
+    rule_file = rules_origin / "bash" / "lang" / "rule.yaml"
+    rule_file.parent.mkdir(parents=True)
+    rule_file.write_text("rules: []\n", encoding="utf-8")
+    _git(rules_origin, "add", "-A")
+    _git(rules_origin, "commit", "-q", "-m", "rules")
+    rules_commit = _git(rules_origin, "rev-parse", "HEAD")
+    _git(rules_origin, "config", "uploadpack.allowReachableSHA1InWant", "true")
+
+    _git(repo, "remote", "add", "origin", "https://github.com/agentic-machinery/machinery.git")
+    workflows = repo / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    # Give each test its own lock path in tmp_path without adding a bypass switch to the script.
+    lock_prefix = "/" + "tmp/machinery-semgrep-check-"
+    script_text = _SCAN.read_text(encoding="utf-8")
+    assert script_text.count(lock_prefix) == 1
+    isolated_script = workflows / "semgrep-check.sh"
+    isolated_script.write_text(
+        script_text.replace(lock_prefix, f"{tmp_path / 'server-lock'}-", 1),
+        encoding="utf-8",
+    )
+    isolated_script.chmod(0o755)
+    (workflows / "semgrep_baseline.py").symlink_to(_CHECKER)
+    (workflows / "pins.txt").write_text(
+        f"SEMGREP_VERSION=1.183.0\nSEMGREP_RULES_COMMIT={rules_commit}\nSEMGREP_CONFIGS=bash/lang\n",
+        encoding="utf-8",
+    )
+    empty_results = tmp_path / "empty-results.json"
+    empty_results.write_text(
+        json.dumps({"results": [], "errors": [], "paths": {"scanned": ["a.py"]}}),
+        encoding="utf-8",
+    )
+    assert (
+        _run(
+            [
+                "write",
+                "--results",
+                str(empty_results),
+                "--root",
+                str(repo),
+                "--rules-dir",
+                str(rules_origin),
+                "--out",
+                str(workflows / "semgrep-baseline.json"),
+                "--semgrep-version",
+                "1.183.0",
+                "--rules-commit",
+                rules_commit,
+                "--configs",
+                "bash/lang",
+            ]
+        )
+        == 0
+    )
+    (repo / "a.py").write_text("value = 1\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text("[project]\nname = 'test'\n", encoding="utf-8")
+    base = _commit(repo, _BASE_TEXT)
+
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text(
+        f'[url "{rules_origin.as_uri()}"]\n\tinsteadOf = https://github.com/semgrep/semgrep-rules.git\n',
+        encoding="utf-8",
+    )
+    scratch_tmp = tmp_path / "scratch-tmp"
+    scratch_tmp.mkdir()
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    uv_log = tmp_path / "uv.log"
+    gh_log = tmp_path / "gh.log"
+    semgrep_args_file = tmp_path / "semgrep-args.z"
+
+    uv_stub = bin_dir / "uv"
+    uv_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'printf "%s\\n" "$*" >> "$TEST_UV_LOG"\n'
+        'if [[ "${TEST_UV_HOLD:-0}" == 1 ]]; then\n'
+        "  printf 'UV_LOCK_HELD\\n'\n"
+        "  read -r _ || true\n"
+        "fi\n"
+        'mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"\n'
+        "cat > \"$UV_PROJECT_ENVIRONMENT/bin/python\" <<'EOF'\n"
+        "#!/usr/bin/env bash\n"
+        f'exec {shlex.quote(sys.executable)} "$@"\n'
+        "EOF\n"
+        'chmod 0755 "$UV_PROJECT_ENVIRONMENT/bin/python"\n'
+        "results_q=$(printf '%q' \"$TEST_SEMGREP_RESULTS\")\n"
+        "args_q=$(printf '%q' \"$TEST_SEMGREP_ARGS\")\n"
+        'cat > "$UV_PROJECT_ENVIRONMENT/bin/semgrep" <<EOF\n'
+        "#!/usr/bin/env bash\n"
+        'if [[ "\\${1:-}" == --version ]]; then\n'
+        "  printf '%s\\n' '1.183.0'\n"
+        "  exit 0\n"
+        "fi\n"
+        "printf '%s\\0' \"\\$@\" > ${args_q}\n"
+        'out=""\n'
+        "while [[ \\$# -gt 0 ]]; do\n"
+        '  if [[ "\\$1" == --output ]]; then\n'
+        '    out="\\$2"\n'
+        "    shift 2\n"
+        "  else\n"
+        "    shift\n"
+        "  fi\n"
+        "done\n"
+        'cp -- ${results_q} "\\$out"\n'
+        "exit 0\n"
+        "EOF\n"
+        'chmod 0755 "$UV_PROJECT_ENVIRONMENT/bin/semgrep"\n',
+        encoding="utf-8",
+    )
+    uv_stub.chmod(0o755)
+
+    gh_stub = bin_dir / "gh"
+    gh_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'printf "%s\\n" "$*" >> "$TEST_GH_LOG"\n'
+        'if [[ "${TEST_GH_RC:-0}" != 0 ]]; then\n'
+        '  printf "%s\\n" "${TEST_GH_STDERR:-gh error}" >&2\n'
+        '  exit "${TEST_GH_RC}"\n'
+        "fi\n"
+        'printf "%s\\n" "${TEST_GH_STDOUT:-}"\n',
+        encoding="utf-8",
+    )
+    gh_stub.chmod(0o755)
+
+    return {
+        "script": workflows / "semgrep-check.sh",
+        "base": base,
+        "scratch_tmp": scratch_tmp,
+        "home_dir": home_dir,
+        "bin_dir": bin_dir,
+        "gitconfig": gitconfig,
+        "empty_results": empty_results,
+        "uv_log": uv_log,
+        "gh_log": gh_log,
+        "semgrep_args": semgrep_args_file,
+    }
+
+
+def _local_env(harness: dict[str, Path | str], **extra: str) -> dict[str, str]:
+    env = {
+        "PATH": f"{harness['bin_dir']}:{os.environ['PATH']}",
+        "HOME": str(harness["home_dir"]),
+        "TMPDIR": str(harness["scratch_tmp"]),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": str(harness["gitconfig"]),
+        "TEST_SEMGREP_RESULTS": str(harness["empty_results"]),
+        "TEST_UV_LOG": str(harness["uv_log"]),
+        "TEST_GH_LOG": str(harness["gh_log"]),
+        "TEST_SEMGREP_ARGS": str(harness["semgrep_args"]),
+    }
+    env.update(extra)
+    return env
+
+
+def _ci_env(harness: dict[str, Path | str], **extra: str) -> dict[str, str]:
+    env = _local_env(
+        harness,
+        GITHUB_ACTIONS="true",
+        GITHUB_RUN_ID="12345",
+        GITHUB_REPOSITORY="agentic-machinery/machinery",
+        GITHUB_WORKFLOW="CI Gate",
+        RUNNER_TEMP=str(harness["scratch_tmp"]),
+        TEST_GH_RC="99",
+    )
+    env.update(extra)
+    return env
+
+
+def _read_recorded_semgrep_args(path: Path) -> list[str]:
+    raw = path.read_bytes()
+    assert raw.endswith(b"\0")
+    return [item.decode("utf-8") for item in raw.split(b"\0")[:-1]]
+
+
+def _failed_sast_payload(run_id: int, *, status: str = "completed", conclusion: str | None = "failure") -> str:
+    return json.dumps(
+        {
+            "total_count": 2,
+            "jobs": [
+                {"id": 1, "run_id": run_id, "name": "Ruff", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 2,
+                    "run_id": run_id,
+                    "name": "SAST (Semgrep CE)",
+                    "status": status,
+                    "conclusion": conclusion,
+                },
+            ],
+        }
+    )
+
+
+def test_plain_call_outside_ci_refuses_immediately_without_downloads(tmp_path: Path, repo: Path) -> None:
+    """Defect class: a plain call outside CI downloads Semgrep/rules instead of refusing at once."""
+    harness = _setup_scan_harness(tmp_path, repo)
+    script = str(harness["script"])
+    base = str(harness["base"])
+    scratch_tmp = Path(harness["scratch_tmp"])
+    uv_log = Path(harness["uv_log"])
+    gh_log = Path(harness["gh_log"])
+
+    cases: list[tuple[list[str], dict[str, str]]] = [
+        ([base, "--pull-request"], {}),
+        ([base], {}),
+        ([""], {}),
+        ([], {}),
+        ([base, "--pull-request"], {"CI": "true"}),
+        ([base, "--pull-request"], {"GITHUB_ACTIONS": "true"}),
+        ([base, "--pull-request"], {"RUNNER_TEMP": str(scratch_tmp)}),
+    ]
+    for argv, extra_env in cases:
+        start = time.monotonic()
+        proc = subprocess.run(
+            ["bash", script, *argv],
+            cwd=repo,
+            env=_local_env(harness, **extra_env),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        elapsed = time.monotonic() - start
+        assert proc.returncode != 0, f"expected refusal for {argv} {extra_env}: {proc.stdout} {proc.stderr}"
+        assert elapsed < 1.0, f"refusal took {elapsed:.2f}s for {argv}"
+        lines = [line for line in proc.stderr.splitlines() if line.strip()]
+        assert len(lines) == 1, f"expected one sentence on stderr, got: {proc.stderr!r}"
+        assert "--failed-run" in lines[0], lines[0]
+        assert not uv_log.exists(), f"uv was called before refusal for {argv}"
+        assert not gh_log.exists(), f"gh was called before refusal for {argv}"
+        assert list(scratch_tmp.iterdir()) == [], f"scratch workdir created before refusal for {argv}"
+
+
+def test_failed_run_scans_only_changed_files_even_when_full_scan_input_changes(
+    tmp_path: Path, repo: Path
+) -> None:
+    """Defect class: --failed-run escalates to a full-tree scan or reads GitHub more than once."""
+    harness = _setup_scan_harness(tmp_path, repo)
+    base = str(harness["base"])
+    (repo / "changed.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text("[project]\nname = 'changed'\n", encoding="utf-8")
+    _commit(repo, _BASE_TEXT)
+
+    env = _local_env(harness, TEST_GH_STDOUT=_failed_sast_payload(98765))
+    proc = subprocess.run(
+        ["bash", str(harness["script"]), base, "--failed-run", "98765"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "Semgrep scan mode: changed-files." in proc.stdout
+
+    gh_calls = Path(harness["gh_log"]).read_text(encoding="utf-8").splitlines()
+    assert gh_calls == ["api repos/agentic-machinery/machinery/actions/runs/98765/jobs?per_page=100"]
+
+    args = _read_recorded_semgrep_args(Path(harness["semgrep_args"]))
+    quiet_idx = args.index("--quiet")
+    assert args[quiet_idx + 1 :] == ["--include=/changed.py", "--include=/pyproject.toml", "."]
+
+    # An empty base with --failed-run must also refuse without reading GitHub or downloading.
+    Path(harness["gh_log"]).unlink()
+    Path(harness["uv_log"]).unlink()
+    empty_base = subprocess.run(
+        ["bash", str(harness["script"]), "", "--failed-run", "98765"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
+    )
+    assert empty_base.returncode != 0
+    assert not Path(harness["gh_log"]).exists()
+    assert not Path(harness["uv_log"]).exists()
+
+
+@pytest.mark.parametrize(
+    ("case", "gh_rc", "gh_stdout", "gh_stderr"),
+    [
+        ("passed", "0", _failed_sast_payload(98765, status="completed", conclusion="success"), ""),
+        ("in-progress", "0", _failed_sast_payload(98765, status="in_progress", conclusion=None), ""),
+        (
+            "no-sast-job",
+            "0",
+            json.dumps(
+                {
+                    "total_count": 1,
+                    "jobs": [
+                        {"id": 1, "run_id": 98765, "name": "Ruff", "status": "completed", "conclusion": "failure"}
+                    ],
+                }
+            ),
+            "",
+        ),
+        ("not-found", "1", "", "gh: Not Found (HTTP 404)"),
+        ("unreadable", "1", "", "gh: network error"),
+        ("malformed-json", "0", "not-json", ""),
+    ],
+)
+def test_failed_run_refuses_when_run_passed_missing_or_unreadable(
+    tmp_path: Path,
+    repo: Path,
+    case: str,
+    gh_rc: str,
+    gh_stdout: str,
+    gh_stderr: str,
+) -> None:
+    """Defect class: --failed-run accepts a non-failing, missing, or unreadable run, or downloads first."""
+    harness = _setup_scan_harness(tmp_path, repo)
+    env = _local_env(harness, TEST_GH_RC=gh_rc, TEST_GH_STDOUT=gh_stdout, TEST_GH_STDERR=gh_stderr)
+    proc = subprocess.run(
+        ["bash", str(harness["script"]), str(harness["base"]), "--failed-run", "98765"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
+    )
+    assert proc.returncode != 0, f"{case}: expected refusal, got stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    assert Path(harness["gh_log"]).exists(), f"{case}: expected one gh api read before refusal"
+    assert len(Path(harness["gh_log"]).read_text(encoding="utf-8").splitlines()) == 1
+    assert not Path(harness["uv_log"]).exists(), f"{case}: uv ran before refusal"
+    assert list(Path(harness["scratch_tmp"]).iterdir()) == [], f"{case}: workdir created before refusal"
+
+
+def test_second_local_scan_refuses_naming_holder_and_lock_frees_on_sigkill(
+    tmp_path: Path, repo: Path
+) -> None:
+    """Defect class: a concurrent local scan is not refused naming the holder, or SIGKILL leaves a stale lock."""
+    harness = _setup_scan_harness(tmp_path, repo)
+    base = str(harness["base"])
+    (repo / "changed.py").write_text("x = 1\n", encoding="utf-8")
+    _commit(repo, _BASE_TEXT)
+
+    env1 = _local_env(
+        harness,
+        TEST_GH_STDOUT=_failed_sast_payload(98765),
+        TEST_UV_HOLD="1",
+        LEARN_UKRAINIAN_DISPATCH_TASK_ID="task-first-holder",
+    )
+    proc1 = subprocess.Popen(
+        ["bash", str(harness["script"]), base, "--failed-run", "98765"],
+        cwd=repo,
+        env=env1,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        assert proc1.stdout is not None
+        deadline = time.monotonic() + 10.0
+        buf = b""
+        while b"UV_LOCK_HELD\n" not in buf:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                pytest.fail(f"first scan did not reach lock-held point; stdout={buf!r}")
+            ready, _, _ = select.select([proc1.stdout], [], [], remaining)
+            if not ready:
+                continue
+            chunk = os.read(proc1.stdout.fileno(), 4096)
+            if not chunk:
+                stderr1 = proc1.stderr.read().decode("utf-8", "replace") if proc1.stderr else ""
+                pytest.fail(f"first scan exited early (rc={proc1.poll()}): stdout={buf!r} stderr={stderr1!r}")
+            buf += chunk
+
+        uv_log2 = tmp_path / "uv2.log"
+        scratch_tmp2 = tmp_path / "scratch-tmp-2"
+        scratch_tmp2.mkdir()
+        env2 = _local_env(
+            harness,
+            TEST_GH_STDOUT=_failed_sast_payload(98765),
+            TEST_UV_LOG=str(uv_log2),
+            TMPDIR=str(scratch_tmp2),
+        )
+        proc2 = subprocess.run(
+            ["bash", str(harness["script"]), base, "--failed-run", "98765"],
+            cwd=repo,
+            env=env2,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        assert proc2.returncode != 0, f"second scan should refuse: stdout={proc2.stdout!r} stderr={proc2.stderr!r}"
+        assert f"pid={proc1.pid}" in proc2.stderr, proc2.stderr
+        assert "task=task-first-holder" in proc2.stderr, proc2.stderr
+        assert not uv_log2.exists(), "second scan ran uv before refusing on lock"
+        assert list(scratch_tmp2.iterdir()) == [], "second scan created workdir before refusing on lock"
+
+        # Kill the holder abruptly with SIGKILL; the kernel must release the lock without traps running.
+        os.killpg(proc1.pid, signal.SIGKILL)
+        proc1.wait(timeout=5)
+    finally:
+        if proc1.poll() is None:
+            _kill_process_group(proc1)
+        for stream in (proc1.stdin, proc1.stdout, proc1.stderr):
+            if stream is not None:
+                stream.close()
+
+    uv_log3 = tmp_path / "uv3.log"
+    env3 = _local_env(harness, TEST_GH_STDOUT=_failed_sast_payload(98765), TEST_UV_LOG=str(uv_log3))
+    proc3 = subprocess.run(
+        ["bash", str(harness["script"]), base, "--failed-run", "98765"],
+        cwd=repo,
+        env=env3,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc3.returncode == 0, f"third scan failed after SIGKILL: stdout={proc3.stdout!r} stderr={proc3.stderr!r}"
+    assert uv_log3.exists()
+
+
+def test_ci_call_passes_same_scanner_arguments_as_before(tmp_path: Path, repo: Path) -> None:
+    """Defect class: local refusal logic alters the arguments passed to Semgrep in CI."""
+    harness = _setup_scan_harness(tmp_path, repo)
+    base = str(harness["base"])
+    (repo / "changed.py").write_text("x = 1\n", encoding="utf-8")
+    _commit(repo, _BASE_TEXT)
+
+    # 1. PR narrowed scan in CI
+    proc_pr = subprocess.run(
+        ["bash", str(harness["script"]), base, "--pull-request"],
+        cwd=repo,
+        env=_ci_env(harness),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc_pr.returncode == 0, f"stdout:\n{proc_pr.stdout}\nstderr:\n{proc_pr.stderr}"
+    args_pr = _read_recorded_semgrep_args(Path(harness["semgrep_args"]))
+    assert args_pr[0] == "scan"
+    assert args_pr[1] == "--config"
+    assert args_pr[2].endswith("/rules/bash/lang")
+    assert args_pr[3:10] == [
+        "--metrics=off",
+        "--disable-version-check",
+        "--error",
+        "--timeout",
+        "30",
+        "--jobs",
+        "2",
+    ]
+    assert args_pr[10:12] == ["--json", "--output"]
+    assert args_pr[12].endswith("/results.json")
+    assert args_pr[13:] == ["--quiet", "--include=/changed.py", "."]
+    assert not Path(harness["gh_log"]).exists()
+
+    # 2. PR scan when a full-scan input changes in CI still scans the full tree
+    (repo / "pyproject.toml").write_text("[project]\nname = 'full-trigger'\n", encoding="utf-8")
+    _commit(repo, _BASE_TEXT)
+    proc_pr_full = subprocess.run(
+        ["bash", str(harness["script"]), base, "--pull-request"],
+        cwd=repo,
+        env=_ci_env(harness),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc_pr_full.returncode == 0, f"stdout:\n{proc_pr_full.stdout}\nstderr:\n{proc_pr_full.stderr}"
+    args_pr_full = _read_recorded_semgrep_args(Path(harness["semgrep_args"]))
+    assert args_pr_full[13:] == ["--quiet", "."]
+
+    # 3. Non-PR full scan in CI (workflow_dispatch empty base)
+    proc_full = subprocess.run(
+        ["bash", str(harness["script"]), ""],
+        cwd=repo,
+        env=_ci_env(harness),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc_full.returncode == 0, f"stdout:\n{proc_full.stdout}\nstderr:\n{proc_full.stderr}"
+    args_full = _read_recorded_semgrep_args(Path(harness["semgrep_args"]))
+    assert args_full[13:] == ["--quiet", "."]
+    assert not Path(harness["gh_log"]).exists()
