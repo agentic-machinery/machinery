@@ -4839,7 +4839,7 @@ def _probe_graphql_limit(client, now, runner):
         client.runner = runner
     try:
         result = client.request(
-            "POST", "graphql", payload={"query": "{rateLimit{remaining resetAt}}"}, fresh=True, timeout=5
+            "POST", "graphql", payload={"query": "{rateLimit{remaining resetAt}}"}, fresh=True
         )
     except (OSError, subprocess.SubprocessError, sqlite3.Error):
         return fallback
