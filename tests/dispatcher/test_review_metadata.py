@@ -1161,7 +1161,8 @@ def test_review_dispatch_refuses_safety_refused_family_on_same_pr(dispatch, tmp_
     head1 = _git("rev-parse", "HEAD", cwd=repo)
     (repo / "app.py").write_text("x = 3\n", encoding="utf-8")
     _git("add", "app.py", cwd=repo)
-    _git("commit", "-q", "-m", "head 2\n\nX-Agent: claude/claude-opus-5-6", cwd=repo)
+    author = "author-task" if damaged else "claude-opus-5-6"
+    _git("commit", "-q", "-m", f"head 2\n\nX-Agent: claude/{author}", cwd=repo)
     head2 = _git("rev-parse", "HEAD", cwd=repo)
 
     tasks_dir = store.tasks_dir()
@@ -1198,14 +1199,14 @@ def test_review_dispatch_refuses_safety_refused_family_on_same_pr(dispatch, tmp_
     monkeypatch.setattr(checks, "check_branch_author_families", BRANCH_AUTHOR_FAMILIES)
 
     if damaged:
-        (tasks_dir / "broken.json").write_text("{", encoding="utf-8")
+        (tasks_dir / "author-task.json").write_text("{", encoding="utf-8")
         dispatch(
             "--mode", "read-only", "--repo", "machinery", "--branch", "claude/debt28-guard-reads",
             "--pinned-head", head2, "--review-profile", "infra", "--risk", "high", "--require-review-verdict",
             "--dry-run", expected=2,
         )
         error = capsys.readouterr().err
-        assert "REVIEW_RECORDS_UNREADABLE" in error and "broken.json" in error and "restore" in error.lower()
+        assert "REVIEW_RECORDS_UNREADABLE" in error and "author-task.json" in error and "restore" in error.lower()
         assert "provider safety filter already refused" not in error
         return
 

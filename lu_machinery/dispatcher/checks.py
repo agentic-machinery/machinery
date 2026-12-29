@@ -758,6 +758,24 @@ def check_branch_author_families(
         return writer_task_id
 
     red_team = (args.review_mode or "").strip().casefold() == "red_team"
+    reviewer = _model_families().get(reviewer_model)
+    refused: frozenset[str] = frozenset()
+    if (args.branch or args.pr) and not args.trial_role and (args.require_review_verdict or args.pr) and reviewer:
+        from lu_machinery.review.review_lineage import (
+            LineageRefused,
+            ReviewRecordsUnreadable,
+            pr_safety_refused_families,
+        )
+
+        # A commit trailer may name the damaged record that would otherwise fail authorship lookup first.
+        try:
+            refused = pr_safety_refused_families(
+                store.tasks_dir(), repository=repository["github"], number=args.pr, branch=args.branch,
+            )
+        except ReviewRecordsUnreadable as exc:
+            raise RefusalError(RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE, exc.message) from None
+        except LineageRefused as exc:
+            raise RefusalError(RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE, f"review admission: {exc}") from None
     try:
         tip, base = default_branch_review_base(repo, head_sha)
         args.review_base = base  # store.new_record compares it with the target the brief declares
@@ -781,7 +799,6 @@ def check_branch_author_families(
     head_contributions = [commit for commit in contributions if commit.sha == head_sha]
     author_ids = {commit.task_store_id for commit in (head_contributions or contributions)}
     author_task_id = author_ids.pop() if len(author_ids) == 1 else None
-    reviewer = _model_families().get(reviewer_model)
     protected = is_security_sensitive_change(facts.changed_paths)
     if low_tier:
         if protected:
@@ -807,27 +824,12 @@ def check_branch_author_families(
             raise RefusalError(RefusalReason.REVIEW_REVIEWER_INELIGIBLE, f"review admission: {exc}") from None
     if (args.branch or args.pr) and not args.trial_role:
         _refuse_catalog_author_exclusion(args, facts, reviewer_model)
-    if (args.branch or args.pr) and not args.trial_role and (args.require_review_verdict or args.pr) and reviewer:
-        from lu_machinery.review.review_lineage import (
-            LineageRefused,
-            ReviewRecordsUnreadable,
-            pr_safety_refused_families,
+    if reviewer in refused:
+        raise RefusalError(
+            RefusalReason.REVIEW_REVIEWER_INELIGIBLE,
+            f"review admission: provider safety filter already refused this pull request for family {reviewer}; "
+            "choose a reviewer from another family",
         )
-
-        try:
-            refused = pr_safety_refused_families(
-                store.tasks_dir(), repository=repository["github"], number=args.pr, branch=args.branch,
-            )
-        except ReviewRecordsUnreadable as exc:
-            raise RefusalError(RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE, exc.message) from None
-        except LineageRefused as exc:
-            raise RefusalError(RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE, f"review admission: {exc}") from None
-        if reviewer in refused:
-            raise RefusalError(
-                RefusalReason.REVIEW_REVIEWER_INELIGIBLE,
-                f"review admission: provider safety filter already refused this pull request for family {reviewer}; "
-                "choose a reviewer from another family",
-            )
     if red_team:
         if load_model_catalog()["models"].get(canonical_model_id(reviewer_model), {}).get("red_team_only"):
             from lu_machinery.fleet import claude_account_lane, credit_lane

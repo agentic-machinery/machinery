@@ -291,7 +291,7 @@ def test_prometheus_output_omits_unknown_values_and_the_cli_answers(
 def test_daily_report_counts_only_recent_review_filters_and_the_first_completed_follow_up(
     batch_state: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Two refused attempts across midnight can lead to just one completed review on the same head."""
+    """Overlapping refusals across midnight must neither hide nor double-count one completed retry."""
     monkeypatch.setattr(health_round, "section", lambda: "Decisions due")
     monkeypatch.setattr(query, "_now", lambda: NOW)
     tasks = batch_state / "tasks"
@@ -320,9 +320,10 @@ def test_daily_report_counts_only_recent_review_filters_and_the_first_completed_
 
     midnight = NOW.replace(hour=0)
     write("first", midnight - timedelta(minutes=1))
-    write("second", midnight + timedelta(minutes=4),
+    write("second", midnight + timedelta(minutes=20), started_at=(midnight - timedelta(minutes=5)).isoformat(),
           provider_safety_refusal={"cause": "provider_policy_refusal", "provider": "openai"})
-    write("google", midnight + timedelta(minutes=35), agent="agy", status="done")
+    write("google", midnight + timedelta(minutes=35), agent="agy", status="done",
+          started_at=(midnight + timedelta(minutes=10)).isoformat())
     write("later", midnight + timedelta(hours=1), agent="claude", status="done")
     [line] = lines("--scope", "all")
     assert "2 reviews" in line and "openai 2" in line

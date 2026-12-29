@@ -413,7 +413,7 @@ def review_safety_line(tasks_root: Path, *, until: datetime) -> str | None:
         if cause == "provider_safety_refusal" and reason:
             providers[reason.partition(":")[0]] += 1
             if key is not None:
-                pending[key] = finished
+                pending.setdefault(key, finished)
         elif record["status"] == "done" and key in pending:
             started = task_record_store.parse_utc_timestamp(record.get("started_at"))
             if started is not None and started >= pending[key]:

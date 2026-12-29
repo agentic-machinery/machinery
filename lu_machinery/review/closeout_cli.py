@@ -853,6 +853,18 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
                 )
                 task_root = (Path(args.task_root) if args.task_root else _lazy("tasks_dir")()).absolute()
                 target_repository = args.repository or _checkout_repository(repo_root)
+                # The author trailer can point into the same store. Diagnose a damaged record before attribution.
+                target_pr = target_args.get("pr") if type(target_args.get("pr")) is int else None
+                raw_branch = target_args.get("branch")
+                target_branch = raw_branch.strip() if isinstance(raw_branch, str) and raw_branch.strip() else None
+                if target_branch is None and isinstance(target.head_ref_name, str) and target.head_ref_name.strip():
+                    target_branch = target.head_ref_name.strip()
+                safety_refused_families = _lazy("pr_safety_refused_families")(
+                    task_root,
+                    repository=target_repository,
+                    number=target_pr,
+                    branch=target_branch,
+                )
                 facts = _lazy("collect_branch_review_facts")(
                     repository=target_repository,
                     repo_root=repo_root,
@@ -866,17 +878,6 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
                     unknown_history=history,
                 )
                 _lazy("refuse_excluded_only_range")(facts, repo_root=repo_root, exclude_sha=exclude)
-                target_pr = target_args.get("pr") if type(target_args.get("pr")) is int else None
-                raw_branch = target_args.get("branch")
-                target_branch = raw_branch.strip() if isinstance(raw_branch, str) and raw_branch.strip() else None
-                if target_branch is None and isinstance(target.head_ref_name, str) and target.head_ref_name.strip():
-                    target_branch = target.head_ref_name.strip()
-                safety_refused_families = _lazy("pr_safety_refused_families")(
-                    task_root,
-                    repository=target_repository,
-                    number=target_pr,
-                    branch=target_branch,
-                )
             except (branch_facts_error, CloseoutStateError, lineage_refused, machinery_config_error) as exc:
                 failed: dict[str, Any] = {"selected": None}
                 if isinstance(exc, _lazy("ReviewRecordsUnreadable")):
