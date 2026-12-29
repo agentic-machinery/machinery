@@ -3763,6 +3763,10 @@ def test_run_placed_provider_passes_agy_activity_observer_to_communicate(tmp_pat
             log_file.parent.mkdir(parents=True, exist_ok=True)
             log_file.write_text("streamGenerateContent\n", encoding="utf-8")
             seen["after"] = activity()
+        kwargs["on_output"]("2026-12-28T02:10:00+00:00")
+        kwargs["checkpoint"]()
+        seen["live"] = json.loads((run_dir / ".task/task.json").read_text())["last_output_at"]
+        kwargs["on_output"]("2026-12-28T02:10:01+00:00")
         child.returncode = 0
         return False
 
@@ -3811,6 +3815,8 @@ def test_run_placed_provider_passes_agy_activity_observer_to_communicate(tmp_pat
         task_id="placed-agy-timeout", run_nonce="d" * 32, launch_number=1,
         worktree=worktree, run_dir=run_dir, peer_state=peer_state, blobs=blobs, put_quota_bytes=1024 * 1024,
     )
+    assert seen["live"] == "2026-12-28T02:10:00+00:00"
+    assert json.loads((run_dir / ".task/task.json").read_text())["last_output_at"] == "2026-12-28T02:10:01+00:00"
     assert rc == 0
     assert callable(seen.get("activity"))
     assert seen["before"] is False and seen["after"] is True
@@ -4519,3 +4525,38 @@ def test_placed_report_only_delivery_follows_same_settlement_rule(
     if peer_action == "unpushed_commit":
         # Main must never auto-push an unpublished commit from a report-only run.
         assert not run_git(remote, "branch", "--list", record["worktree_branch"])
+
+
+def test_main_records_peer_silence_once_then_resumption_on_last_check(world, monkeypatch):
+    """A placed provider is invisible to the main watchdog until check forwards its own samples."""
+    from datetime import UTC, datetime, timedelta
+
+    from lu_machinery.signals.notify import DeliveryReceipt, FleetCommsNotifier
+
+    world.enable()
+    code, output = world.dispatch("--server", PEER)
+    assert code == 0, output.err
+    now = datetime.now(UTC)
+    first = (now - timedelta(minutes=18)).isoformat()
+    recent = now.isoformat()
+    original = world.hands.check
+    samples = iter(enumerate([(first, first), (first, recent), (first, recent)]))
+    sent = Mock(return_value=DeliveryReceipt(True, "fleet-comms", "orderer", "receipt"))
+    monkeypatch.setattr(FleetCommsNotifier, "send", sent)
+
+    def check(h):
+        if item := next(samples, None):
+            index, sample = item
+            if index == 1:
+                sent.assert_not_called()
+                assert store.read(TASK)["last_output_at"] == first
+            return placement.CheckReply(False, {1: placement.LaunchState(True, True, "passed", False)}, {1: sample})
+        reply = original(h)
+        return placement.CheckReply(reply.fence, reply.launches, {1: (recent, recent)})
+
+    monkeypatch.setattr(world.hands, "check", check)
+    record = world.supervise()
+    sent.assert_called_once()
+    assert first in sent.call_args.kwargs["body"] and "/launches/1/out/stdout" in sent.call_args.kwargs["body"]
+    assert record["last_output_at"] == recent
+    assert record["silence_alert"]["outcome"] == "resumed"

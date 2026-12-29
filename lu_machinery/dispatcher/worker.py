@@ -25,7 +25,7 @@ from pathlib import Path
 
 import psutil
 
-from lu_machinery import host_context
+from lu_machinery import dispatch_settle, host_context
 from lu_machinery.agent_runtime import bounded_advisory, model_pause
 from lu_machinery.agent_runtime.codex_accounts import (
     CodexAccountRefused,
@@ -2151,6 +2151,8 @@ def load_post_start_code(bound_review: bool = False) -> None:
     with contextlib.suppress(Exception):
         from lu_machinery.dispatcher import checks, host_admission, output_schema, review_attempt, scope  # noqa: F401
     with contextlib.suppress(Exception):
+        from lu_machinery.signals import notify  # noqa: F401
+    with contextlib.suppress(Exception):
         from lu_machinery.api import pool_burn_attribution  # noqa: F401
         from lu_machinery.dispatcher import allowance_pacing, pace_ledger  # noqa: F401
     _load_provider_modules()
@@ -3753,9 +3755,34 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             _raise_child_oom_score_adj(getattr(child, "pid", None))
             observer = getattr(providers.load(spec.agent), "terminal_result_observer", None)
             hard_timeout, silence_timeout, initial_response_timeout = deadlines(record)
+            silence = dispatch_settle.SilenceWatch(task_id, run_nonce, spec.agent, wrapped=spec.mode == "read-only")
+
+            def output(at: str) -> None:
+                record["last_output_at"] = at
+                record.pop("silent_checked_at", None)
+
+            def save(_at: str) -> None:
+                with contextlib.suppress(OSError, ValueError):
+                    store.replace(record, path, require_existing=True)
+
+            report = store.output_reporter(save)
+
+            def checkpoint() -> None:
+                runaway_check()
+                report(record.get("last_output_at"))
+
+            def sample() -> None:
+                now = datetime.now(UTC)
+                if silence.due(child.pid, record.get("last_output_at"), now):
+                    record["silent_checked_at"] = now.isoformat()
+                elif not record.pop("silent_checked_at", None):
+                    return
+                save(record["last_output_at"])
+
             try:
                 lingered = communicate(child, invocation, stdout_path, hard_timeout, silence_timeout, initial_response_timeout,
-                                       activity=activity_observer(spec, invocation), checkpoint=runaway_check,
+                                       activity=activity_observer(spec, invocation), checkpoint=checkpoint,
+                                       on_output=output, on_context_check=sample,
                                        terminal_result=observer(stdout_path) if observer else None,
                                        on_stopped_command=partial(_record_stopped_command, record, path))
                 if lingered:
@@ -4569,10 +4596,27 @@ def _supervise_placed_provider(run: placement.PlacementRun, spec: TaskSpec, reco
             if cancelled():
                 raise _Cancelled()
 
+        silence = dispatch_settle.SilenceWatch(spec.task_id, record["run_nonce"], spec.agent)
+
+        def observe(n: int, output: str, idle_at: str | None) -> None:
+            now = datetime.now(UTC)
+            at = store.parse_utc_timestamp(output)
+            previous = store.parse_utc_timestamp(record.get("last_output_at"))
+            if not at or at > now or (previous and previous > at):
+                return
+            if at != previous:
+                record["last_output_at"] = output
+                with contextlib.suppress(OSError, ValueError):
+                    store.replace(record, path, require_existing=True)
+            idle = store.parse_utc_timestamp(idle_at)
+            if idle and timedelta(0) <= now - idle <= timedelta(seconds=30) and not cancelled():
+                silence.notify(output, now, peer_launch=n)
+
         started, remaining = time.monotonic(), hard_timeout
         while remote is not None:
+            remote.on_output_sample = observe
             unit = placement.unit_name(run.read()["h"], remote.n)
-            # The peer observes its own initial response and silence. Main only sees output at the seal barrier.
+            # The peer observes its own initial response and silence. Only timestamps cross check before the seal barrier.
             context_check = None
             context_interval = 15.0
             if "orchestrator" in record:
@@ -4998,7 +5042,6 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             store.replace(record, path, require_existing=True)
 
         report_output = store.output_reporter(persist_output)
-        last_output_at: str | None = None
 
         def persist_first_output(at: str) -> None:
             record["first_output_at"] = at
@@ -5131,11 +5174,15 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                 observer = getattr(provider, "model_observer", None)
                 observe_model = observer(stdout_path) if source and observer else None
 
-                def watch(observe_model=observe_model, source=source):
+                silence = dispatch_settle.SilenceWatch(
+                    spec.task_id, record["run_nonce"], spec.agent, wrapped=spec.mode == "read-only" or _in_boundary(spec),
+                )
+
+                def watch(observe_model=observe_model, source=source, sample=silence):
                     # A running author's commits are reviewable only once its record attests the model (#12014).
                     nonlocal resolved_model
                     checkpoint()
-                    report_output(last_output_at)
+                    report_output(sample.latest)
                     if observe_model is None or source is None:
                         return
                     resolved_model = observe_model()
@@ -5144,26 +5191,23 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                         record.update(fields)
                         store.replace(record, path, require_existing=True)
 
-                def record_output(at: str) -> None:
-                    nonlocal last_output_at
-                    last_output_at = at
-
-                context_check = None
                 context_check_interval = 15.0
                 if "orchestrator" in record:
                     from lu_machinery.orchestration import coordinator_handoff
 
                     context_check_interval = coordinator_handoff.WATCHDOG_CONTEXT_CHECK_INTERVAL_S
 
-                    def context_check(argv: list[str] = invocation.argv) -> None:
-                        _turn_context_check(spec.task_id, record["run_nonce"], argv, last_output_at)
+                def context_check(argv: list[str] = invocation.argv, pid=child.pid, sample=silence) -> None:
+                    if "orchestrator" in record:
+                        _turn_context_check(spec.task_id, record["run_nonce"], argv, sample.latest)
+                    sample.check(pid, sample.latest, datetime.now(UTC))
 
                 try:
                     lingered = communicate(
                         child, invocation, stdout_path, launch_hard, silence_timeout, initial_response_timeout,
                         activity_observer(spec, invocation), stdout_offset,
                         terminal_observer(stdout_path) if terminal_observer else None, watch,
-                        on_output=record_output,
+                        on_output=silence.observe,
                         on_first_output=persist_first_output if record.get("first_output_at") is None else None,
                         on_stopped_command=partial(_record_stopped_command, record, path),
                         on_context_check=context_check,
@@ -5171,8 +5215,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                         initial_last_output_at=record.get("last_output_at"),
                     )
                 finally:
-                    if last_output_at is not None:
-                        record["last_output_at"] = last_output_at
+                    if silence.latest is not None:
+                        record["last_output_at"] = silence.latest
             if lingered:
                 _end_lingering(child, spec)
             record["provider_exited_at"] = store.now()

@@ -2633,3 +2633,29 @@ def test_interrupted_stage_does_not_block_another_source_or_remove_a_launch_inpu
     assert not temp.exists()
     if published:
         assert result.read_bytes() == b"x" and result.stat().st_nlink == 1
+
+
+def test_check_carries_only_run_bound_output_times_and_closes_idle_window(peer, monkeypatch):
+    """Live output crosses check without leaking text, authorizing import or trusting a different task."""
+    assert peer.launch(1, inputs={"prompt": b"p"})["ok"]
+    directory = peer.host.launch_dir(H, 1) / "out" / ".task"
+    directory.mkdir()
+    path = directory / "task.json"
+    at = "2026-12-28T02:10:00+00:00"
+    checked = "2026-12-28T02:25:00+00:00"
+    record = dict(task_id=TASK, run_nonce=NONCE, status="running", last_output_at=at,
+                  silent_checked_at=checked, private="do not forward")
+    hands = object.__new__(SshHands)
+    monkeypatch.setattr(hands, "_call", lambda verb, fields: peer.call(verb, **fields))
+    for changes, expected in (
+        ({}, (at, checked)), ({"settling_at": checked}, (at, None)),
+        ({"run_nonce": "a" * 32}, None), ({"last_output_at": "bad"}, None),
+    ):
+        path.write_text(json.dumps({**record, **changes}))
+        reply = hands.check(H)
+        assert pl._check_reply_valid(reply) and not reply.launches[1].quiet
+        assert reply.output.get(1) == expected
+        assert "do not forward" not in repr(peer.call("check", h=H))
+    path.unlink()
+    path.symlink_to(peer.settings_path)
+    assert hands.check(H).output == {}

@@ -854,7 +854,7 @@ def _watch_agy(tmp_path, monkeypatch, mode, tick):
 
 
 def _watch_bound_agy(tmp_path, monkeypatch, stdout, stderr, clock, advance, *,
-                     plan=None, task_id="watch-agy", run_nonce=None):
+                     plan=None, task_id="watch-agy", run_nonce=None, hard_timeout=11, silence_timeout=3):
     from lu_machinery.agent_runtime import runner
     from lu_machinery.agent_runtime import watchdog as runtime_watchdog
     from lu_machinery.agent_runtime.adapters.base import InvocationPlan
@@ -903,7 +903,7 @@ def _watch_bound_agy(tmp_path, monkeypatch, stdout, stderr, clock, advance, *,
     outcome = execute(
         agent_name="agy", adapter=adapter, plan=plan, prompt="Test prompt", mode="read-only", cwd=tmp_path,
         model="gemini-4-neon-high", task_id=task_id, session_id=None, entrypoint="dispatch",
-        hard_timeout=11, stall_timeout=0, stdout_silence_timeout=3, initial_response_timeout=2,
+        hard_timeout=hard_timeout, stall_timeout=0, stdout_silence_timeout=silence_timeout, initial_response_timeout=2,
         tool_config={"review_attempt_boundary": boundary, "run_nonce": run_nonce},
     )
     return outcome.kill_reason
@@ -1893,3 +1893,257 @@ def test_a_review_takes_the_page_of_the_change_it_reads_but_keeps_its_own(tmp_pa
     assert labels(**page) == {**page, "ticket_source_private": False}
     assert labels(**page, data_class="private") == {**page, "ticket_source_private": True}
     assert labels("hist/kyiv", **page) == labels(**page, repo="machinery") == labels() == {}
+
+
+def _silent_run(root, task, at, **fields):
+    record = dict(task_id=task, run_nonce="b" * 32, schema_version=2, status="running",
+                  parent_task_id="orderer", owner=task, agent="codex", pid=os.getpid(),
+                  started_at=at, provider_started_at=at, last_output_at=at)
+    record.update(fields)
+    path = root / f"{task}.json"
+    store.name_stream_logs(record, path)
+    path.write_text(json.dumps(record))
+    return record
+
+
+def test_silent_workers_replay_once_and_count_outcomes(tmp_path, monkeypatch):
+    """Rebuild the five reported gaps and twenty healthy streams. A stale settlement must keep the notice."""
+    from datetime import UTC, datetime, timedelta
+
+    from lu_machinery import dispatch_settle as silence
+    from lu_machinery.dispatcher import item_owner
+    from lu_machinery.signals.notify import DeliveryReceipt, FleetCommsNotifier
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    monkeypatch.setattr(item_owner, "_live", lambda name: name == "orderer")
+    sent = []
+
+    def send(self, **payload):
+        sent.append(payload)
+        return DeliveryReceipt(True, "fleet-comms", payload["recipient"], "sent")
+
+    monkeypatch.setattr(FleetCommsNotifier, "send", send)
+    start = datetime(2026, 12, 28, 2, 10, tzinfo=UTC)
+    cases = ["cto-triage2", "cto-pagetruth1", "lead2-e03", "uk-pages3-review-1", "uk-pages6-review-1"]
+    stamp = start + timedelta(minutes=43)
+
+    def replay(name, index):
+        from lu_machinery.agent_runtime import watchdog as runtime_watchdog
+        from lu_machinery.dispatcher import watchdog
+        from lu_machinery.dispatcher.types import Invocation
+
+        record = _silent_run(tmp_path, name, start.isoformat(), last_output_at=None)
+        watch = silence.SilenceWatch(name, record["run_nonce"], "codex")
+        stream = tmp_path / f"{name}.stdout"
+        minute = -1
+
+        def wait(timeout):
+            nonlocal minute
+            minute += 1
+            if minute == 44:
+                return 0
+            if minute == 0 or (name not in cases and index % 2 and minute % (index % 13 + 1) == 0):
+                with stream.open("ab") as out:
+                    out.write(b'{"type":"item.completed"}\n')
+            raise subprocess.TimeoutExpired(["provider"], timeout)
+
+        def observed(at):
+            watch.observe(at)
+            record["last_output_at"] = at
+            store.replace(record)
+
+        def sample():
+            watch.check(123, watch.latest, clock.now(UTC))
+            assert len(sent) == min(index + int(minute >= 15), 5)
+
+        busy = name not in cases and index % 2 == 0
+        monkeypatch.setattr(silence, "provider_idle", lambda *_: not busy)
+        clock = SimpleNamespace(monotonic=lambda: minute * 60, now=lambda _: start + timedelta(minutes=minute))
+        monkeypatch.setattr(runtime_watchdog, "time", clock)
+        monkeypatch.setattr(watchdog, "time", clock)
+        monkeypatch.setattr(watchdog, "datetime", clock)
+        worker.communicate(SimpleNamespace(wait=wait), Invocation(["provider"], None, {}, None), stream,
+                           7200, 3600, 600, on_output=observed, on_context_check=sample)
+        return record
+
+    for index, name in enumerate(cases + [f"healthy-{i}" for i in range(20)]):
+        stale = replay(name, index)
+        output = stale["last_output_at"]
+        if name in cases:
+            assert sent[-1]["recipient"] == "orderer"
+            assert all(part in sent[-1]["body"] for part in (name, output, "tail", f"{name}.stdout.log"))
+            assert store.read(name)["silence_alert"]["sent_at"] == (start + timedelta(minutes=15)).isoformat()
+            if index < 2:
+                stale["last_output_at"] = stamp.isoformat()
+            stale.update(status="cancelled" if index == 2 else "done", finished_at=stamp.isoformat())
+            store.replace(stale)
+    assert len({message["idempotency_key"] for message in sent}) == 5
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (tmp_path / "lead2-e03.json").rename(archive / "lead2-e03.json")
+    for number, value in enumerate((None, "bad", (start + timedelta(days=1)).isoformat())):
+        _silent_run(tmp_path, f"unknown-{number}", start.isoformat(), status="done", finished_at=stamp.isoformat(),
+                    last_output_at=value, placement={"server": "peer"})
+    _silent_run(tmp_path, "old", None, status="done", finished_at=(start - timedelta(days=8)).isoformat())
+    counts = silence.weekly_counts(stamp)
+    assert counts["alerts"] == {"resumed": 2, "ended": 2, "cancelled": 1, "pending": 0}
+    assert counts["not_known"] == 3 and counts["ended_runs"] == 8
+    assert counts["unknown_by_route"] == {"placed": 3}
+
+
+def test_silence_requires_live_observed_output_and_child_free_window(tmp_path, monkeypatch):
+    """Unknown, busy, waiting, cancelled, queued or closing runs cannot wake a seat."""
+    from datetime import UTC, datetime, timedelta
+
+    from lu_machinery import dispatch_settle as silence
+    from lu_machinery.signals.notify import FleetCommsNotifier
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    send = Mock()
+    monkeypatch.setattr(FleetCommsNotifier, "send", send)
+    now = datetime.now(UTC)
+    at = (now - timedelta(hours=1)).isoformat()
+    busy = False
+    monkeypatch.setattr(silence, "provider_idle", lambda *_: not busy)
+    for i, patch in enumerate((
+        {"last_output_at": None}, {"last_output_at": "bad"}, {"status": "spawning"}, {"settling_at": at},
+        {"provider_exited_at": at}, {"waiting_for": "command"}, {"client_cancel_nonce": "b" * 32},
+        {"run_nonce": "c" * 32}, {"last_output_at": (now + timedelta(seconds=1)).isoformat()},
+    )):
+        name = f"skip-{i}"
+        record = _silent_run(tmp_path, name, at, **patch)
+        silence.SilenceWatch(name, "b" * 32, "codex").check(123, record["last_output_at"], now)
+    rec = _silent_run(tmp_path, "busy", at)
+    watch = silence.SilenceWatch("busy", rec["run_nonce"], "codex")
+    busy = True
+    watch.check(123, at, now)
+    busy = False
+    watch.check(123, at, now + timedelta(seconds=15))
+    send.assert_not_called()
+
+
+def test_waiting_child_blocks_real_silent_provider_notice(tmp_path, monkeypatch):
+    """Exercise a real provider which writes once and waits, first with a waiting child and then alone."""
+    from datetime import UTC, datetime, timedelta
+
+    from lu_machinery import dispatch_settle as silence
+    from lu_machinery.dispatcher.types import Invocation
+    from lu_machinery.signals.notify import DeliveryReceipt, FleetCommsNotifier
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    send = Mock(return_value=DeliveryReceipt(True, "fleet-comms", "orderer", "sent"))
+    monkeypatch.setattr(FleetCommsNotifier, "send", send)
+    code = """
+import subprocess, sys
+child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+print("one", flush=True)
+input()
+child.communicate(b"go\\n")
+print("two", flush=True)
+input()
+"""
+    rec = _silent_run(tmp_path, "real", None)
+    watch = silence.SilenceWatch("real", rec["run_nonce"], "codex")
+    stream = Path(rec["log_paths"]["stdout"])
+    stream.parent.mkdir()
+    cmd = [sys.executable, "-c", code]
+    with stream.open("wb") as out, subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=out) as provider:
+        seen = []
+
+        def observed(at):
+            rec["last_output_at"] = at
+            rec["provider_started_at"] = rec["provider_started_at"] or at
+            store.replace(rec)
+            seen.append(at)
+
+        def sample():
+            if len(seen) == 1 and not send.called:
+                assert not silence.provider_idle(provider.pid, "codex")
+                watch.check(provider.pid, seen[-1], datetime.now(UTC) + timedelta(minutes=16))
+                send.assert_not_called()
+                provider.stdin.write(b"go\n")
+                provider.stdin.flush()
+                seen.append(None)
+            elif len(seen) == 3:
+                assert silence.provider_idle(provider.pid, "codex")
+                watch.check(provider.pid, seen[-1], datetime.now(UTC) + timedelta(minutes=32))
+                send.assert_called_once()
+                assert provider.poll() is None
+                provider.stdin.write(b"go\n")
+                provider.stdin.flush()
+                seen.append(None)
+
+        worker.communicate(provider, Invocation(cmd, None, {}, None), stream, 10, 3600, 5,
+                           on_output=observed, on_context_check=sample, context_check_interval_s=0.05)
+    assert provider.returncode == 0 and store.read("real")["silence_alert"]["message_id"] == "sent"
+
+
+def test_silent_worker_retries_lost_receipt_without_duplicate_delivery(tmp_path, monkeypatch):
+    """A task write can fail after Fleet accepted the message. Retrying must recover that delivery."""
+    from datetime import UTC, datetime, timedelta
+
+    from lu_machinery import dispatch_settle as silence
+    from lu_machinery.fleet_comms.authority import AuthorityService
+    from lu_machinery.signals import notify
+
+    plane = tmp_path / "plane"
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    monkeypatch.setattr(notify, "default_plane_root", lambda: plane)
+    monkeypatch.setattr(silence, "provider_idle", lambda *_: True)
+    now = datetime.now(UTC)
+    at = (now - timedelta(minutes=16)).isoformat()
+    record = _silent_run(tmp_path, "recover", at, parent_task_id="claude-cto")
+    watch = silence.SilenceWatch("recover", record["run_nonce"], "codex")
+    with AuthorityService(root=plane) as service:
+        service.create_channel("cto", subscribers=("claude-cto",))
+    with monkeypatch.context() as failed:
+        failed.setattr(store, "replace", Mock(side_effect=OSError()))
+        watch.check(123, at, now)
+    assert "silence_alert" not in store.read("recover")
+    with AuthorityService(root=plane) as service:
+        lease = service.claim_next_delivery("claude-cto", "owner")
+        assert lease is not None
+    watch.check(123, at, now + timedelta(seconds=15))
+    assert store.read("recover")["silence_alert"]["message_id"] == lease.delivery.message_id
+    with AuthorityService(root=plane) as service:
+        assert service.claim_next_delivery("claude-cto", "owner") is None
+
+
+def test_silent_bound_review_names_its_live_diagnostic_log(tmp_path, monkeypatch):
+    """The bound runtime retains raw stdout. Its private redacted trace does not exist until settlement."""
+    from datetime import UTC, datetime, timedelta
+
+    from lu_machinery import dispatch_settle as silence
+    from lu_machinery.agent_runtime import runner, watchdog
+    from lu_machinery.signals.notify import DeliveryReceipt, FleetCommsNotifier
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "bound")
+    record = _silent_run(tmp_path, "bound", None, agent="agy", review_attempt={"id": "test"})
+    monkeypatch.setattr(silence, "provider_idle", lambda *_: True)
+    sent = Mock(return_value=DeliveryReceipt(True, "fleet-comms", "orderer", "receipt"))
+    monkeypatch.setattr(FleetCommsNotifier, "send", sent)
+    stdout, stderr = tmp_path / "out", tmp_path / "err"
+    stdout.touch()
+    stderr.touch()
+    tick = 0
+
+    def advance(log):
+        nonlocal tick
+        tick += 1
+        if tick == 1:
+            stdout.write_text("private stream\n")
+            log.write_text("diagnostic line\n")
+        return tick == 4
+
+    start = datetime.now(UTC)
+    clock = SimpleNamespace(monotonic=lambda: tick * 450, now=lambda _: start + timedelta(seconds=tick * 450))
+    monkeypatch.setattr(runner, "datetime", clock)
+    monkeypatch.setattr(watchdog, "datetime", clock)
+    _watch_bound_agy(tmp_path, monkeypatch, stdout, stderr, clock, advance, task_id="bound",
+                     run_nonce=record["run_nonce"], hard_timeout=7200, silence_timeout=3600)
+    sent.assert_called_once()
+    body = sent.call_args.kwargs["body"]
+    assert "private stream" not in body and "diagnostic line" not in body
+    assert str(tmp_path / "agy.log") in body
+    assert store.read("bound")["silence_alert"]["outcome"] == "pending"

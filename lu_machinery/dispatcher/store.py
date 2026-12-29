@@ -520,6 +520,9 @@ def _write(path: Path, record: dict, exclusive: bool = False, *, grant: dict | N
         if not exclusive and current is not None:
             if current.get("run_nonce") != record.get("run_nonce"):
                 raise TaskRecordError("TASK_RECORD_REPLACED: run nonce mismatch")
+            if isinstance(current.get("silence_alert"), dict):
+                # The watchdog and settlement have separate copies. Keep the first receipt for this nonce.
+                record["silence_alert"] = current["silence_alert"]
             if "owned_path_grants" in current:
                 record["owned_path_grants"] = current["owned_path_grants"]
             if (cur_dc := current.get("data_class")) is not None and (
@@ -599,6 +602,15 @@ def _bounded_with_shadow(record: dict) -> str:
 
 def _write_atomic(path: Path, record: dict, exclusive: bool, *, emit_settlement: bool = True,
                   export_otlp: bool = True) -> None:
+    if isinstance(alert := record.get("silence_alert"), dict) and alert.get("outcome") == "pending":
+        last = parse_utc_timestamp(record.get("last_output_at"))
+        since = parse_utc_timestamp(alert.get("since"))
+        if record.get("status") == "cancelled" or record.get(CLIENT_CANCEL_NONCE_KEY):
+            alert["outcome"] = "cancelled"
+        elif last and since and last > since:
+            alert["outcome"] = "resumed"
+        elif isinstance(status := record.get("status"), str) and status in TERMINAL:
+            alert["outcome"] = "ended"
     # A PID transfers the slot to the supervisor. Every terminal path releases it. The hold's admit time outlives
     # it as the record's admitted_at, whichever writer releases it (a healed orphan hold settles itself).
     if record.get("pid") is not None or record.get("status") not in ACTIVE:
