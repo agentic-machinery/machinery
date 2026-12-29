@@ -24,11 +24,11 @@ C and G may run alongside other steps once ready. After A, check isolation befor
 
 ## Conditions to close
 
-**Before linking**, register projects with separate working copies. Try Claude and Codex in each checkout and fresh copy. Observe a harmless hook and prove a forbidden write fails independently. Verify push identity and protected branches. Lock safety settings, check local listeners with Connect active, disable preview tunneling and require device approval. Practise revocation locally and repeat recovery after sign-in to finish A. Fix seat titles and request neutral titles elsewhere for alerts. Start new owner threads in **Auto** unless the mobile approval trial rules it out. Set seat permissions individually.
+**Before linking**, register projects with separate working copies. Try Claude and Codex in each checkout and fresh copy. Observe a harmless hook and prove a forbidden write fails independently. Verify push identity and protected branches. Lock safety settings, check local listeners with Connect active, disable preview tunneling and require device approval. Practise revocation locally and repeat recovery after sign-in to finish A. Fix seat titles and request neutral titles elsewhere for alerts. Start new owner threads in **Auto**. Set seat permissions individually.
 
 Exclude both services from automatic maintenance restarts. Test that the disk alarm sounds before the dispatcher stops accepting work. Configure T3 cleanup seven days after settlement, preserving local changes. Until C proves it, count copies daily and allow at most ten.
 
-**In C**, trigger downtime and connectivity alarms. Test lost-device recovery, independent alarms and local access during an outage. Back up live databases, settings, attachments and identity offsite nightly. Restore once offline and recheck device approvals. Protect dispatcher copies. Rehearse a stopped full copy and compatible upgrade on server two without Connect.
+**In C**, trigger downtime and connectivity alarms. Test lost-device recovery, independent alarms and local access during an outage. Back up live databases, settings and attachments offsite nightly, without keys or sign-ins. Restore once offline. Relink the server and approve every device again so an old backup cannot restore revoked access. Protect dispatcher copies. Rehearse a stopped full copy and compatible upgrade on server two without Connect.
 
 **Before D**, list the operations each seat used in the past week. Test them on the trial seat, including after idle. The [seat gate](../runbooks/t3-code-seats.md) excludes Claude project and local settings, so their hooks do not run. Any unassigned or unproven [replacement](coordinator-guide.md#before-the-first-move) blocks the first move.
 
