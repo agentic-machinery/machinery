@@ -23,10 +23,9 @@ dispatched task, so a turn never starts another turn.
 - Dispatch first claims the stream (holder harness `dispatch-turn`). `orchestrator_stream_leased` means a lease, expired
   or not, holds the stream: stop. `orchestrator_lease_unknown` means nothing started and the stream may stay held until
   the recovery runbook proves otherwise. Neither is retried or forced.
-- Settle with `dispatch wait <task-id> --run-nonce <nonce> --timeout 540` (or `seat-wait --deliver --watch-parent`
-  on main), repeated only while it returns 124 (never more often than every 8 minutes). Exit 0 is
-  `done`; exit 1 is any other terminal status; report any other exit, never retry it. Read the record with
-  `dispatch status <task-id> --run-nonce <nonce>`.
+- A lead turn waits on mail, its workers (adopted ones included) and their open PRs with
+  `"$LU_PYTHON" -I -m lu_machinery.fleet_comms seat-wait` (no flags). The CTO settles the turn itself with
+  `dispatch wait <task-id> --run-nonce <nonce> --timeout 540` (exit 0 `done`, exit 1 other terminal, 124 re-arm).
 
 **Limits.** At most 4 live turns fleet-wide (`DISPATCH_MAX_LIVE_ORCHESTRATORS` can only lower it). During the canary the
 CTO runs **one** and starts the next only after it settles; the code does not enforce that. At most 4 child tasks per turn

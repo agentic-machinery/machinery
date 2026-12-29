@@ -71,9 +71,11 @@ The 20-page safety ceiling is explicit partial data, never complete progress.
 
 ### Current goal status
 
-`GET /api/milestones?view=monitor` adds `project_status` (`project-status.v1`), which the
-KubeDojo card on `/projects` shows first. The default response does not carry it. It reads
-stored collections only, so it adds no GitHub request.
+`GET /api/milestones?view=monitor` adds `project_status` (`project-status.v1`). On `/projects`,
+each named public project with `goal_status: true` in its `fleet_repos.yaml` entry shows this
+section first. KubeDojo and Learn Ukrainian opt in. Restart the Monitor after changing the flag
+so both the fleet query and the page read the same registry. The default response omits this
+section. The page reads stored collections only, so it adds no GitHub request.
 
 The current goal is the one open milestone whose description's first line starts with
 `Goal:` (exact case, leading spaces allowed) followed by text. No marker reads

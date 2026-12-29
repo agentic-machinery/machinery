@@ -1716,10 +1716,6 @@ def test_history_limits_finish_busy_repo_and_isolate_slow_repo(monkeypatch) -> N
 
 
 _GOAL_SLUG = "fixture/goal"
-_GOAL_REPOS = {
-    "kube-dojo": FleetRepo("kube-dojo", _GOAL_SLUG, "goal-project", "public-content", True),
-    "secret": FleetRepo("secret", "fixture/secret", "secret", "private-infra"),
-}
 
 
 class _GoalFleet:
@@ -1729,9 +1725,8 @@ class _GoalFleet:
         from datetime import UTC, datetime
         from types import SimpleNamespace
 
-        from lu_machinery.api import planning, project_status
-        from lu_machinery.api.config import MonitorProjects
-        from lu_machinery.orchestration.fleet_repos import MonitorProject
+        from lu_machinery.api import planning
+        from lu_machinery.orchestration import fleet_repos
 
         self.monkeypatch, self.ctx, self.planning = monkeypatch, fixture_context(tmp_path), planning
         self.now = datetime.now(UTC).replace(hour=12, minute=0, second=0, microsecond=0)
@@ -1746,14 +1741,27 @@ class _GoalFleet:
         self.rest_paths: list[str] = []
         self.queries: list[str] = []
         self.milestones_complete = self.issues_complete = True
-        for module in (milestones, git_hygiene_router, project_status):
-            monkeypatch.setattr(module, "load_fleet_repos", lambda: _GOAL_REPOS)
+        self.registry = tmp_path / "fleet.yaml"
+        self.registry.write_text("""
+repos:
+  kube-dojo:
+    default: true
+    role: public-content
+    local_name: goal-project
+    github: fixture/goal
+    goal_status: true
+    monitor: {key: kd, name: KubeDojo, accent: "#4198db", sources: [pull_requests]}
+  secret:
+    role: private-infra
+    local_name: secret
+    github: fixture/secret
+    goal_status: true
+    monitor: {key: pv, name: SECRET, accent: "#4198db", sources: [milestones]}
+""", encoding="utf-8")
+        monkeypatch.setattr(fleet_repos, "_CONFIG_PATH", self.registry)
         monkeypatch.setattr(milestones, "_utc_now", lambda: self.now)
         monkeypatch.setattr(milestones, "_read_pages", self._pages)
         monkeypatch.setattr(git_hygiene_router.github_client, "run", self._graphql)
-        monkeypatch.setattr(milestones, "monitor_projects", lambda: MonitorProjects(
-            {"kube-dojo": MonitorProject("kd", "KubeDojo", "#4198db", ("pull_requests",), 0)}, frozenset(),
-            frozenset(), {"kube-dojo": _GOAL_SLUG}, {"kube-dojo": "private-1", "secret": "private-2"}))
         self.workers = ({_GOAL_SLUG: 2, "fixture/secret": 5}, 4.0)
         monkeypatch.setattr(git_hygiene_router, "active_snapshot", lambda _ctx: SimpleNamespace(
             read_stored=lambda **_k: ({"live_by_repository": self.workers[0]}, self.workers[1])))
@@ -1806,7 +1814,10 @@ class _GoalFleet:
         planning = self.planning
         fleet = git_hygiene_router.compute_pull_requests(self.ctx.roots.project_root, tasks_dir=self.ctx.roots.resolved_tasks_dir)
         state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(self.ctx), fleet)
-        confirmed = frozenset({("kube-dojo", _GOAL_SLUG)})
+        # One clock: the fleet reading stamps the real time, which the confirmation check compares with now.
+        fleet["observed_at"] = self.now.isoformat()
+        self.monkeypatch.setattr(git_hygiene_router.panel_values, "observation_age_s", lambda _value: 0.0)
+        confirmed = git_hygiene_router.confirmed_public_by_key(self.ctx)
         snap = planning.IssueSnapshot(
             public=frozenset({_GOAL_SLUG}), aliases={_GOAL_SLUG: _GOAL_SLUG},
             issues={(_GOAL_SLUG, n): planning.Issue(f"Work {n}", "") for n in self.planned},
@@ -1819,9 +1830,6 @@ class _GoalFleet:
             (("planning", "issues", self.ctx.roots), snap),
         ):
             state_helpers.cache_set(state_helpers.ctx_scoped_ttl_key(self.ctx, *name), value)
-        # One clock: the fleet reading stamps the real time, which the confirmation check compares with now.
-        fleet["observed_at"] = self.now.isoformat()
-        self.monkeypatch.setattr(git_hygiene_router.panel_values, "observation_age_s", lambda _value: 0.0)
 
     def payload(self) -> dict:
         stored = milestones.stored_milestones(self.ctx, schedule_refresh=False)
@@ -1838,6 +1846,82 @@ def goal_fleet(tmp_path, monkeypatch):
     state_helpers.cache_invalidate()
     yield _GoalFleet(tmp_path, monkeypatch)
     state_helpers.cache_invalidate()
+
+
+@pytest.mark.parametrize("flag", ["false", '"true"'])
+def test_goal_status_requires_boolean_opt_in_even_for_kubedojo(goal_fleet, flag) -> None:
+    """A disabled or malformed flag must not fetch or display the former hard-coded project."""
+    fleet = goal_fleet
+    settings = fleet.registry.read_text(encoding="utf-8").replace("goal_status: true", f"goal_status: {flag}", 1)
+    fleet.registry.write_text(settings, encoding="utf-8")
+    fleet.collect()
+    assert fleet.payload()["project_status"]["projects"] == []
+    assert all("milestoneIssues" not in query for query in fleet.queries)
+
+
+def test_goal_status_omits_a_project_that_github_reports_private(goal_fleet) -> None:
+    """A named project with a cached goal must disappear from goal status when GitHub reports it private."""
+    fleet = goal_fleet
+    fleet.collect()
+    stored = state_helpers.cache_get_stored(git_hygiene_router._pull_requests_cache_key(fleet.ctx))
+    assert stored is not None and isinstance(stored[0], dict)
+    stored[0]["repositories"][0]["private"] = True
+    assert fleet.payload()["project_status"]["projects"] == []
+
+
+@pytest.mark.parametrize(("description", "reason"), [
+    ("Later", "goal_not_marked"),
+    (None, "github_unavailable"),
+])
+def test_goal_status_is_per_public_project_even_when_one_read_fails(goal_fleet, description, reason) -> None:
+    """A second opt-in disappears, shows false zeros, or costs another request when its goal is unavailable."""
+    fleet = goal_fleet
+    fleet.registry.write_text(fleet.registry.read_text(encoding="utf-8") + """
+  north:
+    github: fixture/north
+    local_name: north
+    role: public-labs
+    goal_status: true
+    monitor: {key: nv, name: North, accent: "#123456", sources: [journal]}
+  other:
+    github: fixture/other
+    local_name: other
+    role: public-labs
+    monitor: {key: ot, name: Other, accent: "#123456", sources: [milestones]}
+""", encoding="utf-8")
+
+    def pages(path, **kwargs):
+        if "fixture/north" in path and "/milestones?" in path:
+            kwargs["stats"]["rest_reads"] += 1
+            fleet.rest_paths.append(path)
+            if description is None:
+                raise GitHubRestError("unavailable")
+            return [fleet.milestone(16, description)], True
+        return fleet._pages(path, **kwargs)
+
+    def graphql(args, **kwargs):
+        response = fleet._graphql(args, **kwargs)
+        data = json.loads(response.stdout)["data"]
+        for index, name in enumerate(("north", "other"), start=2):
+            data[f"r{index}"] = {"nameWithOwner": f"fixture/{name}", "isPrivate": False,
+                                 "pullRequests": {"totalCount": 1, "nodes": []}}
+        response.stdout = json.dumps({"data": data})
+        return response
+
+    fleet.monkeypatch.setattr(milestones, "_read_pages", pages)
+    fleet.monkeypatch.setattr(git_hygiene_router.github_client, "run", graphql)
+    fleet.collect()
+    view = fleet.payload()
+    first, second = view["project_status"]["projects"]
+    assert first["project_key"] == "kd" and first["done"]["value"] == {"closed": 2, "total": 4}
+    assert second["project_key"] == "nv" and second["goal"]["reason"] == reason
+    assert all(second[field]["value"] is None for field in ("goal", "done", "blocked", "pace"))
+    assert "SECRET" not in json.dumps(view)
+    query, merge_query = fleet.queries
+    assert query.count("milestoneIssues:") == 2 and "milestoneIssues" not in merge_query
+    assert "milestoneIssues" in query.split("r2:")[1].split("r3:")[0]
+    assert "milestoneIssues" not in query.split("r1:")[1].split("r2:")[0]
+    assert "milestoneIssues" not in query.split("r3:")[1]
 
 
 def test_goal_status_counts_issues_only_from_the_reads_already_made(goal_fleet) -> None:

@@ -49,8 +49,9 @@ STATE_NAME = "disk-watermark-alert.json"
 GROWTH_NAME = "disk-growth.json"
 NOTICE_USED_PERCENT = config.DISPATCH_DISK_ALERT_USED_PERCENT
 _MAX_NOTICE_USED_PERCENT = 80.0
-HYGIENE_STREAM_NAME = "devops"
-HYGIENE_STREAM_ANCHOR = "epic:5703"
+# Fleet's Technical debt and hygiene row is anchored to this issue-stream lane.
+HYGIENE_STREAM_NAME = "infra-harness"
+HYGIENE_STREAM_ANCHOR = "epic:6943"
 _NOTICE, _ABOVE = "notice", "above"
 _RANK = {_NOTICE: 1, _ABOVE: 2}
 _GROWTH_WINDOW_S = 86400
@@ -213,7 +214,8 @@ def resolve_hygiene_owner(
         registered = _registered_recipients()
     except (OSError, ValueError, RuntimeError):
         return fallback("recipient_roster_unreadable", stream_id)
-    for candidate in (holder, f"{holder}-{HYGIENE_STREAM_NAME}"):
+    # Legacy leases can carry a bare provider. The registered seat suffix is infra.
+    for candidate in (holder, f"{holder}-infra"):
         if candidate in registered:
             return OwnerRoute(candidate, active_hygiene_owner=True, stream_id=stream_id, reason="active_hygiene_seat")
     return fallback("hygiene_holder_unregistered", stream_id)

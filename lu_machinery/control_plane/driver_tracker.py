@@ -58,10 +58,18 @@ ORDER_PROOF_REQUIRED_ERROR = "ORDER_PROOF_REQUIRED"
 STANDING_PROOF_STALE_ERROR = "STANDING_PROOF_STALE"
 STANDING_CHECK_EVENT = "standing_check"
 STANDING_RULE_EVENT = "standing_rule"
+OWNER_MESSAGE_VERDICT_EVENT = "owner_message_verdict"
+OWNER_MESSAGE_VERDICTS_ALIAS = "owner-message-verdicts"
 OWNER_ORDERS_SCHEMA_VERSION = "owner_orders.v1"
 OWNER_ORDERS_APPLY_SCHEMA_VERSION = "owner_orders_apply.v1"
-OWNER_ORDERS_APPLY_VERDICTS = frozenset({"HOLDS", "REPLACED", "DOUBLE", "PAST", "OPEN", "UNKNOWN"})
-OWNER_ORDERS_CLOSE_VERDICTS = frozenset({"REPLACED", "DOUBLE", "PAST"})
+OWNER_MESSAGES_SCHEMA_VERSION = "owner_messages.v1"
+OWNER_MESSAGE_VERDICTS_SCHEMA_VERSION = "owner_message_verdicts.v1"
+OWNER_MESSAGE_VERDICT_RETRACT_SCHEMA_VERSION = "owner_message_verdict_retract.v1"
+OWNER_ORDERS_ITEM_VERDICTS = frozenset({"HOLDS", "REPLACED", "DOUBLE", "PAST", "OPEN", "UNKNOWN"})
+OWNER_ORDERS_MESSAGE_VERDICTS = frozenset({"NO_ORDER", "ENTERED"})
+OWNER_ORDERS_APPLY_VERDICTS = OWNER_ORDERS_ITEM_VERDICTS | OWNER_ORDERS_MESSAGE_VERDICTS
+OWNER_ORDERS_CLOSE_VERDICTS = frozenset({"REPLACED", "DOUBLE", "PAST", "NO_ORDER"})
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 # PR #3536 (a6d445bd5b) merged at 2026-12-25T12:20:12Z, introducing the stricter order proof rule.
 ORDER_PROOF_RULE_MERGED_UTC = datetime(2026, 12, 25, 12, 20, 12, tzinfo=UTC)
 _SHORT_ITEM_ID_RE = re.compile(r"^C-0*([1-9][0-9]*)$")
@@ -547,11 +555,12 @@ def change_status(
         return
     updated = conn.execute(
         "UPDATE driver_state.item SET status=%s WHERE id=%s AND NOT "
-        "(kind='owner_wait' AND status IN ('done','dropped'))",
-        (status, ident),
+        "(kind='owner_wait' AND status IN ('done','dropped')) "
+        "AND COALESCE(alias, '') <> %s",
+        (status, ident, OWNER_MESSAGE_VERDICTS_ALIAS),
     )
     if updated.rowcount == 0:
-        raise ValueError("item no longer exists or cannot reopen a closed owner wait")
+        raise ValueError("item no longer exists or cannot reopen a closed owner wait or internal verdict anchor")
     if status == "open":
         sr_row = conn.execute(
             "SELECT to_value, utc FROM driver_state.event "
@@ -1910,32 +1919,25 @@ def _resolve_owner_messages_dir(explicit: Path | None = None) -> Path | None:
     return candidate
 
 
-def _scan_unentered_owner_messages(
-    messages_dir: Path | None,
-    tracked_items: list[dict[str, Any]],
-    now: datetime,
-) -> tuple[list[dict[str, Any]], int]:
-    """Scan private owner-messages/<YYYY-MM-DD>.md for directives never entered in the tracker.
+def _owner_message_text_sha256(body: str) -> str:
+    """Hash message text without ever returning or storing the text itself."""
+    return hashlib.sha256(body.strip().encode("utf-8")).hexdigest()
 
-    Returns (not_entered_entries, files_scanned). Never echoes any words of the owner.
-    """
+
+def _read_owner_messages(
+    messages_dir: Path | None,
+    *,
+    now: datetime | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Read private owner-messages/<YYYY-MM-DD>.md metadata and checksums without returning message text."""
     if messages_dir is None:
         return [], 0
-    lead_lane, lead_recipient = _lead_lane_and_recipient()
-    referenced = {
-        ref
-        for item in tracked_items
-        if item["created_utc"] <= now and _owner_work(item, lead_lane)
-        for field in (("source_ref",) if item["kind"] == "handoff_note" else ("source_ref", "statement"))
-        for ref in _OWNER_MSG_ID_RE.findall(item.get(field) or "")
-    }
-
     try:
         files = sorted(messages_dir.iterdir(), key=lambda p: p.name)
     except OSError:
         return [], 0
 
-    unmatched: list[dict[str, Any]] = []
+    parsed_messages: list[dict[str, Any]] = []
     files_scanned = 0
     for path in files:
         match = _OWNER_MSG_FILE_RE.fullmatch(path.name)
@@ -1946,7 +1948,7 @@ def _scan_unentered_owner_messages(
             file_date = datetime.fromisoformat(f"{day}T00:00:00+00:00")
         except ValueError:
             continue
-        if file_date > now:
+        if now is not None and file_date > now:
             continue
         try:
             if path.is_symlink() or not path.is_file():
@@ -1976,47 +1978,194 @@ def _scan_unentered_owner_messages(
                 msg_dt = datetime.fromisoformat(f"{day}T{hm}:00+00:00")
             except ValueError:
                 continue
-            if msg_dt > now:
-                continue
-            age_hours = (now - msg_dt).total_seconds() / 3600.0
-            if age_hours < OWNER_ORDERS_NOT_ENTERED_GRACE_HOURS:
-                continue
-            if not (_OWNER_MSG_DIRECTIVE_RE.search(body) or body.rstrip().endswith("?")):
+            if now is not None and msg_dt > now:
                 continue
             ident = f"MSG-{day.replace('-', '')}-{hm.replace(':', '')}"
             if occurrences[hm] > 1:
                 ident += f"-{occurrences[hm]}"
-            if ident in referenced:
-                continue
-            flags = ["not_entered"]
-            if is_standing_step_text(body, ""):
-                flags.append("standing_step_candidate")
-            unmatched.append({
+            parsed_messages.append({
                 "id": ident,
-                "alias": None,
-                "kind": "owner_message",
-                "category": "not_entered",
-                "lane": lead_lane,
-                "owner": lead_recipient,
-                "status": "not_entered",
-                "parent_id": None,
-                "created_utc": _format_utc(msg_dt),
-                "_created_dt": msg_dt,
-                "age_days": round(age_hours / 24.0, 1),
-                "target_utc": None,
-                "overdue": False,
-                "summary": f"Owner message of {day} {hm}Z was not entered in the tracker",
-                "summary_withheld": True,
-                "issues": [],
-                "issue_state": "missing",
-                "red_flags": flags,
-                "missing": f"not entered in the tracker (check private owner-messages/{day}.md at {hm}Z)",
-                "standing_check": None,
-                "proof": {"evidence_count": 0, "qualifying_count": 0, "last_evidence_at": None},
-                "joined_ids": [],
-                "_tier": 1,
-                "_fingerprint": "",
+                "day": day,
+                "hm": hm,
+                "created_dt": msg_dt,
+                "text_sha256": _owner_message_text_sha256(body),
+                "is_directive": bool(_OWNER_MSG_DIRECTIVE_RE.search(body) or body.rstrip().endswith("?")),
+                "is_standing_step": is_standing_step_text(body, ""),
             })
+    return parsed_messages, files_scanned
+
+
+def parse_owner_message_verdict_event(event: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Parse one driver_state.event row for owner_message_verdict."""
+    raw = event.get("to_value")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = json_depth.loads(raw, max_depth=8)  # not-a-parameter: JSON depth safety bound
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    msg_id = parsed.get("message_id")
+    verdict = parsed.get("verdict")
+    if not isinstance(msg_id, str) or _OWNER_MSG_ID_RE.fullmatch(msg_id) is None:
+        return None
+    if not isinstance(verdict, str) or verdict not in {"NO_ORDER", "ENTERED", "RETRACTED"}:
+        return None
+    entry_id = parsed.get("entry_id")
+    text_sha256 = parsed.get("text_sha256")
+    operator_ref = parsed.get("operator_ref")
+    if verdict == "RETRACTED":
+        entry_id = None
+        text_sha256 = None
+    else:
+        if not isinstance(text_sha256, str) or _SHA256_HEX_RE.fullmatch(text_sha256) is None:
+            return None
+        if verdict == "ENTERED":
+            if not isinstance(entry_id, str) or not entry_id.strip():
+                return None
+            entry_id = entry_id.strip()
+        else:
+            entry_id = None
+    if operator_ref is not None and not isinstance(operator_ref, str):
+        operator_ref = None
+    utc_val = event.get("utc")
+    return {
+        "item_id": event.get("item_id"),
+        "message_id": msg_id,
+        "verdict": verdict,
+        "entry_id": entry_id,
+        "text_sha256": text_sha256,
+        "operator_ref": operator_ref,
+        "reason": str(event.get("reason") or ""),
+        "actor": str(event.get("actor") or ""),
+        "utc": utc_val,
+    }
+
+
+def _load_owner_message_verdicts(
+    conn: psycopg.Connection[DictRow],
+    *,
+    as_of: datetime | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Reconstruct latest owner-message verdict per message_id from driver_state.event."""
+    rows = conn.execute(
+        "SELECT item_id, actor, to_value, reason, utc FROM driver_state.event "
+        "WHERE what = %s ORDER BY utc ASC, ctid ASC",
+        (OWNER_MESSAGE_VERDICT_EVENT,),
+    ).fetchall()
+    latest: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if as_of is not None and isinstance(row.get("utc"), datetime) and row["utc"] > as_of:
+            continue
+        parsed = parse_owner_message_verdict_event(row)
+        if parsed is not None:
+            latest[parsed["message_id"]] = parsed
+    return latest
+
+
+def _ensure_owner_message_verdicts_anchor(conn: psycopg.Connection[DictRow]) -> str:
+    """Return or create the single dropped anchor item carrying NO_ORDER message verdict events."""
+    row = conn.execute(
+        "SELECT id FROM driver_state.item WHERE alias = %s",
+        (OWNER_MESSAGE_VERDICTS_ALIAS,),
+    ).fetchone()
+    if row is not None:
+        return cast(str, row["id"])
+    created = conn.execute(
+        "INSERT INTO driver_state.item (alias,lane,kind,statement,owner,done_when,status) "
+        "VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+        (
+            OWNER_MESSAGE_VERDICTS_ALIAS,
+            "owner-messages",
+            "decision",
+            "Anchor entry for owner-message verdict events",
+            "system",
+            "recorded",
+            "dropped",
+        ),
+    ).fetchone()
+    if created is None:
+        raise ValueError("anchor item insert returned no ID")
+    return cast(str, created["id"])
+
+
+def _scan_unentered_owner_messages(
+    messages_dir: Path | None,
+    tracked_items: list[dict[str, Any]],
+    now: datetime,
+    *,
+    active_verdicts: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Scan private owner-messages/<YYYY-MM-DD>.md for directives never entered in the tracker.
+
+    Returns (not_entered_entries, files_scanned). Never echoes any words of the owner.
+    """
+    if messages_dir is None:
+        return [], 0
+    lead_lane, lead_recipient = _lead_lane_and_recipient()
+    referenced = {
+        ref
+        for item in tracked_items
+        if item["created_utc"] <= now and _owner_work(item, lead_lane)
+        for field in (("source_ref",) if item["kind"] == "handoff_note" else ("source_ref", "statement"))
+        for ref in _OWNER_MSG_ID_RE.findall(item.get(field) or "")
+    }
+
+    parsed_messages, files_scanned = _read_owner_messages(messages_dir, now=now)
+    verdicts = active_verdicts or {}
+    unmatched: list[dict[str, Any]] = []
+    for msg in parsed_messages:
+        msg_dt: datetime = msg["created_dt"]
+        age_hours = (now - msg_dt).total_seconds() / 3600.0
+        if age_hours < OWNER_ORDERS_NOT_ENTERED_GRACE_HOURS:
+            continue
+        if not msg["is_directive"]:
+            continue
+        ident = msg["id"]
+        if ident in referenced:
+            continue
+        verdict = verdicts.get(ident)
+        verdict_kind = verdict.get("verdict") if verdict is not None else None
+        if (
+            verdict is not None
+            and isinstance(verdict_kind, str)
+            and verdict_kind in OWNER_ORDERS_MESSAGE_VERDICTS
+            and verdict.get("text_sha256") == msg["text_sha256"]
+        ):
+            continue
+        day = msg["day"]
+        hm = msg["hm"]
+        flags = ["not_entered"]
+        if msg["is_standing_step"]:
+            flags.append("standing_step_candidate")
+        unmatched.append({
+            "id": ident,
+            "alias": None,
+            "kind": "owner_message",
+            "category": "not_entered",
+            "lane": lead_lane,
+            "owner": lead_recipient,
+            "status": "not_entered",
+            "parent_id": None,
+            "created_utc": _format_utc(msg_dt),
+            "_created_dt": msg_dt,
+            "age_days": round(age_hours / 24.0, 1),
+            "target_utc": None,
+            "overdue": False,
+            "summary": f"Owner message of {day} {hm}Z was not entered in the tracker",
+            "summary_withheld": True,
+            "issues": [],
+            "issue_state": "missing",
+            "red_flags": flags,
+            "missing": f"not entered in the tracker (check private owner-messages/{day}.md at {hm}Z)",
+            "standing_check": None,
+            "proof": {"evidence_count": 0, "qualifying_count": 0, "last_evidence_at": None},
+            "joined_ids": [],
+            "_tier": 1,
+            "_fingerprint": "",
+            "_text_sha256": msg["text_sha256"],
+        })
     return unmatched, files_scanned
 
 
@@ -2108,6 +2257,7 @@ def owner_orders_list(
     min_age_days: float = 0,
     limit: int = OWNER_ORDERS_MAX_LINES,
     include_all: bool = False,
+    legacy_done: bool = False,
     as_of: datetime | None = None,
     owner_messages_dir: Path | None = None,
     scan_owner_messages: bool = True,
@@ -2186,7 +2336,13 @@ def owner_orders_list(
                 done_at_by_item[row["item_id"]] = row["utc"]
 
     msg_dir = _resolve_owner_messages_dir(owner_messages_dir) if scan_owner_messages else None
-    not_entered_entries, owner_messages_files = _scan_unentered_owner_messages(msg_dir, tracked, now)
+    active_verdicts: dict[str, dict[str, Any]] = {}
+    if msg_dir is not None:
+        all_verdicts = _load_owner_message_verdicts(conn, as_of=now if as_of is not None else None)
+        active_verdicts = {mid: v for mid, v in all_verdicts.items() if v["verdict"] != "RETRACTED"}
+    not_entered_entries, owner_messages_files = _scan_unentered_owner_messages(
+        msg_dir, tracked, now, active_verdicts=active_verdicts
+    )
 
     repo_maps = _fleet_repo_maps()
     public_keys = _public_repo_keys()
@@ -2207,6 +2363,7 @@ def owner_orders_list(
     }
 
     red_candidates: dict[str, dict[str, Any]] = {}
+    legacy_done_candidates: list[dict[str, Any]] = []
     for row in items_rows:
         ident = row["id"]
         kind = row["kind"]
@@ -2239,6 +2396,51 @@ def owner_orders_list(
             done_at = done_at_by_item.get(ident)
             if done_at is not None and done_at < ORDER_PROOF_RULE_MERGED_UTC:
                 dispositions["finished_without_later_proof"] += 1
+                if legacy_done:
+                    legacy_issues: list[str] = []
+                    seen_legacy_issues: set[str] = set()
+                    for link_row in links_by_item[ident]:
+                        if link_row["kind"] == "issue":
+                            for ref in _extract_qualified_issues(link_row["ref"], repo_maps):
+                                if ref not in seen_legacy_issues:
+                                    seen_legacy_issues.add(ref)
+                                    legacy_issues.append(ref)
+                    for source_text in (row.get("source_ref") or "", stmt, dw):
+                        for ref in _extract_qualified_issues(source_text, repo_maps):
+                            if ref not in seen_legacy_issues:
+                                seen_legacy_issues.add(ref)
+                                legacy_issues.append(ref)
+                    legacy_done_candidates.append({
+                        "id": ident,
+                        "alias": None,
+                        "kind": kind,
+                        "category": "decision" if kind == "decision" else "order",
+                        "lane": row["lane"],
+                        "owner": row["owner"] or row["lane"],
+                        "status": row["status"],
+                        "parent_id": row.get("parent_id"),
+                        "created_utc": _format_utc(created_utc),
+                        "_created_dt": created_utc,
+                        "age_days": round(age_days, 1),
+                        "target_utc": _format_utc(target_utc) if target_utc is not None else None,
+                        "overdue": overdue_target,
+                        "summary": "",
+                        "summary_withheld": True,
+                        "issues": legacy_issues,
+                        "issue_state": "linked" if legacy_issues else "missing",
+                        "red_flags": [],
+                        "missing": "finished before the later proof rule without qualifying proof",
+                        "standing_check": None,
+                        "proof": {
+                            "evidence_count": len(ev_rows),
+                            "qualifying_count": len(qualifying),
+                            "last_evidence_at": _format_utc(latest_ev_utc) if latest_ev_utc is not None else None,
+                        },
+                        "joined_ids": [],
+                        "cost_score": 0,
+                        "_statement": "" if kind == "handoff_note" else stmt,
+                        "_alias": row.get("alias"),
+                    })
                 continue
 
         issues: list[str] = []
@@ -2382,12 +2584,17 @@ def owner_orders_list(
         entry["cost_score"] = cost_score
         ranked.append(entry)
 
-    if include_all:
-        ranked.sort(key=lambda item: (item["_created_dt"], item["id"]))
+    if legacy_done:
+        legacy_done_candidates.sort(key=lambda item: (item["_created_dt"], item["id"]))
+        selected = legacy_done_candidates
+        groups_total = len(ranked)
     else:
-        ranked.sort(key=lambda item: (item["_tier"], -item["cost_score"], item["_created_dt"], len(item["id"]), item["id"]))
-    groups_total = len(ranked)
-    selected = ranked if include_all else ranked[: max(0, limit)]
+        if include_all:
+            ranked.sort(key=lambda item: (item["_created_dt"], item["id"]))
+        else:
+            ranked.sort(key=lambda item: (item["_tier"], -item["cost_score"], item["_created_dt"], len(item["id"]), item["id"]))
+        groups_total = len(ranked)
+        selected = ranked if include_all else ranked[: max(0, limit)]
     for entry in selected:
         if "_statement" not in entry:  # a message that was not entered comes without its words
             continue
@@ -2416,7 +2623,7 @@ def owner_orders_list(
         "unproven_total": unproven_total,
         "groups_total": groups_total,
         "shown": len(cleaned_items),
-        "overflow": max(0, groups_total - len(cleaned_items)),
+        "overflow": 0 if legacy_done else max(0, groups_total - len(cleaned_items)),
         "owner_messages_files_scanned": owner_messages_files,
     }
     counts["owner_line"] = owner_orders_line(counts)
@@ -2427,6 +2634,7 @@ def owner_orders_list(
         "limit": limit,
         "counts": counts,
         "reduction_method": (
+            "Entries finished before the later proof rule without qualifying proof, oldest first." if legacy_done else
             "All unproven orders, oldest first." if include_all else
             f"Top {limit} groups ranked by urgency, cost and age. Use --all for every order, oldest first."
         ),
@@ -2712,7 +2920,7 @@ def _validate_apply_text(value: str, label: str) -> str:
 
 def _validate_apply_operator_ref(operator_ref: str | None) -> str:
     if not isinstance(operator_ref, str):
-        raise ValueError("--operator-ref is required when closing entries (REPLACED, DOUBLE, PAST)")
+        raise ValueError("--operator-ref is required when closing entries or marking messages NO_ORDER (REPLACED, DOUBLE, PAST, NO_ORDER)")
     cleaned = _validate_apply_text(operator_ref, "--operator-ref")
     if cleaned.lower() in _ORDER_PLACEHOLDER_EXCERPTS or len(cleaned) < 3:
         raise ValueError("--operator-ref must be a real operator reference, e.g. 'OO-123' or 'yes of 2026-12-28 16:09Z'")
@@ -2749,8 +2957,9 @@ def owner_orders_apply(
     *,
     apply: bool = False,
     operator_ref: str | None = None,
+    owner_messages_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Validate and optionally apply a TSV batch of order verdicts in one transaction."""
+    """Validate and optionally apply a TSV batch of order and message verdicts in one transaction."""
     if file_path.is_symlink() or not file_path.is_file():
         raise ValueError("apply file does not exist or is not a regular file")
     try:
@@ -2781,10 +2990,20 @@ def owner_orders_apply(
         if any(not ch.isprintable() or unicodedata.category(ch) in _LINK_DISALLOWED_UNICODE_CATS for ch in raw_id):
             errors.append(f"line {line_no}: invalid characters in item id")
             continue
-        norm_id = _normalize_apply_item_id(raw_id)
+        is_message = bool(_OWNER_MSG_ID_RE.fullmatch(raw_id))
+        norm_id = raw_id if is_message else _normalize_apply_item_id(raw_id)
         label = _safe_error_label(line_no, raw_id)
-        if raw_verdict not in OWNER_ORDERS_APPLY_VERDICTS:
-            errors.append(f"{label}: invalid verdict (expected one of {', '.join(sorted(OWNER_ORDERS_APPLY_VERDICTS))})")
+        if is_message:
+            if raw_verdict not in OWNER_ORDERS_MESSAGE_VERDICTS:
+                errors.append(
+                    f"{label}: invalid verdict for message id "
+                    f"(expected one of {', '.join(sorted(OWNER_ORDERS_MESSAGE_VERDICTS))})"
+                )
+                continue
+        elif raw_verdict not in OWNER_ORDERS_ITEM_VERDICTS:
+            errors.append(
+                f"{label}: invalid verdict (expected one of {', '.join(sorted(OWNER_ORDERS_ITEM_VERDICTS))})"
+            )
             continue
         if not raw_reason:
             errors.append(f"{label}: missing reason")
@@ -2792,25 +3011,45 @@ def owner_orders_apply(
         if any(not ch.isprintable() or unicodedata.category(ch) in _LINK_DISALLOWED_UNICODE_CATS for ch in raw_reason):
             errors.append(f"{label}: reason must be printable single-line text")
             continue
-        if raw_repl:
-            if raw_verdict not in {"REPLACED", "DOUBLE"}:
-                errors.append(f"{label}: replacement id is only allowed for REPLACED or DOUBLE")
-                continue
-            if any(not ch.isprintable() or unicodedata.category(ch) in _LINK_DISALLOWED_UNICODE_CATS for ch in raw_repl):
-                errors.append(f"{label}: invalid characters in replacement id")
-                continue
-        norm_issue: str | None = None
-        if raw_issue:
-            try:
-                norm_issue = _normalize_apply_issue_ref(raw_issue, repo_maps)
-            except ValueError as exc:
-                errors.append(f"{label}: {exc}")
-                continue
-        elif raw_verdict == "OPEN":
-            errors.append(f"{label}: OPEN requires an issue")
+        if is_message and raw_reason.lower() in _ORDER_PLACEHOLDER_EXCERPTS:
+            errors.append(f"{label}: reason must explain why the message got {raw_verdict}")
             continue
+        if is_message:
+            if raw_verdict == "ENTERED":
+                if not raw_repl:
+                    errors.append(f"{label}: ENTERED requires an existing tracker entry id in column 4")
+                    continue
+                if any(not ch.isprintable() or unicodedata.category(ch) in _LINK_DISALLOWED_UNICODE_CATS for ch in raw_repl):
+                    errors.append(f"{label}: invalid characters in entry id")
+                    continue
+            elif raw_repl:
+                errors.append(f"{label}: entry id is only allowed for ENTERED")
+                continue
+            if raw_issue:
+                errors.append(f"{label}: issue column is not used for message verdicts")
+                continue
+            norm_issue = None
+        else:
+            if raw_repl:
+                if raw_verdict not in {"REPLACED", "DOUBLE"}:
+                    errors.append(f"{label}: replacement id is only allowed for REPLACED or DOUBLE")
+                    continue
+                if any(not ch.isprintable() or unicodedata.category(ch) in _LINK_DISALLOWED_UNICODE_CATS for ch in raw_repl):
+                    errors.append(f"{label}: invalid characters in replacement id")
+                    continue
+            norm_issue = None
+            if raw_issue:
+                try:
+                    norm_issue = _normalize_apply_issue_ref(raw_issue, repo_maps)
+                except ValueError as exc:
+                    errors.append(f"{label}: {exc}")
+                    continue
+            elif raw_verdict == "OPEN":
+                errors.append(f"{label}: OPEN requires an issue")
+                continue
         parsed_rows.append({
             "line_no": line_no,
+            "is_message": is_message,
             "raw_id": raw_id,
             "norm_id": norm_id,
             "verdict": raw_verdict,
@@ -2831,11 +3070,27 @@ def owner_orders_apply(
         except ValueError as exc:
             errors.append(str(exc))
 
-    # Resolve all referenced IDs in one batch query (locking target rows when applying).
+    has_msg_rows = any(r["is_message"] for r in parsed_rows)
+    messages_by_id: dict[str, dict[str, Any]] = {}
+    active_verdicts: dict[str, dict[str, Any]] = {}
+    if has_msg_rows:
+        if apply:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext('driver_state.owner_message_verdicts'), 0)")
+        msg_dir = _resolve_owner_messages_dir(owner_messages_dir)
+        scanned_messages, _ = _read_owner_messages(msg_dir, now=None)
+        messages_by_id = {m["id"]: m for m in scanned_messages}
+        all_verdicts = _load_owner_message_verdicts(conn)
+        active_verdicts = {mid: v for mid, v in all_verdicts.items() if v["verdict"] != "RETRACTED"}
+
+    # Resolve all referenced tracker IDs in one batch query (locking target rows when applying).
     lookup_tokens = sorted({
         tok
         for r in parsed_rows
-        for tok in (r["raw_id"], r["norm_id"], r["raw_repl"], r["norm_repl"])
+        for tok in (
+            (r["raw_repl"], r["norm_repl"])
+            if r["is_message"]
+            else (r["raw_id"], r["norm_id"], r["raw_repl"], r["norm_repl"])
+        )
         if tok
     })
     by_id: dict[str, dict[str, Any]] = {}
@@ -2856,10 +3111,43 @@ def owner_orders_apply(
 
     resolved_targets: list[str] = []
     seen_ids: set[str] = set()
+    seen_msg_ids: set[str] = set()
     plan_rows: list[dict[str, Any]] = []
     for row in parsed_rows:
-        item = _resolve_apply_ref(row["raw_id"], by_id, by_alias)
         label = _safe_error_label(row["line_no"], row["raw_id"])
+        if row["is_message"]:
+            msg_id = cast(str, row["norm_id"])
+            if msg_id in seen_msg_ids:
+                errors.append(f"line {row['line_no']} ({msg_id}): duplicate message id in file")
+                continue
+            seen_msg_ids.add(msg_id)
+            msg_info = messages_by_id.get(msg_id)
+            if msg_info is None:
+                errors.append(f"{label}: unknown message id")
+                continue
+            resolved_entry: str | None = None
+            if row["verdict"] == "ENTERED":
+                entry_item = _resolve_apply_ref(row["raw_repl"], by_id, by_alias)
+                if entry_item is None:
+                    entry_label = row["norm_repl"] if re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", row["norm_repl"] or "") else ""
+                    errors.append(
+                        f"line {row['line_no']} ({msg_id}): unknown entry id"
+                        + (f" {entry_label}" if entry_label else "")
+                    )
+                    continue
+                if entry_item.get("alias") == OWNER_MESSAGE_VERDICTS_ALIAS:
+                    errors.append(f"line {row['line_no']} ({msg_id}): cannot link to internal verdict anchor")
+                    continue
+                resolved_entry = cast(str, entry_item["id"])
+            plan_rows.append({
+                **row,
+                "resolved_id": msg_id,
+                "resolved_entry": resolved_entry,
+                "text_sha256": msg_info["text_sha256"],
+            })
+            continue
+
+        item = _resolve_apply_ref(row["raw_id"], by_id, by_alias)
         if item is None:
             errors.append(f"{label}: unknown item id")
             continue
@@ -2868,6 +3156,9 @@ def owner_orders_apply(
             errors.append(f"line {row['line_no']} ({ident}): duplicate item id in file")
             continue
         seen_ids.add(ident)
+        if item.get("alias") == OWNER_MESSAGE_VERDICTS_ALIAS:
+            errors.append(f"line {row['line_no']} ({ident}): internal verdict anchor cannot be modified by owner-orders apply")
+            continue
         if item["kind"] == "owner_wait":
             errors.append(f"line {row['line_no']} ({ident}): owner_wait items cannot be modified by owner-orders apply")
             continue
@@ -2880,6 +3171,9 @@ def owner_orders_apply(
                     f"line {row['line_no']} ({ident}): unknown replacement id"
                     + (f" {repl_label}" if repl_label else "")
                 )
+                continue
+            if repl_item.get("alias") == OWNER_MESSAGE_VERDICTS_ALIAS:
+                errors.append(f"line {row['line_no']} ({ident}): cannot replace with internal verdict anchor")
                 continue
             resolved_repl = cast(str, repl_item["id"])
             if resolved_repl == ident:
@@ -2917,11 +3211,69 @@ def owner_orders_apply(
     entries_out: list[dict[str, Any]] = []
     counts_by_verdict: dict[str, int] = dict.fromkeys(sorted(OWNER_ORDERS_APPLY_VERDICTS), 0)
     changed_count = 0
+    anchor_id: str | None = None
 
     for plan in plan_rows:
         ident = plan["resolved_id"]
         verdict = plan["verdict"]
         reason = plan["reason"]
+        counts_by_verdict[verdict] += 1
+
+        if plan["is_message"]:
+            entry_id = plan["resolved_entry"]
+            text_sha256 = plan["text_sha256"]
+            current = active_verdicts.get(ident)
+            if current is None:
+                cur_msg_status = "not_entered"
+            elif current["text_sha256"] != text_sha256:
+                cur_msg_status = "text_changed"
+            else:
+                cur_msg_status = "no_order" if current["verdict"] == "NO_ORDER" else "entered"
+            new_msg_status = "no_order" if verdict == "NO_ORDER" else "entered"
+            will_change = not (
+                current is not None
+                and current["verdict"] == verdict
+                and current["entry_id"] == entry_id
+                and current["text_sha256"] == text_sha256
+            )
+            if apply and will_change:
+                if verdict == "NO_ORDER":
+                    if valid_operator_ref is None:
+                        raise ValueError("--operator-ref is required when marking messages NO_ORDER")
+                    if anchor_id is None:
+                        anchor_id = _ensure_owner_message_verdicts_anchor(conn)
+                    target_item_id = anchor_id
+                else:
+                    if entry_id is None:
+                        raise ValueError("ENTERED requires an existing tracker entry id")
+                    target_item_id = entry_id
+                payload = json.dumps(
+                    {
+                        "entry_id": entry_id,
+                        "message_id": ident,
+                        "operator_ref": valid_operator_ref,
+                        "text_sha256": text_sha256,
+                        "verdict": verdict,
+                    },
+                    sort_keys=True,
+                )
+                record_event(conn, target_item_id, OWNER_MESSAGE_VERDICT_EVENT, reason, payload)
+            if will_change:
+                changed_count += 1
+            entries_out.append({
+                "line": plan["line_no"],
+                "id": ident,
+                "verdict": verdict,
+                "current_status": cur_msg_status,
+                "current_kind": "owner_message",
+                "new_status": new_msg_status,
+                "new_kind": "owner_message",
+                "entry_id": entry_id,
+                "text_sha256": text_sha256,
+                "changed": will_change,
+            })
+            continue
+
         cur_status = plan["current_status"]
         cur_kind = plan["current_kind"]
         repl_id = plan["resolved_repl"]
@@ -2929,7 +3281,6 @@ def owner_orders_apply(
         is_sr = sr_active.get(ident, False)
         has_issue = issue is not None and issue in existing_issues[ident]
 
-        counts_by_verdict[verdict] += 1
         new_status = cur_status
         new_kind = cur_kind
         will_change = False
@@ -3032,6 +3383,157 @@ def owner_orders_apply(
     }
 
 
+def owner_orders_messages(
+    conn: psycopg.Connection[DictRow],
+    *,
+    as_of: datetime | None = None,
+    owner_messages_dir: Path | None = None,
+) -> dict[str, Any]:
+    """List unreviewed owner message IDs and metadata without ever printing message text."""
+    from psycopg import IsolationLevel
+
+    conn.isolation_level = IsolationLevel.REPEATABLE_READ
+    conn.read_only = True
+    if as_of is not None:
+        now = as_of.astimezone(UTC)
+    else:
+        as_of_row = conn.execute("SELECT now() AS as_of").fetchone()
+        if as_of_row is None:
+            raise ValueError("clock query returned no row")
+        now = as_of_row["as_of"]
+
+    lead_lane, _ = _lead_lane_and_recipient()
+    tracked = conn.execute(
+        "SELECT id, alias, lane, kind, parent_id, statement, source_ref, owner, target_utc, "
+        "done_when, status, created_utc, updated_utc "
+        "FROM driver_state.item "
+        "WHERE created_utc <= %s AND (lane = %s OR kind IN ('operator_order', 'decision', 'standing_order', 'owner_wait') "
+        "OR source_ref LIKE '%%MSG-%%' OR statement LIKE '%%MSG-%%') "
+        "ORDER BY created_utc ASC, id ASC",
+        (now, lead_lane),
+    ).fetchall()
+    msg_dir = _resolve_owner_messages_dir(owner_messages_dir)
+    active_verdicts: dict[str, dict[str, Any]] = {}
+    if msg_dir is not None:
+        all_verdicts = _load_owner_message_verdicts(conn, as_of=now if as_of is not None else None)
+        active_verdicts = {mid: v for mid, v in all_verdicts.items() if v["verdict"] != "RETRACTED"}
+    unmatched, files_scanned = _scan_unentered_owner_messages(msg_dir, tracked, now, active_verdicts=active_verdicts)
+    unmatched.sort(key=lambda item: (item["_created_dt"], item["id"]))
+    messages_out = [
+        {
+            "id": item["id"],
+            "created_utc": item["created_utc"],
+            "age_days": item["age_days"],
+            "red_flags": list(item["red_flags"]),
+            "text_sha256": item["_text_sha256"],
+        }
+        for item in unmatched
+    ]
+    return {
+        "schema": OWNER_MESSAGES_SCHEMA_VERSION,
+        "as_of": _format_utc(now),
+        "total": len(messages_out),
+        "files_scanned": files_scanned,
+        "messages": messages_out,
+    }
+
+
+def owner_orders_verdicts(
+    conn: psycopg.Connection[DictRow],
+    *,
+    include_all: bool = False,
+    as_of: datetime | None = None,
+    owner_messages_dir: Path | None = None,
+) -> dict[str, Any]:
+    """List recorded owner-message verdicts and their checksum status without printing message text."""
+    from psycopg import IsolationLevel
+
+    conn.isolation_level = IsolationLevel.REPEATABLE_READ
+    conn.read_only = True
+    if as_of is not None:
+        now = as_of.astimezone(UTC)
+    else:
+        as_of_row = conn.execute("SELECT now() AS as_of").fetchone()
+        if as_of_row is None:
+            raise ValueError("clock query returned no row")
+        now = as_of_row["as_of"]
+
+    latest = _load_owner_message_verdicts(conn, as_of=now if as_of is not None else None)
+    msg_dir = _resolve_owner_messages_dir(owner_messages_dir)
+    messages_by_id: dict[str, dict[str, Any]] = {}
+    if msg_dir is not None:
+        scanned, _ = _read_owner_messages(msg_dir, now=now if as_of is not None else None)
+        messages_by_id = {m["id"]: m for m in scanned}
+
+    verdicts_out: list[dict[str, Any]] = []
+    for msg_id in sorted(latest):
+        entry = latest[msg_id]
+        if not include_all and entry["verdict"] == "RETRACTED":
+            continue
+        if entry["verdict"] == "RETRACTED":
+            state = "retracted"
+        elif msg_dir is None:
+            state = "unchecked"
+        elif msg_id not in messages_by_id:
+            state = "message_missing"
+        elif messages_by_id[msg_id]["text_sha256"] != entry["text_sha256"]:
+            state = "text_changed"
+        else:
+            state = "active"
+        utc_val = entry.get("utc")
+        verdicts_out.append({
+            "message_id": msg_id,
+            "verdict": entry["verdict"],
+            "entry_id": entry["entry_id"],
+            "reason": entry["reason"],
+            "operator_ref": entry["operator_ref"],
+            "actor": entry["actor"],
+            "recorded_utc": _format_utc(utc_val) if isinstance(utc_val, datetime) else None,
+            "text_sha256": entry["text_sha256"],
+            "state": state,
+        })
+    return {
+        "schema": OWNER_MESSAGE_VERDICTS_SCHEMA_VERSION,
+        "as_of": _format_utc(now),
+        "total": len(verdicts_out),
+        "verdicts": verdicts_out,
+    }
+
+
+def owner_orders_retract_verdict(
+    conn: psycopg.Connection[DictRow],
+    message_id: str,
+    reason: str,
+) -> dict[str, Any]:
+    """Take back the active verdict for one owner message so it counts again."""
+    cleaned_id = message_id.strip()
+    if _OWNER_MSG_ID_RE.fullmatch(cleaned_id) is None:
+        raise ValueError("message id must match MSG-YYYYMMDD-HHMM (with optional -N suffix)")
+    cleaned_reason = _validate_apply_text(reason, "--reason")
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('driver_state.owner_message_verdicts'), 0)")
+    latest = _load_owner_message_verdicts(conn)
+    current = latest.get(cleaned_id)
+    if current is None or current["verdict"] == "RETRACTED":
+        raise ValueError(f"no active verdict recorded for {cleaned_id}")
+    target_item_id = cast(str, current["item_id"])
+    payload = json.dumps(
+        {
+            "entry_id": None,
+            "message_id": cleaned_id,
+            "verdict": "RETRACTED",
+        },
+        sort_keys=True,
+    )
+    record_event(conn, target_item_id, OWNER_MESSAGE_VERDICT_EVENT, cleaned_reason, payload)
+    return {
+        "schema": OWNER_MESSAGE_VERDICT_RETRACT_SCHEMA_VERSION,
+        "message_id": cleaned_id,
+        "previous_verdict": current["verdict"],
+        "previous_entry_id": current["entry_id"],
+        "retracted": True,
+    }
+
+
 def owner_orders_parser(subs: argparse._SubParsersAction) -> None:
     group = subs.add_parser(
         "owner-orders",
@@ -3068,6 +3570,11 @@ def owner_orders_parser(subs: argparse._SubParsersAction) -> None:
         help=f"Maximum ranked items to return (default {OWNER_ORDERS_MAX_LINES})",
     )
     listing.add_argument("--all", action="store_true", help="Return every unproven item separately, oldest first")
+    listing.add_argument(
+        "--legacy-done",
+        action="store_true",
+        help="Return entries finished before the later proof rule without qualifying proof, oldest first",
+    )
     listing.add_argument("--as-of", metavar="UTC", help="Evaluate at an explicit UTC timestamp (for replay tests)")
     listing.add_argument("--owner-messages-dir", type=Path, help="Override private owner-messages directory")
 
@@ -3111,26 +3618,65 @@ def owner_orders_parser(subs: argparse._SubParsersAction) -> None:
     apply_cmd = commands.add_parser(
         "apply",
         description=(
-            "Validate and apply a tab-separated verdict file (id, verdict, reason, optional replacement id, optional issue) "
-            "in one transaction. Trial by default; pass --apply to write."
+            "Validate and apply a tab-separated verdict file for tracker entries (HOLDS, REPLACED, DOUBLE, PAST, OPEN, UNKNOWN) "
+            "and owner message IDs (NO_ORDER, ENTERED) in one transaction. Trial by default; pass --apply to write."
         ),
         epilog=epilog(
             "apply verdicts.tsv --operator-ref 'yes of 2026-12-28 16:09Z' --apply",
-            "Print one owner_orders_apply.v1 JSON object to stdout. Reopen any entry with: status <ID> open --reason '...'.",
+            "Print one owner_orders_apply.v1 JSON object to stdout. "
+            "Reopen any entry with: status <ID> open --reason '...'. "
+            "Take back a message verdict with: owner-orders retract-verdict <MSG-ID> --reason '...'.",
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
     )
-    apply_cmd.add_argument("file", type=Path, help="Tab-separated file: id, verdict, reason, [replacement_id], [issue]")
+    apply_cmd.add_argument("file", type=Path, help="Tab-separated file: id, verdict, reason, [replacement_or_entry_id], [issue]")
     apply_cmd.add_argument("--apply", action="store_true", help="Write changes to the database (default: trial only)")
     apply_cmd.add_argument(
         "--operator-ref",
         default=None,
         metavar="REF",
-        help="Operator approval reference given once for the file (required for REPLACED, DOUBLE, PAST)",
+        help="Operator approval reference given once for the file (required for REPLACED, DOUBLE, PAST, NO_ORDER)",
     )
+    apply_cmd.add_argument("--owner-messages-dir", type=Path, help="Override private owner-messages directory")
 
-    for command in (listing, set_check, digest, apply_cmd):
+    messages_cmd = commands.add_parser(
+        "messages",
+        description="List unreviewed owner message IDs and metadata without printing any words of the owner.",
+        epilog=epilog("messages --json", "Print owner_messages.v1 JSON (or one ID per line without --json)."),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    messages_cmd.add_argument("--json", action="store_true", help="Emit owner_messages.v1 JSON")
+    messages_cmd.add_argument("--as-of", metavar="UTC", help="Evaluate at an explicit UTC timestamp")
+    messages_cmd.add_argument("--owner-messages-dir", type=Path, help="Override private owner-messages directory")
+
+    verdicts_cmd = commands.add_parser(
+        "verdicts",
+        description="List recorded owner-message verdicts and their checksum status without printing message text.",
+        epilog=epilog("verdicts --json", "Print owner_message_verdicts.v1 JSON (or one line per verdict without --json)."),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    verdicts_cmd.add_argument("--json", action="store_true", help="Emit owner_message_verdicts.v1 JSON")
+    verdicts_cmd.add_argument("--all", action="store_true", help="Include retracted verdicts")
+    verdicts_cmd.add_argument("--as-of", metavar="UTC", help="Evaluate at an explicit UTC timestamp")
+    verdicts_cmd.add_argument("--owner-messages-dir", type=Path, help="Override private owner-messages directory")
+
+    retract_cmd = commands.add_parser(
+        "retract-verdict",
+        description="Take back the active verdict for one owner message so it counts again.",
+        epilog=epilog(
+            "retract-verdict MSG-20261220-0910 --reason 'Re-read as a real order'",
+            "Print one owner_message_verdict_retract.v1 JSON object to stdout.",
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    retract_cmd.add_argument("message_id", help="Owner message ID, e.g. MSG-20261220-0910")
+    retract_cmd.add_argument("--reason", required=True, help="Why the verdict is being taken back")
+
+    for command in (listing, set_check, digest, apply_cmd, messages_cmd, verdicts_cmd, retract_cmd):
         command.add_argument(
             "--actor",
             default=os.environ.get("LU_INBOX_WORKER") or os.environ.get("LU_DRIVER_STATE_ACTOR") or getpass.getuser(),
@@ -3445,6 +3991,7 @@ def execute(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> tupl
                 min_age_days=args.min_age_days,
                 limit=args.limit,
                 include_all=args.all,
+                legacy_done=args.legacy_done,
                 as_of=timestamp(args.as_of) if args.as_of else None,
                 owner_messages_dir=args.owner_messages_dir,
             ), 0
@@ -3468,7 +4015,42 @@ def execute(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> tupl
                 args.file,
                 apply=args.apply,
                 operator_ref=args.operator_ref,
+                owner_messages_dir=args.owner_messages_dir,
             ), 0
+        if args.owner_orders_verb == "messages":
+            result = owner_orders_messages(
+                conn,
+                as_of=timestamp(args.as_of) if args.as_of else None,
+                owner_messages_dir=args.owner_messages_dir,
+            )
+            if args.json:
+                return result, 0
+            if not result["messages"]:
+                return "No unreviewed owner messages.", 0
+            return "\n".join(
+                f"{m['id']} {m['created_utc']} ({m['age_days']}d) {','.join(m['red_flags'])}"
+                for m in result["messages"]
+            ), 0
+        if args.owner_orders_verb == "verdicts":
+            result = owner_orders_verdicts(
+                conn,
+                include_all=args.all,
+                as_of=timestamp(args.as_of) if args.as_of else None,
+                owner_messages_dir=args.owner_messages_dir,
+            )
+            if args.json:
+                return result, 0
+            if not result["verdicts"]:
+                return "No message verdicts recorded.", 0
+            return "\n".join(
+                f"{v['message_id']} {v['verdict']}"
+                + (f" {v['entry_id']}" if v["entry_id"] else "")
+                + f" {v['state']} {text(v['recorded_utc'])} {text(v['actor'])} | {text(v['reason'])}"
+                for v in result["verdicts"]
+            ), 0
+        if args.owner_orders_verb == "retract-verdict":
+            context(conn, args.actor)
+            return owner_orders_retract_verdict(conn, args.message_id, args.reason), 0
         context(conn, args.actor)
         ident = resolve(conn, args.id)
         return owner_orders_set_check(conn, ident, args.check, args.period_hours), 0
@@ -3644,15 +4226,25 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("DRIVER_STATE_TASKS_DIR_UNSET: set LU_TASKS_DIR or pass --tasks-dir")
         with connect() as conn:
             if args.verb == "render" or (
-                args.verb == "owner-orders" and args.owner_orders_verb == "apply" and not args.apply
+                args.verb == "owner-orders"
+                and (
+                    (args.owner_orders_verb == "apply" and not args.apply)
+                    or args.owner_orders_verb in {"messages", "verdicts"}
+                )
             ):
-                # Read open asks and answers (or trial an apply file) from one read-only snapshot.
+                # Read open asks and answers (or trial/read owner-orders views) from one read-only snapshot.
                 conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
                 if args.verb == "owner-orders":
                     conn.read_only = True
             if (args.verb == "add" and args.kind == "handoff_note") or (
                 args.verb == "owner-wait" and args.owner_wait_verb != "list"
-            ) or (args.verb == "owner-orders" and args.owner_orders_verb == "apply" and args.apply):
+            ) or (
+                args.verb == "owner-orders"
+                and (
+                    (args.owner_orders_verb == "apply" and args.apply)
+                    or args.owner_orders_verb == "retract-verdict"
+                )
+            ):
                 # Read writes committed by the previous holder of the advisory or row lock.
                 conn.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
             output, code = execute(conn, args)

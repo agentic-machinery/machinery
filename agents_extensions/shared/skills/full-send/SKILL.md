@@ -40,8 +40,7 @@ At every step boundary, and while you wait, drain your inbox for a
 3. **[Prove it](references/delivery.md#proof)** before you push:
    - run every changed command, recipe or lab step on the pinned version, drive each new error branch
      once, and check each changed claim against its source;
-   - run Ruff, `lu_machinery/lint/mypy_ratchet.py`, the affected tests and, in machinery,
-     `bash .github/workflows/semgrep-check.sh "origin/$BASE"` on the committed candidate;
+   - run Ruff, `lu_machinery/lint/mypy_ratchet.py` and the affected tests on the committed candidate;
    - run [verify](../verify/SKILL.md) for each area the diff touches, before the commit and again
      before landing. A non-zero exit blocks both;
    - read the whole diff, and run [blast-radius](../blast-radius/SKILL.md) when consumers are at risk.
