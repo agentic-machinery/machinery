@@ -173,7 +173,7 @@ def _failed_turn(turn: dict[str, Any]) -> bool:
 
 
 def handed_off_by(
-    prompt: bytes, stream: str | None, *, lease_digest: str | None = None,
+    prompt: bytes, stream: str | None, *, lease_digest: str | None = None, retry_generation: int | None = None,
 ) -> dict[str, Any] | None:
     """Verify a receipt, or for live adoption only, the exact lease in this launch's Monitor conflict."""
     if not prompt.startswith(_SUCCESSOR_LINE):
@@ -194,8 +194,15 @@ def handed_off_by(
         raise LineageRefusal("turn_timing_invalid")
     from lu_machinery.dispatcher.host_admission import _record_matches_turn_lease
 
+    reason = turn.get("turn_lease_disposition_reason")
+    if retry_generation is not None and isinstance(reason, str) and reason.startswith("adoption_aborted:"):
+        # Only the immediately following generation can consume a proven pre-launch abort.
+        if turn.get("turn_lease_disposition") != "released" or reason != f"adoption_aborted:{retry_generation - 1}":
+            raise LineageRefusal("predecessor_not_last_holder")
+        if _failed_turn(turn):
+            lease_digest = link_id
     matched = stream and lease_digest and _record_matches_turn_lease(turn, stream, lease_digest)
-    if not matched and turn.get("turn_lease_disposition_reason") == "adopted":
+    if not matched and reason == "adopted":
         raise LineageRefusal("predecessor_already_adopted")
     if lease_digest is not None and not matched:
         raise LineageRefusal("predecessor_lease_mismatch")

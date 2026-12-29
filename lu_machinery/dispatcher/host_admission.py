@@ -1140,9 +1140,9 @@ def _release_cleared_predecessor(
         if worker._release_stream(matched, evidence_lost=False, adopted=adopted) is not True:
             return False
         if adopted and launch is not None:
-            # Only this launcher may use the conflict's digest after the release, never a later free claim.
+            # Carry the exact holder through admission and any proven pre-launch refusal.
             launch["predecessor_lease_digest"] = digest
-            launch["predecessor_generation"] = matched[TURN_LEASE_KEY]["lease"]["generation"]
+            launch["predecessor"] = matched
         return True
     except lineage.LineageRefusal as exc:
         print(f"dispatcher: the brief's Successor-of line adopts no children: {exc}", file=sys.stderr)
@@ -1384,7 +1384,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
         raise ValueError("task_id_refused: task_id ends like a dispatcher sidecar file name")
     if orchestrator is not None and not (isinstance(run_nonce, str) and isinstance(turn_ttl_s, int)):
         raise ValueError("an orchestrator turn's hold needs its run nonce and lease TTL")
-    hold = turn_lease = None
+    hold = turn_lease = adopting = None
     yielded = False
     placed = placement_decision is not None and placement_decision.server != placement.MAIN
     meter, budget, budget_error = _meter_budget(spec, placed=placed, keeps_line=keeps_line)
@@ -1393,16 +1393,25 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
             prompt = spec.prompt_file.read_bytes() if spec is not None else b""
             turn_lease = claim_turn(orchestrator["stream"], task_id, run_nonce, agent=agent, ttl_s=turn_ttl_s,
                                     prompt=prompt, launch=launch)
-            if launch is not None and "predecessor_lease_digest" in launch:
-                # A contender could have both claimed and released between our release and retry.
-                if turn_lease["lease"]["generation"] != launch["predecessor_generation"] + 1:
-                    raise _lease_refused("predecessor_not_last_holder")
-            elif launch is not None:
-                # A free stream proves no failed predecessor. Only an ordinary handoff may name one here.
-                try:
-                    lineage.handed_off_by(prompt, orchestrator["stream"])
-                except lineage.LineageRefusal as exc:
-                    raise _lease_refused(f"invalid Successor-of first line ({exc})") from None
+            if prompt and launch is not None:
+                from lu_machinery.dispatcher import worker
+                from lu_machinery.session_supervisor.remote import envelope_digest
+
+                generation = turn_lease["lease"]["generation"]
+                if prior := launch.get("predecessor"):
+                    # A contender could have both claimed and released between our release and retry.
+                    if generation != prior[TURN_LEASE_KEY]["lease"]["generation"] + 1:
+                        raise _lease_refused("predecessor_not_last_holder")
+                    adopting = prior
+                else:
+                    try:
+                        prior = lineage.handed_off_by(prompt, orchestrator["stream"], retry_generation=generation)
+                    except lineage.LineageRefusal as exc:
+                        raise _lease_refused(f"invalid Successor-of first line ({exc})") from None
+                    if prior and prior.get("turn_lease_disposition_reason") == f"adoption_aborted:{generation - 1}":
+                        launch["predecessor_lease_digest"] = envelope_digest(prior[TURN_LEASE_KEY]["lease"])
+                        adopting = prior
+                        worker._record_turn_lease_disposition(prior, "released", "adopted")
         refusal = None
         locked = None
         locked_eval = None
@@ -1547,10 +1556,12 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                               task_id, run_nonce, orchestrator["stream"], turn_lease,
                               reasons=_UNSTARTED_SETUP_REASONS)))
                          or (refused_unstarted
-                             and _launch_failed_unstarted(task_id, run_nonce, orchestrator["stream"], turn_lease)))
-                    and (reason := release_turn(turn_lease, stream=orchestrator["stream"], task_id=task_id,
-                                                run_nonce=run_nonce))):
-                print(f"dispatcher: {orchestrator['stream']} stays leased: {reason}", file=sys.stderr)
+                             and _launch_failed_unstarted(task_id, run_nonce, orchestrator["stream"], turn_lease)))):
+                if adopting is not None:
+                    # While this generation is still fenced, preserve the proof for one retry of the same link.
+                    worker._record_turn_lease_disposition(adopting, "released", f"adoption_aborted:{generation}")
+                if reason := release_turn(turn_lease, stream=orchestrator["stream"], task_id=task_id, run_nonce=run_nonce):
+                    print(f"dispatcher: {orchestrator['stream']} stays leased: {reason}", file=sys.stderr)
 
 
 # The failure codes worker._record_failed_launch writes for a placement refusal (admission.spawn_supervisor)

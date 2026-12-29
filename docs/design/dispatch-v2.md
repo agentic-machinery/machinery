@@ -122,9 +122,12 @@ If the turn ended without a receipt, changed its tree, settled with orphaned
 children, ran out of allowance or timed out, the last field is the digest of
 the held lease. The dispatcher matches the terminal run and stream to Monitor's
 conflict, repeats the process, service, placement and child checks, then releases
-that exact lease. Only the launch that wins the immediately following lease
-generation can use that digest. The fault stays on the old record. A lease
-digest cannot prove a finished batch's lineage.
+that exact lease. Only the next lease generation can use that digest.
+If dispatch proves the new supervisor never started, it records the aborted
+generation in the old lease disposition before releasing the unused claim.
+The CTO can retry the same line in the immediately following generation.
+An intervening holder invalidates the retry. The fault stays on the old
+record. A lease digest cannot prove a finished batch's lineage.
 
 The successor takes over the live children in both cases.
 

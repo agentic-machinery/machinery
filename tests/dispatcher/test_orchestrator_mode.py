@@ -1564,6 +1564,38 @@ def test_failed_turn_successor_refuses_unproven_takeover(
     assert not store.record_path("turn-refused").exists()
 
 
+@pytest.mark.parametrize("receipt", [False, True])
+def test_refused_successor_can_retry_the_same_link(turn_dispatch, failed_turn, monitor, monkeypatch, receipt):
+    """A refusal after lease release must not strand workers by treating the failed launch as adoption."""
+    from lu_machinery.dispatcher import lineage
+    from lu_machinery.orchestration.worktree_claims import WorktreeLockError
+
+    dispatch, start = turn_dispatch
+    turn, runs, link = failed_turn()
+    if receipt:
+        reason = "orchestrator_handoff: turn handed off (handoff_ref=note)"
+        tid, nonce = turn["task_id"], turn["run_nonce"]
+        receipt_id = store.handoff_receipt_id(STREAM, tid, nonce, "note", "handoff")
+        turn[store.HANDOFF_RECEIPT_KEY] = dict(
+            schema=store.HANDOFF_RECEIPT_SCHEMA, receipt_id=receipt_id, stream=STREAM, task_id=tid,
+            run_nonce=nonce, handoff_ref="note", outcome="handoff", recorded_at=turn["finished_at"])
+        store.replace({**turn, "no_deliverable_reason": reason, "error": reason})
+        link = f"Successor-of: {tid} {nonce} {receipt_id}\n"
+
+    def busy(*args, **kwargs):
+        raise WorktreeLockError("busy")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(git, "create_worktree", busy)
+        code, error = dispatch("turn-abort", link)
+        assert code and "busy" in error, error
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "released"
+    assert lineage.adopter(turn["task_id"]) is None
+    successor = start("turn-retry", link)
+    assert successor[lineage.ADOPTED_CHILDREN_KEY] == runs
+    assert lineage.adopter(turn["task_id"])["run_nonce"] == successor["run_nonce"]
+
+
 def test_failed_turn_successor_cannot_replay_link_on_a_free_stream(turn_dispatch, failed_turn, monitor):
     """The first successor's release must not make an old takeover line reusable."""
     from lu_machinery.dispatcher import lineage
