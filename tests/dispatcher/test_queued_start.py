@@ -14,6 +14,7 @@ import pytest
 from lu_machinery.dispatcher import queue, worker
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 from tests.dispatcher.conftest import run_git
+from tests.dispatcher.test_core_admission import write_scaler as write_scaler
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.wait_helpers import wait_until
 
@@ -1201,3 +1202,199 @@ def test_a_wait_survives_concurrent_record_creation_and_unused_hold_removal(tmp_
     dangling.symlink_to(tmp_path / "missing-target.json")
     with pytest.raises(store.TaskRecordError, match="TASK_RECORD_UNREADABLE"):
         store.read("dangling-task", missing_ok=True)
+
+
+def test_waiter_checks_one_live_predecessor_and_passes_dead_and_cancelled_starts(tmp_path, monkeypatch):
+    """A waiter reads the entire queue every tick or stays behind a cancelled or dead owner."""
+    from pathlib import Path
+
+    _isolated_queue(tmp_path, monkeypatch)
+    first, second = [
+        _queue_submit(name, "--server", "main", brief=name.encode(), refusal=_capacity_refusal()).ticket
+        for name in ("first", "second")
+    ]
+    owner = _queue_submit("urgent", "--server", "main", brief=b"owner", priority="owner",
+                          priority_reason="urgent", refusal=_capacity_refusal()).ticket
+    later = _queue_submit("later", "--server", "main", brief=b"later", refusal=_capacity_refusal()).ticket
+    # Give the directory a known order. Reading beyond a live blocker would also open unrelated tickets.
+    paths = [queue.directory() / t["file"] for t in (later, owner, first, second)]
+    opened = []
+    read = queue._load
+
+    def observe(path, run_nonce=None):
+        opened.append(path)
+        return read(path, run_nonce)
+
+    monkeypatch.setattr(queue, "_main_full", lambda _: False)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "glob", lambda path, pattern: iter(paths))
+        patch.setattr(queue, "_load", observe)
+        assert queue._still_waiting(first, account_pinned=False)
+        assert paths[-1] not in opened
+    assert not queue._still_waiting(owner, account_pinned=False)
+    assert queue.cancel("urgent")["status"] == "cancelled"
+    assert not queue._still_waiting(first, account_pinned=False)
+    assert queue._still_waiting(second, account_pinned=False)
+    queue._save({**first, "process_start": None})
+    assert not queue._still_waiting(second, account_pinned=False)
+    assert queue._still_waiting(later, account_pinned=False)
+
+
+@pytest.mark.parametrize("release", ["room", "unknown"])
+def test_busy_scaled_writer_samples_pressure_without_restarting_dispatch(write_scaler, monkeypatch, release, configured_roots):
+    """A busy main starts a dispatcher every tick, loses the pressure sample or misses a free slot."""
+    from lu_machinery.dispatcher import store
+
+    # Use the scaler's real task store and its admission lock.
+    write_scaler.occupy(1)
+    assert write_scaler.at(0)["max_live_write_workers"] == 2
+    write_scaler.occupy(0)
+    write_scaler.inputs.load = 2
+    ticket = dict(task_id="busy", file="busy.json", run_nonce="a", server="main", mode="workspace-write",
+                  agent="codex", model=None, write=True, waits_for=["load"], holds_back=True,
+                  unfit={}, queued_at=store.now(), tries=1, cancelling=False)
+    queue._save(ticket)
+    ticks = []
+
+    def wake(seconds):
+        ticks.append(seconds)
+        assert 0 < seconds <= 60 and len(ticks) <= 2
+        if len(ticks) == 2:
+            assert json.loads(write_scaler.state.read_text())["limit"] == 1
+            write_scaler.inputs.load = 0 if release == "room" else None
+
+    def attempt(*args):
+        assert len(ticks) == 2
+        (queue.directory() / ticket["file"]).unlink()
+        return subprocess.CompletedProcess([], 0, b"", b"")
+
+    import io
+
+    monkeypatch.setattr("sys.stdin", io.StringIO('{"brief": ""}'))
+    monkeypatch.setattr(queue.time, "sleep", wake)
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    assert queue.main([ticket["file"], ticket["run_nonce"]]) == 0
+    assert len(ticks) == 2
+
+
+@pytest.mark.parametrize("review", [False, True])
+def test_waiter_rechecks_only_its_turn_slots_and_retries_when_unknown_or_free(tmp_path, monkeypatch, review):
+    """A full child cap causes repeated dispatches, or an expired observation strands a child."""
+    from lu_machinery.dispatcher import cli, store
+    from lu_machinery.orchestration import dispatch_admission as admission
+
+    _isolated_queue(tmp_path, monkeypatch)
+    reason = store.RefusalReason.TURN_REVIEW_CHILD_CAP if review else store.RefusalReason.TURN_CHILD_CAP
+    job = _queue_submit("child", "--server", "peer", refusal=_capacity_refusal()).ticket
+    job.update(turn="parent-run", limits=[str(reason)], refusal_reason=str(reason), review=review,
+               mode="read-only" if review else "workspace-write", waits_for=[], holds_back=False)
+    parent = dict(parent_task_id="turn", parent_run_nonce="parent-run", parent_stream="epic:1")
+    monkeypatch.setattr(cli, "_parent_linkage", lambda *_: parent)
+    children = {(False, "parent-run"): 0, (True, "parent-run"): 0}
+    children[review, "parent-run"] = 100
+
+    def count(root, parent_id, nonce, *, review):
+        assert root == queue.tasks_dir() and parent_id == "turn"
+        if not children:
+            raise OSError("inventory unavailable")
+        return children[review, nonce]
+
+    monkeypatch.setattr(admission, "count_turn_children", count)
+    assert queue._still_waiting(job, account_pinned=False)
+    children[review, "parent-run"] = 0
+    assert not queue._still_waiting(job, account_pinned=False)
+    children.clear()
+    assert not queue._still_waiting(job, account_pinned=False)
+
+
+def test_pinned_line_renews_a_mixed_wait_without_hiding_an_open_or_unknown_account(tmp_path, monkeypatch):
+    """A later opening or a simultaneous peer limit restarts dispatch for a still-closed line."""
+    from datetime import UTC, datetime, timedelta
+
+    from lu_machinery.dispatcher import pool_selector
+    from lu_machinery.orchestration import dispatch_admission as admission
+
+    _isolated_queue(tmp_path, monkeypatch)
+    now = datetime.now(UTC)
+    row = {"status": "cool", "used_pct": 40.0, "window_started_at": (now - timedelta(hours=42)).isoformat(),
+           "weekly_resets_at": (now + timedelta(hours=126)).isoformat(), "target_reason": "reset"}
+    budget = {"generated_at": now.isoformat(), "pools": {"codex:b": row}}
+    line = admission._meter_line("codex:b", budget, now)
+    assert line["starts_at"]
+    _queue_submit("first", "--server", "peer", brief=b"other", refusal=_capacity_refusal())
+    refusal = _capacity_refusal("subscription", meter="codex:b", meter_defer="ahead_of_line", meter_line=line)
+    job = _queue_submit("line", "--server", "peer", refusal=refusal).ticket
+    # A later placement attempt found the peer full before it reached the subscription check.
+    job.update(limits=["load_above_aim"], waits_for=["load_above_aim", "subscription_pace"], holds_turn=False)
+    queue._save(job)
+    monkeypatch.setattr(pool_selector, "read_budget", lambda: budget)
+    row["used_pct"] = 45.0
+    assert queue._still_waiting(job, account_pinned=True)
+    updated = queue._held(job)
+    assert updated["line"]["starts_at"] == admission._meter_line("codex:b", budget, now)["starts_at"]
+    assert updated["tries"] == 0 and not updated["holds_turn"]
+    assert not queue._still_waiting(updated, account_pinned=False)
+    row["used_pct"] = 5.0
+    assert not queue._still_waiting(updated, account_pinned=True)
+    row["used_pct"] = 45.0
+    budget["generated_at"] = (now - timedelta(hours=1)).isoformat()
+    assert not queue._still_waiting(updated, account_pinned=True)
+
+
+def test_pinned_peer_load_wakes_on_room_or_unknown_and_only_the_head_probes(tmp_path, monkeypatch):
+    """Every pinned peer retries placement under load, or a stale snapshot hides new room."""
+    import time
+    from dataclasses import replace
+
+    from lu_machinery.dispatcher import placement
+
+    _isolated_queue(tmp_path, monkeypatch)
+    busy = placement.PlacementError("placement_server_ineligible", "peer: load_above_aim")
+    first = _queue_submit("peer-head", "--server", "peer", refusal=busy).ticket
+    later = _queue_submit("peer-next", "--server", "peer", brief=b"other", refusal=busy).ticket
+    name = "codex:workspace-write"
+    fleet = placement.PlacementConfiguration(placement.PlacementSettings(enabled=True),
+                                             classes={name: placement.ClassReserve(name, 1)}, servers={"peer": object()})
+    sample = placement.Snapshot("peer", time.monotonic(), True, 128 * 1024**3, classes=frozenset({name}),
+                                memory_psi_some_avg10=0, memory_psi_some_avg60=0, memory_psi_age_s=0,
+                                load_per_cpu=10.0, disk_used_pct=30.0)
+    probes = []
+    monkeypatch.setattr(placement.PlacementConfiguration, "load", lambda: fleet)
+    monkeypatch.setattr(placement.PlacementConfiguration, "hands", lambda _, server: server)
+    monkeypatch.setattr(placement.PlacementConfiguration, "snapshot", lambda _, server: probes.append(server) or sample)
+    assert queue._still_waiting(later, account_pinned=False)
+    assert not probes
+    assert queue._still_waiting(first, account_pinned=False)
+    assert probes == ["peer"]
+    for change in ({"load_per_cpu": 0.1}, {"load_per_cpu": None}, {"taken_at": 0}, {"hello_ok": False}):
+        with monkeypatch.context() as patch:
+            patch.setattr(placement.PlacementConfiguration, "snapshot", lambda *_, fields=change: replace(sample, **fields))
+            assert not queue._still_waiting(first, account_pinned=False)
+
+
+def test_scaled_writer_does_not_keep_a_meter_turn_when_load_also_blocks_it(
+        tmp_path, monkeypatch, configured_roots, write_scaler):
+    """A writer blocked by both load and its meter must give up its turn so other hosts can use it."""
+    from datetime import UTC, datetime, timedelta
+
+    from lu_machinery.dispatcher import pool_selector
+    from lu_machinery.orchestration import dispatch_admission as admission
+
+    _isolated_queue(tmp_path, monkeypatch)
+    now = datetime.now(UTC)
+    budget = {"generated_at": (now - timedelta(seconds=5)).isoformat(), "pools": {"codex:b": {
+        "status": "cool", "used_pct": 40.0, "window_started_at": (now - timedelta(hours=42)).isoformat(),
+        "weekly_resets_at": (now + timedelta(hours=126)).isoformat(), "target_reason": "reset"}}}
+    line = admission._meter_line("codex:b", budget, now)
+    refusal = _capacity_refusal("subscription", meter="codex:b", meter_defer="ahead_of_line", meter_line=line)
+    job = _queue_submit("line", "--server", "main", refusal=refusal).ticket
+    monkeypatch.setattr(pool_selector, "read_budget", lambda: budget)
+    assert job["holds_turn"] and queue._still_waiting(job, account_pinned=True)
+    write_scaler.inputs.load = 2
+    assert not queue._still_waiting(job, account_pinned=True)
+    mixed = {**job, "holds_turn": False, "waits_for": ["load", "subscription_pace"]}
+    assert queue._still_waiting(mixed, account_pinned=True)
+    write_scaler.inputs.load = 0
+    assert not queue._still_waiting(mixed, account_pinned=True)
+    write_scaler.inputs.load = None
+    assert not queue._still_waiting(job, account_pinned=True)
