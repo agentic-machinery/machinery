@@ -255,8 +255,12 @@ The alert names the rules. In the record, `omitted` groups SHA-256 digests of th
 path bytes by rule. A skipped directory stands for its entire subtree. More than 3,072 omissions
 stops the export with `omission_count`. No skipped name or link target enters the alert.
 
-A start, a queue check and a relay never copy another run's files and never wait for such a
-copy. A start frees a run whose files are already on main and leaves every other run charged.
+A start and a queue check, relayed ones included, never copy another run's files and never wait
+for such a copy. A start frees a run whose files are already on main and leaves every other run
+charged. Its calls for that share `start_reconcile_s` (5 seconds), because the peer answers no
+other request while it prepares a copy; what is left over waits for the next pass. A status or
+wait request for a run whose supervisor died recovers that run itself, its files included, unless
+another process is already copying them.
 Three passes copy files: a run's own supervisor before it writes the terminal record, a placed
 supervisor for all other runs after it has released its lead, and the hourly cleanup at its end.
 Only one process copies a run at a time; the others go on without it.

@@ -292,7 +292,7 @@ def _identity(pid: int | None) -> str | None:
 _LIVENESS_UNKNOWN: set[tuple[str, object]] = set()  # runs this process already reported as liveness unknown
 
 
-def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
+def _observe(record: dict, *, placement_reconcile: bool = True, transfer: bool = True) -> dict:
     if _spawn_expired(record):
         path = store.record_path(record["task_id"])
         with store.task_state_lock(path):
@@ -348,6 +348,7 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                     raise
                 return record  # An observer without a peer binding cannot prove it is quiet.
             if placed_run is not None:
+                placed_run.transfer = transfer
                 placed_run.recover_after_supervisor_death()
                 # As in ``_supervise``: the files first, then the record that says the run is over.
                 with contextlib.suppress(Exception):
@@ -4410,19 +4411,26 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
 
     A copy can take minutes, so only a pass that nobody waits for copies the files of other runs (``others``): the
     end of a supervisor and the hourly cleanup. A start releases runs whose files are here and leaves the rest
-    charged (#4015).
+    charged (#4015). Its calls share ``start_reconcile_s``: the server answers none while it prepares a copy.
     """
     from lu_machinery.orchestration.dead_worker_state import worker_liveness
+
+    if settled_run is None and not others and (bounded := getattr(hands, "bounded", None)) is not None:
+        hands = bounded(settings.start_reconcile_s)
 
     def owner_alive(record: Mapping) -> bool:
         return bool(record.get("pid")) and worker_liveness(dict(record)) is not False
 
+    def may_transfer(task_id: str, nonce: str) -> bool:
+        return others or (task_id, nonce) == settled_run
+
     def sidecar(task_id: str, nonce: str) -> placement.PlacementRun | None:
         path = placement.PlacementRun.record_path(placement.state_directory(tasks), task_id, nonce)
-        return placement.PlacementRun(path, hands, settings, result_root=tasks) if path.exists() else None
-
-    def may_collect(run: placement.PlacementRun | None, task_id: str, nonce: str) -> bool:
-        return others or run is None or (task_id, nonce) == settled_run or run.copied()
+        if not path.exists():
+            return None
+        run = placement.PlacementRun(path, hands, settings, result_root=tasks)
+        run.transfer = may_transfer(task_id, nonce)
+        return run
 
     def current(task_id: str, nonce: str) -> Mapping | None:
         record = store.read(task_id, missing_ok=True, tasks_root=tasks)
@@ -4430,10 +4438,11 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
             return None
         if record["status"] in store.ACTIVE and record.get("pid") and not owner_alive(record):
             with contextlib.suppress(placement.PlacementError):  # ``_observe`` refuses an ID no placed run can have
-                if not may_collect(sidecar(task_id, nonce), task_id, nonce):
+                run = sidecar(task_id, nonce)
+                if run is not None and not run.transfer and not run.copied():
                     return record
             # _observe recovers and mirrors the sidecar before ordinary terminal cleanup.
-            return _observe(record, placement_reconcile=False)
+            return _observe(record, placement_reconcile=False, transfer=may_transfer(task_id, nonce))
         return record
 
     def creator_alive(charge: placement.Charge) -> bool:
@@ -4446,8 +4455,6 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
             run = sidecar(charge.task_id, charge.nonce)
             if run is None:
                 return True  # PlacementRun.create precedes prepare and start: nothing ran
-            if not may_collect(run, charge.task_id, charge.nonce):
-                raise placement.CopyPending("left to a pass that nobody waits for")
             return _collect_placed_artifacts(run)
         except (placement.CopyPending, placement.HandsReplyLost, placement.HandsUnreachable, placement.HandsRefused):
             raise

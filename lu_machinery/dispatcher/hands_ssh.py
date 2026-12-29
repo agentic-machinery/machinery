@@ -22,6 +22,7 @@ server sent them, so its own validation, not this client, decides whether a ``ch
 from __future__ import annotations
 
 import contextlib
+import copy
 import ipaddress
 import json
 import math
@@ -162,6 +163,8 @@ class SshHands:
     documented settings; the peer's port defaults to the SSH port and the login to main's own user name.
     """
 
+    _deadline: float | None = None  # set by ``bounded`` only
+
     def __init__(self, server: str, *, address: str, host_key_alias: str, identity_file: str | Path,
                  known_hosts_file: str | Path, bind_address: str, private_network_subnet_cidr: str,
                  port: int = 22, ssh: str | Path = "/usr/bin/ssh", connect_timeout_s: int = 10,
@@ -203,6 +206,12 @@ class SshHands:
             "-p", str(self.port), "--", self.address, request,
         ]
 
+    def bounded(self, seconds: float) -> SshHands:
+        """The same server for a caller that cannot wait: its calls share ``seconds``, then count as unanswered."""
+        hands = copy.copy(self)
+        hands._deadline = time.monotonic() + seconds
+        return hands
+
     def _call(self, verb: str, fields: Mapping[str, object] | None = None, *, stdin: bytes = b"",
               timeout: float | None = None, data_max: int = 0,
               cancel: threading.Event | None = None) -> tuple[dict[str, Any], bytes]:
@@ -211,6 +220,10 @@ class SshHands:
             raise PlacementError("placement_request_too_large", verb)
         limit = self.reply_max_bytes + data_max
         seconds = self.timeout_s if timeout is None else timeout
+        if self._deadline is not None:
+            seconds = min(seconds, self._deadline - time.monotonic())
+            if seconds <= 0:
+                raise HandsReplyLost(verb)
         # ssh's request for a sign of life waits behind the data of an upload, so a slow link delays the answer of a
         # live server: an upload is bounded by its own timeout instead.
         alive = max(self.alive_count_max, math.ceil(seconds / self.alive_interval_s)) if stdin else None

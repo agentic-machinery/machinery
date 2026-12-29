@@ -1,7 +1,10 @@
 """Reconcile against the real peer verbs with only the SSH transport replaced."""
 
+import fcntl
 import hashlib
 import json
+import sys
+import time
 from pathlib import Path
 from threading import Event, Thread
 from unittest.mock import Mock
@@ -11,6 +14,7 @@ import pytest
 from lu_machinery.dispatcher import placement as pl
 from lu_machinery.dispatcher import worker
 from lu_machinery.dispatcher.hands_ssh import SshHands
+from lu_machinery.orchestration import dead_worker_state
 from lu_machinery.orchestration import scheduled_worktree_cleanup as cleanup
 from tests.dispatcher.test_hands_ssh import LOOPBACK, NONCE, SERVER, TASK, H, PeerHost
 
@@ -112,7 +116,9 @@ def test_kept_copy_survives_lost_retain_reply_and_retries_or_alerts_once(tmp_pat
 class LeftRun:
     """A quiet run of another task whose supervisor is gone before its one artifact file was copied."""
 
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, monkeypatch) -> None:
+        # The charge's creator is dead, whatever PID namespace the tests run in.
+        monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda _record: False)
         manifest = [{"path": "notes", "size": 5, "sha256": hashlib.sha256(b"proof").hexdigest()}]
         provider = pl.FakeProvider({pl.ARTIFACT_MANIFEST: json.dumps(manifest).encode(), "artifact-0": b"proof"})
         self.tasks = tmp_path / "tasks"
@@ -139,7 +145,7 @@ class LeftRun:
 
 def test_a_start_passes_while_another_process_copies_a_run(tmp_path, monkeypatch):
     """Defect class (#4015): every start waited, without a limit, for the lock of a copy that ran for minutes."""
-    left = LeftRun(tmp_path)
+    left = LeftRun(tmp_path, monkeypatch)
     copying, finish, passed = Event(), Event(), Event()
     get = left.hands.get
 
@@ -166,9 +172,9 @@ def test_a_start_passes_while_another_process_copies_a_run(tmp_path, monkeypatch
     assert not left.index.count(SERVER) and left.hands.count("release") == 1
 
 
-def test_a_start_never_copies_the_files_of_another_run(tmp_path):
+def test_a_start_never_copies_the_files_of_another_run(tmp_path, monkeypatch):
     """Defect class (#4015): with the lock free, the start itself became the copier and ended with no answer."""
-    left = LeftRun(tmp_path)
+    left = LeftRun(tmp_path, monkeypatch)
     left.start_of_another_task()
     assert not left.hands.count("get") and not left.hands.count("release") and left.index.count(SERVER) == 1
     worker.reconcile_placement(left.tasks, left.hands, left.settings, others=True)
@@ -177,7 +183,7 @@ def test_a_start_never_copies_the_files_of_another_run(tmp_path):
 
 def test_a_retired_lock_file_never_admits_a_second_copier(tmp_path, monkeypatch):
     """Defect class (#8659): retention replaced the lock file between open and lock, and two copies ran at once."""
-    left = LeftRun(tmp_path)
+    left = LeftRun(tmp_path, monkeypatch)
     flock = pl.fcntl.flock
 
     def retire(fd, operation):
@@ -189,3 +195,46 @@ def test_a_retired_lock_file_never_admits_a_second_copier(tmp_path, monkeypatch)
     with pytest.raises(pl.CopyPending):
         left.run.collect_artifacts()
     assert not left.hands.count("get")
+
+
+def test_a_start_does_not_copy_a_run_that_another_process_retains_meanwhile(tmp_path, monkeypatch):
+    """Defect class (#4015): the start asked whether files were left to copy, then acted on a newer state."""
+    left = LeftRun(tmp_path, monkeypatch)
+    with left.run._locked() as record:
+        record["artifacts"] = {"state": "kept", "error": "placement_import_refused:import_deadline",
+                               "server": SERVER, "run": H}
+    charge = left.index._path(SERVER, TASK, NONCE)
+    lock = pl.PlacementRun._copy_lock
+
+    def retained_first(run, staged):
+        if charge.exists():  # the other process journals the retention and closes the charge just before
+            charge.rename(charge.with_suffix(".kept"))
+        return lock(run, staged)
+
+    monkeypatch.setattr(pl.PlacementRun, "_copy_lock", retained_first)
+    left.start_of_another_task()
+    assert charge.with_suffix(".kept").exists() and not left.hands.count("get")
+
+
+def test_a_start_passes_while_the_peer_holds_its_own_lock(tmp_path, monkeypatch):
+    """Defect class (#4015): the peer prepares a copy under its host lock, and the start waited for its answer."""
+    peer = PeerHost(tmp_path / "peer", monkeypatch)
+    left = LeftRun(tmp_path, monkeypatch)
+    ssh = tmp_path / "ssh"  # the peer's real program and lock, without the network
+    ssh.write_text(f"""#!{sys.executable} -I
+import os, sys
+os.environ["SSH_ORIGINAL_COMMAND"] = sys.argv[-1]
+os.execv(sys.executable, [sys.executable, "-I", "-m", "lu_machinery.dispatcher.hands_serve",
+                          "--settings", {str(peer.settings_path)!r}])
+""")
+    ssh.chmod(0o700)
+    left.hands = SshHands(SERVER, address=LOOPBACK, host_key_alias="peer", identity_file="/k", known_hosts_file="/h",
+                          bind_address=LOOPBACK, private_network_subnet_cidr="127.0.0.0/8", ssh=ssh)
+    left.settings = pl.PlacementSettings(enabled=True, start_reconcile_s=1.0)
+    with (peer.host.root / "lock").open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        begun = time.monotonic()
+        left.start_of_another_task()
+        assert time.monotonic() - begun < 10  # the peer itself gives up after 30 s
+    assert left.index.count(SERVER) == 1 and not left.index.quarantined(SERVER)  # busy is not broken
+    assert left.hands.list() == {}  # the same request is answered once the lock is free

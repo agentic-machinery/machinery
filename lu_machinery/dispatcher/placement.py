@@ -163,6 +163,8 @@ class PlacementSettings:
     parser_input_bytes: int = 64 * 1024 * 1024
     max_result_files: int = MAX_ARTIFACT_FILES + 32  # manifest, parser inputs, receipt and other launch outputs
     import_seconds: float = 600.0
+    # All calls together of a start that frees settled runs: a server busy with a copy must not hold it (#4015).
+    start_reconcile_s: float = 5.0  # not-a-parameter: a documented default; the placement settings file sets it
     unreachable_grace_s: float = 120.0
     # Between two checks of a running launch: each check starts a process on the server that answers it (#3233).
     retry_interval_s: float = 15.0  # not-a-parameter: a documented default; the placement settings file sets it
@@ -1596,6 +1598,7 @@ class PlacementRun:
         self.path = path
         self.hands = hands
         self.settings = settings
+        self.transfer = True  # False: answer from the record, or raise ``CopyPending``
         self.clock = clock or Clock()
         self.publisher = publisher
         self.result_root = result_root if result_root is not None else path.parent
@@ -1998,6 +2001,11 @@ class PlacementRun:
         finally:
             os.close(fd)
 
+    def _may_transfer(self, n: int | None) -> None:
+        """Asked under the copy's lock, where no other process can change what is still to copy."""
+        if not self.transfer and n is not None:
+            raise CopyPending("left to a pass that nobody waits for")
+
     def copied(self) -> bool:
         """Whether ``collect_artifacts`` and ``collect_recovery`` answer from the record, without a transfer."""
         record = self.read()
@@ -2021,7 +2029,7 @@ class PlacementRun:
         ``promoted``: every file is on main under the digest the server listed. ``none``: there was no file.
         ``kept``: the copy failed, so the server must keep the run directory. An unanswered call, or a launch that
         still runs, raises ``HandsReplyLost`` or ``HandsUnreachable`` and records nothing: the caller asks again.
-        So does ``CopyPending``, while another process copies this run.
+        So does ``CopyPending``, while another process copies this run or when ``transfer`` is off.
         """
         staged = self.path.with_name(self.path.name.removesuffix(".placement.json") + ".collect")
         with self._copy_lock(staged):
@@ -2029,6 +2037,7 @@ class PlacementRun:
             outcome: dict[str, Any] | None = record.get("artifacts")
             if outcome is None or (outcome["state"] == "kept" and self._retained(record)):
                 n = record.get("current_launch")
+                self._may_transfer(n)
                 try:
                     outcome = {"state": "none"} if n is None else self._collect(record, n, staged)
                 except (PlacementError, OSError) as exc:
@@ -2067,6 +2076,7 @@ class PlacementRun:
                     return existing
                 return {"state": "none"}
             n = record.get("current_launch")
+            self._may_transfer(n)
             tree_state: dict[str, bool] | None = None
             try:
                 if n is None:
