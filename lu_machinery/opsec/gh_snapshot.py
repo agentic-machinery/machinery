@@ -109,7 +109,8 @@ def _graphql_document_from_call(call, github_client, *, cwd, allow_file_read: bo
             if not allow_file_read:
                 return ""
             try:
-                return github_client._source_bytes(src, github_client._Stdin(None), cwd).decode(errors="replace")
+                raw_bytes = github_client._source_bytes(src, github_client._Stdin(None), cwd)
+                return raw_bytes.decode(errors="replace") if isinstance(raw_bytes, bytes) else ""
             except (github_client.GitHubUnpreparedRequest, OSError, ValueError):
                 return ""
 
