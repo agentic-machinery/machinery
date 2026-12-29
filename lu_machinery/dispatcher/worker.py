@@ -3794,7 +3794,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 scratch.start(record, spec.task_id)  # the provider's TMPDIR, before any provider CLI runs with it
             # Persist task_scratch before launching the provider so even SIGKILL/OOM leaves its identity for settlement.
             placement._write_json(path, record, root=run_dir)
-        _prepare_native_session(spec)
+        if launch_number == 1:  # A Claude login retry keeps this checkout and its already seeded transcript.
+            _prepare_native_session(spec)
         invocation = _admit_invocation(spec, _build_invocation(spec, placed_tasks=state_dir), record)
         launch_env = dict(invocation.env)
         if start is None:

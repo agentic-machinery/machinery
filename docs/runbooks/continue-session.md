@@ -46,7 +46,9 @@ For another question, use the latest ended task ID.
 A running task, a missing or expired session, an unavailable account or server,
 unknown context size, or more than 400,000 context tokens prevents launch.
 Wait for a running task or restore the original account or server before retrying.
-If the conversation is gone or too large, use a new dispatch with a summary.
+Each source run allows one follow-up. If the new task fails during setup before
+it can answer, or the conversation is gone or too large, start a new dispatch
+with a summary.
 
 ### CTO check after release
 

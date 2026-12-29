@@ -1369,3 +1369,50 @@ def test_continued_review_rechecks_family_and_binds_current_head(followup, monke
     assert new["review_branch"] == "feature" and new["pinned_head"] == "a" * 40
     assert new["require_review_verdict"] and new["review_author_model"] == source["review_author_model"]
     assert store.read("audit")["pinned_head"] == "d" * 40
+
+
+def test_placed_claude_login_retry_does_not_reseed_the_same_checkout(followup, monkeypatch):
+    """The second launch must reach Claude without overwriting the first launch's project transcript."""
+    from lu_machinery.dispatcher import checks, ownership, session_continue
+
+    home, original = followup.prepare("claude", "workspace-write")
+    monkeypatch.setattr(session_continue, "account_home", lambda *a: home)
+    parser = cli.build_parser()
+    args = session_continue.request(parser, parser.parse_args(followup.command))
+    tree = followup.root / "checkout"
+    tree.mkdir()
+    peer = followup.root / "peer"
+    monkeypatch.setenv(ownership.TASK_ID_ENV, args.task_id)
+    monkeypatch.setenv("LU_RUNTIME_TMP_BASE_ROOT", str(peer))
+    monkeypatch.setattr(placement, "validate_request", lambda *a, **k: dict(
+        task_id=args.task_id, agent=args.agent, model=args.model, mode=args.mode, recipient=None,
+        claude_account=args.claude_account, codex_account=None, effort=None, provider=None,
+        options={"continuation": args.continuation, "placement_github_networks": ""}))
+    monkeypatch.setattr(checks, "check_model_admission", lambda *a: None)
+    monkeypatch.setattr(worker, "_placed_write_start", lambda *a, **k: "a" * 40)
+    monkeypatch.setattr(worker, "_finish_placed_write", lambda *a: None)
+    monkeypatch.setattr(worker.scratch, "start", lambda *a: None)
+
+    class AtProvider(Exception):
+        pass
+
+    def before_launch(spec, **kwargs):
+        [copy] = [p for p in home.rglob(original.name) if p != original]
+        assert copy.read_bytes() == original.read_bytes()
+        raise AtProvider(copy.stat().st_ino)
+
+    monkeypatch.setattr(worker, "_build_invocation", before_launch)
+    mask = os.umask(0o077)
+    try:
+        for attempt in (1, 2):
+            out = peer / "launches" / str(attempt) / "out"
+            out.mkdir(parents=True)
+            with pytest.raises(AtProvider) as launch:
+                worker.run_placed_provider(task_id=args.task_id, run_nonce="c" * 32, launch_number=attempt,
+                                           worktree=tree, peer_state=peer, run_dir=out, blobs={"prompt": b"question"})
+            if attempt == 1:
+                inode = launch.value.args[0]
+            else:
+                assert launch.value.args[0] == inode
+    finally:
+        os.umask(mask)
