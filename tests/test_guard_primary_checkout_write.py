@@ -3229,11 +3229,40 @@ _LOOP = "for f in a; do rm $f; done"
         'rm "${PWD%%/.worktrees/*}/curriculum/tracked.md"',
         "D=${PWD/%.worktrees*/}; rm $D/curriculum/tracked.md",
         'rm "$(git rev-parse --absolute-git-dir)/../../../curriculum/tracked.md"',
+        'rm "`git rev-parse --git-dir`/../../../curriculum/tracked.md"',
+        'G=$(git rev-parse --git-dir); rm "$G/../../HEAD"',
+        'cp notes.md "$(git rev-parse --git-path hooks)/$NAME"',
         # The previous folder.
         f"cd -; {_LOOP}",
         f"cd -- -; {_LOOP}",
         "cd -; echo x > curriculum/tracked.md",
         "for f in a; do rm ~-/$f; done",
+        "for f in a; do echo x >~-/$f; done",
+        'rm "${TARGET:-~-}/curriculum/tracked.md"',
+        "cd ${TARGET:--}; echo x > curriculum/tracked.md",
+        # A climb through an operand or a variable.
+        'cd "${D:-../../..}"; echo x > ../curriculum/tracked.md',
+        'while [ ! -d .git ]; do cd "${D:-..}"; done; ' + _LOOP,
+        f"U=..; cd $U/$U; cd $U/$U; {_LOOP}",
+        "for d in ../../../..; do rm $d/curriculum/tracked.md; done",
+        # Git works on the main folder from the folders between it and its worktrees.
+        "cd .. && git checkout -b oops",
+        "cd ..; git merge --ff-only other",
+        "(cd curriculum; ls); cd ..; git stash pop",
+        "cd curriculum/..; cd ..; git add -A",
+        "git -C .. apply --unsafe-paths a.diff",
+        "D=..; git -C $D reset --hard",
+        "cd {repo}/.worktrees/dispatch; git stash pop; $TOOL -m tool",
+        'V="$(cd .. && pwd)"; git -C "$V" checkout -b oops',
+        # A write into the tools beside a segment that stops the parser, or through a list.
+        'rm {repo}/.venv/bin/python; timeout 590 "$TOOL" notes.txt',
+        'timeout 590 "$TOOL" notes.txt; rm {repo}/.venv/$f',
+        "trap 'rm $S' EXIT; git -C .. reset --hard",
+        "for f in {repo}/.venv/bin/python; do rm $f; done",
+        "echo {repo}/node_modules/x | xargs rm",
+        # Attached and special forms.
+        "git -Cparent-link/$NAME add curriculum/tracked.md",
+        'rm "${@:-{repo}}/curriculum/tracked.md"',
         # Options of cd.
         f"cd -P; cd main; {_LOOP}",
         f"cd -- ..; cd -P ..; cd -L ..; cd -P -- ..; {_LOOP}",
@@ -3269,6 +3298,10 @@ def test_issue_3910_every_way_to_name_a_main_folder_is_refused(repo: Path, comma
         'for f in a; do rm "${OUT:-${SCRATCH}/x}/${f[@]}"; done',
         "cd curriculum; cd -; " + _LOOP,
         "cd -P curriculum; " + _LOOP,
+        'cd curriculum; ls; cd ..; git add notes.md; timeout 9 "$TOOL" x',
+        'cd curriculum && ls ../notes.md; cd ..; git add notes.md; timeout 9 "$TOOL" x',
+        'git -C .worktrees/x status; cp notes.md "$SCRATCH"; cat ../missing.txt',
+        'timeout 590 {repo}/.venv/bin/python "$SCRATCH/x.py" --out notes.md',
     ],
 )
 def test_issue_3910_ordinary_worktree_commands_pass(repo: Path, command: str):

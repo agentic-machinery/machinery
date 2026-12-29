@@ -10,8 +10,10 @@ the primary checkout and then redirects to a relative path writes there unseen.
 
 The guard refuses a command that it cannot decide only when the command can reach a
 main folder. It can when it runs in one, or when its text names one: literally, with `~`,
-through an environment variable or through `git-common-dir`. A read-only seat, and a
-session whose own folder is a main folder, keep every refusal. So a write target that
+through an environment variable or through `git-common-dir`. The folders between a main
+folder and its worktrees count when the command uses Git, which works on the main folder
+there. A read-only seat, and a session whose own folder is a main folder, keep every
+refusal. So a write target that
 comes only from a file or from the output of a program is no longer caught:
 `for f in $(cat list); do rm "$f"; done`, run in a dispatch worktree, passes even when
 `list` names a file of a main folder. In a driver session the audit hook below

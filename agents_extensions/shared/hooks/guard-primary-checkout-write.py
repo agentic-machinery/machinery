@@ -141,7 +141,7 @@ import os
 import re
 import shlex
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from functools import cache
 from pathlib import Path
 from typing import NamedTuple, Optional
@@ -2958,16 +2958,20 @@ def bash_git_write_intents(
 
     pathspec_from_file = False
 
-    def record(intent: dict[str, object]) -> None:
-        if pathspec_from_file:
+    def record(kind: str, summary: str, paths: Iterable[str] = (), *, allowlisted: bool = False, **more: object) -> None:
+        intents.append({
+            "kind": kind,
+            "c_path": c_path,
             # Paths read from a file are unknown here: treat the write as whole-tree.
-            intent["paths"] = []
-            intent["allowlisted"] = False
-        intent["segment_cwd"] = effective_cwd
-        intent["git_options"] = git_options
-        intent["git_environment"] = git_environment
-        intent["git_config_redirected"] = config_redirected
-        intents.append(intent)
+            "paths": [] if pathspec_from_file else list(paths),
+            "allowlisted": allowlisted and not pathspec_from_file,
+            "summary": summary,
+            "segment_cwd": effective_cwd,
+            "git_options": git_options,
+            "git_environment": git_environment,
+            "git_config_redirected": config_redirected,
+            **more,
+        })
 
     for segment, effective_cwd, _shell_cwd in segments:
         pathspec_from_file = False
@@ -3010,7 +3014,7 @@ def bash_git_write_intents(
         if sub.startswith("-"):
             # An unmodeled global option hides the subcommand and the target.
             if sub not in {"--version", "-v", "--help", "-h", "--exec-path", "--html-path", "--man-path", "--info-path"}:
-                record({"kind": "unparsed_option", "paths": [], "summary": f"git {sub}", "allowlisted": False})
+                record("unparsed_option", f"git {sub}")
             continue
         sub_args = rest[1:]
         option_args = sub_args[: sub_args.index("--")] if "--" in sub_args else sub_args
@@ -3044,40 +3048,24 @@ def bash_git_write_intents(
                             unsafe_paths = True
                     i += 1
             record(
-                {
-                    "kind": "apply" if sub == "apply" else "am",
-                    "c_path": c_path,
-                    "paths": [],
-                    "output_paths": output_paths,
-                    "unsafe_paths": unsafe_paths,
-                    "summary": f"git {sub}",
-                    "allowlisted": False,
-                }
+                "apply" if sub == "apply" else "am", f"git {sub}", output_paths=output_paths, unsafe_paths=unsafe_paths
             )
             continue
 
         if sub in {"merge", "pull", "rebase", "cherry-pick", "revert"}:
-            record({"kind": sub, "c_path": c_path, "paths": [], "summary": f"git {sub}", "allowlisted": False})
+            record(sub, f"git {sub}")
             continue
 
         # This hook owns git mutations targeted at the protected worktree via
         # effective cwd or -C. The branch-switch hook retains its separate
         # direct-command policy for all primary checkouts.
         if sub == "switch":
-            record({"kind": "switch", "c_path": c_path, "paths": [], "summary": "git switch", "allowlisted": False})
+            record("switch", "git switch")
             continue
 
         if sub == "worktree" and sub_args[:1] == ["remove"]:
             paths = [arg for arg in sub_args[1:] if not arg.startswith("-")]
-            record(
-                {
-                    "kind": "worktree_remove",
-                    "c_path": c_path,
-                    "paths": paths,
-                    "summary": "git worktree remove",
-                    "allowlisted": False,
-                }
-            )
+            record("worktree_remove", "git worktree remove", paths)
             continue
 
         if sub == "add":
@@ -3098,15 +3086,7 @@ def bash_git_write_intents(
                     continue
                 paths.append(tok)
                 i += 1
-            record(
-                {
-                    "kind": "add",
-                    "c_path": c_path,
-                    "paths": paths,
-                    "summary": "git add" + (f" {' '.join(paths)}" if paths else ""),
-                    "allowlisted": False,
-                }
-            )
+            record("add", "git add" + (f" {' '.join(paths)}" if paths else ""), paths)
             continue
 
         if sub == "stash":
@@ -3114,15 +3094,7 @@ def bash_git_write_intents(
                 continue
             action = sub_args[0]
             if action in {"pop", "apply"}:
-                record(
-                    {
-                        "kind": "stash_apply",
-                        "c_path": c_path,
-                        "paths": [],
-                        "summary": f"git stash {action}",
-                        "allowlisted": False,
-                    }
-                )
+                record("stash_apply", f"git stash {action}")
             continue
 
         if sub == "clean":
@@ -3144,22 +3116,20 @@ def bash_git_write_intents(
                         continue
                 i += 1
             if not dry_run:
-                record({"kind": "clean", "c_path": c_path, "paths": [], "summary": "git clean", "allowlisted": False})
+                record("clean", "git clean")
             continue
 
         if sub == "reset" and any(
             _long_option(tok, name) for tok in option_args for name in ("--hard", "--merge", "--keep")
         ):
-            record({"kind": "reset", "c_path": c_path, "paths": [], "summary": "git reset", "allowlisted": False})
+            record("reset", "git reset")
             continue
 
         if sub == "read-tree" and any(
             _long_option(tok, "--update") or (tok.startswith("-") and not tok.startswith("--") and "u" in tok[1:])
             for tok in option_args
         ):
-            record(
-                {"kind": "read-tree", "c_path": c_path, "paths": [], "summary": "git read-tree", "allowlisted": False}
-            )
+            record("read-tree", "git read-tree")
             continue
 
         if sub == "checkout":
@@ -3169,29 +3139,13 @@ def bash_git_write_intents(
             # Branch-only checkouts are primary worktree mutations too; the
             # rescue targets below remain available.
             if pathspec_from_file:
-                record(
-                    {
-                        "kind": "path_checkout",
-                        "c_path": c_path,
-                        "paths": [],
-                        "summary": "git checkout --pathspec-from-file",
-                        "allowlisted": False,
-                    }
-                )
+                record("path_checkout", "git checkout --pathspec-from-file")
                 continue
             if any(
                 _long_option(tok, "--force") or (tok.startswith("-") and not tok.startswith("--") and "f" in tok[1:])
                 for tok in option_args
             ):
-                record(
-                    {
-                        "kind": "forced_checkout",
-                        "c_path": c_path,
-                        "paths": [],
-                        "summary": "git checkout -f",
-                        "allowlisted": False,
-                    }
-                )
+                record("forced_checkout", "git checkout -f")
                 continue
             if "--" in sub_args:
                 dd = sub_args.index("--")
@@ -3199,48 +3153,18 @@ def bash_git_write_intents(
                 after = sub_args[dd + 1 :]
                 treeish = [t for t in before if not t.startswith("-")]
                 if not treeish and not before:
-                    record(
-                        {
-                            "kind": "path_checkout",
-                            "c_path": c_path,
-                            "paths": after,
-                            "summary": "git checkout -- " + " ".join(after),
-                            "allowlisted": True,
-                        }
-                    )
+                    record("path_checkout", "git checkout -- " + " ".join(after), after, allowlisted=True)
                 else:
-                    record(
-                        {
-                            "kind": "path_checkout",
-                            "c_path": c_path,
-                            "paths": after,
-                            "summary": f"git checkout {treeish[0]} -- " + " ".join(after),
-                            "allowlisted": False,
-                        }
-                    )
+                    record("path_checkout", f"git checkout {treeish[0]} -- " + " ".join(after), after)
             else:
                 positionals = [t for t in sub_args if not t.startswith("-")]
                 if len(positionals) >= 2:
                     # tree-ish + one or more pathspecs (no `--` separator).
                     record(
-                        {
-                            "kind": "path_checkout",
-                            "c_path": c_path,
-                            "paths": positionals[1:],
-                            "summary": (f"git checkout {positionals[0]} " + " ".join(positionals[1:])),
-                            "allowlisted": False,
-                        }
+                        "path_checkout", f"git checkout {positionals[0]} " + " ".join(positionals[1:]), positionals[1:]
                     )
                 elif len(positionals) == 1 and positionals[0] not in {"main", "master", "HEAD", "-"}:
-                    record(
-                        {
-                            "kind": "branch_checkout",
-                            "c_path": c_path,
-                            "paths": [],
-                            "summary": "git checkout " + str(positionals[0]),
-                            "allowlisted": False,
-                        }
-                    )
+                    record("branch_checkout", "git checkout " + str(positionals[0]))
             continue
 
         if sub == "restore":
@@ -3267,25 +3191,9 @@ def bash_git_write_intents(
                 paths.append(tok)
                 i += 1
             if source is None and paths and all(not tok.startswith("-") for tok in sub_args):
-                record(
-                    {
-                        "kind": "restore_source",
-                        "c_path": c_path,
-                        "paths": paths,
-                        "summary": "git restore " + " ".join(paths),
-                        "allowlisted": True,
-                    }
-                )
+                record("restore_source", "git restore " + " ".join(paths), paths, allowlisted=True)
             else:
-                record(
-                    {
-                        "kind": "restore_source",
-                        "c_path": c_path,
-                        "paths": paths,
-                        "summary": f"git restore --source={source} " + " ".join(paths),
-                        "allowlisted": False,
-                    }
-                )
+                record("restore_source", f"git restore --source={source} " + " ".join(paths), paths)
             continue
 
         if sub in {"mv", "rm"}:
@@ -3302,15 +3210,7 @@ def bash_git_write_intents(
                     continue
                 paths.append(tok)
                 i += 1
-            record(
-                {
-                    "kind": "mv" if sub == "mv" else "rm",
-                    "c_path": c_path,
-                    "paths": paths,
-                    "summary": f"git {sub}" + (f" {' '.join(paths)}" if paths else ""),
-                    "allowlisted": False,
-                }
-            )
+            record("mv" if sub == "mv" else "rm", f"git {sub}" + (f" {' '.join(paths)}" if paths else ""), paths)
             continue
 
     return intents
@@ -3455,39 +3355,52 @@ _READ_ONLY_SEAT = {"GIT_ALLOW_PROTOCOL": "file", "LU_CLAUDE_READ_ONLY_GIT_PUSH_B
 _REDIRECTING_ENV = ("UV_WORKING_DIR", "UV_ENV_FILE")
 _IMPLICIT_ENV = {"HOME", "TMPDIR"}
 _EXPANSION_RE = re.compile(r"\$(\w+)|\$[{(]|\$[@*#?$!-]|`")
-# An innermost ${name...}, and its operand without the subscript and the ``:-`` kind of operator.
-_BRACED_RE = re.compile(r"\$\{(\w+)(?:\[[^]{}]*\])?(?::?[-=+?])?([^{}]*)\}")
-_CD_UP_RE = re.compile(r"\b(?:cd|pushd)[ \t]+([^\s;|&<>()]*)")
+# An innermost ${name...}: the name, the ``:-`` kind of operator and the operand.
+_BRACED_RE = re.compile(r"\$\{(\w+|[@*#?$!-])(?:\[[^]{}]*\])?(:?[-=+?])?([^{}]*)\}")
+# Where a path stops being literal; NUL stands for text the guard cannot know.
+_UNKNOWN_RE = re.compile(r"[\0*?\[{}]")
+# A folder that a command goes to (the first group) or that Git works in.
+_FOLDER_RE = re.compile(
+    r"(?:\b(cd|pushd)|(?<!\S)-C|--(?:work-tree|git-dir|directory|chdir)|\bGIT_\w+)[ \t=]*([^\s;|&<>()]*)"
+)
+# A write into the tools below a main folder: beside a segment that stopped the parser, or through a
+# list (``for f in .venv/x; do rm $f``, ``echo .venv/x | xargs rm``).
+_WRITER = r"\b(?:rm|tee|touch|dd|sed|perl|git|" + "|".join(sorted(_DESTINATION_WRITERS | _LONG_TAIL_WRITERS)) + r")\b"
+_TOOL_WRITE_RE = re.compile(rf"(?:>[|&]?[ \t]*|{_WRITER}[^;|&\n]*)[^\s;|&]*(?:\.venv|node_modules)")
+_TOOL_LIST_RE = re.compile(
+    rf"(?s:\bin\b[^;\n]*(?:\.venv|node_modules).*{_WRITER})|(?:\.venv|node_modules)[^;&\n]*\|[ \t]*xargs\b.*{_WRITER}"
+)
 # An escape in $'...' that can spell any path.
 _NUMERIC_ESCAPE_RE = re.compile(r"\$'(?:[^'\\]|\\[^0-7xuU])*\\[0-7xuU]")
-_LOOP_RE = re.compile(r"\b(?:for|while|until|select)\b")
+_LOOP_RE = re.compile(r"\b(?:for|while|until|select)\b|\w[ \t]*\(\)")
 
 
-def _in_main_folder(path: Path, wc, roots: tuple[Path, ...], *, written: bool = False) -> bool:
+def _in_main_folder(path: Path, wc, roots: tuple[Path, ...], *, written: bool = False, git: bool = False) -> bool:
     """Whether ``path``, as spelled or behind its symlinks, lies in a main folder.
 
-    A worktree is none; ``.venv`` and ``node_modules`` count only when ``written``.
+    A worktree is none. ``.venv`` and ``node_modules`` count only when ``written``, and the folders
+    between a main folder and its worktrees only for ``git``, which works on the main folder there.
     """
     for spelled in {Path(os.path.normpath(path)), wc.canonicalize(path)}:
         root = next((parent for parent in (spelled, *spelled.parents) if (parent / ".git").exists()), None)
         if root is None or not (root / ".git").is_dir() or not (root in roots or wc.is_protected_branch(root)):
             continue
         parts = spelled.relative_to(root).parts
-        if parts[:1] != (".worktrees",) and (written or not {".venv", "node_modules"}.intersection(parts)):
+        if (git or parts[:1] != (".worktrees",)) and (written or not {".venv", "node_modules"}.intersection(parts)):
             return True
     return False
 
 
-def _reaches(path: str, wc, roots: tuple[Path, ...], *, written: bool = False) -> bool:
-    """Whether an absolute path reaches a main folder; NUL stands for text the guard cannot know."""
+def _reaches(path: str, wc, roots: tuple[Path, ...], *, written: bool = False, git: bool = False) -> bool:
+    """Whether an absolute path, literal up to its first unknown part, reaches a main folder."""
     parts = path.split("/")
-    first = next((i for i, part in enumerate(parts) if re.search(r"[\0*?\[{]", part)), None)
+    first = next((i for i, part in enumerate(parts) if _UNKNOWN_RE.search(part)), None)
     if first is None:
-        return _in_main_folder(Path(path), wc, roots, written=written)
+        return _in_main_folder(Path(path), wc, roots, written=written, git=git)
     prefix = Path(os.path.normpath("/".join(parts[:first]) or "/"))
-    if _in_main_folder(prefix, wc, roots, written=written):
+    if _in_main_folder(prefix, wc, roots, written=written, git=git):
         return True
-    pattern = re.sub(r"\0|[\[{].*", "*", parts[first])
+    pattern = re.sub(r"\0|[\[{}].*", "*", parts[first])
     return (written or prefix != Path("/")) and any(
         folder in root.parents and _final_component_matches(pattern, root.relative_to(folder).parts[0])
         for folder in {prefix, wc.canonicalize(prefix)}
@@ -3495,52 +3408,108 @@ def _reaches(path: str, wc, roots: tuple[Path, ...], *, written: bool = False) -
     )
 
 
-def _names_main_folder(command: str, cwd: Path, wc, roots: tuple[Path, ...]) -> bool:
+def _names_main_folder(command: str, cwd: Path, wc, roots: tuple[Path, ...], *, aborted: bool = False) -> bool:
     """Whether the text names a main folder: literally, with ``~`` or through the environment.
 
     The text is not parsed: quotes go, and every word that could be a path counts, wherever it
-    stands. A relative word is read from the working directory and from every named parent
-    folder of a main folder, so ``cd /home; cd ops/main`` and ``B=/home/ops; rm $B/main/f`` count.
+    stands. ``aborted`` says that the parser stopped halfway, so no write was decided.
     """
-    text = re.sub(r"\$\\*(?=['\"])|[\\'\"]", "", command.replace("\\\n", ""))
-    # ``cd`` without its options; ``cd -`` and ``~-`` go to OLDPWD, a bare ``cd`` goes home.
-    text = re.sub(r"\b(cd|pushd)(?:[ \t]+-(?:-|[LPen@]+)(?![^\s;&|)]))+", r"\1", text)
-    text = re.sub(r"\b(cd|pushd)[ \t]+-(?![^\s;&|)])", r"\1 $OLDPWD", text)
-    text = re.sub(r"(?<![^\s=:])~-(?![^\s/;&|)])", "$OLDPWD", text)
-    text = re.sub(r"\b(cd|pushd)[ \t]*(?=$|[;&|\n)])", r"\1 ~", text)
+    text = re.sub(r"\$\\*(?=['\"])|[\\'\"]", "", command.replace("\\\n", "")).replace("~-", "${OLDPWD}")
+    environ = {**os.environ, "PWD": str(cwd)}
     # The shell's own PWD is ``cwd``.
     names = set(re.findall(r"[A-Za-z_]\w*", text)) - {"PWD"} | _IMPLICIT_ENV
-    values = {name: value for name, value in os.environ.items() if name in names and value.startswith("/")}
-    if re.search(r"git-common-dir|git-dir\)/\.\.", text) or any(_in_main_folder(Path(value), wc, roots) for value in values.values()):
+    values = {name: value for name, value in environ.items() if name in names and value.startswith("/")}
+    counts = {"git": bool(re.search(r"\bgit\b", text)), "written": bool((aborted and _TOOL_WRITE_RE.search(text)) or _TOOL_LIST_RE.search(text))}
+    if re.search(r"git-common-dir|git-path", text) or ("git-dir" in text and ".." in text):
         return True
-    # The operand of ``${name:-operand}`` is a word of its own. Too deep a nesting is a doubt.
-    for _ in range(20):
-        operands = [match[2] for match in _BRACED_RE.finditer(text)]
-        if not operands:
-            break
-        # ``${PWD%/.worktrees/*}`` cuts a value down to a main folder above it.
-        cut = {match[1] for match in _BRACED_RE.finditer(text) if match[2].startswith(("%", "/"))}
-        above = (Path({**os.environ, "PWD": str(cwd)}.get(name, "/")).parents for name in cut)
-        if any(_in_main_folder(folder, wc, roots) for folders in above for folder in folders):
+    if any(_in_main_folder(Path(value), wc, roots, **counts) for value in values.values()):
+        return True
+    # ``${name:-operand}`` stands for the value or for the operand, which is also a word of its own.
+    for operand in (False, True) if _BRACED_RE.search(text) else (False,):
+        reading = text
+        for _ in range(20):
+            found = list(_BRACED_RE.finditer(reading))
+            if not found:
+                break
+            # ``${PWD%/.worktrees/*}`` cuts a value down to a main folder above it.
+            cut = {match[1] for match in found if match[3].startswith(("%", "/"))}
+            above = (folder for name in cut for folder in Path(environ.get(name, "/")).parents)
+            if any(_in_main_folder(folder, wc, roots) for folder in above):
+                return True
+            resolved = _BRACED_RE.sub(
+                lambda m, operand=operand: m[3] if operand and m[2] else values.get(m[1], "\0"), reading
+            )
+            reading = "\n".join([resolved, *(match[3] for match in found)])
+        else:
+            return True  # Too deep a nesting is a doubt.
+        if _text_reaches(reading, values, cwd, wc, roots, counts):
             return True
-        text = " ".join([_BRACED_RE.sub(lambda m: values.get(m[1], "\0"), text), *operands])
-    else:
-        return True
-    text = _EXPANSION_RE.sub(lambda m: values.get(m[1], "\0") + (" " if m[0] in {"${", "$(", "`"} else ""), text)
-    words = re.split(r"[\s;|&<>()=,:]+", text)
-    # How far ``..`` can climb: every ``cd`` adds up, without a limit in a loop, and then one word.
-    climbs = [word.split("/").count("..") for word in _CD_UP_RE.findall(text)]
-    climb = sum(climbs) + max(word.split("/").count("..") for word in words)
-    if any(climbs) and _LOOP_RE.search(text):
-        climb = len(cwd.parents)
+    return False
+
+
+def _visited(text: str, cwd: Path) -> tuple[set[Path], int]:
+    """The folders that ``cd`` and Git's folder options may lead to, and how far they climb in all."""
     top = next((parent for parent in (cwd, *cwd.parents) if (parent / ".git").exists()), cwd)
-    if any(_in_main_folder(parent, wc, roots) for parent in (*cwd.parents[:climb], *top.parents[:climb])):
+    # An unknown folder may be any plain ``../..`` of the command.
+    plain = max((word.count("..") for word in re.findall(r"(?<![^\s=:])\.\.(?:/+\.\.)*(?![^\s;&|)/])", text)), default=0)
+    places, visited = {cwd}, {cwd, top}
+    at = depth = climbed = 0
+    looped = nested = False
+    for match in _FOLDER_RE.finditer(text):
+        before, folder = text[at : match.start()], match[2]
+        at = match.end()
+        for bracket in re.findall(r"[()]", before):
+            depth = max(0, depth + (1 if bracket == "(" else -1))
+        looped = looped or bool(_LOOP_RE.search(before))
+        nested = nested or looped or bool(re.search(r"\b(?:if|case)\b|\|\|", before))
+        rise = folder.split("/").count("..") + plain * folder.count("\0")
+        if rise and looped:
+            rise = len(cwd.parents)
+        climbed += rise
+        if looped or _UNKNOWN_RE.search(folder):
+            targets = {parent for place in (*places, top) for parent in place.parents[:rise]}
+        else:
+            targets = {Path(os.path.normpath(place / folder)) for place in places}
+            targets = {target for target in targets if rise or target.is_dir()}
+        visited |= targets
+        if match[1]:
+            # Only a plain statement surely moves the shell; any other leaves it in either folder.
+            sure = not nested and not depth and before.rstrip(" \t")[-1:] in {"", ";", "\n"}
+            sure = sure and not re.match(r"[^;&|\n]*(?:\|(?!\|)|&(?!&))", text[at : at + 200])
+            places = targets if sure and targets else places | targets
+    return visited, climbed
+
+
+def _text_reaches(text: str, values: dict, cwd: Path, wc, roots: tuple[Path, ...], counts: dict) -> bool:
+    """Whether a word of ``text`` (without quotes and ``${...}``) or a climb reaches a main folder.
+
+    A relative word is read from the working directory and from every named parent folder of a main
+    folder, so ``cd /home; cd ops/main`` and ``B=/home/ops; rm $B/main/f`` count.
+    """
+    # ``cd`` without its options; ``cd -`` goes to OLDPWD, a bare ``cd`` goes home.
+    text = re.sub(r"\b(cd|pushd)(?:[ \t]+-(?:-|[LPen@]+)(?![^\s;&|)]))+", r"\1", text)
+    previous = os.environ.get("OLDPWD", "\0")
+    text = re.sub(r"\b(cd|pushd)[ \t]+-(?![^\s;&|)])", lambda m: f"{m[1]} {previous}", text)
+    text = re.sub(r"\b(cd|pushd)[ \t]*(?=$|[;&|\n)])", r"\1 ~", text)
+    ends = {"${": " ", "$(": " (", "`": " ("}
+    text = _EXPANSION_RE.sub(lambda m: values.get(m[1], "\0") + ends.get(m[0], ""), text)
+    words = re.split(r"[\s;|&<>()=,:]+", text)
+    # How far ``..`` in one word can climb, also through variables that hold ``..``.
+    climb = max(word.split("/").count("..") for word in words)
+    if climb and re.search(r"\w=\.\.(?:[\s;/&|)]|$)", text):
+        climb *= max(1, *(word.count("\0") for word in words))
+    visited, climbed = _visited(text, cwd)
+    if any(_in_main_folder(place, wc, roots, **counts) for place in visited) or any(
+        _in_main_folder(parent, wc, roots) for place in visited for parent in place.parents[:climb]
+    ):
         return True
     pieces: set[str] = set()
     for word in words:
         *unknown, last = word.split("\0")
-        starts = [piece + "\0" for piece in unknown] + [last]
-        pieces.update([starts[0], *(piece.lstrip("/") for piece in starts[1:])])
+        first, *rest = [piece + "\0" for piece in unknown] + [last]
+        pieces.update([first, *(piece.lstrip("/") for piece in rest)])
+        if re.match(r"-[A-Za-z].", word):
+            pieces.add(word[2:])  # -Cfolder
         pieces.update(word[at:] for root in roots if (at := word.find(str(root))) > 0)
         pieces.update("/" + word[at:] for root in roots if (at := word.find(str(root)[1:])) > 0)
     # ``cd name`` also looks in every folder of CDPATH.
@@ -3553,16 +3522,19 @@ def _names_main_folder(command: str, cwd: Path, wc, roots: tuple[Path, ...]) -> 
             if piece.startswith("/"):
                 paths.add(piece)
                 continue
-            paths.update(f"{base}/{piece}" for base in bases)
-            paths.add("/" + piece.partition("/")[2])  # -C/path, file:///path
+            if not piece.startswith(".."):  # a climb is judged above
+                paths.update(f"{base}/{piece}" for base in bases)
+            paths.add("/" + piece.partition("/")[2])  # file:///path
         paths -= seen
-        if any(_reaches(path, wc, roots) for path in paths):
+        if any(_reaches(path, wc, roots, **counts) for path in paths):
             return True
         seen |= paths
-        known = {os.path.normpath(path) for path in paths if not re.search(r"[\0*?\[{]", path)}
+        known = {os.path.normpath(path) for path in paths if not _UNKNOWN_RE.search(path)}
         known |= {str(wc.canonicalize(Path(path))) for path in known}
         worktrees = (Path(path) for path in known if climb and "/.worktrees/" in path)
-        if any(_in_main_folder(parent, wc, roots) for path in worktrees for parent in path.parents[:climb]):
+        if any(
+            _in_main_folder(parent, wc, roots) for path in worktrees for parent in path.parents[: climb + climbed]
+        ):
             return True
         parents = {str(parent) for root in roots for parent in root.parents if parent != Path("/")}
         if not (added := known & parents - bases):
@@ -3570,7 +3542,7 @@ def _names_main_folder(command: str, cwd: Path, wc, roots: tuple[Path, ...]) -> 
         bases |= added
 
 
-def _can_reach_main_folder(command: str, payload: dict, cwd: str, wc, roots: tuple[Path, ...]) -> bool:
+def _can_reach_main_folder(command: str, payload: dict, cwd: str, wc, roots: tuple[Path, ...], aborted: bool) -> bool:
     """Whether a command the guard cannot decide may reach a main folder; any doubt says yes.
 
     A read-only seat keeps every refusal, and so does a session whose own folder is a main folder.
@@ -3583,12 +3555,12 @@ def _can_reach_main_folder(command: str, payload: dict, cwd: str, wc, roots: tup
         folders = [cwd, payload.get("cwd"), payload.get("working_directory"), os.environ.get("CLAUDE_PROJECT_DIR")]
         for folder in filter(None, folders):
             if not Path(folder).is_absolute() or _in_main_folder(
-                Path(folder).resolve(strict=True), wc, roots, written=True
+                Path(folder).resolve(strict=True), wc, roots, written=True, git=True
             ):
                 return True
         if _NUMERIC_ESCAPE_RE.search(command.replace("\\\n", "")):
             return True
-        return _names_main_folder(command, Path(cwd).resolve(strict=True), wc, roots)
+        return _names_main_folder(command, Path(cwd).resolve(strict=True), wc, roots, aborted=aborted)
     except Exception:
         return True
 
@@ -3818,8 +3790,8 @@ def _main(payload: dict | None) -> int:
         return _block_uncertain("product_root_unavailable")
 
     @cache
-    def reachable() -> bool:
-        return _can_reach_main_folder(command, payload, cwd, wc, protected_roots)
+    def reachable(aborted: bool = False) -> bool:
+        return _can_reach_main_folder(command, payload, cwd, wc, protected_roots, aborted)
 
     def refused(raw: str, decision, base: str | None) -> bool:
         if decision.allowed or not _undecided(decision):
@@ -3836,10 +3808,10 @@ def _main(payload: dict | None) -> int:
         try:
             git_intents = bash_git_write_intents(command, cwd=cwd)
         except _AnsiCQuotingRefused:
-            if reachable():
+            if reachable(aborted=True):
                 return _block_ansi_c_quoting()
         except Exception:
-            if reachable():
+            if reachable(aborted=True):
                 return _block_uncertain("undecidable_git_command")
 
     if is_shell_tool(tool_name) and any(
@@ -3861,13 +3833,13 @@ def _main(payload: dict | None) -> int:
             for root in parse_roots:
                 raw_targets.extend(bash_write_targets(command, cwd=cwd, main_root=root))
         except ShellPreprocessLimit:
-            if reachable():
+            if reachable(aborted=True):
                 return _block_uncertain("nested_shell_command")
         except _AnsiCQuotingRefused:
-            if reachable():
+            if reachable(aborted=True):
                 return _block_ansi_c_quoting()
         except _UndecidableWrapper as exc:
-            if reachable():
+            if reachable(aborted=True):
                 return _block_wrapper_option(str(exc))
 
     # --- #5396: git-mediated mutations against the primary worktree ----------
@@ -3969,7 +3941,7 @@ def _main(payload: dict | None) -> int:
                         if refused(raw, decision, str(git_cwd)):
                             return _block_git_mediated(summary, intent_root, reason=decision.reason)
         except Exception:
-            if reachable():
+            if reachable(aborted=True):
                 return _block_uncertain("undecidable_git_target")
 
     if not raw_targets:
@@ -3987,7 +3959,7 @@ def _main(payload: dict | None) -> int:
                 decision = _evaluate_write(target, wc, decision_root)
             decisions.append((raw, decision))
     except Exception:
-        if not is_shell_tool(tool_name) or reachable():
+        if not is_shell_tool(tool_name) or reachable(aborted=True):
             return _block_uncertain("undecidable_write_target")
 
     for raw, decision in decisions:
