@@ -879,10 +879,8 @@ def test_unknown_or_aliased_gh_subcommands_are_refused(group, subcommand, repo):
     [
         ["repo", "autolink"],
         ["repo", "deploy-key"],
-        ["repo", "custom-property"],
         ["repo", "gitignore"],
         ["repo", "license"],
-        ["issue", "type"],
     ],
 )
 def test_unknown_or_aliased_nested_gh_subcommands_are_refused(parent, repo):
@@ -998,6 +996,8 @@ def test_allowed_non_approval_and_disarm_commands_still_work(tmp_path):
         ["pr", "status"],
         ["pr", "diff", "1"],
         ["pr", "checks", "1"],
+        ["repo", "read-file", "README.md"],
+        ["repo", "read-dir", "docs"],
         ["api", "repos/unit/private/pulls/1/merge"],
         ["api", "repos/unit/public/pulls/1/merge"],
         ["api", "repos/unit/private/pulls/1/reviews"],

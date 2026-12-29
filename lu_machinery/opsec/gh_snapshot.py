@@ -40,7 +40,7 @@ _READ_SUBCOMMANDS = {
     "label": frozenset({"list", "ls"}),
     "run": frozenset({"download", "list", "ls", "view", "watch"}),
     "workflow": frozenset({"list", "ls", "view"}),
-    "repo": frozenset({"list", "ls", "view"}),
+    "repo": frozenset({"list", "ls", "read-dir", "read-file", "view"}),
     "auth": frozenset({"status"}),
     "gist": frozenset({"list", "ls", "view"}),
     "search": frozenset({"code", "commits", "issues", "prs", "repos"}),
@@ -49,10 +49,8 @@ _READ_SUBCOMMANDS = {
 _NESTED_READ_SUBCOMMANDS = {
     ("repo", "autolink"): frozenset({"list", "ls", "view"}),
     ("repo", "deploy-key"): frozenset({"list", "ls"}),
-    ("repo", "custom-property"): frozenset({"list", "ls"}),
     ("repo", "gitignore"): frozenset({"list", "ls", "view"}),
     ("repo", "license"): frozenset({"list", "ls", "view"}),
-    ("issue", "type"): frozenset({"list", "ls"}),
 }
 _PR_MERGE_SUBCOMMANDS = frozenset({"enqueue", "queue", "auto-merge", "automerge", "land"})
 _PR_REVIEW_SUBCOMMANDS = frozenset({"approve"})
