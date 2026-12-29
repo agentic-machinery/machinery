@@ -4429,7 +4429,9 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
         path = placement.PlacementRun.record_path(placement.state_directory(tasks), task_id, nonce)
         if not path.exists():
             return None
-        run = placement.PlacementRun(path, hands, settings, result_root=tasks)
+        own = _recorded_configuration(tasks, hands.server, task_id, nonce) if others else None
+        run = (placement.PlacementRun(path, hands, settings, result_root=tasks) if own is None else
+               placement.PlacementRun(path, own.hands(hands.server), own.settings, result_root=tasks))
         run.transfer = may_transfer(task_id, nonce)
         return run
 
@@ -4471,7 +4473,8 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
 def collect_left_runs(tasks: Path) -> None:
     """Copy and release what other settlements left on the servers, where no start, lead or reader waits (#4015).
 
-    Each server is asked with the settings its runs were started with: this process may have others, or none.
+    Each server is asked with the settings its runs were started with, and each run is copied with its own: this
+    process may have others, or none.
     """
     index = placement.ChargeIndex(placement.state_directory(tasks))
     for server in index.servers():
@@ -4492,14 +4495,20 @@ def collect_left_runs(tasks: Path) -> None:
 def _left_settings_files(tasks: Path, index: placement.ChargeIndex, server: str) -> list[str | None]:
     """The settings files recorded for the runs left on ``server``, then None for this process's own; [] if none is."""
     left = [*index.names(server), *(path.name for path in (index.root / server).glob("*.kept"))]
-    found: dict[str | None, None] = {}
-    for name in sorted(left):
-        with contextlib.suppress(OSError, ValueError):  # a damaged record names no file
-            task_id, nonce, _ = name.rsplit(".", 2)
-            record = store.read(task_id, missing_ok=True, tasks_root=tasks)
-            if record and record.get("run_nonce") == nonce and (location := _text(record.get("placement_settings_file"))):
-                found[location] = None
-    return [*found, None] if left else []
+    configs = [_recorded_configuration(tasks, server, *name.rsplit(".", 2)[:2]) for name in sorted(left)]
+    return [*dict.fromkeys(config.settings_file for config in configs if config), None] if left else []
+
+
+def _recorded_configuration(tasks: Path, server: str, task_id: str,
+                            nonce: str) -> placement.PlacementConfiguration | None:
+    """The settings a run was started with, when its record names a file that still allows ``server``."""
+    with contextlib.suppress(OSError, ValueError, placement.PlacementError):  # damaged: the caller's settings serve
+        record = store.read(task_id, missing_ok=True, tasks_root=tasks)
+        if record and record.get("run_nonce") == nonce and (location := _text(record.get("placement_settings_file"))):
+            config = placement.PlacementConfiguration.load(location)
+            if config.settings.enabled and server in config.servers:
+                return config
+    return None
 
 
 def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
