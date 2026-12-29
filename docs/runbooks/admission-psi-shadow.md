@@ -3,6 +3,53 @@
 Issue #2960 promotes kernel **memory PSI** (`memory.some`) to an active, fail-closed admission gate on both main and peer hosts, while Issue #10802 S2's **CPU PSI** (`cpu.some`) hysteresis in `admission_shadow.py` remains observational (calibration/shadow-only and an input to the opt-in write-worker scaler).
 The memory, load, worker-cap, pool, test-slot, disk, orchestrator-cap, release-pause, and meter decisions remain authoritative.
 
+## Compare server capacity for 48 hours (#3993, #2960)
+
+After installing on both servers, check the first real local evaluation and peer placement on main.
+The dispatcher writes a separate private journal in `server-full/` below the PSI journal directory.
+Both samples travel in the existing paths. A single byte on hello stdin requests the extra pressure
+fields. A new peer returns the original reply to a client that sends EOF. An old peer ignores the
+byte. Its missing fields close only the proposed gate. The sample age covers collection, travel and
+time held on main. The existing peer compatibility, memory and disk checks still apply.
+
+The first timestamp in `attempts` starts the 48 hours. The window ends without changing policy.
+Keep both files in place throughout the observation. Each evaluation gets an eight-byte timestamp
+and a line in `decisions.jsonl`. A timeout on the dispatch or test-slot capacity lock also gets a
+timestamp and an event line. Appends never wait for an observer lock. A file stops growing at 256 MiB.
+A missing or invalid line with a timestamp counts as missing. If the timestamp itself could not be
+written, the loss cannot be measured. A missing timestamp file makes the report fail.
+
+Use kernel exports from both hosts covering the whole window, including any previous boot.
+Use `journalctl --no-pager -o json _TRANSPORT=kernel` with the appropriate `--since` and `--until`
+on each host. Keep those exports private. Set `TRIAL` to the journal directory on main and
+`MAIN_KERNEL` and `PEER_KERNEL` to the corresponding export files. Run the read-only comparison
+after 48 hours or specify `--since` with an ISO timestamp with UTC offset and `--hours` for a shorter check.
+
+```bash
+python -m lu_machinery.orchestration.server_full \
+  --directory "$TRIAL" --main-kernel "$MAIN_KERNEL" --peer-kernel "$PEER_KERNEL"
+```
+
+Check `window_complete`, both `servers` counts, `missing`, `invalid_rows_in_journal`, `unknown` and
+`stale` before using the two disagreement counts. A zero-count hour has no evidence. Times are Unix
+seconds. For each kernel victim and lock timeout, `events[].prior_hour` gives readings from that
+server in the preceding hour, excluding the event itself. An empty list means no readings were
+available. Verify kernel log coverage separately as an empty export cannot prove absence of kills.
+
+The unit is a server capacity check, before any force override. A job may reach precheck, placement,
+evaluation, queue retry and locked recheck. Dry runs, report-only calls, capability exclusions and
+meter-only checks for already placed work contribute no capacity decision. A null answer means open.
+Otherwise `current` and `trial` give refusal codes, retaining vetoes such as the memory floor and
+reservations. `reading` isolates the proposed rule's reason even alongside another veto. Missing,
+invalid and stale readings count as closed. No task, server name, path or prompt enters the journal.
+
+For seat routing, pass `server_full.Readings` to `server_full.closed_by(sample, limits.server_full)`
+from `lu_machinery.orchestration`, with `limits = dispatch_admission.load_thresholds()`. Supply one-minute
+load per CPU, CPU some avg10 and avg60, I/O full avg60, memory some avg10 and avg60 (percentages),
+and age of the oldest reading in seconds. Use `None` for unknown. Only a `None` result means open.
+The sole switch is `admission.server_full.enforce` in `admission_limits.json`. Leave it false pending
+a separate decision. It does not change the write scaler, account policy or subscription checks.
+
 ## Active memory PSI gate (#2960)
 
 - **Main host (`dispatch_admission.py`):** Every local `evaluate()` reads `/proc/pressure/memory` once under the admission lock at decision time with no latch and no journal continuity. The legacy CPU-based `admission_shadow.transition()` never authorizes or refuses memory PSI.

@@ -187,7 +187,7 @@ def attribute_hold(hold: dict, attribution: dict) -> None:
 
 def new_record(
     spec, repository: dict, branch: str, sha: str, metadata: dict, *,
-    binding: ReviewAttempt | None = None, admission_hold: dict | None = None,
+    binding: ReviewAttempt | None = None, admission_hold: dict | None = None, peer_only: bool = False,
 ) -> dict:
     record: dict[str, Any] = dict(pid=None, process_start=None, finished_at=None, duration_s=None, returncode=None)
     record.update(result_sha256=None, usage=None, head_sha=None, remote_head_sha=None, commits_ahead=None)
@@ -245,7 +245,11 @@ def new_record(
 
         receipt: dict[str, Any] = {"fleet_repo_selector": resolve_active_fleet_repo(repository["key"]).selector_receipt()}
         record.update(receipt)
-    record.update(worktree_attribution(spec, repository, branch, sha))
+    if peer_only:
+        # Keep the peer's branch and review pins. A path or cwd here would claim a tree on main.
+        record.update(worktree_branch=branch, worktree_base_sha=sha, worktree_start_sha=sha)
+    else:
+        record.update(worktree_attribution(spec, repository, branch, sha))
     if spec.mode == "read-only" and metadata.get("branch") is not None:
         record["review_branch"] = validate_plain_branch_name(metadata["branch"], repo_root=spec.worktree)
         record["pinned_head"] = metadata.get("pinned_head") or sha

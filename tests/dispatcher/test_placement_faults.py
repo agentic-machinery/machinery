@@ -3116,3 +3116,31 @@ def test_ten_rapid_starts_in_one_minute_spread_evenly_and_count_on_disk(
     d_pool = pl.place(settings, task_class=cls, snapshots=lambda: {"main": main_ok, SERVER: peer_busy}, quarantined=lambda _: False,
                       now=100.0, min_mem_available_bytes=2, max_load_per_cpu=1.0, main_refusal="worker_memory_pool")
     assert (d_pool.server, d_pool.refused.get("main")) == (SERVER, "worker_memory_pool")
+
+
+def test_full_trial_peer_age_old_hello_and_live_switch(settings, tmp_path, monkeypatch):
+    """Missing or aged peer readings must close only the trial until enforcement is selected."""
+    from lu_machinery.orchestration import admission_shadow, dispatch_admission
+
+    monkeypatch.setenv(admission_shadow.DIRECTORY_ENV, str(tmp_path))
+    limits = dispatch_admission.load_thresholds({}).server_full
+    old = replace(_snap(SERVER), load_per_cpu=0.1)
+
+    def choose(snapshot, policy=limits):
+        return pl.place(settings, task_class=pl.ClassReserve("review", 1), snapshots=lambda: {SERVER: snapshot},
+                        now=101, quarantined=lambda _: False, max_load_per_cpu=1, server_full_limits=policy)
+
+    assert choose(old).server == SERVER
+    fresh = replace(old, cpu_avg10=0, cpu_avg60=0, io_full_avg60=0, sample_age_s=0, load_per_cpu=1.1)
+    assert choose(fresh).server == pl.MAIN
+    stale = replace(fresh, load_per_cpu=0.1, sample_age_s=4.01)
+    assert choose(stale).server == SERVER
+    rows = [json.loads(line) for line in (tmp_path / "server-full" / "decisions.jsonl").read_text().splitlines()]
+    assert all(r["server"] == "peer" for r in rows)
+    assert rows[0]["trial"].startswith("unknown:")
+    assert rows[1]["trial"] is None and rows[1]["current"] == "load_above_aim"
+    assert rows[2]["trial"] == "age_s"
+    active = replace(limits, enforce=True)
+    assert choose(fresh, active).server == SERVER
+    for bad in (old, stale, replace(fresh, cpu_avg60=31), replace(fresh, free_memory=0)):
+        assert choose(bad, active).server == pl.MAIN
