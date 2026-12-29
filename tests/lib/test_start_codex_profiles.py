@@ -133,8 +133,8 @@ if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "lu_machinery.session_supervisor" ]]; 
   if [[ -n "${{CODEX_LAUNCHER_TEST_ORDER:-}}" && "$*" == *" open "* ]]; then
     printf '%s\n' 'lease-claim' >> "$CODEX_LAUNCHER_TEST_ORDER"
   fi
-  cat <<'JSON'
-{{"identity":{{"lease":{{"session_id":"session-test","lease_id":"lease-test","generation":1,"fencing_token":1,"expires_at":"2026-07-23T00:00:00Z"}}}}}}
+  cat <<JSON
+{{"identity":{{"lease":{{"session_id":"session-test","lease_id":"lease-test","generation":1,"fencing_token":1,"expires_at":"$(date -u -d '+15 minutes' +%FT%TZ)"}}}}}}
 JSON
   exit 0
 fi
