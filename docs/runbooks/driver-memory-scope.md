@@ -451,6 +451,45 @@ in `lu_machinery/config.py` and resolved in `lu_machinery/dispatcher/admission.p
     "memory_max_bytes"}`; older peer seals without `"memory"` remain backward
     compatible and import with `"unknown"` memory evidence.
 
+### Worker memory trial on 29 December 2026 (#3993)
+
+In three consecutive temporary scopes on the second server, one process tried to fill
+6,000,000,000 bytes of anonymous memory in 32 MiB blocks. Each run checked the two
+kernel limits and zero swap before allocating. On success it kept touching every
+page until 65 seconds from start. The observer sampled the host and scope memory
+PSI about four times a second and stopped an unfinished run at 100 seconds.
+
+| High / max (GiB) | Time to fill 6 GB | Host `some avg60` before / peak / after | Scope peak `some avg60` |
+| --- | --- | --- | --- |
+| 8 / 8 | 2.57 s | 0.12% / 1.38% / 1.37% | 0% |
+| 4 / 8 | Unfinished at 100 s | 1.28% / 5.96% / 5.96% | 53.32% |
+| 6 / 6 | 2.60 s | 5.58% / 5.58% / 1.95% | 0% |
+
+With the throttle set at 4 GiB, the process filled 4 GiB in 1.81 s. By the cutoff the
+scope held only 4.43 GB of anonymous memory and had reported 34,555 high
+events and no OOM kills. A long stall gives a worker little chance to recover.
+A surviving worker can retry a smaller command after a hard limit. The 6 GiB limit fits this trial,
+but the 7.34 GiB site build below needs more.
+
+The host stayed under 20% in all three trials. The 60-second average carries
+over between trials and includes unrelated work. These measurements cannot
+guarantee the same result under concurrent load. In particular, 6 GiB is
+6.44 decimal GB, so a 6.2 GB job can still fit under it.
+
+Across the preceding seven days, 227 of 2,047 writers (11.09%) exceeded 4 GiB
+and 72 (3.52%) exceeded 6 GiB. The latter counts were 35 of 1,225 on the main
+server and 37 of 822 on the second. Of 6,857 readers, 30 (0.44%) exceeded
+4 GiB, split 9 of 2,992 and 21 of 3,865. These are upper bounds on affected
+runs. Peaks include reclaimable file cache and a killed command can leave its
+worker running.
+
+For the next policy change, prefer hard limits of 4 GiB for readers and
+6 GiB for writers. Among the two lower thresholds measured, 6 GiB exposes
+155 fewer writers to a possible stop. Keep the 8 GiB option for work that
+explicitly requests it, and reserve that amount before launch. The limits
+in the configuration table above remain in effect until that admission
+check and both launch paths support the request.
+
 ### One growing process of a write worker (#3162)
 
 On 2026-12-24 one pytest process of one worker held 5.5 GB and a later one 8.1 GB. Both fitted under the
