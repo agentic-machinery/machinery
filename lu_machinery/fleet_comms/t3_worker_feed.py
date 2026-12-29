@@ -258,14 +258,15 @@ class Feed:
     database: Path
     tasks: Path
     root: Path
-    recent: float = 2 * 3600
-    max_failed: int = 20
-    max_done: int = 30
+    limits: Row  # recent_hours, max_failed and max_done of the configuration, empty for acp
+
+    def recent(self) -> float:
+        return float(self.limits["recent_hours"] * 3600)
 
     def shown(self, rows: Row, now: float) -> set[str]:
         """What runs or waits, and what has just finished. A later live or good run hides the failures before it."""
         live = {key for key, row in rows.items() if not row["finished"]}
-        ended = sorted((key for key, row in rows.items() if row["finished"] and now - row["finished"] < self.recent
+        ended = sorted((key for key, row in rows.items() if row["finished"] and now - row["finished"] < self.recent()
                         and not row.get("gone")), key=lambda key: rows[key]["finished"], reverse=True)
         better: dict[str, float] = {}
         for row in rows.values():
@@ -274,7 +275,7 @@ class Feed:
         failed = [key for key in ended if rows[key]["state"] == "failed"
                   and rows[key]["started"] >= better.get(rows[key]["task"], 0)]
         done = [key for key in ended if rows[key]["state"] == "done"]
-        return live | set(failed[:self.max_failed]) | set(done[:self.max_done])
+        return live | set(failed[:self.limits["max_failed"]]) | set(done[:self.limits["max_done"]])
 
     def load(self) -> Row:
         return dict(json_depth.loads(self.state.read_bytes(), max_depth=3))  # not-a-parameter: map, rows, flat row
@@ -304,7 +305,7 @@ class Feed:
             except _UNAVAILABLE:
                 ok = False
                 pending = {r["task"]: r["started"] for r in rows.values() if r["state"] == "asks"}
-            scan(self.tasks, rows, pending, now, self.recent)
+            scan(self.tasks, rows, pending, now, self.recent())
         keep = self.shown(rows, now)
         for key in list(rows.keys() - keep):
             if key not in saved["rows"]:
@@ -314,7 +315,7 @@ class Feed:
         with closing(open_readonly(self.database)) as db:
             for key, row in list(rows.items()):
                 if row.get("gone"):
-                    if now - row["finished"] >= self.recent:
+                    if now - row["finished"] >= self.recent():
                         del rows[key]
                     continue
                 try:
@@ -507,17 +508,11 @@ Related: docs/runbooks/t3-code-worker-feed.md""",
     parser.add_argument("--token-file", type=Path, help="Private MCP bearer file for run/off, omitted for acp")
     parser.add_argument("--project", help="Dedicated T3 project ID for run/off, omitted for acp")
     parser.add_argument("--port", type=int, help="T3 loopback port for run/off, omitted for acp")
-    parser.add_argument("--recent-hours", type=float, default=2, help="How long run lists finished and failed workers")
-    parser.add_argument("--max-failed", type=int, default=20, help="Most failed workers that run lists, newest first")
-    parser.add_argument("--max-done", type=int, default=30, help="Most finished workers that run lists, newest first")
     args = parser.parse_args()
     if any(not path.is_absolute() for path in (args.state, args.database, args.root)):
         parser.error("use absolute paths independent of the T3 project")
-    if not (math.isfinite(args.recent_hours) and args.recent_hours > 0 and args.max_failed >= 0 and args.max_done >= 0):
-        parser.error("--recent-hours must be positive, --max-failed and --max-done zero or more")
-    feed = Feed(args.state, args.database, tasks_dir(), args.root, args.recent_hours * 3600, args.max_failed, args.max_done)
     if args.mode == "acp":
-        acp(feed)
+        acp(Feed(args.state, args.database, tasks_dir(), args.root, {}))
         return 0
     if not (args.port and args.token_file and args.project):
         parser.error("provide --port, --token-file and --project")
@@ -527,6 +522,10 @@ Related: docs/runbooks/t3-code-worker-feed.md""",
     interval = section.get("poll_interval_seconds") if isinstance(section, dict) else None
     if not isinstance(interval, (int, float)) or isinstance(interval, bool) or not math.isfinite(interval) or interval <= 0:
         parser.error("Fleet polling interval must be finite and positive")
+    limits = config.get("t3_worker_feed") if isinstance(config, dict) else None
+    if not isinstance(limits, dict):
+        parser.error("fleet_communications.yaml has no t3_worker_feed limits")
+    feed = Feed(args.state, args.database, tasks_dir(), args.root, limits)
     client = Local(args.port, args.token_file, args.project, interval)
     with feed.state.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

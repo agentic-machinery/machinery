@@ -43,9 +43,10 @@ untried here.
 - `done` requires an explicit successful result and finish time. It settles
   after ten minutes. `failed` settles after the next recorded open.
 - Everything live is always listed. Of the last 2 hours the list keeps the 20
-  newest failed and the 30 newest finished workers. `--recent-hours`,
-  `--max-failed` and `--max-done` change that. Cancelled workers are not listed,
-  nor is a failure whose same task ID runs again or has since succeeded.
+  newest failed and the 30 newest finished workers. Section `t3_worker_feed` of
+  `fleet_communications.yaml` holds these numbers. Restart the feed after a
+  change. Cancelled workers are not listed, nor is a failure whose same task ID
+  runs again or has since succeeded.
 - The feed archives its own rows that fall out and deletes none. They stay out,
   also when a place becomes free. A worker whose record vanished without a
   result counts as live and shows `waits`.

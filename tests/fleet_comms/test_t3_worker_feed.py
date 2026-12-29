@@ -100,7 +100,7 @@ def trial(isolated_env, tmp_path, monkeypatch):
     # Never read the private lists of the server that runs the test.
     monkeypatch.setenv(ENV_NEEDLES_FILE, "")
     monkeypatch.setattr(feed.prepublish, "private_tooling", lambda: tmp_path / "rules")
-    service = feed.Feed(tmp_path / "feed.json", tmp_path / "t3.sqlite", tasks, root)
+    service = feed.Feed(tmp_path / "feed.json", tmp_path / "t3.sqlite", tasks, root, dict(recent_hours=2, max_failed=20, max_done=30))
     with closing(sqlite3.connect(service.database)) as db:
         yield service, Server(db)
 
@@ -222,7 +222,7 @@ def test_mixed_list_shows_everything_live_and_only_recent_results(trial):
 
 def test_rows_that_fall_out_are_archived_once_and_stay_out(trial):
     service, server = trial
-    service = dataclasses.replace(service, max_failed=1)
+    service = dataclasses.replace(service, limits={**service.limits, "max_failed": 1})
     foreign = server.create("runs · build")
     threads = {}
     for name in ("first", "second", "stopped", "aging"):
@@ -275,7 +275,7 @@ def test_ended_rows_are_forgotten_after_the_window(trial):
     for _ in range(2):
         assert service.tick(server)
     assert len(service.load()["rows"]) == 1
-    assert dataclasses.replace(service, recent=0).tick(server)
+    assert dataclasses.replace(service, limits={**service.limits, "recent_hours": 0}).tick(server)
     assert service.load()["rows"] == {} and len(server.launches) == 1
 
 
