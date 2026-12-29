@@ -14,7 +14,7 @@ saved events in order. For example, a file change that started just before a tim
 might have no completion event. Check the delivered files before relying on that change.
 A provider can report a result even if the dispatcher later refused the delivery.
 
-The command reads the task's saved stdout, including a compressed log or the copy
+The task record must name its own stdout log. The command can read its compressed copy or the log
 imported from a peer. A bound review has only its recorded tool calls. The log can
 cover just the last launch after a retry. A missing event does not prove that an
 action never happened. Unknown tools get a generic label. The timeline omits prompts,

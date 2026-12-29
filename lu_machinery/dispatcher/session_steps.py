@@ -124,13 +124,16 @@ def timeline(task_id: str, nonce: str | None) -> str:
         started = None
     if started is None:
         raise ValueError("cannot verify the run start time")
+    stdout, _ = store.name_stream_logs({}, store.record_path(task_id))
+    if _object(record.get("log_paths")).get("stdout") != str(stdout.absolute()):
+        raise ValueError("task record does not name its own stdout log")
     session_id = _object(record.get("session")).get("id")
     lines = [f"{agent} ({status})"]
     try:
-        logs = os.open(store.tasks_dir() / "logs", os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+        logs = os.open(stdout.parent, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
         try:
             stream = task_log_io.open_task_log_below(
-                logs, f"{task_id}.stdout.log", max_bytes=session_retention.MAX_SESSION_BYTES, not_before=started,
+                logs, stdout.name, max_bytes=session_retention.MAX_SESSION_BYTES, not_before=started,
             )
         finally:
             os.close(logs)
