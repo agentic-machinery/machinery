@@ -40,13 +40,15 @@ import json
 import logging
 import math
 import os
+import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO, Any, cast
 
@@ -75,17 +77,40 @@ _HOST_LIMITS = frozenset({"load", "host_memory", "memory_pressure", "worker_memo
 _PACE = "subscription_pace"
 # The line moves about half a point an hour, so a start that waits for it looks again only this often.
 _LINE_PAUSE_S = 300.0  # not-a-parameter: only spares the host repeated checks during a wait of hours
+_NOTICE_AFTER = timedelta(hours=1)  # not-a-parameter: the queue promises a notice after 60 minutes with the same reason
+_SENDER = "dispatcher"  # not-a-parameter: this component's own name on its messages
 # No other job's end clears these. ``host_reading``: the host's state cannot be read, so nobody knows that it is full.
 _HARD_LIMITS = frozenset({"disk", "release_pause", "host_reading"})
-_PEER_FULL = frozenset({"does_not_fit", "below_memory_floor", "memory_pressure_high", "load_above_aim"})
-# The peer's own state, not a mismatch with the job: the job can run there once this clears.
-_PEER_FOR_NOW = _PEER_FULL | {"pressure_unknown", "load_unknown", "snapshot_missing", "snapshot_stale", "hello_mismatch",
-                              "quarantined", "queue_order", "server_closed"}
-_CAPACITY_WAITS = _HOST_LIMITS | _PEER_FULL | {"server_closed"}
+# Only pre-launch placement refusals. Unknown codes (including a newer peer's) always fail.
+# An omitted inventory can return on the next hello. An inventory that lacks a required item needs repair.
+PEER_REFUSALS = {
+    "wait": frozenset((
+        "does_not_fit", "below_memory_floor", "memory_pressure_high", "load_above_aim", "pressure_unknown",
+        "load_unknown", "disk_unknown", "snapshot_missing", "snapshot_stale", "hello_mismatch", "quarantined",
+        "repositories_unreported", "models_unreported", "accounts_unreported", "queue_order", "server_closed",
+        "can_run_unknown", "can_run_timeout", "git_timeout", "commit_fetch_failed", "placement_unreachable",
+    )),
+    "fail": frozenset((
+        "placement_disabled", "placement_hello_refused", "placement_class_unsupported", "placement_requires_main",
+        "placement_sources_unavailable", "placement_weight_invalid", "placement_canary_refused", "placement_settings_invalid",
+        "placement_request_invalid", "placement_creator_identity_unavailable", "systemd_unavailable",
+        "unknown", "manual_only", "class_not_placeable", "sources_unavailable", "disk_full", "repository_missing",
+        "model_missing", "account_binding_missing", "placed_site_deps_invalid", "commit_missing", "commit_unreadable",
+        "origin_unknown", "origin_fetch_unsupported", "commit_import_failed", "commit_export_failed",
+        "interpreter_path_unsafe", "verb_unknown", "review_test_environment_unavailable", "review_test_environment_stale",
+        "push_gate_missing", "push_gate_unreadable", "push_gate_not_executable", "push_gate_differs",
+    )),
+}
+_PEER_WAIT = PEER_REFUSALS["wait"]
+_ORDER_LIMITS = _HOST_LIMITS | _PEER_WAIT
 # Allowance pacing, the last check of all: it runs once the full check admitted the start, and names no limit.
 _PACING = "allowance"
 # A peer that did not answer in time said nothing about the commit it was asked to run.
 _NO_ANSWER = frozenset({"can_run_unknown", "can_run_timeout"})
+_COMMIT_WAITS = _NO_ANSWER | {"git_timeout", "commit_fetch_failed"}
+_OUTAGES = _NO_ANSWER | {"placement_unreachable"}
+_NOTICE_WAITS = _PEER_WAIT - _OUTAGES
+_HELLO_WAITS = _NOTICE_WAITS - _COMMIT_WAITS - {"quarantined", "queue_order", "server_closed"}
 # Cover a short reboot, but never let repeated lost replies renew the same outage.
 _PEER_GRACE_S = 600.0  # not-a-parameter: maximum outage tolerated by an existing waiter
 # What writers and readers both need on main; a peer has no other room. A writer that waits only for a writer's slot
@@ -128,8 +153,9 @@ class Queued(Exception):
         shown = view(self.ticket)
         until = f" until {shown['closed_until']}" if "closed_until" in shown else ""
         limit = ", ".join(shown["limits"]) or "rechecking"
+        since = f" since {shown['limits_since']}" if "limits_since" in shown else ""
         print(f"dispatcher: {'already queued' if self.joined else 'queued'} at position {shown['position']} "
-              f"(limit hit: {limit}{until}{priority_note}){_line_text(self.ticket)}; {task_id} starts by itself when "
+              f"(limit hit: {limit}{until}{priority_note}){since}{_line_text(self.ticket)}; {task_id} starts by itself when "
               f"capacity frees; "
               f"`dispatch cancel {task_id}` drops it", file=sys.stderr)
         print(task_id, self.ticket["run_nonce"], sep="\n")
@@ -411,7 +437,7 @@ def _earlier(ticket: Ticket, blocks: Callable[[Ticket], bool], tasks: Path | Non
 
 def _needs_later_checks(ticket: Ticket) -> bool:
     """Whether only the later checks can renew what it remembers: a subscription, or a refused commit that may have moved."""
-    return not _CAPACITY_WAITS.issuperset(ticket["waits_for"]) or (bool(ticket["unfit"]) and ticket["pinned_head"] is None)
+    return not _ORDER_LIMITS.issuperset(ticket["waits_for"]) or (bool(ticket["unfit"]) and ticket["pinned_head"] is None)
 
 
 def taken(task_id: str) -> bool:
@@ -446,6 +472,8 @@ def _view(ticket: Ticket, alive: bool, position: int, closed: Mapping[str, str])
         shown.update(limits=["server_closed"], closed_server=server, closed_until=closed[server])
     elif "server_closed" in ticket["limits"]:
         shown["limits"] = []
+    if shown["limits"] == ticket["limits"] and _PEER_WAIT.intersection(shown["limits"]):
+        shown["limits_since"] = ticket.get("limits_since", ticket["queued_at"])
     if priority == OWNER_PRIORITY:
         shown["priority_reason"] = ticket.get("priority_reason")
         if ticket.get("priority_inherited"):
@@ -489,7 +517,7 @@ def rows(tasks: Path) -> list[dict[str, Any]]:
     return [*live, *prepared]
 
 
-def _settle(ticket: Ticket, error: str) -> bool:
+def _settle(ticket: Ticket, error: str, *, notice: str | None = None) -> bool:
     """End a ticket whose waiting process is done or gone; False while its last try may still start or drop the run.
 
     Under the queue lock. Any failure to read or write a record raises and keeps the ticket, so the submitter still
@@ -500,6 +528,9 @@ def _settle(ticket: Ticket, error: str) -> bool:
 
     record = _own_record(ticket)
     if record is None:
+        if notice is not None and not ticket.get("failed_notice"):
+            ticket["failed_notice"] = notice if re.fullmatch(r"[a-z][a-z0-9_]{0,63}", notice) else ticket["never_started_reason"]
+            _save(ticket)
         _record_unstarted(ticket, "cancelled" if ticket["cancelling"] else "failed",
                           _CANCELLED if ticket["cancelling"] else error)
     else:
@@ -510,6 +541,8 @@ def _settle(ticket: Ticket, error: str) -> bool:
         # A cancelled start keeps its mark until its supervisor has ended the run, or is gone.
         if ticket["cancelling"] and record["status"] in store.ACTIVE and worker_liveness(record) is not False:
             return False
+    if notice is not None and ticket.get("failed_notice"):
+        return False  # the waiter publishes outside the lock and comes back to remove this ticket
     (directory() / ticket["file"]).unlink(missing_ok=True)
     return True
 
@@ -543,11 +576,16 @@ def _record_unstarted(ticket: Ticket, status: str, error: str) -> None:
     store._write(store.record_path(ticket["task_id"]), record, exclusive=True)
 
 
-def _sweep() -> list[Ticket]:
+def _sweep(*, retiring: str | None = None) -> list[Ticket]:
     """Every ticket that is still open, after settling the answered ones and those whose process is gone. Under the lock."""
     still_open = []
     for ticket in tickets():
         try:
+            # Retiring the failed record must remove its ticket too, or a retry can join the ended run.
+            # The live waiter keeps its own copy of the pending notice.
+            if (ticket.get("failed_notice") and ticket["run_nonce"] != retiring
+                    and _alive(ticket) and _answered(_own_record(ticket))):
+                continue
             if ((_answered(_own_record(ticket)) or not _alive(ticket))
                     and _settle(ticket, "queue_waiter_lost: the process that held this queued start is gone; dispatch it again")):
                 continue
@@ -627,7 +665,8 @@ def retire(previous: dict[str, Any]) -> None:
 
     if directory().is_dir():
         with _locked():
-            if any(ticket["run_nonce"] == previous.get("run_nonce") for ticket in _sweep()):
+            nonce = previous.get("run_nonce")
+            if any(ticket["run_nonce"] == nonce for ticket in _sweep(retiring=nonce)):
                 raise ValueError(_ID_TAKEN)
     worker.retire_unspawned_run(previous)
 
@@ -654,7 +693,12 @@ def _unclaimed(task_id: str, *, owner_cap: bool = False) -> Iterator[None]:
 def _limits(exc: BaseException) -> list[str]:
     """The limits a refusal names: the admission decision's, or a placement refusal's own code."""
     if isinstance(exc, placement.PlacementError):  # only this one ends in a code; another's detail may be a path
-        return [str(exc).rpartition(": ")[2] if exc.code == "placement_server_ineligible" else exc.code]
+        if exc.code == "placement_server_ineligible":
+            # "code: server: reason[: detail]". A diagnostic must never become the reason to retry.
+            fields = str(exc).split(": ", 2)
+            if len(fields) == 3:
+                return [fields[2].partition(":")[0]]
+        return [exc.code]
     record = getattr(exc, "admission_record", None) or {}
     # The line opens by itself. The other two concern writers, for whom a cap of zero never opens.
     paced = record.get("meter_defer") == "ahead_of_line" or (
@@ -662,10 +706,10 @@ def _limits(exc: BaseException) -> list[str]:
     return [_PACE if paced and name == "subscription" else name for name in record.get("limits_hit") or ()]
 
 
-def _host_full(exc: BaseException) -> bool:
+def _can_wait(exc: BaseException) -> bool:
     limits = _limits(exc)
     if isinstance(exc, placement.PlacementError):
-        return exc.code == "server_closed" or (exc.code == "placement_server_ineligible" and _PEER_FULL.issuperset(limits))
+        return exc.code in {"placement_server_ineligible", "server_closed"} and limits[0] in _NOTICE_WAITS
     # Its turn on a subscription queues a start only by itself: a release hold beside it still refuses at once.
     return limits == [_PACE] or (bool(_HOST_LIMITS.intersection(limits)) and not _HARD_LIMITS.intersection(limits))
 
@@ -915,7 +959,7 @@ class Submission:
         self.request["keeps_line"] = keeps_line
         unfit = {name: refused for name, refused in self.request["unfit"].items() if refused == head}
         if decision is not None and self.asked != placement.MAIN and (
-                code := decision.refused.get(self.asked)) not in _NO_ANSWER:
+                code := decision.refused.get(self.asked)) not in _COMMIT_WAITS:
             unfit.pop(self.asked, None)
             if code is not None:
                 unfit[self.asked] = head
@@ -928,7 +972,7 @@ class Submission:
         request = cast("Ticket", self.request)
         if request["server"] is None:
             names = set() if decision is None else {*decision.scores, *(
-                name for name, code in decision.refused.items() if code in _PEER_FOR_NOW)}
+                name for name, code in decision.refused.items() if code in _PEER_WAIT and code not in _COMMIT_WAITS)}
             request["servers"] = sorted({placement.MAIN, *names.difference(request["unfit"])})
 
     def _in_order(self, target: str) -> None:
@@ -959,7 +1003,7 @@ class Submission:
         request = cast("Ticket", self.request)
         request["line"] = line
         if request["waits_for"] != [_PACE]:  # which is a start's place on its subscription until it has started
-            request["waits_for"] = sorted((_CAPACITY_WAITS | {_PACING}).intersection(request["waits_for"]))  # the rest was admitted
+            request["waits_for"] = sorted((_ORDER_LIMITS | {_PACING}).intersection(request["waits_for"]))  # the rest was admitted
         with _locked():
             if self.ticket is None:
                 self._join(request)
@@ -987,7 +1031,7 @@ class Submission:
         if self.ticket is not None and hold is not None and store.worktree_may_exist(
                 (_own_record(self.ticket) or {}).get("worktree_path")):
             return False  # it left a tree: the ordinary refusal ends that record, which then answers for the start
-        full = _host_full(exc)
+        full = _can_wait(exc)
         if self.ticket is None and (self.request is None or self.at_once or not full):
             return False
         if isinstance(exc, placement.MainClosed):
@@ -997,17 +1041,15 @@ class Submission:
                 self.confirmed(exc.decision, exc.head)
         limits = _limits(exc) or [str(reason or bucket)]
         before = cast("Ticket", self.ticket or self.request)
-        unreachable = isinstance(exc, placement.PlacementError) and (
-            exc.code == "placement_unreachable"
-            or (exc.code == "placement_server_ineligible" and limits[0] in _NO_ANSWER)
-        )
+        unreachable = isinstance(exc, placement.PlacementError) and limits[0] in _OUTAGES
         deadline = before.get("peer_retry_until")
         if unreachable:
             now = time.monotonic()
             if deadline is None:
                 deadline = now + _PEER_GRACE_S
             full = now < deadline
-        elif self.decides or _PEER_FULL.intersection(limits) or "server_closed" in limits:
+        elif self.decides or self.asked != placement.MAIN or (_PEER_WAIT.intersection(limits) and "queue_order" not in limits):
+            # A peer selected by arrive() already answered, even if an earlier order takes the slot.
             deadline = None
         known = set(before["waits_for"])
         # Only its turn put it in the queue, and now the subscription is closed or used up: refused, as a new start is.
@@ -1017,7 +1059,7 @@ class Submission:
         seen = set(_limits(exc)) - {"queue_order", "release_pause"}
         if not _limits(exc) and reason is store.RefusalReason.SUBSCRIPTION_CAPACITY:
             seen = {_PACING}
-        if seen and (full or self.decides) and not unreachable:
+        if seen and (full or self.decides):
             known = seen | (known & {_PACING} if self.decides else known)
         waits_for = sorted(known)
         meter = before.get("meter")
@@ -1037,7 +1079,8 @@ class Submission:
         holds_back = (
             (not is_prepared) and (not waiting_owner_cap)
             and (full or (learned_nothing and bool(waits_for)))
-            and _CAPACITY_WAITS.issuperset(waits_for)
+            and _ORDER_LIMITS.issuperset(waits_for)
+            and _COMMIT_WAITS.isdisjoint(waits_for)  # a missing answer for this commit reserves no peer capacity
         )
         # The same for the subscription: a try that ended anywhere else, as at its turn's child cap, could not use it.
         holds_turn = (
@@ -1060,6 +1103,8 @@ class Submission:
             if (held := _held(self.ticket)) is not None:
                 fallback = ({"server": placement.MAIN, "review_main_account": self.ticket["review_main_account"]}
                             if "review_main_account" in self.ticket else {})
+                if limits != held["limits"]:
+                    held.update(limits_since=store.now(), wait_notified=False)
                 _save({**held, **fallback,
                        "peer_retry_until": deadline,
                        "limits": limits, "waits_for": waits_for, "holds_back": holds_back,
@@ -1069,8 +1114,8 @@ class Submission:
                        "tries": held["tries"] + 1, "never_started_reason": str(bucket),
                        "refusal_reason": None if reason is None else str(reason)})
         # Host state that could be read when the wait began may not be readable now. That is no wait for capacity.
-        if full or (not unreachable and reason is not None and reason.retryable
-                    and "host_reading" not in limits and not turn_lost):
+        if full or (not isinstance(exc, placement.PlacementError) and reason is not None
+                    and reason.retryable and "host_reading" not in limits and not turn_lost):
             raise Queued(self.ticket, again=True) from None
         return True
 
@@ -1182,7 +1227,8 @@ def _peer_full(ticket: Ticket, server: str) -> bool:
     """Only the first pinned start probes its peer. Let dispatch handle any change or failed hello."""
     from lu_machinery.orchestration import dispatch_admission as admission
 
-    if not _PEER_FULL.intersection(ticket["limits"]):
+    # Only full placement can reconcile quarantine or ask about the exact commit.
+    if not _HELLO_WAITS.intersection(ticket["limits"]):
         return False
     fleet = placement.PlacementConfiguration.load()
     job = fleet.classes.get(f"{ticket['agent']}:{ticket['mode']}")
@@ -1194,8 +1240,6 @@ def _peer_full(ticket: Ticket, server: str) -> bool:
         return False
     limits = admission.load_thresholds()
     # Peer hello carries load and pressure. Disk is local to main.
-    if snapshot.load_per_cpu is None:
-        return False
     try:
         placement.place(
             fleet.settings, server=server, task_class=job, snapshots=lambda: {server: snapshot}, now=time.monotonic(),
@@ -1207,7 +1251,10 @@ def _peer_full(ticket: Ticket, server: str) -> bool:
         )
     except placement.PlacementError as exc:
         return bool(_limits(exc) == ticket["limits"])
-    return False
+    # The probe checks only whether the missing inventory has arrived.
+    # An empty list is a real answer: let dispatch decide whether the required item exists.
+    return any(ticket["limits"] == [f"{field}_unreported"] and getattr(snapshot, field) is None
+               for field in ("repositories", "models", "accounts"))
 
 
 def _known_host(decision: Any, *, write: bool) -> bool:
@@ -1338,13 +1385,19 @@ def _waiting_for_turn(ticket: Ticket, meter: str) -> bool:
             and check.defer in (admission.MeterDefer.CAP, admission.MeterDefer.CADENCE))
 
 
-def _still_waiting(ticket: Ticket, *, account_pinned: bool) -> bool:
+def _still_waiting(ticket: Ticket, *, account_pinned: bool, closed: Mapping[str, str] | None = None) -> bool:
     """A hint to skip this tick only. Never grant capacity or rely on yesterday's peer list."""
     if ticket.get("writer_run") or ticket.get("prepared_file") or _own_record(ticket) is not None:
         return False
-    if ticket["server"] in placement.closed_servers():
+    if closed is None:
+        closed = placement.closed_servers()
+    if ticket["server"] in closed:
         # A full try clears any unplanned outage deadline when a planned closure takes over.
         return ticket.get("peer_retry_until") is None
+    if "server_closed" in ticket.get("limits", ()) and (ticket["server"] or placement.MAIN) not in closed:
+        return False  # refresh the reason once on reopening, even for a start behind another waiter
+    if ticket.get("peer_retry_until") is not None:
+        return False  # only a full try can see a reply or enforce the outage deadline
     if ticket.get("waiting_owner_cap"):
         return len(active_owner_tasks(
             exclude_task_id=ticket["task_id"], exclude_file=ticket["file"], before=ticket,
@@ -1362,7 +1415,7 @@ def _still_waiting(ticket: Ticket, *, account_pinned: bool) -> bool:
         return False
     if _needs_later_checks(ticket):
         mixed = (_held_by_line(ticket) and _PACE in ticket["waits_for"]
-                 and (_CAPACITY_WAITS | {_PACE}).issuperset(ticket["waits_for"]))
+                 and (_ORDER_LIMITS | {_PACE}).issuperset(ticket["waits_for"]))
         if account_pinned and ticket.get("meter") and not ticket["unfit"] and (ticket.get("holds_turn") or mixed):
             return _waiting_for_turn(ticket, ticket["meter"])
         return False
@@ -1383,6 +1436,51 @@ def _still_waiting(ticket: Ticket, *, account_pinned: bool) -> bool:
         return True
     # Without a placement file, keep automatic re-placement when the host has room.
     return _main_full(ticket)
+
+
+def _notify(ticket: Ticket, event: str, reason: str) -> bool:
+    """Publish outside the queue lock. Fleet deduplicates a replay after publication but before the ticket write."""
+    from lu_machinery.dispatcher import item_owner
+    from lu_machinery.fleet_comms.authority import AuthorityServiceError, open_authority_service
+
+    recipient = item_owner.seat_for({"task_id": ticket["task_id"], "parent_task_id": ticket.get("submitter")})
+    key = store.digest(f"{ticket['run_nonce']}:{event}".encode())
+    action = "failed before starting" if event == "failed" else "has waited 60 minutes and remains queued"
+    try:
+        with open_authority_service() as service:
+            service.publish_message(
+                sender=_SENDER, recipients=[recipient], idempotency_key=f"queue-{key}",
+                body=f"Task {ticket['task_id']} {action} ({reason}).",
+                provenance={"Source": _SENDER, "Agent": _SENDER, "Via": "fleet-comms"},
+            )
+        return True
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        # A successor may now own the item. Fleet already committed this run's event to the old seat.
+        if isinstance(exc, AuthorityServiceError) and str(exc) == "idempotency_key_reused_with_different_payload":
+            return True
+        logging.getLogger(__name__).warning("queue notice for %s failed: %s", ticket["task_id"], type(exc).__name__)
+        return False
+
+
+def _warn_if_due(ticket: Ticket, closed: Mapping[str, str]) -> None:
+    # A pinned waiter sleeps through a planned closure without a dispatch to record the new reason.
+    limits = ticket.get("limits", ())
+    if ticket.get("server") in closed and limits != ["server_closed"]:
+        with _locked():
+            if _held(ticket) == ticket:
+                _save({**ticket, "limits": ["server_closed"], "limits_since": store.now(), "wait_notified": False})
+        return
+    if "server_closed" in limits and (ticket.get("server") or placement.MAIN) not in closed:
+        return
+    if ticket.get("wait_notified") or not _NOTICE_WAITS.intersection(limits):
+        return
+    since = store.parse_utc_timestamp(ticket.get("limits_since", ticket["queued_at"]))
+    if since is None or datetime.fromisoformat(store.now()) - since < _NOTICE_AFTER:
+        return
+    if _notify(ticket, since.isoformat(), ", ".join(limits)):
+        with _locked():
+            if _held(ticket) == ticket:
+                _save({**ticket, "wait_notified": True})
 
 
 def _pause(ticket: Ticket | None = None) -> None:
@@ -1417,7 +1515,7 @@ def main(argv: Sequence[str]) -> int:
         first_try = False
         if (ticket := _load(directory() / name, run_nonce)) is None:
             return 0
-        if ticket["cancelling"]:
+        if ticket["cancelling"] or ticket.get("failed_notice"):
             break
         if ticket.get("prepared_file"):
             from lu_machinery.dispatcher import prepared_work
@@ -1428,28 +1526,47 @@ def main(argv: Sequence[str]) -> int:
                         (directory() / name).unlink(missing_ok=True)
                         prepared_work.clear_active_waiter_locked(held)
                 return 0
+        closed = placement.closed_servers() if ticket.get("server") or "server_closed" in ticket.get("limits", ()) else {}
+        with contextlib.suppress(OSError, ValueError):
+            _warn_if_due(ticket, closed)
         if (queues := _setting()) is None:
             continue
         # Unknown readings leave the full try in charge.
         with contextlib.suppress(OSError, ValueError):
-            if queues and _still_waiting(ticket, account_pinned=payload.get("account_pinned", False)):
+            if queues and _still_waiting(ticket, account_pinned=payload.get("account_pinned", False), closed=closed):
                 continue
         tried = _attempt(payload, brief, f"{name}:{run_nonce}")
         if tried.returncode != os.EX_TEMPFAIL:
             error = (tried.stderr.decode(errors="replace").strip().splitlines() or [error])[-1]
             break
     tries = ticket["tries"]
+    pending: Ticket | None = None
     while True:
+        if pending is not None:
+            if _notify(pending, "failed", pending["failed_notice"]):
+                with contextlib.suppress(OSError), _locked():
+                    if _held(pending) is not None:  # a fresh submission may already own the file
+                        (directory() / name).unlink(missing_ok=True)
+                    return 0
+            _pause()
+            continue
         settled_prepared: Ticket | None = None
         with contextlib.suppress(OSError, ValueError), _locked():  # else keep the answer until a record can be written
             if (ticket := _load(directory() / name, run_nonce)) is None:
                 return 0
-            if ticket["tries"] == tries:  # ended outside the recorded refusals: not the capacity it waited for
+            if ticket["tries"] == tries and not ticket.get("failed_notice"):
+                # Outside record_refusal, the previous limit does not explain the failure. Never send stderr.
                 ticket.update(never_started_reason=str(StartRefusal.SETUP), refusal_reason=None)
-            if _settle(ticket, error):
-                settled_prepared = ticket if ticket.get("prepared_file") else None
-                if settled_prepared is None:
+            notice = None
+            if not (ticket["cancelling"] or ticket.get("prepared_file")):
+                notice = ticket["limits"][0] if ticket["tries"] != tries else ticket["never_started_reason"]
+            if _settle(ticket, error, notice=notice):
+                if not ticket.get("prepared_file"):
                     return 0
+                settled_prepared = ticket
+            elif notice is not None and ticket.get("failed_notice"):
+                pending = ticket
+                continue
         if settled_prepared is not None:
             from lu_machinery.dispatcher import prepared_work
 

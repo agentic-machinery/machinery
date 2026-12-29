@@ -4949,3 +4949,47 @@ def test_main_records_peer_silence_once_then_resumption_on_last_check(world, mon
     assert first in sent.call_args.kwargs["body"] and "/launches/1/out/stdout" in sent.call_args.kwargs["body"]
     assert record["last_output_at"] == recent
     assert record["silence_alert"]["outcome"] == "resumed"
+
+
+@pytest.mark.parametrize(("reason", "closed"), [
+    ("snapshot_stale", True), ("snapshot_stale", False), ("repositories_unreported", False),
+    ("hello_mismatch", False), ("load_above_aim", False),
+])
+def test_a_pinned_start_keeps_its_turn_until_a_fresh_hello_allows_placement(world, queued_peer, monkeypatch, reason, closed):
+    """The head retries an unchanged reading or loses its place after load or a planned closure."""
+    from dataclasses import replace
+
+    snapshot = placement.PlacementConfiguration.snapshot
+    if closed:
+        until = _close(world)
+        assert queued_peer("first") == 0
+        assert queue.find("first")["closed_until"] == until
+        _close(world, expired=True)
+    else:
+        with monkeypatch.context() as busy:
+            busy.setitem(world.hands.capabilities, "available_memory_bytes", 1)
+            assert queued_peer("first") == 0
+    [original] = queue.tickets()
+
+    with monkeypatch.context() as refused:
+        if reason == "snapshot_stale":
+            refused.setattr(placement.PlacementConfiguration, "snapshot",
+                            lambda *args: replace(snapshot(*args), taken_at=time.monotonic() - 3600))
+        else:
+            refused.setattr(world.hands, "capabilities", {
+                "repositories_unreported": {"repositories": None},
+                "hello_mismatch": {"protocol_version": 2},
+                "load_above_aim": {"load_per_cpu": 10.0},
+            }[reason])
+        assert queued_peer("first", retry=True) == os.EX_TEMPFAIL
+        [waiting] = queue.tickets()
+        assert waiting["limits"] == [reason] and waiting["queued_at"] == original["queued_at"]
+        assert queue.find("first")["limits_since"] == waiting["limits_since"] >= original["queued_at"]
+        assert queue._still_waiting(waiting, account_pinned=False)
+        assert not world.hands.asked and not world.index.count(PEER)
+        assert store.read("first", missing_ok=True) is None
+        assert queued_peer("next") == 0
+        assert queue.find("next")["position"] == 2
+    assert not queue._still_waiting(waiting, account_pinned=False)
+    assert queued_peer("first", retry=True) == 0
+    assert store.read("first", original["run_nonce"])["server"] == PEER and len(world.hands.asked) == 1
