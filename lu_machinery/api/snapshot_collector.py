@@ -1388,6 +1388,10 @@ class SnapshotCollector:
                 )
                 self._in_flight.discard(spec.key)
                 return False
+            # A queued sibling can start after the shared roster was observed.
+            if (self._job_runner is None and spec.key in {"coordinators:trusted", "coordinators:details:trusted"}
+                    and (batch := collector_task_batch(self._task_index.root)) is not None):
+                loaded_at = batch.once("trusted-coordinators-start", lambda: started_epoch)
             page_batch = None
             seat_ended: list[dict[str, Any]] | None = [] if spec.key == "monitor:brief:v1" else None
             if rendered is not None:
@@ -1395,7 +1399,7 @@ class SnapshotCollector:
             else:
                 with telemetry_reader.public_visibility(proof.confirmed) if proof else nullcontext():
                     if spec.key == "state:pages:v1" and self._job_runner is None:
-                        task: asyncio.Task[Any] = asyncio.create_task(asyncio.to_thread(collect_page_batch, self.ctx))
+                        task: asyncio.Task[Any] = asyncio.create_task(asyncio.to_thread(collect_page_batch, self.ctx, self.writer))
                     elif seat_ended is not None:
                         task = asyncio.create_task(self._execute_spec(spec, seat_ended))
                     else:
