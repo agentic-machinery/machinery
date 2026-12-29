@@ -10,7 +10,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier, Event
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -962,7 +962,7 @@ def test_the_seat_gets_the_host_values_of_a_coordinator_not_those_of_t3(manager,
     assert "--setenv=CLAUDE_CONFIG_DIR" in calls[0][0]
 
 
-ACCOUNT_A, ACCOUNT_B = str(uuid4()), str(uuid4())
+ACCOUNT_A, ACCOUNT_B = str(UUID(int=1)), str(UUID(int=2))
 
 
 @pytest.mark.parametrize(

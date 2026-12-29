@@ -49,8 +49,9 @@ class SeatBusy(UnitError):
 
 def manager_environment() -> dict[str, str]:
     """T3's service has no session variables. Our user manager is always at this address."""
+    runtime = f"/run/user/{os.getuid()}"  # not-a-parameter: fixed by systemd-logind for every user
     env = {key: value for key, value in os.environ.items() if key != "DBUS_SESSION_BUS_ADDRESS"}
-    return {**env, "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"}
+    return {**env, "XDG_RUNTIME_DIR": runtime}
 
 
 def systemctl(timeout: float, *args: str) -> str:
@@ -90,6 +91,12 @@ class Start:
     group: str = ""
 
 
+def _pause() -> None:
+    """One step of a wait that its caller bounds with a deadline."""
+    # nosemgrep: python.lang.best-practice.arbitrary-sleep
+    time.sleep(0.05)  # not-a-parameter: step of a bounded poll, no policy depends on it
+
+
 @contextmanager
 def _lock(path: Path, wait: float, allowed: Callable[[], None] = lambda: None) -> Iterator[None]:
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
@@ -103,8 +110,7 @@ def _lock(path: Path, wait: float, allowed: Callable[[], None] = lambda: None) -
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise SeatBusy("seat already has a launcher") from None
-                # flock has no timed wait, so this polls up to the deadline.
-                time.sleep(0.05)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
+                _pause()  # flock has no timed wait
         yield
     finally:
         os.close(fd)
@@ -219,8 +225,7 @@ class SeatUnit:
                 pass  # unknown is never gone
             if time.monotonic() >= deadline:
                 raise UnitError("the service of this seat has not ended")
-            # The kernel empties a process group a moment after systemd's answer. Bounded by the deadline.
-            time.sleep(0.05)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
+            _pause()  # the kernel empties a process group a moment after systemd's answer
 
     def run(self, command: list[str], env: Mapping[str, str], *, sign_in: str, memory: int) -> int:
         """Run once after end(). The caller blocks STOP_SIGNALS and SIGCHLD, and calls end() afterwards.
