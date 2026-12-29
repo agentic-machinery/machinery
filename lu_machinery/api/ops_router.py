@@ -576,6 +576,30 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | tuple[str, ...] | None]] = {
     "SystemdUnitFailed": (
         "A service has failed", "A background service stopped with an error.",
         "The infrastructure lane restarts it and finds the cause.", ("unit", "host")),
+    "T3CentreAlarmsProbeFailed": (
+        "T3 Code alarm readings missing",
+        "The alarm collector has stopped reporting, so we cannot tell whether T3 Code is healthy.",
+        "Check the collector and confirm that fresh readings arrive.", None),
+    "T3CentreBindingMismatch": (
+        "T3 Code release mismatch", "The T3 Code binding points to a different release from the one installed.",
+        "Compare the binding with the installed release and correct the mismatch.", None),
+    "T3CentreConnectDown": (
+        "T3 Code link is down", "The link for the phone and Mac is enabled but has been down for fifteen minutes.",
+        "Check the T3 Connect status and restore the link.", None),
+    "T3CentreFrequentRestarts": (
+        "T3 Code keeps restarting", "T3 Code has restarted more than three times in the past hour.",
+        "Check the service log for the cause of the restarts.", None),
+    "T3CentreMemoryHigh": (
+        "T3 Code memory use is high", "T3 Code has used more than 80% of its memory limit for two minutes.",
+        "Check which tasks are using the most memory.", None),
+    "T3CentreUnresponsive": (
+        "T3 Code is not responding",
+        "The service is running, but T3 Code has not answered at its local address for five minutes.",
+        "Check the service log and try the local address again.", None),
+    "T3CentreWorktreesOverBudget": (
+        "T3 Code working copies over budget",
+        "The working copies exceed the size warning threshold or there are more than ten of them.",
+        "Check the size and number of working copies and identify any that are no longer in use.", None),
     "TeacherApiProbeDown": (
         "Teacher API is not answering", "The teacher API failed its health probe.",
         "The infrastructure lane restarts it.", None),
