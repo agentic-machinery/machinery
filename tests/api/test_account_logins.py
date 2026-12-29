@@ -166,7 +166,7 @@ def fleet(monkeypatch, tmp_path):
     monkeypatch.setattr(account_logins, "_is_service", lambda: True)
     monkeypatch.setenv("LU_STATE_ROOT", str(tmp_path))
     monkeypatch.setattr(cto_service, "load_host_context", lambda **kwargs: SimpleNamespace(
-        cto=SimpleNamespace(config_dir=tmp_path)))
+        cto=SimpleNamespace(config_dir=tmp_path, starter=tmp_path / "starter")))
     (tmp_path / "claude-account").write_text("a\n")
     (tmp_path / "cto-provider").write_text("claude\n")
     state.config = tmp_path
@@ -204,11 +204,13 @@ def mail(fleet, monkeypatch):
 
         def send_message(self, message):
             sent.append(message)
+            if fleet.lost_reply:
+                raise smtplib.SMTPServerDisconnected("private detail")
             if fleet.refuse:
                 raise smtplib.SMTPRecipientsRefused({"owner@example.invalid": (550, b"private detail")})
             return {}
 
-    fleet.refuse = fleet.disconnect = False
+    fleet.refuse = fleet.disconnect = fleet.lost_reply = False
     monkeypatch.setattr(smtplib, "SMTP", SMTP)
     monkeypatch.setenv(notify.SMTP_HOST_ENV, "smtp.example.invalid")
     monkeypatch.setenv(notify.SMTP_FROM_ENV, "sender@example.invalid")
@@ -254,6 +256,40 @@ def test_missing_seat_login_survives_restart_and_a_new_loss_is_mailed(fleet, mai
     fleet.logins["a"] = [_login("claude_account_credentials_missing", account="a", ends_at=None)]
     fleet.run()
     assert len(mail) == 2
+
+
+@pytest.mark.parametrize("code", [
+    "claude_account_credentials_invalid", "claude_account_credentials_not_private",
+    "claude_account_credentials_oversized", "claude_account_credentials_unavailable",
+    "codex_account_login_unreadable",
+])
+def test_unusable_selected_login_reaches_owner(fleet, mail, monkeypatch, code):
+    """Damaged or exposed login files can stop the seat before it reads the inbox."""
+    codex = code.startswith("codex")
+    if codex:
+        (fleet.config / "cto-provider").write_text("codex\n")
+        monkeypatch.setattr(cto_service, "cto_start_policy", lambda _: {"CODEX_ENABLED": "1", "CODEX_ACCOUNT": "b-sub"})
+        fleet.logins["sub"] = [_login(REJECTED, account="sub")]
+    label = "b-sub" if codex else "a"
+    fleet.logins[label] = [_login(code, account=label, ends_at=None)]
+    fleet.run()
+    fleet.run()
+    assert len(mail) == 1 and ("Codex b" if codex else "Claude a") in mail[0]["Subject"]
+    assert "sign in again" in mail[0].get_content()
+
+
+def test_renewal_problem_preserves_the_sign_in_reminder(fleet, mail, monkeypatch):
+    """The eight-hour access end must not erase the earlier reminder for the same sign-in end."""
+    end = _end_in(fleet, 24)
+    monkeypatch.setattr(account_logins, "_claude_row", lambda label: {"logged_in": True, "expires_at": end})
+    fleet.run()
+    fleet.logins["a"] = [_login("claude_account_renewal_late", 7, "a", _end_in(fleet, 1))]
+    fleet.run()
+    _restart_collector()
+    fleet.logins["a"] = [_login(account="a")]
+    fleet.run()
+    assert sum(end in message.get_content() for message in mail) == 1
+    assert any("eight-hour access" in message.get_content() for message in mail)
 
 
 @pytest.mark.parametrize("hours", [24, 2])
@@ -322,15 +358,18 @@ def test_unreadable_selection_covers_both_claude_logins_but_not_codex_or_silence
     assert len(mail) == 2
 
 
-def test_accepted_mail_is_not_replayed_when_smtp_quit_fails(fleet, mail):
-    """The provider accepted DATA. A lost QUIT reply must not send the same message after restart."""
-    fleet.disconnect = True
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_lost_smtp_reply_does_not_replay_mail_after_restart(fleet, mail, lost_reply):
+    """A lost DATA reply is unconfirmed. A lost QUIT reply leaves the earlier acceptance intact."""
+    fleet.lost_reply = lost_reply
+    fleet.disconnect = not lost_reply
     fleet.logins["a"] = [_login("claude_account_login_rejected", 7, "a")]
     fleet.run()
     _restart_collector()
     fleet.run()
     assert len(mail) == 1
-    assert not any(row.get("owner_email_error") for row in account_logins._snapshot["accounts"])
+    row = next(row for row in account_logins._snapshot["accounts"] if row["account"] == "Claude a")
+    assert row.get("owner_email_error") == ("unconfirmed" if lost_reply else None)
 
 
 def test_mail_failures_do_not_depend_on_the_inbox_and_scanner_errors_stop_egress(fleet, mail, monkeypatch):
