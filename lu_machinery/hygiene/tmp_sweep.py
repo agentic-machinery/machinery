@@ -1661,6 +1661,7 @@ def classify_path(
     batch_state: bool = False,
     alternates: _BorrowerCheck = None,
     agy: bool = False,
+    skip_held_trees: bool = False,
 ) -> dict[str, Any]:
     """Return a privacy-safe inventory row and the proof used by the apply recheck.
 
@@ -1715,9 +1716,31 @@ def classify_path(
     else:
         matches = []
         recorded_scratch = False
+    if skip_held_trees and not batch_state:
+        # Only veto here. Proofs for candidates still require all the facts below.
+        if matches:
+            row["task"] = matches[0]
+            if records[matches[0]]["status"] not in REAPABLE_STATES:
+                return row | {"reason": "task_not_settled"}
+            if now - info.st_mtime < min_age_s:
+                return row | {"reason": "too_young"}
+        elif scratch is None:
+            return row | {"reason": "unattributed"}
+        elif now - max(info.st_mtime, info.st_ctime) < scratch.min_age_s:
+            return row | {"reason": "too_young"}
+        row["live_pids"] = _pid_index_for(references).pids_under(resolved)
+        if row["live_pids"]:
+            return row | {"reason": "live_process"}
+        if tasks.ref_index.covers(resolved):
+            return row | {"reason": "task_reference"}
     row["bytes"], newest, changed, tree_reason = (
         tree_facts(path, task_scratch=True) if recorded_scratch else tree_facts(path)
     )
+    if skip_held_trees and not batch_state and tree_reason in (None, "git_metadata"):
+        if matches and now - newest < min_age_s:
+            return row | {"reason": "too_young"}
+        if not matches and scratch and now - changed < scratch.quiet_s:
+            return row | {"reason": "recent_deep_write"}
     if not batch_state and row["kind"] == "directory" and (
         tree_reason == "git_metadata" or (recorded_scratch and tree_reason is None)
     ):
@@ -2400,8 +2423,57 @@ def purge_problem(entry: Entry, task_root: Path, *, alternates: _BorrowerCheck =
     when ``purge_retry_problem`` proves its tree untouched.
     """
     location = entry.location
+    if problem := _purge_live_problem(entry, task_root):
+        return problem
+    confirmed = entry.confirmed_at
+    if confirmed is None:
+        return "purge_recent_write"
+    if entry.state != "purging":
+        try:
+            info = location.lstat()
+        except OSError:
+            return "purge_tree_unknown"
+        if info.st_ctime_ns / 1e9 > confirmed:
+            root = next((node for node in entry.intent["manifest"] if node["path"] == "."), None)
+            if root is None or root.get("mtime_ns") != info.st_mtime_ns:
+                return "purge_recent_write"
+    recorded_scratch = _is_recorded_task_scratch_entry(entry)
+    _, _, changed, tree_reason = tree_facts(location, task_scratch=True) if recorded_scratch else tree_facts(location)
+    git_checked = entry.intent.get("git_checked") is True
+    if tree_reason == "git_metadata" and git_checked:
+        # Check suspected deep writes before Git. A changed ctime alone can
+        # be harmless, so use the same test and repeat it before deletion.
+        if entry.state != "purging" and changed > confirmed and (problem := _purge_manifest_problem(entry, confirmed)):
+            return problem
+        tree_reason = _find_git_repos(location, allow_stub=recorded_scratch)[1]
+    if entry.state == "purging" and tree_reason == "tree_unknown":
+        # An interrupted purge's tree that cannot be read cannot be proven untouched.
+        return "purge_kept_ambiguous"
+    if tree_reason:
+        return f"purge_{tree_reason}"
+    if not entry.intent.get("expiry") and entry.intent.get("kind") == "directory":
+        try:
+            if not entry.intent.get("agy_session") and collected_files(location):
+                return "purge_collected_files"
+        except OSError:
+            return "purge_tree_unknown"
+    if entry.intent.get("recovery_path") and not _verify_recovery_bundle(
+        Path(entry.intent["recovery_path"]), str(entry.intent.get("recovery_manifest_sha256", ""))
+    ):
+        return "purge_recovery_incomplete"
     if callable(alternates):
         alternates = alternates()
+    if git_checked and alternates and not alternates[1]:
+        return "purge_borrowed_objects_unknown"
+    if _is_borrowed(location.resolve(), alternates) or _is_borrowed(entry.original.resolve(), alternates):
+        return "purge_borrowed_git_objects"
+    if entry.state == "purging":
+        return purge_retry_problem(entry, confirmed)
+    return _purge_manifest_problem(entry, confirmed)
+
+
+def _purge_live_problem(entry: Entry, task_root: Path) -> str | None:
+    location = entry.location
     inventory = load_tasks(task_root)
     if not inventory.complete:
         return "purge_task_inventory_unknown"
@@ -2426,29 +2498,12 @@ def purge_problem(entry: Entry, task_root: Path, *, alternates: _BorrowerCheck =
         return "purge_live_process"
     if not complete:
         return "purge_liveness_unknown"
+    return None
+
+
+def _purge_manifest_problem(entry: Entry, confirmed: float) -> str | None:
+    location = entry.location
     recorded_scratch = _is_recorded_task_scratch_entry(entry)
-    tree_reason = (tree_facts(location, task_scratch=True) if recorded_scratch else tree_facts(location))[3]
-    git_checked = entry.intent.get("git_checked") is True
-    if tree_reason == "git_metadata" and git_checked:
-        tree_reason = _find_git_repos(location, allow_stub=recorded_scratch)[1]
-    if entry.state == "purging" and tree_reason == "tree_unknown":
-        # An interrupted purge's tree that cannot be read cannot be proven untouched.
-        return "purge_kept_ambiguous"
-    if tree_reason:
-        return f"purge_{tree_reason}"
-    if git_problem := ("purge_borrowed_objects_unknown" if git_checked and alternates and not alternates[1] else "purge_borrowed_git_objects" if _is_borrowed(location.resolve(), alternates) or _is_borrowed(entry.original.resolve(), alternates) else "purge_recovery_incomplete" if entry.intent.get("recovery_path") and not _verify_recovery_bundle(Path(entry.intent["recovery_path"]), str(entry.intent.get("recovery_manifest_sha256", ""))) else None):
-        return git_problem
-    if not entry.intent.get("expiry") and entry.intent.get("kind") == "directory":
-        try:
-            if not entry.intent.get("agy_session") and collected_files(location):
-                return "purge_collected_files"
-        except OSError:
-            return "purge_tree_unknown"
-    confirmed = entry.confirmed_at
-    if confirmed is None:
-        return "purge_recent_write"
-    if entry.state == "purging":
-        return purge_retry_problem(entry, confirmed)
     # Verify manifest and ctime in one pass, so unhashed files cannot change between two reads.
     try:
         current = build_manifest(
@@ -2570,6 +2625,11 @@ def purge_quarantine(
         if not apply:
             rows.append(_entry_row(entry, "would_purge", "quarantine_expired"))
             continue
+        # Borrower discovery can take minutes. Refresh holders and task
+        # references after it, including on an interrupted purge retry.
+        if problem := _purge_live_problem(entry, task_root):
+            rows.append(_entry_row(entry, "preserve", problem))
+            continue
         ledger.append(_event(entry.ledger_id, run_id, "purge"))
         try:
             reap_attributed_temp(
@@ -2618,6 +2678,7 @@ def sweep(
     settled_task_only: bool = False,
     recovery_dir: Path | None = None,
     agy: bool = False,
+    _skip_held_trees: bool = False,
     _prefix: LedgerPrefix | None = None,
     _preview: dict[frozenset[Path], _Alternates] | None = None,
 ) -> dict[str, Any]:
@@ -2684,6 +2745,7 @@ def sweep(
             settled_task_only=settled_task_only,
             recovery_dir=resolved_recovery,
             preview={} if _preview is None else _preview,
+            skip_held_trees=_skip_held_trees,
         )
         report = run(root)
         if agy and scratch and not batch_state:
@@ -2722,6 +2784,7 @@ def _sweep_locked(
     tasks: Path,
     repo_root: Path,
     preview: dict[frozenset[Path], _Alternates],
+    skip_held_trees: bool,
     worktree_root: Path,
     include_host_repos: bool = False,
     min_age_s: float,
@@ -2806,6 +2869,7 @@ def _sweep_locked(
                     scratch=scratch, agy=agy,
                     batch_state=batch_state,
                     alternates=None if apply else check_borrowers,
+                    skip_held_trees=skip_held_trees,
                 )
                 if apply and row["decision"] == "would_reap":
                     candidates.append((len(rows), path, row))
@@ -3343,6 +3407,10 @@ def _scheduled(argv: list[str]) -> int:
     )
     parser.add_argument("--apply", action="store_true", help="Apply eligible cleanups. The week-old preview stays read-only.")
     args = parser.parse_args(argv)
+    from lu_machinery.maintenance.task_log_retention import DEFAULT_NIGHTLY_HOUR_UTC
+
+    # Keep one full inventory for held-byte readings and overlapping reasons.
+    skip_held = datetime.fromtimestamp(time.time(), UTC).hour != DEFAULT_NIGHTLY_HOUR_UTC
     prefix = LedgerPrefix()
     preview: dict[frozenset[Path], _Alternates] = {}
     failed = False
@@ -3356,7 +3424,10 @@ def _scheduled(argv: list[str]) -> int:
     for part, options in passes.items():
         apply = args.apply and part != "worker-scratch-preview"
         try:
-            summary = _scheduled_summary(part, **options, apply=apply, _prefix=prefix, _preview=preview)
+            summary = _scheduled_summary(
+                part, **options, apply=apply, _prefix=prefix, _preview=preview, _skip_held_trees=skip_held,
+            )
+            summary["held_trees_skipped"] = skip_held and part != "batch-scratch"
         except RuntimeError as exc:
             # Separate ExecStart lines used to isolate failures. A failed pass cannot earn a mark.
             summary = {"errors": 1, "error": str(exc), "process_probe_complete": False,

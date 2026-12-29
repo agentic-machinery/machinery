@@ -1302,3 +1302,90 @@ def test_no_borrower_scan_for_held_tree_but_apply_checks_plain_donor_after_finge
     monkeypatch.setattr(sweep, "tree_fingerprint", start_borrowing)
     assert inventory.run(apply=True)["rows"][0]["reason"] == "borrowed_git_objects"
     assert donor.is_dir() and scans == [inventory.root]
+
+
+@pytest.mark.parametrize("reason", ["too_young", "live_process", "task_reference", "task_not_settled", "unattributed"])
+def test_scheduled_holds_skip_tree_and_git(inventory, monkeypatch, reason):
+    path = inventory.make(status="running" if reason == "task_not_settled" else "done")
+    if reason == "too_young":
+        os.utime(path, None)
+    if reason == "live_process":
+        monkeypatch.setattr(sweep, "process_snapshot", lambda: ([(42, path)], True))
+    if reason == "task_reference":
+        (inventory.tasks / "active.json").write_text(json.dumps({
+            "task_id": "active", "status": "running", "cwd": str(path),
+        }))
+    if reason == "unattributed":
+        (inventory.tasks / "impl-8755.json").unlink()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("walked a held directory")
+
+    monkeypatch.setattr(sweep, "tree_facts", unexpected)
+    monkeypatch.setattr(sweep, "borrowed_object_targets", unexpected)
+    result = inventory.run(settled_task_only=True, _skip_held_trees=True)
+    assert [(row["decision"], row["reason"]) for row in result["rows"]] == [("preserve", reason)]
+
+
+def test_purge_recent_write_skips_borrower_scan(inventory, monkeypatch):
+    path = inventory.make()
+    with monkeypatch.context() as clock:
+        clock.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() - 60))
+        assert inventory.run(apply=True)["quarantined_entries"] == 1
+    held = next(inventory.root.glob(sweep.QUARANTINE_PREFIX + "*")) / path.name
+    (held / "new").write_text("changed")
+    monkeypatch.setattr(sweep, "borrowed_object_targets", lambda *_: pytest.fail("walked borrowers"))
+    row = inventory.run(apply=True, quarantine_s=1)["rows"][0]
+    assert row["reason"] == "purge_recent_write" and held.is_dir()
+
+
+def test_purge_rechecks_borrower_created_during_tree_scan(inventory, monkeypatch):
+    path = inventory.make()
+    assert inventory.run(apply=True)["quarantined_entries"] == 1
+    held = next(inventory.root.glob(sweep.QUARANTINE_PREFIX + "*")) / path.name
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 8 * 86400))
+    facts = sweep.tree_facts
+
+    def start_borrowing(location, **kwargs):
+        result = facts(location, **kwargs)
+        if location == held:
+            alt = inventory.root / "borrower" / "objects" / "info" / "alternates"
+            alt.parent.mkdir(parents=True, exist_ok=True)
+            alt.write_text(str(held) + "\n")
+        return result
+
+    monkeypatch.setattr(sweep, "tree_facts", start_borrowing)
+    report = inventory.run(apply=True)
+    assert held.is_dir() and report["rows"][0]["reason"] == "purge_borrowed_git_objects"
+
+
+def test_deep_write_in_quarantine_vetoes_before_git(inventory, monkeypatch):
+    held = inventory.make()
+    (held / ".git").mkdir()
+    intent = sweep.build_manifest(held, digest_limit=8192) | {"git_checked": True, "kind": "directory"}
+    entry = SimpleNamespace(
+        state="quarantined", location=held, original=held.with_name("before"),
+        intent=intent, confirmed_at=time.time() - 60,
+    )
+    (held / "payload").write_text("new bytes")
+    monkeypatch.setattr(sweep, "_find_git_repos", lambda *a, **k: pytest.fail("walked Git repositories"))
+    assert sweep.purge_problem(entry, inventory.tasks) == "purge_recent_write"
+
+
+def test_purge_rechecks_holder_after_borrower_scan(inventory, monkeypatch):
+    path = inventory.make()
+    assert inventory.run(apply=True)["quarantined_entries"] == 1
+    held = next(inventory.root.glob(sweep.QUARANTINE_PREFIX + "*")) / path.name
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 8 * 86400))
+    holders = []
+    monkeypatch.setattr(sweep, "process_snapshot", lambda: (list(holders), True))
+    manifest = sweep.build_manifest
+
+    def start_using(location, **kwargs):
+        result = manifest(location, **kwargs)
+        holders.append((42, held / "payload"))
+        return result
+
+    monkeypatch.setattr(sweep, "build_manifest", start_using)
+    result = inventory.run(apply=True)
+    assert held.is_dir() and result["rows"][0]["reason"] == "purge_live_process"

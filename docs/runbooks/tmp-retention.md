@@ -63,6 +63,13 @@ For the other three, pass the part name to `lu-cleanup-mark` only when
 `errors` is zero and both `process_probe_complete` and
 `task_inventory_complete` are true on that line of an apply run.
 
+When `held_trees_skipped` is true the command stops at the first sufficient
+reason to keep a directory. Its `bytes_by_reason` counts only measured
+entries. The 03 UTC run and standalone commands inventory held trees too.
+A second reason such as collected files in a young task directory may
+appear up to 23 hours later. Candidate counts and reclaimable bytes still
+cover all eligible entries every hour.
+
 A failed pass still emits a summary and later passes run. The command exits
 with status 1 if any pass fails. A missing line earns no mark. Keep the
 hourly schedule and allow enough time for all four passes under the unit's

@@ -2660,12 +2660,13 @@ def batch_state_retention_reports(repo_roots: list[Path], *, apply: bool) -> lis
 
     The nightly task-family pass owns scheduled snapshot writes.
     """
+    from lu_machinery.maintenance import task_log_retention
     from lu_machinery.maintenance.batch_state_retention import plan_retention
 
     reports: list[dict[str, Any]] = []
     # Only the private inventory needs whole-tree sizes. Selection and all
     # reclaimable-byte figures stay hourly, including the actual JUnit pass.
-    measure_sizes = datetime.fromisoformat(utc_now()).hour == 3
+    measure_sizes = datetime.fromisoformat(utc_now()).hour == task_log_retention.DEFAULT_NIGHTLY_HOUR_UTC
     for repo_root in repo_roots:
         batch_state = state_paths.batch_state_dir(Path(repo_root))
         try:
