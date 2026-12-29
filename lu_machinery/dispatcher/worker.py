@@ -3501,6 +3501,8 @@ def _read_own_cgroup_memory_stats() -> dict[str, int | None] | None:
 
 
 _PLACED_RUNAWAY_EXIT = 125
+_PLACED_STOP_EXIT = 126
+_PLACED_STOP_LINE = b"\nworker_stopped_in_app\n"
 
 
 class _WorkerRunaway(Exception):
@@ -3902,6 +3904,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
 
             def checkpoint() -> None:
                 runaway_check()
+                if conversation is not None:
+                    conversation.checkpoint()
                 report(record.get("last_output_at"))
 
             def sample() -> None:
@@ -3923,7 +3927,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 assert child.returncode is not None  # communicate or _end_lingering collected the exit status
                 _mark_provider_ended(record, path)
                 status = 0 if lingered else child.returncode
-                if status == _PLACED_RUNAWAY_EXIT:
+                if status in (_PLACED_RUNAWAY_EXIT, _PLACED_STOP_EXIT):
                     # Preserve a provider's own exit code but never accept its last line as our stop report.
                     err.write(b"\n\n")
                 if start is None and status == 0:
@@ -3942,6 +3946,10 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 # The peer owns the limit. Send the trip sample through the existing sealed launch.
                 err.write(f"\nworker_runaway {exc.kills} {exc.tasks} {exc.limit}\n".encode("ascii"))
                 return _PLACED_RUNAWAY_EXIT
+            except t3_backend.Stopped:
+                _end_lingering(child, spec)
+                err.write(_PLACED_STOP_LINE)
+                return _PLACED_STOP_EXIT
             except DeadlineExpired:
                 child.terminate()
                 return 124
@@ -4746,6 +4754,10 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
                 stderr.write_bytes(match[0])
                 run.abandon("failed", stop.record_stop(record))
                 return
+    if code == _PLACED_STOP_EXIT and errors.endswith(_PLACED_STOP_LINE):
+        stderr.write_bytes(_PLACED_STOP_LINE)
+        run.abandon("cancelled", "stopped_in_app")
+        return
     # Keep the original stream for the provider parser. Only a bounded, redacted diagnostic leaves
     # staging on a failed launch, even when the provider never opened stdout.
     output_text = output.decode(errors="replace")

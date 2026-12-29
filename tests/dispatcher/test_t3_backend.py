@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
@@ -37,9 +38,10 @@ def settings(root, port=1, tasks=("*",)):
 
 
 @pytest.mark.usefixtures("configured_roots")
-@pytest.mark.parametrize("case", ["off", "other-order", "damaged", "down"])
-def test_no_state_of_t3_code_changes_what_a_run_does_and_how_it_settles(world, tmp_path, monkeypatch, case):
-    """Defect class: T3 Code off, down or wrongly set up changes, delays or fails an order."""
+@pytest.mark.parametrize("case", ["off", "other-order", "damaged", "down", "stopped", "lookalike"])
+def test_only_a_stop_changes_what_a_run_does_and_how_it_settles(world, tmp_path, monkeypatch, case):
+    """Defect class: T3 Code off, down or wrongly set up changes, delays or fails an order; or a provider's own exit
+    status and last line pass for a Stop."""
     calls, started = [], []
 
     def call(self, operation, **args):
@@ -61,11 +63,15 @@ def test_no_state_of_t3_code_changes_what_a_run_does_and_how_it_settles(world, t
         sandbox = SimpleNamespace(kill=lambda: setattr(child, "returncode", child.returncode or -9))
 
         def wait(timeout):
-            child.wait = lambda timeout: setattr(child, "returncode", child.returncode or 0)
+            if case == "stopped":
+                (shown / f"{h}-{n}.stop").touch()
+            child.wait = lambda timeout: setattr(child, "returncode", child.returncode or (126 if case == "lookalike" else 0))
             raise subprocess.TimeoutExpired("stand-in", timeout)
 
-        def popen(argv, *, env, **kwargs):
+        def popen(argv, *, stderr, env, **kwargs):
             started.append((argv, env))
+            if case == "lookalike":
+                stderr.write(worker._PLACED_STOP_LINE)
             return child
 
         child.wait = wait
@@ -84,7 +90,8 @@ def test_no_state_of_t3_code_changes_what_a_run_does_and_how_it_settles(world, t
             code = worker.run_placed_provider(
                 task_id=TASK, run_nonce=run.nonce, launch_number=n, worktree=world.repo, run_dir=out,
                 peer_state=peer_state, blobs={name: bytes(item[2]) for name, item in run.puts.items()})
-        assert code == child.returncode == 0
+        assert code == {"stopped": 126, "lookalike": 126}.get(case, 0)
+        assert child.returncode == {"stopped": -9, "lookalike": 126}.get(case, 0)
         receipt = {"schema": 1, "task_id": TASK, "mode": "read-only", "launch_id": f"{TASK}:{run.nonce}:{n}",
                    "status": "ran", "canary": {"passed": True},  # its launcher outlives the stopped sandbox
                    "import": {"status": "unchanged"}}
@@ -100,7 +107,8 @@ def test_no_state_of_t3_code_changes_what_a_run_does_and_how_it_settles(world, t
 
     argv, env = started[0]
     assert len(started) == 1 and argv == ["codex", "-m", MODEL] and not any("T3" in name for name in env)
-    assert result["status"] == "done", result["error"]
+    assert result["status"] == {"stopped": "cancelled", "lookalike": "failed"}.get(case, "done"), result["error"]
+    assert case != "stopped" or result["error"] == "stopped_in_app"
     if case in ("off", "other-order", "damaged"):
         assert not calls
     else:
@@ -163,7 +171,7 @@ def test_files_of_released_runs_go_and_others_stay(tmp_path, monkeypatch):
     """Defect class: the folder grows with every order, or a sweep removes the state of a run that still works."""
     settings(tmp_path / "t3")
     (tmp_path / "runs" / ("b" * 24)).mkdir(parents=True)
-    for name in (KEY + ".json", "c" * 24 + "-1.json"):
+    for name in (KEY + ".json", "c" * 24 + "-1.json", "c" * 24 + "-1.stop"):
         (tmp_path / "t3" / name).write_text("{}")
     monkeypatch.setattr(t3_backend, "Conversation", lambda *args: None)
     monkeypatch.setattr(codex_accounts, "codex_account_of_environment", lambda env: "sub")
@@ -176,14 +184,37 @@ def test_files_of_released_runs_go_and_others_stay(tmp_path, monkeypatch):
 
 
 class App:
-    """T3 Code's side: the ACP program on pipes."""
+    """T3 Code's side: the ACP program on pipes, and the one MCP question that the program asks."""
 
     def __init__(self, root):
-        self.root, self.programs = root, []
+        self.root, self.programs, self.stop_recorded = root, [], False
         self.launch = root / "runs" / KEY[:24] / "launches" / "1"
         (self.launch / "out").mkdir(parents=True)
         (self.launch / "gate.json").write_text('{"cgroup": "/not/there"}')
-        settings(root / "t3")
+        app = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if app.stop_recorded is None:
+                    self.wfile.write(b"not HTTP\r\n\r\n")
+                    return
+                assert request["params"]["name"] == "t3_thread_read"
+                kinds = ["user_message", *(["run_interrupt_request"] if app.stop_recorded else [])]
+                page = {"thread": {"activeRunId": "run", "latestRunId": "run"},
+                        "items": [{"type": kind, "runId": "run"} for kind in kinds]}
+                body = json.dumps({"id": 1, "result": {"structuredContent": page}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
+        settings(root / "t3", self.server.server_port)
 
     def output(self, *texts, end="\n"):
         with (self.launch / "out" / "stdout").open("a") as stream:
@@ -231,6 +262,8 @@ class App:
 def app(tmp_path):
     app = App(tmp_path)
     yield app
+    app.server.shutdown()
+    app.server.server_close()
     for program in app.programs:
         program.kill()
         program.wait()
@@ -260,21 +293,36 @@ def test_a_killed_program_is_followed_by_one_that_goes_on_where_it_stopped(app):
     stranger = app.open(f"Dispatch {KEY}", thread="mcp:launch:" + "f" * 64)
     said, answer = app.until(stranger)
     assert said == [] and "Use the dispatcher" in answer.get("message", "")
+    assert not list((app.root / "t3").glob("*.stop"))
 
 
-def test_a_cancelled_turn_leaves_the_worker_alone(app):
-    """Defect class: a Stop or a typed message, for which T3 Code cancels the turn, closes the display for good."""
+def test_only_a_recorded_stop_reaches_the_worker(app):
+    """Defect class: a typed message, for which T3 Code also cancels the turn, ends the worker; or a Stop does not;
+    or an unreadable answer from T3 Code passes for a Stop or closes the display for good."""
     app.launch.joinpath("gate.json").write_text('{"cgroup": "/"}')
     app.output("works")
     program = app.open(f"Dispatch {KEY}")
     app.until(program, "works")
     app.send(program, "session/cancel", {"sessionId": "s"})
     assert app.until(program)[1] == {"stopReason": "cancelled"}
+    stop = app.root / "t3" / f"{KEY}.stop"
+    assert not stop.exists()
+
     app.prompt(program, "please do something else")
-    app.until(program, "do not reach it")
-    app.output("goes on")
-    app.until(program, "goes on")
-    assert {path.name for path in (app.root / "t3").iterdir()} == {f"{KEY}.json", "settings.json", "token"}
+    app.until(program, "Messages do not reach it")
+    app.stop_recorded = None
+    app.send(program, "session/cancel", {"sessionId": "s"})
+    assert "Use the dispatcher" in app.until(program)[1]["message"]
+    assert not stop.exists()
+
+    app.prompt(program, "go on")
+    app.until(program, "Messages do not reach it")
+    app.stop_recorded = True
+    app.send(program, "session/cancel", {"sessionId": "s"})
+    wait_until(stop.exists, timeout=5, message="the Stop")
+    app.launch.joinpath("gate.json").write_text('{"cgroup": "/not/there"}')
+    app.seal(126)
+    assert app.until(program)[1] == {"stopReason": "cancelled"}
 
 
 def test_the_end_is_shown_only_when_the_unit_is_gone(app):

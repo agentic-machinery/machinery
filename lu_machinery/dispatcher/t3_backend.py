@@ -1,9 +1,11 @@
-"""Show a placed Claude or Codex run as a conversation in T3 Code v0.1.18.
+"""Show a placed Claude or Codex run as a conversation in T3 Code v0.1.18, and take its Stop.
 
 The dispatcher starts, watches and settles the provider exactly as without T3 Code. T3 Code starts
 this module once more as an ACP program. That connector reads the run's own files, so losing T3
-Code, or an answer from it, cannot start, delay, end or double a worker. Nothing travels back yet:
-``dispatch cancel`` ends the worker.
+Code, or an answer from it, cannot start, delay, end or double a worker. Only a Stop that T3 Code
+has recorded travels back, as one file that the run's supervisor looks for.
+
+The connector holds the memory of one process for each worker. It imports the T3 client only for a Stop.
 """
 
 from __future__ import annotations
@@ -35,10 +37,16 @@ _DEPTH = 64  # not-a-parameter: parser bound for nested provider and ACP events
 _CALL_S = 10  # not-a-parameter: bound one local request to T3 Code
 _RETRY_S = 10  # not-a-parameter: pause before a lost launch is asked for again
 _POLL_S = 1.0  # not-a-parameter: how often the connector looks for new output
+_STOP_ANSWER_S = 7.0  # not-a-parameter: T3 Code v0.1.18 gives an ACP agent 10 seconds to confirm a Stop
+_ITEMS = 20  # not-a-parameter: the newest entries of a conversation, among which a Stop is
 _LINE_BYTES = 1 << 20  # not-a-parameter: longest provider event that is shown
-_NOTE = "This conversation shows a running worker. Messages and Stop do not reach it. `dispatch cancel` ends it.\n\n"
+_NOTE = "This conversation shows a running worker. Messages do not reach it. Stop ends it.\n\n"
 _UNSUPPORTED = {"code": -32601, "message": "Unsupported method"}
 _ENDED = "This worker has ended. The dispatcher has its result."
+
+
+class Stopped(Exception):
+    """The run was stopped in the app."""
 
 
 # --- The run's supervisor ---
@@ -80,9 +88,10 @@ def verify(spec: TaskSpec, invocation: Invocation, record: dict[str, Any]) -> No
 
 
 class Conversation:
-    """The supervisor's side: ask for the conversation beside the running provider."""
+    """The supervisor's side: ask for the conversation beside the running provider, and look for a Stop."""
 
-    def __init__(self, key: str, spec: TaskSpec, settings: dict[str, Any]) -> None:
+    def __init__(self, root: Path, key: str, spec: TaskSpec, settings: dict[str, Any]) -> None:
+        self.stop_file = root / f"{key}.stop"
         self.ended = threading.Event()
         self.arguments = dict(
             projectId=settings["project"], clientRequestId=key, title=f"{spec.agent} · {spec.mode} · {key[:6]}",
@@ -105,6 +114,10 @@ class Conversation:
             except _UNAVAILABLE:
                 self.ended.wait(_RETRY_S)
 
+    def checkpoint(self) -> None:
+        if self.stop_file.exists():
+            raise Stopped
+
     def close(self) -> None:
         self.ended.set()
 
@@ -122,7 +135,7 @@ def open_run(peer: Path, spec: TaskSpec, record: dict[str, Any], number: int,
         for old in root.iterdir():
             if (match := re.match(_KEY + r"\.", old.name)) and not (peer / "runs" / match[1]).exists():
                 old.unlink(missing_ok=True)  # the run was released
-    return Conversation(f"{placement.run_hash(spec.task_id, record["run_nonce"])}-{number}", spec, settings)
+    return Conversation(root, f"{placement.run_hash(spec.task_id, record["run_nonce"])}-{number}", spec, settings)
 
 
 # --- The connector, started by T3 Code ---
@@ -156,6 +169,7 @@ class Worker:
         self.run = root / "runs" / match[1]
         self.launch = self.run / "launches" / match[2]
         self.state = root / "t3" / f"{key}.json"
+        self.stop_file = self.state.with_suffix(".stop")
         self.cgroups = cgroups
 
     def claim(self, thread: str) -> int:
@@ -199,7 +213,7 @@ class Worker:
             status = placement._read_json(self.launch / "seal")["exit_status"]
         except FileNotFoundError:
             status = None  # released, or the server restarted under it
-        if (self.run / "fence").exists():
+        if self.stop_file.exists() or (self.run / "fence").exists():
             return {"result": {"stopReason": "cancelled"}}
         if status == 0:
             return {"result": {"stopReason": "end_turn"}}
@@ -219,6 +233,22 @@ def _find(root: Path, thread: str, text: str) -> str | None:
             return state.stem
     match = re.search(rf"\bDispatch {_KEY}\b", text)
     return f"{match[1]}-{match[2]}" if match else None
+
+
+def _stop_recorded(root: Path, thread: str) -> bool:
+    """T3 Code also cancels a turn to restart it with a typed message. It records only a Stop, before it cancels."""
+    from lu_machinery.fleet_comms.t3_worker_feed import _UNAVAILABLE, Local
+
+    settings = _settings(root / "t3")
+    if settings is None:
+        raise RuntimeError("no settings")
+    client = Local(settings["port"], settings["token"], settings["project"], 2)  # not-a-parameter: part of those 10 seconds
+    try:
+        page = client.call("read", threadId=thread, view="activity", limit=_ITEMS)
+    except _UNAVAILABLE as exc:
+        raise RuntimeError("no answer from T3 Code") from exc
+    run = page["thread"].get("activeRunId") or page["thread"]["latestRunId"]
+    return any(item["type"] == "run_interrupt_request" and item["runId"] == run for item in page["items"])
 
 
 class Connector:
@@ -258,6 +288,7 @@ class Connector:
             return _said(_ENDED)
         if worker.end() is None:
             self.say(session, _NOTE)
+        stopping: float | None = None
         while True:
             outcome = worker.end()  # read before the output, so nothing written before the end is missed
             for position, message in worker.read(shown):
@@ -270,11 +301,20 @@ class Connector:
                 part.replace(worker.state)
             if outcome is not None:
                 return outcome
+            if stopping is not None and (stopping := stopping - _POLL_S) <= 0:
+                self.say(session, "Stopping. The dispatcher proves the end.")
+                return {"result": {"stopReason": "cancelled"}}
             for request in self.receive(_POLL_S):
-                if request.get("method") == "session/cancel":  # a Stop, or a typed message whose own prompt comes next
-                    return {"result": {"stopReason": "cancelled"}}
-                if "id" in request:
-                    self.send(id=request["id"], error=_UNSUPPORTED)
+                if request.get("method") != "session/cancel":
+                    if "id" in request:
+                        self.send(id=request["id"], error=_UNSUPPORTED)
+                    continue
+                if stopping is not None:
+                    continue
+                if not _stop_recorded(self.root, self.thread):
+                    return {"result": {"stopReason": "cancelled"}}  # a typed message: its own prompt comes next
+                worker.stop_file.touch(mode=0o600)
+                stopping = _STOP_ANSWER_S
 
     def serve(self) -> None:
         while True:
@@ -296,7 +336,7 @@ class Connector:
                     except (OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError) as exc:
                         # The worker runs on, so say how to reach it.
                         print(f"t3: {type(exc).__name__}", file=sys.stderr)
-                        answer = {"error": {"code": -32603, "message": "This worker cannot be shown here. "
+                        answer = {"error": {"code": -32603, "message": "This worker cannot be shown or stopped here. "
                                                                        "Use the dispatcher."}}
                     if said := answer.pop("say", None):
                         self.say(session, said)

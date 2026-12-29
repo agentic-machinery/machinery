@@ -1,22 +1,21 @@
 # Placed workers as conversations in T3 Code
 
 A worker on the second server can be shown as its own conversation in T3 Code v0.1.18. The conversation shows what the
-worker says and which tools it uses. The setting is off by default. Card: machinery #4063.
-
-This is the first part: T3 Code only shows the worker. `dispatch cancel` ends it. Stop in the app does not reach the
-worker yet, so do not switch this on for real orders before the second part.
+worker says and which tools it uses. Stop ends the worker. The setting is off by default. Card: machinery #4063.
 
 ## How it works
 
-The dispatcher starts, watches and settles the worker exactly as without T3 Code. Two parts are new, all in
+The dispatcher starts, watches and settles the worker exactly as without T3 Code. Three parts are new, all in
 `lu_machinery/dispatcher/t3_backend.py`:
 
 1. The worker's supervisor asks T3 Code for a conversation beside the running worker. It uses one key for each launch,
    so a repeated request finds the first conversation. It repeats a failed request every ten seconds.
 2. T3 Code starts a small program, the connector, for that conversation. It reads the run's own output files and
    remembers how much it has shown.
+3. If T3 Code has recorded a Stop, the connector leaves one file. The supervisor sees it within a second or two and
+   ends the worker with all its commands. The dispatcher records `cancelled` with the error `stopped_in_app`.
 
-Nothing travels from T3 Code to the worker. This differs from the first draft (#4101), where the first prompt
+Nothing else travels from T3 Code to the worker. This differs from the first draft (#4101), where the first prompt
 released the worker and a lost connection meant Stop. There, a crash of T3 Code would have ended every worker.
 
 ## Switch it on
@@ -55,16 +54,19 @@ state root must not lie below `/tmp` or `/var/tmp` if the service has a private 
 | T3 Code stops or crashes | The worker runs on. After its restart T3 Code continues the conversation by itself. |
 | T3 Code crashes more than three times in five minutes | T3 Code waits for a message. Any message continues the display. |
 | The connector is killed between saying a message and noting it | That one message is shown twice. |
-| Somebody types a message or presses Stop | The worker does not get it and runs on. The next message continues the display. |
+| Somebody types a message | The worker does not get it. The conversation says so and goes on. |
 | The second server restarts | The unit is gone. The conversation says that the worker has ended. The dispatcher settles the run as before. |
 
 A place is free again only when the dispatcher has proved the end: the unit is inactive, its control group is gone and
-its seal is present. T3 Code changes none of these steps.
+its seal is present. A Stop in T3 Code changes none of these steps.
+
+A Stop is told apart from a typed message by T3 Code's own record. T3 Code cancels the turn in both cases, but it
+records an interrupt request only for a Stop. If that record cannot be read, the worker runs on and the conversation
+says to use the dispatcher.
 
 ## The task record
 
-Two pairs of the same live order, one started directly and one with a conversation: Claude Haiku 5.5 and GPT-6.2 Sol,
-on 29 December 2026 with T3 Code v0.1.18.
+Two pairs of the same live order, one started directly and one with a conversation: Claude Haiku 5.5 and GPT-6.2 Sol.
 Each record has 102 fields at most. No field is missing with a conversation, and one is new.
 
 | Fields | Direct and with a conversation | Why they differ |
@@ -81,10 +83,71 @@ carries it to the task record for direct and placed runs, with the source `codex
 Codex program used for its turns. It does not prove which model the vendor served. A session that names no model or
 several leaves the fields out, as before.
 
+## Trials
+
+Tried on 29 December 2026 on the second server with T3 Code v0.1.18 on a loopback port of its own. The dispatcher, the
+user units, the sandbox and settlement were the real ones. The dispatcher's main side ran in a sandbox with a throw-away
+repository. 14 live calls.
+
+**Eight live workers, T3 Code killed.** Six Claude Haiku 5.5 and two GPT-6.2 Sol, each with one waiting command.
+
+| Time | Event | Units | Conversations connected |
+| --- | --- | --- | --- |
+| 0.0 s | `SIGKILL` to T3 Code's server | 8 | 8 |
+| 0.4 s | All connectors ended by themselves | 8 | 0 |
+| 5.4 s | T3 Code runs again, started after a pause of 3 s | 8 | 0 |
+| 9.6 s | Every conversation found its run | 8 | 8 |
+| about 60 s | All eight done with the right answer, 84 to 88 s after their start | 0 | |
+
+Each run had exactly one launch. A rehearsal with eight stand-in programs that print a counted line each second showed no
+line twice and none missing.
+
+**The end.** Both workers were in the middle of a shell command.
+
+| Seconds after the action | Stop in T3 Code, Claude | `dispatch cancel`, Codex |
+| --- | --- | --- |
+| Command gone | 0.6 | 0.9 |
+| Seal written | 1.7 | 1.5 |
+| Control group gone | 1.8 | 1.6 |
+| Record final | 3.1, `cancelled`, `stopped_in_app` | 1.7, `cancelled` |
+
+**With stand-in programs on real units:**
+
+- T3 Code was down at the start. The worker started after 3.4 s, no later than others. Its conversation appeared after
+  T3 Code came back.
+- An orderly restart of T3 Code. The worker ran on and the conversation continued.
+- The first answer to the launch request was dropped. The second request found the same conversation.
+- A message was typed while the worker ran, once queued and once as an interruption. The worker ran on. A Stop after that
+  ended it.
+
+## Conditions of the council
+
+| Condition | State | Proof |
+| --- | --- | --- |
+| 1. Off changes nothing | met | Test `test_only_a_stop_changes_what_a_run_does_and_how_it_settles`, cases `off`, `other-order` and `damaged` |
+| 2. One order, one run, also when an answer is lost | met | The trial with the dropped answer, and `test_a_lost_answer_repeats_the_same_request_and_no_other` |
+| 3. The end is proved before a place is free | met | The timeline above. Placement's own proof is unchanged. |
+| 4. T3 Code down: direct start | met | The trial, and the test case `down` |
+| 5. First real orders on the second server, 8 beside 8 | not yet | Needs the second council vote and the owner's word to switch it on. |
+| 6. A crash never ends or doubles a worker | met | The trial with eight live workers |
+| 7. Cost named, at most 60 MB for each worker | met | About 24 MB, see below |
+| 8. Nobody writes into a running review, Stop works | met | No message reaches any worker. `test_only_a_recorded_stop_reaches_the_worker`, and both trials with messages |
+
+## Cost for each worker
+
+Measured with six to eight workers at once. Memory is the proportional share (PSS).
+
+| Part | Memory | Processor time |
+| --- | --- | --- |
+| Connector | 6.5 MB | about 0.1 s for each run |
+| Supervisor, more than without a conversation | 3.5 MB | about 0.3 s for each run |
+| T3 Code's server, more than idle | 11 to 14 MB | about 0.8 s for each worker and minute, at one message each second |
+| Together | about 24 MB | about 1.2 s for a worker of one minute |
+
+T3 Code itself takes about 260 MB, however many workers it shows. It ends a connector about two minutes after its worker.
+
 ## Not part of this yet
 
-- Stop in the app, the trial with eight workers and a crash of T3 Code, and the cost for each worker. They come with the
-  second part.
 - Orders that run on the main server. Only placed workers have a conversation.
 - Questions, messages to workers, pictures, other providers and laptops.
 - A trial with a write order. The code for it is the same, but only read-only orders have run with a conversation.
