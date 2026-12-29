@@ -400,7 +400,8 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                 current["duration_s"] = (
                     datetime.fromisoformat(current["finished_at"]) - datetime.fromisoformat(current["started_at"])
                 ).total_seconds()
-                current.update(git.snapshot_delivery(_spec(current, {}), current))
+                if not _peer_only_reader(current):
+                    current.update(git.snapshot_delivery(_spec(current, {}), current))
                 change_audit.settle(current, _spec(current, {}).worktree, placed=bool(_placed_server(current)))
                 if current.get("worktree_disposition_reason") != "task_record_damaged":
                     current["log_compression"] = {"stdout": "deferred", "stderr": "deferred"}
@@ -729,7 +730,8 @@ def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, p
             progress["record"] = True  # from here a record of this run may name the prompt file
         # A borrowed tree attaches here under the repository lock. For a new tree, the
         # reservation already persisted in the admission hold takes precedence at create().
-        record["worktree_reserved_at"] = store.now()
+        if "worktree_path" in record:
+            record["worktree_reserved_at"] = store.now()
         predecessor = None
         if "orchestrator" in record:
             predecessor = lineage.adopt(record, prompt, lease_digest=(progress or {}).get("predecessor_lease_digest"))
@@ -827,7 +829,8 @@ def _spec(record: dict, options: dict) -> TaskSpec:
         record["model"],
         record["effort"],
         record["mode"],
-        Path(record["worktree_path"]),
+        # TaskSpec also describes local providers. Fail closed if a peer-only launch ever tries a local cwd.
+        Path(os.devnull) if _peer_only_reader(record) else Path(record["worktree_path"]),
         Path(record["prompt_file"]),
         Path(record["result_file"]),
         record["claude_account"],
@@ -2933,6 +2936,10 @@ def _reap_worktree(record: dict, patience: float = 0, salvage: bool = False, *,
             record.update(worktree_disposition="retained", worktree_disposition_reason=keep_reason)
             return
 
+        if _peer_only_reader(record):
+            record.update(worktree_disposition="absent", worktree_disposition_reason="peer_only")
+            return
+
         def borrowed() -> bool:
             return (salvage and _provider_alive(record) is not False) or _borrowed(record, borrower_paths)
 
@@ -3655,6 +3662,13 @@ def _prepare_codex_scratch(spec: TaskSpec, record: dict, path: Path) -> None:
         create_dispatch_lease(spec.task_id, spec.worktree)
 
 
+def _prepare_native_session(spec: TaskSpec) -> None:
+    if spec.mode == "workspace-write" and (raw := spec.options.get("continuation")):
+        from lu_machinery.dispatcher.session_continue import prepare
+
+        prepare(raw, spec.worktree, None)
+
+
 def _admit_invocation(spec: TaskSpec, invocation: Invocation, record: dict) -> Invocation:
     from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS
 
@@ -3780,6 +3794,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 scratch.start(record, spec.task_id)  # the provider's TMPDIR, before any provider CLI runs with it
             # Persist task_scratch before launching the provider so even SIGKILL/OOM leaves its identity for settlement.
             placement._write_json(path, record, root=run_dir)
+        if launch_number == 1:  # A Claude login retry keeps this checkout and its already seeded transcript.
+            _prepare_native_session(spec)
         invocation = _admit_invocation(spec, _build_invocation(spec, placed_tasks=state_dir), record)
         launch_env = dict(invocation.env)
         if start is None:
@@ -4192,6 +4208,24 @@ def _placed_server(record: Mapping) -> str | None:
     return server if isinstance(server, str) and server != placement.MAIN else None
 
 
+def _peer_only_reader(record: Mapping) -> bool:
+    """Older placed readers name a real tree. Its presence in the record decides settlement, even if lost."""
+    return (record.get("mode") == "read-only" and _placed_server(record) is not None
+            and "worktree_path" not in record and "cwd" not in record)
+
+
+def _reader_head_matches(record: dict, evidence: object) -> bool:
+    """Bind the prepare request and the durable peer receipt to the admitted review, including on recovery."""
+    from lu_machinery.common.commit_id import is_commit_id
+
+    request = record.get("placement_prepare")
+    head = record.get("worktree_start_sha")
+    return (is_commit_id(head) and record.get("worktree_base_sha") == record.get("pinned_head", head) == head
+            and isinstance(request, dict) and isinstance(evidence, dict)
+            and request.get("head") == evidence.get("head") == head
+            and is_commit_id(request.get("base")) and request["base"] == evidence.get("base"))
+
+
 def _open_placed_run(path: Path, record: Mapping) -> placement.PlacementRun:
     state_path = placement.PlacementRun.record_path(placement.state_directory(path.parent),
                                                     record["task_id"], record["run_nonce"])
@@ -4337,6 +4371,14 @@ def _finalize_local_session(
 
 def _project_placement(record: dict, outcome: dict) -> None:
     record.update(status=outcome["status"], error=outcome["error"])
+    if _peer_only_reader(record):
+        # PlacementRun persists this only after check_prepare verifies the actual linked checkout.
+        prepared = outcome.get("prepared")
+        record.update(push_state="not_applicable", push_state_reason="read_only")
+        if _reader_head_matches(record, prepared):
+            record.update(head_sha=record["worktree_start_sha"], commits_ahead=0)
+        elif record["status"] == "done":
+            record.update(status="failed", error="placement_prepare_mismatch:head", head_sha=None, commits_ahead=None)
     if outcome["status"] == "no_deliverable":
         from lu_machinery.telemetry import emit as telemetry_emit  # lazy-ok: keeps worker import-light
 
@@ -4556,6 +4598,12 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     # Keep the original stream for the provider parser. Only a bounded, redacted diagnostic leaves
     # staging on a failed launch, even when the provider never opened stdout.
     output_text = output.decode(errors="replace")
+    if code == 0 and (source := record.get("continued_from")):
+        from lu_machinery.dispatcher.session_continue import reported
+
+        if not reported(spec.agent, output_text, source["id"]):
+            run.abandon("failed", "continue_session_mismatch")
+            return
     error_text = errors.decode(errors="replace")
     provider = providers.load(spec.agent)
     parse_options = {"output_schema": change_report.transport(schema, reply=True)} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
@@ -4826,6 +4874,9 @@ def _supervise_placed_provider(run: placement.PlacementRun, spec: TaskSpec, reco
     try:
         if cancelled():
             run.cancel(record["run_nonce"])
+            return
+        if _peer_only_reader(record) and not _reader_head_matches(record, record.get("placement_prepare")):
+            run.fail("placement_prepare_mismatch:head")
             return
         if not run.prepare(record["placement_prepare"]):
             return
@@ -5236,6 +5287,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                 start_refusal = StartRefusal.SETUP
                 return
         try:
+            _prepare_native_session(spec)
             invocation = _build_invocation(spec)
         except CodexAccountRefused as exc:
             status, error, start_refusal = "failed", str(exc), StartRefusal.ACCOUNT
@@ -5480,6 +5532,12 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             final_text = final.read_text(errors="replace") if final and final.exists() else None
             stdout = stdout_path.read_text(errors="replace")
             stderr = stderr_path.read_text(errors="replace")
+            if exit_code == 0 and (continued := record.get("continued_from")):
+                from lu_machinery.dispatcher.session_continue import reported
+
+                if not reported(spec.agent, stdout, continued["id"]):
+                    status, error, text = "failed", "continue_session_mismatch", None
+                    return
             change_capture.record_tools(record, stdout, spec.worktree)
             parse_options: dict[str, object] = (
                 {"output_schema": change_report.transport(schema, reply=True)} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
@@ -5829,7 +5887,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                 record["dispatcher_code"] = _dispatcher_code()
             tree_unproven = "orchestrator" in record and _turn_tree_unproven(record)
             record_lost = False
-            record.update(git.snapshot_delivery(spec, record))
+            if not _peer_only_reader(record):
+                record.update(git.snapshot_delivery(spec, record))
             if error and error.startswith("TASK_RECORD_"):
                 record.update(worktree_disposition="retained", worktree_disposition_reason="task_record_damaged")
             else:

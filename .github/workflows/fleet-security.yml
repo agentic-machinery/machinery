@@ -240,7 +240,13 @@ env:
   TRIVY_CHECKS_BUNDLE_REPOSITORY: "mirror.gcr.io/aquasec/trivy-checks@sha256:b591e9190cff4aa4e385b1a25bccfd9ecf178d3c77fd194e1410b7ce7e1df058"
 
 jobs:
+  # workflow_ref identifies the caller repository and workflow file. Use literal
+  # job IDs here because github.job is only populated on the runner. Keep the
+  # gate outside these groups so its always() check cannot hold up the next PR run.
   actionlint:
+    concurrency:
+      group: fleet-security-${{ github.workflow_ref }}-actionlint-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     name: actionlint
     if: ${{ inputs.run-actionlint }}
     runs-on: ${{ fromJSON(inputs.runs-on) }}
@@ -641,6 +647,9 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/actionlint" "$RUNNER_TEMP/shellcheck" "$RUNNER_TEMP/actionlint-work" "$RUNNER_TEMP/fleet-scanner-policy"
 
   shellcheck:
+    concurrency:
+      group: fleet-security-${{ github.workflow_ref }}-shellcheck-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     name: ShellCheck
     if: ${{ inputs.run-shellcheck }}
     runs-on: ${{ fromJSON(inputs.runs-on) }}
@@ -931,6 +940,9 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/shellcheck" "$RUNNER_TEMP/shellcheck-work" "$RUNNER_TEMP/fleet-scanner-policy"
 
   zizmor:
+    concurrency:
+      group: fleet-security-${{ github.workflow_ref }}-zizmor-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     name: zizmor
     if: ${{ inputs.run-zizmor }}
     runs-on: ${{ fromJSON(inputs.runs-on) }}
@@ -1192,6 +1204,9 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/zizmor" "$RUNNER_TEMP/zizmor-work" "$RUNNER_TEMP/fleet-scanner-policy"
 
   secret-scan:
+    concurrency:
+      group: fleet-security-${{ github.workflow_ref }}-secret-scan-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     name: Secret scan (TruffleHog)
     if: ${{ inputs.run-secret-scan }}
     runs-on: ${{ fromJSON(inputs.runs-on) }}
@@ -1537,6 +1552,9 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/secret-scan" "$RUNNER_TEMP/trufflehog" "$RUNNER_TEMP/fleet-scanner-policy"
 
   trivy-fs:
+    concurrency:
+      group: fleet-security-${{ github.workflow_ref }}-trivy-fs-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     name: Trivy dependencies and licences
     # Refuse inline policy before the runner receives a job. The runner logs step environments.
     if: >-
@@ -2012,6 +2030,9 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/trivy" "$RUNNER_TEMP/trivy-fs-work" "$RUNNER_TEMP/fleet-scanner-policy"
 
   trivy-iac:
+    concurrency:
+      group: fleet-security-${{ github.workflow_ref }}-trivy-iac-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     name: Trivy IaC and misconfiguration
     if: ${{ inputs.run-trivy-iac }}
     runs-on: ${{ fromJSON(inputs.runs-on) }}
@@ -2351,6 +2372,9 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/trivy" "$RUNNER_TEMP/trivy-iac-work" "$RUNNER_TEMP/fleet-scanner-policy"
 
   trivy-image:
+    concurrency:
+      group: fleet-security-${{ github.workflow_ref }}-trivy-image-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     name: Trivy container image
     if: >-
       ${{ inputs.run-trivy-image && (

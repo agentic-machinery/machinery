@@ -117,7 +117,7 @@ endpoints:
 seat_wait:
   file_routine_mail: true
   min_ack_delay_seconds: 15
-  poll_interval_seconds: 1
+  poll_interval_seconds: 4
   max_body_bytes: 16384
   lease_seconds: 300
   journal:

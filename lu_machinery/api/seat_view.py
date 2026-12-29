@@ -660,6 +660,16 @@ def _stored_work_sources(
         ended_tuple: tuple[dict[str, Any], float] | None = None
         if isinstance(ended_raw, Mapping):
             e_state = ended_raw.get("state")
+            items = ended_raw.get("items")
+            if "start_reasons" in ended_raw and e_state != "unknown":
+                # The full seat history must belong to this brief, even across a concurrent refresh.
+                history = _read_snapshot_json(ctx, snapshot_store.SEAT_ENDED_KEY, now)
+                items = None
+                if history and history[2].collected_at == record.collected_at:
+                    snapshot_store._withhold_unconfirmed_titles({"ended": history[0]}, confirmed)
+                    items = history[0].get("items")
+                if not isinstance(items, list) or len(items) != sum(ended_raw[k] for k in ("total", "failed", "deferred", "not_started")):
+                    e_state = "unknown"
             if isinstance(ended_raw.get("bound_s"), (int, float)) and ended_raw["bound_s"] > 0:
                 bounds.append(float(ended_raw["bound_s"]))
             e_age = (
@@ -672,7 +682,7 @@ def _stored_work_sources(
                     "readable": e_state != "unknown",
                     "complete": e_state == "fresh",
                     "window_hours": ended_raw.get("window_hours"),
-                    "items": ended_raw.get("items") if isinstance(ended_raw.get("items"), list) else [],
+                    "items": items if isinstance(items, list) else [],
                 },
                 e_age,
             )

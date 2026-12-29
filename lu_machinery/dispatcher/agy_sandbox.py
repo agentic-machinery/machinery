@@ -3343,6 +3343,10 @@ class _Boundary:
                 self.args.task_id, record, Path(self.args.receipt), self.receipt, (common, self.worktree),
             )
             self.run_nonce = run_nonce
+            if raw := record.get("options", {}).get("continuation"):
+                from lu_machinery.dispatcher.session_continue import prepare
+
+                prepare(raw, self.worktree, app)
             final_delivery = write_boundary._final_delivery(record, self.args.task_id, run_nonce)
         corpus = (repository / "data").resolve()
         reads = [path for path in reads if path != corpus]

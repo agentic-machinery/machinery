@@ -310,6 +310,13 @@ Infra owns legacy-tree and disk-use residuals and retention of
 preserved copies. Off-repository historical recovery remains unknown until the
 open-model-data owner verifies it.
 
+A [reader placed on a peer](placement.md#where-a-readers-checkout-lives) has
+no checkout on main. Its record omits both `worktree_path` and `cwd`. Settlement
+records `worktree_disposition: absent` with reason `peer_only`. There is nothing
+to remove or repair on main. A reader launched by an older release can still
+name a local checkout. Apply the usual checks to that path even after an
+upgrade. A missing directory alone never proves that a task ran without one.
+
 Cleanup is fail-closed. At settlement the dispatcher keeps the task's worktree
 and records `worktree_disposition: retained` with one of these reasons:
 

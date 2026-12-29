@@ -118,7 +118,7 @@ def build_parser() -> argparse.ArgumentParser:
         f"  .venv/bin/python {_DISPATCH} retain-worktree TASK --set\n"
         f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-opus-5-6 --mode orchestrator "
         "--stream epic:1122 --initiator claude-cto --prompt-file turn.md --worktree\n"
-        "Outputs: task JSON, prompt, result and logs; new branch/worktree on dispatch.\n"
+        "Outputs: task JSON, prompt, result and logs. A placed reader checks out only on its peer.\n"
         "Exit codes: 0 success, 1 terminal failure, 2 invalid/refused request,\n"
         "  3 host admission refused (retryable), 4 worktree disk full, 124 client timeout.\n"
         "Related: docs/design/dispatch-v2.md (C-2188).",
@@ -136,11 +136,11 @@ def build_parser() -> argparse.ArgumentParser:
         f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-opus-5-6 --mode workspace-write "
         "--prompt-file brief.md --owned-path docs/x.md --task-card '#583' --allow-open-dependency '#575' "
         "--refuse-on-overlap --dry-run\n"
-        "Outputs: task ID and nonce; task JSON, prompt, result, logs and dispatch worktree.\n"
+        "Outputs: task ID and nonce, task JSON, prompt, result and logs. A placed reader has no local worktree.\n"
         "  Workers must read and acknowledge stop orders before starting children, including reviews.\n"
         "  Muse supports read-only work only; other modes are refused with muse_worker_mode_refused.\n"
         "  Muse task JSON records the effective contributor_mode. --dry-run runs every start check, the target\n"
-        "  server's included, then prints the plan. It creates no task, worktree, branch or hold (it may fetch the base),\n"
+        "  server's included, then prints the plan. It creates no task, worktree, branch or hold (it may transfer Git objects),\n"
         "  so a later start can still be refused.\n"
         "Exit codes: 0 task started or plan printed, 1 hold publication failed, 2 invalid/refused request,\n"
         "  3 host admission refused (retryable), 4 worktree disk full.\n"
@@ -538,6 +538,20 @@ def build_parser() -> argparse.ArgumentParser:
                                   "result_unavailable. Placed authors use this for their own exact-head PR reviews "
                                   "through the main dispatcher "
                                   "(needs --run-nonce; default: the record only)")
+    session = subs.add_parser(
+        "session",
+        help="Inspect an ended task's recorded steps without showing sign-in data",
+        description="Show the actions and outcomes recorded for an ended Gemini, Codex or Claude task.\n"
+        "Run on the dispatcher that holds the task record, including for tasks placed on a peer.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"Examples:\n  .venv/bin/python {_DISPATCH} session audit-42\n"
+        f"  .venv/bin/python {_DISPATCH} session audit-42 --run-nonce NONCE\n"
+        "Outputs: numbered steps from the saved provider stream. No files written.\n"
+        "Exit codes: 0 printed, 2 invalid request, unfinished task or unavailable activity.\n"
+        "Related: status, docs/runbooks/continue-session.md.",
+    )
+    session.add_argument("task_id", help="Ended task ID, e.g. audit-42")
+    session.add_argument("--run-nonce", help="Expected run identity (default: current record)")
     sof = subs.add_parser(
         "status-or-fail",
         help="Exit 0 only for a confirmed running task",
@@ -590,6 +604,20 @@ def build_parser() -> argparse.ArgumentParser:
     mode = retain.add_mutually_exclusive_group(required=True)
     mode.add_argument("--set", action="store_true", help="Set the hold (required unless --clear)")
     mode.add_argument("--clear", action="store_true", help="Clear the hold; does not push or remove (required unless --set)")
+    cont = subs.add_parser(
+        "continue", help="Send one follow-up to an ended Gemini, Claude or Codex session",
+        description="Continue an ended task on its original server, account and scope. The CTO or its live starter "
+        "can send one message. Missing sessions, unavailable accounts and context over 400,000 tokens are refused.",
+        epilog=f"Example: python {_DISPATCH} continue audit --message question.md\n"
+        "Outputs: new task ID and run nonce. Exit codes: 0 started, 1 launch failed, 2 invalid or refused, "
+        "3 host refused, 4 disk full. Related: dispatch session, dispatch wait, docs/runbooks/continue-session.md.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    cont.add_argument("source", metavar="TASK", help="Ended task ID")
+    message = cont.add_mutually_exclusive_group(required=True)
+    message.add_argument("--message", metavar="FILE", help="UTF-8 follow-up file (required)")
+    message.add_argument("--message-text", help=argparse.SUPPRESS)  # relay reads its own file
+    cont.add_argument("--source-run", help=argparse.SUPPRESS)  # pin the child the relay authorized
     return parser
 
 
@@ -1168,8 +1196,11 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         brief = prompt.decode("utf-8")
     except UnicodeDecodeError:
         raise ValueError("brief_text_invalid: prompt must be UTF-8") from None
-    if (intake or worklist is not None) and not brief.strip():
-        raise ValueError("brief_text_invalid: empty worklist brief")
+    continuation = getattr(args, "continuation", None)
+    if (intake or worklist is not None or continuation) and not brief.strip():
+        raise ValueError("brief_text_invalid: empty follow-up" if continuation else "brief_text_invalid: empty worklist brief")
+    if continuation and args.mode == "workspace-write" and args.task_card and not args.branch:
+        brief = "Delivery: reply or task artifacts\n" + brief
     # Freeze the selection before side effects. A peer and a correction run must
     # use the same release text even if the rollout switch has since changed.
     agent = aliases_map.get(args.agent, args.agent)
@@ -1427,6 +1458,15 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     for output in generated:
         print(f"dispatcher: owned paths include {output}; a commit gate regenerates it from the owned paths",
               file=sys.stderr)
+    if continuation:
+        from lu_machinery.dispatcher import session_continue
+
+        source_run = session_continue.selector(continuation)
+        source_record = store.read(source_run["task_id"], source_run["run_nonce"]) or {}
+        if (generated or info["key"] != source_record.get("repo")
+                or source_record.get("repository_id", info.get("github")) != info.get("github")
+                or source_record.get("mode") != args.mode or args.owned_path != ownership.effective_scope(source_record)):
+            raise ValueError("continue_scope_changed")
     from lu_machinery.docs import order_docs
 
     raw_prompt = prompt
@@ -1571,6 +1611,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             from lu_machinery.dispatcher.output_schema import bind
 
             bindings.update(bind(args.output_schema, repo))
+        if continuation and bindings.get("output_schema_sha256") != source_record.get("output_schema_sha256"):
+            raise ValueError("continue_schema_changed")
         return bindings
 
     staged_digest: str | None = None
@@ -1586,7 +1628,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         staged_digest = placement.inputs_digest(merged)
         if report.staged_inputs and not merged:
             raise placement.PlacementError("placement_request_invalid", "missing staged .inputs")
-        if not merged and not args.owned_path and orchestrator is None:
+        if not merged and not args.owned_path and orchestrator is None and not continuation:
             return
         preview = {k: str(v) for k, v in vars(args).items() if v is not None and k in placement.PLACED_OPTIONS}
         preview.update(launch_bindings())
@@ -1873,10 +1915,15 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                     raise placement.PlacementError("placement_takeover_base_ambiguous")
             prepare_placement = {"branch": branch, "origin_url": origin, "head": sha, "base": base_sha}
             placement_decision = host_admission.confirm_placement(
-                placement_decision, config=placement_config, server=server, origin=origin, head=sha, mode=args.mode,
+                placement_decision, config=placement_config, server=server, repo=repo, origin=origin, head=sha, mode=args.mode,
                 push_gate=push_gate, branch=branch)
         placed = placement_decision.server != placement.MAIN  # main's own capacity is then checked below
         gate_fields.update(server=placement_decision.server, placement=placement_decision.to_record())
+    if continuation:
+        session_continue.check_binding(continuation, agent, args.mode, getattr(args, f"{agent}_account"))
+        if gate_fields["server"] != source_record.get("server"):
+            raise ValueError("continue_server_changed")
+        gate_fields["continued_from"] = {key: source_run[key] for key in ("task_id", "run_nonce", "id")}
     if push_gate is not None and not placed:
         with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.PUSH_GATE):
             if gate_refusal := git.push_gate_refusal(
@@ -2134,7 +2181,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             from lu_machinery.dispatcher import runtime_context
 
             argv = runtime_context.build(spec, _spec_env()).argv
-        plan = dict(worktree=str(worktree), start_sha=sha, argv=argv, record_path=str(path), **gate_fields)
+        plan = dict(worktree=None if placed and args.mode == "read-only" else str(worktree),
+                    start_sha=sha, argv=argv, record_path=str(path), **gate_fields)
         preview_hold = dict(linkage, run_nonce="preview")
         if orchestrator is not None:
             preview_hold["orchestrator"] = orchestrator
@@ -2300,7 +2348,12 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             prefetched_remote: str | None = None
             prefetched_refs: dict[str, object] | None = None
             prefetched_shadow: dict | None = None
-            if not args.cwd:
+            # Decide only after reserve_slot: even a confirmed review can lose its peer slot to another start.
+            peer_only = placed and args.mode == "read-only"
+            if peer_only:
+                # Preserve the same name collision checks as a dry run, without claiming a path or a branch.
+                git.create_worktree(repo, worktree, branch, sha, preview=True)
+            elif not args.cwd:
                 from concurrent.futures import ThreadPoolExecutor
 
                 # A repository that declares a worktree registry has the tree registered before it exists.
@@ -2350,7 +2403,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                     if refs_fut is not None:
                         refs_fut.result()
                         prefetched_refs = refs_box
-            record = store.new_record(spec, info, branch, sha, vars(args), binding=binding, admission_hold=hold)
+            record = store.new_record(spec, info, branch, sha, vars(args), binding=binding, admission_hold=hold,
+                                      peer_only=peer_only)
             if placed:
                 if takeover_base is not None:
                     record["worktree_base_sha"] = takeover_base
@@ -2384,6 +2438,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             else:
                 store.capture_task_start_remote_refs(record)
             record.update(advisory_fields, **account_fields, **trial_fields, **gate_fields)
+            if continuation and args.data_class:
+                record["data_class"] = args.data_class
             record["pool_shadow"] = (
                 prefetched_shadow if prefetched_shadow is not None else pool_selector.shadow_decision(record)
             )
@@ -2680,6 +2736,8 @@ _MODEL_PAUSE_CODES = frozenset({
     "MODEL_ROLE_TRIAL_REFUSED",
 })
 _EXACT_VALUE_ERROR_CODES = frozenset({
+    "continue_task_still_running", "continue_session_gone", "continue_account_unavailable", "continue_identity_mismatch",
+    "continue_context_unknown", "continue_context_above_400000", "continue_server_unavailable",
     "REVIEW_BUDGET_EXHAUSTED",
     "UKRAINIAN_REVIEW_SEAT_REFUSED",
     "priority_cap_reached",
@@ -3022,14 +3080,27 @@ def main(
         if placed and args.command == "status" and not turn_nonce:
             print(json.dumps(_writer_scope(task, args.run_nonce), indent=2))
             return 0
+        if args.command == "session":
+            from lu_machinery.dispatcher.session_steps import timeline
+
+            print(timeline(args.task_id, args.run_nonce))
+            return 0
         if args.command == "status-or-fail":
             return _status_or_fail(args)
-        if args.command == "dispatch":
+        if args.command in ("dispatch", "continue"):
             from lu_machinery.fleet_comms.authority import stop_refusal
 
             # Coordinator turns have no writer scope. Their dispatch runs this same gate on the authority.
             if not turn_nonce and (reason := stop_refusal()):
                 raise ValueError(reason)
+            continuing = args.command == "continue"
+            if continuing:
+                if turn_nonce:
+                    return peer_relay.turn_dispatch(argparse.Namespace(
+                        continue_task=args.source, prompt_file=args.message, prompt=args.message_text,
+                        worktree=None, task_id=None, dry_run=False), agy_broker)
+                if placed or agy_broker:
+                    raise ValueError("continue_requires_authority")
             own_review = (placed or agy_broker) and (args.pr is not None or args.require_review_verdict)
             if turn_nonce:
                 return peer_relay.turn_dispatch(args, agy_broker)
@@ -3040,7 +3111,7 @@ def main(
                     args, vars(parser.parse_args(["dispatch", "--agent", args.agent, "--model", args.model])), agy_broker)
             # Only the executable owns the caller's streams. A queued retry already runs under
             # its detached waiter. Relays call main(argv) in their own host process.
-            if (initialize_process and argv is None and not detached and queue.TICKET_ENV not in os.environ
+            if (not continuing and initialize_process and argv is None and not detached and queue.TICKET_ENV not in os.environ
                     and not args.dry_run and not args.print_advisory_binding
                     and getattr(args, "when", None) is None and getattr(args, "deadline", None) is None):
                 return queue.first_attempt(words, read_stdin=(args.prompt, args.prompt_file) in (("-", None), (None, "-")))
@@ -3050,6 +3121,10 @@ def main(
 
             # Before admission: every later reader of the AGY binding gets this process's absolute path.
             pin_accounts_override(os.environ)
+            if continuing:
+                from lu_machinery.dispatcher import session_continue
+
+                args = session_continue.request(parser, args)
             # Executable and relayed in-process starts (turns, reviews, helpers) queue through the host queue;
             # direct in-process callers without initialize_process get the refusal at once.
             submission = queue.submission(words, writer_run) if initialize_process else None

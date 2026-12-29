@@ -28,6 +28,12 @@ jobs:
 
 Every caller receives the exact same scanner binaries, GitHub Action SHAs and rule-bundle pins without any repository-name branching.
 
+## Superseded pull requests
+
+Each scan has its own concurrency group. The caller's `github.workflow_ref` identifies the repository and workflow file. On `pull_request`, the group also includes the scan job ID and PR number. When a new scan enters that group, GitHub cancels the previous pending or running scan. Other events use the unique workflow run ID so each push can scan its own commit range.
+
+Keep the reusable call and `security-gate` outside the scan groups. The old gate still needs a runner to evaluate `always()`. It fails if an enabled scan was cancelled or skipped, including after manual cancellation. The new scans can start as runners become available while the old gate waits.
+
 ## Select a runner
 
 The workflow uses `ubuntu-26.04` by default. Set `runs-on` to a JSON string or list of labels to use another Linux x64 runner. This example uses a repository variable for one label and defaults to `ubuntu-26.04` when the variable is unset.

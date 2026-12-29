@@ -120,6 +120,7 @@ _DRIVER_STATE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _SAFE_LOWER_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _HANDOFF_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:#/-]{0,255}")
 _COORDINATOR_DISPATCH_FIELDS = frozenset({
+    "continue_task",
     "idempotency_key", "agent", "model", "mode", "job_kind", "task_id", "effort", "repo", "base", "branch",
     "pinned_head", "expected_head", "pr", "owned_path", "research_owned_path", "sparse_include",
     "full_checkout", "refuse_on_overlap", "dry_run", "no_queue",
@@ -301,6 +302,11 @@ def _validate_coordinator_fields(request: Mapping[str, Any]) -> None:
     _token(request.get("nonce"), _NONCE)
     if verb == "turn-dispatch":
         _token(request.get("idempotency_key"))
+        if "continue_task" in request:
+            _token(request["continue_task"], _TASK)
+            if set(request) != {"verb", "task", "nonce", "idempotency_key", "continue_task"}:
+                raise Refused("relay_request_invalid")
+            return
         _token(request.get("agent"))
         _token(request.get("model"))
         mode = request.get("mode")
@@ -1810,6 +1816,12 @@ def _coordinator_turn_dispatch(server: str | None, request: Mapping[str, Any], b
             return _local_agy_turn(task, nonce)
         return _placed_coordinator_record(task, nonce, server)[0]
 
+    requested_id = request.get("task_id")
+    if "continue_task" in request:
+        source = _coordinator_child(request["continue_task"], None, owner(), allow_history=False)
+        requested_id = f"resume-{_token(source.get('run_nonce'), _NONCE)}"
+        is_review = dispatch_admission.is_read_only_review(source)
+
     def _cap_and_count() -> tuple[int, int]:
         from lu_machinery.dispatcher import queue
 
@@ -1834,9 +1846,11 @@ def _coordinator_turn_dispatch(server: str | None, request: Mapping[str, Any], b
         return cap, live + queued
 
     return _start_relayed_child(
-        task, nonce, key, fingerprint, request.get("task_id"),
+        task, nonce, key, fingerprint, requested_id,
         owner=owner, cap_and_count=lambda _parent: _cap_and_count(),
-        argv_for=lambda child: _coordinator_dispatch_argv(request, body, child_task_id=child),
+        argv_for=lambda child: (["continue", request["continue_task"], f"--source-run={source['run_nonce']}",
+                                  f"--message-text={body}"]
+                                if "continue_task" in request else _coordinator_dispatch_argv(request, body, child_task_id=child)),
         dry_run=bool(request.get("dry_run")), is_review=is_review,
         cap_code="turn_review_child_cap" if is_review else "turn_child_cap", refused_code="relay_turn_dispatch_refused",
     )

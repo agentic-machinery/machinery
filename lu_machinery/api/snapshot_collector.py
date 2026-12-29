@@ -156,6 +156,7 @@ OWNER_PAGE_READS = frozenset({
 })
 
 _EMBEDDED_BACKOFF_S: tuple[float, ...] = tuple(map(float, _COLLECTOR["restart_backoff_s"]))
+_RETRY_BACKOFF_S: tuple[float, ...] = _EMBEDDED_BACKOFF_S
 
 SNAPSHOT_COLLECTOR_CORE_BUDGET_ENV = "LU_SNAPSHOT_COLLECTOR_CORE_BUDGET_PER_HOUR"
 SNAPSHOT_COLLECTOR_CORE_FLOOR_ENV = "LU_SNAPSHOT_COLLECTOR_CORE_HEADROOM_FLOOR"
@@ -413,6 +414,7 @@ async def invoke_asgi_get(
     *,
     trusted: bool = True,
     timeout_s: float | None = None,
+    seat_ended: list[dict[str, Any]] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     """Execute one GET request directly against an ASGI app without network I/O."""
     path, _, query = target.partition("?")
@@ -437,6 +439,8 @@ async def invoke_asgi_get(
     }
     if timeout_s is not None:
         scope["snapshot_timeout_s"] = timeout_s
+    if seat_ended is not None:
+        scope["seat_ended"] = seat_ended
     status_code = 500
     raw_headers: list[tuple[bytes, bytes]] = []
     chunks: list[bytes] = []
@@ -544,6 +548,10 @@ def _event_window(key: str) -> bool:
 
 def _model_window(key: str) -> bool:
     return key.startswith("model-stats:") and not key.startswith("model-stats:planning")
+
+
+def _is_analytics(key: str) -> bool:
+    return _event_window(key) or _model_window(key)
 
 
 # The metrics and planning collectors read summaries even when nobody reads a dashboard.
@@ -889,20 +897,22 @@ class SnapshotCollector:
             )
         return self._app
 
-    def _prep_jobs_for_wave(self, wave: int, keys: set[str]) -> list[tuple[str, Callable[[], Any], float]]:
+    def _prep_jobs_for_wave(self, wave: int, keys: set[str], *, load_reports: bool = True) -> list[tuple[str, Callable[[], Any], float]]:
         """Return bounded ``(job_key, sync_callable, timeout_s)`` prep steps for ``wave``."""
         if self._job_runner is not None:
             return []
         jobs: list[tuple[str, Callable[[], Any], float]] = []
         if wave == 0:
             self._ensure_app()
-            load_pushed_reports(self.ctx, self.ctx.stores.report_store, report_cls=StoredReport)
+            if load_reports:
+                load_pushed_reports(self.ctx, self.ctx.stores.report_store, report_cls=StoredReport)
             if any(k.startswith("delegate:active") for k in keys):
                 jobs.append(("prep:delegate:active", lambda: delegate_router.active_snapshot(self.ctx).refresh(), 20.0))
             if "fleet:workers" in keys:
                 jobs.append(("prep:fleet:workers", lambda: fleet_workers_router.workers_snapshot(self.ctx).refresh(), 20.0))
         elif wave == 1:
-            load_pushed_reports(self.ctx, self.ctx.stores.report_store, report_cls=StoredReport)
+            if load_reports:
+                load_pushed_reports(self.ctx, self.ctx.stores.report_store, report_cls=StoredReport)
             if "delegate:recent" in keys:
                 jobs.append(("prep:delegate:recent", lambda: delegate_router.recent_snapshot(self.ctx).refresh(), 30.0))
             if "ai-accounts:v1" in keys:
@@ -1171,14 +1181,18 @@ class SnapshotCollector:
             self._in_flight.discard(job_key)
             return False
 
-    async def _run_prep_wave(self, wave: int, keys: set[str], *, blocking_history: bool = False) -> None:
+    async def _run_prep_wave(
+        self, wave: int, keys: set[str], *, blocking_history: bool = False,
+        run_job: Callable[[str, Callable[[], Any], float], Awaitable[bool]] | None = None, load_reports: bool = True,
+    ) -> None:
         if self._job_runner is not None:
             return
+        execute = run_job or self._run_bounded_sync_job
         # Wave 3 refreshes GitHub PR visibility FIRST synchronously so milestones, planning,
         # and every visibility-gated handler in the wave read the current cycle's confirmation.
         if wave == 3 and any(k.startswith("git:pull-requests") for k in keys):
-            await self._run_bounded_sync_job("prep:pull-requests", self._prep_pull_requests, 30.0)
-        jobs = self._prep_jobs_for_wave(wave, keys)
+            await execute("prep:pull-requests", self._prep_pull_requests, 30.0)
+        jobs = self._prep_jobs_for_wave(wave, keys, load_reports=load_reports)
         if wave == 3 and "milestones:default" in keys and self._milestones_history_due():
             if blocking_history:
                 jobs.append((
@@ -1205,7 +1219,7 @@ class SnapshotCollector:
                 "prep:provider-limits", partial(provider_limits.refresh_if_due, self.ctx), 120.0))
         if not jobs:
             return
-        await asyncio.gather(*(self._run_bounded_sync_job(k, fn, t) for k, fn, t in jobs))
+        await asyncio.gather(*(execute(k, fn, t) for k, fn, t in jobs))
 
     async def _run_host_load_sample(self) -> bool:
         """Record one host-load sample on behalf of the snapshot-mode serving process."""
@@ -1314,7 +1328,9 @@ class SnapshotCollector:
             return True
         return self._github_core_refusal() is not None
 
-    async def _execute_spec(self, spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
+    async def _execute_spec(
+        self, spec: SnapshotSpec, seat_ended: list[dict[str, Any]] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
         if self._job_runner is not None:
             return await self._job_runner(spec)
         if spec.key == "milestones:monitor" or (spec.key.startswith("milestones:") and self._spec_github_yielded(spec)):
@@ -1325,7 +1341,7 @@ class SnapshotCollector:
         trusted = not spec.key.endswith(":public")
         budget = self._release_budget if spec.key == "releases:v1:p1" else self.github_caller_budget
         with github_client.caller_budget_scope(budget):
-            return await invoke_asgi_get(app, spec.request_target, trusted=trusted, timeout_s=spec.timeout_s)
+            return await invoke_asgi_get(app, spec.request_target, trusted=trusted, timeout_s=spec.timeout_s, seat_ended=seat_ended)
 
     def _task_observed_at(self, started_epoch: float) -> float:
         """Charge task-backed views for time since the shared scan, even across startup waves."""
@@ -1373,12 +1389,15 @@ class SnapshotCollector:
                 self._in_flight.discard(spec.key)
                 return False
             page_batch = None
+            seat_ended: list[dict[str, Any]] | None = [] if spec.key == "monitor:brief:v1" else None
             if rendered is not None:
                 status_code, headers, body = rendered
             else:
                 with telemetry_reader.public_visibility(proof.confirmed) if proof else nullcontext():
                     if spec.key == "state:pages:v1" and self._job_runner is None:
                         task: asyncio.Task[Any] = asyncio.create_task(asyncio.to_thread(collect_page_batch, self.ctx))
+                    elif seat_ended is not None:
+                        task = asyncio.create_task(self._execute_spec(spec, seat_ended))
                     else:
                         task = asyncio.create_task(self._execute_spec(spec))
                 try:
@@ -1469,6 +1488,7 @@ class SnapshotCollector:
                 visibility_digest=proof.digest if proof else None,
                 visibility_observed_at=proof.observed_at if proof else None,
                 page_batch=page_batch,
+                seat_ended=seat_ended,
             )
             self._last_write_error = None
             self._record_status_safe(
@@ -1788,9 +1808,26 @@ class SnapshotCollector:
         with github_client.caller_budget_scope(self.github_caller_budget, process_wide=True):
             await self._run_forever_loop(stop_event=stop_event)
 
+    @staticmethod
+    def _retry_delay(spec: SnapshotSpec, failures: int) -> float:
+        """Growing retry pause after a failed collection; statistics keep their normal interval."""
+        if _is_analytics(spec.key) or not _RETRY_BACKOFF_S or failures > len(_RETRY_BACKOFF_S):
+            return spec.interval_s
+        return min(_RETRY_BACKOFF_S[failures - 1], spec.interval_s)
+
+    @staticmethod
+    def _next_grid_due(epoch: float, now: float, interval: float) -> float:
+        """Next multiple of ``interval`` since ``epoch`` strictly after ``now``."""
+        if interval <= 0.0:
+            return now + 1.0
+        due = epoch + max(1, math.floor((now - epoch) / interval) + 1) * interval
+        return due if due > now else due + interval
+
     async def _run_forever_loop(self, *, stop_event: asyncio.Event | None = None) -> None:
         self.writer.open()
         self._emit_heartbeat(force=True)
+        if self._job_runner is None:
+            self._ensure_app()
         reads = self._open_reads()
         pending = b""
         # Shared visibility-gated URLs have no ungated loopback copy. Their proof must
@@ -1805,44 +1842,155 @@ class SnapshotCollector:
                 if (self.include_metrics if summary.visibility_gated else "model-stats:planning" in required):
                     required.add(summary.key)
                     schedule.append(summary)
-        wanted: set[str] = set()
+        for spec in schedule:
+            self._next_due.setdefault(spec.key, 0.0)
+        # Quiet views with a good stored snapshot stay asleep on restart until a reader asks.
+        wanted: set[str] = {s.key for s in self.specs if s.key not in required and not self.writer.has_good_snapshot(s.key)}
         hb_task = asyncio.create_task(self._heartbeat_loop(stop_event), name="snapshot-collector-heartbeat")
         started_periodic = False
-        initial = CollectorTaskBatch(self._task_index)
+        initial: CollectorTaskBatch | None = CollectorTaskBatch(self._task_index)
         if self._job_runner is None:
             with suppress(Exception):
                 codexbar_usage.start_periodic_refresh(run_immediately=True, task_batch=initial)
                 started_periodic = True
+
+        epoch = time.monotonic()
+        sem, prep_sem, analytics_sem = asyncio.Semaphore(self.concurrency), asyncio.Semaphore(1), asyncio.Semaphore(1)
+        scheduled: set[str] = set()
+        analytics_in_flight: set[bool] = set()
+        active_prep: dict[str, asyncio.Task[bool]] = {}
+        failures: dict[str, int] = {}
+        schedule_keys = {s.key for s in schedule}
+        pr_owner = next((k for k in ("git:pull-requests", "git:pull-requests:monitor") if k in schedule_keys), None)
+        heavy = self._job_runner is None and any(
+            _model_window(s.key) or s.key.startswith("telemetry:process-report:") for s in self.specs
+        )
+
+        # Startup prerequisite events, set once each first attempt ends (success or failure).
+        startup_awake = required | wanted if reads is not None else set(self._next_due)
+        owner_prereqs = OWNER_PAGE_READS | {"milestones:default"}
+        has_owner_prereqs = any(s.key in startup_awake and s.wave < 4 and s.key in owner_prereqs for s in schedule)
+        wave4_prereqs: dict[str, asyncio.Event] = {
+            s.key: asyncio.Event() for s in schedule
+            if s.key in startup_awake and s.wave < 4 and not _is_analytics(s.key)
+            and self._next_due.get(s.key, 0.0) <= epoch and (not has_owner_prereqs or s.key in owner_prereqs)
+        }
+        metrics_prereqs: dict[str, asyncio.Event] = {
+            k: asyncio.Event() for k in ("model-stats:metrics:public", "routing-budget:dispatch", "routing-budget:dispatch:subs")
+            if k in startup_awake and self._next_due.get(k, 0.0) <= epoch
+        }
+        if self._job_runner is None and self._next_repo_leftovers_due <= epoch:
+            metrics_prereqs["maint:repo-leftovers"] = asyncio.Event()
+        wave4_started: set[str] = set()
+        metrics_first_run, metrics_scheduled = True, False
+
+        def _ensure_prep(job_key: str, fn: Callable[[], Any], timeout_s: float, tick_prep: dict[str, asyncio.Task[bool]]) -> asyncio.Task[bool]:
+            if (existing := tick_prep.get(job_key) or active_prep.get(job_key)) is not None:
+                return existing
+
+            async def _run() -> bool:
+                if job_key in {"prep:pull-requests", "prep:milestones", "prep:planning", "prep:orient"}:
+                    return await self._run_bounded_sync_job(job_key, fn, timeout_s)
+                async with prep_sem:
+                    return await self._run_bounded_sync_job(job_key, fn, timeout_s)
+
+            task = asyncio.create_task(_run())
+            tick_prep[job_key] = active_prep[job_key] = task
+
+            def _clear(done: asyncio.Task[bool], key: str = job_key) -> None:
+                if active_prep.get(key) is done:
+                    active_prep.pop(key, None)
+
+            task.add_done_callback(_clear)
+            return task
+
+        def _record_outcome(spec: SnapshotSpec, ok: bool, finished: float) -> None:
+            if ok:
+                failures[spec.key] = 0
+                if self._next_due.get(spec.key, 0.0) <= finished:
+                    self._next_due[spec.key] = finished + 1.0 if _is_analytics(spec.key) else self._next_grid_due(epoch, finished, spec.interval_s)
+                return
+            count = failures[spec.key] = failures.get(spec.key, 0) + 1
+            if not self.writer.has_good_snapshot(spec.key):
+                wanted.add(spec.key)
+            if _is_analytics(spec.key):
+                if self._next_due.get(spec.key, 0.0) <= finished:
+                    self._next_due[spec.key] = finished + 1.0
+            else:
+                delay = self._retry_delay(spec, count)
+                self._next_due[spec.key] = self._next_grid_due(epoch, finished, spec.interval_s) if delay >= spec.interval_s else finished + delay
+
+        async def _wait_pr_if_needed(tick_prep: dict[str, asyncio.Task[bool]]) -> None:
+            if (pr_task := active_prep.get("prep:pull-requests") or tick_prep.get("prep:pull-requests")) is not None:
+                await pr_task
+
+        async def _run_local_spec(spec: SnapshotSpec, tick_prep: dict[str, asyncio.Task[bool]]) -> None:
+            try:
+                if spec.wave == 4 and spec.key not in wave4_started:
+                    wave4_started.add(spec.key)
+                    if wave4_prereqs:
+                        await asyncio.gather(*(ev.wait() for ev in wave4_prereqs.values()))
+                if spec.visibility_gated and spec.key != pr_owner:
+                    await _wait_pr_if_needed(tick_prep)
+                if spec.key == pr_owner or not spec.key.startswith("git:pull-requests"):
+                    await self._run_prep_wave(
+                        spec.wave, {spec.key}, blocking_history=False,
+                        run_job=lambda k, fn, t: _ensure_prep(k, fn, t, tick_prep), load_reports=False,
+                    )
+                async with sem:
+                    ok = await self.collect_one(spec)
+                _record_outcome(spec, ok, time.monotonic())
+            finally:
+                for table in (wave4_prereqs, metrics_prereqs):
+                    if (ev := table.get(spec.key)) is not None:
+                        ev.set()
+                scheduled.discard(spec.key)
+
+        async def _run_analytics_batch(public: bool, batch: list[SnapshotSpec], tick_prep: dict[str, asyncio.Task[bool]]) -> None:
+            try:
+                if public:
+                    await _wait_pr_if_needed(tick_prep)
+                async with analytics_sem:
+                    results = (
+                        await self._collect_analytics(batch) if heavy
+                        else await self._collect_wave(batch[0].wave, batch, asyncio.Semaphore(max(1, len(batch))))
+                    )
+                finished = time.monotonic()
+                for spec in batch:
+                    _record_outcome(spec, bool(results.get(spec.key)), finished)
+            finally:
+                analytics_in_flight.discard(public)
+                for spec in batch:
+                    if (ev := metrics_prereqs.get(spec.key)) is not None:
+                        ev.set()
+                    scheduled.discard(spec.key)
+
+        async def _run_repo_leftovers() -> None:
+            try:
+                await self._run_repo_leftovers_refresh()
+            finally:
+                if (ev := metrics_prereqs.get("maint:repo-leftovers")) is not None:
+                    ev.set()
+
+        async def _run_metrics(tick_prep: dict[str, asyncio.Task[bool]]) -> None:
+            nonlocal metrics_scheduled, metrics_first_run
+            try:
+                if metrics_first_run:
+                    metrics_first_run = False
+                    if metrics_prereqs:
+                        await asyncio.gather(*(ev.wait() for ev in metrics_prereqs.values()))
+                await _wait_pr_if_needed(tick_prep)
+                async with prep_sem:
+                    await self.collect_metrics()
+                finished = time.monotonic()
+                if self._next_metrics_due <= finished:
+                    self._next_metrics_due = self._next_grid_due(epoch, finished, _METRICS_INTERVAL_S)
+            finally:
+                metrics_scheduled = False
+
         try:
-            # First pass runs waves in order so composite views see warm prerequisites,
-            # and seeds each phase's next-due deadline from its own monotonic start.
-            with initial.use():
-                seeded = await self._run_pass(schedule)
-            # Retry a missing first observation. Once seeded a quiet view can sleep.
-            wanted.update(s.key for s in self.specs if not seeded.get(s.key) and not self.writer.has_good_snapshot(s.key))
-            del initial
-
-            sem = asyncio.Semaphore(self.concurrency)
-            wave_in_flight: set[int] = set()
-
-            async def _run_wave_batch(wave: int, batch: list[SnapshotSpec]) -> None:
-                try:
-                    await self._run_prep_wave(wave, {s.key for s in batch}, blocking_history=False)
-
-                    results = await self._collect_wave(wave, batch, sem)
-                    wanted.update(s.key for s in batch
-                                  if not results.get(s.key) and not self.writer.has_good_snapshot(s.key))
-                    finished = time.monotonic()
-                    for spec in batch:
-                        if self._next_due.get(spec.key, 0.0) <= finished:
-                            self._next_due[spec.key] = finished + 1.0
-                    self._cycle_count += 1
-                    if self._cycle_count % _CHECKPOINT_EVERY_CYCLES == 0:
-                        self.writer.checkpoint()
-                        _trim_heap()
-                finally:
-                    wave_in_flight.discard(wave)
-
+            # One clock from the first second: quick views, retries, composite views and
+            # background statistics all schedule on the same grid without a blocking pass.
             while stop_event is None or not stop_event.is_set():
                 now = time.monotonic()
                 if reads is not None:
@@ -1857,35 +2005,59 @@ class SnapshotCollector:
                 # A read buys one refresh at the next eligible tick. Coalesce bursts,
                 # and never let a poll pull the normal interval forward.
                 awake = required | wanted if reads is not None else set(self._next_due)
-                due_specs = [
-                    spec for spec in schedule
-                    if spec.key in awake and self._next_due[spec.key] <= now
-                    and spec.key not in self._in_flight
-                    and spec.wave not in wave_in_flight
-                ]
-                with CollectorTaskBatch(self._task_index).use():
-                    if due_specs:
-                        for wave in sorted({spec.wave for spec in due_specs}):
-                            batch = [spec for spec in due_specs if spec.wave == wave]
-                            for spec in batch:
-                                wanted.discard(spec.key)
-                                self._next_due[spec.key] = now + spec.interval_s
-                            wave_in_flight.add(wave)
-                            self._spawn_bg(_run_wave_batch(wave, batch))
+                due = [s for s in schedule if s.key in awake and self._next_due[s.key] <= now and s.key not in self._in_flight and s.key not in scheduled]
+                due_local = sorted((s for s in due if not _is_analytics(s.key)), key=lambda s: (s.key not in required, s.wave, s.key != pr_owner, s.interval_s))
+                due_analytics = [s for s in due if _is_analytics(s.key) and s.visibility_gated not in analytics_in_flight]
+                tick_prep: dict[str, asyncio.Task[bool]] = {}
+                batch_ctx, initial = initial or CollectorTaskBatch(self._task_index), None
+                dispatched = False
+                with batch_ctx.use():
+                    if self._job_runner is None and any(s.wave in (0, 1) for s in due_local):
+                        load_pushed_reports(self.ctx, self.ctx.stores.report_store, report_cls=StoredReport)
+                    if self._job_runner is None and pr_owner is not None and any(s.key == pr_owner for s in due_local):
+                        _ensure_prep("prep:pull-requests", self._prep_pull_requests, 30.0, tick_prep)
+                    for spec in due_local:
+                        wanted.discard(spec.key)
+                        self._next_due[spec.key] = self._next_grid_due(epoch, now, spec.interval_s)
+                        scheduled.add(spec.key)
+                        self._spawn_bg(_run_local_spec(spec, tick_prep))
+                        dispatched = True
+                    for public in (False, True):
+                        if not (batch := [s for s in due_analytics if s.visibility_gated == public]):
+                            continue
+                        for spec in batch:
+                            wanted.discard(spec.key)
+                            self._next_due[spec.key] = now + spec.interval_s
+                            scheduled.add(spec.key)
+                        analytics_in_flight.add(public)
+                        self._spawn_bg(_run_analytics_batch(public, batch, tick_prep))
+                        dispatched = True
                     if self._job_runner is None and self._next_host_load_due <= now:
-                        self._next_host_load_due = now + _HOST_LOAD_INTERVAL_S
+                        self._next_host_load_due = self._next_grid_due(epoch, now, _HOST_LOAD_INTERVAL_S)
                         self._spawn_bg(self._run_host_load_sample())
+                        dispatched = True
                     if self._job_runner is None and self._next_repo_leftovers_due <= now:
-                        self._next_repo_leftovers_due = now + _REPO_LEFTOVERS_INTERVAL_S
-                        self._spawn_bg(self._run_repo_leftovers_refresh())
-                    if self.include_metrics and self._next_metrics_due <= now and METRICS_PUBLIC_KEY not in self._in_flight:
-                        self._next_metrics_due = now + _METRICS_INTERVAL_S
-                        self._spawn_bg(self.collect_metrics())
+                        self._next_repo_leftovers_due = self._next_grid_due(epoch, now, _REPO_LEFTOVERS_INTERVAL_S)
+                        self._spawn_bg(_run_repo_leftovers())
+                        dispatched = True
+                    if self.include_metrics and self._next_metrics_due <= now and not metrics_scheduled and METRICS_PUBLIC_KEY not in self._in_flight:
+                        self._next_metrics_due = self._next_grid_due(epoch, now, _METRICS_INTERVAL_S)
+                        metrics_scheduled = True
+                        self._spawn_bg(_run_metrics(tick_prep))
+                        dispatched = True
+                if dispatched:
+                    self._cycle_count += 1
+                    if self._cycle_count % _CHECKPOINT_EVERY_CYCLES == 0:
+                        self.writer.checkpoint()
+                        _trim_heap()
 
                 # Sleep until the earliest due job (bounded to 1 s so shutdown stays snappy).
-                next_times = [self._next_due[s.key] for s in schedule
-                              if s.key in awake and s.key not in self._in_flight and s.wave not in wave_in_flight]
-                if self.include_metrics:
+                next_times = [
+                    self._next_due[s.key] for s in schedule
+                    if s.key in awake and s.key not in self._in_flight and s.key not in scheduled
+                    and not (_is_analytics(s.key) and s.visibility_gated in analytics_in_flight)
+                ]
+                if self.include_metrics and not metrics_scheduled:
                     next_times.append(self._next_metrics_due)
                 if self._job_runner is None:
                     next_times.extend((self._next_host_load_due, self._next_repo_leftovers_due))
@@ -1904,10 +2076,11 @@ class SnapshotCollector:
             hb_task.cancel()
             with suppress(asyncio.CancelledError):
                 await hb_task
-            for bg in list(self._bg_tasks):
-                bg.cancel()
-            if self._bg_tasks:
-                await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+            pending_tasks = [*active_prep.values(), *self._bg_tasks]
+            for task in pending_tasks:
+                task.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
             if started_periodic:
                 with suppress(Exception):
                     codexbar_usage.stop_periodic_refresh()

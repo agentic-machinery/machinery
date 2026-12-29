@@ -106,7 +106,7 @@ PLACED_WRITE_AGENTS = frozenset({"agy", "claude", "codex"})
 _SOURCES_OPTIONS = frozenset({"language_lane", "research_task_family", "research_track"})
 _SHORT_OPTIONS = frozenset({"rules", "rules_sha256", "research_role"})
 PLACED_OPTIONS = _SOURCES_OPTIONS | _SHORT_OPTIONS | frozenset({
-    "start_page", "start_page_sha256", "start_time", "start_project", "start_sender", "start_head",
+    "continuation", "start_page", "start_page_sha256", "start_time", "start_project", "start_sender", "start_head",
     "data_class", "max_budget_usd", "max_tokens", "pr", "require_review_verdict", "review_profile",
     "review_mode", "review_author_model", "risk", "placement_github_networks", "push_gate"})
 # Why an uncommitted run's imported delivery was never published, by the status it settled with.
@@ -169,7 +169,7 @@ class PlacementSettings:
     max_result_files: int = MAX_ARTIFACT_FILES + 32  # manifest, parser inputs, receipt and other launch outputs
     import_seconds: float = 600.0
     unreachable_grace_s: float = 120.0
-    # Between two checks of a running launch: each check starts a process on the server that answers it (#3233).
+    # Between scheduled checks. A fresh shared cgroup observation can save the round trip.
     retry_interval_s: float = 15.0  # not-a-parameter: a documented default; the placement settings file sets it
     stop_check_interval_s: float = 1.0  # between two checks once a stop or a cancel is under way
     seal_max_bytes: int = 1024 * 1024
@@ -229,10 +229,12 @@ class LaunchState:
         return not self.loaded and not self.cgroup_present
 
 
-@dataclass(frozen=True)
+@dataclass
 class LaunchWatch:
-    """Optional one-shot hint. Only a normal expiry allows another watch on this launch."""
+    """Optional exit hint. Only a recent positive observation can defer a running check."""
 
+    fresh_for_s: float = 0.0
+    observation: tuple[float, tuple[str, str | None] | None] | None = None
     wake: threading.Event = field(default_factory=threading.Event)
     expired: threading.Event = field(default_factory=threading.Event)
     cancel: threading.Event = field(default_factory=threading.Event)
@@ -634,12 +636,16 @@ class PlacementConfiguration:
 
 
 class HelloHands(Hands, Protocol):
+    def probe_session(self, continuation: str) -> str | None: ...
+
     def hello(self) -> Mapping[str, object]: ...
 
     def stage(self, h: str, source_task_id: str, source_nonce: str, sha256: str,
               data: bytes) -> Literal["staged", "unchanged"]: ...
 
     def test_slots(self, *, timeout: float) -> Mapping[str, int]: ...
+
+    def import_head(self, repo: Path, origin_url: str, head: str, *, limit: int) -> None: ...
 
     def can_run(self, origin_url: str, head: str, mode: str,
                 push_gate: Mapping[str, str] | None = None, branch: str | None = None) -> str | None: ...
@@ -1409,6 +1415,14 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
         raise PlacementError("placement_request_invalid")
     if request["recipient"] is not None and (not _ID.fullmatch(request["recipient"]) or request["recipient"] == task_id):
         raise PlacementError("placement_request_invalid", "invalid recipient")
+    if "continuation" in request["options"]:
+        from lu_machinery.dispatcher.session_continue import check_binding
+
+        agent = request["agent"]
+        try:
+            check_binding(request["options"]["continuation"], agent, request["mode"], request.get(f"{agent}_account"))
+        except ValueError:
+            raise PlacementError("placement_request_invalid", "invalid continuation") from None
     if (request["options"].get("data_class", "").startswith("private-")
             or request["provider"] == write_boundary.SAVANT_PROVIDER):
         raise PlacementError("placement_request_invalid", "provider input needs local handling")
@@ -2782,6 +2796,16 @@ class RemoteChild:
         if record["status"] in TERMINAL:
             # Settled elsewhere (an accepted cancel whose stop is unproven): no later reply changes the outcome.
             raise PlacementError("placement_settled")
+        watch = self._watch
+        if (watch is not None and self._stop_since is None and self._unreachable_since is None
+                and record["client_cancel_nonce"] is None and not watch.cancel.is_set() and not watch.wake.is_set()):
+            observed = watch.observation
+            age_limit = min(watch.fresh_for_s, self.run.settings.retry_interval_s)
+            if observed is not None and 0 <= self.run.clock.now() - observed[0] < age_limit:
+                watch.observation = None  # one observation can defer at most one check
+                if self.on_output_sample and observed[1] is not None:
+                    self.on_output_sample(self.n, *observed[1])
+                return None
         try:
             reply = self.run.hands.check(record["h"])
         except HandsRefused as exc:
@@ -2818,9 +2842,15 @@ class RemoteChild:
                 raise PlacementError("placement_stop_unconfirmed")
             if (self._stop_since is None and state.cgroup_present
                     and (self._watch is None or self._watch.expired.is_set())):
-                watch = getattr(self.run.hands, "watch", None)
-                if watch is not None:
-                    self._watch = watch(record["h"], self.n)
+                shared = getattr(self.run.hands, "watch_shared", None)
+                legacy = getattr(self.run.hands, "watch", None)
+                if shared is not None:
+                    self._watch = shared(record["h"], self.n, self.run.path.parent)
+                elif legacy is not None:
+                    self._watch = legacy(record["h"], self.n)
+            elif self._watch is not None and self._watch.cancel.is_set():
+                # An in-flight frame can predate start. Retry on the next scheduled check.
+                self._watch = None
             return None
         self._cancel_watch()
         # A quiet launch of a cancelled or settled run ends through ``_close`` below: the fenced-stop exit and the
@@ -2859,6 +2889,7 @@ class RemoteChild:
                 if self._watch is not None and self._stop_since is None:
                     if self._watch.wake.wait(delay):
                         # Even a stale hint gets at most one extra check. Never trust it as an exit.
+                        self._watch.observation = None
                         self._watch.wake.clear()
                         self._next_wait_check = clock.now()
                         continue

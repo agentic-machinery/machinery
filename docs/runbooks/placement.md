@@ -14,18 +14,34 @@ dispatch stays on main and an explicit peer request fails with `placement_disabl
 and the path checked. An invalid settings file or an override pointing to a missing
 file fails with `placement_settings_invalid`.
 
-`settings.retry_interval_s` (default 15 seconds) sets the delay between scheduled checks
-of a running placed worker. Each check starts a process on the peer. Reducing the delay
-costs CPU on every running launch. A stop or cancel makes a check due immediately and
-limits subsequent delays to `settings.stop_check_interval_s` (default 1 second).
+After the first `check` sees a live cgroup, supervisors sharing a placement directory and
+SSH destination use one `follow` session. A nonblocking file lock elects the supervisor
+that opens it. The holder atomically replaces a private `.follow-*.snapshot` file with
+live unit names and optional output and silence timestamps. Readers wake on writes or
+closes of the companion lock file. When the holder exits, another supervisor can take over. Each session
+ends after `systemd_timeout_s` (default 60 seconds) and renews while needed. This uses
+one SSH session slot and one waiting Python process on the peer, regardless of worker count.
 
-After a check sees a live cgroup, main also opens one `watch` request for that launch.
-The peer reads the cgroup path under its lock, releases the lock and checks the directory
-every 50 ms for up to `systemd_timeout_s` (default 60 seconds). Its disappearance asks
-main to check the unit early.
-The regular checks continue. After a watch expires, the next check can start another.
-If the peer lacks the verb or the connection fails, main keeps polling for this launch.
-A stop or cancel does not wait for the watch to finish.
+The peer checks cgroup directories every 50 ms without taking the host lock. It refreshes the list on a disappearance,
+when a start updates the host lock timestamp, and every three seconds even if no change
+was detected. Main uses inotify for local wakeups.
+A missing unit wakes its supervisor for an immediate ordinary `check`. At each `settings.retry_interval_s`
+(default 15 seconds), only a fresh observation of that launch can save a check. After
+the first frame, six seconds of silence ends the stream. The ordinary SSH deadline
+applies throughout. After a lost stream or premature exit hint, a supervisor retries
+on a scheduled check while the worker remains active.
+An older peer refuses `follow`, so main uses the per-launch `watch` and regular checks.
+An older main still uses both unchanged. A stop or cancel makes a check due immediately
+and limits subsequent delays to `settings.stop_check_interval_s` (default 1 second).
+
+For the first hour after both releases, count accepted SSH connections from main per
+minute against the number of running placements. Separate launch, import and unrelated
+traffic. Expect at most ten new monitoring connections per minute with 30 steady workers.
+Compare CPU seconds per minute on both hosts, peak peer memory and concurrent forced
+commands with the preceding hour. Compare exit-to-check and exit-to-import delays,
+check cancellation latency, and investigate repeated reconnects, missing results,
+unconfirmed stops or new quarantines. Include only supervisors started on the new
+release when judging the improvement.
 
 When diagnosing a slow finish, separate the wait for the next check from the time spent
 importing files. Main must confirm that the unit is quiet and its cgroup is gone, then
@@ -46,8 +62,8 @@ A worker on a bound AGY account needs more: no part of the `LU_PLACEMENT_SETTING
 parent directories included, may be a symbolic link. Otherwise its launch fails with
 `placement_settings_invalid`. Set the variable to the resolved path.
 
-Main checks each running placed worker again and again, and each check is a new Python process
-on the peer. The peer's Python therefore needs compiled bytecode for its standard library: an
+Each ordinary check and each renewal starts a Python process on the peer.
+The peer's Python therefore needs compiled bytecode for its standard library. An
 installation without it, in a directory the worker's user cannot write, compiles the same
 modules again in every check, which costs several times the check itself. Count what is compiled
 with the release's Python; the first number must not be near zero:
@@ -166,15 +182,27 @@ Before main reserves anything, it asks the chosen peer whether it can prepare th
 start commit (`can_run`). The peer answers from a transient user unit, so the check sees the
 environment a worker gets, and it runs the code that prepares a placed run:
 
-- For a repository with `site/package-lock.json`, the npm manifests and locks must match the
-  peer's checkout, and its installed packages must match the lock (`placed_site_deps_invalid`).
+- For a repository with `site/package-lock.json`, the peer checks both the root and site npm
+  manifests and locks against trusted inputs (`placed_site_deps_invalid`).
 - For a read-only run, the repository's test environment must be available
   (`review_test_environment_unavailable: <cause>` or `review_test_environment_stale: <cause>`).
   For machinery, this installs the locked test packages into a directory that is then removed.
   They always come from main's `uv.lock`. When the reviewed lock differs, the reviewer's prompt names
   the packages that differ, and nothing from the change is installed. A bound attempt sends an exact
   prompt that cannot hold this notice, so it is still refused, as `full_review_interpreter_unavailable`.
-- The commit must be present or fetchable (`commit_missing`, `commit_fetch_failed`).
+- The peer checks its object store and then tries to fetch the commit from the registered origin.
+  For a reader, `commit_missing` or `origin_fetch_unsupported` lets main send the pinned history
+  directly from its object store. The Git pack excludes ancestors of the fork from `origin/main`
+  when available. It must fit both `upload_budget_bytes` and the peer's `put_quota_bytes`.
+  The peer can fetch a missing fork commit from origin. It checks the pack and commit type,
+  then repeats `can_run` before admission. This also applies to a dry run. The transfer updates
+  no refs. An older peer can refuse `import_head` with `verb_unknown` and the usual fallback applies.
+
+For a pinned older head, the peer first checks its registered clone’s installed packages.
+If needed, it searches the first-parent history of main for a revision matching both
+projects’ manifests and locks. It can reuse a cached install or install from the reviewed
+files and vendored archives with npm scripts disabled. A checksum refusal means the
+inputs need correcting before retrying that head.
 
 When the peer refuses, automatic work runs on main if main has room. The task record shows
 `placement.reason` as `main fallback` and the peer's reason under `placement.refused`. A peer
@@ -212,6 +240,22 @@ Each placed task records the absolute settings path selected during admission. T
 supervisor and recovery commands use the recorded path even if the override is unset
 in the shell running them. Keep that file available while any task that uses it can
 still need recovery.
+
+## Where a reader's checkout lives
+
+A read-only task placed on a peer has one linked checkout, on that peer. The dry-run plan
+shows `worktree: null`. Main checks the proposed name for collisions and records the branch,
+start commit and review pins. It omits `worktree_path` and `cwd`. If admission falls back
+to main, even at slot reservation, main creates the checkout before launching the reader.
+After a peer start, a lost reply still requires reconciliation and cannot start another worker.
+
+The peer must report a linked checkout with the expected branch, origin, head and base
+before launch. The placement record keeps the verified head and base under `prepared`.
+Settlement uses that evidence for `head_sha` and records `worktree_disposition: absent`
+with reason `peer_only`. The peer's sealed audit still determines dirty state.
+A record that names a checkout keeps the original inspection and removal rules across a release
+change. A missing directory for such a record still requires investigation. Placed writers
+keep their main checkout for landing, ownership verification and recovery.
 
 ## Artifact files of a placed run
 

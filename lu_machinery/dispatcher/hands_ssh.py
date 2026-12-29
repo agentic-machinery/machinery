@@ -22,6 +22,9 @@ server sent them, so its own validation, not this client, decides whether a ``ch
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import fcntl
+import hashlib
 import ipaddress
 import json
 import math
@@ -32,19 +35,22 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
 from lu_machinery.common import json_depth
+from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.dispatcher import placement, placement_base
 from lu_machinery.dispatcher.hands_serve import (
+    FOLLOW_INTERVAL_S,
     PRESSURE_FIELDS,
     PRESSURE_REQUEST,
     PROTOCOL,
     REQUEST_MAX_BYTES,
     SAFE_PATH,
+    output_time,
 )
 from lu_machinery.dispatcher.placement import (
     CheckReply,
@@ -69,6 +75,7 @@ _CODEX_LOGIN_CODES = frozenset(f"codex_account_{reason}" for reason in (
 _REASON = re.compile(_CODE.pattern + r"(?:: [A-Za-z0-9 ._/-]{1,120})?")
 _BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _SSH_FAILED = 255  # ssh(1): "exits with 255 if an error occurred"
+_FOLLOW_DEPTH = 3  # not-a-parameter: both frame and snapshot nest the timestamp pair inside the live map
 # ssh logs this at ``LogLevel=VERBOSE`` once user authentication succeeded: from then on the request is on its way,
 # so a later failure may follow a request the server ran. Text that could carry it before authentication (an sshd
 # banner) can only make an unreachable peer read as a lost reply, the cautious direction.
@@ -253,6 +260,14 @@ class SshHands:
 
     # -- Hands
 
+    def probe_session(self, continuation: str) -> str | None:
+        from lu_machinery.dispatcher.session_continue import REFUSALS
+
+        reply, _ = self._call("probe_session", {"continuation": continuation})
+        if set(reply) != {"ok", "reason"} or reply["reason"] not in (None, *REFUSALS):
+            raise HandsReplyLost("probe_session")
+        return cast("str | None", reply["reason"])
+
     def hello(self) -> Mapping[str, object]:
         """The peer's protocol, wheel, boot and capacity (``HELLO_FIELDS``), every value of its contract type.
 
@@ -305,6 +320,32 @@ class SshHands:
                 raise PlacementError("placement_hello_invalid")
         hello["available_cpu"] = float(cpu)
         return hello
+
+    def import_head(self, repo: Path, origin_url: str, head: str, *, limit: int) -> None:
+        """Send just the requested history since its fork from published main, without writing a ref or file."""
+        from lu_machinery.common.commit_id import is_commit_id
+        from lu_machinery.dispatcher import git
+
+        if not is_commit_id(head):
+            raise HandsRefused("commit_export_failed")
+        base = None
+        try:
+            # A new repository may have no origin/main yet. Even then the pipe has a hard output ceiling.
+            with contextlib.suppress(subprocess.CalledProcessError):
+                base = git._verification_git(repo, "merge-base", head, "refs/remotes/origin/main")
+            revisions = head + "\n" + (f"^{base}\n" if base else "")
+            code, pack, _ = _run(
+                [git.EXECUTION_SAFE_GIT, "--no-lazy-fetch", "--no-replace-objects", "-C", str(repo),
+                 "-c", "core.hooksPath=/dev/null", "-c", "core.alternateRefsCommand=", "pack-objects",
+                 "--stdout", "--revs", "--threads=1"], revisions.encode("ascii"), self.timeout_s, limit)
+        except (OSError, ValueError, subprocess.SubprocessError, HandsUnreachable):
+            raise HandsRefused("commit_export_failed") from None
+        if code != 0:
+            raise HandsRefused("commit_export_failed")
+        reply, _ = self._call("import_head", {"origin_url": origin_url, "head": head, "base": base,
+                                              "length": len(pack)}, stdin=pack)
+        if reply != {"ok": True, "head": head}:
+            raise HandsReplyLost("import_head")
 
     def can_run(self, origin_url: str, head: str, mode: str, push_gate: Mapping[str, str] | None = None,
                 branch: str | None = None) -> str | None:
@@ -398,11 +439,27 @@ class SshHands:
                     output[n] = (row[0], row[1])
         return CheckReply(fence, launches, output)  # placement._check_reply_valid checks launch state
 
-    def watch(self, h: str, n: int) -> placement.LaunchWatch:
-        """One bounded call across the watchdog's short waits. A failed watch leaves polling in charge."""
-        signal = placement.LaunchWatch()
+    def watch_shared(self, h: str, n: int, directory: Path) -> placement.LaunchWatch:
+        return self.watch(h, n, directory=directory)
+
+    def watch(self, h: str, n: int, *, directory: Path | None = None) -> placement.LaunchWatch:
+        """Share a bounded stream when possible. Old peers keep their per-launch exit hint."""
+        signal = placement.LaunchWatch(fresh_for_s=2 * FOLLOW_INTERVAL_S)
+        started = time.monotonic()
 
         def listen() -> None:
+            if directory is not None:
+                try:
+                    self._follow(directory, placement_base.unit_name(h, n), signal, started)
+                    return
+                except HandsRefused as exc:
+                    if exc.code != "verb_unknown":
+                        return
+                except (HandsReplyLost, HandsUnreachable, OSError, ValueError, RecursionError):
+                    if not signal.cancel.is_set():
+                        signal.observation = None
+                        signal.expired.set()  # retry on the next scheduled check, never spin on a lost peer
+                    return
             try:
                 reply, _ = self._call("watch", {"h": h, "n": n}, cancel=signal.cancel)
             except (HandsRefused, HandsReplyLost, HandsUnreachable, OSError):
@@ -416,6 +473,78 @@ class SshHands:
         with contextlib.suppress(RuntimeError):  # no thread available: the scheduled check still runs
             threading.Thread(target=listen, name="placement-watch", daemon=True).start()
         return signal
+
+    def _follow(self, directory: Path, unit: str, watch: placement.LaunchWatch, started: float) -> None:
+        """One supervisor per peer streams hints. Others read its snapshots until the lock is free."""
+        argv = self.argv(json.dumps({"v": PROTOCOL, "verb": "follow"}))
+        key = hashlib.sha256(json.dumps(argv).encode()).hexdigest()
+        name = f".follow-{key}"
+        seen = started
+        finished = False
+
+        def observe(at: float, live: dict[str, tuple[str, str | None] | None]) -> None:
+            nonlocal seen
+            seen = at
+            if unit in live:
+                watch.observation = (at, live[unit])
+            elif not watch.cancel.is_set():
+                watch.observation = None
+                watch.cancel.set()
+                watch.wake.set()
+
+        def publish(line: bytes) -> None:
+            nonlocal finished
+            if finished:
+                raise HandsReplyLost("follow")
+            frame = json_depth.loads(line.decode(), max_depth=_FOLLOW_DEPTH, object_pairs_hook=_unique_fields)
+            if frame == {"ok": False, "code": "verb_unknown"}:
+                raise HandsRefused("verb_unknown")
+            if frame == {"ok": True} and frame["ok"] is True:
+                finished = True
+                return
+            live = _live_units(frame)
+            at = time.monotonic()
+            # Publish a whole inode before waking readers. They can finish reading the old one.
+            placement_base._write_json(directory / snapshot, {"at": at, "live": live}, root=directory)
+            os.pwrite(fd, b".", 0)
+            observe(at, live)
+
+        snapshot = name + ".snapshot"
+        with contextlib.ExitStack() as files:
+            parent = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+            files.callback(os.close, parent)
+            fd = safe_open_below(parent, name, os.O_CREAT | os.O_RDWR)
+            files.callback(os.close, fd)
+            with contextlib.ExitStack() as stack:
+                updates = None
+                while not watch.cancel.is_set():
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        pass
+                    if updates is None:
+                        updates = stack.enter_context(_updates(fd))
+                        continue  # recheck ownership after subscribing
+                    with contextlib.suppress(FileNotFoundError):
+                        with os.fdopen(safe_open_below(parent, snapshot, os.O_RDONLY), "rb") as stream:
+                            raw = stream.read(self.reply_max_bytes + 1)
+                        if len(raw) > self.reply_max_bytes:
+                            raise HandsReplyLost("follow")
+                        row = json_depth.loads(raw.decode(), max_depth=_FOLLOW_DEPTH, object_pairs_hook=_unique_fields)
+                        at = row.pop("at", None) if isinstance(row, dict) else None
+                        if type(at) is float and seen < at <= time.monotonic():
+                            observe(at, _live_units(row))
+                    if not watch.cancel.is_set():
+                        for event, _ in updates.select(FOLLOW_INTERVAL_S):
+                            os.read(event.fd, 65536)
+            while not watch.cancel.is_set():
+                before, finished = seen, False
+                code, out, _ = _run(argv, b"", self.timeout_s, self.reply_max_bytes, watch.cancel, on_line=publish)
+                if watch.cancel.is_set():
+                    return
+                if code != 0 or seen == before or not finished or not out.endswith(b"\n"):
+                    raise HandsReplyLost("follow")
 
     def stop(self, h: str, *, linger: bool = False) -> None:
         self._call("stop", {"h": h, "linger": linger})
@@ -434,6 +563,41 @@ class SshHands:
         if not isinstance(runs, dict):
             return cast("Mapping[str, Inventory]", runs)  # placement._inventory refuses a non-mapping
         return {h: _inventory_row(row) for h, row in runs.items()}
+
+
+@contextlib.contextmanager
+def _updates(fd: int) -> Iterator[selectors.BaseSelector]:
+    """Wake on a snapshot write or the holder closing its descriptor. No per-worker polling loop."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    events = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+    if events < 0:
+        raise OSError(ctypes.get_errno(), "inotify_init1")
+    try:
+        # Watch the opened inode. IN_MODIFY | IN_CLOSE_WRITE, as in hygiene.tmp_sweep.
+        if libc.inotify_add_watch(events, os.fsencode(f"/proc/self/fd/{fd}"), 0x02 | 0x08) < 0:
+            raise OSError(ctypes.get_errno(), "inotify_add_watch")
+        with selectors.DefaultSelector() as selector:
+            selector.register(events, selectors.EVENT_READ)
+            yield selector
+    finally:
+        os.close(events)
+
+
+def _live_units(frame: object) -> dict[str, tuple[str, str | None] | None]:
+    if not isinstance(frame, dict) or set(frame) != {"live"} or not isinstance(frame["live"], dict):
+        raise HandsReplyLost("follow")
+    live: dict[str, tuple[str, str | None] | None] = {}
+    for unit, row in frame["live"].items():
+        if not re.fullmatch(r"lu-hand-r[0-9a-f]{24}-[0-9]{1,4}", unit):
+            raise HandsReplyLost("follow")
+        if row is None:
+            live[unit] = None
+        elif (isinstance(row, list) and len(row) == 2 and output_time(row[0])
+              and (row[1] is None or output_time(row[1]))):
+            live[unit] = (row[0], row[1])
+        else:
+            raise HandsReplyLost("follow")
+    return live
 
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -465,18 +629,19 @@ def _inventory_row(row: object) -> Any:
 
 
 def _run(argv: list[str], stdin: bytes, timeout: float, limit: int,
-         cancel: threading.Event | None = None) -> tuple[int | None, bytes, bool]:
-    """Run ``ssh`` with one deadline over writing, reading and exit: its exit status (``None`` when the deadline
-    passes or stdout exceeds ``limit``), its stdout, and whether it logged a completed authentication. The process
-    group is killed before it is reaped on every path."""
+         cancel: threading.Event | None = None, *,
+         on_line: Callable[[bytes], None] | None = None) -> tuple[int | None, bytes, bool]:
+    """Run SSH or Git with one deadline over writing, reading and exit. Return status (None on timeout
+    or excessive output), stdout and the SSH authentication flag. Kill the group before reaping it."""
     deadline = time.monotonic() + timeout
+    idle = deadline  # allow the full connection timeout before the first frame
+    offset = 0
     try:
-        # A fixed argv list built by ``SshHands.argv``; no shell. A minimal environment: no agent socket, no config.
         proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={"LC_ALL": "C"}, start_new_session=True, close_fds=True)
     except OSError:
-        raise HandsUnreachable("ssh could not start") from None  # nothing reached the server
+        raise HandsUnreachable("process could not start") from None  # nothing reached the server
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
     out = bytearray()
     pending = memoryview(stdin)
@@ -498,7 +663,7 @@ def _run(argv: list[str], stdin: bytes, timeout: float, limit: int,
             else:
                 proc.stdin.close()
             while selector.get_map():
-                remaining = deadline - time.monotonic()
+                remaining = min(deadline, idle) - time.monotonic()
                 if remaining <= 0 or (cancel is not None and cancel.is_set()):
                     return result(None)
                 for key, _ in selector.select(remaining if cancel is None else min(remaining, 0.1)):
@@ -532,8 +697,13 @@ def _run(argv: list[str], stdin: bytes, timeout: float, limit: int,
                     out += block
                     if len(out) > limit:
                         return result(None)
+                    if on_line is not None:
+                        while (end := out.find(b"\n", offset)) >= 0:
+                            on_line(bytes(out[offset:end]))
+                            offset = end + 1
+                            idle = time.monotonic() + 2 * FOLLOW_INTERVAL_S
         try:
-            return result(proc.wait(max(0.0, deadline - time.monotonic())))
+            return result(proc.wait(max(0.0, min(deadline, idle) - time.monotonic())))
         except subprocess.TimeoutExpired:
             return result(None)
     finally:

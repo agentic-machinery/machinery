@@ -62,7 +62,7 @@ def _host_by_id(payload: dict, host_id: str) -> dict:
 
 
 def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch) -> None:
-    """Exercise real adapters on fixture stores without monkeypatching the collector."""
+    """A stale project report must not hide a fresh dispatch and marker or double-count their driver."""
     ctx = fixture_context(tmp_path)
     tasks = ctx.roots.batch_state_dir / "tasks"
     tasks.mkdir(parents=True)
@@ -88,6 +88,10 @@ def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch)
     monkeypatch.setenv("MONITOR_OCCUPANCY_HOST_IDS", "fixture-a=host-teacher,fixture-b=host-worker")
     monkeypatch.setenv("LU_MONITOR_HOST_ID", "host-worker")
     monkeypatch.setenv("MONITOR_OCCUPANCY_MARKERS", str(markers))
+    monkeypatch.setattr(
+        fleet_workers_router, "get_cached_local_document",
+        lambda host_id: SimpleNamespace(freshness="stale", age_s=600.0),
+    )
     upsert_report({
         "host_id": "host-teacher", "collected_at": started.replace("+00:00", "Z"),
         "workers": [{"kind": "job", "agent": "codex", "id": "remote-job", "state": "live", "age_s": 2}],
@@ -113,7 +117,10 @@ def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch)
     assert isinstance(payload["hosts"], list)
     host = _host_by_id(payload, "host-worker")
     assert host["workers_status"] == "reported"
+    assert (host["freshness"], host["age_s"]) == ("stale", 600.0)
     assert host["worker_freshness"] == "fresh"
+    assert payload["counts"]["live"] == 2
+    assert payload["counts"]["hosts_unknown"] == 0
     kinds = {row["kind"] for row in host["workers"]}
     assert "delegate" in kinds
     delegate = next(row for row in host["workers"] if row["kind"] == "delegate")
@@ -130,6 +137,7 @@ def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch)
     assert local["counts"]["live"] == 2  # One dispatch and one marker.
 
     combined = _workers_get("/api/fleet/workers/v1", ctx).json()
+    assert combined["counts"]["live"] == 3
     assert UNATTRIBUTED_HOST_ID not in {host["host_id"] for host in combined["hosts"]}
     assert [row["task_id"] for row in combined["unmapped_workers"]] == ["task-other"]
     assert "unmapped-fixture" not in json.dumps(combined)
@@ -141,6 +149,17 @@ def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch)
         "UNMOCKED_WORKERS_PROBE_OK",
         json.dumps({"delegate_kinds": sorted(kinds)}),
     )
+
+
+def test_stale_worker_scan_is_unknown_even_with_fresh_projects() -> None:
+    """A fresh project report cannot certify a retained live row from a stale worker scan."""
+    payload = {"counts": {}, "hosts": [{
+        "host_id": "host-worker", "freshness": "fresh", "worker_freshness": "stale",
+        "workers_status": "reported", "workers": [{"state": "live"}],
+    }]}
+    workers_collect.reconcile_worker_counts(payload)
+    assert payload["counts"]["live"] == 0
+    assert payload["counts"]["hosts_unknown"] == 1
 
 
 def _placement_settings(path: Path, servers: tuple[str, ...]) -> None:
@@ -1098,7 +1117,7 @@ def test_running_work_keeps_tasks_that_name_each_other_as_starter() -> None:
 
 @pytest.mark.parametrize("collector", [False, True])
 def test_ended_work_partitions_readable_runs_and_excludes_unreadable_records(
-    work_store, collector: bool,
+    work_store, collector: bool, monkeypatch,
 ) -> None:
     """A refusal inflates failures, launch evidence is lost, or an unreadable record counts as finished."""
     from lu_machinery.api import snapshot_collector
@@ -1151,6 +1170,67 @@ def test_ended_work_partitions_readable_runs_and_excludes_unreadable_records(
     assert sum(work[key] for key in ("total", "failed", "deferred", "not_started")) == len(work["items"])
     assert (by_id["deferred-cadence"]["result"], by_id["deferred-cadence"]["code"]) == ("deferred", "subscription_capacity")
     assert by_id["hard-disk-refusal"]["code"] == "disk_pressure"
+
+    from lu_machinery.api import orient_steering
+
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (
+        (work, 0.0) if which == fleet_workers_router.ENDED_WORK else None
+    ))
+    ended = orient_steering.build_brief(work_store.ctx)["ended"]
+    assert ended["state"] == "partial"
+    assert ended["start_reasons"] == {
+        "deferred": {"subscription_capacity": 1},
+        "not_started": {"disk_pressure": 1, "headroom": 1, "route_eligibility": 1},
+    }
+    assert (ended["total"], ended["stopped"], ended["failed"], ended["deferred"], ended["not_started"]) == (3, 1, 3, 1, 3)
+    assert sum(ended[key] for key in ("total", "failed", "deferred", "not_started")) == len(work["items"])
+    assert ended["items"] == [row for row in work["items"] if row["result"] in {"finished", "stopped", "failed"}]
+
+
+def test_monitor_brief_wire_size_for_a_busy_window(work_store, monkeypatch) -> None:
+    """Refused starts push the brief past 150,000 bytes, or trimming it drops a failure or recent task."""
+    from lu_machinery.api.main import create_app
+
+    now = datetime.now(UTC)
+    for i in range(992):
+        finished_at = now - timedelta(seconds=40 * i)
+        title = "Check the queue before the next dispatch"
+        fields = {"status": "done", "duration_s": 180, "returncode": 0}
+        if i < 500:
+            fields = {"status": "failed", "pid": None, "never_started_reason": "route_eligibility"}
+        elif i < 600:
+            fields = {"status": "failed", "pid": None, "never_started_reason": "admission_capacity",
+                      "admission_class": "deferred", "refusal_reason": "subscription_capacity"}
+        elif i < 640:
+            fields = {"status": "failed", "duration_s": 90, "returncode": 1}
+        elif i < 652:
+            fields = {"status": "cancelled"}
+        if i < 600:
+            title = None
+            started_at = None
+        else:
+            started_at = (finished_at - timedelta(minutes=3)).isoformat()
+        work_store.add(f"monitor-queue-review-{i:04d}", 1, title, mode="workspace-write",
+                       started_at=started_at, finished_at=finished_at.isoformat(), **fields)
+    for i in range(100):
+        work_store.add(f"monitor-running-{i:04d}", 1, "Inspect the worker queue and report the next available slot",
+                       mode="read-only", started_at=(now - timedelta(minutes=i)).isoformat())
+    ended = workers_collect.ended_work(work_store.ctx)
+    running = workers_collect.running_work(work_store.ctx)
+    readings = {fleet_workers_router.ENDED_WORK: ended, fleet_workers_router.RUNNING_WORK: running}
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (
+        (readings[which], 0.0) if which in readings else None
+    ))
+    app = create_app(work_store.ctx, snapshot_mode="legacy", disable_background_loops=True)
+    response = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)).get("/api/monitor/brief/v1")
+    response.raise_for_status()
+    brief = response.json()
+    sizes = {k: len(json.dumps(v, ensure_ascii=False, separators=(",", ":")).encode()) for k, v in brief.items()}
+    print("Brief bytes", len(response.content), "by section", sizes)
+    assert len(ended["items"]) == 992
+    assert (ended["not_started"], ended["deferred"], ended["failed"], ended["total"]) == (500, 100, 40, 352)
+    assert len(response.content) <= 150_000
+    assert brief["ended"]["items"] == ended["items"][600:660]
 
 
 def test_queue_recheck_reuses_unchanged_records_and_sees_changes(work_store, monkeypatch) -> None:
