@@ -9,6 +9,21 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.178"></a>
+## [0.1.178] - 2026-12-29
+
+### Added
+
+- Register StartStandstill and StartStandstillProbeFailed alarms ([#4084](https://github.com/agentic-machinery/machinery/pull/4084))
+
+### Changed
+
+- Align the guides with the staged rollout ([#4083](https://github.com/agentic-machinery/machinery/pull/4083))
+
+### Fixed
+
+- Accept the three comparison bases T3 Code writes ([#4085](https://github.com/agentic-machinery/machinery/pull/4085))
+
 <a id="v0.1.177"></a>
 ## [0.1.177] - 2026-12-29
 
@@ -4454,7 +4469,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.177...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.178...HEAD
+[0.1.178]: https://github.com/agentic-machinery/machinery/compare/v0.1.177...v0.1.178
 [0.1.177]: https://github.com/agentic-machinery/machinery/compare/v0.1.176...v0.1.177
 [0.1.176]: https://github.com/agentic-machinery/machinery/compare/v0.1.175...v0.1.176
 [0.1.175]: https://github.com/agentic-machinery/machinery/compare/v0.1.174...v0.1.175
