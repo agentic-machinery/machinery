@@ -64,6 +64,24 @@ For the other three, pass the part name to `lu-cleanup-mark` only when
 `errors` is zero and both `process_probe_complete` and
 `task_inventory_complete` are true on that line of an apply run.
 
+For a unit that already applies the unattributed worker policy with both
+thresholds set to 23 hours, preview its three passes together with
+`python -m lu_machinery.hygiene.tmp_sweep scheduled --worker-scratch-hours 23`.
+Add `--apply` only for the scheduled cleanup. This option replaces the
+settled-only worker pass and the seven-day preview with one worker pass.
+It sets the age and quiet thresholds for unattributed worker scratch.
+The task age, quarantine windows and system temp policy stay unchanged.
+Use it only where the unit reads the three JSON lines and marks each
+successful part independently under the same checks above. A single
+exit status cannot replace the three marks.
+
+The passes share the watched task inventory. A watch failure forces a
+full scan. They also share parsed ledger records, after verifying the
+SHA-256 of the entire previous prefix on each open. The sweep validates
+large manifests in batches and keeps them compressed in memory until a
+verification needs the nodes. No cache survives the command. Restore and
+ledger inspection still read the original JSON lines.
+
 When `held_trees_skipped` is true the command stops at the first sufficient
 reason to keep a directory. Its `bytes_by_reason` counts only measured
 entries. The 03 UTC run and standalone commands inventory held trees too.
@@ -73,7 +91,7 @@ cover all eligible entries every hour.
 
 A failed pass still emits a summary and later passes run. The command exits
 with status 1 if any pass fails. A missing line earns no mark. Keep the
-hourly schedule and allow enough time for all four passes under the unit's
+hourly schedule and allow enough time for all selected passes under the unit's
 start timeout.
 
 The unit does not set `RestrictAddressFamilies=`. In a user manager every
