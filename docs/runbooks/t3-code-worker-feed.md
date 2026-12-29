@@ -1,0 +1,90 @@
+# Show dispatcher workers in T3 Code v0.1.18
+
+Installation starts nothing. Enable this only through the infrastructure role on
+a local Fleet authority. Dispatch works independently of the feed. A trial needs
+a scratch authority, synthetic v2 tasks, an isolated T3 home and a **throwaway
+Git repository**. T3 can change Git settings. Never register a working checkout.
+
+## Read and reply
+
+Read the first word of the title. T3's own completion badge describes the last
+composer turn. For example, `asks · docs 01957a · machinery` means the worker
+has an outstanding Fleet question. These rows are pinned. The name uses up to
+three approved work words from the task ID, a short run fingerprint and an
+approved project label. Unknown labels become `worker` or `project`. Keep the
+T3 project and environment names neutral too. Notifications can leave the host.
+
+- `runs` means the dispatcher reports a running worker. `waits` includes
+  startup, settlement, missing or damaged records and unknown states.
+- `done` requires an explicit successful result and finish time. It settles
+  after ten minutes. `failed` settles after the next recorded open or 24 hours
+  from finish. The feed keeps up to 200 rows, prioritizing live work and then
+  the newest starts. It archives only its own older threads.
+- Send `state` to see up to 12 lines and 2,000 characters of stdout. The
+  provider reads a bounded tail, drops a partial first line and uses the
+  machinery secret redactor before shortening. Treat the result as private.
+- Other composer text goes to Fleet as information from **owner's app, not
+  verified**. It grants no approval. `delivered` means Fleet accepted the mail.
+  The worker reads it on its next drain. `this worker has ended` means this
+  run can no longer receive mail. For `unavailable`, check the local stores
+  and provider. An immediate identical retry after a failed, interrupted or
+  cancelled turn reuses the first message's delivery key. A new send after a
+  successful turn is a new message.
+
+## Configure one server
+
+Use a private directory outside the project for the durable JSON map and its
+lock. Give both processes the same absolute map path (`MAP`), T3 database
+(`DB`, the server's `userdata/statev2.sqlite`) and local Fleet directory
+(`FLEET`, containing `comms.sqlite3`). Both must resolve the same configured
+dispatcher task store. The provider needs read access to existing task locks
+and stdout logs. It publishes only through Fleet's authority service.
+
+Register `acpRegistry_worker` under T3's `providerInstances`. The driver is
+`acpRegistry`, display name `Worker`, source `local`, custom model `watch`.
+Set `config.commandPath` to the installed machinery Python executable and
+`config.commandArgs` to the following arguments, substituting the absolute
+paths before registration.
+
+```text
+-I -m lu_machinery.fleet_comms.t3_worker_feed acp --state "$MAP" --database "$DB" --root "$FLEET"
+```
+
+Use a dedicated disposable project ID (`ID`), the local T3 port (`PORT`) and
+a private file (`TOKEN`) containing an already authorized
+[local MCP client token](https://github.com/pingdotgg/t3code/blob/v0.1.18/docs/user/outside-agents.md)
+with permission to create and organize Worker threads. Only the polling process
+needs this file. Supervise one instance per server.
+
+```bash
+"$LU_PYTHON" -I -m lu_machinery.fleet_comms.t3_worker_feed run \
+  --state "$MAP" --database "$DB" --root "$FLEET" \
+  --project "$ID" --port "$PORT" --token-file "$TOKEN"
+```
+
+The loop reads the hot task directory every three seconds. It checks the archive
+for missing tracked runs and looks for unexpired queued or claimed questions
+without consuming them. T3 launches are idle. Each composer turn starts a short
+ACP handler. The provider uses the active run's original web or mobile message,
+ignoring ACP prompt instructions. No model is needed.
+
+## Recover or switch off
+
+Preserve the map, project, T3 home and authorization across restarts. The map
+records each launch intent before the request. T3 scopes retry IDs to the
+client session. Resolve outstanding launches before rotating that session.
+If the map is lost, stop the feed and restore it from backup before restarting.
+A wrong reply, missing database or failed call yields an incomplete cycle.
+Check local permissions, the token, the project and T3 availability. Never
+repair a row by matching a title.
+
+The feed reads v0.1.18's thread, message and run projections in read-only mode.
+It uses the recorded open time because the read watermark can change on rename.
+All T3 changes use MCP. Before an upgrade, repeat the isolated trial including
+an open after failure, a lost reply and a restart.
+
+To switch off, stop supervision, wait for the polling process to exit and run
+the same command with `off` in place of `run`. It disables replies in the map,
+unpins and settles the tracked rows. Exit 3 means cleanup is incomplete.
+Restore local access and retry. After exit 0 disable the Worker provider.
+Keep the map for re-enabling.
