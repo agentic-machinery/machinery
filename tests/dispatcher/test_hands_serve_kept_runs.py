@@ -1,6 +1,9 @@
 """Reconcile against the real peer verbs with only the SSH transport replaced."""
 
+import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -8,6 +11,7 @@ import pytest
 from lu_machinery.dispatcher import placement as pl
 from lu_machinery.dispatcher import worker
 from lu_machinery.dispatcher.hands_ssh import SshHands
+from lu_machinery.orchestration import dead_worker_state
 from lu_machinery.orchestration import scheduled_worktree_cleanup as cleanup
 from tests.dispatcher.test_hands_ssh import LOOPBACK, NONCE, SERVER, TASK, H, PeerHost
 
@@ -74,6 +78,8 @@ def test_kept_copy_survives_lost_retain_reply_and_retries_or_alerts_once(tmp_pat
     missing.rename(run.path)
     assert not index.count(SERVER) and len(attempts) == 1
     now += 7
+    worker.reconcile_placement(tasks, hands, settings)
+    assert len(attempts) == 1 and kept.exists()  # a start leaves even a due retry for settlement
     reconcile()
     assert len(attempts) == 2 and kept.exists()
     assert (tasks / run.read()["recovery_bundle"]["path"]).is_file()
@@ -102,3 +108,91 @@ def test_kept_copy_survives_lost_retain_reply_and_retries_or_alerts_once(tmp_pat
     assert publish.call_count == 1 and kept.exists()
     body, _, recipients = publish.call_args.args
     assert TASK in body and "digest_mismatch" in body and "bytes" in body and recipients == ("active",)
+
+
+class LeftRun:
+    """A quiet run of another task whose supervisor is gone before its one artifact file was copied."""
+
+    def __init__(self, tmp_path: Path, monkeypatch) -> None:
+        # The charge's creator is dead, whatever PID namespace the tests run in.
+        monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda _record: False)
+        manifest = [{"path": "notes", "size": 5, "sha256": hashlib.sha256(b"proof").hexdigest()}]
+        provider = pl.FakeProvider({pl.ARTIFACT_MANIFEST: json.dumps(manifest).encode(), "artifact-0": b"proof"})
+        self.tasks = tmp_path / "tasks"
+        state = pl.state_directory(self.tasks)
+        state.mkdir(parents=True)
+        self.hands = pl.InProcessHands(SERVER, provider=lambda *_: provider)
+        self.settings = pl.PlacementSettings(enabled=True, import_free_floor_bytes=1)
+        self.index = pl.ChargeIndex(state)
+        self.index.open(pl.Charge(SERVER, TASK, NONCE, H, 1, "start"))
+        self.hands.add_run(TASK, NONCE)
+        self.run = pl.PlacementRun.create(state, task_record={}, task_id=TASK, nonce=NONCE, server=SERVER,
+                                          mode="read-only", hard_deadline=None, hands=self.hands, settings=self.settings,
+                                          result_root=self.tasks)
+        with self.run._locked() as record:
+            record["prepared"] = {"head": "a" * 40, "base": "a" * 40}
+        assert self.run.start(1, "inputs") is not None
+        with self.run._locked() as record:
+            record["status"] = "done"
+
+    def start_of_another_task(self) -> None:
+        worker.reconcile_placement(self.tasks, self.hands, self.settings)
+
+    def on_main(self) -> bytes:
+        return (self.tasks / self.run.read()["artifacts"]["path"] / "notes").read_bytes()
+
+
+@pytest.mark.parametrize("suffix", [".collect", ".recover"])
+def test_a_start_skips_a_busy_copy_then_releases_the_completed_run(tmp_path, monkeypatch, suffix):
+    """A start waited indefinitely even if the copier had already recorded its result."""
+    left = LeftRun(tmp_path, monkeypatch)
+    left.run.collect_artifacts()
+    assert left.on_main() == b"proof"
+    other = "next-unused"
+    h = left.hands.add_run(other, NONCE)
+    left.index.open(pl.Charge(SERVER, other, NONCE, h, 1, "start"))
+    pl.PlacementRun.create(left.run.path.parent, task_record={}, task_id=other, nonce=NONCE, server=SERVER,
+                           mode="read-only", hard_deadline=None, hands=left.hands, settings=left.settings)
+    staged = left.run.path.with_name(left.run.path.name.removesuffix(".placement.json") + suffix)
+    with ThreadPoolExecutor(max_workers=1) as pool, pl.task_state_lock(staged):
+        pool.submit(left.start_of_another_task).result(timeout=2)
+        assert left.index.lookup(SERVER, TASK, NONCE) and left.hands.tombstones == {h}
+    left.start_of_another_task()
+    assert not left.index.count(SERVER) and left.hands.tombstones == {H, h}
+
+
+@pytest.mark.parametrize("missing", ["artifacts", "recovery"])
+def test_a_start_leaves_missing_files_for_the_next_settlement(tmp_path, monkeypatch, missing):
+    """With a free lock the start itself used to fetch the previous run's files."""
+    left = LeftRun(tmp_path, monkeypatch)
+    if missing == "recovery":
+        left.run.collect_artifacts()
+        with left.run._locked() as record:
+            record.update(mode="workspace-write", status="failed")
+            record["launches"]["1"]["change_capture"] = {"dirty": []}
+    reads = left.hands.count("get")
+    before = left.run.read()
+    left.start_of_another_task()
+    assert left.hands.count("get") == reads and not left.hands.count("release")
+    assert left.index.count(SERVER) == 1 and left.run.read() == before
+    worker.reconcile_placement(left.tasks, left.hands, left.settings, settled_run=("next", "b" * 32))
+    assert left.on_main() == b"proof" and not left.index.count(SERVER)
+
+
+def test_a_start_defers_release_if_retention_replaces_the_copy_lock(tmp_path, monkeypatch):
+    """The acquired inode may no longer be the collector's lock by the time the start checks it."""
+    left = LeftRun(tmp_path, monkeypatch)
+    left.run.collect_artifacts()
+    lock = next(left.run.path.parent.glob("*.collect.lock"))
+    retired = lock.with_suffix(".old")
+    flock = pl.fcntl.flock
+
+    def retire(fd, operation):
+        flock(fd, operation)
+        if not retired.exists():
+            lock.rename(retired)
+            lock.touch()
+
+    monkeypatch.setattr(pl.fcntl, "flock", retire)
+    left.start_of_another_task()
+    assert retired.exists() and left.index.count(SERVER) == 1 and not left.hands.count("release")
