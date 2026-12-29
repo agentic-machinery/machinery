@@ -4,7 +4,12 @@ import hashlib
 import json
 import subprocess
 import zipfile
+from datetime import timedelta
+from random import Random
 
+import pytest
+
+from lu_machinery.api import page_history
 from lu_machinery.fleet.regenerable_output import PublishedArtifactRoots
 from lu_machinery.maintenance import task_log_retention as retention
 from tests.maintenance.test_task_log_retention import _seed_stats, _setup_store, _write_record
@@ -119,3 +124,103 @@ def test_swapped_archive_cannot_authorize_deletion(tmp_path, monkeypatch):
     result = retention.sweep(tasks, cutoff=now.timestamp()-604800, apply=True, settings=settings)
     assert (folder / "data").read_bytes() == b"important"
     assert result.errors and not result.packs
+
+
+def test_pack_preview_accounts_for_loose_media_and_verified_output(tmp_path, monkeypatch):
+    tasks, _, _, _, now, old = _setup_store(tmp_path, monkeypatch)
+    noise = Random(7).randbytes(180_000)
+    data = {"picture": ("photo.jpg", noise), "audio": ("voice.mp3", noise), "document": ("book.pdf", noise),
+            "report": ("proof.json", b"x" * 200_000), "mixed": ("notes.txt", b"y" * 400_000)}
+    before = {}
+    for task, (name, payload) in data.items():
+        _write_record(tasks, task, old=old)
+        folder = tasks / f"{task}.artifacts"
+        folder.mkdir()
+        (folder / name).write_bytes(payload)
+        if task == "mixed":
+            (folder / "figure.png").write_bytes(noise)
+        before[task] = sum(item.stat().st_blocks * 512 for item in (folder, *folder.iterdir()))
+    _seed_stats(tasks)
+
+    receipt = tmp_path / "receipt"
+    assert retention.main(["--preview-packs", "--receipt", str(receipt), "--code-sha", "a" * 40]) == 0
+    assert not list(tasks.glob("*.artifacts.*"))
+    result = retention.sweep(tasks, cutoff=now.timestamp()-604800, apply=True,
+                             settings={**retention.load_config_data("task_log_retention.yaml"), "pack_artifacts": True})
+    assert result.packs == 1 and not result.errors
+    assert {path.stem for path in tasks.glob("*.artifacts")} == data.keys() - {"report"}
+    assert (tasks / "mixed.artifacts/figure.png").read_bytes() == noise
+    assert sorted(p.suffix for p in tasks.glob("*.artifacts.*")) == [".index", ".zip"]
+    summary = json.loads(receipt.read_bytes())["packing"]
+    after = sum(path.stat().st_blocks * 512 for path in tasks.glob("report.artifacts.*"))
+    assert summary["low_savings_media_bytes"] == {"audio": len(noise), "image": 2 * len(noise), "pdf": len(noise)}
+    assert summary["before_bytes"] == sum(before.values())
+    assert summary["after_bytes"] == sum(before.values()) - before["report"] + after
+    assert summary["loose_bytes"] == sum(before.values()) - before["report"]
+    for task, kind in (("picture", "image"), ("audio", "audio"), ("document", "pdf")):
+        row = summary["by_kind"][kind]
+        assert row["tasks"] == 1 and row["loose_bytes"] == row["before_bytes"] == row["after_bytes"] == before[task]
+
+
+@pytest.mark.parametrize("reader", ["history", "damaged_history", "prompt", "packet", "coordinator", "handover", "metrics", "evidence"])
+def test_pack_preserves_loose_files_needed_by_old_readers(reader, tmp_path, monkeypatch):
+    tasks, _, _, _, now, old = _setup_store(tmp_path, monkeypatch)
+    task = {"handover": "cto-finish-page", "metrics": "cto-install123b"}.get(reader, "source")
+    file = {"evidence": "receipt.tar.gz", "metrics": "times.txt"}.get(reader, "order.md")
+    role = {"orchestrator": {"stream": "epic:27"}} if reader == "coordinator" else {}
+    _write_record(tasks, task, old=old, **role)
+    folder = tasks / f"{task}.artifacts"
+    folder.mkdir()
+    content = b"## The page: a1/lesson-01\n" + b"proof" * 10000
+    (folder / file).write_bytes(content)
+    if reader in {"history", "damaged_history"}:
+        page = "a1/lesson-01"
+        history = page_history.read(tasks.parent, page)
+        history["fleet_messages"] = [{"text": "open source.artifacts/order.md"}]
+        path = tasks.parent / page_history.DIR_NAME / (page + ".json")
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(history) if reader == "history" else "{")
+    elif reader in {"prompt", "packet"}:
+        digest = hashlib.sha256(content).hexdigest()
+        inputs = [{"path": "gone.md", "bytes": len(content), "sha256": digest}]
+        _write_record(tasks, "reader", old=now, options={"inputs": json.dumps(inputs)}, write_boundary={"inputs": inputs})
+        (tasks / "reader.prompt").write_text(digest if reader == "packet" else "use source.artifacts/order.md")
+    _seed_stats(tasks)
+    result = retention.sweep(tasks, cutoff=now.timestamp()-604800, apply=True,
+                             settings={**retention.load_config_data("task_log_retention.yaml"), "pack_artifacts": True})
+    assert not result.packs and (folder / file).read_bytes() == content
+    assert not list(tasks.glob("*.artifacts.*"))
+
+
+def test_page_lookup_keeps_record_prompt_and_result_at_their_original_paths(tmp_path, monkeypatch):
+    tasks, _, _, _, now, old = _setup_store(tmp_path, monkeypatch)
+    _write_record(tasks, "reader", old=old - timedelta(days=40))
+    (tasks / "reader.prompt").write_text("assignment")
+    (tasks / "reader.result").write_text("answer")
+    page = "a1/lesson-01"
+    history = page_history.read(tasks.parent, page)
+    history["tasks"] = [{"task_id": "reader", "status": "done"}]
+    path = tasks.parent / page_history.DIR_NAME / (page + ".json")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(history))
+    _seed_stats(tasks)
+    retention.sweep(tasks, cutoff=now.timestamp()-604800, apply=True,
+                    settings={**retention.load_config_data("task_log_retention.yaml"), "pack_artifacts": True})
+    assert (tasks / "reader.json").exists()
+    assert (tasks / "reader.prompt").read_text() == "assignment"
+    assert (tasks / "reader.result").read_text() == "answer"
+
+
+def test_damaged_pack_keeps_the_entire_loose_folder_even_during_test_cleanup(tmp_path, monkeypatch):
+    tasks, _, _, _, now, old = _setup_store(tmp_path, monkeypatch)
+    _write_record(tasks, "recover", old=old)
+    _seed_stats(tasks)
+    folder = tasks / "recover.artifacts"
+    (folder / "node_modules").mkdir(parents=True)
+    (folder / "node_modules/file").write_bytes(b"fixture")
+    (folder / "proof").write_bytes(b"unique")
+    (tasks / "recover.artifacts.zip").write_bytes(b"broken")
+    result = retention.sweep(tasks, cutoff=now.timestamp()-604800, apply=True,
+                             settings={**retention.load_config_data("task_log_retention.yaml"), "pack_artifacts": True})
+    assert not result.packs and (folder / "proof").read_bytes() == b"unique"
+    assert (folder / "node_modules/file").read_bytes() == b"fixture"

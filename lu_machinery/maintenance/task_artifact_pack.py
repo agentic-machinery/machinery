@@ -21,6 +21,20 @@ from lu_machinery.fleet.regenerable_output import artifact_tree_fingerprint
 from lu_machinery.orchestration.execution_safe_git import run_git
 from lu_machinery.orchestration.worktree_artifacts import _open_parent
 
+MEDIA = {
+    **dict.fromkeys([".png", ".jpeg", ".jpg", ".gif", ".webp", ".avif", ".heic", ".tif", ".tiff", ".bmp", ".svg"], "image"),
+    **dict.fromkeys([".mp3", ".ogg", ".oga", ".opus", ".wav", ".flac", ".m4a", ".aac", ".webm"], "audio"),
+    ".pdf": "pdf",
+}
+
+
+class KeepLoose(Exception):
+    """The original task folder is still required by a reader or a low-saving member."""
+
+    def __init__(self, reason, media=None):
+        super().__init__(reason)
+        self.media = media or {}
+
 
 def _check(ok):
     if not ok:
@@ -133,7 +147,7 @@ def _existing(stack, parent, name):
         return None
 
 
-def pack(parent, name, root, published, *, apply, index_bytes):
+def pack(parent, name, root, published, *, apply, index_bytes, packet_digests=frozenset()):
     """Retry a partial unlink only against the original complete, verified ZIP."""
     mount = fd_mount_id(parent)
     _check(mount is not None and fd_mount_id(root) == mount)
@@ -143,6 +157,12 @@ def pack(parent, name, root, published, *, apply, index_bytes):
         index = _existing(stack, parent, name + ".index")
         fresh = archive is None
         rows, freed = _inventory(root, snapshot, mount, published if fresh else None)
+        for path, row in rows.items():
+            if "/" not in path and "sha256" in row:
+                if path.endswith(".tar.gz"):
+                    raise KeepLoose("evidence_archive")
+                if row["sha256"] in packet_digests:
+                    raise KeepLoose("page_packet")
         if fresh:
             _check(index is None)
             archive = _stage(stack, parent, apply)
@@ -162,10 +182,21 @@ def pack(parent, name, root, published, *, apply, index_bytes):
             data = check.read("index.json")
             stored = json_depth.loads(data, max_depth=3)  # not-a-parameter: path map, metadata object, Git triple
             _check(isinstance(stored, dict) and (not fresh or rows == stored))
+            low_savings = Counter()
+            counted = set()
             for path, row in rows.items():
                 previous = stored[path]
                 _check(isinstance(previous, dict))
                 _check(previous == row or (previous["sha256"], previous["size"]) == (row["sha256"], row["size"]))
+                # Git-backed files need no member. One poorly compressed media file
+                # keeps the whole folder, including its hard links, in place.
+                member = previous.get("member")
+                if (member and member not in counted and (kind := MEDIA.get(Path(path).suffix.lower()))
+                        and check.getinfo(member).compress_size * 10 > row["size"] * 9):
+                    low_savings[kind] += row["size"]
+                    counted.add(member)
+            if low_savings:
+                raise KeepLoose("media_low_savings", low_savings)
             checked = {}
             for row in stored.values():
                 _check(isinstance(row, dict))
