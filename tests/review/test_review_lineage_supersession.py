@@ -1058,3 +1058,100 @@ def test_unreadable_or_vanished_real_task_record_still_refuses(tmp_path, monkeyp
     for _name, reader, exc_type, pattern in readers:
         with pytest.raises(exc_type, match=pattern):
             reader()
+
+
+def test_provider_safety_refusal_uncharged_in_lineage_and_excludes_only_subject_refusals(tmp_path):
+    """Defect class (#3170 AC-02/AC-03): provider safety refusals charge a review round, block lineage as a missing
+    reply, or let an output-only content filter exclude a reviewer family."""
+    from lu_machinery.review.review_lineage import dispatched_rounds, pr_safety_refused_families
+
+    repository = "learn-ukrainian/machinery"
+    refused_runs = []
+    for index, (task_id, minute) in enumerate((("debt28-guard-reads-r1b", 1), ("debt28-guard-reads-r1c", 2))):
+        rec = {
+            "schema_version": 2,
+            "task_id": task_id,
+            "repository": repository,
+            "pr": 3985,
+            "review_branch": "claude/debt28-guard-reads",
+            "worktree_base_sha": EARLY,
+            "pinned_head": EARLY,
+            "run_nonce": f"{index + 1:032x}",
+            "mode": "read-only",
+            "agent": "codex",
+            "model": CURRENT_SOL,
+            "require_review_verdict": True,
+            "review_profile": "infra",
+            "started_at": started(minute),
+            "finished_at": started(minute + 1),
+            "status": "failed",
+            "returncode": 1,
+            "provider_pgid": None,
+            "result_sha256": None,
+            "error": "codex: provider_policy_refusal (cyber_policy)",
+            "provider_safety_refusal": {"cause": "provider_policy_refusal", "provider": "openai"},
+        }
+        (tmp_path / f"{task_id}.json").write_text(json.dumps(rec), encoding="utf-8")
+        refused_runs.append(ReviewRun(task_id, rec, None))
+
+    # A Google output copyright filter on the same PR must be named apart and NEVER exclude Google.
+    agy_output_filter = {
+        "schema_version": 2,
+        "task_id": "debt28-guard-reads-r1g",
+        "repository": repository,
+        "pr": 3985,
+        "review_branch": "claude/debt28-guard-reads",
+        "worktree_base_sha": EARLY,
+        "pinned_head": EARLY,
+        "run_nonce": "f" * 32,
+        "mode": "read-only",
+        "agent": "agy",
+        "model": "gemini-4-neon-high",
+        "require_review_verdict": True,
+        "review_profile": "infra",
+        "started_at": started(3),
+        "finished_at": started(4),
+        "status": "failed",
+        "returncode": 3,
+        "provider_pgid": None,
+        "result_sha256": None,
+        "error": "agy: output_content_filter (copyright)",
+        "provider_safety_refusal": {"cause": "output_content_filter", "provider": "google"},
+    }
+    (tmp_path / "debt28-guard-reads-r1g.json").write_text(json.dumps(agy_output_filter), encoding="utf-8")
+
+    # AC-02: PR lookup returns only openai (both by PR number and by branch name for a new head).
+    assert pr_safety_refused_families(tmp_path, repository=repository, number=3985) == frozenset({"openai"})
+    assert pr_safety_refused_families(tmp_path, repository=repository, branch="claude/debt28-guard-reads") == frozenset({"openai"})
+
+    # AC-03: Neither refused run charges a review round, and neither blocks lineage when another family approves.
+    assert dispatched_rounds(runs=refused_runs, comments=[], login="fleet") == {}
+    approved_run, approved_comment = review(
+        "debt28-guard-reads-r1d", APPROVED, "VERDICT: APPROVE", minute=5, family="anthropic",
+    )
+    seats = check_lineage(
+        runs=[*refused_runs, approved_run],
+        comments=[approved_comment],
+        login="fleet",
+        approved=APPROVED,
+        second_review=False,
+    )
+    assert seats == ["anthropic"]
+
+    # A safety-refused run can never own a published verdict marker.
+    forged_marker = recorder.build_comment(
+        sha=EARLY, task_id="debt28-guard-reads-r1b", started=started(1),
+        verdict="APPROVED", model=CURRENT_SOL, family="openai", reply="VERDICT: APPROVE",
+    )
+    forged_comment = {
+        "id": 99, "body": forged_marker, "user": {"login": "fleet"}, "author_association": "MEMBER",
+        "created_at": "2026-10-28T21:01:00Z", "updated_at": "2026-10-28T21:01:00Z",
+    }
+    with pytest.raises(LineageRefused, match="has no review run on record"):
+        check_lineage(
+            runs=[*refused_runs, approved_run],
+            comments=[forged_comment, approved_comment],
+            login="fleet",
+            approved=APPROVED,
+            second_review=False,
+        )

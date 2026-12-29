@@ -807,6 +807,21 @@ def check_branch_author_families(
             raise RefusalError(RefusalReason.REVIEW_REVIEWER_INELIGIBLE, f"review admission: {exc}") from None
     if (args.branch or args.pr) and not args.trial_role:
         _refuse_catalog_author_exclusion(args, facts, reviewer_model)
+    if (args.branch or args.pr) and not args.trial_role and (args.require_review_verdict or args.pr) and reviewer:
+        from lu_machinery.review.review_lineage import LineageRefused, pr_safety_refused_families
+
+        try:
+            refused = pr_safety_refused_families(
+                store.tasks_dir(), repository=repository["github"], number=args.pr, branch=args.branch,
+            )
+        except LineageRefused as exc:
+            raise RefusalError(RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE, f"review admission: {exc}") from None
+        if reviewer in refused:
+            raise RefusalError(
+                RefusalReason.REVIEW_REVIEWER_INELIGIBLE,
+                f"review admission: provider safety filter already refused this pull request for family {reviewer}; "
+                "choose a reviewer from another family",
+            )
     if red_team:
         if load_model_catalog()["models"].get(canonical_model_id(reviewer_model), {}).get("red_team_only"):
             from lu_machinery.fleet import claude_account_lane, credit_lane

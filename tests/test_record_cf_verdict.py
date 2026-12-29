@@ -7870,3 +7870,40 @@ def test_ordinary_prose_declares_no_evidence_field(prose):
     reply = "VERDICT: APPROVE\n\n" + prose
     text, checked = validate_ukrainian_reply_claims(reply)
     assert (text, checked.claims_total) == (reply, 0)
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_record_cf_verdict_refuses_provider_safety_refusal_as_not_a_verdict(monkeypatch, tmp_path):
+    """Defect class (#3170 AC-03): a provider safety-filter refusal is treated as a verdict or counts as a review round."""
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    rec = {
+        "schema_version": 2,
+        "task_id": "debt28-guard-reads-r1b",
+        "repository": "learn-ukrainian/machinery",
+        "pr": 42,
+        "review_branch": "feature/test",
+        "worktree_base_sha": "a" * 40,
+        "pinned_head": "a" * 40,
+        "run_nonce": "1" * 32,
+        "mode": "read-only",
+        "agent": "codex",
+        "model": CURRENT_SOL,
+        "require_review_verdict": True,
+        "review_profile": "infra",
+        "started_at": "2026-12-28T22:00:00+00:00",
+        "finished_at": "2026-12-28T22:01:00+00:00",
+        "status": "failed",
+        "returncode": 1,
+        "result_sha256": None,
+        "error": "codex: provider_policy_refusal (cyber_policy)",
+        "provider_safety_refusal": {"cause": "provider_policy_refusal", "provider": "openai"},
+    }
+    (tasks / "debt28-guard-reads-r1b.json").write_text(json.dumps(rec), encoding="utf-8")
+    # Even without a .result file, recording fails with the explicit non-verdict code.
+    with pytest.raises(recorder.RecordError, match="PROVIDER_SAFETY_REFUSAL_NOT_A_VERDICT"):
+        recorder.record("debt28-guard-reads-r1b", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    # Even if a .result file were planted beside it, a safety-refused task is still never a verdict.
+    (tasks / "debt28-guard-reads-r1b.result").write_text("VERDICT: APPROVE\n", encoding="utf-8")
+    with pytest.raises(recorder.RecordError, match="PROVIDER_SAFETY_REFUSAL_NOT_A_VERDICT"):
+        recorder.record("debt28-guard-reads-r1b", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert comments == [] and calls == {"posts": 0, "statuses": 0}
