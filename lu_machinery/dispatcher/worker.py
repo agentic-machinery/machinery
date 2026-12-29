@@ -3662,6 +3662,13 @@ def _prepare_codex_scratch(spec: TaskSpec, record: dict, path: Path) -> None:
         create_dispatch_lease(spec.task_id, spec.worktree)
 
 
+def _prepare_native_session(spec: TaskSpec) -> None:
+    if spec.mode == "workspace-write" and (raw := spec.options.get("continuation")):
+        from lu_machinery.dispatcher.session_continue import prepare
+
+        prepare(raw, spec.worktree, None)
+
+
 def _admit_invocation(spec: TaskSpec, invocation: Invocation, record: dict) -> Invocation:
     from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS
 
@@ -3787,6 +3794,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 scratch.start(record, spec.task_id)  # the provider's TMPDIR, before any provider CLI runs with it
             # Persist task_scratch before launching the provider so even SIGKILL/OOM leaves its identity for settlement.
             placement._write_json(path, record, root=run_dir)
+        if launch_number == 1:  # A Claude login retry keeps this checkout and its already seeded transcript.
+            _prepare_native_session(spec)
         invocation = _admit_invocation(spec, _build_invocation(spec, placed_tasks=state_dir), record)
         launch_env = dict(invocation.env)
         if start is None:
@@ -4589,6 +4598,12 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     # Keep the original stream for the provider parser. Only a bounded, redacted diagnostic leaves
     # staging on a failed launch, even when the provider never opened stdout.
     output_text = output.decode(errors="replace")
+    if code == 0 and (source := record.get("continued_from")):
+        from lu_machinery.dispatcher.session_continue import reported
+
+        if not reported(spec.agent, output_text, source["id"]):
+            run.abandon("failed", "continue_session_mismatch")
+            return
     error_text = errors.decode(errors="replace")
     provider = providers.load(spec.agent)
     parse_options = {"output_schema": change_report.transport(schema, reply=True)} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
@@ -5272,6 +5287,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                 start_refusal = StartRefusal.SETUP
                 return
         try:
+            _prepare_native_session(spec)
             invocation = _build_invocation(spec)
         except CodexAccountRefused as exc:
             status, error, start_refusal = "failed", str(exc), StartRefusal.ACCOUNT
@@ -5516,6 +5532,12 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             final_text = final.read_text(errors="replace") if final and final.exists() else None
             stdout = stdout_path.read_text(errors="replace")
             stderr = stderr_path.read_text(errors="replace")
+            if exit_code == 0 and (continued := record.get("continued_from")):
+                from lu_machinery.dispatcher.session_continue import reported
+
+                if not reported(spec.agent, stdout, continued["id"]):
+                    status, error, text = "failed", "continue_session_mismatch", None
+                    return
             change_capture.record_tools(record, stdout, spec.worktree)
             parse_options: dict[str, object] = (
                 {"output_schema": change_report.transport(schema, reply=True)} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}

@@ -2732,6 +2732,13 @@ class _Boundary:
                 record.get("claude_account") if isinstance(record.get("claude_account"), str) else None,
                 None,
             )
+        if raw := record.get("options", {}).get("continuation"):
+            from lu_machinery.dispatcher.session_continue import prepare
+
+            if self.session_export is None:
+                raise Refused("continue_session_home_missing")
+            prepare(raw, Path(SNAPSHOT_INSIDE) if snapshot_only else self.worktree, self.session_export[1],
+                    Path(self.args.placement_state) if self.args.placement_state else None)
         try:
             # argv is the fixed bubblewrap binary and launcher-validated paths; env is the dispatcher's
             # provider environment, passed on deliberately (the provider runs inside with it).

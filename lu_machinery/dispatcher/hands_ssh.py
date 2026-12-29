@@ -260,6 +260,14 @@ class SshHands:
 
     # -- Hands
 
+    def probe_session(self, continuation: str) -> str | None:
+        from lu_machinery.dispatcher.session_continue import REFUSALS
+
+        reply, _ = self._call("probe_session", {"continuation": continuation})
+        if set(reply) != {"ok", "reason"} or reply["reason"] not in (None, *REFUSALS):
+            raise HandsReplyLost("probe_session")
+        return cast("str | None", reply["reason"])
+
     def hello(self) -> Mapping[str, object]:
         """The peer's protocol, wheel, boot and capacity (``HELLO_FIELDS``), every value of its contract type.
 

@@ -106,7 +106,7 @@ PLACED_WRITE_AGENTS = frozenset({"agy", "claude", "codex"})
 _SOURCES_OPTIONS = frozenset({"language_lane", "research_task_family", "research_track"})
 _SHORT_OPTIONS = frozenset({"rules", "rules_sha256", "research_role"})
 PLACED_OPTIONS = _SOURCES_OPTIONS | _SHORT_OPTIONS | frozenset({
-    "start_page", "start_page_sha256", "start_time", "start_project", "start_sender", "start_head",
+    "continuation", "start_page", "start_page_sha256", "start_time", "start_project", "start_sender", "start_head",
     "data_class", "max_budget_usd", "max_tokens", "pr", "require_review_verdict", "review_profile",
     "review_mode", "review_author_model", "risk", "placement_github_networks", "push_gate"})
 # Why an uncommitted run's imported delivery was never published, by the status it settled with.
@@ -636,6 +636,8 @@ class PlacementConfiguration:
 
 
 class HelloHands(Hands, Protocol):
+    def probe_session(self, continuation: str) -> str | None: ...
+
     def hello(self) -> Mapping[str, object]: ...
 
     def stage(self, h: str, source_task_id: str, source_nonce: str, sha256: str,
@@ -1413,6 +1415,14 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
         raise PlacementError("placement_request_invalid")
     if request["recipient"] is not None and (not _ID.fullmatch(request["recipient"]) or request["recipient"] == task_id):
         raise PlacementError("placement_request_invalid", "invalid recipient")
+    if "continuation" in request["options"]:
+        from lu_machinery.dispatcher.session_continue import check_binding
+
+        agent = request["agent"]
+        try:
+            check_binding(request["options"]["continuation"], agent, request["mode"], request.get(f"{agent}_account"))
+        except ValueError:
+            raise PlacementError("placement_request_invalid", "invalid continuation") from None
     if (request["options"].get("data_class", "").startswith("private-")
             or request["provider"] == write_boundary.SAVANT_PROVIDER):
         raise PlacementError("placement_request_invalid", "provider input needs local handling")
