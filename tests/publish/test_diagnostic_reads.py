@@ -287,14 +287,14 @@ def test_diagnostic_slurp_refused_before_transport(operation):
 
 
 @pytest.mark.parametrize(
-    "operation,selector",
+    "operation,selector,endpoint",
     [
-        ("code-scanning-alerts", ["--number", "9781"]),
-        ("code-scanning-alerts", ["--ref", "refs/heads/main"]),
-        ("check-annotations", ["--number", "123"]),
+        ("code-scanning-alerts", ["--number", "9781"], "code-scanning/alerts?state=open&pr=9781&"),
+        ("code-scanning-alerts", ["--ref", "refs/heads/topic"], "code-scanning/alerts?state=open&ref=refs%2Fheads%2Ftopic&"),
+        ("check-annotations", ["--number", "123"], "check-runs/123/annotations?"),
     ],
 )
-def test_diagnostic_cli(operation, selector):
+def test_diagnostic_cli(operation, selector, endpoint):
     """Defect class: a command-line selector does not reach the read, or the read is not a GET."""
     calls = []
 
@@ -303,4 +303,4 @@ def test_diagnostic_cli(operation, selector):
         return subprocess.CompletedProcess(argv, 0)
 
     assert pub.main(["read", operation, "--repo", "unit/public", *selector], runner=run) == 0
-    assert calls[0][2:4] == ["--method", "GET"]
+    assert calls[0][2:5] == ["--method", "GET", f"repos/unit/public/{endpoint}per_page=100"]

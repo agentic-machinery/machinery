@@ -2842,18 +2842,23 @@ def test_named_reads_have_closed_endpoint_plans(name, fields):
 
 
 @pytest.mark.usefixtures('configured_roots', 'catalog')
-@pytest.mark.parametrize("command", [
-    ["read", "issue", "--repo", "unit/public", "--number", "1"],
-    ["read", "budget"],
-    ["read", "membership-head", "--repo", "unit/public", "--number", "1", "--branch", "main"],
-    ["read", "issue-states", "--repo", "unit/public", "--numbers", "[1,2]"],
+@pytest.mark.parametrize("command,targets", [
+    (["issue", "--repo", "unit/public", "--number", "3"], ["repos/unit/public/issues/3"]),
+    (["budget"], ["rate_limit"]),
+    (["membership-head", "--repo", "unit/public", "--number", "3", "--branch", "topic"],
+     [{"owner": "unit", "name": "public", "number": 3, "branch": "topic"}]),
+    (["issue-states", "--repo", "unit/public", "--numbers", "[3,4]"],
+     ["repos/unit/public/issues/3", "repos/unit/public/issues/4"]),
 ])
-def test_named_read_shell_cli(command):
-    """Defect class: a shell read does not reach its fixed endpoint."""
-    calls = []
+def test_named_read_shell_cli(command, targets):
+    """Defect class: a shell read asks for another resource than its selectors name."""
+    seen = []
     def spy(args, **kwargs):
-        calls.append(args)
+        assert args[:2] == ["gh", "api"]
+        if "graphql" in args:
+            seen.append(json.loads(Path(args[args.index("--input") + 1]).read_text())["variables"])
+        else:
+            seen.append(args[args.index("GET") + 1].split("?")[0])
         return subprocess.CompletedProcess(args, 0, json.dumps(_named_rest_fixture(args)), "")
-    assert pub.main(command, runner=spy) == 0
-    assert len(calls) == (2 if "issue-states" in command else 1)
-    assert all(args[:2] == ["gh", "api"] for args in calls)
+    assert pub.main(["read", *command], runner=spy) == 0
+    assert seen == targets

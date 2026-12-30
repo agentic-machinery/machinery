@@ -97,9 +97,11 @@ def test_exact_merge_survives_more_unrelated_newer_runs_than_search_cap(bound_ca
 
 def test_exact_target_paginates_all_matching_runs_before_choosing_newest(bound_case, run_transport, tmp_path):
     """A matching run on page two cannot be hidden by a short first-page read."""
-    run_transport["history"] = [{**bound_case[3], "id": run_id} for run_id in range(21, 124)]
-    _, report = collect_at_boundary(bound_case, tmp_path)
+    older = [{**bound_case[3], "id": run_id} for run_id in range(21, 123)]
+    run_transport["history"] = [*older[:101], bound_case[3], *older[101:]]
+    updated, report = collect_at_boundary(bound_case, tmp_path)
     assert report["closure_ready"] is True
+    assert updated["evidence"][-1]["details"]["run_id"] == 123
     assert run_transport["requests"][1][1]["head_sha"] == [MERGE]
 
 
@@ -135,7 +137,7 @@ def test_fresh_detail_cannot_turn_wrong_or_red_execution_into_proof(
 def test_newest_red_run_never_falls_back_to_older_green(bound_case, run_transport, tmp_path, conclusion):
     """A successful older match must not mask the newest failed execution."""
     newest = {**bound_case[3], "conclusion": conclusion}
-    run_transport["history"] = [{**bound_case[3], "id": 122}, newest]
+    run_transport["history"] = [newest, {**bound_case[3], "id": 122}]
     run_transport["detail"] = newest
     with pytest.raises(lo.ObservationRefusal, match=r"^CLOSEOUT_MERGE_RUN_MISMATCH$"):
         collect_at_boundary(bound_case, tmp_path)
@@ -608,7 +610,7 @@ def test_capture_no_ledger_and_unknown_repository_are_explicit(tmp_path, monkeyp
 
 def test_pages_refuse_a_count_that_changes_between_pages(tmp_path, monkeypatch):
     monkeypatch.setattr(mc, "_closeout_api", lambda *a: [
-        {"total_count": 2, "jobs": [{"id": 1}]}, {"total_count": 1, "jobs": []},
+        {"total_count": 1, "jobs": [{"id": 1}]}, {"total_count": 2, "jobs": []},
     ])
     with pytest.raises(mc.MergeCloseoutError, match="EXECUTION_INCOMPLETE"):
         mc._closeout_pages(tmp_path, "request", "jobs")
