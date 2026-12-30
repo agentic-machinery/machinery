@@ -552,6 +552,96 @@ def test_only_protected_drift_reaches_the_coordinator_alone(tmp_path, monkeypatc
     assert "Change audit alert for task work" in got[authority.NOTICE_DIGEST_KIND]
 
 
+_QUIET_PROTECTED_RESOURCES = ("units.user", "product.sources", "product.vesum", "product.lexdata")
+_LOUD_PROTECTED_RESOURCES = (
+    "agent.claude", "agent.codex", "agent.gemini", "agent.mcp",
+    "units.system", "checkout.product", "checkout.primary",
+)
+_UNKNOWN_PROTECTED_RESOURCES = ("unknown.resource", "product.unknown")
+
+
+@pytest.mark.parametrize(
+    ("resource", "quiet"),
+    [
+        *((name, True) for name in _QUIET_PROTECTED_RESOURCES),
+        *((name, False) for name in _LOUD_PROTECTED_RESOURCES),
+        *((name, False) for name in _UNKNOWN_PROTECTED_RESOURCES),
+    ],
+)
+def test_protected_drift_routes_only_closed_quiet_resources_to_digest(tmp_path, monkeypatch, resource, quiet):
+    """Defect class (#3170 AC-01): routine units.user or product store drift wakes the CTO, or loud/unknown drift is muted."""
+    from lu_machinery.fleet_comms import authority
+
+    plane = tmp_path / "plane"
+    monkeypatch.setattr(authority, "open_authority_service", lambda: authority.AuthorityService(root=plane))
+    for suffix in ("1", "2"):
+        audit = {
+            "unreported": [], "out_of_scope": [], "inventory_incomplete": False,
+            "actual": {"protected": [resource]}, "fingerprints": {resource: ["a" * 64, "b" * 64]},
+        }
+        change_audit._notify({"task_id": f"work-{suffix}", "run_nonce": f"n-{suffix}"}, audit)
+        assert set(audit["notifications"]) == {change_capture.digest([resource, "b" * 64])}
+    with authority.AuthorityService(root=plane) as service:
+        claimed = service.claim_deliveries("claude-cto", "test", lease_seconds=60, max_attempts=3)
+        assert len(claimed) == 1
+        message = service.get_message(claimed[0].delivery.message_id)
+        body = service.read_message_body(message.message_id)
+    assert message.kind == (authority.NOTICE_DIGEST_KIND if quiet else "message")
+    assert f"Protected resource drift ({resource})." in body
+
+
+@pytest.mark.usefixtures("configured_roots")
+def test_quiet_drift_keeps_task_audit_record_and_folds_transitions_into_one_digest(tmp_path, monkeypatch):
+    """Defect class (#3170): quiet drift drops task audit fields, splits transitions across letters, or misses a live resource."""
+    from lu_machinery.fleet_comms import authority
+    from lu_machinery.storage.topology import STORE_FILES
+
+    for _, env in STORE_FILES.values():
+        monkeypatch.delenv(env, raising=False)
+    assert set(change_capture.resources()) == set(_QUIET_PROTECTED_RESOURCES) | set(_LOUD_PROTECTED_RESOURCES)
+
+    plane = tmp_path / "plane"
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
+    monkeypatch.setattr(authority, "open_authority_service", lambda: authority.AuthorityService(root=plane))
+    first_pair = ["a" * 64, "b" * 64]
+    second_pair = ["b" * 64, "c" * 64]
+    for idx, pair in enumerate((first_pair, second_pair), start=1):
+        row = {
+            "task_id": f"quiet-{idx}", "run_nonce": f"{idx}" * 32, "mode": "read-only", "status": "done",
+            "agent": "codex", "changes_report": {"files": [], "outside": []},
+            "audit_peer": {"files": [], "dirty": [], "fingerprints": {"units.user": pair}, "gaps": []},
+        }
+        change_audit.settle(row, tmp_path, placed=True)
+        assert row["change_audit_alert"] is True
+        assert row["change_audit"]["actual"]["protected"] == ["units.user"]
+        assert row["change_audit"]["fingerprints"]["units.user"] == pair
+        assert set(row["change_audit"]["notifications"]) == {change_capture.digest(["units.user", pair[1]])}
+
+    with authority.AuthorityService(root=plane) as service:
+        claimed = service.claim_deliveries("claude-cto", "test", lease_seconds=60, max_attempts=3)
+        assert len(claimed) == 1
+        message = service.get_message(claimed[0].delivery.message_id)
+        body = service.read_message_body(message.message_id)
+    assert message.kind == authority.NOTICE_DIGEST_KIND
+    assert body.count("Protected resource drift (units.user).") == 2
+
+    def refuse_authority():
+        raise RuntimeError("authority refused")
+
+    monkeypatch.setattr(authority, "open_authority_service", refuse_authority)
+    failed = {
+        "task_id": "quiet-fail", "run_nonce": "f" * 32, "mode": "read-only", "status": "done",
+        "agent": "codex", "changes_report": {"files": [], "outside": []},
+        "audit_peer": {"files": [], "dirty": [], "fingerprints": {"units.user": ["c" * 64, "d" * 64]}, "gaps": []},
+    }
+    change_audit.settle(failed, tmp_path, placed=True)
+    assert failed["change_audit_alert"] is True
+    assert failed["change_audit"]["actual"]["protected"] == ["units.user"]
+    assert failed["change_audit"]["notification_error"] == "RuntimeError"
+    assert "alert_delivery_failed" in failed["change_audit"]["gaps"]
+    assert failed["change_audit"]["notifications"] == {}
+
+
 def test_boundary_inventory_is_checked_for_identity_and_does_not_leak_host_paths(tmp_path):
     from lu_machinery.dispatcher import write_boundary
 

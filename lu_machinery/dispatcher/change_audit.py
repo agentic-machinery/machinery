@@ -6,6 +6,7 @@ from pathlib import Path
 from lu_machinery.dispatcher import change_capture, change_report, git, ownership, store
 
 _SENDER = "dispatcher"  # not-a-parameter: this component's own name on its messages
+_DIGEST_RESOURCES = frozenset({"units.user", "product.sources", "product.vesum", "product.lexdata"})
 
 
 def _alert(key: str, message: str, *, digest: bool = False) -> str:
@@ -36,7 +37,8 @@ def _notify(record: dict, audit: dict) -> None:
     for resource in audit["actual"]["protected"]:
         key = change_capture.digest([resource, audit["fingerprints"][resource][1]])
         if key not in receipts:
-            receipts[key] = _alert(key, f"Protected resource drift ({resource}). Writer unknown. Check Monitor.")
+            receipts[key] = _alert(key, f"Protected resource drift ({resource}). Writer unknown. Check Monitor.",
+                                   digest=resource in _DIGEST_RESOURCES)
 
 
 def _paths(data: dict, key: str, gaps: set[str], *, outside: bool = False) -> set[str]:
