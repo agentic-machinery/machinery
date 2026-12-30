@@ -730,9 +730,9 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
                   listed: Callable[[str, int, bytes], bool] | None = None) -> dict[str, bytes]:
     """Anchor every read to open directories. Only quiet artifact collection may omit individual entries.
 
-    A file that ``listed`` takes, and a directory that holds nothing else, counts toward no limit."""
+    A file that ``listed`` takes, and a directory that holds only such files, counts toward no limit."""
     files: dict[str, bytes] = {}
-    directories = 0
+    directories = taken = 0
     mount: int | None = None
     max_files = MAX_ARTIFACT_FILES if artifacts else MAX_STAGED_FILES
     max_dirs = _MAX_ARTIFACT_DIRS if artifacts else _MAX_STAGED_DIRS
@@ -750,8 +750,14 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
             raise refusal("omission_count")
         omitted.setdefault(rule, []).append(_sha256(os.fsencode(path)))
 
+    def count_directory() -> None:
+        nonlocal directories
+        directories += 1
+        if directories > max_dirs:
+            raise refusal("directory_count", ".inputs directory count exceeded")
+
     def visit(fd: int, prefix: str) -> None:
-        nonlocal budget, directories
+        nonlocal budget, taken
         if not os.fstat(fd).st_mode & stat.S_IRUSR:
             raise refusal("unreadable_directory")
         with os.scandir(fd) as entries:
@@ -776,12 +782,12 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
                                 raise refusal("changed")
                             if tests.exclude(path, info, child, mount=mount):
                                 continue
-                        before = len(files)
-                        directories += listed is None
-                        if directories > max_dirs:
-                            raise refusal("directory_count", ".inputs directory count exceeded")
+                        if listed is None:
+                            count_directory()
+                        before = len(files), taken
                         visit(child, path + "/")
-                        directories += listed is not None and len(files) > before
+                        if listed is not None and (len(files) > before[0] or taken == before[1]):
+                            count_directory()
                     finally:
                         os.close(child)
                     continue
@@ -818,6 +824,7 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
                         raise refusal("changed")
                     if listed is not None:
                         if listed(path, info.st_mode, data):
+                            taken += 1
                             continue
                         if len(files) >= max_files:
                             raise refusal("file_count")
