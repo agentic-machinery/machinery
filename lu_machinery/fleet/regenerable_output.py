@@ -1111,7 +1111,8 @@ def load_backup_manifest(path: Path | None, *, as_of: datetime, tasks_root: Path
     if data.get("schema") != BACKUP_MANIFEST_SCHEMA or data.get("digest_format") != BACKUP_DIGEST_FORMAT:
         return BackupManifest(error="backup_manifest_invalid")
     pending, total, listed, folders_raw = data.get("folders_pending"), data.get("folders_total"), data.get("folders_listed"), data.get("folders")
-    if (data.get("complete") is not True or data.get("status") != "COMPLETE" or data.get("incomplete_reason") is not None
+    if (data.get("complete") is not True or data.get("status") != "COMPLETE"
+            or "incomplete_reason" not in data or data["incomplete_reason"] is not None
             or type(pending) is not int or pending != 0 or type(total) is not int or type(listed) is not int
             or total < 0 or listed < 0 or not isinstance(folders_raw, dict) or listed != len(folders_raw) or total != listed):
         return BackupManifest(error="backup_manifest_incomplete")

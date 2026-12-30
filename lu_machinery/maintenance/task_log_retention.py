@@ -606,7 +606,9 @@ def _allocated(info: os.stat_result, seen: set[tuple[int, int]]) -> int:
     return info.st_blocks * 512
 
 
-_ARTIFACT_REF_RE = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\.artifacts(?=$|[^A-Za-z0-9_.-])")
+_ARTIFACT_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\.artifacts(?=$|[^A-Za-z0-9_.-]|\.+($|[^A-Za-z0-9_.-]))"
+)
 _WORKER_MODES = frozenset({"read-only", "workspace-write"})
 _LEAD_PRESENCE_KEYS = frozenset({"orchestrator", store.HANDOFF_RECEIPT_KEY, "handoff_receipt", "adopted_children"})
 _LEAD_VALUE_KEYS = frozenset({"orchestrator_stream", "stream", "stage", "successor", "successor_of", "predecessor"})
@@ -636,6 +638,92 @@ def _is_worker_record(record: Mapping[str, Any]) -> bool:
 
 def _is_worker_family(records: Mapping[tuple[str, str], tuple[dict, str]]) -> bool:
     return bool(records) and all(_is_worker_record(record) for record, _ in records.values())
+
+
+def _record_uses_artifact_file_rows(value: object, artifacts_dir_name: str) -> bool:
+    """True when a retained task record embeds a compact_file_rows() pointer into its .artifacts/ directory."""
+    if isinstance(value, dict):
+        path, sha, count = value.get("path"), value.get("sha256"), value.get("count")
+        if (
+            isinstance(path, str)
+            and path.startswith(f"{artifacts_dir_name}/")
+            and isinstance(sha, str)
+            and regenerable_output._HEX64_RE.fullmatch(sha) is not None
+            and type(count) is int
+            and count >= 0
+        ):
+            return True
+        return any(_record_uses_artifact_file_rows(child, artifacts_dir_name) for child in value.values())
+    if isinstance(value, list):
+        return any(_record_uses_artifact_file_rows(child, artifacts_dir_name) for child in value)
+    return False
+
+
+def _artifact_refs_in_text(text: str, owner: str) -> set[str]:
+    text = scratch.reference_text(text)
+    if ".artifacts" not in text:
+        return set()
+    return {match[1] for match in _ARTIFACT_REF_RE.finditer(text) if match[1] != owner}
+
+
+def _scan_hot_living_handoffs(tasks_fd: int) -> tuple[bool, set[str]]:
+    """Freshly scan hot task records and orders for living-task .artifacts references; fail closed if unreadable."""
+    try:
+        names = sorted(os.listdir(tasks_fd))
+    except OSError:
+        return False, set()
+    hot_refs: dict[str, set[str]] = {}
+    hot_settled: dict[str, bool] = {}
+    spawning_with_prompt: set[str] = set()
+    present_prompts: set[str] = set()
+    for name in names:
+        if name.endswith(".json"):
+            known_non_record = any(name.endswith(suffix) for suffix in _SUFFIXES) or _routine_kind(name) is not None
+            try:
+                record, _ = _read_record(tasks_fd, name)
+            except (OSError, ValueError):
+                if not known_non_record:
+                    return False, set()
+                continue
+            if record is None:
+                continue
+            task_id = record.get("task_id")
+            if not (_task_id(task_id) and task_id in _record_ids(name)):
+                if not known_non_record:
+                    return False, set()
+                continue
+            settled = _record_settlement(record, float("inf"))[0] is None
+            hot_settled[task_id] = hot_settled.get(task_id, True) and settled
+            if not settled:
+                if refs := _artifact_refs_in_text(json.dumps(record, ensure_ascii=False), task_id):
+                    hot_refs.setdefault(task_id, set()).update(refs)
+                if record.get("prompt_file"):
+                    spawning_with_prompt.add(task_id)
+        elif name.endswith(".prompt"):
+            task_id = name.removesuffix(".prompt")
+            if not _task_id(task_id):
+                continue
+            present_prompts.add(task_id)
+            try:
+                info = os.stat(name, dir_fd=tasks_fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    return False, set()
+                text = scratch.artifact_reference(tasks_fd, name)
+                after = os.stat(name, dir_fd=tasks_fd, follow_symlinks=False)
+                if _entry_identity(after) != _entry_identity(info):
+                    return False, set()
+            except (OSError, ValueError, RecursionError):
+                return False, set()
+            if refs := _artifact_refs_in_text(text, task_id):
+                hot_refs.setdefault(task_id, set()).update(refs)
+    # Fail closed if a living task's record names a prompt file that has not finished publishing yet.
+    if spawning_with_prompt - present_prompts:
+        return False, set()
+    refs_out: set[str] = set()
+    for owner, targets in hot_refs.items():
+        if not hot_settled.get(owner, False):
+            refs_out.update(targets)
+    return True, refs_out
 
 
 @dataclass
@@ -1072,6 +1160,9 @@ def _apply_family(
                             or regenerable_output.artifact_tree_fingerprint(child, device=held.st_dev, mount_id=mount) != entry.artifact_fingerprint
                         ):
                             raise ValueError("backed-up artifact tree changed under lock")
+                        live_handoffs_ok, live_refs = _scan_hot_living_handoffs(fds[""])
+                        if not live_handoffs_ok or entry.task_id in live_refs:
+                            raise ValueError("living handoff appeared under lock")
                         _append_backup_deletion_log(
                             deletion_log, event="before", task_id=entry.task_id,
                             rel_path=entry.path.as_posix(), proof=proof,
@@ -1385,6 +1476,10 @@ def sweep(
                         or not _archive_matches(tasks_fd, fds.get(ARCHIVE_DIR_NAME))):
                     result.withheld, result.errors = "task_inventory_changed", result.errors + 1
                     return result
+                if backup_artifacts:
+                    fresh_ok, fresh_refs = _scan_hot_living_handoffs(tasks_fd)
+                    handoffs_readable = handoffs.complete and handoffs.living_complete and fresh_ok
+                    living_refs = handoffs.living_artifact_refs() | fresh_refs
                 parents = [(parent, fd, sorted(os.listdir(fd))) for parent, fd in fds.items() if parent != "logs"]
                 names = parents.copy()
                 if retire and "logs" in fds and any(len(families[tid]) <= 2 for tid in batch):
@@ -1495,6 +1590,11 @@ def sweep(
                                             hold = "handoff_unreadable"
                                         elif task_id in living_refs:
                                             hold = "living_task_reference"
+                                        elif (
+                                            (payload_hold is not None or unsafe or not old_anchors)
+                                            and any(_record_uses_artifact_file_rows(rec, entry.name) for rec, _ in records.values())
+                                        ):
+                                            hold = "record_evidence_in_artifacts"
                                         else:
                                             root_mount = fd_mount_id(fds[entry.parent])
                                             bproof = regenerable_output.prove_backed_up_artifacts(

@@ -682,6 +682,13 @@ def test_backup_manifest_loader_and_fetchback_week_boundaries(tmp_path):
         p.write_text(json.dumps(make_manifest(**patch)), encoding="utf-8")
         assert patterns.load_backup_manifest(p, as_of=as_of, tasks_root=tasks_root).error == expected_err, patch
 
+    # F3: omitting incomplete_reason (instead of explicit JSON null) fails closed as backup_manifest_incomplete.
+    omitted = make_manifest()
+    omitted.pop("incomplete_reason")
+    omitted_path = tmp_path / "case-omitted-incomplete-reason.json"
+    omitted_path.write_text(json.dumps(omitted), encoding="utf-8")
+    assert patterns.load_backup_manifest(omitted_path, as_of=as_of, tasks_root=tasks_root).error == "backup_manifest_incomplete"
+
     # Exactly 72h is still fresh.
     edge_path = tmp_path / "edge72.json"
     edge_path.write_text(

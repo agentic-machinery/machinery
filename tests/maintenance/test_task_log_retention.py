@@ -3355,3 +3355,94 @@ def test_backup_rule_toctou_stopped_halfway_and_concurrent_lock(
         ("crash-mid-delete", "before"),
         ("crash-mid-delete", "failed"),
     ]
+
+
+def test_backup_rule_r1_findings_post_inventory_handoff_period_and_compacted_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Round-1 regression tests (F1, F2, F4): post-inventory store.create(), sentence-ending period, and compact_file_rows()."""
+    from lu_machinery.fleet import regenerable_output as ro
+
+    tasks, _, _, _, _, _ = _setup_store(tmp_path, monkeypatch)
+    as_of, sunday_snap, top_snap = _future_backup_clock()
+    _freeze_retention_now(monkeypatch, as_of)
+    old_10d = as_of - timedelta(days=10)
+
+    # F2: sentence-ending period holds; longer filename (.artifacts.json) does NOT hold.
+    _, art_period = _write_worker_family(tasks, "period-src", old_10d, {"out.txt": b"keep"})
+    _, art_longer = _write_worker_family(tasks, "longer-src", old_10d, {"out.txt": b"release"})
+    _write_record(tasks, "prose-reader", old=as_of, status="spawning", mode="workspace-write", rules_seat="worker")
+    (tasks / "prose-reader.prompt").write_text(
+        "Use period-src.artifacts. Ignore longer-src.artifacts.json when parsing.\n", encoding="utf-8",
+    )
+
+    # F4: 10d retained record with store.compact_file_rows() evidence inside .artifacts/ keeps folder readable.
+    rec_rows, art_rows = _write_worker_family(tasks, "compacted-src", old_10d, {"out.txt": b"keep"})
+    with monkeypatch.context() as mp:
+        mp.setattr(store, "INLINE_FILE_ROWS_BYTES", 0)
+        file_rows_ref = store.compact_file_rows(rec_rows, "paths", [{"path": "saved/file.txt"}])
+    raw_rec = json.loads(rec_rows.read_text(encoding="utf-8"))
+    raw_rec["preserved_artifacts"] = {"paths": file_rows_ref}
+    rec_rows.write_text(json.dumps(raw_rec), encoding="utf-8")
+
+    # F1: store.create() publishes a living follow-up task AFTER inventory, right before _apply_family.
+    _, art_race = _write_worker_family(tasks, "race-src", old_10d, {"out.txt": b"keep-for-followup"})
+    _seed_stats(tasks)
+
+    kept = ro.safe_backup_kept_until(sunday_snap, ro.BackupRetentionPolicy(7, 6, 6)).isoformat()
+    manifest = _write_backup_manifest(
+        tmp_path / "manifest.json",
+        tasks,
+        {
+            "period-src.artifacts": _folder_manifest_entry(art_period, snapshot="1" * 64, snapshot_started=sunday_snap, kept_until=kept),
+            "longer-src.artifacts": _folder_manifest_entry(art_longer, snapshot="2" * 64, snapshot_started=sunday_snap, kept_until=kept),
+            "compacted-src.artifacts": _folder_manifest_entry(art_rows, snapshot="3" * 64, snapshot_started=sunday_snap, kept_until=kept),
+            "race-src.artifacts": _folder_manifest_entry(art_race, snapshot="4" * 64, snapshot_started=sunday_snap, kept_until=kept),
+        },
+        top_snap=top_snap,
+    )
+    del_log = tmp_path / "r1-del.jsonl"
+
+    real_apply = task_log_retention._apply_family
+    published = False
+
+    def publish_followup_after_inventory(entries, records, fds, **kwargs):
+        nonlocal published
+        if not published and any(e.name == "race-src.artifacts" and e.state == "eligible" for e in entries):
+            published = True
+            store.create(
+                {
+                    "schema_version": 2,
+                    "task_id": "late-followup",
+                    "run_nonce": "d" * 32,
+                    "status": "spawning",
+                    "mode": "workspace-write",
+                    "rules_seat": "worker",
+                    "prompt_file": str(tasks / "late-followup.prompt"),
+                },
+                b"Read race-src.artifacts.\n",
+            )
+        return real_apply(entries, records, fds, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(task_log_retention, "_apply_family", publish_followup_after_inventory)
+        rc = task_log_retention.main([
+            "--apply", "--expire-backed-up-artifacts",
+            "--backup-manifest", str(manifest),
+            "--backup-deletion-log", str(del_log),
+        ])
+    out = _summary(capsys)
+    assert rc == 1  # race-src refused under lock
+    assert _held(out).get("living_task_reference") == 1  # period-src
+    assert _held(out).get("record_evidence_in_artifacts") == 1  # compacted-src
+    assert _held(out).get("unlink_refused") == 1  # race-src
+    assert art_period.is_dir() and art_rows.is_dir() and art_race.is_dir()
+    assert not art_longer.exists()
+    # F4 proof: compacted file rows on the retained record remain readable via store.read_file_rows().
+    assert store.read_file_rows(rec_rows, "paths", file_rows_ref) == [{"path": "saved/file.txt"}]
+    # Deletion log recorded only longer-src (never race-src!).
+    log_rows = [json.loads(line) for line in del_log.read_text(encoding="utf-8").splitlines()]
+    assert [(r["task"], r["event"]) for r in log_rows] == [
+        ("longer-src", "before"),
+        ("longer-src", "released"),
+    ]
