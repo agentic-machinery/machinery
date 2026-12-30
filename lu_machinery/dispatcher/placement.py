@@ -44,7 +44,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from subprocess import SubprocessError, TimeoutExpired
 from typing import Any, Literal, Protocol, TypeGuard, cast
-from urllib.parse import urlsplit
 
 from lu_machinery import state_paths
 from lu_machinery.agent_runtime import agy_accounts
@@ -733,6 +732,7 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
     A file that ``listed`` takes, and a directory that holds only such files, counts toward no limit."""
     files: dict[str, bytes] = {}
     directories = taken = 0
+    largest = budget
     mount: int | None = None
     max_files = MAX_ARTIFACT_FILES if artifacts else MAX_STAGED_FILES
     max_dirs = _MAX_ARTIFACT_DIRS if artifacts else _MAX_STAGED_DIRS
@@ -817,7 +817,7 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
                     opened = os.fstat(stream.fileno())
                     if not os.path.samestat(info, opened) or opened.st_nlink != 1:
                         raise refusal("changed")
-                    if opened.st_size > budget:
+                    if opened.st_size > (budget if listed is None else largest):
                         raise refusal("byte_budget", ".inputs upload budget exceeded")
                     data = stream.read(opened.st_size + 1)
                     if len(data) != opened.st_size or os.fstat(stream.fileno()).st_ctime_ns != opened.st_ctime_ns:
@@ -826,8 +826,8 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
                         if listed(path, info.st_mode, data):
                             taken += 1
                             continue
-                        if len(files) >= max_files:
-                            raise refusal("file_count")
+                        if len(files) >= max_files or len(data) > budget:
+                            raise refusal("file_count" if len(files) >= max_files else "byte_budget")
                     files[path] = data
                     budget -= len(data)
 
@@ -889,10 +889,9 @@ def _git_blob(data: bytes) -> str:
 
 
 def _published_commits(clone: Path, wanted: Collection[str]) -> dict[str, list[str]]:
-    """The commits of origin's main, as last fetched here, that brought in each wanted blob.
+    """The commits of origin's main, as last fetched here, that brought in each wanted blob. No other blob has an entry.
 
-    Every blob in the tree of a main commit is new against the first parent in that commit or an earlier one.
-    A blob known only from a side branch has no entry."""
+    Every blob in the tree of a main commit is new against the first parent in that commit or an earlier one."""
     log = write_boundary._plain_git(
         clone, "-c", "log.showRoot=true", "-c", "log.showSignature=false", "log", "--raw", "--no-abbrev", "--no-renames",
         "--diff-merges=first-parent", "--format=%H", "refs/remotes/origin/main", "--",
@@ -907,15 +906,9 @@ def _published_commits(clone: Path, wanted: Collection[str]) -> dict[str, list[s
     return found
 
 
-def _published_clone(repository: str) -> Path:
-    """Main's own clone of a registered repository."""
+def _published_rows(raw: bytes, paths: Collection[str]) -> dict[Path, list[dict[str, Any]]]:
+    """The listed files by main's own clone, each proved against it. The peer's word counts for nothing."""
     from lu_machinery.dispatcher import git
-
-    return git.resolve_repo(git.repository_key(repository))[0]
-
-
-def _published_rows(raw: bytes, paths: Collection[str]) -> dict[str, list[dict[str, Any]]]:
-    """The listed files by repository, each proved against main's own clone. The peer's word counts for nothing."""
     doc = _load_json(raw, "published_invalid")
     rows = doc if isinstance(doc, list) else []
     for row in rows:
@@ -928,12 +921,13 @@ def _published_rows(raw: bytes, paths: Collection[str]) -> dict[str, list[dict[s
     dirs = {str(parent) for name in names for parent in Path(name).parents}
     if not rows or len(set(names)) != len(names) or dirs & set(names):
         raise PlacementImportRefused("published_invalid")
-    found: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        found.setdefault(row["repository"], []).append(row)
+    found: dict[Path, list[dict[str, Any]]] = {}
     try:
-        for repository, group in found.items():
-            clone, blobs = _published_clone(repository), sorted({row["blob"] for row in group})
+        clones = {name: git.resolve_repo(git.repository_key(name))[0] for name in {row["repository"] for row in rows}}
+        for row in rows:
+            found.setdefault(clones[row["repository"]], []).append(row)
+        for clone, group in found.items():
+            blobs = sorted({row["blob"] for row in group})
             commits = _published_commits(clone, set(blobs))
             sizes = dict(zip(blobs, write_boundary._plain_git(
                 clone, "cat-file", "--batch-check=%(objecttype) %(objectsize)", data="\n".join(blobs).encode() + b"\n",
@@ -955,8 +949,7 @@ def restore_published(listing: Path, dest: Path) -> int:
     partial = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.partial")
     try:
         shutil.copytree(tree, partial, ignore=lambda folder, _: [listing.name] if Path(folder) == tree else [])
-        for repository, rows in found.items():
-            clone = _published_clone(repository)
+        for clone, rows in found.items():
             for start in range(0, len(rows), 256):
                 part = rows[start:start + 256]
                 for row, data in zip(part, write_boundary._cat_blobs(clone, [row["blob"] for row in part], "published_unproven"),
@@ -1002,7 +995,7 @@ def export_artifacts(root: Path, out: Path, *, collect: bool = False,
         walk(note)
         for origin, clone in repositories.items():
             with suppress(OSError, SubprocessError, write_boundary.Refused):  # its files travel
-                slug = urlsplit(origin).path.strip("/").removesuffix(".git")
+                slug = "/".join(re.split("[:/]", origin.rstrip("/").removesuffix(".git"))[-2:])  # https or git@host:
                 for blob, commits in _published_commits(clone, wanted - held.keys()).items():
                     held[blob] = {"blob": blob, "repository": slug, "commit": commits[0]}
 
@@ -1015,12 +1008,13 @@ def export_artifacts(root: Path, out: Path, *, collect: bool = False,
         files, omitted, tests = walk(listed)
     extra: dict[str, Any] = {}
     if rows:
-        rows.sort(key=lambda row: row["path"])
-        listing = ("[" + ",\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "]\n").encode()
+        listing = ("[" + ",\n".join(sorted(json.dumps(row, ensure_ascii=False) for row in rows)) + "]\n").encode()
         extra["published"] = f"published-files-{_sha256(listing)[:16]}.json"
         files[extra["published"]] = listing
-        if len(files) > MAX_ARTIFACT_FILES:
-            raise PlacementError("placement_artifacts_invalid_file_count")
+        for rule, above in (("file_count", len(files) > MAX_ARTIFACT_FILES),
+                            ("byte_budget", sum(map(len, files.values())) > PlacementSettings.import_budget_bytes)):
+            if above:
+                raise PlacementError(f"placement_artifacts_invalid_{rule}")
     if collect and tests.kinds:
         extra["test_artifacts"] = tests.summary()
     if omitted:
@@ -2696,7 +2690,7 @@ class PlacementRun:
         except (KeyError, TypeError):
             raise PlacementImportRefused("artifacts_invalid") from None
         paths = _validate_artifact_rows(files, manifest)
-        if published and published[0] not in paths:
+        if published and (published[0] not in paths or "/" in published[0]):  # the list names the root of the tree
             raise PlacementImportRefused("published_invalid")
         entries = [files[f"artifact-{index}"] for index in range(len(paths))]
         total = sum(entry["size"] for entry in entries)
@@ -3509,6 +3503,10 @@ def _kept_record(index: ChargeIndex, charge: Charge, launch: int) -> dict[str, A
     return record
 
 
+_RELEASE_LIMITS = {"placement_import_refused:get_placement_" + rule for rule in (
+    "artifacts_invalid_file_count", "artifacts_invalid_directory_count", "artifacts_invalid_byte_budget", "recovery_too_large")}
+
+
 def _retry_copy(index: ChargeIndex, hands: Hands, charge: Charge, row: dict[str, Any],
                 collect: Callable[[Charge], bool]) -> tuple[str, bool] | None:
     """Return the latest refusal and whether it ends automatic attempts. Only a confirmed release returns None."""
@@ -3532,10 +3530,11 @@ def _retry_copy(index: ChargeIndex, hands: Hands, charge: Charge, row: dict[str,
         }
         if result.get("omitted") and not result.get("deferred"):
             final.add(result["error"])
-        errors = [error for error in (result.get("error"), (bundle or {}).get("error")) if error]
-        # A final gap in one part must not end the attempts for the other.
-        waiting = [error for error in errors if error not in final]
-        return (waiting or errors or ["placement_copy_incomplete"])[-1], bool(errors) and not waiting
+        # The attempts end only when both parts have ended, so the error most likely to pass comes first.
+        pausing = _RELEASE_LIMITS | {"placement_import_refused:digest_mismatch"}
+        error = min((error for error in (result.get("error"), (bundle or {}).get("error")) if error),
+                    key=lambda error: (error in final, error in pausing), default="placement_copy_incomplete")
+        return error, error in final
     expected = "none" if row["artifacts"] == "none" else "promoted"
     if row["artifacts"] == "kept" and result.get("state") == "none" and "test_artifacts" in result:
         # A newer exporter can prove that the *entire* previously refused tree was disposable test folders.
@@ -3605,12 +3604,7 @@ def _retry_kept(index: ChargeIndex, hands: Hands, collect: Callable[[Charge], bo
                     repeated = reason == row.get("reason") and delay == row["budget"] and not upgraded
                     if repeated and reason == "placement_import_refused:digest_mismatch":
                         stopped = True
-                    if repeated and config.wheel_sha256 and reason in {
-                        "placement_import_refused:get_placement_artifacts_invalid_file_count",
-                        "placement_import_refused:get_placement_artifacts_invalid_directory_count",
-                        "placement_import_refused:get_placement_artifacts_invalid_byte_budget",
-                        "placement_import_refused:get_placement_recovery_too_large",
-                    }:
+                    if repeated and config.wheel_sha256 and reason in _RELEASE_LIMITS:
                         current["waiting_for_release"] = True
                     current.update(reason=reason, stopped=stopped)
                     if stopped or current["waiting_for_release"]:

@@ -917,7 +917,7 @@ class Copied(Transfer):
         (self.source / "note.md").write_text("finding")
         self.travels = {"note.md", "repo/side", "repo/dir 7/a"}
 
-    def forge(self, change) -> None:
+    def forge(self, change, folder="") -> None:
         """Let the peer send another list under a manifest that matches it."""
         exported = self.peer._exported_artifacts(H, self.launch)
         manifest = exported / pl.ARTIFACT_MANIFEST
@@ -927,7 +927,8 @@ class Copied(Transfer):
         change({row["path"]: row for row in rows})
         data = json.dumps(rows).encode()
         (exported / f"artifact-{index}").write_bytes(data)
-        doc["files"][index].update(size=len(data), sha256=pl._sha256(data))
+        doc["published"] = folder + doc["published"]
+        doc["files"][index].update(path=doc["published"], size=len(data), sha256=pl._sha256(data))
         manifest.write_text(json.dumps(doc))
 
 
@@ -968,7 +969,53 @@ def test_a_result_inside_the_limits_travels_whole(copied):
     assert tree_of(copied.target).keys() == tree_of(copied.source).keys()
 
 
-@pytest.mark.parametrize("lie", ["side branch", "wrong commit", "wrong size", "twice", "escape", "unknown repository"])
+@pytest.mark.parametrize("origin", ["https://example.invalid/org/repo.git", "git@example.invalid:org/repo.git",
+                                    "ssh://git@example.invalid/org/repo"])
+def test_each_spelling_of_an_origin_names_the_repository(copied, origin):
+    """An SSH origin used to give main a name that it could never resolve, in a list the peer then kept."""
+    clones = copied.peer.settings.repositories
+    object.__setattr__(copied.peer.settings, "repositories", {origin: next(iter(clones.values()))})
+    assert copied.run.collect_artifacts()["state"] == "promoted"
+
+
+@pytest.mark.parametrize("room", [0, -1])
+def test_only_what_travels_counts_toward_the_byte_limit(copied, monkeypatch, room):
+    """A published file read after most of the room was used refused the result. A list that no longer fits must be
+    refused on the peer, with the limit that ends the retries until a release."""
+    (copied.source / "large").write_text("only copy" * 2000)
+    published = "".join(f"{n}\n" for n in range(3000))
+    origin = copied.main.parent / "origin"
+    run_git(origin, "switch", "-q", "main")
+    (origin / "big").write_text(published)
+    run_git(origin, "add", ".")
+    run_git(origin, "commit", "-qm", "big")
+    for clone in (copied.main, copied.peer.root / "primary"):
+        run_git(clone, "fetch", "-q", "origin")
+    (copied.source / "repo" / "big").write_text(published)
+    source, repositories = copied.source, copied.peer.settings.repositories
+    out = copied.tasks / "out"
+    out.mkdir()
+    pl.export_artifacts(source, out, collect=True, repositories=repositories)
+    sent = sum(f.stat().st_size for f in out.iterdir() if f.name != pl.ARTIFACT_MANIFEST)
+    assert sent - 18000 < len(published) < sent
+    monkeypatch.setattr(pl.PlacementSettings, "import_budget_bytes", sent + room)
+    scandir = pl.os.scandir
+
+    @pl.contextmanager
+    def unique_first(fd):
+        with scandir(fd) as entries:
+            yield sorted(entries, key=lambda entry: (entry.is_dir(), entry.name))
+
+    monkeypatch.setattr(pl.os, "scandir", unique_first)
+    result = copied.run.collect_artifacts()
+    if room:
+        assert result["error"] == "placement_import_refused:get_placement_artifacts_invalid_byte_budget"
+    else:
+        assert result["state"] == "promoted"
+
+
+@pytest.mark.parametrize("lie", ["side branch", "wrong commit", "wrong size", "twice", "escape", "unknown repository",
+                                 "list in a folder"])
 def test_a_false_list_is_refused(copied, monkeypatch, lie):
     """Main must not give up the only copy of a file on the peer's word."""
     if lie == "unknown repository":
@@ -987,7 +1034,7 @@ def test_a_false_list_is_refused(copied, monkeypatch, lie):
         elif lie == "escape":
             row["path"] = "../tool"
 
-    copied.forge(change)
+    copied.forge(change, folder="sub/" if lie == "list in a folder" else "")
     before = tree_of(copied.source)
     assert worker._collect_placed_artifacts(copied.run) is False
     result = copied.run.read()["artifacts"]
@@ -1029,18 +1076,22 @@ def test_a_crash_loses_nothing(copied, monkeypatch, tmp_path, point):
     assert tree_of(tmp_path / "restored") == before
 
 
-def test_a_passing_recovery_failure_does_not_end_the_retries(copied):
-    """Files that can never travel used to stop the attempts for unfinished work that still could."""
+@pytest.mark.parametrize("files, recovery, answer", [
+    ("links", "import_disk_floor", ("import_disk_floor", False)),
+    ("published_unproven", "get_placement_recovery_too_large", ("published_unproven", False)),
+    ("import_disk_floor", "digest_mismatch", ("import_disk_floor", False)),
+    ("get_placement_artifacts_invalid_file_count", "import_disk_floor", ("import_disk_floor", False)),
+    ("get_placement_artifacts_invalid_file_count", "get_released", ("get_placement_artifacts_invalid_file_count", False)),
+    ("links", "get_released", ("links", True)),
+])
+def test_retries_end_only_when_both_parts_have_ended(copied, files, recovery, answer):
+    """A lasting failure of the files or of the recovery used to stop the attempts for the part that still could arrive."""
+    prefix = "placement_import_refused:"
     index = pl.ChargeIndex(copied.run.path.parent)
-    charge = pl.Charge(SERVER, TASK, NONCE, H, 0, "")
-    omitted = {"state": "kept", "omitted": {"symlink": ["0" * 64]}, "error": "links"}
-    recovery = {"state": "kept", "error": "placement_import_refused:import_disk_floor"}
-
-    def attempt():
-        with copied.run._locked() as record:
-            record.update(artifacts=omitted, recovery_bundle=recovery)
-        return pl._retry_copy(index, copied.hands, charge, {"launch": 1, "artifacts": "kept"}, lambda _: False)
-
-    assert attempt() == ("placement_import_refused:import_disk_floor", False)
-    recovery["error"] = "placement_recovery_unbundled_files"
-    assert attempt()[1] is True
+    with copied.run._locked() as record:
+        record["artifacts"] = {"state": "kept", "error": prefix + files,
+                               **({"omitted": {"symlink": ["0" * 64]}} if files == "links" else {})}
+        record["recovery_bundle"] = {"state": "kept", "error": prefix + recovery}
+    reason, stopped = pl._retry_copy(index, copied.hands, pl.Charge(SERVER, TASK, NONCE, H, 0, ""),
+                                     {"launch": 1, "artifacts": "kept"}, lambda _: False)
+    assert (reason.removeprefix(prefix), stopped) == answer
