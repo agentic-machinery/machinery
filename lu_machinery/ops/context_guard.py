@@ -1320,11 +1320,9 @@ class Guard:
         present, error = self.tmux.has_session(lane.session)
         if not present:
             self.log(f"{lane.name} {s['phase']}: tmux session {lane.session} missing")
-            self._clear_unreadable_window(s, keep_alerted=True)
             if lane.lead:
                 self._lead_missing_alert(lane, s, error)
                 if lane.kind == "claude" and isinstance(s.get("inbox_wake"), dict):
-                    self._clear_unreadable_window(s["inbox_wake"], keep_alerted=True)
                     self._reset_inbox_wake_streak(s["inbox_wake"], stamp=iso(self.now()), unread=None, idle=None)
             return
         s.pop("missing_since", None)
@@ -1615,32 +1613,41 @@ class Guard:
         return len(stripped) >= 3 and set(stripped) <= {"-", "=", "_", "+", "|", " "}
 
     @classmethod
+    def _is_claude_box_border(cls, line: str) -> bool:
+        """True when ``line`` is a plausible top or bottom border of a Claude input box (valid or crooked)."""
+        stripped = line.strip()
+        if not stripped:
+            return False
+        if cls._is_claude_rule_line(line):
+            return True
+        if len(stripped) >= 10 and cls._is_box_drawing_line(line):
+            return True
+        return len(stripped) >= 2 and stripped[0] in "╭┌╰└" and stripped[-1] in "╮┐╯┘"
+
+    @classmethod
     def _claude_has_recognized_draft(cls, lines: list[str]) -> bool:
-        """True when ``lines`` clearly shows words drafted inside a recognized Claude prompt."""
+        """True when ``lines`` clearly shows words drafted inside a Claude prompt."""
         tail_lines = lines[-12:]
         offset = len(lines) - len(tail_lines)
-        divider_indices = [i for i, line in enumerate(tail_lines) if cls._is_claude_divider_line(line)]
-        if divider_indices:
-            bottom_idx = divider_indices[-1]
+        border_indices = [i for i, line in enumerate(tail_lines) if cls._is_claude_box_border(line)]
+        if border_indices:
+            bottom_idx = border_indices[-1]
             if (
                 len(tail_lines) - 1 - bottom_idx <= 4
-                and cls._claude_plain_rule(tail_lines[bottom_idx]) is not None
                 and not any(
                     CLAUDE_PROMPT_LINE_RE.match(line) is not None for line in tail_lines[bottom_idx + 1 :]
                 )
             ):
                 bottom_abs = offset + bottom_idx
                 for i in range(bottom_abs - 1, 0, -1):
+                    if cls._is_claude_divider_line(lines[i]) or cls._is_box_drawing_line(lines[i]):
+                        break
                     first = CLAUDE_BORDERED_DRAFT_RE.match(lines[i])
                     if first is not None:
-                        if cls._claude_box_borders_match(lines[i - 1], lines[bottom_abs]):
+                        if cls._is_claude_box_border(lines[i - 1]):
                             box_rest = lines[i + 1 : bottom_abs]
                             if first.group(1).strip() != "" or any(row.strip() != "" for row in box_rest):
                                 return True
-                        break
-                    if cls._is_box_drawing_line(lines[i]) and not cls._claude_box_borders_match(
-                        lines[i], lines[bottom_abs]
-                    ):
                         break
         for idx in range(len(tail_lines) - 1, -1, -1):
             match = CLAUDE_PROMPT_LINE_RE.match(tail_lines[idx])
@@ -1668,17 +1675,32 @@ class Guard:
 
     @classmethod
     def _claude_window_unreadable(cls, text: str) -> bool:
-        """True when ``text`` is neither a readable idle prompt, busy turn, dialog, nor recognized draft."""
+        """True when ``text`` is neither a readable idle prompt, live busy footer, dialog, nor draft."""
         lines = text.splitlines()
         while lines and not lines[-1].strip():
             lines.pop()
         if not lines:
             return True
-        tail_8 = "\n".join(lines[-8:])
-        if (
-            CLAUDE_BUSY_RE.search(tail_8) is not None
-            or any(marker in tail_8 for marker in EXIT_DIALOG)
-            or CLAUDE_QUESTION_RE.search(lines[-1]) is not None
+        if CLAUDE_QUESTION_RE.search(lines[-1]) is not None:
+            return False
+        tail_8 = lines[-8:]
+        footer_anchor = next(
+            (
+                i
+                for i in range(len(tail_8) - 1, -1, -1)
+                if cls._is_claude_divider_line(tail_8[i])
+                or cls._is_box_drawing_line(tail_8[i])
+                or CLAUDE_PROMPT_LINE_RE.match(tail_8[i]) is not None
+            ),
+            None,
+        )
+        if footer_anchor is not None:
+            footer_text = "\n".join(tail_8[footer_anchor + 1 :])
+            if CLAUDE_BUSY_RE.search(footer_text) is not None or any(marker in footer_text for marker in EXIT_DIALOG):
+                return False
+        elif (
+            CLAUDE_BUSY_RE.search("\n".join(lines[-2:])) is not None
+            or any(marker in "\n".join(lines[-4:]) for marker in EXIT_DIALOG)
         ):
             return False
         if cls._claude_wake_idle_layout(text) is not None:
@@ -1927,7 +1949,6 @@ class Guard:
 
         if self.wake_paused():
             self.log(f"{lane.name} inbox-wake: the cto lane is paused or its pause is unreadable; no input")
-            self._clear_unreadable_window(wake, keep_alerted=True)
             self._reset_inbox_wake_streak(wake, stamp=stamp, unread=None, idle=None)
             return
         try:
@@ -1952,7 +1973,6 @@ class Guard:
                 present, _error = self.tmux.has_session(lane.session)
                 if not present:
                     self.log(f"{lane.name} inbox-wake: tmux session {lane.session} missing (unread={unread})")
-                    self._clear_unreadable_window(wake, keep_alerted=True)
                     self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
                     return
                 if lane.restart_owner == "keeper":

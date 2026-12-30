@@ -3454,6 +3454,14 @@ def test_unreadable_window_crooked_borders_emails_owner_once_for_idle_cto_after_
             before=("\u2500" * 206, "\u276f old prompt", "\u2500" * 206, "\u25cf Done."),
             top="\u2500" * 199 + " cto \u2500",
         ),  # older valid box in scrollback above crooked empty box
+        _real_cto_window(
+            before=("\u2500" * 206, "\u276f old prompt", "\u2500" * 206, "\u25cf Done."),
+            top="\u2500" * 206,
+            prompt="\u25b6 ",
+        ),  # older valid box in scrollback above current box with new prompt glyph
+        _real_cto_window(
+            before=("\u25cf Checked `esc to interrupt` and `Working\u2026 (12s)` in the guard.",),
+        ),  # completed reply quoting busy indicator above empty box blocks wake and must alert
         "\n".join([
             "\u256d" + "\u2500" * 30 + " cto \u256e",
             "\u276f\xa0",
@@ -3590,11 +3598,20 @@ def test_unreadable_window_unknown_reading_keeps_case_and_new_finished_turn_star
     h.tick("cto")  # t=5m: transcript read fails once -> unknown, keeps case
     assert emails == []
     assert "unreadable_window" in h.state["cto"]["inbox_wake"]
+    # Failed tmux has-session and unreadable pause check mid-wait also preserve the pending timer.
+    h.fake.override["has-session"] = subprocess.CompletedProcess([], 1, "", "error connecting to /tmp/tmux (Connection refused)\n")
     h.advance(5)
-    h.tick("cto")  # t=10m: readable again, still Turn 1
+    h.tick("cto")  # t=10m: failed session check -> unknown, keeps pending timer
+    del h.fake.override["has-session"]
     assert emails == []
+    assert "unreadable_window" in h.state["cto"]["inbox_wake"]
+    paused_once = {"flag": True}
+    h.guard.wake_paused = lambda: (paused_once.pop("flag", False))
+    h.tick("cto")  # t=10m: unreadable pause check -> does not erase pending timer
+    assert emails == []
+    assert "unreadable_window" in h.state["cto"]["inbox_wake"]
     h.advance(5)
-    h.tick("cto")  # t=15m: reports Turn 1 once
+    h.tick("cto")  # t=15m: reports Turn 1 once without delay
     assert len(emails) == 1
 
     # 3. Failed transcript reading and unknown unread count AFTER report never end the case or bring a second mail.
@@ -3645,6 +3662,10 @@ def test_unreadable_window_never_alerts_for_words_in_box_running_turn_or_readabl
         ("unbordered-idle", ">\n  ctx: 200K/1000K (20%)"),
         ("draft-in-labelled-box", _real_cto_window(prompt="\u276f operator words")),
         ("draft-in-plain-box", f"{plain_rule}\n\u276f operator words\n{plain_rule}\n  ctx: 200K/1000K (20%)"),
+        ("draft-in-mismatched-width-box", _real_cto_window(top="\u2500" * 199 + " cto \u2500", prompt="\u276f operator words")),
+        ("draft-in-mismatched-char-box", _real_cto_window(top="\u2501" * 200 + " cto \u2501", prompt="\u276f operator words")),
+        ("draft-in-rounded-box", "\u256d" + "\u2500" * 30 + " cto \u256e\n\u276f operator words\n\u2570" + "\u2500" * 35 + "\u256f\n  [Opus 5.6] [ctx: 12K/1000K (1%)]"),
+        ("multiline-draft-in-mismatched-box", _real_cto_window(top="\u2500" * 199 + " cto \u2500", prompt=("\u276f\xa0", "  second line"))),
         ("multiline-bordered-draft", _real_cto_window(prompt=("\u276f\xa0", "  second line of draft"))),
         ("unbordered-draft", "> operator words\n  ctx: 200K/1000K (20%)"),
         ("unbordered-multiline-draft", ">\n  second line of draft\n  ctx: 200K/1000K (20%)"),
