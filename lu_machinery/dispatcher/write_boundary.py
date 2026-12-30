@@ -50,7 +50,7 @@ from lu_machinery.common.repo_root import (
     project_interpreter,
 )
 from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
-from lu_machinery.common.scratch import ensure_scratch_root
+from lu_machinery.common.scratch import ensure_scratch_root, resolve_scratch_root
 from lu_machinery.dispatcher import agy_sandbox
 from lu_machinery.dispatcher.agy_sandbox import REFUSED, Refused, _now, _remove, _write_private, _write_receipt
 from lu_machinery.dispatcher.providers import is_ukrainian_content_task
@@ -369,6 +369,13 @@ def scratch(task_id: str) -> Path:
     if not _TASK_ID.fullmatch(task_id):
         raise ValueError("write boundary: the task id is unsafe as a scratch name")
     return ensure_scratch_root() / f"write-boundary-{task_id}"
+
+
+def scratch_tmp(task_id: str) -> Path:
+    """The read-only boundary's private ``TMPDIR`` for ``task_id`` without creating any directory."""
+    if not _TASK_ID.fullmatch(task_id):
+        raise ValueError("write boundary: the task id is unsafe as a scratch name")
+    return resolve_scratch_root() / f"write-boundary-{task_id}" / "tmp"
 
 
 def discard(task_id: str) -> str | None:
@@ -2682,11 +2689,15 @@ class _Boundary:
             env.pop(opencode_provider.GEMINI_ACCOUNTS_FILE_ENV, None)
         (tmp / "scratch").mkdir(mode=0o700)
         (tmp / "run").mkdir(mode=0o700)
+        (tmp / "task").mkdir(mode=0o700)
         # The namespace has no DNS or route out; Node's own fetch uses the forwarder's proxy only when told to.
-        # The host's task scratch (/var/tmp/<task-id>) is read-only inside, so it moves under TMPDIR too; the worker
-        # still creates it on demand, and it goes with the boundary's private scratch.
+        # The host's task scratch (/var/tmp/<task-id>) is read-only inside, so it moves under TMPDIR too,
+        # pre-created so reviewers can use $LU_TASK_SCRATCH immediately, and goes with the boundary's scratch.
         env.update(TMPDIR=str(runtime), LU_SCRATCH_ROOT=str(runtime / "scratch"), XDG_RUNTIME_DIR=str(runtime / "run"),
                    LU_TASK_SCRATCH=str(runtime / "task"), GIT_TERMINAL_PROMPT="0", NODE_USE_ENV_PROXY="1", **{BROKER_ENV: _BROKER_INSIDE})
+        if login is not None:
+            # Native Claude/Bun consult these before the generic TMPDIR fallback (review/isolation.py).
+            env.update(CLAUDE_CODE_TMPDIR=str(runtime), CLAUDE_TMPDIR=str(runtime), BUN_TMPDIR=str(runtime))
         env["PATH"] = str(boundary / "bin") + os.pathsep + env.get("PATH", os.defpath)
         if agy_home is not None:
             from lu_machinery.agent_runtime import agy_accounts

@@ -18,7 +18,7 @@ from lu_machinery.dispatcher import store
 from lu_machinery.dispatcher.providers import is_ukrainian_content_task, load_product_sources_server
 from lu_machinery.dispatcher.providers.stream_json import SOURCES_SERVER, one_model
 from lu_machinery.dispatcher.types import ClaudeProviderRefusal, Invocation, ParsedResult, TaskSpec, mcp_failure_counts
-from lu_machinery.dispatcher.write_boundary import PLACEMENT_HOST_CONTEXT_ENV, sources_command
+from lu_machinery.dispatcher.write_boundary import PLACEMENT_HOST_CONTEXT_ENV, scratch_tmp, sources_command
 from lu_machinery.lib import rules_core
 
 # Static permission profile from adapters/claude.py; account env belongs to core.
@@ -333,9 +333,16 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     denies = ",".join([denies, *(f"mcp__{_SOURCES_SERVER}__{name}" for name in writers)])
     argv += ["--allowedTools", allowed_tools]
     argv += ["--disallowedTools", denies]
-    # For reviews the boundary creates and validates this directory before exec.
-    # Bash can save captures there. --restricted also needs the grant to Read them.
-    argv += ["--add-dir", str(artifacts)]
+    if spec.mode == "read-only":
+        # The boundary binds this ephemeral TMPDIR writable and deletes it on exit.
+        # --restricted confines Read/Glob/Grep to --add-dir, so granting scratch lets
+        # reviewers inspect captures, diffs and probes without touching <task>.artifacts/.
+        argv += ["--add-dir", str(scratch_tmp(spec.task_id))]
+        if spec.options.get("require_review_verdict") not in (True, "True"):
+            # Non-verdict read-only runs (recon/audits) also inspect saved deliverables here.
+            argv += ["--add-dir", str(artifacts)]
+    else:
+        argv += ["--add-dir", str(artifacts)]
     if spec.claude_account not in (None, "a"):
         argv += ["--settings", _LABELLED_SETTINGS, "--setting-sources", _LABELLED_SETTING_SOURCES]
     elif slim_start:

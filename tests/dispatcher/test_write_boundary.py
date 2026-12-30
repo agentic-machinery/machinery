@@ -15,6 +15,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -167,7 +168,12 @@ assert send("fleet-publish", question, "1" * 32) == 0
         assert {"Write", "Edit", "NotebookEdit"} <= set(flags[flags.index("--disallowedTools") + 1].split(","))
         assert not (view / "wb-test.artifacts").exists()  # The boundary owns creation and relaunch checks.
         assert {Path(flags[i + 1]) for i, flag in enumerate(flags) if flag == "--add-dir"} == {
-            view / "wb-test.artifacts", runtime_context.shared_root(), inputs,
+            write_boundary.scratch_tmp("wb-test"), view / "wb-test.artifacts", runtime_context.shared_root(), inputs,
+        }
+        verdict_spec = replace(spec, options={"require_review_verdict": "True"})
+        verdict_flags = runtime_context.build(verdict_spec, env, placed_tasks=view if placed else None).argv[1:]
+        assert {Path(verdict_flags[i + 1]) for i, flag in enumerate(verdict_flags) if flag == "--add-dir"} == {
+            write_boundary.scratch_tmp("wb-test"), runtime_context.shared_root(), inputs,
         }
         script += """
 from pathlib import Path
@@ -3239,3 +3245,138 @@ def test_placed_usage_broker_never_forwards_inventory_or_diagnostics(broker, mon
     assert reply["returncode"] == 0 and json.loads(reply["stdout"]) == {"remaining_pct": 0}
     monkeypatch.delenv("LU_FLEET_COMMS_RELAY")
     assert meter('{"remaining_pct": 50}')["returncode"] != 0
+
+
+def test_write_boundary_scratch_tmp_and_claude_tmpdir_env(primary, tmp_path, monkeypatch):
+    """Defect class (#3198): write_boundary exposes no dry-run scratch_tmp helper, omits tmp/task for
+    LU_TASK_SCRATCH, or omits CLAUDE_CODE_TMPDIR/CLAUDE_TMPDIR/BUN_TMPDIR for read-only Claude."""
+    _repo, checkout, _ = primary
+    scratch_root = tmp_path / "scratch-root"
+    monkeypatch.setenv("LU_SCRATCH_ROOT", str(scratch_root))
+    tasks = tmp_path / "tasks"
+    tasks.mkdir(mode=0o700)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+
+    expected_tmp = write_boundary.scratch_tmp("wb-env")
+    assert expected_tmp == scratch_root / "write-boundary-wb-env" / "tmp"
+    assert not scratch_root.exists()
+    with pytest.raises(ValueError, match="unsafe"):
+        write_boundary.scratch_tmp("../escape")
+
+    home = tmp_path / "home"
+    claude_dir = home / ".claude"
+    claude_dir.mkdir(parents=True, mode=0o700)
+    key_file = tmp_path / "claude-api-key"
+    key_file.write_text("fixture-key")
+    (claude_dir / ".credentials.json").write_text('{"claudeAiOauth":{"accessToken":"t"}}')
+    (claude_dir / ".credentials.json").chmod(0o600)
+    (claude_dir / "settings.json").write_text(json.dumps({"env": {}, "apiKeyHelper": f"cat {key_file}"}))
+    (home / ".claude.json").write_text(json.dumps({
+        "oauthAccount": {"accountUuid": "u", "organizationUuid": "o", "emailAddress": "probe@example.invalid"},
+    }))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_dir))
+
+    record = tasks / "wb-env.json"
+    record.write_text(json.dumps({
+        "task_id": "wb-env", "mode": "read-only", "status": "running", "run_nonce": "a" * 32,
+        "require_review_verdict": True, "parent_task_id": "lead",
+    }))
+
+    captured: dict[str, object] = {}
+
+    class _AbortAfterInspect(BaseException):
+        pass
+
+    real_popen = write_boundary.subprocess.Popen
+
+    def fake_popen(argv, *args, **kwargs):
+        if any("canary.py" in str(arg) for arg in argv):
+            captured["argv"] = list(argv)
+            captured["env"] = dict(kwargs["env"])
+            captured["task_dir_exists"] = (expected_tmp / "task").is_dir()
+            raise _AbortAfterInspect("stop before bwrap exec")
+        return real_popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(write_boundary.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(write_boundary.agy_sandbox, "_GhBroker", lambda *_a, **_kw: None)
+    monkeypatch.setattr(write_boundary.agy_sandbox, "MonitorReadEgress", lambda *_a, **_kw: None)
+    monkeypatch.setattr(write_boundary, "_Broker", lambda *_a, **_kw: None)
+    monkeypatch.setattr(write_boundary, "github_networks", lambda: ())
+
+    args = [
+        "--task-id", "wb-env",
+        "--worktree", str(checkout),
+        "--scratch", str(write_boundary.scratch("wb-env")),
+        "--receipt", str(write_boundary.receipt_file(record)),
+        "--mode", "read-only",
+        "--task-artifacts",
+        "--no-sources-relay",
+        "--claude-login", str(claude_dir),
+        "--", sys.executable, "-c", "pass",
+    ]
+    with pytest.raises(_AbortAfterInspect):
+        write_boundary.main(args)
+
+    assert captured["task_dir_exists"] is True
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert env["TMPDIR"] == str(expected_tmp)
+    assert env["LU_TASK_SCRATCH"] == str(expected_tmp / "task")
+    assert env["CLAUDE_CODE_TMPDIR"] == str(expected_tmp)
+    assert env["CLAUDE_TMPDIR"] == str(expected_tmp)
+    assert env["BUN_TMPDIR"] == str(expected_tmp)
+    # Scratch is removed even when the run breaks off.
+    assert not write_boundary.scratch("wb-env").exists()
+
+
+def test_placed_read_only_run_discards_lingering_write_boundary_scratch(tmp_path, monkeypatch):
+    """Defect class (#3198): a placed read-only run on the peer server whose boundary launcher is killed
+    leaves write-boundary-<task-id> behind because worker.run_placed_provider never calls write_boundary.discard."""
+    from lu_machinery.dispatcher import placement, worker
+    from lu_machinery.dispatcher.types import Invocation, TaskSpec
+
+    scratch_root = tmp_path / "peer-scratch"
+    monkeypatch.setenv("LU_SCRATCH_ROOT", str(scratch_root))
+    task_id = "placed-abort"
+    lingering = write_boundary.scratch(task_id)
+    (lingering / "tmp" / "repo-copy").mkdir(parents=True)
+    (lingering / "tmp" / "repo-copy" / "big.bin").write_bytes(b"x" * 1024)
+
+    peer = tmp_path / "peer"
+    run_dir = peer / "out"
+    run_dir.mkdir(parents=True)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    prompt = tmp_path / f"{task_id}.prompt"
+    prompt.write_text("review")
+    spec = TaskSpec(task_id, "claude", "claude-opus-5-6", "high", "read-only", worktree, prompt, tmp_path / f"{task_id}.result")
+    record = {
+        "schema_version": 2, "task_id": task_id, "run_nonce": "b" * 32,
+        "agent": "claude", "model": "claude-opus-5-6", "effort": "high", "provider": None,
+        "mode": "read-only", "status": "running", "parent_task_id": "lead",
+        "hard_timeout": 60.0, "silence_timeout": 30, "initial_response_timeout": 30,
+        "options": {"placement_github_networks": ""},
+    }
+    monkeypatch.setattr(write_boundary, "github_networks", lambda: ("140.82.112.0/20",))
+    blobs = placement.launch_blobs(spec, record)
+    monkeypatch.setenv(worker.ownership.TASK_ID_ENV, task_id)
+    monkeypatch.setattr(worker.os, "umask", lambda _: 0o077)
+    monkeypatch.setattr(worker, "_prepare_native_session", lambda _s: None)
+    monkeypatch.setattr(worker, "_build_invocation", lambda _s, **_kw: Invocation(["/bin/false"], b"", {}, None))
+    monkeypatch.setattr(worker, "_admit_invocation", lambda _s, inv, _rec: inv)
+    monkeypatch.setattr(worker.providers, "read_only_refusal", lambda *_a: None)
+    monkeypatch.setattr(worker, "_boundary_invocation", lambda _s, inv, _p, **_kw: inv)
+    monkeypatch.setattr(worker, "_read_own_cgroup_memory_stats", lambda: None)
+    monkeypatch.setattr(worker, "_runaway_check", lambda *_a: None)
+
+    class _Killed(RuntimeError):
+        pass
+
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *_a, **_kw: (_ for _ in ()).throw(_Killed("killed")))
+    with pytest.raises(_Killed):
+        worker.run_placed_provider(
+            task_id=task_id, run_nonce="b" * 32, launch_number=1,
+            worktree=worktree, run_dir=run_dir, peer_state=peer, blobs=blobs,
+        )
+    assert not lingering.exists()

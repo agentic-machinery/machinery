@@ -3988,6 +3988,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                     )
         if record.get("read_only_scratch"):
             _discard_read_only_scratch(record)
+        if start is None and (residue := write_boundary.discard(spec.task_id)):
+            record["write_boundary_cleanup"] = residue
         if start is not None:
             _finish_placed_write(record, worktree, start, run_dir)
 
