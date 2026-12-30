@@ -35,6 +35,7 @@ from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection
 from lu_machinery.orchestration.issue_stream_audit import load_registry
+from lu_machinery.orchestration.task_record_store import display_status
 from lu_machinery.telemetry import emit as telemetry_emit
 from lu_machinery.telemetry import process_report
 from lu_machinery.telemetry import query as telemetry_query
@@ -1689,7 +1690,7 @@ def _tasks_summary(
                 "agent": latest_settlement.get("agent") if latest_settlement else None,
                 "model": latest_settlement.get("model") if latest_settlement else None,
                 "host_id": telemetry_reader.event_host_id(own_owned[-1] if own_owned else own_events[-1]),
-                "status": latest_settlement.get("status") if latest_settlement else None,
+                "status": display_status(latest_settlement) if latest_settlement else None,
                 "outcome": telemetry_query._outcome(latest_settlement) if latest_settlement else None,
                 "never_started_reason": latest_settlement.get("never_started_reason") if latest_settlement else None,
                 "stages": stages,

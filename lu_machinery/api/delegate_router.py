@@ -39,11 +39,17 @@ from lu_machinery.dispatcher import queue
 from lu_machinery.dispatcher.admission import REVIEW_TASK_FLAG_FIELDS
 from lu_machinery.dispatcher.host_admission import TURN_LEASE_KEY
 from lu_machinery.dispatcher.ownership import effective_scope
+from lu_machinery.dispatcher.types import NEVER_STARTED, StartRefusal
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection
 from lu_machinery.orchestration import dead_worker_state, dispatch_admission
 from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, load_fleet_repos, parse_ascii_positive_int
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME as TASK_ARCHIVE_DIR_NAME
-from lu_machinery.orchestration.task_record_store import iter_task_record_stats, parse_task_record
+from lu_machinery.orchestration.task_record_store import (
+    REFUSAL_STATUSES,
+    display_status,
+    iter_task_record_stats,
+    parse_task_record,
+)
 from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
 from lu_machinery.telemetry import emit as telemetry_emit
 from lu_machinery.telemetry import reader as telemetry_reader
@@ -97,9 +103,10 @@ ACTIVE_TASK_STATUSES = {"running", "spawning"}
 # Every status a task record carries, as the delegate panel shows them ("zombie" is derived from a
 # running record whose process is gone). A record with any other status is not known to be settled.
 TASK_STATUSES = frozenset({
-    "running", "spawning", "done", "failed", "timeout", "rate_limited", "cancelled", "crashed",
+    "running", "spawning", "done", NEVER_STARTED, "failed", "timeout", "rate_limited", "cancelled", "crashed",
     "no_deliverable", "needs_finalize", "settling", "zombie", "dry_run", "blocked",
 })
+_FINISHED_DISPLAY_STATUSES = RELEASED_TASK_STATUSES | {NEVER_STARTED}
 _SETTLED_TASK_STATUSES = TASK_STATUSES - ACTIVE_TASK_STATUSES
 # Short enough that a dead pid drops off the active list quickly, long enough
 # that a burst of dashboard polls shares one directory scan.
@@ -154,6 +161,8 @@ def _task_observations(task: dict[str, Any]) -> dict[str, Any]:
             else None
         )
         result["delivery_pr"] = f"#{match[1]}" if match else None
+    if display_status(task) == NEVER_STARTED:
+        result["never_started_reason"] = task["never_started_reason"]
     if "error" in task:
         result["error"] = sanitize_error_excerpt(task["error"])
     return result
@@ -270,7 +279,7 @@ def _task_age_seconds(started_at: str | None) -> float | None:
 
 
 def _derived_task_status(task: dict[str, Any]) -> tuple[str, bool]:
-    status = str(task.get("status") or "")
+    status = display_status(task) or ""
     pid = task.get("pid")
     alive = _pid_alive(pid) if pid else False
     if status == "running" and pid and not alive:
@@ -438,6 +447,13 @@ def _load_task_cache_from_db(
                 continue
             if not isinstance(model_accounting, dict) or not isinstance(observations, dict) or not _has_visibility_evidence(vis := observations.get("_vis")):
                 continue
+            # Older v5 projections omitted refusal evidence. Refresh only the rows
+            # that could have changed, keeping unaffected history warm.
+            if raw_status in REFUSAL_STATUSES:
+                if "never_started_reason" not in observations:
+                    continue
+                observations["status"] = raw_status
+                derived_status = display_status(observations)
             subst = None
             if subst_str:
                 try:
@@ -1083,7 +1099,7 @@ def _delegate_task_rows_locked(
         return 0, []
 
     is_active_query = statuses == ACTIVE_TASK_STATUSES
-    include_archive = statuses is None or bool(statuses & RELEASED_TASK_STATUSES)
+    include_archive = statuses is None or bool(statuses & _FINISHED_DISPLAY_STATUSES)
     scanned_dirs = {tasks_dir_str}
     if include_archive:
         scanned_dirs.add(os.path.join(tasks_dir_str, TASK_ARCHIVE_DIR_NAME))
@@ -1139,7 +1155,7 @@ def _delegate_task_rows_locked(
             data = (hot.get(path) or archived[path]).data
             if not isinstance(data, dict):
                 continue
-            derived_status = str(data.get("status") or "")
+            derived_status = display_status(data) or ""
             alive = False
             if derived_status == "running":
                 derived_status, alive = _derived_task_status(data)
@@ -1200,6 +1216,9 @@ def _delegate_task_rows_locked(
                     if isinstance(subst, dict)
                     else (str(subst) if subst is not None else None)
                 )
+                observations = _task_observations(summary)
+                if summary["status"] in REFUSAL_STATUSES:
+                    observations.setdefault("never_started_reason", None)
                 dirty_records.append(
                     (
                         path_str,
@@ -1221,7 +1240,7 @@ def _delegate_task_rows_locked(
                         json.dumps(linked_issues) if linked_issues is not None else None,
                         json.dumps(recorded_model_accounting_fields(summary)),
                         json.dumps(fingerprint),
-                        json.dumps({**_task_observations(summary), "_vis": summary["_vis"]}),
+                        json.dumps({**observations, "_vis": summary["_vis"]}),
                     )
                 )
 
@@ -1272,7 +1291,7 @@ def _delegate_task_rows_locked(
 def list_delegate_tasks(
     *,
     status: Literal[
-        "running", "done", "failed", "timeout", "spawning",
+        "running", "done", "failed", "never_started", "timeout", "spawning",
         "needs_finalize", "no_deliverable", "crashed", "cancelled", "rate_limited", "dry_run", "all",
     ] = "all",
     limit: int = 50,
@@ -1289,7 +1308,7 @@ def list_delegate_tasks(
     by ``stale_task_records`` (#8625), so ``total`` counts the full history.
     """
     task_limit = min(max(1, int(limit)), DELEGATE_PAGE_LIMIT)
-    statuses = None if status == "all" else {status}
+    statuses: set[str] | None = None if status == "all" else {status}
     total, rows = _delegate_task_rows(statuses, repository=repository, ctx=ctx, row_limit=task_limit)
     return {"total": total, "tasks": rows}
 
@@ -1373,7 +1392,8 @@ def get_delegate_task_detail(
                     result_text = encoded[:RESULT_BYTES_LIMIT].decode("utf-8", errors="ignore")
 
     return task, {
-        "task": _public_task_metadata({**task, **recorded_model_accounting_fields(task), **_task_observations(task)}),
+        "task": _public_task_metadata({**task, **recorded_model_accounting_fields(task), **_task_observations(task),
+                                       "status": display_status(task)}),
         "result": result_text,
         "result_truncated": truncated,
         "alive": alive,
@@ -1421,7 +1441,7 @@ def recent_finished_tasks(
     attention = _NewestTasks(limit)
 
     def select(match: _TaskMatch, claimed: str | None) -> None:
-        if match[1] in RELEASED_TASK_STATUSES:
+        if match[1] in _FINISHED_DISPLAY_STATUSES:
             finished.add(match, claimed)
         # Count current unresolved statuses, never the legacy needs_finalize flag.
         elif match[1] in {"needs_finalize", "settling", "zombie"}:
@@ -1504,7 +1524,7 @@ def _legacy_public_scope(ctx: MonitorContext) -> Iterator[None]:
 async def delegate_tasks(
     request: Request,
     status: Literal[
-        "running", "done", "failed", "timeout", "spawning",
+        "running", "done", "failed", "never_started", "timeout", "spawning",
         "needs_finalize", "no_deliverable", "crashed", "cancelled", "rate_limited", "dry_run", "all",
     ] = Query("all"),
     limit: int = Query(50, ge=1, le=DELEGATE_PAGE_LIMIT),
@@ -1582,6 +1602,8 @@ def _panel_task(
         "project": project_name,
         "reason_code": "task_failed" if row.get("error") else None,
     })
+    if out["status"] == NEVER_STARTED:
+        out["reason_code"] = panel_values.choice(row.get("never_started_reason"), frozenset(StartRefusal))
     pr = row.get("delivery_pr")
     out["delivery_pr"] = pr if isinstance(pr, str) and re.fullmatch(r"#[1-9][0-9]{0,8}", pr) else None
     if panel_values.choice(row.get("priority"), {queue.OWNER_PRIORITY}) == queue.OWNER_PRIORITY:

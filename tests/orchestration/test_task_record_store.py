@@ -911,3 +911,33 @@ def test_task_index_handles_symlinks_non_regular_entries_pending_verdicts_and_re
     assert [r["task_id"] for r in dispatch_store.list_tasks(status="done")] == [
         "t-0", "t-1", "t-2", "t-3", "t-pending",
     ]
+
+
+def test_compact_list_filters_refusals_on_cold_warm_and_legacy_index(tmp_path, monkeypatch, capsys):
+    """A settled index hit dropped the typed reason before dispatch could filter or show it."""
+    from lu_machinery.dispatcher import cli
+    from lu_machinery.dispatcher import store as dispatch_store
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setattr(dispatch_store, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(store, "_TASK_INDEX_MIN_FILES", 1)
+    for task, reason in (("blocked", "route_eligibility"), ("failed", None), ("bad", ["setup_refusal"])):
+        path = tasks / f"{task}.json"
+        path.write_text(json.dumps({"task_id": task, "schema_version": 2, "status": "failed",
+                                    "never_started_reason": reason, "started_at": dispatch_store.now()}))
+        os.utime(path, (1700000000, 1700000000))
+
+    def listed(status):
+        assert cli.main(["list", "--status", status]) == 0
+        return {r["task_id"]: r for r in json.loads(capsys.readouterr().out)}
+
+    assert set(listed("never_started")) == {"blocked"}
+    index = store._task_index_path(tasks, is_archive=False)
+    assert set(listed("failed")) == {"failed", "bad"}
+    assert listed("never_started")["blocked"]["never_started_reason"] == "route_eligibility"
+    # The original v1 compact tail ended with model, server and the UTC timestamp.
+    lines = index.read_text().splitlines()
+    index.write_text("\n".join("\t".join(line.split("\t")[:19]) for line in lines) + "\n")
+    assert listed("never_started")["blocked"]["status"] == "never_started"
+    assert len(dispatch_store.list_tasks(status="failed")) == 3

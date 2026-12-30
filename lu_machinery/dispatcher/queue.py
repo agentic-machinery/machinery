@@ -61,8 +61,8 @@ from lu_machinery import config, config_layer
 from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.dispatcher import placement, seat_parent, store
-from lu_machinery.dispatcher.types import StartRefusal
-from lu_machinery.orchestration.task_record_store import task_state_lock
+from lu_machinery.dispatcher.types import NEVER_STARTED, StartRefusal
+from lu_machinery.orchestration.task_record_store import display_status, task_state_lock
 
 TICKET_ENV = "LU_ADMISSION_TICKET"
 DIRECTORY = "admission-queue"
@@ -557,7 +557,9 @@ def rows(tasks: Path, *, include_owner_places: bool = False) -> list[dict[str, A
 
 def start_failure(record: Mapping[str, Any]) -> str | None:
     """A closed cause for mail. Launch diagnostics can contain paths, arguments or other private text."""
-    if record.get("status") not in ("failed", "crashed", "rate_limited", "timeout") or record.get("provider_started_at"):
+    if record.get("status") not in ("failed", "crashed", "rate_limited", "timeout"):
+        return None
+    if record.get("provider_started_at") and display_status(record) != NEVER_STARTED:
         return None
     if record.get("pid") is not None and not record.get("never_started_reason") and not record.get("queued_at"):
         return None
@@ -1681,16 +1683,25 @@ def publish_notice(ticket: Mapping[str, Any], recipient: str, event: str, reason
     from lu_machinery.fleet_comms.authority import AuthorityServiceError, open_authority_service
 
     key = store.digest(f"{ticket['run_nonce']}:{event}".encode())
-    action = "failed before starting" if event == "failed" else "has waited 60 minutes and remains queued"
+    task = ticket["task_id"]
+    # A refusal before admission has its own storage id. Name the requested
+    # task only when it passes the same check as an admitted task.
+    if isinstance(requested := ticket.get("requested_task_id"), str):
+        with contextlib.suppress(ValueError):
+            store._validate_task_id(requested)
+            task = requested
+    action = "never started" if event == "failed" else "has waited 60 minutes and remains queued"
     if event == "failed" and reason == "placement_github_networks_unavailable":
-        action = "failed before starting because GitHub could not supply its address ranges in time"
+        action = "never started because GitHub could not supply its address ranges in time"
     else:
         action = f"{action} ({reason})"
+    if event == "failed":
+        action += ". It will not start automatically"
     try:
         with open_authority_service() as service:
             receipt = service.publish_message(
                 sender=_SENDER, recipients=[recipient], idempotency_key=f"queue-{key}",
-                body=f"Task {ticket['task_id']} {action}.",
+                body=f"Task {task} {action}.",
                 provenance={"Source": _SENDER, "Agent": _SENDER, "Via": "fleet-comms"},
             )
         return receipt.message_id
