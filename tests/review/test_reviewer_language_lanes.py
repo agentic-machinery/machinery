@@ -57,6 +57,7 @@ def grok_candidate() -> ReviewerCandidate:
     ],
 )
 def test_each_ukrainian_content_path_is_classified(path):
+    """Defect class: a learner-content path is reviewed as ordinary code, by a family without Ukrainian admission."""
     assert is_ukrainian_content_change(ResolverInputs(author_model="codex", changed_paths=(path,), claude_account=HOST_ACCOUNT))
 
 
@@ -66,12 +67,14 @@ def isolated_live_snapshot(monkeypatch):
 
 
 def test_unrelated_paths_do_not_match_content_patterns():
+    """Defect class: machinery code is held to the Ukrainian reviewer list."""
     assert not is_ukrainian_content_change(
         ResolverInputs(author_model="codex", changed_paths=("lu_machinery/review/reviewer_resolver.py", "docs/infra.md"), claude_account=HOST_ACCOUNT)
     )
 
 
 def test_owned_path_classifies_ukrainian_content_without_changed_paths(tmp_path, capsys, grok_candidate):
+    """Defect class: before the first commit, owned learner paths select a family without Ukrainian admission."""
     inputs = ResolverInputs(author_model="codex", owned_paths=("curriculum/a.mdx",), claude_account=HOST_ACCOUNT)
     assert is_ukrainian_content_change(inputs)
     assert "muse" not in REVIEW_CANDIDATES  # Machinery #384 retired Muse.
@@ -138,6 +141,7 @@ def test_content_code_review_uses_only_cross_family_claude_or_gpt(author, expect
 
 
 def test_non_language_candidates_and_explicit_pin_are_excluded(grok_candidate):
+    """Defect class: an explicit pin or a retired seat gets past the language exclusion."""
     inputs = ResolverInputs(
         author_model="codex", changed_paths=("curriculum/A1/lesson.mdx",), claude_account=HOST_ACCOUNT
     )
@@ -184,6 +188,7 @@ def test_non_language_candidates_and_explicit_pin_are_excluded(grok_candidate):
 
 
 def test_closeout_uses_target_changed_paths_and_language_flag(tmp_path, capsys):
+    """Defect class: closeout ignores the changed paths or the language flag and offers an excluded family."""
     repo = tmp_path / "repo"
     repo.mkdir()
 
@@ -276,6 +281,7 @@ def test_ukrainian_semantic_profile_admits_only_the_opus_claude_seat():
 
 @pytest.mark.parametrize("author,expected", [("gpt-6.2-sol", OPUS), ("claude-opus-5-5", "gpt-6.2-sol")])
 def test_critical_ukrainian_code_review_prefers_opus_and_sol(author, expected):
+    """Defect class: critical Ukrainian work goes to a weaker seat."""
     resolution = resolve_reviewer(ResolverInputs(author_model=author, risk="critical", language_lane=True, claude_account=HOST_ACCOUNT))
     assert resolution.selected.concrete_model == expected
     assert resolution.selected.family in {"anthropic", "openai"}

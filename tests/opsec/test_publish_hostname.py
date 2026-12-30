@@ -2822,6 +2822,7 @@ def _named_rest_fixture(args):
     ("pr-bases", {"cursor": None}),
 ])
 def test_named_reads_have_closed_endpoint_plans(name, fields):
+    """Defect class: a named read sends a mutation, more calls than planned, or a field from the caller."""
     sent = []
     def spy(args, **kwargs):
         sent.append(args)
@@ -2848,6 +2849,7 @@ def test_named_reads_have_closed_endpoint_plans(name, fields):
     ["read", "issue-states", "--repo", "unit/public", "--numbers", "[1,2]"],
 ])
 def test_named_read_shell_cli(command):
+    """Defect class: a shell read does not reach its fixed endpoint."""
     calls = []
     def spy(args, **kwargs):
         calls.append(args)

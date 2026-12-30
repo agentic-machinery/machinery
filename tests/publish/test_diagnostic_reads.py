@@ -85,6 +85,7 @@ def transport(pages, calls):
     ],
 )
 def test_alerts_get_selector_and_complete_projection(fields, query):
+    """Defect class: alerts of another ref or state are read, a page is lost, or account data passes through."""
     calls = []
     result = pub.read(
         "code-scanning-alerts",
@@ -127,6 +128,7 @@ def test_alerts_get_selector_and_complete_projection(fields, query):
 
 
 def test_annotations_get_and_complete_projection():
+    """Defect class: a page of annotations is lost, or a private link passes through."""
     calls = []
     pages = [
         [
@@ -165,6 +167,7 @@ def test_annotations_get_and_complete_projection():
 
 
 def test_legacy_alert_html_path():
+    """Defect class: an alert with the older URL form makes the whole read fail."""
     row = alert()
     row["html_url"] = "https://github.com/unit/public/code-scanning/7"
     result = pub.read(
@@ -208,6 +211,7 @@ def test_unsafe_alert_html_paths_refused(html_url):
 
 @pytest.mark.parametrize("operation", ["code-scanning-alerts", "check-annotations"])
 def test_empty_diagnostics(operation):
+    """Defect class: a clean pull request reads as a failure."""
     result = pub.read(
         operation,
         repo="unit/public",
@@ -291,6 +295,7 @@ def test_diagnostic_slurp_refused_before_transport(operation):
     ],
 )
 def test_diagnostic_cli(operation, selector):
+    """Defect class: a command-line selector does not reach the read, or the read is not a GET."""
     calls = []
 
     def run(argv, **kwargs):

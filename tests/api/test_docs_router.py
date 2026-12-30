@@ -78,6 +78,7 @@ def test_docs_router_serves_symlinked_root_with_logical_paths(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
+    """Defect class: a release that links its docs lists real paths, which no artifact URL serves."""
     real_docs_root = tmp_path / "real-docs"
     reports_root = real_docs_root / "reports"
     logical_root = tmp_path / "runtime" / "release" / ("a" * 40)
@@ -110,19 +111,12 @@ def test_docs_router_serves_symlinked_root_with_logical_paths(
     assert listing["items"][0]["path"] == "docs/reports/report.md"
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/artifacts/../../../etc/passwd",
-        "/artifacts/..%2f..%2f..%2fetc/passwd",
-        "/artifacts/%2e%2e/%2e%2e/%2e%2e/etc/passwd",
-    ],
-)
-def test_docs_router_blocks_traversal_variants(client: TestClient, path: str):
-    response = client.get(path)
+@pytest.mark.parametrize("step", ["..%2f", "%2e%2e/", "%2e%2e%2f"])
+def test_docs_router_blocks_traversal_out_of_an_approved_root(client: TestClient, step: str):
+    response = client.get(f"/artifacts/safe/{step}outside-root/secret.html")
 
-    assert response.status_code in {403, 404}
-    assert response.status_code < 500
+    assert response.status_code == 403
+    assert "secret outside root" not in response.text
 
 
 def test_docs_router_blocks_symlink_escape(client: TestClient):

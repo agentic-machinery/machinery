@@ -44,6 +44,7 @@ def _repo(path: Path, *, remote: str) -> Path:
 
 
 def test_repository_authority_distinguishes_primary_checkout_from_development_code(tmp_path: Path) -> None:
+    """Defect class: agents read the commit of the serving code as that of the data, or a credential from the remote."""
     data = _repo(
         tmp_path / "data",
         remote="https://secret-token@github.com/learn-ukrainian/learn-ukrainian.github.io.git",
@@ -69,6 +70,7 @@ def test_repository_authority_distinguishes_primary_checkout_from_development_co
 
 
 def test_repository_authority_reads_immutable_release_manifest(tmp_path: Path) -> None:
+    """Defect class: an installed release without Git reports no commit, or passes for development code."""
     data = _repo(
         tmp_path / "data",
         remote="git@github.com:learn-ukrainian/learn-ukrainian.github.io.git",
@@ -91,6 +93,7 @@ def test_repository_authority_reads_immutable_release_manifest(tmp_path: Path) -
 
 
 def test_repository_authority_classifies_checkout_roles_by_structure(tmp_path: Path) -> None:
+    """Defect class: a linked worktree is reported as the live primary checkout."""
     primary = _repo(
         tmp_path / "repo",
         remote="https://github.com/learn-ukrainian/learn-ukrainian.github.io.git",

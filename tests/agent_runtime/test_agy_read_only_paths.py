@@ -73,6 +73,7 @@ def test_incidental_review_wording_is_admitted(tmp_path, prompt):
     ],
 )
 def test_prompt_path_probe_shapes(tmp_path, prompt, refused):
+    """Defect class: a file the review must read outside its workspace is admitted, or a path only mentioned is refused."""
     config = {"review_profile": "code"}
     if refused:
         with pytest.raises(agy.AgyReviewPermissionError, match="agy_read_only_path_outside_workspace"):

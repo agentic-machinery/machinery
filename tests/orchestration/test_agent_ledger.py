@@ -12,6 +12,7 @@ from lu_machinery.orchestration import agent_ledger
 
 
 def test_upsert_task_records_parallel_agent_metadata(tmp_path: Path):
+    """Defect class: a claim loses its owned paths or task family between the write and the next read."""
     task = agent_ledger.upsert_task(
         tmp_path,
         task_id="2823-ui-worker",
@@ -81,6 +82,7 @@ def test_terminal_task_does_not_block_new_owner(tmp_path: Path):
 
 
 def test_append_event_heartbeat_and_summary(tmp_path: Path):
+    """Defect class: an event or heartbeat is lost, or a task under review is not counted as active."""
     agent_ledger.upsert_task(
         tmp_path,
         task_id="reviewer",
@@ -109,6 +111,7 @@ def test_append_event_heartbeat_and_summary(tmp_path: Path):
 
 
 def test_upsert_task_preserves_fields_on_partial_update(tmp_path: Path):
+    """Defect class: a status update erases the owner, paths or metadata of a claim."""
     agent_ledger.upsert_task(
         tmp_path,
         task_id="2823-ui-worker",
@@ -192,6 +195,7 @@ def test_absolute_owned_path_is_rejected(tmp_path: Path):
 
 
 def test_cli_reports_bad_json(tmp_path: Path, capsys):
+    """Defect class: a malformed argument ends in a traceback instead of a refusal."""
     rc = agent_ledger.main(
         [
             "--repo-root",
