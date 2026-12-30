@@ -84,7 +84,7 @@ def _dirty(tree: Path, deadline: float, *, primary: bool = False, gaps: list[str
     return rows
 
 
-def fingerprint(key: str, root: Path, deadline: float) -> str:
+def fingerprint(key: str, root: Path, deadline: float, entries: dict[str, object] | None = None) -> str:
     if key.startswith("product."):
         if key == "product.sources" and root.is_symlink():
             from lu_machinery.storage.topology import inspect_selector
@@ -105,7 +105,9 @@ def fingerprint(key: str, root: Path, deadline: float) -> str:
                 raise TimeoutError
             s = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if not stat.S_ISDIR(s.st_mode):
-                rows[str(Path(folder) / name)] = (s.st_dev, s.st_ino, s.st_size, s.st_mode, s.st_mtime_ns, s.st_ctime_ns)
+                rows[str(Path(folder) / name)] = (row := (s.st_dev, s.st_ino, s.st_size, s.st_mode, s.st_mtime_ns, s.st_ctime_ns))
+                if entries is not None:
+                    entries[str(Path(folder, name).relative_to(root))] = list(row)
     return digest(rows)
 
 
@@ -135,7 +137,7 @@ def protected_paths() -> dict[str, Path]:
 def snapshot(tree: Path, paths: dict[str, Path] | None = None) -> dict:
     deadline = time.monotonic() + 5
     gaps: list[str] = []
-    state: dict = {"protected": {}, "clean_checkouts": {}, "dirty": {}, "gaps": gaps}
+    state: dict = {"protected": {}, "protected_entries": {}, "clean_checkouts": {}, "dirty": {}, "gaps": gaps, "at": int(time.time())}
     try:
         state["head"] = _git(tree, deadline, "rev-parse", "HEAD").decode().strip()
         state["dirty"] = _dirty(tree, deadline, gaps=gaps)
@@ -157,7 +159,7 @@ def snapshot(tree: Path, paths: dict[str, Path] | None = None) -> dict:
                 if not dirty:
                     state["clean_checkouts"][key] = position
             else:
-                state["protected"][key] = fingerprint(key, path, deadline)
+                state["protected"][key] = fingerprint(key, path, deadline, state["protected_entries"].setdefault(key, {}))
         except _ERRORS:
             gaps.append(key.replace(".", "_"))
     return state
@@ -190,8 +192,16 @@ def observe(tree: Path, before: dict, start: str | None = None, *, committed: li
     clean = before.get("clean_checkouts", {})
     forwarded = sorted(key for key, position in after["clean_checkouts"].items()
                        if clean.get(key, position) != position and _fast_forwarded(paths[key], clean[key], position, deadline))
+    drift: dict[str, dict[str, object]] = {}
+    for k in sorted(k for k in old.keys() & new.keys() if old[k] and new[k] and old[k] != new[k] and k not in forwarded):
+        b_ent, a_ent = before.get("protected_entries", {}).get(k), after["protected_entries"].get(k)
+        changed = sorted(n for n in b_ent.keys() | a_ent.keys() if b_ent.get(n) != a_ent.get(n)) if (isinstance(b_ent, dict) and isinstance(a_ent, dict) and (b_ent or a_ent)) else []
+        mtimes = [v[4] // 10**9 for n in changed if isinstance(v := a_ent.get(n), list) and len(v) >= 5 and type(v[4]) is int]
+        drift[k] = {"span": [min(mtimes), max(mtimes)] if mtimes else [before.get("at"), after.get("at")], **({
+            "key": digest([k, {n: [b_ent.get(n), a_ent.get(n)] for n in changed}]), "files": [Path(n).name for n in changed[:10]], "total": len(changed)}
+            if changed else ({"files": [paths[k].name], "total": 1} if k in paths and not k.startswith("checkout.") else {}))}
     return {"head": head, "files": sorted(files), "dirty": dirty, "fingerprints": {k: [old.get(k), new.get(k)] for k in old.keys() | new.keys()},
-            "fast_forwarded": forwarded, "gaps": sorted(gaps)}
+            "fast_forwarded": forwarded, "drift": drift, "gaps": sorted(gaps)}
 
 
 def bound_peer(capture: dict, limit: int) -> None:

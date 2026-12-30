@@ -1,6 +1,10 @@
 """Delivery observation and write-settle scope checks."""
 
 import json
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -534,22 +538,266 @@ def test_real_fleet_delivery_for_scope_violation_is_idempotent(tmp_path, monkeyp
         assert service.claim_next_delivery("claude-cto", "another") is None
 
 
-def test_only_protected_drift_reaches_the_coordinator_alone(tmp_path, monkeypatch):
-    """Defect class: a discrepancy of an ended task interrupts the coordinator, or drift by an unknown writer waits."""
+def test_only_guard_and_agent_config_drift_reaches_the_coordinator_alone(tmp_path, monkeypatch):
+    """Defect class: routine protected drift (units.user, product data) interrupts the coordinator, or guard/agent config drift waits."""
     from lu_machinery.fleet_comms import authority
 
     monkeypatch.setattr(authority, "open_authority_service", lambda: authority.AuthorityService(root=tmp_path / "plane"))
-    change_audit._notify({"task_id": "work", "run_nonce": "n"}, {
+    change_audit._notify({"task_id": "work", "run_nonce": "n",
+                          "started_at": "2026-12-30T03:18:00+00:00", "finished_at": "2026-12-30T03:23:00+00:00"}, {
         "unreported": ["a"], "out_of_scope": [], "inventory_incomplete": False,
-        "actual": {"protected": ["product.data"]}, "fingerprints": {"product.data": ["a" * 64, "b" * 64]},
+        "actual": {"protected": ["agent.claude", "product.data", "units.user"]},
+        "fingerprints": {
+            "agent.claude": ["a" * 64, "b" * 64],
+            "product.data": ["c" * 64, "d" * 64],
+            "units.user": ["e" * 64, "f" * 64],
+        },
     })
     with authority.AuthorityService(root=tmp_path / "plane") as service:
         got = {service.get_message(lease.delivery.message_id).kind:
                service.read_message_body(lease.delivery.message_id)
                for lease in service.claim_deliveries("claude-cto", "test", lease_seconds=60, max_attempts=3)}
     assert set(got) == {"message", authority.NOTICE_DIGEST_KIND}
-    assert "Protected resource drift" in got["message"]
+    assert "Protected resource drift (agent.claude" in got["message"]
+    assert "units.user" not in got["message"] and "product.data" not in got["message"]
     assert "Change audit alert for task work" in got[authority.NOTICE_DIGEST_KIND]
+    assert "Protected resource drift (units.user" in got[authority.NOTICE_DIGEST_KIND]
+    assert "Protected resource drift (product.data" in got[authority.NOTICE_DIGEST_KIND]
+
+
+def _setup_units_replay(tmp_path, monkeypatch, file_count=6):
+    from lu_machinery.fleet_comms import authority
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    run_git(root, "init", "-b", "main")
+    run_git(root, "config", "user.email", "test@example.invalid")
+    run_git(root, "config", "user.name", "Fixture")
+    (root / "old").write_text("one")
+    run_git(root, "add", "old")
+    run_git(root, "commit", "-m", "start")
+    units = tmp_path / "home" / ".config" / "systemd" / "user"
+    units.mkdir(parents=True)
+    for name in ("keep-a.service", "keep-b.service"):
+        (units / name).write_text("unchanged-secret")
+    changed = [f"t3-seat-{i:02d}.service" for i in range(1, file_count + 1)]
+    for name in changed:
+        (units / name).write_text("before-secret")
+    monkeypatch.setattr(change_capture, "resources", lambda: {"units.user": units})
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
+    plane = tmp_path / "plane"
+    monkeypatch.setattr(authority, "open_authority_service", lambda: authority.AuthorityService(root=plane))
+    return root, units, changed, plane
+
+
+def _claim_all(plane: Path) -> list[tuple[str, str]]:
+    from lu_machinery.fleet_comms import authority
+
+    with authority.AuthorityService(root=plane) as service:
+        items = []
+        for lease in service.claim_deliveries("claude-cto", "test", lease_seconds=60, max_attempts=3):
+            items.append((service.get_message(lease.delivery.message_id).kind,
+                          service.read_message_body(lease.delivery.message_id)))
+            service.acknowledge_delivery(lease.delivery.delivery_id, worker_id="test", fence_token=lease.fence_token)
+        return items
+
+
+def test_replay_eleven_tasks_one_change_of_six_units_sends_one_digest_notice(tmp_path, monkeypatch):
+    """AC-01: 11 running tasks seeing one change of six unit files emit 1 digest notice and 11 drift records."""
+    from lu_machinery.fleet_comms import authority
+
+    root, units, changed, plane = _setup_units_replay(tmp_path, monkeypatch, file_count=6)
+    records = [
+        dict(task(root), task_id=f"task-{i}", run_nonce=f"{i:032x}",
+             started_at="2026-12-30T03:15:00+00:00", finished_at=f"2026-12-30T03:{23 + i:02d}:00+00:00")
+        for i in range(11)
+    ]
+    start_ts = int(datetime(2026, 12, 30, 3, 19, tzinfo=UTC).timestamp())
+    for offset, name in enumerate(changed):
+        target = units / name
+        target.write_text(f"after-secret-{offset}")
+        ts = start_ts + offset * 36  # spans 03:19..03:22 UTC
+        os.utime(target, (ts, ts))
+    calls = []
+    real_alert = change_audit._alert
+    monkeypatch.setattr(change_audit, "_alert", lambda *a, **kw: (calls.append((a, kw)), real_alert(*a, **kw))[1])
+
+    for record in records:
+        change_audit.settle(record, root, placed=False)
+
+    assert len(records) == 11
+    for record in records:
+        assert record["change_audit_alert"] is True
+        assert record["change_audit"]["actual"]["protected"] == ["units.user"]
+        assert len(set(record["change_audit"]["fingerprints"]["units.user"])) == 2
+    assert len(calls) == 1
+    delivered = _claim_all(plane)
+    assert len(delivered) == 1
+    kind, body = delivered[0]
+    assert kind == authority.NOTICE_DIGEST_KIND
+    assert "units.user" in body and "03:19" in body and "03:22" in body
+    for name in changed:
+        assert name in body
+    assert "keep-a.service" not in body and "keep-b.service" not in body
+    assert str(tmp_path) not in body and ".config/systemd/user" not in body and "secret" not in body
+
+
+def test_drift_notice_caps_file_names_at_ten_with_remaining_count(tmp_path, monkeypatch):
+    """Defect class: a bulk directory change floods the notice with hundreds of names or leaks paths."""
+    from lu_machinery.fleet_comms import authority
+
+    root, units, changed, plane = _setup_units_replay(tmp_path, monkeypatch, file_count=12)
+    record = dict(task(root), task_id="bulk", started_at="2026-12-30T03:15:00+00:00", finished_at="2026-12-30T03:25:00+00:00")
+    for name in changed:
+        (units / name).write_text("bulk-secret")
+    change_audit.settle(record, root, placed=False)
+    delivered = _claim_all(plane)
+    assert len(delivered) == 1 and delivered[0][0] == authority.NOTICE_DIGEST_KIND
+    body = delivered[0][1]
+    for name in changed[:10]:
+        assert name in body
+    assert changed[10] not in body and changed[11] not in body
+    assert "+2 more" in body
+    assert str(tmp_path) not in body and "bulk-secret" not in body
+
+
+def test_second_change_and_change_back_each_send_new_drift_notice(tmp_path, monkeypatch):
+    """AC-02: a second change of the same files and changing a file back each produce a new notice."""
+    root, units, changed, plane = _setup_units_replay(tmp_path, monkeypatch, file_count=1)
+    unit = units / changed[0]
+    sent = []
+    real_alert = change_audit._alert
+    monkeypatch.setattr(change_audit, "_alert", lambda *a, **kw: (sent.append((a, kw)), real_alert(*a, **kw))[1])
+
+    first_a = dict(task(root), task_id="c1a", run_nonce="1" * 32)
+    first_b = dict(task(root), task_id="c1b", run_nonce="2" * 32)
+    unit.write_text("v2")
+    change_audit.settle(first_a, root, placed=False)
+    change_audit.settle(first_b, root, placed=False)
+    assert len(sent) == 1
+
+    second = dict(task(root), task_id="c2", run_nonce="3" * 32)
+    unit.write_text("v3-different")
+    change_audit.settle(second, root, placed=False)
+    assert len(sent) == 2
+
+    reverted = dict(task(root), task_id="c3", run_nonce="4" * 32)
+    unit.write_text("before-secret")
+    change_audit.settle(reverted, root, placed=False)
+    assert len(sent) == 3
+
+    # Exact synthetic fingerprint reversal (A -> B then B -> A) also produces two distinct notices.
+    change_audit._notify({"task_id": "s1", "run_nonce": "5" * 32}, {
+        "unreported": [], "out_of_scope": [], "inventory_incomplete": False,
+        "actual": {"protected": ["units.user"]}, "fingerprints": {"units.user": ["a" * 64, "b" * 64]},
+    })
+    change_audit._notify({"task_id": "s2", "run_nonce": "6" * 32}, {
+        "unreported": [], "out_of_scope": [], "inventory_incomplete": False,
+        "actual": {"protected": ["units.user"]}, "fingerprints": {"units.user": ["b" * 64, "a" * 64]},
+    })
+    assert len(sent) == 5
+    assert len(_claim_all(plane)) == 1  # all five digest notices gather into one unread digest
+
+
+def test_concurrent_tasks_ending_together_send_one_digest_notice(tmp_path, monkeypatch):
+    """AC-02: two tasks ending at the same instant serialize and deliver one notice, never none."""
+    from lu_machinery.fleet_comms import authority
+
+    root, units, changed, plane = _setup_units_replay(tmp_path, monkeypatch, file_count=2)
+    records = [dict(task(root), task_id=f"race-{i}", run_nonce=f"{i:032x}") for i in range(2)]
+    for name in changed:
+        (units / name).write_text("concurrent-edit")
+    barrier = threading.Barrier(2)
+    calls: list[str] = []
+    real_alert = change_audit._alert
+    monkeypatch.setattr(change_audit, "_alert", lambda key, msg, **kw: (calls.append(key), real_alert(key, msg, **kw))[1])
+
+    def run_one(rec: dict) -> None:
+        barrier.wait(timeout=5)
+        change_audit.settle(rec, root, placed=False)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for fut in [pool.submit(run_one, rec) for rec in records]:
+            fut.result(timeout=10)
+    assert all(rec["change_audit"]["actual"]["protected"] == ["units.user"] for rec in records)
+    assert len(calls) == 1
+    delivered = _claim_all(plane)
+    assert len(delivered) == 1 and delivered[0][0] == authority.NOTICE_DIGEST_KIND
+
+
+def test_crash_between_notice_and_note_still_delivers_at_least_one_notice(tmp_path, monkeypatch):
+    """AC-02: a crash before sending or between sending and writing the note never loses the notice."""
+    from lu_machinery.fleet_comms import authority
+
+    root, units, changed, plane = _setup_units_replay(tmp_path, monkeypatch, file_count=1)
+    r1 = dict(task(root), task_id="crash-1", run_nonce="1" * 32)
+    r2 = dict(task(root), task_id="crash-2", run_nonce="2" * 32)
+    (units / changed[0]).write_text("crash-edit")
+
+    # Failure while writing the note after sending must still have delivered the notice.
+    monkeypatch.setattr(change_audit.placement_base, "_write_json", Mock(side_effect=OSError("disk full")))
+    change_audit.settle(r1, root, placed=False)
+    change_audit.settle(r2, root, placed=False)
+    delivered = _claim_all(plane)
+    assert len(delivered) == 1 and delivered[0][0] == authority.NOTICE_DIGEST_KIND
+
+    # Failure while sending the notice must not mark the change reported; a later task still delivers it.
+    (units / changed[0]).write_text("crash-edit-2")
+    r3 = dict(task(root), task_id="crash-3", run_nonce="3" * 32)
+    r4 = dict(task(root), task_id="crash-4", run_nonce="4" * 32)
+    (units / changed[0]).write_text("crash-edit-3")
+    real_alert = change_audit._alert
+    monkeypatch.setattr(change_audit, "_alert", Mock(side_effect=RuntimeError("comms down")))
+    change_audit.settle(r3, root, placed=False)
+    assert "alert_delivery_failed" in r3["change_audit"]["gaps"]
+    monkeypatch.setattr(change_audit, "_alert", real_alert)
+    change_audit.settle(r4, root, placed=False)
+    delivered2 = _claim_all(plane)
+    assert len(delivered2) == 1 and delivered2[0][0] == authority.NOTICE_DIGEST_KIND
+
+
+def test_unreadable_drift_note_still_sends_notice(tmp_path, monkeypatch):
+    """AC-02: a corrupt or unreadable drift note fails open to at least one notice, never none."""
+    from lu_machinery.fleet_comms import authority
+
+    root, units, changed, plane = _setup_units_replay(tmp_path, monkeypatch, file_count=1)
+    note = tmp_path / "change-audit" / "drift-notices.json"
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text("{corrupt json", encoding="utf-8")
+    r1 = dict(task(root), task_id="corrupt-note", run_nonce="1" * 32)
+    (units / changed[0]).write_text("after-corrupt")
+    change_audit.settle(r1, root, placed=False)
+    delivered = _claim_all(plane)
+    assert len(delivered) == 1 and delivered[0][0] == authority.NOTICE_DIGEST_KIND
+
+    # Directory where the note file belongs (unreadable regular file).
+    note.unlink()
+    note.mkdir()
+    r2 = dict(task(root), task_id="dir-note", run_nonce="2" * 32)
+    (units / changed[0]).write_text("after-dir")
+    change_audit.settle(r2, root, placed=False)
+    delivered2 = _claim_all(plane)
+    assert len(delivered2) == 1 and delivered2[0][0] == authority.NOTICE_DIGEST_KIND
+
+
+def test_placed_peer_without_drift_details_still_deduplicates_and_uses_digest(tmp_path, monkeypatch):
+    """CLASS-FIRST: an older peer capture with fingerprints only still deduplicates into one digest notice."""
+    from lu_machinery.fleet_comms import authority
+
+    root, _, _, plane = _setup_units_replay(tmp_path, monkeypatch, file_count=1)
+    peer = {"files": [], "dirty": [], "gaps": [], "fingerprints": {"units.user": ["1" * 64, "2" * 64]}}
+    calls = []
+    real_alert = change_audit._alert
+    monkeypatch.setattr(change_audit, "_alert", lambda *a, **kw: (calls.append(a), real_alert(*a, **kw))[1])
+    for i in range(2):
+        rec = dict(task(root), task_id=f"old-peer-{i}", run_nonce=f"{i:032x}", audit_peer=dict(peer),
+                   started_at="2026-12-30T03:19:00+00:00", finished_at="2026-12-30T03:22:00+00:00")
+        change_audit.settle(rec, root, placed=True)
+        assert rec["change_audit"]["actual"]["protected"] == ["units.user"]
+    assert len(calls) == 1
+    delivered = _claim_all(plane)
+    assert len(delivered) == 1 and delivered[0][0] == authority.NOTICE_DIGEST_KIND
+    assert "units.user" in delivered[0][1] and "03:19" in delivered[0][1]
 
 
 def test_boundary_inventory_is_checked_for_identity_and_does_not_leak_host_paths(tmp_path):
