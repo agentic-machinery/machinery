@@ -2241,8 +2241,7 @@ class GitHubClient:
         deadline = _REQUESTS_END.get()
         if timeout is not None:
             deadline = min(deadline or math.inf, time.monotonic() + timeout)
-        waited = False
-        slot = None
+        waited, slot = False, None
         while request.call_class != "landing":
             kept = self.cache_dir, self._memory_db
             try:
@@ -2277,7 +2276,9 @@ class GitHubClient:
         if waited and deadline is not None:
             timeout = deadline - time.monotonic()
             if timeout <= 0:
-                return timeout, slot, ("secondary_hold", math.ceil(self.clock() + 1))
+                if slot:
+                    self._count(endpoint, 599, pool=pool, slot=slot)
+                return timeout, None, ("secondary_hold", math.ceil(self.clock() + 1))
         return timeout, slot, None
 
     def _count(self, endpoint, status, *, pool, outcome="sent", limit=None, slot=None):
@@ -2299,10 +2300,8 @@ class GitHubClient:
                     if status == 599:
                         db.execute("DELETE FROM usage WHERE rowid=? AND at=?", slot)
                     else:
-                        db.execute(
-                            "UPDATE usage SET status=?,outcome=?,reason=?,reset_in=? WHERE rowid=? AND at=?",
-                            (status, outcome, reason, reset_in, *slot),
-                        )
+                        values = (status, outcome, reason, reset_in, *slot)
+                        db.execute("UPDATE usage SET status=?,outcome=?,reason=?,reset_in=? WHERE rowid=? AND at=?", values)
                     return
                 github_usage.record(
                     db, endpoint=endpoint, status=status, pool=pool, outcome=outcome, reason=reason, reset_in=reset_in
@@ -2506,13 +2505,13 @@ class GitHubClient:
 
         template = github_usage.endpoint_template(method, resource_path)
 
-        def refused_response(refusal, slot=None):
+        def refused_response(refusal):
             if budget_policy is not None and resource == "core" and normalized.settled_class() is None:
                 budget_policy.note_refusal()
             answer = deferred(*refusal)
             if normalized.settled_class() != "landing":
                 self._count(
-                    template, None, pool=resource, outcome="cache_hit" if answer.stale else "refused", limit=refusal, slot=slot
+                    template, None, pool=resource, outcome="cache_hit" if answer.stale else "refused", limit=refusal
                 )
             return answer
 
@@ -2534,7 +2533,7 @@ class GitHubClient:
             return _unprepared(refused.reason)
         now = self.clock()
         if refusal:
-            return refused_response(refusal, slot)
+            return refused_response(refusal)
         reserved_core_budget = False
         if budget_policy is not None and resource == "core" and normalized.settled_class() is None:
             admitted, cap_refusal = budget_policy.reserve(now, observed_core=observed_core)
@@ -2559,7 +2558,7 @@ class GitHubClient:
             if resp_pool == "core" and resp_budget is not None and not _observation_reset_ignored("core", resp_budget[1], now):
                 response_core = resp_budget
         finally:
-            if slot and (sent_status is None or sent_status == 599):
+            if slot and (sent_status in (None, 599) or normalized.settled_class() == "landing"):
                 self._count(template, 599, pool=resource, slot=slot)
             if reserved_core_budget and budget_policy is not None:
                 # 304 Not Modified does not consume GitHub core quota; 599 has no confirmed response.
@@ -2605,8 +2604,6 @@ class GitHubClient:
         value = result.value
         # 599 has no confirmed response. Landing calls never count.
         counted = response.status != 599 and normalized.settled_class() != "landing"
-        if slot and not counted and response.status != 599:
-            self._count(template, 599, pool=resource, slot=slot)
         # ``limited`` reconciled with the budgets other callers committed, read before this call's
         # own writes: what the refusal reports when those writes cannot get the writer lock. A
         # reader still gets in while another connection holds that lock without committing.
@@ -2635,8 +2632,7 @@ class GitHubClient:
                             committed = _stored_refusal(
                                 committed, db, self.scope, (resource,), normalized.settled_class(), now
                             )
-                        # Complete ordinary reads before any budget writes, so a failed usage update
-                        # cannot roll them back. Share their commit instead of forcing another sync.
+                        # Share the response commit. Complete usage first so its failure cannot roll back budgets.
                         if counted and slot and not limited and response.status in (200, 304) and (budget or cacheable):
                             with suppress(sqlite3.Error):
                                 db.execute("UPDATE usage SET status=? WHERE rowid=? AND at=?", (response.status, *slot))
@@ -5039,7 +5035,7 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
         if budget_policy is not None and "core" in pools and request.settled_class() is None:
             budget_policy.note_refusal()
         if request.settled_class() != "landing":
-            client._count(template, None, pool=pool, outcome="refused", limit=refusal, slot=slot)
+            client._count(template, None, pool=pool, outcome="refused", limit=refusal)
         return _result_process(args, _limited(*refusal), {}, kwargs)
     reserved_core_budget = False
     if budget_policy is not None and "core" in pools and request.settled_class() is None:
