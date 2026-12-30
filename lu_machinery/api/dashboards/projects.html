@@ -8,49 +8,54 @@
 <script src="/machinery.js"></script>
 <link rel="stylesheet" href="/machinery.css">
 <style>
-  main { width: min(100%, 1140px); margin-inline: auto; }
-  main, main [id] { scroll-margin-top: var(--sticky-offset, 96px); }
-  .source-ages { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--muted); margin: 4px 0 8px; }
-  .project-triage { display: grid; grid-template-columns: minmax(5.5em, auto) minmax(0, 1fr); gap: 4px 10px; margin: 2px 0; font-size: 13px; }
-  .project-triage dt { color: var(--muted); font-weight: 600; }
-  .project-triage dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-  .project-gap { margin: 2px 0; font-size: 12px; overflow-wrap: anywhere; }
-  .project-sources-note { margin: 2px 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
-  .activity-bar.is-stale { height: 100%; background: var(--bg); border: 1px dotted var(--warn); border-radius: 2px; }
-  .more-goals, .more-blockers, .more-ready, .ready-conflicts { margin: 6px 0 0; }
-  .more-goals summary, .more-blockers summary, .more-ready summary, .ready-conflicts summary, #project-sources summary {
-    display: flex; align-items: center; min-height: 44px; padding: 4px 0; font-size: 13px; font-weight: 600; color: var(--link);
-  }
-  .more-goals summary:focus-visible, .more-blockers summary:focus-visible, .more-ready summary:focus-visible,
-  .ready-conflicts summary:focus-visible, #project-sources summary:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
-  .ready-group-head { margin: 10px 0 4px; font-size: 13px; font-weight: 600; color: var(--fg); }
-  .source-reading-list { display: grid; gap: 8px; margin-top: 6px; }
-  .source-reading-row { border-top: 1px solid var(--line); padding-top: 6px; }
-  .source-reading-row:first-child { border-top: 0; padding-top: 0; }
-  .source-reading-row h3 { margin: 0 0 2px; font-size: 13px; color: var(--fg); }
-  .goal-status { margin: 6px 0 10px; }
-  .goal-status h4 { margin: 0 0 2px; }
-  .lesson-tracks { margin: 4px 0; padding: 0; list-style: none; display: grid; gap: 2px 16px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr)); }
-  .goal-status-text { margin: 0 0 6px; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
-  .landed-sub { margin: 10px 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
-  .cell-val { min-width: 0; overflow-wrap: anywhere; }
+  main { width: min(100%, 1160px); margin-inline: auto; }
+  .proj-notice { margin: 0 0 10px; padding: 8px 12px; border: 1px solid var(--line); border-left: 4px solid var(--warn); border-radius: 8px; background: var(--card); font-size: 13.5px; }
+  .proj-notice p { margin: 2px 0; }
+  .proj-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  .proj-table th { text-align: left; font-size: 12px; font-weight: 600; color: var(--muted); padding: 6px 10px 6px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  .proj-table td { padding: 8px 10px 8px 0; border-bottom: 1px solid var(--line); vertical-align: top; min-width: 0; overflow-wrap: anywhere; }
+  .proj-table tr:last-child td { border-bottom: 0; }
+  .proj-table td.num, .proj-table th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .proj-link { font-weight: 600; text-decoration: none; color: var(--link); }
+  .proj-link:hover { text-decoration: underline; }
+  .proj-dot { display: inline-block; width: 8px; height: 8px; border-radius: 999px; margin-right: 6px; vertical-align: middle; background: var(--project-accent, var(--muted)); }
+  .proj-sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .proj-pill { display: inline-block; padding: 1px 7px; border-radius: 999px; border: 1px solid currentColor; font-size: 11.5px; font-weight: 600; line-height: 1.4; white-space: nowrap; }
+  .proj-pill.is-bad { color: var(--bad); background: var(--bad-fill); }
+  .proj-pill.is-warn { color: var(--warn); background: var(--warn-fill); }
+  .proj-pill.is-ok { color: var(--ok); background: var(--ok-fill); }
+  .proj-pill.is-muted { color: var(--muted); background: var(--bg); }
+  .changes-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 14px; margin-bottom: 6px; }
+  .changes-head h2 { margin: 0; }
+  .changes-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; font-size: 13px; color: var(--muted); }
+  .proj-all-link { display: inline-flex; align-items: center; gap: 4px; margin-top: 8px; font-size: 13.5px; font-weight: 600; color: var(--link); text-decoration: none; }
+  .proj-all-link:hover { text-decoration: underline; }
+  .detail-section { margin-top: 14px; }
+  .detail-section h3 { margin: 0 0 6px; font-size: 15px; color: var(--fg); }
+  .lesson-tracks { margin: 4px 0 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; color: var(--muted); }
+  .activity-row { display: grid; grid-template-columns: 110px minmax(0, 1fr) 54px; gap: 8px; align-items: center; margin: 4px 0; font-size: 12.5px; }
+  .activity-bars { display: grid; grid-template-columns: repeat(14, minmax(0, 1fr)); gap: 3px; height: 22px; align-items: end; }
+  .activity-slot { height: 100%; display: flex; align-items: end; }
+  .activity-bar { width: 100%; min-height: 2px; border-radius: 2px; background: var(--ok); }
+  .activity-bar.is-prs { background: var(--link); }
+  .activity-bar.is-zero { height: 2px; background: var(--line); }
+  .activity-bar.is-unknown { height: 100%; background: var(--bg); border: 1px dashed var(--warn); }
+  .activity-total { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+  .detail-list { margin: 4px 0 0; padding-left: 18px; font-size: 13.5px; }
+  .detail-list li { margin: 3px 0; }
   @media (max-width: 640px) {
-    .stacked td:first-child { display: block; }
-  }
-  @media (max-width: 370px) {
-    .project-triage { grid-template-columns: minmax(0, 1fr); gap: 2px; }
-    .project-triage dt { margin-top: 4px; }
-    .source-ages { flex-direction: column; gap: 2px; }
+    .proj-table th, .proj-table td { padding: 6px 6px 6px 0; }
+    .activity-row { grid-template-columns: 92px minmax(0, 1fr) 44px; }
   }
 </style>
 </head>
-<body>
+<body data-monitor-projects>
 <a class="skip" href="#main">Skip to main content</a>
 <header class="machinery-topbar" data-machinery-topbar>
   <div class="header-top">
     <div class="title">
       <h1>Projects</h1>
-      <p class="purpose">What moved, what is stuck and on what, what can start next, and 14-day UTC history per project.</p>
+      <p class="purpose">How far each project is, who works on it now, what stands still and why, and changes waiting to land.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -67,2085 +72,1657 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
-  <section class="wide stacked" id="projects">
-    <h2>Projects <span class="age" id="projects-age"></span></h2>
-    <p id="projects-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
-    <nav id="project-picker" class="monitor-project-nav" aria-label="Named projects"></nav>
-    <details id="project-sources" class="monitor-project-detail" hidden>
-      <summary id="project-sources-label">Monitor sources</summary>
-      <div id="project-source-readings"></div>
-    </details>
-    <div id="projects-live">Loading…</div>
-    <div id="projects-content" hidden></div>
-  </section>
-  <section class="wide stacked" id="blockers">
-    <div id="planning-top-blockers"><h2>Top blockers</h2><p class="muted">Loading…</p></div>
-  </section>
-  <section class="wide stacked" id="planning-sections">
-    <div id="planning-ready-now"><h2>Ready to start</h2><p class="muted">Loading…</p></div>
-    <details id="other-blocked" hidden>
-      <summary id="other-blocked-summary">Blocked issues outside open milestones</summary>
-      <div id="other-blocked-body"></div>
-    </details>
-    <details id="unknown-milestone-blocked" hidden>
-      <summary id="unknown-milestone-blocked-summary">Blocked issues (milestone membership unknown)</summary>
-      <div id="unknown-milestone-blocked-body"></div>
-    </details>
-  </section>
+  <div id="projects-overview">
+    <div id="projects-notice" class="proj-notice" hidden></div>
+    <section class="wide stacked" id="projects" aria-labelledby="projects-heading">
+      <h2 id="projects-heading">Projects</h2>
+      <p id="projects-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+      <div id="projects-table-content">Loading…</div>
+    </section>
+    <section class="wide stacked" id="changes" aria-labelledby="changes-heading">
+      <div class="changes-head">
+        <h2 id="changes-heading">Changes written and not landed</h2>
+        <div id="changes-meta" class="changes-meta"></div>
+      </div>
+      <div id="changes-content">Loading…</div>
+    </section>
+  </div>
+  <div id="projects-detail" class="detail-host" hidden></div>
 </main>
 <script>
 "use strict";
 const {
-  escapeHtml, safeHttpUrl, toDate, utc, span, plainAge, labelled, td, chip,
-  fetchJson, snapshotClockStamp, panelAgeSeconds, panelBoundSeconds, createPanelRunner,
-  projectDisplayName, projectAnchorId,
-  monitorCatalogNotice, projectAccent, panelFreshness,
+  escapeHtml, safeHttpUrl, toDate, labelled, td,
+  fetchJson, snapshotClockStamp, panelAgeSeconds, panelBoundSeconds, panelFreshness,
+  prSnapshotState, sourceFreshness, projectDisplayName, monitorCatalogNotice,
+  displayWho, formatAreaName, formatReaderClock, formatReaderDay, formatOldReading,
+  createDetailRouter, detailHref, restoreReturnPosition, replaceHtmlPreservingFocus,
+  isRefusal, failureSentence, workLabel,
 } = Machinery;
 
+const MILESTONES_URL = "/api/milestones?view=monitor";
+const AREAS_URL = "/api/session-streams/v1/coordinators";
+const PRS_URL = "/api/git/pull-requests?view=monitor";
+const BRIEF_URL = "/api/monitor/brief/v1";
 const PLANNING_URL = "/api/fleet/model-stats/planning?view=monitor";
-const ALL_PROJECT_SOURCES = ["milestones", "planning", "pull_requests", "owner_waits", "journal"];
-const PROJECT_SOURCE_LABELS = {
-  pull_requests: "Pull requests", journal: "Journal", milestones: "Milestones",
-  owner_waits: "Owner waits", planning: "Planning",
-};
-const MILESTONES_STALE_AFTER_S = 420;
-const PLANNING_STALE_AFTER_S = 420;
-const HISTORY_STALE_AFTER_S = 5400;
-const DAY_MS = 86400000;
-const TOP_BLOCKERS_VISIBLE = 5;
-const READY_VISIBLE = 8;
-const STICKY_HEADER_MAX_VIEWPORT_SHARE = 0.5;
-const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+
+const MILESTONES_FRESH_S = 420;
+const PLANNING_FRESH_S = 420;
+const HISTORY_FRESH_S = 5400;
+const AREAS_FRESH_S = 60;
+const PLANNED_START_GRACE_MS = 15 * 60 * 1000; // not-a-parameter: 15-minute grace window mirroring session_streams_router._PLANNED_START_GRACE
+const CLOCK_SLACK_MS = 2000; // not-a-parameter: rounding between browser wall and monotonic clocks
+const MAX_OVERVIEW_PROJECTS = 8;
+const MAX_OVERVIEW_GROUPS = 8;
+const MAX_DETAIL_CHANGES = 20;
+const MAX_DETAIL_BLOCKERS = 5;
+const MAX_DETAIL_READY = 5;
+
 const ISSUE_REF_RE = /^([A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*)#([1-9][0-9]*)$/;
-const UTC_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const GITHUB_URL_REPO_RE = /^https:\/\/github\.com\/([A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*)\//i;
+const RUN_ID_RE = /^[a-f0-9]{32}$/i;
+const LESSON_LOCALES = Object.freeze({en: "English", uk: "Ukrainian"});
 
-// Every card uses these two readings. The registry selects the additional sources.
-function cardSources(sources) {
-  return new Set([...sources, "milestones", "planning"]);
+const AREA_TO_PROJECT = Object.freeze({
+  "epic:13636": "kd",
+  "epic:7994": "lu",
+  "epic:2836": "lu",
+  "epic:4431": "lu",
+  "epic:14937": "lu",
+  "epic:4387": "lu",
+  "epic:11151": "lu",
+  "epic:4706": "lu",
+  "epic:6321": "lu",
+  "epic:4274": "lu",
+  "epic:3120": "lu",
+  "epic:10453": "lu",
+  "epic:11254": "machinery",
+  "epic:5703": "machinery",
+  "epic:7919": "machinery",
+  "epic:15125": "machinery",
+  "epic:1415": "machinery",
+  "area:routing": "machinery",
+  "area:regular-prompts": "machinery",
+  "cto": "machinery",
+  "epic:13277": "ukrainian-llm-eval",
+});
+
+const SCOPE_TO_AREA = Object.freeze({
+  a1: "A1 lessons", a2: "A2 lessons", b1: "B1 lessons", b2: "B2 lessons", c1: "C1 lessons", c2: "C2 lessons",
+  bio: "History and lives", folk: "Folk stories", hist: "History and lives",
+  video: "Our films", film: "Our films", films: "Our films",
+  monitor: "Monitor: API and pages", ci: "Technical debt and hygiene",
+  review: "Technical debt and hygiene", deps: "Technical debt and hygiene",
+  "deps-dev": "Technical debt and hygiene", api: "Monitor: API and pages",
+  routing: "Model, account and server routing",
+});
+
+const SCOPE_PLAIN = Object.freeze({
+  a1: "A1", a2: "A2", b1: "B1", b2: "B2", c1: "C1", c2: "C2",
+  bio: "Lives and history", folk: "Folk stories", hist: "Lives and history",
+  video: "Film", film: "Film", films: "Film",
+  monitor: "Monitor", ci: "Checks", review: "Review", api: "API",
+  home: "Front page", retention: "Storage", security: "Security",
+  deps: "Dependency update", "deps-dev": "Dependency update",
+});
+
+const PLAIN_REASONS = Object.freeze({
+  goal_not_marked: "no open goal is marked",
+  goal_ambiguous: "more than one goal is marked",
+  goal_text_empty: "goal wording is empty",
+  goal_unknown: "goal is not known",
+  goal_issue_totals_unavailable: "GitHub totals could not be read",
+  goal_dependencies_unresolved: "some ticket links could not be read",
+  planning_unavailable: "planning data could not be read",
+  planning_incomplete: "planning data is incomplete",
+  source_snapshots_differ: "sources are catching up",
+  history_unavailable: "recent history could not be read",
+  history_page_limit: "history is incomplete",
+  history_days_uncovered: "not all 14 days were read",
+  utc_day_changed: "waiting for today's count",
+  worker_snapshot_not_live: "running agents list is not current",
+  public_visibility_unconfirmed: "waiting to confirm public visibility",
+  lesson_report_not_read: "lesson report not read yet",
+  lesson_report_unreachable: "KubeDojo lesson report did not answer",
+  lesson_report_incomplete: "KubeDojo lesson report is incomplete",
+  lesson_report_unreadable: "lesson report could not be read",
+  github_rate_limited: "GitHub rate limit reached",
+  github_authentication_failed: "GitHub sign-in failed",
+  github_not_found: "GitHub repository not found",
+  github_timeout: "GitHub timed out",
+  github_unavailable: "GitHub could not be read",
+  milestone_source_unavailable: "goals could not be read",
+  reading_expired: "waiting for a fresh count",
+  reading_age_unknown: "reading time is not known",
+});
+
+function isNonNegInt(v) {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0;
 }
 
-function isNonNegInt(value) {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0;
-}
-
-function isFiniteNonNeg(value) {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+function isFiniteNonNeg(v) {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0;
 }
 
 function plural(n, one, many) {
   return `${n} ${n === 1 ? one : many}`;
 }
 
-function knownCount(n, exact) {
-  return exact ? String(n) : `at least ${n}`;
+function plainReason(code) {
+  if (!code) return "";
+  const raw = String(code).trim();
+  if (Object.hasOwn(PLAIN_REASONS, raw)) return PLAIN_REASONS[raw];
+  return raw
+    .replaceAll("_", " ")
+    .replace(/\bstale\b/gi, "old")
+    .replace(/\btask\b/gi, "work")
+    .replace(/\blane\b/gi, "area")
+    .replace(/\bseat\b/gi, "lead")
+    .replace(/\bepic\b/gi, "goal")
+    .replace(/\butc\b/gi, "day");
 }
 
-function renderTable(headers, rows, numericCols = [], caption = null) {
-  const numSet = new Set(numericCols);
-  const head = headers
-    .map((h, i) => `<th scope="col"${numSet.has(i) ? ' class="num"' : ""}>${escapeHtml(h)}</th>`)
-    .join("");
-  const body = rows.map(cells => `<tr>${labelled(cells, headers)}</tr>`).join("");
-  const cap = caption ? `<caption class="warn">${escapeHtml(caption)}</caption>` : "";
-  return `<table>${cap}<thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+function oldReadingText(observedIso, now = Date.now()) {
+  return formatOldReading(observedIso, now);
 }
 
-function milestoneClosedUrl(slug, number) {
-  if (typeof slug !== "string" || !SLUG_RE.test(slug)) return null;
-  if (!Number.isInteger(number) || number <= 0) return null;
-  return safeHttpUrl(`https://github.com/${slug}/milestone/${number}?closed=1`);
+function formatClockTime(iso, now = Date.now()) {
+  const dt = toDate(iso);
+  if (!dt) return "";
+  return formatReaderClock(iso, now);
 }
 
-function issueRefRepo(ref) {
-  if (typeof ref !== "string") return null;
-  const match = ISSUE_REF_RE.exec(ref);
-  return match ? match[1].toLowerCase() : null;
+function formatLocalHHMM(dt) {
+  return `${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}`;
 }
 
-function issueJoinKey(repoSlug, number) {
-  if (typeof repoSlug !== "string" || !repoSlug || !Number.isInteger(number) || number <= 0) return null;
-  return `${repoSlug.toLowerCase()}#${number}`;
+function sameLocalDay(a, b) {
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
 }
 
-function issueRefLink(ref, currentRepoSlug = null) {
-  if (ref === null || ref === undefined) return "Private issue";
-  const raw = String(ref);
-  const match = ISSUE_REF_RE.exec(raw);
-  if (!match) return escapeHtml(raw);
-  const [, slug, num] = match;
-  const display = currentRepoSlug && slug.toLowerCase() === currentRepoSlug.toLowerCase()
-    ? `#${num}` : raw;
-  const url = safeHttpUrl(`https://github.com/${slug}/issues/${num}`);
-  return url ? `<a href="${escapeHtml(url)}">${escapeHtml(display)}</a>` : escapeHtml(display);
+function formatPlannedStartLabel(iso, now = Date.now()) {
+  const dt = toDate(iso);
+  if (!dt) return "";
+  const ref = new Date(now);
+  if (sameLocalDay(dt, ref)) return `starts at ${formatLocalHHMM(dt)}`;
+  return `starts ${formatReaderClock(iso, now)}`;
 }
 
-function buildIssueTitleMap(data, plan) {
-  const titles = new Map();
-  const repos = Array.isArray(data?.repositories) ? data.repositories : [];
-  for (const repo of repos) {
-    if (!repo || repo.private || typeof repo.repository !== "string" || !repo.repository) continue;
-    for (const ms of Array.isArray(repo.milestones) ? repo.milestones : []) {
-      for (const issue of Array.isArray(ms?.issues) ? ms.issues : []) {
-        const key = issueJoinKey(repo.repository, issue?.number);
-        if (key && typeof issue.title === "string" && issue.title.trim()) {
-          titles.set(key, issue.title.trim());
-        }
-      }
-    }
+function formatWhoShort(value) {
+  if (!value || typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (trimmed.toUpperCase() === "CTO") return "CTO";
+  return displayWho(trimmed) || trimmed;
+}
+
+const WORKER_ROLE_PLAIN = Object.freeze({
+  implementer: "Writing code",
+  author: "Writing code",
+  reviewer: "Reviewing",
+  quality: "Checking quality",
+  researcher: "Researching",
+  recon: "Researching",
+  orchestrator: "Leading area",
+  driver: "Leading area",
+  worker: "Working",
+  read_only: "Reading",
+});
+
+function plainWorkTitle(item) {
+  if (!item || typeof item !== "object") return "Work in progress";
+  if (item.private) return "Private work";
+  const raw = typeof workLabel === "function" ? workLabel(item) : (item.title || "");
+  const cleaned = humanizeChangeTitle(raw)
+    .replace(/\bRead-only task\b/gi, "Reading")
+    .replace(/\btask\b/gi, "work");
+  return cleaned || "Work in progress";
+}
+
+function plainWorkerJob(worker) {
+  if (!worker || typeof worker !== "object") return "Working";
+  const role = typeof worker.role === "string" ? worker.role.toLowerCase() : "";
+  if (Object.hasOwn(WORKER_ROLE_PLAIN, role)) return WORKER_ROLE_PLAIN[role];
+  const raw = typeof worker.job === "string" ? worker.job.replace(/\s*\([^)]*#\d+\)\s*/g, "").trim() : "";
+  return raw ? raw.replaceAll("_", " ") : "Working";
+}
+
+function readingObservedIso(reading, data, now = Date.now()) {
+  if (data && typeof data.observed_at === "string" && toDate(data.observed_at)) return data.observed_at;
+  if (data && typeof data.generated_at === "string" && toDate(data.generated_at)) return data.generated_at;
+  const ageS = panelAgeSeconds(reading, now);
+  if (ageS !== null && Number.isFinite(now)) {
+    return new Date(now - ageS * 1000).toISOString();
   }
-  if (plan?.usable) {
-    for (const list of [plan.blockers, plan.readyList, plan.readyNow]) {
-      for (const row of Array.isArray(list) ? list : []) {
-        if (row && typeof row.ref === "string" && typeof row.title === "string" && row.title.trim()) {
-          const key = row.ref.toLowerCase();
-          if (!titles.has(key)) titles.set(key, row.title.trim());
-        }
-      }
-    }
-  }
-  return titles;
-}
-
-function issueWithTitleLink(ref, titleMap, currentRepoSlug = null) {
-  if (ref === null || ref === undefined) return "Private issue";
-  const raw = String(ref);
-  const match = ISSUE_REF_RE.exec(raw);
-  if (!match) return escapeHtml(raw);
-  const [, slug, num] = match;
-  const url = safeHttpUrl(`https://github.com/${slug}/issues/${num}`);
-  const title = titleMap instanceof Map ? titleMap.get(raw.toLowerCase()) : null;
-  if (title) {
-    const numLink = url ? `<a href="${escapeHtml(url)}">#${escapeHtml(num)}</a>` : `#${escapeHtml(num)}`;
-    return `${escapeHtml(title)} (${numLink})`;
-  }
-  const display = currentRepoSlug && slug.toLowerCase() === currentRepoSlug.toLowerCase() ? `#${num}` : raw;
-  return url ? `<a href="${escapeHtml(url)}">${escapeHtml(display)}</a>` : escapeHtml(display);
-}
-
-function anchorSlug(label) {
-  const cleaned = String(label || "repo").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
-  return cleaned || "repo";
-}
-
-function shortRepoMap(repos) {
-  const counts = new Map();
-  const named = new Map();
-  for (const repo of repos) {
-    if (!repo || repo.private || typeof repo.repository !== "string" || !repo.repository) continue;
-    const short = repo.repository.includes("/") ? repo.repository.split("/").pop() : repo.repository;
-    counts.set(short.toLowerCase(), (counts.get(short.toLowerCase()) || 0) + 1);
-    if (repo.monitor_key) named.set(repo.repository.toLowerCase(), projectDisplayName(repo));
-  }
-  return slug => {
-    if (typeof slug !== "string" || !slug) return "(unknown repo)";
-    if (named.has(slug.toLowerCase())) return named.get(slug.toLowerCase());
-    const short = slug.includes("/") ? slug.split("/").pop() : slug;
-    return (counts.get(short.toLowerCase()) || 0) > 1 ? slug : short;
-  };
-}
-
-function milestoneFreshness(data, milestoneReading = null, now = Date.now()) {
-  const baseAge = isFiniteNonNeg(data?.age_seconds) ? data.age_seconds : null;
-  const snapState = milestoneReading && typeof milestoneReading.state === "string"
-    ? milestoneReading.state.trim().toLowerCase() : "";
-  const partial = data?.status !== "ok" || snapState === "unavailable";
-  if (!milestoneReading) {
-    const stale = Boolean(data?.stale) || (baseAge !== null && baseAge > MILESTONES_STALE_AFTER_S);
-    return {stale, partial, ageS: baseAge, elapsedS: 0, serverNow: null};
-  }
-  const ageS = panelAgeSeconds(milestoneReading, now);
-  const boundS = panelBoundSeconds(milestoneReading) ?? MILESTONES_STALE_AFTER_S;
-  const stale = Boolean(data?.stale) || snapState === "stale" || ageS === null || ageS > boundS;
-  const elapsedS = ageS !== null && baseAge !== null ? Math.max(0, ageS - baseAge) : 0;
-  return {stale, partial, ageS: ageS !== null ? ageS : baseAge, elapsedS, serverNow: serverClock(milestoneReading, now)};
-}
-
-function historyFreshness(history, milestoneFresh, now = Date.now()) {
-  if (!history || typeof history !== "object") {
-    return {status: "unavailable", stale: false, ageS: null};
-  }
-  const rawStatus = typeof history.status === "string" ? history.status : "unknown";
-  if (rawStatus === "pending") return {status: "pending", stale: false, ageS: null};
-  const baseAge = isFiniteNonNeg(history.age_seconds) ? history.age_seconds : null;
-  const elapsed = milestoneFresh && isFiniteNonNeg(milestoneFresh.elapsedS) ? milestoneFresh.elapsedS : 0;
-  const ageS = baseAge !== null ? baseAge + elapsed : null;
-  const boundS = isFiniteNonNeg(history.stale_after_seconds) && history.stale_after_seconds > 0
-    ? history.stale_after_seconds : HISTORY_STALE_AFTER_S;
-  const todayUtc = Number.isFinite(now) ? new Date(now).toISOString().slice(0, 10) : null;
-  const dayRolled = Boolean(todayUtc && typeof history.utc_day === "string" && history.utc_day !== todayUtc);
-  const stale = Boolean(history.stale) || dayRolled || (ageS !== null && ageS > boundS);
-  return {status: rawStatus, stale, ageS};
-}
-
-function planningAgeSeconds(planning, reading = null, now = Date.now()) {
-  const issues = planning && typeof planning === "object" ? planning.issues : null;
-  const baseAge = issues && isFiniteNonNeg(issues.age_s) ? issues.age_s : null;
-  if (baseAge === null) return null;
-  if (!reading) return baseAge;
-  if (typeof reading.receivedMono === "number") {
-    if (!Number.isFinite(reading.receivedMono)) return null;
-    const monoNow = snapshotClockStamp();
-    if (typeof monoNow !== "number" || !Number.isFinite(monoNow)) return null;
-    const elapsed = Math.max(0, (monoNow - reading.receivedMono) / 1000);
-    const held = typeof reading._heldElapsedS === "number" && Number.isFinite(reading._heldElapsedS)
-      ? Math.max(reading._heldElapsedS, elapsed) : elapsed;
-    reading._heldElapsedS = held;
-    return baseAge + held;
-  }
-  if (typeof reading.receivedAt === "number") {
-    if (!Number.isFinite(reading.receivedAt) || typeof now !== "number" || !Number.isFinite(now)) return null;
-    const elapsed = Math.max(0, (now - reading.receivedAt) / 1000);
-    const held = typeof reading._heldElapsedS === "number" && Number.isFinite(reading._heldElapsedS)
-      ? Math.max(reading._heldElapsedS, elapsed) : elapsed;
-    reading._heldElapsedS = held;
-    return baseAge + held;
-  }
-  return baseAge;
-}
-
-function analyzePlanning(planning, reading = null, now = Date.now()) {
-  if (!planning || typeof planning !== "object" || !planning.issues || typeof planning.issues !== "object") {
-    return {
-      usable: false, complete: false, status: "unknown", ageS: null, workers: "unknown", coverage: {},
-      blockedByRef: new Map(), readyByRef: new Map(), readyNowSet: new Set(), repoCoverage: new Map(),
-      blockers: [], readyList: [], readyNow: [], blockedList: [], partialNote: null,
-    };
-  }
-  const issues = planning.issues;
-  const rawStatus = typeof issues.status === "string" ? issues.status : "unknown";
-  const ageS = planningAgeSeconds(planning, reading, now);
-  const expired = ageS !== null && ageS > PLANNING_STALE_AFTER_S;
-  const status = rawStatus === "pending" ? "pending"
-    : (rawStatus === "stale" || expired) ? "stale"
-    : ((rawStatus === "ok" || rawStatus === "partial") && ageS !== null) ? rawStatus
-    : "unknown";
-  const usable = status === "ok" || status === "partial";
-  const coverage = issues.coverage && typeof issues.coverage === "object" ? issues.coverage : {};
-  const workers = usable && typeof issues.workers === "string" ? issues.workers : "unknown";
-  const blockedByRef = new Map();
-  const readyByRef = new Map();
-  const readyNowSet = new Set();
-  const repoCoverage = new Map();
-  const blockedList = usable && Array.isArray(issues.blocked) ? issues.blocked : [];
-  const readyList = usable && Array.isArray(issues.ready) ? issues.ready : [];
-  const readyNow = usable && workers !== "unknown" && Array.isArray(issues.ready_now) ? issues.ready_now : [];
-  if (usable) {
-    for (const row of blockedList) {
-      if (!row || typeof row.ref !== "string") continue;
-      blockedByRef.set(row.ref.toLowerCase(), {
-        ref: row.ref,
-        blocked_by: Array.isArray(row.blocked_by) ? row.blocked_by : [],
-        private_blockers: isNonNegInt(row.private_blockers) ? row.private_blockers : null,
-      });
-    }
-    for (const row of readyList) {
-      if (!row || typeof row.ref !== "string") continue;
-      readyByRef.set(row.ref.toLowerCase(), typeof row.path_status === "string" ? row.path_status : "ready");
-    }
-    for (const row of readyNow) {
-      if (!row || typeof row.ref !== "string") continue;
-      readyNowSet.add(row.ref.toLowerCase());
-    }
-    if (issues.repository_coverage && typeof issues.repository_coverage === "object") {
-      for (const [slug, cov] of Object.entries(issues.repository_coverage)) {
-        if (typeof slug === "string" && cov && typeof cov === "object") {
-          repoCoverage.set(slug.toLowerCase(), cov);
-        }
-      }
-    }
-  }
-  let partialNote = null;
-  if (status === "partial") {
-    const read = coverage.repositories_read;
-    const total = coverage.repositories_total;
-    partialNote = isNonNegInt(read) && isNonNegInt(total)
-      ? `partial: ${read} of ${total} repos`
-      : "partial";
-  }
-  const complete = status === "ok" && isNonNegInt(coverage.dependency_unknown) && coverage.dependency_unknown === 0;
-  return {
-    usable, complete, status, ageS, workers, coverage,
-    blockedByRef, readyByRef, readyNowSet, repoCoverage,
-    blockers: usable && Array.isArray(issues.blockers) ? issues.blockers : [],
-    readyList, readyNow, blockedList, partialNote,
-  };
-}
-
-function dueDisplay(dueOn, now, isPrivate = false, expired = false) {
-  if (isPrivate) {
-    return {bucket: 2, dueMs: null, overdue: false, unknown: false, label: "withheld", tone: "muted", detail: "due date withheld"};
-  }
-  const unknown = {bucket: 2, dueMs: null, overdue: false, unknown: true, label: "due date unknown", tone: "warn", detail: "due date unknown"};
-  if (expired) return unknown;
-  if (dueOn === null || dueOn === undefined) {
-    return {bucket: 2, dueMs: null, overdue: false, unknown: false, label: "no due date", tone: "muted", detail: "no due date"};
-  }
-  const dueDate = toDate(dueOn);
-  if (!dueDate || typeof now !== "number" || !Number.isFinite(now)) return unknown;
-  const dueMs = dueDate.getTime();
-  const iso = dueDate.toISOString().slice(0, 10);
-  const diffMs = dueMs - now;
-  if (diffMs < 0) {
-    const days = Math.floor(Math.abs(diffMs) / DAY_MS);
-    const spanText = days >= 1 ? `${days} d` : "<1 d";
-    return {
-      bucket: 0, dueMs, overdue: true, unknown: false,
-      label: `Overdue ${spanText}`, tone: "bad",
-      detail: `Overdue ${spanText} (due ${iso} UTC)`,
-    };
-  }
-  const days = Math.ceil(diffMs / DAY_MS);
-  const suffix = days === 0 ? "today" : `${days} d`;
-  return {
-    bucket: 1, dueMs, overdue: false, unknown: false,
-    label: `due ${iso} UTC (${suffix})`, tone: days <= 7 ? "warn" : "",
-    detail: `due ${iso} UTC (${suffix})`,
-  };
-}
-
-function isIssueReadyNow(enriched, plan) {
-  if (!plan.usable || plan.workers === "unknown") return false;
-  return enriched.readyStatus === "ready_now" || (Boolean(enriched.key) && plan.readyNowSet.has(enriched.key));
-}
-
-function privateBlockersText(count, plan) {
-  if (!isNonNegInt(count)) return "private blockers unknown";
-  if (count > 0) return `+${count} private`;
   return null;
 }
 
-function repoExpired(repo, fresh) {
-  if (fresh.stale || repo.stale) return true;
-  return isFiniteNonNeg(repo.age_seconds) && (repo.age_seconds + fresh.elapsedS) > MILESTONES_STALE_AFTER_S;
-}
-
-function repoAgeSeconds(repo, fresh) {
-  const rowAge = isFiniteNonNeg(repo?.age_seconds) ? repo.age_seconds + (fresh?.elapsedS || 0) : null;
-  const snapAge = fresh && isFiniteNonNeg(fresh.ageS) ? fresh.ageS : null;
-  if (rowAge !== null && snapAge !== null) return Math.max(rowAge, snapAge);
-  return rowAge ?? snapAge;
-}
-
-const EXPIRED_JOIN_PLAN = Object.freeze({...analyzePlanning(null), status: "milestones-stale"});
-
-const CLOCK_SLACK_MS = 2000; // not-a-parameter: rounding between the browser's two clocks
-
-// The response carries the time of the server's expiry check. Include the whole request duration
-// so a slow response cannot keep a number past its deadline. A cached HTTP Date can lag indefinitely.
 function serverClock(reading, now) {
   const sent = Date.parse(reading?.servedAt);
-  if (!Number.isFinite(sent) || typeof reading.requestedAt !== "number") return null;
-  // Sleep can pause the monotonic clock and a correction can move the wall clock. Once they disagree, or the wall
-  // clock runs back, the age of this response is unknown until the next one; NaN keeps it so.
-  const wall = now - reading.requestedAt, held = reading._elapsedMs ?? 0;
+  if (!Number.isFinite(sent) || typeof reading?.requestedAt !== "number") return null;
+  const wall = now - reading.requestedAt;
+  const held = reading._elapsedMs ?? 0;
   const mono = typeof reading.requestedMono === "number" ? snapshotClockStamp() - reading.requestedMono : null;
   const reliable = wall >= held - CLOCK_SLACK_MS && (mono === null || Math.abs(wall - mono) <= CLOCK_SLACK_MS);
   reading._elapsedMs = reliable ? Math.max(held, wall, mono ?? 0) : NaN;
   return reliable ? sent + reading._elapsedMs : null;
 }
 
-function goalStatusFor(data, projectKey) {
-  const status = data?.project_status;
-  if (status?.schema_version !== "project-status.v1" || !Array.isArray(status.projects) || !projectKey) return null;
-  return status.projects.find(item => item?.project_key === projectKey) ?? null;
-}
-
-// A reading is current only while the server's clock has not passed its expiry; after that it has no value.
-function currentReading(reading, clock) {
+function currentStatusReading(reading, clock) {
   if (!reading || typeof reading !== "object") return {state: "unknown", reason: "reading_missing", value: null};
   if (reading.state !== "ok") return {...reading, value: null};
   const end = toDate(reading.expires_at);
   if (clock === null || !end) return {...reading, state: "unknown", reason: "reading_age_unknown", value: null};
-  return clock > end.getTime() ? {...reading, state: "stale", reason: "reading_expired", value: null} : reading;
+  return clock > end.getTime() ? {...reading, state: "old", reason: "reading_expired", value: null} : reading;
 }
 
-const GOAL_STATUS_REASONS = {
-  goal_not_marked: "no open milestone is marked as the goal",
-  goal_ambiguous: "more than one open milestone is marked as the goal",
-  goal_text_empty: "the marked milestone does not say what the goal is",
-  goal_unknown: "the current goal is unknown",
-  goal_issue_totals_unavailable: "GitHub's issue totals for this goal were not read",
-  goal_dependencies_unresolved: "an open goal issue has no readable dependency list",
-  planning_unavailable: "dependencies have not been read yet",
-  planning_incomplete: "dependencies were not read completely",
-  source_snapshots_differ: "the sources disagree on which issues are open; the next refresh settles it",
-  history_unavailable: "closed issues have not been read yet",
-  history_page_limit: "the closed issue list is incomplete",
-  history_days_uncovered: "not all 14 days were read",
-  utc_day_changed: "a new UTC day started; waiting for the next read",
-  worker_snapshot_not_live: "the worker list is not current",
-  public_visibility_unconfirmed: "GitHub has not confirmed that this project is public",
-  lesson_report_not_read: "the lesson report has not been read yet",
-  lesson_report_unreachable: "KubeDojo's lesson report did not answer",
-  lesson_report_incomplete: "KubeDojo could not build a complete lesson report",
-  lesson_report_unreadable: "the lesson report has an unexpected form",
-  reading_expired: "the last reading is too old",
-  reading_age_unknown: "the age of the reading is unknown",
-};
-
-function goalStatusGap(reading) {
-  const why = GOAL_STATUS_REASONS[reading.reason] || String(reading.reason || "no reason given").replaceAll("_", " ");
-  const word = {withheld: "Withheld", stale: "Unknown (stale)", partial: "Unknown (incomplete)"}[reading.state] || "Unknown";
-  const observed = toDate(reading.observed_at);
-  return `<span class="warn">${word}</span> — ${escapeHtml(why)}${observed ? ` <span class="muted">(read ${escapeHtml(utc(reading.observed_at))})</span>` : ""}`;
+function milestonesFreshness(data, reading = null, now = Date.now()) {
+  const baseAge = isFiniteNonNeg(data?.age_seconds) ? data.age_seconds : null;
+  const snapState = typeof reading?.state === "string" ? reading.state.trim().toLowerCase() : "";
+  const partial = !data || data.status !== "ok" || snapState === "unavailable";
+  if (!reading) {
+    const old = Boolean(data?.stale) || (baseAge !== null && baseAge > MILESTONES_FRESH_S);
+    return {old, partial, ageS: baseAge, elapsedS: 0, serverNow: null, observedAt: readingObservedIso(null, data, now)};
+  }
+  const ageS = panelAgeSeconds(reading, now);
+  const boundS = panelBoundSeconds(reading) ?? MILESTONES_FRESH_S;
+  const old = Boolean(data?.stale) || snapState === "stale" || ageS === null || ageS > boundS;
+  const elapsedS = ageS !== null && baseAge !== null ? Math.max(0, ageS - baseAge) : 0;
+  return {
+    old, partial, ageS: ageS !== null ? ageS : baseAge, elapsedS,
+    serverNow: serverClock(reading, now),
+    observedAt: readingObservedIso(reading, data, now),
+  };
 }
 
-function goalStatusLine(reading, clock, valid, text) {
-  const now = currentReading(reading, clock);
-  if (now.state !== "ok") return goalStatusGap(now);
-  return valid(now.value) ? text(now.value) : goalStatusGap({...now, state: "unknown", reason: "reading_invalid"});
+function historyFreshness(history, msFresh, now = Date.now()) {
+  if (!history || typeof history !== "object") return {status: "unavailable", old: false, ageS: null, observedAt: null};
+  const status = typeof history.status === "string" ? history.status : "unknown";
+  if (status === "pending") return {status: "pending", old: false, ageS: null, observedAt: null};
+  const baseAge = isFiniteNonNeg(history.age_seconds) ? history.age_seconds : null;
+  const elapsed = msFresh && isFiniteNonNeg(msFresh.elapsedS) ? msFresh.elapsedS : 0;
+  const ageS = baseAge !== null ? baseAge + elapsed : null;
+  const boundS = isFiniteNonNeg(history.stale_after_seconds) && history.stale_after_seconds > 0
+    ? history.stale_after_seconds : HISTORY_FRESH_S;
+  const todayIso = Number.isFinite(now) ? new Date(now).toISOString().slice(0, 10) : null;
+  const dayRolled = Boolean(todayIso && typeof history.utc_day === "string" && history.utc_day !== todayIso);
+  const old = Boolean(history.stale) || dayRolled || (ageS !== null && ageS > boundS);
+  return {status, old, ageS, observedAt: history.observed_at || null};
 }
 
-function renderGoalStatus(status, clock) {
-  const goal = goalStatusLine(status.goal, clock, v => typeof v?.text === "string" && v.text, v => {
-    const url = safeHttpUrl(v.url), title = escapeHtml(v.title || "milestone");
-    return `${escapeHtml(v.text)} <span class="muted">(${url ? `<a href="${escapeHtml(url)}">${title}</a>` : title})</span>`;
-  });
-  const done = goalStatusLine(status.done, clock, v => isNonNegInt(v?.closed) && isNonNegInt(v?.total),
-    v => `${v.closed} of ${plural(v.total, "issue", "issues")} closed`);
-  const blocked = goalStatusLine(status.blocked, clock, isNonNegInt, v => `${plural(v, "open goal issue", "open goal issues")} blocked`);
-  const pace = goalStatusLine(status.pace, clock,
-    v => [v?.closed, v?.earlier, v?.recent].every(isNonNegInt) && UTC_DAY_RE.test(v.window_start) && UTC_DAY_RE.test(v.window_end),
-    v => `${plural(v.closed, "goal issue", "goal issues")} closed in 14 days: ${v.recent} in the last 7, ${v.earlier} in the 7 before `
-      + `<span class="muted">(${escapeHtml(v.window_start)} to ${escapeHtml(v.window_end)} UTC)</span>`);
-  const pulls = goalStatusLine(status.in_progress?.open_pull_requests, clock, isNonNegInt, String);
-  const workers = goalStatusLine(status.in_progress?.live_workers, clock, isNonNegInt, String);
-  return '<section class="goal-status"><h4>Current goal</h4>'
-    + `<p class="goal-status-text">${goal}</p><dl class="project-triage">`
-    + `<dt>Done</dt><dd>${done}</dd><dt>In progress</dt><dd>Open pull requests: ${pulls}<br>Live workers: ${workers}<br>`
-    + '<span class="muted">Whole project, not only this goal</span></dd>'
-    + `<dt>Blocked</dt><dd>${blocked}</dd><dt>Pace</dt><dd>${pace}</dd></dl></section>`;
+function briefElapsedSeconds(reading, now = Date.now()) {
+  if (!reading) return 0;
+  const servedS = Number(reading.ageHeader ?? 0);
+  if (!Number.isFinite(servedS)) return null;
+  let elapsed = 0;
+  if (typeof reading.receivedMono === "number") {
+    if (!Number.isFinite(reading.receivedMono)) return null;
+    const monoNow = snapshotClockStamp();
+    if (typeof monoNow !== "number" || !Number.isFinite(monoNow)) return null;
+    elapsed = Math.max(0, (monoNow - reading.receivedMono) / 1000);
+  } else if (typeof reading.receivedAt === "number" && Number.isFinite(reading.receivedAt) && Number.isFinite(now)) {
+    elapsed = Math.max(0, (now - reading.receivedAt) / 1000);
+  }
+  const held = typeof reading._heldElapsedS === "number" && Number.isFinite(reading._heldElapsedS)
+    ? Math.max(reading._heldElapsedS, elapsed) : elapsed;
+  reading._heldElapsedS = held;
+  return Math.max(0, servedS) + held;
 }
 
-const LESSON_LOCALES = {en: "English", uk: "Ukrainian"};
-
-// The whole project's lessons, per track: the current goal may cover only some of them.
-function renderLessonAcceptance(reading, clock) {
-  const language = code => escapeHtml(LESSON_LOCALES[code] || String(code));
-  const valid = v => isNonNegInt(v?.accepted) && isNonNegInt(v?.total) && Array.isArray(v.tracks) && Array.isArray(v.parked_locales)
-    && v.tracks.every(row => typeof row?.track === "string" && isNonNegInt(row.accepted) && isNonNegInt(row.total));
-  const body = goalStatusLine(reading, clock, valid, v => `${v.accepted} of ${v.total} ${language(v.locale)} lessons accepted`
-    + `<ul class="lesson-tracks">${v.tracks.map(row => `<li>${escapeHtml(row.track)}: ${row.accepted} of ${row.total}</li>`).join("")}</ul>`
-    + (v.parked_locales.length ? `<span class="muted">Parked, not counted: ${v.parked_locales.map(language).join(", ")}</span>` : ""));
-  return `<section class="goal-status"><h4>Accepted lessons by track</h4><div>${body}</div></section>`;
-}
-
-function goalStatusTimeKey(data, fresh) {
-  return (Array.isArray(data?.project_status?.projects) ? data.project_status.projects : []).map(item => [
-    item?.goal, item?.done, item?.blocked, item?.pace, item?.in_progress?.open_pull_requests, item?.in_progress?.live_workers,
-    item?.lessons,
-  ].map(reading => currentReading(reading, fresh.serverNow).state));
-}
-
-function projectsTimeKey(data, fresh, now) {
-  if (!data || typeof data !== "object" || data.status === "pending") return "";
-  const repos = Array.isArray(data.repositories) ? data.repositories : [];
-  const histFresh = historyFreshness(data.history, fresh, now);
-  return JSON.stringify([fresh.stale, histFresh.stale, goalStatusTimeKey(data, fresh), repos.map(repo => {
-    if (!repo || typeof repo !== "object") return null;
-    const expired = repoExpired(repo, fresh);
-    const items = Array.isArray(repo.milestones) ? repo.milestones : [];
-    return [expired, items.map(item => (item && typeof item === "object"
-      ? dueDisplay(item.due_on, now, Boolean(repo.private), expired).label : null))];
-  })]);
-}
-
-function completeMilestoneRepos(data, milestoneReading = null, now = Date.now(), captured = null) {
-  const complete = new Set();
-  if (!data || typeof data !== "object" || data.status === "pending") return complete;
-  const fresh = captured ?? milestoneFreshness(data, milestoneReading, now);
-  if (fresh.stale) return complete;
-  const repos = Array.isArray(data.repositories) ? data.repositories : [];
-  for (const repo of repos) {
-    if (!repo || typeof repo !== "object" || repo.private) continue;
-    if (typeof repo.repository !== "string" || !repo.repository) continue;
-    if (repo.status !== "ok" || repoExpired(repo, fresh)) continue;
-    const milestones = Array.isArray(repo.milestones) ? repo.milestones : null;
-    if (!milestones) continue;
-    if (milestones.every(item => item && typeof item === "object" && item.issues_status === "ok")) {
-      complete.add(repo.repository.toLowerCase());
+function analyzePlanning(planning, reading = null, now = Date.now()) {
+  const empty = {
+    usable: false, complete: false, status: "unknown", ageS: null, workers: "unknown", coverage: {},
+    blockers: [], readyList: [], blockedList: [], repoCoverage: new Map(), observedAt: null,
+  };
+  if (!planning || typeof planning !== "object" || !planning.issues || typeof planning.issues !== "object") return empty;
+  const issues = planning.issues;
+  const raw = typeof issues.status === "string" ? issues.status : "unknown";
+  const baseAge = isFiniteNonNeg(issues.age_s) ? issues.age_s : null;
+  const elapsed = reading ? (briefElapsedSeconds(reading, now) ?? 0) : 0;
+  const ageS = baseAge !== null ? baseAge + Math.max(0, elapsed - Number(reading?.ageHeader ?? 0)) : null;
+  const expired = ageS !== null && ageS > PLANNING_FRESH_S;
+  const status = raw === "pending" ? "pending"
+    : (raw === "stale" || expired) ? "old"
+    : ((raw === "ok" || raw === "partial") && ageS !== null) ? raw : "unknown";
+  const usable = status === "ok" || status === "partial";
+  const coverage = issues.coverage && typeof issues.coverage === "object" ? issues.coverage : {};
+  const repoCoverage = new Map();
+  if (usable && issues.repository_coverage && typeof issues.repository_coverage === "object") {
+    for (const [slug, cov] of Object.entries(issues.repository_coverage)) {
+      if (typeof slug === "string" && cov && typeof cov === "object") repoCoverage.set(slug.toLowerCase(), cov);
     }
   }
-  return complete;
+  return {
+    usable,
+    complete: status === "ok" && isNonNegInt(coverage.dependency_unknown) && coverage.dependency_unknown === 0,
+    status,
+    ageS,
+    workers: usable && typeof issues.workers === "string" ? issues.workers : "unknown",
+    coverage,
+    blockers: usable && Array.isArray(issues.blockers) ? issues.blockers : [],
+    readyList: usable && Array.isArray(issues.ready) ? issues.ready : [],
+    blockedList: usable && Array.isArray(issues.blocked) ? issues.blocked : [],
+    repoCoverage,
+    observedAt: readingObservedIso(reading, planning, now),
+  };
 }
 
-function findHistoryForRepo(history, repo) {
-  if (!repo.key || !Array.isArray(history?.repositories)) return null;
-  return history.repositories.find(item => item && item.key === repo.key
-    && Boolean(item.private) === Boolean(repo.private)
-    && (repo.private || (typeof repo.repository === "string" && typeof item.repository === "string"
-      && item.repository.toLowerCase() === repo.repository.toLowerCase()))) ?? null;
+function activePlannedStartMs(area, now = Date.now()) {
+  if (!area || ["running", "waiting"].includes(area.state)) return null;
+  if (area.attention_reason === "supervisor_dead" || area.attention_reason === "missing") return null;
+  const dt = toDate(area.next_start);
+  if (!dt) return null;
+  const ms = dt.getTime();
+  const ended = toDate(area.ended_at);
+  if (ended && ms <= ended.getTime()) return null;
+  return (now - ms) <= PLANNED_START_GRACE_MS ? ms : null;
 }
 
-function collectProjects(data, globalPlan, now, milestoneReading = null, captured = null) {
-  const repos = Array.isArray(data?.repositories) ? data.repositories : [];
-  const fresh = captured ?? milestoneFreshness(data, milestoneReading, now);
-  const histFresh = historyFreshness(data?.history, fresh, now);
-  const labelRepo = shortRepoMap(repos);
-  const usedAnchors = new Set();
-  const projects = [];
-  const allEntries = [];
-  const repoProblems = [];
+function areaStateOf(area, now = Date.now()) {
+  if (!area || typeof area !== "object") return "unknown";
+  if (area.owner_kind === "external" || area.owner_state === "external") return "external";
+  const plannedMs = activePlannedStartMs(area, now);
+  if (plannedMs !== null && (area.owner_state === "planned" || area.owner_state === "ended_without_successor" || area.attention_reason === "ended_without_successor")) {
+    return "planned";
+  }
+  if (area.owner_state === "planned") return "ended_without_successor";
+  if (typeof area.owner_state === "string" && area.owner_state) return area.owner_state;
+  if (area.attention_reason === "report_overdue") return "silent";
+  if (area.attention_reason === "ended_without_successor") return "ended_without_successor";
+  if (area.state === "running") return "works";
+  if (area.state === "waiting") return "waits";
+  if (area.state === "missing") return area.attention ? "missing" : area.resting ? "resting" : "unowned";
+  return "unknown";
+}
 
+function areaRecordedReason(area) {
+  if (!area || typeof area !== "object") return "";
+  const candidates = [
+    area.blocker && String(area.blocker).trim().toLowerCase() !== "none reported" ? area.blocker : "",
+    area.need || "",
+    ...(Array.isArray(area.waits) ? area.waits.map(w => w?.summary || "") : []),
+  ];
+  for (const item of candidates) {
+    const cleaned = String(item || "").trim();
+    if (cleaned && cleaned.toLowerCase() !== "none") return cleaned;
+  }
+  return "";
+}
+
+function areaWaitsLines(area, now = Date.now()) {
+  if (!area || typeof area !== "object") return {state: "unknown", lines: []};
+  const seen = new Set();
+  const lines = [];
+  const push = text => {
+    const clean = String(text || "").trim();
+    if (!clean || clean.toLowerCase() === "none" || clean.toLowerCase() === "none reported") return;
+    if (seen.has(clean.toLowerCase())) return;
+    seen.add(clean.toLowerCase());
+    lines.push(clean);
+  };
+  if (Array.isArray(area.waits)) {
+    for (const w of area.waits) {
+      if (!w?.summary) continue;
+      const since = w.since ? ` (since ${formatClockTime(w.since, now)})` : "";
+      push(`${w.summary}${since}`);
+    }
+  }
+  push(area.need);
+  push(area.blocker);
+  const st = area.waits_state;
+  if (lines.length) return {state: "waiting", lines};
+  if (st === "none") return {state: "none", lines: []};
+  if (area.owner_kind === "external") return {state: "none", lines: []};
+  return {state: "unknown", lines: []};
+}
+
+function areaFinished24hText(area) {
+  const res = area?.results_24h;
+  if (!res || res.status === "unknown") return {text: "Not known", tone: "warn", links: []};
+  const parts = [];
+  const partial = res.status === "partial" || res.complete === false;
+  const prefix = partial ? "at least " : "";
+  if (isNonNegInt(res.merged_prs_count) && res.merged_prs_count > 0) {
+    parts.push(`${prefix}${plural(res.merged_prs_count, "change merged", "changes merged")}`);
+  }
+  if (isNonNegInt(res.finished_jobs) && res.finished_jobs > 0) {
+    parts.push(`${prefix}${plural(res.finished_jobs, "piece of work finished", "pieces of work finished")}`);
+  }
+  if (isNonNegInt(res.failed_jobs) && res.failed_jobs > 0) {
+    parts.push(`${plural(res.failed_jobs, "failed", "failed")}`);
+  }
+  const links = Array.isArray(res.merged_prs)
+    ? res.merged_prs.filter(pr => pr && safeHttpUrl(pr.url)).map(pr => ({
+      label: pr.name ? `Change ${String(pr.name).replace(/^PR\s*/i, "")}` : "Merged change",
+      url: pr.url,
+    }))
+    : [];
+  if (!parts.length) {
+    return partial
+      ? {text: "Not complete (some records unreadable)", tone: "warn", links}
+      : {text: "Nothing finished in 24 hours", tone: "muted", links};
+  }
+  return {text: parts.join(" · ") + (partial ? " (not complete)" : ""), tone: partial ? "warn" : "", links};
+}
+
+function matchAreaToProjectKey(area, slugToKey, nameToKey) {
+  if (!area || typeof area !== "object") return null;
+  const id = typeof area.id === "string" ? area.id : "";
+  if (id && Object.hasOwn(AREA_TO_PROJECT, id)) return AREA_TO_PROJECT[id];
+  const rawName = String(area.name || "").trim().toLowerCase();
+  if (/kube\s*dojo/.test(rawName)) return "kd";
+  if (/(technical debt|servers and security|monitor|routing|regular prompts|t3 code|machinery|^cto$)/.test(rawName)) {
+    return "machinery";
+  }
+  if (/(a1 lessons|folk stories|history and lives|our films|practice|atlas|corpus|open model|core quality|seminars)/.test(rawName)) {
+    return "lu";
+  }
+  const urls = [area.goal?.url, area.milestone?.url].filter(u => typeof u === "string");
+  for (const url of urls) {
+    const m = GITHUB_URL_REPO_RE.exec(url);
+    if (m && slugToKey.has(m[1].toLowerCase())) return slugToKey.get(m[1].toLowerCase());
+  }
+  if (rawName && nameToKey.has(rawName)) return nameToKey.get(rawName);
+  return null;
+}
+
+function humanizeChangeTitle(rawTitle, number = null) {
+  let text = String(rawTitle || "").trim();
+  if (!text) return number ? `Change ${number}` : "Untitled change";
+  text = text.replace(/^(?:\[(?:hold|draft|wip)\]\s*)+/i, "").trim();
+  text = text.replace(/^ONE SECOND\s+/i, "").trim();
+  const conv = /^(feat|fix|bugfix|hotfix|docs|chore|build|refactor|test|perf|ci|style|review)(?:\(([^)]+)\))?:\s*(.+)$/i.exec(text);
+  if (conv) {
+    const kind = conv[1].toLowerCase();
+    const scope = (conv[2] || "").trim().toLowerCase();
+    let rest = conv[3].trim();
+    rest = rest.replace(/\s*\(#\d+\)\s*$/, "").trim();
+    const cap = rest ? rest[0].toUpperCase() + rest.slice(1) : rest;
+    const scopeWord = scope ? (SCOPE_PLAIN[scope] || scope.replace(/[-_]+/g, " ")) : "";
+    if (scope === "deps" || scope === "deps-dev") return `Dependency update: ${cap}`;
+    if (kind === "fix" || kind === "bugfix" || kind === "hotfix") {
+      return scopeWord ? `${scopeWord} repair: ${cap}` : `Repair: ${cap}`;
+    }
+    if (kind === "docs") return scopeWord ? `${scopeWord} notes: ${cap}` : `Notes: ${cap}`;
+    if (kind === "review") return scopeWord ? `${scopeWord} review: ${cap}` : `Review: ${cap}`;
+    if (kind === "chore" || kind === "build" || kind === "ci") {
+      return scopeWord ? `${scopeWord} upkeep: ${cap}` : `Upkeep: ${cap}`;
+    }
+    if (kind === "refactor") return scopeWord ? `${scopeWord} cleanup: ${cap}` : `Cleanup: ${cap}`;
+    return scopeWord ? `${scopeWord}: ${cap}` : cap;
+  }
+  text = text.replace(/\s*\(#\d+\)\s*$/, "").trim();
+  return text || (number ? `Change ${number}` : "Untitled change");
+}
+
+function classifyChange(pr, isPrivate) {
+  if (isPrivate) return {key: "private", label: "Private changes", order: 9};
+  const title = String(pr?.title || "").trim();
+  if (/\bedition\s+\d/i.test(title)) return {key: "editions", label: "Better editions", order: 2};
+  if (/\((?:bio|folk|hist|history)\)|\blives and history\b/i.test(title)) return {key: "history", label: "Lives and history", order: 3};
+  if (/\((?:video|film|films)\)/i.test(title)) return {key: "films", label: "Films", order: 4};
+  if (/^(?:\[(?:hold|draft)\]\s*)*(?:fix|bugfix|hotfix)\b|^(?:\[(?:hold|draft)\]\s*)*(?:build|chore)\(deps|\bdependabot\b/i.test(title)) {
+    return {key: "repairs", label: "Repairs", order: 5};
+  }
+  if (/^(?:\[(?:hold|draft)\]\s*)*(?:feat|docs)\((?:a1|a2|b1|b2|c1|c2|core|lesson)\)|\b(?:a1|a2|b1|b2|c1|c2)\s+lesson\b|\blesson\s+\d+\b/i.test(title)) {
+    return {key: "lessons", label: "New lessons", order: 1};
+  }
+  return {key: "other", label: "Other changes", order: 6};
+}
+
+function changeWaitsFor(pr) {
+  const red = pr?.ci === "failure" || pr?.ci === "error";
+  if (pr?.held) return red ? {text: "Held · red check", tone: "bad"} : {text: "Held", tone: "warn"};
+  if (pr?.draft) return {text: "Draft — still being written", tone: "muted"};
+  if (red) return {text: "Red check — needs repair", tone: "bad"};
+  if (pr?.merge_state === "dirty") return {text: "Merge conflict — needs repair", tone: "bad"};
+  if (pr?.merge_state === "behind") return {text: "Behind main — needs update", tone: "warn"};
+  if (pr?.queue) {
+    const pos = isNonNegInt(pr.queue.position) ? ` (position ${pr.queue.position})` : "";
+    return {text: `In merge queue${pos}`, tone: "ok"};
+  }
+  if (pr?.review === "failure" || pr?.review === "error") return {text: "Review asked for changes", tone: "warn"};
+  if (pr?.review !== "success") return {text: "Waiting for review", tone: "warn"};
+  if (pr?.ci === "pending" || pr?.ci === "expected") return {text: "Checks running", tone: "muted"};
+  if (pr?.ci === "success") return {text: "Ready to land", tone: "ok"};
+  return {text: "Waiting to land", tone: "muted"};
+}
+
+function inferChangeOwner(pr, isPrivate, lookups) {
+  if (isPrivate) return "Private";
+  if (pr?.task_reference && lookups.runningByTask.has(pr.task_reference)) {
+    return lookups.runningByTask.get(pr.task_reference);
+  }
+  if (pr?.url && lookups.runningByUrl.has(pr.url)) {
+    return lookups.runningByUrl.get(pr.url);
+  }
+  if (pr?.url && lookups.areaByPrUrl.has(pr.url)) {
+    return lookups.areaByPrUrl.get(pr.url);
+  }
+  const title = String(pr?.title || "");
+  const scopeMatch = /^(?:\[(?:hold|draft)\]\s*)*(?:feat|fix|docs|chore|build|refactor|review)\(([^)]+)\):/i.exec(title);
+  if (scopeMatch) {
+    const scope = scopeMatch[1].trim().toLowerCase();
+    if (Object.hasOwn(SCOPE_TO_AREA, scope)) return SCOPE_TO_AREA[scope];
+  }
+  if (/\ba1\s+lesson\b/i.test(title)) return "A1 lessons";
+  if (/\bdependabot\b/i.test(title)) return "Technical debt and hygiene";
+  return "Nobody yet";
+}
+
+function summarizeGroupOwners(owners) {
+  const real = [...new Set(owners.filter(o => o && o !== "Nobody yet" && o !== "Private"))];
+  if (!real.length) return owners.some(o => o === "Private") ? "—" : "Nobody yet";
+  if (real.length <= 2) return real.join(", ");
+  return `${real.slice(0, 2).join(", ")} +${real.length - 2}`;
+}
+
+function issueTitleLink(ref, titleMap) {
+  if (!ref) return "Private item";
+  const raw = String(ref);
+  const m = ISSUE_REF_RE.exec(raw);
+  if (!m) return escapeHtml(raw);
+  const [, slug, num] = m;
+  const url = safeHttpUrl(`https://github.com/${slug}/issues/${num}`);
+  const title = titleMap.get(raw.toLowerCase()) || `Item ${num} in ${slug.split("/").pop()}`;
+  return url
+    ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(title)}</a>`
+    : escapeHtml(title);
+}
+
+function renderActivityStrip(historyRow, histFresh, now) {
+  if (!historyRow || !Array.isArray(historyRow.days) || historyRow.days.length !== 14) {
+    const why = historyRow?.reason ? ` (${plainReason(historyRow.reason)})` : "";
+    return `<p class="warn">14-day activity could not be read${escapeHtml(why)}.</p>`;
+  }
+  if (histFresh.old || historyRow.stale) {
+    return `<p class="warn">${escapeHtml(oldReadingText(histFresh.observedAt || historyRow.observed_at, now))}</p>`;
+  }
+  const days = historyRow.days;
+  const rowHtml = (label, field, isPrs) => {
+    const vals = days.map(d => Boolean(d?.covered) && isNonNegInt(d?.[field]) ? d[field] : null);
+    const known = vals.filter(v => v !== null);
+    const maxV = known.length ? Math.max(...known, 1) : 1;
+    const complete = vals.every(v => v !== null);
+    const total = complete ? String(known.reduce((a, b) => a + b, 0)) : "gap";
+    const bars = vals.map((v, i) => {
+      const dayText = formatReaderDay(days[i]?.date, now) || "day";
+      if (v === null) {
+        return `<span class="activity-slot" title="${escapeHtml(`${dayText}: not read`)}"><span class="activity-bar is-unknown" aria-hidden="true"></span></span>`;
+      }
+      if (v === 0) {
+        return `<span class="activity-slot" title="${escapeHtml(`${dayText}: 0 ${label.toLowerCase()}`)}"><span class="activity-bar is-zero" aria-hidden="true"></span></span>`;
+      }
+      const pct = Math.max(18, Math.round((v / maxV) * 100));
+      return `<span class="activity-slot" title="${escapeHtml(`${dayText}: ${v} ${label.toLowerCase()}`)}"><span class="activity-bar${isPrs ? " is-prs" : ""}" style="height:${pct}%" aria-hidden="true"></span></span>`;
+    }).join("");
+    return `<div class="activity-row"><span>${escapeHtml(label)}</span><div class="activity-bars" role="img" aria-label="${escapeHtml(`${label} over last 14 days: ${total}`)}">${bars}</div><span class="activity-total${complete ? "" : " warn"}">${escapeHtml(total)}</span></div>`;
+  };
+  const note = historyRow.status === "partial" || !historyRow.covered
+    ? `<p class="warn">Not all 14 days could be read${historyRow.reason ? ` (${escapeHtml(plainReason(historyRow.reason))})` : ""}.</p>`
+    : "";
+  return note + rowHtml("Items closed", "issues_closed", false) + rowHtml("Changes landed", "prs_merged", true);
+}
+
+function buildPageModel(sources, now = Date.now()) {
+  const ms = sources.milestones.data;
+  const msReading = sources.milestones.reading;
+  const msUsable = Boolean(ms && typeof ms === "object" && ms.status !== "pending");
+  const msFresh = msUsable ? milestonesFreshness(ms, msReading, now) : null;
+  const histFresh = msUsable ? historyFreshness(ms.history, msFresh, now) : null;
+
+  const areasData = sources.coordinators.data;
+  const areasReading = sources.coordinators.reading;
+  const areasPF = areasReading ? panelFreshness(areasReading, now) : {state: "unavailable", age: null, bound: AREAS_FRESH_S};
+  const areasUsable = Boolean(areasData && Array.isArray(areasData.coordinators) && areasData.registry_available !== false);
+  const areasOld = areasUsable && (areasPF.state === "stale" || (areasPF.age !== null && areasPF.age > AREAS_FRESH_S));
+
+  const prsData = sources.pullRequests.data;
+  const prsReading = sources.pullRequests.reading;
+  const prsState = prsReading ? prSnapshotState(prsReading, now) : {status: "unavailable", expired: false, unavailable: true};
+  const prsUsable = Boolean(prsData && Array.isArray(prsData.repositories) && !prsState.unavailable);
+  const prsOld = prsUsable && prsState.expired;
+
+  const brief = sources.brief.data;
+  const briefReading = sources.brief.reading;
+  const briefElapsed = briefReading ? briefElapsedSeconds(briefReading, now) : null;
+  const runningSec = brief?.running;
+  const runningSt = runningSec ? sourceFreshness(runningSec, briefElapsed) : {state: "unknown", ageS: null, boundS: null, reason: "unavailable"};
+  const runningUsable = Boolean(runningSec && runningSt.state !== "unknown" && typeof runningSec.total === "number");
+  const runningOld = runningUsable && runningSt.state === "stale";
+  const runningPartial = runningUsable && runningSt.state === "partial";
+
+  const plan = analyzePlanning(sources.planning.data, sources.planning.reading, now);
+
+  const catalog = Array.isArray(ms?.monitor?.projects) ? ms.monitor.projects : [];
+  const catalogByKey = new Map(catalog.map(p => [p.key, p]));
+  const statusList = ms?.project_status?.schema_version === "project-status.v1" && Array.isArray(ms.project_status.projects)
+    ? ms.project_status.projects : [];
+  const statusByKey = new Map(statusList.map(p => [p.project_key, p]));
+  const historyRows = Array.isArray(ms?.history?.repositories) ? ms.history.repositories : [];
+
+  const repos = msUsable && Array.isArray(ms.repositories) ? ms.repositories : [];
   const nonInfraPrivateCount = repos.filter(r => r && r.private && r.key !== "infra-private").length;
-  let otherPrivateSeen = 0;
+  let otherPrivateIdx = 0;
 
-  for (const [repoIndex, repo] of repos.entries()) {
+  const projects = [];
+  const projectByKey = new Map();
+  const slugToKey = new Map();
+  const nameToKey = new Map();
+
+  for (const repo of repos) {
     if (!repo || typeof repo !== "object") continue;
     const isPrivate = Boolean(repo.private);
-    const privateIdx = isPrivate && repo.key !== "infra-private"
-      ? (otherPrivateSeen += 1, nonInfraPrivateCount > 1 ? otherPrivateSeen : null)
-      : null;
-    const displayName = projectDisplayName(repo, privateIdx);
-    const repoLabel = isPrivate ? "(private)" : labelRepo(repo.repository);
-    const anchorId = projectAnchorId(repo, repoIndex);
-    const expired = repoExpired(repo, fresh);
-    const ageS = repoAgeSeconds(repo, fresh);
-    const plan = expired ? EXPIRED_JOIN_PLAN : globalPlan;
-    const readable = repo.status === "ok" || repo.status === "partial";
-    if (repo.status !== "ok" || expired) {
-      repoProblems.push({
-        repoLabel: displayName,
-        status: repo.status || "unknown",
-        reason: repo.status !== "ok" ? (repo.reason || "milestone data unknown") : "milestone snapshot is stale",
-        stale: expired,
-      });
-    }
+    const privNum = isPrivate && repo.key !== "infra-private"
+      ? (otherPrivateIdx += 1, nonInfraPrivateCount > 1 ? otherPrivateIdx : null) : null;
+    const key = String(repo.monitor_key || repo.key || "").trim();
+    if (!key) continue;
+    const meta = catalogByKey.get(key) || null;
+    const displayName = projectDisplayName(repo, privNum);
+    const slug = !isPrivate && typeof repo.repository === "string" ? repo.repository.toLowerCase() : null;
+    const histRow = historyRows.find(h => h && h.key === repo.key && Boolean(h.private) === isPrivate) || null;
+    const proj = {
+      key,
+      displayName,
+      isPrivate,
+      accent: meta?.accent || null,
+      legacyAnchor: meta?.legacy_anchor || null,
+      repo,
+      slug,
+      status: statusByKey.get(key) || null,
+      historyRow: histRow,
+      areas: [],
+      runningAgents: [],
+      changeGroups: [],
+    };
+    projects.push(proj);
+    projectByKey.set(key, proj);
+    if (slug) slugToKey.set(slug, key);
+    nameToKey.set(displayName.toLowerCase(), key);
+    if (meta?.legacy_anchor) nameToKey.set(meta.legacy_anchor.replace(/^project-/, "").toLowerCase(), key);
+    if (repo.key && !isPrivate) nameToKey.set(String(repo.key).toLowerCase(), key);
+  }
 
-    const goals = [];
-    const unaccountedKeys = new Set();
-    const milestones = Array.isArray(repo.milestones) ? repo.milestones : [];
-    for (const [index, item] of milestones.entries()) {
-      if (!item || typeof item !== "object") continue;
-      const titlePlain = isPrivate ? "Private goal" : String(item.title || "(untitled goal)");
-      const due = dueDisplay(item.due_on, now, isPrivate, expired);
-      const number = !isPrivate && Number.isInteger(item.number) && item.number > 0 ? item.number : null;
-      let goalAnchor = null;
-      if (!isPrivate) {
-        const base = `ms-${anchorSlug(repoLabel)}-${number ?? index}`;
-        let candidate = base;
-        let suffix = 2;
-        while (usedAnchors.has(candidate)) candidate = `${base}-${suffix++}`;
-        usedAnchors.add(candidate);
-        goalAnchor = candidate;
+  // Match running agents from brief.running
+  const runningByTask = new Map();
+  const runningByUrl = new Map();
+  const allRunning = [];
+  const allWaiting = [];
+  if (runningUsable && Array.isArray(runningSec.items)) {
+    for (const item of runningSec.items) {
+      if (!item || item.state === "gone") continue;
+      if (item.state === "waiting" || item.state === "waiting_gone") {
+        allWaiting.push(item);
+        continue;
       }
-      const rawIssues = !isPrivate && Array.isArray(item.issues) ? item.issues : [];
-      const issuesStatus = isPrivate ? "withheld" : String(item.issues_status || "unknown");
-      const listedOpen = rawIssues.filter(issue => issue && typeof issue === "object").length;
-      const rawOpen = isNonNegInt(item.open_issues) && item.open_issues >= listedOpen ? item.open_issues : null;
-      const rawClosed = isNonNegInt(item.closed_issues) ? item.closed_issues : null;
-      const openCount = !expired ? rawOpen : null;
-      const closedCount = !expired ? rawClosed : null;
-
-      const blockedIssues = [];
-      const unblockedIssues = [];
-      let unaccountedCount = 0;
-      for (const issue of rawIssues) {
-        if (!issue || typeof issue !== "object") continue;
-        const key = issueJoinKey(repo.repository, issue.number);
-        const blockerInfo = plan.usable && key ? plan.blockedByRef.get(key) : null;
-        const readyStatus = plan.usable && key ? plan.readyByRef.get(key) : null;
-        const enriched = {issue, key, blockerInfo, readyStatus};
-        if (blockerInfo) blockedIssues.push(enriched);
-        else {
-          unblockedIssues.push(enriched);
-          if (plan.usable && !readyStatus) {
-            unaccountedCount += 1;
-            if (key) unaccountedKeys.add(key);
-          }
+      allRunning.push(item);
+      const who = formatWhoShort(item.agent) || "Agent";
+      if (typeof item.task_id === "string" && item.task_id) runningByTask.set(item.task_id, who);
+      if (Array.isArray(item.results)) {
+        for (const r of item.results) {
+          if (r?.url) runningByUrl.set(r.url, who);
         }
       }
+      if (item.private === true) continue;
+      let targetKey = null;
+      if (typeof item.repository === "string" && projectByKey.has(item.repository)) targetKey = item.repository;
+      else if (typeof item.project === "string" && nameToKey.has(item.project.toLowerCase())) targetKey = nameToKey.get(item.project.toLowerCase());
+      else if (typeof item.repository === "string" && nameToKey.has(item.repository.toLowerCase())) targetKey = nameToKey.get(item.repository.toLowerCase());
+      if (targetKey && projectByKey.has(targetKey) && !projectByKey.get(targetKey).isPrivate) {
+        projectByKey.get(targetKey).runningAgents.push(item);
+      }
+    }
+  }
 
-      const listComplete = !isPrivate && !expired && issuesStatus === "ok";
-      const blockedKnown = listComplete && plan.usable && unaccountedCount === 0;
-      const splitKnown = !plan.usable ? listComplete : blockedKnown && plan.workers === "ok";
-      const counts = {blocked: blockedKnown, readyNow: splitKnown, open: listComplete, split: splitKnown};
-
-      const goal = {
-        isPrivate,
-        repoSlug: isPrivate ? null : (typeof repo.repository === "string" ? repo.repository : null),
-        repoLabel,
-        number,
-        anchorId: goalAnchor,
-        titlePlain,
-        description: isPrivate ? "" : String(item.description_first_line || ""),
-        due,
-        rawOpen,
-        rawClosed,
-        openCount,
-        closedCount,
-        issuesStatus,
-        blockedIssues,
-        unblockedIssues,
-        unaccountedCount,
-        listComplete,
-        counts,
-        blockedKnown,
-        hasConfirmedBlockers: !isPrivate && plan.usable && blockedIssues.length > 0,
-        membershipExpired: expired,
-        ageS,
-        plan,
+  // Match areas from /api/session-streams/v1/coordinators
+  const allAreas = [];
+  const areaById = new Map();
+  const areaByPrUrl = new Map();
+  if (areasUsable) {
+    for (const rawArea of areasData.coordinators) {
+      if (!rawArea || typeof rawArea !== "object") continue;
+      const state = areaStateOf(rawArea, now);
+      const plannedMs = state === "planned" ? activePlannedStartMs(rawArea, now) : null;
+      const projectKey = matchAreaToProjectKey(rawArea, slugToKey, nameToKey);
+      const areaName = formatAreaName(rawArea.name || rawArea.id || "Area");
+      const entry = {
+        ...rawArea,
+        displayName: areaName,
+        resolvedState: state,
+        plannedMs,
+        projectKey,
+        recordedReason: areaRecordedReason(rawArea),
       };
-      goals.push(goal);
-      allEntries.push(goal);
-    }
-
-    goals.sort((a, b) => {
-      const aAttention = a.due.overdue ? 0 : a.hasConfirmedBlockers ? 1 : a.due.bucket === 1 ? 2 : 3;
-      const bAttention = b.due.overdue ? 0 : b.hasConfirmedBlockers ? 1 : b.due.bucket === 1 ? 2 : 3;
-      if (aAttention !== bAttention) return aAttention - bAttention;
-      if (a.due.overdue && b.due.overdue && a.due.dueMs !== b.due.dueMs) return a.due.dueMs - b.due.dueMs;
-      if (a.blockedIssues.length !== b.blockedIssues.length) return b.blockedIssues.length - a.blockedIssues.length;
-      if (a.due.bucket === 1 && b.due.bucket === 1 && a.due.dueMs !== b.due.dueMs) return a.due.dueMs - b.due.dueMs;
-      const aOpen = a.rawOpen === null ? -1 : a.rawOpen;
-      const bOpen = b.rawOpen === null ? -1 : b.rawOpen;
-      if (aOpen !== bOpen) return bOpen - aOpen;
-      return a.titlePlain.localeCompare(b.titlePlain) || (a.number ?? 0) - (b.number ?? 0);
-    });
-
-    projects.push({
-      repo,
-      isPrivate,
-      repoSlug: isPrivate ? null : (typeof repo.repository === "string" ? repo.repository.toLowerCase() : null),
-      displayName,
-      anchorId,
-      readable,
-      status: repo.status || "unknown",
-      reason: repo.reason || null,
-      expired,
-      ageS,
-      goals,
-      goalUnaccountedCount: unaccountedKeys.size,
-      historyRow: findHistoryForRepo(data?.history, repo),
-    });
-  }
-
-  return {projects, entries: allEntries, repoProblems, repos, fresh, histFresh};
-}
-
-function readyCheckLabel(pathStatus, workersState) {
-  if (pathStatus === "ready_now" && workersState !== "unknown") return ["Clear", "ok"];
-  if (pathStatus === "path_conflicts") return ["May collide with a running worker", "warn"];
-  if (pathStatus === "scope_partial") return ["Named paths free · rest of scope unchecked", "muted"];
-  if (pathStatus === "scope_unknown") return ["Cannot be checked (no comparable scope paths)", "muted"];
-  if (pathStatus === "worker_scope_unknown" || (pathStatus === "ready_now" && workersState === "unknown")) {
-    return ["Cannot be checked (worker paths unavailable)", "warn"];
-  }
-  return ["Ready", "ok"];
-}
-
-function readyStatusBadge(enriched, plan) {
-  if (!plan.usable) return '<span class="warn">unknown</span>';
-  if (enriched.readyStatus) {
-    const [label, tone] = readyCheckLabel(enriched.readyStatus, plan.workers);
-    return `<span class="ms-badge ${tone}">${escapeHtml(label)}</span>`;
-  }
-  return plan.status === "partial"
-    ? '<span class="ms-badge muted">Status unknown (partial)</span>'
-    : '<span class="ms-badge muted">Dependencies unresolved</span>';
-}
-
-function renderIssueLabels(labels) {
-  const list = Array.isArray(labels) ? labels.filter(label => typeof label === "string" && label) : [];
-  if (!list.length) return '<span class="muted">—</span>';
-  return list.map(label => `<span class="ms-badge muted">${escapeHtml(label)}</span>`).join(" ");
-}
-
-function renderIssueTitleLink(issue) {
-  const safe = safeHttpUrl(issue.url);
-  const num = `#${issue.number ?? "?"}`;
-  const title = typeof issue.title === "string" && issue.title.trim() ? issue.title.trim() : "";
-  const link = safe ? `<a href="${escapeHtml(safe)}">${escapeHtml(num)}</a>` : escapeHtml(num);
-  return title ? `${escapeHtml(title)} (${link})` : link;
-}
-
-function renderIssueStatusTable(items, plan) {
-  const rows = items.map(enriched => [
-    td(renderIssueTitleLink(enriched.issue)),
-    td(readyStatusBadge(enriched, plan)),
-    td(renderIssueLabels(enriched.issue.labels)),
-  ]);
-  return renderTable(["Issue", "Status", "Labels"], rows);
-}
-
-function renderGoalProgress(goal) {
-  if (!goal.membershipExpired && goal.openCount !== null && goal.closedCount !== null) {
-    const total = goal.openCount + goal.closedCount;
-    if (total === 0) {
-      return '<div class="goal-progress-row"><span class="goal-count-text muted">No issues yet.</span></div>';
-    }
-    const barCls = goal.due.overdue ? "goal-progress is-overdue" : "goal-progress";
-    const summary = `${goal.closedCount} of ${plural(total, "issue", "issues")} closed.`;
-    return `<div class="goal-progress-row">`
-      + `<progress class="${barCls}" value="${goal.closedCount}" max="${total}" aria-label="${escapeHtml(`${goal.titlePlain}: ${summary}`)}"></progress>`
-      + `<span class="goal-count-text">${escapeHtml(summary)}</span>`
-      + `</div>`;
-  }
-  if (goal.membershipExpired && goal.rawOpen !== null && goal.rawClosed !== null) {
-    const total = goal.rawOpen + goal.rawClosed;
-    const ageLabel = plainAge(goal.ageS);
-    const prefix = ageLabel ? `Last known (${ageLabel})` : "Last known (stale)";
-    if (total === 0) {
-      return `<div class="goal-progress-row"><span class="goal-count-text warn" data-card-age>${escapeHtml(`${prefix}: No issues yet.`)}</span></div>`;
-    }
-    const summary = `${prefix}: ${goal.rawClosed} of ${plural(total, "issue", "issues")} closed.`;
-    return `<div class="goal-progress-row">`
-      + `<progress class="goal-progress is-stale" data-card-age value="${goal.rawClosed}" max="${total}" aria-label="${escapeHtml(`${goal.titlePlain}: ${summary}`)}"></progress>`
-      + `<span class="goal-count-text warn" data-card-age>${escapeHtml(summary)}</span>`
-      + `</div>`;
-  }
-  return '<div class="goal-progress-row"><span class="goal-count-text warn">Progress unavailable.</span></div>';
-}
-
-function renderGoalBlockerSummary(goal) {
-  if (goal.isPrivate) {
-    return '<span class="muted">Blockers and due dates withheld (private).</span>';
-  }
-  const plan = goal.plan;
-  if (goal.blockedKnown) {
-    if (goal.blockedIssues.length === 0) return '<span class="ok">No blockers</span>';
-    return `<span class="bad">${goal.blockedIssues.length} blocked</span>`;
-  }
-  const n = goal.blockedIssues.length;
-  if (plan.usable && n > 0) return `<span class="bad">at least ${n} blocked</span>`;
-  if (plan.usable && goal.listComplete) return '<span class="muted">No confirmed blockers</span>';
-  return '<span class="warn">Blocker count unknown</span>';
-}
-
-function renderGoalItem(goal, titleMap) {
-  const idAttr = goal.anchorId ? ` id="${escapeHtml(goal.anchorId)}"` : "";
-  const dueHtml = goal.isPrivate
-    ? ""
-    : `<span${goal.due.tone ? ` class="${goal.due.tone}"` : ""}>${escapeHtml(goal.due.detail)}</span>`;
-  const parts = [
-    `<div class="goal-item"${idAttr}>`,
-    `<div class="goal-head"><p class="goal-title">${escapeHtml(goal.titlePlain)}</p>${dueHtml}</div>`,
-    renderGoalProgress(goal),
-    `<div class="goal-meta">${renderGoalBlockerSummary(goal)}</div>`,
-  ];
-
-  if (!goal.isPrivate && goal.plan.usable && goal.blockedIssues.length) {
-    const items = goal.blockedIssues.slice(0, 2).map(({issue, blockerInfo}) => {
-      const depLinks = blockerInfo.blocked_by.map(ref => issueWithTitleLink(ref, titleMap, goal.repoSlug));
-      const privateText = privateBlockersText(blockerInfo.private_blockers, goal.plan);
-      if (privateText) depLinks.push(escapeHtml(privateText));
-      const by = depLinks.length ? ` by ${depLinks.join(", ")}` : "";
-      return `<li data-detail-key="inline-${escapeHtml(goal.repoSlug)}-${escapeHtml(issue.number)}">${renderIssueTitleLink(issue)} <span class="bad">blocked</span>${by}</li>`;
-    });
-    if (goal.blockedIssues.length > 2) {
-      items.push(`<li class="muted">and ${goal.blockedIssues.length - 2} more blocked</li>`);
-    }
-    parts.push(`<ul class="goal-blockers-inline">${items.join("")}</ul>`);
-  }
-
-  if (!goal.isPrivate) {
-    const plan = goal.plan;
-    const totalListed = goal.blockedIssues.length + goal.unblockedIssues.length;
-    const countLabel = goal.counts.open ? `${totalListed}` : "count unknown";
-    const detailParts = [];
-    if (goal.description) detailParts.push(`<p class="muted">${escapeHtml(goal.description)}</p>`);
-    if (goal.issuesStatus !== "ok") {
-      detailParts.push('<p class="warn">Incomplete repository coverage — open issue list is incomplete or unavailable.</p>');
-    }
-    if (!plan.usable) {
-      const why = plan.status === "milestones-stale" ? "milestone snapshot is stale; issues below are last known"
-        : plan.status === "stale" ? "planning snapshot is stale"
-        : plan.status === "pending" ? "planning data is still loading"
-        : "planning data is unavailable";
-      detailParts.push(`<p class="warn">Blocker and ready status unknown (${escapeHtml(why)}).</p>`);
-    }
-
-    if (plan.usable && goal.blockedIssues.length) {
-      const rows = goal.blockedIssues.map(({issue, blockerInfo}) => {
-        const depLinks = blockerInfo.blocked_by.map(ref => issueWithTitleLink(ref, titleMap, goal.repoSlug));
-        const privateText = privateBlockersText(blockerInfo.private_blockers, plan);
-        if (privateText) depLinks.push(escapeHtml(privateText));
-        const depHtml = depLinks.length
-          ? `<span class="cell-val" data-detail-key="deps-${escapeHtml(goal.repoSlug)}-${escapeHtml(issue.number)}"><span class="bad">Blocked</span> by ${depLinks.join(", ")}</span>`
-          : '<span class="bad">Blocked</span>';
-        return [td(renderIssueTitleLink(issue)), td(depHtml), td(`<span class="cell-val">${renderIssueLabels(issue.labels)}</span>`)];
-      });
-      detailParts.push(`<h4>Blocked (${knownCount(goal.blockedIssues.length, goal.counts.blocked)})</h4>`);
-      detailParts.push(renderTable(["Issue", "Blocked by", "Labels"], rows));
-    }
-
-    if (goal.unblockedIssues.length) {
-      const readyFirst = [
-        ...goal.unblockedIssues.filter(item => isIssueReadyNow(item, plan)),
-        ...goal.unblockedIssues.filter(item => !isIssueReadyNow(item, plan) && Boolean(item.readyStatus)),
-        ...goal.unblockedIssues.filter(item => !item.readyStatus),
-      ];
-      const heading = goal.due.overdue ? "Overdue"
-        : goal.blockedIssues.length ? "Other open" : "Open";
-      detailParts.push(`<h4>${escapeHtml(heading)} (${goal.counts.split ? readyFirst.length : `${readyFirst.length} listed`})</h4>`);
-      detailParts.push(renderIssueStatusTable(readyFirst, plan));
-    } else if (goal.membershipExpired) {
-      detailParts.push('<p class="warn">Open issues unknown: the milestone snapshot is stale.</p>');
-    } else if (goal.issuesStatus === "ok" && !goal.blockedIssues.length) {
-      detailParts.push('<p class="muted">No open issues.</p>');
-    }
-
-    const closedUrl = milestoneClosedUrl(goal.repoSlug, goal.number);
-    if (closedUrl) {
-      detailParts.push(`<p><a class="ms-closed-link" href="${escapeHtml(closedUrl)}">Closed issues on GitHub</a></p>`);
-    }
-    const detailKey = goal.anchorId ? ` data-detail-key="goal-${escapeHtml(goal.anchorId)}"` : "";
-    parts.push(`<details class="goal-details"${detailKey}><summary>Open issues (${escapeHtml(countLabel)})</summary>${detailParts.join("")}</details>`);
-  }
-
-  parts.push("</div>");
-  return parts.join("");
-}
-
-function renderActivityRow(label, days, field, stale, isPrs) {
-  const values = days.map(day => {
-    const ok = !stale && Boolean(day?.covered) && isNonNegInt(day?.[field]);
-    return {
-      date: typeof day?.date === "string" && UTC_DAY_RE.test(day.date) ? day.date : "unknown",
-      ok,
-      value: ok ? day[field] : null,
-    };
-  });
-  const known = values.filter(item => item.ok).map(item => item.value);
-  const maxVal = known.length ? Math.max(...known, 1) : 1;
-  const allCovered = values.length === 14 && values.every(item => item.ok);
-  const totalText = allCovered ? String(known.reduce((sum, n) => sum + n, 0)) : stale ? "stale" : "gap";
-  const slots = values.map(item => {
-    if (!item.ok) {
-      if (stale) {
-        const tip = `${item.date} UTC: stale history`;
-        return `<span class="activity-slot" title="${escapeHtml(tip)}"><span class="activity-bar is-stale" aria-hidden="true"></span></span>`;
+      allAreas.push(entry);
+      if (entry.id) areaById.set(entry.id, entry);
+      if (Array.isArray(rawArea.pull_requests)) {
+        for (const pr of rawArea.pull_requests) {
+          if (pr?.url) areaByPrUrl.set(pr.url, areaName);
+        }
       }
-      const tip = `${item.date} UTC: not read (history gap)`;
-      return `<span class="activity-slot" title="${escapeHtml(tip)}"><span class="activity-bar is-unknown" aria-hidden="true"></span></span>`;
-    }
-    if (item.value === 0) {
-      const tip = `${item.date} UTC: 0 ${label.toLowerCase()} (covered — no activity)`;
-      return `<span class="activity-slot" title="${escapeHtml(tip)}"><span class="activity-bar is-zero" aria-hidden="true"></span></span>`;
-    }
-    const tip = `${item.date} UTC: ${item.value} ${label.toLowerCase()}`;
-    const pct = Math.max(18, Math.round((item.value / maxVal) * 100));
-    const cls = isPrs ? "activity-bar is-prs" : "activity-bar";
-    return `<span class="activity-slot" title="${escapeHtml(tip)}"><span class="${cls}" style="height:${pct}%" aria-hidden="true"></span></span>`;
-  }).join("");
-  const ariaState = allCovered ? `${totalText} total` : stale ? "stale history" : "history gap, days not read";
-  return `<div class="activity-row">`
-    + `<span class="activity-label">${escapeHtml(label)}</span>`
-    + `<div class="activity-bars" role="img" aria-label="${escapeHtml(`${label} over last 14 completed UTC days: ${ariaState}`)}">${slots}</div>`
-    + `<span class="activity-total${allCovered ? "" : " warn"}">${escapeHtml(totalText)}</span>`
-    + `</div>`;
-}
-
-function renderRecentPrItem(pr) {
-  const num = Number.isInteger(pr?.number) && pr.number > 0 ? `#${pr.number}` : "PR";
-  const title = typeof pr?.title === "string" && pr.title.trim() ? pr.title.trim() : "";
-  const safe = safeHttpUrl(pr?.url);
-  const numLink = safe ? `<a href="${escapeHtml(safe)}">${escapeHtml(num)}</a>` : `<strong>${escapeHtml(num)}</strong>`;
-  const mergedDate = toDate(pr?.merged_at);
-  const stamp = mergedDate ? `${mergedDate.toISOString().slice(0, 10)} UTC` : "date unknown";
-  return `${title ? `${escapeHtml(title)} (${numLink})` : numLink} <span class="muted">· ${escapeHtml(stamp)}</span>`;
-}
-
-function renderProjectActivity(project, history, histFresh) {
-  const out = ['<div class="activity-section"><h4>Last 14 UTC days</h4>'];
-  if (!history || typeof history !== "object" || histFresh.status === "unavailable") {
-    out.push('<p class="warn">Not read — daily history is unavailable; current counts above stay usable.</p></div>');
-    return out.join("");
-  }
-  if (histFresh.status === "pending") {
-    out.push('<p class="muted">Daily history is loading…</p></div>');
-    return out.join("");
-  }
-  const row = project.historyRow;
-  const days = row && Array.isArray(row.days) ? row.days : [];
-  if (!row || days.length !== 14) {
-    const why = row?.reason ? ` (${String(row.reason).replaceAll("_", " ")})` : "";
-    out.push(`<p class="warn">Not read — history missing for this repository${escapeHtml(why)}; current counts above stay usable.</p></div>`);
-    return out.join("");
-  }
-  const rowStale = histFresh.stale || Boolean(row.stale);
-  const isIncomplete = !rowStale && row.status === "partial";
-  const coveredAll = !rowStale && Boolean(row.covered) && days.every(day => Boolean(day?.covered)
-    && isNonNegInt(day?.issues_closed) && isNonNegInt(day?.prs_merged));
-
-  if (rowStale) {
-    const ageLabel = plainAge(histFresh.ageS);
-    out.push(`<p class="warn" data-card-age>Stale history${ageLabel ? ` (${escapeHtml(ageLabel)})` : ""} — past the freshness window or UTC day changed; current counts above stay usable.</p>`);
-  } else if (isIncomplete) {
-    const why = row.reason ? String(row.reason).replaceAll("_", " ") : "incomplete";
-    out.push(`<p class="warn">Incomplete repository coverage (${escapeHtml(why)}) — history paging stopped early; current counts above stay usable.</p>`);
-  } else if (!coveredAll) {
-    const why = row.reason ? String(row.reason).replaceAll("_", " ") : "history not read";
-    out.push(`<p class="warn">Not read (${escapeHtml(why)}) — history gap; current counts above stay usable.</p>`);
-  }
-
-  out.push(renderActivityRow("Issues closed", days, "issues_closed", rowStale, false));
-  out.push(renderActivityRow("PRs merged", days, "prs_merged", rowStale, true));
-
-  if (coveredAll) {
-    const totalIssues = days.reduce((sum, day) => sum + day.issues_closed, 0);
-    const totalPrs = days.reduce((sum, day) => sum + day.prs_merged, 0);
-    const first = days[0].date;
-    const last = days[days.length - 1].date;
-    const quiet = totalIssues === 0 && totalPrs === 0 ? "Covered — no activity: " : "";
-    out.push(`<p class="muted">${quiet}${plural(totalIssues, "issue", "issues")} closed, ${plural(totalPrs, "PR", "PRs")} merged (${escapeHtml(first)} to ${escapeHtml(last)} UTC). Reopened issues are not tracked.</p>`);
-  }
-
-  const tableRows = days.map(day => {
-    const dateLabel = typeof day?.date === "string" && UTC_DAY_RE.test(day.date) ? `${day.date} UTC` : "unknown";
-    const ok = !rowStale && Boolean(day?.covered) && isNonNegInt(day?.issues_closed) && isNonNegInt(day?.prs_merged);
-    const quietDay = ok && day.issues_closed === 0 && day.prs_merged === 0;
-    const covLabel = ok ? (quietDay ? "Covered — no activity" : "Covered")
-      : rowStale ? "Stale history"
-      : isIncomplete ? "Incomplete repository coverage"
-      : "Not read";
-    const covTone = ok ? (quietDay ? "muted" : "ok") : "warn";
-    const missingCell = rowStale ? "stale" : "not read";
-    return [
-      td(escapeHtml(dateLabel)),
-      td(ok ? String(day.issues_closed) : missingCell, ok ? "num" : "num warn"),
-      td(ok ? String(day.prs_merged) : missingCell, ok ? "num" : "num warn"),
-      td(escapeHtml(covLabel), covTone),
-    ];
-  });
-
-  const detailInner = [renderTable(["UTC day", "Issues closed", "PRs merged", "Coverage"], tableRows, [1, 2])];
-  if (!project.isPrivate && !rowStale && row.landed_status === "ok") {
-    const merges = Array.isArray(row.landed_recently) ? row.landed_recently : [];
-    const total24 = isNonNegInt(row.landed_24h_total) ? row.landed_24h_total : null;
-    detailInner.push('<p class="landed-sub">Recent merged PRs</p>');
-    if (!merges.length) {
-      detailInner.push('<p class="muted">Covered — no activity (no merged PRs in the last 14 days).</p>');
-    } else {
-      if (total24 !== null && total24 > merges.length) {
-        detailInner.push(`<p class="muted">Showing newest ${merges.length} of ${total24} PRs merged in the last 24h.</p>`);
+      if (projectKey && projectByKey.has(projectKey) && !projectByKey.get(projectKey).isPrivate) {
+        projectByKey.get(projectKey).areas.push(entry);
       }
-      detailInner.push(`<ul class="landed-list">${merges.map(pr => `<li>${renderRecentPrItem(pr)}</li>`).join("")}</ul>`);
     }
   }
 
-  out.push(
-    `<details class="activity-details" data-detail-key="activity-${escapeHtml(project.anchorId)}">`
-    + `<summary>Daily counts and recent merges</summary>${detailInner.join("")}</details>`
+  // Group open changes from /api/git/pull-requests?view=monitor
+  const lookups = {runningByTask, runningByUrl, areaByPrUrl};
+  const changeGroupsMap = new Map();
+  let totalChanges = 0;
+  let totalRedChecks = 0;
+  let totalHeld = 0;
+  let changesIncomplete = false;
+  let unreadablePrRepos = [];
+
+  if (prsUsable) {
+    if (prsData.coverage_partial) changesIncomplete = true;
+    for (const repo of prsData.repositories) {
+      if (!repo || typeof repo !== "object") continue;
+      const isPrivate = repo.private !== false;
+      const projKey = String(repo.monitor_key || repo.key || "").trim();
+      const projName = isPrivate
+        ? (repo.name || "Private project")
+        : (projectByKey.get(projKey)?.displayName || repo.name || projKey || "Other project");
+      if (repo.status !== "ok") {
+        changesIncomplete = true;
+        unreadablePrRepos.push(projName);
+        continue;
+      }
+      const list = Array.isArray(repo.pull_requests) ? repo.pull_requests : [];
+      const openTotal = isNonNegInt(repo.open_total) && repo.open_total >= list.length ? repo.open_total : null;
+      if (openTotal === null || openTotal > list.length || (isNonNegInt(repo.missing_heads) && repo.missing_heads > 0)) {
+        changesIncomplete = true;
+      }
+      for (const pr of list) {
+        if (!pr || typeof pr !== "object") continue;
+        const cat = classifyChange(pr, isPrivate);
+        const groupId = `${projKey || "other"}--${cat.key}`;
+        let group = changeGroupsMap.get(groupId);
+        if (!group) {
+          group = {
+            id: groupId,
+            projectKey: projKey,
+            projectName: projName,
+            isPrivate,
+            categoryKey: cat.key,
+            categoryLabel: cat.label,
+            categoryOrder: cat.order,
+            items: [],
+            redCount: 0,
+            heldCount: 0,
+            oldestIso: null,
+            owners: [],
+          };
+          changeGroupsMap.set(groupId, group);
+        }
+        const red = pr.ci === "failure" || pr.ci === "error";
+        const held = Boolean(pr.held);
+        const owner = inferChangeOwner(pr, isPrivate, lookups);
+        const waits = changeWaitsFor(pr);
+        group.items.push({
+          pr,
+          isPrivate,
+          plainTitle: isPrivate ? "Private change" : humanizeChangeTitle(pr.title, pr.number),
+          waits,
+          owner,
+          red,
+          held,
+          createdAt: isPrivate ? null : (pr.created_at || null),
+          url: isPrivate ? null : safeHttpUrl(pr.url),
+        });
+        totalChanges += 1;
+        if (red) { group.redCount += 1; totalRedChecks += 1; }
+        if (held) { group.heldCount += 1; totalHeld += 1; }
+        if (!isPrivate && pr.created_at && (!group.oldestIso || pr.created_at < group.oldestIso)) {
+          group.oldestIso = pr.created_at;
+        }
+        group.owners.push(owner);
+      }
+    }
+  }
+
+  const changeGroups = [...changeGroupsMap.values()].sort((a, b) =>
+    (b.redCount > 0 ? 1 : 0) - (a.redCount > 0 ? 1 : 0)
+    || b.items.length - a.items.length
+    || a.categoryOrder - b.categoryOrder
+    || a.projectName.localeCompare(b.projectName)
   );
-  out.push("</div>");
-  return out.join("");
+  for (const g of changeGroups) {
+    g.items.sort((a, b) =>
+      (b.red ? 1 : 0) - (a.red ? 1 : 0)
+      || (a.held ? 1 : 0) - (b.held ? 1 : 0)
+      || String(a.createdAt || "9").localeCompare(String(b.createdAt || "9"))
+    );
+    g.ownersSummary = summarizeGroupOwners(g.owners);
+    if (g.projectKey && projectByKey.has(g.projectKey) && !projectByKey.get(g.projectKey).isPrivate) {
+      projectByKey.get(g.projectKey).changeGroups.push(g);
+    }
+  }
+
+  // Build issue title lookup for project detail planning views
+  const issueTitles = new Map();
+  for (const p of projects) {
+    if (p.isPrivate || !p.slug) continue;
+    for (const m of Array.isArray(p.repo.milestones) ? p.repo.milestones : []) {
+      for (const iss of Array.isArray(m?.issues) ? m.issues : []) {
+        if (Number.isInteger(iss?.number) && typeof iss.title === "string" && iss.title.trim()) {
+          issueTitles.set(`${p.slug}#${iss.number}`, iss.title.trim());
+        }
+      }
+    }
+  }
+  if (plan.usable) {
+    for (const list of [plan.blockers, plan.readyList]) {
+      for (const row of list) {
+        if (row?.ref && typeof row.title === "string" && row.title.trim()) {
+          const k = row.ref.toLowerCase();
+          if (!issueTitles.has(k)) issueTitles.set(k, row.title.trim());
+        }
+      }
+    }
+  }
+
+  // Collect notices for unreadable or old sources
+  const notices = [];
+  if (sources.milestones.error || (ms && ms.status !== "ok" && ms.status !== "pending" && !projects.length)) {
+    notices.push("Projects and goals could not be read.");
+  } else if (msFresh?.old) {
+    notices.push(`Goals: ${oldReadingText(msFresh.observedAt, now)}`);
+  }
+  if (sources.coordinators.error || (!areasUsable && sources.coordinators.settled)) {
+    notices.push(sources.coordinators.refused ? "Areas are not available in this view." : "Areas and leads could not be read.");
+  } else if (areasOld) {
+    notices.push(`Areas: ${oldReadingText(readingObservedIso(areasReading, areasData, now), now)}`);
+  }
+  if (sources.pullRequests.error || (!prsUsable && sources.pullRequests.settled)) {
+    notices.push("Changes waiting to land could not be read.");
+  } else if (prsOld) {
+    notices.push(`Waiting changes: ${oldReadingText(readingObservedIso(prsReading, prsData, now), now)}`);
+  }
+  if (sources.brief.error || (!runningUsable && sources.brief.settled)) {
+    notices.push(sources.brief.refused ? "Running agents are not available in this view." : "Running agents could not be read.");
+  } else if (runningOld) {
+    notices.push(`Running agents: ${oldReadingText(readingObservedIso(briefReading, brief, now), now)}`);
+  }
+
+  return {
+    now, projects, projectByKey, nameToKey, allAreas, areaById,
+    allRunning, allWaiting, changeGroups, changeGroupsMap,
+    totalChanges, totalRedChecks, totalHeld, changesIncomplete, unreadablePrRepos,
+    msUsable, msFresh, histFresh, areasUsable, areasOld, prsUsable, prsOld,
+    runningUsable, runningOld, runningPartial, plan, issueTitles, notices,
+    msSettled: Boolean(sources.milestones.settled),
+    msError: Boolean(sources.milestones.error),
+    areasSettled: Boolean(sources.coordinators.settled),
+    prsSettled: Boolean(sources.pullRequests.settled),
+    planningSettled: Boolean(sources.planning.settled),
+    catalogNotice: monitorCatalogNotice(ms?.monitor),
+    brief,
+  };
 }
 
-function renderDeliveredLine(project, history, histFresh) {
-  if (!history || typeof history !== "object" || histFresh.status === "unavailable") {
-    return '<span class="warn">Not read (history unavailable)</span>';
+function renderHowFarCell(project, model) {
+  if (project.isPrivate) return '<span class="muted">—</span>';
+  const repo = project.repo;
+  if (repo.status !== "ok" && repo.status !== "partial") {
+    const why = repo.reason ? ` (${plainReason(repo.reason)})` : "";
+    return `<span class="warn">Could not be read${escapeHtml(why)}</span>`;
   }
-  if (histFresh.status === "pending") return '<span class="muted">History loading…</span>';
-  const row = project.historyRow;
-  if (!row) return '<span class="warn">Not read (history missing for this repository)</span>';
-  const rowStale = histFresh.stale || Boolean(row.stale);
-  if (rowStale) {
-    const ageLabel = plainAge(histFresh.ageS);
-    return `<span class="warn" data-card-age>Stale history${ageLabel ? ` (${escapeHtml(ageLabel)})` : ""}</span>`;
+  const repoOld = Boolean(model.msFresh?.old || repo.stale);
+  if (repoOld) {
+    return `<span class="warn">${escapeHtml(oldReadingText(repo.observed_at || model.msFresh?.observedAt, model.now))}</span>`;
   }
-  if (row.status === "partial") {
-    const why = row.reason ? ` (${String(row.reason).replaceAll("_", " ")})` : "";
-    return `<span class="warn">Incomplete repository coverage${escapeHtml(why)}</span>`;
+  if (project.status) {
+    const clock = model.msFresh?.serverNow ?? null;
+    const goalR = currentStatusReading(project.status.goal, clock);
+    const doneR = currentStatusReading(project.status.done, clock);
+    const lessonsR = project.status.lessons ? currentStatusReading(project.status.lessons, clock) : null;
+    const parts = [];
+    if (goalR.state === "ok" && goalR.value?.text) {
+      let doneText = "";
+      if (doneR.state === "ok" && isNonNegInt(doneR.value?.closed) && isNonNegInt(doneR.value?.total)) {
+        doneText = ` · <strong>${doneR.value.closed} of ${doneR.value.total}</strong> done`;
+      } else if (doneR.state === "old") {
+        doneText = ` · <span class="warn">${escapeHtml(oldReadingText(doneR.observed_at, model.now))}</span>`;
+      }
+      parts.push(`${escapeHtml(goalR.value.text)}${doneText}`);
+    } else if (goalR.state === "old") {
+      parts.push(`<span class="warn">${escapeHtml(oldReadingText(goalR.observed_at, model.now))}</span>`);
+    }
+    if (lessonsR && lessonsR.state === "ok" && isNonNegInt(lessonsR.value?.accepted) && isNonNegInt(lessonsR.value?.total)) {
+      parts.push(`<span class="proj-sub">${lessonsR.value.accepted} of ${lessonsR.value.total} lessons accepted</span>`);
+    }
+    if (parts.length) return parts.join("");
   }
-  if (!row.covered) {
-    const why = row.reason ? ` (${String(row.reason).replaceAll("_", " ")})` : "";
-    return `<span class="warn">Not read${escapeHtml(why)}</span>`;
+  const milestones = Array.isArray(repo.milestones) ? repo.milestones : [];
+  if (!milestones.length) {
+    return repo.status === "partial"
+      ? '<span class="warn">Incomplete goal list</span>'
+      : '<span class="muted">No open goal</span>';
   }
-  const n24 = isNonNegInt(row.landed_24h_total) ? row.landed_24h_total : null;
+  const lead = milestones[0];
+  const open = isNonNegInt(lead.open_issues) ? lead.open_issues : null;
+  const closed = isNonNegInt(lead.closed_issues) ? lead.closed_issues : null;
+  const count = open !== null && closed !== null ? ` · <strong>${closed} of ${open + closed}</strong> done` : "";
+  const extra = milestones.length > 1 ? `<span class="proj-sub">+${milestones.length - 1} more ${milestones.length === 2 ? "goal" : "goals"}</span>` : "";
+  return `${escapeHtml(lead.title || "Open goal")}${count}${extra}`;
+}
+
+function renderWorksNowCell(project, model) {
+  if (project.isPrivate) return '<span class="muted">—</span>';
+  if (!model.runningUsable) return '<span class="warn">not known</span>';
+  const count = project.runningAgents.length;
+  if (count === 0) {
+    if (model.runningPartial) return '<span class="warn">not known</span>';
+    return '<span class="muted">nobody</span>';
+  }
+  const prefix = model.runningPartial ? "at least " : "";
+  return `<strong>${escapeHtml(prefix + plural(count, "agent", "agents"))}</strong>`;
+}
+
+function renderStandsStillCell(project, model) {
+  if (project.isPrivate) return '<span class="muted">—</span>';
+  if (!model.areasUsable) return '<span class="warn">not known</span>';
+  const areas = project.areas;
+  if (!areas.length) return '<span class="muted">No area assigned</span>';
+  const stopped = [];
+  const planned = [];
+  for (const area of areas) {
+    const st = area.resolvedState;
+    if (st === "planned" && area.plannedMs !== null) {
+      planned.push(`${area.displayName} ${formatPlannedStartLabel(area.next_start, model.now)}`);
+      continue;
+    }
+    if (st === "unowned" || st === "ended_without_successor" || st === "missing") {
+      const why = area.recordedReason || "no reason recorded";
+      stopped.push({name: area.displayName, text: `no lead — ${why}`, tone: "bad"});
+    } else if (st === "silent") {
+      const why = area.recordedReason || "lead has not reported";
+      stopped.push({name: area.displayName, text: why, tone: "warn"});
+    } else if (st === "unknown") {
+      stopped.push({name: area.displayName, text: "state not known", tone: "warn"});
+    }
+  }
+  if (!stopped.length) {
+    if (planned.length) return `<span class="muted">${escapeHtml(planned.slice(0, 2).join(" · "))}</span>`;
+    return '<span class="muted">Nothing stands still</span>';
+  }
+  const lines = stopped.slice(0, 2).map(item =>
+    `<div><span class="${item.tone}"><strong>${escapeHtml(item.name)}</strong>: ${escapeHtml(item.text)}</span></div>`
+  );
+  if (stopped.length > 2) lines.push(`<span class="proj-sub">and ${stopped.length - 2} more</span>`);
+  if (planned.length) lines.push(`<span class="proj-sub">${escapeHtml(planned[0])}</span>`);
+  return lines.join("");
+}
+
+function renderProjectsTableHtml(model, limit = MAX_OVERVIEW_PROJECTS) {
+  if (!model.msUsable) {
+    if (model.msError || model.msSettled) return '<p class="warn">Projects could not be read.</p>';
+    return '<p class="muted">Loading projects…</p>';
+  }
+  if (!model.projects.length) return '<p class="muted">No projects configured.</p>';
+  const headers = ["Project", "How far", "Works now", "Stands still, because"];
+  const visible = limit ? model.projects.slice(0, limit) : model.projects;
+  const rowsHtml = visible.map(project => {
+    const dot = !project.isPrivate && project.accent
+      ? `<span class="proj-dot" style="--project-accent:${escapeHtml(project.accent)}" aria-hidden="true"></span>` : "";
+    const nameCell = project.isPrivate
+      ? `<span class="muted">${escapeHtml(project.displayName)}</span>`
+      : `<a class="proj-link" href="${escapeHtml(detailHref("/projects", "project", project.key))}">${dot}${escapeHtml(project.displayName)}</a>`;
+    return `<tr>${labelled([
+      td(nameCell),
+      td(renderHowFarCell(project, model)),
+      td(renderWorksNowCell(project, model)),
+      td(renderStandsStillCell(project, model)),
+    ], headers)}</tr>`;
+  }).join("");
+  const more = limit && model.projects.length > limit
+    ? `<a class="proj-all-link" href="/projects#list/projects">All ${model.projects.length} projects ›</a>` : "";
+  return `${model.catalogNotice}<table class="proj-table"><thead><tr>${headers.map(h => `<th scope="col">${escapeHtml(h)}</th>`).join("")}</tr></thead><tbody>${rowsHtml}</tbody></table>${more}`;
+}
+
+function renderChangesSection(model, limit = MAX_OVERVIEW_GROUPS) {
+  if (!model.prsUsable) {
+    const heading = model.prsSettled ? "Changes waiting to land could not be read" : "Changes written and not landed";
+    const body = model.prsSettled
+      ? '<p class="warn">Could not read open changes from GitHub.</p><a class="proj-all-link" href="/pull-requests">Open pull-request list ›</a>'
+      : '<p class="muted">Loading open changes…</p>';
+    return {heading, meta: "", body};
+  }
+  const inc = model.changesIncomplete;
+  const n = model.totalChanges;
+  const heading = n === 0 && !inc
+    ? "No changes are waiting to land"
+    : n === 0 && inc
+      ? "Changes waiting to land could not all be read"
+      : `${inc ? "At least " : ""}${n} ${n === 1 ? "change is" : "changes are"} written and not landed`;
+  const metaParts = [];
+  if (model.totalRedChecks > 0 || !inc) {
+    const redCls = model.totalRedChecks > 0 ? " is-bad" : " is-muted";
+    metaParts.push(`<span class="proj-pill${redCls}">${inc && model.totalRedChecks > 0 ? "at least " : ""}${model.totalRedChecks} red check</span>`);
+  }
+  if (model.totalHeld > 0 || !inc) {
+    const heldCls = model.totalHeld > 0 ? " is-warn" : " is-muted";
+    metaParts.push(`<span class="proj-pill${heldCls}">${inc && model.totalHeld > 0 ? "at least " : ""}${model.totalHeld} held</span>`);
+  }
+  metaParts.push('<a class="proj-link" href="/pull-requests">Pull requests ›</a>');
+
+  if (!model.changeGroups.length) {
+    const warn = model.unreadablePrRepos.length
+      ? `<p class="warn">Could not read: ${escapeHtml(model.unreadablePrRepos.join(", "))}.</p>` : "";
+    return {heading, meta: metaParts.join(" "), body: warn + (inc ? "" : '<p class="muted">Nothing waiting to land.</p>')};
+  }
+  const headers = ["What it is", "Number", "Status", "Oldest", "Who has them"];
+  const visible = limit ? model.changeGroups.slice(0, limit) : model.changeGroups;
+  const shownCount = visible.reduce((sum, g) => sum + g.items.length, 0);
+  const rowsHtml = visible.map(g => {
+    const labelHtml = g.isPrivate
+      ? `<span class="muted">${escapeHtml(g.projectName)} — ${escapeHtml(g.categoryLabel)}</span>`
+      : `<a class="proj-link" href="${escapeHtml(detailHref("/projects", "change", g.id))}">${escapeHtml(g.categoryLabel)}</a><span class="proj-sub">${escapeHtml(g.projectName)}</span>`;
+    const statusBits = [];
+    if (g.redCount > 0) statusBits.push(`<span class="proj-pill is-bad">${g.redCount} red check</span>`);
+    if (g.heldCount > 0) statusBits.push(`<span class="proj-pill is-warn">${g.heldCount} held</span>`);
+    if (!statusBits.length) statusBits.push('<span class="muted">waiting</span>');
+    const oldest = g.isPrivate ? "—" : (g.oldestIso ? formatReaderDay(g.oldestIso, model.now) : "not known");
+    return `<tr>${labelled([
+      td(labelHtml),
+      td(`<strong>${g.items.length}</strong>`, "num"),
+      td(statusBits.join(" ")),
+      td(escapeHtml(oldest)),
+      td(escapeHtml(g.ownersSummary)),
+    ], headers)}</tr>`;
+  }).join("");
+  const unreadNote = model.unreadablePrRepos.length
+    ? `<p class="warn">Could not read: ${escapeHtml(model.unreadablePrRepos.join(", "))}.</p>` : "";
+  const more = limit && model.changeGroups.length > limit
+    ? `<p class="proj-sub">Showing ${visible.length} of ${model.changeGroups.length} groups (${shownCount} of ${n} changes). <a class="proj-link" href="/projects#list/changes">All ${model.changeGroups.length} groups ›</a></p>`
+    : "";
+  return {
+    heading,
+    meta: metaParts.join(" "),
+    body: `${unreadNote}<table class="proj-table"><thead><tr>`
+      + headers.map((h, i) => `<th scope="col"${i === 1 ? ' class="num"' : ""}>${escapeHtml(h)}</th>`).join("")
+      + `</tr></thead><tbody>${rowsHtml}</tbody></table>${more}`,
+  };
+}
+
+function findProject(model, rawId) {
+  if (!rawId) return null;
+  const id = String(rawId).trim();
+  if (model.projectByKey.has(id)) return model.projectByKey.get(id);
+  const low = id.toLowerCase();
+  if (model.nameToKey.has(low)) return model.projectByKey.get(model.nameToKey.get(low));
+  for (const p of model.projects) {
+    if (p.key.toLowerCase() === low || p.displayName.toLowerCase() === low || p.slug === low) return p;
+  }
+  return null;
+}
+
+function areaStateBadge(area, now) {
+  const st = area.resolvedState;
+  if (st === "works") return '<span class="proj-pill is-ok">works</span>';
+  if (st === "waits") return '<span class="proj-pill is-ok">waits</span>';
+  if (st === "planned" && area.plannedMs !== null) {
+    return `<span class="proj-pill is-muted">${escapeHtml(formatPlannedStartLabel(area.next_start, now))}</span>`;
+  }
+  if (st === "resting") return '<span class="proj-pill is-muted">resting</span>';
+  if (st === "external") return '<span class="proj-pill is-muted">external</span>';
+  if (st === "silent") return '<span class="proj-pill is-warn">stands still</span>';
+  if (st === "unowned" || st === "ended_without_successor" || st === "missing") {
+    return '<span class="proj-pill is-bad">stands still</span>';
+  }
+  return '<span class="proj-pill is-warn">not known</span>';
+}
+
+function renderProjectDetail(parts, ctx) {
+  const model = ctx.data;
+  if (!model || (!model.msUsable && !model.msSettled)) {
+    return {loading: true, title: "Loading project…", message: "Reading project status and areas."};
+  }
+  if (!model.msUsable) {
+    return {title: "Projects could not be read", summary: "The projects source could not be read right now.", bodyHtml: '<p class="warn">Try again in a moment.</p>'};
+  }
+  const project = findProject(model, parts[0]);
+  if (!project) {
+    return {notFound: true, title: "Project not found", message: "This project is not in the current list."};
+  }
   if (project.isPrivate) {
-    return n24 !== null
-      ? `${escapeHtml(plural(n24, "PR", "PRs"))} merged in 24h <span class="muted">(private · titles withheld)</span>`
-      : '<span class="muted">Counts only below (private)</span>';
-  }
-  const merges = Array.isArray(row.landed_recently) ? row.landed_recently : [];
-  if (n24 !== null && n24 > 0) {
-    const latest = merges.length ? ` · latest: ${renderRecentPrItem(merges[0])}` : "";
-    return `<strong>${escapeHtml(plural(n24, "PR", "PRs"))} merged in 24h</strong>${latest}`;
-  }
-  if (n24 === 0) {
-    return merges.length
-      ? `0 PRs in 24h · last: ${renderRecentPrItem(merges[0])}`
-      : '<span class="muted">Covered — no activity (0 PRs in 14 days)</span>';
-  }
-  return merges.length
-    ? `Latest: ${renderRecentPrItem(merges[0])}`
-    : '<span class="muted">Covered — no activity (0 PRs in 14 days)</span>';
-}
-
-function repoDependencyGap(project, plan) {
-  if (project.isPrivate || !plan.usable || !project.repoSlug) {
-    return {unknownDeps: 0, planningIncomplete: false, isLowerBound: false};
-  }
-  const cov = plan.repoCoverage.get(project.repoSlug);
-  const missingFromCoverage = plan.repoCoverage.size > 0 && !cov;
-  const planningIncomplete = cov ? cov.complete === false : (missingFromCoverage || plan.status === "partial");
-  const unknownDeps = cov && isNonNegInt(cov.dependency_unknown)
-    ? cov.dependency_unknown
-    : project.goalUnaccountedCount;
-  const isLowerBound = planningIncomplete || unknownDeps > 0 || project.status === "partial";
-  return {unknownDeps, planningIncomplete, isLowerBound};
-}
-
-function renderBlockedLine(project, plan, titleMap, gap) {
-  if (project.isPrivate) return '<span class="muted">Withheld (private repository)</span>';
-  if (!project.repoSlug) return '<span class="warn">Unknown (repository unavailable)</span>';
-  if (!plan.usable) {
-    const why = plan.status === "pending" ? "loading" : plan.status === "stale" ? "stale" : "unavailable";
-    return `<span class="warn">Unknown (planning ${escapeHtml(why)})</span>`;
-  }
-  const slug = project.repoSlug;
-  const repoBlocked = plan.blockedList.filter(r => issueRefRepo(r.ref) === slug);
-  if (!repoBlocked.length) {
-    return gap.isLowerBound
-      ? '<span class="muted">No confirmed blockers</span>'
-      : '<span class="ok">Nothing blocked</span>';
-  }
-  const blockerCounts = new Map();
-  let privateHolders = 0;
-  for (const row of repoBlocked) {
-    for (const dep of Array.isArray(row.blocked_by) ? row.blocked_by : []) {
-      const k = String(dep).toLowerCase();
-      blockerCounts.set(k, {ref: dep, count: (blockerCounts.get(k)?.count || 0) + 1});
-    }
-    if (isNonNegInt(row.private_blockers) && row.private_blockers > 0) privateHolders += 1;
-  }
-  const rankedHolders = [...blockerCounts.values()].sort((a, b) => b.count - a.count || a.ref.localeCompare(b.ref));
-  const countText = `${gap.isLowerBound ? "At least " : ""}${plural(repoBlocked.length, "issue", "issues")} blocked`;
-  if (!rankedHolders.length) {
-    return `<span class="bad">${escapeHtml(countText)}</span>${privateHolders ? " by private work" : ""}`;
-  }
-  const topHtml = issueWithTitleLink(rankedHolders[0].ref, titleMap, project.repo.repository);
-  const extra = rankedHolders.length - 1 + (privateHolders > 0 ? 1 : 0);
-  const more = extra > 0 ? ` and ${extra} more` : "";
-  return `<span class="bad">${escapeHtml(countText)}</span> by ${topHtml}${escapeHtml(more)}`;
-}
-
-function renderCanStartLine(project, plan, titleMap, gap) {
-  if (project.isPrivate) return '<span class="muted">Withheld (private repository)</span>';
-  if (!project.repoSlug) return '<span class="warn">Unknown (repository unavailable)</span>';
-  if (!plan.usable) {
-    const why = plan.status === "pending" ? "loading" : plan.status === "stale" ? "stale" : "unavailable";
-    return `<span class="warn">Unknown (planning ${escapeHtml(why)})</span>`;
-  }
-  const slug = project.repoSlug;
-  const repoReady = plan.readyList.filter(r => issueRefRepo(r.ref) === slug);
-  if (!repoReady.length) {
-    return gap.isLowerBound
-      ? '<span class="muted">None confirmed ready</span>'
-      : '<span class="muted">Nothing ready to start</span>';
-  }
-  const clear = repoReady.filter(r => r.path_status === "ready_now" && plan.workers !== "unknown");
-  const conflicts = repoReady.filter(r => r.path_status === "path_conflicts");
-  const unchecked = repoReady.filter(r => !clear.includes(r) && !conflicts.includes(r));
-  const parts = [];
-  if (clear.length) parts.push(`${clear.length} clear`);
-  if (conflicts.length) parts.push(`${conflicts.length} may collide`);
-  if (unchecked.length) {
-    parts.push(`${unchecked.length} unchecked${plan.workers === "unknown" ? " — worker paths unavailable" : ""}`);
-  }
-  const lead = clear[0] || unchecked[0] || conflicts[0];
-  const countText = `${gap.isLowerBound ? "At least " : ""}${plural(repoReady.length, "issue", "issues")} ready`;
-  const leadHtml = lead ? ` · next: ${issueWithTitleLink(lead.ref, titleMap, project.repo.repository)}` : "";
-  return `<strong>${escapeHtml(countText)}</strong> <span class="muted">(${escapeHtml(parts.join(", "))})</span>${leadHtml}`;
-}
-
-function renderProjectCard(project, plan, history, histFresh, titleMap, metadata = null, isSelected = false, goalStatus = "") {
-  const badges = [];
-  if (project.isPrivate) badges.push('<span class="ms-badge muted">Private · counts only</span>');
-  if (project.expired) {
-    const ageLabel = plainAge(project.ageS);
-    badges.push(`<span class="ms-badge warn" data-card-age>Stale${ageLabel ? ` · ${escapeHtml(ageLabel)}` : ""}</span>`);
-  }
-  if (!project.readable) {
-    badges.push('<span class="ms-badge warn">Unavailable</span>');
-  } else if (project.status === "partial") {
-    badges.push('<span class="ms-badge warn">Incomplete</span>');
+    return {
+      title: project.displayName,
+      summary: "Private project — only its name is shown here.",
+      bodyHtml: '<p class="muted">Project details, areas, and changes are withheld.</p>',
+    };
   }
 
-  const gap = repoDependencyGap(project, plan);
-  const cardCls = project.expired ? "project-card is-stale" : "project-card";
-  const parts = [
-    `<article class="${cardCls}" id="${escapeHtml(project.anchorId)}">`,
-    `<div class="project-card-head"><h3${projectAccent(metadata)}>${escapeHtml(project.displayName)}</h3><div>${badges.join(" ")}</div></div>`,
-    goalStatus,
-    `<dl class="project-triage">`
-      + `<dt>Delivered</dt><dd>${renderDeliveredLine(project, history, histFresh)}</dd>`
-      + `<dt>Blocked</dt><dd data-detail-key="blocked-${escapeHtml(project.anchorId)}">${renderBlockedLine(project, plan, titleMap, gap)}</dd>`
-      + `<dt>Can start</dt><dd data-detail-key="ready-${escapeHtml(project.anchorId)}">${renderCanStartLine(project, plan, titleMap, gap)}</dd>`
-      + `</dl>`,
-  ];
+  const clock = model.msFresh?.serverNow ?? null;
+  const facts = [];
 
-  // Acceptance C: say the dependency gap once per project with its number.
-  if (!project.isPrivate && plan.usable) {
-    if (gap.planningIncomplete) {
-      const depPart = gap.unknownDeps > 0 ? ` and ${plural(gap.unknownDeps, "issue has", "issues have")} unresolved dependencies` : "";
-      parts.push(`<p class="project-gap warn">Incomplete repository coverage in planning${escapeHtml(depPart)}; blocked and ready counts are lower bounds.</p>`);
-    } else if (gap.unknownDeps > 0) {
-      parts.push(`<p class="project-gap warn">${escapeHtml(plural(gap.unknownDeps, "open issue has", "open issues have"))} unresolved dependencies; blocked and ready counts are lower bounds.</p>`);
-    }
-  }
-
-  if (metadata && Array.isArray(metadata.sources)) {
-    const selected = cardSources(metadata.sources);
-    const unselected = ALL_PROJECT_SOURCES.filter(s => !selected.has(s));
-    if (unselected.length) {
-      const names = unselected.map(s => PROJECT_SOURCE_LABELS[s] || s).join(", ");
-      const guide = isSelected
-        ? 'open <button type="button" class="retry" data-open-monitor-sources>Monitor sources</button> above'
-        : `open <a href="#project-${escapeHtml(metadata.key)}">${escapeHtml(metadata.name)}</a> for Monitor sources`;
-      parts.push(`<p class="project-sources-note">${escapeHtml(names)}: Source not selected for this project — ${guide} (detailed inventory shown below).</p>`);
-    }
-  }
-
-  if (!project.readable) {
-    const reason = project.reason ? String(project.reason).replaceAll("_", " ") : "source unavailable";
-    parts.push(`<p class="warn">Milestone data unavailable (${escapeHtml(reason)}).</p>`);
-  } else if (!project.goals.length) {
-    if (project.expired) {
-      parts.push('<p class="warn">Open goals unknown: the milestone snapshot is stale.</p>');
-    } else if (project.status === "partial") {
-      const reason = project.reason ? String(project.reason).replaceAll("_", " ") : "incomplete";
-      parts.push(`<p class="warn">Incomplete repository coverage (${escapeHtml(reason)}).</p>`);
+  // Fact 1: Goal & progress
+  const goalParts = [];
+  if (project.status) {
+    const goalR = currentStatusReading(project.status.goal, clock);
+    const doneR = currentStatusReading(project.status.done, clock);
+    const blockedR = currentStatusReading(project.status.blocked, clock);
+    const paceR = currentStatusReading(project.status.pace, clock);
+    if (goalR.state === "ok" && goalR.value?.text) {
+      const url = safeHttpUrl(goalR.value.url);
+      const link = url ? ` (<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(goalR.value.title || "GitHub goal")}</a>)` : "";
+      goalParts.push(`<p><strong>${escapeHtml(goalR.value.text)}</strong>${link}</p>`);
+    } else if (goalR.state === "old") {
+      goalParts.push(`<p class="warn">${escapeHtml(oldReadingText(goalR.observed_at, model.now))}</p>`);
     } else {
-      parts.push('<p class="muted">No open goals.</p>');
+      goalParts.push(`<p class="warn">Goal not known (${escapeHtml(plainReason(goalR.reason))}).</p>`);
+    }
+    const lineBits = [];
+    if (doneR.state === "ok" && doneR.value) lineBits.push(`${doneR.value.closed} of ${doneR.value.total} done`);
+    if (blockedR.state === "ok" && isNonNegInt(blockedR.value)) lineBits.push(`${blockedR.value} blocked`);
+    if (paceR.state === "ok" && paceR.value) lineBits.push(`${paceR.value.closed} finished in 14 days (${paceR.value.recent} in last 7)`);
+    if (lineBits.length) goalParts.push(`<p class="muted">${escapeHtml(lineBits.join(" · "))}</p>`);
+    if (project.status.lessons) {
+      const lr = currentStatusReading(project.status.lessons, clock);
+      if (lr.state === "ok" && lr.value) {
+        const lang = LESSON_LOCALES[lr.value.locale] || lr.value.locale || "";
+        const tracks = Array.isArray(lr.value.tracks)
+          ? `<ul class="lesson-tracks">${lr.value.tracks.map(t => `<li>${escapeHtml(t.track)}: ${t.accepted} of ${t.total}</li>`).join("")}</ul>` : "";
+        goalParts.push(`<p>${lr.value.accepted} of ${lr.value.total} ${escapeHtml(lang)} lessons accepted</p>${tracks}`);
+      } else if (lr.state === "old") {
+        goalParts.push(`<p class="warn">Lessons: ${escapeHtml(oldReadingText(lr.observed_at, model.now))}</p>`);
+      } else {
+        goalParts.push(`<p class="warn">Accepted lessons: not known (${escapeHtml(plainReason(lr.reason))}).</p>`);
+      }
     }
   } else {
-    if (project.status === "partial") {
-      const reason = project.reason ? String(project.reason).replaceAll("_", " ") : "incomplete";
-      parts.push(`<p class="project-gap warn">Incomplete repository coverage (${escapeHtml(reason)}) — goal list may be truncated.</p>`);
+    const msList = Array.isArray(project.repo.milestones) ? project.repo.milestones : [];
+    if (!msList.length) {
+      goalParts.push('<p class="muted">No open goals.</p>');
+    } else {
+      goalParts.push('<ul class="detail-list">' + msList.slice(0, 4).map(m => {
+        const c = isNonNegInt(m.closed_issues) && isNonNegInt(m.open_issues)
+          ? ` — ${m.closed_issues} of ${m.closed_issues + m.open_issues} done` : "";
+        return `<li><strong>${escapeHtml(m.title || "Open goal")}</strong>${escapeHtml(c)}</li>`;
+      }).join("") + "</ul>");
     }
-    const [leadGoal, ...restGoals] = project.goals;
-    parts.push(`<div class="project-goal-list">${renderGoalItem(leadGoal, titleMap)}`);
-    if (restGoals.length) {
-      parts.push(
-        `<details class="more-goals" data-detail-key="more-goals-${escapeHtml(project.anchorId)}">`
-        + `<summary>More goals (${restGoals.length})</summary>`
-        + `${restGoals.map(goal => renderGoalItem(goal, titleMap)).join("")}</details>`
-      );
-    }
-    parts.push("</div>");
+  }
+  facts.push(`<div class="detail-fact-card"><h3>Goal and progress</h3>${goalParts.join("")}</div>`);
+
+  // Fact 2: Working now
+  let workHtml = "";
+  if (!model.runningUsable) {
+    workHtml = '<p class="warn">Running agents could not be read.</p>';
+  } else if (!project.runningAgents.length) {
+    workHtml = model.runningPartial
+      ? '<p class="warn">Not known (running list is incomplete).</p>'
+      : '<p class="muted">Nobody works on this project right now.</p>';
+  } else {
+    const items = project.runningAgents.slice(0, 6).map(item => {
+      const what = plainWorkTitle(item);
+      const who = formatWhoShort(item.agent) || "Agent";
+      const since = item.started_at ? formatClockTime(item.started_at, model.now) : "";
+      const meta = [who, since ? `since ${since}` : ""].filter(Boolean).join(" · ");
+      return `<li>${escapeHtml(what)} <span class="muted">(${escapeHtml(meta)})</span></li>`;
+    }).join("");
+    const extra = project.runningAgents.length > 6 ? `<p class="muted">and ${project.runningAgents.length - 6} more</p>` : "";
+    workHtml = `<ul class="detail-list">${items}</ul>${extra}`;
+  }
+  facts.push(`<div class="detail-fact-card"><h3>Working now</h3>${workHtml}</div>`);
+
+  // Section: Areas (AC-07 and AC-08!)
+  let areasHtml = "";
+  if (!model.areasUsable) {
+    areasHtml = '<p class="warn">Areas and leads could not be read.</p>';
+  } else if (!project.areas.length) {
+    areasHtml = '<p class="muted">No areas are listed for this project.</p>';
+  } else {
+    const headers = ["Area and goal", "Lead and state", "In work", "Waits for", "Finished in 24 hours"];
+    const rows = project.areas.map(area => {
+      const areaLink = area.id
+        ? `<a class="proj-link" href="${escapeHtml(detailHref("/projects", "area", area.id))}">${escapeHtml(area.displayName)}</a>`
+        : `<strong>${escapeHtml(area.displayName)}</strong>`;
+      const goalSub = area.answers_for || area.goal?.title || "";
+      const lead = area.owner_label ? formatWhoShort(area.owner_label) : "No lead";
+      const leadTone = area.owner_label ? "" : " class=\"bad\"";
+      const workers = Array.isArray(area.workers)
+        ? (area.workers.length ? plural(area.workers.length, "agent", "agents") + (area.workers_complete === false ? "+" : "") : (area.workers_complete === false ? "not known" : "nobody"))
+        : (area.owner_kind === "external" ? "—" : "not known");
+      const waits = areaWaitsLines(area, model.now);
+      let waitsCell = "";
+      if (area.resolvedState === "planned" && area.plannedMs !== null) {
+        waitsCell = `<span class="muted">${escapeHtml(formatPlannedStartLabel(area.next_start, model.now))}</span>`;
+      } else if (waits.state === "waiting") {
+        waitsCell = escapeHtml(waits.lines.slice(0, 2).join(" · "));
+      } else if (waits.state === "none") {
+        waitsCell = '<span class="muted">Waits for nothing</span>';
+      } else if (area.resolvedState === "unowned" || area.resolvedState === "ended_without_successor" || area.resolvedState === "missing") {
+        waitsCell = '<span class="warn">No reason recorded</span>';
+      } else {
+        waitsCell = '<span class="warn">Not known</span>';
+      }
+      const fin = areaFinished24hText(area);
+      const finHtml = `<span${fin.tone ? ` class="${fin.tone}"` : ""}>${escapeHtml(fin.text)}</span>`;
+      return `<tr>${labelled([
+        td(`${areaLink}${goalSub ? `<span class="proj-sub">${escapeHtml(goalSub)}</span>` : ""}`),
+        td(`<span${leadTone}>${escapeHtml(lead)}</span> ${areaStateBadge(area, model.now)}`),
+        td(escapeHtml(workers)),
+        td(waitsCell),
+        td(finHtml),
+      ], headers)}</tr>`;
+    }).join("");
+    areasHtml = `<table class="proj-table"><thead><tr>${headers.map(h => `<th scope="col">${escapeHtml(h)}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table>`;
   }
 
-  parts.push(renderProjectActivity(project, history, histFresh));
-  parts.push("</article>");
-  return parts.join("");
-}
+  // Section: Waiting changes for this project
+  let changesHtml = "";
+  if (project.changeGroups.length) {
+    const items = project.changeGroups.map(g => {
+      const red = g.redCount ? `, ${g.redCount} red check` : "";
+      const held = g.heldCount ? `, ${g.heldCount} held` : "";
+      return `<li><a class="proj-link" href="${escapeHtml(detailHref("/projects", "change", g.id))}">${escapeHtml(g.categoryLabel)}</a>: ${g.items.length}${escapeHtml(red + held)}</li>`;
+    }).join("");
+    changesHtml = `<div class="detail-section"><h3>Changes waiting to land</h3><ul class="detail-list">${items}</ul></div>`;
+  }
 
-function renderSourceAges(fresh, plan, histFresh) {
-  const fmt = (label, ageS, state, attr) => {
-    const ageText = ageS !== null ? (plainAge(ageS) || "unknown") : (state === "pending" ? "loading" : "unknown");
-    const cls = state === "stale" || state === "unavailable" || state === "unknown" ? ' class="warn"' : "";
-    const live = ageS !== null ? ` data-live-age="${attr}"` : "";
-    return `<span${cls}>${escapeHtml(label)}: <span${live}>${escapeHtml(ageText)}</span></span>`;
+  // Technical / planning details & 14-day activity strip (kept on project detail, not overview!)
+  const extraParts = [];
+  extraParts.push(`<h4>Last 14 days</h4>${renderActivityStrip(project.historyRow, model.histFresh, model.now)}`);
+
+  if (project.slug && model.plan.usable) {
+    const repoBlockers = model.plan.blockers.filter(r => r?.ref && r.ref.toLowerCase().startsWith(`${project.slug}#`));
+    if (repoBlockers.length) {
+      const list = repoBlockers.slice(0, MAX_DETAIL_BLOCKERS).map(r => {
+        const holds = isNonNegInt(r.total) ? ` — holding up ${plural(r.total, "item", "items")}` : "";
+        return `<li>${issueTitleLink(r.ref, model.issueTitles)}${escapeHtml(holds)}</li>`;
+      }).join("");
+      const more = repoBlockers.length > MAX_DETAIL_BLOCKERS ? `<p class="muted">and ${repoBlockers.length - MAX_DETAIL_BLOCKERS} more</p>` : "";
+      extraParts.push(`<h4>Items others wait for</h4><ul class="detail-list">${list}</ul>${more}`);
+    }
+    const repoReady = model.plan.readyList.filter(r => r?.ref && r.ref.toLowerCase().startsWith(`${project.slug}#`));
+    if (repoReady.length) {
+      const list = repoReady.slice(0, MAX_DETAIL_READY).map(r => `<li>${issueTitleLink(r.ref, model.issueTitles)}</li>`).join("");
+      const more = repoReady.length > MAX_DETAIL_READY ? `<p class="muted">and ${repoReady.length - MAX_DETAIL_READY} more ready</p>` : "";
+      extraParts.push(`<h4>Ready to start (${repoReady.length})</h4><ul class="detail-list">${list}</ul>${more}`);
+    }
+  } else if (project.slug && model.plan.status === "old") {
+    extraParts.push(`<p class="warn">Planning: ${escapeHtml(oldReadingText(model.plan.observedAt, model.now))}</p>`);
+  } else if (project.slug && model.planningSettled) {
+    extraParts.push('<p class="warn">Planning details could not be read.</p>');
+  }
+
+  return {
+    title: project.displayName,
+    bodyHtml: `<div class="detail-facts">${facts.join("")}</div>`
+      + `<div class="detail-section"><h3>Areas</h3>${areasHtml}</div>`
+      + changesHtml,
+    technicalLabel: "Planning, waiting items, and 14-day activity",
+    technicalHtml: extraParts.join(""),
   };
-  return '<div class="source-ages">'
-    + fmt("Goals", fresh.ageS, fresh.stale ? "stale" : "ok", "goals")
-    + fmt("Planning", plan.ageS, plan.status, "planning")
-    + fmt("14-day history", histFresh.ageS, histFresh.stale ? "stale" : histFresh.status, "history")
-    + '</div>';
 }
 
-function renderFreshnessBanner(data, plan, fresh, histFresh) {
-  const notes = [];
-  if (fresh.stale) {
-    const ageLabel = plainAge(fresh.ageS);
-    notes.push(`Milestone data is stale${ageLabel ? ` (${ageLabel})` : ""}; counts shown as last known.`);
-  } else if (fresh.partial) {
-    notes.push("Incomplete repository coverage: some repositories could not be read completely.");
+function renderAreaDetail(parts, ctx) {
+  const model = ctx.data;
+  if (!model || (!model.areasUsable && !model.areasSettled)) {
+    return {loading: true, title: "Loading area…", message: "Reading area status and lead."};
   }
-  if (plan.status === "stale") {
-    notes.push(`Planning data is stale${plan.ageS !== null ? ` (${plainAge(plan.ageS)})` : ""}; blocker and ready counts are unknown.`);
-  } else if (plan.status === "unknown") {
-    notes.push("Planning data is unavailable; blocker and ready counts are unknown.");
-  } else if (plan.status === "partial" && plan.partialNote) {
-    notes.push(`Planning coverage is ${plan.partialNote}.`);
+  if (!model.areasUsable) {
+    return {title: "Areas could not be read", summary: "The areas source could not be read right now.", bodyHtml: '<p class="warn">Try again in a moment.</p>'};
   }
-  if (histFresh.stale) {
-    const hAge = plainAge(histFresh.ageS);
-    notes.push(`Stale history${hAge ? ` (${hAge})` : ""}; current counts stay usable.`);
+  const id = parts[0];
+  const area = model.areaById.get(id) || model.allAreas.find(a => a.displayName.toLowerCase() === String(id || "").toLowerCase());
+  if (!area) {
+    return {notFound: true, title: "Area not found", message: "This area is not in the current roster."};
   }
-  const ageStrip = renderSourceAges(fresh, plan, histFresh);
-  if (!notes.length) {
-    return ageStrip + '<p class="muted">All times in UTC. Private repositories show aggregate counts only.</p>';
-  }
-  return ageStrip + `<p class="warn">${escapeHtml(notes.join(" "))}</p>`;
-}
+  const proj = area.projectKey ? model.projectByKey.get(area.projectKey) : null;
+  const projLink = proj && !proj.isPrivate
+    ? `<a class="proj-link" href="${escapeHtml(detailHref("/projects", "project", proj.key))}">${escapeHtml(proj.displayName)}</a>` : "";
+  const goalUrl = safeHttpUrl(area.goal?.url || area.milestone?.url);
+  const goalText = area.answers_for || area.goal?.title || area.displayName;
+  const goalHtml = goalUrl
+    ? `<a href="${escapeHtml(goalUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(goalText)}</a>`
+    : escapeHtml(goalText);
 
-function rankBlockers(rows) {
-  const total = row => (isNonNegInt(row?.total) ? row.total : -1);
-  const createdMs = row => toDate(row?.created_at)?.getTime() ?? Number.MAX_SAFE_INTEGER;
-  return rows.filter(row => row && typeof row === "object")
-    .sort((a, b) => total(b) - total(a) || createdMs(a) - createdMs(b));
-}
-
-function blockerProjectName(ref, repos) {
-  const slug = issueRefRepo(ref);
-  if (!slug) return ref === null || ref === undefined ? "Private project" : "Unknown project";
-  const repo = repos.find(item => item && !item.private && typeof item.repository === "string"
-    && item.repository.toLowerCase() === slug);
-  return repo ? projectDisplayName(repo) : shortRepoMap(repos)(slug);
-}
-
-function blockerAge(row, now) {
-  if (row.ref === null || row.ref === undefined) return td("withheld", "muted");
-  const created = toDate(row.created_at);
-  const label = created ? plainAge((now - created.getTime()) / 1000) : null;
-  if (!label) return td("age unknown", "warn");
-  return td(`<span data-since-ms="${created.getTime()}">${escapeHtml(label)}</span>`);
-}
-
-function renderTopBlockers(plan, data = null, now = Date.now()) {
-  const out = ['<h2 id="top-blockers">Top blockers</h2>'];
-  if (!plan.usable) {
-    const reason = plan.status === "pending" ? "Planning data is loading."
-      : plan.status === "stale" ? "Planning data is stale; blocker rankings are unknown."
-      : "Planning data is unavailable; blocker rankings are unknown.";
-    out.push(`<p class="warn">${escapeHtml(reason)}</p>`);
-    return out.join("");
+  const leadName = area.owner_label ? formatWhoShort(area.owner_label) : "No lead";
+  const modelNote = area.model ? ` (${escapeHtml(area.model)})` : "";
+  const sinceNote = area.since_at ? ` · since ${escapeHtml(formatClockTime(area.since_at, model.now))}` : "";
+  const waits = areaWaitsLines(area, model.now);
+  let waitsHtml = "";
+  if (area.resolvedState === "planned" && area.plannedMs !== null) {
+    waitsHtml = `<p class="muted">${escapeHtml(formatPlannedStartLabel(area.next_start, model.now))}</p>`;
+  } else if (waits.state === "waiting") {
+    waitsHtml = `<ul class="detail-list">${waits.lines.map(l => `<li>${escapeHtml(l)}</li>`).join("")}</ul>`;
+  } else if (waits.state === "none") {
+    waitsHtml = '<p class="muted">Waits for nothing.</p>';
+  } else {
+    waitsHtml = `<p class="warn">${area.owner_label ? "Not known." : "No reason recorded."}</p>`;
   }
-  const complete = plan.complete;
-  const ranked = rankBlockers(plan.blockers);
-  const unknownDeps = plan.coverage.dependency_unknown;
-  const depsNote = !complete && isNonNegInt(unknownDeps) && unknownDeps > 0
-    ? `${plural(unknownDeps, "open issue has", "open issues have")} unresolved dependencies across the fleet, so dependent counts are lower bounds.`
-    : null;
-  if (!ranked.length) {
-    const note = plan.partialNote ? ` (${plan.partialNote})` : "";
-    out.push(complete
-      ? '<p class="muted">No ranked blockers in the current snapshot.</p>'
-      : `<p class="warn">${escapeHtml(`No ranked blockers in the repositories read${note}.${depsNote ? ` ${depsNote}` : ""}`)}</p>`);
-    return out.join("");
+
+  const fin = areaFinished24hText(area);
+  const finLinks = fin.links.length
+    ? `<ul class="detail-list">${fin.links.slice(0, 6).map(l => `<li><a href="${escapeHtml(l.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(l.label)}</a></li>`).join("")}</ul>` : "";
+
+  let workersHtml = '<p class="muted">Nobody working in this area right now.</p>';
+  if (!Array.isArray(area.workers)) {
+    workersHtml = area.owner_kind === "external"
+      ? '<p class="muted">External lead.</p>'
+      : '<p class="warn">Working agents could not be read.</p>';
+  } else if (area.workers.length) {
+    workersHtml = `<ul class="detail-list">${area.workers.slice(0, 8).map(w => {
+      const who = formatWhoShort(w.agent) || "Agent";
+      const mod = w.model ? ` (${w.model})` : "";
+      const job = ` — ${plainWorkerJob(w)}`;
+      return `<li>${escapeHtml(who + mod + job)}</li>`;
+    }).join("")}</ul>`;
   }
-  if (plan.partialNote) out.push(`<p class="warn">Incomplete repository coverage in planning (${escapeHtml(plan.partialNote)}).</p>`);
-  if (depsNote) out.push(`<p class="warn">${escapeHtml(depsNote)}</p>`);
-  const repos = Array.isArray(data?.repositories) ? data.repositories : [];
-  const titleMap = buildIssueTitleMap(data, plan);
-  const impact = value => (!isNonNegInt(value) ? "unknown" : complete ? String(value) : `at least ${value}`);
-  const toRow = row => [
-    td(issueWithTitleLink(row.ref, titleMap)),
-    td(escapeHtml(blockerProjectName(row.ref, repos))),
-    blockerAge(row, now),
-    td(`${escapeHtml(impact(row.total))} dependent ${row.total === 1 ? "issue" : "issues"} (${escapeHtml(impact(row.direct))} direct)`),
+
+  const facts = [
+    `<div class="detail-fact-card"><h3>Lead</h3><p><strong>${escapeHtml(leadName)}</strong>${modelNote} ${areaStateBadge(area, model.now)}${sinceNote}</p>`
+      + (projLink ? `<p class="proj-sub">Project: ${projLink}</p>` : "") + `<p class="proj-sub">Goal: ${goalHtml}</p></div>`,
+    `<div class="detail-fact-card"><h3>Waits for</h3>${waitsHtml}</div>`,
+    `<div class="detail-fact-card"><h3>Finished in 24 hours</h3><p${fin.tone ? ` class="${fin.tone}"` : ""}>${escapeHtml(fin.text)}</p>${finLinks}</div>`,
+    `<div class="detail-fact-card"><h3>Working now</h3>${workersHtml}</div>`,
   ];
-  const visible = ranked.slice(0, TOP_BLOCKERS_VISIBLE);
-  const rest = ranked.slice(TOP_BLOCKERS_VISIBLE);
-  out.push(renderTable(["Blocker", "Project", "Waiting", "Holding up"], visible.map(toRow)));
-  if (rest.length) {
-    out.push(
-      `<details class="more-blockers" data-detail-key="more-blockers">`
-      + `<summary>and ${rest.length} more</summary>`
-      + renderTable(["Blocker", "Project", "Waiting", "Holding up"], rest.map(toRow))
-      + `</details>`
-    );
-  }
-  return out.join("");
+
+  return {
+    title: area.displayName,
+    headingBadgeHtml: areaStateBadge(area, model.now),
+    bodyHtml: `<div class="detail-facts">${facts.join("")}</div>`,
+  };
 }
 
-function renderReadyNow(plan, data = null) {
-  const out = ['<h2 id="ready-now">Ready to start</h2>'];
-  if (!plan.usable) {
-    const reason = plan.status === "pending" ? "Planning data is loading."
-      : plan.status === "stale" ? "Planning data is stale; ready issues are unknown."
-      : "Planning data is unavailable; ready issues are unknown.";
-    out.push(`<p class="warn">${escapeHtml(reason)}</p>`);
-    return out.join("");
+function renderChangeGroupDetail(parts, ctx) {
+  const model = ctx.data;
+  if (!model || (!model.prsUsable && !model.prsSettled)) {
+    return {loading: true, title: "Loading changes…", message: "Reading waiting changes."};
   }
-  const notes = [];
-  if (plan.partialNote) notes.push(`Planning coverage is ${plan.partialNote}.`);
-  if (plan.workers === "unknown") {
-    notes.push("Worker paths are unavailable; collision checks are withheld, but the ready list below stays visible.");
-  } else if (plan.workers === "partial") {
-    notes.push("Some worker paths are unrecorded; affected collision checks are withheld while the ready list stays visible.");
+  if (!model.prsUsable) {
+    return {title: "Waiting changes could not be read", summary: "Open changes could not be read from GitHub right now.", bodyHtml: '<p class="warn">Try again in a moment, or open <a href="/pull-requests">Pull requests</a>.</p>'};
   }
-  const unknownDeps = plan.coverage.dependency_unknown;
-  if (!plan.complete && isNonNegInt(unknownDeps) && unknownDeps > 0) {
-    notes.push(`${plural(unknownDeps, "open issue has", "open issues have")} unresolved dependencies, so ready counts are lower bounds.`);
+  const groupId = parts[0];
+  const group = model.changeGroupsMap.get(groupId);
+  if (!group) {
+    return {notFound: true, title: "Group of changes not found", message: "These changes may have landed already."};
   }
-  if (notes.length) out.push(`<p class="warn">${escapeHtml(notes.join(" "))}</p>`);
-
-  const readyRows = Array.isArray(plan.readyList) ? plan.readyList.filter(r => r && typeof r.ref === "string") : [];
-  if (!readyRows.length) {
-    out.push(plan.complete
-      ? '<p class="muted">No public issues are ready to start in the current snapshot.</p>'
-      : '<p class="muted">No public issue is confirmed ready among the issues that could be checked.</p>');
-    return out.join("");
+  if (group.isPrivate) {
+    return {
+      title: `${group.projectName} — ${group.categoryLabel}`,
+      summary: `${plural(group.items.length, "private change", "private changes")} waiting to land. Details are withheld.`,
+      bodyHtml: '<p class="muted">Private repository changes do not show titles or links.</p>',
+    };
   }
-
-  const repos = Array.isArray(data?.repositories) ? data.repositories : [];
-  const titleMap = buildIssueTitleMap(data, plan);
-  const namedOrder = new Map();
-  const catalog = Array.isArray(data?.monitor?.projects) ? data.monitor.projects : [];
-  const catalogRank = new Map(catalog.map((p, idx) => [p.key, idx]));
-  for (const repo of repos) {
-    if (!repo || repo.private || typeof repo.repository !== "string") continue;
-    if (repo.monitor_key && catalogRank.has(repo.monitor_key)) {
-      namedOrder.set(repo.repository.toLowerCase(), catalogRank.get(repo.monitor_key));
-    }
-  }
-  const repoRank = ref => {
-    const slug = issueRefRepo(ref);
-    return slug && namedOrder.has(slug) ? namedOrder.get(slug) : 999;
-  };
-  const clear = readyRows.filter(r => r.path_status === "ready_now" && plan.workers !== "unknown");
-  const conflicts = readyRows.filter(r => r.path_status === "path_conflicts");
-  const unchecked = readyRows.filter(r => !clear.includes(r) && !conflicts.includes(r));
-
-  const statusOrder = {ready_now: 0, scope_partial: 1, worker_scope_unknown: 2, scope_unknown: 3};
-  const startable = [...clear, ...unchecked].sort((a, b) =>
-    (statusOrder[a.path_status] ?? 4) - (statusOrder[b.path_status] ?? 4)
-    || repoRank(a.ref) - repoRank(b.ref)
-    || a.ref.localeCompare(b.ref));
-
   const summaryBits = [
-    `<strong>${escapeHtml(plan.complete ? String(readyRows.length) : `at least ${readyRows.length}`)}</strong> ready`,
-    `${clear.length} checked clear`,
-    `${conflicts.length} may collide`,
-    `${unchecked.length} cannot be checked`,
-  ];
-  out.push(`<p class="muted">${summaryBits.join(" · ")}</p>`);
+    plural(group.items.length, "change", "changes"),
+    group.redCount ? `${group.redCount} with a red check` : null,
+    group.heldCount ? `${group.heldCount} held` : null,
+    group.oldestIso ? `oldest ${formatReaderDay(group.oldestIso, model.now)}` : null,
+  ].filter(Boolean);
 
-  const toRow = row => {
-    const [label, tone] = readyCheckLabel(row.path_status, plan.workers);
-    return [
-      td(issueWithTitleLink(row.ref, titleMap)),
-      td(escapeHtml(blockerProjectName(row.ref, repos))),
-      td(`<span class="${tone}">${escapeHtml(label)}</span>`),
-    ];
-  };
+  const headers = ["Change", "Waits for", "Who has it", "Since", "Link"];
+  const shown = group.items.slice(0, MAX_DETAIL_CHANGES);
+  const rows = shown.map(item => {
+    const since = item.createdAt ? formatReaderClock(item.createdAt, model.now) : "not known";
+    const linkHtml = item.url
+      ? `<a class="proj-link" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">Open</a>`
+      : '<span class="muted">—</span>';
+    return `<tr>${labelled([
+      td(escapeHtml(item.plainTitle)),
+      td(`<span class="${item.waits.tone || ""}">${escapeHtml(item.waits.text)}</span>`),
+      td(escapeHtml(item.owner)),
+      td(escapeHtml(since)),
+      td(linkHtml),
+    ], headers)}</tr>`;
+  }).join("");
+  const moreNote = group.items.length > MAX_DETAIL_CHANGES
+    ? `<p class="muted">Showing the first ${MAX_DETAIL_CHANGES} of ${group.items.length} changes (red checks and oldest first). <a href="/pull-requests">See all on Pull requests ›</a></p>`
+    : '<p><a class="proj-all-link" href="/pull-requests">See full pull-request list ›</a></p>';
 
-  if (startable.length) {
-    const shown = startable.slice(0, READY_VISIBLE);
-    const hidden = startable.slice(READY_VISIBLE);
-    out.push(renderTable(["Issue", "Project", "Collision check"], shown.map(toRow)));
-    if (hidden.length) {
-      out.push(
-        `<details class="more-ready" data-detail-key="more-ready">`
-        + `<summary>and ${hidden.length} more ready to start</summary>`
-        + renderTable(["Issue", "Project", "Collision check"], hidden.map(toRow))
-        + `</details>`
-      );
-    }
-  } else {
-    out.push('<p class="muted">All ready issues currently overlap a running worker below.</p>');
-  }
-
-  if (conflicts.length) {
-    out.push(
-      `<details class="ready-conflicts" data-detail-key="ready-conflicts"${!startable.length ? " open" : ""}>`
-      + `<summary>May collide with a running worker (${conflicts.length})</summary>`
-      + renderTable(["Issue", "Project", "Collision check"], conflicts.map(toRow))
-      + `</details>`
-    );
-  }
-  return out.join("");
-}
-
-function classifyUnmatchedBlocked(plan, shownRefs, completeRepos) {
-  if (!plan.usable) return {outside: [], unknownMembership: []};
-  const outside = [];
-  const unknownMembership = [];
-  for (const row of plan.blockedList) {
-    if (!row || typeof row.ref !== "string") continue;
-    if (shownRefs.has(row.ref.toLowerCase())) continue;
-    const repo = issueRefRepo(row.ref);
-    if (repo && completeRepos.has(repo)) outside.push(row);
-    else unknownMembership.push(row);
-  }
-  return {outside, unknownMembership};
-}
-
-function renderBlockedRefTable(list, plan, titleMap = null) {
-  const rows = list.map(row => {
-    const deps = (Array.isArray(row.blocked_by) ? row.blocked_by : []).map(ref => issueWithTitleLink(ref, titleMap));
-    const privateText = privateBlockersText(row.private_blockers, plan);
-    if (privateText) deps.push(escapeHtml(privateText));
-    return [td(issueWithTitleLink(row.ref, titleMap)), td(`<span class="cell-val" data-detail-key="deps-${escapeHtml(row.ref)}">${deps.join(", ") || "—"}</span>`)];
-  });
-  return renderTable(["Issue", "Open dependencies"], rows);
-}
-
-function otherBlockedSummaries(plan, outside, unknownMembership) {
-  const count = (list, known) => knownCount(list.length, known);
   return {
-    outside: `Blocked issues outside open milestones (${count(outside, plan.complete && !unknownMembership.length)})`,
-    unknownMembership: `Blocked issues (milestone membership unknown: ${count(unknownMembership, plan.complete)})`,
+    title: `${group.projectName} — ${group.categoryLabel}`,
+    summary: summaryBits.join(" · "),
+    bodyHtml: `<table class="proj-table"><thead><tr>${headers.map(h => `<th scope="col">${escapeHtml(h)}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table>${moreNote}`,
   };
 }
 
-function renderProjectsOverview(data, plan, now, milestoneReading = null, capturedFresh = null) {
-  if (!data || typeof data !== "object") {
+function renderListDetail(parts, ctx) {
+  const model = ctx.data;
+  const kind = parts[0];
+  if (!model) return {loading: true, title: "Loading…", message: "Reading latest numbers."};
+  if (kind === "projects") {
+    return {title: `All projects (${model.projects.length})`, bodyHtml: renderProjectsTableHtml(model, 0)};
+  }
+  if (kind === "changes") {
+    const sec = renderChangesSection(model, 0);
+    return {title: sec.heading, bodyHtml: sec.body};
+  }
+  if (kind === "running") {
+    if (!model.runningUsable) return {title: "Working now", bodyHtml: '<p class="warn">Running agents could not be read.</p>'};
+    if (!model.allRunning.length) return {title: "Working now", bodyHtml: '<p class="muted">Nobody is working right now.</p>'};
+    const headers = ["Work", "Project", "Who", "Since"];
+    const rows = model.allRunning.slice(0, 30).map(item => `<tr>${labelled([
+      td(escapeHtml(plainWorkTitle(item))),
+      td(escapeHtml(item.private ? "Private work" : (item.project || "Other"))),
+      td(escapeHtml(formatWhoShort(item.agent) || "Agent")),
+      td(escapeHtml(item.started_at ? formatClockTime(item.started_at, model.now) : "not known")),
+    ], headers)}</tr>`).join("");
+    const more = model.allRunning.length > 30 ? `<p class="muted">Showing 30 of ${model.allRunning.length}. <a href="/fleet">Open Agents ›</a></p>` : "";
     return {
-      html: '<p class="warn">Project milestone data is unavailable.</p>',
-      shownRefs: new Set(),
-      completeRepos: new Set(),
-      timeKey: "",
+      title: `Working now (${model.allRunning.length})`,
+      bodyHtml: `<table class="proj-table"><thead><tr>${headers.map(h => `<th scope="col">${escapeHtml(h)}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table>${more}`,
     };
   }
-  if (data.status === "pending" && !data.monitor) {
+  if (kind === "waiting") {
+    if (!model.runningUsable) return {title: "Waiting to start", bodyHtml: '<p class="warn">Running agents could not be read.</p>'};
+    if (!model.allWaiting.length) return {title: "Waiting to start", bodyHtml: '<p class="muted">Nothing waiting to start.</p>'};
+    const headers = ["Work", "Project", "Who"];
+    const rows = model.allWaiting.slice(0, 30).map(item => `<tr>${labelled([
+      td(escapeHtml(plainWorkTitle(item))),
+      td(escapeHtml(item.private ? "Private work" : (item.project || "Other"))),
+      td(escapeHtml(formatWhoShort(item.agent) || "Agent")),
+    ], headers)}</tr>`).join("");
     return {
-      html: '<p class="muted">Loading projects from GitHub…</p>',
-      shownRefs: new Set(),
-      completeRepos: new Set(),
-      timeKey: "",
+      title: `Waiting to start (${model.allWaiting.length})`,
+      bodyHtml: `<table class="proj-table"><thead><tr>${headers.map(h => `<th scope="col">${escapeHtml(h)}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table>`,
     };
   }
-  const fresh = capturedFresh ?? milestoneFreshness(data, milestoneReading, now);
-  const {projects, entries, repos, histFresh} = collectProjects(data, plan, now, milestoneReading, fresh);
-  const titleMap = buildIssueTitleMap(data, plan);
-  const out = [`<div class="projects-banner">${monitorCatalogNotice(data.monitor)}${renderFreshnessBanner(data, plan, fresh, histFresh)}</div>`];
-
-  if (data.monitor?.status === "ok") {
-    const catalog = Array.isArray(data.monitor.projects) ? data.monitor.projects : [];
-    const byKey = new Map(catalog.map(project => [project.key, project]));
-    const selection = selectedMonitorProject(data.monitor);
-    const fragment = currentHashId();
-    const cards = (rows, isSelected = false) => `<div class="project-cards">${rows.map(project => {
-      const status = goalStatusFor(data, project.repo.monitor_key);
-      return renderProjectCard(project, plan, data.history, histFresh, titleMap, byKey.get(project.repo.monitor_key), isSelected,
-        status ? renderGoalStatus(status, fresh.serverNow) + (status.lessons ? renderLessonAcceptance(status.lessons, fresh.serverNow) : "") : "");
-    }).join("")}</div>`;
-    if (selection) {
-      out.push(cards(projects.filter(project => project.repo.monitor_key === selection.key), true));
-    } else {
-      const named = projects.filter(project => byKey.has(project.repo.monitor_key));
-      const others = projects.filter(project => !byKey.has(project.repo.monitor_key));
-      if (fragment.startsWith("project-") && !others.some(project => project.anchorId === fragment)) {
-        out.push('<p class="warn" role="status">This project is unavailable. <a href="/projects#projects">See all projects</a>.</p>');
-      }
-      out.push(named.length ? cards(named) : '<p class="muted">No named projects configured.</p>');
-      if (others.length) out.push("<h3>Other repositories</h3>" + cards(others));
-    }
-  } else if (!repos.length) {
-    const why = data.reason ? ` (${String(data.reason).replaceAll("_", " ")})` : "";
-    out.push(`<p class="warn">Project milestone data is unavailable${escapeHtml(why)}.</p>`);
-  } else {
-    out.push(`<div class="project-cards">${projects.map(p => renderProjectCard(p, plan, data.history, histFresh, titleMap)).join("")}</div>`);
+  if (kind === "finished") {
+    const delivered = model.brief?.delivered;
+    const rows = Array.isArray(delivered?.by_project) ? delivered.by_project.filter(r => r && r.count > 0) : [];
+    if (!rows.length) return {title: "Finished in 24 hours", bodyHtml: '<p class="muted">Nothing finished in the last 24 hours.</p>'};
+    const items = rows.map(r => `<li><a class="proj-link" href="${escapeHtml(detailHref("/projects", "project", r.project))}">${escapeHtml(r.project)}</a>: ${r.count}</li>`).join("");
+    return {title: "Finished in 24 hours", bodyHtml: `<ul class="detail-list">${items}</ul>`};
   }
-
-  const shownRefs = new Set();
-  for (const entry of entries) {
-    for (const row of entry.blockedIssues) {
-      if (row.key) shownRefs.add(row.key);
-    }
-  }
-  return {
-    html: out.join(""),
-    shownRefs,
-    completeRepos: completeMilestoneRepos(data, milestoneReading, now, fresh),
-    timeKey: projectsTimeKey(data, fresh, now),
-  };
+  return {notFound: true, title: "List not found", message: "This view does not exist."};
 }
 
-function countChip(href, count, label, gap, positiveTone, scope = null) {
-  const qualifiers = [scope, gap].filter(Boolean);
-  const labelText = qualifiers.length ? `${label} (${qualifiers.join(", ")})` : label;
-  if (gap || !isNonNegInt(count)) return chip(href, "unknown", labelText, "warn", label);
-  return chip(href, count, labelText, count > 0 ? positiveTone : "", label);
-}
+// ---- Live fetch state, 30s refresh, 1s clock without reload ----
 
-function renderProjectChips(latest, now = Date.now(), planningReading = null, milestoneReading = null, captured = null) {
-  const data = latest?.projects;
-  const plan = captured?.plan ?? analyzePlanning(latest?.planning, planningReading, now);
-  const hasData = Boolean(data && typeof data === "object" && data.status !== "pending");
-  const fresh = hasData ? (captured?.fresh ?? milestoneFreshness(data, milestoneReading, now)) : null;
-  const collected = hasData ? collectProjects(data, plan, now, milestoneReading, fresh) : null;
-  const planGap = plan.status === "partial" ? "partial" : !plan.complete ? "incomplete" : null;
-  const planScope = isNonNegInt(plan.coverage.private_open_issues) && plan.coverage.private_open_issues === 0
-    ? null : "public";
-  const out = [];
+const sourcesState = {
+  milestones: {url: MILESTONES_URL, reading: null, data: null, error: null, refused: false, settled: false, retries: 0},
+  coordinators: {url: AREAS_URL, reading: null, data: null, error: null, refused: false, settled: false, retries: 0},
+  pullRequests: {url: PRS_URL, reading: null, data: null, error: null, refused: false, settled: false, retries: 0},
+  brief: {url: BRIEF_URL, reading: null, data: null, error: null, refused: false, settled: false, retries: 0},
+  planning: {url: PLANNING_URL, reading: null, data: null, error: null, refused: false, settled: false, retries: 0},
+};
 
-  if (!plan.usable) {
-    out.push(chip("#top-blockers", "unknown", "blocked", "warn", "blocked"));
-  } else {
-    const blockedCount = plan.blockedList.length;
-    if (planGap && blockedCount > 0) {
-      out.push(chip("#top-blockers", `${blockedCount}+`, `blocked (${[planScope, planGap].filter(Boolean).join(", ")})`, "bad", "blocked"));
-    } else {
-      out.push(countChip("#top-blockers", blockedCount, "blocked", planGap, "bad", planScope));
-    }
-    const readyCount = plan.readyList.length;
-    if (planGap && readyCount > 0) {
-      out.push(chip("#ready-now", `${readyCount}+`, `ready (${[planScope, planGap].filter(Boolean).join(", ")})`, "", "ready"));
-    } else if (!planGap) {
-      out.push(countChip("#ready-now", readyCount, "ready", null, "", planScope));
-    }
-  }
-
-  if (collected) {
-    const {entries, repoProblems, repos} = collected;
-    const allReposFailed = !repos.length || repos.every(repo => !repo || (repo.status !== "ok" && repo.status !== "partial"));
-    if (allReposFailed) {
-      out.push(chip("#projects", "unknown", "open goals", "warn", "open goals"));
-    } else {
-      const repoGap = repoProblems.some(problem => problem.stale) ? "stale"
-        : repoProblems.length > 0 ? "partial" : null;
-      const allPrivate = entries.length > 0 && entries.every(entry => entry.isPrivate);
-      if (allPrivate) {
-        out.push(chip("#projects", "withheld", "overdue", "", "overdue"));
-      } else if (collected.fresh.stale) {
-        out.push(chip("#projects", "unknown", "overdue (stale)", "warn", "overdue"));
-      } else {
-        const overdue = entries.filter(entry => entry.due.overdue).length;
-        const dueGap = repoGap || (entries.some(entry => !entry.isPrivate && entry.due.unknown) ? "incomplete" : null);
-        const dueScope = entries.some(entry => entry.isPrivate) ? "public" : null;
-        out.push(countChip("#projects", overdue, "overdue", dueGap, "bad", dueScope));
-      }
-      if (collected.fresh.stale) {
-        out.push(chip("#projects", "unknown", "open goals (stale)", "warn", "open goals"));
-      } else {
-        out.push(countChip("#projects", entries.length, "open goals", repoGap, ""));
-      }
-    }
-  }
-  return out.join("");
-}
-
-let planningGeneration = 0;
-let planningRetries = 0;
-let latestPlanningReading = null;
-let latestMilestoneReading = null;
-let latestShownRefs = new Set();
-let latestCompleteRepos = new Set();
-let latestTimeKey = "";
-let latestPaint = null;
-let initialProjectsSettled = false;
-let initialPlanningSettled = false;
-let fragmentLocked = false;
-let fragmentRafId = null;
-let projectSourceSelection = null;
-const projectSourceReadings = new Map();
-let projectSourceRequests = new Set();
-const lastWrittenHtml = new WeakMap();
-const lastCardHtml = new WeakMap();
+const lastWritten = new WeakMap();
+let lastTickMask = "";
+let detailRouter = null;
+let lastModel = null;
+let refreshErrorAt = null;
+let announcedReady = false;
 
 function writeHtml(el, html) {
-  if (!el || lastWrittenHtml.get(el) === html) return false;
-  Machinery.replaceHtmlPreservingFocus(el, html);
-  lastWrittenHtml.set(el, html);
-  return true;
+  if (!el || lastWritten.get(el) === html) return;
+  replaceHtmlPreservingFocus(el, html);
+  lastWritten.set(el, html);
 }
 
-function collectOpenDetails(container) {
-  const keys = new Set();
-  if (container && typeof container.querySelectorAll === "function") {
-    for (const el of container.querySelectorAll("details[open][data-detail-key]")) {
-      keys.add(el.getAttribute("data-detail-key"));
-    }
-  }
-  return keys;
-}
-
-function restoreOpenDetails(container, keys) {
-  if (!container || !keys?.size || typeof container.querySelectorAll !== "function") return;
-  for (const el of container.querySelectorAll("details[data-detail-key]")) {
-    if (keys.has(el.getAttribute("data-detail-key"))) el.open = true;
-  }
-}
-
-function replaceHtmlPreservingDetails(container, html) {
-  if (!container || lastWrittenHtml.get(container) === html) return;
-  const openKeys = collectOpenDetails(container);
-  Machinery.replaceHtmlPreservingFocus(container, html);
-  lastWrittenHtml.set(container, html);
-  restoreOpenDetails(container, openKeys);
-}
-
-// Compare the detached render, never the live card with its user-opened details.
-// Stale progress keeps its numeric value and max in the comparison.
-function cardSnapshot(card) {
-  const html = card.innerHTML;
-  const labels = [...card.querySelectorAll("[data-card-age]")].map(el => {
-    if (el.hasAttribute("aria-label")) {
-      const label = el.getAttribute("aria-label");
-      el.setAttribute("aria-label", "");
-      return label;
-    }
-    const label = el.textContent;
-    el.textContent = "";
-    return label;
-  });
-  return {html, labels, key: card.outerHTML};
-}
-
-function updateCardAges(card, labels) {
-  if (!labels.length) return;
-  card.querySelectorAll("[data-card-age]").forEach((el, i) => {
-    if (el.hasAttribute("aria-label")) {
-      if (el.getAttribute("aria-label") !== labels[i]) el.setAttribute("aria-label", labels[i]);
-    } else if (el.textContent !== labels[i]) el.textContent = labels[i];
-  });
-}
-
-function patchProjectsLive(container, html) {
-  if (!container || lastWrittenHtml.get(container) === html) return;
-  if (typeof document === "object" && document && typeof document.createElement === "function"
-    && typeof container.querySelectorAll === "function") {
-    const liveCards = [...container.querySelectorAll(".project-card[id]")];
-    const tmp = document.createElement("div");
-    tmp.innerHTML = html;
-    const nextCards = [...tmp.querySelectorAll(".project-card[id]")];
-    const liveBanner = container.querySelector(".projects-banner"), nextBanner = tmp.querySelector(".projects-banner");
-    if (liveCards.length && liveBanner && nextBanner && liveCards.length === nextCards.length
-      && container.childElementCount === tmp.childElementCount
-      && liveCards.every((el, i) => el.id === nextCards[i].id)
-      && container.querySelectorAll(".project-cards").length === tmp.querySelectorAll(".project-cards").length) {
-      writeHtml(liveBanner, nextBanner.innerHTML);
-      liveCards.forEach((liveCard, i) => {
-        const nextCard = nextCards[i];
-        const {html, labels, key} = cardSnapshot(nextCard);
-        if (lastCardHtml.get(liveCard) === key) {
-          updateCardAges(liveCard, labels);
-          return;
-        }
-        const openKeys = collectOpenDetails(liveCard);
-        liveCard.className = nextCard.className;
-        Machinery.replaceHtmlPreservingFocus(liveCard, html);
-        restoreOpenDetails(liveCard, openKeys);
-        lastCardHtml.set(liveCard, key);
-      });
-      lastWrittenHtml.set(container, html);
-      return;
-    }
-    replaceHtmlPreservingDetails(container, html);
-    [...container.querySelectorAll(".project-card[id]")].forEach((c, i) => { if (nextCards[i]) lastCardHtml.set(c, cardSnapshot(nextCards[i]).key); });
-    return;
-  }
-  replaceHtmlPreservingDetails(container, html);
-}
-
-function currentHashId() {
-  if (typeof window !== "object" || !window || !window.location || !window.location.hash) return "";
-  const raw = window.location.hash.slice(1);
-  if (!raw) return "";
-  try { return decodeURIComponent(raw); } catch { return raw; }
-}
-
-function selectedMonitorProject(monitor, fragment = currentHashId()) {
-  const projects = Array.isArray(monitor?.projects) ? monitor.projects : [];
-  return projects.find(project => fragment === `project-${project.key}` || fragment === project.legacy_anchor);
-}
-
-function renderProjectPicker(monitor, selected) {
-  const catalog = Array.isArray(monitor?.projects) ? monitor.projects : [];
-  if (!catalog.length) return "";
-  if (catalog.length > 6) {
-    return '<label for="project-select">Project</label><select id="project-select">'
-      + `<option value=""${selected ? "" : ' selected=""'}>All projects</option>`
-      + catalog.map(project => `<option value="${escapeHtml(project.key)}"${project.key === selected?.key ? ' selected=""' : ""}>`
-        + `${escapeHtml(project.name)}</option>`).join("") + "</select>";
-  }
-  return `<a href="#projects"${selected ? "" : ' aria-current="page"'}>All projects</a>`
-    + catalog.map(project => `<a${projectAccent(project)} href="#project-${escapeHtml(project.key)}"`
-      + `${project.key === selected?.key ? ' aria-current="page"' : ""}>${escapeHtml(project.name)}</a>`).join("");
-}
-
-function readProjectSources() {
-  const selected = projectSourceSelection;
-  if (!selected) return;
-  const requests = projectSourceRequests;
-  for (const source of selected.sources) {
-    const url = source === "journal" ? `/api/journal?view=monitor&project=${encodeURIComponent(selected.key)}&since=24h&limit=5`
-      : source === "pull_requests" ? "/api/git/pull-requests?view=monitor" : null;
-    if (!url || requests.has(source)) continue;
-    requests.add(source);
-    fetchJson(url).then(reading => {
-      if (requests === projectSourceRequests) projectSourceReadings.set(source, reading);
-    }).catch(error => {
-      if (requests === projectSourceRequests) {
-        projectSourceReadings.set(source, {state: Machinery.isRefusal(error) ? "refused" : "unavailable"});
-      }
-    }).finally(() => {
-      requests.delete(source);
-      if (requests === projectSourceRequests) paintProjectSources();
-    });
-  }
-}
-
-function projectSourceValue(source, key, now, selectedSources) {
-  if (!selectedSources.has(source)) {
-    return '<span class="muted">Source not selected for this project</span>';
-  }
-  const unknown = '<span class="warn">Reading unknown</span>';
-  const stale = '<span class="warn">Reading stale</span>';
-  if (source === "milestones") {
-    const data = runner.latest.projects;
-    const row = data?.repositories?.find(item => item.project_key === key);
-    if (!row || row.status !== "ok") return unknown;
-    return repoExpired(row, milestoneFreshness(data, latestMilestoneReading, now)) ? stale
-      : plural(row.milestones.length, "open goal", "open goals");
-  }
-  if (source === "planning") {
-    const planning = runner.latest.planning;
-    const plan = analyzePlanning(planning, latestPlanningReading, now);
-    if (plan.status === "stale") return stale;
-    if (!plan.usable || !planning.issues.covered_project_keys?.includes(key)) return unknown;
-    return plural(planning.issues.blocked.filter(row => row.project_key === key).length, "blocked issue", "blocked issues");
-  }
-  if (source === "owner_waits") {
-    const sample = Machinery.latestOwnerWaitReading();
-    const {state} = Machinery.ownerWaitClocks(sample ?? {state: "loading"}, now);
-    if (state === "source-stale" || state === "snapshot-stale") return stale;
-    if (state === "refused") return '<span class="warn">Read refused</span>';
-    if (state !== "fresh" || !sample.reading.data.covered_project_keys?.includes(key)) return unknown;
-    const count = sample.items.filter(item => item.blocks.public.some(ref => ref.project_key === key)).length;
-    return plural(count, "linked owner wait", "linked owner waits");
-  }
-  const reading = projectSourceReadings.get(source);
-  if (reading?.state === "refused") return '<span class="warn">Read refused</span>';
-  if (source === "pull_requests") {
-    const status = Machinery.prSnapshotState(reading, now).status;
-    if (status === "expired") return stale;
-    const row = reading?.data?.repositories?.find(item => item.project_key === key);
-    if (status !== "fresh" || row?.status !== "ok" || !isNonNegInt(row.open_total)) return unknown;
-    return `${plural(row.open_total, "open pull request", "open pull requests")} · <a href="/pull-requests">Pull requests</a>`;
-  }
-  const journal = reading?.data;
-  const state = panelFreshness(reading, now).state;
-  if (state === "stale") return stale;
-  if (state !== "fresh" || journal?.availability !== "available" || journal.coverage_partial
-    || !journal.projects?.some(project => project.project_key === key)) return unknown;
-  const entries = journal.entries.filter(entry => entry.project_key === key);
-  const history = entries.length
-    ? `<ul>${entries.map(entry => `<li><time datetime="${escapeHtml(entry.occurred_at)}">`
-      + `${escapeHtml(utc(entry.occurred_at))}</time> ${escapeHtml(entry.headline)}</li>`).join("")}</ul>`
-    : '<p class="muted">No changes in the last 24 hours.</p>';
-  return history + `<a href="/journal?project=${encodeURIComponent(key)}&amp;since=24h">Project journal</a>`;
-}
-
-function paintProjectSources(now = Date.now()) {
-  if (!projectSourceSelection) return;
-  const box = document.getElementById("project-source-readings");
-  if (!box) return;
-  const {key, sources} = projectSourceSelection;
-  const selected = cardSources(sources);
-  const ordered = [
-    ...Array.from(selected).filter(s => ALL_PROJECT_SOURCES.includes(s)),
-    ...ALL_PROJECT_SOURCES.filter(s => !selected.has(s)),
-  ];
-  const html = '<div class="source-reading-list">'
-    + ordered.map(source => `<div class="source-reading-row"><h3>${escapeHtml(PROJECT_SOURCE_LABELS[source] || source)}</h3>`
-      + projectSourceValue(source, key, now, selected) + "</div>").join("")
-    + "</div>";
-  if (lastWrittenHtml.get(box) !== html && !box.contains(document.activeElement)) writeHtml(box, html);
-}
-
-function updateProjectSelection(monitor) {
-  const picker = document.getElementById("project-picker");
-  const disclosure = document.getElementById("project-sources");
-  if (!picker || !disclosure) return;
-  const selected = selectedMonitorProject(monitor);
-  const html = renderProjectPicker(monitor, selected);
-  if (lastWrittenHtml.get(picker) !== html) {
-    const keepFocus = document.activeElement?.id === "project-select";
-    writeHtml(picker, html);
-    const select = picker.querySelector("select");
-    if (select) {
-      select.addEventListener("change", () => {
-        window.history.pushState(null, "", select.value ? `#project-${select.value}` : "#projects");
-        fragmentLocked = true;
-        repaintProjects();
-      });
-      if (keepFocus) select.focus({preventScroll: true});
-    }
-  }
-  disclosure.hidden = !selected;
-  if (JSON.stringify(projectSourceSelection) !== JSON.stringify(selected ?? null)) {
-    const label = document.getElementById("project-sources-label");
-    if (label) label.textContent = selected ? `Monitor sources for ${selected.name}` : "Monitor sources";
-    projectSourceSelection = selected ?? null;
-    projectSourceReadings.clear();
-    projectSourceRequests = new Set();
-    disclosure.open = false;
-    const box = document.getElementById("project-source-readings");
-    if (box) writeHtml(box, "");
-    readProjectSources();
-  }
-  paintProjectSources();
-}
-
-function alignFragmentNow() {
-  if (fragmentLocked) return false;
-  if (typeof document !== "object" || !document || typeof document.getElementById !== "function") return false;
-  const id = currentHashId();
-  if (!id) { fragmentLocked = true; return false; }
-  const selected = selectedMonitorProject(runner.latest.projects?.monitor, id);
-  const target = document.getElementById(selected ? `project-${selected.key}` : id);
-  if (!target || target.hidden) return false;
-  let parent = target.parentElement;
-  while (parent) {
-    if (parent.tagName === "DETAILS") parent.open = true;
-    parent = parent.parentElement;
-  }
-  updateStickyOffset();
-  if (typeof target.scrollIntoView === "function") target.scrollIntoView({block: "start"});
-  return true;
-}
-
-function scheduleFragmentAlignment() {
-  if (fragmentLocked || !currentHashId()) return;
-  alignFragmentNow();
-  const finish = () => {
-    fragmentRafId = null;
-    if (fragmentLocked) return;
-    const aligned = alignFragmentNow();
-    if (aligned && initialProjectsSettled && initialPlanningSettled) fragmentLocked = true;
-  };
-  if (typeof requestAnimationFrame === "function") {
-    if (fragmentRafId !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(fragmentRafId);
-    fragmentRafId = requestAnimationFrame(finish);
-  } else {
-    finish();
-  }
-}
-
-function syncDisclosure(id, summaryText, bodyHtml, visible) {
-  if (typeof document !== "object" || !document || typeof document.getElementById !== "function") return;
-  const details = document.getElementById(id);
-  const summary = document.getElementById(`${id}-summary`);
-  const body = document.getElementById(`${id}-body`);
-  if (!details || !summary || !body) return;
-  details.hidden = !visible;
-  if (!visible) {
-    writeHtml(body, "");
-    return;
-  }
-  if (summary.textContent !== summaryText) summary.textContent = summaryText;
-  writeHtml(body, bodyHtml);
-}
-
-function capturePaint(projectsData, planningData, now = Date.now(), captured = null) {
-  const plan = captured?.plan ?? analyzePlanning(planningData ?? null, latestPlanningReading, now);
-  const hasData = Boolean(projectsData && typeof projectsData === "object" && projectsData.status !== "pending");
-  const fresh = hasData ? (captured?.fresh ?? milestoneFreshness(projectsData, latestMilestoneReading, now)) : null;
-  if (latestPlanningReading && (plan.ageS === null || plan.status === "stale")) {
-    latestPlanningReading._expiredPainted = true;
-  }
-  return {now, projects: projectsData ?? null, planning: planningData ?? null, plan, fresh};
-}
-
-function updatePlanningDom(now = Date.now(), captured = null) {
-  if (typeof document !== "object" || !document || typeof document.getElementById !== "function") return;
-  const paint = captured ?? capturePaint(runner.latest.projects, runner.latest.planning, now);
-  latestPaint = paint;
-  const plan = paint.plan;
-  const titleMap = buildIssueTitleMap(paint.projects, plan);
-  const topEl = document.getElementById("planning-top-blockers");
-  if (topEl) {
-    replaceHtmlPreservingDetails(topEl, renderTopBlockers(plan, paint.projects, paint.now));
-  }
-  const readyEl = document.getElementById("planning-ready-now");
-  if (readyEl) {
-    replaceHtmlPreservingDetails(readyEl, renderReadyNow(plan, paint.projects));
-  }
-  const {outside, unknownMembership} = classifyUnmatchedBlocked(plan, latestShownRefs, latestCompleteRepos);
-  const summaries = otherBlockedSummaries(plan, outside, unknownMembership);
-  syncDisclosure("other-blocked", summaries.outside, outside.length ? renderBlockedRefTable(outside, plan, titleMap) : "", outside.length > 0);
-  syncDisclosure(
-    "unknown-milestone-blocked",
-    summaries.unknownMembership,
-    unknownMembership.length
-      ? '<p class="warn">Incomplete repository coverage — milestone coverage for these repositories is incomplete, stale, or unavailable.</p>'
-        + renderBlockedRefTable(unknownMembership, plan, titleMap)
-      : "",
-    unknownMembership.length > 0,
-  );
-  const box = document.getElementById("chips");
-  if (box) {
-    writeHtml(box, renderProjectChips(runner.latest, paint.now, latestPlanningReading, latestMilestoneReading, paint));
-  }
-  scheduleFragmentAlignment();
-}
-
-function syncProjectsLive(html = null) {
-  if (typeof document !== "object" || !document || typeof document.getElementById !== "function") return;
-  const live = document.getElementById("projects-live"), errBox = document.getElementById("projects-content");
-  if (html === null) {
-    if (live) { live.hidden = true; writeHtml(live, ""); }
-    if (errBox) errBox.hidden = false;
-    return;
-  }
-  if (live) { live.hidden = false; patchProjectsLive(live, html); }
-  if (errBox) errBox.hidden = true;
-}
-
-function repaintProjects(now = Date.now(), captured = null) {
-  const paint = capturePaint(runner.latest.projects, runner.latest.planning, now, captured);
-  latestPaint = paint;
-  if (runner.latest.projects) {
-    const {html, shownRefs, completeRepos, timeKey} = renderProjectsOverview(
-      runner.latest.projects, paint.plan, paint.now, latestMilestoneReading, paint.fresh,
-    );
-    latestShownRefs = shownRefs;
-    latestCompleteRepos = completeRepos;
-    latestTimeKey = timeKey;
-    syncProjectsLive(html);
-  } else {
-    latestShownRefs = new Set();
-    latestCompleteRepos = new Set();
-    latestTimeKey = "";
-  }
-  updatePlanningDom(paint.now, paint);
-  updateProjectSelection(runner.latest.projects?.monitor);
-}
-
-function loadPlanning(isRetry = false) {
-  if (!isRetry) planningRetries = 0;
-  const gen = ++planningGeneration;
-  fetchJson(PLANNING_URL).then(reading => {
-    if (gen !== planningGeneration) return;
-    latestPlanningReading = reading;
-    runner.latest.planning = reading.data;
-    const pending = reading.data?.issues?.status === "pending";
-    if (!pending) initialPlanningSettled = true;
-    repaintProjects(Date.now());
-    if (pending && planningRetries < Machinery.RETRY_LIMIT) {
-      planningRetries += 1;
-      setTimeout(() => { if (gen === planningGeneration) loadPlanning(true); }, 3000);
+function normalizeLegacyHash() {
+  if (typeof window !== "object" || !window?.location?.hash) return;
+  const raw = window.location.hash;
+  if (/^#project-[a-z0-9_-]+$/i.test(raw)) {
+    const slug = raw.slice("#project-".length);
+    const next = detailHref("/projects", "project", slug);
+    if (typeof window.history?.replaceState === "function") {
+      window.history.replaceState(null, "", next);
     } else {
-      if (pending) initialPlanningSettled = true;
-      planningRetries = 0;
-    }
-  }).catch(() => {
-    if (gen !== planningGeneration) return;
-    latestPlanningReading = null;
-    runner.latest.planning = null;
-    initialPlanningSettled = true;
-    repaintProjects();
-  });
-}
-
-function updateLiveAgesInPlace(fresh, plan, histFresh, now) {
-  if (typeof document !== "object" || !document || typeof document.querySelectorAll !== "function") return;
-  const ages = {goals: fresh?.ageS ?? null, planning: plan?.ageS ?? null, history: histFresh?.ageS ?? null};
-  for (const el of document.querySelectorAll("[data-live-age]")) {
-    const val = ages[el.getAttribute("data-live-age")];
-    const next = val !== null ? (plainAge(val) || "unknown") : null;
-    if (next && el.textContent !== next) el.textContent = next;
-  }
-  for (const el of document.querySelectorAll("[data-since-ms]")) {
-    const ms = Number(el.getAttribute("data-since-ms"));
-    if (!Number.isFinite(ms)) continue;
-    const next = plainAge((now - ms) / 1000);
-    if (next && el.textContent !== next) el.textContent = next;
-  }
-}
-
-function expireSnapshotsIfStale(_panel, latest, _updateChips, now = Date.now()) {
-  paintProjectSources(now);
-  let shouldRepaint = false;
-  let plan = null;
-  if (runner.latest.planning && latestPlanningReading) {
-    plan = analyzePlanning(runner.latest.planning, latestPlanningReading, now);
-    if ((plan.ageS === null || plan.status === "stale") && !latestPlanningReading._expiredPainted) {
-      latestPlanningReading._expiredPainted = true;
-      shouldRepaint = true;
+      window.location.hash = next.slice(next.indexOf("#"));
     }
   }
-  const data = latest?.projects;
-  let fresh = null;
-  let histFresh = null;
-  if (data && typeof data === "object" && data.status !== "pending") {
-    fresh = milestoneFreshness(data, latestMilestoneReading, now);
-    histFresh = historyFreshness(data.history, fresh, now);
-    if (projectsTimeKey(data, fresh, now) !== latestTimeKey) shouldRepaint = true;
+}
+
+function computeFreshnessMask(model) {
+  const clock = model.msFresh?.serverNow ?? null;
+  const statusStates = model.projects.flatMap(p => !p.status ? [] : [
+    p.status.goal, p.status.done, p.status.blocked, p.status.pace, p.status.lessons,
+  ].map(r => r ? currentStatusReading(r, clock).state : ""));
+  const areaStates = model.allAreas.map(a => a.resolvedState);
+  return JSON.stringify([
+    Boolean(model.msFresh?.old), Boolean(model.histFresh?.old),
+    model.areasOld, model.prsOld, model.runningOld,
+    model.plan.status, statusStates, areaStates,
+  ]);
+}
+
+function updateHeaderRefresh(model, now) {
+  const el = document.getElementById("last-refresh");
+  const retry = document.getElementById("refresh-retry");
+  if (!el) return;
+  if (refreshErrorAt) {
+    const txt = `Could not refresh, ${refreshErrorAt}`;
+    if (el.textContent !== txt) el.textContent = txt;
+    el.className = "bad";
+    if (retry) retry.hidden = false;
+    return;
   }
-  if (shouldRepaint) repaintProjects(now, {plan, fresh});
-  else updateLiveAgesInPlace(fresh, plan, histFresh, now);
+  const stamps = [
+    model.msFresh?.observedAt,
+    readingObservedIso(sourcesState.pullRequests.reading, sourcesState.pullRequests.data, now),
+    readingObservedIso(sourcesState.brief.reading, sourcesState.brief.data, now),
+  ].filter(Boolean);
+  const oldest = stamps.sort()[0] || null;
+  if (!oldest) {
+    if (el.textContent !== "Loading…") el.textContent = "Loading…";
+    el.className = "muted";
+    if (retry) retry.hidden = true;
+    return;
+  }
+  const txt = formatReaderClock(oldest, now) || "Updated";
+  if (el.textContent !== txt) el.textContent = txt;
+  el.className = model.notices.length ? "warn" : "muted";
+  if (retry) retry.hidden = true;
 }
 
-function updateStickyOffset() {
-  if (typeof document !== "object" || !document || typeof getComputedStyle !== "function") return;
-  const header = document.querySelector("header");
-  if (!header || typeof header.getBoundingClientRect !== "function") return;
-  const viewportH = typeof window === "object" && window && Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
-  header.classList?.toggle("unstuck",
-    viewportH > 0 && header.getBoundingClientRect().height > viewportH * STICKY_HEADER_MAX_VIEWPORT_SHARE);
-  const sticky = getComputedStyle(header).position === "sticky";
-  const offset = sticky ? Math.ceil(header.getBoundingClientRect().height) + 12 : 12;
-  document.documentElement?.style?.setProperty("--sticky-offset", `${offset}px`);
-}
+function paintAll(now = Date.now()) {
+  const model = buildPageModel(sourcesState, now);
+  lastModel = model;
+  lastTickMask = computeFreshnessMask(model);
 
-const PANELS = [{
-  id: "projects",
-  label: "Projects",
-  urls: ["/api/milestones?view=monitor"],
-  withReadings: true,
-  render: (data, readings, renderNow) => {
-    latestMilestoneReading = (Array.isArray(readings) && readings[0]) || null;
-    const paint = capturePaint(data, runner.latest.planning, renderNow);
-    latestPaint = paint;
-    const {html, shownRefs, completeRepos, timeKey} = renderProjectsOverview(
-      data, paint.plan, paint.now, latestMilestoneReading, paint.fresh,
-    );
-    latestShownRefs = shownRefs;
-    latestCompleteRepos = completeRepos;
-    latestTimeKey = timeKey;
-    syncProjectsLive(html);
-    return "";
-  },
-  onData: (data, _latest, readings, renderNow) => {
-    latestMilestoneReading = (Array.isArray(readings) && readings[0]) || null;
-    if (data?.[0]?.status !== "pending") initialProjectsSettled = true;
-    const paint = latestPaint && latestPaint.projects === (data?.[0] ?? null) ? latestPaint : null;
-    updatePlanningDom(renderNow, paint);
-    updateProjectSelection(data?.[0]?.monitor);
-  },
-  onTick: expireSnapshotsIfStale,
-  onError: () => {
-    latestMilestoneReading = null;
-    latestShownRefs = new Set();
-    latestCompleteRepos = new Set();
-    latestTimeKey = "";
-    initialProjectsSettled = true;
-    syncProjectsLive(null);
-    const now = Date.now();
-    const paint = capturePaint(null, runner.latest.planning, now);
-    latestPaint = paint;
-    updatePlanningDom(now, paint);
-    updateProjectSelection(null);
-  },
-  retry: data => data?.status === "pending" || data?.history?.status === "pending",
-}];
-
-const runner = createPanelRunner({
-  panels: PANELS,
-  singleAsOf: true,
-});
-updateStickyOffset();
-if (typeof ResizeObserver === "function" && typeof document === "object" && document) {
-  const header = document.querySelector("header");
-  if (header) new ResizeObserver(updateStickyOffset).observe(header);
-}
-if (typeof window === "object" && window && typeof window.addEventListener === "function") {
-  window.addEventListener("resize", updateStickyOffset);
-  const lockFragment = () => { fragmentLocked = true; };
-  window.addEventListener("wheel", lockFragment, {passive: true});
-  window.addEventListener("touchstart", lockFragment, {passive: true});
-  window.addEventListener("keydown", event => {
-    if (["ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End", " "].includes(event.key)) {
-      fragmentLocked = true;
+  const noticeEl = document.getElementById("projects-notice");
+  if (noticeEl) {
+    noticeEl.hidden = !model.notices.length;
+    if (model.notices.length) {
+      writeHtml(noticeEl, model.notices.map(n => `<p class="warn">${escapeHtml(n)}</p>`).join(""));
     }
-  });
-  window.addEventListener("hashchange", () => {
-    fragmentLocked = false;
-    repaintProjects();
-  });
+  }
+
+  const projEl = document.getElementById("projects-table-content");
+  if (projEl) writeHtml(projEl, renderProjectsTableHtml(model));
+
+  const changes = renderChangesSection(model);
+  const chHead = document.getElementById("changes-heading");
+  if (chHead && chHead.textContent !== changes.heading) chHead.textContent = changes.heading;
+  const chMeta = document.getElementById("changes-meta");
+  if (chMeta) writeHtml(chMeta, changes.meta);
+  const chBody = document.getElementById("changes-content");
+  if (chBody) writeHtml(chBody, changes.body);
+
+  updateHeaderRefresh(model, now);
+  if (detailRouter) detailRouter.render(model);
+  if (typeof restoreReturnPosition === "function" && !detailRouter?.current?.()) {
+    restoreReturnPosition();
+  }
+  if (!announcedReady && sourcesState.milestones.settled) {
+    announcedReady = true;
+    const status = document.getElementById("projects-status");
+    if (status) status.textContent = model.msUsable ? "Projects loaded." : "Projects could not load.";
+  }
 }
-if (typeof document === "object" && document && typeof document.addEventListener === "function") {
-  document.addEventListener("click", event => {
-    if (!event.target?.closest?.("button[data-open-monitor-sources]")) return;
-    const disclosure = document.getElementById("project-sources");
-    if (!disclosure || disclosure.hidden) return;
-    disclosure.open = true;
-    disclosure.scrollIntoView?.({block: "nearest"});
-    document.getElementById("project-sources-label")?.focus?.();
-  });
+
+async function fetchSource(key) {
+  const slot = sourcesState[key];
+  try {
+    const reading = await fetchJson(slot.url);
+    slot.reading = reading;
+    slot.data = reading.data;
+    slot.error = null;
+    slot.refused = false;
+    slot.settled = true;
+    refreshErrorAt = null;
+    paintAll(Date.now());
+    const pending = (key === "milestones" && reading.data?.status === "pending")
+      || (key === "planning" && reading.data?.issues?.status === "pending");
+    if (pending && slot.retries < Machinery.RETRY_LIMIT) {
+      slot.retries += 1;
+      setTimeout(() => void fetchSource(key), 3000);
+    } else {
+      slot.retries = 0;
+    }
+  } catch (error) {
+    slot.settled = true;
+    slot.refused = isRefusal(error);
+    if (slot.refused) {
+      slot.reading = null;
+      slot.data = null;
+      slot.error = null;
+    } else {
+      slot.error = failureSentence(error);
+      refreshErrorAt = formatReaderClock(new Date().toISOString(), Date.now());
+    }
+    paintAll(Date.now());
+  }
 }
-runner.start();
-loadPlanning(false);
-setInterval(() => loadPlanning(false), Machinery.REFRESH_MS);
-setInterval(readProjectSources, Machinery.REFRESH_MS);
+
+function refreshAllSources() {
+  for (const key of Object.keys(sourcesState)) void fetchSource(key);
+}
+
+function tickClock(now = Date.now()) {
+  if (!lastModel) return;
+  const nextModel = buildPageModel(sourcesState, now);
+  const nextMask = computeFreshnessMask(nextModel);
+  if (nextMask !== lastTickMask) {
+    paintAll(now);
+  } else {
+    updateHeaderRefresh(nextModel, now);
+  }
+}
+
+function initProjectsPage() {
+  normalizeLegacyHash();
+  if (typeof window === "object" && window?.addEventListener) {
+    window.addEventListener("hashchange", normalizeLegacyHash);
+  }
+  detailRouter = createDetailRouter({
+    pageUrl: "/projects",
+    pageLabel: "Projects",
+    overview: "projects-overview",
+    detail: "projects-detail",
+    views: {
+      project: renderProjectDetail,
+      area: renderAreaDetail,
+      change: renderChangeGroupDetail,
+      list: renderListDetail,
+    },
+  });
+  document.getElementById("refresh-retry")?.addEventListener("click", refreshAllSources);
+  refreshAllSources();
+  setInterval(refreshAllSources, Machinery.REFRESH_MS);
+  setInterval(() => tickClock(Date.now()), Machinery.DISPLAY_CLOCK_MS);
+}
+
+if (typeof document === "object" && document && typeof document.getElementById === "function"
+  && document.getElementById("projects-overview")) {
+  initProjectsPage();
+}
 </script>
 </body>
 </html>

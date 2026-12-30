@@ -158,7 +158,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Reads a current lease, a fresh active-task snapshot and the latest valid report for its exact turn. "
         "Freshness headers reflect the active-task snapshot. Incomplete public PR reads are marked as such. "
         "Unavailable inputs remain unknown. Report summaries use the local Monitor body-read guard.",
-        ("index.html", "operators"),
+        ("index.html", "projects.html", "fleet.html", "operators"),
         "Shows the CTO and registered streams even when no coordinator is running.",
         "medium if an unavailable source is mistaken for a missing coordinator",
         "keep",
@@ -220,7 +220,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Alerts firing now in the host Alertmanager, in plain English. Each row has eight keys: alertname (a listed name, else UnrecognizedAlert), title, meaning, next_step, subject, owner, severity and starts_at. The title, meaning and next_step come from a fixed table keyed by alert name and are null for UnrecognizedAlert. The owner is the Fleet page area name from alert_owners.yaml, or null when unmapped. The subject comes only from fixed, packaged or configured allow-listed label sets (pool, cli, repo, host, source, unit, category, reason, incident); known private repositories appear as 'a private repository', public-registry repositories not yet confirmed public via confirmed_public_by_key appear as 'a repository (visibility not confirmed yet)', servers use neutral opaque names, and unlisted label values are never echoed and appear as their kind with '(name not listed)'. Identical alerts measured by multiple exporters (including host scrapes differing only in job and exported_host) deduplicate to one row at highest severity and earliest start. The severity (critical, warning, info, none or unknown) and starts_at (a normalised UTC time, or null) are read per instance and sanitised. The dead-man heartbeat is a flag, not a row.",
         "The loopback Alertmanager v2 alerts API (active, not silenced, not inhibited).",
         "15-second cache; its cheap loopback read refreshes on expiry before returning. A 60-second display bound allows cache-hit age, the collector, page and HTTP budgets even with concurrent readers. Observation age is exposed in snapshot headers. An unreachable Alertmanager is unknown, never an empty list.",
-        ("index.html", "operators"),
+        ("index.html", "projects.html", "fleet.html", "operators"),
         "Complements Prometheus and the alert relay; annotation text and every label other than the sanitised alert name, severity and allow-listed subject (instance, job and the generator URL among them) are never returned.",
         "low; read-only and allow-listed",
         "keep as the machinery home's alerts reading",
@@ -676,7 +676,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "stored observations only without starting collections, calling HTTP routes or calling providers. Every section "
         "carries source, observation time, age, bound, state and reason; private repositories appear as counts only, and "
         "a task of theirs without its title.",
-        ("index.html", "fleet.html", "operators", "agents"),
+        ("index.html", "projects.html", "fleet.html", "operators", "agents"),
         "Public-safe daily brief sharing stored readers with /api/orient?view=steering without changing orient or steering.",
         "low; missing, stale or refused sources stay typed unknown and never hide healthy sections",
         "keep as the shared home-page and agent daily brief",
@@ -848,7 +848,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Loopback-only project journal: newest-first operator-facing decisions, merges, and operational events per project.",
         "Read-only subprocess seam to the driver-state CLI configured by LU_DRIVER_STATE_CLI (`journal list --json`); never imports control_plane_pg.",
         "Bounded 15 s cache of available responses for bucketed offset-0 queries (keyed by CLI metadata stamp and filter tuple, Cache-Control: no-store, age in X-Snapshot-Age-S); arbitrary RFC3339 since, after_id, or non-zero offset reads live with bounded timeout. Unavailable CLI, DB, or invalid CLI payload is never cached and returns typed availability with entries [] and total null.",
-        ("journal.html", "projects.html", "operators"),
+        ("journal.html", "operators"),
         "Complements Fleet Comms deliveries and driver-state handoffs with an append-only plain-English project log.",
         "low; uses the shared local body-read guard (loopback listener and peer, exact Host/Origin, Sec-Fetch-Site in {same-origin, none}, no Forwarded/X-Forwarded-* headers), read-only, no-store",
         "Keep as the local journal read contract. The opt-in view=monitor accepts configured project keys and "
@@ -1222,21 +1222,18 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "projects.html",
         "/projects",
-        "Projects: first one Top blockers list across all projects (most blocked work first, then oldest, with project "
-        "and issue age), then one card per visible fleet project with open goals, native done/total progress bars, "
-        "overdue and blocked work first, stale-data warnings, a 14-day completed UTC activity strip (issues closed and "
-        "PRs merged in CSS bars with accessible daily counts), up to three recent public merges, and planning details below; "
-        "each opted-in public project starts with its current goal, done, in progress, blocked and pace; "
-        "private repositories show counts only.",
-        "GET /api/milestones and GET /api/fleet/model-stats/planning with view=monitor. A selected project requests "
-        "GET /api/journal or GET /api/git/pull-requests with view=monitor when configured for those sources.",
-        "HTTP reads every 30 seconds against the 300-second shared GitHub milestones cache (420-second display bound), "
-        "its hourly / UTC-day-rollover history cache (5400-second bound), and the 300-second planning issue snapshot "
-        "(420-second bound); stale, partial, or uncovered readings are marked explicitly and never shown as zero.",
+        "Projects: one table showing each project, how far it is, who works on it now, and what stands still and why; "
+        "below it, open written changes grouped by what they are and by project with red-check and held counts; "
+        "clicking a project opens its areas (lead, state, what the lead waits for, 24h results), planning items and 14-day activity; "
+        "clicking a change group lists each change in plain words; private projects show only their name.",
+        "GET /api/milestones?view=monitor, GET /api/session-streams/v1/coordinators, GET /api/git/pull-requests?view=monitor, "
+        "GET /api/monitor/brief/v1, and GET /api/fleet/model-stats/planning?view=monitor.",
+        "HTTP reads every 30 seconds with a local one-second clock that transitions old readings without reload; "
+        "unreadable or old sources are marked plainly and never shown as zero.",
         ("humans", "operators"),
-        "Primary mobile-friendly Projects page; /milestones redirects 308 permanently to /projects.",
-        "medium if a stale, partial, or uncovered reading is mistaken for current progress or complete activity",
-        "keep as the primary projects and goal progress page",
+        "Primary Projects page; /milestones redirects 308 permanently to /projects.",
+        "medium if an old or unreadable source is mistaken for current progress or zero open work",
+        "keep as the primary projects, areas and waiting-changes page",
         label="Projects",
         nav_group="projects",
     ),

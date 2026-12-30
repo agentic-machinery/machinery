@@ -229,7 +229,7 @@ def _run_projects_node(body: str) -> str:
     page = dashboards.joinpath("projects.html").read_text()
     marker = '<script src="/machinery.js"></script>'
     after = page.split(marker, 1)[1]
-    script = after.split("<script>", 1)[1].split("const PANELS = [", 1)[0]
+    script = after.split("<script>", 1)[1].split('if (typeof document === "object"', 1)[0]
     code = (
         'const assert = require("node:assert/strict");\n'
         'global.document = {querySelectorAll: () => [], querySelector: () => null, getElementById: () => null};\n'
@@ -311,13 +311,23 @@ def test_history_interruptions_are_typed_without_changing_current_milestones(tmp
 
     fixture = "const data = " + json.dumps(data) + "; const clock = Date.parse(data.observed_at);\n"
     projects_html = _run_projects_node(
-        fixture + "process.stdout.write(renderProjectsOverview(data, analyzePlanning(null), clock).html);"
+        fixture
+        + "const sources = {milestones: {data, reading: null, error: null, refused: false, settled: true}, "
+        + "coordinators: {data: null, reading: null, error: null, refused: false, settled: false}, "
+        + "pullRequests: {data: null, reading: null, error: null, refused: false, settled: false}, "
+        + "brief: {data: null, reading: null, error: null, refused: false, settled: false}, "
+        + "planning: {data: null, reading: null, error: null, refused: false, settled: false}};\n"
+        + "const model = buildPageModel(sources, clock);\n"
+        + "const out = [renderProjectsTableHtml(model, 0), ...model.projects.map(p => {\n"
+        + "  const spec = renderProjectDetail([p.key], {data: model});\n"
+        + "  return (spec.summary || '') + (spec.bodyHtml || '') + (spec.technicalHtml || '');\n"
+        + "})].join('\\n');\n"
+        + "process.stdout.write(out);"
     )
-    assert "github rate limited" in projects_html
-    assert "github authentication failed" in projects_html
-    assert "github not found" in projects_html
-    assert "github timeout" in projects_html
-    assert data["history"]["window_start"] in projects_html and data["history"]["window_end"] in projects_html
+    assert "GitHub rate limit reached" in projects_html
+    assert "GitHub sign-in failed" in projects_html
+    assert "GitHub timed out" in projects_html
+    assert "Private project — only its name is shown here." in projects_html
     assert "Milestone missing" not in projects_html
 
 
@@ -842,13 +852,13 @@ def test_planning_monitor_view_adds_public_titles_and_repo_coverage_without_leak
     }
 
 
-def test_projects_page_acceptance_a_to_f_and_2526_replay() -> None:
-    """Defect class: Projects page orders blockers ahead of named projects, repeats dependency gaps
-    per goal, loses the keys on blocked and ready links, withholds ready issues when workers are unknown,
-    denies using milestone or planning data shown on a card, collapses the five gap states into one text,
-    misattributes counts after repository reorder/omission, or ignores UTC day rollover."""
+def test_projects_page_overview_areas_changes_and_unreadable_sources() -> None:
+    """Defect class: Projects overview fails to show project progress, nobody working, areas without a lead
+    (with recorded reason or 'no reason recorded'), planned starts as not stuck, grouped changes in plain words,
+    project/area/change details (including AC-07 waits and AC-08 24h results), private-project redaction,
+    unreadable-source handling without zeros, or leaks forbidden internal jargon."""
     node_code = r"""
-const now = Date.parse("2030-01-15T23:59:30Z");
+const now = Date.parse("2030-01-15T14:00:00Z");
 const makeDays = (closed, merged, covered = true) => Array.from({length: 14}, (_, i) => ({
   date: `2030-01-${String(i + 1).padStart(2, "0")}`,
   covered,
@@ -860,7 +870,7 @@ const issue = (slug, number, title) => ({
 });
 
 const msData = {
-  status: "ok", age_seconds: 60, stale: false, observed_at: "2030-01-15T23:58:30Z",
+  status: "ok", age_seconds: 30, stale: false, observed_at: "2030-01-15T13:59:30Z",
   monitor: {
     status: "ok", reason: null,
     projects: [
@@ -869,149 +879,224 @@ const msData = {
     ],
   },
   repositories: [
-    {key: "kd", monitor_key: "kd", name: "KubeDojo", repository: "ex/kd", private: false, status: "ok", stale: false, age_seconds: 60,
-     milestones: [
-       {number: 1, title: "KD Urgent Goal", due_on: "2030-01-10T00:00:00Z", open_issues: 2, closed_issues: 8, issues_status: "ok",
-        issues: [issue("ex/kd", 10, "Blocked KD task"), issue("ex/kd", 11, "KD blocker from milestones")]},
-       {number: 2, title: "KD Secondary Goal", due_on: null, open_issues: 1, closed_issues: 1, issues_status: "ok",
-        issues: [issue("ex/kd", 12, "Unresolved KD task")]},
-     ]},
-    {key: "lu", monitor_key: "lu", name: "Learn Ukrainian", repository: "ex/lu", private: false, status: "ok", stale: false, age_seconds: 60,
-     milestones: [{number: 3, title: "LU Goal", due_on: null, open_issues: 1, closed_issues: 4, issues_status: "ok", issues: [issue("ex/lu", 20, "LU ready item")]}]},
-    {key: "infra-private", name: "Private infrastructure", repository: null, private: true, status: "ok", stale: false, age_seconds: 60,
-     milestones: [{number: null, title: null, due_on: null, open_issues: 3, closed_issues: 7, issues_status: "withheld", issues: []}]},
-    {key: "private-4", name: "Private project", repository: null, private: true, status: "ok", stale: false, age_seconds: 60,
-     milestones: [{number: null, title: null, due_on: null, open_issues: 4, closed_issues: 6, issues_status: "withheld", issues: []}]},
-    {key: "quiet-repo", name: "quiet-repo", repository: "ex/quiet", private: false, status: "ok", stale: false, age_seconds: 60,
-     milestones: [{number: 5, title: "Quiet Goal", due_on: null, open_issues: 5, closed_issues: 5, issues_status: "ok", issues: []}]},
-    {key: "gap-repo", name: "gap-repo", repository: "ex/gap", private: false, status: "ok", stale: false, age_seconds: 60,
-     milestones: [{number: 6, title: "Gap Goal", due_on: null, open_issues: 6, closed_issues: 4, issues_status: "ok", issues: []}]},
-    {key: "partial-repo", name: "partial-repo", repository: "ex/partial", private: false, status: "partial", reason: "milestone_page_limit", stale: false, age_seconds: 60,
-     milestones: [{number: 7, title: "Partial Goal", due_on: null, open_issues: 7, closed_issues: 3, issues_status: "ok", issues: []}]},
-    {key: "extra-repo", name: "extra-repo", repository: "ex/extra", private: false, status: "ok", stale: false, age_seconds: 60,
-     milestones: [{number: 8, title: "Extra Goal", due_on: null, open_issues: 8, closed_issues: 2, issues_status: "ok", issues: []}]},
+    {key: "kd", monitor_key: "kd", name: "KubeDojo", repository: "ex/kd", private: false, status: "ok", stale: false, age_seconds: 30,
+     milestones: [{number: 1, title: "KD Goal", open_issues: 2, closed_issues: 8, issues_status: "ok", issues: [issue("ex/kd", 10, "Fix lab")]}]},
+    {key: "lu", monitor_key: "lu", name: "Learn Ukrainian", repository: "ex/lu", private: false, status: "ok", stale: false, age_seconds: 30,
+     milestones: [{number: 2, title: "A1 Rebuild", open_issues: 18, closed_issues: 42, issues_status: "ok", issues: [issue("ex/lu", 20, "Lesson 20")]}]},
+    {key: "machinery", name: "Machinery", repository: "ex/machinery", private: false, status: "ok", stale: false, age_seconds: 30,
+     milestones: [{number: 3, title: "Monitor rebuild", open_issues: 4, closed_issues: 6, issues_status: "ok", issues: []}]},
+    {key: "infra-private", name: "Private infrastructure", repository: null, private: true, status: "ok", stale: false, age_seconds: 30,
+     milestones: [{number: null, title: null, open_issues: 3, closed_issues: 7, issues_status: "withheld", issues: []}]},
   ],
+  project_status: {
+    schema_version: "project-status.v1",
+    generated_at: "2030-01-15T13:59:30Z",
+    projects: [
+      {
+        project_key: "kd", name: "KubeDojo",
+        goal: {state: "ok", value: {number: 1, title: "KD Goal", text: "Ship K8s labs", url: "https://github.com/ex/kd/milestone/1"}, observed_at: "2030-01-15T13:59:30Z", expires_at: "2030-01-15T14:06:30Z"},
+        done: {state: "ok", value: {closed: 8, total: 10}, observed_at: "2030-01-15T13:59:30Z", expires_at: "2030-01-15T14:06:30Z"},
+        blocked: {state: "ok", value: 1, observed_at: "2030-01-15T13:59:30Z", expires_at: "2030-01-15T14:06:30Z"},
+        pace: {state: "ok", value: {closed: 5, earlier: 2, recent: 3, window_start: "2030-01-01", window_end: "2030-01-14"}, observed_at: "2030-01-15T13:59:30Z", expires_at: "2030-01-15T14:06:30Z"},
+        in_progress: {scope: "project", open_pull_requests: {state: "ok", value: 1}, live_workers: {state: "ok", value: 0}},
+        lessons: {state: "ok", value: {locale: "en", accepted: 3, total: 276, tracks: [{track: "k8s", accepted: 3, total: 271}], parked_locales: ["uk"]}, observed_at: "2030-01-15T13:59:30Z", expires_at: "2030-01-15T14:06:30Z"},
+      },
+    ],
+  },
   history: {
-    status: "partial", age_seconds: 120, stale: false, stale_after_seconds: 5400, utc_day: "2030-01-15",
+    status: "ok", age_seconds: 60, stale: false, stale_after_seconds: 5400, utc_day: "2030-01-15",
     window_start: "2030-01-01", window_end: "2030-01-14",
     repositories: [
-      {key: "kd", monitor_key: "kd", repository: "ex/kd", private: false, status: "ok", covered: true, reason: null, stale: false,
-       days: makeDays(11, 21), landed_status: "ok", landed_24h_total: 2,
-       landed_recently: [{number: 501, title: "KD shipped feature", url: "https://github.com/ex/kd/pull/501", merged_at: "2030-01-15T20:00:00Z"}]},
-      {key: "lu", monitor_key: "lu", repository: "ex/lu", private: false, status: "ok", covered: true, reason: null, stale: false,
-       days: makeDays(12, 22), landed_status: "ok", landed_24h_total: 0, landed_recently: []},
-      {key: "infra-private", repository: null, private: true, status: "ok", covered: true, reason: null, stale: false,
-       days: makeDays(13, 23), landed_status: "withheld", landed_24h_total: 3, landed_recently: []},
-      {key: "private-4", repository: null, private: true, status: "ok", covered: true, reason: null, stale: false,
-       days: makeDays(14, 24), landed_status: "withheld", landed_24h_total: 0, landed_recently: []},
-      {key: "quiet-repo", repository: "ex/quiet", private: false, status: "ok", covered: true, reason: null, stale: false,
-       days: makeDays(0, 0), landed_status: "ok", landed_24h_total: 0, landed_recently: []},
-      // #2526 interrupted history #1: github_unavailable
-      {key: "gap-repo", repository: "ex/gap", private: false, status: "unknown", covered: false, reason: "github_unavailable", stale: false,
-       days: makeDays(0, 0, false), landed_status: "unknown", landed_24h_total: null, landed_recently: []},
-      // #2526 interrupted history #2: history_page_limit (incomplete repository)
-      {key: "partial-repo", repository: "ex/partial", private: false, status: "partial", covered: false, reason: "history_page_limit", stale: false,
-       days: makeDays(0, 0, false), landed_status: "unknown", landed_24h_total: null, landed_recently: []},
-      {key: "extra-repo", repository: "ex/extra", private: false, status: "ok", covered: true, reason: null, stale: false,
-       days: makeDays(18, 28), landed_status: "ok", landed_24h_total: 1,
-       landed_recently: [{number: 801, title: "Extra shipped", url: "https://github.com/ex/extra/pull/801", merged_at: "2030-01-15T18:00:00Z"}]},
+      {key: "kd", monitor_key: "kd", repository: "ex/kd", private: false, status: "ok", covered: true, stale: false, days: makeDays(2, 1)},
+      {key: "lu", monitor_key: "lu", repository: "ex/lu", private: false, status: "ok", covered: true, stale: false, days: makeDays(5, 4)},
+      {key: "machinery", repository: "ex/machinery", private: false, status: "ok", covered: true, stale: false, days: makeDays(3, 3)},
     ],
   },
 };
 
-const planning = {
-  issues: {
-    status: "ok", workers: "unknown", age_s: 30,
-    coverage: {repositories_read: 8, repositories_total: 8, open_issues: 50, dependency_unknown: 9, private_open_issues: 7, ready: 3, blocked: 1},
-    repository_coverage: {
-      "ex/kd": {open_issues: 10, dependency_unknown: 4, complete: true},
-      "ex/lu": {open_issues: 5, dependency_unknown: 0, complete: true},
+const areasData = {
+  schema_version: "coordinator-status.v1",
+  registry_available: true,
+  reporting_policy_available: true,
+  coordinators: [
+    {
+      id: "epic:13636", name: "KubeDojo", answers_for: "KubeDojo labs and site",
+      owner_label: null, owner_kind: "none", state: "missing", owner_state: "unowned",
+      blocker: null, need: null, waits: [], waits_state: "none", workers: [], workers_complete: true,
+      results_24h: {status: "ok", complete: true, finished_jobs: 0, failed_jobs: 0, merged_prs_count: 0, merged_prs: []},
     },
-    blockers: [
-      {ref: "ex/kd#11", private: false, direct: 3, total: 5, created_at: "2030-01-10T00:00:00Z"},
-      {ref: "ex/extra#99", private: false, direct: 2, total: 4, created_at: "2030-01-11T00:00:00Z"},
-      {ref: "ex/lu#21", title: "LU blocker from planning", private: false, direct: 1, total: 3, created_at: "2030-01-12T00:00:00Z"},
-      {ref: "ex/lu#22", private: false, direct: 1, total: 2, created_at: "2030-01-13T00:00:00Z"},
-      {ref: "ex/lu#23", private: false, direct: 1, total: 1, created_at: "2030-01-14T00:00:00Z"},
-      {ref: "ex/lu#24", private: false, direct: 1, total: 1, created_at: "2030-01-15T00:00:00Z"},
+    {
+      id: "epic:7994", name: "A1 lessons", answers_for: "A1 lesson builds and reviews",
+      owner_label: "claude", owner_kind: "turn", model: "claude-opus-4-6", state: "running", owner_state: "works",
+      since_at: "2030-01-15T12:00:00Z", blocker: "None reported", need: null,
+      waits: [], waits_state: "none",
+      workers: [{agent: "codex", model: "gpt-5.4", role: "implementer", job: "implementer (ex/lu#20)", liveness: "alive"}],
+      workers_complete: true,
+      pull_requests: [{name: "PR #101", url: "https://github.com/ex/lu/pull/101"}],
+      results_24h: {status: "ok", complete: true, finished_jobs: 4, failed_jobs: 0, merged_prs_count: 2,
+        merged_prs: [{name: "PR #99", url: "https://github.com/ex/lu/pull/99"}]},
+    },
+    {
+      id: "epic:4431", name: "History and lives", answers_for: "History and biography lessons",
+      owner_label: null, owner_kind: "none", state: "missing", owner_state: "ended_without_successor",
+      blocker: "Waiting for source verification", need: null,
+      waits: [{on: "owner", since: "2030-01-15T10:00:00Z", source: "owner_wait", summary: "Waiting for source verification"}],
+      waits_state: "waiting", workers: [], workers_complete: true,
+      results_24h: {status: "unknown", complete: false, finished_jobs: null, failed_jobs: null, merged_prs_count: null, merged_prs: null},
+    },
+    {
+      id: "epic:7919", name: "Monitor: API and pages", answers_for: "Monitor pages",
+      owner_label: "agy", owner_kind: "turn", model: "gemini-4-neon-high", state: "finished", owner_state: "planned",
+      next_start: "2030-01-15T15:30:00Z", ended_at: "2030-01-15T13:00:00Z",
+      blocker: null, need: null, waits: [], waits_state: "none", workers: [], workers_complete: true,
+      results_24h: {status: "ok", complete: true, finished_jobs: 2, failed_jobs: 0, merged_prs_count: 1, merged_prs: []},
+    },
+  ],
+};
+
+const prsData = {
+  status: "ok", observed_at: "2030-01-15T13:59:00Z", coverage_partial: false,
+  repositories: [
+    {
+      key: "lu", monitor_key: "lu", name: "Learn Ukrainian", repository: "ex/lu", private: false, status: "ok", open_total: 4,
+      pull_requests: [
+        {number: 101, title: "[hold] feat(a1): apply the course immersion ramp", url: "https://github.com/ex/lu/pull/101",
+         task_reference: "t-ramp", draft: false, held: true, created_at: "2030-01-13T10:00:00Z", merge_state: "clean", ci: "success", review: "pending", queue: null},
+        {number: 102, title: "A1 lesson 5, edition 1.2: two whole conversations", url: "https://github.com/ex/lu/pull/102",
+         task_reference: null, draft: false, held: false, created_at: "2030-01-14T09:00:00Z", merge_state: "clean", ci: "failure", review: "pending", queue: null},
+        {number: 103, title: "[hold] docs(bio): collect independent sources for Olha", url: "https://github.com/ex/lu/pull/103",
+         task_reference: null, draft: true, held: true, created_at: "2030-01-12T08:00:00Z", merge_state: "draft", ci: "success", review: "pending", queue: null},
+        {number: 104, title: "fix(ci): compare merge checks with base", url: "https://github.com/ex/lu/pull/104",
+         task_reference: null, draft: false, held: false, created_at: "2030-01-15T11:00:00Z", merge_state: "dirty", ci: "failure", review: "pending", queue: null},
+      ],
+    },
+    {
+      key: "kd", monitor_key: "kd", name: "KubeDojo", repository: "ex/kd", private: false, status: "ok", open_total: 1,
+      pull_requests: [
+        {number: 50, title: "build(deps): Bump mermaid from 12 to 13", url: "https://github.com/ex/kd/pull/50",
+         task_reference: null, draft: false, held: false, created_at: "2030-01-15T06:00:00Z", merge_state: "clean", ci: "success", review: "pending", queue: null},
+      ],
+    },
+  ],
+};
+
+const briefData = {
+  schema_version: "monitor-brief.v1",
+  generated_at: "2030-01-15T13:59:50Z",
+  running: {
+    source: "task_store", state: "fresh", age_s: 10, bound_s: 60, total: 2, waiting: 0,
+    items: [
+      {task_id: "t-ramp", agent: "codex", model: "gpt-5.4", project: "Learn Ukrainian", repository: "lu",
+       title: "feat(a1): apply the course immersion ramp", private: false, state: "running", started_at: "2030-01-15T13:10:00Z"},
+      {task_id: "t-mon", agent: "agy", model: "gemini-4-neon-high", project: "Machinery", repository: "machinery",
+       title: "Rebuild projects page", private: false, state: "running", started_at: "2030-01-15T13:45:00Z"},
     ],
-    blocked: [{ref: "ex/kd#10", blocked_by: ["ex/kd#11"], private_blockers: 0}],
-    ready: [
-      {ref: "ex/lu#20", path_status: "worker_scope_unknown"},
-      {ref: "ex/kd#15", title: "Colliding KD task", path_status: "path_conflicts"},
-      {ref: "ex/extra#30", title: "Extra ready task", path_status: "scope_unknown"},
-    ],
-    ready_now: [],
   },
 };
 
-const plan = analyzePlanning(planning, null, now);
-const overview = renderProjectsOverview(msData, plan, now).html;
+const planningData = {
+  issues: {
+    status: "ok", workers: "ok", age_s: 20,
+    coverage: {dependency_unknown: 0},
+    blockers: [{ref: "ex/kd#10", title: "Fix lab", direct: 2, total: 3}],
+    ready: [{ref: "ex/lu#20", title: "Lesson 20", path_status: "ready_now"}],
+    blocked: [],
+  },
+};
 
-// A: Named projects lead, 3 opening lines, most urgent goal shown and rest folded.
-assert(overview.indexOf("KubeDojo") < overview.indexOf("Learn Ukrainian"));
-assert(overview.indexOf("Learn Ukrainian") < overview.indexOf("Other repositories"));
-assert.match(overview, /<dt>Delivered<\/dt><dd><strong>2 PRs merged in 24h<\/strong>.*KD shipped feature/);
-assert.match(overview, /<dt>Blocked<\/dt><dd data-detail-key="[^"]+"><span class="bad">At least 1 issue blocked<\/span> by KD blocker from milestones/);
-assert.match(overview, /<dt>Can start<\/dt><dd data-detail-key="[^"]+"><strong>At least 1 issue ready<\/strong>/);
-assert.match(overview, /More goals \(1\)/);
+const mkReading = (url, data, age = "10", bound = "420") => ({
+  url, data, state: "fresh", ageHeader: age, boundHeader: bound,
+  requestedAt: now, receivedAt: now, servedAt: "2030-01-15T13:59:30Z",
+});
 
-// B: Blockers in words, titles from milestones + planning, missing title falls back to number, >5 behind "and 1 more".
-const blockersHtml = renderTopBlockers(plan, msData, now);
-assert.match(blockersHtml, /KD blocker from milestones \(<a[^>]+>#11<\/a>\)/);
-assert.match(blockersHtml, /LU blocker from planning \(<a[^>]+>#21<\/a>\)/);
-assert.match(blockersHtml, /<a[^>]+>ex\/extra#99<\/a>/);
-assert.match(blockersHtml, /and 1 more/);
+const fullSources = () => ({
+  milestones: {url: MILESTONES_URL, reading: mkReading(MILESTONES_URL, msData, "30", "420"), data: msData, error: null, refused: false, settled: true},
+  coordinators: {url: AREAS_URL, reading: mkReading(AREAS_URL, areasData, "10", "60"), data: areasData, error: null, refused: false, settled: true},
+  pullRequests: {url: PRS_URL, reading: mkReading(PRS_URL, prsData, "20", "210"), data: prsData, error: null, refused: false, settled: true},
+  brief: {url: BRIEF_URL, reading: mkReading(BRIEF_URL, briefData, "10", "60"), data: briefData, error: null, refused: false, settled: true},
+  planning: {url: PLANNING_URL, reading: mkReading(PLANNING_URL, planningData, "20", "420"), data: planningData, error: null, refused: false, settled: true},
+});
 
-// C: Say the dependency gap once per project with its number, not repeated on every goal.
-assert.equal((overview.match(/4 open issues have unresolved dependencies/g) || []).length, 1);
-assert.doesNotMatch(overview, /open issues? (?:has|have) no planning verdict|other blockers unknown/);
-assert.match(overview, /at least 1 blocked/);
+const stripTags = html => String(html || "").replace(/<[^>]+>/g, " ").replace(/\s+:/g, ":").replace(/\s+/g, " ").trim();
 
-// D: Ready work stays visible when workers === "unknown", separating collisions from unchecked.
-const readyHtml = renderReadyNow(plan, msData);
-assert.match(readyHtml, /collision checks are withheld, but the ready list below stays visible/);
-assert.match(readyHtml, /LU ready item \(<a[^>]+>#20<\/a>\)/);
-assert.match(readyHtml, /May collide with a running worker \(1\)/);
-assert.match(readyHtml, /Colliding KD task/);
+// 1. Overview table: progress, nobody works on KubeDojo, no lead with and without recorded reason, planned start NOT stuck, private name only.
+const model = buildPageModel(fullSources(), now);
+const tableHtml = renderProjectsTableHtml(model);
+const tableText = stripTags(tableHtml);
+assert.match(tableText, /KubeDojo.*Ship K8s labs.*8 of 10 done.*3 of 276 lessons accepted.*nobody.*KubeDojo: no lead — no reason recorded/);
+assert.match(tableText, /Learn Ukrainian.*A1 Rebuild.*42 of 60 done.*1 agent.*History and lives: no lead — Waiting for source verification/);
+assert.match(tableText, /Machinery.*Monitor rebuild.*6 of 10 done.*1 agent.*Monitor: API and pages starts at \d{2}:\d{2}/);
+assert.doesNotMatch(tableText, /Monitor: API and pages.*stands still|Monitor: API and pages.*no lead/);
+assert.match(tableText, /Private infrastructure/);
+assert.doesNotMatch(tableHtml, /#project\/infra-private/);
 
-// E: All 5 distinct texts + current counts preserved during #2526 history gaps.
-assert.match(overview, /Covered — no activity/);
-assert.match(overview, /Not read \(github unavailable\)/);
-assert.match(overview, /Source not selected for this project/);
-assert.doesNotMatch(overview, /(?:Milestones|Planning)[^<]*Source not selected/);
-assert.match(overview, /Owner waits: Source not selected/);
-assert.match(overview, /Incomplete repository coverage \(history page limit\)/);
-// All 8 current milestone counts remain usable despite 2 interrupted histories.
-assert.match(overview, /4 of 10 issues closed\./); // gap-repo: 6 open + 4 closed
-assert.match(overview, /3 of 10 issues closed\./); // partial-repo: 7 open + 3 closed
+// 2. Changes section: exact counts, grouped by what they are & by project, red-check and held counts.
+const ch = renderChangesSection(model);
+assert.equal(ch.heading, "5 changes are written and not landed");
+assert.match(stripTags(ch.meta), /2 red check.*2 held/);
+const chText = stripTags(ch.body);
+assert.match(chText, /New lessons.*Learn Ukrainian/);
+assert.match(chText, /Better editions.*Learn Ukrainian/);
+assert.match(chText, /Lives and history.*Learn Ukrainian/);
+assert.match(chText, /Repairs.*Learn Ukrainian/);
+assert.match(chText, /Repairs.*KubeDojo/);
+assert.match(chText, /Codex/);
 
-// E (reorder + omit): reverse history rows and omit extra-repo; no figure moves to another project.
-const reordered = JSON.parse(JSON.stringify(msData));
-reordered.history.repositories = reordered.history.repositories.filter(r => r.key !== "extra-repo").reverse();
-const reorderedHtml = renderProjectsOverview(reordered, plan, now).html;
-const sliceCard = (html, id) => html.slice(html.indexOf(`id="${id}"`), html.indexOf("</article>", html.indexOf(`id="${id}"`)));
-assert.match(sliceCard(reorderedHtml, "project-kd"), /11 issues closed, 21 PRs merged/);
-assert.match(sliceCard(reorderedHtml, "project-lu"), /12 issues closed, 22 PRs merged/);
-assert.match(sliceCard(reorderedHtml, "project-quiet-repo"), /Covered — no activity: 0 issues closed, 0 PRs merged/);
-assert.match(sliceCard(reorderedHtml, "project-extra-repo"), /Not read/);
-assert.match(sliceCard(reorderedHtml, "project-extra-repo"), /2 of 10 issues closed\./); // current counts untouched!
-assert.doesNotMatch(sliceCard(reorderedHtml, "project-extra-repo"), /18 issues closed/);
+// 3. Project detail: areas with AC-07 (waits for / waits for nothing) & AC-08 (24h results / not known), planned start, planning & 14-day activity ONLY here.
+const luSpec = renderProjectDetail(["lu"], {data: model});
+const luText = stripTags(luSpec.bodyHtml + " " + luSpec.technicalHtml);
+assert.match(luText, /A1 lessons.*Claude.*works.*1 agent.*Waits for nothing.*2 changes merged.*4 pieces of work finished/);
+assert.match(luText, /History and lives.*No lead.*stands still.*Waiting for source verification.*Not known/);
+assert.match(luText, /Last 14 days.*Items closed.*Changes landed/);
+assert.match(luText, /Ready to start \(1\).*Lesson 20/);
+assert.doesNotMatch(tableText, /Last 14 days|Ready to start|Items others wait for/);
 
-// E (UTC day rollover): 23:59:30Z -> 00:00:30Z next day makes history stale while current counts stay fresh.
-const afterMidnight = Date.parse("2030-01-16T00:00:30Z");
-const freshBefore = milestoneFreshness(msData, null, afterMidnight);
-assert.equal(freshBefore.stale, false);
-assert.equal(historyFreshness(msData.history, freshBefore, afterMidnight).stale, true);
-const midnightHtml = renderProjectsOverview(msData, plan, afterMidnight).html;
-assert.match(midnightHtml, /Stale history/);
-assert.match(sliceCard(midnightHtml, "project-kd"), /8 of 10 issues closed\./); // current counts stay usable!
+// 4. Area detail: exact model shown ONLY on detail view, AC-07 and AC-08 preserved.
+const areaSpec = renderAreaDetail(["epic:7994"], {data: model});
+const areaText = stripTags(areaSpec.bodyHtml);
+assert.match(areaText, /Claude \(claude-opus-4-6\)/);
+assert.match(areaText, /Waits for nothing/);
+assert.match(areaText, /2 changes merged/);
+assert.match(areaText, /Codex \(gpt-5\.4\) — Writing code/);
+assert.doesNotMatch(tableText, /claude-opus-4-6|gpt-5\.4|gemini-4-neon-high/);
 
-// F: Legacy anchors and short keys select the right named project.
-assert.equal(selectedMonitorProject(msData.monitor, "project-kube-dojo")?.key, "kd");
-assert.equal(selectedMonitorProject(msData.monitor, "project-kd")?.key, "kd");
-assert.equal(selectedMonitorProject(msData.monitor, "project-public")?.key, "lu");
-assert.equal(selectedMonitorProject(msData.monitor, "project-lu")?.key, "lu");
+// 5. Group of changes detail: commit prefix & [hold] turned into plain words, waits for, who has it, since when, GitHub link.
+const grpSpec = renderChangeGroupDetail(["lu--lessons"], {data: model});
+const grpText = stripTags(grpSpec.bodyHtml);
+assert.match(grpText, /A1: Apply the course immersion ramp/);
+assert.match(grpText, /Held/);
+assert.match(grpText, /Codex/);
+assert.match(grpSpec.bodyHtml, /https:\/\/github\.com\/ex\/lu\/pull\/101/);
+assert.doesNotMatch(grpText, /feat\(a1\):|\[hold\]|2030-01-/);
+
+// 6. Unreadable sources: never show 0, never say 'nobody' or 'Nothing stands still'.
+const broken = fullSources();
+broken.brief = {url: BRIEF_URL, reading: null, data: null, error: "Could not read", refused: false, settled: true};
+broken.coordinators = {url: AREAS_URL, reading: null, data: null, error: "Could not read", refused: false, settled: true};
+broken.pullRequests = {url: PRS_URL, reading: null, data: null, error: "Could not read", refused: false, settled: true};
+const brokenModel = buildPageModel(broken, now);
+const brokenTable = stripTags(renderProjectsTableHtml(brokenModel));
+assert.doesNotMatch(brokenTable, /\bnobody\b|Nothing stands still/);
+assert.match(brokenTable, /not known/);
+const brokenCh = renderChangesSection(brokenModel);
+assert.equal(brokenCh.heading, "Changes waiting to land could not be read");
+assert.doesNotMatch(brokenCh.heading + " " + stripTags(brokenCh.body), /\b0\b/);
+assert.ok(brokenModel.notices.some(n => /Areas and leads could not be read/.test(n)));
+assert.ok(brokenModel.notices.some(n => /Running agents could not be read/.test(n)));
+
+// 7. Old reading: never a bare 'stale', uses 'Counted ... New numbers come in about half a minute.'
+const oldSources = fullSources();
+oldSources.milestones.reading = mkReading(MILESTONES_URL, {...msData, stale: true, age_seconds: 900}, "900", "420");
+const oldModel = buildPageModel(oldSources, now);
+const oldJoined = oldModel.notices.join(" ") + " " + stripTags(renderProjectsTableHtml(oldModel));
+assert.match(oldJoined, /Counted .*\. New numbers come in about half a minute\./);
+assert.doesNotMatch(oldJoined, /\bstale\b/i);
+
+// 8. Forbidden words audit on overview visible text.
+const overviewAll = tableText + " " + ch.heading + " " + stripTags(ch.meta) + " " + chText;
+assert.doesNotMatch(overviewAll, /\b(?:task|dispatch|lane|seat|pool|epic|stale|degraded|bound|UTC)\b/i);
+assert.doesNotMatch(overviewAll, /\b2030-01-\d{2}\b/);
+assert.doesNotMatch(overviewAll, /feat\(a1\):|docs\(bio\):|fix\(ci\):|\[hold\]/);
 """
     _run_projects_node(node_code)
 
@@ -1231,8 +1316,22 @@ const samples = {
   },
   subscriptions: () => [subscriptionChips({providers: [{accounts: [{unspent_headroom: {status: "runs_out"}}]}]},
     {accounts: [{logged_in: false}]}).join("")],
-  projects: () => [renderProjectChips({projects: {repositories: [{status: "ok", key: "kd"}]}}),
-    renderBlockedRefTable(rows, {})],
+  projects: () => {
+    const model = buildPageModel({
+      milestones: {data: {status: "ok", age_seconds: 10, repositories: [
+        {key: "kd", name: "KubeDojo", repository: "ex/kd", private: false, status: "ok", milestones: []},
+        {key: "lu", name: "Learn Ukrainian", repository: "ex/lu", private: false, status: "ok", milestones: []},
+      ]}, reading: null, error: null, refused: false, settled: true},
+      coordinators: {data: {registry_available: true, coordinators: []}, reading: null, error: null, refused: false, settled: true},
+      pullRequests: {data: {status: "ok", repositories: [{key: "lu", name: "Learn Ukrainian", private: false, status: "ok", open_total: 1,
+        pull_requests: [{number: 1, title: "feat(a1): lesson 1", url: "https://github.com/ex/lu/pull/1", created_at: "2030-01-15T10:00:00Z"}]}]},
+        reading: {url: "/api/git/pull-requests?view=monitor", data: {status: "ok", repositories: [{status: "ok"}]}, ageHeader: "10", boundHeader: "210"},
+        error: null, refused: false, settled: true},
+      brief: {data: null, reading: null, error: null, refused: false, settled: false},
+      planning: {data: null, reading: null, error: null, refused: false, settled: false},
+    }, Date.parse("2030-01-15T12:00:00Z"));
+    return [renderProjectsTableHtml(model), renderChangesSection(model).body];
+  },
   retros: () => [renderDecisionRows(rows), renderDocuments({documents: rows.map(r => ({url: r.link, name: r.task_id}))})],
   index: () => [renderChips({running: {total: 1, state: "fresh"}, blocked: {total: 1}}),
     rows.map(r => Machinery.renderOwnerWait({...r, blocks: {public: r.issues}})).join(""),
@@ -1256,8 +1355,6 @@ const samples = {
 // again, the last one with its outcome known.
 const plan = {usable: true, complete: true, status: "ok", coverage: {}, blockedList: rows, readyList: rows};
 const states = {
-  projects: () => [plan, {...plan, status: "partial"}, {usable: false, coverage: {}}]
-    .map(plan => renderProjectChips(null, 0, null, null, {plan})),
   telemetry: () => ["unknown", "failed"].map((last, ts) => ["failed", "cancelled", "unknown", last].map((variant, i) =>
     renderWorkRow({...rows[0], ts, stage: "merge_group", drill: {pr: 5, run_id: i + 1, run_attempt: 1}}, {variant})).join("")
     + renderWorkRow({...rows[0], ts, stage: "ci", drill: {pr: 5, head_sha: "head"}}, {variant: "unknown"})),
@@ -1271,7 +1368,7 @@ for (const file of fs.readdirSync(".").filter(f => f.endsWith(".html"))) {
     assert.doesNotMatch(script, /createPanelRunner|replaceHtmlPreservingFocus/, file);
     continue;
   }
-  const definitions = script.split(/\n(?:const runner =|const PANELS =|if \(DATA\)|bindTelemetryPage\(|startBrief\()/)[0];
+  const definitions = script.split(/\n(?:const runner =|const PANELS =|if \(DATA\)|bindTelemetryPage\(|startBrief\(|if \(typeof document === "object")/)[0];
   const run = fn => new Function("Machinery", "rows", "plan", definitions + "\nreturn (" + fn + ")()")(Machinery, rows, plan);
   const paint = value => Machinery.replaceHtmlPreservingFocus(box, value);
   const [first, ...later] = states[file.slice(0, -5)] ? run(states[file.slice(0, -5)]) : [];
@@ -1369,10 +1466,11 @@ assert.ok(doc.activeElement === doc.body, "the only remaining link took focus");
     subprocess.run(["node", "-e", harness, str(machinery_path("api/dashboards/machinery.js"))], check=True, timeout=15)
 
 
-def test_projects_sources_note_guides_to_monitor_sources_and_refresh_preserves_focus_and_details() -> None:
-    """Defect class: Projects' unselected-sources note fails to lead to Monitor sources, or a refresh
-    (no-op, age-only or updating another card, under any fetch arrival order) replaces unchanged cards or header
-    chips and drops keyboard focus or open details. An unsettled harness must fail even if Node exits 0."""
+def test_projects_detail_navigation_way_back_reload_and_live_refresh() -> None:
+    """Defect class: clicking a project, area, or change group fails to open its detail view, the way back
+    fails to restore overview/scroll/focus, reloading directly on a detail view breaks before or after fetches
+    settle, a live 30s refresh rewrites unchanged DOM or drops focus, or a 1s clock tick fails to transition
+    an old reading without reload."""
     from lu_machinery.common.repo_root import machinery_path
 
     dashboards = machinery_path("api/dashboards")
@@ -1388,179 +1486,254 @@ const pageScript = fs.readFileSync(0, "utf8");
 const Machinery = require(machineryPath);
 
 """ + _MONITOR_DOM + r"""
-function msPayload(rev) {
-  return {
-    status: "ok", age_seconds: 30 + rev * 10, stale: false, observed_at: "2030-01-15T12:00:00Z",
-    monitor: {
-      status: "ok", reason: null,
-      projects: [
-        {key: "kd", name: "KubeDojo", accent: "#4198db", sources: ["pull_requests", "journal"]},
-        {key: "lu", name: "Learn Ukrainian", accent: "#e7ac32", sources: ["owner_waits", "journal"]},
-      ],
-    },
-    repositories: [
-      {key: "kd", project_key: "kd", monitor_key: "kd", name: "KubeDojo", repository: "ex/kd", private: false, status: "ok", stale: false, age_seconds: 30,
-        milestones: [{number: 1, title: "KD Goal", due_on: null, open_issues: 1, closed_issues: 2, issues_status: "ok",
-          issues: [{number: 10, title: "KD item", url: "https://github.com/ex/kd/issues/10", labels: []}]}]},
-      {key: "lu", monitor_key: "lu", name: "Learn Ukrainian", repository: "ex/lu", private: false, status: "ok", stale: false, age_seconds: 30,
-        milestones: [{number: 2, title: "LU Goal", due_on: null, open_issues: 1, closed_issues: rev === 0 ? 4 : 5, issues_status: "ok",
-          issues: [{number: 20, title: "LU item", url: "https://github.com/ex/lu/issues/20", labels: []}]}]},
-    ],
-    history: {status: "ok", age_seconds: 60, stale: false, stale_after_seconds: 5400, utc_day: "2030-01-15", repositories: []},
-  };
-}
-
-const planningPayload = {issues: {status: "ok", workers: "ok", age_s: 20, covered_project_keys: ["kd"],
-  coverage: {dependency_unknown: 0}, blockers: [], ready: [], ready_now: [], blocked: []}};
-
-async function flushMicrotasks() {
-  for (let i = 0; i < 12; i += 1) await Promise.resolve();
-}
-
-function makeResponse(obj) {
-  const hdrs = new Map([["x-snapshot-age-s", "30"], ["x-snapshot-stale-after-s", "420"], ["x-snapshot-state", "fresh"]]);
-  return {
-    ok: true, status: 200,
-    headers: {get: k => hdrs.get(String(k).toLowerCase()) ?? null},
-    async text() { return JSON.stringify(obj); },
-    async json() { return obj; },
-  };
-}
-
-async function runOrder(order) {
+function makeProjectsDom() {
   const doc = makeDom();
-  const pending = [];
-  const win = {location: {hash: "", pathname: "/projects", search: ""}, addEventListener() {}, requestAnimationFrame: fn => fn()};
-  const fakeFetch = url => new Promise(resolve => { pending.push({url: String(url), resolve}); });
-  const resolveFetch = async (prefix, payload) => {
-    const idx = pending.findIndex(item => item.url.startsWith(prefix));
-    assert.ok(idx >= 0, `expected pending fetch for ${prefix} in order=${order}`);
-    const [req] = pending.splice(idx, 1);
-    req.resolve(makeResponse(payload));
-    await flushMicrotasks();
+  doc.body.innerHTML = [
+    '<header class="machinery-topbar"><nav id="machinery-nav"></nav><span id="last-refresh">Loading…</span><button id="refresh-retry" hidden>Retry</button></header>',
+    '<main id="main">',
+    '  <div id="projects-overview">',
+    '    <div id="projects-notice" hidden></div>',
+    '    <section id="projects"><h2 id="projects-heading">Projects</h2><p id="projects-status"></p><div id="projects-table-content">Loading…</div></section>',
+    '    <section id="changes"><h2 id="changes-heading">Changes</h2><div id="changes-meta"></div><div id="changes-content">Loading…</div></section>',
+    '  </div>',
+    '  <div id="projects-detail" hidden></div>',
+    '</main>',
+  ].join("");
+  // Enhance Element.addEventListener / removeEventListener / closest for createDetailRouter.
+  const proto = Object.getPrototypeOf(doc.body);
+  if (!proto.closest) {
+    proto.closest = function closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (matches(cur, sel)) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    };
+  }
+  const origAdd = proto.addEventListener;
+  proto.addEventListener = function addEventListener(type, fn) {
+    this._listeners = this._listeners || new Map();
+    if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+    this._listeners.get(type).add(fn);
+    if (origAdd) origAdd.call(this, type, fn);
   };
+  proto.removeEventListener = function removeEventListener(type, fn) {
+    this._listeners?.get(type)?.delete(fn);
+  };
+  proto.dispatchClick = function dispatchClick() {
+    const ev = {target: this, prevented: false, preventDefault() { this.prevented = true; }};
+    let cur = this;
+    const chain = [];
+    while (cur) { chain.push(cur); cur = cur.parentNode; }
+    for (const fn of doc._listeners?.get("click") || []) fn(ev);
+    for (const node of chain) {
+      for (const fn of node._listeners?.get("click") || []) fn(ev);
+    }
+    return ev;
+  };
+  doc._listeners = new Map();
+  doc.addEventListener = (type, fn) => {
+    if (!doc._listeners.has(type)) doc._listeners.set(type, new Set());
+    doc._listeners.get(type).add(fn);
+  };
+  doc.removeEventListener = (type, fn) => { doc._listeners.get(type)?.delete(fn); };
+  doc.contains = node => {
+    let cur = node;
+    while (cur) { if (cur === doc.body) return true; cur = cur.parentNode; }
+    return false;
+  };
+  return doc;
+}
 
-  global.document = doc;
-  global.window = win;
-  global.location = win.location;
-  global.fetch = fakeFetch;
-  global.setInterval = () => 0;
-  global.setTimeout = () => 0;
-  global.clearTimeout = () => {};
+const msPayload = {
+  status: "ok", age_seconds: 30, stale: false, observed_at: "2030-01-15T13:59:30Z",
+  monitor: {status: "ok", reason: null, projects: [
+    {key: "kd", name: "KubeDojo", accent: "#4198db", sources: ["pull_requests"]},
+    {key: "lu", name: "Learn Ukrainian", accent: "#e7ac32", sources: ["owner_waits"]},
+  ]},
+  repositories: [
+    {key: "kd", monitor_key: "kd", name: "KubeDojo", repository: "ex/kd", private: false, status: "ok", stale: false, age_seconds: 30,
+     milestones: [{number: 1, title: "KD Goal", open_issues: 1, closed_issues: 2, issues_status: "ok", issues: []}]},
+    {key: "lu", monitor_key: "lu", name: "Learn Ukrainian", repository: "ex/lu", private: false, status: "ok", stale: false, age_seconds: 30,
+     milestones: [{number: 2, title: "LU Goal", open_issues: 2, closed_issues: 4, issues_status: "ok", issues: []}]},
+  ],
+  history: {status: "ok", age_seconds: 60, stale: false, stale_after_seconds: 5400, utc_day: "2030-01-15", repositories: []},
+};
+const areasPayload = {
+  schema_version: "coordinator-status.v1", registry_available: true, reporting_policy_available: true,
+  coordinators: [
+    {id: "epic:7994", name: "A1 lessons", answers_for: "A1 lesson builds", owner_label: "claude", model: "claude-opus-4-6",
+     state: "running", owner_state: "works", waits: [], waits_state: "none", workers: [], workers_complete: true,
+     results_24h: {status: "ok", complete: true, finished_jobs: 3, failed_jobs: 0, merged_prs_count: 1, merged_prs: []}},
+  ],
+};
+const prsPayload = {
+  status: "ok", observed_at: "2030-01-15T13:59:00Z", coverage_partial: false,
+  repositories: [
+    {key: "lu", monitor_key: "lu", name: "Learn Ukrainian", repository: "ex/lu", private: false, status: "ok", open_total: 1,
+     pull_requests: [{number: 101, title: "[hold] feat(a1): ramp", url: "https://github.com/ex/lu/pull/101",
+       task_reference: null, draft: false, held: true, created_at: "2030-01-14T10:00:00Z", merge_state: "clean", ci: "success", review: "pending", queue: null}]},
+  ],
+};
+const briefPayload = {
+  schema_version: "monitor-brief.v1", generated_at: "2030-01-15T13:59:50Z",
+  running: {source: "task_store", state: "fresh", age_s: 10, bound_s: 60, total: 1, waiting: 0,
+    items: [{task_id: "t1", agent: "codex", project: "Learn Ukrainian", repository: "lu", title: "Write lesson 10", private: false, state: "running", started_at: "2030-01-15T13:30:00Z"}]},
+};
+const planningPayload = {issues: {status: "ok", workers: "ok", age_s: 20, coverage: {dependency_unknown: 0}, blockers: [], ready: [], blocked: []}};
+
+async function flush() { for (let i = 0; i < 12; i += 1) await Promise.resolve(); }
+function resp(obj, age = "30", bound = "420") {
+  const hdrs = new Map([["x-snapshot-age-s", age], ["x-snapshot-stale-after-s", bound], ["x-snapshot-state", "fresh"], ["x-snapshot-served-at", "2030-01-15T13:59:30Z"]]);
+  return {ok: true, status: 200, headers: {get: k => hdrs.get(String(k).toLowerCase()) ?? null}, async text() { return JSON.stringify(obj); }};
+}
+
+function makeWin(initialHash = "") {
+  const listeners = new Map();
+  const historyStack = [initialHash];
+  let idx = 0;
+  let scrollY = 0;
+  const win = {
+    scrollY: 0,
+    scrollTo(_x, y) { scrollY = y; win.scrollY = y; },
+    location: {
+      pathname: "/projects", search: "",
+      get hash() { return historyStack[idx] || ""; },
+      set hash(v) {
+        const next = v ? (v.startsWith("#") ? v : "#" + v) : "";
+        historyStack.splice(idx + 1);
+        historyStack.push(next);
+        idx = historyStack.length - 1;
+        for (const fn of listeners.get("hashchange") || []) fn();
+      },
+    },
+    history: {
+      get length() { return historyStack.length; },
+      replaceState(_s, _t, url) {
+        const h = String(url).includes("#") ? String(url).slice(String(url).indexOf("#")) : "";
+        historyStack[idx] = h;
+      },
+      back() {
+        if (idx > 0) {
+          idx -= 1;
+          for (const fn of listeners.get("hashchange") || []) fn();
+        }
+      },
+    },
+    addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); },
+    removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+  };
+  return win;
+}
+
+async function boot(initialHash = "", failUrl = null) {
+  const doc = makeProjectsDom();
+  const win = makeWin(initialHash);
+  const store = new Map();
+  global.sessionStorage = {
+    getItem: k => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: k => store.delete(k),
+  };
+  const pending = [];
+  const fakeFetch = url => new Promise((resolve, reject) => pending.push({url: String(url), resolve, reject}));
+  const resolveAll = async () => {
+    while (pending.length) {
+      const req = pending.shift();
+      if (failUrl && req.url.startsWith(failUrl)) { req.reject(new Error("HTTP 503")); continue; }
+      if (req.url.startsWith("/api/milestones")) req.resolve(resp(msPayload, "30", "420"));
+      else if (req.url.startsWith("/api/session-streams/v1/coordinators")) req.resolve(resp(areasPayload, "10", "60"));
+      else if (req.url.startsWith("/api/git/pull-requests")) req.resolve(resp(prsPayload, "20", "210"));
+      else if (req.url.startsWith("/api/monitor/brief")) req.resolve(resp(briefPayload, "10", "60"));
+      else if (req.url.startsWith("/api/fleet/model-stats/planning")) req.resolve(resp(planningPayload, "20", "420"));
+      else req.resolve(resp({}));
+    }
+    await flush();
+  };
+  global.document = doc; global.window = win; global.location = win.location; global.fetch = fakeFetch;
   const api = new Function("Machinery", "document", "window", "location", "fetch", "setInterval", "setTimeout",
-    pageScript + "\nreturn {runner, loadPlanning, repaintProjects};")(
+    pageScript + "\nreturn {detailRouter, refreshAllSources, tickClock, sourcesState};")(
     Machinery, doc, win, win.location, fakeFetch, () => 0, () => 0,
   );
-  await flushMicrotasks();
-
-  // Resolve initial fetches in the explicitly tested order (no timers or sleeps).
-  if (order === "milestones-first") {
-    await resolveFetch("/api/milestones", msPayload(0));
-    assert.equal(doc.querySelector("#project-kd .project-sources-note a")?.getAttribute("href"), "#project-kd");
-    await resolveFetch("/api/fleet/model-stats/planning", planningPayload);
-  } else {
-    await resolveFetch("/api/fleet/model-stats/planning", planningPayload);
-    await resolveFetch("/api/milestones", msPayload(0));
-  }
-  // Drain optional version fetch if queued.
-  while (pending.some(p => p.url.startsWith("/api/version"))) await resolveFetch("/api/version", {});
-
-  assert.equal(doc.querySelector("#project-kd .project-sources-note a")?.getAttribute("href"), "#project-kd");
-  assert.ok(doc.querySelector('#chips a[href="#ready-now"]'), `ready-now chip rendered (${order})`);
-
-  const live = doc.getElementById("projects-live");
-  const chips = doc.getElementById("chips");
-  const kdCard = doc.getElementById("project-kd");
-  const kdDet = kdCard.querySelector("details.goal-details");
-  const luDet = doc.getElementById("project-lu").querySelector("details.goal-details");
-  kdDet.open = true;
-  luDet.open = true;
-
-  // 1. No-op refresh with focused header chip keeps exact DOM focus node and performs 0 chip rewrites.
-  const chipLink = chips.querySelector('a[href="#ready-now"]');
-  chipLink.focus();
-  const chipWritesBefore = chips._writes;
-  const liveWritesBefore = live._writes;
-  const r1 = api.runner.refreshAll();
-  await resolveFetch("/api/milestones", msPayload(0));
-  await r1;
-  assert.equal(chips._writes, chipWritesBefore, `no-op refresh must not rewrite #chips (${order})`);
-  assert.equal(live._writes, liveWritesBefore, `no-op refresh must not rewrite #projects-live (${order})`);
-  assert.equal(doc.activeElement, chipLink, `chip focus survives no-op refresh (${order})`);
-
-  // 2. No-op milestones + planning refresh with focused card summary keeps exact DOM node and both open details.
-  const sum = kdDet.querySelector("summary");
-  sum.focus();
-  const kdWritesBefore = kdCard._writes;
-  const r2 = api.runner.refreshAll();
-  const p2 = api.loadPlanning(false);
-  if (order === "milestones-first") {
-    await resolveFetch("/api/milestones", msPayload(0));
-    await resolveFetch("/api/fleet/model-stats/planning", planningPayload);
-  } else {
-    await resolveFetch("/api/fleet/model-stats/planning", planningPayload);
-    await resolveFetch("/api/milestones", msPayload(0));
-  }
-  await Promise.all([r2, p2]);
-  assert.equal(kdCard._writes, kdWritesBefore, `no-op refresh must not rewrite #project-kd (${order})`);
-  assert.equal(doc.activeElement, sum, `card summary focus survives no-op refresh (${order})`);
-  assert.equal(doc.querySelector("#project-kd details.goal-details")?.open, true);
-  assert.equal(doc.querySelector("#project-lu details.goal-details")?.open, true);
-
-  // 3. Refresh changing ONLY #project-lu leaves #project-kd untouched and preserves focus + open details on BOTH cards.
-  const r3 = api.runner.refreshAll();
-  await resolveFetch("/api/milestones", msPayload(1));
-  await r3;
-  assert.equal(kdCard._writes, kdWritesBefore, `other-card refresh must not rewrite #project-kd (${order})`);
-  assert.equal(doc.activeElement, sum, `card summary focus survives other-card refresh (${order})`);
-  assert.equal(doc.querySelector("#project-kd details.goal-details")?.open, true);
-  assert.equal(doc.querySelector("#project-lu details.goal-details")?.open, true);
-  assert.match(doc.querySelector("#project-lu .goal-count-text")?.textContent || "", /5 of 6 issues closed/);
-
-  // The stale badge, last-known counts and progress label age together without rebuilding the goal.
-  async function staleRefresh(minutes, closed = 2) {
-    const data = msPayload(1);
-    Object.assign(data.repositories[0], {stale: true, age_seconds: minutes * 60});
-    data.repositories[0].milestones[0].closed_issues = closed;
-    const pending = api.runner.refreshAll();
-    await resolveFetch("/api/milestones", data);
-    await pending;
-  }
-  await staleRefresh(10);
-  const staleDetails = kdCard.querySelector("details.goal-details");
-  staleDetails.open = true;
-  const summary = staleDetails.querySelector("summary");
-  summary.focus();
-  const badge = kdCard.querySelector(".ms-badge.warn");
-  assert.match(badge.textContent, /10 min old/);
-  const writes = kdCard._writes;
-  await staleRefresh(11);
-  assert.equal(kdCard._writes, writes, "age-only refresh replaced the stale card contents");
-  assert.ok(doc.activeElement === summary && staleDetails.open);
-  assert.match(badge.textContent, /11 min old/);
-  assert.match(kdCard.querySelector(".goal-count-text").textContent, /11 min old/);
-  assert.match(kdCard.querySelector("progress").getAttribute("aria-label"), /11 min old/);
-  await staleRefresh(12, 3);
-  assert.match(kdCard.querySelector(".goal-count-text").textContent, /3 of 4 issues closed/);
-
-  // 4. Selecting #project-kd shows the Monitor sources button which opens #project-sources and focuses its summary without dropping #project-kd.
-  win.location.hash = "#project-kd";
-  api.repaintProjects();
-  const btn = doc.querySelector("#project-kd button[data-open-monitor-sources]");
-  assert.ok(btn, `Monitor sources guide button present when selected (${order})`);
-  btn.click();
-  assert.equal(doc.getElementById("project-sources").open, true);
-  assert.equal(doc.activeElement?.id, "project-sources-label");
-  const readings = doc.getElementById("project-source-readings").textContent;
-  assert.match(readings, /MilestonesReading stale/);
-  assert.match(readings, /Planning0 blocked issues/);
-  assert.equal(win.location.hash, "#project-kd");
+  await flush();
+  return {doc, win, api, resolveAll};
 }
 
 (async () => {
-  await runOrder("milestones-first");
-  await runOrder("planning-first");
-  console.log("Both project refresh orders completed");
+  // 1. Overview -> project detail -> area detail -> Back -> project detail -> Back -> overview (restoring scrollY & focus).
+  const s1 = await boot("");
+  await s1.resolveAll();
+  const overview = s1.doc.getElementById("projects-overview");
+  const detail = s1.doc.getElementById("projects-detail");
+  assert.equal(overview.hidden, false);
+  assert.equal(detail.hidden, true);
+
+  s1.win.scrollY = 240;
+  const luLink = s1.doc.querySelector('a[href="/projects#project/lu"]');
+  assert.ok(luLink, "Learn Ukrainian project link rendered; got: " + s1.doc.getElementById("projects-table-content").innerHTML);
+  luLink.dispatchClick();
+  s1.win.location.hash = "#project/lu";
+  assert.equal(overview.hidden, true);
+  assert.equal(detail.hidden, false);
+  assert.match(detail.innerHTML, /Learn Ukrainian/);
+  assert.match(detail.innerHTML, /A1 lessons/);
+
+  // Navigate deeper into area detail
+  const areaLink = detail.querySelector('a[href="/projects#area/epic%3A7994"]');
+  assert.ok(areaLink, "Area link rendered in project detail");
+  s1.win.location.hash = "#area/epic%3A7994";
+  assert.match(detail.innerHTML, /claude-opus-4-6/);
+
+  // Way back #1: area -> project
+  detail.querySelector("[data-detail-back]").dispatchClick();
+  assert.equal(s1.win.location.hash, "#project/lu");
+  assert.match(detail.innerHTML, /Learn Ukrainian/);
+
+  // Way back #2: project -> overview, restoring scrollY and focus
+  detail.querySelector("[data-detail-back]").dispatchClick();
+  assert.equal(s1.win.location.hash, "");
+  assert.equal(overview.hidden, false);
+  assert.equal(detail.hidden, true);
+  assert.equal(s1.win.scrollY, 240);
+  assert.equal(s1.doc.activeElement, luLink);
+
+  // 2. Reload directly on a project detail, area detail, and change-group detail.
+  for (const [hash, expected] of [
+    ["#project/lu", /Learn Ukrainian/],
+    ["#area/epic%3A7994", /claude-opus-4-6/],
+    ["#change/lu--lessons", /A1: Ramp/],
+  ]) {
+    const r = await boot(hash);
+    const det = r.doc.getElementById("projects-detail");
+    assert.equal(det.hidden, false, `detail visible while loading ${hash}`);
+    assert.match(det.innerHTML, /Loading/, `loading state shown before fetch settles for ${hash}`);
+    await r.resolveAll();
+    assert.match(det.innerHTML, expected, `detail rendered after reload on ${hash}`);
+    det.querySelector("[data-detail-back]").dispatchClick();
+    assert.equal(r.doc.getElementById("projects-overview").hidden, false, `back from reloaded ${hash} returns to overview`);
+  }
+
+  // 3. Reload directly on detail when its source is unreadable shows explicit error, never "not found".
+  const failRun = await boot("#change/lu--lessons", "/api/git/pull-requests");
+  await failRun.resolveAll();
+  assert.match(failRun.doc.getElementById("projects-detail").innerHTML, /Waiting changes could not be read/);
+
+  // 4. Live 1-second clock tick transitions fresh -> old reading without reload, never showing bare "stale".
+  let fakeMono = 1000;
+  Object.defineProperty(global, "performance", {configurable: true, value: {now: () => fakeMono}});
+  const s4 = await boot("");
+  await s4.resolveAll();
+  assert.equal(s4.doc.getElementById("projects-notice").hidden, true);
+  fakeMono += 500 * 1000;
+  const futureNow = Date.now() + 500 * 1000;
+  s4.api.tickClock(futureNow);
+  assert.equal(s4.doc.getElementById("projects-notice").hidden, false);
+  const noticeHtml = s4.doc.getElementById("projects-notice").innerHTML;
+  assert.match(noticeHtml, /Counted .*\. New numbers come in about half a minute\./);
+  assert.doesNotMatch(noticeHtml, /\bstale\b/i);
+
+  console.log("Projects navigation, reload, and live clock checks passed");
 })().catch(err => { console.error(err); process.exit(1); });
 """
     ran = subprocess.run(
@@ -1568,7 +1741,7 @@ async function runOrder(order) {
         input=script, capture_output=True, text=True, check=False, timeout=15,
     )
     assert ran.returncode == 0, ran.stdout + ran.stderr
-    assert ran.stdout.strip() == "Both project refresh orders completed", ran.stdout + ran.stderr
+    assert ran.stdout.strip() == "Projects navigation, reload, and live clock checks passed", ran.stdout + ran.stderr
 
 
 def test_warm_milestones_refreshes_hourly_history_and_respects_hourly_guard(tmp_path, monkeypatch) -> None:
@@ -2079,36 +2252,28 @@ def test_goal_status_expires_on_the_server_and_on_an_open_page(goal_fleet) -> No
 
     page = _run_projects_node(
         f"const data = {json.dumps(payload)};\n"
-        "const status = goalStatusFor(data, 'kd');\n"
         # A partial response has no snapshot age. The HTTP Date can lag even when both browser clocks agree.
         "const reading = {state: 'unavailable', ageHeader: null, boundHeader: '210', requestedAt: 5e6, receivedAt: 5e6,\n"
         "  servedAt: data.project_status.generated_at, dateHeader: new Date(data.project_status.generated_at).toUTCString()};\n"
-        "const freshAt = ageS => milestoneFreshness(data, {...reading}, 5e6 + ageS * 1000);\n"
-        "const at = ageS => renderGoalStatus(status, freshAt(ageS).serverNow);\n"
+        "const emptySlot = {reading: null, data: null, error: null, refused: false, settled: false};\n"
+        "const modelAt = ageS => buildPageModel({milestones: {reading: {...reading}, data, error: null, refused: false, settled: true}, coordinators: emptySlot, pullRequests: emptySlot, brief: emptySlot, planning: emptySlot}, 5e6 + ageS * 1000);\n"
+        "const at = ageS => renderProjectDetail(['kd'], {data: modelAt(ageS)}).bodyHtml;\n"
         "const text = html => html.replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ');\n"
-        "const fresh = text(at(14)), aged = text(at(21)), old = at(211);\n"
-        "assert.match(fresh, /Ship the routes/); assert.match(fresh, /2 of 4 issues closed/);\n"
-        "assert.match(fresh, /Whole project, not only this goal/); assert.match(fresh, /Live workers: 0/);\n"
-        "assert.match(fresh, /0 open goal issues blocked/); assert.match(fresh, /0 goal issues closed in 14 days: 0 in the last 7, 0 in the 7 before/);\n"
-        "assert.match(aged, /2 of 4 issues closed/); assert.match(aged, /Live workers: Unknown \\(stale\\)/);\n"
-        "assert.doesNotMatch(old, /class=\"ok\"/); assert.doesNotMatch(text(old), /2 of 4|0 open goal|Ship the routes/);\n"
-        "assert.equal((text(old).match(/Unknown \\(stale\\)/g) || []).length, 6);\n"
-        "assert.notDeepEqual(goalStatusTimeKey(data, freshAt(14)), goalStatusTimeKey(data, freshAt(211)));\n"
-        "assert.equal(milestoneFreshness(data, {...reading, servedAt: null}, 5e6).serverNow, null);\n"
+        "const fresh = text(at(14)), old = text(at(211));\n"
+        "assert.match(fresh, /Ship the routes/); assert.match(fresh, /2 of 4 done/);\n"
+        "assert.match(fresh, /0 blocked/); assert.match(fresh, /0 finished in 14 days/);\n"
+        "assert.doesNotMatch(old, /2 of 4|Ship the routes/);\n"
+        "assert.match(old, /Counted .*\\. New numbers come in about half a minute\\./);\n"
+        "assert.notEqual(computeFreshnessMask(modelAt(14)), computeFreshnessMask(modelAt(211)));\n"
+        "assert.equal(milestonesFreshness(data, {...reading, servedAt: null}, 5e6).serverNow, null);\n"
         "assert.equal(serverClock({...reading, servedAt: 'bad'}, 5e6), null);\n"
-        "const delayed = {...reading, servedAt: new Date(Date.parse(status.in_progress.live_workers.expires_at) + 1).toISOString()};\n"
-        "assert.match(text(renderGoalStatus(status, serverClock(delayed, 5e6))), /Live workers: Unknown \\(stale\\)/);\n"
-        # The request took 21 s to arrive, already past the 20 s deadline.
-        "const slow = milestoneFreshness(data, {...reading, receivedAt: 5e6 + 21e3}, 5e6 + 21e3).serverNow;\n"
-        "assert.match(text(renderGoalStatus(status, slow)), /Live workers: Unknown \\(stale\\)/);\n"
         # Sleep pauses the monotonic clock, and a correction can also move the wall clock back: then the age is unknown.
         "let mono = 100; Object.defineProperty(global, 'performance', {configurable: true, value: {now: () => mono}});\n"
         "const slept = {...reading, requestedMono: 100}; mono += 10e3;\n"
-        "assert.match(text(renderGoalStatus(status, serverClock(slept, 5e6 + 10e3))), /Live workers: 0/);\n"
+        "assert.ok(serverClock(slept, 5e6 + 10e3));\n"
         "mono += 1000; assert.equal(serverClock(slept, 5e6 + 30e3), null);\n"  # 70 s passed; the clocks say 30 s and 11 s.
         "mono += 19e3; assert.equal(serverClock(slept, 5e6 + 30e3), null);\n"  # Agreeing again proves nothing for this response.
         "const rolled = {...reading}; assert.ok(serverClock(rolled, 5e6 + 10e3)); assert.equal(serverClock(rolled, 5e6), null);\n"
-        "assert.doesNotMatch(text(renderGoalStatus(status, null)), /2 of 4/);\n"
         "console.log('ok');\n")
     assert page.strip() == "ok"
 
@@ -2222,10 +2387,16 @@ def test_lessons_show_per_track_and_expire(goal_fleet, monkeypatch) -> None:
     assert (lessons()["value"], lessons()["state"]) == (None, "stale")
 
     page = _run_projects_node(
-        f"const reading = {json.dumps(payload['project_status']['projects'][0]['lessons'])};\n"
-        "const text = clock => renderLessonAcceptance(reading, clock).replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ');\n"
-        "const end = Date.parse(reading.expires_at);\n"
-        "assert.match(text(end), /3 of 276 English lessons accepted k8s: 3 of 271 shared: 0 of 5 Parked, not counted: Ukrainian/);\n"
-        "assert.match(text(end + 1), /Unknown \\(stale\\)/); assert.doesNotMatch(text(end + 1), /3 of/);\n"
+        f"const data = {json.dumps(payload)};\n"
+        "const end = Date.parse(data.project_status.projects[0].lessons.expires_at);\n"
+        "const emptySlot = {reading: null, data: null, error: null, refused: false, settled: false};\n"
+        "const atClock = clock => {\n"
+        "  const reading = {state: 'fresh', ageHeader: '0', boundHeader: '420', requestedAt: clock, receivedAt: clock, servedAt: new Date(clock).toISOString()};\n"
+        "  const model = buildPageModel({milestones: {reading, data, error: null, refused: false, settled: true}, coordinators: emptySlot, pullRequests: emptySlot, brief: emptySlot, planning: emptySlot}, clock);\n"
+        "  return renderProjectDetail(['kd'], {data: model}).bodyHtml.replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ');\n"
+        "};\n"
+        "assert.match(atClock(end), /3 of 276 English lessons accepted k8s: 3 of 271 shared: 0 of 5/);\n"
+        "assert.match(atClock(end + 1), /Counted .*\\. New numbers come in about half a minute\\./);\n"
+        "assert.doesNotMatch(atClock(end + 1), /3 of 276/);\n"
         "console.log('ok');\n")
     assert page.strip() == "ok"

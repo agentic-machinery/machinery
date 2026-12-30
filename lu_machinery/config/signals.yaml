@@ -783,33 +783,21 @@ signals:
       - {kind: ui_predicate, ref: "model-stats.html:paintModelAge"}
       - {kind: ui_predicate, ref: "model-stats.html:setUnavailableState"}
       - {kind: ui_predicate, ref: "model-stats.html:render"}
-      - {kind: ui_predicate, ref: "projects.html:renderTable"}
-      - {kind: ui_predicate, ref: "projects.html:milestoneFreshness"}
-      - {kind: ui_predicate, ref: "projects.html:historyFreshness"}
-      - {kind: ui_predicate, ref: "projects.html:analyzePlanning"}
-      - {kind: ui_predicate, ref: "projects.html:dueDisplay"}
-      - {kind: ui_predicate, ref: "projects.html:repoExpired"}
-      - {kind: ui_predicate, ref: "projects.html:goalStatusGap"}
-      - {kind: ui_predicate, ref: "projects.html:readyCheckLabel"}
-      - {kind: ui_predicate, ref: "projects.html:readyStatusBadge"}
-      - {kind: ui_predicate, ref: "projects.html:renderGoalBlockerSummary"}
-      - {kind: ui_predicate, ref: "projects.html:renderGoalItem"}
-      - {kind: ui_predicate, ref: "projects.html:renderProjectActivity"}
-      - {kind: ui_predicate, ref: "projects.html:renderDeliveredLine"}
-      - {kind: ui_predicate, ref: "projects.html:renderBlockedLine"}
-      - {kind: ui_predicate, ref: "projects.html:renderCanStartLine"}
-      - {kind: ui_predicate, ref: "projects.html:renderProjectCard"}
-      - {kind: ui_predicate, ref: "projects.html:renderSourceAges"}
-      - {kind: ui_predicate, ref: "projects.html:renderFreshnessBanner"}
-      - {kind: ui_predicate, ref: "projects.html:blockerAge"}
-      - {kind: ui_predicate, ref: "projects.html:renderTopBlockers"}
-      - {kind: ui_predicate, ref: "projects.html:renderReadyNow"}
-      - {kind: ui_predicate, ref: "projects.html:renderProjectsOverview"}
-      - {kind: ui_predicate, ref: "projects.html:countChip"}
-      - {kind: ui_predicate, ref: "projects.html:renderProjectChips"}
-      - {kind: ui_predicate, ref: "projects.html:projectSourceValue"}
-      - {kind: ui_predicate, ref: "projects.html:updatePlanningDom"}
-      - {kind: ui_predicate, ref: "projects.html:renderGoalProgress"}
+      - {kind: ui_predicate, ref: "projects.html:areaFinished24hText"}
+      - {kind: ui_predicate, ref: "projects.html:changeWaitsFor"}
+      - {kind: ui_predicate, ref: "projects.html:renderActivityStrip"}
+      - {kind: ui_predicate, ref: "projects.html:renderHowFarCell"}
+      - {kind: ui_predicate, ref: "projects.html:renderWorksNowCell"}
+      - {kind: ui_predicate, ref: "projects.html:renderStandsStillCell"}
+      - {kind: ui_predicate, ref: "projects.html:renderProjectsTableHtml"}
+      - {kind: ui_predicate, ref: "projects.html:renderChangesSection"}
+      - {kind: ui_predicate, ref: "projects.html:areaStateBadge"}
+      - {kind: ui_predicate, ref: "projects.html:renderProjectDetail"}
+      - {kind: ui_predicate, ref: "projects.html:renderAreaDetail"}
+      - {kind: ui_predicate, ref: "projects.html:renderChangeGroupDetail"}
+      - {kind: ui_predicate, ref: "projects.html:renderListDetail"}
+      - {kind: ui_predicate, ref: "projects.html:updateHeaderRefresh"}
+      - {kind: ui_predicate, ref: "projects.html:paintAll"}
       - {kind: ui_predicate, ref: "pull-requests.html:renderSummaryStrip"}
       - {kind: ui_predicate, ref: "pull-requests.html:renderPrs"}
       - {kind: ui_predicate, ref: "pages.html:noticeHtml"}

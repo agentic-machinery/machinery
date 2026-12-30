@@ -550,7 +550,13 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
             "/api/ops/v1/disk",
             "/api/ops/v1/tool-readiness",
         },
-        "projects.html": {"/api/milestones", "/api/fleet/model-stats/planning", "/api/git/pull-requests", "/api/journal"},
+        "projects.html": {
+            "/api/milestones",
+            "/api/session-streams/v1/coordinators",
+            "/api/git/pull-requests",
+            "/api/monitor/brief/v1",
+            "/api/fleet/model-stats/planning",
+        },
         "subscriptions.html": {
             "/api/state/pace/v1",
             "/api/state/routing-budget",
