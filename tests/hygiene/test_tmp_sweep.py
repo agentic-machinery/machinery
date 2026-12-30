@@ -2496,3 +2496,38 @@ def test_borrower_recheck_runs_at_apply_purge_and_offload_removal_boundaries(inv
     assert copied_seen[0] and "copy_failed" in events
     assert offload_held_path and offload_held_path[0].is_dir()
     assert not list(disk_dest.iterdir())
+
+
+def test_failed_incremental_rescan_stays_incomplete_for_consecutive_candidates(inventory, monkeypatch):
+    """Defect class (#3198 R3 F1): failed incremental rescan publishes child dir_sigs and lets the next candidate move a borrowed donor."""
+    c1 = inventory.make(name="impl-r3-1")
+    c2 = inventory.make(name="impl-r3-2")
+    c3 = inventory.make(name="impl-r3-3")
+    for task_id in ("impl-r3-1", "impl-r3-2", "impl-r3-3"):
+        (inventory.tasks / f"{task_id}.json").write_text(
+            json.dumps({"task_id": task_id, "status": "done", "finished_at": "2020-01-01T00:00:00Z"})
+        )
+    monkeypatch.setattr(sweep, "BATCH_ENTRIES", 1)
+    monkeypatch.setattr(sweep, "monotonic", lambda: 100.0)
+    hidden = inventory.root / "late-searchable"
+    real_move = sweep.move_entry
+
+    def create_unlistable_after_first(path, *args, **kwargs):
+        res = real_move(path, *args, **kwargs)
+        if path == c1:
+            hidden.mkdir()
+            os.chmod(hidden, 0o100)
+        return res
+
+    monkeypatch.setattr(sweep, "move_entry", create_unlistable_after_first)
+    try:
+        report = inventory.run(apply=True)
+        by_name = {r["name"]: r for r in report["rows"]}
+        assert by_name[c1.name]["decision"] == "quarantined"
+        assert by_name[c2.name]["decision"] == "preserve" and by_name[c2.name]["reason"] == "borrowed_objects_unknown"
+        assert by_name[c3.name]["decision"] == "preserve" and by_name[c3.name]["reason"] == "borrowed_objects_unknown"
+        assert str(hidden) in report["borrowed_objects_unreadable"]
+        assert c2.is_dir() and c3.is_dir()
+    finally:
+        if hidden.exists():
+            os.chmod(hidden, 0o700)

@@ -1300,12 +1300,12 @@ def _recheck_borrowers(
                     skip_unchanged=state.dir_sigs, skip_quarantine=True,
                 )
             state.alt_files.update(sub_state.alt_files)
-            state.dir_sigs.update(sub_state.dir_sigs)
             for item in sub_pairs:
                 if item not in seen:
                     seen.add(item)
                     pairs.append(item)
             if sub_ok:
+                state.dir_sigs.update(sub_state.dir_sigs)
                 state.dir_sigs[d_path] = new_sig
             else:
                 complete = False
