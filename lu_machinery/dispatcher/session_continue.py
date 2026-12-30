@@ -232,6 +232,8 @@ def request(parser: argparse.ArgumentParser, args: argparse.Namespace) -> argpar
     start.task_id = f"resume-{nonce}"
     start.continuation = raw
     start.prompt_file, start.prompt = args.message, args.message_text
+    if hasattr(args, "app_shows"):
+        start.app_shows = args.app_shows
     for name in ("repo", "mode", "effort", "provider", "hard_timeout", "silence_timeout", "initial_response_timeout",
                  "pr", "review_profile", "review_author_model", "review_mode", "language_lane", "require_review_verdict",
                  "research_role", "research_task_family", "research_track", "page"):

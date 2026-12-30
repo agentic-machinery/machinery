@@ -628,6 +628,8 @@ def build_parser() -> argparse.ArgumentParser:
     message = cont.add_mutually_exclusive_group(required=True)
     message.add_argument("--message", metavar="FILE", help="UTF-8 follow-up file (required)")
     message.add_argument("--message-text", help=argparse.SUPPRESS)  # relay reads its own file
+    cont.add_argument("--app-shows", choices=("state",), default=argparse.SUPPRESS,
+                      help="Show only the state of the follow-up in the owner's app, never its text")
     cont.add_argument("--source-run", help=argparse.SUPPRESS)  # pin the child the relay authorized
     return parser
 
@@ -965,6 +967,17 @@ def _dispatch_ticket(card: str | None, brief: str, repository: str) -> str | Non
     if len(references) == 1:
         return ticket_reference(references[0], repository=repository)
     return None
+
+
+def _recorded_card(task_id: str) -> str | None:
+    """The card in the record of a run, ``none``, or None if record or card cannot be read."""
+    from lu_machinery.dispatcher import store
+    from lu_machinery.telemetry import emit
+
+    try:
+        return emit.ticket_reference((store.read(task_id, missing_ok=True) or {}).get("ticket"))
+    except (OSError, ValueError):
+        return None
 
 
 def _review_labels(author_task_id: str | None, repo_key: str, own_page: object = None) -> dict[str, object]:
@@ -1798,7 +1811,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     if args.allow_open_dependency and not args.task_card:
         raise ValueError("--allow-open-dependency requires --task-card")
     own_card = _dispatch_ticket(args.task_card, brief, github)
-    gate_fields: dict[str, object] = {"ticket": own_card}  # a review takes its author's card later
+    gate_fields: dict[str, object] = {"ticket": own_card}
+    cards = [own_card, _dispatch_ticket(None, brief, github)]  # the flag hides the order's card, a review takes its author's
     if page_label is not None:
         gate_fields["page"] = page_label
     if pace_override is not None:
@@ -2088,7 +2102,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         closed = (asks_state or (submission is not None and submission.asks_state)
                   or any(task_inputs.taints_app_view(item.record) for item in verified_task_inputs)
                   or shown.unknown_inputs(options, path.with_suffix(".inputs")))
-        return shown.at_start(record, card=own_card, closed=closed, continues=source_record if continuation else None)
+        return shown.at_start(record, cards=cards, closed=closed, continues=source_record if continuation else None)
 
     spec_env: dict[str, str] | None = None
 
@@ -2171,6 +2185,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 manifest_bytes, binding["manifest_sha256"] if binding else None,
             )
             gate_fields.update(_review_labels(author_task_id, info["key"], gate_fields.get("page")))
+            if author_task_id is not None:
+                cards.append(_recorded_card(author_task_id))
     review = any((args.review_profile, args.language_lane, args.review_author_model, args.risk,
                   args.review_mode, args.pr, args.require_review_verdict, args.subject_seat,
                   args.subject_family))
@@ -3222,7 +3238,8 @@ def main(
                 if turn_nonce:
                     return peer_relay.turn_dispatch(argparse.Namespace(
                         continue_task=args.source, prompt_file=args.message, prompt=args.message_text,
-                        worktree=None, task_id=None, dry_run=False), agy_broker)
+                        worktree=None, task_id=None, dry_run=False,
+                        **({"app_shows": args.app_shows} if hasattr(args, "app_shows") else {})), agy_broker)
                 if placed or agy_broker:
                     raise ValueError("continue_requires_authority")
             own_review = (placed or agy_broker) and (args.pr is not None or args.require_review_verdict)

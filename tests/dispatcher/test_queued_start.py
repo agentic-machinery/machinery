@@ -983,6 +983,25 @@ def test_a_repeat_that_asks_for_state_closes_the_start_that_it_joins(tmp_path, m
         assert waiter.asks_state
 
 
+def test_a_repeated_relay_request_closes_its_waiting_or_started_child(tmp_path, monkeypatch):
+    """Defect class (#4063): the relay answers with the child that it started before, and that one still shows text."""
+    from lu_machinery.dispatcher import store
+
+    _isolated_queue(tmp_path, monkeypatch)
+    busy = _capacity_refusal("subscription", reason=store.RefusalReason.SUBSCRIPTION_CAPACITY, meter="agy:b",
+                             meter_defer="cadence", meter_effective_cap=3)
+    ticket = _queue_submit("waits", brief=b"job", mode="read-only", refusal=busy).ticket
+    queue.close_child_view("waits", ticket["run_nonce"])
+    assert queue.tickets()[0]["app_shows"] == "state"
+    path = store.record_path("runs")
+    record = {"schema_version": 2, "task_id": "runs", "run_nonce": "a" * 32, "status": "running", "app_shows": "text"}
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="run nonce mismatch"):
+        queue.close_child_view("runs", "b" * 32)
+    assert json.loads(path.read_text())["app_shows"] == "text"  # a later run of the same name is another child
+    queue.close_child_view("runs", "a" * 32)
+    assert json.loads(path.read_text()).items() >= {**record, "app_shows": "state"}.items()
+
 def test_no_queue_cadence_records_deferred_while_controls_still_refuse_as_real_failures(tmp_path, monkeypatch):
     """Defect class (#3325 AC-03/AC-05): --no-queue cadence is counted as a failed task, or closed/used-up/cap=0/
     disk/release-hold controls either queue or get misclassified as deferred."""

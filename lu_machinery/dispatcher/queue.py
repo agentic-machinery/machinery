@@ -240,6 +240,18 @@ def close_app_view(key: str) -> None:
             placement._write_json(path, {**job, shown.KEY: shown.STATE}, root=tasks_dir())
 
 
+def close_child_view(task_id: str, run_nonce: str) -> None:
+    """A repeated relay request asked for ``state``: the child that it finds keeps that, waiting or started."""
+    with _locked():  # a start is published under this lock, so it has either its ticket or its record
+        if (ticket := _find(task_id, run_nonce)) is not None:
+            close_app_view(str(ticket["file"]).removesuffix(".json"))
+    path = store.record_path(task_id)
+    with store.task_state_lock(path):
+        record = store.read(task_id, run_nonce, missing_ok=True) if path.exists() else None
+        if record is not None and record.get(shown.KEY) != shown.STATE:
+            store.replace({**record, shown.KEY: shown.STATE}, path=path, require_existing=True)
+
+
 def _priority(ticket: Mapping[str, Any]) -> str:
     if ticket.get("priority") == OWNER_PRIORITY:
         return OWNER_PRIORITY

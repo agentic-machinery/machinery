@@ -53,6 +53,7 @@ _WORDS = {
 _TITLE = 40  # not-a-parameter: what one line of the phone list shows
 # Address, path, link or domain, more than six digits (also grouped as in a phone number), IPv4 address.
 _PERSONAL = re.compile(r"[@/\\~]|[\w-]\.[^\W\d_]{2}|\d(?:[ .()-]{0,2}\d){6}|\d(?:\.\d+){3}")
+_MARKS = ("", *(f"{word} · " for word in ("asks", "waits", "failed", "done", "cancelled", "refused")))
 _ENDED = "this worker has ended"
 _UNAVAILABLE = (OSError, ValueError, TypeError, LookupError, AttributeError, OverflowError, RuntimeError, HTTPException, sqlite3.Error)
 Row = dict[str, Any]
@@ -241,6 +242,7 @@ def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float, recent: 
     for row in rows.values():
         if "shows" not in row:  # titled before the dispatcher said what may be shown
             row.update(name=neutral(row["task"]), plain=False)
+            row.pop("gone", None)  # its archived thread may still hold the words
         # An older map calls a cancelled run or a refused start failed. Its record may be in the archive by now.
         if not row["finished"] or not row.get("plain") or (row["state"] == "failed" and not row.get("gone")):
             name = row["task"] + ".json"
@@ -267,7 +269,11 @@ def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float, recent: 
             elif status == "running" and not task.get("settling_at"):
                 state = "asks" if pending.get(tid, 0) >= int(started) else "runs"
             row = rows.setdefault(key, dict(task=tid, nonce=nonce, started=started))
-            if not row.get("plain") or row["shows"] != shown.answer(task):
+            shows = shown.answer(task)
+            if row.get("shows", shows) != shows:
+                row["plain"] = False
+                row.pop("gone", None)  # its archived thread may still hold the words
+            if not row.get("plain"):
                 untitled.append((row, task))
             row.update(state=state, finished=finished, began=ran)
             if state == "failed":
@@ -422,16 +428,18 @@ class Feed:
         if item["id"] != thread or item["creationSource"] != "mcp":
             raise ValueError("wrong thread")
         # A run can close and end between two passes. Its words leave the app before the thread leaves the list.
-        stale = not off and not item["title"].endswith(row["name"])
+        stale = not off and item["title"] not in {mark + row["name"] for mark in _MARKS}
         if item["archivedAt"]:
             if off or ((archive or row["finished"]) and not stale):
                 return bool(row["finished"])  # also after a lost reply, or it would hold a place unseen
+            if row["finished"]:
+                row["away"] = True  # only its words have to go, so it returns to the archive
             client.call("organize", threadId=thread, action="unarchive")
         if stale or (not off and not archive and item["title"] != title):
             changed = client.call("update", threadId=thread, action="rename", title=title)
             if changed["threadId"] != thread or changed["title"] != title:
                 raise ValueError("wrong rename")
-        if archive and not off:
+        if (archive or row.get("away")) and not off:
             client.call("organize", threadId=thread, action="archive")
             return False  # forget only after observing the archive
         pin = not off and row["state"] == "asks"

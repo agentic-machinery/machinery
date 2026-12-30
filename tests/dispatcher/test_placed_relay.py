@@ -493,6 +493,37 @@ def test_a_placed_writers_helper_and_review_keep_the_wish_for_state(placed, monk
         peer_relay._helper_request(TASK, {**fields, "app_shows": "text"})
 
 
+@pytest.mark.parametrize("named", [True, False])
+def test_a_repeated_helper_request_with_the_wish_closes_the_helper_that_it_finds(placed, monkeypatch, capsys, named):
+    """Defect class (#4063): the wish makes the repeat another request, so it is refused, starts twice or is lost."""
+    order = b"Follow-up cap: 1.\n"
+    placed.path.with_suffix(".prompt").write_bytes(order)
+    placed.path.write_text(json.dumps({**json.loads(placed.path.read_text()), "prompt_sha256": store.digest(order)}))
+    started = []
+
+    def admit(args, _submission=None):
+        started.append(args.task_id)
+        store.record_path(args.task_id).write_text(json.dumps({
+            "schema_version": 2, "task_id": args.task_id, "run_nonce": "e" * 32, "mode": args.mode, "status": "running",
+            "repository": REPO, "repo": args.repo, "placement": {"server": args.server}, "app_shows": "text",
+            "parent_task_id": TASK, "parent_run_nonce": NONCE,
+        }))
+        print(args.task_id, "e" * 32, sep="\n")
+        return 0
+
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    monkeypatch.setattr(cli, "_dispatch", admit)
+    command = ["dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only", "--worktree",
+               "--prompt", "Read this", *(["--task-id", "helper"] if named else [])]
+    answers = []
+    for flags in ([], [], ["--app-shows", "state"], []):
+        assert cli.main([*command, *flags]) == 0, capsys.readouterr()
+        answers.append(capsys.readouterr().out)
+        shows = json.loads((placed.tasks / f"{started[0]}.json").read_text())["app_shows"]
+        assert shows == ("text" if len(answers) < 3 else "state")
+    assert len(started) == 1 and len(set(answers)) == 1
+
+
 def test_placed_helper_registers_on_authority_and_uses_its_own_inbox(placed, monkeypatch, capsys, tmp_path):
     """A peer-local start leaves the helper unknown to the authority, unable to ask or collect a reply."""
     from lu_machinery.fleet_comms import cli as mail

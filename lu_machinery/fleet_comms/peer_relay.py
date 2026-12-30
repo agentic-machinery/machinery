@@ -306,7 +306,8 @@ def _validate_coordinator_fields(request: Mapping[str, Any]) -> None:
         _token(request.get("idempotency_key"))
         if "continue_task" in request:
             _token(request["continue_task"], _TASK)
-            if set(request) != {"verb", "task", "nonce", "idempotency_key", "continue_task"}:
+            if (set(request) - {"app_shows"} != {"verb", "task", "nonce", "idempotency_key", "continue_task"}
+                    or request.get("app_shows", "state") != "state"):
                 raise Refused("relay_request_invalid")
             return
         _token(request.get("agent"))
@@ -1760,7 +1761,7 @@ def _coordinator_env(record: Mapping[str, Any]) -> Iterator[None]:
 
 def _coordinator_dispatch_fingerprint(request: Mapping[str, Any], body: str) -> str:
     payload = {
-        "fields": {key: value for key, value in request.items() if key not in {"verb", "task", "nonce", "job_kind"}},
+        "fields": {key: value for key, value in request.items() if key not in {"verb", "task", "nonce", "job_kind", "app_shows"}},
         "body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
     }
     encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -1868,10 +1869,11 @@ def _coordinator_turn_dispatch(server: str | None, request: Mapping[str, Any], b
         task, nonce, key, fingerprint, requested_id,
         owner=owner, cap_and_count=lambda _parent: _cap_and_count(),
         argv_for=lambda child: (["continue", request["continue_task"], f"--source-run={source['run_nonce']}",
-                                  f"--message-text={body}"]
+                                  f"--message-text={body}", *(["--app-shows=state"] if "app_shows" in request else [])]
                                 if "continue_task" in request else _coordinator_dispatch_argv(request, body, child_task_id=child)),
         dry_run=bool(request.get("dry_run")), is_review=is_review,
         cap_code="turn_review_child_cap" if is_review else "turn_child_cap", refused_code="relay_turn_dispatch_refused",
+        asks_state="app_shows" in request,
     )
 
 
@@ -1880,6 +1882,7 @@ def _start_relayed_child(
     owner: Callable[[], dict[str, Any]], cap_and_count: Callable[[dict[str, Any]], tuple[int, int]],
     writer_run: str | None = None,
     argv_for: Callable[[str | None], list[str]], dry_run: bool, is_review: bool, cap_code: str, refused_code: str,
+    asks_state: bool = False,
 ) -> int:
     """Start one child of ``task``'s exact run, at most once for ``key`` and never beyond the cap.
 
@@ -1941,6 +1944,10 @@ def _start_relayed_child(
     if reservation["outcome"] == "in_progress":
         raise Refused("relay_dispatch_in_progress", retry_after_s=2)
     if reservation["outcome"] == "replay":
+        if asks_state:  # no part of the fingerprint, so the child may have been started without it
+            from lu_machinery.dispatcher import queue
+
+            queue.close_child_view(reservation["task_id"], reservation["run_nonce"])
         return _emit_json_bounded({
             "task_id": reservation["task_id"],
             "run_nonce": reservation["run_nonce"],
@@ -2145,6 +2152,7 @@ def _helper_dispatch(task: str, nonce: str, fields: object, body: str, *, server
             cap_and_count=_helper_cap_and_count, argv_for=argv_for,
             dry_run=bool(request.get("dry_run")), is_review=False,
             cap_code="relay_helper_cap_reached", refused_code="relay_helper_dispatch_refused",
+            asks_state="app_shows" in request,
         )
 
 

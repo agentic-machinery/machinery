@@ -23,6 +23,7 @@ from lu_machinery.dispatcher import (
     write_boundary,
 )
 from lu_machinery.orchestration import fleet_repos
+from tests.dispatcher.test_continue_session import followup, saved_run  # noqa: F401
 from tests.dispatcher.test_task_inputs import _clean_caller_env, _write_task
 from tests.helpers import current_sol
 from tests.helpers.product_tree import configured_roots  # noqa: F401
@@ -61,6 +62,7 @@ def test_an_unreadable_registry_shows_no_text(monkeypatch):
 @pytest.mark.parametrize("change", [
     {shown.KEY: None}, {shown.KEY: "state"}, {shown.KEY: "all"}, {shown.KEY: ["text"]},
     {"data_class": "private-code"}, {"data_class": "private-input"}, {"data_class": 1},
+    {"data_class": "public-code", "options": {"data_class": "public-docs"}},
     {"options": {"data_class": "private-docs"}}, {"ticket": "learn-ukrainian/hramatka#1"},
 ], ids=str)
 def test_the_reader_shows_only_what_was_allowed(change):
@@ -152,18 +154,22 @@ def test_each_way_a_start_becomes_state(start, way):
 PRIVATE_CARD, PUBLIC_CARD = "learn-ukrainian/hramatka#1", "agentic-machinery/machinery#1"
 
 
-@pytest.mark.parametrize(("own", "authors", "expected"), [
-    (PUBLIC_CARD, PUBLIC_CARD, "text"), (PRIVATE_CARD, "none", "state"), (PRIVATE_CARD, PUBLIC_CARD, "state"),
-    (PUBLIC_CARD, PRIVATE_CARD, "state"),
+@pytest.mark.parametrize(("flag", "order", "authors", "expected"), [
+    (PUBLIC_CARD, PUBLIC_CARD, PUBLIC_CARD, "text"), (None, PRIVATE_CARD, "none", "state"),
+    (None, PRIVATE_CARD, PUBLIC_CARD, "state"), (PUBLIC_CARD, PRIVATE_CARD, PUBLIC_CARD, "state"),
+    (PRIVATE_CARD, PUBLIC_CARD, PUBLIC_CARD, "state"), (None, PUBLIC_CARD, PRIVATE_CARD, "state"),
+    (None, PUBLIC_CARD, None, "state"), (None, PUBLIC_CARD, "two cards", "state"),
 ])
-def test_a_review_needs_both_cards_to_allow_text(start, monkeypatch, own, authors, expected):
-    """Defect class: the author's card takes the place of the review's private one, and the review shows its text."""
+def test_a_review_needs_every_card_to_allow_text(start, monkeypatch, flag, order, authors, expected):
+    """Defect class: one card takes the place of a private or unreadable one, and the review shows its text."""
     _write_task(start.tasks, "author", run_nonce=NONCE, extra={**OPEN, "ticket": authors})
     monkeypatch.setattr(cli.checks, "check_branch_author_families", lambda *_a, **_kw: "author")
     monkeypatch.setattr(git, "review_branch_start", lambda *_a, **_kw: "a" * 40)
+    monkeypatch.setattr(cli.checks, "check_task_card", lambda *_a, **_kw: {})  # it would ask GitHub
     record = start("--branch", "claude/change", "--review-mode", "cross_family", "--review-author-model", "claude-opus-5-6",
-                   "--prompt", f"Card: {own}\n\nReview this change.")[1]
-    assert record["ticket"] == authors
+                   "--prompt", f"Card: {order}\n\nReview this change.", *(("--task-card", flag) if flag else ()))[1]
+    if authors == PUBLIC_CARD:  # the record itself says nothing of a private card
+        assert record["ticket"] == authors
     assert record[shown.KEY] == shown.answer(record) == expected
 
 
@@ -307,3 +313,34 @@ def test_a_follow_up_start_reads_the_run_that_it_continues(start, monkeypatch, b
     record = start("--codex-account", "sub", "--account-reason", "continued session", "--server", "main")[1]
     assert record["continued_from"]["task_id"] == "first"
     assert record[shown.KEY] == expected
+
+
+@pytest.mark.parametrize("relayed", [False, True])
+def test_a_follow_up_can_ask_for_state(followup, monkeypatch, relayed):  # noqa: F811
+    """Defect class: a private question to a run that showed text cannot be closed, or the relay loses the wish."""
+    from lu_machinery.dispatcher import session_continue
+    from lu_machinery.fleet_comms import peer_relay
+
+    home, _ = followup.prepare()
+    monkeypatch.setattr(session_continue, "account_home", lambda *_a: home)
+    started = []
+    monkeypatch.setattr(cli, "_dispatch", lambda args: started.append(getattr(args, "app_shows", None)) or 0)
+    command = [*followup.command, "--app-shows", "state"]
+    if relayed:
+        parent = {"task_id": "turn-1", "run_nonce": "f" * 32}
+        followup.record.update(parent_task_id="turn-1", parent_run_nonce=parent["run_nonce"])
+        followup.path.write_text(json.dumps(followup.record), encoding="utf-8")
+        request = {"task": "turn-1", "nonce": parent["run_nonce"], "verb": "turn-dispatch", "continue_task": "audit",
+                   "idempotency_key": "send", "app_shows": "state"}
+        with pytest.raises(peer_relay.Refused):
+            peer_relay.parse_request(json.dumps({**request, "app_shows": "text"}))
+        peer_relay.parse_request(json.dumps(request))
+        monkeypatch.setattr(peer_relay, "_local_agy_turn", lambda *_a: parent)
+        sent = []
+        monkeypatch.setattr(peer_relay, "_start_relayed_child", lambda *a, **kw: sent.append((a, kw)) or 0)
+        peer_relay._coordinator_turn_dispatch(None, request, "hello")
+        [(args, options)] = sent
+        command = options["argv_for"](args[4])
+        assert options["asks_state"]
+    assert cli.main(command) == 0
+    assert started == ["state"]

@@ -7,7 +7,7 @@ or what it may read. Whoever shows a run asks ``answer``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -26,7 +26,7 @@ def _may_have_text(record: Mapping[str, Any]) -> bool:
     raw_options = record.get("options")
     options: Mapping[str, Any] = raw_options if isinstance(raw_options, Mapping) else {}
     classes = [source["data_class"] for source in (record, options) if source.get("data_class") is not None]
-    if not all(isinstance(c, str) and c.startswith("public-") for c in classes):
+    if not all(isinstance(c, str) and c.startswith("public-") and c == classes[0] for c in classes):
         return False
     try:
         repos = {key: replace(repo, visibility=emit.PUBLIC) if key in _PRIVATE_WITH_TEXT else repo
@@ -38,17 +38,17 @@ def _may_have_text(record: Mapping[str, Any]) -> bool:
     return emit.record_visibility(project, repos) == emit.PUBLIC
 
 
-def at_start(record: Mapping[str, Any], *, card: str | None = "none", closed: bool = False,
+def at_start(record: Mapping[str, Any], *, cards: Iterable[str | None] = (), closed: bool = False,
              continues: Mapping[str, Any] | None = None) -> str:
     """The answer for a run that starts now.
 
-    ``card`` is the one that the starter named, ``none``, or None for one that cannot be read. The record of a review
-    holds the card of the author's run in its place. ``closed``: the starter asked for ``state``, or a private input
-    waits. ``continues`` is the record of the run whose session goes on.
+    ``cards`` are all that the starter, the order and the author of a reviewed change named, ``none``, or None for one
+    that cannot be read. The record keeps only one of them, and here each has to allow text. ``closed``: the starter
+    asked for ``state``, or a private input waits. ``continues`` is the record of the run whose session goes on.
     """
-    if closed or card is None or (continues is not None and answer(continues) != TEXT):
+    if closed or (continues is not None and answer(continues) != TEXT) or not _may_have_text(record):
         return STATE
-    return TEXT if _may_have_text(record) and _may_have_text({**record, "ticket": card}) else STATE
+    return TEXT if all(card is not None and _may_have_text({**record, "ticket": card}) for card in cards) else STATE
 
 
 def answer(record: Mapping[str, Any]) -> str:

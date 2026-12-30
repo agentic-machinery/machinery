@@ -21,20 +21,24 @@ from the task ID, and shows no log. One function answers for titles and logs,
 only if all of this holds:
 
 - The project is public in `lu_machinery/config/fleet_repos.yaml`, or it is
-  `infra-private`. The same goes for the project of its card. A review takes over
-  the card of its author's run, and then both cards have to allow it. A card that
-  cannot be read makes the run `state`.
-- The run has no private data class.
+  `infra-private`. The same goes for every card: the one in the order, the one
+  given with `--task-card`, and the card of the author's run for a review. A card
+  that cannot be read makes the run `state`.
+- The run has no private data class. A run without any class can show text. If the
+  record holds two different classes, the run is `state`.
 - Every staged result comes from a public run that may show text itself. A file
   from `--input`, or one laid into `.inputs` by hand, makes the run `state`.
 - A continued run continues one that may show text.
 - The starter did not ask for `state`. Use `--app-shows state` for work with
-  private material in a project that would show text. No flag asks for more. A
-  repeat with this flag also closes the waiting or prepared start that it joins.
+  private material in a project that would show text, also with `continue`. No
+  flag asks for more. A repeat with this flag also closes the run that it joins
+  or finds: a waiting or prepared start, or the worker that the same relayed
+  request started before.
 
 A private result that is staged during the run turns it to `state` for good. A
 record without the field, or with an unknown value, is `state`. The field changes
-nothing else about a run. The `text` heading of an order is also checked word by
+nothing else about a run. When a listed run turns to `state`, the next pass takes
+the words out of its title, also in T3's archive. The `text` heading of an order is also checked word by
 word. It is dropped whole, leaving `Machinery: review`, if it holds any of these:
 
 - a secret, a mail address, a link or domain, or a slash, backslash or tilde

@@ -287,6 +287,29 @@ def test_a_start_that_asks_for_state_alone_reaches_main_with_that_wish(monkeypat
         peer_relay._validate_coordinator_fields({**request, "app_shows": "text"})
 
 
+def test_a_repeated_turn_request_with_the_wish_closes_the_child_that_it_finds(placed_coordinator_env, monkeypatch, capsys):
+    """Defect class (#4063): the wish makes the repeat another request, so it is refused, or it is lost."""
+    started = []
+
+    def admit(args, _submission=None):
+        started.append(args.task_id)
+        store.record_path(args.task_id).write_text(json.dumps({
+            "schema_version": 2, "task_id": args.task_id, "run_nonce": CHILD_NONCE, "status": "running", "mode": args.mode,
+            "parent_task_id": COORD_TASK, "parent_run_nonce": COORD_NONCE, "app_shows": "text",
+        }))
+        print(args.task_id, CHILD_NONCE, sep="\n")
+        return 0
+
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    monkeypatch.setattr(cli, "_dispatch", admit)
+    command = ["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "read-only", "--task-id", "worker-1",
+               "--prompt", "Work"]
+    for flags, shows in ([], "text"), (["--app-shows", "state"], "state"), ([], "state"):
+        assert cli.main([*command, *flags]) == 0, capsys.readouterr()
+        assert json.loads((placed_coordinator_env.tasks / "worker-1.json").read_text())["app_shows"] == shows
+    assert started == ["worker-1"]
+
+
 def test_coordinator_turn_dispatch_configures_host_context_in_bare_ssh_env(
     tmp_path, monkeypatch, capsys,
 ):

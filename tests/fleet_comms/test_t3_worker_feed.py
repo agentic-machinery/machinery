@@ -706,13 +706,20 @@ def test_a_run_that_closes_loses_its_words(trial):
     assert titles(server) == ["Machinery: Alarms", "Private project: review"]
 
 
-@pytest.mark.parametrize("fault", [None, "lost rename", "lost archive", "archived by the owner"])
-def test_a_run_that_closes_and_ends_between_two_passes_loses_its_words(trial, fault):
-    """Defect class: the thread is archived before its title is changed, and the words stay in the app's archive."""
+LOST = pytest.mark.parametrize("fault", [None, "lost unarchive", "lost rename", "lost archive"])
+
+
+@LOST
+@pytest.mark.parametrize("by_owner", [False, True])
+@pytest.mark.parametrize("status", ["cancelled", "done"])
+def test_a_run_that_closes_and_ends_between_two_passes_loses_its_words(trial, status, by_owner, fault):
+    """Defect class: the words stay in the app's archive, or a row that the owner archived comes back to the list."""
     service, server = trial
-    path, tid = start(service, server, "review-1", "# Alarms", repo="machinery")
-    change(path, app_shows="state", status="cancelled", finished_at=datetime.now(UTC).isoformat())
-    if fault == "archived by the owner":
+    # A title that ends like the neutral one still holds words of the order.
+    path, tid = start(service, server, "review-1", "# Private project: review", repo="machinery")
+    assert server.thread(tid)["title"] == "Machinery: Private project: review"
+    change(path, app_shows="state", status=status, finished_at=datetime.now(UTC).isoformat())
+    if by_owner:
         server.save(dict(server.thread(tid), archivedAt=datetime.now(UTC).isoformat()))
     server.fault = fault
     service.tick(server)
@@ -720,7 +727,37 @@ def test_a_run_that_closes_and_ends_between_two_passes_loses_its_words(trial, fa
     for _ in range(3):
         assert service.tick(server)
     thread = server.thread(tid)
-    assert thread["archivedAt"] and thread["title"].endswith("Private project: review")
+    assert thread["title"] in ("Private project: review", f"{status} · Private project: review")
+    assert bool(thread["archivedAt"]) == (by_owner or status == "cancelled")
+
+
+@LOST
+@pytest.mark.parametrize("change_to", ["older map", "closed later"])
+def test_an_archived_row_loses_the_words_that_it_may_no_longer_show(trial, change_to, fault):
+    """Defect class: the feed is done with an archived row, so its title keeps the words for good."""
+    service, server = trial
+    path, tid = start(service, server, "review-1", "# Alarms", repo="machinery")
+    change(path, status="done", finished_at=datetime.now(UTC).isoformat())
+    assert service.tick(server)
+    server.save(dict(server.thread(tid), archivedAt=datetime.now(UTC).isoformat()))
+    assert service.tick(server)
+    data = service.load()
+    [row] = data["rows"].values()
+    assert row["gone"] and server.thread(tid)["title"] == "done · Machinery: Alarms"
+    change(path, app_shows=None if change_to == "older map" else "state")
+    if change_to == "older map":
+        del row["shows"]
+        service.state.write_text(json.dumps(data))
+    server.fault = fault
+    service.tick(server)
+    server.fault = None
+    for _ in range(2):
+        assert service.tick(server)
+    [row] = service.load()["rows"].values()
+    thread = server.thread(tid)
+    assert thread["archivedAt"] and thread["title"] == "done · Private project: review" and row["gone"]
+    server.calls.clear()
+    assert service.tick(server) and not server.calls
 
 
 def test_a_refused_heading_neither_leaves_nor_holds_back_its_neighbours(trial, monkeypatch, tmp_path):
