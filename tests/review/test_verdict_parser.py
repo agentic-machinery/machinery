@@ -1246,15 +1246,10 @@ def test_all_comment_readers_accept_old_and_new_open_notes_comments_and_reject_t
         model="gpt-6.2-sol", family="openai", reply=reply,
         author_models=("claude-opus-5-5",), residuals=ten_residuals,
     )
-    withheld_new = recorder.build_comment(
+    withheld = recorder.build_comment(
         sha=SHA, task_id="lead12-cast2r", started=started, verdict="APPROVED",
         model="gpt-6.2-sol", family="openai", reply="", withheld_findings=2,
         author_models=("claude-opus-5-5",), residuals=residuals,
-    )
-    withheld_old = recorder.build_comment(
-        sha=SHA, task_id="lead12-cast2r", started=started, verdict="APPROVED",
-        model="gpt-6.2-sol", family="openai", reply="", withheld_findings=2,
-        author_models=("claude-opus-5-5",), residuals=residuals, include_open_notes=False,
     )
     carried_sha = "c" * 40
     carried_new = recorder.build_comment(
@@ -1278,8 +1273,7 @@ def test_all_comment_readers_accept_old_and_new_open_notes_comments_and_reject_t
         ("old-public", old_body, SHA),
         ("new-one", one_body, SHA),
         ("new-ten", ten_body, SHA),
-        ("new-withheld", withheld_new, SHA),
-        ("old-withheld", withheld_old, SHA),
+        ("withheld", withheld, SHA),
         ("new-carried", carried_new, carried_sha),
     ):
         comment = mk_comment(body)
@@ -1299,7 +1293,7 @@ def test_all_comment_readers_accept_old_and_new_open_notes_comments_and_reject_t
         parsed_credit = credits_sync._parse_review_comment(comment)
         assert parsed_credit is not None and parsed_credit["verdict"] == "APPROVED", label
 
-    # republish_withheld accepts both legacy (no open-notes line) and new withheld comments.
+    # republish_withheld posts from a withheld comment and returns existing on an already-public legacy comment.
     env = _setup_open_notes_settlement(monkeypatch, tmp_path)
     monkeypatch.setattr(
         recorder,
@@ -1312,15 +1306,20 @@ def test_all_comment_readers_accept_old_and_new_open_notes_comments_and_reject_t
         explanation=f"{recorder.SECURITY_ATTESTATION}\nTwo README notes.",
     )
     env.write_review("lead12-cast2r", reply=sec_reply, review_risk="critical")
-    for legacy_flag in (False, True):
-        w_body = recorder.build_comment(
-            sha=SHA, task_id="lead12-cast2r", started=started, verdict="APPROVED",
-            model="gpt-6.2-sol", family="openai", reply="", withheld_findings=2,
-            author_models=("claude-opus-5-5",), residuals=residuals, include_open_notes=not legacy_flag,
-        )
-        env.comments[:] = [mk_comment(w_body, cid=10)]
-        repub = recorder.republish_withheld("lead12-cast2r", pr_number=42, task_root=env.tasks, lock_root=tmp_path / "locks")
-        assert repub["comment"] == "posted"
+    env.comments[:] = [mk_comment(withheld, cid=10)]
+    repub = recorder.republish_withheld("lead12-cast2r", pr_number=42, task_root=env.tasks, lock_root=tmp_path / "locks")
+    assert repub["comment"] == "posted"
+
+    legacy_public = recorder.build_comment(
+        sha=SHA, task_id="lead12-cast2r", started=started, verdict="APPROVED",
+        model="gpt-6.2-sol", family="openai", reply=sec_reply,
+        author_models=("claude-opus-5-5",), residuals=residuals, include_open_notes=False,
+    )
+    env.comments[:] = [mk_comment(legacy_public, cid=11)]
+    existing_repub = recorder.republish_withheld(
+        "lead12-cast2r", pr_number=42, task_root=env.tasks, lock_root=tmp_path / "locks",
+    )
+    assert existing_repub["comment"] == "existing"
 
     # Negative controls: an open-notes line injected into the machine header prefix (or on a rejection) fails closed,
     # while a title carrying a marker prefix is escaped so the comment still has exactly one terminal marker.
@@ -1332,7 +1331,7 @@ def test_all_comment_readers_accept_old_and_new_open_notes_comments_and_reject_t
     bad_bodies = (
         ("in-header-prefix", old_body.replace("VERDICT: APPROVED\n", f"VERDICT: APPROVED\n{open_line}\n")),
         ("on-rejection-prefix", rejected_body.replace("VERDICT: CHANGES_REQUESTED\n", f"VERDICT: CHANGES_REQUESTED\n{open_line}\n")),
-        ("in-withheld", withheld_new.replace("Findings are held privately.\n", f"Findings are held privately.\n{open_line}\n")),
+        ("in-withheld", withheld.replace("Findings are held privately.\n", f"Findings are held privately.\n{open_line}\n")),
     )
     for case_name, bad in bad_bodies:
         assert sweep.parse_marker(bad) is None, case_name
@@ -1408,4 +1407,158 @@ def test_open_notes_delivery_failure_ended_author_duplicate_record_and_interrupt
     retried = recorder.record("lead12-split", pr_number=42, task_root=env_split.tasks, lock_root=tmp_path / "split/locks")
     assert retried["verdict"] == "APPROVED" and retried["comment"] == "posted"
     assert len(env_split.comments) == 1 and len(env_split.mail) == 1
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_open_notes_remain_due_after_commit_status_failure_and_deliver_on_cleanup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class (open-notes-status-failure): when Fleet Comms fails pre-publish and GitHub rejects the commit
+    status after accepting the approval comment, saving the status-warning message ID as told drops hourly open-note
+    retries while open_notes_notice is still failed."""
+    env = _setup_open_notes_settlement(monkeypatch, tmp_path)
+    monkeypatch.setattr(recorder, "post_commit_status", lambda **_f: (_ for _ in ()).throw(RuntimeError("HTTP 502")))
+    # Fail pre-publish send and fail any in-settlement retry; allow only the status-warning send first.
+    send_attempts = {"count": 0, "allow_warning_only": True}
+    orig_open = __import__("lu_machinery.fleet_comms.authority", fromlist=["open_authority_service"]).open_authority_service
+
+    class FlakyAuthority:
+        def __enter__(self):
+            self._inner = orig_open().__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+        def publish_message(self, **kwargs):
+            from lu_machinery.fleet_comms.authority import AuthorityServiceError
+
+            send_attempts["count"] += 1
+            if send_attempts["allow_warning_only"] and "legacy-leda-lessons" in kwargs["body"]:
+                raise AuthorityServiceError("plane_down_for_notes")
+            return self._inner.publish_message(**kwargs)
+
+    from lu_machinery.fleet_comms import authority
+
+    monkeypatch.setattr(authority, "open_authority_service", lambda *_a, **_k: FlakyAuthority())
+    rec = env.write_review("lead12-status-fail", reply=_cast2r_reply())
+    env.verdict_record.mark(rec)
+    (env.tasks / "lead12-status-fail.json").write_text(json.dumps(rec), encoding="utf-8")
+
+    env.verdict_record.settle(rec)
+    saved = json.loads((env.tasks / "lead12-status-fail.json").read_text(encoding="utf-8"))
+    assert len(env.comments) == 1
+    assert saved["verdict_record"]["state"] == "refused"
+    assert saved["verdict_record"]["told"] is not None
+    assert saved["open_notes_notice"]["status"] == "failed"
+    assert env.verdict_record.due(saved) is True
+
+    # Once Fleet Comms recovers, hourly cleanup retries settle() and delivers the full notes once.
+    send_attempts["allow_warning_only"] = False
+    env.verdict_record.settle(saved)
+    after = json.loads((env.tasks / "lead12-status-fail.json").read_text(encoding="utf-8"))
+    assert after["open_notes_notice"]["status"] == "sent"
+    assert env.verdict_record.due(after) is False
+    notes_messages = [m for m in env.mail if "legacy-leda-lessons" in str(m["body"])]
+    assert len(notes_messages) == 1
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_open_notes_crash_before_receipt_write_reconciles_across_author_handoff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class (open-notes-crash-handoff): crashing after Fleet Comms commits the open-notes message and before
+    writing open_notes_notice, followed by author handoff to its lead, changes the idempotency key and sends a
+    duplicate message to the lead."""
+    from lu_machinery.fleet_comms import authority
+
+    env = _setup_open_notes_settlement(monkeypatch, tmp_path)
+    plane_root = tmp_path / "real-plane"
+    real_cls = authority.AuthorityService
+    committed_calls: list[tuple[list[str], str]] = []
+
+    class TrackingPlane(real_cls):
+        def publish_message(self, **kwargs):
+            msg = super().publish_message(**kwargs)
+            committed_calls.append((list(kwargs["recipients"]), msg.message_id))
+            return msg
+
+    monkeypatch.setattr(authority, "open_authority_service", lambda *_a, **_k: TrackingPlane(root=plane_root))
+    rec = env.write_review("lead12-crash", reply=_cast2r_reply())
+    notes = recorder._open_note_findings(_cast2r_reply(), carry_p2=True)
+
+    # Simulate a crash right after Fleet Comms commits, before _notice_store writes open_notes_notice.
+    orig_store = env.verdict_record._notice_store
+
+    class CrashBeforeReceiptSave(BaseException):
+        pass
+
+    def crash_on_write(task_root, task_id, task, outcome=None):
+        if outcome is not None:
+            raise CrashBeforeReceiptSave("killed before saving open_notes_notice")
+        return orig_store(task_root, task_id, task, outcome)
+
+    monkeypatch.setattr(env.verdict_record, "_notice_store", crash_on_write)
+    with pytest.raises(CrashBeforeReceiptSave):
+        env.verdict_record.notify_open_notes(
+            rec, task_id="lead12-crash", task_root=env.tasks, pr=42, head=SHA, notes=notes, reviewed_head=SHA,
+        )
+    assert len(committed_calls) == 1
+    orig_recipient, orig_mid = committed_calls[0]
+    assert orig_recipient == ["author-task"]
+
+    # Author task ends and hands off to lead-seat before retry.
+    monkeypatch.setattr(env.verdict_record, "_notice_store", orig_store)
+    env.write_seat("author-task", "done", deputy="lead-seat", owner="lead-seat")
+    reconciled = env.verdict_record.notify_open_notes(
+        rec, task_id="lead12-crash", task_root=env.tasks, pr=42, head=SHA, notes=notes, reviewed_head=SHA,
+    )
+    assert reconciled["status"] == "sent"
+    assert reconciled["message_id"] == orig_mid
+    assert reconciled["recipient"] == "author-task"
+    assert len(committed_calls) == 1
+    with TrackingPlane(root=plane_root) as svc:
+        count = svc._conn.execute("SELECT COUNT(*) FROM comms_messages").fetchone()[0]
+    assert count == 1
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_open_notes_reads_and_saves_receipt_on_archived_review_task(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class (open-notes-archived-receipt): notify_open_notes checks only the hot task directory, so rerunning
+    record_cf_verdict on an archived review ignores a saved sent receipt (sending duplicate mail after owner change)
+    and fails to persist a delivery failure on an archived task."""
+    env = _setup_open_notes_settlement(monkeypatch, tmp_path)
+    env.write_review("lead12-arch", reply=_cast2r_reply())
+    first = recorder.record("lead12-arch", pr_number=42, task_root=env.tasks, lock_root=tmp_path / "locks")
+    assert first["verdict"] == "APPROVED" and len(env.mail) == 1
+
+    # Archive the finished review record and reply, then hand the author off to its lead.
+    archive_dir = env.tasks / "archive"
+    archive_dir.mkdir(exist_ok=True)
+    for ext in (".json", ".result"):
+        (env.tasks / f"lead12-arch{ext}").rename(archive_dir / f"lead12-arch{ext}")
+    env.write_seat("author-task", "done", deputy="lead-seat", owner="lead-seat")
+
+    rerun = recorder.record("lead12-arch", pr_number=42, task_root=env.tasks, lock_root=tmp_path / "locks")
+    assert rerun["comment"] == "existing"
+    assert rerun["open_notes_notice"]["status"] == "sent"
+    assert len(env.mail) == 1
+
+    # Also verify a failed send on an archived review without a prior receipt persists status=failed into archive/.
+    env_fail = _setup_open_notes_settlement(monkeypatch, tmp_path / "arch-fail")
+    env_fail.write_review("lead12-arch-fail", reply=_cast2r_reply())
+    arch2 = env_fail.tasks / "archive"
+    arch2.mkdir(exist_ok=True)
+    for ext in (".json", ".result"):
+        (env_fail.tasks / f"lead12-arch-fail{ext}").rename(arch2 / f"lead12-arch-fail{ext}")
+    env_fail.plane["down"] = True
+    failed_res = recorder.record(
+        "lead12-arch-fail", pr_number=42, task_root=env_fail.tasks, lock_root=tmp_path / "arch-fail/locks",
+    )
+    assert failed_res["verdict"] == "APPROVED" and failed_res["open_notes_notice"]["status"] == "failed"
+    archived_saved = json.loads((arch2 / "lead12-arch-fail.json").read_text(encoding="utf-8"))
+    assert archived_saved["open_notes_notice"]["status"] == "failed"
+
 
