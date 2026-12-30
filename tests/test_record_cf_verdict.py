@@ -6605,6 +6605,69 @@ def test_only_the_real_hit_can_repeat_the_question(text, hit):
     assert check("Other words", {"text": "Other words"}) == 1
 
 
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+@pytest.mark.parametrize("tool,arguments,output", [
+    ("verify_words", {"words": ["слово"]}, "- **слово** — FOUND (1 analysis): слово(noun)"),
+    ("verify_stress", {"word": "слово"}, "слово — ok: сло́во"),
+    ("inspect_words", {"words": ["слово"]}, "- **слово** — CLEAN (clean=1, marked=0)"),
+    ("query_ulif", {"word": "слово"}, "'слово' is an inflected form of: сло́во (entry 1)."),
+    ("verify_stresses", {"words": ["слово"]}, '{"input": "слово", "status": "ok", "source": "ulif"}'),
+    ("query_ulif_records", {"words": ["слово"]}, '{"word": "слово", "status": "not_found"}'),
+    ("query_grac", {"query": "слово"}, "Concordance for 'слово' — 3 lines"),
+    ("query_cefr_level", {"query": "слово"}, 'No results in PULS CEFR for: "слово"'),
+    ("verify_lemma", {"lemma": "слово"}, "Lemma 'слово' — NOT FOUND in VESUM."),
+])
+def test_answer_line_may_identify_the_requested_word(tool, arguments, output):
+    """The quote carries an actual outcome even when it also names the request."""
+    from lu_machinery.review.review_contract import validate_item_claims
+
+    event = {"receipt_id": "r", "tool": tool, "arguments": arguments, "result": output}
+    _, checked = validate_item_claims({"sources": output.removeprefix("- ")}, tool_events=[event])
+    assert checked.claims_total == 1
+    assert checked.claims_unsupported == 0
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+@pytest.mark.parametrize("tool,arguments,output,excerpt", [
+    ("get_chunk_context", {"chunk_id": "id42"}, "**[id42]** — Section\n\nPassage", "**[id42]** —"),
+    ("verify_words", {"words": ["слово"]}, '{"matches":{"слово":[{"lemma":"слово","pos":"noun"}]}}',
+     '"слово":[{"lemma":"слово","pos":"noun"'),
+    ("search_heritage", {"query": "слово"}, 'Found 5 heritage evidence row(s) for: "слово"\n\n### Evidence 1',
+     'Found 5 heritage evidence row(s) for: "слово"'),
+    ("vet_vocabulary", {"words": ["слово"]}, "- **слово** | VESUM: valid (lemma=слово, pos=noun) | CEFR: B1",
+     "- **слово** | VESUM: valid (lemma=слово, pos=noun)"),
+    ("query_sum20", {"word": "слово"}, "**Official СУМ-20 entries for 'слово'**\nEntry",
+     "**Official СУМ-20 entries for 'слово'**"),
+    ("query_ulif", {"word": "слово"}, "Paradigm for 'слово':\n\nForm", "Paradigm for 'слово':"),
+])
+def test_excerpt_includes_the_answer_beside_its_query(tool, arguments, output, excerpt):
+    """A passage ID, analysis, count or entry heading is part of the answer even in a partial citation."""
+    from lu_machinery.review.review_contract import validate_item_claims
+
+    event = {"receipt_id": "r", "tool": tool, "arguments": arguments, "result": output}
+    _, checked = validate_item_claims({"sources": excerpt}, tool_events=[event])
+    assert checked.claims_total == 1
+    assert checked.claims_unsupported == 0
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+@pytest.mark.parametrize("arguments,output,excerpt", [
+    ({"query": "ULIF confirms", "source_file": "fakeword"},
+     '{"query": {"query": "ULIF confirms", "source_file": "fakeword"}, "hits": []}',
+     '"ULIF confirms", "source_file": "fakeword"'),
+    ({"words": ["слово"]}, '{"matches": {"слово": []}}', '"слово": []'),
+    ({"word": "[note] " + _ECHO}, f"[note] {_ECHO} — invalid_input: multi-word input", _ECHO),
+    ({"query": "слово — FOUND"}, 'Found 1 results for: "слово — FOUND"\nOther words', "слово — FOUND"),
+])
+def test_query_fragments_cannot_supply_their_own_outcome(arguments, output, excerpt):
+    """Field labels, punctuation and an answer typed in the question supply no answer."""
+    from lu_machinery.review.review_contract import validate_item_claims
+
+    event = {"receipt_id": "r", "tool": "search_text", "arguments": arguments, "result": output}
+    _, checked = validate_item_claims({"sources": excerpt}, tool_events=[event])
+    assert checked.claims_unsupported == 1
+
+
 def _verify_words_result(words, found):
     """verify_words: a prose text block, and structured analyses per found word (others absent)."""
     matches = {word: [{"lemma": word, "pos": "noun", "tags": "noun:inanim:f:v_naz"}] for word in found}
