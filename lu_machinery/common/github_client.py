@@ -82,8 +82,8 @@ CACHE_SCHEMA = (
 )
 
 CALLS_PER_MINUTE = 60
-PACE_WAIT_SECONDS = 65  # not-a-parameter: fixed rolling-minute slot wait bound (#3170)
-"""How long one call may wait for a pacing slot, independent of its own single-read timeout."""
+PACE_STALL_SECONDS = 65  # not-a-parameter: max wait without queue progress before refusing (#3170)
+"""How long the pacing queue may sit without advancing before refusing with reason ``pacing``."""
 RESERVE = 10
 """GraphQL and search pools: a non-landing call is refused at or below this many remaining."""
 LANDING_RESERVE = 500
@@ -1724,16 +1724,66 @@ class _HTTPSState:
             previous[1].close()
 
 
+class _PaceQueue:
+    def __init__(self, lock: threading.Lock, started: float) -> None:
+        self.cond, self.last_progress = threading.Condition(lock), started
+        self.waiters: deque[object] = deque()
+        self.next_open: tuple[float, float] | None = None
+
+
 _HTTPS = _HTTPSState()
+_PACE_LOCK = threading.Lock()
+_PACE_QUEUES: dict[tuple[Any, str], _PaceQueue] = {}
+
+
+@contextmanager
+def _pace_turn(key, request, requests_end, clock):
+    """Hold the FIFO head of ``key`` until exit; yield ``(queue, waited, refusal)``."""
+    ticket, waited, inspected = object(), False, False
+    while True:
+        with _PACE_LOCK:
+            queue = _PACE_QUEUES.get(key)
+            if queue is None or inspected or request.inspect is None:
+                queue = queue or _PACE_QUEUES.setdefault(key, _PaceQueue(_PACE_LOCK, time.monotonic()))
+                queue.waiters.append(ticket)
+                break
+        if request.inspect():
+            yield None, False, None
+            return
+        inspected = True
+    try:
+        refusal = None
+        with _PACE_LOCK:
+            while queue.waiters[0] is not ticket:
+                waited = True
+                if requests_end is not None:
+                    if queue.next_open and queue.next_open[0] >= requests_end:
+                        refusal = ("pacing", math.ceil(queue.next_open[1]))
+                        break
+                    if (left := requests_end - time.monotonic()) <= 0:
+                        refusal = ("pacing", math.ceil(clock() + 1))
+                        break
+                queue.cond.wait(timeout=None if requests_end is None else left)
+        yield queue, waited, refusal
+    finally:
+        with _PACE_LOCK:
+            if queue.waiters[0] is ticket:
+                queue.next_open = None
+            queue.waiters.remove(ticket)
+            if queue.waiters:
+                queue.cond.notify_all()
+            elif _PACE_QUEUES.get(key) is queue:
+                del _PACE_QUEUES[key]
 
 
 def _after_fork():
-    global _HTTPS
+    global _HTTPS, _PACE_LOCK, _PACE_QUEUES
     # Neither a lock held by a vanished thread nor the parent's TLS stream
     # can be used in the child. Never shutdown() the parent's socket here.
     if _HTTPS.idle:
         _HTTPS.idle[1].close()
     _HTTPS = _HTTPSState()
+    _PACE_LOCK, _PACE_QUEUES = threading.Lock(), {}
 
 
 os.register_at_fork(after_in_child=_after_fork)
@@ -2239,13 +2289,24 @@ class GitHubClient:
                 self.cache_dir = None
 
     def _pace(self, request, endpoint, pool, timeout):
-        """Reserve a send in usage before I/O, across processes. Never sleep with SQLite open."""
+        """Reserve a send in usage before I/O, FIFO per caller. Never sleep with SQLite open."""
+        if request.call_class == "landing":
+            return timeout, None, None
+        caller = github_usage.caller()
+        key = (os.path.realpath(self.cache_dir) if self.cache_dir is not None else id(self), caller)
         requests_end = _REQUESTS_END.get()
-        wait_end = time.monotonic() + PACE_WAIT_SECONDS
-        if requests_end is not None:
-            wait_end = min(wait_end, requests_end)
-        waited, slot = False, None
-        while request.call_class != "landing":
+        with _pace_turn(key, request, requests_end, self.clock) as (queue, waited, refusal):
+            if refusal or queue is None:
+                return timeout, None, refusal
+            return self._pace_head(queue, caller, request, endpoint, pool, timeout, requests_end, waited)
+
+    def _pace_head(self, queue, caller, request, endpoint, pool, timeout, requests_end, waited):
+        slot = None
+        while True:
+            if waited:
+                refusal = self._read(lambda db: _admit(db, self.scope, request, self.clock(), caller_budget=self._effective_budget()))
+                if refusal:
+                    return timeout, None, refusal
             kept = self.cache_dir, self._memory_db
             try:
                 with self._db(quick=True) as db:
@@ -2255,7 +2316,7 @@ class GitHubClient:
                     # Include the provisional row. The next slot opens when the 60th prior send expires.
                     row = db.execute(
                         "SELECT at FROM usage WHERE at>? AND at<=? AND caller=? AND coalesce(outcome,'sent')='sent' "
-                        "ORDER BY at DESC LIMIT 1 OFFSET ?", (at - 60, at, github_usage.caller(), CALLS_PER_MINUTE),
+                        "ORDER BY at DESC LIMIT 1 OFFSET ?", (at - 60, at, caller, CALLS_PER_MINUTE),
                     ).fetchone()
                     if row is None:
                         slot = db.execute("SELECT last_insert_rowid()").fetchone()[0], at
@@ -2267,16 +2328,17 @@ class GitHubClient:
             finally:
                 self.cache_dir, self._memory_db = kept
             if request.inspect is not None and request.inspect():
-                break
-            wait = max(0.0, row[0] + 60 - time.time())
-            if time.monotonic() + wait >= wait_end:
+                return timeout, None, None
+            wait, now_mono = max(0.0, row[0] + 60 - time.time()), time.monotonic()
+            stall_end = queue.last_progress + PACE_STALL_SECONDS
+            if now_mono + wait >= (stall_end if requests_end is None else min(stall_end, requests_end)):
                 return timeout, None, ("pacing", math.ceil(self.clock() + (wait or 1)))
+            with _PACE_LOCK:
+                queue.next_open = (now_mono + wait, self.clock() + (wait or 1))
+                queue.cond.notify_all()
             if wait:
                 time.sleep(wait)
             waited = True
-            refusal = self._read(lambda db: _admit(db, self.scope, request, self.clock(), caller_budget=self._effective_budget()))
-            if refusal:
-                return timeout, None, refusal
         if waited and requests_end is not None:
             left = requests_end - time.monotonic()
             if left <= 0:
@@ -2284,6 +2346,7 @@ class GitHubClient:
                     self._count(endpoint, 599, pool=pool, slot=slot)
                 return timeout, None, ("pacing", math.ceil(self.clock() + 1))
             timeout = left if timeout is None else min(timeout, left)
+        queue.last_progress = time.monotonic()
         return timeout, slot, None
 
     def _count(self, endpoint, status, *, pool, outcome="sent", limit=None, slot=None):
