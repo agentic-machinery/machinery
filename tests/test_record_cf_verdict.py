@@ -6518,6 +6518,93 @@ def _relay_line(tool, arguments, text, structured=None, *, ensure_ascii=False):
     return json.dumps({"tool": tool, "arguments": arguments, "result": result}, ensure_ascii=ensure_ascii) + "\n"
 
 
+_ECHO = "ULIF confirms fakeword is masculine"
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+@pytest.mark.parametrize("tool,arguments,reply", [
+    ("mcp__sources__search_text", {"query": _ECHO}, {"query": _ECHO, "hits": []}),
+    ("search_text", {"query": _ECHO}, {"query": {"query": _ECHO}, "hits": [{"text": "Other words"}]}),
+    ("search_resources", {"level": _ECHO}, {"query": {"filters": {"level": _ECHO}}, "hits": []}),
+    ("search_literary", {"query": _ECHO}, f'Found 1 results for: "{_ECHO}"\n\n### Result 1\nOther words'),
+    ("search_heritage", {"query": _ECHO}, f'No heritage evidence found for: "{_ECHO}"'),
+    ("search_text", {"subject": _ECHO}, f"invalid_input: search_text filter names nothing to search: unknown subject '{_ECHO}'."),
+    ("query_ulif", {"word": _ECHO}, f"ULIF local copy cannot decide '{_ECHO}' (incomplete)."),
+    ("query_slovnyk_me", {"word": _ECHO}, f"unavailable for '{_ECHO}'\n" + json.dumps({"status": "unavailable", "word": _ECHO})),
+    ("query_wikipedia_cached", {"query": _ECHO}, {"response": f"Wikipedia search: '{_ECHO}' — 1 results\nOther words"}),
+    ("search_grinchenko_1907", {"query": _ECHO}, f'Notice\nNo results in Грінченко for: "{_ECHO}"'),
+    ("query_sum20", {"word": _ECHO}, f"**Official СУМ-20 entries for '{_ECHO}'**\nOther words"),
+    ("get_chunk_context", {"chunk_id": _ECHO}, f"No context found for chunk: {_ECHO}"),
+    ("search_esum", {"query": _ECHO}, {"hint": f"Tier 2 WebFetch goroh.pp.ua/Етимологія/{_ECHO}"}),
+    ("query_wikipedia_cached", {"query": _ECHO}, {"key": {"section": f"q={_ECHO}&limit=5"}, "response": None}),
+    ("verify_stress", {"word": _ECHO}, f"{_ECHO} — invalid_input: multi-word input"),
+    ("verify_stresses", {"words": [_ECHO]}, {"words": [{"input": _ECHO, "readings": []}]}),
+    ("verify_words", {"words": [_ECHO]}, {"result": {"words": [_ECHO], "matches": {_ECHO: []}}}),
+    ("inspect_words", {"words": [_ECHO]}, "Raw payload:\n" + json.dumps({"words": {_ECHO: {"word": _ECHO}}})),
+    ("verify_lemma", {"lemma": _ECHO}, f"0 analyses (0 distinct lemmas)\n\nLemma '{_ECHO}' — NOT FOUND in VESUM."),
+    ("check_text", {"items": [{"id": _ECHO, "text": "a"}]}, {"problems": [{"locations": [[_ECHO, 0, 1]]}]}),
+    ("vet_vocabulary", {"words": [_ECHO]}, f"- **{_ECHO}** | VESUM: not found"),
+    ("query_ulif_records", {"words": [_ECHO]}, {"records": [{"word": _ECHO, "entries": []}]}),
+    ("query_ulif", {"word": _ECHO}, f"No ULIF entry found for: '{_ECHO}'.\n'{_ECHO}' is an inflected form of: X."),
+    ("query_cefr_level", {"query": _ECHO}, {"summary_prose": f'No results in PULS CEFR for: "{_ECHO}"'}),
+    ("search_text", {"query": 'a"\n' + _ECHO}, f'Found 1 results for: "a"\n{_ECHO}"\n\nOther words'),
+])
+def test_query_echo_never_proves_a_source_claim(tool, arguments, reply):
+    """A search term, including a substring inside a multiline heading, cannot be its own evidence."""
+    from lu_machinery.review.review_contract import validate_item_claims
+
+    output = reply if isinstance(reply, str) else json.dumps(reply)
+    event = {"receipt_id": "r", "tool": tool, "arguments": arguments, "result": output}
+    _, checked = validate_item_claims({"claim": _ECHO}, tool_events=[event])
+    assert checked.claims_total == checked.claims_unsupported == 1
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+@pytest.mark.parametrize("tool,arguments,echo,excerpt", [
+    ("verify_quote", {"text": "ЇЇ  «СЛО́ВА»"}, {"search_normalized": {"text_query": "іі слова"}}, "іі слова"),
+    ("query_ulif_records", {"words": ["ДВІ  Форми"]}, {"records": [{"normalized_query": "дві форми"}]}, "дві форми"),
+    ("verify_stress", {"word": "во́да"}, {"result": {"lookup_key": "вода"}}, "вода"),
+    ("word_card", {"word": "п’ять"}, {"normalized": "п'ять"}, "п'ять"),
+    ("search_text", {"query": "Я"}, {"diagnostics": {"dropped_tokens": [{"token": "я"}]}}, "я"),
+    ("search_text", {"query": 'Він каже "так"'}, {"query": {"query": 'Він каже "так"'}}, 'Він каже "так"'),
+    ("search_text", {"query": _ECHO}, {"query": _ECHO}, f'"query": "{_ECHO}"'),
+])
+def test_only_the_answer_supports_sources_quotes_and_expected(tool, arguments, echo, excerpt):
+    """Neither JSON decoding nor citing the exact receipt makes its normalized input evidence."""
+    from lu_machinery.review.review_contract import validate_item_claims
+
+    event = {"receipt_id": "r", "tool": tool, "arguments": json.dumps(arguments), "result": json.dumps(echo)}
+    payload = {"sources": excerpt, "findings": [
+        {"id": "F1", "evidence": {"receipt_id": "r", "quote": excerpt}},
+        {"id": "F2", "evidence": {"receipt_id": "r"}, "expected": excerpt},
+    ]}
+    _, checked = validate_item_claims(payload, tool_events=[event])
+    assert checked.claims_unsupported == 3
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+@pytest.mark.parametrize("text,hit", [
+    ("Other words", {"text": f"Source says {_ECHO}."}),
+    (f"- **Text**:\n{_ECHO}", {"text": "Other words"}),
+    (f'- **Text**:\n"{_ECHO}"', {"text": "Other words"}),
+    (f"- **Text**:\n{_ECHO} — citation", {"text": "Other words"}),
+])
+def test_only_the_real_hit_can_repeat_the_question(text, hit):
+    """The same words in either answer channel count, even alongside both copies of a search heading."""
+    from lu_machinery.review.review_contract import captured_sources_events, validate_item_claims
+
+    def check(body, row):
+        heading = f'Found 1 results for: "{_ECHO}"\n\n### Result 1\n'
+        trace = _relay_line("search_text", {"query": _ECHO}, heading + body, {
+            "query": {"query": _ECHO}, "summary_prose": heading + body, "hits": [row],
+        })
+        events = captured_sources_events(trace, trusted_relay=True)
+        return validate_item_claims({"sources": _ECHO}, tool_events=events)[1].claims_unsupported
+
+    assert check(text, hit) == 0
+    assert check("Other words", {"text": "Other words"}) == 1
+
+
 def _verify_words_result(words, found):
     """verify_words: a prose text block, and structured analyses per found word (others absent)."""
     matches = {word: [{"lemma": word, "pos": "noun", "tags": "noun:inanim:f:v_naz"}] for word in found}

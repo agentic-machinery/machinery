@@ -1741,6 +1741,8 @@ class _ClaimMatcher:
         return False
 
     def __call__(self, claim: str, output: str, *, always_bounded: bool = True) -> bool:
+        if _INPUT_MASK in claim:
+            return False
         cited = always_bounded or _has_cited_fact(claim)
         if self._matches_one(claim, output, cited=cited):
             return True
@@ -2302,6 +2304,95 @@ def _structured_source_texts(value: Any) -> Iterator[str]:
     elif isinstance(value, (dict, list)):
         for child in value.values() if isinstance(value, dict) else value:
             yield from _structured_source_texts(child)
+
+
+# Sources repeats request data in both channels, even on a miss. Mask it before
+# making any literal, line-folded or JSON-decoded views. A noncharacter keeps
+# the two sides apart and cannot itself be cited.
+_INPUT_MASK = "\uffff"
+_REQUEST_FIELDS = {
+    "query", "search_normalized", "normalized", "normalized_query", "input", "lookup_key", "key",
+    "locations", "diagnostics", "hint", "error", "message", "pos_filter",
+}
+_JSON_TOKENS = re.compile(rf'({_JSON_STRING_LITERAL_RE.pattern})(\s*:)?|[{{}}\[\]]')
+# Prose repeats inputs in the opening heading, a miss, or a batch row label.
+_LABEL = (
+    r"""\A(?:\d+ analys[ie]s [^\n]*\n+)?(?:Lemma )?['"]"""
+    r"""|\A[^\n]*?\b(?:for|search|not found|spelling|sections of|in|the|of|decide|slug):? ['"]"""
+    r"""|^(?:\*\*\[|Chunk `|No context found for chunk: |(?:Found |No results in )[^\n]*?for: ["'])"""
+)
+
+
+def _answer_texts(outputs: tuple[str, ...], arguments: Any) -> tuple[str, ...]:
+    """Suppress only input positions. The same words in a hit remain verbatim (#3295 F14)."""
+    sent = set(_structured_source_texts(_result_arguments(arguments)))
+    variants: set[str] = set()
+    for item in sent:
+        compact = " ".join(item.split())
+        variants.update((item, compact, _result_word_key(compact),
+                         re.sub(r"([\\|`])", r"\\\1", compact)))
+    variants.discard("")
+
+    def prose(text: str) -> str:
+        # Match the entire submitted string, including any embedded quotes or newlines.
+        if not text or not variants:
+            return text
+        if text.startswith("invalid_input:"):
+            return _INPUT_MASK
+        terms = "|".join(map(re.escape, sorted(variants, key=len, reverse=True)))
+        labels = re.compile(
+            rf"({_LABEL})(?:{terms})|\A(?:{terms})(?= — )"
+            rf"|^- \*\*(?:{terms})(?=\*\* [—|])|^'(?:{terms})(?=' is an inflected form of:)",
+            re.I | re.M,
+        )
+        return labels.sub(lambda m: (m[1] or "") + _INPUT_MASK, text)
+
+    def answer(text: str) -> str:
+        prefix = ""
+        if not text.lstrip().startswith(("{", "[")):
+            text = prose(text)
+            # Inspection and availability reports append a JSON payload to prose.
+            payload = re.search(r"(?:Raw payload:\s*|\n)(?=\{)", text)
+            if not payload:
+                return text
+            prefix, text = text[:payload.end()], text[payload.end():]
+        # Keep original spacing and escapes. Track the containing field through
+        # objects and arrays, including batch maps keyed by the submitted word.
+        path: list[str] = []
+        field = ""
+
+        def token(match: re.Match[str]) -> str:
+            nonlocal field
+            literal, colon = match.groups()
+            if literal is None:
+                if match[0] in "[{":
+                    path.append(field)
+                elif path:
+                    path.pop()
+                field = path[-1] if path else ""
+                return match[0]
+            value = json_depth.loads(literal, max_depth=_JSON_MAX_DEPTH) if "\\" in literal else literal[1:-1]
+            if colon:
+                field = value
+                if path and path[-1] in {"words", "matches"} and value in sent:
+                    return f'"{_INPUT_MASK}"{colon}'
+                return match[0]
+            label = field in {"word", "words", "lemma"} and value in sent
+            found = {"hits", "matches", "entries", "clean_analyses", "marked_analyses"}.intersection(path)
+            if field in _REQUEST_FIELDS or _REQUEST_FIELDS.intersection(path) or (label and not found):
+                return f'"{_INPUT_MASK}"'
+            if field in {"summary_prose", "response", "completeness_note"}:
+                cleaned = prose(value)
+                if value != cleaned:
+                    return json.dumps(cleaned, ensure_ascii=False)
+            return match[0]
+
+        try:
+            return prefix + _JSON_TOKENS.sub(token, text)
+        except (ValueError, RecursionError):
+            return _INPUT_MASK
+
+    return tuple(answer(text) for text in outputs)
 
 
 def _json_text_block_values(text: str) -> Iterator[str]:
@@ -2868,13 +2959,17 @@ def validate_item_claims(
     unknown_items = 0
     dropped: list[dict[str, Any]] = []
 
+    answers: dict[int, tuple[str, ...]] = {}
+
     def result_texts(event: Mapping[str, Any]) -> tuple[str, ...]:
-        value = event.get("result")
-        if isinstance(value, str) and value.strip():
-            return (value,)
-        # Only the in-memory relay decoder emits a tuple. Historical and
-        # bound ledger records hold one text result.
-        return value if isinstance(value, tuple) else ()
+        # Keep the original result intact for the structured outcome checks.
+        if id(event) not in answers:
+            value = event.get("result")
+            outputs = value if isinstance(value, tuple) else ()
+            if isinstance(value, str) and value.strip():
+                outputs = (value,)
+            answers[id(event)] = _answer_texts(outputs, event.get("arguments"))
+        return answers[id(event)]
 
     def text_claims(row: Mapping[str, Any]) -> bool:
         """Only explicit fields carry source excerpts or structured result claims."""
