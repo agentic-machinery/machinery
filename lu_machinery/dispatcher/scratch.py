@@ -682,8 +682,13 @@ def _measure_task(rec: dict[str, Any], sdir: Path, odir: Path | None, src: str, 
         census.measure(rec_ro, "scratch", expect_dir=True) if (rec_ro.name, rec_ro.parent.name) == (exp_ro.name, exp_ro.parent.name) else census.note("scratch", "invalid_path")
     if not remote:
         from lu_machinery.common.scratch import resolve_scratch_root
+        sroot = resolve_scratch_root()
         for bname in (f"write-boundary-{tid}", f"agy-read-only-{tid}"):
-            census.measure(resolve_scratch_root() / bname, "scratch", expect_dir=True)
+            census.measure(sroot / bname, "scratch", expect_dir=True)
+        if src == "hands" and odir is not None and odir.parent.name.isdigit() and len(odir.parents) >= 4 and odir.parents[3].name == "runs":
+            placed_key = f"{odir.parents[2].name}-{odir.parent.name}"
+            if environment.PLACED_SCRATCH_KEY.fullmatch(placed_key):
+                census.measure(sroot / f"placed-boundary-{placed_key}", "scratch", expect_dir=True)
     for suf in (".artifacts", ".evidence", ".snapshots"):
         census.measure(sdir / f"{tid}{suf}", "artifacts", expect_dir=True)
     arts = [sdir / f"{tid}.result", *((sdir / "final", odir / "final") if odir else ())]

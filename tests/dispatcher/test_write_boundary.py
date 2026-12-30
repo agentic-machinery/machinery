@@ -3333,53 +3333,198 @@ def test_write_boundary_scratch_tmp_and_claude_tmpdir_env(primary, tmp_path, mon
     assert not write_boundary.scratch("wb-env").exists()
 
 
-def test_placed_read_only_run_discards_lingering_write_boundary_scratch(tmp_path, monkeypatch):
-    """Defect class (#3198): a placed read-only run on the peer server whose boundary launcher is killed
-    leaves write-boundary-<task-id> behind because worker.run_placed_provider never calls write_boundary.discard."""
+def test_placed_read_only_run_uses_run_specific_scratch_and_preserves_foreign_same_id_boundary(tmp_path, monkeypatch):
+    """Defect class (#3198): a placed read-only run on a peer shares write-boundary-<task-id> with a live
+    local reader or discards a foreign same-ID directory when launch fails, or leaves its own placed-boundary-<h>-<n>
+    scratch behind when the boundary launcher is killed."""
     from lu_machinery.dispatcher import placement, worker
+    from lu_machinery.dispatcher.environment import PLACED_BOUNDARY_KEY_ENV
     from lu_machinery.dispatcher.types import Invocation, TaskSpec
 
     scratch_root = tmp_path / "peer-scratch"
     monkeypatch.setenv("LU_SCRATCH_ROOT", str(scratch_root))
     task_id = "placed-abort"
-    lingering = write_boundary.scratch(task_id)
-    (lingering / "tmp" / "repo-copy").mkdir(parents=True)
-    (lingering / "tmp" / "repo-copy" / "big.bin").write_bytes(b"x" * 1024)
+    nonce = "b" * 32
+    placed_key = f"{placement.run_hash(task_id, nonce)}-1"
 
-    peer = tmp_path / "peer"
-    run_dir = peer / "out"
-    run_dir.mkdir(parents=True)
-    worktree = tmp_path / "wt"
-    worktree.mkdir()
-    prompt = tmp_path / f"{task_id}.prompt"
-    prompt.write_text("review")
-    spec = TaskSpec(task_id, "claude", "claude-opus-5-6", "high", "read-only", worktree, prompt, tmp_path / f"{task_id}.result")
-    record = {
-        "schema_version": 2, "task_id": task_id, "run_nonce": "b" * 32,
-        "agent": "claude", "model": "claude-opus-5-6", "effort": "high", "provider": None,
-        "mode": "read-only", "status": "running", "parent_task_id": "lead",
-        "hard_timeout": 60.0, "silence_timeout": 30, "initial_response_timeout": 30,
-        "options": {"placement_github_networks": ""},
-    }
+    # A local reader on the peer already holds write-boundary-<task-id>.
+    foreign_local = write_boundary.scratch(task_id)
+    (foreign_local / "tmp").mkdir(parents=True)
+    (foreign_local / "tmp" / "live.txt").write_text("local-reader-in-flight")
+
+    # Pre-spawn failure must preserve BOTH the foreign local directory and any pre-existing directory.
+    preexisting_placed = write_boundary.scratch(task_id, placed_key=placed_key)
+    (preexisting_placed / "tmp").mkdir(parents=True)
+    (preexisting_placed / "tmp" / "untouched.txt").write_text("preexisting")
+
+    def setup_case(case_dir: Path):
+        peer = case_dir / "peer"
+        run_dir = peer / "out"
+        run_dir.mkdir(parents=True)
+        worktree = case_dir / "wt"
+        worktree.mkdir()
+        prompt = case_dir / f"{task_id}.prompt"
+        prompt.write_text("review")
+        spec = TaskSpec(task_id, "claude", "claude-opus-5-6", "high", "read-only", worktree, prompt, case_dir / f"{task_id}.result")
+        record = {
+            "schema_version": 2, "task_id": task_id, "run_nonce": nonce,
+            "agent": "claude", "model": "claude-opus-5-6", "effort": "high", "provider": None,
+            "mode": "read-only", "status": "running", "parent_task_id": "lead",
+            "hard_timeout": 60.0, "silence_timeout": 30, "initial_response_timeout": 30,
+            "options": {"placement_github_networks": ""},
+        }
+        return peer, run_dir, worktree, placement.launch_blobs(spec, record)
+
     monkeypatch.setattr(write_boundary, "github_networks", lambda: ("140.82.112.0/20",))
-    blobs = placement.launch_blobs(spec, record)
     monkeypatch.setenv(worker.ownership.TASK_ID_ENV, task_id)
     monkeypatch.setattr(worker.os, "umask", lambda _: 0o077)
     monkeypatch.setattr(worker, "_prepare_native_session", lambda _s: None)
-    monkeypatch.setattr(worker, "_build_invocation", lambda _s, **_kw: Invocation(["/bin/false"], b"", {}, None))
+    seen_build: dict[str, object] = {}
+    seen_boundary: dict[str, object] = {}
+
+    def fake_build(spec, *, placed_boundary_key=None, **kw):
+        seen_build["placed_boundary_key"] = placed_boundary_key
+        env = worker._provider_env(spec, placed_boundary_key=placed_boundary_key)
+        seen_build["env_key"] = env.get(PLACED_BOUNDARY_KEY_ENV)
+        return Invocation(["/bin/false"], b"", env, None)
+
+    def fake_boundary(_spec, inv, _p, **kw):
+        seen_boundary.update(kw)
+        return inv
+
+    monkeypatch.setattr(worker, "_build_invocation", fake_build)
     monkeypatch.setattr(worker, "_admit_invocation", lambda _s, inv, _rec: inv)
     monkeypatch.setattr(worker.providers, "read_only_refusal", lambda *_a: None)
-    monkeypatch.setattr(worker, "_boundary_invocation", lambda _s, inv, _p, **_kw: inv)
+    monkeypatch.setattr(worker, "_boundary_invocation", fake_boundary)
     monkeypatch.setattr(worker, "_read_own_cgroup_memory_stats", lambda: None)
     monkeypatch.setattr(worker, "_runaway_check", lambda *_a: None)
 
+    class _PreSpawnError(RuntimeError):
+        pass
+
+    peer1, run_dir1, wt1, blobs1 = setup_case(tmp_path / "case1")
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *_a, **_kw: (_ for _ in ()).throw(_PreSpawnError("no spawn")))
+    with pytest.raises(_PreSpawnError):
+        worker.run_placed_provider(
+            task_id=task_id, run_nonce=nonce, launch_number=1,
+            worktree=wt1, run_dir=run_dir1, peer_state=peer1, blobs=blobs1,
+        )
+    assert seen_build == {"placed_boundary_key": placed_key, "env_key": placed_key}
+    assert seen_boundary["placed_key"] == placed_key
+    assert (foreign_local / "tmp" / "live.txt").read_text() == "local-reader-in-flight"
+    assert (preexisting_placed / "tmp" / "untouched.txt").read_text() == "preexisting"
+
+    # Once the boundary process actually starts and is killed mid-run, only placed-boundary-<h>-<n> is removed.
     class _Killed(RuntimeError):
         pass
 
-    monkeypatch.setattr(worker.subprocess, "Popen", lambda *_a, **_kw: (_ for _ in ()).throw(_Killed("killed")))
+    class _FakeChild:
+        pid = 99999
+        returncode = 0
+
+    peer2, run_dir2, wt2, blobs2 = setup_case(tmp_path / "case2")
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *_a, **_kw: _FakeChild())
+    monkeypatch.setattr(worker, "_raise_child_oom_score_adj", lambda *_a: None)
+    monkeypatch.setattr(worker, "communicate", lambda *_a, **_kw: (_ for _ in ()).throw(_Killed("killed")))
     with pytest.raises(_Killed):
         worker.run_placed_provider(
-            task_id=task_id, run_nonce="b" * 32, launch_number=1,
-            worktree=worktree, run_dir=run_dir, peer_state=peer, blobs=blobs,
+            task_id=task_id, run_nonce=nonce, launch_number=1,
+            worktree=wt2, run_dir=run_dir2, peer_state=peer2, blobs=blobs2,
         )
-    assert not lingering.exists()
+    assert not preexisting_placed.exists()
+    assert (foreign_local / "tmp" / "live.txt").read_text() == "local-reader-in-flight"
+
+
+def test_dead_supervisor_recovery_on_main_discards_boundary_scratch_after_provider_quiet(tmp_path, monkeypatch):
+    """Defect class (#3198): when a main read-only review supervisor is SIGKILLed, dead-worker recovery
+    leaves write-boundary-<task-id> and agy-read-only-<task-id> on disk unless _settle_read_only_boundary_scratch
+    cleans them once the provider tree is proven quiet."""
+    from lu_machinery.dispatcher import agy_sandbox, worker
+
+    scratch_root = tmp_path / "main-scratch"
+    monkeypatch.setenv("LU_SCRATCH_ROOT", str(scratch_root))
+    task_id = "dead-sup-main"
+    wb_dir = write_boundary.scratch(task_id)
+    (wb_dir / "tmp").mkdir(parents=True)
+    (wb_dir / "tmp" / "repo.bin").write_bytes(b"x" * 1024)
+    agy_dir = agy_sandbox.scratch(task_id)
+    (agy_dir / "runtime" / "tmp").mkdir(parents=True)
+    (agy_dir / "runtime" / "tmp" / "probe.bin").write_bytes(b"y" * 1024)
+    foreign_dir = tmp_path / "foreign-keep"
+    foreign_dir.mkdir()
+
+    record = {
+        "task_id": task_id, "mode": "read-only",
+        "write_boundary_scratch": str(wb_dir),
+        "read_only_boundary_scratch": str(agy_dir),
+    }
+
+    # Provider still alive: both scratch trees stay intact.
+    monkeypatch.setattr(worker, "_provider_alive", lambda _rec: True)
+    worker._settle_read_only_boundary_scratch(record, liveness_kept=False)
+    assert wb_dir.exists() and agy_dir.exists()
+
+    # Tampered path pointing outside expected boundary scratch fails closed and keeps foreign_dir.
+    monkeypatch.setattr(worker, "_provider_alive", lambda _rec: False)
+    worker._settle_read_only_boundary_scratch(
+        {"task_id": task_id, "mode": "read-only", "write_boundary_scratch": str(foreign_dir)},
+        liveness_kept=False,
+    )
+    assert foreign_dir.exists()
+
+    # Provider proven quiet: both recorded local boundary scratch directories are removed.
+    worker._settle_read_only_boundary_scratch(record, liveness_kept=False)
+    assert not wb_dir.exists() and not agy_dir.exists()
+
+
+def test_peer_seal_discards_placed_boundary_scratch_after_unit_exit(tmp_path, monkeypatch):
+    """Defect class (#3198): when a peer systemd unit is SIGKILLed, worker.run_placed_provider never reaches
+    finally, leaving placed-boundary-<h>-<n> on disk unless hands_serve.seal removes it after unit exit."""
+    from lu_machinery.dispatcher import hands_serve, placement, placement_base
+
+    scratch_root = tmp_path / "peer-scratch"
+    monkeypatch.setenv("LU_SCRATCH_ROOT", str(scratch_root))
+    task_id = "peer-sigkill"
+    nonce = "c" * 32
+    h = placement.run_hash(task_id, nonce)
+    n = 1
+    placed_key = f"{h}-{n}"
+
+    placed_dir = write_boundary.scratch(task_id, placed_key=placed_key)
+    (placed_dir / "tmp").mkdir(parents=True)
+    (placed_dir / "tmp" / "repo.bin").write_bytes(b"z" * 1024)
+    foreign_local = write_boundary.scratch(task_id)
+    (foreign_local / "tmp").mkdir(parents=True)
+    (foreign_local / "tmp" / "live.txt").write_text("keep")
+
+    root = tmp_path / "hands"
+    launch = root / "runs" / h / "launches" / str(n)
+    (launch / "out").mkdir(parents=True)
+    settings_path = tmp_path / "hands.yaml"
+    settings_path.write_text("{}\n")
+    settings = hands_serve.ServeSettings(
+        server="peer-test", state_root=root, wheel_sha256="e" * 64, repositories={},
+    )
+    hands = hands_serve.Host(settings, settings_path)
+    placement_base._write_json(launch / "gate.json", {
+        "gate": "passed", "invocation_id": "inv-sigkill-1", "cgroup": None,
+    }, root=root, exclusive=True)
+    placement_base._write_json(launch / "launch.json", {
+        "launch_digest": "d" * 64, "memory_cap_bytes": 1024,
+    }, root=root, exclusive=True)
+
+    monkeypatch.setenv("INVOCATION_ID", "inv-sigkill-1")
+    monkeypatch.setenv("EXIT_CODE", "killed")
+    monkeypatch.setenv("EXIT_STATUS", "KILL")
+    monkeypatch.setenv("SERVICE_RESULT", "signal")
+    monkeypatch.setenv("MAINPID", "12345")
+
+    # While MAINPID is still set, seal refuses and preserves the live placed boundary.
+    assert hands.seal(h, n) == 1
+    assert placed_dir.exists()
+
+    monkeypatch.delenv("MAINPID", raising=False)
+    assert hands.seal(h, n) == 0
+    assert (launch / "seal").is_file()
+    assert not placed_dir.exists()
+    assert (foreign_local / "tmp" / "live.txt").read_text() == "keep"

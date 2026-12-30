@@ -312,6 +312,14 @@ def test_claude_read_only_review_grants_scratch_tmp_instead_of_artifacts(tmp_pat
     audit = TaskSpec("audit-1", "claude", "stub", "high", "read-only", tmp_path, prompt, tmp_path / "audit-1.result")
     assert add_dirs(audit) == [str(scratch_root / "write-boundary-audit-1" / "tmp"), str(tmp_path / "audit-1.artifacts")]
 
+    from lu_machinery.dispatcher.environment import PLACED_BOUNDARY_KEY_ENV
+
+    placed_key = "a" * 24 + "-1"
+    placed_inv = load("claude").build(review, {PLACED_BOUNDARY_KEY_ENV: placed_key})
+    placed_add_dirs = [placed_inv.argv[i + 1] for i, flag in enumerate(placed_inv.argv) if flag == "--add-dir"]
+    assert placed_add_dirs == [str(scratch_root / f"placed-boundary-{placed_key}" / "tmp")]
+    assert PLACED_BOUNDARY_KEY_ENV not in placed_inv.env
+
     writer = TaskSpec("write-1", "claude", "stub", "high", "workspace-write", tmp_path, prompt, tmp_path / "write-1.result")
     assert add_dirs(writer) == [str(tmp_path / "write-1.artifacts")]
 

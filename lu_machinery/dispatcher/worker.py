@@ -71,7 +71,12 @@ from lu_machinery.dispatcher import (
     verdict_record,
     write_boundary,
 )
-from lu_machinery.dispatcher.environment import canonical_host_roots, child_env
+from lu_machinery.dispatcher.environment import (
+    PLACED_BOUNDARY_KEY_ENV,
+    canonical_host_roots,
+    child_env,
+    write_boundary_scratch_path,
+)
 from lu_machinery.dispatcher.types import Invocation, ParsedResult, SafetyFilterRefusal, StartRefusal, TaskSpec
 from lu_machinery.dispatcher.watchdog import (
     TERMINAL_EXIT_GRACE_S,
@@ -2566,11 +2571,43 @@ def _reap_settled(record: dict, patience: float = 0, salvage: bool = False, *,
     if scratch.settleable(record):
         liveness_kept = _text(record.get("worktree_disposition_reason")) in LIVENESS_REASONS
         _settle_task_scratch(record, liveness_kept=liveness_kept)
+    _settle_read_only_boundary_scratch(
+        record, liveness_kept=_text(record.get("worktree_disposition_reason")) in LIVENESS_REASONS,
+    )
     _settle_test_artifacts(record)
     _compress_settled_logs(
         record,
         liveness_kept=_text(record.get("worktree_disposition_reason")) in LIVENESS_REASONS,
     )
+
+
+def _settle_read_only_boundary_scratch(record: dict, *, liveness_kept: bool) -> None:
+    """Remove local read-only boundary scratch after dead-supervisor recovery once the provider is quiet."""
+    if liveness_kept or _placed_server(record) is not None or _provider_alive(record) is not False:
+        return
+    task_id = record.get("task_id")
+    if not isinstance(task_id, str) or not task_id:
+        return
+    wb_recorded = record.get("write_boundary_scratch")
+    if isinstance(wb_recorded, str):
+        try:
+            expected_wb = str(write_boundary_scratch_path(task_id))
+        except ValueError:
+            expected_wb = None
+        if expected_wb is not None and wb_recorded == expected_wb and os.path.lexists(wb_recorded) and (
+            residue := write_boundary.discard(task_id)
+        ):
+            record["write_boundary_cleanup"] = residue
+    agy_recorded = record.get("read_only_boundary_scratch")
+    if isinstance(agy_recorded, str):
+        try:
+            expected_agy = str(agy_sandbox.scratch(task_id))
+        except ValueError:
+            expected_agy = None
+        if expected_agy is not None and agy_recorded == expected_agy and os.path.lexists(agy_recorded) and (
+            residue := agy_sandbox.discard(task_id)
+        ):
+            record["read_only_boundary_cleanup"] = residue
 
 
 def _settle_test_artifacts(record: dict) -> None:
@@ -3706,16 +3743,20 @@ def _trace_refusal(record: dict, spec: TaskSpec) -> str | None:
     return emit.task_trace_refusal(record, spec.options, os.environ)
 
 
-def _provider_env(spec: TaskSpec) -> dict[str, str]:
+def _provider_env(spec: TaskSpec, *, placed_boundary_key: str | None = None) -> dict[str, str]:
     """Mark the trusted Claude launch before build; supervise always wraps it before Popen."""
     env = child_env(spec)
     if spec.mode == "read-only" and spec.agent == "claude":
         env[write_boundary.BROKER_ENV] = write_boundary._BROKER_INSIDE
+    if placed_boundary_key is not None:
+        env[PLACED_BOUNDARY_KEY_ENV] = placed_boundary_key
     return env
 
 
-def _build_invocation(spec: TaskSpec, **options) -> Invocation:
-    invocation: Invocation = runtime_context.build(spec, _provider_env(spec), **options)
+def _build_invocation(spec: TaskSpec, *, placed_boundary_key: str | None = None, **options) -> Invocation:
+    invocation: Invocation = runtime_context.build(
+        spec, _provider_env(spec, placed_boundary_key=placed_boundary_key), **options,
+    )
     return invocation
 
 
@@ -3839,6 +3880,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
     if needs_sources:
         _require_placed_sources(spec)
     launch_env: Mapping[str, str] | None = None
+    placed_key = f"{placement.run_hash(task_id, run_nonce)}-{launch_number}"
+    boundary_launched = False
     try:
         if start is not None:
             prior_scratch: dict | None = None
@@ -3869,7 +3912,11 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             placement._write_json(path, record, root=run_dir)
         if launch_number == 1:  # A Claude login retry keeps this checkout and its already seeded transcript.
             _prepare_native_session(spec)
-        invocation = _admit_invocation(spec, _build_invocation(spec, placed_tasks=state_dir), record)
+        invocation = _admit_invocation(
+            spec,
+            _build_invocation(spec, placed_tasks=state_dir, placed_boundary_key=placed_key if start is None else None),
+            record,
+        )
         launch_env = dict(invocation.env)
         if start is None:
             if refusal := providers.read_only_refusal(spec.agent, invocation.env):
@@ -3877,7 +3924,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             if spec.agent == "codex":
                 record["read_only_scratch"] = str(create_dispatch_lease(spec.task_id, spec.worktree))
             invocation = _boundary_invocation(spec, invocation, path, placement_launch=launch_number,
-                                              placement_networks=github_networks, placement_state=peer_state)
+                                              placement_networks=github_networks, placement_state=peer_state,
+                                              placed_key=placed_key)
         else:
             invocation = _placed_write_invocation(invocation, worktree)
         invocation.env.update(LU_TASKS_DIR=str(state_dir),
@@ -3893,6 +3941,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 invocation.argv, stdin=stdin, stdout=out, stderr=err, cwd=worktree, env=invocation.env,
                 start_new_session=True,
             )
+            boundary_launched = start is None
             _raise_child_oom_score_adj(getattr(child, "pid", None))
             observer = getattr(providers.load(spec.agent), "terminal_result_observer", None)
             silence = _silence_watch(spec, run_nonce)
@@ -3988,8 +4037,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                     )
         if record.get("read_only_scratch"):
             _discard_read_only_scratch(record)
-        if start is None and (residue := write_boundary.discard(spec.task_id)):
-            record["write_boundary_cleanup"] = residue
+        if start is None and boundary_launched:
+            write_boundary.discard_placed(placed_key)
         if start is not None:
             _finish_placed_write(record, worktree, start, run_dir)
 
@@ -5621,12 +5670,21 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                         # launcher's three-argument call.
                         draft = {} if draft_fd is None else {"draft_fd": draft_fd}
                         invocation = _boundary_invocation(spec, invocation, path, **draft)
+                        boundary_path = str(write_boundary_scratch_path(spec.task_id))
+                        if record.get("write_boundary_scratch") != boundary_path:
+                            record["write_boundary_scratch"] = boundary_path
+                            store.replace(record, path, require_existing=True)
                     except ValueError as exc:
                         status, error = "failed", str(exc)
                         if child is None:
                             start_refusal = StartRefusal.BOUNDARY
                             refusal_reason = store.RefusalReason.WORKER_FILESYSTEM_BOUNDARY
                         return
+                elif spec.agent == "agy" and spec.mode == "read-only":
+                    agy_path = str(agy_sandbox.scratch(spec.task_id))
+                    if record.get("read_only_boundary_scratch") != agy_path:
+                        record["read_only_boundary_scratch"] = agy_path
+                        store.replace(record, path, require_existing=True)
                 provider_log = None
                 observe_agy_model_request = None
                 if spec.agent == "agy":

@@ -15,7 +15,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import jsonl_lines
 from lu_machinery.common.repo_root import product_root
 from lu_machinery.dispatcher import store
-from lu_machinery.dispatcher.environment import write_boundary_scratch_tmp
+from lu_machinery.dispatcher.environment import PLACED_BOUNDARY_KEY_ENV, write_boundary_scratch_tmp
 from lu_machinery.dispatcher.providers import is_ukrainian_content_task, load_product_sources_server
 from lu_machinery.dispatcher.providers.stream_json import SOURCES_SERVER, one_model
 from lu_machinery.dispatcher.types import ClaudeProviderRefusal, Invocation, ParsedResult, TaskSpec, mcp_failure_counts
@@ -338,7 +338,8 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         # The boundary binds this ephemeral TMPDIR writable and deletes it on exit.
         # --restricted confines Read/Glob/Grep to --add-dir, so granting scratch lets
         # reviewers inspect captures, diffs and probes without touching <task>.artifacts/.
-        argv += ["--add-dir", str(write_boundary_scratch_tmp(spec.task_id))]
+        placed_key = env.get(PLACED_BOUNDARY_KEY_ENV) or None
+        argv += ["--add-dir", str(write_boundary_scratch_tmp(spec.task_id, placed_key=placed_key))]
         if spec.options.get("require_review_verdict") not in (True, "True"):
             # Non-verdict read-only runs (recon/audits) also inspect saved deliverables here.
             argv += ["--add-dir", str(artifacts)]
@@ -348,7 +349,8 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         argv += ["--settings", _LABELLED_SETTINGS, "--setting-sources", _LABELLED_SETTING_SOURCES]
     elif slim_start:
         argv += ["--settings", _NO_SYNCED_SKILLS_SETTINGS]
-    env = {**env, **_BACKGROUND_ENV}
+    env = {key: value for key, value in env.items() if key != PLACED_BOUNDARY_KEY_ENV}
+    env.update(_BACKGROUND_ENV)
     if advisor_enabled(spec):
         argv += ["--advisor", _ADVISOR_MODEL]
         argv[argv.index("--model") + 1] = _advised_model_arg(spec.model)

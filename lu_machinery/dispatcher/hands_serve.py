@@ -1668,6 +1668,9 @@ class Host:
             "service_result": os.environ.get("SERVICE_RESULT"), "exit_code": os.environ.get("EXIT_CODE"),
             "exit_status": exit_status, "files": files, "memory": mem_stats, "tasks": tasks,
         }, root=self.root, exclusive=True)
+        from lu_machinery.dispatcher import write_boundary
+
+        write_boundary.discard_placed(f"{h}-{n}")
         return 0
 
     def exec(self, h: str, n: int) -> int:
