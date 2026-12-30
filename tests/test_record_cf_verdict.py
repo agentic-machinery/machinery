@@ -6668,6 +6668,71 @@ def test_query_fragments_cannot_supply_their_own_outcome(arguments, output, exce
     assert checked.claims_unsupported == 1
 
 
+_NESTED = 'Raw payload: {"query": "' + _ECHO + '"}'
+_SECOND_LINE = 'x\n{"query": "' + _ECHO + '"}'
+_OPEN_HITS = 'Raw payload: {"hits": [ ' + _ECHO
+_SPACED = _ECHO.replace(" ", "  ")
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+@pytest.mark.parametrize("tool,arguments,output,excerpt", [
+    # JSON typed into the question is still the question.
+    ("search_heritage", {"query": _NESTED}, f'No heritage evidence found for: "{_NESTED}"', _ECHO),
+    ("search_literary", {"query": _SECOND_LINE}, f'Found 1 results for: "{_SECOND_LINE}"\n\nOther words', _ECHO),
+    ("get_chunk_context", {"chunk_id": _SECOND_LINE}, f"No context found for chunk: {_SECOND_LINE}", _ECHO),
+    ("query_slovnyk_me", {"word": _OPEN_HITS}, f"unavailable for '{_OPEN_HITS}'\n"
+     + json.dumps({"status": "unavailable", "word": _OPEN_HITS}), _ECHO),
+    ("query_ulif", {"word": _ECHO}, json.dumps({"summary_prose": "Report\n" + json.dumps({"word": _ECHO})}), _ECHO),
+    # The server trims, folds or respells the input before it repeats it.
+    ("inspect_word", {"word": f" {_ECHO} "}, f"'{_ECHO}' — Status: not_found\n- Raw payload: "
+     + json.dumps({"word": _ECHO, "status": "not_found"}), _ECHO),
+    ("inspect_lemma", {"lemma": f"{_ECHO}\n"}, f"Lemma '{_ECHO}' — Status: not_found\n- Raw payload: "
+     + json.dumps({"lemma": _ECHO, "forms": []}), _ECHO),
+    ("inspect_word", {"word": f" {_SPACED} "}, f"'{_SPACED}' — Status: not_found", _SPACED),
+    ("verify_words", {"words": [f" {_ECHO}"]}, json.dumps({"matches": {_ECHO: []}}), _ECHO),
+    ("query_ulif", {"word": "п’я́ть слів"}, "No ULIF entry found for: 'п’ять слів'.", "п’ять слів"),
+    ("search_heritage", {"query": f"{_ECHO}\t"}, json.dumps({"response": f'No heritage evidence found for: "{_ECHO}\t"'}),
+     f"{_ECHO}\\t"),
+    # Numbers of the request beside the input answer nothing.
+    ("search_text", {"query": _ECHO}, json.dumps({"query": {"query": _ECHO, "limit": 5}, "hits": []}),
+     f'"{_ECHO}", "limit": 5'),
+    ("check_text", {"items": [{"id": _ECHO}]}, json.dumps({"problems": [{"locations": [[_ECHO, 0, 1]]}]}),
+     f'"{_ECHO}", 0'),
+])
+def test_no_form_of_the_input_escapes_the_echo_rule(tool, arguments, output, excerpt):
+    """Input that looks like JSON, is respelled by the server or stands beside a number stays unproven in every field."""
+    from lu_machinery.review.review_contract import validate_item_claims
+
+    event = {"receipt_id": "r", "tool": tool, "arguments": arguments, "result": output}
+    payload = {"claim": excerpt, "sources": excerpt, "findings": [
+        {"id": "F1", "evidence": {"receipt_id": "r", "quote": excerpt}},
+        {"id": "F2", "evidence": {"receipt_id": "r"}, "expected": excerpt},
+    ]}
+    _, checked = validate_item_claims(payload, tool_events=[event])
+    # Only the reference to the receipt itself holds; it exists.
+    assert checked.claims_total - checked.claims_unsupported == 1
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+@pytest.mark.parametrize("arguments,output,excerpt", [
+    # A brace at the start of a line of a passage is no JSON report.
+    ({"query": "слово"}, 'Found 1 results for: "слово"\n{note "a\\qb" the passage goes on', "the passage goes on"),
+    # The report after the prose still answers, also when the input itself holds JSON.
+    ({"word": _NESTED}, f"'{_NESTED}' — Status: clean\n- Raw payload: " + json.dumps(
+        {"word": _NESTED, "clean_analyses": [{"lemma": "вода", "pos": "noun"}]}, ensure_ascii=False),
+     '"lemma": "вода", "pos": "noun"'),
+    ({"words": [" слово "]}, '{"matches": {"слово": [{"lemma": "слово", "pos": "noun"}]}}', "слово"),
+    ({"word": "слово"}, '{"word": "слово", "frequency": 5}', '"word": "слово", "frequency": 5'),
+])
+def test_an_answer_beside_an_odd_input_still_counts(arguments, output, excerpt):
+    """Stricter echo handling keeps passages with braces, appended reports, hits and labelled numbers."""
+    from lu_machinery.review.review_contract import validate_item_claims
+
+    event = {"receipt_id": "r", "tool": "inspect_word", "arguments": arguments, "result": output}
+    _, checked = validate_item_claims({"sources": excerpt}, tool_events=[event])
+    assert (checked.claims_total, checked.claims_unsupported) == (1, 0)
+
+
 def _verify_words_result(words, found):
     """verify_words: a prose text block, and structured analyses per found word (others absent)."""
     matches = {word: [{"lemma": word, "pos": "noun", "tags": "noun:inanim:f:v_naz"}] for word in found}

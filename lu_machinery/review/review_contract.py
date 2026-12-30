@@ -1736,13 +1736,13 @@ class _ClaimMatcher:
                 pattern = r"(?<!\d)(?<!\d[.,])" + pattern
             if needle[-1].isdigit():
                 pattern += r"(?![.,]?\d)"
-            # A quote may include the input if it also quotes the answer. Keep
-            # offsets identical across the original and the masked search text.
+            # A quote may include the input if it also quotes the answer; a bare number is
+            # no answer. Keep offsets identical across the original and the masked text.
             parts = haystack.split(_ECHO_MARK)
             visible = "".join(part if i % 2 == 0 else _ECHO_MARK * len(part) for i, part in enumerate(parts))
             for match in re.finditer(pattern, "".join(parts)):
                 excerpt = visible[match.start():match.end()]
-                if _ECHO_MARK not in excerpt or set(re.findall(r"\w+", excerpt.casefold())) - _INPUT_LABELS:
+                if _ECHO_MARK not in excerpt or set(re.findall(r"\b[^\W\d]\w*", excerpt.casefold())) - _INPUT_LABELS:
                     return True
         return False
 
@@ -2333,39 +2333,42 @@ _LABEL = (
 
 def _answer_texts(outputs: tuple[str, ...], arguments: Any) -> tuple[str, ...]:
     """Mark only input positions. The same words in a hit remain verbatim (#3295 F14)."""
-    sent = set(_structured_source_texts(_result_arguments(arguments)))
-    variants = sent.copy()
-    for item in sent:
-        compact = " ".join(item.split())
-        variants.update((compact, _result_word_key(compact), re.sub(r"([\\|`])", r"\\\1", compact)))
-    variants.discard("")
+    def key(text: str) -> str:
+        return _result_word_key(" ".join(text.split()))
+
+    def spelling(item: str) -> str:
+        """The whole input as any reply spells it: spacing, stress marks, apostrophes and table escapes."""
+        forms = {"'": "['’ʼ]", "\\": r"\\{1,2}", "|": r"\\?\|", "`": r"\\?`", " ": r"\s+"}
+        return "".join(forms.get(c, re.escape(c)) + "[\u0300\u0301]*" * (c in "аеєиіїоуюя") for c in item.lower())
+
+    sent = {" ".join(item.split()) for item in _structured_source_texts(_result_arguments(arguments))} - {""}
+    keys = set(map(key, sent))
+    terms = "|".join(map(spelling, sorted(sent | keys, key=len, reverse=True)))
 
     def prose(text: str) -> str:
-        # Match the entire submitted string, including any embedded quotes or newlines.
-        if not text or not variants:
-            return text
         if text.startswith("invalid_input:"):
             return ""
-        terms = "|".join(map(re.escape, sorted(variants, key=len, reverse=True)))
-        labels = re.compile(
-            rf"({_LABEL})(?:{terms})|\A(?:{terms})(?= — )"
-            rf"|^- \*\*(?:{terms})(?=\*\* [—|])|^'(?:{terms})(?=' is an inflected form of:)",
-            re.I | re.M,
-        )
-        def mark(m: re.Match[str]) -> str:
-            prefix = m[1] or ""
-            return prefix + _ECHO_MARK + m[0].removeprefix(prefix) + _ECHO_MARK
-        return labels.sub(mark, text)
+        if sent:
+            text = re.sub(
+                rf"({_LABEL})\s*(?:{terms})\s*|\A\s*(?:{terms})\s*(?= — )"
+                rf"|^- \*\*\s*(?:{terms})\s*(?=\*\* [—|])|^'\s*(?:{terms})\s*(?=' is an inflected form of:)",
+                lambda m: (m[1] or "") + _ECHO_MARK + m[0][len(m[1] or ""):] + _ECHO_MARK, text, flags=re.I | re.M,
+            )
+        # Reports append whole JSON objects. Read them outside the echoes: no input is marked twice.
+        parts = text.split(_ECHO_MARK)
+        for i in range(0, len(parts), 2):
+            part, done, end = parts[i], "", 0
+            for start in re.finditer(r'(?:Raw payload:\s*|\n)(?=\{\s*["}])', part):
+                if start.end() >= end:
+                    try:
+                        _, stop = json_depth.raw_decode(part, start.end(), max_depth=_JSON_MAX_DEPTH)
+                    except ValueError:
+                        continue
+                    done, end = done + part[end:start.end()] + payload(part[start.end():stop]), stop
+            parts[i] = done + part[end:]
+        return _ECHO_MARK.join(parts)
 
-    def answer(text: str) -> str:
-        prefix = ""
-        if not text.lstrip().startswith(("{", "[")) or any(text.startswith(term + " — ") for term in variants):
-            text = prose(text)
-            # Inspection and availability reports append a JSON payload to prose.
-            payload = re.search(r"(?:Raw payload:\s*|\n)(?=\{)", text)
-            if not payload:
-                return text
-            prefix, text = text[:payload.end()], text[payload.end():]
+    def payload(text: str) -> str:
         # Keep spacing and escapes intact, tracking batch maps keyed by input.
         path: list[str] = []
         field = ""
@@ -2381,27 +2384,33 @@ def _answer_texts(outputs: tuple[str, ...], arguments: Any) -> tuple[str, ...]:
                 field = path[-1] if path else ""
                 return match[0]
             value = json_depth.loads(literal, max_depth=_JSON_MAX_DEPTH) if "\\" in literal else literal[1:-1]
+            asked = _REQUEST_FIELDS.intersection(path)
             if colon:
                 field = value
-                if _REQUEST_FIELDS.intersection(path) or (path and path[-1] in {"words", "matches"} and value in sent):
+                if asked or (path and path[-1] in {"words", "matches"} and key(value) in keys):
                     return f'"{_ECHO_MARK}{literal[1:-1]}{_ECHO_MARK}"{colon}'
                 return match[0]
-            label = field in {"word", "words", "lemma"} and value in sent
+            label = field in {"word", "words", "lemma"} and key(value) in keys
             found = {"hits", "matches", "entries", "clean_analyses", "marked_analyses"}.intersection(path)
-            if field in _REQUEST_FIELDS or _REQUEST_FIELDS.intersection(path) or (label and not found):
+            if asked or field in _REQUEST_FIELDS or (label and not found):
                 return f'"{_ECHO_MARK}{literal[1:-1]}{_ECHO_MARK}"'
             if field in {"summary_prose", "response", "completeness_note"}:
                 cleaned = prose(value)
-                if value != cleaned:
-                    return json.dumps(cleaned, ensure_ascii=False)
+                return match[0] if value == cleaned else json.dumps(cleaned, ensure_ascii=False)
             return match[0]
 
+        return _JSON_TOKENS.sub(token, text)
+
+    def answer(text: str) -> str:
+        if re.search(r"\uffff|\\uffff", text, re.I):
+            return ""
         try:
-            return prefix + _JSON_TOKENS.sub(token, text)
+            echoed = key(text).startswith(tuple(item + " — " for item in keys))
+            return prose(text) if echoed or not text.lstrip().startswith(("{", "[")) else payload(text)
         except (ValueError, RecursionError):
             return ""
 
-    return tuple(answer(text) if not re.search(r"\uffff|\\uffff", text, re.I) else "" for text in outputs)
+    return tuple(map(answer, outputs))
 
 
 def _json_text_block_values(text: str) -> Iterator[str]:
