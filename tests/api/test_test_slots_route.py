@@ -178,7 +178,7 @@ def test_alerts_route_emits_only_allowlisted_fields(client: TestClient, monkeypa
     rule_names = (Path(__file__).parent / "fixtures" / "alert_rule_names.txt").read_text(
         encoding="utf-8"
     ).splitlines()
-    assert len(rule_names) == len(set(rule_names)) == 165
+    assert len(rule_names) == len(set(rule_names)) == 167
     names = [name.replace("*", "Example") for name in rule_names]
     names.append("StateRootDiskGrowthPrivateSuffix")
     alerts[:] = [
@@ -240,6 +240,10 @@ def test_alert_copy_and_owners_map_to_fleet_areas_from_config() -> None:
     public_site = ops_router.alert_copy("PublicSiteDown")
     assert public_site is not None and public_site["owner"] == "CTO" and public_site.get("down_for_owner") is True
     assert "needs_owner" not in public_site and "own_check" not in public_site
+    for door_name in ("DoorDown", "DoorWrongKey"):
+        door = ops_router.alert_copy(door_name)
+        assert door is not None and door["owner"] == "CTO"
+        assert not ({"needs_owner", "down_for_owner", "own_check"} & set(door))
     signed_out = ops_router.alert_copy("CliHealthSignedOut")
     assert signed_out is not None and signed_out.get("needs_owner") is True
     assert ops_router.alert_owner("PRNeedsOwner") == "CTO"

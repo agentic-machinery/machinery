@@ -39,6 +39,8 @@ owners:
   DiskCensusIncomplete: Technical debt and hygiene
   DiskCensusStale: Technical debt and hygiene
   DiskCritical: Servers and security
+  DoorDown: CTO
+  DoorWrongKey: CTO
   DriverKeeperCollectErrors: Technical debt and hygiene
   DriverKeeperCtoInboxWait: CTO
   DriverKeeperCtoInboxWaitLong: CTO

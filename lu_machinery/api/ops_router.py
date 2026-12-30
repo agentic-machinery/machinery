@@ -237,6 +237,12 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | tuple[str, ...] | None, tuple[
     "DiskCritical": (
         "Server storage is nearly full", "A server is nearly out of free space; work could fail until space is freed.",
         "The infrastructure lane clears space now.", "host", ()),
+    "DoorDown": (
+        "The mailbox door does not answer", "Our computers get their mail over the slower spare way until it is back.",
+        "The lead of the servers starts it again and finds the cause.", None, ()),
+    "DoorWrongKey": (
+        "Somebody knocked with a wrong key", "A computer tried our mailbox door with a key that is wrong, unknown or out of date.",
+        "The lead of the servers looks which way it came and blocks it if it is not one of ours.", None, ()),
     "DriverKeeperCollectErrors": (
         "Area status check cannot read state", "One of our own checks is not running; nothing you use is touched.",
         "The infrastructure lane reads its log and repairs it.", None, ("own_check",)),

@@ -460,6 +460,7 @@ signals:
       - {kind: alert, ref: AccessEndsNow}
       - {kind: alert, ref: AccessEndsSoon}
       - {kind: alert, ref: CertExpirySoon}
+      - {kind: alert, ref: DoorWrongKey}
       - {kind: alert, ref: ListenerEvidenceUnavailable}
       - {kind: alert, ref: NonLoopbackListener}
       - {kind: alert, ref: RemoteHostListenerEvidenceUnavailable}
@@ -559,6 +560,7 @@ signals:
       - {kind: alert, ref: BotGatewayWakeProbeFailed}
       - {kind: alert, ref: CtoWatchCheckFailing}
       - {kind: alert, ref: CtoWatchDown}
+      - {kind: alert, ref: DoorDown}
       - {kind: alert, ref: GoatCounterExporterStale}
       - {kind: alert, ref: GoatCounterHistoryDown}
       - {kind: alert, ref: GoatCounterHistoryStale}
