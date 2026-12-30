@@ -731,6 +731,93 @@ def test_the_new_version_shows_its_own_number_and_not_the_public_one(watch: Watc
     assert next(row for row in answer["work"] if row["number"] == 8)["versions"] is None
 
 
+def test_open_pr_draft_carries_its_own_edition_record_and_prompt_language(watch: Watch, tmp_path: Path) -> None:
+    """Defect class (F1): Live._version drops editions and prompt_language so open PR drafts say not recorded and lose their record."""
+    from lu_machinery.common.repo_root import machinery_path
+
+    repo = watch.github.repo
+    idx_path = repo / f"site/page-versions/{PAGE}/index.json"
+    entry = "site/src/data/bio/entries/oleksa-dovbush/entry.json"
+    tr_rel = f"plans/teacher-reads/{PAGE}.json"
+    first = {"version": "1.0", "date": "2026-12-26", "change": "First release.", "sha256": _edition_digest(repo, PAGE, entry)}
+    _write_json(idx_path, {"schema": "page-versions.v1", "page": PAGE, "selected": first, "kept": []})
+    _write_json(repo / tr_rel, {
+        "page": PAGE, "writer": "gpt-6.3-astra", "editor": "claude-opus-5-6", "reviewer": "gemini-4-neon",
+        "recorded_at": "2026-12-26T11:00:00Z", "step_timestamps": {"draft": "2026-12-26T10:00:00Z"},
+    })
+    (repo / "plans/prompt-language.tsv").write_text("kind\tslug\tprompt_language\nbio\toleksa-dovbush\ten\n", encoding="utf-8")
+    watch.github.main = _git_commit_all(repo, "Version 1.0 with en prompt language")
+
+    def propose_draft() -> None:
+        story = repo / entry
+        story.write_text(json.dumps({**json.loads(story.read_bytes()), "title": "Draft 2.0"}))
+        draft = {**first, "version": "draft of 2.0", "date": "2026-12-30", "change": "Draft rewrite.",
+                 "sha256": _edition_digest(repo, PAGE, entry)}
+        _write_json(idx_path, {"schema": "page-versions.v1", "page": PAGE, "selected": draft, "kept": [{**first, "state": "former"}]})
+        _write_json(repo / tr_rel, {
+            "page": PAGE, "writer": "claude-opus-5-6", "editor": "gpt-6.3-astra", "reviewer": "gemini-4-neon",
+            "recorded_at": "2026-12-30T11:00:00Z",
+            "step_timestamps": {"draft": "2026-12-30T10:00:00Z", "final_read": "2026-12-30T12:00:00Z"},
+            "verdicts": {"final_read": "https://github.com/org/repo/pull/7#issuecomment-7"},
+        })
+        (repo / "plans/prompt-language.tsv").write_text("kind\tslug\tprompt_language\nbio\toleksa-dovbush\tuk\n", encoding="utf-8")
+
+    def propose_broken() -> None:
+        story = repo / entry
+        story.write_text(json.dumps({**json.loads(story.read_bytes()), "title": "Broken draft"}))
+        draft = {**first, "version": "draft of 2.0", "date": "2026-12-30", "change": "Broken draft.",
+                 "sha256": _edition_digest(repo, PAGE, entry)}
+        _write_json(idx_path, {"schema": "page-versions.v1", "page": PAGE, "selected": draft, "kept": [{**first, "state": "former"}]})
+        (repo / tr_rel).write_text("{damaged", encoding="utf-8")
+        (repo / "plans/prompt-language.tsv").write_text("bad\theader\n", encoding="utf-8")
+
+    watch.github.propose(7, propose_draft)
+    watch.github.propose(8, propose_broken)
+    watch.look()
+    answer = watch.after_github()
+
+    assert answer["page"]["prompt_language"] == "en"
+    work7 = next(row for row in answer["work"] if row["number"] == 7)
+    assert work7["prompt_language"] == "uk"
+    sel7 = work7["editions"]["selected"]
+    assert sel7["version"] == "draft of 2.0" and sel7["prompt_language"] == "uk" and sel7["status"] == "ok"
+    assert (sel7["writer"], sel7["editor"], sel7["reviewer"]) == ("claude-opus-5-6", "gpt-6.3-astra", "gemini-4-neon")
+    steps7 = {s["id"]: s for s in sel7["steps"]}
+    assert steps7["draft"]["when"] == "2026-12-30T10:00:00Z"
+    assert steps7["final_read"]["url"] == "https://github.com/org/repo/pull/7#issuecomment-7"
+    assert "2026-12-26T10:00:00Z" not in json.dumps(sel7)
+
+    work8 = next(row for row in answer["work"] if row["number"] == 8)
+    assert work8["prompt_language"] == "unreadable"
+    assert work8["editions"]["selected"]["prompt_language"] == "unreadable"
+    assert work8["editions"]["selected"]["status"] == "unreadable"
+
+    # End-to-end render from Live.look answer through pages.html's renderPage.
+    dash = machinery_path("api/dashboards")
+    inline = (dash / "pages.html").read_text(encoding="utf-8").split('<script src="/machinery.js"></script>', 1)[1].split("<script>", 1)[1].split("</script>", 1)[0]
+    script = tmp_path / "render_live.cjs"
+    script.write_text(
+        f"const assert = require('node:assert/strict');\n"
+        f"const Machinery = require({json.dumps(str(dash / 'machinery.js'))});\n{inline}\n"
+        f"const answer = {json.dumps(answer)};\n"
+        f"const html = renderPage(answer);\n"
+        f"const visible = s => s.replace(/<details[\\s\\S]*?<\\/details>/g, '').replace(/<[^>]+>/g, ' ');\n"
+        f"const [pubHtml, draft7Html, draft8Html] = html.split('New version in work');\n"
+        f"assert.match(visible(pubHtml), /Version 1\\.0[\\s\\S]*Language of the prompt: English/);\n"
+        f"assert.match(visible(draft7Html), /Version draft of 2\\.0[\\s\\S]*Language of the prompt: Ukrainian/);\n"
+        f"assert.match(visible(draft7Html), /Written by Claude Opus 5\\.6, edited by GPT 6\\.3 Astra, read by Gemini 4 Neon\\./);\n"
+        f"assert.match(visible(draft7Html), /First text · 30 Dec 2026, 10:00 UTC/);\n"
+        f"assert.ok(draft7Html.includes('href=\"https://github.com/org/repo/pull/7#issuecomment-7\"'));\n"
+        f"assert.doesNotMatch(visible(draft7Html), /26 Dec 2026, 10:00 UTC/);\n"
+        f"assert.match(draft8Html, /<span class=\"warn\">Language of the prompt cannot be read<\\/span>/);\n"
+        f"assert.match(draft8Html, /<p class=\"warn\">The record of this edition cannot be read<\\/p>/);\n"
+        f"assert.doesNotMatch(visible(draft8Html), /Language of the prompt not recorded/);\n",
+        encoding="utf-8",
+    )
+    rendered = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=30, check=False)
+    assert rendered.returncode == 0, rendered.stderr
+
+
 def test_an_edited_title_cannot_inherit_the_base_dictionary_check(watch: Watch, monkeypatch: pytest.MonkeyPatch) -> None:
     """Compare the proposed words with the checked text, even when the checkout still matches the receipt."""
     path = watch.github.repo / "site/src/data/bio/entries/oleksa-dovbush/entry.json"

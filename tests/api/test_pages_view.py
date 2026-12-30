@@ -900,3 +900,113 @@ assert.equal(scheduled.length, 1); // no further wake retry once healthy
 assert.doesNotMatch(element('pages-live').textContent, /GitHub was not read in time/);
 """)
 
+
+def test_one_page_shows_each_edition_steps_prompt_language_unreadable_distinction_and_next_version(tmp_path: Path) -> None:
+    """Defect class (AC-01/AC-02/AC-03/AC-04): editions share steps, hide unreadable records as pre-recording, show prompt language on kept rows, hardcode For 1.0, or bloat list rows."""
+    _run(tmp_path, r"""
+const sha = ch => ch.repeat(64);
+const versions = {
+  selected: {version: "1.2", date: "2026-12-29", change: "Third edition.", sha256: sha("c")},
+  kept: [
+    {version: "0.9", date: "2026-12-25", change: "Early draft.", sha256: sha("0"), state: "waiting"},
+    {version: "1.0", date: "2026-12-26", change: "First checked.", sha256: sha("a"), state: "former"},
+    {version: "1.1", date: "2026-12-27", change: "Second checked.", sha256: sha("b"), state: "former"},
+    {version: "0.9", date: "2026-12-24", change: "Broken archive.", sha256: sha("d"), state: "former"},
+  ],
+};
+const editions = {
+  selected: {
+    version: "1.2", date: "2026-12-29", change: "Third edition.", sha256: sha("c"),
+    prompt_language: "uk", status: "ok", writer: "claude-opus-5-6", editor: "gpt-6.3-astra", reviewer: "gemini-4-neon",
+    steps: [
+      {id: "write", when: "2026-12-29T10:00:00Z"},
+      {id: "final_read", when: "2026-12-29T12:00:00Z", url: "https://github.com/org/repo/pull/12#issuecomment-1"},
+    ],
+  },
+  kept: [
+    {version: "0.9", date: "2026-12-25", change: "Early draft.", sha256: sha("0"), state: "waiting", status: "none", steps: []},
+    {version: "1.0", date: "2026-12-26", change: "First checked.", sha256: sha("a"), state: "former", status: "ok",
+      writer: "claude-opus-5-6", editor: "gpt-6.3-astra", reviewer: "gemini-4-neon",
+      steps: [{id: "write", when: "2026-12-26T10:00:00Z"}, {id: "final_read", when: "2026-12-26T12:00:00Z", url: "javascript:bad()"}]},
+    {version: "1.1", date: "2026-12-27", change: "Second checked.", sha256: sha("b"), state: "former", status: "ok",
+      writer: "gpt-6.3-astra", editor: "claude-opus-5-6", reviewer: "gemini-4-neon",
+      steps: [{id: "write", when: "2026-12-27T10:00:00Z"}]},
+    {version: "0.9", date: "2026-12-24", change: "Broken archive.", sha256: sha("d"), state: "former", status: "unreadable", steps: []},
+  ],
+};
+const release = {ready: false, missing: ["sound"], verdict: "missing"};
+const item = page("lesson-01", {versions, editions, release});
+const work = [{
+  number: 20, title: "Draft 2.0", url: "https://github.com/org/repo/pull/20", head: "a".repeat(40),
+  draft: true, merged_at: null, changed_at: "2026-12-30T08:00:00Z", reason: null,
+  versions: {selected: {version: "draft of 2.0", date: "2026-12-30", change: "Rewrite.", sha256: sha("e")}, kept: []},
+  prompt_language: "en",
+  steps: [step("write", "done", {when: "2026-12-30T08:00:00Z", who: ["claude-opus-5-6"]}), step("sound", "missing")],
+}];
+
+// AC-04: list row omits edition steps and prompt language, while still fixing "For 1.2:".
+const rowText = visible(renderRow(item));
+assert.match(rowText, /For 1\.2: Sound/);
+assert.doesNotMatch(rowText, /For 1\.0:|Made before the steps were recorded|Language of the prompt|26 Dec 2026, 10:00 UTC/);
+
+// AC-01, AC-02, AC-03 on one-page view with a draft proposal.
+const html = renderPage({page: item, work});
+const [pubPart, draftPart] = html.split("New version in work");
+const keptSection = pubPart.split('<ul aria-label="Kept versions">')[1].split('</div>')[0];
+const keptItems = keptSection.split(/(?=<li>(?:waiting|former) ·)/).filter(Boolean);
+const selPart = pubPart.split('<ul aria-label="Kept versions">')[0];
+
+assert.match(visible(selPart), /Version 1\.2[\s\S]*For 1\.2: Sound[\s\S]*Language of the prompt: Ukrainian/);
+assert.match(visible(selPart), /Written by Claude Opus 5\.6, edited by GPT 6\.3 Astra, read by Gemini 4 Neon\./);
+assert.match(visible(selPart), /Text and page · 29 Dec 2026, 10:00 UTC/);
+assert.ok(selPart.includes('href="https://github.com/org/repo/pull/12#issuecomment-1"'));
+assert.doesNotMatch(visible(selPart), /26 Dec 2026, 10:00 UTC|27 Dec 2026, 10:00 UTC|30 Dec 2026, 08:00 UTC/);
+
+// Kept 0.9: pre-recording only, no prompt language, no steps.
+assert.match(visible(keptItems[0]), /Early draft\.[\s\S]*Made before the steps were recorded/);
+assert.doesNotMatch(visible(keptItems[0]), /Language of the prompt|The record of this edition cannot be read|Text and page/);
+// Kept 1.0: its own time, no javascript: URL, no prompt language, no 1.1/1.2 times.
+assert.match(visible(keptItems[1]), /Text and page · 26 Dec 2026, 10:00 UTC/);
+assert.doesNotMatch(keptItems[1], /javascript:/);
+assert.doesNotMatch(visible(keptItems[1]), /Language of the prompt|27 Dec 2026, 10:00 UTC|29 Dec 2026, 10:00 UTC/);
+// Kept 1.1: its own time and writer, no 1.0/1.2 times.
+assert.match(visible(keptItems[2]), /Written by GPT 6\.3 Astra[\s\S]*Text and page · 27 Dec 2026, 10:00 UTC/);
+assert.doesNotMatch(visible(keptItems[2]), /Language of the prompt|26 Dec 2026, 10:00 UTC|29 Dec 2026, 10:00 UTC/);
+// Broken kept record: unreadable sentence only, NEVER pre-recording.
+assert.match(visible(keptItems[3]), /The record of this edition cannot be read/);
+assert.doesNotMatch(visible(keptItems[3]), /Made before the steps were recorded|Language of the prompt/);
+
+// Draft of 2.0: For 2.0:, English prompt language, its own step, no 1.x times.
+assert.match(visible(draftPart), /Version draft of 2\.0[\s\S]*For 2\.0: Sound[\s\S]*Language of the prompt: English/);
+assert.match(visible(draftPart), /Text and page · 30 Dec 2026, 08:00 UTC/);
+assert.doesNotMatch(visible(draftPart), /29 Dec 2026, 10:00 UTC|26 Dec 2026, 10:00 UTC/);
+
+// AC-03: 0.9 -> For 1.0:, draft of 2.0 -> For 2.0:, missing prompt language -> not recorded.
+const v09 = page("lesson-02", {
+  versions: {selected: {version: "0.9", date: "2026-12-26", change: "Initial.", sha256: sha("1")}, kept: []},
+  editions: {selected: {version: "0.9", date: "2026-12-26", change: "Initial.", sha256: sha("1"), prompt_language: null, status: "none", steps: []}, kept: []},
+  release: {ready: false, missing: ["sound"], verdict: "missing"},
+});
+assert.match(visible(renderPage({page: v09})), /For 1\.0: Sound and release version[\s\S]*Language of the prompt not recorded[\s\S]*Made before the steps were recorded/);
+const vDraft = page("lesson-02", {
+  versions: {selected: {version: "draft of 2.0", date: "2026-12-30", change: "Next.", sha256: sha("2")}, kept: []},
+  release: {ready: false, missing: ["sound"], verdict: "missing"},
+});
+assert.match(visible(renderRow(vDraft)), /For 2\.0: Sound and release version/);
+
+// Unreadable prompt-language.tsv surfaces both as a page-level .warn fault and in noticeHtml workflow_errors, never as "not recorded".
+const vBrokenLang = page("lesson-02", {
+  versions: {selected: {version: "1.0", date: "2026-12-26", change: "Released.", sha256: sha("3")}, kept: []},
+  editions: {selected: {version: "1.0", date: "2026-12-26", change: "Released.", sha256: sha("3"), prompt_language: "unreadable", status: "none", steps: []}, kept: []},
+  release: {ready: true, missing: [], verdict: "proved"},
+});
+const brokenHtml = renderPage({page: vBrokenLang});
+assert.match(brokenHtml, /<span class="warn">Language of the prompt cannot be read<\/span>/);
+assert.doesNotMatch(visible(brokenHtml), /Language of the prompt not recorded/);
+const errNotice = noticeHtml(
+  {availability: "ok", stale: false, git_available: true, workflow_errors: [{file: "plans/prompt-language.tsv", error: "prompt_language_table_unreadable"}]},
+  {ageHeader: "1", boundHeader: "420", state: "fresh", receivedAt: Date.now()},
+);
+assert.match(errNotice, /plans\/prompt-language\.tsv: prompt language table unreadable/);
+""")
+

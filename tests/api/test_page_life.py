@@ -5203,3 +5203,287 @@ def test_clean_first_reading_refuses_five_planted_faults(
         assert steps_open["teacher_reread"]["status"] != "done"
         assert steps_open["publish"]["status"] != "done"
 
+
+def test_page_editions_separate_steps_per_edition_proposal_and_bundle_manifest_without_growing_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (AC-01/AC-04/AC-05): editions mix steps, leak reader prose, bloat list views, or re-read blobs."""
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    wf.update(kind="a1", url_template="/a1/{slug}/")
+    wf["pages"] = {
+        "page_file": "site/src/data/a1/lessons/{slug}/lesson.ts",
+        "discovery": ["site/src/data/a1/lessons/{slug}/lesson.ts"],
+    }
+    wf["steps"] = [
+        {"id": "write", "title": "Write", "required_for_publish": True, "needs": [],
+         "proof": {"kind": "file", "path": "site/src/data/a1/lessons/{slug}/lesson.ts"}},
+        {"id": "teacher_read", "title": "Teacher reading", "required_for_publish": True, "needs": ["write"],
+         "proof": {"kind": "teacher_read", "path": "plans/teacher-reads/a1/{slug}.json"}},
+        {"id": "final_read", "title": "Final reading", "required_for_publish": True, "needs": ["teacher_read"],
+         "proof": {"kind": "github_verdict", "profile": "ukrainian"}},
+    ]
+    _write_json(repo / "plans/workflow/a1.json", wf)
+    lesson_rel = "site/src/data/a1/lessons/lesson-01/lesson.ts"
+    _write_json(repo / lesson_rel, {"version": "1.2"})
+    sel_sha = _edition_digest(repo, "a1/lesson-01", lesson_rel)
+
+    def make_rec(write_ts: str, read_ts: str, final_ts: str, pr: int, secret: str) -> bytes:
+        return json.dumps({
+            "page": "a1/lesson-01",
+            "writer": "claude-opus-5-6",
+            "editor": "gpt-6.3-astra",
+            "reviewer": "gemini-4-neon",
+            "recorded_at": read_ts,
+            "step_timestamps": {"write": write_ts, "final_read": final_ts},
+            "verdicts": {"final_read": f"https://github.com/org/repo/pull/{pr}#issuecomment-{pr}"},
+            "response": secret,
+            "must": [{"place": "1", "issue": secret, "status": "repaired", "proof": "fixed"}],
+            "about_plan": [secret],
+        }).encode()
+
+    rec_10 = make_rec("2026-12-26T10:00:00Z", "2026-12-26T11:00:00Z", "2026-12-26T12:00:00Z", 10, "SECRET_10")
+    rec_11 = make_rec("2026-12-27T10:00:00Z", "2026-12-27T11:00:00Z", "2026-12-27T12:00:00Z", 11, "SECRET_11")
+    rec_12 = make_rec("2026-12-29T10:00:00Z", "2026-12-29T11:00:00Z", "2026-12-29T12:00:00Z", 12, "SECRET_12")
+    sha_10, sha_11 = hashlib.sha256(rec_10).hexdigest(), hashlib.sha256(rec_11).hexdigest()
+    (repo / "site/page-versions/blobs").mkdir(parents=True)
+    (repo / f"site/page-versions/blobs/{sha_10}").write_bytes(rec_10)
+    (repo / f"site/page-versions/blobs/{sha_11}").write_bytes(rec_11)
+    tr_rel = "plans/teacher-reads/a1/lesson-01.json"
+    (repo / tr_rel).parent.mkdir(parents=True)
+    (repo / tr_rel).write_bytes(rec_12)
+
+    ed09, ed10, ed11 = "1" * 64, "2" * 64, "3" * 64
+    _write_json(repo / f"site/page-versions/a1/lesson-01/{ed09}/manifest.json", {
+        "schema": "page-bundle.v1", "page": "a1/lesson-01", "sha256": ed09, "files": {}, "shared": {}, "baseline": None,
+    })
+    _write_json(repo / f"site/page-versions/a1/lesson-01/{ed10}/manifest.json", {
+        "schema": "page-bundle.v1", "page": "a1/lesson-01", "sha256": ed10,
+        "files": {tr_rel: sha_10}, "shared": {}, "baseline": None,
+    })
+    bundle_11_raw = json.dumps({
+        "schema": "page-bundle.v1", "page": "a1/lesson-01", "sha256": ed11,
+        "files": {tr_rel: sha_11}, "shared": {}, "baseline": None,
+    }).encode()
+    bundle_11_sha = hashlib.sha256(bundle_11_raw).hexdigest()
+    (repo / f"site/page-versions/a1/lesson-01/{ed11}").mkdir(parents=True)
+    (repo / f"site/page-versions/a1/lesson-01/{ed11}/{bundle_11_sha}.json").write_bytes(bundle_11_raw)
+
+    _write_json(repo / "site/page-versions/a1/lesson-01/index.json", {
+        "schema": "page-versions.v1", "page": "a1/lesson-01",
+        "selected": {"version": "1.2", "date": "2026-12-29", "change": "Third edition.", "sha256": sel_sha},
+        "kept": [
+            {"version": "0.9", "date": "2026-12-25", "change": "Initial.", "sha256": ed09, "state": "waiting"},
+            {"version": "1.0", "date": "2026-12-26", "change": "First release.", "sha256": ed10, "state": "former"},
+            {"version": "1.1", "date": "2026-12-27", "change": "Second release.", "sha256": ed11,
+             "state": "former", "bundle_sha256": bundle_11_sha},
+        ],
+    })
+    (repo / "plans/prompt-language.tsv").write_text(
+        "# From which prompt each text was written: en = an English prompt, uk = a Ukrainian prompt.\n"
+        "# For our own comparison only: no page reads this file and no learner sees it.\n"
+        "kind\tslug\tprompt_language\twritten\tnote\n"
+        "a1\tlesson-01\tuk\t2026-12-29\t\n",
+        encoding="utf-8",
+    )
+    _git_commit_all(repo, "Lesson 1 with 0.9, 1.0, 1.1 and 1.2")
+
+    page_life._read_edition_blob.cache_clear()
+    ctx = fixture_context(tmp_path)
+    snap = page_life.collect_page_life_snapshot(ctx, repo_root=repo)
+    detail = page_life.project_detail_response(snap, kind="a1", slug="lesson-01")
+    assert detail is not None
+    ed = detail["page"]["editions"]
+    assert ed["selected"]["version"] == "1.2"
+    assert ed["selected"]["prompt_language"] == "uk"
+    assert [s["id"] for s in ed["selected"]["steps"]] == ["write", "teacher_read", "final_read"]
+    assert ed["selected"]["steps"][0]["when"] == "2026-12-29T10:00:00Z"
+
+    kept_by_ver = {row["version"]: row for row in ed["kept"]}
+    assert kept_by_ver["0.9"]["status"] == "none" and kept_by_ver["0.9"]["steps"] == []
+    assert kept_by_ver["1.0"]["status"] == "ok" and kept_by_ver["1.0"]["steps"][0]["when"] == "2026-12-26T10:00:00Z"
+    assert kept_by_ver["1.1"]["status"] == "ok" and kept_by_ver["1.1"]["steps"][0]["when"] == "2026-12-27T10:00:00Z"
+    assert all("prompt_language" not in row for row in ed["kept"])
+    assert "SECRET_10" not in json.dumps(snap) and "SECRET_11" not in json.dumps(snap) and "SECRET_12" not in json.dumps(snap)
+
+    # AC-04: list views and filter index carry no edition steps.
+    for list_view in (page_life.page_filter_index(snap), page_life.project_dashboard_list(snap), page_life.project_list_response(snap)):
+        dumped = json.dumps(list_view)
+        assert '"editions"' not in dumped and "2026-12-26T10:00:00Z" not in dumped and "2026-12-27T10:00:00Z" not in dumped
+
+    # AC-05: second round hits cache by sha256 and never opens kept blob files again.
+    c1 = page_life._read_edition_blob.cache_info()
+    assert c1.misses == 2 and c1.hits == 0
+    real_read = page_life._read_regular_bytes
+
+    def fail_on_blob(path: Path, *, max_bytes: int = page_life._MAX_JSON_BYTES) -> bytes | None:
+        if "site/page-versions/blobs/" in path.as_posix():
+            raise AssertionError(f"Re-read cached blob: {path}")
+        return real_read(path, max_bytes=max_bytes)
+
+    monkeypatch.setattr(page_life, "_read_regular_bytes", fail_on_blob)
+    snap2 = page_life.collect_page_life_snapshot(ctx, repo_root=repo)
+    c2 = page_life._read_edition_blob.cache_info()
+    assert c2.misses == 2 and c2.hits == 2
+    assert snap2["pages"]["a1/lesson-01"]["editions"] == ed
+    monkeypatch.setattr(page_life, "_read_regular_bytes", real_read)
+
+    # AC-01: proposal ("draft of 2.0") stands with its own steps without borrowing 1.2's teacher-read record.
+    prop_root = tmp_path / "proposal"
+    _write_json(prop_root / lesson_rel, {"version": "2.0-draft"})
+    draft_sha = _edition_digest(prop_root, "a1/lesson-01", lesson_rel)
+    _write_json(prop_root / "site/page-versions/a1/lesson-01/index.json", {
+        "schema": "page-versions.v1", "page": "a1/lesson-01",
+        "selected": {"version": "draft of 2.0", "date": "2026-12-30", "change": "Draft rewrite.", "sha256": draft_sha},
+        "kept": [
+            {"version": "1.0", "date": "2026-12-26", "change": "First release.", "sha256": ed10, "state": "former"},
+            {"version": "1.1", "date": "2026-12-27", "change": "Second release.", "sha256": ed11,
+             "state": "former", "bundle_sha256": bundle_11_sha},
+        ],
+    })
+    (prop_root / "plans").mkdir(parents=True, exist_ok=True)
+    (prop_root / "plans/prompt-language.tsv").write_text("kind\tslug\tprompt_language\na1\tlesson-01\ten\n", encoding="utf-8")
+    prop_commit = {"sha": "f" * 40, "short_sha": "f" * 12, "date": "2026-12-30T15:00:00Z", "subject": "Draft 2.0", "pr_number": None}
+    proposal = page_life.Proposal(
+        number=99, root=prop_root, removed=frozenset(),
+        commits={lesson_rel: prop_commit, "site/page-versions/a1/lesson-01/index.json": prop_commit},
+    )
+    ctx.roots.resolved_tasks_dir.mkdir(parents=True, exist_ok=True)
+    _, commits, prs = page_life.collect_git_file_index(repo, ["plans/", "site/"])
+    clock = datetime.now(UTC)
+    token = page_life._PROPOSAL.set(proposal)
+    try:
+        prop_snap = page_life.collect_page_life_snapshot(
+            ctx, repo_root=repo, now=clock,
+            look=page_life.Look(
+                kind="a1", slug="lesson-01", head=None, history=(True, commits, prs, {}),
+                since=clock - timedelta(days=2), proposal=proposal,
+            ),
+        )
+    finally:
+        page_life._PROPOSAL.reset(token)
+    prop_ed = prop_snap["pages"]["a1/lesson-01"]["editions"]
+    assert prop_ed["selected"]["version"] == "draft of 2.0"
+    assert prop_ed["selected"]["prompt_language"] == "en"
+    assert prop_ed["selected"]["steps"] == [{"id": "write", "when": "2026-12-30T15:00:00Z"}]
+    assert "2026-12-29T10:00:00Z" not in json.dumps(prop_ed["selected"])
+    assert prop_ed["kept"][0]["steps"][0]["when"] == "2026-12-26T10:00:00Z"
+
+
+def test_missing_or_tampered_kept_edition_record_is_unreadable_not_pre_recording(tmp_path: Path) -> None:
+    """Defect class (AC-02/AC-05): missing/tampered blobs read as pre-recording, or failures stay cached after repair."""
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    _write_json(repo / "plans/workflow/bio.json", wf)
+    page_rel = wf["pages"]["page_file"].format(slug="story")
+    _write_json(repo / page_rel, {"published": True})
+    sel_sha = _edition_digest(repo, "bio/story", page_rel)
+    tr_rel = "plans/teacher-reads/bio/story.json"
+    valid_rec = json.dumps({
+        "page": "bio/story", "writer": "claude-opus-5-6", "recorded_at": "2026-12-26T11:00:00Z",
+        "step_timestamps": {"draft": "2026-12-26T10:00:00Z"},
+    }).encode()
+    missing_sha = hashlib.sha256(valid_rec).hexdigest()
+    tampered_sha = "d" * 64
+    ed_missing, ed_tampered, ed_bad_bundle = "a" * 64, "b" * 64, "c" * 64
+    _write_json(repo / f"site/page-versions/bio/story/{ed_missing}/manifest.json", {
+        "schema": "page-bundle.v1", "page": "bio/story", "sha256": ed_missing,
+        "files": {tr_rel: missing_sha}, "shared": {}, "baseline": None,
+    })
+    _write_json(repo / f"site/page-versions/bio/story/{ed_tampered}/manifest.json", {
+        "schema": "page-bundle.v1", "page": "bio/story", "sha256": ed_tampered,
+        "files": {tr_rel: tampered_sha}, "shared": {}, "baseline": None,
+    })
+    (repo / "site/page-versions/blobs").mkdir(parents=True)
+    (repo / f"site/page-versions/blobs/{tampered_sha}").write_bytes(valid_rec)  # sha256 mismatch
+    _write_json(repo / f"site/page-versions/bio/story/{ed_bad_bundle}/{'e' * 64}.json", {
+        "schema": "page-bundle.v1", "page": "bio/story", "sha256": ed_bad_bundle, "files": {}, "shared": {}, "baseline": None,
+    })
+    _write_json(repo / "site/page-versions/bio/story/index.json", {
+        "schema": "page-versions.v1", "page": "bio/story",
+        "selected": {"version": "1.2", "date": "2026-12-28", "change": "Current.", "sha256": sel_sha},
+        "kept": [
+            {"version": "0.9", "date": "2026-12-25", "change": "Missing blob.", "sha256": ed_missing, "state": "former"},
+            {"version": "1.0", "date": "2026-12-26", "change": "Tampered blob.", "sha256": ed_tampered, "state": "former"},
+            {"version": "1.1", "date": "2026-12-27", "change": "Bad bundle.", "sha256": ed_bad_bundle,
+             "state": "former", "bundle_sha256": "e" * 64},
+        ],
+    })
+    _git_commit_all(repo, "Broken kept records")
+
+    page_life._read_edition_blob.cache_clear()
+    ctx = fixture_context(tmp_path)
+    kept = page_life.collect_page_life_snapshot(ctx, repo_root=repo)["pages"]["bio/story"]["editions"]["kept"]
+    assert [row["status"] for row in kept] == ["unreadable", "unreadable", "unreadable"]
+
+    # Repairing the missing blob succeeds on the next round (failures are never cached).
+    (repo / f"site/page-versions/blobs/{missing_sha}").write_bytes(valid_rec)
+    kept2 = page_life.collect_page_life_snapshot(ctx, repo_root=repo)["pages"]["bio/story"]["editions"]["kept"]
+    assert [row["status"] for row in kept2] == ["ok", "unreadable", "unreadable"]
+    assert kept2[0]["writer"] == "claude-opus-5-6"
+
+    # Unreadable plans/prompt-language.tsv surfaces as a workflow_errors fault and prompt_language="unreadable" (never None).
+    (repo / "plans/prompt-language.tsv").write_text("not\ta\tvalid\theader\n", encoding="utf-8")
+    broken_snap = page_life.collect_page_life_snapshot(ctx, repo_root=repo)
+    assert {"file": "plans/prompt-language.tsv", "error": "prompt_language_table_unreadable"} in broken_snap["workflow_errors"]
+    assert broken_snap["pages"]["bio/story"]["editions"]["selected"]["prompt_language"] == "unreadable"
+
+
+def test_deployed_edition_waiting_for_deploy_reads_deployed_prompt_language_and_flags_unreadable(tmp_path: Path) -> None:
+    """Defect class (F2): a page waiting for deployment reports prompt_language=None instead of reading deployed_head's table."""
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    _write_json(repo / "plans/workflow/bio.json", wf)
+    page_rel = wf["pages"]["page_file"].format(slug="story")
+    _write_json(repo / page_rel, {"published": True, "v": 1})
+    sha_v1 = _edition_digest(repo, "bio/story", page_rel)
+    _write_json(repo / "site/page-versions/bio/story/index.json", {
+        "schema": "page-versions.v1", "page": "bio/story", "kept": [],
+        "selected": {"version": "1.0", "date": "2026-12-26", "change": "First release.", "sha256": sha_v1},
+    })
+    (repo / "plans/prompt-language.tsv").write_text("kind\tslug\tprompt_language\nbio\tstory\ten\n", encoding="utf-8")
+    deployed_head = _git_commit_all(repo, "Deployed 1.0 with en prompt language")
+
+    _write_json(repo / page_rel, {"published": True, "v": 2})
+    sha_v2 = _edition_digest(repo, "bio/story", page_rel)
+    _write_json(repo / "site/page-versions/bio/story/index.json", {
+        "schema": "page-versions.v1", "page": "bio/story", "kept": [],
+        "selected": {"version": "1.1", "date": "2026-12-27", "change": "Merged but not deployed.", "sha256": sha_v2},
+    })
+    (repo / "plans/prompt-language.tsv").write_text("kind\tslug\tprompt_language\nbio\tstory\tuk\n", encoding="utf-8")
+    merged_head = _git_commit_all(repo, "Merged 1.1 with uk prompt language")
+
+    ctx = fixture_context(tmp_path)
+    ctx.roots.resolved_tasks_dir.mkdir(parents=True, exist_ok=True)
+    _, commits, prs = page_life.collect_git_file_index(repo, ["plans/", "site/"])
+    clock = datetime.now(UTC)
+    snap = page_life.collect_page_life_snapshot(
+        ctx, repo_root=repo, now=clock,
+        look=page_life.Look(
+            kind="bio", slug="story", head=merged_head, deployed=deployed_head,
+            history=(True, commits, prs, {}), since=clock - timedelta(days=2),
+        ),
+    )
+    page_row = snap["pages"]["bio/story"]
+    assert page_row["editions"]["selected"]["version"] == "1.0"
+    assert page_row["prompt_language"] == "en"
+    assert page_row["editions"]["selected"]["prompt_language"] == "en"
+
+    # Unreadable table at deployed_head surfaces as "unreadable", never "not recorded" (None).
+    (repo / "plans/prompt-language.tsv").write_text("bad\theader\n", encoding="utf-8")
+    broken_deployed = _git_commit_all(repo, "Broken table at deployed head")
+    _write_json(repo / page_rel, {"published": True, "v": 3})
+    merged_head2 = _git_commit_all(repo, "Later merge")
+    snap_bad = page_life.collect_page_life_snapshot(
+        ctx, repo_root=repo, now=clock,
+        look=page_life.Look(
+            kind="bio", slug="story", head=merged_head2, deployed=broken_deployed,
+            history=(True, commits, prs, {}), since=clock - timedelta(days=2),
+        ),
+    )
+    assert snap_bad["pages"]["bio/story"]["prompt_language"] == "unreadable"
+    assert snap_bad["pages"]["bio/story"]["editions"]["selected"]["prompt_language"] == "unreadable"
+
