@@ -4623,6 +4623,29 @@ def _mirror_copy(run: placement.PlacementRun) -> None:
         store.replace(current, path, require_existing=True, settlement_retry=True)
 
 
+def restore_placed_retry(task: str, nonce: str) -> None:
+    """Recreate a lost journal only for the exact terminal run still retained by the peer."""
+    record = store.read(task, nonce)
+    if not record or record.get("task_id") != task or not _finished(record) or not (server := _placed_server(record)):
+        raise ValueError("expected a settled placed run")
+    config = placement.PlacementConfiguration.load(record.get("placement_settings_file"))
+    index = placement.ChargeIndex(placement.state_directory(store.record_path(task).parent))
+    charge = placement.Charge(server, task, nonce, placement.run_hash(task, nonce), 0, "")
+    path = index._path(server, task, nonce).with_suffix(".kept")
+    sidecar = placement.PlacementRun.record_path(index.durable_root, task, nonce)
+    launch = placement._read_placement_record(sidecar)["current_launch"]
+    placement._kept_record(index, charge, launch)
+    answer = config.hands(server).get(charge.h, launch, "kept-launch", 0, 32, timeout=config.settings.import_seconds)
+    if answer != str(launch).encode():
+        raise ValueError("placement identity mismatch")
+    with store.task_state_lock(path):
+        state = placement._kept_record(index, charge, launch)
+        if (index.lookup(server, task, nonce) or not _finished(state)
+                or state["artifacts"]["state"] != "kept"):
+            raise ValueError("expected an uncharged retained copy")
+        placement._journal_kept(index, path, charge, state, config, restored=True)
+
+
 def fetch_placed_artifacts(task: str, nonce: str) -> dict:
     """Explicitly collect a deferred tree within the original hard safety limits."""
     record = store.read(task, nonce)
@@ -4641,7 +4664,7 @@ def fetch_placed_artifacts(task: str, nonce: str) -> dict:
 def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
     """Copy a placed run's artifact files and write-recovery bundle to main; False when the peer must keep them.
 
-    Each failure sends one message whose key names the run. A message that cannot be sent raises, and the run
+    Each distinct refusal sends one message whose key names the run and reason. A message that cannot be sent raises, and the run
     stays charged until a later pass sends it.
     """
     keep = False
@@ -4649,7 +4672,7 @@ def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
     if outcome["state"] == "kept":
         keep = True
         record = run.read()
-        key = store.digest(f"placed-artifacts:{record['task_id']}:{record['nonce']}".encode())
+        key = store.digest(f"placed-artifacts:{record['task_id']}:{record['nonce']}:{outcome['error']}".encode())
         change_audit._alert(key, f"The artifact files of task {record['task_id']} could not be copied from "
                                  f"{outcome['server']} ({outcome['error']}). That server keeps the run directory as "
                                  f"trash/{outcome['run']} in its state root. See docs/runbooks/placement.md.")
@@ -4657,7 +4680,7 @@ def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
     if recovery["state"] == "kept":
         keep = True
         record = run.read()
-        key = store.digest(f"placed-recovery:{record['task_id']}:{record['nonce']}".encode())
+        key = store.digest(f"placed-recovery:{record['task_id']}:{record['nonce']}:{recovery['error']}".encode())
         change_audit._alert(key, f"The unfinished work of task {record['task_id']} could not be copied from "
                                  f"{recovery['server']} ({recovery['error']}). That server keeps the run directory as "
                                  f"trash/{recovery['run']} in its state root. See docs/runbooks/placement.md.")

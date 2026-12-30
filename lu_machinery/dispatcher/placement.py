@@ -3278,6 +3278,17 @@ def _quiesce(hands: Hands, h: str) -> bool:
     return all(state.quiet for state in reply.launches.values())
 
 
+def _journal_kept(index: ChargeIndex, path: Path, charge: Charge, record: dict[str, Any],
+                  config: PlacementConfiguration, *, restored: bool = False) -> None:
+    reason = record["artifacts"].get("error") or record.get("recovery_bundle", {}).get("error")
+    delay = config.settings.retry_interval_s
+    now = time.time()
+    _write_json(path, dict(task=charge.task_id, nonce=charge.nonce, h=charge.h, reason=reason, since=now,
+                           launch=record["current_launch"], artifacts=record["artifacts"]["state"],
+                           due=now if restored else now + delay, delay=delay, budget=config.settings.import_seconds,
+                           release=config.wheel_sha256), root=index.durable_root, exclusive=True)
+
+
 def _retain(index: ChargeIndex, hands: Hands, charge: Charge) -> None:
     """Journal before the rename. A lost reply leaves the charge, so only retain can repeat."""
     server, task, nonce = charge.server, charge.task_id, charge.nonce
@@ -3287,13 +3298,7 @@ def _retain(index: ChargeIndex, hands: Hands, charge: Charge) -> None:
             return
         if not path.exists():
             record = _read_json(PlacementRun.record_path(index.durable_root, task, nonce))
-            reason = record.get("artifacts", {}).get("error") or record.get("recovery_bundle", {}).get("error")
-            settings = PlacementConfiguration.load().settings
-            delay = settings.retry_interval_s
-            now = time.time()
-            _write_json(path, dict(task=task, nonce=nonce, h=charge.h, reason=reason, since=now,
-                                   launch=record["current_launch"], artifacts=record["artifacts"]["state"],
-                                   due=now + delay, delay=delay, budget=settings.import_seconds), root=index.durable_root)
+            _journal_kept(index, path, charge, record, PlacementConfiguration.load())
     hands.release(charge.h, keep=True)
     _measure_kept(index, hands, path, charge.h)
 
@@ -3318,48 +3323,128 @@ def _recovery_saved(tasks: Path, task: str, nonce: str, bundle: dict[str, Any] |
                         and hashlib.file_digest(stream, "sha256").hexdigest() == bundle["sha256"])
 
 
+def _kept_record(index: ChargeIndex, charge: Charge, launch: int) -> dict[str, Any]:
+    path = PlacementRun.record_path(index.durable_root, charge.task_id, charge.nonce)
+    try:
+        record = _read_placement_record(path)
+    except FileNotFoundError:
+        raise PlacementError("placement_record_missing") from None
+    except ValueError:
+        raise PlacementError("placement_record_invalid") from None
+    if ((record.get("server"), record.get("task_id"), record.get("nonce"), record.get("h"))
+            != (charge.server, charge.task_id, charge.nonce, charge.h)
+            or type(launch) is not int or launch <= 0 or type(record.get("current_launch")) is not int
+            or record["current_launch"] != launch
+            or not isinstance(record.get("artifacts"), dict)
+            or record["artifacts"].get("state") not in ("kept", "none", "promoted")
+            or not isinstance(record.get("recovery_bundle", {}), dict)):
+        raise PlacementError("placement_record_invalid")
+    return record
+
+
+def _retry_copy(index: ChargeIndex, hands: Hands, charge: Charge, row: dict[str, Any],
+                collect: Callable[[Charge], bool]) -> tuple[str, bool] | None:
+    """Return the latest refusal and whether it ends automatic attempts. Only a confirmed release returns None."""
+    record = _kept_record(index, charge, row["launch"])
+    artifacts = record["artifacts"]
+    recovery = record.get("recovery_bundle", {})
+    if (artifacts.get("omitted") or artifacts.get("deferred")) and not recovery.get("error"):
+        # An explicit fetch can replace a deferred receipt. Never re-fetch omissions.
+        return artifacts["error"], bool(artifacts.get("omitted") and not artifacts.get("deferred"))
+    copied = collect(charge)
+    # A missing sidecar can mean "never launched" to normal settlement. Require positive proof here,
+    # including after a crash between promotion and release.
+    proof = _kept_record(index, charge, row["launch"])
+    result = proof["artifacts"]
+    bundle = proof.get("recovery_bundle")
+    if not copied:
+        error = result.get("error") or (bundle or {}).get("error") or "placement_copy_incomplete"
+        return error, bool(result.get("omitted") and not result.get("deferred")) or error in {
+            "placement_recovery_unbundled_files", "placement_artifact_tree_changed",
+            "placement_import_refused:get_not_listed", "placement_import_refused:get_identity_mismatch",
+            "placement_import_refused:get_sealed_file_missing", "placement_import_refused:get_released",
+        }
+    expected = "none" if row["artifacts"] == "none" else "promoted"
+    if row["artifacts"] == "kept" and result.get("state") == "none" and "test_artifacts" in result:
+        # A newer exporter can prove that the *entire* previously refused tree was disposable test folders.
+        _test_counts(result["test_artifacts"])
+        expected = "none"
+    if (result["state"] != expected or result.get("omitted") or result.get("deferred")
+            or proof.get("recovery_checked") is not True
+            or not _recovery_saved(index.durable_root.parent, charge.task_id, charge.nonce, bundle)):
+        return "placement_copy_unverified", True
+    hands.release(charge.h)
+    return None
+
+
 def _retry_kept(index: ChargeIndex, hands: Hands, collect: Callable[[Charge], bool]) -> None:
+    config = None
     for path in (index.root / hands.server).glob("*.kept"):
         try:
+            if config is None:
+                config = PlacementConfiguration.load()
             with task_state_lock(path):
-                row = _read_json(path)
+                row = _read_placement_record(path)
                 task, nonce, h = row["task"], row["nonce"], row["h"]
-                if (time.time() < row["due"] or index.lookup(hands.server, task, nonce)
+                now = time.time()
+                upgraded = config.wheel_sha256 and config.wheel_sha256 != row.get("release")
+                if (row.get("stopped") or (not upgraded and (row.get("waiting_for_release") or now < row["due"]))
+                        or row["artifacts"] not in ("none", "promoted", "kept")
+                        or index.lookup(hands.server, task, nonce)
                         or path != index._path(hands.server, task, nonce).with_suffix(".kept")
                         or h != run_hash(task, nonce)):
                     continue
-                delay = min(row["delay"] * 2, row["budget"])
-                claimed = dict(row, due=time.time() + delay, delay=delay)
+                delay = min(config.settings.retry_interval_s if upgraded else row["delay"] * 2, row["budget"])
+                claimed = dict(row, due=now + delay, delay=delay, release=config.wheel_sha256, attempted=now,
+                               waiting_for_release=False)
                 _write_json(path, claimed, root=index.durable_root)
-            if "bytes" not in row:
-                _measure_kept(index, hands, path, h)
-            sidecar = PlacementRun.record_path(index.durable_root, task, nonce)
-            record = _read_json(sidecar)
-            if ((record["server"], record["task_id"], record["nonce"], record["h"]) != (hands.server, task, nonce, h)
-                    or not row["launch"] or record["current_launch"] != row["launch"] or not record.get("artifacts")):
-                continue
-            if ((record["artifacts"].get("omitted") or record["artifacts"].get("deferred"))
-                    and not record.get("recovery_bundle", {}).get("error")):
-                continue  # no retry can copy a refused entry or authorize a larger transfer
+            charge = Charge(hands.server, task, nonce, h, 0, "")
             try:
-                if not collect(Charge(hands.server, task, nonce, h, 0, "")):
-                    continue
+                if "bytes" not in row:
+                    _measure_kept(index, hands, path, h)
+                failure = _retry_copy(index, hands, charge, row, collect)
             except CopyPending:
-                with task_state_lock(path):
-                    if (current := _read_json(path))["due"] == claimed["due"]:  # no later retry claimed it
-                        _write_json(path, dict(current, due=row["due"], delay=row["delay"]), root=index.durable_root)
-                continue
-            # The ordinary collector treats a missing sidecar as never started. Require positive proof here.
-            proof = _read_json(sidecar)
-            expected = "none" if row["artifacts"] == "none" else "promoted"
-            if (proof["artifacts"]["state"] != expected or not proof.get("recovery_checked")
-                    or not _recovery_saved(index.durable_root.parent, task, nonce, proof.get("recovery_bundle"))):
-                continue
-            hands.release(h)
+                failure = ("", False)  # a busy lock consumes no attempt
+            except PlacementError as exc:
+                failure = (exc.code, True)
+            except HandsRefused as exc:
+                failure = (f"placement_refused:{exc.code}", False)
+            except HandsUnreachable:
+                failure = ("placement_unreachable", False)
+            except HandsReplyLost:
+                failure = ("placement_reply_lost", False)
+            except OSError:
+                failure = ("placement_store_unavailable", False)
             with task_state_lock(path):
-                _unlink_durable(path)
-        except (HandsRefused, HandsReplyLost, HandsUnreachable, OSError, ValueError, KeyError, TypeError):
-            continue  # never let a failed retry block ordinary charge reconciliation
+                current = _read_placement_record(path)
+                if (current["due"], current.get("release")) != (claimed["due"], claimed["release"]):
+                    continue  # another settlement owns the next attempt
+                if failure is None:
+                    _unlink_durable(path)
+                elif not failure[0]:
+                    for field_name in ("bytes", "sent"):
+                        if field_name in current:
+                            row[field_name] = current[field_name]
+                    _write_json(path, row, root=index.durable_root)
+                else:
+                    reason, stopped = failure
+                    # A hard limit cannot change on the same wheel. Keep backing off for
+                    # transient failures, even when they happen to have the same reason.
+                    repeated = reason == row.get("reason") and delay == row["budget"] and not upgraded
+                    if repeated and reason == "placement_import_refused:digest_mismatch":
+                        stopped = True
+                    if repeated and config.wheel_sha256 and reason in {
+                        "placement_import_refused:get_placement_artifacts_invalid_file_count",
+                        "placement_import_refused:get_placement_artifacts_invalid_directory_count",
+                        "placement_import_refused:get_placement_artifacts_invalid_byte_budget",
+                    }:
+                        current["waiting_for_release"] = True
+                    current.update(reason=reason, stopped=stopped)
+                    if stopped or current["waiting_for_release"]:
+                        current["due"] = None
+                    _write_json(path, current, root=index.durable_root)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue  # never let a damaged journal block ordinary charge reconciliation
 
 
 def _reconcile_charge(
