@@ -71,10 +71,17 @@ no model calls.
 
 The collector reads the local Prometheus instant vector for
 `lu_cli_health_info` and `lu_cli_health_last_run_timestamp_seconds`.
-Use the same opaque `server` label on both metrics. The original unlabelled
-source occupies the first slot. Readings older than 7,200 seconds, missing
-or conflicting readings, and a failed query yield `unknown`. Only differing
-known versions produce a separate item. Intake never probes a peer.
+Accepted reading age is `cli_health_schedule.interval_s + cli_health_schedule.margin_s`
+from `lu_machinery/config/stack_pins.yaml` (one 6-hour timer interval plus a
+1-hour margin). When an opaque `server` label is present it is used; unlabelled
+node targets differing by `job`/`instance` are mapped deterministically to
+opaque `server-1`, `server-2`, ... labels (`job="node"` first) so server
+addresses never appear in published items. Stale, missing, empty, or conflicting
+server readings stay `unknown` and mark the collector `degraded` with a warning
+so a whole column of `unknown` never looks like success. Host-installed tools
+without a repository pin (`pinned: unknown`, `source: host`) are reported as
+`unpinned`, while pinned tools show `pinned=<version>`. Only differing known
+versions produce a separate item. Intake never probes a peer.
 
 Release reports quote up to two complete, verified lines. The report flags
 omitted text and distinguishes missing evidence from a source search failure.

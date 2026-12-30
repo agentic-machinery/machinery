@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import math
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -185,18 +186,20 @@ def _normalize_tag_version(raw: str) -> str:
 @dataclass(frozen=True)
 class Watch:
     cli: str
-    pinned: str
+    pinned: str | None
     repo: str
     manifest: str
     page_size: int
     classify: bool
+    has_health_probe: bool = False
 
 
 def watch_from_pin(row: Mapping[str, Any]) -> Watch | None:
     config = row.get("release_watch")
     if config is None:
         return None
-    health = row.get("cli_health", {})
+    raw_health = row.get("cli_health")
+    health = {} if raw_health is None else raw_health
     if not isinstance(config, Mapping) or not isinstance(health, Mapping):
         raise ValueError("invalid watch")
     cli = health.get("cli", row.get("name"))
@@ -216,26 +219,65 @@ def watch_from_pin(row: Mapping[str, Any]) -> Watch | None:
             raise ValueError("invalid manifest URL")
     elif not isinstance(repo, str) or not re.fullmatch(r"[\w-]+/[\w-][\w.-]*", repo, re.ASCII):
         raise ValueError("invalid release repository")
-    return Watch(cli, str(row.get("pinned") or "unknown"), repo, manifest, size, config.get("classify") is True)
+    raw_pinned = row.get("pinned")
+    pinned_text = str(raw_pinned).strip() if raw_pinned is not None else ""
+    if pinned_text and pinned_text.lower() != "unknown":
+        pinned: str | None = pinned_text
+    elif row.get("source") == "host":
+        pinned = None
+    else:
+        pinned = "unknown"
+    return Watch(cli, pinned, repo, manifest, size, config.get("classify") is True, has_health_probe=bool(health))
 
 
-def _fleet_versions(now: datetime) -> dict[str, dict[str, str]]:
-    """One local instant vector. Never publish instance/job or the authentication labels."""
+def _parse_cli_health_max_age_s(data: Mapping[str, Any]) -> float | None:
+    schedule = data.get("cli_health_schedule")
+    if schedule is None:
+        return None
+    if not isinstance(schedule, Mapping):
+        raise ValueError("invalid cli_health_schedule")
+    interval = schedule.get("interval_s")
+    margin = schedule.get("margin_s")
+    if (
+        isinstance(interval, bool)
+        or not isinstance(interval, (int, float))
+        or isinstance(margin, bool)
+        or not isinstance(margin, (int, float))
+        or not math.isfinite(interval)
+        or not math.isfinite(margin)
+        or interval <= 0
+        or margin < 0
+    ):
+        raise ValueError("invalid cli_health_schedule")
+    return float(interval) + float(margin)
+
+
+def _fleet_versions(
+    now: datetime, *, max_age_s: float,
+) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, Any]], list[str]]:
+    """One local instant vector. Never publish instance/job/host or authentication labels."""
     try:
         samples = _prometheus_vector('{__name__=~"lu_cli_health_(info|last_run_timestamp_seconds)"}')
     except (OSError, ValueError, http.client.HTTPException, RecursionError):
-        return {}
-    versions: dict[str, dict[str, str]] = {}
-    fresh: set[tuple[str, str, str]] = set()
-    observations: dict[tuple[str, str, str], dict[str, str]] = {}
+        return {}, {}, ["cli_health_unavailable:prometheus"]
+
+    TargetKey = tuple[str | None, str, str]
+    observations: dict[TargetKey, dict[str, str]] = {}
+    timestamps: dict[TargetKey, float | None] = {}
+    ts_seen: set[TargetKey] = set()
+
     for sample in samples:
         labels = sample.get("metric") if isinstance(sample, dict) else None
         if not isinstance(labels, dict):
             continue
-        server = labels.get("server", "server-1")
-        if not isinstance(server, str) or not opaque_host_id(server):
-            continue
-        target = (server, str(labels.get("job", "")), str(labels.get("instance", "")))
+        raw_server = labels.get("server")
+        if raw_server is not None and str(raw_server).strip() != "":
+            if not isinstance(raw_server, str) or not opaque_host_id(raw_server):
+                continue
+            explicit_server: str | None = raw_server
+        else:
+            explicit_server = None
+        target: TargetKey = (explicit_server, str(labels.get("job", "")), str(labels.get("instance", "")))
         observed = observations.setdefault(target, {})
         value = sample.get("value")
         if not isinstance(value, list) or len(value) != 2:
@@ -244,18 +286,72 @@ def _fleet_versions(now: datetime) -> dict[str, dict[str, str]]:
             number = float(value[1])
         except (TypeError, ValueError, OverflowError):
             continue
+        if not math.isfinite(number):
+            continue
         if labels.get("__name__") == "lu_cli_health_last_run_timestamp_seconds":
-            if 0 <= now.timestamp() - number <= 7200:
-                fresh.add(target)
+            if target in ts_seen and timestamps.get(target) != number:
+                timestamps[target] = None
+            else:
+                ts_seen.add(target)
+                timestamps[target] = number
         elif labels.get("__name__") == "lu_cli_health_info" and number == 1:
             name, version = labels.get("cli"), labels.get("installed")
             if (isinstance(name, str) and isinstance(version, str) and len(version) <= 64
                     and cli_health_check.compare_behind(version, version) == 0):
                 observed[name] = version if name not in observed else "unknown"
-    for target, observed in observations.items():
-        server = target[0]
-        versions[server] = observed if target in fresh and server not in versions else {}
-    return versions
+
+    versions: dict[str, dict[str, str]] = {}
+    server_health: dict[str, dict[str, Any]] = {}
+    warnings: list[str] = []
+
+    def evaluate(server: str, target: TargetKey) -> None:
+        observed = observations[target]
+        ts = timestamps.get(target)
+        if ts is None:
+            versions[server] = {}
+            server_health[server] = {"status": "missing_timestamp"}
+            warnings.append(f"cli_health_missing_timestamp:{server}")
+            return
+        age_s = now.timestamp() - ts
+        if 0 <= age_s <= max_age_s:
+            versions[server] = observed
+            server_health[server] = {"status": "ok", "age_s": round(age_s, 1)}
+        else:
+            versions[server] = {}
+            server_health[server] = {"status": "stale", "age_s": round(age_s, 1)}
+            warnings.append(f"cli_health_stale:{server}")
+
+    explicit_by_server: dict[str, list[TargetKey]] = {}
+    unlabelled: list[TargetKey] = []
+    for target in observations:
+        if target[0] is not None:
+            explicit_by_server.setdefault(target[0], []).append(target)
+        else:
+            unlabelled.append(target)
+
+    used_servers = set(explicit_by_server)
+    for server in sorted(explicit_by_server):
+        targets = explicit_by_server[server]
+        if len(targets) > 1:
+            versions[server] = {}
+            server_health[server] = {"status": "conflict"}
+            warnings.append(f"cli_health_conflict:{server}")
+        else:
+            evaluate(server, targets[0])
+
+    unlabelled.sort(key=lambda t: (t[1] != "node", t[1], t[2]))
+    next_slot = 1
+    for target in unlabelled:
+        if target[1] == "node_remote" and next_slot == 1:
+            next_slot = 2
+        while f"server-{next_slot}" in used_servers:
+            next_slot += 1
+        server = f"server-{next_slot}"
+        used_servers.add(server)
+        next_slot += 1
+        evaluate(server, target)
+
+    return versions, server_health, warnings
 
 
 def _is_newer_than_installed(candidate: str, installed: str | None) -> bool:
@@ -472,6 +568,11 @@ def collect_cli_releases(
         data = read_runtime_yaml(stack_pins_path or cli_health_check.default_config_path())
         if not isinstance(data, dict) or not isinstance(data.get("pins"), list):
             raise ValueError("missing pins")
+        max_age_s = _parse_cli_health_max_age_s(data)
+        if max_age_s is None and stack_pins_path is not None:
+            default_data = read_runtime_yaml(cli_health_check.default_config_path())
+            if isinstance(default_data, Mapping):
+                max_age_s = _parse_cli_health_max_age_s(default_data)
         watches: dict[str, Watch] = {}
         for row in data["pins"]:
             if not isinstance(row, dict):
@@ -487,25 +588,46 @@ def collect_cli_releases(
         return CollectorResult("cli", "error", errors=("invalid_release_watch",))
 
     names = tuple(watches) if clis is None else clis
+    live_health = installed_versions is None and installed_probe is None
+    server_health: dict[str, dict[str, Any]] = {}
+    health_warnings: list[str] = []
     if installed_versions is not None:
         fleet = {"server-1": dict(installed_versions)}
     elif installed_probe is not None:
         fleet = {"server-1": {name: installed_probe(name) or "unknown" for name in names}}
     else:
-        fleet = _fleet_versions(current_now)
+        if max_age_s is None:
+            return CollectorResult("cli", "error", errors=("invalid_cli_health_schedule",))
+        fleet, server_health, health_warnings = _fleet_versions(current_now, max_age_s=max_age_s)
+
+    prom_unavailable = "cli_health_unavailable:prometheus" in health_warnings
     if len(fleet) < 2:
         for label in ("server-1", "server-2"):
-            fleet.setdefault(label, {})
+            if label not in fleet:
+                fleet[label] = {}
+                if live_health:
+                    server_health.setdefault(label, {"status": "unavailable" if prom_unavailable else "missing"})
+                    if not prom_unavailable:
+                        health_warnings.append(f"cli_health_missing:{label}")
             if len(fleet) == 2:
                 break
 
+    probed_names = [n for n in names if n in watches and watches[n].has_health_probe]
+    if live_health and probed_names:
+        for server in sorted(fleet):
+            if server_health.get(server, {}).get("status") == "ok" and not any(
+                fleet[server].get(n) for n in probed_names
+            ):
+                server_health[server] = {**server_health[server], "status": "empty"}
+                health_warnings.append(f"cli_health_empty:{server}")
+
     all_items: list[IntakeItem] = []
-    errors: list[str] = []
+    fetch_errors: list[str] = []
     cli_meta: dict[str, Any] = {}
     for cli_name in names:
         watch = watches.get(cli_name)
         if watch is None:
-            errors.append(f"unknown_cli:{cli_name}")
+            fetch_errors.append(f"unknown_cli:{cli_name}")
             continue
         versions = {s: fleet[s].get(cli_name) or "unknown" for s in sorted(fleet)}
         known = [v for v in versions.values() if v != "unknown"]
@@ -526,7 +648,8 @@ def collect_cli_releases(
                 fetcher=fetcher or _default_fetcher, installed=installed, baseline=baseline,
                 now=current_now, lookback_days=lookback_days, timeout=timeout, max_bytes=max_bytes,
             )
-        prefix = f"{status_line}, pinned={watch.pinned}. "
+        pin_part = f"pinned={watch.pinned}" if watch.pinned is not None else "unpinned"
+        prefix = f"{status_line}, {pin_part}. "
         for index, item in enumerate(items):
             all_items.append(replace(
                 item, context=(prefix + item.context)[:_CONTEXT_LIMIT], summary=safe_summary(prefix + item.summary),
@@ -543,11 +666,22 @@ def collect_cli_releases(
                 source=f"cli-watch:{cli_name}", topic="ai", projects=("machinery",), urgency="daily",
                 summary=safe_summary(f"{cli_name} version difference: {prefix}"), collector="cli", severity="medium",
             ))
-        errors.extend(errs)
+        fetch_errors.extend(errs)
         cli_meta[cli_name] = {**meta, "installed_by_server": versions, "pinned": watch.pinned}
 
-    status: CollectorStatus = "ok" if not errors else ("degraded" if len(errors) < len(names) else "error")
+    all_errors = [*fetch_errors, *health_warnings]
+    if fetch_errors and len(fetch_errors) >= len(names):
+        status: CollectorStatus = "error"
+    elif all_errors:
+        status = "degraded"
+    else:
+        status = "ok"
+    metadata: dict[str, Any] = {"baseline": baseline, "clis": cli_meta}
+    if live_health:
+        metadata["max_age_s"] = max_age_s
+        metadata["fleet_health"] = server_health
+        metadata["warnings"] = list(health_warnings)
     return CollectorResult(
-        collector="cli", status=status, items=tuple(all_items), errors=tuple(errors),
-        metadata={"baseline": baseline, "clis": cli_meta},
+        collector="cli", status=status, items=tuple(all_items), errors=tuple(all_errors),
+        metadata=metadata,
     )
