@@ -1770,6 +1770,102 @@ def test_tombstones_pruned_after_retention(peer: PeerHost, capfd: pytest.Capture
     assert peer.call("check", h=runs["unfinished"][1])[0]["fence"] is True
 
 
+def test_stray_entries_in_runs_are_skipped_and_warned_without_hiding_real_runs(
+    peer: PeerHost, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: a stray folder or file in ``runs/`` breaks ``hands_serve`` ``list`` and stops main from
+    collecting real runs.
+
+    Non-run names are skipped and named in ``warnings`` while all real runs are still listed and accepted by
+    ``SshHands.list()`` / ``placement._inventory()``. A valid-named run folder with missing or unreadable content
+    is not treated as a stray and keeps failing as before.
+    """
+    spec = {"branch": "review/x", "origin_url": ORIGIN, "head": peer.head, "base": peer.head}
+    first_nonce, second_nonce = "1" * 32, "2" * 32
+    first_h, second_h = pl.run_hash(TASK, first_nonce), pl.run_hash(TASK, second_nonce)
+    for label, nonce, h in (("first", first_nonce, first_h), ("second", second_nonce, second_h)):
+        prepared = peer.call("prepare", h=h, task_id=TASK, nonce=nonce, spec={**spec, "branch": f"review/{label}"})
+        assert prepared[0]["ok"], prepared
+
+    runs_dir = peer.host.root / "runs"
+    stray_dir = runs_dir / "stray-folder"
+    stray_file = runs_dir / "stray-file.txt"
+    stray_dir.mkdir()
+    stray_file.write_bytes(b"not a run\n")
+
+    reply = peer.call("list")[0]
+    assert reply["ok"] is True
+    assert set(reply["runs"]) == {first_h, second_h}
+    warnings = reply.get("warnings")
+    assert isinstance(warnings, list)
+    assert any("stray-folder" in item for item in warnings), warnings
+    assert any("stray-file.txt" in item for item in warnings), warnings
+
+    # Main's reader (SshHands.list + placement._inventory) accepts the reply with warnings today.
+    def transport(argv: list[str], stdin: bytes, *_rest: Any, **_kw: Any) -> tuple[int, bytes, bool]:
+        out = io.BytesIO()
+        code = hs.serve(peer.host, argv[-1], io.BytesIO(stdin), out)
+        return code, out.getvalue(), True
+
+    monkeypatch.setattr(hands_ssh, "_run", transport)
+    hands = SshHands(
+        SERVER, address=LOOPBACK, host_key_alias=SERVER, identity_file="/key", known_hosts_file="/known",
+        bind_address=LOOPBACK, private_network_subnet_cidr="127.0.0.0/8",
+    )
+    inventory = pl._inventory(hands)
+    assert set(inventory) == {first_h, second_h}
+    assert (inventory[first_h].task_id, inventory[first_h].nonce) == (TASK, first_nonce)
+    assert (inventory[second_h].task_id, inventory[second_h].nonce) == (TASK, second_nonce)
+
+    # A folder with a valid run hash but missing or damaged run.json is not a stray.
+    damaged = runs_dir / ("0" * 24)
+    damaged.mkdir()
+    damaged_reply = peer.call("list")[0]
+    assert damaged_reply["ok"] is True and ("0" * 24) in damaged_reply["runs"]
+    assert not any(("0" * 24) in item for item in damaged_reply["warnings"])
+    with pytest.raises(pl._ReplyInvalid):
+        pl._inventory(hands)
+    (damaged / "run.json").write_bytes(b"not json")
+    assert peer.call("list")[0] == {"ok": False, "code": "record_invalid"}
+
+    shutil.rmtree(damaged)
+    stray_dir.rmdir()
+    stray_file.unlink()
+    clean = peer.call("list")[0]
+    assert clean["ok"] is True and set(clean["runs"]) == {first_h, second_h} and "warnings" not in clean
+
+
+def test_stray_entries_in_tombstones_are_skipped_and_do_not_break_list(peer: PeerHost) -> None:
+    """Defect class: a stray file or folder in ``tombstones/`` breaks ``hands_serve`` ``list`` during tombstone
+    expiry (``record_invalid``) or aborts expiry before later expired tombstones are pruned."""
+    spec = {"branch": "review/x", "origin_url": ORIGIN, "head": peer.head, "base": peer.head}
+    keep_nonce, old_nonce = "d" * 32, "e" * 32
+    keep_h, old_h = pl.run_hash(TASK, keep_nonce), pl.run_hash(TASK, old_nonce)
+    for label, nonce, h in (("keep", keep_nonce, keep_h), ("old", old_nonce, old_h)):
+        prepared = peer.call("prepare", h=h, task_id=TASK, nonce=nonce, spec={**spec, "branch": f"review/{label}"})
+        assert prepared[0]["ok"], prepared
+    assert peer.call("release", h=old_h)[0] == {"ok": True}
+
+    tombstones = peer.host.root / "tombstones"
+    stray_file = tombstones / "00-stray-note.txt"
+    stray_dir = tombstones / "01-stray-dir"
+    stray_file.write_bytes(b"not json")
+    stray_dir.mkdir()
+    expired = time.time() - peer.host.settings.tombstone_retention_s - 60
+    for path in (peer.host.tombstone(old_h), stray_file, stray_dir):
+        os.utime(path, (expired, expired))
+
+    reply = peer.call("list")[0]
+    assert reply["ok"] is True
+    assert set(reply["runs"]) == {keep_h}
+    warnings = reply.get("warnings")
+    assert isinstance(warnings, list)
+    assert any("00-stray-note.txt" in item for item in warnings), warnings
+    assert any("01-stray-dir" in item for item in warnings), warnings
+    assert stray_file.is_file() and stray_dir.is_dir()
+    assert not peer.host.tombstone(old_h).exists()
+
+
 # ----------------------------------------------------------------------------------------------- real sshd
 
 
