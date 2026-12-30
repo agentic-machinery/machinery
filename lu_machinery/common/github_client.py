@@ -82,8 +82,15 @@ CACHE_SCHEMA = (
 )
 
 CALLS_PER_MINUTE = 60
-PACE_WAIT_SECONDS = 65  # not-a-parameter: fixed rolling-minute slot wait bound (#3170)
-"""How long one call may wait for a pacing slot, independent of its own single-read timeout."""
+PACE_WAIT_SECONDS = 900  # not-a-parameter: fixed rolling-minute slot wait bound (#3170)
+"""How long one call without its own time_limit may wait for a pacing slot, independent of its single-read timeout.
+
+At 60 sends per rolling minute, 900 seconds covers about 900 waiting reads from one caller (enough for
+large multi-threaded bursts such as 40 waiting pages in page_proof). Waiting reads of one caller are
+not ordered among themselves; another caller has its own 60/minute allowance and waits 0 seconds.
+Callers with a ``time_limit`` keep their shorter bound automatically because ``_pace`` takes
+``min(wait_end, requests_end)``.
+"""
 RESERVE = 10
 """GraphQL and search pools: a non-landing call is refused at or below this many remaining."""
 LANDING_RESERVE = 500

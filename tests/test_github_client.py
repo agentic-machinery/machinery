@@ -432,7 +432,7 @@ def test_pacing_wait_cap_and_oversleep_release_slot(tmp_path, monkeypatch):
         return gh.Response(200, {}, b"{}")
 
     client = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send)
-    # 1) Loser whose second wait would exceed PACE_WAIT_SECONDS (65s) is refused with reason='pacing' and free time.
+    # 1) Loser whose next wait would exceed PACE_WAIT_SECONDS (900s) is refused with reason='pacing' and free time.
     with client._db() as db:
         gh.github_usage.record(db, endpoint="GET user", status=200, now=START - 50)
         for _ in range(59):
@@ -442,16 +442,15 @@ def test_pacing_wait_cap_and_oversleep_release_slot(tmp_path, monkeypatch):
 
     def steal_slot(seconds):
         advance(seconds)
-        # Another caller takes the slot that just opened at START + 10; next slot is START + 60 (+50s, total 60s).
-        # Fill 60 rows at START + 10 so the next slot is START + 70 (total wait 70s > 65s cap).
+        # Another caller takes each opening minute until total wait reaches 910s (> 900s cap).
         with client._db() as db:
             for _ in range(60):
                 gh.github_usage.record(db, endpoint="GET user", status=200, now=clock.now)
 
     monkeypatch.setattr(clock, "sleep", steal_slot)
     refused = client.request("GET", "user", timeout=30, fresh=True)
-    assert (refused.error, refused.reason, refused.reset_at) == ("github_rate_limited", "pacing", START + 70)
-    assert clock.waits == [10] and not sent
+    assert (refused.error, refused.reason, refused.reset_at) == ("github_rate_limited", "pacing", START + 910)
+    assert clock.waits == [10, *([60] * 14)] and not sent
 
     # 2) Oversleeping past a total deadline deletes the provisional slot and refuses with reason='pacing'.
     clock.waits.clear()
@@ -465,3 +464,246 @@ def test_pacing_wait_cap_and_oversleep_release_slot(tmp_path, monkeypatch):
     with client._db() as db:
         provisional = db.execute("SELECT count(*) FROM usage WHERE at=? AND outcome='sent'", (clock.now,)).fetchone()[0]
     assert provisional == 0
+
+
+def test_forty_pages_in_many_threads_zero_lost_and_other_caller_unblocked(tmp_path, monkeypatch):
+    """AC-02/AC-04: 40 waiting pages (600 reads) in many threads lose 0 reads at <=60/min while another caller waits 0s."""
+    local = threading.local()
+    other_waits: list[float] = []
+    other_sent_at: list[float] = []
+    other_result: list[gh.Result] = []
+    page_send_times: list[float] = []
+    send_lock = threading.Lock()
+    db_lock = threading.Lock()
+
+    pages, reads_per_page, pool_workers = 40, 15, 7
+    total_reads = pages * reads_per_page
+
+    class CoordinatedClock:
+        """Advance fake time only when every active page_proof worker is parked in sleep (no in-flight send)."""
+
+        def __init__(self, active_workers: int):
+            self.now = float(START)
+            self.cond = threading.Condition()
+            self.active = active_workers
+            self.sleeping = 0
+            self.pending_targets: list[float] = []
+            self.minute1_full = False
+            self.overtaken_sleeping = False
+            self.other_done = False
+            self.minute2_full = False
+            monkeypatch.setattr(gh, "time", self)
+            monkeypatch.setattr(gh.github_usage, "time", self)
+
+        def time(self):
+            with self.cond:
+                local.last_wall = self.now
+                return self.now
+
+        def monotonic(self):
+            with self.cond:
+                return self.now
+
+        def _maybe_advance(self):
+            if self.active == 0 or self.sleeping < self.active:
+                return
+            if self.now == START and not self.other_done:
+                return
+            if self.now == START + 60 and not self.minute2_full:
+                self.minute2_full = True
+                self.cond.notify_all()
+                return
+            if self.pending_targets:
+                next_now = min(self.pending_targets)
+                if next_now > self.now:
+                    self.now = next_now
+                    self.cond.notify_all()
+
+        def worker_done(self, *, is_overtaken: bool = False):
+            with self.cond:
+                self.active -= 1
+                if is_overtaken:
+                    self.overtaken_sleeping = True
+                self._maybe_advance()
+                self.cond.notify_all()
+
+        def mark_other_done(self):
+            with self.cond:
+                self.other_done = True
+                self._maybe_advance()
+                self.cond.notify_all()
+
+        def sleep(self, seconds):
+            assert 0 < seconds <= 60
+            who = getattr(local, "role", "pool")
+            wall = getattr(local, "last_wall", self.now)
+            target = wall + seconds
+            with self.cond:
+                if who == "other":
+                    other_waits.append(seconds)
+                    # Unblock clock advance so a broken shared-bucket query fails assertions instead of deadlocking.
+                    self.other_done = True
+                    self._maybe_advance()
+                    assert self.cond.wait_for(lambda: self.now >= target, timeout=10), "other caller sleep stalled"
+                    return
+                if who == "overtaken":
+                    sleeps = getattr(local, "sleeps", 0) + 1
+                    local.sleeps = sleeps
+                    if sleeps == 1:
+                        self.sleeping += 1
+                        self.overtaken_sleeping = True
+                        self._maybe_advance()
+                        self.cond.notify_all()
+                        assert self.cond.wait_for(lambda: self.minute2_full, timeout=10), "minute 2 never filled"
+                        self.sleeping -= 1
+                        return
+                elif wall == START and not self.minute1_full:
+                    self.minute1_full = True
+                    self.cond.notify_all()
+                self.sleeping += 1
+                self.pending_targets.append(target)
+                self._maybe_advance()
+                assert self.cond.wait_for(lambda: self.now >= target, timeout=10), f"sleep until {target} stalled"
+                self.pending_targets.remove(target)
+                self.sleeping -= 1
+
+    clock = CoordinatedClock(active_workers=pool_workers + 1)
+    monkeypatch.setattr(
+        gh.github_usage,
+        "caller",
+        lambda: "other_program" if getattr(local, "role", "") == "other" else "page_proof",
+    )
+    # Serialize fixture SQLite transactions so OS scheduling delays cannot trip the 250ms best-effort fallback.
+    orig_db = gh.GitHubClient._db
+
+    @gh.contextmanager
+    def _serialized_fixture_db(self, *, quick=False):
+        with db_lock, orig_db(self, quick=quick) as db:
+            yield db
+
+    monkeypatch.setattr(gh.GitHubClient, "_db", _serialized_fixture_db)
+
+    def send(method, endpoint, headers, body, timeout):
+        now = clock.time()
+        with send_lock:
+            if getattr(local, "role", "") == "other":
+                other_sent_at.append(now)
+            else:
+                page_send_times.append(now)
+        return gh.Response(200, {}, b"{}")
+
+    def run_other():
+        local.role = "other"
+        try:
+            with clock.cond:
+                assert clock.cond.wait_for(lambda: clock.overtaken_sleeping, timeout=10), "burst never entered pacing"
+            client = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send)
+            other_result.append(client.request("GET", "repos/o/r/issues/999", timeout=30, fresh=True))
+        finally:
+            clock.mark_other_done()
+
+    results: list[gh.Result] = []
+    results_lock = threading.Lock()
+    next_idx = iter(range(1, total_reads))
+    idx_lock = threading.Lock()
+
+    def run_overtaken():
+        local.role = "overtaken"
+        local.sleeps = 0
+        try:
+            with clock.cond:
+                assert clock.cond.wait_for(lambda: clock.minute1_full, timeout=10), "minute 1 never filled"
+            client = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send)
+            res = client.request("GET", "repos/o/r/commits/c0", timeout=30, fresh=True)
+            with results_lock:
+                results.append(res)
+        finally:
+            clock.worker_done(is_overtaken=True)
+
+    def pool_worker():
+        local.role = "pool"
+        client = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send)
+        try:
+            while True:
+                with idx_lock:
+                    idx = next(next_idx, None)
+                if idx is None:
+                    return
+                res = client.request("GET", f"repos/o/r/commits/c{idx}", timeout=30, fresh=True)
+                with results_lock:
+                    results.append(res)
+        finally:
+            clock.worker_done()
+
+    other_thread = threading.Thread(target=run_other)
+    overtaken_thread = threading.Thread(target=run_overtaken)
+    workers = [threading.Thread(target=pool_worker) for _ in range(pool_workers)]
+    other_thread.start()
+    overtaken_thread.start()
+    for t in workers:
+        t.start()
+    for t in [*workers, overtaken_thread, other_thread]:
+        t.join(timeout=30)
+        assert not t.is_alive()
+
+    lost = [r for r in results if r.error is not None]
+    assert len(results) == total_reads
+    assert not lost, f"lost {len(lost)} reads; first: {lost[0].error}/{lost[0].reason}"
+    assert len(page_send_times) == total_reads
+    assert all(sum(at - 60 < t <= at for t in page_send_times) <= gh.CALLS_PER_MINUTE for at in page_send_times)
+    assert clock.now - START >= 540
+    assert other_result and other_result[0].error is None
+    assert other_sent_at == [START]
+    assert other_waits == []
+
+
+def test_caller_time_limit_still_bounds_wait_below_900s_cap(tmp_path, monkeypatch):
+    """AC-03: raising PACE_WAIT_SECONDS to 900 keeps caller time_limit refusals and timeouts unchanged."""
+    clock = Minute(monkeypatch)
+    sent: list[tuple[float, float | None]] = []
+
+    def send(method, endpoint, headers, body, timeout):
+        sent.append((clock.now, timeout))
+        return gh.Response(200, {}, b"{}")
+
+    client = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send)
+    with client._db() as db:
+        for _ in range(60):
+            gh.github_usage.record(db, endpoint="GET user", status=200, now=START)
+
+    # 1) Short caller limit (5s) refuses immediately when next slot is 60s away.
+    with gh.time_limit(5):
+        refused_short = client.request("GET", "user", timeout=30, fresh=True)
+    assert (refused_short.error, refused_short.reason, refused_short.reset_at) == (
+        "github_rate_limited",
+        "pacing",
+        START + 60,
+    )
+    assert clock.waits == [] and not sent
+
+    # 2) 65s caller limit sleeps once for 60s, then refuses if slot is stolen instead of waiting up to 900s.
+    advance = clock.sleep
+
+    def steal_at_minute_two(seconds):
+        advance(seconds)
+        with client._db() as db:
+            for _ in range(60):
+                gh.github_usage.record(db, endpoint="GET user", status=200, now=clock.now)
+
+    monkeypatch.setattr(clock, "sleep", steal_at_minute_two)
+    with gh.time_limit(65):
+        refused_limit = client.request("GET", "user", timeout=30, fresh=True)
+    assert (refused_limit.error, refused_limit.reason, refused_limit.reset_at) == (
+        "github_rate_limited",
+        "pacing",
+        START + 120,
+    )
+    assert clock.waits == [60] and not sent
+
+    # 3) Caller limit (75s) that fits a 60s wait sends with the remaining 15s timeout.
+    clock.waits.clear()
+    monkeypatch.setattr(clock, "sleep", advance)
+    with gh.time_limit(75):
+        ok = client.request("GET", "user", timeout=30, fresh=True)
+    assert ok.error is None
+    assert clock.waits == [60] and sent == [(START + 120, 15)]
