@@ -49,6 +49,7 @@ from urllib.parse import urlsplit
 from lu_machinery import state_paths
 from lu_machinery.agent_runtime import agy_accounts
 from lu_machinery.common import json_depth, task_scratch
+from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
 from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
 from lu_machinery.common.safe_open import safe_open_below
@@ -875,7 +876,9 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
 
 
 def _git_blob(data: bytes) -> str:
-    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+    """Git's own name for these bytes, which is SHA-1 in our repositories."""
+    return hashlib.sha1(  # nosemgrep: python.lang.security.insecure-hash-algorithm-sha1
+        b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
 
 
 def _published_commits(clone: Path, wanted: Collection[str]) -> dict[str, list[str]]:
@@ -912,7 +915,7 @@ def _published_rows(raw: bytes, paths: Collection[str]) -> dict[str, list[dict[s
         if (not isinstance(row, dict) or set(row) != {"path", "mode", "blob", "repository", "commit", "size"}
                 or not _safe_relative(row["path"]) or row["mode"] not in ("100644", "100755")
                 or type(row["size"]) is not int or not isinstance(row["repository"], str)
-                or any(not isinstance(row[key], str) or not re.fullmatch("[0-9a-f]{40}", row[key]) for key in ("blob", "commit"))):
+                or not is_commit_id(row["blob"]) or not is_commit_id(row["commit"])):
             raise PlacementImportRefused("published_invalid")
     names = [*paths, *(row["path"] for row in rows)]
     dirs = {str(parent) for name in names for parent in Path(name).parents}

@@ -864,7 +864,7 @@ def test_repeat_limit_waits_for_release_after_backoff_ceiling(refused, monkeypat
 
 def run_git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=cwd,
-                          check=True, capture_output=True, text=True).stdout.strip()
+                          check=True, capture_output=True, text=True, timeout=60).stdout.strip()
 
 
 def tree_of(root: Path) -> dict[str, tuple[bytes, bool]]:
@@ -909,8 +909,9 @@ class Copied(Transfer):
         monkeypatch.setattr(git, "resolve_repo", lambda key: (self.main, {}) if key == "org/repo" else pytest.fail(key))
         copy = self.source / "repo"
         copy.mkdir()
-        archive = subprocess.run(["git", "archive", "side"], cwd=origin, check=True, capture_output=True).stdout
-        subprocess.run(["tar", "x", "-C", str(copy)], input=archive, check=True)
+        archive = subprocess.run(["git", "archive", "side"], cwd=origin, check=True, capture_output=True,
+                                 timeout=60).stdout
+        subprocess.run(["tar", "x", "-C", str(copy)], input=archive, check=True, timeout=60)
         (copy / "dir 7" / "a").write_text("a7!")
         (self.source / "old").write_text("old")  # published once, no longer on the tip
         (self.source / "note.md").write_text("finding")
