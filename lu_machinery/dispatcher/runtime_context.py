@@ -69,7 +69,11 @@ def worker_reads(task_id: str, *, root: Path | None = None) -> list[Path]:
 def report_instruction(spec: TaskSpec) -> str:
     # Standalone skill catalog readers render the header without any task options.
     options = getattr(spec, "options", {})
-    return change_report.STRUCTURED if options.get("output_schema_path") else change_report.TEXT
+    instruction = change_report.STRUCTURED if options.get("output_schema_path") else change_report.TEXT
+    if options.get("require_review_verdict") == "True" and spec.mode == "read-only":
+        instruction += ("Unpack checkouts, builds and downloads under $TMPDIR. "
+                        f"Put only files the recipient needs in {spec.task_id}.artifacts/.\n")
+    return instruction
 
 
 def prompt(spec: TaskSpec, launch_prompt: bytes | None = None, *, placed_tasks: Path | None = None) -> bytes:
@@ -525,9 +529,6 @@ def build(
         from lu_machinery.dispatcher.agy_sandbox import REVIEW_MAIN_ENV, review_lock_notice
 
         notice, main = review_lock_notice(spec.worktree)
-        if spec.options.get("require_review_verdict") == "True":
-            notice += (f"Unpack checkouts, builds and downloads under $TMPDIR. "
-                       f"Put only files the recipient needs in {spec.task_id}.artifacts/.\n")
         body = notice.encode() + body
         invocation.env.pop(REVIEW_MAIN_ENV, None)
         if main is not None:

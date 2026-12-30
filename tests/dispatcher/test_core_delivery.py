@@ -643,6 +643,7 @@ def test_placed_reviewer_gets_temporary_and_delivery_locations(tmp_path):
     view.mkdir()
     original = spec.prompt_file.read_bytes()
     body = runtime_context.build(spec, {}, placed_tasks=view).stdin
-    assert body.endswith(original)
-    assert b"$TMPDIR" in body and b"delivery.artifacts" in body
+    header, request = body.split(b"\n</dispatch-context>\n\n", 1)
+    assert request == original
+    assert b"$TMPDIR" in header and b"delivery.artifacts" in header
     assert spec.prompt_file.read_bytes() == original
