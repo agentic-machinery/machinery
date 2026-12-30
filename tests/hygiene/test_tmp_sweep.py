@@ -8,6 +8,7 @@ import os
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ from lu_machinery.hygiene.retention_engine import reap_attributed_temp
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
+_REAL_PROCESS_SNAPSHOT = sweep.process_snapshot
 
 
 # Literal containment expectations: task, process, bidirectional protection.
@@ -893,8 +895,8 @@ def test_socket_endpoint_is_preserved_even_without_fd_path_reference(inventory, 
         assert report["bytes_reclaimed"] == 0
 
 
-def test_live_listener_is_named_and_a_closed_one_stays_held(inventory, monkeypatch):
-    """A listening socket is reported as such; its leftover file keeps the tree held (the ledger cannot manifest it)."""
+def test_live_listener_is_named_and_a_closed_one_reclaims(inventory, monkeypatch):
+    """A listening socket is reported as live_socket; once closed, its leftover dead socket no longer pins ended scratch."""
     path = inventory.make()
     try:
         endpoint = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -912,8 +914,12 @@ def test_live_listener_is_named_and_a_closed_one_stays_held(inventory, monkeypat
         assert report["bytes_reclaimed"] == 0
     finally:
         endpoint.close()
+    old = time.time() - 86400
+    for node in (path / "s", path):
+        os.utime(node, (old, old), follow_symlinks=False)
     report = inventory.run(apply=True)
-    assert path.exists() and report["rows"][0]["reason"] == "special_file"
+    assert not path.exists() and report["rows"][0]["decision"] == "quarantined"
+    assert report["rows"][0]["reason"] == "dead_attributed_task"
 
 
 def test_unreadable_listener_table_keeps_a_socket_tree_held(inventory, monkeypatch, tmp_path):
@@ -1144,57 +1150,52 @@ def test_recorded_task_scratch_reclaims_fixture_git_and_hardlinks_while_preservi
         age_tree(registered)
         monkeypatch.setattr(sweep, "registered_worktrees", lambda _: {(registered / "linked").resolve()})
 
-        # Control 4: an unrecorded task dir holding a FIFO must preserve as special_file.
+        # Control 4: a bound socket in an unrecorded task dir still preserves as special_file.
+        with_bound = make_task_dir("task-bound-socket", record_scratch=False)
+        bound_sock = _bind(with_bound / "bound.sock", socket.SOCK_STREAM)
+        age_tree(with_bound)
+
+        # Control 5: a dead FIFO and closed socket in unrecorded ended task dirs now reclaim.
         with_fifo = make_task_dir("task-fifo", record_scratch=False)
         os.mkfifo(with_fifo / "pipe")
         age_tree(with_fifo)
 
-        # Control 5: an unrecorded task dir holding a closed Unix socket must preserve as special_file.
         with_socket = make_task_dir("task-socket", record_scratch=False)
-        socket_created = False
+        _bind(with_socket / "dead.sock", socket.SOCK_STREAM).close()
+        age_tree(with_socket)
+
         try:
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        except PermissionError:
-            sock = None
-        if sock is not None:
-            with sock:
-                try:
-                    sock.bind(str(with_socket / "sock"))
-                    socket_created = True
-                except OSError:
-                    pass
-        if socket_created:
-            age_tree(with_socket)
+            dry = inventory.run(settled_task_only=True)
+            dry_rows = {row["name"]: row for row in dry["rows"]}
+            assert (dry_rows["task-reclaimable"]["decision"], dry_rows["task-reclaimable"]["reason"]) == (
+                "would_reap",
+                "dead_attributed_task",
+            )
+            assert dry_rows["task-reclaimable"]["recorded_task_scratch"] is True
+            assert dry_rows["task-mismatched"]["reason"] == "git_metadata"
+            assert dry_rows["task-unrecorded"]["reason"] == "git_metadata"
+            assert dry_rows["task-registered"]["reason"] == "registered_worktree"
+            assert dry_rows["task-bound-socket"]["reason"] == "special_file"
+            assert dry_rows["task-fifo"]["decision"] == "would_reap"
+            assert dry_rows["task-socket"]["decision"] == "would_reap"
 
-        dry = inventory.run(settled_task_only=True)
-        dry_rows = {row["name"]: row for row in dry["rows"]}
-        assert (dry_rows["task-reclaimable"]["decision"], dry_rows["task-reclaimable"]["reason"]) == (
-            "would_reap",
-            "dead_attributed_task",
-        )
-        assert dry_rows["task-reclaimable"]["recorded_task_scratch"] is True
-        assert dry_rows["task-mismatched"]["reason"] == "git_metadata"
-        assert dry_rows["task-unrecorded"]["reason"] == "git_metadata"
-        assert dry_rows["task-registered"]["reason"] == "registered_worktree"
-        assert dry_rows["task-fifo"]["reason"] == "special_file"
-        if socket_created:
-            assert dry_rows["task-socket"]["reason"] == "special_file"
+            applied = inventory.run(settled_task_only=True, apply=True)
+            applied_rows = {row["name"]: row for row in applied["rows"]}
+            assert applied["errors"] == 0
+            assert applied_rows["task-reclaimable"]["decision"] == "quarantined"
+            assert applied_rows["task-fifo"]["decision"] == "quarantined"
+            assert applied_rows["task-socket"]["decision"] == "quarantined"
+            assert not reclaimable.exists() and not with_fifo.exists() and not with_socket.exists()
+            assert all(p.is_dir() for p in (mismatched, unrecorded, registered, with_bound))
 
-        applied = inventory.run(settled_task_only=True, apply=True)
-        applied_rows = {row["name"]: row for row in applied["rows"]}
-        assert applied["errors"] == 0
-        assert applied_rows["task-reclaimable"]["decision"] == "quarantined"
-        assert not reclaimable.exists()
-        assert all(p.is_dir() for p in (mismatched, unrecorded, registered, with_fifo))
-        if socket_created:
-            assert with_socket.is_dir()
-
-        purged = inventory.run(settled_task_only=True, apply=True, quarantine_s=1e-6)
-        purged_rows = {row["name"]: row for row in purged["rows"] if row.get("ledger_id")}
-        assert purged["errors"] == 0
-        assert purged_rows["task-reclaimable"]["decision"] == "purged"
-        assert purged["purged_entries"] == 1
-        assert outside_link.read_bytes() == b"x" * 8192
+            purged = inventory.run(settled_task_only=True, apply=True, quarantine_s=1e-6)
+            purged_rows = {row["name"]: row for row in purged["rows"] if row.get("ledger_id")}
+            assert purged["errors"] == 0
+            assert purged_rows["task-reclaimable"]["decision"] == "purged"
+            assert purged["purged_entries"] == 3
+            assert outside_link.read_bytes() == b"x" * 8192
+        finally:
+            bound_sock.close()
     finally:
         shutil.rmtree(outside_dir, ignore_errors=True)
 
@@ -1791,3 +1792,235 @@ def test_equivalent_spellings_of_a_listener_path_hold_the_node(tmp_path: Path, b
         node = Path(os.path.realpath(bound))
     assert sweep.socket_node_listening(node, listeners)
     assert not sweep.socket_node_listening(node.with_name("other"), listeners)
+
+
+def test_dead_socket_and_pipe_reclaim_while_held_device_collected_and_unclear_stay(inventory, monkeypatch, tmp_path):
+    """Defect class (#3198 AC-01): dead sockets/FIFOs pinned ended scratch, while held, device, collected or unclear entries must stay."""
+    policy = sweep.ScratchPolicy(min_age_s=3600, quiet_s=3600)
+    old = time.time() - 7200
+
+    def make_dir(name: str) -> Path:
+        path = inventory.root / name
+        path.mkdir()
+        (path / "payload").write_bytes(b"p" * 4096)
+        return path
+
+    def age_all() -> None:
+        for node in [*sorted(inventory.root.rglob("*"), reverse=True), inventory.root]:
+            if node != inventory.root:
+                os.utime(node, (old, old), follow_symlinks=False)
+
+    dead_sock = make_dir("unattr-dead-sock")
+    _bind(dead_sock / "s", socket.SOCK_STREAM).close()
+
+    dead_pipe = make_dir("unattr-dead-pipe")
+    os.mkfifo(dead_pipe / "p")
+
+    held_listen = make_dir("unattr-held-listen")
+    held_dgram = make_dir("unattr-held-dgram")
+    held_conn = make_dir("unattr-held-connected")
+    held_rel_conn = make_dir("unattr-held-rel-connected")
+    held_pipe = make_dir("unattr-held-pipe")
+    os.mkfifo(held_pipe / "p")
+
+    linked_pipe = make_dir("unattr-linked-pipe")
+    os.mkfifo(linked_pipe / "p")
+    os.link(linked_pipe / "p", linked_pipe / "p2")
+
+    device_dir = make_dir("unattr-device")
+    device_marker = device_dir / "devnode"
+    device_marker.write_bytes(b"")
+
+    collected_dead = make_dir("unattr-dead-with-pdf")
+    _bind(collected_dead / "s", socket.SOCK_STREAM).close()
+    (collected_dead / "book.pdf").write_bytes(b"%PDF-1.4\n" + b"x" * 2048)
+
+    real_lstat = os.lstat
+
+    def lstat_with_device(p, *args, **kwargs):
+        st = real_lstat(p, *args, **kwargs)
+        if str(p) == str(device_marker):
+            return SimpleNamespace(
+                st_mode=stat.S_IFCHR | 0o600, st_dev=st.st_dev, st_ino=st.st_ino, st_nlink=st.st_nlink,
+                st_uid=st.st_uid, st_mtime=st.st_mtime, st_ctime=st.st_ctime, st_blocks=0,
+            )
+        return st
+
+    monkeypatch.setattr(sweep.os, "lstat", lstat_with_device)
+    monkeypatch.setattr(sweep, "local_git_clones", lambda: [])
+
+    # Real held sockets: listening stream, bound datagram, and accepted connection whose listener closed.
+    s_listen = _bind(held_listen / "listen.sock", socket.SOCK_STREAM)
+    s_listen.listen(1)
+    s_dgram = _bind(held_dgram / "dgram.sock", socket.SOCK_DGRAM)
+    s_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s_srv.bind(str(held_conn / "conn.sock"))
+    s_srv.listen(1)
+    s_cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s_cli.connect(str(held_conn / "conn.sock"))
+    s_acc, _ = s_srv.accept()
+    s_srv.close()
+
+    # Relative-bound connected socket whose listener closed: still listed in /proc/net/unix by relative name.
+    s_rel_srv = _bind(held_rel_conn / "rel-conn.sock", socket.SOCK_STREAM)
+    s_rel_srv.listen(1)
+    s_rel_cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s_rel_cli.connect(str(held_rel_conn / "rel-conn.sock"))
+    s_rel_acc, _ = s_rel_srv.accept()
+    s_rel_srv.close()
+
+    # Real held pipe: opened in this process and discovered via the real /proc/<pid>/fd scan.
+    pipe_fd = os.open(held_pipe / "p", os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        age_all()
+        # Use the real /proc/<pid>/fd scan for own processes (complete=True) so the held FIFO is proven from kernel /proc.
+        monkeypatch.setattr(sweep, "process_snapshot", lambda: (_REAL_PROCESS_SNAPSHOT()[0], True))
+        # Clock past scratch age/quiet even though ctime is fresh.
+        now = time.time() + 7200
+        monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: now))
+
+        # Unreadable process (fake /proc with an unreadable PID dir) keeps dead socket and dead pipe as liveness_unknown.
+        bad_proc = tmp_path / "bad-proc"
+        (bad_proc / "99999").mkdir(parents=True)
+        with monkeypatch.context() as unclear:
+            unclear.setattr(sweep, "process_snapshot", lambda: _REAL_PROCESS_SNAPSHOT(bad_proc))
+            unclear_rows = {r["name"]: r for r in inventory.run(scratch=policy)["rows"]}
+            assert unclear_rows["unattr-dead-sock"]["reason"] == "liveness_unknown"
+            assert unclear_rows["unattr-dead-pipe"]["reason"] == "liveness_unknown"
+
+        # Unreadable /proc/net/unix keeps dead socket as special_file.
+        with monkeypatch.context() as bad_unix:
+            bad_unix.setattr(sweep, "_NET_UNIX", tmp_path / "missing-net-unix")
+            bad_rows = {r["name"]: r for r in inventory.run(scratch=policy)["rows"]}
+            assert bad_rows["unattr-dead-sock"]["reason"] == "special_file"
+
+        dry = inventory.run(scratch=policy)
+        dry_rows = {r["name"]: (r["decision"], r["reason"]) for r in dry["rows"]}
+        assert dry_rows["unattr-dead-sock"] == ("would_reap", "unattributed_scratch")
+        assert dry_rows["unattr-dead-pipe"] == ("would_reap", "unattributed_scratch")
+        assert dry_rows["unattr-held-listen"] == ("preserve", "live_socket")
+        assert dry_rows["unattr-held-dgram"] == ("preserve", "special_file")
+        assert dry_rows["unattr-held-connected"] == ("preserve", "special_file")
+        assert dry_rows["unattr-held-rel-connected"] == ("preserve", "special_file")
+        assert dry_rows["unattr-held-pipe"] == ("preserve", "live_process")
+        assert os.getpid() in next(r["live_pids"] for r in dry["rows"] if r["name"] == "unattr-held-pipe")
+        assert dry_rows["unattr-linked-pipe"] == ("preserve", "special_file")
+        assert dry_rows["unattr-device"] == ("preserve", "special_file")
+        assert dry_rows["unattr-dead-with-pdf"] == ("preserve", "collected_files")
+
+        applied = inventory.run(scratch=policy, apply=True)
+        assert applied["errors"] == 0
+        assert applied["quarantined_entries"] == 2
+        assert not dead_sock.exists() and not dead_pipe.exists()
+        assert all(p.is_dir() for p in (held_listen, held_dgram, held_conn, held_rel_conn, held_pipe, linked_pipe, device_dir, collected_dead))
+
+        # Restore verifies cleanly on a quarantined unattributed folder with a dead socket, then re-quarantine & purge.
+        sock_lid = next(r["ledger_id"] for r in applied["rows"] if r["name"] == "unattr-dead-sock")
+        restored = sweep.restore(sweep.Ledger(sweep.default_state_dir()), sock_lid)
+        assert restored["restored"] is True and restored["verified"] is True and dead_sock.is_dir()
+
+        monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: now + 8 * 86400))
+        purged = inventory.run(scratch=policy, apply=True)
+        assert purged["errors"] == 0 and purged["purged_entries"] == 1 and not dead_pipe.exists()
+    finally:
+        os.close(pipe_fd)
+        for sock in (s_listen, s_dgram, s_acc, s_cli, s_rel_acc, s_rel_cli):
+            sock.close()
+
+
+def test_socket_or_pipe_opened_between_listing_and_removal_stays(inventory, monkeypatch, tmp_path):
+    """Defect class (#3198 AC-01): a socket bound or pipe opened between listing and removal must veto quarantine or purge."""
+    # Phase 1: socket opened between listing and quarantine apply recheck.
+    path = inventory.make(name="impl-8755-race")
+    _bind(path / "s", socket.SOCK_STREAM).close()
+    old = time.time() - 86400
+    for node in (path / "s", path):
+        os.utime(node, (old, old), follow_symlinks=False)
+    late_sock: list[socket.socket] = []
+    calls = 0
+
+    def open_socket_before_apply():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            (path / "s").unlink()
+            sock = _bind(path / "s", socket.SOCK_STREAM)
+            sock.listen(1)
+            late_sock.append(sock)
+        return [], True
+
+    monkeypatch.setattr(sweep, "process_snapshot", open_socket_before_apply)
+    try:
+        report = inventory.run(apply=True)
+        assert report["rows"][0]["decision"] == "preserve"
+        assert report["rows"][0]["reason"] == "proof_changed"
+        assert path.is_dir()
+    finally:
+        for sock in late_sock:
+            sock.close()
+
+    # Phase 2: pipe opened after a purge batch already populated holders, or /proc/net/unix unreadable before purge.
+    monkeypatch.setattr(sweep, "process_snapshot", lambda: ([], True))
+    first = inventory.make(name="impl-8755-aaa")
+    second = inventory.make(name="impl-8755-zzz")
+    os.mkfifo(second / "p")
+    _bind(second / "s", socket.SOCK_STREAM).close()
+    for d in (first, second):
+        for node in (*d.iterdir(), d):
+            os.utime(node, (old, old), follow_symlinks=False)
+    # Remove the earlier race folder so only first and second are quarantined.
+    shutil.rmtree(path)
+    assert inventory.run(apply=True)["quarantined_entries"] == 2
+    qdir = next(inventory.root.glob(sweep.QUARANTINE_PREFIX + "*"))
+    held_second = qdir / second.name
+
+    # Open the quarantined FIFO right when the first entry is deleted, after batch.holders is already cached!
+    opened_pipe: list[int] = []
+    real_reap = sweep.reap_attributed_temp
+
+    def reap_and_open_fifo(target, **kwargs):
+        real_reap(target, **kwargs)
+        if target.name == first.name and not opened_pipe:
+            opened_pipe.append(os.open(held_second / "p", os.O_RDONLY | os.O_NONBLOCK))
+
+    monkeypatch.setattr(sweep, "reap_attributed_temp", reap_and_open_fifo)
+    monkeypatch.setattr(sweep, "process_snapshot", lambda: (_REAL_PROCESS_SNAPSHOT()[0], True))
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 8 * 86400))
+    try:
+        purged = inventory.run(apply=True)
+        rows = {r["name"]: r for r in purged["rows"]}
+        assert rows[first.name]["decision"] == "purged"
+        assert rows[second.name]["decision"] == "preserve"
+        assert rows[second.name]["reason"] == "purge_live_process"
+        assert held_second.is_dir()
+    finally:
+        for fd in opened_pipe:
+            os.close(fd)
+
+    # Now close the pipe, but make /proc/net/unix unreadable before purge: dead socket must NOT be purged!
+    monkeypatch.setattr(sweep, "reap_attributed_temp", real_reap)
+    monkeypatch.setattr(sweep, "process_snapshot", lambda: ([], True))
+    with monkeypatch.context() as bad_unix:
+        bad_unix.setattr(sweep, "_NET_UNIX", tmp_path / "missing-unix")
+        blocked = inventory.run(apply=True)
+        assert blocked["purged_entries"] == 0 and held_second.is_dir()
+        assert blocked["rows"][0]["reason"] == "purge_special_file"
+    # With /proc/net/unix readable and pipe closed, purge succeeds.
+    assert inventory.run(apply=True)["purged_entries"] == 1 and not held_second.exists()
+
+
+def test_socket_unbound_rejects_non_socket_and_missing(tmp_path):
+    """Defect class: AF_UNIX connect returns ECONNREFUSED on regular files and FIFOs too, so socket_unbound must check S_ISSOCK."""
+    reg = tmp_path / "regular"
+    reg.write_text("not a socket")
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    assert sweep.socket_unbound(reg) is False
+    assert sweep.socket_unbound(fifo) is False
+    assert sweep.socket_unbound(tmp_path / "missing") is False
+    dead = tmp_path / "dead.sock"
+    _bind(dead, socket.SOCK_STREAM).close()
+    assert sweep.socket_unbound(dead) is True
+    with _bind(tmp_path / "live.sock", socket.SOCK_STREAM), _bind(tmp_path / "dgram.sock", socket.SOCK_DGRAM):
+        assert sweep.socket_unbound(tmp_path / "live.sock") is False
+        assert sweep.socket_unbound(tmp_path / "dgram.sock") is False

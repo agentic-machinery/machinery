@@ -856,8 +856,8 @@ def _process_state(entry: Path) -> str | None:
     return fields[0].decode("ascii", errors="replace") if fields else None
 
 
-def listening_socket_paths(net_unix: Path | None = None) -> frozenset[str] | None:
-    """Return the bound paths of every listening Unix socket, or ``None`` when unknown."""
+def _unix_socket_tables(net_unix: Path | None = None) -> tuple[frozenset[str], frozenset[str]] | None:
+    """Return ``(listening, active)`` bound paths from ``/proc/net/unix``, or ``None`` when unknown."""
     source = _NET_UNIX if net_unix is None else net_unix
     try:
         raw = source.read_bytes()
@@ -869,17 +869,28 @@ def listening_socket_paths(net_unix: Path | None = None) -> frozenset[str] | Non
     if len(lines) < 2 or lines[0].split() != _NET_UNIX_HEADER:
         return None
     paths: set[str] = set()
+    active: set[str] = set()
     for line in lines[1:]:
         row = _NET_UNIX_ROW.fullmatch(line)
         if row is None:
             return None
         bound = row.group(8)
-        if not int(row.group(4), 16) & _SO_ACCEPTCON or not bound:
+        if not bound:
+            continue
+        active.add(bound)
+        if bound.startswith("/"):
+            active.add(os.path.realpath(bound))
+        if not int(row.group(4), 16) & _SO_ACCEPTCON:
             continue
         paths.add(bound)
         if bound.startswith("/"):
             paths.add(os.path.realpath(bound))
-    return frozenset(paths)
+    return frozenset(paths), frozenset(active)
+
+
+def listening_socket_paths(net_unix: Path | None = None) -> frozenset[str] | None:
+    """Return the bound paths of every listening Unix socket, or ``None`` when unknown."""
+    return tables[0] if (tables := _unix_socket_tables(net_unix)) is not None else None
 
 
 def socket_node_listening(node: Path, listeners: frozenset[str]) -> bool:
@@ -1349,7 +1360,7 @@ def expire_recovery_dir(recovery_dir: Path, *, now: float, retention_s: float, t
                 c_st, res, allocated, c_rel = child.lstat(), child.resolve(), 0, (child.resolve().relative_to(batch_dir).parts if holds and _path_under(child.resolve(), batch_dir) else ())
                 keep: str | None = ("recovery_unverified_content" if not stat.S_ISDIR(c_st.st_mode) or c_st.st_uid != owner else "recovery_held" if c_rel and any(c_rel[: len(h["parts"])] == h["parts"] or h["parts"][: len(c_rel)] == c_rel for h in holds) else "recovery_within_window" if now - day_end < retention_s else "live_process" if pid_index.pids_under(res) else "task_reference" if tasks.ref_index.covers(res) else "liveness_unknown" if not process_complete else "task_inventory_unknown" if not tasks.complete else None)
                 if keep is None:
-                    allocated, _, changed, tree_err = tree_facts(child)
+                    allocated, _, changed, tree_err = tree_facts(child, dead_endpoints=False)
                     valid = not tree_err and all((stat.S_ISREG((nst := n.lstat()).st_mode) and n.name.endswith(_RECOVERY_SUFFIXES)) or (stat.S_ISDIR(nst.st_mode) and (n.name.startswith(".staging-") or ((mp := n / "manifest.json").is_file() and not mp.is_symlink() and isinstance(d := json_depth.loads(mp.read_bytes(), max_depth=json_depth.MAX_DEPTH_CEILING), dict) and d.get("schema") == RECOVERY_SCHEMA)) and all(stat.S_ISREG(s.lstat().st_mode) and (s.name.endswith(_RECOVERY_SUFFIXES) or s.name == "manifest.json") for s in n.iterdir())) for n in child.iterdir())
                     keep = None if valid and now - changed >= retention_s else ("recovery_unverified_content" if not valid else "recovery_within_window")
                 if keep:
@@ -1378,6 +1389,8 @@ def socket_unbound(node: Path) -> bool:
     try:
         parent = os.open(node.parent, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
+            if not stat.S_ISSOCK(os.stat(node.name, dir_fd=parent, follow_symlinks=False).st_mode):
+                return False
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
                 probe.connect(f"/proc/self/fd/{parent}/{node.name}")  # short: sun_path holds 107 bytes
         finally:
@@ -1390,7 +1403,7 @@ def socket_unbound(node: Path) -> bool:
 
 
 def tree_facts(
-    path: Path, *, run_contents: bool = False, task_scratch: bool = False, transfer: bool = False
+    path: Path, *, run_contents: bool = False, task_scratch: bool = False, transfer: bool = False, dead_endpoints: bool = True
 ) -> tuple[int, float, float, str | None]:
     """Allocated bytes, latest write and latest change; refuse Git metadata, foreign owners and mounts.
 
@@ -1405,17 +1418,19 @@ def tree_facts(
     fixture that dates a file into the future would keep its run young forever.
     ``task_scratch`` marks a directory whose canonical path, device and inode
     match a task record's dispatcher-created ``task_scratch``: pytest/fixture
-    Git metadata and hard links inside it keep nothing, nor do a FIFO (an open
-    one shows in the process scan) or a socket that no process has bound
-    (``socket_unbound``; unknown keeps it). Foreign owners, mounts, live
-    sockets and device nodes still preserve.
+    Git metadata and hard links inside it keep nothing. With ``dead_endpoints``
+    (default), a single-linked FIFO (open ones show in the process scan) or a
+    socket absent from ``/proc/net/unix`` and refused by ``socket_unbound``
+    does not keep ended scratch; foreign owners, mounts, live/unknown sockets
+    and device nodes still preserve.
     """
     allocated = 0
     newest = 0.0
     changed = 0.0
     reason = None
     has_git = False
-    listeners: frozenset[str] | None = None
+    unix_tables: tuple[frozenset[str], frozenset[str]] | None = None
+    unix_checked = False
     allow_scratch_artifacts = run_contents or task_scratch
     try:
         mounts = mount_points()
@@ -1453,13 +1468,16 @@ def tree_facts(
                 # special file keeps the tree, but a socket bound by a live
                 # listener (read from /proc/net/unix) says so; an unreadable
                 # listener table keeps the plain reason, never a clear answer.
-                dead = task_scratch and stat.S_ISFIFO(info.st_mode)
+                dead = dead_endpoints and stat.S_ISFIFO(info.st_mode) and info.st_nlink == 1
                 if stat.S_ISSOCK(info.st_mode):
-                    listeners = listening_socket_paths() if listeners is None else listeners
-                    if listeners and socket_node_listening(Path(node), listeners):
+                    if not unix_checked:
+                        unix_tables, unix_checked = _unix_socket_tables(), True
+                    sock_path = Path(node)
+                    unbound = unix_tables is not None and socket_unbound(sock_path)
+                    if not unbound and unix_tables is not None and socket_node_listening(sock_path, unix_tables[0]):
                         reason = reason or "live_socket"
-                    elif task_scratch:
-                        dead = socket_unbound(Path(node))
+                    elif dead_endpoints and info.st_nlink == 1 and unbound and unix_tables is not None:
+                        dead = not socket_node_listening(sock_path, unix_tables[1])
                 if not dead:
                     reason = reason or "special_file"
             if info.st_uid != owner:
@@ -1784,7 +1802,7 @@ def _session_busy(session: Path, refs: list[tuple[int, Path]], quiet: float) -> 
     if session.name in index.resumed_sessions or any(index.pids_under(p) for p in targets):
         return True
     for path in [*targets[1:], *(p for p in session.iterdir() if p.name != "scratch")]:
-        _, _, changed, problem = tree_facts(path)
+        _, _, changed, problem = tree_facts(path, dead_endpoints=False)
         if problem or time.time() - changed < quiet:
             return True
     return False
@@ -1885,9 +1903,10 @@ def classify_path(
             return row | {"reason": "unattributed"}
         elif now - max(info.st_mtime, info.st_ctime) < scratch.min_age_s:
             return row | {"reason": "too_young"}
+    allow_dead_endpoints = not batch_state and not agy
     row["bytes"], newest, changed, tree_reason = (
-        tree_facts(path, task_scratch=recorded_scratch, transfer=transfer)
-        if recorded_scratch or transfer else tree_facts(path)
+        tree_facts(path, task_scratch=recorded_scratch, transfer=transfer, dead_endpoints=allow_dead_endpoints)
+        if recorded_scratch or transfer or not allow_dead_endpoints else tree_facts(path)
     )
     if skip_held_trees and not batch_state and tree_reason in (None, "git_metadata"):
         if matches and now - newest < min_age_s:
@@ -2222,6 +2241,10 @@ def _is_recorded_task_scratch_entry(entry: Entry) -> bool:
     )
 
 
+def _allows_endpoints_entry(entry: Entry) -> bool:
+    return not entry.intent.get("expiry") and not entry.intent.get("agy_session") and entry.intent.get("kind") == "directory"
+
+
 def verify_restored(entry: Entry, path: Path) -> dict[str, Any]:
     """Compare ``path`` with the entry's recorded manifest, at the digest limit it was recorded with.
 
@@ -2236,7 +2259,7 @@ def verify_restored(entry: Entry, path: Path) -> dict[str, Any]:
             path,
             digest_limit=entry.intent["digest_limit_bytes"],
             allow_unreadable_owner_files=_is_recorded_task_scratch_entry(entry),
-            allow_endpoints=_is_recorded_task_scratch_entry(entry),
+            allow_endpoints=_allows_endpoints_entry(entry),
         )
     except OSError as error:
         return {"verified": False, "verification": "unreadable", "verify_error": _errno_name(error)}
@@ -2637,7 +2660,7 @@ def move_entry(
             path,
             digest_limit=digest_limit,
             allow_unreadable_owner_files=recorded_scratch,
-            allow_endpoints=recorded_scratch,
+            allow_endpoints=not row.get("expiry") and not row.get("agy_session") and row["kind"] == "directory",
         )
         # Only these nodes can qualify for a ctime exception at purge. Record
         # presence, never attribute names or values, outside the restore manifest.
@@ -2797,9 +2820,10 @@ def _purge_screen(entry: Entry, task_root: Path, *, transfer_row: dict[str, Any]
             if root is None or root.get("mtime_ns") != info.st_mtime_ns:
                 return "purge_recent_write"
     recorded_scratch = _is_recorded_task_scratch_entry(entry)
+    allow_endpoints = _allows_endpoints_entry(entry)
     size, _, changed, tree_reason = (
-        tree_facts(location, task_scratch=recorded_scratch, transfer=transfer_row is not None)
-        if recorded_scratch or transfer_row is not None else tree_facts(location)
+        tree_facts(location, task_scratch=recorded_scratch, transfer=transfer_row is not None, dead_endpoints=allow_endpoints)
+        if recorded_scratch or transfer_row is not None or not allow_endpoints else tree_facts(location)
     )
     git_checked = entry.intent.get("git_checked") is True
     if tree_reason == "git_metadata" and git_checked:
@@ -2846,6 +2870,7 @@ def purge_problem(
     cache, moves its ctime (#3169). An interrupted purge (``purging``) is retried only
     when ``purge_retry_problem`` proves its tree untouched.
     """
+    screened = batch is None
     if batch is None:
         if reason := _purge_screen(entry, task_root):
             return reason
@@ -2862,15 +2887,19 @@ def purge_problem(
     check_manifest = purge_retry_problem if entry.state == "purging" else _purge_manifest_problem
     if reason := check_manifest(entry, confirmed):
         return reason
+    has_endpoints = any(item.get("type") in ("socket", "fifo") for item in entry.intent["manifest"])
+    if has_endpoints and not screened and (reason := _purge_screen(entry, task_root)):
+        return reason
     # A slow manifest can outlast the batch. A write during the new walk must still veto deletion.
     refresh = batch.expired()
     if refresh and (reason := batch.borrower_problem(entry)):
         return reason
     # The separate pytest caller has no borrower pass and keeps its
     # per-entry holder checks.
-    if batch.holders is None or batch.discover is None:
-        batch.holders = liveness_snapshot(entry.location)
-    if reason := _purge_task_problem(entry, task_root, batch.holders):
+    holders = liveness_snapshot(entry.location) if has_endpoints else batch.holders
+    if holders is None or batch.discover is None:
+        holders = batch.holders = liveness_snapshot(entry.location)
+    if reason := _purge_task_problem(entry, task_root, holders):
         return reason
     return check_manifest(entry, confirmed) if refresh else None
 
@@ -2918,7 +2947,7 @@ def _purge_manifest_problem(entry: Entry, confirmed: float) -> str | None:
             digest_limit=entry.intent["digest_limit_bytes"],
             ctime=True,
             allow_unreadable_owner_files=recorded_scratch,
-            allow_endpoints=recorded_scratch,
+            allow_endpoints=_allows_endpoints_entry(entry),
         )
     except OSError:
         return "purge_manifest_changed"
@@ -2966,7 +2995,7 @@ def purge_retry_problem(entry: Entry, confirmed: float) -> str | None:
             digest_limit=entry.intent["digest_limit_bytes"],
             ctime=True,
             allow_unreadable_owner_files=_is_recorded_task_scratch_entry(entry),
-            allow_endpoints=_is_recorded_task_scratch_entry(entry),
+            allow_endpoints=_allows_endpoints_entry(entry),
         )
     except OSError:
         return "purge_kept_ambiguous"
