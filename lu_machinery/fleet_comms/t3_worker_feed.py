@@ -77,6 +77,18 @@ def worker(path: Path) -> Row | None:
     return record
 
 
+def began(record: Row) -> bool:
+    """Whether the run had a process. The dispatcher also records starts that it refused or put off.
+
+    Only the traces of a process count, never the reason of an end, so a new reason cannot pass for a failed run. A
+    record without the field for the process says nothing about it, and a failure must not vanish in doubt.
+    """
+    from lu_machinery.orchestration.dispatch_admission import NEVER_STARTED_LAUNCH_FIELDS
+
+    traces = *NEVER_STARTED_LAUNCH_FIELDS, "provider_started_at", "first_output_at", "last_output_at"
+    return "pid" not in record or any(record.get(name) is not None for name in traces)
+
+
 def neutral(tid: str, project: str = "Private project") -> str:
     words = [w for w in re.findall("[a-z]+", tid.lower()) if w in _WORDS][:3]
     return f"{project}: {' '.join(words) or 'worker'}"
@@ -236,7 +248,7 @@ def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float, recent: 
     for row in rows.values():
         if "plain" not in row:  # titled before plain words
             row["name"] = neutral(row["task"])
-        # An older map calls a cancelled run failed. Its record may be in the archive by now.
+        # An older map calls a cancelled run or a refused start failed. Its record may be in the archive by now.
         if not row["finished"] or not row.get("plain") or (row["state"] == "failed" and not row.get("gone")):
             name = row["task"] + ".json"
             paths.setdefault(row["task"], (tasks if name in names else tasks / "archive") / name)
@@ -251,11 +263,14 @@ def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float, recent: 
             key, started = digest(tid, nonce), seconds(task["started_at"])
             finished, state = None, "waits"
             active[tid] = key
+            if key not in rows and not began(task):
+                continue
             if status in _FAILURES | {"done"} and task.get("finished_at"):
                 finished = seconds(task["finished_at"])
                 if key not in rows and (status == "cancelled" or now - finished >= recent):
                     continue
-                state = status if status in ("done", "cancelled") else "failed"
+                # An older map can hold a start that was refused. Like a cancelled run it leaves the list.
+                state = status if status in ("done", "cancelled") else "failed" if began(task) else "refused"
             elif status == "running" and not task.get("settling_at"):
                 state = "asks" if pending.get(tid, 0) >= int(started) else "runs"
             row = rows.setdefault(key, dict(task=tid, nonce=nonce, started=started))

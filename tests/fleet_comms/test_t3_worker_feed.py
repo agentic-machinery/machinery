@@ -326,6 +326,55 @@ def test_upgrade_recognises_a_cancelled_run_in_the_task_archive(trial):
     assert server.thread(tid)["archivedAt"]
 
 
+NO_PROCESS = dict.fromkeys(("pid", "process_start", "provider_pgid"))
+
+
+@pytest.mark.parametrize(("status", "fields"), [
+    ("failed", {"never_started_reason": "admission_capacity"}),
+    ("failed", {"never_started_reason": "a reason of tomorrow"}),
+    ("rate_limited", {}),  # an older record, before the dispatcher noted the reason
+    ("crashed", {"returncode_reason": "dispatch_died_after_admission"}),
+])
+def test_a_start_that_was_refused_is_no_failed_run(trial, status, fields):
+    """Defect class: the list calls a start failed that the dispatcher refused, so nothing ever ran."""
+    service, server = trial
+    ended(service, "refused", status, 1, **NO_PROCESS, **fields)
+    # A map from before this rule already shows one.
+    path, tid = start(service, server, "older")
+    change(path, status=status, finished_at=datetime.now(UTC).isoformat())
+    assert service.tick(server) and server.thread(tid)["title"].startswith("failed")
+    change(path, **NO_PROCESS, **fields)
+    for _ in range(2):
+        assert service.tick(server)
+    assert listed(service, server) == set() and len(server.launches) == 1
+    assert server.thread(tid)["archivedAt"]
+
+
+@pytest.mark.parametrize("trace", [
+    {"pid": 7},  # its place could not be set up
+    {"pid": None, "launch_mode": "scope"},
+    {"pid": None, "provider_started_at": "2026-12-17T12:00:00+00:00", "never_started_reason": "boundary_refusal"},
+    {},  # the record does not have the field
+])
+def test_a_run_that_began_and_failed_stays_failed(trial, trace):
+    """Defect class: a run that broke early, or whose record says nothing about a process, vanishes from the list."""
+    service, server = trial
+    ended(service, "broke", "failed", 1, **trace)
+    assert service.tick(server)
+    assert listed(service, server) == {"broke"}
+
+
+def test_a_start_that_was_put_off_appears_when_it_begins(trial):
+    """Defect class: a start that waits for a place stands in the list, or a run that began later never does."""
+    service, server = trial
+    path = _write_task(service.tasks, "build", status="spawning")
+    change(path, **NO_PROCESS)
+    assert service.tick(server) and not server.launches
+    change(path, status="running", pid=7)
+    assert service.tick(server)
+    assert listed(service, server) == {"build"}
+
+
 def test_failure_after_a_good_run_of_the_same_task_is_shown(trial):
     service, server = trial
     path, first = start(service, server, "build")
