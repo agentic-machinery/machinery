@@ -779,6 +779,89 @@ def test_unreadable_drift_note_still_sends_notice(tmp_path, monkeypatch):
     delivered2 = _claim_all(plane)
     assert len(delivered2) == 1 and delivered2[0][0] == authority.NOTICE_DIGEST_KIND
 
+    # Symlinked drift note (drift-note-symlink) must never be trusted to suppress a drift notice.
+    note.rmdir()
+    r3 = dict(task(root), task_id="symlink-note", run_nonce="3" * 32)
+    (units / changed[0]).write_text("after-symlink")
+    observed = change_capture.observe(root, r3["audit_before"])
+    spoof_key = change_capture.digest(["units.user", *observed["fingerprints"]["units.user"]])
+    target = tmp_path / "spoof.json"
+    target.write_text(json.dumps({spoof_key: "spoof-id"}), encoding="utf-8")
+    note.symlink_to(target)
+    change_audit.settle(r3, root, placed=False)
+    delivered3 = _claim_all(plane)
+    assert len(delivered3) == 1 and delivered3[0][0] == authority.NOTICE_DIGEST_KIND
+    assert note.is_symlink()
+
+    # Over-nested JSON exceeding max_depth (drift-note-depth) must fail open and still publish.
+    note.unlink()
+    note.write_text("[" * 200 + "]" * 200, encoding="utf-8")
+    r4 = dict(task(root), task_id="deep-note", run_nonce="4" * 32)
+    (units / changed[0]).write_text("after-deep")
+    change_audit.settle(r4, root, placed=False)
+    delivered4 = _claim_all(plane)
+    assert len(delivered4) == 1 and delivered4[0][0] == authority.NOTICE_DIGEST_KIND
+
+
+def test_drift_hardening_encoding_identity_peer_binding_span_and_retry(tmp_path, monkeypatch):
+    """Defect classes: surrogate basename UTF-8 failure, settle/merged/release key split, peer key spoofing, out-of-range peer span, and retry payload mismatch."""
+    from lu_machinery.fleet_comms import authority
+
+    root, units, changed, plane = _setup_units_replay(tmp_path, monkeypatch, file_count=1)
+    # 1. Non-UTF-8 surrogate filename in units.user must still publish valid UTF-8 notice.
+    r_utf = dict(task(root), task_id="bad-utf8", run_nonce="1" * 32)
+    (units / "bad-\udcff.service").write_text("x")
+    change_audit.settle(r_utf, root, placed=False)
+    assert "alert_delivery_failed" not in r_utf["change_audit"]["gaps"]
+    d_utf = _claim_all(plane)
+    assert len(d_utf) == 1 and "bad-?.service" in d_utf[0][1]
+
+    # 2. Same transition across new settle, merged(), and an older audit_before lacking protected_entries shares one key -> 1 notice.
+    r_new = dict(task(root, {"files": ["old"], "outside": []}), task_id="rel-new", run_nonce="2" * 32)
+    r_old = dict(task(root), task_id="rel-old", run_nonce="3" * 32)
+    r_old["audit_before"] = {k: v for k, v in r_old["audit_before"].items() if k not in ("protected_entries", "at")}
+    (units / changed[0]).write_text("rel-boundary")
+    calls: list[str] = []
+    real_alert = change_audit._alert
+    monkeypatch.setattr(change_audit, "_alert", lambda k, m, **kw: (calls.append(k), real_alert(k, m, **kw))[1])
+    change_audit.settle(r_new, root, placed=False)
+    change_audit.merged(r_new, ["old"])
+    change_audit.settle(r_old, root, placed=False)
+    assert len(calls) == 1
+    assert len(_claim_all(plane)) == 1
+
+    # 3. Placed peer spoofing an already-reported drift key or out-of-range span cannot suppress or crash notice.
+    seen_key = next(iter(r_new["change_audit"]["notifications"]))
+    peer_spoof = {
+        "files": [], "dirty": [], "gaps": [], "fingerprints": {"units.user": ["c" * 64, "d" * 64]},
+        "drift": {"units.user": {"key": seen_key, "span": [10**20, 10**20], "files": ["u.service"], "total": 1}},
+    }
+    r_peer = dict(task(root), task_id="peer-spoof", run_nonce="4" * 32, audit_peer=peer_spoof,
+                  started_at="2026-12-30T03:19:00+00:00", finished_at="2026-12-30T03:22:00+00:00")
+    change_audit.settle(r_peer, root, placed=True)
+    assert "alert_delivery_failed" not in r_peer["change_audit"]["gaps"]
+    d_peer = _claim_all(plane)
+    assert len(d_peer) == 1 and d_peer[0][0] == authority.NOTICE_DIGEST_KIND and "03:19..03:22 UTC" in d_peer[0][1]
+
+    # 4. Retry with a different task window after note-write failure must not fail on Fleet idempotency mismatch.
+    peer_retry = {"files": [], "dirty": [], "gaps": [], "fingerprints": {"units.user": ["e" * 64, "f" * 64]}}
+    real_write = change_audit.placement_base._write_json
+    monkeypatch.setattr(change_audit.placement_base, "_write_json", Mock(side_effect=OSError("disk full")))
+    r_t1 = dict(task(root), task_id="retry-1", run_nonce="5" * 32, audit_peer=dict(peer_retry),
+                started_at="2026-12-30T03:10:00+00:00", finished_at="2026-12-30T03:23:00+00:00")
+    change_audit.settle(r_t1, root, placed=True)
+    monkeypatch.setattr(change_audit.placement_base, "_write_json", real_write)
+    r_t2 = dict(task(root), task_id="retry-2", run_nonce="6" * 32, audit_peer=dict(peer_retry),
+                started_at="2026-12-30T03:15:00+00:00", finished_at="2026-12-30T03:30:00+00:00")
+    change_audit.settle(r_t2, root, placed=True)
+    assert "alert_delivery_failed" not in r_t2["change_audit"]["gaps"]
+    before_t3 = len(calls)
+    r_t3 = dict(task(root), task_id="retry-3", run_nonce="7" * 32, audit_peer=dict(peer_retry),
+                started_at="2026-12-30T03:16:00+00:00", finished_at="2026-12-30T03:31:00+00:00")
+    change_audit.settle(r_t3, root, placed=True)
+    assert len(calls) == before_t3
+    assert len(_claim_all(plane)) == 1
+
 
 def test_placed_peer_without_drift_details_still_deduplicates_and_uses_digest(tmp_path, monkeypatch):
     """CLASS-FIRST: an older peer capture with fingerprints only still deduplicates into one digest notice."""

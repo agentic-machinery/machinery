@@ -1,5 +1,6 @@
 """Reconcile independent observations with a provider declaration before terminal publication."""
 
+import os
 import re
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -30,34 +31,36 @@ def _alert(key: str, message: str, *, digest: bool = False) -> str:
 
 
 def _notify_drift(resource: str, key: str, info: dict | None, record: dict) -> str:
-    data = info if isinstance(info, dict) else {}
-    span = data.get("span") or [record.get("started_at"), record.get("finished_at")]
-    times = sorted(f"{t:%Y-%m-%d %H:%M}" for v in (span if isinstance(span, list) else []) if (t := (
-        datetime.fromtimestamp(v, UTC) if type(v) is int and v > 0 else store.parse_utc_timestamp(v))))
+    span, raw = (info.get("span"), info.get("files")) if isinstance(info, dict) else (None, None)
+    times = (sorted(f"{t:%Y-%m-%d %H:%M}" for v in (span if isinstance(span, list) else []) if (t := (datetime.fromtimestamp(v, UTC) if type(v) is int and 0 < v < 2**35 else store.parse_utc_timestamp(v))))
+             or sorted(f"{t:%Y-%m-%d %H:%M}" for v in (record.get("started_at"), record.get("finished_at")) if (t := store.parse_utc_timestamp(v))))
     win = "unknown window" if not times else f"{times[0]} UTC" if times[0] == times[-1] else f"{times[0]}..{times[-1][11:] if times[0][:10] == times[-1][:10] else times[-1]} UTC"
-    raw = data.get("files")
-    names = [re.sub(r"[\r\n\t]+", " ", Path(n).name) for n in (raw[:10] if isinstance(raw, list) else []) if isinstance(n, str) and n]
-    total = data["total"] if type(data.get("total")) is int else len(names)
+    names = [re.sub(r"[\r\n\t]+", " ", Path(n).name).encode("utf-8", "replace").decode() for n in (raw[:10] if isinstance(raw, list) else []) if isinstance(n, str) and n]
+    total = info["total"] if isinstance(info, dict) and type(info.get("total")) is int else len(names)
     files = f": {', '.join(names)}{f' (+{total - len(names)} more)' if total > len(names) else ''}" if names else ""
     message, digest = f"Protected resource drift ({resource}, {win}){files}. Writer unknown. Check Monitor.", resource not in _IMMEDIATE
-    note = store.tasks_dir().parent / "change-audit" / "drift-notices.json"
+    alert_key, note = change_capture.digest([key, message]), store.tasks_dir().parent / "change-audit" / "drift-notices.json"
     try:
         with git._file_lock(note.with_suffix(".lock"), busy_message="drift notice lock busy", timeout=git.WORKTREE_LOCK_TIMEOUT, create_parent=True):
-            seen: dict[str, str] | None = {}
             try:
-                s = json_depth.loads(store.read_regular_bytes(note).decode("utf-8"), max_depth=store._JSON_MAX_DEPTH)
-                seen = dict(s) if isinstance(s, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in s.items()) else {}
-            except (OSError, ValueError) as exc:
-                seen = {} if isinstance(exc, (FileNotFoundError, ValueError)) else None
+                dir_fd = os.open(note.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    with os.fdopen(store.safe_open_below(dir_fd, note.name, os.O_RDONLY), "rb") as stream:
+                        s = json_depth.loads(stream.read().decode("utf-8"), max_depth=store._JSON_MAX_DEPTH)
+                finally:
+                    os.close(dir_fd)
+                seen: dict[str, str] | None = dict(s) if isinstance(s, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in s.items()) else {}
+            except (OSError, ValueError, RecursionError) as exc:
+                seen = {} if isinstance(exc, (FileNotFoundError, ValueError, RecursionError)) else None
             if seen and key in seen:
                 return seen[key]
-            receipt = _alert(key, message, digest=digest)
+            receipt = _alert(alert_key, message, digest=digest)
             if seen is not None:
                 with suppress(OSError):
                     placement_base._write_json(note, dict(list((seen | {key: receipt if isinstance(receipt, str) else ""}).items())[-256:]), root=note.parent)
             return receipt
     except (OSError, TimeoutError):
-        return _alert(key, message, digest=digest)
+        return _alert(alert_key, message, digest=digest)
 
 
 def _notify(record: dict, audit: dict, drift: dict | None = None) -> None:
@@ -69,10 +72,9 @@ def _notify(record: dict, audit: dict, drift: dict | None = None) -> None:
         if key not in receipts:
             receipts[key] = _alert(key, message, digest=True)  # the task has ended; the Monitor keeps the discrepancy
     for resource in audit["actual"]["protected"]:
-        info = drift.get(resource) if isinstance(drift, dict) else None
-        key = info["key"] if isinstance(info, dict) and isinstance(info.get("key"), str) and re.fullmatch("[0-9a-f]{64}", info["key"]) else change_capture.digest([resource, *audit["fingerprints"][resource]])
+        key = change_capture.digest([resource, *audit["fingerprints"][resource]])
         if key not in receipts:
-            receipts[key] = _notify_drift(resource, key, info, record)
+            receipts[key] = _notify_drift(resource, key, drift.get(resource) if isinstance(drift, dict) else None, record)
 
 
 def _paths(data: dict, key: str, gaps: set[str], *, outside: bool = False) -> set[str]:

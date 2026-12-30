@@ -197,9 +197,7 @@ def observe(tree: Path, before: dict, start: str | None = None, *, committed: li
         b_ent, a_ent = before.get("protected_entries", {}).get(k), after["protected_entries"].get(k)
         changed = sorted(n for n in b_ent.keys() | a_ent.keys() if b_ent.get(n) != a_ent.get(n)) if (isinstance(b_ent, dict) and isinstance(a_ent, dict) and (b_ent or a_ent)) else []
         mtimes = [v[4] // 10**9 for n in changed if isinstance(v := a_ent.get(n), list) and len(v) >= 5 and type(v[4]) is int]
-        drift[k] = {"span": [min(mtimes), max(mtimes)] if mtimes else [before.get("at"), after.get("at")], **({
-            "key": digest([k, {n: [b_ent.get(n), a_ent.get(n)] for n in changed}]), "files": [Path(n).name for n in changed[:10]], "total": len(changed)}
-            if changed else ({"files": [paths[k].name], "total": 1} if k in paths and not k.startswith("checkout.") else {}))}
+        drift[k] = {"span": [min(mtimes), max(mtimes)] if mtimes else [before.get("at"), after.get("at")], **({"files": [Path(n).name for n in changed[:10]], "total": len(changed)} if changed else {"files": [paths[k].name], "total": 1} if k in paths and not k.startswith("checkout.") else {})}
     return {"head": head, "files": sorted(files), "dirty": dirty, "fingerprints": {k: [old.get(k), new.get(k)] for k in old.keys() | new.keys()},
             "fast_forwarded": forwarded, "drift": drift, "gaps": sorted(gaps)}
 
