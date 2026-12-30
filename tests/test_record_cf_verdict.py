@@ -6672,6 +6672,10 @@ _NESTED = 'Raw payload: {"query": "' + _ECHO + '"}'
 _SECOND_LINE = 'x\n{"query": "' + _ECHO + '"}'
 _OPEN_HITS = 'Raw payload: {"hits": [ ' + _ECHO
 _SPACED = _ECHO.replace(" ", "  ")
+_REFUSED_FILTER = (
+    "0 analyses (0 distinct lemmas)\n\n"
+    f"invalid_input: verify_word filter names nothing to search: unknown pos_filter '{_ECHO}'."
+)
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
@@ -6693,6 +6697,11 @@ _SPACED = _ECHO.replace(" ", "  ")
     ("query_ulif", {"word": "п’я́ть слів"}, "No ULIF entry found for: 'п’ять слів'.", "п’ять слів"),
     ("search_heritage", {"query": f"{_ECHO}\t"}, json.dumps({"response": f'No heritage evidence found for: "{_ECHO}\t"'}),
      f"{_ECHO}\\t"),
+    ("search_literary", {"query": f"{_ECHO} İ"}, f'Found 1 results for: "{_ECHO} İ"\n\nOther words', _ECHO),
+    # A refused filter is quoted below a count line, in the text and in the structured reply.
+    ("verify_word", {"word": "вода", "pos_filter": _ECHO}, _REFUSED_FILTER, _ECHO),
+    ("verify_words", {"words": ["вода"], "pos_filter": _ECHO},
+     json.dumps({"query": {"pos_filter": _ECHO}, "hits": [], "summary_prose": _REFUSED_FILTER}), _ECHO),
     # Numbers of the request beside the input answer nothing.
     ("search_text", {"query": _ECHO}, json.dumps({"query": {"query": _ECHO, "limit": 5}, "hits": []}),
      f'"{_ECHO}", "limit": 5'),

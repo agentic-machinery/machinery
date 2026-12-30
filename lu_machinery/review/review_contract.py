@@ -2339,14 +2339,14 @@ def _answer_texts(outputs: tuple[str, ...], arguments: Any) -> tuple[str, ...]:
     def spelling(item: str) -> str:
         """The whole input as any reply spells it: spacing, stress marks, apostrophes and table escapes."""
         forms = {"'": "['’ʼ]", "\\": r"\\{1,2}", "|": r"\\?\|", "`": r"\\?`", " ": r"\s+"}
-        return "".join(forms.get(c, re.escape(c)) + "[\u0300\u0301]*" * (c in "аеєиіїоуюя") for c in item.lower())
+        return "".join(forms.get(c, re.escape(c)) + "[\u0300\u0301]*" * (c.lower() in "аеєиіїоуюя") for c in item)
 
     sent = {" ".join(item.split()) for item in _structured_source_texts(_result_arguments(arguments))} - {""}
     keys = set(map(key, sent))
     terms = "|".join(map(spelling, sorted(sent | keys, key=len, reverse=True)))
 
     def prose(text: str) -> str:
-        if text.startswith("invalid_input:"):
+        if re.search(r"^invalid_input:", text, re.M):
             return ""
         if sent:
             text = re.sub(
