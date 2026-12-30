@@ -3285,6 +3285,7 @@ def test_claude_wake_idle_layout_accepts_real_labelled_top_border_and_rejects_un
         _real_cto_window(top="\u2500" * 201 + " cto \u2500"),  # longer width (207 vs 206)
         _real_cto_window(top="\u2500" * 202 + " \u754c \u2500"),  # wide char makes 207 cells despite 206 code points
         _real_cto_window(top="\u2500" * 201 + " e\u0301 \u2500"),  # combining mark makes 205 cells despite 206 code points
+        _real_cto_window(top="\u2500" * 200 + " a\uffa0b \u2500"),  # U+FFA0 halfwidth Hangul filler is indeterminate width
         _real_cto_window(top="\u2500" * 202 + " \u2605 \u2500"),  # ambiguous-width non-letter fails closed
         _real_cto_window(top="\u2500" * 201 + " a\ufe0f \u2500"),  # variation selector fails closed
         _real_cto_window(top="\u2500" * 200 + " a\u200db \u2500"),  # ZWJ fails closed
@@ -3327,6 +3328,7 @@ def test_claude_wake_draft_matches_labelled_top_border_nbsp_and_rejects_unborder
     assert cg.Guard._claude_wake_draft_matches(_real_cto_window(top="\u2500" * 199 + " cto \u2500", prompt=f"\u276f\xa0{expected}"), expected, layout="bordered") is False
     assert cg.Guard._claude_wake_draft_matches(_real_cto_window(top="\u2500" * 202 + " \u754c \u2500", prompt=f"\u276f\xa0{expected}"), expected, layout="bordered") is False
     assert cg.Guard._claude_wake_draft_matches(_real_cto_window(top="\u2500" * 201 + " e\u0301 \u2500", prompt=f"\u276f\xa0{expected}"), expected, layout="bordered") is False
+    assert cg.Guard._claude_wake_draft_matches(_real_cto_window(top="\u2500" * 200 + " a\uffa0b \u2500", prompt=f"\u276f\xa0{expected}"), expected, layout="bordered") is False
     assert cg.Guard._claude_wake_draft_matches(_real_cto_window(bottom="\u2500" * 200 + " cto \u2500", prompt=f"\u276f\xa0{expected}"), expected, layout="bordered") is False
     assert cg.Guard._claude_wake_draft_matches(_real_cto_window(before=("\u2500" * 200 + " cto \u2500", "\u276f prior"), prompt=f"\u276f\xa0{expected}"), expected, layout="bordered") is False
 
@@ -3415,5 +3417,475 @@ def test_wake_reaches_session_named_bordered_claude_once_and_never_when_busy(
         lines = received.read_text(encoding="utf-8").splitlines()
         assert len(lines) == 1 and lines[0].startswith("INBOX WAKE (") and "4 unread" in lines[0], (lines, h.logs)
         assert h.state["cto"]["inbox_wake"]["wake_count"] == 1
+    finally:
+        run(["tmux", "kill-server"])
+
+
+def _bind_claude_transcript(
+    h: Harness, session: str, path: Path, rows: list[dict], *, trailing_nl: bool = True, append: bool = False
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = "".join(json.dumps(row) + "\n" for row in rows)
+    if not trailing_nl and body.endswith("\n"):
+        body = body[:-1]
+    if append and path.exists():
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(body)
+    else:
+        path.write_text(body, encoding="utf-8")
+    pid = h.pane(session).agent_pid
+    environ = h.proc_root / pid / "environ"
+    environ.parent.mkdir(parents=True, exist_ok=True)
+    environ.write_bytes(f"LEARN_UKRAINIAN_TRANSCRIPT_PATH={path}\x00".encode())
+    return path
+
+
+def test_unreadable_window_crooked_borders_emails_owner_once_for_idle_cto_after_15_minutes(tmp_path: Path) -> None:
+    """Defect class (AC-01): an empty box with crooked borders is misread as a draft, stays silent, or spams owner email."""
+    from lu_machinery.signals.notify import _clean_email
+
+    crooked_variants = (
+        _real_cto_window(top="\u2500" * 199 + " cto \u2500"),  # mismatched top width (205 vs 206)
+        _real_cto_window(top="\u2501" * 200 + " cto \u2501"),  # mismatched rule char (━ vs ─)
+        _real_cto_window(bottom="\u2500" * 200 + " cto \u2500"),  # labelled bottom border
+        _real_cto_window(top="\u2500" * 100 + " a " + "\u2500" * 97 + " b \u2500"),  # two labels on top
+        _real_cto_window(prompt=("\u276f\xa0", "   ")),  # empty box with extra blank line
+        _real_cto_window(
+            before=("\u2500" * 206, "\u276f old prompt", "\u2500" * 206, "\u25cf Done."),
+            top="\u2500" * 199 + " cto \u2500",
+        ),  # older valid box in scrollback above crooked empty box
+        _real_cto_window(
+            before=("\u2500" * 206, "\u276f old prompt", "\u2500" * 206, "\u25cf Done."),
+            top="\u2500" * 206,
+            prompt="\u25b6 ",
+        ),  # older valid box in scrollback above current box with new prompt glyph
+        _real_cto_window(
+            before=("\u25cf Checked `esc to interrupt` and `Working\u2026 (12s)` in the guard.",),
+        ),  # completed reply quoting busy indicator above empty box blocks wake and must alert
+        "\n".join([
+            "\u256d" + "\u2500" * 30 + " cto \u256e",
+            "\u276f\xa0",
+            "\u2570" + "\u2500" * 35 + "\u256f",
+            "  [Opus 5.6] [ctx: 12K/1000K (1%)]",
+        ]),  # rounded borders around empty ❯ prompt
+        "\n".join([
+            "\u256d" + "\u2500" * 30 + " cto \u256e",
+            "\u2502 \u25b6                           \u2502",
+            "\u2570" + "\u2500" * 35 + "\u256f",
+            "  [Opus 5.6] [ctx: 12K/1000K (1%)]",
+        ]),  # completely redesigned prompt glyph
+    )
+    for pane_text in crooked_variants:
+        assert cg.Guard._claude_window_unreadable(pane_text) is True, pane_text
+
+    crooked_ui = crooked_variants[0]
+    h = Harness(tmp_path, cto=Pane(text=crooked_ui, agent="claude"))
+    h.guard.registry = load_registry()
+    h.unread = 4
+    emails: list[tuple[str, str, str]] = []
+    h.guard.owner_alert = lambda subject, body, key: (emails.append((subject, body, key)), "sent")[1]
+    transcript = _bind_claude_transcript(
+        h,
+        "cto",
+        tmp_path / "cto.jsonl",
+        [
+            {"type": "user", "message": {"role": "user", "content": "check mail"}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}], "stop_reason": "end_turn"}},
+            {"type": "system", "subtype": "turn_duration", "durationMs": 3200},
+            {"type": "custom-title", "customTitle": "cto"},
+        ],
+    )
+
+    # 0m, 5m, 10m: waiting, no report yet.
+    for _ in range(3):
+        h.tick("cto")
+        assert emails == []
+        h.advance(5)
+
+    # 15m: reported once via owner email, never via Fleet Comms to the deaf CTO.
+    h.tick("cto")
+    assert len(emails) == 1
+    assert h.sent == []
+    assert set(h.state["cto"]) <= {"inbox_wake"}
+    subject, body, _key = emails[0]
+    assert "write one line in the CTO's window" in body
+    assert _clean_email(subject, body) is True
+
+    # 20m, 25m, ..., 60m (including trailing metadata appended later): no second report for this turn.
+    _bind_claude_transcript(h, "cto", transcript, [{"type": "file-history-snapshot", "snapshot": {}}], append=True)
+    for minute in range(20, 65, 5):
+        h.advance(5)
+        h.tick("cto")
+        assert len(emails) == 1, f"unexpected repeat at {minute}m"
+
+    # Unconfirmed SMTP DATA counts as already reported so no duplicate mail follows.
+    unconfirmed_calls = 0
+
+    def unconfirmed(subject: str, body: str, key: str) -> str:
+        nonlocal unconfirmed_calls
+        unconfirmed_calls += 1
+        return "unconfirmed"
+
+    h.guard.owner_alert = unconfirmed
+    _bind_claude_transcript(
+        h,
+        "cto",
+        transcript,
+        [
+            {"type": "user", "message": {"role": "user", "content": "next turn"}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}], "stop_reason": "end_turn"}},
+        ],
+        append=True,
+    )
+    for _ in range(6):
+        h.advance(5)
+        h.tick("cto")
+    assert unconfirmed_calls == 1
+
+
+def test_unreadable_window_unknown_reading_keeps_case_and_new_finished_turn_starts_new_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class (AC-02): a failed transcript/unread reading ends or starts a case, or a turn finished between ticks is missed."""
+    crooked_ui = _real_cto_window(top="\u2500" * 199 + " cto \u2500")
+    h = Harness(tmp_path, cto=Pane(text=crooked_ui, agent="claude"))
+    h.guard.registry = load_registry()
+    h.unread = 4
+    emails: list[tuple[str, str, str]] = []
+    h.guard.owner_alert = lambda subject, body, key: (emails.append((subject, body, key)), "sent")[1]
+
+    # 1. Unknown reading never starts a case (missing transcript, then mid-write truncated transcript).
+    for _ in range(4):
+        h.tick("cto")
+        h.advance(5)
+    assert emails == []
+    assert "unreadable_window" not in h.state["cto"]["inbox_wake"]
+
+    transcript = _bind_claude_transcript(
+        h,
+        "cto",
+        tmp_path / "cto.jsonl",
+        [{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}], "stop_reason": "end_turn"}}],
+        trailing_nl=False,
+    )
+    for _ in range(4):
+        h.tick("cto")
+        h.advance(5)
+    assert emails == []
+    assert "unreadable_window" not in h.state["cto"]["inbox_wake"]
+
+    # 2. Case starts on Turn 1; one failed reading mid-wait neither ends nor delays the case.
+    turn_1 = [
+        {"type": "user", "message": {"role": "user", "content": "turn 1"}},
+        {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}], "stop_reason": "end_turn"}},
+        {"type": "system", "subtype": "turn_duration", "durationMs": 2000},
+    ]
+    _bind_claude_transcript(h, "cto", transcript, turn_1)
+    h.tick("cto")  # t=0m: starts Turn 1 case
+    assert emails == []
+    h.advance(5)
+
+    real_open = cg.os.open
+    fail_once = {"fail": True}
+
+    def flaky_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        if fail_once["fail"] and Path(str(path)) == transcript:
+            fail_once["fail"] = False
+            raise OSError("transient read error")
+        return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cg.os, "open", flaky_open)
+    h.tick("cto")  # t=5m: transcript read fails once -> unknown, keeps case
+    assert emails == []
+    assert "unreadable_window" in h.state["cto"]["inbox_wake"]
+    # Failed tmux has-session and unreadable pause check mid-wait also preserve the pending timer.
+    h.fake.override["has-session"] = subprocess.CompletedProcess([], 1, "", "error connecting to /tmp/tmux (Connection refused)\n")
+    h.advance(5)
+    h.tick("cto")  # t=10m: failed session check -> unknown, keeps pending timer
+    del h.fake.override["has-session"]
+    assert emails == []
+    assert "unreadable_window" in h.state["cto"]["inbox_wake"]
+    paused_once = {"flag": True}
+    h.guard.wake_paused = lambda: (paused_once.pop("flag", False))
+    h.tick("cto")  # t=10m: unreadable pause check -> does not erase pending timer
+    assert emails == []
+    assert "unreadable_window" in h.state["cto"]["inbox_wake"]
+    h.advance(5)
+    h.tick("cto")  # t=15m: reports Turn 1 once without delay
+    assert len(emails) == 1
+
+    # 3. Failed transcript reading and unknown unread count AFTER report never end the case or bring a second mail.
+    fail_once["fail"] = True
+    h.advance(5)
+    h.tick("cto")  # t=20m: transcript read fails once -> case stays alerted
+    h.unread = None
+    h.advance(5)
+    h.tick("cto")  # t=25m: unread unknown -> case stays alerted
+    h.unread = 4
+    for _ in range(5):  # t=30m..50m (well past another 15m): still Turn 1 -> no second email
+        h.advance(5)
+        h.tick("cto")
+    assert len(emails) == 1
+
+    # 4. A new turn starts AND finishes completely between two ticks (same pane, same agent, same unread > 0):
+    #    starts a brand new case and reports once after 15 minutes of new waiting.
+    _bind_claude_transcript(h, "cto", transcript, turn_1, append=True)  # identical JSON at a new file offset
+    h.advance(5)
+    h.tick("cto")  # new 0m
+    assert len(emails) == 1
+    h.advance(5)
+    h.tick("cto")  # new 5m
+    h.advance(5)
+    h.tick("cto")  # new 10m
+    assert len(emails) == 1
+    h.advance(5)
+    h.tick("cto")  # new 15m -> second report for the new finished turn
+    assert len(emails) == 2
+    for _ in range(4):  # new 20m..35m -> no third report
+        h.advance(5)
+        h.tick("cto")
+    assert len(emails) == 2
+
+
+def test_unreadable_window_never_alerts_for_words_in_box_running_turn_or_readable_window(tmp_path: Path) -> None:
+    """Defect class (AC-03): unreadable-window alarm fires for words in the box, a running turn, a readable window, or paused/empty mail."""
+    crooked_ui = _real_cto_window(top="\u2500" * 199 + " cto \u2500")
+    idle_rows = [
+        {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}], "stop_reason": "end_turn"}},
+    ]
+    plain_rule = "\u2500" * 40
+
+    # 1. Words in the box, running turn in pane, readable window, or open dialog never alert.
+    for name, pane_text in (
+        ("labelled-idle", _real_cto_window()),
+        ("plain-idle", f"{plain_rule}\n\u276f\xa0\n{plain_rule}\n  ctx: 200K/1000K (20%)"),
+        ("unbordered-idle", ">\n  ctx: 200K/1000K (20%)"),
+        ("draft-in-labelled-box", _real_cto_window(prompt="\u276f operator words")),
+        ("draft-in-plain-box", f"{plain_rule}\n\u276f operator words\n{plain_rule}\n  ctx: 200K/1000K (20%)"),
+        ("draft-in-mismatched-width-box", _real_cto_window(top="\u2500" * 199 + " cto \u2500", prompt="\u276f operator words")),
+        ("draft-in-mismatched-char-box", _real_cto_window(top="\u2501" * 200 + " cto \u2501", prompt="\u276f operator words")),
+        ("draft-in-rounded-box", "\u256d" + "\u2500" * 30 + " cto \u256e\n\u276f operator words\n\u2570" + "\u2500" * 35 + "\u256f\n  [Opus 5.6] [ctx: 12K/1000K (1%)]"),
+        ("multiline-draft-in-mismatched-box", _real_cto_window(top="\u2500" * 199 + " cto \u2500", prompt=("\u276f\xa0", "  second line"))),
+        ("multiline-bordered-draft", _real_cto_window(prompt=("\u276f\xa0", "  second line of draft"))),
+        ("unbordered-draft", "> operator words\n  ctx: 200K/1000K (20%)"),
+        ("unbordered-multiline-draft", ">\n  second line of draft\n  ctx: 200K/1000K (20%)"),
+        ("running-turn", _real_cto_window(before=("\u2722 Working\u2026 (12s)",), footer="  esc to interrupt")),
+        ("open-question", "\n".join(["output", *BLOCKED_QUESTION])),
+        ("exit-dialog", _real_cto_window(after=("1. Exit and stop tasks", "2. Move to background and exit"))),
+    ):
+        sub = tmp_path / name
+        sub.mkdir()
+        h = Harness(sub, cto=Pane(text=pane_text, agent="claude"))
+        h.guard.registry = load_registry()
+        h.unread = 4
+        emails: list[tuple[str, str, str]] = []
+        h.guard.owner_alert = lambda s, b, k, _e=emails: (_e.append((s, b, k)), "sent")[1]
+        _bind_claude_transcript(h, "cto", sub / "t.jsonl", idle_rows)
+        for _ in range(6):
+            h.tick("cto")
+            h.advance(5)
+        assert emails == [], name
+
+    # 2. Crooked borders with active or unclear transcripts (user, tool_use, streaming null, progress, mid-write, missing) never alert.
+    for name, rows, trailing_nl in (
+        ("user-turn", [{"type": "user", "message": {"role": "user", "content": "hi"}}], True),
+        ("tool-use", [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "1"}], "stop_reason": "tool_use"}}], True),
+        ("streaming-null", [{"type": "assistant", "message": {"content": [{"type": "text", "text": "..."}], "stop_reason": None}}], True),
+        ("progress", [{"type": "progress", "data": {"type": "hook_progress"}}], True),
+        ("mid-write", idle_rows, False),
+        ("missing", None, True),
+    ):
+        sub = tmp_path / f"rec-{name}"
+        sub.mkdir()
+        h = Harness(sub, cto=Pane(text=crooked_ui, agent="claude"))
+        h.guard.registry = load_registry()
+        h.unread = 4
+        emails = []
+        h.guard.owner_alert = lambda s, b, k, _e=emails: (_e.append((s, b, k)), "sent")[1]
+        if rows is not None:
+            _bind_claude_transcript(h, "cto", sub / "t.jsonl", rows, trailing_nl=trailing_nl)
+        for _ in range(6):
+            h.tick("cto")
+            h.advance(5)
+        assert emails == [], name
+
+    # 3. Crooked borders with no waiting mail or paused cto lane never alert.
+    for name, unread, paused in (("no-mail", 0, False), ("paused", 4, True)):
+        sub = tmp_path / f"gate-{name}"
+        sub.mkdir()
+        h = Harness(sub, cto=Pane(text=crooked_ui, agent="claude"))
+        h.guard.registry = load_registry()
+        h.unread = unread
+        h.guard.wake_paused = lambda _p=paused: _p
+        emails = []
+        h.guard.owner_alert = lambda s, b, k, _e=emails: (_e.append((s, b, k)), "sent")[1]
+        _bind_claude_transcript(h, "cto", sub / "t.jsonl", idle_rows)
+        for _ in range(6):
+            h.tick("cto")
+            h.advance(5)
+        assert emails == [], name
+
+
+def test_unreadable_window_alerts_claude_cto_once_for_non_lead_claude_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: a non-lead Claude lane with crooked borders sends owner email instead of CTO-ALERT, spams, or misses a new turn."""
+    crooked_ui = _real_cto_window(top="\u2500" * 199 + " infra \u2500")
+    h = Harness(tmp_path, **{"infra-muse": Pane(text=crooked_ui, agent="claude")})
+    h.unread = 2
+    emails: list[tuple[str, str, str]] = []
+    h.guard.owner_alert = lambda s, b, k: (emails.append((s, b, k)), "sent")[1]
+    transcript = _bind_claude_transcript(
+        h,
+        "infra-muse",
+        tmp_path / "infra.jsonl",
+        [{"type": "system", "subtype": "turn_duration", "durationMs": 900}],
+    )
+    for _ in range(3):
+        h.tick("infra-muse")
+        assert cto_alerts(h) == []
+        h.advance(5)
+    h.tick("infra-muse")  # 15m -> one CTO-ALERT to claude-cto, zero owner emails
+    alerts = cto_alerts(h)
+    assert len(alerts) == 1 and "infra" in alerts[0] and "cannot read its tmux window" in alerts[0]
+    assert emails == []
+    assert "inbox_wake" not in h.state["infra-muse"]
+
+    # Transient read error + ticks through 60m do not repeat for the same turn.
+    real_open = cg.os.open
+    fail_once = {"fail": True}
+
+    def flaky_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        if fail_once["fail"] and Path(str(path)) == transcript:
+            fail_once["fail"] = False
+            raise OSError("transient")
+        return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cg.os, "open", flaky_open)
+    for _ in range(9):  # 20m..60m
+        h.advance(5)
+        h.tick("infra-muse")
+    assert len(cto_alerts(h)) == 1
+
+    # A new finished turn starts a new case and alerts once more after 15m.
+    _bind_claude_transcript(
+        h,
+        "infra-muse",
+        transcript,
+        [{"type": "system", "subtype": "turn_duration", "durationMs": 1200}],
+        append=True,
+    )
+    for _ in range(4):
+        h.advance(5)
+        h.tick("infra-muse")
+    assert len(cto_alerts(h)) == 2
+    assert emails == []
+
+
+def test_owner_email_sender_delegates_to_standalone_notifier(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: owner_email_sender fails to use StandaloneEmailNotifier or retries an unconfirmed SMTP send."""
+    from lu_machinery.signals import notify
+
+    logs: list[str] = []
+    sent_alerts: list[notify.RenderedExternalAlert] = []
+
+    class FakeNotifier:
+        configured = True
+        receipt = notify.DeliveryReceipt(True, "owner-email", "owner", "email:test", None)
+
+        def is_configured(self) -> bool:
+            return self.configured
+
+        def send(
+            self, *, alert: notify.RenderedExternalAlert, case_ref: str, idempotency_key: str
+        ) -> notify.DeliveryReceipt:
+            assert case_ref.startswith("SIG-")
+            assert idempotency_key == "key-1"
+            sent_alerts.append(alert)
+            return self.receipt
+
+    monkeypatch.setattr(notify, "StandaloneEmailNotifier", FakeNotifier)
+    sender = cg.owner_email_sender(logs.append)
+    assert sender("Action required: CTO window cannot be read", "Please write one line in the CTO's window.", "key-1") == "sent"
+    assert len(sent_alerts) == 1
+
+    FakeNotifier.receipt = notify.DeliveryReceipt(False, "owner-email", "owner", None, "smtp_unconfirmed")
+    assert sender("Action required: CTO window cannot be read", "Please write one line in the CTO's window.", "key-1") == "unconfirmed"
+
+    FakeNotifier.configured = False
+    assert sender("Action required: CTO window cannot be read", "Please write one line in the CTO's window.", "key-1") == "failed"
+
+
+FAKE_CROOKED_CLAUDE = r"""#!/bin/bash
+top=$(printf '%0.s─' $(seq 1 199))" cto ─"
+bot=$(printf '%0.s─' $(seq 1 206))
+printf '\033[1;1H%s\033[K\n❯\xc2\xa0\033[K\n%s\033[K\n  [Opus 5.6] [ctx: 250K/1000K (25%%)]\033[K\n  ⏵⏵ bypass permissions on · ← 1 agent · ↓ to manage\033[K\n\033[2;3H' "$top" "$bot"
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> received
+done
+"""
+
+
+def test_unreadable_window_reports_once_with_private_socket_fake_claude(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class (AC-01/AC-02): real tmux capture of a crooked-border Claude pane with a real transcript fails to report once or misses a new turn."""
+    monkeypatch.delenv("TMUX", raising=False)
+    claude = tmp_path / "claude"
+    claude.write_text(FAKE_CROOKED_CLAUDE, encoding="utf-8")
+    claude.chmod(0o700)
+    transcript = tmp_path / "cto.jsonl"
+    transcript.write_text(
+        json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}], "stop_reason": "end_turn"}}) + "\n",
+        encoding="utf-8",
+    )
+    received = tmp_path / "received"
+
+    def run(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "tmux":
+            argv = ["tmux", "-S", "socket", "-f", "/dev/null", *argv[1:]]
+        return subprocess.run(argv, cwd=tmp_path, capture_output=True, text=True, timeout=10, check=False)
+
+    h = Harness(tmp_path)
+    h.guard.registry = load_registry()
+    h.guard.tmux = cg.Tmux(run=run, clock=h.guard.tmux.clock)
+    emails: list[tuple[str, str, str]] = []
+    h.guard.owner_alert = lambda subject, body, key: (emails.append((subject, body, key)), "sent")[1]
+    h.unread = 4
+    try:
+        started = run([
+            "tmux", "new-session", "-d", "-s", "cto", "-x", "220", "-y", "30",
+            "env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8", "LU_CTO_INVOCATION=drill",
+            f"LEARN_UKRAINIAN_TRANSCRIPT_PATH={transcript}",
+            "bash", "--noprofile", "--norc", "-c", "./claude; :", "cto", "package", "claude", "a",
+        ])
+        assert started.returncode == 0, started.stderr
+        for _ in range(100):
+            if "↓ to manage" in run(["tmux", "capture-pane", "-p", "-t", "=cto:"]).stdout:
+                break
+            cg.time.sleep(0.05)
+
+        for _ in range(3):  # 0m, 5m, 10m
+            h.tick("cto")
+            assert emails == []
+            h.advance(5)
+        h.tick("cto")  # 15m -> reported once, nothing typed
+        assert len(emails) == 1
+        assert not received.exists()
+        assert "write one line in the CTO's window" in emails[0][1]
+
+        for _ in range(3):  # 20m, 25m, 30m -> still 1 report
+            h.advance(5)
+            h.tick("cto")
+        assert len(emails) == 1
+
+        # New finished turn appended between ticks -> second report after 15m.
+        with transcript.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"type": "system", "subtype": "turn_duration", "durationMs": 500}) + "\n")
+        for _ in range(4):
+            h.advance(5)
+            h.tick("cto")
+        assert len(emails) == 2
+        assert not received.exists()
     finally:
         run(["tmux", "kill-server"])
