@@ -152,6 +152,10 @@ class Waker:
             return self.fault(delivery, "archived-" + key, "The coordinator thread is archived.")
         if not self.idle(page):
             return "busy"
+        # The seat can have answered "ready" while we waited for mail. It does so inside its turn, so with
+        # the turn over the answer is there. This mail then belongs to the fresh session.
+        if self.handover and (state := self.handover.step(self)):
+            return state
 
         runs = {run["runId"]: run["status"] for run in page["recentRuns"]}
         if self.stopped(page):

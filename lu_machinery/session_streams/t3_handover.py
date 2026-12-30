@@ -142,7 +142,13 @@ def _open(folder: Path) -> Iterator[Record | None]:
             return
         except (OSError, ValueError) as exc:
             raise Damaged("The record of the hand-over cannot be read, so tell claude-cto.") from exc
-        if not isinstance(data, dict) or data.keys() != asdict(Record("", 0, 0)).keys():
+        kinds: dict[type, tuple[type, ...]] = {str: (str,), bool: (bool,), int: (int, float), float: (int, float)}
+        sample = asdict(Record("", 0, 0.0))
+        if (
+            not isinstance(data, dict)
+            or data.keys() != sample.keys()
+            or any(type(data[name]) not in kinds[type(value)] for name, value in sample.items())
+        ):
             raise Damaged("The record of the hand-over cannot be read, so tell claude-cto.")
         yield Record(**data)
 

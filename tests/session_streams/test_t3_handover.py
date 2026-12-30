@@ -16,7 +16,7 @@ from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.session_streams import SessionState, SessionStreamDatabase, SessionStreamStore, t3_handover
 from lu_machinery.session_streams.t3_code import Seat, T3Code, environment
 from tests.fleet_comms.conftest import placeholder_seats_registered as placeholder_seats_registered
-from tests.fleet_comms.test_seat_wait import _publish, _write_task
+from tests.fleet_comms.test_seat_wait import FakeClock, _publish, _write_task
 from tests.fleet_comms.test_seat_wait import isolated_env as isolated_env
 from tests.fleet_comms.test_t3_waker import Server
 from tests.session_streams.test_t3_code import STREAM, THREAD, Native
@@ -84,11 +84,11 @@ class World:
     def later(self, seconds: float) -> None:
         self.native.now += timedelta(seconds=seconds)
 
-    def tick(self) -> str:
+    def tick(self, **wait: Any) -> str:
         handover = t3_handover.Handover(self.database, lambda session: self.counts.get(session, 0), lambda: self.time)
         waker = t3_waker.Waker(self.plane, "driver", self.holder, self.t3, handover)
         try:
-            return waker.tick(timeout=0, tasks_dir=self.tasks, watch_initiator="driver")
+            return waker.tick(**{"timeout": 0, "tasks_dir": self.tasks, "watch_initiator": "driver", **wait})
         except Killed:
             return "killed"
 
@@ -412,6 +412,24 @@ def test_an_open_question_is_never_answered_by_the_first_message(world):
     assert world.t3.receipts and world.t3.first_messages == []
 
 
+def test_mail_does_not_wake_the_old_session_when_ready_came_during_the_wait_for_mail(world):
+    """The waker looks at the hand-over, then waits seconds for mail. Both can arrive in that time."""
+    world.full()
+    world.tick()
+    world.take("driver")
+    clock = FakeClock()
+
+    def sleep(seconds: float) -> None:
+        if not record(world)["note"]:
+            world.ready()
+            world.end_turn()
+            world.mail()
+        clock.sleep(seconds)
+
+    assert world.tick(timeout=4, clock=clock.monotonic, sleep_fn=sleep, utc_now=clock.utc_now) == "handover"
+    assert world.wakes() == [] and len(world.t3.first_messages) == 1
+
+
 def test_our_own_waiting_wake_gives_way_to_the_first_message(world):
     """Otherwise the old session would take the mail after it has written its note."""
     world.full()
@@ -463,10 +481,12 @@ def test_a_report_that_went_out_before_a_stop_is_not_sent_again_in_other_words(w
     assert "question" in report
 
 
-@pytest.mark.parametrize("damage", ["{", "[]", '{"session": "x"}'])
+@pytest.mark.parametrize("damage", ["{", "[]", '{"session": "x"}', '"told": "1"', '"last": null'])
 def test_a_damaged_record_holds_the_mail_and_is_reported_once(world, damage):
     """It may hide a first message that is on its way."""
     ready_and_idle(world)
+    if damage.startswith('"'):  # the right fields, one with a wrong kind of value
+        damage = json.dumps(record(world) | json.loads("{" + damage + "}"))
     (world.database.parent / "t3-seat-491" / "handover.json").write_text(damage)
     world.mail()
     assert world.ticks() == "handover"
@@ -493,7 +513,7 @@ def boundary(session: str, **more: Any) -> str:
 
 
 def test_the_waker_program_counts_claudes_own_record_and_asks(world, monkeypatch, tmp_path):
-    """The whole path of the running program, from the transcript to the request."""
+    """Fails for a missing record counted as zero, for compactions of others counted, and for a waker that never asks."""
     session = world.lease.holder.instance_id
     monkeypatch.setenv("HOME", str(tmp_path))
     assert t3_handover.compactions(session) is None
