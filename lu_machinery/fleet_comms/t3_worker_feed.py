@@ -263,20 +263,20 @@ def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float, recent: 
             key, started = digest(tid, nonce), seconds(task["started_at"])
             finished, state = None, "waits"
             active[tid] = key
-            if key not in rows and not began(task):
+            ran = began(task)
+            if key not in rows and not ran:
                 continue
             if status in _FAILURES | {"done"} and task.get("finished_at"):
                 finished = seconds(task["finished_at"])
                 if key not in rows and (status == "cancelled" or now - finished >= recent):
                     continue
-                # An older map can hold a start that was refused. Like a cancelled run it leaves the list.
-                state = status if status in ("done", "cancelled") else "failed" if began(task) else "refused"
+                state = status if status in ("done", "cancelled") else "failed"
             elif status == "running" and not task.get("settling_at"):
                 state = "asks" if pending.get(tid, 0) >= int(started) else "runs"
             row = rows.setdefault(key, dict(task=tid, nonce=nonce, started=started))
             if not row.get("plain"):
                 untitled.append((row, task))
-            row.update(state=state, finished=finished)
+            row.update(state=state, finished=finished, began=ran)
             if state == "failed":
                 row.setdefault("failed_since", now)
         except _UNAVAILABLE:
@@ -347,7 +347,11 @@ class Feed:
         return float(self.limits["recent_hours"] * 3600)
 
     def shown(self, rows: Row, now: float) -> set[str]:
-        """What runs or waits, and what has just finished. A later live or good run hides the failures before it."""
+        """What runs or waits, and what has just finished. A later live or good run hides the failures before it.
+
+        An older map also holds starts that were refused or wait for a place. Their rows do not say that they began.
+        """
+        rows = {key: row for key, row in rows.items() if row.get("began") or row["state"] in ("runs", "asks", "done")}
         live = {key for key, row in rows.items() if not row["finished"]}
         ended = sorted((key for key, row in rows.items() if row["finished"] and now - row["finished"] < self.recent()
                         and not row.get("gone")), key=lambda key: rows[key]["finished"], reverse=True)
@@ -425,7 +429,7 @@ class Feed:
         if item["id"] != thread or item["creationSource"] != "mcp":
             raise ValueError("wrong thread")
         if item["archivedAt"]:
-            if off or row["finished"]:
+            if off or archive or row["finished"]:
                 return bool(row["finished"])  # also after a lost reply, or it would hold a place unseen
             client.call("organize", threadId=thread, action="unarchive")
         if archive and not off:

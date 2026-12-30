@@ -329,6 +329,14 @@ def test_upgrade_recognises_a_cancelled_run_in_the_task_archive(trial):
 NO_PROCESS = dict.fromkeys(("pid", "process_start", "provider_pgid"))
 
 
+def older_map(service):
+    """The map as the feed wrote it before it knew whether a run began."""
+    data = service.load()
+    for row in data["rows"].values():
+        del row["began"]
+    service.state.write_text(json.dumps(data))
+
+
 @pytest.mark.parametrize(("status", "fields"), [
     ("failed", {"never_started_reason": "admission_capacity"}),
     ("failed", {"never_started_reason": "a reason of tomorrow"}),
@@ -344,10 +352,47 @@ def test_a_start_that_was_refused_is_no_failed_run(trial, status, fields):
     change(path, status=status, finished_at=datetime.now(UTC).isoformat())
     assert service.tick(server) and server.thread(tid)["title"].startswith("failed")
     change(path, **NO_PROCESS, **fields)
+    older_map(service)
     for _ in range(2):
         assert service.tick(server)
     assert listed(service, server) == set() and len(server.launches) == 1
     assert server.thread(tid)["archivedAt"]
+
+
+@pytest.mark.parametrize("retry", ["spawning", "failed"])
+def test_a_refused_start_of_an_older_map_leaves_also_after_a_retry(trial, retry):
+    """Defect class: the dispatcher moved the refused record aside for a retry, and its old row stays as a failure."""
+    service, server = trial
+    now = datetime.now(UTC).isoformat()
+    path, refused = start(service, server)
+    change(path, status="failed", finished_at=now)
+    assert service.tick(server) and listed(service, server) == {"build"}
+    older_map(service)
+    change(path, status=retry, run_nonce="b" * 32, started_at=now, finished_at=now if retry == "failed" else None,
+           **{**NO_PROCESS, "pid": 7 if retry == "failed" else None})
+    for _ in range(2):
+        assert service.tick(server)
+    assert server.thread(refused)["archivedAt"]
+    assert listed(service, server) == ({"build"} if retry == "failed" else set())
+
+
+@pytest.mark.parametrize("fault", [None, "offline"])
+def test_a_start_that_waits_in_an_older_map_is_not_listed_until_it_begins(trial, fault):
+    """Defect class: after an upgrade the list shows a start that still waits for its place, or loses it for good."""
+    service, server = trial
+    path = _write_task(service.tasks, "build", status="spawning")
+    server.fault = fault
+    assert service.tick(server) is (fault is None) and len(service.load()["rows"]) == 1
+    server.fault = None
+    older_map(service)
+    change(path, **NO_PROCESS)
+    for _ in range(3):
+        assert service.tick(server)
+    assert listed(service, server) == set()
+    assert not [args for _, args in server.calls if args.get("action") == "unarchive"]
+    change(path, status="running", pid=7)
+    assert service.tick(server)
+    assert listed(service, server) == {"build"} and len(server.launches) == 1
 
 
 @pytest.mark.parametrize("trace", [
