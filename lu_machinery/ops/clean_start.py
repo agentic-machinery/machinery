@@ -67,9 +67,9 @@ _AGY_TIMEOUT_GRACE_S = 30  # not-a-parameter: grace window beyond agy --print-ti
 _JSON_MAX_DEPTH = 512  # not-a-parameter: bounded JSON parser depth
 _SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _FILE_READ_TOOLS: frozenset[str] = frozenset(
-    {"read_file", "view_file", "shell", "exec_command", "shell_command", "local_shell_call"}
+    {"read_file", "view_file", "shell", "exec_command", "shell_command", "local_shell_call", "exec"}
 )
-_CODEX_FILE_READ_FEATURES: frozenset[str] = frozenset({"shell_tool", "unified_exec"})
+_CODEX_FILE_READ_FEATURES: frozenset[str] = frozenset({"shell_tool", "unified_exec", "code_mode_host"})
 
 _CODEX_DISABLE_FEATURES: tuple[str, ...] = (
     "hooks",
@@ -1532,7 +1532,7 @@ def _format_arguments(raw: Any) -> str:
 
 def _extract_command_text(name: str, arguments: str) -> str | None:
     """Extract shell command text when a tool call runs a shell command."""
-    if name not in {"shell", "exec_command", "shell_command", "local_shell_call", "run_command"}:
+    if name not in {"shell", "exec_command", "shell_command", "local_shell_call", "run_command", "exec"}:
         return None
     try:
         parsed = json_depth.loads(arguments, max_depth=_JSON_MAX_DEPTH)

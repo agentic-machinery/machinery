@@ -647,9 +647,10 @@ def test_run_writer_files_timeout_and_tools_file(
     assert rc == 0
     assert captured["timeout"] == 3000
     assert (out_dir / "work" / "draft.md").read_text(encoding="utf-8") == "Текст уроку.\n"
-    # With --files, shell_tool/unified_exec stay enabled under read-only sandbox so the agent can read files.
+    # With --files, shell_tool/unified_exec/code_mode_host stay enabled under read-only sandbox so the agent can read files.
     assert "shell_tool" not in captured["cmd"]
     assert "unified_exec" not in captured["cmd"]
+    assert "code_mode_host" not in captured["cmd"]
     config_toml = (out_dir / "codex-home" / "config.toml").read_text(encoding="utf-8")
     assert "[mcp_servers.slovnyk]" in config_toml
     assert "lu_machinery.ops.sources_layer" in config_toml
