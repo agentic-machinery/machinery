@@ -1117,7 +1117,7 @@ class Host:
             try:
                 _remove_durable(staged)
                 staged.mkdir(mode=0o700)
-                placement.export_artifacts(source, staged, collect=True)
+                placement.export_artifacts(source, staged, collect=True, repositories=self.settings.repositories)
                 for name in os.listdir(staged):  # durable before the name is: a missing manifest means "no file"
                     fd = os.open(staged / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
                     try:

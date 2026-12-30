@@ -24,6 +24,7 @@ from __future__ import annotations
 import errno
 import fcntl
 import hashlib
+import io
 import ipaddress
 import json
 import logging
@@ -41,12 +42,13 @@ from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from subprocess import TimeoutExpired
+from subprocess import SubprocessError, TimeoutExpired
 from typing import Any, Literal, Protocol, TypeGuard, cast
 
 from lu_machinery import state_paths
 from lu_machinery.agent_runtime import agy_accounts
 from lu_machinery.common import json_depth, task_scratch
+from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
 from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
 from lu_machinery.common.safe_open import safe_open_below
@@ -723,10 +725,14 @@ def _artifact_references(output: int, parent: int) -> str:
 
 def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
                   omitted: dict[str, list[str]] | None = None,
-                  tests: scratch.TestArtifacts | None = None) -> dict[str, bytes]:
-    """Anchor every read to open directories. Only quiet artifact collection may omit individual entries."""
+                  tests: scratch.TestArtifacts | None = None,
+                  listed: Callable[[str, int, bytes], bool] | None = None) -> dict[str, bytes]:
+    """Anchor every read to open directories. Only quiet artifact collection may omit individual entries.
+
+    A file that ``listed`` takes, and a directory that holds only such files, counts toward no limit."""
     files: dict[str, bytes] = {}
-    directories = 0
+    directories = taken = 0
+    largest = budget
     mount: int | None = None
     max_files = MAX_ARTIFACT_FILES if artifacts else MAX_STAGED_FILES
     max_dirs = _MAX_ARTIFACT_DIRS if artifacts else _MAX_STAGED_DIRS
@@ -744,8 +750,14 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
             raise refusal("omission_count")
         omitted.setdefault(rule, []).append(_sha256(os.fsencode(path)))
 
+    def count_directory() -> None:
+        nonlocal directories
+        directories += 1
+        if directories > max_dirs:
+            raise refusal("directory_count", ".inputs directory count exceeded")
+
     def visit(fd: int, prefix: str) -> None:
-        nonlocal budget, directories
+        nonlocal budget, taken
         if not os.fstat(fd).st_mode & stat.S_IRUSR:
             raise refusal("unreadable_directory")
         with os.scandir(fd) as entries:
@@ -770,10 +782,12 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
                                 raise refusal("changed")
                             if tests.exclude(path, info, child, mount=mount):
                                 continue
-                        directories += 1
-                        if directories > max_dirs:
-                            raise refusal("directory_count", ".inputs directory count exceeded")
+                        if listed is None:
+                            count_directory()
+                        before = len(files), taken
                         visit(child, path + "/")
+                        if listed is not None and (len(files) > before[0] or taken == before[1]):
+                            count_directory()
                     finally:
                         os.close(child)
                     continue
@@ -792,7 +806,7 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
                 if not info.st_mode & stat.S_IRUSR:
                     omit(path, "unreadable_file")
                     continue
-                if len(files) >= max_files:
+                if listed is None and len(files) >= max_files:
                     raise refusal("file_count", ".inputs file count exceeded")
                 try:
                     leaf = safe_open_below(fd, entry.name, os.O_RDONLY)
@@ -803,11 +817,17 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
                     opened = os.fstat(stream.fileno())
                     if not os.path.samestat(info, opened) or opened.st_nlink != 1:
                         raise refusal("changed")
-                    if opened.st_size > budget:
+                    if opened.st_size > (budget if listed is None else largest):
                         raise refusal("byte_budget", ".inputs upload budget exceeded")
                     data = stream.read(opened.st_size + 1)
                     if len(data) != opened.st_size or os.fstat(stream.fileno()).st_ctime_ns != opened.st_ctime_ns:
                         raise refusal("changed")
+                    if listed is not None:
+                        if listed(path, info.st_mode, data):
+                            taken += 1
+                            continue
+                        if len(files) >= max_files or len(data) > budget:
+                            raise refusal("file_count" if len(files) >= max_files else "byte_budget")
                     files[path] = data
                     budget -= len(data)
 
@@ -862,20 +882,149 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
     return files
 
 
-def export_artifacts(root: Path, out: Path, *, collect: bool = False) -> None:
-    """Keep the read-only seal all-or-nothing. Its worker defers a refusal to quiet collection (#3362)."""
-    omitted: dict[str, list[str]] = {}
-    tests = scratch.TestArtifacts()
-    files = _staged_files(root, PlacementSettings.import_budget_bytes, artifacts=True, tests=tests,
-                          omitted=omitted if collect else None)
-    if files or omitted or (collect and tests.kinds):
+def _git_blob(data: bytes) -> str:
+    """Git's own name for these bytes, which is SHA-1 in our repositories."""
+    return hashlib.sha1(  # nosemgrep: python.lang.security.insecure-hash-algorithm-sha1
+        b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+
+
+def _published_commits(clone: Path, wanted: Collection[str]) -> dict[str, list[str]]:
+    """The commits of origin's main, as last fetched here, that brought in each wanted blob. No other blob has an entry.
+
+    Every blob in the tree of a main commit is new against the first parent in that commit or an earlier one."""
+    log = write_boundary._plain_git(
+        clone, "-c", "log.showRoot=true", "-c", "log.showSignature=false", "log", "--raw", "--no-abbrev", "--no-renames",
+        "--diff-merges=first-parent", "--format=%H", "refs/remotes/origin/main", "--",
+        env=write_boundary._NO_LAZY_FETCH, refusal="published_unproven")
+    found: dict[str, list[str]] = {}
+    commit = ""
+    for line in io.BytesIO(log):
+        if not line.startswith(b":"):
+            commit = line.decode("ascii").strip() or commit
+        elif (blob := line.split(b" ", 4)[3].decode("ascii")) in wanted:
+            found.setdefault(blob, []).append(commit)
+    return found
+
+
+def _published_rows(raw: bytes, paths: Collection[str]) -> dict[Path, list[dict[str, Any]]]:
+    """The listed files by main's own clone, each proved against it. The peer's word counts for nothing."""
+    from lu_machinery.dispatcher import git
+    doc = _load_json(raw, "published_invalid")
+    rows = doc if isinstance(doc, list) else []
+    for row in rows:
+        if (not isinstance(row, dict) or set(row) != {"path", "mode", "blob", "repository", "commit", "size"}
+                or not _safe_relative(row["path"]) or row["mode"] not in ("100644", "100755")
+                or type(row["size"]) is not int or not isinstance(row["repository"], str)
+                or not is_commit_id(row["blob"]) or not is_commit_id(row["commit"])):
+            raise PlacementImportRefused("published_invalid")
+    names = [*paths, *(row["path"] for row in rows)]
+    dirs = {str(parent) for name in names for parent in Path(name).parents}
+    if not rows or len(set(names)) != len(names) or dirs & set(names):
+        raise PlacementImportRefused("published_invalid")
+    found: dict[Path, list[dict[str, Any]]] = {}
+    try:
+        clones = {name: git.resolve_repo(git.repository_key(name))[0] for name in {row["repository"] for row in rows}}
+        for row in rows:
+            found.setdefault(clones[row["repository"]], []).append(row)
+        for clone, group in found.items():
+            blobs = sorted({row["blob"] for row in group})
+            commits = _published_commits(clone, set(blobs))
+            sizes = dict(zip(blobs, write_boundary._plain_git(
+                clone, "cat-file", "--batch-check=%(objecttype) %(objectsize)", data="\n".join(blobs).encode() + b"\n",
+                env=write_boundary._NO_LAZY_FETCH).decode().splitlines(), strict=True))
+            if any(row["commit"] not in commits.get(row["blob"], ()) or sizes[row["blob"]] != f"blob {row['size']}"
+                   for row in group):
+                raise PlacementImportRefused("published_unproven")
+    except (OSError, ValueError, SubprocessError, write_boundary.Refused) as exc:
+        raise exc if isinstance(exc, PlacementError) else PlacementImportRefused("published_unproven") from exc
+    return found
+
+
+def restore_published(listing: Path, dest: Path) -> int:
+    """Make a result's whole tree again in the new directory ``dest``: its files, and the listed ones from Git."""
+    tree = listing.parent
+    found = _published_rows(listing.read_bytes(), [str(p.relative_to(tree)) for p in tree.rglob("*") if p.is_file()])
+    if os.path.lexists(dest):
+        raise FileExistsError(dest)
+    partial = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.partial")
+    try:
+        shutil.copytree(tree, partial, ignore=lambda folder, _: [listing.name] if Path(folder) == tree else [])
+        for clone, rows in found.items():
+            for start in range(0, len(rows), 256):
+                part = rows[start:start + 256]
+                for row, data in zip(part, write_boundary._cat_blobs(clone, [row["blob"] for row in part], "published_unproven"),
+                                     strict=True):
+                    if _git_blob(data) != row["blob"]:
+                        raise PlacementError("placement_published_changed")
+                    target = partial / row["path"]
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+                    target.chmod(0o755 if row["mode"] == "100755" else 0o644)
+        partial.rename(dest)
+    finally:
+        shutil.rmtree(partial, ignore_errors=True)
+    return sum(map(len, found.values()))
+
+
+def export_artifacts(root: Path, out: Path, *, collect: bool = False,
+                     repositories: Mapping[str, Path] | None = None) -> None:
+    """Keep the read-only seal all-or-nothing. Its worker defers a refusal to quiet collection (#3362).
+
+    A quiet tree too large to travel by itself leaves out the files that ``repositories`` (origin URL to clone) hold
+    on main. A list of them travels instead (#4015)."""
+    def walk(listed: Callable[[str, int, bytes], bool] | None = None) -> tuple[dict[str, bytes], dict[str, list[str]], scratch.TestArtifacts]:
+        omitted: dict[str, list[str]] = {}
+        tests = scratch.TestArtifacts()
+        return _staged_files(root, PlacementSettings.import_budget_bytes, artifacts=True, tests=tests,
+                             omitted=omitted if collect else None, listed=listed), omitted, tests
+
+    rows: list[dict[str, Any]] = []
+    try:
+        files, omitted, tests = walk()
+        large = len(files) > AUTO_ARTIFACT_FILES or sum(map(len, files.values())) > AUTO_ARTIFACT_BYTES
+    except PlacementError as exc:
+        if not collect or not repositories or exc.code.rpartition("invalid_")[2] not in ("file_count", "directory_count", "byte_budget"):
+            raise
+        large = True
+    if collect and repositories and large:
+        files, wanted = {}, set()
+        held: dict[str, dict[str, str]] = {}
+        def note(_path: str, _mode: int, data: bytes) -> bool:
+            wanted.add(_git_blob(data))
+            return True
+        walk(note)
+        for origin, clone in repositories.items():
+            with suppress(OSError, SubprocessError, write_boundary.Refused):  # its files travel
+                slug = "/".join(re.split("[:/]", origin.rstrip("/").removesuffix(".git"))[-2:])  # https or git@host:
+                for blob, commits in _published_commits(clone, wanted - held.keys()).items():
+                    held[blob] = {"blob": blob, "repository": slug, "commit": commits[0]}
+
+        def listed(path: str, mode: int, data: bytes) -> bool:
+            if (row := held.get(_git_blob(data))) is None:
+                return False
+            rows.append({"path": path, "mode": "100755" if mode & stat.S_IXUSR else "100644", "size": len(data), **row})
+            return True
+
+        files, omitted, tests = walk(listed)
+    extra: dict[str, Any] = {}
+    if rows:
+        listing = ("[" + ",\n".join(sorted(json.dumps(row, ensure_ascii=False) for row in rows)) + "]\n").encode()
+        extra["published"] = f"published-files-{_sha256(listing)[:16]}.json"
+        files[extra["published"]] = listing
+        for rule, above in (("file_count", len(files) > MAX_ARTIFACT_FILES),
+                            ("byte_budget", sum(map(len, files.values())) > PlacementSettings.import_budget_bytes)):
+            if above:
+                raise PlacementError(f"placement_artifacts_invalid_{rule}")
+    if collect and tests.kinds:
+        extra["test_artifacts"] = tests.summary()
+    if omitted:
+        extra["omitted"] = omitted
+    if files or extra:
         manifest = []
         for index, (path, data) in enumerate(sorted(files.items())):
             agy_sandbox._write_private(out / f"artifact-{index}", data)
             manifest.append({"path": path, "size": len(data), "sha256": _sha256(data)})
-        doc: Any = {"files": manifest, "omitted": omitted} if omitted else manifest
-        if collect and tests.kinds:
-            doc = {"files": manifest, "test_artifacts": tests.summary(), **({"omitted": omitted} if omitted else {})}
+        doc: Any = {"files": manifest, **extra} if extra else manifest
         agy_sandbox._write_private(out / ARTIFACT_MANIFEST, json.dumps(doc, ensure_ascii=False).encode())
     if not collect and tests.kinds:
         # Keep the strict list seal compatible with old readers, which ignore extra result blobs.
@@ -920,13 +1069,18 @@ def _test_counts(doc: object) -> dict[str, int]:
     return doc
 
 
-def _collection_manifest(raw: bytes, tests: dict[str, int] | None = None) -> tuple[list[Any], dict[str, list[str]]]:
+def _collection_manifest(raw: bytes, tests: dict[str, int] | None = None,
+                         published: list[Any] | None = None) -> tuple[list[Any], dict[str, list[str]]]:
     """Only unsealed collection accepts omissions. Older collectors reject the object and retain the run."""
     doc = _load_json(raw, "artifacts_invalid")
+    size = len(doc) if isinstance(doc, dict) else 0
+    if isinstance(doc, dict) and "published" in doc and published is not None:
+        published.append(doc.pop("published"))
     if isinstance(doc, dict) and "test_artifacts" in doc and tests is not None:
         tests.update(_test_counts(doc.pop("test_artifacts")))
-        if set(doc) == {"files"} and isinstance(doc["files"], list) and len(doc["files"]) <= MAX_ARTIFACT_FILES:
-            return doc["files"], {}
+    if (isinstance(doc, dict) and len(doc) < size and set(doc) == {"files"} and isinstance(doc["files"], list)
+            and len(doc["files"]) <= MAX_ARTIFACT_FILES):
+        return doc["files"], {}
     if isinstance(doc, list) and 0 < len(doc) <= MAX_ARTIFACT_FILES:
         return doc, {}
     if (not isinstance(doc, dict) or set(doc) != {"files", "omitted"}
@@ -2527,7 +2681,8 @@ class PlacementRun:
             if reason == "get_not_collected":
                 raise HandsReplyLost("get") from None
             raise
-        manifest, omitted = _collection_manifest(raw, tests)
+        published: list[Any] = []
+        manifest, omitted = _collection_manifest(raw, tests, published)
         files: dict[str, dict[str, Any]] = {}
         try:
             for index, row in enumerate(manifest):
@@ -2535,6 +2690,8 @@ class PlacementRun:
         except (KeyError, TypeError):
             raise PlacementImportRefused("artifacts_invalid") from None
         paths = _validate_artifact_rows(files, manifest)
+        if published and (published[0] not in paths or "/" in published[0]):  # the list names the root of the tree
+            raise PlacementImportRefused("published_invalid")
         entries = [files[f"artifact-{index}"] for index in range(len(paths))]
         total = sum(entry["size"] for entry in entries)
         if total > self.settings.import_budget_bytes:
@@ -2546,6 +2703,8 @@ class PlacementRun:
         previous = record.get("artifacts", {}).get("manifest_sha256")
         if (previous and previous != outcome["manifest_sha256"]) or (any(staged.glob("manifest-*")) and not marker.exists()):
             raise PlacementImportRefused("digest_mismatch")
+        if published:
+            outcome["published"] = published[0]
         if tests:
             outcome["test_artifacts"] = tests
             if not paths and not omitted:
@@ -2570,6 +2729,8 @@ class PlacementRun:
             if not marker.exists():
                 agy_sandbox._write_private(marker, b"")
             self._fetch_artifacts(h, n, staged, entries, deadline)
+            if published:
+                _published_rows((staged / f"artifact-{paths.index(published[0])}").read_bytes(), paths)
             self._link_artifacts(tree, staged, paths, files)
             _check_artifact_space(self.result_root, 0, self.settings.import_free_floor_bytes)
         with nullcontext(None) if direct else _record_artifact_directory(task, create=True) as target:
@@ -3342,6 +3503,10 @@ def _kept_record(index: ChargeIndex, charge: Charge, launch: int) -> dict[str, A
     return record
 
 
+_RELEASE_LIMITS = {"placement_import_refused:get_placement_" + rule for rule in (
+    "artifacts_invalid_file_count", "artifacts_invalid_directory_count", "artifacts_invalid_byte_budget", "recovery_too_large")}
+
+
 def _retry_copy(index: ChargeIndex, hands: Hands, charge: Charge, row: dict[str, Any],
                 collect: Callable[[Charge], bool]) -> tuple[str, bool] | None:
     """Return the latest refusal and whether it ends automatic attempts. Only a confirmed release returns None."""
@@ -3358,12 +3523,18 @@ def _retry_copy(index: ChargeIndex, hands: Hands, charge: Charge, row: dict[str,
     result = proof["artifacts"]
     bundle = proof.get("recovery_bundle")
     if not copied:
-        error = result.get("error") or (bundle or {}).get("error") or "placement_copy_incomplete"
-        return error, bool(result.get("omitted") and not result.get("deferred")) or error in {
+        final = {
             "placement_recovery_unbundled_files", "placement_artifact_tree_changed",
             "placement_import_refused:get_not_listed", "placement_import_refused:get_identity_mismatch",
             "placement_import_refused:get_sealed_file_missing", "placement_import_refused:get_released",
         }
+        if result.get("omitted") and not result.get("deferred"):
+            final.add(result["error"])
+        # The attempts end only when both parts have ended, so the error most likely to pass comes first.
+        pausing = _RELEASE_LIMITS | {"placement_import_refused:digest_mismatch"}
+        error = min((error for error in (result.get("error"), (bundle or {}).get("error")) if error),
+                    key=lambda error: (error in final, error in pausing), default="placement_copy_incomplete")
+        return error, error in final
     expected = "none" if row["artifacts"] == "none" else "promoted"
     if row["artifacts"] == "kept" and result.get("state") == "none" and "test_artifacts" in result:
         # A newer exporter can prove that the *entire* previously refused tree was disposable test folders.
@@ -3433,11 +3604,7 @@ def _retry_kept(index: ChargeIndex, hands: Hands, collect: Callable[[Charge], bo
                     repeated = reason == row.get("reason") and delay == row["budget"] and not upgraded
                     if repeated and reason == "placement_import_refused:digest_mismatch":
                         stopped = True
-                    if repeated and config.wheel_sha256 and reason in {
-                        "placement_import_refused:get_placement_artifacts_invalid_file_count",
-                        "placement_import_refused:get_placement_artifacts_invalid_directory_count",
-                        "placement_import_refused:get_placement_artifacts_invalid_byte_budget",
-                    }:
+                    if repeated and config.wheel_sha256 and reason in _RELEASE_LIMITS:
                         current["waiting_for_release"] = True
                     current.update(reason=reason, stopped=stopped)
                     if stopped or current["waiting_for_release"]:
