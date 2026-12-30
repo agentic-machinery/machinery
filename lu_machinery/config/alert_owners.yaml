@@ -103,6 +103,7 @@ owners:
   PROpenOver60m: CTO
   PageListMissing: "Monitor: API and pages"
   ProcessReportMissing: Technical debt and hygiene
+  PublicSiteDown: CTO
   PublicTelemetryEmitOrDropActive: "Monitor: API and pages"
   PublicTelemetryEventsMissing: "Monitor: API and pages"
   PublicTelemetryEventsStale: "Monitor: API and pages"

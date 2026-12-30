@@ -1209,6 +1209,61 @@ def test_withhold_unconfirmed_titles_always_strips_private_rows_even_if_repo_lat
 
 
 @pytest.mark.usefixtures("public_registry")
+def test_withhold_unconfirmed_titles_strips_private_rows_and_redacts_alert_repos_together() -> None:
+    """Defect class (#3973): merging #4176 and #4180 in _withhold_unconfirmed_titles drops either private-row
+    title/progress/results stripping or alert-repository redaction (or short-circuits one when the other changes)."""
+    registry = snapshot_store.registry_public_pairs()
+    assert registry is not None
+    confirmed = frozenset(pair for pair in registry if pair[0] == "kubedojo-labs") | {("infra-private", "org/infra")}
+
+    combined = {
+        "running": {
+            "items": [{
+                "task_id": "infra-job", "title": "Rotate infra keys", "title_withheld": False,
+                "repository": "infra-private", "project": "Private infrastructure", "private": True,
+                "progress": "working", "results": [{"kind": "page", "url": "/pages?page=a1/lesson-01", "label": "a1/lesson-01"}],
+            }],
+        },
+        "machinery": {
+            "alerts": {
+                "items": [{
+                    "alertname": "SecurityAlertsOpen", "severity": "warning",
+                    "subjects": ["machinery", "labs"],
+                }],
+            },
+        },
+    }
+    assert snapshot_store._withhold_unconfirmed_titles(combined, confirmed) is True
+    row = combined["running"]["items"][0]
+    assert (row["title"], row["progress"], row["results"]) == (None, None, [])
+    assert combined["machinery"]["alerts"]["items"][0]["subjects"] == [
+        "a repository (visibility not confirmed yet)", "labs",
+    ]
+
+    alerts_only = {
+        "running": {
+            "items": [{
+                "task_id": "pub-job", "title": "Public work", "title_withheld": False,
+                "repository": "kubedojo-labs", "project": "Labs", "private": False,
+            }],
+        },
+        "machinery": {
+            "alerts": {
+                "items": [{
+                    "alertname": "SecurityAlertsOpen", "severity": "warning",
+                    "subjects": ["machinery"],
+                }],
+            },
+        },
+    }
+    assert snapshot_store._withhold_unconfirmed_titles(alerts_only, confirmed) is True
+    assert alerts_only["running"]["items"][0]["title"] == "Public work"
+    assert alerts_only["machinery"]["alerts"]["items"][0]["subjects"] == [
+        "a repository (visibility not confirmed yet)",
+    ]
+
+
+@pytest.mark.usefixtures("public_registry")
 @pytest.mark.parametrize(("confirmed", "decision_age", "withdrawn", "shown"), [
     ({"machinery", "kubedojo-labs"}, 5, False, True),
     ({"kubedojo-labs"}, 5, False, False),  # GitHub's latest reading no longer calls it public
@@ -1275,6 +1330,96 @@ def test_a_stored_alerts_snapshot_names_a_repository_only_while_confirmed_public
                 assert rows[0]["subject"] == "a repository (visibility not confirmed yet)"
                 assert rows[1]["subject"] == "server-1"
                 assert "machinery" not in after.text
+                assert "private" not in after.text.lower()
+                if before_etag:
+                    assert after.headers["ETag"] != before_etag
+    finally:
+        writer.close()
+
+
+@pytest.mark.usefixtures("public_registry")
+@pytest.mark.parametrize(("confirmed", "decision_age", "withdrawn", "shown"), [
+    ({"machinery", "kubedojo-labs"}, 5, False, True),
+    ({"kubedojo-labs"}, 5, False, False),  # GitHub's latest reading no longer calls it public
+    ({"machinery", "kubedojo-labs"}, VISIBILITY_FRESHNESS_BOUND_S + 1, False, False),  # confirmation expired
+    ({"machinery", "kubedojo-labs"}, 5, True, False),  # collector withdrew the decision
+    (None, 0, False, False),  # no decision yet
+])
+def test_a_stored_brief_names_alert_repositories_only_while_confirmed_public(
+    tmp_path: Path, confirmed: set[str] | None, decision_age: float, withdrawn: bool, shown: bool,
+) -> None:
+    """Defect class (PR #4180 F1): a stored monitor:brief:v1 snapshot keeps naming a repository in
+    machinery.alerts.items[].subjects after GitHub visibility confirmation is revoked, expired, or withdrawn."""
+    ctx = fixture_context(tmp_path)
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    now = time.time()
+    registry = snapshot_store.registry_public_pairs()
+    assert registry is not None
+    full_pairs = frozenset(pair for pair in registry if pair[0] in {"machinery", "kubedojo-labs"})
+    brief = {
+        "running": {"total": 1, "items": [
+            {"task_id": "job", "title": "Repair the queue", "title_withheld": False,
+             "repository": "machinery", "project": "Machinery"},
+        ]},
+        "machinery": {
+            "alerts": {
+                "state": "fresh",
+                "firing": 2,
+                "critical": 0,
+                "heartbeat": True,
+                "items": [
+                    {
+                        "alertname": "SecurityAlertsOpen", "severity": "warning",
+                        "title": "Known weak points in parts we use",
+                        "subjects": ["machinery", "labs"], "count": 2, "since": "2030-01-08T00:00:00Z",
+                    },
+                    {
+                        "alertname": "TempRootBytesHigh", "severity": "warning",
+                        "title": "Temporary server files use too much space",
+                        "subjects": ["server-1"], "count": 1, "since": "2030-01-08T00:00:00Z",
+                    },
+                ],
+            },
+        },
+    }
+    writer.write_snapshot(
+        key="monitor:brief:v1", status_code=200, content_type="application/json", body=json.dumps(brief).encode(),
+        collected_at=now, stale_after_s=180.0,
+    )
+    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+    try:
+        with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as local:
+            before_etag = ""
+            if confirmed is not None:
+                writer.publish_visibility(snapshot_store.VisibilityProof(registry, full_pairs, now - 2))
+                before = local.get("/api/monitor/brief/v1")
+                assert before.status_code == 200
+                assert before.json()["machinery"]["alerts"]["items"][0]["subjects"] == ["machinery", "labs"]
+                before_etag = before.headers["ETag"]
+                pairs = frozenset(pair for pair in registry if pair[0] in confirmed)
+                writer.publish_visibility(snapshot_store.VisibilityProof(registry, pairs, now - decision_age))
+            if withdrawn:
+                writer.publish_visibility(None)
+
+            headers = {"If-None-Match": before_etag} if before_etag else {}
+            after = local.get("/api/monitor/brief/v1", headers=headers)
+            if shown:
+                assert after.status_code == 304
+                fresh = local.get("/api/monitor/brief/v1")
+                assert fresh.json()["machinery"]["alerts"]["items"][0]["subjects"] == ["machinery", "labs"]
+            else:
+                assert after.status_code == 200
+                body = after.json()
+                items = body["machinery"]["alerts"]["items"]
+                expected_sec = (
+                    ["a repository (visibility not confirmed yet)", "labs"]
+                    if confirmed == {"kubedojo-labs"} and not withdrawn and decision_age < VISIBILITY_FRESHNESS_BOUND_S
+                    else ["a repository (visibility not confirmed yet)"]
+                )
+                assert items[0]["subjects"] == expected_sec
+                assert items[1]["subjects"] == ["server-1"]
+                assert "machinery" not in json.dumps(items)
+                assert "machinery" not in json.dumps(body["running"])
                 assert "private" not in after.text.lower()
                 if before_etag:
                     assert after.headers["ETag"] != before_etag
