@@ -9,6 +9,27 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.182"></a>
+## [0.1.182] - 2026-12-30 [YANKED]
+
+Withdrawn: release acceptance failed at tag and publish.
+
+### Added
+
+- Report idle Claude seats whose window cannot be read once per turn ([#4143](https://github.com/agentic-machinery/machinery/pull/4143))
+
+### Changed
+
+- Reduce CPU per placed relay request ([#4138](https://github.com/agentic-machinery/machinery/pull/4138))
+
+### Fixed
+
+- Scan release archives and allowlist non-text binaries ([#4049](https://github.com/agentic-machinery/machinery/pull/4049))
+- Recognize labelled Claude input borders in idle wake ([#4139](https://github.com/agentic-machinery/machinery/pull/4139))
+- Avoid false push denials and resolve product venv in daily tool checks ([#4141](https://github.com/agentic-machinery/machinery/pull/4141))
+- Pace bursts per caller without delaying landings ([#4132](https://github.com/agentic-machinery/machinery/pull/4132))
+- The CTO starts in T3 Code with its real role file ([#4144](https://github.com/agentic-machinery/machinery/pull/4144))
+
 <a id="v0.1.181"></a>
 ## [0.1.181] - 2026-12-30
 
@@ -4555,7 +4576,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.181...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.182...HEAD
+[0.1.182]: https://github.com/agentic-machinery/machinery/compare/v0.1.181...v0.1.182
 [0.1.181]: https://github.com/agentic-machinery/machinery/compare/v0.1.180...v0.1.181
 [0.1.180]: https://github.com/agentic-machinery/machinery/compare/v0.1.179...v0.1.180
 [0.1.179]: https://github.com/agentic-machinery/machinery/compare/v0.1.178...v0.1.179
