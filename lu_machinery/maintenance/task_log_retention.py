@@ -545,7 +545,6 @@ class Entry:
     artifact_fingerprint: tuple[tuple[str, tuple[int, ...]], ...] | None = None
     backup_proof: regenerable_output.BackupArtifactProof | None = None
     backup_eligible: bool = False
-    backup_log_error: bool = False
 
     @property
     def path(self) -> Path:
@@ -675,55 +674,58 @@ def _scan_hot_living_handoffs(tasks_fd: int) -> tuple[bool, set[str]]:
     hot_refs: dict[str, set[str]] = {}
     hot_settled: dict[str, bool] = {}
     spawning_with_prompt: set[str] = set()
+    expected_prompt_sha: dict[str, str] = {}
     present_prompts: set[str] = set()
     for name in names:
-        if name.endswith(".json"):
-            known_non_record = any(name.endswith(suffix) for suffix in _SUFFIXES) or _routine_kind(name) is not None
-            try:
-                record, _ = _read_record(tasks_fd, name)
-            except (OSError, ValueError):
-                if not known_non_record:
-                    return False, set()
-                continue
-            if record is None:
-                continue
-            task_id = record.get("task_id")
-            if not (_task_id(task_id) and task_id in _record_ids(name)):
-                if not known_non_record:
-                    return False, set()
-                continue
-            settled = _record_settlement(record, float("inf"))[0] is None
-            hot_settled[task_id] = hot_settled.get(task_id, True) and settled
-            if not settled:
-                if refs := _artifact_refs_in_text(json.dumps(record, ensure_ascii=False), task_id):
-                    hot_refs.setdefault(task_id, set()).update(refs)
-                if record.get("prompt_file"):
-                    spawning_with_prompt.add(task_id)
-        elif name.endswith(".prompt"):
-            task_id = name.removesuffix(".prompt")
-            if not _task_id(task_id):
-                continue
-            present_prompts.add(task_id)
-            try:
-                info = os.stat(name, dir_fd=tasks_fd, follow_symlinks=False)
-                if not stat.S_ISREG(info.st_mode):
-                    return False, set()
-                text = scratch.artifact_reference(tasks_fd, name)
-                after = os.stat(name, dir_fd=tasks_fd, follow_symlinks=False)
-                if _entry_identity(after) != _entry_identity(info):
-                    return False, set()
-            except (OSError, ValueError, RecursionError):
+        if not name.endswith(".json"):
+            continue
+        known_non_record = any(name.endswith(suffix) for suffix in _SUFFIXES) or _routine_kind(name) is not None
+        try:
+            record, _ = _read_record(tasks_fd, name)
+        except (OSError, ValueError):
+            if not known_non_record:
                 return False, set()
-            if refs := _artifact_refs_in_text(text, task_id):
+            continue
+        if record is None:
+            continue
+        task_id = record.get("task_id")
+        if not (_task_id(task_id) and task_id in _record_ids(name)):
+            if not known_non_record:
+                return False, set()
+            continue
+        settled = _record_settlement(record, float("inf"))[0] is None
+        hot_settled[task_id] = hot_settled.get(task_id, True) and settled
+        if not settled:
+            if refs := _artifact_refs_in_text(json.dumps(record, ensure_ascii=False), task_id):
                 hot_refs.setdefault(task_id, set()).update(refs)
+            if record.get("prompt_file"):
+                spawning_with_prompt.add(task_id)
+            prompt_sha = record.get("prompt_sha256")
+            if isinstance(prompt_sha, str) and prompt_sha:
+                expected_prompt_sha[task_id] = prompt_sha
+    for name in names:
+        if not name.endswith(".prompt"):
+            continue
+        task_id = name.removesuffix(".prompt")
+        if not _task_id(task_id):
+            continue
+        present_prompts.add(task_id)
+        try:
+            info = os.stat(name, dir_fd=tasks_fd, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                return False, set()
+            text = scratch.artifact_reference(tasks_fd, name, digest=expected_prompt_sha.get(task_id))
+            after = os.stat(name, dir_fd=tasks_fd, follow_symlinks=False)
+            if _entry_identity(after) != _entry_identity(info):
+                return False, set()
+        except (OSError, ValueError, RecursionError):
+            return False, set()
+        if refs := _artifact_refs_in_text(text, task_id):
+            hot_refs.setdefault(task_id, set()).update(refs)
     # Fail closed if a living task's record names a prompt file that has not finished publishing yet.
     if spawning_with_prompt - present_prompts:
         return False, set()
-    refs_out: set[str] = set()
-    for owner, targets in hot_refs.items():
-        if not hot_settled.get(owner, False):
-            refs_out.update(targets)
-    return True, refs_out
+    return True, {t for owner, targets in hot_refs.items() if not hot_settled.get(owner, False) for t in targets}
 
 
 @dataclass
@@ -1117,17 +1119,169 @@ def _append_backup_deletion_log(
         os.close(dir_fd)
 
 
+_BACKUP_STAGE_RE = re.compile(
+    r"\.backup-retire\.(?P<orig>[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.artifacts)\.(?P<tag>[0-9a-f]{12})\Z"
+)
+
+
+@dataclass
+class _StagedBackup:
+    entry: Entry
+    staged_name: str
+    held_st: os.stat_result
+    mount_id: int
+    proof: regenerable_output.BackupArtifactProof
+    family: list[Entry]
+    records: dict[tuple[str, str], tuple[dict, str]]
+    task_id: str
+
+
+def _stage_backup_rename(parent_fd: int, src: str, dst: str) -> None:
+    from lu_machinery.hygiene.tmp_sweep import rename_noreplace
+
+    rename_noreplace(parent_fd, src, parent_fd, dst)
+    os.fsync(parent_fd)
+
+
+def _reconcile_backup_staging(task_root: Path, fds: dict[str, int]) -> int:
+    """Restore any crash-interrupted staged backup folders so the sweep judges them afresh."""
+    errors = 0
+    uid = os.geteuid()
+    for parent in ("", ARCHIVE_DIR_NAME):
+        parent_fd = fds.get(parent)
+        if parent_fd is None:
+            continue
+        parent_dev = os.fstat(parent_fd).st_dev
+        parent_mount = fd_mount_id(parent_fd)
+        for name in sorted(os.listdir(parent_fd)):
+            if (match := _BACKUP_STAGE_RE.fullmatch(name)) is None:
+                continue
+            orig = match["orig"]
+            task_id = orig.removesuffix(".artifacts")
+            with ExitStack() as locks:
+                if _lock_task(fds[""], task_id, apply=True, stack=locks) is not None:
+                    errors += 1
+                    continue
+                locks.enter_context(task_archive_lock(task_root, moving=True))
+                try:
+                    info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_dev != parent_dev:
+                        raise ValueError("unsafe staged backup directory")
+                    child = _open_child(parent_fd, name, locks)
+                    if child is None or parent_mount is None or fd_mount_id(child) != parent_mount:
+                        raise ValueError("staged backup crossed a mount")
+                    _stage_backup_rename(parent_fd, name, orig)
+                except (OSError, ValueError):
+                    errors += 1
+    return errors
+
+
+def _finalize_staged_backup(
+    staged: _StagedBackup, task_root: Path, fds: dict[str, int], deletion_log: Path, result: SweepResult,
+) -> None:
+    """Re-verify living handoffs outside the lock, restore on conflict, else delete from staging."""
+    entry, fd, proof = staged.entry, fds[staged.entry.parent], staged.proof
+
+    def _abort(*, restore: bool, log_failed: bool, reason: str = "unlink_refused") -> None:
+        if restore:
+            with contextlib.suppress(OSError, ValueError):
+                _stage_backup_rename(fd, staged.staged_name, entry.name)
+        if log_failed:
+            with contextlib.suppress(OSError, ValueError):
+                _append_backup_deletion_log(
+                    deletion_log, event="failed", task_id=staged.task_id, rel_path=entry.path.as_posix(), proof=proof,
+                )
+        entry.state, entry.reason = "held", reason
+        result.errors += 1
+        for other in staged.family:
+            if other.state == "eligible" and other.reason != "deleted":
+                other.state, other.reason = "held", "family_apply_interrupted"
+
+    if entry.state != "eligible":
+        _abort(restore=True, log_failed=False)
+        return
+    ok2, refs2 = _scan_hot_living_handoffs(fds[""])
+    if not ok2 or staged.task_id in refs2:
+        _abort(restore=True, log_failed=False, reason="named_meanwhile" if ok2 else "handoff_unreadable")
+        return
+    try:
+        _append_backup_deletion_log(
+            deletion_log, event="before", task_id=staged.task_id, rel_path=entry.path.as_posix(), proof=proof,
+        )
+    except (OSError, ValueError):
+        _abort(restore=True, log_failed=False)
+        return
+    ok3, refs3 = _scan_hot_living_handoffs(fds[""])
+    if not ok3 or staged.task_id in refs3:
+        _abort(restore=True, log_failed=True, reason="named_meanwhile" if ok3 else "handoff_unreadable")
+        return
+    try:
+        with ExitStack() as stack:
+            child = _open_child(fd, staged.staged_name, stack)
+            if child is None:
+                raise FileNotFoundError(staged.staged_name)
+            held = os.fstat(child)
+            if (fd_mount_id(child) != staged.mount_id or held.st_dev != staged.held_st.st_dev
+                    or _entry_identity(held) != _entry_identity(staged.held_st)
+                    or regenerable_output.artifact_tree_fingerprint(child, device=held.st_dev, mount_id=staged.mount_id) != proof.fingerprint):
+                raise ValueError("staged backup changed before deletion")
+            _rmtree_fd(child, device=held.st_dev, mount_id=staged.mount_id)
+            _rmdir_held(fd, staged.staged_name, held_fd=child, held_st=held)
+    except (OSError, ValueError, RecursionError, ContainmentError):
+        _abort(restore=False, log_failed=True)
+        return
+    try:
+        _append_backup_deletion_log(
+            deletion_log, event="released", task_id=staged.task_id, rel_path=entry.path.as_posix(), proof=proof,
+        )
+    except (OSError, ValueError):
+        result.errors += 1
+    staged.records.pop((entry.parent, entry.name), None)
+    entry.reason = "deleted"
+    result.deleted += 1
+    result.unlinked += entry.logical
+    result.backup_released += 1
+    result.backup_released_bytes += proof.total_bytes
+    remaining = [other for other in staged.family if other.state == "eligible" and other.reason != "deleted"]
+    if not remaining or any(other.backup_eligible for other in remaining):
+        return
+    with ExitStack() as locks:
+        if _lock_task(fds[""], staged.task_id, apply=True, stack=locks) is not None:
+            result.errors += 1
+            for other in remaining:
+                other.state, other.reason = "held", "family_apply_interrupted"
+            return
+        locks.enter_context(task_archive_lock(task_root, moving=True))
+        if (not os.path.samestat(task_root.lstat(), os.fstat(fds[""]))
+                or not _archive_matches(fds[""], fds.get(ARCHIVE_DIR_NAME))):
+            result.errors += 1
+            for other in remaining:
+                other.state, other.reason = "held", "family_apply_interrupted"
+            return
+        deleted, unlinked = _apply_family(remaining, staged.records, fds)
+        result.deleted += deleted
+        result.unlinked += unlinked
+        if any(other.reason == "unlink_refused" for other in remaining):
+            result.errors += 1
+            for other in remaining:
+                if other.state == "eligible" and other.reason != "deleted":
+                    other.state, other.reason = "held", "family_apply_interrupted"
+
+
 def _apply_family(
     entries: list[Entry], records: dict[tuple[str, str], tuple[dict, str]], fds: dict[str, int],
     *, check_orphan: Callable[[Entry], str | None] | None = None,
     deletion_log: Path | None = None,
+    staged_backups: list[_StagedBackup] | None = None,
 ) -> tuple[int, int]:
     deleted = unlinked = 0
+    staged_any = False
     for entry in entries:
         if entry.state != "eligible":
             continue
+        if staged_any and entry.backup_proof is None:
+            return deleted, unlinked
         fd = fds[entry.parent]
-        backup_before_logged = False
         try:
             if check_orphan is not None and check_orphan(entry) is not None:
                 raise ValueError("orphan changed under lock")
@@ -1149,47 +1303,32 @@ def _apply_family(
                         raise ValueError("artifact tree changed under lock")
                     if entry.backup_proof is not None:
                         proof = entry.backup_proof
-                        if deletion_log is None or entry.task_id is None or proof.snapshot_started is None:
-                            raise ValueError("backup deletion log unavailable")
+                        if deletion_log is None or staged_backups is None or entry.task_id is None or proof.snapshot_started is None:
+                            raise ValueError("backup staging unavailable")
                         live = regenerable_output.dir_tree_digest(child, device=held.st_dev, mount_id=mount)
-                        if (
-                            live.files != proof.files
-                            or live.total_bytes != proof.total_bytes
-                            or live.sha256 != proof.sha256
-                            or live.newest_change >= proof.snapshot_started.timestamp()
-                            or regenerable_output.artifact_tree_fingerprint(child, device=held.st_dev, mount_id=mount) != entry.artifact_fingerprint
-                        ):
+                        if (live.files != proof.files or live.total_bytes != proof.total_bytes
+                                or live.sha256 != proof.sha256 or live.newest_change >= proof.snapshot_started.timestamp()
+                                or regenerable_output.artifact_tree_fingerprint(child, device=held.st_dev, mount_id=mount) != entry.artifact_fingerprint):
                             raise ValueError("backed-up artifact tree changed under lock")
                         live_handoffs_ok, live_refs = _scan_hot_living_handoffs(fds[""])
                         if not live_handoffs_ok or entry.task_id in live_refs:
                             raise ValueError("living handoff appeared under lock")
-                        _append_backup_deletion_log(
-                            deletion_log, event="before", task_id=entry.task_id,
-                            rel_path=entry.path.as_posix(), proof=proof,
-                        )
-                        backup_before_logged = True
+                        staged_name = f".backup-retire.{entry.name}.{uuid.uuid4().hex[:12]}"
+                        _stage_backup_rename(fd, entry.name, staged_name)
+                        staged_st = os.fstat(child)
+                        staged_backups.append(_StagedBackup(
+                            entry, staged_name, staged_st, mount, proof, entries, records, entry.task_id,
+                        ))
+                        staged_any = True
+                        continue
                     _rmtree_fd(child, device=held.st_dev, mount_id=mount)
                     _rmdir_held(fd, entry.name, held_fd=child, held_st=held)
             else:
                 os.unlink(entry.name, dir_fd=fd)
         except (OSError, ValueError, RecursionError, ContainmentError):
-            if backup_before_logged and entry.backup_proof is not None and deletion_log is not None and entry.task_id is not None:
-                with contextlib.suppress(OSError, ValueError):
-                    _append_backup_deletion_log(
-                        deletion_log, event="failed", task_id=entry.task_id,
-                        rel_path=entry.path.as_posix(), proof=entry.backup_proof,
-                    )
             # Preserve the remaining anchors, including when a partial tree delete can be retried.
             entry.state, entry.reason = "held", "unlink_refused"
             return deleted, unlinked
-        if backup_before_logged and entry.backup_proof is not None and deletion_log is not None and entry.task_id is not None:
-            try:
-                _append_backup_deletion_log(
-                    deletion_log, event="released", task_id=entry.task_id,
-                    rel_path=entry.path.as_posix(), proof=entry.backup_proof,
-                )
-            except (OSError, ValueError):
-                entry.backup_log_error = True
         records.pop((entry.parent, entry.name), None)
         deleted += 1
         unlinked += entry.logical
@@ -1432,11 +1571,13 @@ def sweep(
         def check_orphan_compress(entry: Entry) -> str | None:
             return _orphan_entry_reason(entry, fds, task_root, mounts, compress_floor)
 
+        reconcile_errors = _reconcile_backup_staging(task_root, fds) if (backup_artifacts and apply) else 0
         handoffs = _Handoffs()
         entries = _inventory(task_root, fds, mounts, handoffs)
         result = SweepResult(
             entries,
             keep.withheld,
+            errors=reconcile_errors,
             withheld_error=keep.withheld_error,
             backup_artifacts_enabled=backup_artifacts,
             backup_manifest_status=(
@@ -1467,6 +1608,7 @@ def sweep(
                          retire and not entry.parent and entry.info.st_mtime <= refusal_floor
                      )) for entry in entries))
         for offset in range(0, len(ids), _LOCK_BATCH_SIZE):
+            batch_staged: list[_StagedBackup] = []
             with ExitStack() as locks:
                 batch = ids[offset:offset + _LOCK_BATCH_SIZE]
                 blocked = {task_id: reason for task_id in batch
@@ -1635,30 +1777,21 @@ def sweep(
                     if retire and reason is None and (not records or len(family) <= 2):
                         _retire(task_id, family, names, keep, records, newest, refusal_floor)
                     if apply and any(entry.state == "eligible" for entry in family):
-                        # Keep the hot record last so interruption leaves the normal by-ID anchor.
-                        family.sort(key=lambda e: (e.kind == _LOCK, e.kind == _RECORD, e.kind == _RESULT, not e.parent, e.name))
+                        # Keep backed-up .artifacts first (staged before trailing unlinks) and hot records last.
+                        family.sort(key=lambda e: (e.kind == _LOCK, e.kind == _RECORD, e.kind == _RESULT, not e.backup_eligible, not e.parent, e.name))
                         deleted, unlinked = _apply_family(
                             family, records, fds,
                             check_orphan=None if records else check_orphan,
                             deletion_log=deletion_log_path,
+                            staged_backups=batch_staged,
                         )
                         result.deleted += deleted
                         result.unlinked += unlinked
-                        for entry in family:
-                            if entry.backup_proof is not None and entry.reason == "deleted":
-                                result.backup_released += 1
-                                result.backup_released_bytes += entry.backup_proof.total_bytes
-                            if entry.backup_log_error:
-                                result.errors += 1
                         if any(entry.reason == "unlink_refused" for entry in family):
                             result.errors += 1
                             for entry in family:
                                 if entry.state == "eligible" and entry.reason != "deleted":
                                     entry.state, entry.reason = "held", "family_apply_interrupted"
-                    for entry in family:
-                        entry.artifact_fingerprint = None
-                        entry.backup_proof = None
-                        entry.backup_log_error = False
                     # Clean orphan staging links after expiry unlink so unlinking a hard-linked tmp
                     # never bumps a doomed .gz file's ctime before _apply_family checks it (#3718 F3).
                     # Settlement itself stages .compress.*.tmp files, so default --apply cleans them too (#3859 F1).
@@ -1682,6 +1815,13 @@ def sweep(
                                 result.compressed_after_bytes += after_b
                             elif outcome == "compress_refused":
                                 result.errors += 1
+            if deletion_log_path is not None:
+                for staged in batch_staged:
+                    _finalize_staged_backup(staged, task_root, fds, deletion_log_path, result)
+            for task_id in batch:
+                for entry in families[task_id]:
+                    entry.artifact_fingerprint = None
+                    entry.backup_proof = None
         return result
 
 

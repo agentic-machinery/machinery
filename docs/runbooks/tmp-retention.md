@@ -1033,10 +1033,16 @@ A folder leaves as `backed_up_weekly` only when:
   (`driver_state.link`, `kind='task'`) still hold `.artifacts/`, and mere
   mentions still hold the record, order, answer and logs. Any living task
   order/record naming `<task-id>.artifacts` (`living_task_reference`) or
-  unreadable/publishing handoff (`handoff_unreadable`) holds the folder, and
-  is rechecked under the task/archive locks right before deletion. A retained
-  record that still references compacted file rows inside `.artifacts/` also
-  holds the folder (`record_evidence_in_artifacts`).
+  unreadable/publishing handoff (`handoff_unreadable`) holds the folder.
+  Under the task and archive locks, apply performs only the final verification
+  and a non-replacing rename into `.backup-retire.<name>.<hex12>`; outside the
+  lock it rescans living handoffs after the rename and again right before
+  deletion, restoring the folder on conflict (`named_meanwhile` /
+  `handoff_unreadable`, never overwriting if the original name was taken again
+  meanwhile). Leftover staged folders after a crash are restored before
+  inventory and re-judged like new candidates, never deleted unseen. A
+  retained record with compacted file rows inside `.artifacts/` also holds the
+  folder (`record_evidence_in_artifacts`).
 - The folder entry has `weekly: true` (Sunday local date, `keep_weekly >= 1`),
   `excluded: []`, `snapshot_started` strictly after the task's latest
   `finished_at` and newest file change, and >=28 days remaining under both

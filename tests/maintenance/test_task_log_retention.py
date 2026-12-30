@@ -3319,6 +3319,7 @@ def test_backup_rule_toctou_stopped_halfway_and_concurrent_lock(
     #    fail _rmtree_fd on crash-mid-delete; hold task_state_lock on concurrent-busy.
     real_apply = task_log_retention._apply_family
     real_rmtree = task_log_retention._rmtree_fd
+    art_mid_ino = art_mid.stat().st_ino
 
     def mutate_before_apply(entries, records, fds, **kwargs):
         if any(e.name == "mutated-under-lock.artifacts" and e.state == "eligible" for e in entries):
@@ -3329,7 +3330,7 @@ def test_backup_rule_toctou_stopped_halfway_and_concurrent_lock(
         return real_apply(entries, records, fds, **kwargs)
 
     def fail_mid_delete(fd, *, device, mount_id):
-        if os.fstat(fd).st_ino == art_mid.stat().st_ino:
+        if os.fstat(fd).st_ino == art_mid_ino:
             raise OSError("simulated crash mid-delete")
         return real_rmtree(fd, device=device, mount_id=mount_id)
 
@@ -3345,9 +3346,10 @@ def test_backup_rule_toctou_stopped_halfway_and_concurrent_lock(
     assert rc == 1
     assert _held(out).get("unlink_refused") == 2
     assert _held(out).get("task_lock_busy") >= 1
-    # All three folders AND their 40d records stay intact!
+    # Mutated and busy folders + all three 40d records stay intact; crash-mid-delete waits in staging.
     assert art_mut.is_dir() and rec_mut.is_file() and (art_mut / "f.txt").read_bytes() == b"654321"
-    assert art_mid.is_dir() and rec_mid.is_file()
+    staged_mid = list(tasks.glob(".backup-retire.crash-mid-delete.artifacts.*"))
+    assert len(staged_mid) == 1 and (staged_mid[0] / "f.txt").read_bytes() == b"abcdef" and rec_mid.is_file()
     assert art_busy.is_dir() and rec_busy.is_file()
     # Deletion log has before + failed ONLY for crash-mid-delete (mutated-under-lock stopped before logging!).
     rows = [json.loads(line) for line in del_log.read_text(encoding="utf-8").splitlines()]
@@ -3355,6 +3357,16 @@ def test_backup_rule_toctou_stopped_halfway_and_concurrent_lock(
         ("crash-mid-delete", "before"),
         ("crash-mid-delete", "failed"),
     ]
+    # Next apply run reconciles staging (restores crash-mid-delete) and judges it afresh.
+    with task_state_lock(rec_busy):
+        rc2 = task_log_retention.main([
+            "--apply", "--expire-backed-up-artifacts",
+            "--backup-manifest", str(manifest),
+            "--backup-deletion-log", str(del_log),
+        ])
+    assert rc2 == 0 and not list(tasks.glob(".backup-retire.*"))
+    assert not art_mid.exists() and not rec_mid.exists()
+    assert art_mut.is_dir() and rec_mut.is_file() and art_busy.is_dir() and rec_busy.is_file()
 
 
 def test_backup_rule_r1_findings_post_inventory_handoff_period_and_compacted_rows(
@@ -3446,3 +3458,135 @@ def test_backup_rule_r1_findings_post_inventory_handoff_period_and_compacted_row
         ("longer-src", "before"),
         ("longer-src", "released"),
     ]
+
+
+def test_backup_rule_r2_option_b_staging_races_and_crash_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Round-2 Option B regression (F1): survive store.create() between scan & rename, between rename & delete, half-written prompt, and crash-leftover staging."""
+    import hashlib
+
+    from lu_machinery.fleet import regenerable_output as ro
+
+    tasks, _, _, _, _, _ = _setup_store(tmp_path, monkeypatch)
+    as_of, sunday_snap, top_snap = _future_backup_clock()
+    _freeze_retention_now(monkeypatch, as_of)
+    old_40d = as_of - timedelta(days=40)
+
+    rec_r1, art_r1 = _write_worker_family(tasks, "race1-src", old_40d, {"out.txt": b"keep-race-1"})
+    rec_r2, art_r2 = _write_worker_family(tasks, "race2-src", old_40d, {"out.txt": b"keep-race-2"})
+    rec_ch, art_ch = _write_worker_family(tasks, "crash-held", old_40d, {"out.txt": b"changed-before-crash"})
+    rec_co, art_co = _write_worker_family(tasks, "crash-ok", old_40d, {"out.txt": b"valid-crash-ok"})
+    _seed_stats(tasks)
+
+    kept = ro.safe_backup_kept_until(sunday_snap, ro.BackupRetentionPolicy(7, 6, 6)).isoformat()
+    manifest = _write_backup_manifest(
+        tmp_path / "manifest.json",
+        tasks,
+        {
+            "race1-src.artifacts": _folder_manifest_entry(art_r1, snapshot="1" * 64, snapshot_started=sunday_snap, kept_until=kept),
+            "race2-src.artifacts": _folder_manifest_entry(art_r2, snapshot="2" * 64, snapshot_started=sunday_snap, kept_until=kept),
+            "crash-ok.artifacts": _folder_manifest_entry(art_co, snapshot="3" * 64, snapshot_started=sunday_snap, kept_until=kept),
+        },
+        top_snap=top_snap,
+    )
+    # Simulate a previous crash right after staging rename for both crash-held (not in manifest) and crash-ok (valid).
+    os.rename(art_ch, tasks / ".backup-retire.crash-held.artifacts.0123456789ab")
+    os.rename(art_co, tasks / ".backup-retire.crash-ok.artifacts.fedcba987654")
+    del_log = tmp_path / "r2-del.jsonl"
+
+    def _spawn_in_thread(task_id: str, prompt_bytes: bytes) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _worker() -> None:
+            store.create(
+                {
+                    "schema_version": 2,
+                    "task_id": task_id,
+                    "run_nonce": "e" * 32,
+                    "status": "spawning",
+                    "mode": "workspace-write",
+                    "rules_seat": "worker",
+                    "prompt_file": str(tasks / f"{task_id}.prompt"),
+                    "prompt_sha256": hashlib.sha256(prompt_bytes).hexdigest(),
+                },
+                prompt_bytes,
+            )
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(_worker).result(timeout=10)
+
+    real_stage_rename = task_log_retention._stage_backup_rename
+    real_append_log = task_log_retention._append_backup_deletion_log
+    r1_fired = r2_fired = False
+
+    def race_before_rename(parent_fd: int, src: str, dst: str) -> None:
+        nonlocal r1_fired
+        if not r1_fired and src == "race1-src.artifacts" and dst.startswith(".backup-retire."):
+            r1_fired = True
+            # Race 1: store.create() runs AFTER Scan #1 and BEFORE the staging rename finishes.
+            _spawn_in_thread("followup-r1", b"Use race1-src.artifacts.\n")
+        real_stage_rename(parent_fd, src, dst)
+
+    def race_during_before_log(log_path: Path, **kwargs: object) -> None:
+        nonlocal r2_fired
+        real_append_log(log_path, **kwargs)  # type: ignore[arg-type]
+        if not r2_fired and kwargs.get("event") == "before" and kwargs.get("task_id") == "race2-src":
+            r2_fired = True
+            # Race 2: store.create() runs AFTER staging rename & "before" log, BEFORE deletion from staging.
+            _spawn_in_thread("followup-r2", b"Use race2-src.artifacts.\n")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(task_log_retention, "_stage_backup_rename", race_before_rename)
+        mp.setattr(task_log_retention, "_append_backup_deletion_log", race_during_before_log)
+        rc = task_log_retention.main([
+            "--apply", "--expire-backed-up-artifacts",
+            "--backup-manifest", str(manifest),
+            "--backup-deletion-log", str(del_log),
+        ])
+    out = _summary(capsys)
+    assert rc == 1 and r1_fired and r2_fired
+    assert not list(tasks.glob(".backup-retire.*"))
+    # Both raced folders + their 40d records survived intact and restored to their original paths!
+    assert art_r1.is_dir() and (art_r1 / "out.txt").read_bytes() == b"keep-race-1" and rec_r1.is_file()
+    assert art_r2.is_dir() and (art_r2 / "out.txt").read_bytes() == b"keep-race-2" and rec_r2.is_file()
+    # Crash-leftover crash-held was restored and held (never deleted unseen!); crash-ok was restored, re-judged, and released!
+    assert art_ch.is_dir() and (art_ch / "out.txt").read_bytes() == b"changed-before-crash" and rec_ch.is_file()
+    assert not art_co.exists() and not rec_co.exists()
+    assert _held(out).get("backup_folder_missing") == 1
+    assert _held(out).get("named_meanwhile") == 2
+    rows = [json.loads(line) for line in del_log.read_text(encoding="utf-8").splitlines()]
+    assert [(r["task"], r["event"]) for r in rows] == [
+        ("crash-ok", "before"),
+        ("crash-ok", "released"),
+        ("race2-src", "before"),
+        ("race2-src", "failed"),
+    ]
+
+    # Original name taken again meanwhile during crash reconciliation: neither overwritten, both stay, exit 1 (loud report).
+    rec_col, art_col = _write_worker_family(tasks, "name-taken", old_40d, {"new.txt": b"new-run-output"})
+    staged_col = tasks / ".backup-retire.name-taken.artifacts.112233445566"
+    staged_col.mkdir()
+    (staged_col / "old.txt").write_bytes(b"old-staged-output")
+    rc_col = task_log_retention.main([
+        "--apply", "--expire-backed-up-artifacts",
+        "--backup-manifest", str(manifest),
+        "--backup-deletion-log", str(del_log),
+    ])
+    out_col = _summary(capsys)
+    assert rc_col == 1 and out_col["status"] == "partial" and int(out_col["errors"]) >= 1
+    assert (art_col / "new.txt").read_bytes() == b"new-run-output" and rec_col.is_file()
+    assert (staged_col / "old.txt").read_bytes() == b"old-staged-output"
+
+    # Half-written prompt (open(..., "xb") created 0-byte file before write()) fails closed via prompt_sha256.
+    (tasks / "half-written.prompt").write_bytes(b"")
+    _write_record(
+        tasks, "half-written", old=as_of, status="spawning", mode="workspace-write", rules_seat="worker",
+        prompt_file=str(tasks / "half-written.prompt"),
+        prompt_sha256=hashlib.sha256(b"Read race1-src.artifacts.\n").hexdigest(),
+    )
+    tfd = os.open(tasks, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert task_log_retention._scan_hot_living_handoffs(tfd) == (False, set())
+    finally:
+        os.close(tfd)
