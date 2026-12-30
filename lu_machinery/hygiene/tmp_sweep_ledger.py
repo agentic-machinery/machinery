@@ -129,6 +129,12 @@ class Entry:
     state: str
     records: list[dict[str, Any]] = field(default_factory=list)
     prior_state: str | None = None
+    relocation: dict[str, Any] | None = None
+    transfer: dict[str, Any] | None = None
+
+    @property
+    def identity(self) -> list[int]:
+        return list((self.relocation or self.intent)["identity"])
 
     @property
     def original(self) -> Path:
@@ -136,7 +142,7 @@ class Entry:
 
     @property
     def location(self) -> Path:
-        return Path(self.intent["quarantine_path"])
+        return Path((self.relocation or self.intent)["quarantine_path"])
 
     @property
     def quarantined_at(self) -> float:
@@ -144,6 +150,10 @@ class Entry:
 
     @property
     def confirmed_at(self) -> float | None:
+        # A copy creates new inodes. Only their write check gets a new
+        # baseline. Retention always starts at the original intent.
+        if self.relocation:
+            return parse_iso(self.relocation["at"])
         confirmed = [r for r in self.records if r["event"] == "quarantined"]
         return parse_iso(confirmed[-1]["at"]) if confirmed else None
 
@@ -399,6 +409,19 @@ class Ledger:
             entry.records.append(record)
             if event == "restore":
                 entry.prior_state = entry.state
+                entry.transfer = record if "stage" in record else None
+            if event in {"copy", "copied", "restore_ready"}:
+                entry.transfer = record
+                continue
+            if event == "relocated":
+                entry.relocation = record
+                entry.transfer = None
+                continue
+            if event == "copy_failed":
+                entry.transfer = None
+                continue
+            if event in {"restored", "restore_failed"}:
+                entry.transfer = None
             if event == "reconciled" and record.get("outcome") in RECONCILE_OUTCOMES:
                 entry.state = record["outcome"]
             elif event == "restore_failed":
