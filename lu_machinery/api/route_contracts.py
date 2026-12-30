@@ -1301,6 +1301,22 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         nav_group="agents",
     ),
     PageContract(
+        "routing.html",
+        "/routing",
+        "Routing: a flow picture of the four routing stages (who picks the model, which account pays, admission, what "
+        "ran) with the last 24 hours' counts, and one row per recent dispatch and review seat with safe work "
+        "description or 'Work description unavailable', what was asked, what was chosen, by whom where the record proves it, and why.",
+        "GET /api/runtime/routing.",
+        "HTTP reads every 30 seconds; keeps the last good reading with its true age while a newer scan runs up to the "
+        "90-second bound, then says unknown; a store fault says unknown at once.",
+        ("humans", "operators"),
+        "Shows routing decisions; the Subscriptions page keeps the full per-account usage and Fleet the live worker list.",
+        "medium if a review row's model is read as the resolver's pick",
+        "keep",
+        label="Routing",
+        nav_group="servers",
+    ),
+    PageContract(
         "comms.html",
         "/comms",
         "Comms: unresolved dead-lettered deliveries and jobs first (windowed by event with separate delivery/job counts, "
@@ -1365,22 +1381,6 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "keep",
         label="Regular prompts",
         nav_group="agents",
-    ),
-    PageContract(
-        "routing.html",
-        "/routing",
-        "Routing: a flow picture of the four routing stages (who picks the model, which account pays, admission, what "
-        "ran) with the last 24 hours' counts, and one row per recent dispatch and review seat with safe work "
-        "description or 'Work description unavailable', what was asked, what was chosen, by whom where the record proves it, and why.",
-        "GET /api/runtime/routing.",
-        "HTTP reads every 30 seconds; keeps the last good reading with its true age while a newer scan runs up to the "
-        "90-second bound, then says unknown; a store fault says unknown at once.",
-        ("humans", "operators"),
-        "Shows routing decisions; the Subscriptions page keeps the full per-account usage and Fleet the live worker list.",
-        "medium if a review row's model is read as the resolver's pick",
-        "keep",
-        label="Routing",
-        nav_group="servers",
     ),
     PageContract(
         "model-stats.html",

@@ -1926,18 +1926,29 @@ def test_monitor_brief_new_home_sections_and_unreadable_states(tmp_path, monkeyp
                 "published_at": None, "plan_status": "planned_without_files",
                 "places": {"public_site": {"public": False, "state": "not_public", "url": None}}, "versions": {}, "steps": [],
             },
-            "bio/life-1": {
-                "kind": "bio", "slug": "life-1", "title": "Life 1", "url": "/bio/life-1/",
+            # Offline lives (under kind='life') + 2 ONLINE lives (kostiantyn-ostrozkyi & sviatoslav, filed under bio/... in pulls -> excluded!).
+            "life/life-1": {
+                "kind": "life", "slug": "life-1", "title": "Life 1", "url": "/bio/life-1/",
                 "published_at": None, "plan_status": "planned_without_files",
                 "places": {"public_site": {"public": False, "state": "not_public", "url": None}}, "versions": {}, "steps": [],
             },
-            "bio/life-2": {
-                "kind": "bio", "slug": "life-2", "title": "Life 2", "url": "/bio/life-2/",
+            "life/life-2": {
+                "kind": "life", "slug": "life-2", "title": "Life 2", "url": "/bio/life-2/",
                 "published_at": None, "plan_status": "planned_without_files",
                 "places": {"public_site": {"public": False, "state": "not_public", "url": None}}, "versions": {}, "steps": [],
             },
-            "bio/old-entry": {
-                "kind": "bio", "slug": "old-entry", "title": "Old biography",
+            "life/kostiantyn-ostrozkyi": {
+                "kind": "life", "slug": "kostiantyn-ostrozkyi", "title": "Kostiantyn Ostrozkyi", "url": "/bio/kostiantyn-ostrozkyi/",
+                "published_at": _z(_NOW - timedelta(days=10)), "plan_status": "planned",
+                "places": {"public_site": {"public": True, "state": "public", "url": "https://learn-ukrainian.github.io/bio/kostiantyn-ostrozkyi/"}}, "versions": {}, "steps": [],
+            },
+            "life/sviatoslav": {
+                "kind": "life", "slug": "sviatoslav", "title": "Sviatoslav", "url": "/bio/sviatoslav/",
+                "published_at": _z(_NOW - timedelta(days=10)), "plan_status": "planned",
+                "places": {"public_site": {"public": True, "state": "public", "url": "https://learn-ukrainian.github.io/bio/sviatoslav/"}}, "versions": {}, "steps": [],
+            },
+            "life/old-entry": {
+                "kind": "life", "slug": "old-entry", "title": "Old biography",
                 "url": "/bio/old-entry/", "published_at": _z(_NOW - timedelta(days=5)),
                 "plan_status": "planned",
                 "places": {"public_site": {"public": True, "state": "public", "url": "https://learn-ukrainian.github.io/bio/old-entry/"}},
@@ -1947,17 +1958,24 @@ def test_monitor_brief_new_home_sections_and_unreadable_states(tmp_path, monkeyp
         },
     }
     monkeypatch.setattr(page_life_router, "stored_snapshot", lambda _ctx, schedule_refresh=False: (pages_snap, 10.0))
-    # Page-live overview pulls map: 19 offline A1 lessons (incl. draft #14899), 2 offline lives,
+    # Page-live overview pulls map: 19 offline A1 lessons (incl. draft #14899), 2 offline lives (bio/...),
+    # 2 ONLINE lives (bio/kostiantyn-ostrozkyi & bio/sviatoslav -> excluded via bio->life mapping!),
     # 1 online lesson new edition (excluded), and 1 source pack PR (excluded).
     live_pulls_map = {
         **{f"a1/offline-{i:02d}": [14899 if i == 11 else 15000 + i] for i in range(11, 30)},
         "bio/life-1": [15101],
         "bio/life-2": [15102],
+        "bio/kostiantyn-ostrozkyi": [15103],  # online under kind='life' -> excluded!
+        "bio/sviatoslav": [15104],  # online under kind='life' -> excluded!
         "a1/lesson-05": [15190],  # online already -> excluded
         "a1/source-only": [15191],  # source pack -> excluded
     }
     monkeypatch.setattr(page_live, "live", lambda _ctx: SimpleNamespace(
-        overview=lambda: {"pulls": live_pulls_map, "github": {"id": "github", "state": "ok", "read_at": _z(_NOW)}},
+        overview=lambda: {
+            "pulls": live_pulls_map,
+            "github": {"id": "github", "state": "ok", "read_at": _z(_NOW)},
+            "activity": {"id": "tasks", "state": "ok", "read_at": _z(_NOW - timedelta(seconds=30))},
+        },
         _github=SimpleNamespace(pulls=()),
     ))
     with journal_router._JOURNAL_HTTP_CACHE_LOCK:
@@ -2042,11 +2060,36 @@ def test_monitor_brief_new_home_sections_and_unreadable_states(tmp_path, monkeyp
     wl = brief["stands_still"]["waiting_lessons"]
     assert wl["total"] == 21
     assert [(g["kind"], g["count"], g["url"]) for g in wl["by_kind"]] == [
-        ("a1", 19, "/pages#list/course/a1"),
-        ("bio", 2, "/pages#list/bio"),
+        ("a1", 19, "/pages"),
+        ("life", 2, "/pages"),
     ]
-    assert wl["url"] == "/pages#list/course/a1"
+    assert wl["url"] == "/pages"
+    assert wl["observed_at"] == _z(_NOW - timedelta(seconds=30))  # older of github and activity
     assert wl["oldest_at"] == _z(_NOW - timedelta(days=3))  # #14899 draft, NOT #15181/#14563/#15190/#15191!
+
+    # Freshly started server (opening ONLY Home) wakes page_live itself: returns warming=True while either
+    # github or activity is reading, and never reports a count when activity is missing/unreachable.
+    woke = {"calls": 0}
+
+    class _FreshLive:
+        _github = SimpleNamespace(pulls=())
+
+        def overview(self) -> dict[str, object]:
+            woke["calls"] += 1
+            if woke["calls"] == 1:
+                return {"pulls": {}, "github": {"id": "github", "state": "reading", "read_at": None}, "activity": {"id": "tasks", "state": "ok", "read_at": _z(_NOW)}}
+            if woke["calls"] == 2:
+                return {"pulls": {"a1/offline-11": [14899]}, "github": {"id": "github", "state": "ok", "read_at": _z(_NOW)}, "activity": {"id": "tasks", "state": "reading", "read_at": None}}
+            return {"pulls": {"a1/offline-11": [14899], "bio/life-1": [15101]}, "github": {"id": "github", "state": "ok", "read_at": _z(_NOW)}, "activity": {"id": "tasks", "state": "ok", "read_at": _z(_NOW)}}
+
+    monkeypatch.setattr(page_live, "live", lambda _ctx: _FreshLive())
+    warming_gh = orient_steering.build_brief(ctx, now=_NOW)["stands_still"]["waiting_lessons"]
+    assert warming_gh["warming"] is True and warming_gh["reason"] == "page_live_reading" and warming_gh["total"] is None
+    warming_act = orient_steering.build_brief(ctx, now=_NOW)["stands_still"]["waiting_lessons"]
+    assert warming_act["warming"] is True and warming_act["reason"] == "page_live_reading" and warming_act["total"] is None
+    ready_wl = orient_steering.build_brief(ctx, now=_NOW)["stands_still"]["waiting_lessons"]
+    assert ready_wl["total"] == 2 and [(g["kind"], g["url"]) for g in ready_wl["by_kind"]] == [("a1", "/pages"), ("life", "/pages")]
+    assert woke["calls"] == 3
 
     # Unreadable page history & prompts never report 0.
     monkeypatch.setattr(page_life_router, "stored_snapshot", lambda _ctx, schedule_refresh=False: None)
@@ -2093,10 +2136,124 @@ def test_monitor_brief_new_home_sections_and_unreadable_states(tmp_path, monkeyp
     finally:
         writer.close()
     _clear_brief_caches()
+    # At 12:00 UTC, 24h-only journal misses yesterday 00:00..12:00 -> partial with total=None!
+    short_brief = orient_steering.build_brief(ctx, now=_NOW)
+    assert short_brief["unread_lessons"]["total"] == 1
+    assert short_brief["new_since_yesterday"]["sources"]["journal"]["state"] == "partial"
+    assert short_brief["new_since_yesterday"]["sources"]["journal"]["reason"] == "journal_window_shorter_than_yesterday"
+    assert short_brief["new_since_yesterday"]["total"] is None
+    assert {i["title"] for i in short_brief["new_since_yesterday"]["items"]} == {"Lesson 1", "Fix quiz"}
+    # Writing the wider journal:monitor (7d) snapshot covers all of yesterday -> fresh with exact total=2.
+    writer = snapshot_store.SnapshotStoreWriter(db)
+    try:
+        writer.open()
+        writer.write_snapshot(
+            key="journal:monitor", status_code=200, content_type="application/json", body=j_body,
+            headers={}, collected_at=_NOW.timestamp(), observed_at=_NOW.timestamp(), stale_after_s=300.0,
+        )
+    finally:
+        writer.close()
+    _clear_brief_caches()
     store_brief = orient_steering.build_brief(ctx, now=_NOW)
-    assert store_brief["unread_lessons"]["total"] == 1
+    assert store_brief["new_since_yesterday"]["sources"]["journal"]["state"] == "fresh"
     assert store_brief["new_since_yesterday"]["total"] == 2
     assert {i["title"] for i in store_brief["new_since_yesterday"]["items"]} == {"Lesson 1", "Fix quiz"}
+
+
+def test_monitor_brief_r1_security_cache_and_destination_contracts(tmp_path, monkeypatch, clean_caches):
+    """Defect class (#3973): stored monitor journal skips live visibility recheck, prompt surprise cache never
+    refreshes after TTL, private repository keys leak into repo_status/coordinators, or sign-in/project links
+    omit target keys."""
+    from fastapi.responses import JSONResponse
+
+    from lu_machinery.api import (
+        account_logins,
+        fleet_workers_router,
+        prompts_router,
+        session_streams_router,
+        snapshot_store,
+    )
+    from lu_machinery.api import config as api_config
+    from lu_machinery.orchestration import fleet_repos
+
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, kind: (
+        ({"readable": True, "complete": True, "queue_readable": True, "total": 0, "waiting": 0, "items": []}, 5.0)
+        if kind == fleet_workers_router.RUNNING_WORK else None
+    ))
+    monitor = api_config.MonitorProjects(
+        named={"public": fleet_repos.MonitorProject("lu", "Learn Ukrainian", "#e7ac32", ("pull_requests", "journal"), 10)},
+        hidden=frozenset(), hidden_slugs=frozenset(),
+        active_slugs={"public": "learn-ukrainian/learn-ukrainian.github.io"},
+        aggregate_keys={"public": "public", "secret-ops-key": "infra-private"},
+    )
+    monkeypatch.setattr(api_config, "monitor_projects", lambda: monitor)
+    # 1. journal-visibility-recheck: stored journal:monitor has a project & link that is NO LONGER confirmed.
+    db = snapshot_store.snapshot_db_path(ctx)
+    writer = snapshot_store.SnapshotStoreWriter(db)
+    try:
+        j_body = json.dumps({
+            "availability": "available", "observed_at": _z(_NOW), "monitor": {"status": "ok"}, "total": 2, "next_offset": None,
+            "projects": [
+                {"key": "lu", "label": "Learn Ukrainian", "private": False},
+                {"key": "fleet", "label": "Fleet", "private": False},
+            ],
+            "entries": [
+                {"id": 1, "type": "landed", "project": "lu", "headline": "Public PR now private", "occurred_at": _z(_NOW - timedelta(hours=1)),
+                 "links": [{"label": "PR", "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/5"}]},
+                {"id": 2, "type": "landed", "project": "fleet", "headline": "Secret fleet link", "occurred_at": _z(_NOW - timedelta(hours=1)),
+                 "links": [{"label": "PR", "url": "https://github.com/org/secret-repo/pull/9"}]},
+            ],
+        }).encode("utf-8")
+        writer.open()
+        writer.write_snapshot(
+            key="journal:monitor", status_code=200, content_type="application/json", body=j_body,
+            headers={}, collected_at=_NOW.timestamp(), observed_at=_NOW.timestamp(), stale_after_s=300.0,
+        )
+    finally:
+        writer.close()
+    # Confirmed public set is EMPTY -> neither entry may appear!
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset())
+    # 2. private-repository-keys: private PR repo + private coordinator repo must never leak raw registry keys.
+    monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda _ctx, schedule_refresh=False: ({
+        "status": "ok", "observed_at": _z(_NOW), "repositories": [
+            {"key": "secret-ops-key", "name": "Secret Ops", "repository": "org/secret-ops",
+             "private": True, "status": "ok", "open_total": 1, "default_branch": {"ci": "success"}, "pull_requests": []},
+        ],
+    }, 5.0))
+    monkeypatch.setattr(session_streams_router, "coordinator_status", lambda _req, _ctx: JSONResponse({
+        "registry_available": True, "reporting_policy_available": True,
+        "coordinators": [{"name": "Ops", "owner_state": "resting", "repository": "secret-ops-key", "need": "Secret note"}],
+    }, headers={"x-snapshot-age-s": "5"}))
+    # 3. sign_ins emit account + pool_id; prompt cache refreshes after TTL.
+    monkeypatch.setattr(account_logins, "needed_sign_ins", lambda: (_NOW, [
+        {"account": "Codex a", "server": "main", "logged_in": False, "expires_at": None},
+    ]))
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: clock["now"])
+    surprises_list: list[dict[str, object]] = []
+    monkeypatch.setattr(prompts_router, "view", lambda _dir, _now, waits=None: {
+        "as_of": _z(_NOW), "surprises": {"readable": True, "shown": list(surprises_list)},
+    })
+
+    brief1 = orient_steering.build_brief(ctx, now=_NOW)
+    wire = json.dumps(brief1)
+    assert "secret-ops-key" not in wire
+    assert "Public PR now private" not in wire and "Secret fleet link" not in wire
+    assert brief1["repo_status"]["repositories"][0]["key"] is None
+    assert "project_reasons" not in brief1["blocked"]["sources"]["coordinators"]
+    assert "project_reasons" not in brief1["stands_still"]["sources"]["areas"]
+    assert brief1["stands_still"]["idle_projects"][0]["url"] == "/projects#project-lu"
+    sign_in_item = next(i for i in brief1["blocked"]["items"] if i["kind"] == "sign_in")
+    assert sign_in_item["account"] == "Codex a" and sign_in_item["pool_id"] == "codex:a"
+    assert brief1["prompt_surprises"]["total"] == 0
+
+    # Advance clock past prompts_router.CACHE_S and add a surprise -> brief MUST refresh!
+    surprises_list.append({"reported": True, "verdict": None, "status": "finished", "title": "Fresh surprise", "project": "Learn Ukrainian", "private": False, "day": "2026-12-30"})
+    clock["now"] += prompts_router.CACHE_S + 5.0
+    brief2 = orient_steering.build_brief(ctx, now=_NOW)
+    assert brief2["prompt_surprises"]["total"] == 1
+    assert brief2["prompt_surprises"]["items"][0]["title"] == "Fresh surprise"
 
 
 def test_monitor_brief_alerts_carry_owner_marks_and_suppress_duplicate_cto_incident(tmp_path, monkeypatch, clean_caches):

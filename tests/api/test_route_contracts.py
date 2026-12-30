@@ -497,27 +497,29 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
     for asset in ("machinery.css", "machinery.js"):
         response = main.serve_static(asset, request, context)
         assert response.path == dashboards / asset
-    by_file = {contract.file: contract for contract in route_contracts.PAGE_CONTRACTS}
-    lead_by_group = {group: lead for group, _, lead in route_contracts.NAV_GROUPS}
-    lead_files = set(lead_by_group.values())
-    companions_by_group: dict[str, list[route_contracts.PageContract]] = {}
-    for p in route_contracts.PAGE_CONTRACTS:
-        if p.file not in lead_files:
-            companions_by_group.setdefault(p.nav_group, []).append(p)
-    assert len(route_contracts.NAV_GROUPS) == 10
-    assert [label for _, label, _ in route_contracts.NAV_GROUPS] == [
-        "Home",
-        "Lessons and results",
-        "Projects",
-        "Accounts",
-        "Agents",
-        "Model statistics and efficiency",
-        "Servers and problems",
-        "News",
-        "Journal",
-        "Decisions",
+    expected_primary_nav = [
+        ("/machinery", "Home"),
+        ("/pages", "Lessons and results"),
+        ("/projects", "Projects"),
+        ("/subscriptions", "Accounts"),
+        ("/fleet", "Agents"),
+        ("/model-stats", "Model statistics and efficiency"),
+        ("/telemetry", "Servers and problems"),
+        ("/news", "News"),
+        ("/journal", "Journal"),
+        ("/retros", "Decisions"),
     ]
-    assert {page.nav_group for page in route_contracts.PAGE_CONTRACTS} == set(lead_by_group)
+    expected_companions: dict[str, list[tuple[str, str]]] = {
+        "/projects": [("/pull-requests", "Pull requests")],
+        "/subscriptions": [("/ai-accounts", "AI Accounts")],
+        "/fleet": [("/prompts", "Regular prompts")],
+        "/telemetry": [("/routing", "Routing"), ("/comms", "Comms"), ("/releases", "Releases")],
+    }
+    parent_by_url = {
+        comp_url: lead_url
+        for lead_url, comps in expected_companions.items()
+        for comp_url, _ in comps
+    }
     for page in route_contracts.PAGE_CONTRACTS:
         slug = page.url.lstrip("/")
         response = main.serve_static(slug, request, context)
@@ -537,18 +539,23 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
         nav = re.search(r'<nav class="pages" id="machinery-nav"[^>]*>(.*?)</nav>', body, re.S)
         assert nav, page.file
         links = re.findall(r'<a href="([^"]*)"([^>]*)>(.*?)</a>', nav.group(1))
-        expected_urls: list[str] = []
-        for group_key, _, lead in route_contracts.NAV_GROUPS:
-            expected_urls.append(by_file[lead].url)
-            if group_key == page.nav_group:
-                expected_urls.extend(comp.url for comp in companions_by_group.get(group_key, []))
-        expected_urls.append("https://claude.ai/code")
-        assert [href for href, _, _ in links] == expected_urls, page.file
+        active_parent = parent_by_url.get(page.url, page.url)
+        expected_links: list[tuple[str, str]] = []
+        for lead_url, lead_label in expected_primary_nav:
+            expected_links.append((lead_url, lead_label))
+            if lead_url == active_parent:
+                expected_links.extend(expected_companions.get(lead_url, []))
+        expected_links.append(("https://claude.ai/code", "Talk to the CTO"))
+        rendered_links = [
+            (href, re.sub(r"<[^>]+>", "", re.sub(r'<span class="visually-hidden">.*?</span>', "", inner)).strip())
+            for href, _, inner in links
+        ]
+        assert rendered_links == expected_links, page.file
         assert [href for href, attrs, _ in links if 'aria-current="page"' in attrs] == [page.url], page.file
         assert [href for href, _, inner in links if '<span class="visually-hidden"> (current page)</span>' in inner] == [page.url], page.file
         in_group_links = [href for href, attrs, _ in links if 'class="in-group"' in attrs]
-        if page.file != lead_by_group[page.nav_group]:
-            assert in_group_links == [by_file[lead_by_group[page.nav_group]].url], page.file
+        if page.url in parent_by_url:
+            assert in_group_links == [parent_by_url[page.url]], page.file
         else:
             assert in_group_links == [], page.file
         assert not any("product" in attrs for _, attrs, _ in links)
@@ -1426,7 +1433,7 @@ const probOut = renderProblems({
     items: [{kind: 'coordinator', title: 'Our films', detail: 'ended without a successor', who: 'CTO / launcher'}]},
 });
 assert.match(probOut.html, /1 small problem waits/);
-assert.match(probOut.html, /href="\/telemetry#list\/warnings"/);
+assert.match(probOut.html, /href="\/telemetry#errors"/);
 const nowMs = Date.parse('2026-12-30T10:00:00Z');
 const runsOut = renderRuns({
   running: {state: 'fresh', age_s: 5, bound_s: 60, total: 0, items: []},

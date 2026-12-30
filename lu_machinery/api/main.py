@@ -2236,7 +2236,10 @@ def _machinery_nav_html(current_file: str | None) -> str:
         in_group: bool = False,
         companion: bool = False,
     ) -> str:
-        attrs = [f'data-nav-group="{html.escape(group_key, quote=True)}"']
+        attrs: list[str] = []
+        if is_current:
+            attrs.append('aria-current="page"')
+        attrs.append(f'data-nav-group="{html.escape(group_key, quote=True)}"')
         classes = []
         if companion:
             classes.append("nav-sub-link")
@@ -2244,8 +2247,6 @@ def _machinery_nav_html(current_file: str | None) -> str:
             classes.append("in-group")
         if classes:
             attrs.append(f'class="{" ".join(classes)}"')
-        if is_current:
-            attrs.append('aria-current="page"')
         attr_str = f" {' '.join(attrs)}"
         sr = '<span class="visually-hidden"> (current page)</span>' if is_current else ""
         return f'<a href="{html.escape(url, quote=True)}"{attr_str}><span class="nav-label">{html.escape(label)}</span>{sr}</a>'

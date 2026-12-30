@@ -79,7 +79,12 @@ const BRIEF_URL = "/api/monitor/brief/v1";
 const CTO_ANSWER_URL = "https://claude.ai/code"; // not-a-parameter: fixed owner answer link (#3973)
 const MAX_NEW_LINES = 5, MAX_LIST_LINES = 5, MAX_RUN_LINES = 6, MAX_ACCOUNT_LINES = 12;
 const RUN_ID_RE = /^[a-f0-9]{32}$/i;
-const formatProjectName = n => (typeof n !== "string" || !n.trim() ? "Other work" : n.trim().toLowerCase() === "machinery" ? "Machinery" : n.trim());
+const PROJECT_NAMES = Object.freeze({machinery: "Machinery", kubedojo: "KubeDojo", "kubedojo-labs": "KubeDojo labs", "ukrainian-llm-eval": "Ukrainian test for models"});
+const formatProjectName = n => {
+  if (typeof n !== "string" || !n.trim()) return "Other work";
+  const t = n.trim(), low = t.toLowerCase();
+  return Object.hasOwn(PROJECT_NAMES, low) ? PROJECT_NAMES[low] : t;
+};
 const formatMoney = (v, u) => (typeof v !== "number" || !Number.isFinite(v) ? "" : u === "USD" ? `$${v >= 100 ? Math.round(v) : v.toFixed(0)}` : `${Math.round(v)} ${u || "credits"}`);
 const isGoogleCredit = (id, name) => /^gemini:/i.test(String(id || "")) || /google\s*ai/i.test(String(name || ""));
 const rowLink = (href, body, {cls = "", ext = false, right = ""} = {}) =>
@@ -167,7 +172,7 @@ const alertDisplayTitle = g => {
   const base = promoted ? g.subjects.join(", ") : g.title;
   return {title: g.count > 1 ? `${base} (${g.count})` : base, promoted};
 };
-const warningDetailUrl = g => detailHref("/telemetry", "warning", g.alertname || g.title || "alert", g.rawSubjects?.[0] || "");
+const warningDetailUrl = () => "/telemetry#errors";
 
 // ---- Column 1A: Needs you ----
 function renderNeeds(brief, reading = null, now = Date.now()) {
@@ -187,8 +192,9 @@ function renderNeeds(brief, reading = null, now = Date.now()) {
   const rows = [];
   for (const item of signIns) {
     const tag = (item.urgent === true || /does not work now/i.test(String(item.detail || ""))) ? '<span class="home-tag is-urgent">urgent</span>' : '<span class="home-tag">soon</span>';
-    const href = detailHref("/subscriptions", "account", item.pool_id || item.title || "account");
-    rows.push(`<li>${rowLink(href, `<span class="home-row-text">${tag}<b>Sign in to ${escapeHtml(shortAccountName(item.title || item.pool_id || "your account"))}</b><span class="home-who">${escapeHtml(item.detail || "Only you can sign in again.")}</span></span>`)}</li>`);
+    const acctKey = item.pool_id || item.account || String(item.title || "").replace(/\s+on\s+.+$/i, "").trim();
+    const href = acctKey ? detailHref("/subscriptions", "account", acctKey) : "/subscriptions";
+    rows.push(`<li>${rowLink(href, `<span class="home-row-text">${tag}<b>Sign in to ${escapeHtml(shortAccountName(item.account || item.title || item.pool_id || "your account"))}</b><span class="home-who">${escapeHtml(item.detail || "Only you can sign in again.")}</span></span>`)}</li>`);
   }
   for (const g of ownerAlerts) {
     const tag = g.severity === "critical" ? '<span class="home-tag is-urgent">urgent</span>' : '<span class="home-tag">soon</span>';
@@ -224,16 +230,16 @@ function renderNeeds(brief, reading = null, now = Date.now()) {
     rows.push(`<li>${rowLink(promptsRaw?.more_url || "/prompts", `<span class="home-row-text"><b>${escapeHtml(label)}</b></span>`)}</li>`);
   }
 
-  const missing = [needsSrc.state === "unknown" && "questions waiting for you", promptsSrc.state === "unknown" && "regular prompt surprises", signInSrc.state === "unknown" && "account sign-ins"].filter(Boolean);
+  const missing = [needsSrc.state === "unknown" && "questions waiting for you", promptsSrc.state === "unknown" && "regular prompt surprises", signInSrc.state === "unknown" && "account sign-ins", alertSrc.state === "unknown" && "alerts"].filter(Boolean);
   const notes = missing.length ? [`<p class="home-note warn">Could not read ${escapeHtml(missing.join(", "))}.</p>`] : [];
-  const stale = [[brief?.needs_answer, needsSrc], [promptsRaw, promptsSrc], [signInRaw, signInSrc]].find(([, st]) => st.state === "stale");
+  const stale = [[brief?.needs_answer, needsSrc], [promptsRaw, promptsSrc], [signInRaw, signInSrc], [alertsRaw, alertSrc]].find(([, st]) => st.state === "stale");
   if (stale) notes.push(oldReadingNote(stale[0], stale[1], now));
   const incomplete = missing.length > 0;
   const totalCount = rows.length;
   const heading = !incomplete && totalCount > 0 ? `Needs you: ${totalCount}` : "Needs you";
-  if (!rows.length && !incomplete) return {heading, html: notes.join("") + '<p class="home-quiet">Nothing waits.</p>', rows, totalCount};
+  if (!rows.length && !incomplete) return {heading, html: notes.join("") + '<p class="home-quiet">Nothing waits.</p>', notesHtml: notes.join(""), rows, totalCount, incomplete};
   const more = totalCount > MAX_LIST_LINES ? `<a class="home-all-link" href="${escapeHtml(detailHref("", "list", "needs"))}">All ${totalCount} \u203A</a>` : "";
-  return {heading, html: notes.join("") + (rows.length ? `<ul class="home-list home-link-list">${rows.slice(0, MAX_LIST_LINES).join("")}</ul>` : "") + more, rows, totalCount};
+  return {heading, html: notes.join("") + (rows.length ? `<ul class="home-list home-link-list">${rows.slice(0, MAX_LIST_LINES).join("")}</ul>` : "") + more, notesHtml: notes.join(""), rows, totalCount, incomplete};
 }
 
 function formatWaitingLessonsText(wl, now) {
@@ -279,14 +285,18 @@ function renderStandsStill(brief, reading = null, now = Date.now()) {
   if (projSrc.state !== "unknown" && Array.isArray(sec?.idle_projects) && sec.idle_projects.length) {
     const names = sec.idle_projects.map(p => formatProjectName(p?.name)).filter(Boolean);
     if (names.length) {
-      items.push(`<li>${rowLink("/projects", `<span class="home-row-text">Nobody works on ${escapeHtml(names.join(", "))}</span>`)}</li>`);
+      const idleHref = sec.idle_projects.length === 1 && typeof sec.idle_projects[0]?.url === "string" && sec.idle_projects[0].url.startsWith("/projects") ? sec.idle_projects[0].url : "/projects#projects";
+      items.push(`<li>${rowLink(idleHref, `<span class="home-row-text">Nobody works on ${escapeHtml(names.join(", "))}</span>`)}</li>`);
     }
   }
   let waitingLine = "";
-  if (wlSrc.state !== "unknown" && typeof wl?.total === "number" && wl.total > 0) {
-    waitingLine = rowLink(wl.url || "/pages#list/course/a1", `<span class="home-row-text"><b>${escapeHtml(formatWaitingLessonsText(wl, now))}</b></span>`, {cls: "home-sub-line"});
+  const wlWarming = wl?.warming === true || wl?.reason === "page_live_reading";
+  if (wlWarming) {
+    waitingLine = '<p class="home-note muted">Waiting lessons are being counted.</p>';
+  } else if (wlSrc.state !== "unknown" && typeof wl?.total === "number" && wl.total > 0) {
+    waitingLine = rowLink(wl.url || "/pages", `<span class="home-row-text"><b>${escapeHtml(formatWaitingLessonsText(wl, now))}</b></span>`, {cls: "home-sub-line"});
   }
-  const missing = [areaSrc.state === "unknown" && "areas without a lead", projSrc.state === "unknown" && "idle projects", wlSrc.state === "unknown" && "waiting lessons"].filter(Boolean);
+  const missing = [areaSrc.state === "unknown" && "areas without a lead", projSrc.state === "unknown" && "idle projects", !wlWarming && wlSrc.state === "unknown" && "waiting lessons"].filter(Boolean);
   const notes = missing.length ? [`<p class="home-note warn">Could not read ${escapeHtml(missing.join(", "))}.</p>`] : [];
   const stale = [[sec?.sources?.areas, areaSrc], [sec?.sources?.projects, projSrc], [wl, wlSrc]].find(([, st]) => st.state === "stale");
   if (stale) notes.push(oldReadingNote(stale[0], stale[1], now));
@@ -310,6 +320,13 @@ function renderRuns(brief, reading = null, now = Date.now()) {
     : code.includes("unreadable") ? "Some running agents could not be read; the list may be incomplete." : "Some running agents could not be read.";
   const notes = [st.state === "stale" && oldReadingNote(section, st, now), isPartial && `<p class="home-note warn">${escapeHtml(partMsg)}</p>`].filter(Boolean);
 
+  const projectKeyByName = new Map();
+  for (const p of Array.isArray(brief?.projects?.projects) ? brief.projects.projects : []) {
+    if (!p || typeof p.key !== "string" || !p.key.trim()) continue;
+    for (const alias of [p.key, p.name, formatProjectName(p.key), formatProjectName(p.name)]) {
+      if (typeof alias === "string" && alias.trim()) projectKeyByName.set(alias.trim().toLowerCase(), p.key.trim());
+    }
+  }
   const byProject = new Map(), titlesByProject = new Map();
   let waitingCount = 0;
   for (const item of Array.isArray(section.items) ? section.items : []) {
@@ -332,10 +349,12 @@ function renderRuns(brief, reading = null, now = Date.now()) {
     const tm = titlesByProject.get(name);
     const ranked = tm ? [...tm.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])) : [];
     const sub = ranked.length ? `<span class="home-who">${escapeHtml(ranked.slice(0, 3).map(e => e[0]).join(", ") + (ranked.length > 3 ? ", \u2026" : ""))}</span>` : "";
-    return `<li>${rowLink(detailHref("/projects", "project", name), `<span class="home-row-text"><b>${escapeHtml(name)}</b>${sub}</span>`, {right: `<i class="home-num">${count}</i>`})}</li>`;
+    const catalogKey = projectKeyByName.get(name.toLowerCase());
+    const href = catalogKey ? `/projects#project-${encodeURIComponent(catalogKey)}` : (name === "Private work" ? "/fleet" : "/projects#projects");
+    return `<li>${rowLink(href, `<span class="home-row-text"><b>${escapeHtml(name)}</b>${sub}</span>`, {right: `<i class="home-num">${count}</i>`})}</li>`;
   });
-  if (waitingCount > 0) rows.push(`<li>${rowLink("/projects#list/waiting", '<span class="home-row-text">Waiting to start</span>', {right: `<i class="home-num">${waitingCount}</i>`})}</li>`);
-  const more = groups.length > MAX_RUN_LINES ? `<a class="home-all-link" href="/projects#list/running">All ${groups.length} projects \u203A</a>` : "";
+  if (waitingCount > 0) rows.push(`<li>${rowLink("/fleet", '<span class="home-row-text">Waiting to start</span>', {right: `<i class="home-num">${waitingCount}</i>`})}</li>`);
+  const more = groups.length > MAX_RUN_LINES ? `<a class="home-all-link" href="/projects#projects">All ${groups.length} projects \u203A</a>` : "";
   const body = rows.length ? `<ul class="home-list home-link-list">${rows.join("")}</ul>${more}` : (isPartial ? "" : '<p class="home-quiet">Nobody works right now.</p>');
   return {heading, html: notes.join("") + body + plannedHtml};
 }
@@ -481,14 +500,14 @@ function renderProblems(brief, reading = null, now = Date.now()) {
     const first = downItems[0], {title} = alertDisplayTitle(first);
     const meta = [first.owner ? formatAreaName(first.owner) : "Nobody yet", first.since ? formatReaderClock(first.since, now) : ""].filter(Boolean).join(", ");
     const line = `${title}${downItems.length > 1 ? ` (+${downItems.length - 1} more)` : ""} — ${meta}`;
-    return {heading: "Problems", hasDown: true, html: staleHtml + rowLink(downItems.length === 1 ? warningDetailUrl(first) : "/telemetry#list/warnings", `<span class="home-row-text"><b>${escapeHtml(line)}</b></span>`, {cls: "is-down"})};
+    return {heading: "Problems", hasDown: true, html: staleHtml + rowLink("/telemetry#errors", `<span class="home-row-text"><b>${escapeHtml(line)}</b></span>`, {cls: "is-down"})};
   }
   const smallParts = [
     runningRepairs > 0 && `${runningRepairs} small ${runningRepairs === 1 ? "repair runs" : "repairs run"}`,
     waitingProblems > 0 && `${waitingProblems} small ${waitingProblems === 1 ? "problem waits" : "problems wait"}`,
   ].filter(Boolean);
   const suffix = smallParts.length ? ` · ${smallParts.join(", ")}` : "";
-  const href = (runningRepairs + waitingProblems) > 0 ? "/telemetry#list/warnings" : "/telemetry";
+  const href = (runningRepairs + waitingProblems) > 0 ? "/telemetry#errors" : "/telemetry";
   const lead = notMeasured.length ? `Nothing we measure is down. Not measured: ${notMeasured.join(", ")}.` : "Nothing you use is down.";
   return {heading: "Problems", hasDown: false, html: staleHtml + rowLink(href, `<span class="home-row-text${notMeasured.length ? " warn" : ""}">${escapeHtml(lead + suffix)}</span>`)};
 }
@@ -511,9 +530,9 @@ if (typeof createDetailRouter === "function" && typeof document === "object" && 
       list(parts) {
         if (!briefReading?.data) return {loading: true, title: "Home"};
         const k = parts[0] || "";
-        if (k === "new-since-yesterday") { const d = latestRendered.fresh; return {title: `New since yesterday: ${d?.total ?? 0}`, bodyHtml: d?.allRows?.length ? `<ul class="home-list home-link-list">${d.allRows.join("")}</ul>` : '<p class="home-quiet">Nothing new since yesterday.</p>'}; }
-        if (k === "needs") { const d = latestRendered.needs; return {title: `Needs you: ${d?.totalCount ?? 0}`, bodyHtml: d?.rows?.length ? `<ul class="home-list home-link-list">${d.rows.join("")}</ul>` : '<p class="home-quiet">Nothing waits.</p>'}; }
-        if (k === "stands-still") { const d = latestRendered.still; return {title: `Stands still: ${d?.totalItems ?? 0}`, bodyHtml: (d?.items?.length ? `<ul class="home-list home-link-list">${d.items.join("")}</ul>` : "") + (d?.waitingLine || "")}; }
+        if (k === "new-since-yesterday") { const d = latestRendered.fresh; return {title: d?.heading || "New since yesterday", bodyHtml: d?.allRows?.length ? `<ul class="home-list home-link-list">${d.allRows.join("")}</ul>` : (d?.html || '<p class="home-quiet">Nothing new since yesterday.</p>')}; }
+        if (k === "needs") { const d = latestRendered.needs; return {title: d?.heading || "Needs you", bodyHtml: d?.rows?.length ? `${d.notesHtml || ""}<ul class="home-list home-link-list">${d.rows.join("")}</ul>` : (d?.html || '<p class="home-quiet">Nothing waits.</p>')}; }
+        if (k === "stands-still") { const d = latestRendered.still; return {title: d?.heading || "Stands still", bodyHtml: d?.items?.length ? `<ul class="home-list home-link-list">${d.items.join("")}</ul>${d.waitingLine || ""}` : (d?.html || '<p class="home-quiet">Nothing stands still.</p>')}; }
         return {notFound: true, title: "Not found"};
       },
     },

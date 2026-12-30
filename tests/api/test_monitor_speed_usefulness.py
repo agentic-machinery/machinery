@@ -89,8 +89,10 @@ assert.ok(html.includes('href="https://claude.ai/code"'), `served page missing T
 
 def test_shared_words_clocks_and_owner_waits_home_only():
     """Defect class (#3973): shared clock/account/who helpers drift from owner rules, or initChrome mounts Needs you on non-Home pages."""
+    js_path = json.dumps(str(machinery_path("api/dashboards/machinery.js")))
     _node(
         _machinery_js_prelude()
+        + f"const MACHINERY_JS_PATH = {js_path};\n"
         + r"""
 const assert = require("node:assert/strict");
 const now = new Date(2026, 11, 30, 14, 0, 0).getTime();
@@ -123,7 +125,7 @@ assert.equal(Machinery.displayWho("gemini-4-neon-high"), "Gemini");
 assert.equal(Machinery.displayWho("grok-4.8"), "Grok");
 
 // Verify initChrome never mounts #owner-waits on other pages ("Needs you" stands on Home only).
-const src = require("node:fs").readFileSync(require("node:path").join(process.cwd(), "lu_machinery/api/dashboards/machinery.js"), "utf8");
+const src = require("node:fs").readFileSync(MACHINERY_JS_PATH, "utf8");
 const initBody = src.split("function initChrome(preference)")[1].split("function snapshotClockStamp")[0];
 assert.doesNotMatch(initBody, /mountOwnerWaits/, "initChrome must not mount #owner-waits on other pages");
 """
@@ -1892,7 +1894,7 @@ assert.doesNotMatch(needsQuiet.html, /Our films|Fix CI/);
 const quietProblems = renderProblems(quietBrief, null, now);
 assert.equal(quietProblems.hasDown, false);
 assert.match(quietProblems.html, /Nothing you use is down\. · 2 small problems wait/);
-assert.match(quietProblems.html, /href="\/telemetry#list\/warnings"/);
+assert.match(quietProblems.html, /href="\/telemetry#errors"/);
 
 // Without PublicSiteDown measured, Problems states "Not measured: the learning site." and distinguishes running repairs vs waiting problems.
 const siteUnmeasured = renderProblems({
@@ -1969,15 +1971,43 @@ assert.equal(surpriseOnly.heading, 'Needs you: 1');
 assert.match(surpriseOnly.html, /1 surprise was not shown to you yet/);
 assert.doesNotMatch(surpriseOnly.html, /Nothing waits/);
 
-// 4. Unreadable sources in Needs you: says what could not be read, NO number, NEVER "Nothing waits.".
+// 4. Unreadable sources in Needs you: says what could not be read, NO number, NEVER "Nothing waits." —
+//    including when ONLY machinery.alerts is unknown!
 const needsUnread = renderNeeds({
   needs_answer: {state: 'unknown', total: null, items: []},
   prompt_surprises: {state: 'unknown', total: null, items: []},
   blocked: {sources: {sign_ins: {state: 'unknown'}}, items: []},
+  machinery: {alerts: {state: 'unknown', items: []}},
 }, null, now);
 assert.equal(needsUnread.heading, 'Needs you');
-assert.match(needsUnread.html, /Could not read questions waiting for you, regular prompt surprises, account sign-ins/);
+assert.match(needsUnread.html, /Could not read questions waiting for you, regular prompt surprises, account sign-ins, alerts/);
 assert.doesNotMatch(needsUnread.html, /Nothing waits|:\s*0/);
+
+const alertsOnlyUnread = renderNeeds({
+  needs_answer: {...fresh, total: 0, items: []},
+  prompt_surprises: {...fresh, total: 0, items: []},
+  blocked: {sources: {sign_ins: fresh}, items: []},
+  machinery: {alerts: {state: 'unknown', items: []}},
+}, null, now);
+assert.equal(alertsOnlyUnread.heading, 'Needs you');
+assert.match(alertsOnlyUnread.html, /Could not read alerts/);
+assert.doesNotMatch(alertsOnlyUnread.html, /Nothing waits/);
+// Opening #list/needs when alerts are unreadable must also show the incomplete state, never "Nothing waits."
+briefReading = {data: {needs_answer: {...fresh, total: 0, items: []}, prompt_surprises: {...fresh, total: 0, items: []}, blocked: {sources: {sign_ins: fresh}, items: []}, machinery: {alerts: {state: 'unknown', items: []}}}};
+latestRendered = {needs: alertsOnlyUnread, still: null, fresh: null};
+const needsListBody = latestRendered.needs?.rows?.length ? `${latestRendered.needs.notesHtml || ""}<ul class="home-list home-link-list">${latestRendered.needs.rows.join("")}</ul>` : (latestRendered.needs?.html || '<p class="home-quiet">Nothing waits.</p>');
+assert.match(needsListBody, /Could not read alerts/);
+assert.doesNotMatch(needsListBody, /Nothing waits/);
+
+// Sign-in item without pool_id still links to clean account name (not "Codex a on main").
+const signInClean = renderNeeds({
+  needs_answer: {...fresh, total: 0, items: []},
+  prompt_surprises: {...fresh, total: 0, items: []},
+  blocked: {sources: {sign_ins: fresh}, items: [{kind: 'sign_in', account: 'Codex a', pool_id: 'codex:sub', title: 'Codex a on main', detail: 'sign in again', urgent: true}]},
+  machinery: {alerts: {...fresh, items: []}},
+}, null, now);
+assert.match(signInClean.html, /href="\/subscriptions#account\/codex%3Asub"/);
+assert.doesNotMatch(signInClean.html, /on%20main/);
 
 // 5. Problems: unmeasured source -> "Nothing we measure is down. Not measured: <names>." (never "Nothing you use is down").
 const partialProbs = renderProblems({
@@ -1988,7 +2018,7 @@ assert.equal(partialProbs.hasDown, false);
 assert.match(partialProbs.html, /Nothing we measure is down\. Not measured: Alerts, Pull requests\./);
 assert.doesNotMatch(partialProbs.html, /Nothing you use is down/);
 
-// 6. Problems: red ONLY when down_for_owner is true, naming title, who repairs it, since when.
+// 6. Problems: red ONLY when down_for_owner is true, naming title, who repairs it, since when, linking to /telemetry#errors.
 const downProbs = renderProblems({
   machinery: {
     alerts: {...fresh, firing: 2, heartbeat: true, items: [
@@ -2004,7 +2034,7 @@ const downProbs = renderProblems({
 assert.equal(downProbs.hasDown, true);
 assert.match(downProbs.html, /is-down/);
 assert.match(downProbs.html, /The learning site is down — Servers and security, today, /);
-assert.match(downProbs.html, /href="\/telemetry#warning\/LearningSiteDown"/);
+assert.match(downProbs.html, /href="\/telemetry#errors"/);
 """)
 
 
@@ -2018,7 +2048,7 @@ const obs28h = new Date(now - 28 * 3600 * 1000).toISOString();
 const fresh = {state: 'fresh', age_s: 5, bound_s: 180, observed_at: obsNow};
 
 // 1. Stands still: areas without lead (since + one-line quote, "no reason written down" ONCE),
-//    one-line idle projects, and grouped waiting written pages line linking to /pages#list/course/a1.
+//    one-line idle projects, and grouped waiting written pages line linking to /pages.
 const stillOut = renderStandsStill({
   stands_still: {
     ...fresh,
@@ -2031,23 +2061,34 @@ const stillOut = renderStandsStill({
     areas_without_lead_total: 3,
     idle_projects: [
       {name: 'KubeDojo', reason: null},
-      {name: 'KubeDojo labs', reason: null},
-      {name: 'Ukrainian test for models', reason: null},
+      {name: 'kubedojo-labs', reason: null},
+      {name: 'ukrainian-llm-eval', reason: null},
     ],
     idle_projects_total: 3,
     waiting_lessons: {
-      ...fresh, total: 21, oldest_at: '2026-12-27T09:00:00Z', url: '/pages#list/course/a1',
+      ...fresh, total: 21, oldest_at: '2026-12-27T09:00:00Z', url: '/pages',
       by_kind: [
-        {kind: 'a1', label: 'A1 lessons', singular: 'A1 lesson', count: 19, url: '/pages#list/course/a1'},
-        {kind: 'bio', label: 'lives', singular: 'life', count: 2, url: '/pages#list/bio'},
+        {kind: 'a1', label: 'A1 lessons', singular: 'A1 lesson', count: 19, url: '/pages'},
+        {kind: 'life', label: 'lives', singular: 'life', count: 2, url: '/pages'},
       ],
     },
   },
 }, null, now);
 assert.match(stillOut.html, /Our films: no lead since yesterday<\/b><span class="home-who">\u201CWaiting for film list\u201D<\/span>/);
 assert.equal((stillOut.html.match(/no reason written down/g) || []).length, 1);
-assert.match(stillOut.html, /Nobody works on KubeDojo, KubeDojo labs, Ukrainian test for models/);
-assert.match(stillOut.html, /href="\/pages#list\/course\/a1"[^>]*><span class="home-row-text"><b>19 written A1 lessons and 2 lives wait, the oldest since 27 December<\/b>/);
+assert.match(stillOut.html, /href="\/projects#projects"[^>]*><span class="home-row-text">Nobody works on KubeDojo, KubeDojo labs, Ukrainian test for models/);
+assert.match(stillOut.html, /href="\/pages"[^>]*><span class="home-row-text"><b>19 written A1 lessons and 2 lives wait, the oldest since 27 December<\/b>/);
+
+// Warming state (freshly started server before page-live finishes first read) says "Waiting lessons are being counted.", NOT "Could not read".
+const stillWarming = renderStandsStill({
+  stands_still: {
+    ...fresh, sources: {areas: fresh, projects: fresh, waiting_lessons: {state: 'unknown', reason: 'page_live_reading'}},
+    areas_without_lead: [], idle_projects: [],
+    waiting_lessons: {state: 'unknown', reason: 'page_live_reading', warming: true, total: null, by_kind: []},
+  },
+}, null, now);
+assert.match(stillWarming.html, /Waiting lessons are being counted\./);
+assert.doesNotMatch(stillWarming.html, /Could not read|Nothing stands still/);
 
 // Stands still unreadable state: says what could not be read, never "Nothing stands still." or 0.
 const stillUnread = renderStandsStill({
@@ -2151,13 +2192,17 @@ for (const banned of [/\btask\b/i, /\bdispatch\b/i, /\blane\b/i, /\bseat\b/i, /\
 
 
 def test_home_names_every_running_agent_and_never_shows_an_unread_store_as_idle():
-    """Defect class (#3973): Works now links each project to /projects#project/<name>, writes Machinery
-    with capital M, gives plain sentence for missing peer server, and omits exact total when partial/unread."""
+    """Defect class (#3973): Works now links each catalog project to /projects#project-<key> (matching projects.html),
+    writes Machinery with capital M, gives plain sentence for missing peer server, and omits exact total when partial/unread."""
     _node(_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nstartBrief();") + r"""
 const now = new Date(2026, 11, 30, 14, 0, 0).getTime();
 const obsNow = new Date(now - 5000).toISOString();
 const fresh = {state: 'fresh', age_s: 5, bound_s: 180, observed_at: obsNow};
 const brief = {
+  projects: {projects: [
+    {key: 'machinery', name: 'Machinery'},
+    {key: 'lu', name: 'Learn Ukrainian'},
+  ]},
   running: {
     ...fresh, total: 5, waiting: 1,
     items: [
@@ -2176,11 +2221,11 @@ const brief = {
 const out = renderRuns(brief, null, now);
 assert.equal(out.heading, 'Works now: 5 agents');
 assert.doesNotMatch(out.html, /<details|SECRET TITLE/);
-assert.match(out.html, /href="\/projects#project\/Machinery"[^>]*><span class="home-row-text"><b>Machinery<\/b><span class="home-who">Repair check, Tighten Home layout<\/span><\/span><i class="home-num">2<\/i>/);
-assert.match(out.html, /href="\/projects#project\/Learn%20Ukrainian"[^>]*><span class="home-row-text"><b>Learn Ukrainian<\/b><span class="home-who">Add voices<\/span><\/span><i class="home-num">1<\/i>/);
-assert.match(out.html, /href="\/projects#project\/Private%20work"[^>]*><span class="home-row-text"><b>Private work<\/b><\/span><i class="home-num">1<\/i>/);
-assert.match(out.html, /href="\/projects#project\/machinery-infra"[^>]*><span class="home-row-text"><b>machinery-infra<\/b><span class="home-who">Renew host certificate<\/span><\/span><i class="home-num">1<\/i>/);
-assert.match(out.html, /href="\/projects#list\/waiting"[^>]*><span class="home-row-text">Waiting to start<\/span><i class="home-num">1<\/i>/);
+assert.match(out.html, /href="\/projects#project-machinery"[^>]*><span class="home-row-text"><b>Machinery<\/b><span class="home-who">Repair check, Tighten Home layout<\/span><\/span><i class="home-num">2<\/i>/);
+assert.match(out.html, /href="\/projects#project-lu"[^>]*><span class="home-row-text"><b>Learn Ukrainian<\/b><span class="home-who">Add voices<\/span><\/span><i class="home-num">1<\/i>/);
+assert.match(out.html, /href="\/fleet"[^>]*><span class="home-row-text"><b>Private work<\/b><\/span><i class="home-num">1<\/i>/);
+assert.match(out.html, /href="\/projects#projects"[^>]*><span class="home-row-text"><b>machinery-infra<\/b><span class="home-who">Renew host certificate<\/span><\/span><i class="home-num">1<\/i>/);
+assert.match(out.html, /href="\/fleet"[^>]*><span class="home-row-text">Waiting to start<\/span><i class="home-num">1<\/i>/);
 assert.match(out.html, /A1 lessons starts today, /);
 
 const unread = renderRuns({running: {state: 'unknown', total: null, items: []}}, null, now);
@@ -2200,6 +2245,29 @@ const partialUnreadable = renderRuns({
 }, null, now);
 assert.equal(partialUnreadable.heading, 'Works now');
 assert.doesNotMatch(partialUnreadable.html, /Nobody works|:\s*0/);
+
+// Click-through resolution: emitted hrefs from Home actually select their target on Projects & Accounts.
+const fs = require('node:fs');
+const projSrc = fs.readFileSync(""" + json.dumps(str(machinery_path("api/dashboards/projects.html"))) + r""", 'utf8');
+const selFnSrc = projSrc.match(/function selectedMonitorProject\([\s\S]*?\{[\s\S]*?\n\}/)[0];
+const selectedMonitorProject = new Function('currentHashId', 'return ' + selFnSrc)(() => '');
+const machHref = out.html.match(/href="(\/projects#[^"]+)"[^>]*><span[^>]*><b>Machinery<\/b>/)[1];
+assert.equal(selectedMonitorProject(brief.projects, machHref.split('#')[1])?.key, 'machinery');
+const luHref = out.html.match(/href="(\/projects#[^"]+)"[^>]*><span[^>]*><b>Learn Ukrainian<\/b>/)[1];
+assert.equal(selectedMonitorProject(brief.projects, luHref.split('#')[1])?.key, 'lu');
+
+const subSrc = fs.readFileSync(""" + json.dumps(str(machinery_path("api/dashboards/subscriptions.html"))) + r""", 'utf8');
+const findFnSrc = subSrc.match(/function findAccountEntry\([^)]*\)\s*\{[\s\S]*?\n\}/)[0];
+const findAccountEntry = new Function('labelAccount', 'return ' + findFnSrc)(Machinery.poolDisplayLabel);
+const signInHtml = renderNeeds({
+  needs_answer: {...fresh, total: 0, items: []},
+  prompt_surprises: {...fresh, total: 0, items: []},
+  blocked: {sources: {sign_ins: fresh}, items: [{kind: 'sign_in', account: 'Codex a', pool_id: 'codex:a', title: 'Codex a on main', detail: 'sign in again', urgent: true}]},
+  machinery: {alerts: {...fresh, items: []}},
+}, null, now).html;
+const acctFrag = decodeURIComponent(signInHtml.match(/href="\/subscriptions#account\/([^"]+)"/)[1]);
+const matchedAcct = findAccountEntry(acctFrag, [{row: {pool: 'codex:a', account: 'Codex a'}}]);
+assert.equal(matchedAcct?.row?.pool, 'codex:a');
 """)
 
 

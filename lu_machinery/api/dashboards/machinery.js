@@ -24,7 +24,7 @@
 
   const SHORT_ACCOUNT_LABELS = Object.freeze({
     "claude:a": "Claude a", "claude:b": "Claude b", "Claude a": "Claude a", "Claude b": "Claude b", // not-a-parameter: display label map (#3973)
-    "codex:sub": "Codex a", "codex:b-sub": "Codex b", "Codex a": "Codex a", "Codex b": "Codex b", // not-a-parameter: display label map (#3973)
+    "codex:a": "Codex a", "codex:b": "Codex b", "codex:sub": "Codex a", "codex:b-sub": "Codex b", "Codex a": "Codex a", "Codex b": "Codex b", // not-a-parameter: display label map (#3973)
     "agy:gemini": "Gemini a", "agy:gemini:b": "Gemini b", "AGY Gemini": "Gemini a", "AGY b Gemini": "Gemini b", // not-a-parameter: display label map (#3973)
     "Gemini account a (Gemini)": "Gemini a", "Gemini account b (Gemini)": "Gemini b",
     "agy:claude_gpt": "Gemini a (Claude/GPT)", "agy:claude_gpt:b": "Gemini b (Claude/GPT)", // not-a-parameter: display label map (#3973)
@@ -137,12 +137,12 @@
     const activeUrl = normalizeTopBarPath(pathname), parts = [];
     for (const g of TOPBAR_GROUPS) {
       const lead = g.pages[0], groupActive = activeUrl !== null && g.pages.some(p => p.url === activeUrl), isCur = lead.url === activeUrl;
-      const attrs = [`data-nav-group="${escapeHtml(g.key)}"`, ...(groupActive && !isCur ? ['class="in-group"'] : []), ...(isCur ? ['aria-current="page"'] : [])];
+      const attrs = [...(isCur ? ['aria-current="page"'] : []), `data-nav-group="${escapeHtml(g.key)}"`, ...(groupActive && !isCur ? ['class="in-group"'] : [])];
       parts.push(`<a href="${escapeHtml(lead.url)}" ${attrs.join(" ")}><span class="nav-label">${escapeHtml(g.label)}</span>${isCur ? '<span class="visually-hidden"> (current page)</span>' : ""}</a>`);
       if (groupActive && g.pages.length > 1) {
         const sub = g.pages.slice(1).map(p => {
           const sc = p.url === activeUrl;
-          return `<a href="${escapeHtml(p.url)}" data-nav-group="${escapeHtml(g.key)}" class="nav-sub-link"${sc ? ' aria-current="page"' : ""}><span class="nav-label">${escapeHtml(p.label)}</span>${sc ? '<span class="visually-hidden"> (current page)</span>' : ""}</a>`;
+          return `<a href="${escapeHtml(p.url)}"${sc ? ' aria-current="page"' : ""} data-nav-group="${escapeHtml(g.key)}" class="nav-sub-link"><span class="nav-label">${escapeHtml(p.label)}</span>${sc ? '<span class="visually-hidden"> (current page)</span>' : ""}</a>`;
         }).join("");
         parts.push(`<span class="nav-sub" data-nav-sub-for="${escapeHtml(g.key)}">${sub}</span>`);
       }

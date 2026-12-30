@@ -32,7 +32,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlsplit
 
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
@@ -1962,6 +1962,43 @@ def _load_json_dict(body: bytes) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _withhold_unconfirmed_new_journal(brief: dict[str, Any], confirmed: PublicPairs) -> bool:
+    """Drop ``new_since_yesterday`` journal rows whose repository or GitHub link is not currently confirmed public."""
+    section = brief.get("new_since_yesterday")
+    if not isinstance(section, dict) or not isinstance(items := section.get("items"), list):
+        return False
+    public_keys = {key for key, _slug in confirmed}
+    public_slugs = {slug.lower() for _key, slug in confirmed}
+    kept: list[Any] = []
+    removed = 0
+    for item in items:
+        if not isinstance(item, dict) or item.get("kind") != "journal":
+            kept.append(item)
+            continue
+        repo = item.get("repository")
+        repo_ok = repo is None or (isinstance(repo, str) and repo in public_keys)
+        url = item.get("url")
+        url_ok = False
+        if isinstance(url, str):
+            parsed = urlsplit(url)
+            parts = [part for part in parsed.path.split("/") if part]
+            if parsed.scheme.lower() in {"http", "https"} and (parsed.hostname or "").lower() == "github.com" and len(parts) >= 2:
+                url_ok = f"{parts[0]}/{parts[1]}".lower() in public_slugs
+        if repo_ok and url_ok:
+            kept.append(item)
+        else:
+            removed += 1
+    if not removed:
+        return False
+    orig_journal = sum(1 for row in items if isinstance(row, dict) and row.get("kind") == "journal")
+    section["items"] = kept
+    if isinstance(jt := section.get("journal_total"), int) and not isinstance(jt, bool):
+        section["journal_total"] = max(0, jt - removed) if jt <= orig_journal else None
+    if isinstance(tot := section.get("total"), int) and not isinstance(tot, bool):
+        section["total"] = max(0, tot - removed) if tot <= len(items) else None
+    return True
+
+
 def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs) -> bool:
     """Drop the titles, project names, progress, results and alert repository subjects of a stored brief that
     ``confirmed``, GitHub's latest decision, no longer covers.
@@ -2013,7 +2050,11 @@ def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs) 
                 updates["results"] = []
             item.update(updates)
             dropped = True
-    return dropped | ops_router.redact_unconfirmed_brief_alert_repos(brief, confirmed)
+    return (
+        dropped
+        | ops_router.redact_unconfirmed_brief_alert_repos(brief, confirmed)
+        | _withhold_unconfirmed_new_journal(brief, confirmed)
+    )
 
 
 def _apply_dynamic_aging(
