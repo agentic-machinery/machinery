@@ -134,6 +134,9 @@ _FROZEN_IMPORT_LINE = re.compile(rf"(?m)^{re.escape(_FROZEN_IMPORT)}")
 # The lesson site's `source:order` prints these lines and nobody else does.
 ORDER_PAGE = re.compile(r"(?m)^## The page: (\S+)$")
 ORDER_SENTENCE = re.compile(r"(?m)^- \[([0-9a-f]{8})\] ")
+# One line of such an order: the number of a sentence that needs an answer, its place on the page and its text.
+ORDER_LINE = re.compile(r"(?:- )?(?:\[([0-9a-f]{8})\] )?(?:\(([a-z][A-Za-z0-9 .-]*)\) )?(.+)")
+ANSWER_KEY = re.compile(r"""["'](?:must|verdict)["']\s*:""")
 # Permanent copies of the attached orders, as <sha256>.md in the batch state. The CTO seat keeps them.
 PACKETS = "page-proof-packets"
 NAMED_DIGEST = re.compile(r"(?<![\w/-])[0-9a-f]{64}(?![\w/-])")
@@ -1398,10 +1401,28 @@ class _HtmlTreeBuilder(HTMLParser):
             parent.children.append(data)
 
 
-def _parse_built_html(raw_html: str) -> _DomNode:
+class _WholeTreeBuilder(_HtmlTreeBuilder):
+    """Keeps also what no reader sees: comments, declarations, processing instructions and end tags without a start."""
+
+    def handle_comment(self, data: str) -> None:
+        self._stack[-1].children.append(_DomNode("#hidden", {"text": data}))
+
+    handle_pi = unknown_decl = handle_comment
+
+    def handle_decl(self, decl: str) -> None:
+        self.handle_comment(decl)
+
+    def handle_endtag(self, tag: str) -> None:
+        if any(node.tag == tag for node in self._stack[1:]):
+            super().handle_endtag(tag)
+        else:
+            self.handle_comment(f"</{tag}>")
+
+
+def _parse_built_html(raw_html: str, builder: type[_HtmlTreeBuilder] = _HtmlTreeBuilder) -> _DomNode:
     if _REDIRECT_META_RE.search(raw_html[:1024]):
         raise page_state.Invalid("built page is a redirect stub")
-    parser = _HtmlTreeBuilder()
+    parser = builder()
     parser.feed(raw_html)
     parser.close()
     return parser.root
@@ -1927,7 +1948,11 @@ _REPAIRED_FIELDS = frozenset({
 })
 _INLINE_TAGS = frozenset({
     "a", "abbr", "b", "bdi", "button", "cite", "code", "em", "i", "mark", "q", "s", "span", "strong", "sub", "sup", "time", "u",
+    "#hidden",
 })
+# The site puts these around a word card and the punctuation beside it. They hold no other attribute.
+_CARD_LAYOUT = tuple({"class": name} for name in ("word-bound", "word-bound word-bound-wrap", "word-head", "word-tail"))
+_MARKUP = re.compile(r"<[^>]*>?")
 _FIXED_TAGS = {
     **dict.fromkeys(("h1", "h2", "h3", "h4", "h5", "h6", "summary", "title", "th", "#title", "#number", "#heading"), "a heading"),
     "nav": "a menu", "dialog": "a menu", "#evidenceRefs": "a reference", "#id": "a reference", "#file": "a picture", "#alt": "a picture",
@@ -1960,19 +1985,20 @@ def _sentences(text: str) -> list[tuple[int, int]]:
 
 
 class _Words(NamedTuple):
-    """One run of text: its characters, the inline elements around each of them, and elements without any text."""
+    """One run of text: its characters, the inline elements around each of them, and where elements without any text stand."""
 
     text: str
     around: list[tuple[Any, ...]]
     empty: list[Any]
 
     def marks(self, start, end):
-        """The inline elements of a sentence in order, each with the words that it holds there."""
-        held: dict[Any, str] = {}
-        for char, around in zip(self.text[start:end], self.around[start:end], strict=True):
+        """The inline elements of a sentence in order, each with the words that it holds there and where they start."""
+        held: dict[Any, tuple[str, int]] = {}
+        for at, (char, around) in enumerate(zip(self.text[start:end], self.around[start:end], strict=True)):
             for mark in around:
-                held[mark] = held.get(mark, "") + char
-        return [(tag, attrs, words) for (_, tag, attrs), words in held.items()]
+                words, first = held.get(mark, ("", at))
+                held[mark] = words + char, first
+        return [(tag, attrs, *place) for (_, tag, attrs), place in held.items()]
 
 
 def _words(run: list[_DomNode | str]) -> _Words:
@@ -1997,12 +2023,11 @@ def _words(run: list[_DomNode | str]) -> _Words:
                 if part.tag == "span" and isinstance(last, _DomNode) and last.tag == "span":
                     say(" ", marks)  # The lines of a verse.
                 attrs = tuple(sorted(part.attrs.items(), key=lambda pair: pair[0]))
-                layout = part.tag == "span" and (not attrs or str(part.attrs.get("class")).startswith("word-"))
                 count += 1
                 before = len(chars)
-                walk(part.children, marks if layout else (*marks, (count, part.tag, attrs)))
+                walk(part.children, (*marks, (count, part.tag, attrs)))
                 if not "".join(chars[before:]).strip():
-                    empty.append((part.tag, attrs))
+                    empty.append((before, part.tag, attrs))
             last = part
 
     walk(run, ())
@@ -2045,24 +2070,44 @@ def _block_texts(node: _DomNode) -> list[str]:
     return [text for text in texts if text]
 
 
+def _listable(node: _DomNode) -> list[str]:
+    """Every text that a receipt could name: each sentence, and each paragraph or list item that is more than one sentence."""
+    found: list[str] = []
+    for block in _blocks(node):
+        if isinstance(block, list):
+            text = _words(block).text
+            found.extend(text[a:b] for a, b in _sentences(text))
+            continue
+        inside = _listable(block)
+        whole = " ".join(_block_texts(block))
+        found.extend(inside if block.tag not in ("li", "p") or not whole or whole in inside else [*inside, whole])
+    return found
+
+
+def _data(row: dict[str, Any], *texts: str) -> dict[str, str | None]:
+    """The values of a row that are no text. As JSON, because Python holds 1 and True for equal."""
+    return {key: json.dumps(item, sort_keys=True) for key, item in row.items() if key not in texts}
+
+
 def _story_node(value: Any, tag: str) -> _DomNode:
     """Story data in the shape of the page, so that one comparison reads both."""
     if isinstance(value, str):
-        if "<!--" in value:
-            raise page_state.Invalid("a changed text of the page holds a hidden comment")
-        return _DomNode(tag, {}, _parse_built_html(value).children)
+        node = _DomNode(tag, {}, _parse_built_html(value, _WholeTreeBuilder).children)
+        if markup := _MARKUP.findall(value):
+            node.attrs["#markup"] = "\0".join(markup)
+        return node
     if isinstance(value, list):
         if tag in ("#text", "#sentence"):  # A passage: plain text and the words that have a card.
             return _DomNode(tag, {}, [part if isinstance(part, str) else _DomNode(
-                "button", {key: item for key, item in part.items() if key != "label"}, [part["label"]]) for part in value])
+                "button", _data(part, "label"), [part["label"]]) for part in value])
         return _DomNode(tag, {}, [_story_node(item, "li") for item in value])
     if not isinstance(value, dict):
         raise page_state.Invalid("the story data has an unknown form")
     if "town" in value:  # A stop of the journey. The page prints it as one label.
         label = f"{value['date']} · {value['town']}" + (" · Місце приблизне" if value.get("approx") else "")
-        return _DomNode("#stop", {key: item for key, item in value.items() if key not in ("date", "town")}, [label])
+        return _DomNode("#stop", {**_data(value, "date", "town"), "date": str(value["date"].count(" · "))}, [label])
     texts = {key: item for key, item in value.items() if isinstance(item, str | list | dict)}
-    return _DomNode("#card" if "meaning" in value else tag, {key: item for key, item in value.items() if key not in texts},
+    return _DomNode("#card" if "meaning" in value else tag, _data(value, *texts),
                     [_story_node(item, f"#{key}") for key, item in texts.items()])
 
 
@@ -2080,7 +2125,7 @@ class _TextRepair:
             raise page_state.Invalid(f"the structure of the page changed at <{old.tag}>, {_WAITS}")
         for key in sorted(old.attrs.keys() | new.attrs.keys()):
             was, now = old.attrs.get(key), new.attrs.get(key)
-            if was == now and (key in old.attrs) == (key in new.attrs):
+            if key == "#markup" or (was == now and (key in old.attrs) == (key in new.attrs)):
                 continue
             if key in ("data-stops", "data-words") and was and now:  # The map and the word cards.
                 was_node, now_node = (_story_node(page_state.decode(raw, max_depth=page_life._MAX_JSON_DEPTH), f"#{key}")
@@ -2109,6 +2154,10 @@ class _TextRepair:
         for block in before[at:]:
             if not self._gone(block, fixed):
                 raise self._lost(block)
+        # Also what no parser reports: a repaired text brings no tag that did not stand there, letter for letter, in this order.
+        left = iter(str(old.attrs.get("#markup", "")).split("\0"))
+        if "#markup" in new.attrs and any(tag not in left for tag in str(new.attrs["#markup"]).split("\0")):
+            raise page_state.Invalid(f"the markup of {_quoted(' '.join(_block_texts(old)))} changed, {_WAITS}")
 
     def _lost(self, block) -> page_state.Invalid:
         text = _words(block).text if isinstance(block, list) else " ".join(_block_texts(block))
@@ -2142,7 +2191,7 @@ class _TextRepair:
         return True
 
     def _plain(self, node: _DomNode) -> bool:
-        if node.tag in _FIXED_TAGS or node.tag in _MEDIA_TAGS or node.attrs.keys() - {"class", "href", "paragraph"}:
+        if node.tag in _FIXED_TAGS or node.tag in _MEDIA_TAGS or node.attrs.keys() - {"class", "href", "paragraph", "#markup"}:
             return False
         if "href" in node.attrs and not re.fullmatch(r"#a\d+", str(node.attrs["href"])):
             return False
@@ -2152,12 +2201,12 @@ class _TextRepair:
         before, after = _sentences(old.text), _sentences(new.text)
         same = {(i, j) for i, (a, b) in enumerate(before) for j, (c, d) in enumerate(after)
                 if old.text[a:b] == new.text[c:d] and old.marks(a, b) == new.marks(c, d)}
-        if old.empty != new.empty:
-            raise page_state.Invalid(f"an element without text changed beside {_quoted(old.text)}, {_WAITS}")
-        if len(before) == len(after) and all((i, i) in same for i in range(len(before))):
+        if len(before) == len(after) and all((i, i) in same for i in range(len(before))) and old.empty == new.empty:
             return
         if fixed:
             raise page_state.Invalid(f"{fixed} changed at {_quoted(old.text)}, {_WAITS}")
+        if old.empty or new.empty:
+            raise page_state.Invalid(f"{_quoted(old.text)} changed beside a comment or an element without text, {_WAITS}")
         # Each step keeps a sentence or puts the listed text in its place. ``best`` maps a place to the changes before it.
         ways: dict[tuple[int, int], tuple[str, ...]] = {(0, 0): ()}
         for i, (a, b) in enumerate(before):
@@ -2170,7 +2219,7 @@ class _TextRepair:
                 if (wanted := self.pairs.get(sentence)) is None:
                     continue
                 if not wanted:
-                    if all(mark[0] == "button" for mark in old.marks(a, b)):
+                    if all(tag == "button" or (tag == "span" and not attrs) for tag, attrs, *_ in old.marks(a, b)):
                         ways.setdefault((i + 1, j), (*ways[i, j], sentence))
                     continue
                 for end in range(j + 1, min(j + 1 + _MAX_ADDED_SENTENCES, len(after)) + 1):
@@ -2195,15 +2244,15 @@ class _TextRepair:
     def _same_links(old: _Words, a: int, b: int, new: _Words, c: int, d: int) -> bool:
         """A changed sentence keeps its links, note numbers and emphasis. A word may lose its card, never gain one."""
         before, after = old.marks(a, b), new.marks(c, d)
-        cards = {attrs: words for tag, attrs, words in before if tag == "button"}
+        cards = {attrs: words for tag, attrs, words, _ in before if tag == "button"}
         kept = [mark for mark in after if mark[0] == "button"]
-        if len({attrs for _, attrs, _ in kept} & cards.keys()) != len(kept):
+        if len({mark[1] for mark in kept} & cards.keys()) != len(kept):
             return False
-        pairs = [((tag, attrs, cards[attrs]), (tag, attrs, words)) for tag, attrs, words in kept]
+        pairs = [((tag, attrs, cards[attrs], 0), (tag, attrs, words, 0)) for tag, attrs, words, _ in kept]
         before, after = ([mark for mark in marks if mark[0] != "button"] for marks in (before, after))
         if len(before) != len(after):
             return False
-        for (tag, attrs, was), (new_tag, new_attrs, now) in [*pairs, *zip(before, after, strict=True)]:
+        for (tag, attrs, was, _), (new_tag, new_attrs, now, _) in [*pairs, *zip(before, after, strict=True)]:
             if (tag, attrs) != (new_tag, new_attrs):
                 return False
             if was == now:
@@ -2226,9 +2275,13 @@ def _verify_story_text(old_raw: bytes | None, new_raw: bytes | None, pairs: dict
     old, new = (page_state.decode(raw or b"", max_depth=page_life._MAX_JSON_DEPTH) for raw in (old_raw, new_raw))
     if not isinstance(old, dict) or not isinstance(new, dict):
         raise page_state.Invalid("the story file is unreadable")
+    stands = Counter(_listable(_story_node(old, "#story")))
+    if text := next((text for text in pairs if stands[text] > 1), None):
+        raise page_state.Invalid(f"{_quoted(text)} stands {stands[text]} times in the page data and the receipt cannot say which one "
+                                 f"changes. Take it out of this repair, {_WAITS}")
     repair = _TextRepair(pairs)
     for key in sorted(old.keys() | new.keys()):
-        if key in old and key in new and old[key] == new[key]:
+        if key in old and key in new and json.dumps(old[key], sort_keys=True) == json.dumps(new[key], sort_keys=True):
             continue
         if key not in _REPAIRED_FIELDS or key not in old or key not in new:
             raise page_state.Invalid(f"«{key}» of the story is no sentence of a text repair, {_WAITS}")
@@ -2242,17 +2295,29 @@ def _without_main(node: _DomNode) -> _DomNode:
                                            if isinstance(child, str) or (child.tag != "main" and "data-page-version" not in child.attrs)])
 
 
+def _without_card_layout(node: _DomNode) -> _DomNode:
+    children: list[_DomNode | str] = []
+    for child in node.children:
+        plain = child if isinstance(child, str) else _without_card_layout(child)
+        for part in plain.children if isinstance(plain, _DomNode) and plain.tag == "span" and plain.attrs in _CARD_LAYOUT else [plain]:
+            if isinstance(part, str) and children and isinstance(children[-1], str):
+                children[-1] += part
+            else:
+                children.append(part)
+    return _DomNode(node.tag, node.attrs, children)
+
+
 def compare_repaired_pages(page: str, public_dist: Path, new_dist: Path, pairs: dict[str, str]) -> dict[str, set[str]]:
     """Prove two built pages differ in exactly the listed sentences. Return the new paragraphs of each."""
     paths = [_built_html_path(page, dist) for dist in (public_dist, new_dist)]
-    old, new = (_parse_built_html(store.read_regular_bytes(path).decode("utf-8")) for path in paths)
+    old, new = (_parse_built_html(store.read_regular_bytes(path).decode("utf-8"), _WholeTreeBuilder) for path in paths)
     mains = [_find_tags(doc, "main") for doc in (old, new)]
     if any(len(found) != 1 for found in mains):
         raise page_state.Invalid("built page lacks a single <main> element")
     if _without_main(old) != _without_main(new):
         raise page_state.Invalid(f"the title or a part around the text of the page changed, {_WAITS}")
     repair = _TextRepair(pairs)
-    repair.compare(mains[0][0], mains[1][0])
+    repair.compare(_without_card_layout(mains[0][0]), _without_card_layout(mains[1][0]))
     repair.finish()
     hashes = [_local_asset_hashes(found[0], path, dist)
               for found, path, dist in zip(mains, paths, (public_dist, new_dist), strict=True)]
@@ -2266,8 +2331,8 @@ def _order_text(raw: bytes) -> str:
     return re.sub(r" *⟨[^⟩]*⟩", "", raw.decode("utf-8", errors="replace"))
 
 
-def _finished_answer(runs: Runs, claim: dict[str, str]) -> tuple[dict[str, Any], str, str]:
-    """The run that a repair names, its whole order and its answer."""
+def _finished_answer(runs: Runs, claim: dict[str, str]) -> tuple[dict[str, Any], list[str], str]:
+    """The run that a repair names, its order, which may stand in several files, and its answer."""
     name = claim["task"]
     reason = "is not in the task store"
     for path in runs.candidates(name, b""):
@@ -2295,55 +2360,110 @@ def _finished_answer(runs: Runs, claim: dict[str, str]) -> tuple[dict[str, Any],
             reason = "gave another answer than the receipt names"
         else:
             orders = [prompt, *runs.files.packets(run, named_digests(prompt), read=bytes)]
-            return run, "\n".join(map(_order_text, orders)), answer
+            return run, list(map(_order_text, orders)), answer
     raise page_state.Invalid(f"run {name} {reason}")
 
 
-def _check_answer(name: str, kind: str, order: str, answer: str, sentences: list[str], paragraphs: set[str]) -> None:
-    """The order must show the repaired text in its paragraph, and the answer must find no fault with it."""
-    shown = _visible(order.replace("\u00a0", " "))
-    around = [text[a:b] for text in sorted(paragraphs) for a, b in _sentences(text)]
-    for sentence in [*sentences, *around]:
-        if sentence.replace("\u00a0", " ") not in shown:
-            raise page_state.Invalid(f"the order of run {name} does not show {_quoted(sentence)}")
-    numbers = []
-    for sentence in sentences:
-        plain = sentence.replace("\u00a0", " ")
-        numbers.append({match[1] for line in order.splitlines() if (match := ORDER_SENTENCE.match(line))
-                        and plain in _visible(line.replace("\u00a0", " "))})
-    asked: set[str] = set().union(*numbers)
+class _PageOrder:
+    """What an order shows and asks about one page. Text for another page, or for no named page, is no proof for this one."""
+
+    def __init__(self, page: str, labelled: bool, orders: list[str]):
+        self.shown: set[str] = set()
+        self.asked: dict[str, set[tuple[bool, str]]] = {}  # The texts of each number, and whether each is a deletion.
+        self.elsewhere: set[str] = set()  # The numbers of other pages.
+        self.alone = True
+        for order in orders:
+            first, *rest = ORDER_PAGE.split(order)
+            if labelled and not rest:
+                self._read(first)
+            for name, text in zip(rest[::2], rest[1::2], strict=True):
+                if name == page:
+                    self._read(text)
+                else:
+                    self.alone = False
+                    self.elsewhere.update(ORDER_SENTENCE.findall(text))
+
+    def _read(self, text: str) -> None:
+        for line in text.splitlines():
+            if found := ORDER_LINE.fullmatch(_visible(line.replace("\u00a0", " "))):
+                number, place, words = found.groups()
+                if number:
+                    self.asked.setdefault(number, set()).add((place == "deleted", words))
+                self.shown.add(words)
+
+    def numbers(self, texts: set[str], deleted: bool) -> set[str]:
+        """The numbers that stand for one of these texts and for nothing else."""
+        return {number for number, asked in self.asked.items()
+                if number not in self.elsewhere and len(asked) == 1 and asked <= {(deleted, text) for text in texts}}
+
+
+def _check_answer(name: str, kind: str, order: _PageOrder, answer: str, item: dict[str, Any], paragraphs: set[str]) -> None:
+    """The order must ask about the repaired text and show its whole new paragraph. The answer must cover it and find no fault."""
+    new = item["new"].replace("\u00a0", " ")
+    whole_texts = [paragraph.replace("\u00a0", " ") for paragraph in sorted(paragraphs)]
+    for paragraph in whole_texts:
+        if paragraph not in order.shown:
+            raise page_state.Invalid(f"the order of run {name} does not show {_quoted(paragraph)} as it stands after the repair")
+    # A numbered line can hold one sentence or several that follow each other in the new paragraph.
+    lines: dict[str, set[str]] = {}
+    for paragraph in whole_texts:
+        ends = _sentences(paragraph)
+        for i, (start, _) in enumerate(ends):
+            for j in range(i, len(ends)):
+                for a, b in ends[i:j + 1]:
+                    lines.setdefault(paragraph[a:b], set()).add(paragraph[start:ends[j][1]])
+    own: set[str] = set()
+    for sentence in [new[a:b] for a, b in _sentences(new)] or [item["old"].replace("\u00a0", " ")]:
+        numbers = order.numbers(lines.get(sentence, set()) if new else {sentence}, deleted=not new)
+        if not numbers:
+            raise page_state.Invalid(f"the order of run {name} does not ask about {_quoted(sentence)} on a numbered line"
+                                     + ("" if new else " that begins with (deleted)"))
+        own |= numbers
+
+    subject = _quoted(item["new"] or item["old"])
+    answered: set[str] = set()
     judged: set[str] = set()
     read: set[str] = set()
     whole = False
     for line in answer.splitlines():
         if not line.lstrip().startswith("{"):
+            if ANSWER_KEY.search(line):
+                raise page_state.Invalid(f"the answer of run {name} has an unreadable line")
             continue
         try:
             reply = page_state.decode(line, max_depth=page_life._MAX_JSON_DEPTH)
         except page_state.Invalid:
             raise page_state.Invalid(f"the answer of run {name} has an unreadable line") from None
         ids = set(re.split(r"[\s,]+", str(reply.get("id") or ""))) - {""}
-        if ids and asked and not ids & asked:
-            continue  # An answer about another sentence.
+        # Only a line about sentences of other pages says nothing here. One with an unknown number, or with none, counts.
+        if ids and ids <= order.elsewhere:
+            continue
+        answered |= ids
+        about = next((_quoted(text) for number in sorted(ids) for _, text in order.asked.get(number, ())), subject)
         if reply.get("must", []) != []:
-            raise page_state.Invalid(f"run {name} has a required point on {_quoted(sentences[0])}")
+            raise page_state.Invalid(f"run {name} has a required point on {about}")
         if "verdict" in reply:
             if reply["verdict"] not in ("ok", "none"):
-                raise page_state.Invalid(f"run {name} did not approve {_quoted(sentences[0])}")
-            judged |= ids & asked
+                raise page_state.Invalid(f"run {name} did not approve {about}")
+            judged |= ids
         if "must" in reply:
-            whole = whole or not ids
-            read |= ids & asked
-    if kind == "comparison" and not all(ids and ids <= judged for ids in numbers):
-        raise page_state.Invalid(f"run {name} compared no source with {_quoted(sentences[0])}")
-    if kind == "reading" and not whole and not (asked and asked <= read):
-        raise page_state.Invalid(f"run {name} did not read {_quoted(sentences[0])} as a teacher")
+            read |= ids
+            whole = whole or ("id" not in reply and order.alone)
+    if kind == "comparison" and not own <= judged:
+        raise page_state.Invalid(f"run {name} compared no source with {subject}")
+    if kind == "reading" and not whole and not own <= read:
+        raise page_state.Invalid(f"run {name} did not read {subject} as a teacher")
+    if (left := order.asked.keys() - answered) and not whole:
+        raise page_state.Invalid(f"run {name} left {len(left)} numbered sentence(s) of this page without an answer")
 
 
 def text_only_repair(page: str, read: Reader, base: Reader, get, head: str | None, pr=None, review_data=None, files=None) -> list[Step]:
     """Prove an old public life changed only in the listed sentences, each compared, read and reviewed by another company."""
     step = "text_repair"
     kind, slug = page.split("/")
+    folder = LINK_REPAIRS.partition("{")[0]
+    if pr and (link := next((path for path in integration_sweep.pr_file_paths(_pull(get, *pr)[1]) if path.startswith(folder)), None)):
+        raise page_state.Invalid(f"{link} changed too, a link repair needs its own pull request")
     for reader in (base, read):
         waiting = reader(BEFORE_CHECK)
         if kind != "bio" or not isinstance(waiting, dict) or page not in waiting:
@@ -2352,10 +2472,10 @@ def text_only_repair(page: str, read: Reader, base: Reader, get, head: str | Non
         raise page_state.Invalid("a page with a teacher record needs its full proof, not a text repair")
     added, base_inputs, head_inputs, version_step = _repair_frame(page, read, base, get, head, "text repair")
 
-    listed = [item for entry in added for item in entry["sentences"]]
+    if len(added) != 1:  # Nobody can check a state between two of them.
+        raise page_state.Invalid(f"the receipt has {len(added)} new entries, publish the first one before you add the next")
+    listed = added[0]["sentences"]
     pairs = {item["old"]: item["new"] for item in listed}
-    if len(pairs) != len(listed):
-        raise page_state.Invalid("a sentence is listed in two new entries, one entry must hold its final text")
     for old, new in pairs.items():
         if new and len(_sentences(old)) != 1:
             raise page_state.Invalid(f"{_quoted(old)} is more than one sentence, list each of them")
@@ -2377,16 +2497,15 @@ def text_only_repair(page: str, read: Reader, base: Reader, get, head: str | Non
         return [Step(page, step, 2, "the public page and the new page could not both be built and read")]
 
     runs = Runs(batch_state_dir(), page, files)
-    answers: dict[tuple[str, str], tuple[dict[str, Any], str, str]] = {}
+    answers: dict[tuple[str, str], tuple[dict[str, Any], _PageOrder, str]] = {}
     for item in listed:
-        new = item["new"]
-        sentences = [new[a:b] for a, b in _sentences(new)] or [item["old"]]
-        for claimed in ("comparison", "reading") if new else ("reading",):
+        for claimed in ("comparison", "reading") if item["new"] else ("reading",):
             claim = item[claimed]
             key = claim["task"], claim["sha256"]
             if key not in answers:
-                answers[key] = _finished_answer(runs, claim)
-            _check_answer(claim["task"], claimed, *answers[key][1:], sentences, found[item["old"]])
+                run, orders, answer = _finished_answer(runs, claim)
+                answers[key] = run, _PageOrder(page, run.get("page") == page, orders), answer
+            _check_answer(claim["task"], claimed, *answers[key][1:], item, found[item["old"]])
 
     # The review of this head attests which companies wrote it. The receipt cannot say so itself.
     authors: set[str] = set()
@@ -2402,7 +2521,7 @@ def text_only_repair(page: str, read: Reader, base: Reader, get, head: str | Non
         if not authors or family in authors:
             raise page_state.Invalid(f"run {name} is of a company that wrote the repair")
         rows.append(Step(page, step, 0, run_name(run), run))
-    return [Step(page, step, 0, f"{len(listed)} sentence(s) repaired on {added[-1]['date']}"), *rows,
+    return [Step(page, step, 0, f"{len(listed)} sentence(s) repaired on {added[0]['date']}"), *rows,
             *([version_step] if version_step else []), *reviews]
 
 
@@ -2820,6 +2939,17 @@ def pr_targets(files, get, head):
     targets = paths.keys() - retired
     metadata = {page for page in targets if all(path.startswith("site/page-versions/") for path in paths[page])}
     return targets, metadata, retired
+
+
+def _pull(get, number, head=None):
+    """The head of a pull request and all files that it changes, or an error when either moves or is cut short."""
+    pull = get(f"pulls/{number}")
+    head, files = head or pull["head"]["sha"], []
+    for n in range(1, (pull["changed_files"] + 99) // 100 + 1):
+        files.extend(get(f"pulls/{number}/files?per_page=100&page={n}"))
+    if len(files) != pull["changed_files"] or head != get(f"pulls/{number}")["head"]["sha"]:
+        raise ValueError
+    return head, files
 
 
 def changed_paths(paths, metadata=None):
@@ -3396,13 +3526,7 @@ Related: docs/runbooks/publish-lesson-site.md, #3701""")
 
             rows = list(prove(args.page, Reader(local), get))
         else:
-            pr = get(f"pulls/{args.pr}")
-            head = pr["head"]["sha"]
-            files = []
-            for n in range(1, (pr["changed_files"] + 99) // 100 + 1):
-                files.extend(get(f"pulls/{args.pr}/files?per_page=100&page={n}"))
-            if len(files) != pr["changed_files"] or head != get(f"pulls/{args.pr}")["head"]["sha"]:
-                raise ValueError
+            head, files = _pull(get, args.pr)
             pages, metadata, _ = pr_targets(files, get, head)
             rows = list(target(get, head, sorted(pages), (args.pr, head), metadata=metadata))
         for row in rows:

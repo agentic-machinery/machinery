@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from contextlib import contextmanager
 from html import escape
 
@@ -12,7 +13,19 @@ import pytest
 from lu_machinery.api import page_history
 from lu_machinery.ops import page_proof as proof
 from lu_machinery.review import closeout_cli
-from tests.ops.test_page_proof_links import BASE, HEAD, _digest, _setup_tree, _sha
+from tests.ops.test_page_proof_links import (
+    BASE,
+    HEAD,
+    NEW_ARCHIVE,
+    OLD_LINK,
+    REASON,
+    _built_html,
+    _digest,
+    _setup_tree,
+    _sha,
+    _simple_extractor,
+    _write_dist,
+)
 
 PAGE = "bio/ivan-franko"
 STORY = "site/src/data/bio/entries/ivan-franko/entry.json"
@@ -57,8 +70,9 @@ def _story():
 def _page(story):
     """The parts of the site's StoryReader that a repair can meet."""
     def passage(parts):
-        return "".join(escape(part) if isinstance(part, str) else
+        text = "".join(escape(part) if isinstance(part, str) else
                        f'<button class="word" data-word="{part["word"]}">{part["label"]}</button>' for part in parts)
+        return re.sub(r"(<button[^>]*>[^<]*</button>[,.])", r'<span class="word-bound">\1</span>', text)
 
     def data(value):
         return escape(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
@@ -113,16 +127,17 @@ class Case:
         (root / "tasks").mkdir()
 
     def run(self, name, sentences, paragraphs, *, model="gemini-4-neon", verdict="ok", must=(), status="done", start=1,
-            order=None, answer=None):
+            order=None, answer=None, deleted=(), page=PAGE):
         """A finished run whose order shows the sentences by number and whose answer judges each of them."""
         ids = {text: _sha(text)[:8] for text in sentences}
         order = order if order is not None else "\n".join(
-            [f"## The page: {PAGE}", *(f"- [{i}] (chapters 1) {text}" for text, i in ids.items()), *paragraphs])
+            [f"## The page: {PAGE}", *(f"- [{i}] ({'deleted' if text in deleted else 'chapters 1'}) {text}" for text, i in ids.items()),
+             *paragraphs])
         answer = answer if answer is not None else "\n".join(
             [*(json.dumps({"id": i, "verdict": verdict}) for i in ids.values()), json.dumps({"must": list(must)})])
         tasks = self.root / "tasks"
         (tasks / f"{name}.json").write_text(json.dumps({
-            "task_id": name, "status": status, "run_nonce": f"nonce-{name}", "page": PAGE, "repo": "public", "model": model,
+            "task_id": name, "status": status, "run_nonce": f"nonce-{name}", "page": page, "repo": "public", "model": model,
             "started_at": f"2026-12-29T10:{start:02d}:00Z", "finished_at": f"2026-12-29T10:{start + 1:02d}:00Z",
             "result_sha256": _sha(answer), "prompt_sha256": _sha(order),
         }))
@@ -136,8 +151,8 @@ class Case:
 
     def build(self, *, change=_good, pairs=GOOD, entries=None, html=lambda text: text, comparison=None, reading=None,
               edit_receipt=lambda receipt: None, base_files=None, head_files=None, files=None, waiting=True, receipt=True,
-              prior=None, version="0.9", review=True):
-        before = _story()
+              prior=None, version="0.9", review=True, before=None):
+        before = before or _story()
         after = _repaired(before, change)
         raw = {name: json.dumps(story, ensure_ascii=False).encode() for name, story in (("old", before), ("new", after))}
         picture = {"site/src/data/bio/entries/ivan-franko/young.webp": b"WEBP"}
@@ -148,8 +163,9 @@ class Case:
                       for p in after["chapters"][0]["paragraphs"]]
         sentences = [part for old, new in pairs for part in
                      ([new[a:b] for a, b in proof._sentences(new)] if new else [old])]
-        comparison = comparison or self.run("compare", sentences, paragraphs, model="claude-opus-5-6")
-        reading = reading or self.run("read", sentences, paragraphs, start=3)
+        deleted = [old for old, new in pairs if not new]
+        comparison = comparison or self.run("compare", sentences, paragraphs, model="claude-opus-5-6", deleted=deleted)
+        reading = reading or self.run("read", sentences, paragraphs, start=3, deleted=deleted)
         groups = entries or [pairs]
         digests = [base_sha, *(_sha(f"step {n}") for n in range(len(groups) - 1)), head_sha]
         document = {"schema": "text-repairs.v1", "page": PAGE, "repairs": [*copy.deepcopy(prior or []), *(
@@ -304,14 +320,135 @@ def _many(first, last):
     return change, pairs
 
 
-def test_more_than_ten_sentences_need_several_entries(case, capsys):
-    """An eleventh sentence in one entry is refused. Two entries, one after the other, hold twelve."""
+def test_more_than_ten_sentences_need_several_pull_requests(case, capsys):
+    """An eleventh sentence in one entry is refused. It can follow when the first ten are public."""
     change, pairs = _many(1, 11)
     case.build(change=change, pairs=pairs)
     _refused(capsys, "11 sentences", "10")
+    change, pairs = _many(1, 10)
+    case.build(change=change, pairs=pairs)
+    _accepted(capsys, 10)
+    public, published = _repaired(_story(), change), case.document["repairs"]
+    change, pairs = _many(11, 12)
+    case.build(before=public, change=change, pairs=pairs, prior=published)
+    _accepted(capsys, 2)
+
+
+def test_one_pull_request_brings_one_entry(case, capsys):
+    """Nobody can check a state between two new entries: here its digest belongs to no page, and twelve sentences changed."""
     change, pairs = _many(1, 12)
     case.build(change=change, pairs=pairs, entries=[pairs[:10], pairs[10:]])
-    _accepted(capsys, 12)
+    _refused(capsys, "2 new entries", "publish the first")
+
+
+def _repeats(story):
+    story["chapters"][0]["paragraphs"][2]["text"] = [" ".join(["Це повторення."] * 11)]
+
+
+def test_a_sentence_that_stands_twice_is_refused(case, capsys):
+    """One listed pair would change every place where the page data hold its old text."""
+    pair = ("Це повторення.", "Це заміна.")
+    case.build(before=_repaired(_story(), _repeats), change=_replace(*pair), pairs=[pair])
+    _refused(capsys, pair[0], "11 times", "new edition")
+    # Changing only one of two places is no better, and the second one may stand in another field.
+    second = _repaired(_story(), lambda story: story.update(world=[f"<p>{AUSTRIA[0]}</p>"]))
+    case.build(before=second)
+    _refused(capsys, AUSTRIA[0], "2 times")
+
+
+OTHER_PAGE = "a2/lesson-01"
+
+
+def test_a_link_repair_of_another_page_waits_for_its_own_pull_request(case, capsys):
+    source, receipt = f"site/src/content/docs/{OTHER_PAGE}.md", f"plans/link-repairs/{OTHER_PAGE}.json"
+    old, new = ({source: f"---\ntitle: Page\npublished: true\n---\n[Коврай]({link})\n".encode()} for link in (OLD_LINK, NEW_ARCHIVE))
+    repairs = [{"date": "2026-12-28", "before_sha256": _digest(OTHER_PAGE, old), "after_sha256": _digest(OTHER_PAGE, new),
+                "links": [{"old": OLD_LINK, "new": NEW_ARCHIVE, "reason": REASON}]}]
+    case.build(base_files=old, head_files={**new, receipt: json.dumps(
+        {"schema": "link-repairs.v1", "page": OTHER_PAGE, "repairs": repairs}).encode()})
+    dists = [_write_dist(case.root / name, OTHER_PAGE, _built_html(href=link))
+             for name, link in (("public", OLD_LINK), ("new", NEW_ARCHIVE))]
+    lives = proof._build_page_pair
+
+    @contextmanager
+    def pair(page, *rest):
+        if page == OTHER_PAGE:
+            yield dists
+        else:
+            with lives(page, *rest) as found:
+                yield found
+
+    case.monkeypatch.setattr(proof, "_build_page_pair", pair)
+    case.monkeypatch.setattr(proof, "_extract_built_pages", _simple_extractor)
+    assert proof.main(["--pr", "50"]) == 1
+    out = capsys.readouterr().out
+    assert f"{OTHER_PAGE}  link_repair  proved" in out
+    line = next(line for line in out.splitlines() if line.startswith(PAGE))
+    assert line.startswith(f"{PAGE}  text_repair  missing  ") and receipt in line and "own pull request" in line
+
+
+def _around(name, value):
+    return f'<span class="word-x" {name}="{value}">{WITNESS}</span>'
+
+
+HIDDEN = {
+    "hidden by style": (WITNESS, _around("style", "display:none")),
+    "script on a click": (WITNESS, _around("onclick", "alert(1)")),
+    "declaration": (WITNESS, WITNESS + "<!secret payload>"),
+    "document type": (WITNESS, WITNESS + "<!DOCTYPE secret payload>"),
+    "processing instruction": (WITNESS, WITNESS + "<?secret payload?>"),
+    "character data": (WITNESS, WITNESS + "<![CDATA[secret payload]]>"),
+    "comment": (WITNESS, "<!-- secret payload -->" + WITNESS),
+    "comment written as an end tag": (WITNESS, WITNESS + "</#secret payload>"),
+    "comment between two items": ("</li>\n<li>Про", "</li><!-- secret payload -->\n<li>Про"),
+    "layout class of the word cards": (WITNESS, f'<span class="word-bound">{WITNESS}</span>'),
+    "element without attributes": (WITNESS, f"<span>{WITNESS}</span>"),
+    "hidden item": (f"<li>{WITNESS}", f"<li hidden>{WITNESS}"),
+    "second attribute of a link": ('<a href="#e2">', '<a href="#e2" onclick="alert(1)">'),
+    "empty element": (WITNESS, WITNESS + '<i class="secret"></i>'),
+    "template": (WITNESS, WITNESS + "<template>secret</template>"),
+    "script": ("</ul>", "</ul><script>alert(1)</script>"),
+    "style sheet": ("</ul>", "</ul><style>li{display:none}</style>"),
+    "end tag without a start": (WITNESS, WITNESS + "</p>"),
+}
+
+
+@pytest.mark.parametrize(("old", "new"), HIDDEN.values(), ids=HIDDEN)
+def test_nothing_hidden_comes_with_a_repair(case, capsys, old, new):
+    """The receipt is good and lists nothing of this. The story file and, alone, the built page are refused."""
+    def plant(text):
+        assert text.count(old) == 1
+        return text.replace(old, new)
+
+    case.build(change=_with(lambda story: story.update(witness=[plant(story["witness"][0])])))
+    _refused(capsys)
+    if "word-bound" not in new:  # The site itself puts this class around a word card with its comma.
+        case.build(html=plant)
+        _refused(capsys)
+
+
+@pytest.mark.parametrize("new", [f"{WITNESS}</li onclick=x>", f"{WITNESS}</li><li", f"{WITNESS}</>"],
+                         ids=["attribute of an end tag", "broken tag", "empty end tag"])
+def test_markup_that_a_parser_skips_is_refused(case, capsys, new):
+    case.build(change=_with(_replace(f"{WITNESS}</li>", new)))
+    _refused(capsys)
+
+
+def test_markup_cannot_move_beside_an_unlisted_sentence(case, capsys):
+    """The same words and the same elements, but the emphasis or the empty element stands somewhere else."""
+    for old, new in (("<b>він</b> писав, і він жив.", "він писав, і <b>він</b> жив."), ("Він <i></i>писав.", "<i></i>Він писав.")):
+        start = _repaired(_story(), lambda story, old=old: story.update(world=[f"<p>{old}</p>"]))
+        case.build(before=start, change=_with(lambda story, new=new: story.update(world=[f"<p>{new}</p>"])))
+        _refused(capsys)
+
+
+def test_a_number_is_no_yes_or_no(case, capsys):
+    """Python holds 0 and False for equal, a page does not."""
+    case.build(change=_with(lambda story: story["stops"][0].update(approx=0)))
+    _refused(capsys, "approx")
+    case.build(change=_with(lambda story: story["opening"].update(width=1.0)), before=_repaired(
+        _story(), lambda story: story["opening"].update(width=1)))
+    _refused(capsys, "opening")
 
 
 def _with(*more):
@@ -399,6 +536,33 @@ def test_words_of_a_link_can_be_corrected_in_their_place(case, capsys):
     _accepted(capsys, 4)
 
 
+CARD = "У батьковій кузні горів вогонь."
+
+
+@pytest.mark.parametrize(("parts", "new"), [
+    (["У батьковій ", {"word": 0, "label": "кузні"}, " палав вогонь."], "У батьковій кузні палав вогонь."),
+    (["У батька, у ", {"word": 0, "label": "кузні"}, ", горів вогонь."], "У батька, у кузні, горів вогонь."),
+    (["У батьковій майстерні горів вогонь."], "У батьковій майстерні горів вогонь."),
+], ids=["card stays", "card gets a comma", "card goes"])
+def test_a_sentence_with_a_word_card_can_be_corrected(case, capsys, parts, new):
+    def change(story):
+        text = story["chapters"][0]["paragraphs"][0]["text"]
+        story["chapters"][0]["paragraphs"][0]["text"] = [text[0].removesuffix("У батьковій ") + parts[0], *parts[1:]]
+
+    case.build(change=change, pairs=[(CARD, new)])
+    _accepted(capsys, 1)
+
+
+@pytest.mark.parametrize("word", [{"word": 1, "label": "кузні"}, {"word": 0, "label": "кузні", "style": "display:none"}],
+                         ids=["another card", "more on the card"])
+def test_a_corrected_sentence_brings_no_word_card(case, capsys, word):
+    def change(story):
+        story["chapters"][0]["paragraphs"][0]["text"][1:] = [word, " палав вогонь."]
+
+    case.build(change=change, pairs=[(CARD, "У батьковій кузні палав вогонь.")])
+    _refused(capsys, "word card", CARD)
+
+
 def test_the_first_sentence_of_a_note_is_not_joined_to_its_way_back(case, capsys):
     """The page prints «↑ Абзац 3» directly before the words of the note."""
     def note(story):
@@ -466,20 +630,112 @@ AROUND = ["Яків був ковалем. Ця земля належала то
 @pytest.mark.parametrize("claimed", ["comparison", "reading"])
 @pytest.mark.parametrize(("run", "names"), [
     ({"model": "gpt-6.3-astra"}, ["wrote the repair"]),
-    ({"sentences": ["Зовсім інший текст."], "paragraphs": []}, ["does not show", SHOWN[0]]),
-    ({"paragraphs": AROUND[1:]}, ["does not show", "«Яків був ковалем.»"]),
+    ({"sentences": ["Зовсім інший текст."], "paragraphs": []}, ["does not show", "«Яків був ковалем. Ця земля належала тоді Австрії."]),
+    ({"sentences": SHOWN[1:]}, ["does not ask", SHOWN[0]]),
+    ({"paragraphs": AROUND[1:]}, ["does not show", "«Яків був ковалем. Ця земля належала тоді Австрії."]),
     ({"verdict": "wrong"}, ["did not approve", SHOWN[0]]),
     ({"must": [{"place": "1", "issue": "wrong case"}]}, ["required point", SHOWN[0]]),
     ({"answer": "I read it."}, [SHOWN[0]]),
     ({"answer": '{"must": ['}, ["unreadable line"]),
     ({"status": "failed"}, ["did not finish"]),
-], ids=["company of the writer", "another text", "no paragraph around it", "fault", "required point", "no answer",
+], ids=["company of the writer", "another text", "sentence without a number", "no paragraph around it", "fault", "required point", "no answer",
         "broken answer", "unfinished run"])
 def test_a_run_that_proves_nothing_is_refused(case, capsys, claimed, run, names):
     options = {"sentences": SHOWN, "paragraphs": AROUND, "model": "claude-opus-5-6", **run}
     claim = case.run("other", options.pop("sentences"), options.pop("paragraphs"), **options)
     case.build(**{claimed: claim})
     _refused(capsys, "run other", *names)
+
+
+def _order(*lines, page=PAGE):
+    return "\n".join([f"## The page: {page}", *lines])
+
+
+def _answer(*replies):
+    return "\n".join(json.dumps(reply, ensure_ascii=False) for reply in replies)
+
+
+CLEAN = {"must": []}
+SCHOOL = "Він учився у Дрогобичі."
+LAST = "Згодом він переїхав до Львова."
+FIRST, ONE = "11111111", {"id": "11111111", "must": []}
+S1, S2, S3 = SHOWN[1:4]
+
+
+@pytest.mark.parametrize(("pair", "order", "answer", "options"), [
+    # Shown by the review of c664527c50dc.
+    ((WITNESS, ""), _order(f"- [{FIRST}] {WITNESS}", page="bio/other-life"), _answer(CLEAN), {"page": None}),
+    ((SCHOOL, ""), _order(f"- [{FIRST}] {SCHOOL}", f"{SONNET[0]} {SCHOOL} {LAST}"), _answer(CLEAN), {}),
+    (SONNET, _order(f"- [{FIRST}] {S1}", AROUND[1]), _answer(ONE, {"id": "22222222", "must": ["S2 has a fatal factual error"]}), {}),
+    (AUSTRIA, _order(f"- [{FIRST}] {AUSTRIA[1]}", AROUND[0]), _answer({"id": "note-1", "must": ["Wrong case on Austria"]}, CLEAN), {}),
+    # The same class.
+    ((WITNESS, ""), f"- [{FIRST}] (deleted) {WITNESS}", _answer(CLEAN), {"page": None}),
+    ((WITNESS, ""), _order(f"- [{FIRST}] (witness 1) {WITNESS}"), _answer(CLEAN), {}),
+    ((LAST, ""), _order(f"- [{FIRST}] (deleted) {LAST}", f"{SONNET[0]} {SCHOOL} {LAST}"), _answer(CLEAN), {}),
+    ((WITNESS, ""), _order(f"- [{FIRST}] (deleted) {WITNESS}", _order("Інша сторінка.", page="bio/other-life")), _answer(CLEAN),
+     {"page": None}),
+    (SONNET, _order(f"- [{FIRST}] {S1}", AROUND[1]), _answer(ONE), {}),
+    (SONNET, _order(f"- [{FIRST}] {S1}", f"- [22222222] {S2}", f"- [33333333] {S3}", AROUND[1]),
+     _answer(ONE, {"id": "22222222", "must": []}), {}),
+    (AUSTRIA, _order(f"- [{FIRST}] {AUSTRIA[1]}", "- [22222222] Яків був ковалем.", AROUND[0]),
+     _answer(ONE, {"id": "22222222", "must": ["Now it contradicts the next sentence"]}), {}),
+    (AUSTRIA, _order(f"- [{FIRST}] {AUSTRIA[1]}", AROUND[0]), _answer({"id": None, "must": []}), {}),
+    (AUSTRIA, _order(f"- [{FIRST}] {AUSTRIA[1]}", AROUND[0]), '[{"must": ["Wrong case on Austria"]}]\n' + _answer(CLEAN), {}),
+], ids=["another page", "paragraph before the deletion", "point on a sentence without a number", "point with an unknown number",
+        "no page at all", "whole item before its deletion", "last sentence before its deletion", "order for two pages",
+        "added sentences without a number", "a sentence without an answer", "point on the sentence beside it", "empty number",
+        "point in a list"])
+def test_a_reading_of_something_else_proves_nothing(case, capsys, pair, order, answer, options):
+    change = _drop_witness if pair[0] == WITNESS else _replace(" " + pair[0], "") if not pair[1] else _replace(*pair)
+    case.build(change=change, pairs=[pair], reading=case.run("other", [], [], order=order, answer=answer, **options))
+    _refused(capsys, "run other")
+
+
+@pytest.mark.parametrize("lines", [
+    [f"- [{FIRST}] Неправда: {AUSTRIA[1]}"],
+    [f"- [{FIRST}] {AUSTRIA[1]}", f"- [{FIRST}] Неправда: {AUSTRIA[1]}"],
+], ids=["more words on the line", "one number for two texts"])
+def test_a_comparison_of_another_sentence_proves_nothing(case, capsys, lines):
+    case.build(change=_replace(*AUSTRIA), pairs=[AUSTRIA], comparison=case.run(
+        "other", [], [], model="claude-opus-5-6", order=_order(*lines, AROUND[0]), answer=_answer({"id": FIRST, "verdict": "ok"})))
+    _refused(capsys, "run other", AUSTRIA[1])
+
+
+def test_one_order_can_hold_several_pages_when_each_answer_has_a_number(case, capsys):
+    """A point on another page is no point on this one, and one line can hold the whole new text of a sentence."""
+    order = "\n".join([_order(f"- [{FIRST}] (chapters 1) {SONNET[1]}", AROUND[1]),
+                       _order("- [99999999] Інше речення.", "Інше речення.", page="bio/other-life")])
+    both = case.run("both", [], [], page=None, order=order, answer=_answer(
+        {"id": FIRST, "verdict": "ok", "must": []}, {"id": "99999999", "verdict": "wrong", "must": ["Not this page"]}))
+    case.build(change=_replace(*SONNET), pairs=[SONNET], comparison=both, reading=both)
+    _accepted(capsys, 1)
+
+
+@pytest.mark.parametrize(("kind", "order", "answer"), [
+    ("comparison", _order(f"- [{FIRST}] {S1}", f"- [22222222] {S2} {S3}", AROUND[1]),
+     _answer({"id": FIRST, "verdict": "ok"}, {"id": "22222222", "must": []})),
+    ("reading", _order(f"- [{FIRST}] {S1}", f"- [22222222] {S2} {S3}", AROUND[1]),
+     _answer(ONE, {"id": "22222222", "verdict": "ok"})),
+    ("reading", _order(f"- [{FIRST}] {SONNET[1]}", f"- [22222222] {SCHOOL}", AROUND[1]), _answer(ONE)),
+    ("reading", "\n".join([_order(f"- [{FIRST}] {SONNET[1]}", AROUND[1]), _order(f"- [{FIRST}] Інше.", page="bio/other-life")]),
+     _answer(ONE)),
+    ("reading", "\n".join([_order(f"- [{FIRST}] {SONNET[1]}", f"- [22222222] {SCHOOL}", AROUND[1]),
+                           _order("- [22222222] Інше.", page="bio/other-life")]), _answer(ONE, {"id": "22222222", "must": ["Wrong"]})),
+], ids=["sentence read but not compared", "sentence compared but not read", "sentence beside it without an answer",
+        "one number on two pages", "point on a number of two pages"])
+def test_every_numbered_sentence_needs_its_own_answer(case, capsys, kind, order, answer):
+    case.build(change=_replace(*SONNET), pairs=[SONNET], **{kind: case.run("other", [], [], order=order, answer=answer)})
+    _refused(capsys, "run other")
+
+
+def test_a_place_cannot_move_into_the_date_of_a_stop(case, capsys):
+    """Both print «1648–1659 · Кальник · замок», but the map shows the town alone."""
+    def stop(date, town):
+        return lambda story: story["stops"][1].update(date=date, town=town)
+
+    case.build(before=_repaired(_story(), stop("1648–1659", "Кальник · замок")), pairs=[AUSTRIA],
+               change=lambda story: (_replace(*AUSTRIA)(story), stop("1648–1659 · Кальник", "замок")(story)))
+    _refused(capsys, "date")
 
 
 def test_a_run_must_exist_and_have_given_the_named_answer(case, capsys):

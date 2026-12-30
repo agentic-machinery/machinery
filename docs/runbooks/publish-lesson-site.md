@@ -141,8 +141,11 @@ A life in `before-check.json` can go public with judged sentences repaired and n
     {"old": "<whole sentence>", "new": "<whole sentence>", "point": "<judged point>", "authority": "<Правопис 2019, § and words>",
      "comparison": {"task": "<finished run>", "sha256": "<digest of its answer>"}, "reading": {"task": "…", "sha256": "…"}}
 
-Another company runs both. Its order lists each new sentence as `- [<8 hex>] …` with its paragraph; its JSON lines answer
-`id` with `verdict`, and `must`. To delete, set `new` to `""` and omit `comparison`. Headings, pictures, links and new items wait.
+Another company runs both. For one page, the order holds `## The page: bio/<slug>`, then each new sentence alone on a line
+`- [<8 hex>] …`, then its whole new paragraph on one line. Each number gets a JSON line: `id` with `verdict`, `id` with `must`.
+To delete, set `new` to `""`, omit `comparison` and write the old text as `- [<8 hex>] (deleted) …`.
+One pull request adds one entry and holds no link repair. Publish it before the next one. An old sentence that stands twice in
+the page data waits for the new edition, as do headings, pictures, links, new items and any new markup.
 
 ## Reading the result
 
