@@ -3,6 +3,10 @@
 Only the guard runs these commands, on a provisioned server. Merging enables nothing.
 Keep the old launcher available. Start with a test seat and move the CTO last.
 
+**Not usable yet.** The adapter `/usr/libexec/lu-seat-control` does not exist, and this program
+stops a system service `lu-t3-seat@.service`. A seat really runs as the user service
+`lu-t3-seat-<epic number>.service` of the [seat launcher](t3-code-seats.md). Both must match first.
+
 ## Before the trial
 
 The server role must give only the guard and timer access to the private, durable

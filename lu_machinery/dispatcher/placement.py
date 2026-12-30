@@ -1247,6 +1247,13 @@ class Charge:
     creator_start: str
 
 
+def _read_placement_record(path: Path) -> dict[str, Any]:
+    """A dangling link is not a missing record, and a pipe must not stall the pass."""
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise PlacementError("placement_record_invalid")
+    return _read_json(path)
+
+
 class ChargeIndex:
     """``<root>/placement_charges/<server>/<task>.<nonce>.json``: the only record of an open placement charge."""
 
@@ -1272,7 +1279,7 @@ class ChargeIndex:
         """A fresh read of one exact entry (never a cached scan)."""
         path = self._path(server, task_id, nonce)
         try:
-            doc = _read_json(path)
+            doc = _read_placement_record(path)
         except FileNotFoundError:
             return None
         return self._charge(server, doc, path)
@@ -1285,17 +1292,19 @@ class ChargeIndex:
         except FileNotFoundError:
             return frozenset()
 
-    def entries(self, server: str) -> list[Charge]:
-        """Every open charge. An entry released between the listing and its read is skipped; an unreadable or
-        corrupt one raises, so it can never be counted as free capacity."""
+    def entries(self, server: str, *, damaged: list[str] | None = None) -> list[Charge]:
+        """Read open charges strictly unless the caller accounts for unreadable files separately."""
         charges = []
         for name in sorted(self.names(server)):
             path = self.root / server / name
             try:
-                doc = _read_json(path)
+                charges.append(self._charge(server, _read_placement_record(path), path))
             except FileNotFoundError:
-                continue
-            charges.append(self._charge(server, doc, path))
+                continue  # released since the listing
+            except (OSError, ValueError):
+                if damaged is None:
+                    raise
+                damaged.append(path.stem)
         return charges
 
     def servers(self) -> list[str]:
@@ -1305,7 +1314,7 @@ class ChargeIndex:
             return []
 
     def count(self, server: str) -> int:
-        return len(self.entries(server))
+        return len(self.names(server))
 
     def remove(self, server: str, task_id: str, nonce: str) -> None:
         _unlink_durable(self._path(server, task_id, nonce))
@@ -1353,10 +1362,13 @@ class ChargeIndex:
     @staticmethod
     def _charge(server: str, doc: Mapping[str, Any], path: Path) -> Charge:
         creator = doc.get("creator")
-        if not isinstance(creator, dict) or not isinstance(creator.get("pid"), int):
+        task, _, nonce = path.stem.rpartition(".")
+        _check_identity(task, nonce)
+        if ((doc.get("task_id"), doc.get("nonce"), doc.get("h")) != (task, nonce, run_hash(task, nonce))
+                or not isinstance(creator, dict) or type(creator.get("pid")) is not int
+                or not isinstance(creator.get("start"), str) or not creator["start"]):
             raise PlacementError("placement_charge_invalid", str(path))
-        return Charge(server, str(doc["task_id"]), str(doc["nonce"]), str(doc["h"]), creator["pid"],
-                      str(creator.get("start")))
+        return Charge(server, task, nonce, doc["h"], creator["pid"], creator["start"])
 
 
 def reserve_charge(index: ChargeIndex, charge: Charge, hold: Callable[[], None]) -> None:
@@ -1386,8 +1398,7 @@ def reserve_slot(tasks: Path, server: str, room: int, task_id: str, nonce: str, 
     index = ChargeIndex(state_directory(tasks))
     if index.quarantined(server):
         raise PlacementError("placement_server_ineligible", f"{server}: quarantined")
-    opened = {index._path(server, charge.task_id, charge.nonce).name for charge in index.entries(server)}
-    if len(opened - covered) >= room:
+    if len(index.names(server) - covered) >= room:
         raise PeerSlotLost("placement_server_ineligible", f"{server}: does_not_fit")
     pid = os.getpid()
     start = _identity(pid)
@@ -3267,6 +3278,17 @@ def _quiesce(hands: Hands, h: str) -> bool:
     return all(state.quiet for state in reply.launches.values())
 
 
+def _journal_kept(index: ChargeIndex, path: Path, charge: Charge, record: dict[str, Any],
+                  config: PlacementConfiguration, *, restored: bool = False) -> None:
+    reason = record["artifacts"].get("error") or record.get("recovery_bundle", {}).get("error")
+    delay = config.settings.retry_interval_s
+    now = time.time()
+    _write_json(path, dict(task=charge.task_id, nonce=charge.nonce, h=charge.h, reason=reason, since=now,
+                           launch=record["current_launch"], artifacts=record["artifacts"]["state"],
+                           due=now if restored else now + delay, delay=delay, budget=config.settings.import_seconds,
+                           release=config.wheel_sha256), root=index.durable_root, exclusive=True)
+
+
 def _retain(index: ChargeIndex, hands: Hands, charge: Charge) -> None:
     """Journal before the rename. A lost reply leaves the charge, so only retain can repeat."""
     server, task, nonce = charge.server, charge.task_id, charge.nonce
@@ -3276,13 +3298,7 @@ def _retain(index: ChargeIndex, hands: Hands, charge: Charge) -> None:
             return
         if not path.exists():
             record = _read_json(PlacementRun.record_path(index.durable_root, task, nonce))
-            reason = record.get("artifacts", {}).get("error") or record.get("recovery_bundle", {}).get("error")
-            settings = PlacementConfiguration.load().settings
-            delay = settings.retry_interval_s
-            now = time.time()
-            _write_json(path, dict(task=task, nonce=nonce, h=charge.h, reason=reason, since=now,
-                                   launch=record["current_launch"], artifacts=record["artifacts"]["state"],
-                                   due=now + delay, delay=delay, budget=settings.import_seconds), root=index.durable_root)
+            _journal_kept(index, path, charge, record, PlacementConfiguration.load())
     hands.release(charge.h, keep=True)
     _measure_kept(index, hands, path, charge.h)
 
@@ -3307,48 +3323,128 @@ def _recovery_saved(tasks: Path, task: str, nonce: str, bundle: dict[str, Any] |
                         and hashlib.file_digest(stream, "sha256").hexdigest() == bundle["sha256"])
 
 
+def _kept_record(index: ChargeIndex, charge: Charge, launch: int) -> dict[str, Any]:
+    path = PlacementRun.record_path(index.durable_root, charge.task_id, charge.nonce)
+    try:
+        record = _read_placement_record(path)
+    except FileNotFoundError:
+        raise PlacementError("placement_record_missing") from None
+    except ValueError:
+        raise PlacementError("placement_record_invalid") from None
+    if ((record.get("server"), record.get("task_id"), record.get("nonce"), record.get("h"))
+            != (charge.server, charge.task_id, charge.nonce, charge.h)
+            or type(launch) is not int or launch <= 0 or type(record.get("current_launch")) is not int
+            or record["current_launch"] != launch
+            or not isinstance(record.get("artifacts"), dict)
+            or record["artifacts"].get("state") not in ("kept", "none", "promoted")
+            or not isinstance(record.get("recovery_bundle", {}), dict)):
+        raise PlacementError("placement_record_invalid")
+    return record
+
+
+def _retry_copy(index: ChargeIndex, hands: Hands, charge: Charge, row: dict[str, Any],
+                collect: Callable[[Charge], bool]) -> tuple[str, bool] | None:
+    """Return the latest refusal and whether it ends automatic attempts. Only a confirmed release returns None."""
+    record = _kept_record(index, charge, row["launch"])
+    artifacts = record["artifacts"]
+    recovery = record.get("recovery_bundle", {})
+    if (artifacts.get("omitted") or artifacts.get("deferred")) and not recovery.get("error"):
+        # An explicit fetch can replace a deferred receipt. Never re-fetch omissions.
+        return artifacts["error"], bool(artifacts.get("omitted") and not artifacts.get("deferred"))
+    copied = collect(charge)
+    # A missing sidecar can mean "never launched" to normal settlement. Require positive proof here,
+    # including after a crash between promotion and release.
+    proof = _kept_record(index, charge, row["launch"])
+    result = proof["artifacts"]
+    bundle = proof.get("recovery_bundle")
+    if not copied:
+        error = result.get("error") or (bundle or {}).get("error") or "placement_copy_incomplete"
+        return error, bool(result.get("omitted") and not result.get("deferred")) or error in {
+            "placement_recovery_unbundled_files", "placement_artifact_tree_changed",
+            "placement_import_refused:get_not_listed", "placement_import_refused:get_identity_mismatch",
+            "placement_import_refused:get_sealed_file_missing", "placement_import_refused:get_released",
+        }
+    expected = "none" if row["artifacts"] == "none" else "promoted"
+    if row["artifacts"] == "kept" and result.get("state") == "none" and "test_artifacts" in result:
+        # A newer exporter can prove that the *entire* previously refused tree was disposable test folders.
+        _test_counts(result["test_artifacts"])
+        expected = "none"
+    if (result["state"] != expected or result.get("omitted") or result.get("deferred")
+            or proof.get("recovery_checked") is not True
+            or not _recovery_saved(index.durable_root.parent, charge.task_id, charge.nonce, bundle)):
+        return "placement_copy_unverified", True
+    hands.release(charge.h)
+    return None
+
+
 def _retry_kept(index: ChargeIndex, hands: Hands, collect: Callable[[Charge], bool]) -> None:
+    config = None
     for path in (index.root / hands.server).glob("*.kept"):
         try:
+            if config is None:
+                config = PlacementConfiguration.load()
             with task_state_lock(path):
-                row = _read_json(path)
+                row = _read_placement_record(path)
                 task, nonce, h = row["task"], row["nonce"], row["h"]
-                if (time.time() < row["due"] or index.lookup(hands.server, task, nonce)
+                now = time.time()
+                upgraded = config.wheel_sha256 and config.wheel_sha256 != row.get("release")
+                if (row.get("stopped") or (not upgraded and (row.get("waiting_for_release") or now < row["due"]))
+                        or row["artifacts"] not in ("none", "promoted", "kept")
+                        or index.lookup(hands.server, task, nonce)
                         or path != index._path(hands.server, task, nonce).with_suffix(".kept")
                         or h != run_hash(task, nonce)):
                     continue
-                delay = min(row["delay"] * 2, row["budget"])
-                claimed = dict(row, due=time.time() + delay, delay=delay)
+                delay = min(config.settings.retry_interval_s if upgraded else row["delay"] * 2, row["budget"])
+                claimed = dict(row, due=now + delay, delay=delay, release=config.wheel_sha256, attempted=now,
+                               waiting_for_release=False)
                 _write_json(path, claimed, root=index.durable_root)
-            if "bytes" not in row:
-                _measure_kept(index, hands, path, h)
-            sidecar = PlacementRun.record_path(index.durable_root, task, nonce)
-            record = _read_json(sidecar)
-            if ((record["server"], record["task_id"], record["nonce"], record["h"]) != (hands.server, task, nonce, h)
-                    or not row["launch"] or record["current_launch"] != row["launch"] or not record.get("artifacts")):
-                continue
-            if ((record["artifacts"].get("omitted") or record["artifacts"].get("deferred"))
-                    and not record.get("recovery_bundle", {}).get("error")):
-                continue  # no retry can copy a refused entry or authorize a larger transfer
+            charge = Charge(hands.server, task, nonce, h, 0, "")
             try:
-                if not collect(Charge(hands.server, task, nonce, h, 0, "")):
-                    continue
+                if "bytes" not in row:
+                    _measure_kept(index, hands, path, h)
+                failure = _retry_copy(index, hands, charge, row, collect)
             except CopyPending:
-                with task_state_lock(path):
-                    if (current := _read_json(path))["due"] == claimed["due"]:  # no later retry claimed it
-                        _write_json(path, dict(current, due=row["due"], delay=row["delay"]), root=index.durable_root)
-                continue
-            # The ordinary collector treats a missing sidecar as never started. Require positive proof here.
-            proof = _read_json(sidecar)
-            expected = "none" if row["artifacts"] == "none" else "promoted"
-            if (proof["artifacts"]["state"] != expected or not proof.get("recovery_checked")
-                    or not _recovery_saved(index.durable_root.parent, task, nonce, proof.get("recovery_bundle"))):
-                continue
-            hands.release(h)
+                failure = ("", False)  # a busy lock consumes no attempt
+            except PlacementError as exc:
+                failure = (exc.code, True)
+            except HandsRefused as exc:
+                failure = (f"placement_refused:{exc.code}", False)
+            except HandsUnreachable:
+                failure = ("placement_unreachable", False)
+            except HandsReplyLost:
+                failure = ("placement_reply_lost", False)
+            except OSError:
+                failure = ("placement_store_unavailable", False)
             with task_state_lock(path):
-                _unlink_durable(path)
-        except (HandsRefused, HandsReplyLost, HandsUnreachable, OSError, ValueError, KeyError, TypeError):
-            continue  # never let a failed retry block ordinary charge reconciliation
+                current = _read_placement_record(path)
+                if (current["due"], current.get("release")) != (claimed["due"], claimed["release"]):
+                    continue  # another settlement owns the next attempt
+                if failure is None:
+                    _unlink_durable(path)
+                elif not failure[0]:
+                    for field_name in ("bytes", "sent"):
+                        if field_name in current:
+                            row[field_name] = current[field_name]
+                    _write_json(path, row, root=index.durable_root)
+                else:
+                    reason, stopped = failure
+                    # A hard limit cannot change on the same wheel. Keep backing off for
+                    # transient failures, even when they happen to have the same reason.
+                    repeated = reason == row.get("reason") and delay == row["budget"] and not upgraded
+                    if repeated and reason == "placement_import_refused:digest_mismatch":
+                        stopped = True
+                    if repeated and config.wheel_sha256 and reason in {
+                        "placement_import_refused:get_placement_artifacts_invalid_file_count",
+                        "placement_import_refused:get_placement_artifacts_invalid_directory_count",
+                        "placement_import_refused:get_placement_artifacts_invalid_byte_budget",
+                    }:
+                        current["waiting_for_release"] = True
+                    current.update(reason=reason, stopped=stopped)
+                    if stopped or current["waiting_for_release"]:
+                        current["due"] = None
+                    _write_json(path, current, root=index.durable_root)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue  # never let a damaged journal block ordinary charge reconciliation
 
 
 def _reconcile_charge(
@@ -3375,6 +3471,15 @@ def _reconcile_charge(
     record = read_record(charge.task_id, charge.nonce)
     if record is not None and record.get("status") not in TERMINAL and supervisor_alive(record):
         return "kept"
+    # Check before fencing or retaining. A missing sidecar can mean the creator died before prepare.
+    sidecar = PlacementRun.record_path(index.durable_root, charge.task_id, charge.nonce)
+    with suppress(FileNotFoundError):
+        placed = _read_placement_record(sidecar)
+        if ((placed.get("server"), placed.get("task_id"), placed.get("nonce"), placed.get("h"))
+                != (charge.server, charge.task_id, charge.nonce, charge.h)
+                or not isinstance(placed.get("launches"), dict)
+                or (placed.get("current_launch") is None and placed["launches"])):
+            raise PlacementError("placement_record_invalid")
     pending = index._path(charge.server, charge.task_id, charge.nonce).with_suffix(".kept")
     try:
         if start and (not collect(charge) or pending.exists()):
@@ -3416,6 +3521,7 @@ def reconcile(
     supervisor_alive: Callable[[Mapping[str, Any]], bool],
     collect: Callable[[Charge], bool],
     start: bool = False,
+    on_damage: Callable[[str, str, str], None] | None = None,
 ) -> ReconcileReport:
     """Index first, then remote inventory. Records are read without locks; no lock is held during a remote call.
 
@@ -3428,12 +3534,18 @@ def reconcile(
     report = ReconcileReport()
     for server in sorted(set(index.servers()) | set(hands_by_server)):
         hands = hands_by_server.get(server)
-        scanned = index.entries(server)
+        damaged: list[str] = []
+        scanned = index.entries(server, damaged=damaged)
+        for stem in damaged:
+            report.kept.append(f"{server}/{stem}")
+            task, _, nonce = stem.rpartition(".")
+            if hands is not None and on_damage and _ID.fullmatch(task) and _NONCE.fullmatch(nonce):
+                on_damage(task, nonce, "placement_charge_invalid")
         if hands is None:
             report.kept.extend(f"{server}/{charge.task_id}" for charge in scanned)
             continue
         observed = index.quarantine_marker(server)
-        complete = True
+        complete = not damaged
         pending = [f"{server}/{charge.task_id}.{charge.nonce}" for charge in scanned]
         try:
             if not start:
@@ -3444,15 +3556,24 @@ def reconcile(
                                                 collect, start)
                 except CopyPending:
                     outcome = "kept"
+                except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                    if on_damage:
+                        reason = exc.code if isinstance(exc, PlacementError) else "placement_record_invalid"
+                        on_damage(charge.task_id, charge.nonce, reason)
+                    outcome = "incomplete"
                 label = pending.pop(0)
                 complete = complete and outcome != "incomplete"
                 (report.released if outcome == "released" else report.kept).append(label)
-            known = {charge.h for charge in scanned}
+            known = set(damaged) | {f"{charge.task_id}.{charge.nonce}" for charge in scanned}
             for h, inventory in sorted(_inventory(hands).items()):
-                if h in known:
+                if f"{inventory.task_id}.{inventory.nonce}" in known:
                     continue
-                if index.lookup(server, inventory.task_id, inventory.nonce) is not None:
-                    continue  # admitted after the scan: a live run, not a stray
+                try:
+                    if index.lookup(server, inventory.task_id, inventory.nonce) is not None:
+                        continue  # admitted after the scan
+                except (OSError, ValueError):
+                    complete = False  # an unreadable new charge rules out a stray too
+                    continue
                 # The stray is established here; its record and quarantine never wait on the stop's reply.
                 report.strays.append(f"{server}/{h}")
                 index.quarantine(server, "stray")

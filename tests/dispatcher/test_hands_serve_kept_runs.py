@@ -8,8 +8,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from lu_machinery.dispatcher import host_admission, worker
 from lu_machinery.dispatcher import placement as pl
-from lu_machinery.dispatcher import worker
 from lu_machinery.dispatcher.hands_ssh import SshHands
 from lu_machinery.orchestration import dead_worker_state
 from lu_machinery.orchestration import scheduled_worktree_cleanup as cleanup
@@ -131,22 +131,81 @@ class LeftRun:
         self.hands = pl.InProcessHands(SERVER, provider=lambda *_: provider)
         self.settings = pl.PlacementSettings(enabled=True, import_free_floor_bytes=1)
         self.index = pl.ChargeIndex(state)
-        self.index.open(pl.Charge(SERVER, TASK, NONCE, H, 1, "start"))
-        self.hands.add_run(TASK, NONCE)
-        self.run = pl.PlacementRun.create(state, task_record={}, task_id=TASK, nonce=NONCE, server=SERVER,
-                                          mode="read-only", hard_deadline=None, hands=self.hands, settings=self.settings,
-                                          result_root=self.tasks)
-        with self.run._locked() as record:
+        self.run = self.finished(TASK)
+
+    def finished(self, task: str) -> pl.PlacementRun:
+        h = self.hands.add_run(task, NONCE)
+        self.index.open(pl.Charge(SERVER, task, NONCE, h, 1, "start"))
+        run = pl.PlacementRun.create(self.index.durable_root, task_record={}, task_id=task, nonce=NONCE,
+                                     server=SERVER, mode="read-only", hard_deadline=None, hands=self.hands,
+                                     settings=self.settings, result_root=self.tasks)
+        with run._locked() as record:
             record["prepared"] = {"head": "a" * 40, "base": "a" * 40}
-        assert self.run.start(1, "inputs") is not None
-        with self.run._locked() as record:
+        assert run.start(1, "inputs") is not None
+        with run._locked() as record:
             record["status"] = "done"
+        return run
 
     def start_of_another_task(self) -> None:
         worker.reconcile_placement(self.tasks, self.hands, self.settings)
 
     def on_main(self) -> bytes:
         return (self.tasks / self.run.read()["artifacts"]["path"] / "notes").read_bytes()
+
+
+@pytest.mark.parametrize("damaged", ["charge", "task", "settings", "placement", "charge identity"])
+def test_damaged_record_keeps_only_its_run_and_sends_one_copy_alert(tmp_path, monkeypatch, damaged):
+    """One unreadable record must neither strand the next run nor make its own run a stray."""
+    from lu_machinery.fleet_comms import authority
+
+    left = LeftRun(tmp_path, monkeypatch)
+    later = left.finished("next")
+    plane = tmp_path / "plane"
+    monkeypatch.setattr(authority, "open_authority_service", lambda: authority.AuthorityService(root=plane))
+    task = left.tasks / f"{TASK}.json"
+    settings = tmp_path / "override.json"
+    if damaged == "settings":
+        task.write_text(json.dumps(dict(task_id=TASK, run_nonce=NONCE, status="done", placement={"server": SERVER},
+                                        placement_settings_file=str(settings))))
+    charge = left.index._path(SERVER, TASK, NONCE)
+    broken = {"task": task, "settings": settings, "placement": left.run.path}.get(damaged, charge)
+    if damaged == "charge identity":
+        broken.write_text(json.dumps({**json.loads(charge.read_text()), "h": pl.run_hash("next", NONCE)}))
+    else:
+        broken.write_text("{")
+    original = {path: path.read_bytes() for path in (broken, charge)}
+
+    def settle():
+        worker.reconcile_placement(left.tasks, left.hands, left.settings, settled_run=("next", NONCE))
+
+    settle()
+    assert (left.tasks / later.read()["artifacts"]["path"] / "notes").read_bytes() == b"proof"
+    assert left.hands.tombstones == {pl.run_hash("next", NONCE)}
+    settle()
+    assert left.index.count(SERVER) == 1 and all(path.read_bytes() == data for path, data in original.items())
+    assert left.hands.runs[H].units[1].provider.files["artifact-0"] == b"proof"
+    assert not left.hands.runs[H].fence and not left.index.quarantined(SERVER)
+    with authority.AuthorityService(root=plane) as service:
+        [mail] = service.claim_deliveries(authority.DURABLE_CTO_RECIPIENT, "test", lease_seconds=60, max_attempts=3)
+        body = service.read_message_body(mail.delivery.message_id)
+        reason = {"task": "task_record_invalid", "settings": "placement_settings_invalid",
+                  "placement": "placement_record_invalid"}.get(damaged, "placement_charge_invalid")
+        assert TASK in body and reason in body
+
+
+def test_a_damaged_charge_occupies_one_slot_without_blocking_a_spare(tmp_path, monkeypatch):
+    left = LeftRun(tmp_path, monkeypatch)
+    left.index._path(SERVER, TASK, NONCE).write_text("{")
+    left.start_of_another_task()
+    opened = left.index._path(SERVER, TASK, NONCE).stat().st_mtime
+    assert host_admission._recent_starts_by_server(left.tasks, left.index, now_epoch=opened) == {SERVER: 1}
+    held = Mock()
+    with pytest.raises(pl.PeerSlotLost):
+        pl.reserve_slot(left.tasks, SERVER, 1, "next", NONCE, held)
+    held.assert_not_called()
+    pl.reserve_slot(left.tasks, SERVER, 2, "next", NONCE, held)
+    held.assert_called_once_with()
+    assert left.index.count(SERVER) == 2 and H in left.hands.runs
 
 
 @pytest.mark.parametrize("suffix", [".collect", ".recover"])
@@ -591,3 +650,210 @@ def test_recovery_retry_replaces_kept_disposition_on_the_terminal_task(tmp_path,
     task = json.loads(path.read_text())
     assert task["worktree_disposition_reason"] == "placed_dirty_recovered"
     assert task["placement"]["recovery_bundle"]["state"] == "promoted"
+
+
+@pytest.fixture
+def refused(tmp_path, monkeypatch):
+    """Retain a launch under an older file limit, then run settlement with today's exporter."""
+    from lu_machinery.fleet_comms import authority
+
+    transfer = Transfer(tmp_path, monkeypatch)
+    with transfer.run._locked() as record:
+        record.update(status="done")
+    env = transfer.source / "env"
+    env.mkdir()
+    (env / "pyvenv.cfg").write_bytes(b"test")
+    index = pl.ChargeIndex(transfer.run.path.parent)
+    charge = index.open(pl.Charge(SERVER, TASK, NONCE, H, 1, "start"))
+    transfer.journal = charge.with_suffix(".kept")
+    transfer.trash = transfer.peer.root / "trash" / H
+    transfer.now = 1000000
+    monkeypatch.setattr(pl, "time", Mock(time=lambda: transfer.now))
+    monkeypatch.setattr(pl.PlacementConfiguration, "load", lambda: pl.PlacementConfiguration(transfer.settings))
+    monkeypatch.setattr(authority, "open_authority_service", lambda: authority.AuthorityService(root=tmp_path / "plane"))
+
+    def settle():
+        worker.reconcile_placement(transfer.tasks, transfer.hands, transfer.settings, settled_run=(TASK, NONCE))
+
+    transfer.settle = settle
+    with monkeypatch.context() as old:
+        old.setattr(pl, "export_artifacts", Mock(side_effect=pl.PlacementError("placement_artifacts_invalid_file_count")))
+        settle()
+    assert transfer.trash.exists() and not charge.exists()
+    row = json.loads(transfer.journal.read_text())
+    assert row["reason"].endswith("_file_count")
+    transfer.now = row["due"]
+    transfer.source = transfer.trash / transfer.source.relative_to(transfer.peer.run_dir(H))
+    return transfer
+
+
+def test_repaired_export_has_only_test_folders(refused):
+    """A positive test-only manifest used to leave a successful retry stuck awaiting promotion."""
+    refused.settle()
+    assert refused.run.read()["artifacts"] == {"state": "none", "test_artifacts": {"folders": 1, "bytes": 4}}
+    assert not refused.trash.exists() and not refused.journal.exists()
+
+
+def test_retry_records_changed_refusal_then_resumes_after_crash(refused, monkeypatch):
+    """A new reason must survive backoff and an interrupted stream must resume from verified files."""
+    for name in ("a", "b"):
+        (refused.source / name).write_bytes(name.encode())
+    with monkeypatch.context() as broken:
+        broken.setattr(pl, "export_artifacts", Mock(side_effect=pl.PlacementError("placement_artifacts_invalid_read_error")))
+        refused.settle()
+    row = json.loads(refused.journal.read_text())
+    assert row["reason"] == refused.run.read()["artifacts"]["error"] and row["reason"].endswith("_read_error")
+    assert row["due"] - refused.now == 2 * refused.settings.retry_interval_s
+    refused.settle()
+    assert not refused.target.exists()
+    refused.now = row["due"]
+    class Crash(BaseException):
+        pass
+
+    def interrupt():
+        if refused.cut == 1:  # exactly one complete frame staged
+            raise Crash
+
+    refused.cut = 10
+    refused.during = interrupt
+    with pytest.raises(Crash):
+        refused.settle()
+    refused.cut = None
+    assert refused.trash.exists() and not refused.target.exists()
+    refused.now = json.loads(refused.journal.read_text())["due"]
+    refused.settle()
+    assert [r["selected"] for r in refused.calls if "selected" in r] == ["11", "01"]
+    assert {p.name: p.read_bytes() for p in refused.target.iterdir()} == {"a": b"a", "b": b"b"}
+    assert not refused.trash.exists() and not refused.journal.exists()
+
+
+@pytest.mark.parametrize("damage", ["record", "source"])
+def test_retry_stops_with_reason_without_deleting_damaged_run(refused, damage):
+    """A missing record or missing retained source cannot prove an empty result."""
+    if damage == "record":
+        refused.run.path.unlink()
+    else:
+        refused.source.rename(refused.source.with_suffix(".lost"))
+    refused.settle()
+    row = json.loads(refused.journal.read_text())
+    assert row["stopped"] and ("record" in row["reason"] if damage == "record" else "not_listed" in row["reason"])
+    refused.now += 86400
+    refused.calls.clear()
+    refused.settle()
+    assert refused.trash.exists() and not [r for r in refused.calls if r["verb"] != "list"]
+    assert json.loads(refused.journal.read_text()) == row
+
+
+def test_new_wheel_retries_old_limit_once_during_backoff(refused, monkeypatch):
+    """A fixed release should get a chance immediately even if the old one reached its retry ceiling."""
+    (refused.source / "notes").write_bytes(b"ready")
+    row = json.loads(refused.journal.read_text())
+    row.update(delay=row["budget"], due=refused.now + row["budget"], release="a" * 64)
+    refused.journal.write_text(json.dumps(row))
+    monkeypatch.setattr(pl.PlacementConfiguration, "load", lambda: pl.PlacementConfiguration(refused.settings,
+                                                                                            wheel_sha256="b" * 64))
+    refused.settle()
+    assert (refused.target / "notes").read_bytes() == b"ready"
+    assert not refused.trash.exists() and not refused.journal.exists()
+
+
+@pytest.mark.parametrize("stage", ["census", "recovery", "delete"])
+def test_start_passes_slow_retained_tree_walk(refused, monkeypatch, stage):
+    """A retry can spend longer walking a retained tree than the peer's entire start lock budget."""
+    import threading
+
+    from lu_machinery.dispatcher import hands_serve
+
+    (refused.source / "notes").write_bytes(b"ready")
+    entered, finish = threading.Event(), threading.Event()
+
+    def hold():
+        entered.set()
+        assert finish.wait(10)
+
+    if stage == "census":
+        row = json.loads(refused.journal.read_text())
+        row.pop("bytes", None)
+        refused.journal.write_text(json.dumps(row))
+        measure = pl.scratch._StorageCensus.measure
+
+        def slow_measure(self, path, *args, **kwargs):
+            if path == refused.trash:
+                hold()
+            return measure(self, path, *args, **kwargs)
+
+        monkeypatch.setattr(pl.scratch._StorageCensus, "measure", slow_measure)
+    elif stage == "recovery":
+        export = refused.peer._exported_recovery
+
+        def slow_export(*args):
+            hold()
+            return export(*args)
+
+        monkeypatch.setattr(refused.peer, "_exported_recovery", slow_export)
+    else:
+        remove = hands_serve._remove_durable
+
+        def slow_remove(path):
+            if path == refused.trash:
+                hold()
+            remove(path)
+
+        monkeypatch.setattr(hands_serve, "_remove_durable", slow_remove)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        retry = pool.submit(refused.settle)
+        try:
+            assert entered.wait(5)
+            start = pool.submit(worker.reconcile_placement, refused.tasks, refused.hands, refused.settings)
+            start.result(timeout=2)
+            assert not retry.done()
+        finally:
+            finish.set()
+        retry.result(timeout=5)
+    assert (refused.target / "notes").read_bytes() == b"ready"
+    assert not refused.trash.exists()
+
+
+def test_restore_missing_journal_requires_exact_retained_launch(refused, monkeypatch):
+    """Only matching terminal and peer records can restart a lost retry, without an active charge."""
+    monkeypatch.setenv("LU_TASKS_DIR", str(refused.tasks))
+    path = refused.tasks / f"{TASK}.json"
+    path.write_text(json.dumps({"task_id": TASK, "run_nonce": NONCE, "status": "done",
+                                "schema_version": 2, "placement": {"server": SERVER}}))
+    monkeypatch.setattr(pl.PlacementConfiguration, "load", lambda location=None: Mock(
+        settings=refused.settings, hands=lambda _: refused.hands, wheel_sha256="a" * 64))
+    refused.journal.unlink()
+    (refused.source / "notes").write_bytes(b"ready")
+    later = refused.trash / "launches" / "2"
+    later.mkdir()
+    with pytest.raises(pl.HandsRefused):
+        worker.restore_placed_retry(TASK, NONCE)
+    assert not refused.journal.exists()
+    later.rmdir()
+    worker.restore_placed_retry(TASK, NONCE)
+    with pytest.raises(FileExistsError):
+        worker.restore_placed_retry(TASK, NONCE)
+    assert refused.journal.exists() and refused.trash.exists()
+    refused.settle()
+    assert (refused.target / "notes").read_bytes() == b"ready"
+    assert not refused.journal.exists() and not refused.trash.exists()
+
+
+def test_repeat_limit_waits_for_release_after_backoff_ceiling(refused, monkeypatch):
+    """Do not repeatedly walk the same oversized export every ten minutes forever."""
+    (refused.source / "notes").write_bytes(b"ready")
+    row = json.loads(refused.journal.read_text())
+    row.update(delay=row["budget"], release="a" * 64)
+    refused.journal.write_text(json.dumps(row))
+    wheel = "a" * 64
+    monkeypatch.setattr(pl.PlacementConfiguration, "load", lambda: pl.PlacementConfiguration(refused.settings,
+                                                                                            wheel_sha256=wheel))
+    with monkeypatch.context() as old:
+        old.setattr(pl, "export_artifacts", Mock(side_effect=pl.PlacementError("placement_artifacts_invalid_file_count")))
+        refused.settle()
+    refused.now += row["budget"] * 2
+    refused.settle()
+    assert refused.trash.exists() and not refused.target.exists()
+    wheel = "b" * 64
+    refused.settle()
+    assert not refused.trash.exists() and (refused.target / "notes").read_bytes() == b"ready"

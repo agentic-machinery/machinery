@@ -38,12 +38,12 @@ At every step boundary, and while you wait, drain your inbox for a
    X-Verified: none (<reason>)
    ```
 3. **[Prove it](references/delivery.md#proof)** before you push:
-   - run every changed command, recipe or lab step on the pinned version, drive each new error branch
-     once, and check each changed claim against its source;
-   - run Ruff, `lu_machinery/lint/mypy_ratchet.py` and the affected tests on the committed candidate;
-   - run [verify](../verify/SKILL.md) for each area the diff touches, before the commit and again
-     before landing. A non-zero exit blocks both;
-   - read the whole diff, and run [blast-radius](../blast-radius/SKILL.md) when consumers are at risk.
+   - Run changed commands, recipes, labs and new error paths on the pin. Verify claims at source.
+   - Test affected code on the commit. In Machinery run
+     `uv run --locked --all-extras --group test --group typecheck --group lint python -m lu_machinery.ci.before_push`.
+     Elsewhere run Ruff and the mypy ratchet.
+   - [Verify](../verify/SKILL.md) each affected area before commit and landing. Stop on failure.
+   - Read the diff. Run [blast-radius](../blast-radius/SKILL.md) if consumers are at risk.
 4. **Push, then open or update the [PR](references/pr-body.md)**, ready for review, so CI runs on the
    exact head. With a ledger, [capture the worktree](references/delivery.md#capture-the-worktree) now
    and after every later push.

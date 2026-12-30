@@ -310,6 +310,21 @@ def _review_temp_reap_onexc(root: Path):
     return repair
 
 
+def refuse_git_checkout_removal(target: Path) -> None:
+    """Keep linked Git worktrees out of scratch-only recursive removal (#9645)."""
+
+    def scan_failed(error: OSError) -> None:
+        raise error
+
+    for root, directories, files in os.walk(target, onerror=scan_failed, followlinks=False):
+        if ".git" in files or (".git" in directories and (Path(root) / ".git").is_symlink()):
+            raise ValueError("linked Git worktree metadata found; use guarded worktree cleanup")
+        if ".git" in directories:
+            # Ordinary disposable clones own a metadata directory; linked
+            # worktrees point to external metadata with a .git file instead.
+            directories.remove(".git")
+
+
 def _remove_review_temp_tree(root: Path) -> None:
     """Hardened removal after the caller has proven root ownership."""
     try:
@@ -325,8 +340,6 @@ def _remove_review_temp_tree(root: Path) -> None:
     # before scanning so legitimate scratch trees remain removable.
     restore_review_temp_tree_permissions(root)
     # Legacy review scratch names must never authorize worktree removal.
-    from lu_machinery.orchestration.tmp_leak_sweep import refuse_git_checkout_removal
-
     try:
         refuse_git_checkout_removal(root)
     except ValueError as exc:
@@ -463,6 +476,11 @@ def _evaluate_root_owner_liveness(manifest: dict[str, Any]) -> tuple[str, str]:
     liveness_status is "alive", "dead", or "uncheckable".
     If dead, reason indicates "ESRCH", "zombie", or "recycled_pid".
     """
+    owner_pid = manifest.get("owner_pid")
+    recorded_started_at = json_depth.finite_number(manifest.get("owner_pid_started_at"))
+    if type(owner_pid) is not int or not 0 < owner_pid < 2**31 or recorded_started_at is None:
+        return "uncheckable", "invalid_manifest"
+
     recorded_machine_id = manifest.get("owner_machine_id")
     current_machine_id = _default_machine_id()
     if (
@@ -473,11 +491,6 @@ def _evaluate_root_owner_liveness(manifest: dict[str, Any]) -> tuple[str, str]:
     ):
         return "uncheckable", "foreign_machine"
 
-    owner_pid = manifest.get("owner_pid")
-    recorded_started_at = manifest.get("owner_pid_started_at")
-    if not isinstance(owner_pid, int) or owner_pid <= 0 or not isinstance(recorded_started_at, (int, float)):
-        return "uncheckable", "invalid_manifest"
-
     alive = _process_is_alive(owner_pid)
     if not alive:
         return "dead", "ESRCH"
@@ -486,7 +499,7 @@ def _evaluate_root_owner_liveness(manifest: dict[str, Any]) -> tuple[str, str]:
     if snapshot is None or snapshot.started_at is None:
         return "uncheckable", "start_time_unresolvable"
 
-    if abs(snapshot.started_at - float(recorded_started_at)) > 1.0:
+    if abs(snapshot.started_at - recorded_started_at) > 1.0:
         return "dead", "recycled_pid"
 
     return "alive", "owner_alive"
@@ -579,11 +592,10 @@ def sweep_review_temp_orphans(
                 continue
 
             manifest = _read_review_temp_root_manifest(root)
-            created = manifest.get("created_at_epoch") if manifest else None
-            creation_time = created if isinstance(created, (int, float)) else root_stat.st_mtime
-            try:
-                age = current_time - float(creation_time)
-            except OverflowError:
+            creation_time: float | None = root_stat.st_mtime
+            if manifest is not None and "created_at_epoch" in manifest:
+                creation_time = json_depth.finite_number(manifest["created_at_epoch"])
+            if creation_time is None:
                 result["errors"] += 1
                 result.setdefault("skipped_roots", []).append(root.name)
                 continue
@@ -591,11 +603,17 @@ def sweep_review_temp_orphans(
             should_reap = False
             if manifest is not None:
                 liveness, reason = _evaluate_root_owner_liveness(manifest)
+                if reason == "invalid_manifest":
+                    result["errors"] += 1
+                    result.setdefault("skipped_roots", []).append(root.name)
+                    continue
                 if liveness == "alive":
                     should_reap = False
                 elif liveness == "dead":
                     should_reap = (
-                        (reason == "ESRCH") if age < REVIEW_TEMP_GRACE_WINDOW_S and not disk_pressure else True
+                        (reason == "ESRCH")
+                        if current_time - creation_time < REVIEW_TEMP_GRACE_WINDOW_S and not disk_pressure
+                        else True
                     )
                 else:  # uncheckable
                     cutoff = pressure_unmanifested_cutoff if disk_pressure else normal_unmanifested_cutoff

@@ -248,6 +248,13 @@ def present(tree: Tree, key: str) -> bool:
     return any(p.startswith(key) for p in tree.files) if key.endswith("/") else key in tree.files
 
 
+def local_readme(tree: Tree, path: str, exclusions: list[str] | tuple[str, ...] = ()) -> str | None:
+    if any(matches(path, key) for key in exclusions):
+        return None
+    candidate = order_docs.local_readme_path(path)
+    return candidate if candidate is not None and candidate in tree.files else None
+
+
 def lookup(tree: Tree, path: str) -> dict:
     path_name(path)
     config = settings(tree)
@@ -256,6 +263,10 @@ def lookup(tree: Tree, path: str) -> dict:
     documents = [{"path": doc, "match": "exact" if key == path else "directory"}
                  for key, docs in mapped.items() if matches(path, key) for doc in docs
                  if key == path or doc not in mapped.get(path, [])]
+    if not documents:
+        readme = local_readme(tree, path, config["exclusions"])
+        if readme is not None:
+            documents.append({"path": readme, "match": "readme"})
     for kind, docs in config["tables"].items():
         if path == f"{WORKFLOWS}/{kind}.json":
             documents.extend({"path": doc, "match": "table"} for doc in docs)
@@ -521,7 +532,9 @@ def missing(tree: Tree, config: dict, roots: set[str]) -> dict[str, str]:
     result = {}
     covered = (*config["mappings"], *config["exclusions"])
     for path in tree.files:
-        if path.startswith(tuple(roots)) and not any(matches(path, key) for key in covered):
+        if (path.startswith(tuple(roots)) and not path.endswith("/README.md")
+                and not any(matches(path, key) for key in covered)
+                and local_readme(tree, path, config["exclusions"]) is None):
             result[path] = part(path, roots)
     return result
 
@@ -601,7 +614,8 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
             targets = successors(path)
             if not targets and waived:
                 continue
-        docs = [doc for k, paths in mappings.items() if any(matches(p, k) for p in targets) for doc in paths]
+        docs = ([doc for k, paths in mappings.items() if any(matches(p, k) for p in targets) for doc in paths]
+                or [doc for p in targets if (doc := local_readme(head, p, after["exclusions"])) is not None])
         owed = [d for d in before["mappings"].get(path, []) if d in head.files] or mappings.get(path) or docs
         require(owed and all(satisfied(doc) for doc in owed),
                 f"Update the document for {path} before clearing its deferral in {SETTINGS}.")
@@ -617,16 +631,28 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
             continue
         direct = mappings.get(path, [])
         nearby = [doc for k, docs in mappings.items() if k.endswith("/") and matches(path, k) for doc in docs]
+        readme = None if direct or nearby else local_readme(head, path, after["exclusions"])
+        self_readme = (path.endswith("/README.md") and path in head.files
+                       and not any(matches(path, key) for key in after["exclusions"])
+                       and order_docs.local_readme_path(path[:-9] + "_") == path)
+        implicit = [readme] if readme else ([path] if self_readme else [])
         if path in prior or (path.startswith(tuple(roots)) and path not in base.files):
             unit = part(path, roots)
             added = additions.setdefault(unit, set())
-            added.update(doc for doc in direct or nearby if doc not in base.files)
+            added.update(doc for doc in direct or nearby or implicit if doc not in base.files)
             require(len(added) <= 1, f"Keep one new document for {unit} in {SETTINGS}.")
             moved = path not in head.files and any(p in mappings for p in successors(path))
-            if unit in old and not moved and not direct and not waived and path not in allowed and not any(satisfied(doc) for doc in nearby):
+            if unit in old and not moved and not direct and not waived and path not in allowed and not any(satisfied(doc) for doc in nearby or implicit):
                 legacy.append(f"Update the document for {unit} and map it in {SETTINGS}.")
         if not direct and nearby:
             warnings.append(f"Check {', '.join(nearby)} because only its directory matches {path}.")
+        if readme is not None and not satisfied(readme) and not ((waived or path in allowed) and path in base.files):
+            warnings.append(
+                f"Every changed block in {readme} for {path} contains a digit or month name; "
+                "add 'Doc-Impact: <what changed and why it is enough>' for the reviewer to confirm."
+                if doc_status(readme) == "dated_only"
+                else f"Check {readme} for {path} or supply a reviewed 'Doc-Impact: none (<reason>)' line."
+            )
         for doc in direct:
             status = doc_status(doc)
             if status == "updated":

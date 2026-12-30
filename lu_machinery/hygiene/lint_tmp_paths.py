@@ -805,11 +805,6 @@ ALLOWLIST: tuple[tuple[str, str, str], ...] = (
         "0da86b958be6edc6c52b22b808308b79e953eb50667247079c3957349c6ee252:1",
     ),
     (
-        _mp("orchestration/tmp_leak_sweep.py"),
-        "Existing temp inventory/cleanup tooling; migration tracked in #9702. Expanded checks retain exact legacy fingerprints (#9702).",
-        "599560e7b81b3cf50ff1dd25e273f5e6bb4350f5ee283a230971326dc28d442e:1 8ed7036da011b956010e72215eaf8552127d32872e66a4a73871a41ba1744245:1 a7ed122ad42ceb013420dcde9f53af08e03d42fac049f375bc62a5d05fb39ada:1 f18c6c9fec60b901e4149456bdaebeeb7651baeee96f8df7b177c198ef96e839:1",
-    ),
-    (
         _mp("orchestration/worktree_artifacts.py"),
         "Existing literal or temp producer exposed by expanded lint; migration tracked in #9702.",
         "4c3503ba9ca216639ef3a294976dfcee2b8daabcb3249fca813b087ef39194ce:1",
@@ -1664,11 +1659,6 @@ ALLOWLIST: tuple[tuple[str, str, str], ...] = (
         "tests/orchestration/test_scheduled_worktree_cleanup.py",
         "Existing literal or temp producer exposed by expanded lint; migration tracked in #9702.",
         "34728b6332c2fce647620c515fe606044efdce7e22c3f35a317a9b25d3f49625:1",
-    ),
-    (
-        "tests/orchestration/test_tmp_leak_sweep.py",
-        "Existing literal or temp producer exposed by expanded lint; migration tracked in #9702.",
-        "92442fd8c2eaa8c895b85d180c8e41a42fb42f8f5e24e3d1362f084660dc01ae:1",
     ),
     (
         "tests/pre_commit/test_check_no_bare_python.py",

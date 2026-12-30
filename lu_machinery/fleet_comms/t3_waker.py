@@ -24,11 +24,12 @@ from lu_machinery.fleet_comms import peer_relay, seat_wait
 from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT, AuthorityDelivery, AuthorityService
 from lu_machinery.orchestration import pr_wait
 from lu_machinery.orchestration.task_family.storage import atomic_write_json
+from lu_machinery.session_streams.db import default_database_path
+from lu_machinery.session_streams.t3_handover import ENDED, Handover
 
 _PROTOCOL = "2026-07-28"
 _LOOPBACK = "127.0.0.1"  # not-a-parameter: bearer credentials must never leave IPv4 loopback
 _SENDER = "t3-waker"  # not-a-parameter: stable producer identity for Fleet idempotency
-_TERMINAL = {"completed", "failed", "interrupted", "cancelled", "rolled_back"}
 
 
 class Thread(Protocol):
@@ -85,6 +86,7 @@ class Waker:
     recipient: str
     holder: Path
     t3: Thread
+    handover: Handover | None = None
 
     def forward(self, fact: dict[str, Any]) -> None:
         """Give a watcher fact a Fleet delivery before its watcher can forget it."""
@@ -96,8 +98,8 @@ class Waker:
             )
 
     def tick(self, **options: Any) -> str:
-        # Stand-in for the holder gate. Hand-over takes this same lock exclusively
-        # and clears the binding until the successor is ready in the same thread.
+        # Whoever changes the binding by hand takes this same lock exclusively.
+        # The hand-over to a fresh session runs here, under the lock, and keeps the binding.
         with self.holder.open() as gate:
             try:
                 fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -105,6 +107,8 @@ class Waker:
                 return "held"
             if gate.read().strip() != f"{self.recipient} {self.t3.thread}":
                 return "off"
+            if self.handover and (state := self.handover.step(self)):
+                return state
             event, ok = seat_wait.run_seat_wait(
                 recipient=self.recipient, root=self.root, before_report=self.forward, **options,
             )
@@ -113,6 +117,21 @@ class Waker:
             if event["event"] != "mail":
                 return str(event["event"])
             return self.wake(event["mail"]["delivery_id"])
+
+    def read(self) -> dict[str, Any]:
+        page = self.t3.call(
+            "t3_thread_read", view="messages",
+            limit=100, runLimit=50,  # not-a-parameter: full history window allowed by the v0.1.18 MCP schema
+        )
+        if page["thread"]["threadId"] != self.t3.thread:
+            raise RuntimeError("wrong thread")
+        return page
+
+    def idle(self, page: dict[str, Any]) -> bool:
+        thread = page["thread"]
+        # "waiting" without an active run or a request: the turn is over, only a background command still works.
+        return (thread["pendingRequestCount"] == 0 and not thread.get("pendingQuestionRequestIds")
+                and thread["activeRunId"] is None and thread["status"] in ENDED | {"idle", "queued", "waiting"})
 
     def wake(self, did: str) -> str:
         if not re.fullmatch(r"authority-delivery_[0-9a-f]{32}", did):
@@ -129,20 +148,19 @@ class Waker:
         # A fresh fence means the previous turn took the mail but its lease
         # expired. The coordinator must recover its effect by delivery ID.
         key = _digest(self.t3.thread, did, str(delivery.fence_token))
-        page = self.t3.call(
-            "t3_thread_read", view="messages",
-            limit=100, runLimit=50,  # not-a-parameter: full history window allowed by the v0.1.18 MCP schema
-        )
-        thread = page["thread"]
-        if thread["threadId"] != self.t3.thread:
-            raise RuntimeError("wrong thread")
-        if thread["archived"]:
+        page = self.read()
+        if page["thread"]["archived"]:
             return self.fault(delivery, "archived-" + key, "The coordinator thread is archived.")
-        if (thread["pendingRequestCount"] != 0 or thread.get("pendingQuestionRequestIds")
-                or thread["activeRunId"] is not None or thread["status"] not in _TERMINAL | {"idle", "queued"}):
+        if not self.idle(page):
             return "busy"
+        # The seat can have answered "ready" while we waited for mail. It does so inside its turn, so with
+        # the turn over the answer is there. This mail then belongs to the fresh session.
+        if self.handover and (state := self.handover.step(self)):
+            return state
 
         runs = {run["runId"]: run["status"] for run in page["recentRuns"]}
+        if self.stopped(page):
+            return "stopped"
         # Queue entries have no visible user_message until started. Keep only
         # their run receipts so cancellation survives a lost response/restart.
         for attempt in range(2):
@@ -175,7 +193,7 @@ class Waker:
                 and (item["messageId"] or "").endswith(":thread-send:" + request)
             ), None)
             if marker is not None and marker["runId"] in runs:
-                if runs[marker["runId"]] not in _TERMINAL:
+                if runs[marker["runId"]] not in ENDED:
                     return "busy"
                 continue
             with AuthorityService(root=self.root) as service:
@@ -187,12 +205,52 @@ class Waker:
             if sent["threadId"] != self.t3.thread or not sent["messageId"].endswith(":thread-send:" + request):
                 raise RuntimeError("wrong send receipt")
             # A replay can find an old run outside the recent history window.
-            if sent["status"] in _TERMINAL:
+            if sent["status"] in ENDED:
                 continue
             if sent["status"] == "queued":
                 atomic_write_json(receipt, {"request": request, "run": sent["runId"]})
             return "sent"
         return self.fault(delivery, key, "Two T3 turns ended without taking mail. Check the seat gate.")
+
+    def _released(self, run: str) -> Path:
+        return self.root / "seat_wait_state" / f"t3-stop-{_digest(self.t3.thread, run)}.json"
+
+    def stopped(self, page: dict[str, Any]) -> bool:
+        """Leave a stopped conversation alone until a person writes in it or claude-cto releases that Stop.
+
+        T3 v0.1.18 marks only a stopped run as interrupted. A crash gives cancelled or failed.
+        """
+        order = {run["runId"]: run["ordinal"] for run in page["recentRuns"]}
+        stops = [run["runId"] for run in page["recentRuns"] if run["status"] == "interrupted"]
+        last = max(stops, key=order.__getitem__, default=None)
+        if last is None or self._released(last).exists():
+            return False
+        while True:
+            messages = [item for item in page["items"] if item["type"] == "user_message" and item["runId"] in order]
+            if any(item["createdBy"] == "user" and order[item["runId"]] > order[last] for item in messages):
+                self.release(last)
+                return False
+            # A long conversation since then fills more than one page. Read back to the Stop itself.
+            earlier = page.get("earlierPosition")
+            if earlier is None or any(order[item["runId"]] <= order[last] for item in messages):
+                break
+            page = self.t3.call(
+                "t3_thread_read", view="messages", beforePosition=earlier,
+                limit=100, runLimit=0,  # not-a-parameter: page size allowed by the v0.1.18 MCP schema
+            )
+        with AuthorityService(root=self.root) as service:
+            service.publish_message(
+                sender=_SENDER, recipients=[DURABLE_CTO_RECIPIENT], kind="wake-fault",
+                body=(
+                    f"The owner stopped {self.recipient}. Its mail waits and nothing wakes it until a person writes in the "
+                    f"conversation. To release this Stop yourself, run the waker's command once with --release {last}"
+                ),
+                idempotency_key="owner-stop-" + _digest(self.t3.thread, last),
+            )
+        return True
+
+    def release(self, run: str) -> None:
+        atomic_write_json(self._released(run), {"released": run})
 
     def fault(self, delivery: AuthorityDelivery, key: str, reason: str) -> str:
         with AuthorityService(root=self.root) as service:
@@ -215,8 +273,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--root", type=Path)
     parser.add_argument("--tasks-dir", type=Path)
+    parser.add_argument("--database", type=Path, help="Store with the seat's claim, for the hand-over. Default: this host's")
     parser.add_argument("--pr", action="append", type=pr_wait.parse_pr_ref, default=[])
     parser.add_argument("--watch-parent")
+    parser.add_argument("--release", metavar="RUN", help="claude-cto only: allow wakes after this stopped run, and end")
     parser.add_argument("--once", action="store_true", help="Probe once and print a body-free status")
     args = parser.parse_args(argv)
     if any(os.environ.get(key) for key in ("LU_WRITE_BOUNDARY_BROKER", "LU_INBOX_WORKER", peer_relay.RELAY_ENV)):
@@ -230,7 +290,14 @@ def main(argv: list[str] | None = None) -> int:
     interval = config.poll_interval_seconds
     if not math.isfinite(interval) or interval <= 0:
         parser.error("Fleet polling interval must be finite and positive")
-    waker = Waker(root, args.recipient, args.holder, T3(args.port, args.token_file, args.thread, interval))
+    handover = Handover(args.database or default_database_path())
+    waker = Waker(root, args.recipient, args.holder, T3(args.port, args.token_file, args.thread, interval), handover)
+    if args.release:
+        if not re.fullmatch(r"\S+:ordinal:[0-9]+", args.release):
+            parser.error("name the run from the message about the Stop")
+        waker.release(args.release)
+        print("released")
+        return 0
     stopped = Event()
     if not args.once:
         signal.signal(signal.SIGTERM, lambda *_: stopped.set())

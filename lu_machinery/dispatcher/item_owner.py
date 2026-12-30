@@ -2,7 +2,7 @@
 
 The owner is the seat that keeps the item until its result is seen working: at dispatch, the task itself.
 The deputy is the first live seat of ``_seats``: the task or coordinator turn that dispatched it, its lane's
-current coordinator, the initiator's registered seat, else the CTO. When an owner task has ended,
+current coordinator (a turn or a T3 Code seat), the initiator's registered seat, else the CTO. When an owner task has ended,
 ``hand_over`` records the next live seat as the owner and tells it through Fleet Comms. An item the CTO owns
 has no deputy (None): the CTO is always the last seat.
 
@@ -104,8 +104,11 @@ def _task(name: str) -> dict[str, Any] | None:
 
 def _live(name: str) -> bool:
     """Whether ``name`` can own an item: a seat whose Fleet inbox is drained, or a task still at work."""
+    from lu_machinery.dispatcher import seat_parent
     from lu_machinery.fleet_comms.authority import _load_roster
 
+    if (stream := seat_parent.stream_of(name)) is not None:
+        return _lane_coordinator(stream) == name  # nobody reads the mailbox of a seat that has ended
     if name in _load_roster()[0]:
         return True
     record = _task(name)
@@ -165,10 +168,14 @@ def _attempt[T](lookup: Callable[[], T]) -> T | None:
 
 
 def _lane_coordinator(stream: str) -> str | None:
-    """The turn holding the live lease of ``stream`` or of another root of the same registered stream."""
+    """The turn, or the mailbox of the T3 Code seat, that holds the live lease of ``stream``.
+
+    A turn on another root of the same registered stream counts too. A seat has only its own root.
+    """
+    from lu_machinery.dispatcher import seat_parent
     from lu_machinery.fleet_comms.coordinator_watch import load_registered_streams
     from lu_machinery.session_streams.db import SessionStreamDatabase, default_database_path
-    from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS, SessionStreamStore
+    from lu_machinery.session_streams.store import T3_HOLDER_HARNESS, TURN_HOLDER_HARNESS, SessionStreamStore
 
     path = default_database_path()
     if not path.is_file():
@@ -178,9 +185,11 @@ def _lane_coordinator(stream: str) -> str | None:
     now = datetime.now(UTC)
     for lease in SessionStreamStore(SessionStreamDatabase(path)).list_remote_projections():
         expires = store.parse_utc_timestamp(lease.get("expires_at"))
-        if (lease["stream_id"] in roots and lease.get("state") == "active" and expires is not None and expires > now
-                and lease.get("holder_harness") == TURN_HOLDER_HARNESS):
-            return lease.get("holder_task_id")
+        if lease["stream_id"] in roots and lease.get("state") == "active" and expires is not None and expires > now:
+            if lease.get("holder_harness") == TURN_HOLDER_HARNESS:
+                return lease.get("holder_task_id")
+            if lease["stream_id"] == stream and lease.get("holder_harness") == T3_HOLDER_HARNESS:
+                return seat_parent.mailbox(stream)
     return None
 
 

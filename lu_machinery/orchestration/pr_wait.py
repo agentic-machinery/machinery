@@ -671,7 +671,7 @@ def _evaluate_verdict(
     return VerdictSummary(state=report.state)
 
 
-def _parse_json_stdout(proc: subprocess.CompletedProcess[str], *, reason: str) -> Any:
+def _parse_json_stdout(proc: subprocess.CompletedProcess[str], *, reason: str, stream: bool = False) -> Any:
     if proc.returncode != 0:
         err = _safe_text((proc.stderr or proc.stdout or "").strip())
         raise ProbeError(reason, err or f"exit {proc.returncode}")
@@ -679,6 +679,13 @@ def _parse_json_stdout(proc: subprocess.CompletedProcess[str], *, reason: str) -
     if not raw:
         raise ProbeError(reason, "empty response")
     try:
+        if stream:  # The read-only broker relays --paginate, but cannot wrap the pages with --slurp.
+            pages = []
+            while raw:
+                page, end = json_depth.raw_decode(raw, max_depth=_JSON_MAX_DEPTH)
+                pages.append(page)
+                raw = raw[end:].lstrip()
+            return pages
         return json_depth.loads(raw, max_depth=_JSON_MAX_DEPTH)
     except (ValueError, RecursionError) as exc:
         raise ProbeError(reason, f"invalid JSON: {type(exc).__name__}") from exc
@@ -1211,6 +1218,23 @@ def read_repo_pull_requests(
     )
 
 
+def complete_check_runs(pages: Any) -> list[dict[str, Any]] | None:
+    """Validate the publisher's paginated checks, counting overlapping runs only once."""
+    if not isinstance(pages, list):
+        return None
+    totals: set[int] = set()
+    by_id: dict[int, dict[str, Any]] = {}
+    for page in pages:
+        if not isinstance(page, dict) or type(page.get("total_count")) is not int or not isinstance(page.get("check_runs"), list):
+            return None
+        totals.add(page["total_count"])
+        for row in page["check_runs"]:
+            if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] <= 0:
+                return None
+            by_id[row["id"]] = row
+    return list(by_id.values()) if totals == {len(by_id)} else None
+
+
 class _LiveGitHubAdapter:
     """Live GitHub reader backed by ``lu_machinery.publish.github.read`` and ``github_client``."""
 
@@ -1232,7 +1256,7 @@ class _LiveGitHubAdapter:
             )
         except (OSError, subprocess.SubprocessError, PublishBlocked, ValueError, RuntimeError) as exc:
             raise ProbeError(reason, _safe_text(str(exc))) from exc
-        return _parse_json_stdout(proc, reason=reason)
+        return _parse_json_stdout(proc, reason=reason, stream=bool(fields.get("paginate") and not fields.get("slurp")))
 
     def read_identity(self) -> str:
         if self._verdict_login:
@@ -1350,21 +1374,19 @@ class _LiveGitHubAdapter:
         return self._run_cache[run_id]
 
     def read_checks(self, repo: str, head: str) -> list[dict[str, Any]]:
-        data = self._read_json("checks", reason="github_checks_unavailable", repo=repo, sha=head)
-        if (
-            not isinstance(data, dict)
-            or type(data.get("total_count")) is not int
-            or not isinstance(data.get("check_runs"), list)
-            or data["total_count"] != len(data["check_runs"])
-        ):
+        pages = self._read_json(
+            "checks", reason="github_checks_unavailable", repo=repo, sha=head,
+            paginate=True, slurp=not os.environ.get("LU_WRITE_BOUNDARY_BROKER"),
+        )
+        if (checks := complete_check_runs(pages)) is None:
             raise ProbeError("github_checks_unavailable", "check-runs page incomplete")
         repo_slug = repo.removeprefix("github.com/")
-        located = {actions_run_id(row, repo_slug) for row in data["check_runs"] if isinstance(row, dict)} - {None}
+        located = {actions_run_id(row, repo_slug) for row in checks} - {None}
         if not located <= self._run_cache.keys():
             with contextlib.suppress(ProbeError):
                 self._read_head_runs(repo, head)
         bound = bind_workflow_runs(
-            data["check_runs"], head, repo_slug, lambda rid: self._get_run(repo, rid)
+            checks, head, repo_slug, lambda rid: self._get_run(repo, rid)
         )
         if bound is None:
             raise ProbeError("check_workflow_provenance_unknown", "could not bind check workflow provenance")

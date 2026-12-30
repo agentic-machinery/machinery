@@ -11,6 +11,9 @@ file holding an already authorized [T3 outside-agent MCP token](https://github.c
 with permission to message that thread. Keep it outside the project. Use the same
 MCP authorization across restarts. T3 scopes request IDs to the client session.
 Rotate only with the waiter stopped and outstanding wakes reconciled.
+T3 Code gives this token only after a sign-in on its own page, where a person
+picks what the waker may do. Pick the mode of the seat's thread. The tokens of
+`t3 auth session issue` are for other uses and are refused here.
 
 The temporary holder check uses one private, regular file per seat. Its single
 line is the exact recipient, one space and the thread ID. Only the handover
@@ -53,6 +56,22 @@ A crash after an external action and before acknowledgement can replay the
 delivery. The waiter cannot guarantee exactly-once effects for an action with
 no idempotency or durable result lookup. Fleet lease, attempt and expiry limits
 still apply. Keep the coordinator's mailbox consumer exclusive to the holder.
+
+## After the owner's Stop
+
+A Stop in T3 Code also stops the waking. New mail stays pending and the probe
+answers `stopped`. claude-cto gets one message for each Stop. Two things end the
+pause:
+
+- A person writes in the conversation on T3 Code's page. The waiting mail then
+  wakes the coordinator after that turn. Messages from `t3 thread send` and from
+  other agents do not count, because T3 records them as an agent's.
+- claude-cto releases that Stop. Run the waiter's command once more with
+  `--release RUN`. The message to claude-cto names the run. The running waiter
+  needs no restart.
+
+T3 v0.1.18 marks only a stopped run as `interrupted`. A crash of T3 Code gives
+`cancelled` and a failed start gives `failed`. Neither pauses the waking.
 
 ## Recovery
 

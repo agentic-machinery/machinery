@@ -618,8 +618,14 @@ def run_once(config: Config, host: Host) -> str:
         state["last_ok"] = now
         if isinstance(incident, dict) and incident.get("notified"):
             last_restart = incident.get("last_restart")
-            quiet_since = incident.get("opened", now) if last_restart is None else last_restart
-            if isinstance(quiet_since, (int, float)) and now - quiet_since >= config.incident_quiet:
+            if last_restart is None:
+                last_restart = incident.get("quiet_since", incident.get("opened", now))
+            quiet_since = json_depth.finite_number(last_restart)
+            if quiet_since is None:
+                incident.pop("last_restart", None)
+                incident["quiet_since"] = now
+                notes.append(f"incident {incident['id']} has invalid last_restart or opening time, restarting quiet period")
+            elif now - quiet_since >= config.incident_quiet:
                 state.pop("incident", None)
                 notes.append(f"incident {incident['id']} closed")
         if config.apply:

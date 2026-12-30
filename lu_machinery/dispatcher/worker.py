@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -64,6 +65,7 @@ from lu_machinery.dispatcher import (
     queue,
     runtime_context,
     scratch,
+    seat_parent,
     session_retention,
     store,
     verdict_record,
@@ -699,6 +701,19 @@ def _guard_launch_cleanup(path: Path, spec: TaskSpec, record: dict, exc: BaseExc
                 "launch cleanup failed for %s: %s", spec.task_id, _launch_cleanup_text(again))
 
 
+def _take_over_from_seat(turn: dict) -> None:
+    """Give a starting turn the live runs that a T3 Code seat before it on the stream leaves. They need no parent field."""
+    try:
+        left = seat_parent.taken_over(turn["orchestrator"]["stream"], turn["run_nonce"])
+    except (OSError, ValueError, LookupError, TypeError, RuntimeError, sqlite3.Error) as exc:
+        # The turn must start. Its workers still end and report to whoever holds the stream.
+        print(f"dispatcher: the workers of the seat before this turn are unknown: {type(exc).__name__}", file=sys.stderr)
+        return
+    known = turn.get(lineage.ADOPTED_CHILDREN_KEY) or []
+    if new := [run for run in left if run not in known]:
+        turn[lineage.ADOPTED_CHILDREN_KEY] = [*known, *new]
+
+
 def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, progress: dict | None = None,
           scope_limits: tuple[int, int, float] | None = None,
           memory_limits: admission.dispatch_isolation.ScopeMemoryLimits | None = None) -> None:
@@ -733,6 +748,7 @@ def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, p
         predecessor = None
         if "orchestrator" in record:
             predecessor = lineage.adopt(record, prompt, lease_digest=(progress or {}).get("predecessor_lease_digest"))
+            _take_over_from_seat(record)
         try:
             store.create(record, prompt)
         except FileExistsError as exc:
@@ -4509,10 +4525,31 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
     def owner_alive(record: Mapping) -> bool:
         return bool(record.get("pid")) and worker_liveness(dict(record)) is not False
 
+    def damaged(task_id: str, nonce: str, reason: str) -> None:
+        # A later, ordinary copy failure has a different body and must still be deliverable.
+        key = store.digest(f"placed-artifacts-unreadable:{task_id}:{nonce}".encode())
+        try:
+            change_audit._alert(key, f"The artifact files of task {task_id} could not be copied from "
+                                     f"{hands.server} ({reason}). The run remains charged on that server. "
+                                     "See docs/runbooks/placement.md.")
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:  # an unavailable mailbox must not block other copies
+            logging.getLogger(__name__).warning("placed artifact alert for %s: %s", task_id, type(exc).__name__)
+
     def current(task_id: str, nonce: str) -> Mapping | None:
-        record = store.read(task_id, missing_ok=True, tasks_root=tasks)
-        if not record or record.get("run_nonce") != nonce:
+        try:
+            record = store.read(task_id, missing_ok=True, tasks_root=tasks)
+        except (OSError, ValueError) as exc:
+            raise placement.PlacementError("task_record_invalid") from exc
+        if record is None:
             return None
+        if (record.get("task_id") != task_id or not isinstance(record.get("run_nonce"), str)
+                or not isinstance(record.get("status"), str) or record["status"] not in store.ACTIVE | store.TERMINAL):
+            raise placement.PlacementError("task_record_invalid")
+        if record["run_nonce"] != nonce:
+            return None
+        location = record.get("placement_settings_file")
+        if location is not None and hands.server not in placement.PlacementConfiguration.load(location).servers:
+            raise placement.PlacementError("placement_settings_invalid")
         if settled_run is not None and record["status"] in store.ACTIVE and record.get("pid") and not owner_alive(record):
             # _observe recovers and mirrors the sidecar before ordinary terminal cleanup.
             record = _observe(record, placement_reconcile=False)
@@ -4555,7 +4592,7 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
     placement.reconcile(placement.ChargeIndex(placement.state_directory(tasks)), {hands.server: hands},
                         read_record=current, creator_alive=creator_alive,
                         supervisor_alive=owner_alive if settled_run is not None else lambda r: bool(r.get("pid")),
-                        collect=collect, start=settled_run is None)
+                        collect=collect, start=settled_run is None, on_damage=damaged if settled_run else None)
     if settled_run is None:
         from lu_machinery.telemetry.emit import emit_event
 
@@ -4586,6 +4623,29 @@ def _mirror_copy(run: placement.PlacementRun) -> None:
         store.replace(current, path, require_existing=True, settlement_retry=True)
 
 
+def restore_placed_retry(task: str, nonce: str) -> None:
+    """Recreate a lost journal only for the exact terminal run still retained by the peer."""
+    record = store.read(task, nonce)
+    if not record or record.get("task_id") != task or not _finished(record) or not (server := _placed_server(record)):
+        raise ValueError("expected a settled placed run")
+    config = placement.PlacementConfiguration.load(record.get("placement_settings_file"))
+    index = placement.ChargeIndex(placement.state_directory(store.record_path(task).parent))
+    charge = placement.Charge(server, task, nonce, placement.run_hash(task, nonce), 0, "")
+    path = index._path(server, task, nonce).with_suffix(".kept")
+    sidecar = placement.PlacementRun.record_path(index.durable_root, task, nonce)
+    launch = placement._read_placement_record(sidecar)["current_launch"]
+    placement._kept_record(index, charge, launch)
+    answer = config.hands(server).get(charge.h, launch, "kept-launch", 0, 32, timeout=config.settings.import_seconds)
+    if answer != str(launch).encode():
+        raise ValueError("placement identity mismatch")
+    with store.task_state_lock(path):
+        state = placement._kept_record(index, charge, launch)
+        if (index.lookup(server, task, nonce) or not _finished(state)
+                or state["artifacts"]["state"] != "kept"):
+            raise ValueError("expected an uncharged retained copy")
+        placement._journal_kept(index, path, charge, state, config, restored=True)
+
+
 def fetch_placed_artifacts(task: str, nonce: str) -> dict:
     """Explicitly collect a deferred tree within the original hard safety limits."""
     record = store.read(task, nonce)
@@ -4604,7 +4664,7 @@ def fetch_placed_artifacts(task: str, nonce: str) -> dict:
 def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
     """Copy a placed run's artifact files and write-recovery bundle to main; False when the peer must keep them.
 
-    Each failure sends one message whose key names the run. A message that cannot be sent raises, and the run
+    Each distinct refusal sends one message whose key names the run and reason. A message that cannot be sent raises, and the run
     stays charged until a later pass sends it.
     """
     keep = False
@@ -4612,7 +4672,7 @@ def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
     if outcome["state"] == "kept":
         keep = True
         record = run.read()
-        key = store.digest(f"placed-artifacts:{record['task_id']}:{record['nonce']}".encode())
+        key = store.digest(f"placed-artifacts:{record['task_id']}:{record['nonce']}:{outcome['error']}".encode())
         change_audit._alert(key, f"The artifact files of task {record['task_id']} could not be copied from "
                                  f"{outcome['server']} ({outcome['error']}). That server keeps the run directory as "
                                  f"trash/{outcome['run']} in its state root. See docs/runbooks/placement.md.")
@@ -4620,7 +4680,7 @@ def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
     if recovery["state"] == "kept":
         keep = True
         record = run.read()
-        key = store.digest(f"placed-recovery:{record['task_id']}:{record['nonce']}".encode())
+        key = store.digest(f"placed-recovery:{record['task_id']}:{record['nonce']}:{recovery['error']}".encode())
         change_audit._alert(key, f"The unfinished work of task {record['task_id']} could not be copied from "
                                  f"{recovery['server']} ({recovery['error']}). That server keeps the run directory as "
                                  f"trash/{recovery['run']} in its state root. See docs/runbooks/placement.md.")
@@ -6205,11 +6265,19 @@ def _own_child_reply(record: dict, nonce: str | None) -> dict:
     digest checked by the recorder) to a running task in the review's repository, at the reviewed head:
     - the task that ordered the review, whatever the PR's branch is called, or
     - the task that main's ownership ledger names as the PR's owner, whoever ordered the review.
+    A T3 Code seat has no task. It, and a turn that holds the stream after it, read through ``_stream_reply``.
     A review of the task's recorded branch is compared with its own worktree, any other with the PR's live head.
     ``--run-nonce`` is required. Bound attempts (#1812) and ordinary read-only children (#3035) use
     ``_direct_child_reply``. Anyone else gets a typed reason, no reply. Opt-in, so plain ``wait`` output stays an
     exact copy of the record (task_record_store.is_identical_copy).
     """
+    caller = _text(os.environ.get(ownership.TASK_ID_ENV))
+    try:
+        t3_seat = seat_parent.caller(os.environ)
+    except seat_parent.SeatRefused:
+        return {"result_unavailable": "seat_not_proved"}
+    if t3_seat is not None or (caller and seat_parent.KEY in record):
+        return _stream_reply(record, nonce, t3_seat)
     review_branch = _text(record.get("review_branch"))
     bound = not review_branch and _is_bound_attempt(record)
     ordinary = (record.get("schema_version") == 2 and record.get("mode") == "read-only"
@@ -6217,7 +6285,6 @@ def _own_child_reply(record: dict, nonce: str | None) -> dict:
                 and not any(key in record for key in ("review_branch", "review_attempt", "review_mode", "review_access")))
     if record.get("status") != "done" or not (review_branch or bound or ordinary):
         return {"result_unavailable": "not_a_done_review"}
-    caller = _text(os.environ.get(ownership.TASK_ID_ENV))
     parent_id = _text(record.get("parent_task_id"))
     if not caller or not parent_id:
         return {"result_unavailable": "caller_not_parent"}
@@ -6263,6 +6330,32 @@ def _own_child_reply(record: dict, nonce: str | None) -> dict:
         return {"result": reply}
     except (recorder.RecordError, OSError, ValueError) as exc:
         return {"result_unavailable": f"result_unreadable: {exc}"[:200]}
+
+
+def _stream_reply(record: dict, nonce: str | None, seat: seat_parent.Seat | None) -> dict:
+    """The sealed reply of any finished run of a stream, for the seat or turn that holds the stream now.
+
+    ``stage-result`` proves the caller and checks the result in the same way. A review of a branch must still name
+    the pull request's present commit.
+    """
+    from lu_machinery.dispatcher import task_inputs
+
+    if nonce is None:
+        return {"result_unavailable": "run_nonce_required"}
+    try:
+        caller = task_inputs.authorize_caller(os.environ, seat=seat)
+        reply = task_inputs.verify_source(record["task_id"], nonce, caller=caller, allow_no_changes=True).data
+        if record.get("review_branch"):
+            repo_id = _record_repo_id(record)
+            refusal = "review_not_of_parent_branch" if repo_id is None else _review_head_refusal(record, repo_id, "parent")
+            if refusal:
+                return {"result_unavailable": refusal}
+        return {"result": reply.decode("utf-8")}
+    except (OSError, UnicodeDecodeError) as exc:
+        return {"result_unavailable": f"result_unreadable: {type(exc).__name__}"}
+    except ValueError as exc:
+        code = task_inputs.refusal_code(exc)
+        return {"result_unavailable": "caller_not_parent" if code == "caller_not_source_starter" else code}
 
 
 def _is_bound_attempt(record: dict) -> bool:

@@ -4273,19 +4273,24 @@ def _review_github(repository: str) -> _ReviewGitHub:
     )
 
 
-def _review_repository_root(repository: str, root: Path) -> Path:
+def _review_repository_root(repository: str, root: Path | None = None) -> Path:
     """The registered primary checkout of the task's target repository (either baked slug of its row).
 
     ``root`` is only where the recorder was started. From there the resolver finds a sibling, but it takes the
     default repository to be ``root`` itself; started in another repository, that one is ``LU_PRODUCT_ROOT``.
+    Without ``root`` the current folder does not matter: a queued start runs in the task store, which is no repository.
     """
-    from lu_machinery.common.repo_root import MachineryConfigError, configured_product_root, main_checkout_root
+    from lu_machinery.common.repo_root import configured_product_root, main_checkout_root
 
     try:
         repo = resolve_payload_fleet_repo(repository, repos=load_fleet_repos()).repo
     except FleetRepoError as exc:
         raise RecordError(f"review repository is not uniquely registered: {exc}") from None
     try:
+        if root is None:
+            from lu_machinery.dispatcher.git import resolve_repo
+
+            root = resolve_repo(repo.key)[0]
         try:
             return resolve_review_repository(root, repo.key, mode="pr")
         except TargetResolutionError:
@@ -4293,7 +4298,7 @@ def _review_repository_root(repository: str, root: Path) -> Path:
             if product is None:
                 raise
             return resolve_review_repository(main_checkout_root(product), repo.key, mode="pr")
-    except (FleetRepoError, TargetResolutionError, MachineryConfigError, OSError, subprocess.TimeoutExpired):
+    except (TargetResolutionError, ValueError, OSError, subprocess.SubprocessError):  # both registry errors are ValueErrors
         raise RecordError("review repository checkout unavailable") from None
 
 
@@ -6343,7 +6348,6 @@ def budget_check(
     ``unrecorded_rounds`` names charged or reserved heads without a published verdict.
     ``head``, when given, must be the PR's current head. ``next_round`` asks for a write that will push onto it.
     """
-    root = _repo_root()
     from lu_machinery.common.task_store_paths import tasks_dir
 
     task_root = task_root or tasks_dir()
@@ -6359,7 +6363,7 @@ def budget_check(
         raise RecordError("PR head unavailable")
     if head is not None and head != sha:
         raise RecordError(f"PR #{number} head is {sha[:12]}, not the review head {head[:12]}")
-    review_root = _review_repository_root(repository, root)
+    review_root = _review_repository_root(repository)
     adapter = GitHubAdapter(review_root)
     # Match the dispatcher's authorship check. Only previously admitted red-team
     # history may survive the second enumeration of the same pinned branch.

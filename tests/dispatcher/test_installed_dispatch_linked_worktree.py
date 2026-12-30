@@ -14,11 +14,14 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import get_args
+
+import pytest
 
 from tests.dispatcher.conftest import await_file
 from tests.helpers import current_sol
@@ -44,6 +47,79 @@ def _git(cwd: Path, *args: str) -> str:
         text=True,
         timeout=60,
     ).stdout.strip()
+
+
+@pytest.mark.parametrize("reader", [False, True])
+def test_lesson_checkout_keeps_the_page_and_its_versions_without_another_course(sandbox, reader):
+    """A page order used to bring every course and archived blob. A reader needs just the named page."""
+    page = "site/src/data/bio/entries/anna/entry.json"
+    other = "site/src/data/bio/entries/ivan/entry.json"
+    history = "site/src/data/history/lessons/kyiv/lesson.json"
+    blobs = "site/page-versions/blobs"
+    saved, unrelated, owned = "a" * 64, "b" * 64, "e" * 64
+    version = f"site/page-versions/bio/anna/{'c' * 64}/manifest.json"
+    for name in (page, other, history, "site/src/data/history/retired.mjs", "docs/runbooks/new-page.md",
+                 "plans/history-drafts/kyiv/text.md", f"{blobs}/{saved}", f"{blobs}/{unrelated}", f"{blobs}/{owned}", version):
+        path = sandbox.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"files": {page: saved}}) if name == version else name)
+    _git(sandbox.repo, "add", ".")
+    _git(sandbox.repo, "commit", "-qm", "page and archived copies")
+    _git(sandbox.repo, "push", "origin", "main")
+    flags = (["--page", "bio/anna"] if reader else
+             ["--mode", "workspace-write", "--owned-path", page, "--owned-path", f"{blobs}/{owned}"])
+    task = sandbox.dispatch("blocked", *flags)
+    tree = Path(json.loads((sandbox.tasks / f"{task[0]}.json").read_text())["cwd"])
+    await_file(sandbox.tasks / f"{task[0]}.started")
+    try:
+        assert (tree / page).is_file()
+        assert not (tree / history).exists()
+        assert (tree / other).is_file() == (not reader)
+        assert (tree / version).is_file() and (tree / blobs / saved).is_file()
+        assert not (tree / blobs / unrelated).exists()
+        assert (tree / blobs / owned).is_file() == (not reader)
+        assert (tree / "docs/runbooks/new-page.md").is_file()
+        if reader:
+            assert not (tree / "plans/history-drafts/kyiv/text.md").exists()
+        else:
+            assert (tree / "site/src/data/history/retired.mjs").is_file()
+            for name in (f"{blobs}/{'d' * 64}", "site/src/data/history/new.json"):
+                (tree / name).parent.mkdir(parents=True, exist_ok=True)
+                (tree / name).write_text("new")
+                _git(tree, "add", name)
+                assert _git(tree, "show", f":{name}") == "new"
+            _git(tree, "restore", "--staged", "--worktree", "--", blobs, "site/src/data/history/new.json")
+            _git(tree, "sparse-checkout", "add", "--", "/site/src/data/**", "/site/page-versions/blobs/**")
+            assert (tree / history).is_file() and (tree / blobs / unrelated).is_file()
+        assert _git(tree, "status", "--porcelain") == ""
+    finally:
+        (sandbox.tasks / f"{task[0]}.release").touch()
+        sandbox.settle(task, expected=0 if reader else 1)
+
+
+def test_course_writer_can_expand_for_site_checks_despite_non_utf8_filenames(sandbox):
+    """A raw Git name broke pattern encoding, and course orders without a slug lacked the expansion command."""
+    unusual = sandbox.repo / "docs" / os.fsdecode(b"old-\xe9.md")
+    history = Path("site/src/data/history/lessons/kyiv/lesson.json")
+    for path in (unusual, sandbox.repo / history):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fixture")
+    _git(sandbox.repo, "add", ".")
+    _git(sandbox.repo, "commit", "-qm", "course and legacy filename")
+    _git(sandbox.repo, "push", "origin", "main")
+    task = sandbox.dispatch("blocked", "--mode", "workspace-write", "--owned-path", "site/src/data/bio/**")
+    await_file(sandbox.tasks / f"{task[0]}.started")
+    try:
+        tree = Path(json.loads((sandbox.tasks / f"{task[0]}.json").read_text())["cwd"])
+        assert not (tree / history).exists()
+        brief = (sandbox.tasks / f"{task[0]}.prompt").read_text()
+        command = re.search(r"git sparse-checkout add .*", brief)
+        assert command
+        _git(tree, *shlex.split(command[0])[1:])
+        assert (tree / history).is_file()
+    finally:
+        (sandbox.tasks / f"{task[0]}.release").touch()
+        sandbox.settle(task, expected=1)
 
 
 def test_installed_dispatch_from_linked_product_worktree_stays_installed(tmp_path):

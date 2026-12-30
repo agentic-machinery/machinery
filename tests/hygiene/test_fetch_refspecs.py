@@ -256,17 +256,6 @@ def test_scheduled_hygiene_heals_stale_refspec_before_fetch(tmp_path: Path, monk
     monkeypatch.setattr(cleanup, "find_orphaned_worktree_directories", lambda _repo: [])
     monkeypatch.setattr(cleanup, "_git_maintenance", lambda _repo, *, apply: {"ok": True})
     monkeypatch.setattr(cleanup, "sweep_review_temp_orphans", lambda: {"errors": 0})
-    monkeypatch.setattr(
-        cleanup,
-        "sweep_tmp_leaks",
-        lambda apply=False: {
-            "errors": 0,
-            "roots_reaped": 0,
-            "bytes_freed": 0,
-            "candidates": 0,
-            "skipped_live": 0,
-        },
-    )
 
     result = cleanup._repo_result(repo, apply=True)
 

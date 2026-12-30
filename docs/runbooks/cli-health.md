@@ -144,7 +144,7 @@ Suggested PromQL alert expressions (configured in `infra-private`):
 - Behind CLI: `lu_cli_health_behind == 1`
 - Signed-out CLI: `lu_cli_health_signed_in == 0`
 - Failing probe: `lu_cli_health_check_ok == 0`
-- Stale collector output: `time() - lu_cli_health_last_run_timestamp_seconds > 7200`
+- Stale collector output: `time() - lu_cli_health_last_run_timestamp_seconds > 25200` (`interval_s + margin_s` from `cli_health_schedule` in `lu_machinery/config/stack_pins.yaml`; `lu-cli-health.timer` runs every 6h)
 
 ## Security & Failure Semantics
 

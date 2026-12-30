@@ -169,7 +169,8 @@ class GitHub:
             definitions.append(f"$ref{i}:String!")
             aliases.add(f"r{i}")
             fields.append(
-                f"r{i}:ref(qualifiedName:$ref{i}) {{name prefix target {{oid ... on Commit {{committedDate}}}}}}"
+                f"r{i}:ref(qualifiedName:$ref{i}) {{name prefix branchProtectionRule {{id}} rules(first:1) {{totalCount}} "
+                "target {oid ... on Commit {committedDate}}}"
             )
             if cursors is not None:
                 definitions.extend([f"$head{i}:String!", f"$after{i}:String"])
@@ -182,6 +183,27 @@ class GitHub:
                     " {totalCount pageInfo {hasNextPage endCursor} nodes {number state headRefName headRefOid"
                     " headRepository {nameWithOwner}}}"
                 )
+        return self._query(definitions, variables, fields, aliases)
+
+    def open_pr_page(self, after: str | None) -> dict:
+        owner, repo = self.repo.split("/")
+        connection = (
+            "pullRequests(states:OPEN,orderBy:{field:CREATED_AT,direction:ASC},first:100,after:$after)"
+            " {totalCount pageInfo {hasNextPage endCursor} nodes {number state headRefName headRefOid"
+            " headRepository {nameWithOwner} baseRefName baseRepository {nameWithOwner}}}"
+        )
+        result = self._query(
+            ["$owner:String!", "$repo:String!", "$after:String"],
+            {"owner": owner, "repo": repo, "after": after},
+            [connection],
+            {"databaseId", "nameWithOwner", "pullRequests"},
+        )
+        page = result["pullRequests"]
+        if not isinstance(page, dict):
+            raise Unknown("malformed open PR page")
+        return page
+
+    def _query(self, definitions: list[str], variables: dict, fields: list[str], aliases: set[str]) -> dict:
         query = (
             f"query({','.join(definitions)})"
             " {repository(owner:$owner,name:$repo) {databaseId nameWithOwner " + " ".join(fields) + "}}"
@@ -197,6 +219,13 @@ class GitHub:
         ):
             raise Unknown("incomplete or inconsistent branch batch")
         return data
+
+    def ls_remote(self) -> str:
+        # Protocol v0 advertises the refs in one HTTP response. GraphQL refs uses offset cursors.
+        if self.remaining <= 0:
+            raise BudgetReached("budget exhausted during discovery")
+        self.remaining -= 1
+        return git("-c", "protocol.version=0", "ls-remote", "--heads", "--refs", f"https://github.com/{self.repo}.git")
 
     def iter_pages(self, endpoint: str) -> Iterator[list[dict]]:
         """Yield each validated page; a full final page also requires an empty sentinel page."""
@@ -291,76 +320,59 @@ def branch_record(data: dict) -> tuple[str, str, bool]:
     return name, sha(commit.get("sha")), data["protected"]
 
 
-def _read_branches(api: GitHub) -> list[tuple[str, str, bool]]:
-    """Read branch inventory, retrying boundedly on cross-page pagination shifts."""
-    for _ in ("first", "second", "third"):
-        branches: list[tuple[str, str, bool]] = []
-        seen: set[str] = set()
-        shifted = False
-        for page_items in api.iter_pages("branches"):
-            page_seen: set[str] = set()
-            for item in page_items:
-                record = branch_record(item)
-                name = record[0]
-                if name in page_seen:
-                    raise Unknown("inconsistent branch inventory")
-                page_seen.add(name)
-                if name in seen:
-                    shifted = True
-                    break
-                seen.add(name)
-                branches.append(record)
-            if shifted:
-                break
-        if not shifted:
-            return branches
-    raise Unknown("inconsistent branch inventory")
+def _read_branches(api: GitHub) -> dict[str, str]:
+    """Take one ref advertisement. Protection comes from the exact ref batch and final REST read."""
+    heads = {}
+    for line in api.ls_remote().splitlines():
+        oid, sep, ref = line.partition("\t")
+        if not sep or not ref.startswith("refs/heads/"):
+            raise Unknown("malformed branch inventory")
+        name = branch_name(ref.removeprefix("refs/heads/"))
+        if name in heads:
+            raise Unknown("inconsistent branch inventory")
+        heads[name] = sha(oid)
+    return heads
 
 
 def _read_open_prs(api: GitHub) -> frozenset[tuple[int, str, str, str, str]]:
-    """Read open PRs, retrying boundedly on cross-page pagination shifts."""
-    for _ in ("first", "second", "third"):
-        prs: set[tuple[int, str, str, str, str]] = set()
-        numbers: set[int] = set()
-        shifted = False
-        for page_items in api.iter_pages("pulls?state=open"):
-            page_numbers: set[int] = set()
-            for pr in page_items:
-                head, base = pr.get("head"), pr.get("base")
-                number = pr.get("number")
-                if (
-                    pr.get("state") != "open"
-                    or type(number) is not int
-                    or number <= 0
-                    or number in page_numbers
-                    or not isinstance(head, dict)
-                    or not isinstance(base, dict)
-                ):
-                    raise Unknown("malformed open PR")
-                page_numbers.add(number)
-                if number in numbers:
-                    shifted = True
-                    break
-                numbers.add(number)
-                head_repo, base_repo = head.get("repo"), base.get("repo")
-                if not isinstance(head_repo, dict) or not isinstance(base_repo, dict):
-                    raise Unknown("unknown PR repository")
-                if repository(base_repo.get("full_name")).lower() != api.repo.lower():
-                    raise Unknown("PR base repository mismatch")
-                prs.add(
-                    (
-                        number,
-                        repository(head_repo.get("full_name")).lower(),
-                        branch_name(head.get("ref")),
-                        sha(head.get("sha")),
-                        branch_name(base.get("ref")),
-                    )
+    """Page by creation cursor, rejecting incomplete evidence before authorizing any deletion."""
+    prs = set()
+    numbers = set()
+    cursors: set[str] = set()
+    after = None
+    total = None
+    while True:
+        page = api.open_pr_page(after)
+        if total is None and isinstance(page, dict):
+            total = page.get("totalCount")
+        nodes = _pr_nodes(page, total)
+        for pr in nodes:
+            number = pr.get("number")
+            if (
+                pr.get("state") != "OPEN"
+                or type(number) is not int
+                or number <= 0
+                or number in numbers
+            ):
+                raise Unknown("malformed open PR")
+            numbers.add(number)
+            head, base = pr.get("headRepository"), pr.get("baseRepository")
+            if not isinstance(head, dict) or not isinstance(base, dict):
+                raise Unknown("unknown PR repository")
+            if repository(base.get("nameWithOwner")).lower() != api.repo.lower():
+                raise Unknown("PR base repository mismatch")
+            prs.add(
+                (
+                    number,
+                    repository(head.get("nameWithOwner")).lower(),
+                    branch_name(pr.get("headRefName")),
+                    sha(pr.get("headRefOid")),
+                    branch_name(pr.get("baseRefName")),
                 )
-            if shifted:
-                break
-        if not shifted:
+            )
+        after = _next_pr_cursor(page, len(numbers), cursors)
+        if after is None:
             return frozenset(prs)
-    raise Unknown("open PR pagination shifted")
 
 
 def read_evidence(api: GitHub, *, allow_private: bool = False) -> tuple[Evidence, dict[str, str]]:
@@ -375,7 +387,7 @@ def read_evidence(api: GitHub, *, allow_private: bool = False) -> tuple[Evidence
         raise Unknown("repository ID unknown or changed")
     api.repository_id = repo_id
     default = branch_name(repo.get("default_branch"))
-    name, revision, _ = branch_record(api.object(f"branches/{quote(default, safe='')}"))
+    name, revision, protected = branch_record(api.object(f"branches/{quote(default, safe='')}"))
     if name != default:
         raise Unknown("default branch mismatch")
     content = api.object(f"contents/{KEEP_PATH}?ref={revision}")
@@ -391,7 +403,7 @@ def read_evidence(api: GitHub, *, allow_private: bool = False) -> tuple[Evidence
         raise Unknown("keep blob mismatch")
     keep = frozenset(branch_name(line) for line in text.splitlines() if line and not line.startswith("#"))
     branches = _read_branches(api)
-    if (default, revision) not in {(b[0], b[1]) for b in branches}:
+    if branches.get(default) != revision:
         raise Unknown("inconsistent branch inventory")
     prs = _read_open_prs(api)
     return Evidence(
@@ -399,10 +411,10 @@ def read_evidence(api: GitHub, *, allow_private: bool = False) -> tuple[Evidence
         revision,
         blob,
         keep,
-        frozenset(b[0] for b in branches if b[2] and not b[0].startswith(MERGE_QUEUE_PREFIX)),
+        frozenset({default}) if protected else frozenset(),
         prs,
         private,
-    ), {name: head for name, head, _ in branches}
+    ), branches
 
 
 def read_candidate(api: GitHub, name: str) -> Candidate:
@@ -486,7 +498,46 @@ def _batch_candidate(ref: object, name: str) -> Candidate | None:
         or not isinstance(target, dict)
     ):
         raise Unknown("inconsistent branch batch")
-    return Candidate(name, sha(target.get("oid")), utc_timestamp(target.get("committedDate")), False)
+    # Classic branch protection and active rulesets both veto deletion. Missing fields are unknown.
+    rules = ref.get("rules")
+    protected = (
+        "branchProtectionRule" not in ref
+        or ref["branchProtectionRule"] is not None
+        or not isinstance(rules, dict)
+        or type(rules.get("totalCount")) is not int
+        or rules["totalCount"] != 0
+    )
+    return Candidate(name, sha(target.get("oid")), utc_timestamp(target.get("committedDate")), protected)
+
+
+def _pr_nodes(page: object, total: object) -> list[dict]:
+    if not isinstance(page, dict) or type(page.get("totalCount")) is not int or page["totalCount"] != total:
+        raise Unknown("inconsistent PR count")
+    nodes, info = page.get("nodes"), page.get("pageInfo")
+    if not isinstance(nodes, list) or len(nodes) > 100 or not isinstance(info, dict):
+        raise Unknown("malformed PR page")
+    if any(not isinstance(node, dict) for node in nodes):
+        raise Unknown("malformed PR page")
+    return nodes
+
+
+def _next_pr_cursor(page: dict, count: int, cursors: set[str]) -> str | None:
+    info = page["pageInfo"]
+    if "endCursor" not in info:
+        raise Unknown("missing PR cursor")
+    cursor = info["endCursor"]
+    total = page["totalCount"]
+    complete = count == total and info.get("hasNextPage") is False
+    if not page["nodes"] and complete:
+        return None
+    if not isinstance(cursor, str) or not cursor or cursor in cursors:
+        raise Unknown("invalid PR cursor")
+    if complete:
+        return None
+    if count >= total or not page["nodes"] or info.get("hasNextPage") is not True:
+        raise Unknown("incomplete PR page")
+    cursors.add(cursor)
+    return cursor
 
 
 def _closed_match(api: GitHub, page: dict, name: str, head: str, ref: object, numbers: set[int]) -> bool:
@@ -496,12 +547,7 @@ def _closed_match(api: GitHub, page: dict, name: str, head: str, ref: object, nu
     cursors: set[str] = set()
     match = False
     while True:
-        if not isinstance(page, dict) or type(page.get("totalCount")) is not int or page["totalCount"] != total:
-            raise Unknown("inconsistent closed PR count")
-        nodes, info = page.get("nodes"), page.get("pageInfo")
-        if not isinstance(nodes, list) or len(nodes) > 100 or not isinstance(info, dict):
-            raise Unknown("malformed closed PR page")
-        for pr in nodes:
+        for pr in _pr_nodes(page, total):
             if (
                 not isinstance(pr, dict)
                 or type(pr.get("number")) is not int
@@ -522,16 +568,9 @@ def _closed_match(api: GitHub, page: dict, name: str, head: str, ref: object, nu
                 raise Unknown("unknown PR repository")
             if repository(owner.get("nameWithOwner")).lower() == api.repo.lower() and oid == head:
                 match = True
-        if "endCursor" not in info:
-            raise Unknown("missing closed PR cursor")
-        cursor = info["endCursor"]
-        if nodes and (not isinstance(cursor, str) or not cursor or cursor in cursors):
-            raise Unknown("invalid closed PR cursor")
-        if count == total and info.get("hasNextPage") is False:
+        cursor = _next_pr_cursor(page, count, cursors)
+        if cursor is None:
             return match
-        if count >= total or not nodes or info.get("hasNextPage") is not True:
-            raise Unknown("incomplete closed PR page")
-        cursors.add(cursor)
         more = api.batch((name,), {name: cursor})
         if more["r0"] != ref:
             raise Unknown("branch changed during closed PR pagination")
@@ -572,12 +611,35 @@ def validate_source(api: GitHub, evidence: Evidence) -> None:
         raise Unknown("execution requires the current trusted default-branch revision")
 
 
+def _default_protection(api: GitHub, evidence: Evidence) -> dict:
+    """Compare discovery's exact-ref fields with REST on a ref normally excluded from batches."""
+    name = evidence.default
+    ref = api.batch((name,), None)["r0"]
+    candidate = _batch_candidate(ref, name)
+    if candidate is None or candidate.sha != evidence.revision:
+        raise Unknown("default ref absent or changed during protection check")
+    classic = ref.get("branchProtectionRule")
+    classic_id = classic.get("id") if isinstance(classic, dict) else None
+    rules = ref.get("rules")
+    count = rules.get("totalCount") if isinstance(rules, dict) else None
+    if (
+        "branchProtectionRule" not in ref
+        or (classic is not None and (not isinstance(classic_id, str) or not classic_id))
+        or type(count) is not int
+        or count < 0
+        or candidate.protected != (name in evidence.protected)
+    ):
+        raise Unknown("unknown or inconsistent default branch protection")
+    return {"name": name, "rest": name in evidence.protected, "classic": classic is not None, "rules": count}
+
+
 def cleanup(
     api: GitHub,
     now: datetime,
     *,
     allow_private: bool = False,
     require_closed_pr: bool = False,
+    dry_run: bool = False,
 ) -> dict:
     report: dict = {
         "deleted": [],
@@ -587,12 +649,16 @@ def cleanup(
         "git_version": git("--version").strip(),
         "clock_utc": now.isoformat(),
     }
+    if dry_run:
+        report["would_delete"] = []
     try:
         if now.tzinfo != UTC:
             raise Unknown("clock must be UTC")
         initial, heads = read_evidence(api, allow_private=allow_private)
         validate_source(api, initial)
         report["source_sha"] = initial.revision
+        if dry_run:
+            report["default_protection"] = _default_protection(api, initial)
         excluded = _excluded(initial, api.repo)
         pending = []
         for name in heads:
@@ -641,6 +707,12 @@ def cleanup(
                 if api.remaining < 7 + int(require_closed_pr):
                     raise BudgetReached
                 fresh, inventory = read_evidence(api, allow_private=allow_private)
+                if (
+                    fresh.default != initial.default
+                    or fresh.revision != initial.revision
+                    or fresh.protected != initial.protected
+                ):
+                    raise Unknown("default branch or protection changed")
                 try:
                     current: Candidate | None = read_candidate(api, name)
                 except BranchNotFound:
@@ -660,8 +732,12 @@ def cleanup(
                         }
                     )
                     continue
-                delete(current)
-                report["deleted"].append({"name": name, "sha": current.sha})
+                receipt = {"name": name, "sha": current.sha}
+                if dry_run:
+                    report["would_delete"].append(receipt)
+                else:
+                    delete(current)
+                    report["deleted"].append(receipt)
             except BudgetReached:
                 # The cap is checked before each read, including retries and pagination.
                 # No push can start with partial evidence.
@@ -681,14 +757,19 @@ def main(argv: list[str] | None = None) -> int:
         description="Delete eligible GitHub branches at least 48 hours old.\n"
         "Use only in the default-branch scheduled/manual workflow; never for local worktree cleanup.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"Example: python -m {_mod('hygiene', 'remote_branch_cleanup')} --repo owner/name\n"
-        "Outputs: JSON stdout and GITHUB_STEP_SUMMARY; conditional remote branch deletes.\n"
+        epilog=f"Example: python -m {_mod('hygiene', 'remote_branch_cleanup')} --repo owner/name --dry-run\n"
+        "Outputs: JSON stdout and GITHUB_STEP_SUMMARY; --dry-run reports would_delete without pushing.\n"
         "Exit codes: 0 completed (possibly deferred by budget); 1 unknown evidence or deletion failure.\n"
         "Related: docs/runbooks/remote-branch-cleanup.md, #10945.\n"
         "Requires GH_TOKEN and GitHub Actions event/ref/SHA environment; no local apply mode.",
     )
     parser.add_argument(
         "--repo", required=True, help="Exact owner/repository identity, e.g. owner/name"
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Compare default branch protection and report eligible branches without deleting them (default off)",
     )
     parser.add_argument(
         "--allow-private",
@@ -707,15 +788,13 @@ def main(argv: list[str] | None = None) -> int:
             raise Unknown("missing or mismatched workflow identity/token")
         client = GitHub(repo, os.environ["GH_TOKEN"])
         now = datetime.now(UTC)
-        if args.allow_private or args.require_closed_pr:
-            report = cleanup(
-                client,
-                now,
-                allow_private=args.allow_private,
-                require_closed_pr=args.require_closed_pr,
-            )
-        else:
-            report = cleanup(client, now)
+        report = cleanup(
+            client,
+            now,
+            allow_private=args.allow_private,
+            require_closed_pr=args.require_closed_pr,
+            dry_run=args.dry_run,
+        )
     except Unknown as exc:
         report = {"deleted": [], "failures": [{"reason": str(exc)}]}
     rendered = json.dumps(report, ensure_ascii=True, indent=2)

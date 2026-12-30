@@ -60,7 +60,7 @@ from typing import IO, Any, cast, overload
 from lu_machinery import config, config_layer
 from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import tasks_dir
-from lu_machinery.dispatcher import placement, store
+from lu_machinery.dispatcher import placement, seat_parent, store
 from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.orchestration.task_record_store import task_state_lock
 
@@ -498,8 +498,25 @@ def _view(ticket: Ticket, alive: bool, position: int, closed: Mapping[str, str])
     return shown
 
 
-def rows(tasks: Path) -> list[dict[str, Any]]:
-    """The starts that still wait, first in line first, for the Monitor. Reads only; a dead one has ``waiter_alive`` false."""
+def owner_place_waits(visible: Iterable[Ticket], tasks: Path) -> dict[str, dict[str, Any]]:
+    """Owner-place details for local Monitor lists, read from one holder inventory per list."""
+    waiting = [ticket for ticket in visible if ticket.get("waiting_owner_cap") is True
+               and ticket.get("limits") == ["queue_order"] and not ticket.get("cancelling")
+               and isinstance(ticket.get("queued_at"), str)]
+    if not waiting:
+        return {}
+    # A waiter whose turn is next is still a waiter. Count the orders ahead of the first owner-place wait.
+    try:
+        holders = active_owner_tasks(tasks=tasks, before=min(waiting, key=_order))
+    except (OSError, ValueError, KeyError, TypeError):
+        holders = []  # an unreadable holder inventory must not hide the rest of the queue
+    return {ticket["run_nonce"]: {"holders": holders[:MAX_OWNER_TASKS],
+                                  "since": ticket.get("limits_since") or ticket["queued_at"]}
+            for ticket in waiting}
+
+
+def rows(tasks: Path, *, include_owner_places: bool = False) -> list[dict[str, Any]]:
+    """The starts that still wait, first in line first. Reads only; a dead one has ``waiter_alive`` false."""
     from lu_machinery.dispatcher import prepared_work
 
     # Share observations only within this listing. Admission and single-ticket views still read fresh state.
@@ -516,6 +533,7 @@ def rows(tasks: Path) -> list[dict[str, Any]]:
         visible.append((ticket, alive))
         contenders.append((ticket, record is None and alive))  # even an unanswered creation hold has its capacity
 
+    owner_waits = owner_place_waits((ticket for ticket, alive in visible if alive), tasks) if include_owner_places else {}
     live = []
     for ticket, alive in visible:
         wanted, meter = set(ticket["servers"]), ticket.get("meter")
@@ -527,7 +545,10 @@ def rows(tasks: Path) -> list[dict[str, Any]]:
                     position += 1
                 if meter is not None and _blocks_meter(other, ticket, meter, closed) and waiting:
                     position += 1
-        live.append(_view(ticket, alive, position, closed))
+        shown = _view(ticket, alive, position, closed)
+        if shown["limits"] == ["queue_order"] and (wait := owner_waits.get(ticket["run_nonce"])) is not None:
+            shown["owner_place"] = wait
+        live.append(shown)
     active_prepared = {ticket["prepared_file"] for ticket in ordered if ticket.get("prepared_file")}
     prepared = [prepared_work.view(item) for item in prepared_work.list_prepared(tasks)
                 if item["file"] not in active_prepared and not prepared_work.has_answered_record(item, tasks=tasks)]
@@ -844,7 +865,8 @@ class Submission:
         # Removed here, so no worker or nested dispatch inherits it.
         if own := os.environ.pop(TICKET_ENV, None):
             name, _, run_nonce = own.partition(":")
-            self.ticket = _load(directory() / name, run_nonce)
+            # A name only: no path may lead to a file outside the queue.
+            self.ticket = _load(directory() / name, run_nonce) if Path(name).name == name else None
             if self.ticket is None:
                 raise ValueError(_GONE)
 
@@ -854,9 +876,12 @@ class Submission:
         return None if self.ticket is None else self.ticket.get("turn")
 
     def ordered_by(self, linkage: Mapping[str, Any]) -> None:
-        """Keep the live turn that dispatches this start, for the tries that come after the turn has ended."""
+        """Keep the live turn or seat that dispatches this start, for the tries that come after it has ended."""
         if self.ticket is None and self.request is not None and linkage.get("parent_stream") is not None:
-            self.request["turn"] = linkage["parent_run_nonce"]
+            if seat_parent.KEY in linkage:
+                self.request[seat_parent.KEY] = linkage[seat_parent.KEY]
+            else:
+                self.request["turn"] = linkage["parent_run_nonce"]
             self.request["parent_stream"] = linkage["parent_stream"]
 
     @property
@@ -1164,7 +1189,7 @@ class Submission:
             if (held := _held(self.ticket)) is not None:
                 fallback = ({"server": placement.MAIN, "review_main_account": self.ticket["review_main_account"]}
                             if "review_main_account" in self.ticket else {})
-                if limits != held["limits"]:
+                if limits != held["limits"] or waiting_owner_cap != bool(held.get("waiting_owner_cap")):
                     held.update(limits_since=store.now(), wait_notified=False)
                 _save({**held, **fallback,
                        "peer_retry_until": deadline, "github_reset_at": reset_at,
@@ -1602,12 +1627,13 @@ def _still_waiting(ticket: Ticket, *, account_pinned: bool, closed: Mapping[str,
         return len(active_owner_tasks(
             exclude_task_id=ticket["task_id"], exclude_file=ticket["file"], before=ticket,
         )) >= MAX_OWNER_TASKS
-    if ticket.get("turn") and ticket.get("refusal_reason") in (
+    seat = {key: ticket[key] for key in ("parent_stream", seat_parent.KEY)} if seat_parent.KEY in ticket else None
+    if (ticket.get("turn") or seat) and ticket.get("refusal_reason") in (
             store.RefusalReason.TURN_CHILD_CAP, store.RefusalReason.TURN_REVIEW_CHILD_CAP):
         from lu_machinery.dispatcher import cli, host_admission
 
-        linkage = cli._parent_linkage(ticket["task_id"], ticket["turn"])
-        if linkage.get("parent_run_nonce") == ticket["turn"]:
+        linkage = seat or cli._parent_linkage(ticket["task_id"], ticket["turn"])
+        if seat or linkage.get("parent_run_nonce") == ticket["turn"]:
             try:
                 host_admission.check_turn_child_cap(linkage, mode=ticket["mode"], review=ticket["review"])
             except host_admission.Refused as exc:

@@ -38,7 +38,7 @@ fleet_mail deliveries receive-all --recipient "$SEAT" --worker-id "$LU_INBOX_WOR
 fleet_mail deliveries settle "$ID:$FENCE" --worker-id "$LU_INBOX_WORKER"
 ```
 
-**3. Run workers through dispatch.** Use the approved route. Save task and full nonce. Reply by mail. Use `wait` only after completion. Read the result and verify merge and cleanup before settlement. To stop a worker use `run_dispatch cancel "$TASK" --run-nonce "$NONCE"`.
+**3. Run workers through dispatch.** Use the approved route. Save task and full nonce. Reply by mail. Use `wait` only after completion. Read the result and verify merge and cleanup before settlement. `wait --reply` gives a seat the text of any of its finished workers, and `stage-result` hands it to one that still runs and may write. The dispatcher knows the seat by itself, so no option names it. [What a seat may do](../runbooks/t3-code-seats.md#the-coordinator-and-its-workers). To stop a worker use `run_dispatch cancel "$TASK" --run-nonce "$NONCE"`.
 
 ```bash
 run_dispatch() { "$LU_PYTHON" -I -m lu_machinery.dispatch "$@"; }
@@ -48,7 +48,8 @@ run_dispatch dispatch --agent "$AGENT" --model "$MODEL" --effort high \
 run_dispatch status "$TASK" --run-nonce "$NONCE"
 printf '%s\n' "$ANSWER" | fleet_mail channel publish cto - --sender "$SEAT" \
   --source cto --recipient "$TASK" --kind reply --idempotency-key "$ID"
-run_dispatch wait "$TASK" --run-nonce "$NONCE"
+run_dispatch wait "$TASK" --run-nonce "$NONCE" --reply
+run_dispatch stage-result "$TASK" --run-nonce "$NONCE" --to "$RUNNING_TASK"
 "$LU_PYTHON" -I -m lu_machinery.orchestration.dispatch_settle task --task-id "$TASK" --json
 ```
 

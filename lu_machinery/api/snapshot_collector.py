@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import ctypes
+import fcntl
 import gc
 import logging
 import math
@@ -27,6 +28,7 @@ import multiprocessing
 import os
 import resource
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -34,8 +36,8 @@ import threading
 import time
 import traceback
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextlib import ExitStack, asynccontextmanager, nullcontext, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from contextlib import ExitStack, asynccontextmanager, closing, nullcontext, suppress
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from dataclasses import fields as dataclass_fields
@@ -94,6 +96,7 @@ from lu_machinery.api.snapshot_store import (
     SnapshotStoreWriteError,
     SnapshotStoreWriter,
     VisibilityProof,
+    _ensure_real_dir,
     collect_page_batch,
     demand_path,
     load_pushed_reports,
@@ -154,6 +157,20 @@ OWNER_PAGE_READS = frozenset({
     "milestones:monitor", "git:pull-requests:monitor", "model-stats:planning:monitor",
     "routing-budget:dispatch:subs", "runtime:logins", "provider-limits:v1",
 })
+
+# These projections can return HTTP 200 with gaps if their process-local caches
+# are still empty. Wait only for producers whose first attempt is pending.
+_STARTUP_INPUTS = {
+    "state:pace:v1": ("delegate:active", "routing-budget:dispatch:subs"),
+    "git:pull-requests": ("delegate:active",),
+    "git:pull-requests:monitor": ("delegate:active",),
+    "model-stats:planning": ("delegate:active",),
+    "model-stats:planning:monitor": ("delegate:active",),
+    "milestones:monitor": ("milestones:default", "model-stats:planning:monitor", "delegate:active"),
+    "owner-orders:default": ("model-stats:planning:monitor",),
+    "owner-orders:monitor": ("model-stats:planning:monitor",),
+    "orient:steering": ("telemetry:errors:6h:public",),
+}
 
 _EMBEDDED_BACKOFF_S: tuple[float, ...] = tuple(map(float, _COLLECTOR["restart_backoff_s"]))
 _RETRY_BACKOFF_S: tuple[float, ...] = _EMBEDDED_BACKOFF_S
@@ -1429,6 +1446,12 @@ class SnapshotCollector:
                                       or not proof.matches(self._visibility())):
                 raise VisibilityUnconfirmed
             unavailable, parsed = _is_response_unavailable(status_code, headers, body)
+            # The meter runs in the background. Retry a cold placeholder like a pending login.
+            if spec.key == "provider-limits:v1" and isinstance(parsed, dict) and (limits := parsed.get("limits")):
+                unavailable = (
+                    unavailable or not isinstance(limits, list) or not all(isinstance(row, dict) for row in limits)
+                    or all(row.get("reason") == "not_read_yet" for row in limits)
+                )
             if spec.key == "milestones:monitor" and isinstance(parsed, dict) and parsed.get("status") == "partial":
                 # One repository's failed read: every row states its own gap, so the view is stored with its real age.
                 unavailable = False
@@ -1870,23 +1893,22 @@ class SnapshotCollector:
             _model_window(s.key) or s.key.startswith("telemetry:process-report:") for s in self.specs
         )
 
-        # Startup prerequisite events, set once each first attempt ends (success or failure).
-        startup_awake = required | wanted if reads is not None else set(self._next_due)
-        owner_prereqs = OWNER_PAGE_READS | {"milestones:default"}
-        has_owner_prereqs = any(s.key in startup_awake and s.wave < 4 and s.key in owner_prereqs for s in schedule)
-        wave4_prereqs: dict[str, asyncio.Event] = {
-            s.key: asyncio.Event() for s in schedule
-            if s.key in startup_awake and s.wave < 4 and not _is_analytics(s.key)
-            and self._next_due.get(s.key, 0.0) <= epoch and (not has_owner_prereqs or s.key in owner_prereqs)
-        }
-        metrics_prereqs: dict[str, asyncio.Event] = {
-            k: asyncio.Event() for k in ("model-stats:metrics:public", "routing-budget:dispatch", "routing-budget:dispatch:subs")
-            if k in startup_awake and self._next_due.get(k, 0.0) <= epoch
-        }
-        if self._job_runner is None and self._next_repo_leftovers_due <= epoch:
-            metrics_prereqs["maint:repo-leftovers"] = asyncio.Event()
-        wave4_started: set[str] = set()
-        metrics_first_run, metrics_scheduled = True, False
+        # Absent until first due, then pending until success or failure, then None.
+        first_attempt: dict[str, asyncio.Event | None] = {}
+        wave4_prereqs: set[str] = set()
+        metrics_scheduled = False
+
+        async def _wait_first(keys: Iterable[str]) -> None:
+            # Never hold a slot while waiting, including for a queued analytics batch.
+            for key in keys:
+                if (event := first_attempt.get(key)) is not None:
+                    await event.wait()
+
+        def _finished(key: str) -> None:
+            if (event := first_attempt.get(key)) is not None:
+                first_attempt[key] = None
+                event.set()
+            scheduled.discard(key)
 
         def _ensure_prep(job_key: str, fn: Callable[[], Any], timeout_s: float, tick_prep: dict[str, asyncio.Task[bool]]) -> asyncio.Task[bool]:
             if (existing := tick_prep.get(job_key) or active_prep.get(job_key)) is not None:
@@ -1930,10 +1952,8 @@ class SnapshotCollector:
 
         async def _run_local_spec(spec: SnapshotSpec, tick_prep: dict[str, asyncio.Task[bool]]) -> None:
             try:
-                if spec.wave == 4 and spec.key not in wave4_started:
-                    wave4_started.add(spec.key)
-                    if wave4_prereqs:
-                        await asyncio.gather(*(ev.wait() for ev in wave4_prereqs.values()))
+                if spec.wave == 4:
+                    await _wait_first(wave4_prereqs)
                 if spec.visibility_gated and spec.key != pr_owner:
                     await _wait_pr_if_needed(tick_prep)
                 if spec.key == pr_owner or not spec.key.startswith("git:pull-requests"):
@@ -1941,19 +1961,26 @@ class SnapshotCollector:
                         spec.wave, {spec.key}, blocking_history=False,
                         run_job=lambda k, fn, t: _ensure_prep(k, fn, t, tick_prep), load_reports=False,
                     )
+                # Local projections also use the PR cache to filter projects and links.
+                if pr_owner and first_attempt.get(pr_owner) and spec.key in {
+                    "journal:monitor", "journal:monitor:24h:100", "owner-waits:monitor",
+                    "coordinators:trusted", "coordinators:details:trusted", "ops:alerts",
+                }:
+                    await _wait_pr_if_needed(tick_prep)
+                await _wait_first(_STARTUP_INPUTS.get(spec.key, ()))
                 async with sem:
                     ok = await self.collect_one(spec)
                 _record_outcome(spec, ok, time.monotonic())
             finally:
-                for table in (wave4_prereqs, metrics_prereqs):
-                    if (ev := table.get(spec.key)) is not None:
-                        ev.set()
-                scheduled.discard(spec.key)
+                _finished(spec.key)
 
         async def _run_analytics_batch(public: bool, batch: list[SnapshotSpec], tick_prep: dict[str, asyncio.Task[bool]]) -> None:
             try:
                 if public:
                     await _wait_pr_if_needed(tick_prep)
+                if any(":monitor:" in s.key for s in batch):
+                    # The error projection captures the parent's titles and alerts before the batch.
+                    await _wait_first(("ops:alerts", "milestones:default", "model-stats:planning:monitor"))
                 async with analytics_sem:
                     results = (
                         await self._collect_analytics(batch) if heavy
@@ -1965,24 +1992,19 @@ class SnapshotCollector:
             finally:
                 analytics_in_flight.discard(public)
                 for spec in batch:
-                    if (ev := metrics_prereqs.get(spec.key)) is not None:
-                        ev.set()
-                    scheduled.discard(spec.key)
+                    _finished(spec.key)
 
         async def _run_repo_leftovers() -> None:
             try:
                 await self._run_repo_leftovers_refresh()
             finally:
-                if (ev := metrics_prereqs.get("maint:repo-leftovers")) is not None:
-                    ev.set()
+                _finished("maint:repo-leftovers")
 
         async def _run_metrics(tick_prep: dict[str, asyncio.Task[bool]]) -> None:
-            nonlocal metrics_scheduled, metrics_first_run
+            nonlocal metrics_scheduled
             try:
-                if metrics_first_run:
-                    metrics_first_run = False
-                    if metrics_prereqs:
-                        await asyncio.gather(*(ev.wait() for ev in metrics_prereqs.values()))
+                await _wait_first(("model-stats:metrics:public", "routing-budget:dispatch",
+                                   "routing-budget:dispatch:subs", "maint:repo-leftovers"))
                 await _wait_pr_if_needed(tick_prep)
                 async with prep_sem:
                     await self.collect_metrics()
@@ -2012,6 +2034,16 @@ class SnapshotCollector:
                 due = [s for s in schedule if s.key in awake and self._next_due[s.key] <= now and s.key not in self._in_flight and s.key not in scheduled]
                 due_local = sorted((s for s in due if not _is_analytics(s.key)), key=lambda s: (s.key not in required, s.wave, s.key != pr_owner, s.interval_s))
                 due_analytics = [s for s in due if _is_analytics(s.key) and s.visibility_gated not in analytics_in_flight]
+                # Demand can first wake a producer on any tick. Include analytics still
+                # wanted behind a busy batch, so steering waits even across that tick.
+                for spec in due:
+                    if spec.key not in first_attempt:
+                        first_attempt[spec.key] = asyncio.Event()
+                if initial is not None:
+                    earlier = {s.key for s in due_local if s.wave < 4}
+                    wave4_prereqs = earlier & (OWNER_PAGE_READS | {"milestones:default"}) or earlier
+                    if self._job_runner is None and self._next_repo_leftovers_due <= now:
+                        first_attempt["maint:repo-leftovers"] = asyncio.Event()
                 tick_prep: dict[str, asyncio.Task[bool]] = {}
                 batch_ctx, initial = initial or CollectorTaskBatch(self._task_index), None
                 dispatched = False
@@ -2229,6 +2261,35 @@ async def _run_cli(args: argparse.Namespace) -> int:
 
     ctx = production_context()
     db_path = Path(args.db).expanduser() if args.db else snapshot_db_path(ctx)
+    # Lock the store inode before either contender can publish its first heartbeat.
+    # Older collectors do not hold this lock, so also check their heartbeat read-only.
+    _ensure_real_dir(db_path.parent)
+    with os.fdopen(os.open(db_path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), "rb") as store:
+        if not stat.S_ISREG(os.fstat(store.fileno()).st_mode):
+            raise SnapshotStoreWriteError("snapshot_db_not_regular")
+        try:
+            fcntl.flock(store, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            logger.error("collector_already_running: snapshot store locked")
+            return 1
+        # mode=ro still creates -wal and -shm on a checkpointed database.
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        if not db_path.with_name(db_path.name + "-wal").exists():
+            uri += "&immutable=1"
+        try:
+            with closing(sqlite3.connect(uri, uri=True)) as reader:
+                exists = reader.execute("SELECT 1 FROM sqlite_schema WHERE name='collector_heartbeat'").fetchone()
+                hb = exists and reader.execute("SELECT pid, heartbeat_at FROM collector_heartbeat WHERE id=1").fetchone()
+        except sqlite3.Error:
+            logger.error("collector_heartbeat_unreadable: cannot check snapshot store ownership")
+            return 1
+        if hb and hb[0] != os.getpid() and time.time() - hb[1] < _STALE_HEARTBEAT_S:
+            logger.error("collector_already_running: fresh snapshot heartbeat from pid %d", hb[0])
+            return 1
+        return await _collect(args, ctx, db_path)
+
+
+async def _collect(args: argparse.Namespace, ctx: MonitorContext, db_path: Path) -> int:
     collector = SnapshotCollector(ctx, db_path=db_path, concurrency=args.concurrency)
     stop_event = asyncio.Event()
 

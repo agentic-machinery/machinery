@@ -1098,7 +1098,8 @@ def _validate_fleet_communications(data: Any, file_path: Path) -> None:
         file_path,
         "",
         required=frozenset({"version", "message_plane", "endpoints"}),
-        allowed=frozenset({"version", "message_plane", "formal_review_eligibility_source", "endpoints", "seat_wait"}),
+        allowed=frozenset({"version", "message_plane", "formal_review_eligibility_source", "endpoints", "seat_wait",
+                           "t3_worker_feed"}),
     )
     _require_int(root["version"], file_path, "version", min_val=1)
     plane = _require_dict(root["message_plane"], file_path, "message_plane")
@@ -1114,6 +1115,13 @@ def _validate_fleet_communications(data: Any, file_path: Path) -> None:
         _fail(file_path, "endpoints", str(exc))
     if "seat_wait" in root:
         _validate_seat_wait(root["seat_wait"], file_path)
+    if "t3_worker_feed" in root:
+        feed = _require_dict(root["t3_worker_feed"], file_path, "t3_worker_feed")
+        keys = frozenset({"recent_hours", "max_failed", "max_done"})
+        _check_keys(feed, file_path, "t3_worker_feed", required=keys, allowed=keys)
+        _require_number(feed["recent_hours"], file_path, "t3_worker_feed.recent_hours", exclusive_min=0)
+        for key in ("max_failed", "max_done"):
+            _require_int(feed[key], file_path, f"t3_worker_feed.{key}", min_val=0)
 
 
 def _validate_code_owners(data: Any, file_path: Path) -> None:
@@ -1145,7 +1153,24 @@ def _validate_reliability_checklist(data: Any, file_path: Path) -> None:
 
 def _validate_stack_pins(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    _check_keys(root, file_path, "", required=frozenset({"pins"}), allowed=frozenset({"pins"}))
+    _check_keys(
+        root,
+        file_path,
+        "",
+        required=frozenset({"pins"}),
+        allowed=frozenset({"pins", "cli_health_schedule"}),
+    )
+    if "cli_health_schedule" in root:
+        sched = _require_dict(root["cli_health_schedule"], file_path, "cli_health_schedule")
+        _check_keys(
+            sched,
+            file_path,
+            "cli_health_schedule",
+            required=frozenset({"interval_s", "margin_s"}),
+            allowed=frozenset({"interval_s", "margin_s"}),
+        )
+        _require_int(sched.get("interval_s"), file_path, "cli_health_schedule.interval_s", min_val=1)
+        _require_int(sched.get("margin_s"), file_path, "cli_health_schedule.margin_s", min_val=0)
     pins = _require_list(root["pins"], file_path, "pins")
     if not pins:
         _fail(file_path, "pins", "empty pin list")
@@ -2228,6 +2253,7 @@ def _validate_t3_seats(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     keys = frozenset({
         "lease_seconds", "renew_seconds", "proof_seconds", "read_seconds", "hook_seconds", "command_seconds", "json_depth",
+        "seat_memory_mb", "stop_seconds", "quiet_seconds", "failed_seconds", "end_seconds",
     })
     _check_keys(root, file_path, "", required=keys, allowed=keys)
     for name in keys:
@@ -2238,16 +2264,16 @@ def _validate_t3_seats(data: Any, file_path: Path) -> None:
         _fail(file_path, "renew_seconds", "renewal and proof must fit within the lease")
     if root["hook_seconds"] >= root["proof_seconds"]:
         _fail(file_path, "hook_seconds", "hook must time out within the proof window")
+    if root["quiet_seconds"] <= root["lease_seconds"]:
+        _fail(file_path, "quiet_seconds", "a quiet turn is reported only after more than one lease")
+    if root["end_seconds"] <= 3 * root["stop_seconds"] + 7 * root["command_seconds"]:
+        _fail(file_path, "end_seconds", "the way back needs time for one try with a hanging user manager")
 
 
 def _validate_task_log_retention(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     keys = frozenset({"schema_version", "compression", "task_storage"})
-    _check_keys(root, file_path, "", required=keys, allowed=keys | {"artifact_index_bytes", "pack_artifacts", "retire_refusals", "refused_age_days"})
-    if "artifact_index_bytes" in root:
-        _require_int(root["artifact_index_bytes"], file_path, "artifact_index_bytes", min_val=1)
-    if "pack_artifacts" in root:
-        _require_bool(root["pack_artifacts"], file_path, "pack_artifacts")
+    _check_keys(root, file_path, "", required=keys, allowed=keys | {"retire_refusals", "refused_age_days"})
     if "retire_refusals" in root:
         _require_bool(root["retire_refusals"], file_path, "retire_refusals")
     if "refused_age_days" in root:

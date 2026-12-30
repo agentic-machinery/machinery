@@ -2225,6 +2225,7 @@ _CLOSED_PR_PAGES_AT_ONCE = 4  # not-a-parameter: a fixed safety limit, the same 
 # Not one row: rows updated in the same second have no fixed order.
 _CLOSED_PR_LOOK_ROWS = 10  # not-a-parameter: part of the algorithm, the same on every host
 RETRY_DIAGNOSIS_MARKER = "<!-- retry-diagnosis -->"
+_PR_RETRY_COUNTER_RE = re.compile(r" \((?:attempt|retry) [0-9]+\)$")
 
 
 valid_milestone_text = github_client.valid_milestone_text
@@ -2239,6 +2240,12 @@ def _visible_text(text: str) -> str:
 def _normalize_pr_title(title: str) -> str:
     """Case-insensitive, whitespace-collapsed title comparison key for duplicate detection."""
     return _visible_text(title).casefold().rstrip(".:;!?")
+
+
+def _pr_retry_title(title: str) -> str:
+    """Keep title details such as unit numbers while dropping explicit retry decorations."""
+    normalized = _normalize_pr_title(title).removeprefix("[hold] ")
+    return _PR_RETRY_COUNTER_RE.sub("", normalized)
 
 
 def _canonical_issue_repo(ref_repo: str | None, gh_repo: str) -> str | None:
@@ -2311,6 +2318,13 @@ def _pr_replacement_reason(body: str) -> str | None:
         if best is None or len(normalized) > len(best):
             best = normalized
     return best
+
+
+def _documented_pr_replacements(body: str, gh_repo: str) -> set[int]:
+    supersedes = _pr_supersedes_numbers(body, gh_repo)
+    if supersedes and len(_pr_replacement_reason(body) or "") >= _MIN_REPLACEMENT_REASON_CHARS:
+        return supersedes
+    return set()
 
 
 def _pr_closing_issues(body: str, gh_repo: str) -> list[int]:
@@ -3085,7 +3099,7 @@ def _refuse_undiagnosed_retry(
     *,
     injected: bool = False,
 ) -> None:
-    """Refuse a third PR for an issue, or a same-title retry, until the issue says why the closed ones failed.
+    """Require a fresh diagnosis after each pair of failed PRs for the same deliverable.
 
     Any tracking keyword counts, ``Refs`` included. The release tracking issue of the target repository is
     exempt: every release PR links it, so its closed PRs are not attempts at one change.
@@ -3097,6 +3111,7 @@ def _refuse_undiagnosed_retry(
     tracker = entry[1].get("release_issue") if entry is not None else None
     release_links = _pr_issue_links(f"Refs {tracker}", gh_repo) if tracker else []
     release_issues = {(repo_name.lower(), num) for repo_name, num, _ in release_links}
+    retry_title = _pr_retry_title(title)
     for ref_repo, number, _is_closing in _pr_issue_links(body, gh_repo):
         key = (ref_repo.lower(), number)
         if key in release_issues:
@@ -3129,7 +3144,9 @@ def _refuse_undiagnosed_retry(
             if is_not_found_result(result):
                 continue  # _require_pr_issue_link decides whether a missing issue is acceptable.
             raise gate.PublishBlocked(unreadable)
-        failed: dict[int, tuple[datetime, str]] = {}
+        failed: dict[int, datetime] = {}
+        open_attempts: set[int] = set()
+        superseded: set[int] = set()
         diagnosed_at: list[datetime] = []
         try:
             pages = json_depth.loads(result.stdout, max_depth=512)
@@ -3147,29 +3164,43 @@ def _refuse_undiagnosed_retry(
                         diagnosed_at.append(_parse_utc_timestamp(event["created_at"]))
                 elif kind == "cross-referenced":
                     pull = event["source"].get("issue") or {}
-                    if (
-                        not pull.get("pull_request")
-                        or pull["state"] != "closed"
-                        or pull["pull_request"]["merged_at"] is not None
-                        or not same_repository(pull["repository"]["full_name"], gh_repo)
-                    ):
+                    if not pull.get("pull_request") or not same_repository(pull["repository"]["full_name"], gh_repo):
                         continue
-                    if key in {(name.lower(), num) for name, num, _ in _pr_issue_links(pull["body"] or "", gh_repo)}:
-                        failed[pull["number"]] = (_parse_utc_timestamp(pull["closed_at"]), pull["title"])
+                    pull_number = pull["number"]
+                    pull_body = pull["body"] or ""
+                    if key not in {(name.lower(), num) for name, num, _ in _pr_issue_links(pull_body, gh_repo)}:
+                        continue
+                    state = pull["state"]
+                    if state == "closed" and pull["pull_request"]["merged_at"] is not None:
+                        if pull.get("author_association") in TRUSTED_ASSOCIATIONS:
+                            superseded.update(
+                                pr for pr in _documented_pr_replacements(pull_body, gh_repo) if pr < pull_number
+                            )
+                        continue
+                    if not retry_title or _pr_retry_title(pull["title"]) != retry_title:
+                        continue
+                    if state == "open":
+                        open_attempts.add(pull_number)
+                    elif state == "closed":
+                        failed[pull_number] = _parse_utc_timestamp(pull["closed_at"])
         except (ValueError, TypeError, KeyError, AttributeError):
             raise gate.PublishBlocked(unreadable) from None
-        by_closure = sorted(failed, key=lambda num: failed[num][0])
-        blocking = set(by_closure[:2]) if len(by_closure) >= 2 else set()
-        blocking |= {num for num in failed if _normalize_pr_title(failed[num][1]) == _normalize_pr_title(title)}
-        if not blocking:
+        pending = sorted((closed_at, pr) for pr, closed_at in failed.items() if pr not in superseded)
+        for diagnosis in sorted(diagnosed_at):
+            if len(pending) >= 2 and pending[1][0] < diagnosis:
+                pending = [(closed_at, pr) for closed_at, pr in pending if closed_at >= diagnosis]
+        if len(pending) < 2:
             continue
-        last_closed = max(failed[num][0] for num in blocking)
-        if any(moment > last_closed for moment in diagnosed_at):
-            continue
-        names = ", ".join(f"#{num} ({failed[num][1]!r})" for num in sorted(blocking))
+        names = ", ".join(f"#{pr}" for _, pr in pending[-2:])
+        last_closed = pending[-1][0]
+        correction = "If a pull request is still open, put the correction there."
+        if open_attempts:
+            open_names = ", ".join(f"#{pr}" for pr in sorted(open_attempts))
+            correction = f"Put the correction in the open pull request ({open_names})."
         raise gate.PublishBlocked(
-            f"PR_RETRY_REFUSED: PR(s) for issue {label} were closed without being merged: {names}. Before another "
-            f"attempt, comment on {label} why they failed and what changes now. Start the comment with "
+            f"PR_RETRY_REFUSED: {correction} {names} were closed without being merged. To open another "
+            f"pull request, post a fresh diagnosis on {label} explaining why they failed and what changes now. "
+            f"Start the comment with "
             f"'{RETRY_DIAGNOSIS_MARKER}' and post it after {last_closed:%Y-%m-%dT%H:%M:%SZ}; nothing was created."
         )
 

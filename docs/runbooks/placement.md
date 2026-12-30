@@ -299,16 +299,50 @@ Main installs the verified tree in one rename. Check the task's `placement.artif
 | `none` | The worker left no file. |
 | `kept` | The copy was incomplete at settlement. The peer retains the files under `trash/<run>` and main notifies `claude-cto`. See the placement record for the latest copy outcome. |
 
+If main cannot read the charge, task record, recorded settings or placement record, it leaves
+the run and its files on the peer. The charge still counts. Settlement sends one copy alert
+per run to `claude-cto` naming the unreadable record and continues with the other runs.
+
+| Alert reason | What to check on main |
+| --- | --- |
+| `placement_charge_invalid` | Check the charge against its filename, task ID, nonce and run hash. |
+| `task_record_invalid` | Check the task record in the active store or archive. |
+| `placement_settings_invalid` | Check the settings file named by `placement_settings_file` and its entry for this peer. |
+| `placement_record_invalid` | Check the per-run `.placement.json` record and launch history. |
+
+Restore the affected record from a trusted copy for that task and nonce before retrying.
+Keep the charge in place until the peer confirms release. The existing
+[worktree and scratch cleanup rules](worktree-cleanup.md) still apply.
+
 Before retention, the peer checks the final launch's recovery export even for successful and
 read-only runs. The peer drops the checkout only with a clean recovery manifest or a verified
 bundle covering all unfinished work. Unbundled files keep the checkout. The identity, seal and
 outputs stay until main confirms the copy.
 
+Reviewers should unpack repositories, builds and downloads under `$TMPDIR`. Keep only
+files the recipient needs in the artifact directory. Main sends one alert for each distinct
+copy refusal per run.
+
 Main writes a `.kept` retry record beside the charge before asking the peer to retain the run.
-It survives removal of the charge without occupying a worker slot. Reconcile retries after
-`retry_interval_s`, doubling up to `import_seconds`. A missing retained manifest, an omission or
-a digest mismatch keeps the original. A copy missing only refused entries is final, even for
-old journals. Main retries a lost release reply after recording success.
+It survives removal of the charge without occupying a worker slot. Settlement claims a due
+attempt before copying. A crash leaves the next attempt scheduled. Starts skip retries.
+The pause starts at `retry_interval_s` and doubles up to `import_seconds`. A different
+configured placement wheel digest, including the first digest for an older journal,
+makes the next settlement eligible immediately and resets the pause.
+
+Read `reason`, `attempted` and `due` in the journal for the latest outcome and Unix times.
+An older journal can show only the initial reason until its first new attempt.
+Repeated file, directory or byte limits at the maximum pause set `waiting_for_release`.
+A missing or invalid placement record, missing retained source, unbundled work, final
+omissions or persistent digest mismatch at the maximum pause can set `stopped`. Both
+states have a null `due`. Stopped runs require operator investigation even after an upgrade.
+Keep the original and the journal. Identify the unique files, links and unfinished work
+for the hygiene owner before considering any removal. A deferred transfer still needs
+the explicit fetch below.
+
+Main accepts a previously refused tree with no deliverables only with a positive manifest
+of excluded test folders. Recovery must also be verified. Main retries a lost release
+reply after recording success.
 The hourly cleanup reports `kept_runs` with count, decimal GB and unknown sizes. On apply it
 notifies the active hygiene owner once per run older than a day, waiting for an active owner
 if necessary. It never expires results.
@@ -355,7 +389,14 @@ copy and has no `placement.artifacts`: look in `<task-id>.artifacts/placed-<run 
 
 ### Recover retained artifacts after upgrading
 
-For older runs without a retry record or retained tombstone, Hands `get` answers `released`.
+If only the retry journal is missing, an operator on main can schedule an authorized run
+by calling `lu_machinery.dispatcher.worker.restore_placed_retry(task, nonce)` in the bound
+Python. This requires a terminal task, a matching placement record with a kept artifact
+receipt, no charge and peer confirmation of the last retained launch via `get kept-launch`.
+It creates the journal exclusively. The next settlement handles the copy. A refusal leaves
+the run alone. Older peers cannot confirm this request.
+
+Without a retained tombstone, Hands `get` answers `released`.
 Only an operator with access to those files can recover them. Do not manually retry `release`,
 move the run or edit the record.
 Use the upgraded peer's bound Python as the file owner. Set `TRASH` to the retention directory,

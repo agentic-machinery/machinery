@@ -120,12 +120,6 @@ from lu_machinery.orchestration.task_record_store import (
     parse_task_record,
     task_record_path,
 )
-from lu_machinery.orchestration.tmp_leak_sweep import (
-    _process_state,
-    _process_vanished,
-    listening_socket_paths,
-    socket_node_listening,
-)
 from lu_machinery.orchestration.worktree_claims import _SUPERSEDED_RECORD_RE
 from lu_machinery.storage import topology
 
@@ -824,6 +818,74 @@ def task_attribution(name: str, records: dict[str, dict[str, Any]]) -> list[str]
             best = prefix
             best_len = index
     return [best] if best is not None else []
+
+
+_NET_UNIX = Path("/proc/net/unix")
+# ``Flags`` column of /proc/net/unix: __SO_ACCEPTCON, set while the socket listens.
+_SO_ACCEPTCON = 0x00010000
+_NET_UNIX_HEADER = ["Num", "RefCount", "Protocol", "Flags", "Type", "St", "Inode", "Path"]
+# One row as the kernel prints it: "%pK: %08X %08X %08X %04X %02X %5lu", then a single
+# space and the bound path when there is one. The path is kept byte for byte,
+# leading whitespace included.
+_NET_UNIX_ROW = re.compile(
+    r"(\S+): ([0-9A-Fa-f]{8}) ([0-9A-Fa-f]{8}) ([0-9A-Fa-f]{8}) ([0-9A-Fa-f]{4}) ([0-9A-Fa-f]{2}) +(\d+)(?: (.*))?",
+    re.DOTALL,
+)
+
+
+def _process_vanished(entry: Path) -> bool:
+    """Return True only when ``/proc/<pid>`` itself is gone (the process exited)."""
+    try:
+        entry.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _process_state(entry: Path) -> str | None:
+    """Return the scheduler state letter from ``/proc/<pid>/stat``, or ``None`` if unreadable."""
+    try:
+        blob = (entry / "stat").read_bytes()
+    except OSError:
+        return None
+    _, _, tail = blob.rpartition(b")")
+    fields = tail.split()
+    return fields[0].decode("ascii", errors="replace") if fields else None
+
+
+def listening_socket_paths(net_unix: Path | None = None) -> frozenset[str] | None:
+    """Return the bound paths of every listening Unix socket, or ``None`` when unknown."""
+    source = _NET_UNIX if net_unix is None else net_unix
+    try:
+        raw = source.read_bytes()
+    except OSError:
+        return None
+    if not raw.endswith(b"\n"):
+        return None
+    lines = raw.decode("utf-8", errors="surrogateescape").split("\n")[:-1]
+    if len(lines) < 2 or lines[0].split() != _NET_UNIX_HEADER:
+        return None
+    paths: set[str] = set()
+    for line in lines[1:]:
+        row = _NET_UNIX_ROW.fullmatch(line)
+        if row is None:
+            return None
+        bound = row.group(8)
+        if not int(row.group(4), 16) & _SO_ACCEPTCON or not bound:
+            continue
+        paths.add(bound)
+        if bound.startswith("/"):
+            paths.add(os.path.realpath(bound))
+    return frozenset(paths)
+
+
+def socket_node_listening(node: Path, listeners: frozenset[str]) -> bool:
+    """Return True when the socket file ``node`` may be a bound listener."""
+    if str(node) in listeners or os.path.realpath(node) in listeners:
+        return True
+    return any(not bound.startswith("/") and bound.rpartition("/")[2] == node.name for bound in listeners)
 
 
 def process_snapshot(proc_root: Path = Path("/proc")) -> tuple[list[tuple[int, Path]], bool]:

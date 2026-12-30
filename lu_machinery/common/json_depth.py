@@ -25,11 +25,12 @@ first wins, as on 3.12: a syntax error before the depth is exceeded raises that
 from __future__ import annotations
 
 import json
+import math
 import re
 from itertools import accumulate
 from typing import IO, Any
 
-__all__ = ["MAX_DEPTH_CEILING", "load", "loads", "raw_decode"]
+__all__ = ["MAX_DEPTH_CEILING", "finite_number", "load", "loads", "raw_decode"]
 
 # Below 3.12's decoder limit (about 9,998 levels at top level) with headroom for the
 # caller's own stack, and below the default Python recursion limit (1,000), so code that
@@ -49,6 +50,17 @@ _NOT_STRUCTURE_OR_ESCAPE = bytes(sorted(set(range(256)) - set(b'[]{}"\\\x00')))
 _STEP = {ord("["): 1, ord("]"): -1}.__getitem__
 # JSON whitespace, as json.loads skips it around a document (json.decoder.WHITESPACE).
 _WHITESPACE = re.compile(r"[ \t\n\r]*")
+
+
+def finite_number(value: object) -> float | None:
+    """Return a JSON number representable as a finite float, excluding booleans."""
+    if type(value) is not int and type(value) is not float:
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _too_deep(max_depth: int, pos: int | None = None) -> RecursionError:

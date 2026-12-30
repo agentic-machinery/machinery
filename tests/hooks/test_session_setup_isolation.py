@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -694,6 +695,37 @@ def test_claude_compact_cannot_rearm_retired_gate_or_claim_a_session(tmp_path, h
         payload=payload,
     )
     assert worker.returncode == 0 and not worker.stdout
+
+
+def test_only_the_cto_outside_git_starts_without_asking_for_a_lease(tmp_path, host_layout):
+    """Its launcher already holds the stream, in the terminal and in T3 Code. A second claim would be refused there,
+    and every other seat still needs the one that this hook asks for."""
+    runner = tmp_path / "runner.py"
+    runner.write_text(
+        "import os, sys\n"
+        "if 'lu_machinery.hooks.session_start_gate' in sys.argv:\n"
+        "    open(os.environ['SEEN'], 'w').write('\\n'.join(sys.argv))\n"
+        "sys.exit(124)\n"
+    )
+    outside, checkout = Path(host_layout.data["cto"]["workspace"]), Path(host_layout.data["repos"]["public"])
+
+    def claims(case: tuple[str, str, Path]) -> bool:
+        harness, seat, project = case
+        asked = tmp_path / f"{harness}-{seat}-{project.name}"
+        env = {
+            **host_layout.env, "HOME": str(tmp_path), "PATH": os.environ["PATH"], "LU_PYTHON": str(host_layout.python),
+            "CLAUDE_PROJECT_DIR": str(project), "SESSION_EPIC": "epics", "SESSION_SEAT": seat,
+            "SESSION_HANDOFF_AGENT": "claude-epics", "SESSION_STREAM_HARNESS": harness,
+            "SESSION_BOUNDED_RUNNER": str(runner), "SEEN": str(asked),
+        }
+        _invoke_session_setup(_HOOK, cwd=project, env=env)
+        return "--claim-lease" in asked.read_text().splitlines()
+
+    cases = [(harness, seat, project) for harness in ("claude-code", "t3-code", "not-t3-code", "")
+             for seat in ("cto", "driver") for project in (outside, checkout)]
+    with ThreadPoolExecutor(4) as pool:
+        silent = {case for case, claimed in zip(cases, pool.map(claims, cases), strict=True) if not claimed}
+    assert silent == {("claude-code", "cto", outside), ("t3-code", "cto", outside)}
 
 
 @pytest.mark.parametrize(("seat", "epic"), [("cto", "epics"), ("driver", "infra")])

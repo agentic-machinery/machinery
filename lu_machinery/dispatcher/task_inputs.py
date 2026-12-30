@@ -10,7 +10,8 @@ for:
   also accepts a placed writer's verified no-change answer), a valid finish timestamp, valid
   ``result_sha256``, and exact byte-digest match of the sibling ``.result`` file under
   ``task_archive_lock``;
-* caller authorization (AC-02): either the CTO seat outside any dispatched task, or the live starter run
+* caller authorization (AC-02): the CTO seat outside any dispatched task, a proved T3 Code seat for the workers of
+  its stream (``seat_parent``), or the live starter run
   whose ``(task_id, run_nonce)`` matches the source task's ``(parent_task_id, parent_run_nonce)`` (and, for
   ``stage-result``, owns the live destination task as itself or its own live child);
 * input safety limits (AC-03): the same regular-file, size, symlink, hard-link, credential-path,
@@ -37,7 +38,7 @@ from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
 from lu_machinery.common import json_depth
 from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
 from lu_machinery.common.repo_root import MachineryConfigError
-from lu_machinery.dispatcher import agy_sandbox, git, ownership, placement, placement_base, store
+from lu_machinery.dispatcher import agy_sandbox, git, lineage, ownership, placement, placement_base, seat_parent, store
 from lu_machinery.orchestration.task_record_store import (
     ARCHIVE_DIR_NAME,
     _is_dispatcher_sidecar,
@@ -73,9 +74,11 @@ class TaskInputRef:
 class CallerIdentity:
     """Verified caller class for task-result hand-offs."""
 
-    kind: Literal["cto", "task"]
+    kind: Literal["cto", "task", "seat"]
     task_id: str | None = None
     run_nonce: str | None = None
+    seat: seat_parent.Seat | None = None
+    adopted: tuple[tuple[str, str], ...] = ()  # the runs that a calling turn took over
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,8 +175,14 @@ def authorize_caller(
     *,
     initiator: str | None = None,
     tasks_root: Path | None = None,
+    seat: seat_parent.Seat | None = None,
 ) -> CallerIdentity:
-    """Resolve and verify the caller as either the CTO seat or a live dispatched task."""
+    """Resolve and verify the caller as the CTO seat, a T3 Code seat or a live dispatched task.
+
+    ``seat`` is one that dispatch has proved already. A start that waited can no longer prove it here.
+    """
+    if (seat := seat or seat_parent.caller(env)) is not None:
+        return CallerIdentity(kind="cto" if seat.mailbox == cto_safe_mode.CTO_SEAT else "seat", seat=seat)
     if not any(marker in env for marker in _WORKER_MARKERS):
         if cto_safe_mode.is_cto_caller(env, initiator):
             return CallerIdentity(kind="cto")
@@ -222,12 +231,23 @@ def authorize_caller(
     ):
         raise _refuse("caller_identity_mismatch")
 
-    return CallerIdentity(kind="task", task_id=caller_id, run_nonce=caller_nonce)
+    adopted = tuple((run["task_id"], run["run_nonce"]) for run in caller_record.get(lineage.ADOPTED_CHILDREN_KEY) or ())
+    return CallerIdentity(kind="task", task_id=caller_id, run_nonce=caller_nonce, adopted=adopted)
+
+
+def _stream_child(caller: CallerIdentity, record: Mapping[str, Any]) -> bool:
+    """Whether a seat ordered this run and the caller holds the seat's stream now, as the seat or as a turn after it.
+
+    A seat also has the runs of a turn that held its stream before. A turn's record lists what it took over.
+    """
+    if caller.kind == "seat":
+        return caller.seat is not None and seat_parent.owns(caller.seat, record)
+    return seat_parent.KEY in record and (record.get("task_id"), record.get("run_nonce")) in caller.adopted
 
 
 def check_source_authorization(caller: CallerIdentity, source_record: Mapping[str, Any]) -> None:
-    """Allow the CTO seat for any source task, or the live starter run for its own child."""
-    if caller.kind == "cto":
+    """Allow the CTO seat for any source task, or the live starter run or its stream's seat for its own child."""
+    if caller.kind == "cto" or _stream_child(caller, source_record):
         return
     parent_id = source_record.get("parent_task_id")
     parent_nonce = source_record.get("parent_run_nonce")
@@ -246,8 +266,8 @@ def check_target_authorization(
     target_task_id: str,
     target_record: Mapping[str, Any],
 ) -> None:
-    """Allow the CTO seat for any target task, or a starter for itself or its own live child."""
-    if caller.kind == "cto":
+    """Allow the CTO seat for any target task, or a starter or seat for itself or its own live child."""
+    if caller.kind == "cto" or _stream_child(caller, target_record):
         return
     if target_task_id == caller.task_id and target_record.get("run_nonce") == caller.run_nonce:
         return
@@ -471,6 +491,7 @@ def verify_sources(
     repo_root: Path | None = None,
     existing_count: int = 0,
     tasks_root: Path | None = None,
+    seat: seat_parent.Seat | None = None,
 ) -> list[VerifiedTaskResult]:
     """Parse, deduplicate, authorize, and verify all ``--input-from-task`` selectors."""
     unique_refs: list[TaskInputRef] = []
@@ -482,7 +503,7 @@ def verify_sources(
             unique_refs.append(ref)
     if existing_count + len(unique_refs) > agy_sandbox.MAX_INPUTS:
         raise _refuse(f"more than {agy_sandbox.MAX_INPUTS} inputs")
-    caller = authorize_caller(env, initiator=initiator, tasks_root=tasks_root)
+    caller = authorize_caller(env, initiator=initiator, tasks_root=tasks_root, seat=seat)
     return [
         verify_source(
             ref.source_task_id,

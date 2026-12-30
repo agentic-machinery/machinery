@@ -1090,6 +1090,20 @@ def test_settings_cannot_replace_pinned_authority(tmp_path: Path) -> None:
         assert error.value.key_path.endswith(str(keys[-1])) or error.value.key_path == "lanes"
 
 
+@pytest.mark.parametrize(("key", "value"), [
+    ("recent_hours", "0"), ("recent_hours", ".nan"), ("max_failed", "-1"), ("max_done", "1.5"), ("max_dnoe", "3"),
+])
+def test_worker_list_limits_refuse_a_value_that_would_empty_or_flood_the_list(tmp_path: Path, key: str, value: str) -> None:
+    """A mistyped limit of the T3 worker list is refused by name. A valid one overrides only itself."""
+    directory = _make_override_dir(tmp_path)
+    _write_override(directory, "fleet_communications.yaml", f"t3_worker_feed: {{{key}: {value}}}")
+    with pytest.raises(ConfigOverrideError, match=rf"t3_worker_feed.*{key}"):
+        load_config("fleet_communications.yaml", override_dir=directory)
+    _write_override(directory, "fleet_communications.yaml", "t3_worker_feed: {max_failed: 5}")
+    limits = load_config("fleet_communications.yaml", override_dir=directory).data["t3_worker_feed"]
+    assert limits == {**load_config("fleet_communications.yaml", env={}).data["t3_worker_feed"], "max_failed": 5}
+
+
 def test_recreated_directory_cannot_inherit_last_valid_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An invalid file under a new directory at the old name cannot inherit the prior authority."""
     from lu_machinery.fleet.prepaid_status import load_prepaid_budgets

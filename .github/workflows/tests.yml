@@ -87,6 +87,8 @@ env:
   # uv-managed CPython only, the build the host runs; never the runner's own.
   UV_PYTHON_PREFERENCE: only-managed
   MANIFEST: tests/machinery_tests.txt
+  SELECTOR_SOURCE: lu_machinery/ci/pr_affected_tests.py
+  SELECTOR_TESTS: tests/ci/test_product_rooted_ci_data.py
 
 jobs:
   plan-pr:
@@ -163,6 +165,7 @@ jobs:
           mkdir -p "$work/home" "$work/tmp"
           env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" LC_ALL=C.UTF-8 \
             GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 \
+            SELECTOR_SOURCE="$SELECTOR_SOURCE" SELECTOR_TESTS="$SELECTOR_TESTS" \
             EVENT_NAME="$EVENT_NAME" GITHUB_EVENT_PATH="$GITHUB_EVENT_PATH" \
             GITHUB_SHA="$GITHUB_SHA" GITHUB_REF="$GITHUB_REF" LU_PRODUCT_ROOT="$LU_PRODUCT_ROOT" \
             GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" GITHUB_OUTPUT="$GITHUB_OUTPUT" \
@@ -198,8 +201,8 @@ jobs:
           except (KeyError, OSError, TypeError, ValueError) as exc:
               fail(f"could not read PR base SHA for the selector: {type(exc).__name__}")
 
-          selector_source = "lu_machinery/ci/pr_affected_tests.py"
-          selector_tests = "tests/ci/test_product_rooted_ci_data.py"
+          selector_source = os.environ["SELECTOR_SOURCE"]
+          selector_tests = os.environ["SELECTOR_TESTS"]
           with tempfile.TemporaryDirectory(prefix="base-selector-") as base_tree:
               try:
                   snapshot = subprocess.check_output(
@@ -478,84 +481,8 @@ jobs:
           # Index entries with their modes, so a tracked symlink or gitlink is
           # never taken for a test file.
           git ls-files -s -z -- tests > "$work/tracked"
-          python -I -B - "$MANIFEST" "$work/tracked" "$work/all-run-files" <<'PY'
-          import os
-          import re
-          import stat
-          import sys
-
-          manifest, tracked_list, out = sys.argv[1:]
-          tracked = {}  # path -> index mode
-          with open(tracked_list, "rb") as handle:
-              for raw in handle.read().split(b"\0"):
-                  if raw:
-                      meta, path = raw.decode("utf-8").split("\t", 1)
-                      tracked[path] = meta.split()[0]
-          sections = {"run": [], "support": [], "held": []}
-          order = ["run", "support", "held"]
-          current = None
-          seen = set()
-          problems = []
-          test_file = re.compile(r"tests/(?:[^/]+/)*test_[^/]*\.py")
-          with open(manifest, encoding="utf-8") as handle:
-              for number, line in enumerate(handle.read().splitlines(), 1):
-                  header = re.fullmatch(r"# \[(\w+)\]", line)
-                  if header:
-                      name = header.group(1)
-                      if not order or name != order[0]:
-                          problems.append(f"line {number}: section [{name}] is unknown or out of order")
-                          break
-                      order.pop(0)
-                      current = name
-                      continue
-                  if current == "held" and line.startswith("# tests/"):
-                      path, _, reason = line[2:].partition(": ")
-                      if not test_file.fullmatch(path) or not reason.strip():
-                          problems.append(f"line {number}: [held] entry must give a test path and a reason")
-                      elif path in seen:
-                          problems.append(f"line {number}: {path!r} is listed twice")
-                      else:
-                          seen.add(path)
-                      continue
-                  if not line.strip() or line.startswith("#"):
-                      continue
-                  if current not in ("run", "support"):
-                      problems.append(f"line {number}: a path outside [run] or [support]: {line!r}")
-                      continue
-                  if line != line.strip() or line in seen:
-                      problems.append(f"line {number}: {line!r} has surrounding space or is listed twice")
-                      continue
-                  seen.add(line)
-                  try:
-                      on_disk = os.lstat(line).st_mode
-                  except OSError:
-                      on_disk = 0
-                  if tracked.get(line) not in ("100644", "100755") or not stat.S_ISREG(on_disk):
-                      problems.append(f"line {number}: {line} is not a tracked regular file under tests/")
-                  if current == "run" and not re.fullmatch(r"tests/(?:[\w-]+/)*test_\w+\.py", line):
-                      problems.append(f"line {number}: [run] entry {line} is not a tests/**/test_*.py file")
-                  sections[current].append(line)
-          if order:
-              problems.append(f"sections missing: {order}")
-          if not sections["run"]:
-              problems.append("the [run] section lists no file")
-          for path in sorted(tracked.keys() - seen):
-              if test_file.fullmatch(path):
-                  problems.append(f"{path!r} needs a [run], [support], or reasoned [held] entry")
-          for problem in problems:
-              print(f"::error file={manifest}::{problem}")
-          if problems:
-              sys.exit(1)
-          # Sorted so every directory is contiguous: pytest binds a directory's
-          # conftest fixtures to one collector node, and a directory split in
-          # the argument list gets a second node without them.
-          run_files = sorted(sections["run"])
-          with open(out, "w", encoding="utf-8") as handle:
-              handle.write("".join(f"{path}\n" for path in run_files))
-          print(f"{len(sections['run'])} [run] file(s), {len(sections['support'])} [support] file(s).")
-          for path in run_files:
-              print(f"  {path}")
-          PY
+          python -I -B lu_machinery/ci/check_test_manifest.py "$MANIFEST" "$work/tracked" "$work/all-run-files"
+          cat "$work/all-run-files"
 
       - &wait_for_test_env
         run: bash lu_machinery/ci/test_env.sh wait

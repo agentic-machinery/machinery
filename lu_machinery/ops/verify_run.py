@@ -24,12 +24,16 @@ import contextlib
 import http.client
 import importlib.util
 import json
+import logging
 import math
 import os
 import re
+import signal
 import socket
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Sequence
@@ -792,6 +796,90 @@ def run(
     return build_receipt(results)
 
 
+def _run_checkout(budget: float | None) -> dict[str, Any]:
+    from lu_machinery.api.monitor_context import production_context
+    from lu_machinery.api.snapshot_store import SNAPSHOT_DB_ENV, snapshot_db_path
+
+    if Path(__file__).resolve().parents[2] != Path.cwd() or not Path(".git").exists():
+        raise VerifyFailure("Run --checkout from the root of a machinery Git checkout using its own code.")
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "--no-optional-locks", *args], text=True, stderr=subprocess.DEVNULL, timeout=DEFAULT_API_BUDGET_S,
+        ).strip()
+
+    try:
+        identity = {"commit": git("rev-parse", "HEAD"), "clean": not git("status", "--porcelain", "-uall")}
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise VerifyFailure("Cannot read the checkout commit and status.") from exc
+
+    tempfile.gettempdir()  # Resolve the writable temp root before disabling writes during imports.
+    with (
+        tempfile.TemporaryDirectory(dir=os.getenv("LU_TASK_SCRATCH")) as directory,
+        socket.create_server((_require_loopback(DEFAULT_MONITOR)[0], 0)) as sock,
+    ):
+        # A live read also signals demand through the store's .reads FIFO. Copy committed WAL data only.
+        copy = Path(directory) / "snapshots.sqlite3"
+        try:
+            ctx = production_context()
+            store = snapshot_db_path(ctx).resolve()
+            source = store.as_uri() + "?mode=ro"
+            if not store.with_name(store.name + "-wal").exists():
+                source += "&immutable=1"
+            with (
+                contextlib.closing(sqlite3.connect(source, uri=True)) as live,
+                contextlib.closing(sqlite3.connect(copy)) as dest,
+            ):
+                live.backup(dest)
+                dest.execute("SELECT key FROM snapshots LIMIT 1")
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise VerifyFailure("Checkout verification needs a readable Monitor snapshot store on this server.") from exc
+
+        address = sock.getsockname()
+        # Some GETs try to refresh caches even without a lifespan. Keep detached workers
+        # offline until CLI exit, including while the main thread writes the receipt.
+        active = True
+
+        def offline(event: str, args: tuple[Any, ...]) -> None:
+            if not active and (__name__ != "__main__" or threading.current_thread() is threading.main_thread()):
+                return
+            if (
+                event in {"subprocess.Popen", "os.system", "os.posix_spawn", "os.exec", "os.remove", "os.rename",
+                          "os.chmod", "os.mkdir", "socket.sendto"}
+                or (event == "socket.connect" and args[1] != address)
+                or (event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC))
+                or (event == "sqlite3.connect" and args[0] != ":memory:" and "mode=ro" not in str(args[0]))
+            ):
+                raise PermissionError("offline Monitor verification")
+
+        sys.addaudithook(offline)
+        old = os.environ.get(SNAPSHOT_DB_ENV)
+        os.environ[SNAPSHOT_DB_ENV] = str(copy)
+        try:
+            import uvicorn
+
+            from lu_machinery.api.main import create_app
+
+            app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external", disable_background_loops=True)
+            server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="critical", access_log=False))
+            thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+            thread.start()
+            try:
+                receipt = run(["api"], base_url=f"http://{address[0]}:{address[1]}", budget=budget)
+                return {**receipt, "checkout": identity}
+            finally:
+                server.should_exit = True
+                thread.join(timeout=DEFAULT_API_BUDGET_S)
+        except ImportError as exc:
+            raise VerifyFailure("Checkout verification needs the Monitor API dependencies installed.") from exc
+        finally:
+            active = False
+            if old is None:
+                os.environ.pop(SNAPSHOT_DB_ENV, None)
+            else:
+                os.environ[SNAPSHOT_DB_ENV] = old
+
+
 def _parser() -> argparse.ArgumentParser:
     return argparse.ArgumentParser(
         prog=f"{_MACHINERY}.ops.verify_run",
@@ -803,6 +891,7 @@ def _parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
+            f"  .venv/bin/python -m {_MACHINERY}.ops.verify_run --area api --checkout\n"
             f"  .venv/bin/python -m {_MACHINERY}.ops.verify_run --area api\n"
             f"  .venv/bin/python -m {_MACHINERY}.ops.verify_run --area sources\n"
             f"  .venv/bin/python -m {_MACHINERY}.ops.verify_run --area host --area sources\n"
@@ -843,7 +932,9 @@ def main(argv: list[str] | None = None) -> int:
         metavar="AREA",
         help="Area to check: api, sources, host, or pages. Repeat the flag to check more than one. Example: --area api",
     )
-    parser.add_argument(
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--checkout", action="store_true", help="Check this checkout on a private port (--area api only).")
+    target.add_argument(
         "--base-url",
         default=DEFAULT_MONITOR,
         help=f"Loopback Monitor origin for --area api and --area pages (default: {DEFAULT_MONITOR}). Example: http://127.0.0.1:8765",
@@ -919,6 +1010,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Also write the JSON receipt to this path. Stdout always receives it. Default: stdout only.",
     )
     args = parser.parse_args(argv)
+    if args.checkout and __name__ == "__main__":
+        signal.signal(signal.SIGTERM, lambda sig, frame: sys.exit(128 + sig))
+        logging.disable(logging.ERROR)  # Expected offline cache refresh errors can include host paths.
+    if args.checkout and args.area != ["api"]:
+        parser.error("--checkout requires --area api alone")
     for flag_name, value in (
         ("--budget-seconds", args.budget_seconds),
         ("--page-budget-seconds", args.page_budget_seconds),
@@ -937,7 +1033,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.word.strip():
         parser.error("--word must be non-empty")
     try:
-        receipt = run(
+        receipt = _run_checkout(args.budget_seconds) if args.checkout else run(
             args.area,
             base_url=args.base_url,
             sources_url=args.sources_url,

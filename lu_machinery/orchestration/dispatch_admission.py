@@ -4300,8 +4300,12 @@ def count_turn_children_by_slot(
     tasks_dir: Path,
     parent_task_id: str,
     parent_run_nonce: str | None = None,
+    *,
+    stream: str | None = None,
 ) -> tuple[int, int]:
     """Count non-terminal ``(general, review)`` child runs for one orchestrator turn; fail closed.
+
+    With ``stream``, count every run that a holder of that stream ordered, whichever turn or T3 Code seat it was.
 
     A file last written before the turn started (``store.run_cutoff``) cannot be its child and is not read. A turn
     without a nonce, or whose own record cannot be read, has no known start: every record is read.
@@ -4315,7 +4319,7 @@ def count_turn_children_by_slot(
     run_slots: dict[tuple[str, str], bool] = {}
     try:
         for record in iter_strict_task_inventory(tasks_dir, not_before=not_before):
-            if record.get("parent_task_id") != parent_task_id:
+            if (record.get("parent_task_id") != parent_task_id if stream is None else record.get("parent_stream") != stream):
                 continue
             rec_parent_nonce = record.get("parent_run_nonce")
             if rec_parent_nonce is not None and not _is_valid_run_identity(rec_parent_nonce):
@@ -4348,13 +4352,14 @@ def count_turn_children(
     parent_run_nonce: str | None = None,
     *,
     review: bool | None = None,
+    stream: str | None = None,
 ) -> int:
     """Count non-terminal child runs for one orchestrator turn; fail closed on unreadable records.
 
     When ``review`` is ``True`` returns only verified read-only review children; when ``False``
     returns general/non-review children; when ``None`` returns the combined total.
     """
-    general_count, review_count = count_turn_children_by_slot(tasks_dir, parent_task_id, parent_run_nonce)
+    general_count, review_count = count_turn_children_by_slot(tasks_dir, parent_task_id, parent_run_nonce, stream=stream)
     if review is True:
         return review_count
     if review is False:

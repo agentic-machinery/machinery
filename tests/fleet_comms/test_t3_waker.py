@@ -25,6 +25,7 @@ class Server:
     def __init__(self) -> None:
         self.question = self.race = self.lose_reply = False
         self.settled = self.archived = False
+        self.background = False
         self.calls: list[str] = []
         self.items: list[dict[str, Any]] = []
         self.receipts: dict[str, dict[str, Any]] = {}
@@ -33,11 +34,16 @@ class Server:
         self.calls.append(name)
         runs = list(self.receipts.values())
         if name == "t3_thread_read":
-            active = next((r["runId"] for r in runs if r["status"] == "running"), None)
+            end = args.get("beforePosition", len(self.items))
+            start = max(0, end - args["limit"])
+            active = next((r["runId"] for r in runs if r["status"] in ("running", "waiting")), None)
+            # T3 v0.1.18 says "waiting" for a run with a request, and for a turn that left a background command.
+            status = "waiting" if self.background or any(r["status"] == "waiting" for r in runs) else "idle"
             return {
                 "thread": {"threadId": self.thread, "archived": self.archived, "settled": self.settled, "activeRunId": active,
-                           "status": "idle", "pendingRequestCount": int(self.question)},
-                "items": list(self.items), "recentRuns": runs,
+                           "status": status, "pendingRequestCount": int(self.question)},
+                "items": self.items[start:end], "recentRuns": runs[-50:] if args["runLimit"] else [],
+                **({"earlierPosition": start} if start else {}),
             }
         if name == "t3_queue":
             run = next(r for r in runs if r["runId"] == args["queuedRunId"])
@@ -55,7 +61,7 @@ class Server:
             self.question = True
         receipt = self.receipts[key] = {
             "messageId": f"message:mcp:client:thread-send:{key}", "threadId": self.thread,
-            "runId": str(len(runs)), "text": args["message"], "status": "queued" if self.question else "running",
+            "runId": f"run:scratch:ordinal:{len(runs)}", "ordinal": len(runs), "text": args["message"], "status": "queued" if self.question else "running",
         }
         if not self.question:
             self.items.append({**receipt, "type": "user_message", "visibility": "local",
@@ -64,6 +70,15 @@ class Server:
             self.lose_reply = False
             raise ConnectionResetError
         return receipt
+
+    def turn(self, by: str, status: str = "completed") -> str:
+        """A turn that the waker did not ask for."""
+        ordinal = len(self.receipts)
+        run = f"run:scratch:ordinal:{ordinal}"
+        self.receipts[run] = {"runId": run, "ordinal": ordinal, "status": status}
+        self.items.append({"type": "user_message", "visibility": "local", "sourceThreadId": self.thread, "text": "hello",
+                           "createdBy": by, "creationSource": "web", "messageId": run, "runId": run})
+        return run
 
     def finish(self, status: str = "completed") -> None:
         next(reversed(self.receipts.values()))["status"] = status
@@ -97,6 +112,27 @@ def test_settled_conversation_still_gets_mail(seat):
     did = mail(waker)
     waker.tick(timeout=0)
     assert [item["text"] for item in server.items] == [f"You have mail {did}"]
+
+
+def test_a_background_command_after_the_turn_does_not_hold_the_mail(seat):
+    """T3 then says "waiting" without an active run. The letter waited as long as the command ran."""
+    waker, server = seat
+    server.turn("user")
+    server.background = True
+    did = mail(waker)
+    waker.tick(timeout=0)
+    assert [item["text"] for item in server.items][1:] == [f"You have mail {did}"]
+
+
+@pytest.mark.parametrize("request_count", [0, 1])
+def test_an_open_question_or_permission_holds_the_mail(seat, request_count):
+    """T3 says "waiting" here too, but names the run or counts the request. A wake would disturb the owner's answer."""
+    waker, server = seat
+    server.turn("user", "completed" if request_count else "waiting")
+    server.question, server.background = bool(request_count), True
+    mail(waker)
+    assert waker.tick(timeout=0) == "busy"
+    assert len(server.items) == 1
 
 
 def test_archived_conversation_reports_once_without_taking_mail_or_changing_threads(seat):
@@ -203,7 +239,7 @@ def test_crash_after_effect_before_ack_reclaims_without_repeating_effect(seat):
         lease = db.claim_next_delivery("driver", "first", lease_seconds=1, now=past)
         assert lease.delivery.delivery_id == did
         first = db.publish_message(sender="driver", recipients=["worker"], body="applied", idempotency_key=did)
-        server.finish("interrupted")
+        server.finish("cancelled")  # what T3 v0.1.18 makes of a turn that was running when it crashed
         replace(waker).tick(timeout=0)
         assert len(server.items) == 2
         recovered = db.claim_next_delivery("driver", "successor")
@@ -213,6 +249,56 @@ def test_crash_after_effect_before_ack_reclaims_without_repeating_effect(seat):
         db.acknowledge_delivery(did, worker_id="successor", fence_token=recovered.fence_token)
     server.finish()
     assert replace(waker).tick(timeout=0) == "timeout"
+
+
+def alerts(waker: t3_waker.Waker) -> list[str]:
+    with AuthorityService(root=waker.root) as db:
+        leases = db.claim_deliveries("claude-cto", "observer", lease_seconds=300, max_attempts=3)
+        return [db.read_message_body(lease.delivery.message_id) for lease in leases]
+
+
+@pytest.mark.parametrize("way", ["person", "release"])
+def test_owner_stop_keeps_mail_waiting_until_a_person_or_the_cto_lifts_it(seat, way):
+    """A wake after Stop would start the very work that the owner has just stopped."""
+    waker, server = seat
+    server.turn("user")
+    stop = server.turn("user", "interrupted")
+    did = mail(waker)
+    for _ in range(3):
+        assert replace(waker).tick(timeout=0) == "stopped"
+    server.turn("agent")  # a word from another agent is not a word from the owner
+    assert replace(waker).tick(timeout=0) == "stopped"
+    assert "t3_thread_send" not in server.calls
+    (report,) = alerts(waker)
+    assert "driver" in report and stop in report
+    if way == "person":
+        server.turn("user")
+    else:
+        replace(waker).release(stop)
+    assert replace(waker).tick(timeout=0) == "sent"
+    assert [item["text"] for item in server.items][-1] == f"You have mail {did}"
+    server.finish()
+    server.turn("user", "interrupted")
+    assert replace(waker).tick(timeout=0) == "stopped"
+
+
+@pytest.mark.parametrize(("by", "result"), [("user", "sent"), ("agent", "stopped")])
+def test_a_stop_far_back_in_a_long_conversation_is_judged_by_who_wrote_since(seat, by, result):
+    """The first page shows the last hundred items only, and the answer to the Stop can be older."""
+    waker, server = seat
+    server.turn("user", "interrupted")
+    server.turn(by)
+    for _ in range(3):
+        run = server.turn("agent")
+        server.items += [{"type": "assistant_message", "runId": run, "createdBy": "agent"}] * 90
+    mail(waker)
+    assert waker.tick(timeout=0) == result
+    calls = server.calls.count("t3_thread_read")
+    assert calls == 3
+    server.finish()
+    assert replace(waker).tick(timeout=0) == result
+    # What was found is kept, so a waiting mail does not read the conversation back every time.
+    assert server.calls.count("t3_thread_read") - calls == (1 if by == "user" else 3)
 
 
 @pytest.mark.parametrize("event", ["worker-ended", "ci_red"])

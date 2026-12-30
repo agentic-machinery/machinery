@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from lu_machinery.common.repo_root import machinery_root
 from tests.helpers.wheel import install_release, release_wheel
 
 REPO = Path(__file__).resolve().parents[2]
@@ -236,6 +237,7 @@ def test_tracked_test_missing_from_all_manifest_sections_fails_ci(tmp_path: Path
         step["run"] for step in workflow["jobs"]["pytest"]["steps"]
         if step.get("name") == "Read the [run] files from the manifest"
     )
+    (tmp_path / "lu_machinery").symlink_to(machinery_root(), target_is_directory=True)
     manifest = tmp_path / "tests" / "machinery_tests.txt"
     manifest.parent.mkdir()
     unlisted = "tests/test_unlisted.py"

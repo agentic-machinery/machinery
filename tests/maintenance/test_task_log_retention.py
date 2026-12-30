@@ -1391,9 +1391,8 @@ def test_tracker_cannot_mask_another_hold(
     assert log.read_bytes() == b"x" * 8192 and not logs.joinpath(log.name + ".gz").exists()
 
 
-@pytest.mark.parametrize("pack", [True, False])
-def test_tracker_compression_cannot_pack_prove_or_delete_held_files(
-    pack: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+def test_tracker_compression_cannot_prove_or_delete_held_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tasks, _, logs, _, now, _ = _setup_store(tmp_path, monkeypatch)
     old = now - timedelta(days=40)
@@ -1406,15 +1405,13 @@ def test_tracker_compression_cannot_pack_prove_or_delete_held_files(
     monkeypatch.setattr(task_log_retention, "_tracker_refs", lambda: {"tracked"})
 
     def forbidden(*args: object, **kwargs: object) -> None:
-        pytest.fail("A tracked artifact reached the packer or publication proof")
+        pytest.fail("A tracked artifact reached publication proof")
 
-    monkeypatch.setattr(task_log_retention.task_artifact_pack, "pack", forbidden)
     monkeypatch.setattr(task_log_retention.regenerable_output, "prove_reclaimable_artifacts", forbidden)
-    settings = {**task_log_retention.load_config_data("task_log_retention.yaml"), "pack_artifacts": pack}
     result = task_log_retention.sweep(
-        tasks, cutoff=(now - timedelta(days=7)).timestamp(), apply=True, compress=True, settings=settings,
+        tasks, cutoff=(now - timedelta(days=7)).timestamp(), apply=True, compress=True,
     )
-    assert not result.errors and not result.deleted and not result.packs
+    assert not result.errors and not result.deleted
     assert all(path.is_file() for path in (record, reply, prompt, data)) and empty.is_dir()
     assert not list(tasks.glob("tracked.artifacts.*"))
     assert result.compressed == 1 and not log.exists()

@@ -143,3 +143,23 @@ def test_review_cleanup_retains_worktree_after_permission_repair(linked_review_t
         assert _git(repo, "worktree", "list", "--porcelain") == registration
     finally:
         output.parent.chmod(0o700)
+
+
+def test_review_cleanup_refuses_unreadable_tree_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: ignoring os.walk scan errors lets review temp removal delete an uninspected tree."""
+    target = tmp_path / "lu-review-snap-unreadable"
+    target.mkdir()
+    source = target / "evidence.txt"
+    source.write_bytes(b"evidence")
+
+    def unreadable(_target, *, onerror=None, followlinks=False):
+        if onerror is not None:
+            onerror(PermissionError("scan denied"))
+        yield from ()
+
+    monkeypatch.setattr(isolation.os, "walk", unreadable)
+    with pytest.raises(PermissionError, match="scan denied"):
+        isolation._remove_review_temp_orphan(target)
+    assert source.read_bytes() == b"evidence"

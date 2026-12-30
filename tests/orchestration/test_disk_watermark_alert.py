@@ -1044,8 +1044,6 @@ def test_scheduled_cleanup_entry_point_routes_pre_80_and_reap_to_active_owner(
         "build_receipt",
         lambda *_a, **_k: {"observed_at": "2026-12-27T12:00:00Z", "summary": {"errors": 0}, "repositories": []},
     )
-    monkeypatch.setattr(cleanup.home_session_retention_check, "build_report", lambda: {})
-    monkeypatch.setattr(cleanup.home_session_retention_check, "warning_lines", lambda _report: [])
     monkeypatch.setattr(cleanup, "batch_state_retention_reports", lambda *_a, **_k: [])
     monkeypatch.setattr(cleanup, "sweep_sessions", lambda **_k: {"summary": {"errors": 0}})
     monkeypatch.setattr(adm, "load_thresholds", lambda *_a, **_k: _LIMITS)
@@ -1083,8 +1081,6 @@ def test_scheduled_apply_run_alerts_and_a_failed_alert_fails_the_run(tmp_path: P
         "build_receipt",
         lambda *_a, **_k: {"observed_at": "2026-10-16T00:00:00Z", "summary": {"errors": 0}, "repositories": []},
     )
-    monkeypatch.setattr(cleanup.home_session_retention_check, "build_report", lambda: {})
-    monkeypatch.setattr(cleanup.home_session_retention_check, "warning_lines", lambda _report: [])
     monkeypatch.setattr(cleanup, "sweep_sessions", lambda **_k: {"summary": {"errors": 0}})
     publish = _Recorder()
     monkeypatch.setattr(adm, "probe_disk", lambda: _disk(88.0))
@@ -1115,8 +1111,6 @@ def test_scheduled_dry_run_never_alerts(tmp_path: Path, monkeypatch) -> None:
         "build_receipt",
         lambda *_a, **_k: {"observed_at": "2026-10-16T00:00:00Z", "summary": {"errors": 0}, "repositories": []},
     )
-    monkeypatch.setattr(cleanup.home_session_retention_check, "build_report", lambda: {})
-    monkeypatch.setattr(cleanup.home_session_retention_check, "warning_lines", lambda _report: [])
     monkeypatch.setattr(cleanup, "sweep_sessions", lambda **_k: {"summary": {"errors": 0}})
     monkeypatch.setattr(adm, "probe_disk", lambda: pytest.fail("a dry run must not read the disk for the alert"))
 
@@ -1150,8 +1144,6 @@ def test_oserror_after_publish_preserves_hygiene_receipt_and_retries_same_delive
 
     monkeypatch.setattr(cleanup, "state_root", lambda: tmp_path)
     monkeypatch.setattr(cleanup, "build_receipt", lambda *_a, **_k: {"summary": {"errors": 0}, "repositories": []})
-    monkeypatch.setattr(cleanup.home_session_retention_check, "build_report", lambda: {})
-    monkeypatch.setattr(cleanup.home_session_retention_check, "warning_lines", lambda _report: [])
     monkeypatch.setattr(cleanup, "batch_state_retention_reports", lambda *_a, **_k: [])
     monkeypatch.setattr(cleanup, "sweep_sessions", lambda **_k: {"summary": {"errors": 0}})
     monkeypatch.setattr(adm, "load_thresholds", lambda: _LIMITS)
