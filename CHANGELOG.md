@@ -9,6 +9,23 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.184"></a>
+## [0.1.184] - 2026-12-30
+
+### Changed
+
+- Give the primary-dirt audit tests long deadlines ([#4161](https://github.com/agentic-machinery/machinery/pull/4161))
+
+### Fixed
+
+- Keep the version when a repaired link holds an encoded "&" ([#4147](https://github.com/agentic-machinery/machinery/pull/4147))
+- Leave refused starts out of the T3 worker view ([#4160](https://github.com/agentic-machinery/machinery/pull/4160))
+- List published files of a large result instead of refusing it ([#4152](https://github.com/agentic-machinery/machinery/pull/4152))
+- Skip stray entries in hands_serve list and tombstones ([#4163](https://github.com/agentic-machinery/machinery/pull/4163))
+- Route routine protected drift to notice digest ([#4164](https://github.com/agentic-machinery/machinery/pull/4164))
+- Wait for pacing slots without consuming read timeout ([#4167](https://github.com/agentic-machinery/machinery/pull/4167))
+- Allow unheld dead sockets and pipes to clear ended scratch (#3198) ([#4165](https://github.com/agentic-machinery/machinery/pull/4165))
+
 <a id="v0.1.183"></a>
 ## [0.1.183] - 2026-12-30
 
@@ -4601,7 +4618,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.183...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.184...HEAD
+[0.1.184]: https://github.com/agentic-machinery/machinery/compare/v0.1.183...v0.1.184
 [0.1.183]: https://github.com/agentic-machinery/machinery/compare/v0.1.181...v0.1.183
 [0.1.182]: https://github.com/agentic-machinery/machinery/compare/v0.1.181...v0.1.182
 [0.1.181]: https://github.com/agentic-machinery/machinery/compare/v0.1.180...v0.1.181
