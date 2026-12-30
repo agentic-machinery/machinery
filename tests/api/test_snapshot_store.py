@@ -1264,6 +1264,79 @@ def test_withhold_unconfirmed_titles_strips_private_rows_and_redacts_alert_repos
 
 
 @pytest.mark.usefixtures("public_registry")
+def test_withhold_unconfirmed_titles_drops_unconfirmed_new_since_yesterday_journal_rows() -> None:
+    """Defect class (#3973 journal-visibility-recheck): serving a stored monitor:brief:v1 snapshot keeps
+    new_since_yesterday journal rows after their repository or linked GitHub repo loses public confirmation."""
+    confirmed = frozenset({("public", "learn-ukrainian/learn-ukrainian.github.io")})
+    brief = {
+        "new_since_yesterday": {
+            "total": 4, "pages_total": 1, "journal_total": 3,
+            "items": [
+                {"kind": "page", "title": "Lesson 1", "url": "https://learn-ukrainian.github.io/a1/lesson-01/"},
+                {"kind": "journal", "repository": "public", "project": "Learn Ukrainian", "title": "Confirmed PR",
+                 "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/10"},
+                {"kind": "journal", "repository": "machinery", "project": "Machinery", "title": "No longer confirmed",
+                 "url": "https://github.com/agentic-machinery/machinery/pull/4185"},
+                {"kind": "journal", "repository": None, "project": "Fleet", "title": "Fleet link to unconfirmed repo",
+                 "url": "https://github.com/org/now-private/pull/7"},
+            ],
+        },
+    }
+    assert snapshot_store._withhold_unconfirmed_titles(brief, confirmed) is True
+    nsy = brief["new_since_yesterday"]
+    assert [row["title"] for row in nsy["items"]] == ["Lesson 1", "Confirmed PR"]
+    assert nsy["journal_total"] == 1
+    assert nsy["total"] == 2
+    # Empty confirmation (e.g. expired visibility) removes even the previously confirmed journal row.
+    assert snapshot_store._withhold_unconfirmed_titles(brief, frozenset()) is True
+    assert [row["title"] for row in nsy["items"]] == ["Lesson 1"]
+    assert nsy["journal_total"] == 0
+    assert nsy["total"] == 1
+    # Truncated total (> visible items) becomes None rather than overcounting hidden items.
+    truncated = {
+        "new_since_yesterday": {
+            "total": 28, "pages_total": 20, "journal_total": 8,
+            "items": [{"kind": "journal", "repository": "machinery", "title": "Lost", "url": "https://github.com/agentic-machinery/machinery/pull/1"}],
+        },
+    }
+    assert snapshot_store._withhold_unconfirmed_titles(truncated, confirmed) is True
+    assert truncated["new_since_yesterday"]["items"] == []
+    assert truncated["new_since_yesterday"]["total"] is None
+    assert truncated["new_since_yesterday"]["journal_total"] is None
+
+
+@pytest.mark.usefixtures("public_registry")
+def test_withhold_unconfirmed_titles_drops_unconfirmed_blocked_prs_and_non_public_private_areas() -> None:
+    """Defect class (#3973 stored-home-repairs-visibility + private-work areas): serving a stored
+    monitor:brief:v1 snapshot leaks PR details from blocked.items / legacy blocked.home_repairs after
+    repository confirmation lapses, or preserves non-allowlisted area text on a private running row."""
+    confirmed = frozenset({("public", "learn-ukrainian/learn-ukrainian.github.io")})
+    brief = {
+        "running": {
+            "items": [
+                {"task_id": "p1", "private": True, "title": "Secret order", "area": "Servers and security", "repository": None, "project": None},
+                {"task_id": "p2", "private": True, "title": None, "area": "Leaked Private Project", "repository": None, "project": None},
+            ],
+        },
+        "blocked": {
+            "items": [
+                {"kind": "pull_request", "repository": "public", "title": "Public PR", "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/1"},
+                {"kind": "pull_request", "repository": "machinery", "title": "Unconfirmed PR", "url": "https://github.com/agentic-machinery/machinery/pull/4185"},
+            ],
+            "home_repairs": [
+                {"kind": "pull_request", "repository": "machinery", "title": "Legacy home_repairs leak", "url": "https://github.com/agentic-machinery/machinery/pull/999"},
+            ],
+        },
+    }
+    assert snapshot_store._withhold_unconfirmed_titles(brief, confirmed) is True
+    assert brief["running"]["items"][0]["title"] is None
+    assert brief["running"]["items"][0]["area"] == "Servers and security"
+    assert brief["running"]["items"][1]["area"] is None
+    assert [r["title"] for r in brief["blocked"]["items"]] == ["Public PR"]
+    assert brief["blocked"]["home_repairs"] == []
+
+
+@pytest.mark.usefixtures("public_registry")
 @pytest.mark.parametrize(("confirmed", "decision_age", "withdrawn", "shown"), [
     ({"machinery", "kubedojo-labs"}, 5, False, True),
     ({"kubedojo-labs"}, 5, False, False),  # GitHub's latest reading no longer calls it public

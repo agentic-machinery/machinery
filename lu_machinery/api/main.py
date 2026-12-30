@@ -2208,8 +2208,11 @@ def _dashboard_file(dashboards_dir: Path, path: str, product: ProductContributio
     return None
 
 
+_CTO_CHAT_URL = "https://claude.ai/code"  # not-a-parameter: owner-facing Talk to the CTO link
+
+
 def _machinery_nav_html(current_file: str | None) -> str:
-    """The shared Monitor navigation: four group leads on the first row, the current group's other pages on the second.
+    """The shared Monitor menu: ten primary entries in agreed order, companion links under their active parent, and Talk to the CTO below.
 
     No script is required. The current page carries both ``aria-current="page"`` and visually
     hidden text (" (current page)") so every screen reader announces it in text. Pages a product
@@ -2218,29 +2221,67 @@ def _machinery_nav_html(current_file: str | None) -> str:
     by_file = {page.file: page for page in PAGE_CONTRACTS}
     current_page = by_file.get(current_file) if current_file is not None else None
     active_group = current_page.nav_group if current_page is not None else None
+    companions_by_group: dict[str, list[Any]] = {}
+    lead_files = {lead_file for _, _, lead_file in NAV_GROUPS}
+    for page in PAGE_CONTRACTS:
+        if page.file not in lead_files:
+            companions_by_group.setdefault(page.nav_group, []).append(page)
 
-    def link(url: str, label: str, *, is_current: bool, in_group: bool = False) -> str:
-        attrs = []
-        if in_group and not is_current:
-            attrs.append('class="in-group"')
+    def link(
+        group_key: str,
+        url: str,
+        label: str,
+        *,
+        is_current: bool,
+        in_group: bool = False,
+        companion: bool = False,
+    ) -> str:
+        attrs: list[str] = []
         if is_current:
             attrs.append('aria-current="page"')
-        attr_str = f" {' '.join(attrs)}" if attrs else ""
+        attrs.append(f'data-nav-group="{html.escape(group_key, quote=True)}"')
+        classes = []
+        if companion:
+            classes.append("nav-sub-link")
+        if in_group and not is_current:
+            classes.append("in-group")
+        if classes:
+            attrs.append(f'class="{" ".join(classes)}"')
+        attr_str = f" {' '.join(attrs)}"
         sr = '<span class="visually-hidden"> (current page)</span>' if is_current else ""
-        return f'<a href="{html.escape(url, quote=True)}"{attr_str}>{html.escape(label)}{sr}</a>'
+        return f'<a href="{html.escape(url, quote=True)}"{attr_str}><span class="nav-label">{html.escape(label)}</span>{sr}</a>'
 
-    primary = "".join(
-        link(by_file[lead_file].url, group_label, is_current=(lead_file == current_file), in_group=(active_group == group_key))
-        for group_key, group_label, lead_file in NAV_GROUPS
+    items: list[str] = []
+    for group_key, group_label, lead_file in NAV_GROUPS:
+        items.append(
+            link(
+                group_key,
+                by_file[lead_file].url,
+                group_label,
+                is_current=(lead_file == current_file),
+                in_group=(active_group == group_key),
+            )
+        )
+        companions = companions_by_group.get(group_key)
+        if companions and active_group == group_key:
+            sub_links = "".join(
+                link(
+                    group_key,
+                    page.url,
+                    page.label,
+                    is_current=(page.file == current_file),
+                    companion=True,
+                )
+                for page in companions
+            )
+            items.append(f'<span class="nav-sub" data-nav-sub-for="{html.escape(group_key, quote=True)}">{sub_links}</span>')
+
+    primary = "".join(items)
+    cto = (
+        f'<a href="{_CTO_CHAT_URL}" class="cto-btn nav-cto" id="cto-chat-link" '
+        'target="_blank" rel="noopener noreferrer">Talk to the CTO</a>'
     )
-    out = f'<span class="nav-row nav-primary">{primary}</span>'
-    if active_group is not None:
-        lead_file = {g: f for g, _, f in NAV_GROUPS}[active_group]
-        sub_pages = [p for p in PAGE_CONTRACTS if p.nav_group == active_group and p.file != lead_file]
-        if sub_pages:
-            sub = "".join(link(p.url, p.nav_label, is_current=(p.file == current_file)) for p in sub_pages)
-            out += f'<span class="nav-row nav-group">{sub}</span>'
-    return out
+    return f'<span class="nav-row nav-primary">{primary}</span>{cto}'
 
 
 def _machinery_page_response(page: Path, current_file: str) -> HTMLResponse:
