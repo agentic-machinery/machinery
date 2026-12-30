@@ -749,6 +749,37 @@ def redact_unconfirmed_alert_repos(payload: dict[str, Any], confirmed: frozenset
     return changed
 
 
+def redact_unconfirmed_brief_alert_repos(brief: dict[str, Any], confirmed: frozenset[tuple[str, str]]) -> bool:
+    """Mask any repository subject in a stored brief's ``machinery.alerts.items`` not currently confirmed public."""
+    machinery = brief.get("machinery")
+    alerts = machinery.get("alerts") if isinstance(machinery, dict) else None
+    rows = alerts.get("items") if isinstance(alerts, dict) else None
+    if not isinstance(rows, list):
+        return False
+    allowed = _confirmed_public_repo_names(confirmed)
+    changed = False
+    for row in rows:
+        if not isinstance(row, dict) or not _is_repo_alert(row.get("alertname")):
+            continue
+        subjects = row.get("subjects")
+        if not isinstance(subjects, list):
+            continue
+        updated: list[Any] = []
+        row_changed = False
+        for subject in subjects:
+            if isinstance(subject, str) and subject not in _SAFE_REPO_FALLBACKS and subject not in allowed:
+                value: Any = _UNCONFIRMED_REPO_SUBJECT
+                row_changed = True
+            else:
+                value = subject
+            if value not in updated:
+                updated.append(value)
+        if row_changed:
+            row["subjects"] = updated
+            changed = True
+    return changed
+
+
 def _project_alerts(reading: dict[str, Any], confirmed: frozenset[tuple[str, str]]) -> dict[str, Any]:
     """Return a copy of ``reading`` whose repository subjects obey ``confirmed`` right now."""
     rows = reading.get("alerts")
@@ -1186,7 +1217,10 @@ def _alerts_cache_read(ctx: MonitorContext, confirmed: frozenset[tuple[str, str]
 async def firing_alerts(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """Alerts firing now in the loopback Alertmanager, allow-listed fields only.
 
-    ``status`` is ``unknown`` with a ``reason`` when Alertmanager cannot be read,
+    Each row carries ``alertname``, ``title``, ``meaning``, ``next_step``, ``subject`` (including fixed
+    public ``site`` names from label ``name``), ``owner``, ``severity``, ``starts_at``, and optional
+    true-only owner marks (``needs_owner``, ``down_for_owner``, ``own_check``; omitted on ``UnrecognizedAlert``).
+    ``status`` is ``unknown`` with a ``reason_code`` when Alertmanager cannot be read,
     so an outage never reads as "nothing firing".
     """
     confirmed = _confirmed_public(ctx)
