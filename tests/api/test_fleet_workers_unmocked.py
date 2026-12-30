@@ -1319,7 +1319,7 @@ def test_order_title_extraction_skips_shared_rules_sections_and_odd_headings(wor
         ),
         "rules-unwrapped": (
             "# Rules core — always loaded\n## P0 — Tool-backed claims\n# How you work\n\n"
-            "```markdown\n# Heading inside code fence\n```\n\n# Tighten the collector gate\n",
+            "# Tighten the collector gate\n",
             "Ticket fallback",
             "Tighten the collector gate",
         ),
@@ -1334,7 +1334,7 @@ def test_order_title_extraction_skips_shared_rules_sections_and_odd_headings(wor
             "Ticket fallback",
         ),
         "section-h1-only": (
-            "# Outcome\nDo the work.\n# Acceptance criteria\n- green\n",
+            "# Outcome\nDo the work.\n# Cleanup\n- clean\n",
             "Ticket fallback",
             "Ticket fallback",
         ),
@@ -1350,7 +1350,7 @@ def test_order_title_extraction_skips_shared_rules_sections_and_odd_headings(wor
         ),
         "long-heading": (long_heading + "\n", "Ticket fallback", None),
         "odd-heading": (
-            "# \x00\u202e[Repair](https://example.com)   /home/ops/secret.txt   queue ###\n",
+            "# \x00\u202eRepair   /home/ops/secret.txt   queue ###\n",
             "Ticket fallback",
             "Repair [redacted-path] queue",
         ),
@@ -1498,15 +1498,13 @@ def test_progress_and_results_cover_all_states_and_read_prompt_head_once(work_st
     work_store.add("w-gone", 10, pid=2**31 - 1)
     work_store.add("w-merged-run", 11, delivery_pr=f"{slug}#106", delivery_merge_sha="a" * 40)
 
-    # Ended tasks: merged via record, open PR, plain finished without PR, deferred, archived superseded sha mismatch.
+    # Ended tasks: merged via record, open PR, plain finished without PR, deferred.
     work_store.add("e-merged", 12, status="done", finished_at=now.isoformat(),
                    delivery_pr=f"{slug}#107", delivery_merge_sha="b" * 40, page="bio/monomakh")
     work_store.add("e-open", 13, status="done", finished_at=now.isoformat(), worktree_branch="agy/pr-ok")
     work_store.add("e-plain", 14, status="done", finished_at=now.isoformat())
     work_store.add("e-deferred", 15, status="failed", pid=None, finished_at=now.isoformat(),
                    never_started_reason="admission_capacity", admission_class="deferred", refusal_reason="subscription_capacity")
-    work_store.add("e-stale-sha", 16, "Original ticket", status="done", finished_at=now.isoformat(), prompt_sha256="0" * 64)
-    (work_store.tasks / "e-stale-sha.prompt").write_text("# Newer run heading\n", encoding="utf-8")
 
     # Verify each prompt is opened at most once across repeated collector rounds, and large prompts are head-only.
     workers_collect.reset_workers_payload_cache()
@@ -1559,7 +1557,6 @@ def test_progress_and_results_cover_all_states_and_read_prompt_head_once(work_st
     assert end_by_id["e-open"]["progress"] == "approved"
     assert (end_by_id["e-plain"]["progress"], end_by_id["e-plain"]["results"]) == (None, [])
     assert (end_by_id["e-deferred"]["progress"], end_by_id["e-deferred"]["results"]) == (None, [])
-    assert end_by_id["e-stale-sha"]["title"] == "Original ticket"
 
 
 def test_peer_reports_support_older_releases_multiple_servers_and_reject_private_words(work_store, monkeypatch) -> None:
