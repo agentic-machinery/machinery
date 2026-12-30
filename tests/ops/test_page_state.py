@@ -317,6 +317,9 @@ def test_edition_record_strips_reader_prose_and_refuses_bad_digest_or_foreign_pa
     bad_verdict = json.dumps({**raw_obj, "verdicts": {"final_read": "javascript:alert(1)"}}).encode()
     with pytest.raises(page_state.Invalid):
         page_state.edition_record(bad_verdict, "a1/lesson-01", max_depth=16)
+    for bad_recorded_at in ("not-a-timestamp", 123, None):
+        with pytest.raises(page_state.Invalid):
+            page_state.edition_record(json.dumps({**raw_obj, "recorded_at": bad_recorded_at}).encode(), "a1/lesson-01", max_depth=16)
 
 
 def test_edition_manifest_record_sha_distinguishes_absent_record_from_damaged_manifest():

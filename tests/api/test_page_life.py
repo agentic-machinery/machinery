@@ -5430,3 +5430,60 @@ def test_missing_or_tampered_kept_edition_record_is_unreadable_not_pre_recording
     assert {"file": "plans/prompt-language.tsv", "error": "prompt_language_table_unreadable"} in broken_snap["workflow_errors"]
     assert broken_snap["pages"]["bio/story"]["editions"]["selected"]["prompt_language"] == "unreadable"
 
+
+def test_deployed_edition_waiting_for_deploy_reads_deployed_prompt_language_and_flags_unreadable(tmp_path: Path) -> None:
+    """Defect class (F2): a page waiting for deployment reports prompt_language=None instead of reading deployed_head's table."""
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    _write_json(repo / "plans/workflow/bio.json", wf)
+    page_rel = wf["pages"]["page_file"].format(slug="story")
+    _write_json(repo / page_rel, {"published": True, "v": 1})
+    sha_v1 = _edition_digest(repo, "bio/story", page_rel)
+    _write_json(repo / "site/page-versions/bio/story/index.json", {
+        "schema": "page-versions.v1", "page": "bio/story", "kept": [],
+        "selected": {"version": "1.0", "date": "2026-12-26", "change": "First release.", "sha256": sha_v1},
+    })
+    (repo / "plans/prompt-language.tsv").write_text("kind\tslug\tprompt_language\nbio\tstory\ten\n", encoding="utf-8")
+    deployed_head = _git_commit_all(repo, "Deployed 1.0 with en prompt language")
+
+    _write_json(repo / page_rel, {"published": True, "v": 2})
+    sha_v2 = _edition_digest(repo, "bio/story", page_rel)
+    _write_json(repo / "site/page-versions/bio/story/index.json", {
+        "schema": "page-versions.v1", "page": "bio/story", "kept": [],
+        "selected": {"version": "1.1", "date": "2026-12-27", "change": "Merged but not deployed.", "sha256": sha_v2},
+    })
+    (repo / "plans/prompt-language.tsv").write_text("kind\tslug\tprompt_language\nbio\tstory\tuk\n", encoding="utf-8")
+    merged_head = _git_commit_all(repo, "Merged 1.1 with uk prompt language")
+
+    ctx = fixture_context(tmp_path)
+    ctx.roots.resolved_tasks_dir.mkdir(parents=True, exist_ok=True)
+    _, commits, prs = page_life.collect_git_file_index(repo, ["plans/", "site/"])
+    clock = datetime.now(UTC)
+    snap = page_life.collect_page_life_snapshot(
+        ctx, repo_root=repo, now=clock,
+        look=page_life.Look(
+            kind="bio", slug="story", head=merged_head, deployed=deployed_head,
+            history=(True, commits, prs, {}), since=clock - timedelta(days=2),
+        ),
+    )
+    page_row = snap["pages"]["bio/story"]
+    assert page_row["editions"]["selected"]["version"] == "1.0"
+    assert page_row["prompt_language"] == "en"
+    assert page_row["editions"]["selected"]["prompt_language"] == "en"
+
+    # Unreadable table at deployed_head surfaces as "unreadable", never "not recorded" (None).
+    (repo / "plans/prompt-language.tsv").write_text("bad\theader\n", encoding="utf-8")
+    broken_deployed = _git_commit_all(repo, "Broken table at deployed head")
+    _write_json(repo / page_rel, {"published": True, "v": 3})
+    merged_head2 = _git_commit_all(repo, "Later merge")
+    snap_bad = page_life.collect_page_life_snapshot(
+        ctx, repo_root=repo, now=clock,
+        look=page_life.Look(
+            kind="bio", slug="story", head=merged_head2, deployed=broken_deployed,
+            history=(True, commits, prs, {}), since=clock - timedelta(days=2),
+        ),
+    )
+    assert snap_bad["pages"]["bio/story"]["prompt_language"] == "unreadable"
+    assert snap_bad["pages"]["bio/story"]["editions"]["selected"]["prompt_language"] == "unreadable"
+

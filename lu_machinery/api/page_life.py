@@ -5640,6 +5640,20 @@ def collect_page_life_snapshot(
             prompt_languages_unreadable = True
             workflow_errors.append({"file": "plans/prompt-language.tsv", "error": "prompt_language_table_unreadable"})
 
+    @cache
+    def _deployed_prompt_languages(commit: str | None) -> tuple[dict[tuple[str, str], str | None], bool]:
+        if not commit:
+            return {}, True
+        raw_dep, has_dep = _git_blob(root, commit, "plans/prompt-language.tsv")
+        if not has_dep:
+            return {}, False
+        try:
+            if raw_dep is None:
+                raise page_state.Invalid("unreadable")
+            return page_state.parse_prompt_languages(raw_dep), False
+        except page_state.Invalid:
+            return {}, True
+
     # Cache waiting lists keyed by repo-relative path.
     waiting_lists: dict[str, dict[str, str]] = {}
 
@@ -6524,10 +6538,13 @@ def collect_page_life_snapshot(
                 except (OSError, ValueError, subprocess.SubprocessError):
                     versions = None
 
-            lang_hits = [prompt_languages[k] for k in dict.fromkeys(((kind, slug), (public_key.partition("/")[0], slug))) if k in prompt_languages]
+            pl_table, pl_unreadable = (
+                _deployed_prompt_languages(deployed_head) if use_deployed
+                else (prompt_languages, prompt_languages_unreadable)
+            )
+            lang_hits = [pl_table[k] for k in dict.fromkeys(((kind, slug), (public_key.partition("/")[0], slug))) if k in pl_table]
             prompt_lang: str | None = (
-                None if use_deployed
-                else "unreadable" if prompt_languages_unreadable
+                "unreadable" if pl_unreadable
                 else None if not lang_hits or any(v is None for v in lang_hits) or len(set(lang_hits)) != 1
                 else lang_hits[0]
             )

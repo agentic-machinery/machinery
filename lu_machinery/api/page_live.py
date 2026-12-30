@@ -42,7 +42,10 @@ _MAX_LOOKS = 16  # not-a-parameter: pages kept in memory
 _READERS = 4  # not-a-parameter: a few reads at a time spare GitHub
 _GITHUB_TIMEOUT_S = 20.0  # not-a-parameter: bound of one GitHub read
 _MEDIA = (".avif", ".gif", ".jpeg", ".jpg", ".mp3", ".mp4", ".ogg", ".pdf", ".png", ".wav", ".webm", ".webp")
-_SHARED = ("plans/workflow/", "plans/a1-course/lessons.tsv", "site/src/data/language-checks/accepted.json")
+_SHARED = (
+    "plans/workflow/", "plans/a1-course/lessons.tsv", "plans/prompt-language.tsv",
+    "site/src/data/language-checks/accepted.json",
+)
 _CALLS_PER_HOUR = 1000  # not-a-parameter: looks may not take the calls that landing and the collector need
 _BUDGET = github_client.CallerBudget(
     max_core_calls=_CALLS_PER_HOUR, core_headroom_floor=github_client.DEFAULT_BACKGROUND_CORE_FLOOR, name="page_live")
@@ -525,7 +528,7 @@ class Live:
         row: dict[str, Any] = {
             "number": pull.number, "title": page_life._safe_text(pull.title), "url": pull.url, "head": pull.head,
             "draft": pull.draft, "merged_at": pull.merged_at, "changed_at": None,
-            "gate": github.gates.get(pull.number), "versions": None,
+            "gate": github.gates.get(pull.number), "versions": None, "editions": None, "prompt_language": None,
             "steps": None, "done_count": None, "total_steps": None, "reason": None,
         }
         needed = self._needed(pull, page)
@@ -564,7 +567,8 @@ class Live:
             return {**row, "reason": "page_not_found"}, None
         names = ("id", "title", "status", "reason", "explanation", "who", "when", "required_for_publish")
         return {**row, "steps": [{name: step[name] for name in names} for step in found["steps"]],
-                "done_count": found["done_count"], "total_steps": found["total_steps"], "versions": found["versions"]}, found
+                "done_count": found["done_count"], "total_steps": found["total_steps"], "versions": found["versions"],
+                "editions": found["editions"], "prompt_language": found["prompt_language"]}, found
 
     # ---- One local collection for the list and the pages in view ----
 
