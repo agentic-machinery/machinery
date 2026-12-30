@@ -38,6 +38,16 @@ A link covers only the named obligations in the change that introduces it.
 Reviewers verify the source and rationale. Changing a proof requires that
 review even when the new proof appears stronger.
 
+## Where a new document goes
+
+Put a document for one module in a `README.md` beside its code in the same
+folder; no settings entry is needed. Keep a runbook spanning several parts in
+`docs/` and tie it in `docs/knowledge/docs-as-code.yaml`; existing documents
+stay in place. A `README.md` at the root, under `docs/` or `tests/`, or only in
+a parent folder does not count. Where a file has both a `README.md` and a
+settings entry, the entry counts in `policy` (it is a protected tie); otherwise
+a stale `README.md` warns, and `order_docs.deliver` sends it with write orders.
+
 ## Finding and updating a document
 
 Run `.venv/bin/python -m lu_machinery.docs.find --file src/main.py --json`
