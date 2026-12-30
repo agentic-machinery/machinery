@@ -102,8 +102,9 @@ borrowers still checks alternates even outside recognizable repositories.
 
 One run walks each root set at most once per ten-minute window and re-reads
 discovered `objects/info/alternates` files (including initially empty ones),
-host `alternates` files, and new or modified top-level directories right before
-quarantine rename, purge deletion, or offload source removal.
+host `alternates` files, and any directory in the scanned tree whose signature
+changed right before quarantine rename, purge deletion, or offload source
+removal (after durable intent writes and final copy verification).
 
 An unreadable own-user mode-0000 directory with link count 2 on `ext4`, `xfs`
 or `tmpfs` (outside `objects`/`info` and not the scan root) proves it holds no

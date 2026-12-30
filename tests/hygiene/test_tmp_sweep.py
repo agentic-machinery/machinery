@@ -2358,7 +2358,7 @@ def test_recheck_borrowers_fails_closed_and_names_unreadable_alternates_before_r
 
 
 def test_recheck_tracks_empty_alternates_and_new_shared_clone_between_batches(inventory, monkeypatch):
-    """Defect class (#3198 F1): initially empty alternates or a git clone --shared created between batches is missed by cached walks."""
+    """Defect class (#3198 F1): initially empty alternates or a git clone --shared under an existing nested dir is missed by cached walks."""
     c1 = inventory.make(name="impl-f1-1")
     c2 = inventory.make(name="impl-f1-2")
     c3 = inventory.make(name="impl-f1-3")
@@ -2371,6 +2371,10 @@ def test_recheck_tracks_empty_alternates_and_new_shared_clone_between_batches(in
     empty_alt = inventory.root / "empty-borrower" / "objects" / "info" / "alternates"
     empty_alt.parent.mkdir(parents=True)
     empty_alt.write_text("")
+    nested_top = inventory.root / "nested-ws"
+    nested_parent = nested_top / "level2"
+    nested_parent.mkdir(parents=True)
+    top_mtime_before = nested_top.lstat().st_mtime_ns
     monkeypatch.setattr(sweep, "BATCH_ENTRIES", 1)
     monkeypatch.setattr(sweep, "monotonic", lambda: 100.0)
     walks = []
@@ -2387,7 +2391,7 @@ def test_recheck_tracks_empty_alternates_and_new_shared_clone_between_batches(in
         if path == c1:
             empty_alt.write_text(f"{c2}\n")
             subprocess.run(
-                ["git", "clone", "-q", "--shared", str(c3 / "repo.git"), str(inventory.root / "late-clone")],
+                ["git", "clone", "-q", "--shared", str(c3 / "repo.git"), str(nested_parent / "late-clone")],
                 check=True,
             )
         return result
@@ -2396,6 +2400,7 @@ def test_recheck_tracks_empty_alternates_and_new_shared_clone_between_batches(in
     monkeypatch.setattr(sweep, "move_entry", mutate_after_first)
     report = inventory.run(apply=True)
     by_name = {r["name"]: r for r in report["rows"]}
+    assert nested_top.lstat().st_mtime_ns == top_mtime_before
     assert walks == [inventory.root]
     assert by_name[c1.name]["decision"] == "quarantined"
     assert by_name[c2.name]["decision"] == "preserve" and by_name[c2.name]["reason"] == "borrowed_git_objects"
@@ -2404,8 +2409,8 @@ def test_recheck_tracks_empty_alternates_and_new_shared_clone_between_batches(in
 
 
 def test_borrower_recheck_runs_at_apply_purge_and_offload_removal_boundaries(inventory, monkeypatch, tmp_path):
-    """Defect class (#3198 F2): alternates updated during apply manifest, purge manifest, or offload copy removes a borrowed path."""
-    # 1. Apply boundary: alternates updated during build_manifest inside move_entry.
+    """Defect class (#3198 F2): borrower appearing during quarantine/purge intent write or final offload copy proof removes a borrowed path."""
+    # 1. Apply boundary: borrower appears during Ledger.append("quarantine") right before rename.
     c1 = inventory.make(name="impl-f2-apply")
     (inventory.tasks / "impl-f2-apply.json").write_text(
         json.dumps({"task_id": "impl-f2-apply", "status": "done", "finished_at": "2020-01-01T00:00:00Z"})
@@ -2413,42 +2418,45 @@ def test_borrower_recheck_runs_at_apply_purge_and_offload_removal_boundaries(inv
     alt = inventory.root / "borrower-f2" / "objects" / "info" / "alternates"
     alt.parent.mkdir(parents=True)
     alt.write_text("")
-    real_manifest = sweep.build_manifest
+    real_append = sweep.Ledger.append
+    events: list[str] = []
 
-    def borrow_during_apply_manifest(location, **kwargs):
-        res = real_manifest(location, **kwargs)
-        if location == c1:
+    def borrow_on_quarantine_intent(self, record):
+        res = real_append(self, record)
+        events.append(record["event"])
+        if record["event"] == "quarantine" and record.get("original_path") == str(c1):
             alt.write_text(f"{c1}\n")
         return res
 
     with monkeypatch.context() as mp:
-        mp.setattr(sweep, "build_manifest", borrow_during_apply_manifest)
+        mp.setattr(sweep.Ledger, "append", borrow_on_quarantine_intent)
         report = inventory.run(apply=True)
     by_name = {r["name"]: r for r in report["rows"]}
     assert by_name[c1.name]["decision"] == "preserve" and by_name[c1.name]["reason"] == "borrowed_git_objects"
-    assert c1.is_dir()
+    assert c1.is_dir() and "quarantine_failed" in events
 
-    # 2. Purge boundary: alternates updated during _purge_manifest_problem right before deletion.
+    # 2. Purge boundary: borrower appears during Ledger.append("purge") right before deletion.
     alt.write_text("")
     assert inventory.run(apply=True)["quarantined_entries"] == 1
     held = next(inventory.root.glob(sweep.QUARANTINE_PREFIX + "*")) / c1.name
-    real_purge_manifest = sweep._purge_manifest_problem
+    events.clear()
 
-    def borrow_during_purge_manifest(entry, confirmed):
-        res = real_purge_manifest(entry, confirmed)
-        if entry.location == held:
+    def borrow_on_purge_intent(self, record):
+        res = real_append(self, record)
+        events.append(record["event"])
+        if record["event"] == "purge":
             alt.write_text(f"{held}\n")
         return res
 
     with monkeypatch.context() as mp:
         mp.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 8 * 86400))
-        mp.setattr(sweep, "_purge_manifest_problem", borrow_during_purge_manifest)
+        mp.setattr(sweep.Ledger, "append", borrow_on_purge_intent)
         report = inventory.run(apply=True)
     assert report["purged_entries"] == 0
     assert report["rows"][0]["reason"] == "purge_borrowed_git_objects"
-    assert held.is_dir()
+    assert held.is_dir() and "purge_failed" in events
 
-    # 3. Offload boundary (fresh entry): alternates updated after quarantine settlement, during offload copy.
+    # 3. Offload boundary (fresh entry): borrower appears during final _copy_digest(target) AFTER Ledger.append("copied").
     alt.write_text("")
     c2 = inventory.make(name="impl-f2-offload")
     (inventory.tasks / "impl-f2-offload.json").write_text(
@@ -2458,20 +2466,33 @@ def test_borrower_recheck_runs_at_apply_purge_and_offload_removal_boundaries(inv
     disk_dest.mkdir()
     real_copy_digest = sweep._copy_digest
     offload_held_path: list[Path] = []
+    copied_seen = [False]
+    events.clear()
 
-    def borrow_during_offload_copy(path, **kwargs):
+    def track_copied(self, record):
+        res = real_append(self, record)
+        events.append(record["event"])
+        if record["event"] == "copied":
+            copied_seen[0] = True
+        return res
+
+    def borrow_on_final_offload_digest(path, **kwargs):
         res = real_copy_digest(path, **kwargs)
         if path.name == c2.name and sweep.QUARANTINE_PREFIX in str(path):
             offload_held_path.append(path)
-            alt.write_text(f"{path}\n")
+        if copied_seen[0] and path.name == c2.name and sweep._TRANSFER_PREFIX in str(path) and offload_held_path:
+            alt.write_text(f"{offload_held_path[0]}\n")
         return res
 
     with monkeypatch.context() as mp:
         mp.setattr(sweep.topology, "_fs_type_for_path", lambda p: "tmpfs" if p == inventory.root else "ext4")
         mp.setattr(sweep, "_VAR_TMP", disk_dest)
         mp.setattr(sweep, "_disk_problem", lambda _: None)
-        mp.setattr(sweep, "_copy_digest", borrow_during_offload_copy)
+        mp.setattr(sweep.Ledger, "append", track_copied)
+        mp.setattr(sweep, "_copy_digest", borrow_on_final_offload_digest)
         report = inventory.run(apply=True)
     by_name = {r["name"]: r for r in report["rows"]}
     assert by_name[c2.name]["decision"] == "preserve" and by_name[c2.name]["reason"] == "purge_borrowed_git_objects"
+    assert copied_seen[0] and "copy_failed" in events
     assert offload_held_path and offload_held_path[0].is_dir()
+    assert not list(disk_dest.iterdir())

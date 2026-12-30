@@ -1112,28 +1112,24 @@ def _host_worktrees(worktree_root: Path, *, include_host_repos: bool) -> tuple[s
     return (None, ()) if any(p is None for p in parts) else (set().union(*(p for p in parts if p)), tuple(r / ".git" for r in repos if (r / ".git").is_dir()))
 
 
+_DirSig = tuple[int, int, int, int, str]
+
+
 @dataclass
 class _BorrowerState:
     """Metadata from the last full borrower walk used by incremental per-folder rechecks."""
 
     unreadable: list[str] = field(default_factory=list)
     alt_files: set[Path] = field(default_factory=set)
-    info_dirs: set[Path] = field(default_factory=set)
-    root_tops: dict[str, dict[str, tuple[int, int]]] = field(default_factory=dict)
+    dir_sigs: dict[str, _DirSig] = field(default_factory=dict)
 
     def clear(self) -> None:
         self.unreadable.clear()
         self.alt_files.clear()
-        self.info_dirs.clear()
-        self.root_tops.clear()
+        self.dir_sigs.clear()
 
     def clone(self) -> _BorrowerState:
-        return _BorrowerState(
-            list(self.unreadable),
-            set(self.alt_files),
-            set(self.info_dirs),
-            {k: dict(v) for k, v in self.root_tops.items()},
-        )
+        return _BorrowerState(list(self.unreadable), set(self.alt_files), dict(self.dir_sigs))
 
 
 _Alternates = tuple[list[tuple[Path, Path]], bool]
@@ -1142,6 +1138,10 @@ _BorrowerCache = dict[frozenset[Path], tuple[_Alternates, float, _BorrowerState]
 _EMPTY_DIR_LINK_FS = frozenset({"ext4", "xfs", "tmpfs"})
 _BORROWER_STATE = _BorrowerState()
 _BORROWER_UNREADABLE = _BORROWER_STATE.unreadable
+
+
+def _dir_sig(st: os.stat_result, scan_root: str) -> _DirSig:
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, scan_root)
 
 
 def _read_alternates(alt: Path) -> list[tuple[Path, Path]]:
@@ -1176,16 +1176,17 @@ def _provably_empty_unreadable_dir(path: str, owner: int, fs_types: dict[int, st
 
 
 def _read_objects_alternates(
-    objects_dir: str, pairs: list[tuple[Path, Path]], state: _BorrowerState,
+    objects_dir: str, pairs: list[tuple[Path, Path]], state: _BorrowerState, scan_root: str,
 ) -> bool:
     info_dir = Path(objects_dir) / "info"
+    with contextlib.suppress(OSError):
+        info_st = info_dir.lstat()
+        if stat.S_ISDIR(info_st.st_mode):
+            state.dir_sigs[os.fspath(info_dir)] = _dir_sig(info_st, scan_root)
     alt = info_dir / "alternates"
     try:
         items = _read_alternates(alt)
     except (FileNotFoundError, NotADirectoryError):
-        with contextlib.suppress(OSError):
-            if stat.S_ISDIR(info_dir.lstat().st_mode):
-                state.info_dirs.add(info_dir)
         return True
     except OSError:
         state.unreadable.append(os.fspath(alt))
@@ -1204,16 +1205,18 @@ def _walk_borrower_dir(
     pairs: list[tuple[Path, Path]],
     state: _BorrowerState,
     *,
-    record_tops: bool = False,
+    skip_unchanged: dict[str, _DirSig] | None = None,
+    skip_quarantine: bool = False,
 ) -> bool:
     complete = True
     pending = [start]
-    tops = state.root_tops.setdefault(scan_root, {}) if record_tops else None
     while pending:
         current = pending.pop()
         try:
             with os.scandir(current) as entries:
                 for e in entries:
+                    if skip_quarantine and current == scan_root and e.name.startswith((QUARANTINE_PREFIX, _TRANSFER_PREFIX)):
+                        continue
                     try:
                         # Use the directory entry type to skip ordinary files. Only
                         # directories can lead to an objects/info/alternates file.
@@ -1221,11 +1224,13 @@ def _walk_borrower_dir(
                             continue
                         st = e.stat(follow_symlinks=False)
                         if stat.S_ISDIR(st.st_mode) and st.st_dev == dev and st.st_uid == owner:
-                            if tops is not None and current == scan_root:
-                                tops[e.path] = (st.st_ino, st.st_mtime_ns)
+                            sig = _dir_sig(st, scan_root)
+                            if skip_unchanged is not None and skip_unchanged.get(e.path) == sig:
+                                continue
+                            state.dir_sigs[e.path] = sig
                             if e.name != "objects":
                                 pending.append(e.path)
-                            elif not _read_objects_alternates(e.path, pairs, state):
+                            elif not _read_objects_alternates(e.path, pairs, state, scan_root):
                                 complete = False
                     except OSError as exc:
                         if not isinstance(exc, FileNotFoundError):
@@ -1251,68 +1256,63 @@ def _recheck_borrowers(
     host_alt: tuple[Path, ...] = (),
     state: _BorrowerState | None = None,
 ) -> tuple[_Alternates, list[str]]:
-    """Re-read discovered/host alternates and scan new or modified top-level dirs right before removing a folder."""
+    """Re-read discovered/host alternates and incrementally rescan any changed directory in the scanned tree."""
     if not cached[1]:
         return cached, []
     pairs = list(cached[0])
     seen = set(pairs)
     complete, unreadable = True, []
-    if state is not None and state.root_tops:
+    if state is not None and state.dir_sigs:
         owner = os.geteuid()
         fs_types: dict[int, str | None] = {}
-        for root_path, known_tops in state.root_tops.items():
+        removed: list[str] = []
+        changed: list[tuple[str, _DirSig]] = []
+        for d_path, old_sig in state.dir_sigs.items():
             try:
-                dev = os.lstat(root_path).st_dev
-            except FileNotFoundError:
+                st = os.lstat(d_path)
+            except (FileNotFoundError, NotADirectoryError):
+                removed.append(d_path)
                 continue
             except OSError:
                 complete = False
-                unreadable.append(root_path)
+                unreadable.append(d_path)
                 continue
-            try:
-                with os.scandir(root_path) as entries:
-                    for e in entries:
-                        if e.name.startswith((QUARANTINE_PREFIX, _TRANSFER_PREFIX)):
-                            continue
-                        try:
-                            if not e.is_dir(follow_symlinks=False):
-                                continue
-                            st = e.stat(follow_symlinks=False)
-                            if not (stat.S_ISDIR(st.st_mode) and st.st_dev == dev and st.st_uid == owner):
-                                continue
-                            sig = (st.st_ino, st.st_mtime_ns)
-                            if known_tops.get(e.path) == sig:
-                                continue
-                            sub_pairs: list[tuple[Path, Path]] = []
-                            sub_state = _BorrowerState()
-                            if e.name == "objects":
-                                sub_ok = _read_objects_alternates(e.path, sub_pairs, sub_state)
-                            else:
-                                sub_ok = _walk_borrower_dir(
-                                    root_path, e.path, dev, owner, fs_types, sub_pairs, sub_state,
-                                )
-                            state.alt_files.update(sub_state.alt_files)
-                            state.info_dirs.update(sub_state.info_dirs)
-                            for item in sub_pairs:
-                                if item not in seen:
-                                    seen.add(item)
-                                    pairs.append(item)
-                            if sub_ok:
-                                known_tops[e.path] = sig
-                            else:
-                                complete = False
-                                unreadable.extend(sub_state.unreadable)
-                        except OSError as exc:
-                            if not isinstance(exc, FileNotFoundError):
-                                complete = False
-                                unreadable.append(e.path)
-            except OSError as exc:
-                if not isinstance(exc, FileNotFoundError):
-                    complete = False
-                    unreadable.append(root_path)
+            if not stat.S_ISDIR(st.st_mode):
+                removed.append(d_path)
+                continue
+            new_sig = _dir_sig(st, old_sig[4])
+            if new_sig != old_sig:
+                changed.append((d_path, new_sig))
+        for d_path in removed:
+            state.dir_sigs.pop(d_path, None)
+        for d_path, new_sig in changed:
+            dev, _, _, _, scan_root = new_sig
+            sub_pairs: list[tuple[Path, Path]] = []
+            sub_state = _BorrowerState()
+            d_obj = Path(d_path)
+            if d_obj.name == "objects":
+                sub_ok = _read_objects_alternates(d_path, sub_pairs, sub_state, scan_root)
+            elif d_obj.name == "info" and d_obj.parent.name == "objects":
+                sub_ok = _read_objects_alternates(os.fspath(d_obj.parent), sub_pairs, sub_state, scan_root)
+            else:
+                sub_ok = _walk_borrower_dir(
+                    scan_root, d_path, dev, owner, fs_types, sub_pairs, sub_state,
+                    skip_unchanged=state.dir_sigs, skip_quarantine=True,
+                )
+            state.alt_files.update(sub_state.alt_files)
+            state.dir_sigs.update(sub_state.dir_sigs)
+            for item in sub_pairs:
+                if item not in seen:
+                    seen.add(item)
+                    pairs.append(item)
+            if sub_ok:
+                state.dir_sigs[d_path] = new_sig
+            else:
+                complete = False
+                unreadable.extend(sub_state.unreadable)
     alts = {a for a, _ in cached[0]} | {g / "objects" / "info" / "alternates" for g in host_alt}
     if state is not None:
-        alts |= state.alt_files | {d / "alternates" for d in state.info_dirs}
+        alts |= state.alt_files
     for alt in sorted(alts):
         try:
             items = _read_alternates(alt)
@@ -1340,14 +1340,15 @@ def borrowed_object_targets(root: Path, extra_roots: tuple[Path, ...] = ()) -> t
     for scan_root in (root, *extra_roots):
         root_str = os.fspath(scan_root)
         try:
-            dev = scan_root.lstat().st_dev
+            st_root = scan_root.lstat()
         except OSError as exc:
             if not isinstance(exc, FileNotFoundError):
                 complete = False
                 _BORROWER_STATE.unreadable.append(root_str)
             continue
+        _BORROWER_STATE.dir_sigs[root_str] = _dir_sig(st_root, root_str)
         if not _walk_borrower_dir(
-            root_str, root_str, dev, owner, fs_types, pairs, _BORROWER_STATE, record_tops=True,
+            root_str, root_str, st_root.st_dev, owner, fs_types, pairs, _BORROWER_STATE,
         ):
             complete = False
     return pairs, complete
@@ -2653,6 +2654,10 @@ def _transfer_entry(
     if (not _identity_at(target, record["identity"]) or _copy_digest(target) != proof
             or tree_fingerprint(src) != before):
         raise LedgerError("copy changed before removal")
+    if not restoring and before_remove is not None and (problem := before_remove()):
+        _discard_stage(record, repo_root)
+        ledger.append(_event(entry.ledger_id, run_id, "copy_failed", reason=problem))
+        return {"reason": problem}
     _remove_copy(src, entry.identity, repo_root)
     return _confirm_transfer(entry, record, ledger, run_id)
 
@@ -2949,6 +2954,9 @@ def move_entry(
         }
     )
     marks = {"ledger_id": entry_id, "quarantine": quarantine.path.name}
+    if before_rename is not None and (veto := before_rename()):
+        ledger.append(_event(entry_id, run_id, "quarantine_failed", error=veto))
+        return row | marks | {"decision": "preserve", "reason": veto}
     try:
         if row.get("agy_session"):
             _rename_path(path, quarantined)
@@ -3346,6 +3354,10 @@ def purge_quarantine(
             rows.append(_entry_row(entry, "would_purge", "quarantine_expired"))
             continue
         ledger.append(_event(entry.ledger_id, run_id, "purge"))
+        if veto := batch.recheck_borrower(entry):
+            ledger.append(_event(entry.ledger_id, run_id, "purge_failed", error=veto))
+            rows.append(_entry_row(entry, "preserve", veto))
+            continue
         try:
             reap_attributed_temp(
                 entry.location,
