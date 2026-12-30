@@ -1926,7 +1926,8 @@ def _bounded_git(
     if time.monotonic() >= deadline:
         raise _GCDeadlineExceeded("maintenance deadline exceeded before Git command")
     command = [GIT, *args]
-    proc = subprocess.Popen(
+    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+    proc = subprocess.Popen(  # Fixed Git arguments, no shell. Pack names go through stdin.
         command, cwd=repo_root, stdin=subprocess.PIPE if data is not None else None,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, env=worktree_git.sanitized_git_env(), start_new_session=True, pass_fds=(lock_fd,),
