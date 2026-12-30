@@ -46,6 +46,11 @@ from lu_machinery.control_plane.health import authority_collector_payload
 from lu_machinery.control_plane.storage import StoreId, assert_component_supported
 from lu_machinery.control_plane.storage import connect as cp_connect
 from lu_machinery.fleet_comms import peer_relay
+from lu_machinery.fleet_comms.efficiency_metrics import (
+    collect_dead_letters_authority,
+    collect_delivery_backlog_authority,
+    collect_efficiency_metrics_authority,
+)
 from lu_machinery.fleet_comms.opsec_store import (
     COMMS_RESPONSE_SCHEMA_VERSION,
     batch_tasks_store,
@@ -431,8 +436,6 @@ def _resolve_plane_db(args: argparse.Namespace) -> Path:
 
 def cmd_metrics(args: argparse.Namespace) -> int:
     """Efficiency metrics from durable authority timestamps (no content)."""
-    from lu_machinery.fleet_comms.efficiency_metrics import collect_efficiency_metrics_authority
-
     payload = authority_collector_payload(
         collect_efficiency_metrics_authority, _resolve_plane_db(args),
     )
@@ -464,8 +467,6 @@ def cmd_bottleneck_metrics(args: argparse.Namespace) -> int:
 
 def cmd_backlog(args: argparse.Namespace) -> int:
     """Pending delivery backlog excluding retired endpoints by default."""
-    from lu_machinery.fleet_comms.efficiency_metrics import collect_delivery_backlog_authority
-
     payload = authority_collector_payload(
         collect_delivery_backlog_authority, _resolve_plane_db(args),
         empty_fields={"total": 0, "by_agent": {}, "by_status": {}, "rows": []},
@@ -477,8 +478,6 @@ def cmd_backlog(args: argparse.Namespace) -> int:
 
 def cmd_dead_letters(args: argparse.Namespace) -> int:
     """Dead-letter inventory (metadata only)."""
-    from lu_machinery.fleet_comms.efficiency_metrics import collect_dead_letters_authority
-
     payload = authority_collector_payload(
         collect_dead_letters_authority, _resolve_plane_db(args),
         empty_fields={"total": 0, "by_reason": {}, "rows": []},
