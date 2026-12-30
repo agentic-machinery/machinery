@@ -7,6 +7,7 @@ command_seconds: 10
 json_depth: 64
 seat_memory_mb: 6144
 stop_seconds: 90
+# Also the time between two requests to hand over, and until claude-cto hears that nobody answers.
 quiet_seconds: 1800
 failed_seconds: 300
 end_seconds: 600
