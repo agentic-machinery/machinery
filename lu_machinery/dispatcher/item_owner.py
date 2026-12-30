@@ -23,6 +23,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from lu_machinery.dispatcher import store
+from lu_machinery.dispatcher.types import NEVER_STARTED
+from lu_machinery.orchestration.task_record_store import display_status
 
 HANDOVER_KEY = "owner_handover"  # {"from": <old owner>, "at": <ISO-8601 UTC>, "message_id": <id, None until told>}
 _SENDER = "dispatcher"  # not-a-parameter: this component's own name on its messages
@@ -61,7 +63,8 @@ def hand_over(records: Iterable[dict[str, Any]]) -> None:
             if current is not None and _needs_owner(current, live):
                 seats = _seats(current, live)
                 owner, deputy = next(seats), next(seats, None)
-                if current.get("queued_at") and _previous(current, owner) == current["task_id"]:
+                if ((current.get("queued_at") or display_status(current) == NEVER_STARTED)
+                        and _previous(current, owner) == current["task_id"]):
                     from lu_machinery.dispatcher import queue
 
                     # The launch failure is itself the first handover. Use the same event

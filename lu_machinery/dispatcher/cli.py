@@ -507,12 +507,13 @@ def build_parser() -> argparse.ArgumentParser:
                 f"Examples:\n  .venv/bin/python {_DISPATCH} list --status running\n"
                 f"  .venv/bin/python {_DISPATCH} list --full --all --status failed\n"
                 "Outputs: JSON array of task_id, status, agent, model, server, started_at and finished_at.\n"
+                "  A never_started row also names its never_started_reason.\n"
                 "  Missing fields are null. For older records without an end time, use the start time.\n"
                 "  Unreadable records are skipped. Listing can recover stalled tasks before filtering.\n"
                 "Exit codes: 0 listed, 2 invalid request or listing error.\n"
                 "Related: dispatch status TASK, dispatch worktrees, #3198."
             )
-            sub.add_argument("--status", help="Filter exact state after recovery, e.g. running (default: all states)")
+            sub.add_argument("--status", help="Filter displayed state after recovery, e.g. running or never_started (default: all states)")
             sub.add_argument("--full", action="store_true", help="Print complete records without the 24-hour limit")
             sub.add_argument("--all", action="store_true", help="Include archived records (default: hot only)")
         else:
@@ -3057,6 +3058,7 @@ def _status_many(requests: list[str]) -> int:
     from lu_machinery.common import json_depth
     from lu_machinery.dispatcher.ownership import TASK_ID_ENV
     from lu_machinery.fleet_comms import peer_relay
+    from lu_machinery.orchestration.task_record_store import with_display_status
 
     placed_task = os.environ.get(TASK_ID_ENV, "") if peer_relay.placed_review() else None
     turn = peer_relay.placed_coordinator()
@@ -3081,7 +3083,7 @@ def _status_many(requests: list[str]) -> int:
                 row = json_depth.loads(body, max_depth=16)  # not-a-parameter: same reply bound as peer_relay.task_scope
                 if not isinstance(row, dict) or row.get("task_id") != task_id:
                     raise ValueError("relay_status_invalid")
-            line = json.dumps(row, allow_nan=False)
+            line = json.dumps(with_display_status(row), allow_nan=False)
         except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError) as exc:
             code = 2
             error = {"task not found": "task_not_found", "run nonce mismatch": "run_nonce_mismatch",
@@ -3321,6 +3323,10 @@ def main(
             result = queue.cancel(args.task_id, args.run_nonce) or worker.cancel(args.task_id, args.run_nonce)
         else:
             result = queue.find(args.task_id, args.run_nonce) or worker._observe(store.read(args.task_id, args.run_nonce))
+        if args.command in {"status", "wait"}:
+            from lu_machinery.orchestration.task_record_store import with_display_status
+
+            result = with_display_status(result)
         print(json.dumps(result, indent=2))
         return code
     except queue.Queued as waiting:
@@ -3359,28 +3365,36 @@ def main(
 
 def _listed_tasks(args):
     from lu_machinery.dispatcher import store
-    from lu_machinery.orchestration.task_record_store import ListedTask
+    from lu_machinery.dispatcher.types import NEVER_STARTED
+    from lu_machinery.orchestration.task_record_store import REFUSAL_STATUSES, ListedTask, display_status
 
-    # A spawn or running task can become crashed during observation.
-    statuses = (frozenset({args.status}) | store.ACTIVE) if args.status is not None else None
+    # Both index and payload filters run on stored statuses. Observation can also heal active records.
+    statuses = None
+    if args.status is not None:
+        candidates = REFUSAL_STATUSES if args.status == NEVER_STARTED else frozenset({args.status})
+        statuses = candidates | store.ACTIVE
     cutoff = datetime.now(UTC) - timedelta(hours=24)  # not-a-parameter: fixed 24-hour window in list --help
     records = store.iter_tasks(include_archive=args.all, statuses=statuses, list_since=None if args.full else cutoff)
     for record in records:
-        if isinstance(record, ListedTask):
-            if args.status is None or record["status"] == args.status:
-                yield record
-            continue
         if record.get("status") is not None and not isinstance(record["status"], str):
             continue
-        row = _observe_listed(record) if record.get("status") is not None else record
-        if args.status is not None and row.get("status") != args.status:
+        compact = isinstance(record, ListedTask)
+        row = record if compact or record.get("status") is None else _observe_listed(record)
+        status = display_status(row)
+        if args.status is not None and status != args.status:
             continue
-        if not args.full:
+        if not args.full and not compact:
             if not store.in_list_window(row.get("status"), row.get("started_at"), row.get("finished_at"), cutoff):
                 continue
-            row = {key: row.get(key) for key in (
-                "task_id", "status", "agent", "model", "server", "started_at", "finished_at"
-            )}
+            fields = ("task_id", "status", "agent", "model", "server", "started_at", "finished_at")
+            if status == NEVER_STARTED:
+                fields += ("never_started_reason",)
+            row = {key: row.get(key) for key in fields}
+        if status != row.get("status"):
+            row = {**row, "status": status}
+        if compact:
+            yield row
+            continue
         cleared = store.clear_non_finite_fields(row)
         if cleared is not None:
             print(f"dispatcher: task record {row['task_id']} listed with non-finite fields as null: {cleared}",

@@ -1857,3 +1857,51 @@ def test_collector_history_uses_listed_versions_without_rebuilding_parent_paths(
         assert result["total"] == 3
         assert [row["task_id"] for row in result["tasks"]] == ["newest", "hot"]
     assert parents == []
+
+
+def test_december_28_refusals_match_dispatch_and_daily_causes(tmp_path, monkeypatch, capsys):
+    """A stored failure used to count as a failed run even when admission refused it."""
+    from collections import Counter
+
+    from lu_machinery.dispatcher import cli, store
+    from lu_machinery.tools.failure_causes import count_failure_causes
+
+    day = "2026-12-28"
+    tasks = tmp_path / "tasks"
+    _pin_tasks_dir(monkeypatch, tasks)
+    monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
+    refusals = {"route_eligibility": 734, "admission_capacity": 133, "review_setup_refusal": 22,
+                "headroom": 11, "boundary_refusal": 3, "worker_placement": 1}
+    stored = {"failed": 918, "done": 835, "ran": 262, "cancelled": 54, "no_deliverable": 41,
+              "interrupted": 7, "refused": 3, "timeout": 3, "crashed": 1}
+    reasons = list(Counter(refusals).elements())
+    for status, count in stored.items():
+        for i in range(count):
+            task = f"{status}-{i}"
+            record = {"schema_version": 2, "task_id": task, "status": status, "agent": "codex",
+                      "started_at": f"{day}T08:00:00Z", "finished_at": f"{day}T08:01:00Z"}
+            if status == "failed":
+                if reasons:
+                    record["never_started_reason"] = reasons.pop()
+                else:  # Synthetic diagnostic for the 14 actual runs.
+                    record["error"] = "changes_report_missing_or_invalid"
+            _write_task((tasks / "archive" if i % 2 else tasks) / f"{task}.json", record)
+
+    assert cli.main(["list", "--full", "--all"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    expected = {**stored, "failed": 14, "never_started": 904}
+    assert Counter(row["status"] for row in rows) == expected
+    assert Counter(row["never_started_reason"] for row in rows if row["status"] == "never_started") == refusals
+    for status in ("failed", "never_started"):
+        response = client.get("/api/delegate/tasks", params={"status": status, "limit": 500})
+        assert response.status_code == 200
+        assert response.json()["total"] == expected[status]
+        assert {row["status"] for row in response.json()["tasks"]} == {status}
+        assert cli.main(["list", "--full", "--all", "--status", status]) == 0
+        assert len(json.loads(capsys.readouterr().out)) == expected[status]
+    assert Counter(row["status"] for row in store.iter_tasks(include_archive=True)) == stored
+    report = count_failure_causes(tasks_root=tasks, start_date=day, end_date=day)
+    assert report["all_ended"]["total"] == sum(stored.values())
+    for status, causes in (("never_started", refusals), ("failed", {"changes_report_missing_or_invalid": 14})):
+        assert report[status]["counts"] == {day: expected[status]}
+        assert {row["reason"]: row["total"] for row in report["reasons"][status]} == causes

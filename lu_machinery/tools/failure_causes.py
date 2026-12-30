@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery.dispatcher.store import TERMINAL, tasks_dir
+from lu_machinery.dispatcher.types import NEVER_STARTED
 from lu_machinery.identity import resolve_family
 from lu_machinery.orchestration import task_record_store
 from lu_machinery.orchestration.dispatch_admission import (
@@ -30,7 +31,7 @@ from lu_machinery.orchestration.dispatch_admission import (
     read_regular_task_record_bytes,
     scan_record_candidates,
 )
-from lu_machinery.orchestration.task_record_causes import counts_as_lost_work, safety_filter_refusal
+from lu_machinery.orchestration.task_record_causes import counts_as_lost_work, is_public_cause, safety_filter_refusal
 
 SCHEMA_VERSION = "failure-causes.v1"
 
@@ -44,6 +45,9 @@ CAUSE_ROWS: tuple[tuple[str, str], ...] = (
     ("crashed", "Crashed"),
 )
 
+_STATUS_ROWS = (("failed", "Failed"), (NEVER_STARTED, "Never started"))
+# Older settled records also occur in the daily inventory. These labels confer no settlement authority.
+_ENDED = TERMINAL | {"ran", "interrupted", "refused", NEVER_STARTED}
 _CAUSE_LABELS: dict[str, str] = dict(CAUSE_ROWS)
 _COMMIT_COUNT_CAUSES = {"no_commits_no_changes", "commit_count_unknown", "no_commits_or_unknown"}
 
@@ -246,14 +250,14 @@ def classify_failure_cause(
     Returns ``(None, None)`` for ``done`` tasks and terminal failures outside the six tracked
     recurring causes. Precedence is deterministic so no task is counted in two primary rows.
     """
-    status = record.get("status")
-    if not isinstance(status, str) or status not in TERMINAL or status == "done":
+    status = task_record_store.display_status(record)
+    if status not in _ENDED or status == "done":
         return None, None
     if is_admission_deferred(record):
         return None, None
     if status == "no_deliverable" and not counts_as_lost_work(record, record_path=record_path):
         return None, None
-    nsr = str(record.get("never_started_reason") or "")
+    nsr = str(record.get("never_started_reason") or "") if status == NEVER_STARTED else ""
     error = _strip_orphaned_prefix(str(record.get("error") or ""))
 
     if nsr == "admission_capacity" or error.startswith("admission_capacity:"):
@@ -314,7 +318,7 @@ def is_work_done_recorded_failed(record: Mapping[str, Any]) -> bool:
     where work may have been pushed to a scoped PR); real failures like ``outside_owned_paths`` or
     ``worktree_dirty_or_unknown`` return ``False``.
     """
-    status = record.get("status")
+    status = task_record_store.display_status(record)
     error = _strip_orphaned_prefix(str(record.get("error") or ""))
     if status == "failed" and (record.get("delivery_merge_sha") or error == "changes_report_missing_or_invalid"):
         return True
@@ -461,12 +465,12 @@ def count_failure_causes(
 
     all_ended: Counter[str] = Counter()
     false_failed: Counter[str] = Counter()
-    cause_counts: dict[str, Counter[str]] = {key: Counter() for key, _ in CAUSE_ROWS}
+    cause_counts: dict[str, Counter[str]] = {key: Counter() for key, _ in (*CAUSE_ROWS, *_STATUS_ROWS)}
     reason_counts: dict[str, dict[str, Counter[str]]] = defaultdict(lambda: defaultdict(Counter))
 
     for record_path, record in _iter_strict_task_records(root, include_archive=include_archive, not_before=not_before):
-        status = record.get("status")
-        if not isinstance(status, str) or status not in TERMINAL:
+        status = task_record_store.display_status(record)
+        if status is None or status not in _ENDED:
             continue
         day = _record_day(record)
         if day is None or day not in day_set:
@@ -475,6 +479,16 @@ def count_failure_causes(
         if is_work_done_recorded_failed(record):
             false_failed[day] += 1
         cause, reason = classify_failure_cause(record, record_path=record_path)
+        # Keep the existing issue-specific breakdown (including review refusal diagnostics)
+        # separate from the exhaustive split of refused starts and failed runs.
+        if status in ("failed", NEVER_STARTED):
+            cause_counts[status][day] += 1
+            if status == NEVER_STARTED:
+                code = record["never_started_reason"]
+            else:
+                code = reason or next((record[k] for k in ("returncode_reason", "error")
+                                       if is_public_cause(record.get(k))), "other")
+            reason_counts[status][code][day] += 1
         if cause is not None:
             cause_counts[cause][day] += 1
             if reason is not None:
@@ -494,7 +508,7 @@ def count_failure_causes(
     ]
 
     reasons_payload: dict[str, list[dict[str, Any]]] = {}
-    for cause_key, _ in CAUSE_ROWS:
+    for cause_key, _ in (*CAUSE_ROWS, *_STATUS_ROWS):
         items = []
         for reason_key, ctr in sorted(
             reason_counts.get(cause_key, {}).items(),
@@ -520,6 +534,8 @@ def count_failure_causes(
         "end_date": resolved_end.isoformat(),
         "days": day_list,
         "rows": rows,
+        **{key: {"key": key, "label": label, "counts": _day_map(cause_counts[key]),
+                 "total": cause_counts[key].total()} for key, label in _STATUS_ROWS},
         "all_ended": {
             "counts": _day_map(all_ended),
             "total": sum(all_ended[d] for d in day_list),
@@ -540,7 +556,8 @@ def format_markdown_table(report: Mapping[str, Any], *, breakdown: bool = False)
         "| Cause | " + " | ".join(day_headers) + " | Total |",
         "| --- | " + " | ".join("---" for _ in days) + " | --- |",
     ]
-    for row in report["rows"]:
+    rows = [report[key] for key, _ in _STATUS_ROWS if key in report] + report["rows"]
+    for row in rows:
         counts = row["counts"]
         cells = " | ".join(str(counts[d]) for d in days)
         lines.append(f"| {row['label']} | {cells} | {row['total']} |")
@@ -550,7 +567,7 @@ def format_markdown_table(report: Mapping[str, Any], *, breakdown: bool = False)
 
     if breakdown:
         reasons = report.get("reasons", {})
-        for row in report["rows"]:
+        for row in rows:
             items = reasons.get(row["key"], [])
             if not items:
                 continue

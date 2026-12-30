@@ -1292,3 +1292,11 @@ def test_queue_recheck_reuses_unchanged_records_and_sees_changes(work_store, mon
         assert {item["task_id"] for item in work["items"]} == (
             {"stable", "changed", "new"} if change else {"stable", "gone", "damaged"}
         )
+
+
+def test_ended_work_keeps_typed_refusals_stored_as_crashed(work_store) -> None:
+    """The launch control classifier rejected a historical refusal that reports can safely show."""
+    work_store.add("no-place", 1, status="crashed", pid=None, never_started_reason="worker_placement")
+    work = workers_collect.ended_work(work_store.ctx)
+    assert work["complete"] and work["not_started"] == 1 and work["failed"] == 0
+    assert work["items"][0]["code"] == "worker_placement"
