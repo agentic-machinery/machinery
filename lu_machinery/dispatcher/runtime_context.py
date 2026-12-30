@@ -525,6 +525,9 @@ def build(
         from lu_machinery.dispatcher.agy_sandbox import REVIEW_MAIN_ENV, review_lock_notice
 
         notice, main = review_lock_notice(spec.worktree)
+        if spec.options.get("require_review_verdict") == "True":
+            notice += (f"Unpack checkouts, builds and downloads under $TMPDIR. "
+                       f"Put only files the recipient needs in {spec.task_id}.artifacts/.\n")
         body = notice.encode() + body
         invocation.env.pop(REVIEW_MAIN_ENV, None)
         if main is not None:
