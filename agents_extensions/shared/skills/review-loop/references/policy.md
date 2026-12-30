@@ -174,7 +174,10 @@ tighten that path's tier; otherwise loosen with evidence.
 - **A recorded rejection** (`CHANGES_REQUESTED` or `BLOCKED`) is cleared only by an APPROVE at a new head.
 - **The PR ledger** lists each finding's stable ID (`F1`, `F2`, …), origin, blocking or not, and state.
 - **Carried findings** are marked `carried, ticket pending (claude-cto)` for the approved head, and the PR may
-  land. Before the next release, `claude-cto` files one owned `known-issue` ticket per ID, naming the PR.
+  land. An approval with open notes states them right below the collapsed reply toggle (withheld comments keep
+  their finding count only) and sends the author's task (or its lead if ended) one message with the full notes
+  before publishing. Before the next release each open note has an owner: `claude-cto` files one owned
+  `known-issue` ticket per ID, naming the PR.
 - **Pending CI is not a verdict.** Never record a `BLOCKED` reply without findings whose only reason is a check
   still running. Wait for the check, then rerun once at the same head with its result in the brief. The reply
   still counts as a round, and a second one goes to the CTO.

@@ -904,23 +904,23 @@ def _security_sensitive(*, task: Mapping[str, Any], reply: str, pr: Mapping[str,
     )
 
 
-def _follow_up_residuals(reply: str, *, carry_p2: bool = False) -> tuple[tuple[str, str], ...]:
-    """``(id, priority)`` of every finding of a structured review whose findings are all non-blocking, else ().
-
-    Both approving and rejecting replies qualify when each finding is a non-security P3, a P0-P2 follow-up
-    (:func:`_follow_up`), or (when ``carry_p2`` is true) an eligible carried P2 (:func:`_carried_p2`).
-    """
+def _open_note_findings(reply: str, *, carry_p2: bool = False) -> tuple[Mapping[str, Any], ...]:
+    """Every finding of a structured review whose findings are all non-blocking, else ()."""
     structured = _structured_reply(reply)
     if structured is None:
         return ()
-    payload, _ = structured
-    findings = payload["findings"]
+    findings = structured[0]["findings"]
     if not findings or any(not _non_blocking_finding(finding, carry_p2=carry_p2) for finding in findings):
         return ()
     ids = tuple(finding["id"] for finding in findings)
     if len(set(ids)) != len(ids) or any(_RESIDUAL_ID.fullmatch(finding_id) is None for finding_id in ids):
         return ()
-    return tuple((finding["id"], finding["priority"]) for finding in findings)
+    return tuple(findings)
+
+
+def _follow_up_residuals(reply: str, *, carry_p2: bool = False) -> tuple[tuple[str, str], ...]:
+    """``(id, priority)`` of every finding of a structured review whose findings are all non-blocking, else ()."""
+    return tuple((finding["id"], finding["priority"]) for finding in _open_note_findings(reply, carry_p2=carry_p2))
 
 
 def _require_sources_mcp_calls(task: dict[str, Any]) -> None:
@@ -2542,6 +2542,23 @@ def _withheld_comment(fields: Mapping[str, Any], finding_count: int | Literal["u
     )
 
 
+def _open_notes_line(
+    residual_items: Sequence[tuple[str, str]], *, titles: Mapping[str, str] | None = None,
+) -> str:
+    """One plain sentence placed right after ``</details>`` on public APPROVED comments."""
+    n = len(residual_items)
+    noun, action = ("note", "Fix it now or give it an owner.") if n == 1 else ("notes", "Fix them now or give each an owner.")
+    priorities = "/".join(sorted({priority for _, priority in residual_items}))
+    parts: list[str] = []
+    for item, _ in residual_items:
+        raw = (titles or {}).get(item)
+        clean = " ".join(raw.split())[:80] if isinstance(raw, str) else ""
+        for pfx in (MARKER_PREFIX, REVIEW_ROUND_EXTENSION_MARKER_PREFIX):
+            clean = clean.replace(pfx, "&lt;" + pfx[1:])
+        parts.append(f"{item} ({clean})" if clean else item)
+    return f"Approved with {n} open {noun} ({priorities}, not blocking): {', '.join(parts)}. {action}\n\n"
+
+
 def build_comment(
     *,
     sha: str,
@@ -2563,6 +2580,8 @@ def build_comment(
     coverage: Iterable[str] | None = None,
     void: str | None = None,
     residuals: Iterable[tuple[str, str]] | None = None,
+    residual_titles: Mapping[str, str] | None = None,
+    include_open_notes: bool = True,
     repair_withheld: bool = False,
     scope_commits: Iterable[str] | None = None,
     second_review: bool = False,
@@ -2700,8 +2719,13 @@ def build_comment(
             + marker
         )
     prefix += "<details><summary>Reviewer's reply</summary>\n\n"
+    open_notes_line = (
+        _open_notes_line(residual_items, titles=residual_titles)
+        if include_open_notes and verdict == "APPROVED" and residual_items
+        else ""
+    )
     repair_note = f"{REPAIR_WITHHELD}\n\n" if repair_withheld else ""
-    suffix = f"\n\n</details>\n\n{residual_line}{repair_note}{marker}"
+    suffix = f"\n\n</details>\n\n{open_notes_line}{residual_line}{repair_note}{marker}"
     available = MAX_COMMENT_BYTES - len((prefix + suffix).encode())
     if available < 0:
         raise RecordError("comment metadata exceeds GitHub limit")
@@ -6136,8 +6160,10 @@ def record(
             _require_prior_outcomes(
                 task_root, repository=repository, number=number, head=sha, comments=comments, login=login,
             )
-        residuals = _follow_up_residuals(reply, carry_p2=carry_p2) if verdict == "APPROVED" else ()
-        comment_fields.update(verdict=verdict, residuals=residuals)
+        open_notes = _open_note_findings(reply, carry_p2=carry_p2) if verdict == "APPROVED" else ()
+        residuals = tuple((finding["id"], finding["priority"]) for finding in open_notes)
+        residual_titles = {finding["id"]: str(finding.get("title") or "") for finding in open_notes}
+        comment_fields.update(verdict=verdict, residuals=residuals, residual_titles=residual_titles)
         comment = build_comment(**comment_fields)
         destination = normalize_repository(github.active)
         try:
@@ -6188,6 +6214,7 @@ def record(
             except (FleetRepoError, OSError, ValueError) as exc:
                 if existing is None:
                     raise RecordError(f"REVIEW_OUTCOME_UNAVAILABLE: {type(exc).__name__}") from None
+        open_notes_notice: dict[str, Any] | None = None
         if existing is None:
             # Verdict, round and receipt are already decided. A security-sensitive
             # review posts the withheld form so the public comment keeps the count only.
@@ -6196,6 +6223,14 @@ def record(
                 check_texts(destination, [comment], environment={})
             if reason := stop_refusal(task.get("parent_task_id"), review_parent=True):
                 raise RecordError(reason)
+        if open_notes:
+            from lu_machinery.dispatcher import verdict_record
+
+            open_notes_notice = verdict_record.notify_open_notes(
+                task, task_id=task_id, task_root=task_root, pr=number, head=sha,
+                notes=open_notes, reviewed_head=carried_from or sha,
+            )
+        if existing is None:
             posted_comment = _post_verdict(github.active, number, comment, login)
             posted = True
             comments = [*comments, posted_comment]
@@ -6302,6 +6337,8 @@ def record(
         result["finding_outcome_commands"] = _finding_outcome_commands(task_id, number, required_finding_ids)
     if residuals:
         result["residuals"] = [finding_id for finding_id, _ in residuals]
+    if open_notes_notice is not None:
+        result["open_notes_notice"] = open_notes_notice
     if follow_ups := _follow_up_ids(reply):
         result["follow_ups"] = list(follow_ups)
     if contests is not None:
@@ -6627,7 +6664,8 @@ def republish_withheld(
         chunk = _item_chunk(
             task, reply, review.verdict, source_claims_validated=review.ukrainian and review.verdict == "APPROVED",
         )
-        residuals = _follow_up_residuals(reply, carry_p2=_carry_p2_profile(task)) if verdict == "APPROVED" else ()
+        open_notes = _open_note_findings(reply, carry_p2=_carry_p2_profile(task)) if verdict == "APPROVED" else ()
+        residuals = tuple((finding["id"], finding["priority"]) for finding in open_notes)
         if verdict != review.verdict and not residuals:
             raise RecordError("legacy approval has no sealed follow-up findings")
         comment_fields = dict(
@@ -6649,6 +6687,7 @@ def republish_withheld(
             coverage=None if chunk is None else chunk.coverage,
             void=None if chunk is None else chunk.void,
             residuals=residuals,
+            residual_titles={finding["id"]: str(finding.get("title") or "") for finding in open_notes},
             scope_commits=tuple(commit.sha for commit in scope.commits) if mixed_pair else None,
             second_review=second,
             shared_commit=shared and facts.shared_commit,
@@ -6660,6 +6699,7 @@ def republish_withheld(
         full_forms = [comment]
         if residuals:
             withheld_forms.append(_withheld_comment({**comment_fields, "residuals": ()}, review.finding_count))
+            full_forms.append(build_comment(**{**comment_fields, "include_open_notes": False}))
         if verdict == review.verdict:
             if residuals:
                 full_forms.append(build_comment(**{**comment_fields, "residuals": ()}))

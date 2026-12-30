@@ -936,3 +936,476 @@ def test_routine_review_with_security_keyword_finding_id_stays_public_not_withhe
     assert recorder._security_sensitive(task={"review_profile": "code"}, reply=unstructured, pr={}) is True
     real_sec = _p2_reply([{**sec_kw_p2, "category": "security"}], correctness="incorrect", explanation="Sec bug.")
     assert recorder._security_sensitive(task={"review_profile": "code"}, reply=real_sec, pr={}) is True
+
+
+def _cast2r_reply() -> str:
+    """Invented copy of the lead12-cast2r reply (no private words): incorrect with two P2 README notes."""
+    return _p2_reply(
+        [
+            {
+                **_p2_finding(
+                    "legacy-leda-lessons",
+                    priority="P2",
+                    category="docs",
+                    path="README.md",
+                ),
+                "title": "Legacy Leda links remain in README",
+                "location": {"path": "README.md", "start_line": 18, "end_line": 22, "claim_type": "present"},
+                "why_wrong": "The README still points readers to retired Leda lesson files.",
+                "smallest_fix": "Replace the retired links with the current module paths.",
+            },
+            {
+                **_p2_finding(
+                    "missing-cast-reference-samples",
+                    priority="P2",
+                    category="docs",
+                    path="README.md",
+                ),
+                "title": "Missing cast reference samples",
+                "location": {"path": "README.md", "start_line": 44, "end_line": 44, "claim_type": "missing"},
+                "why_wrong": "The cast section names the format without showing a concrete example.",
+                "smallest_fix": "Add one short sample snippet under the cast section.",
+            },
+        ],
+        correctness="incorrect",
+        explanation="Two non-blocking documentation P2 notes remain in README.md.",
+    )
+
+
+def _setup_open_notes_settlement(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Wire recorder + verdict_record + isolated Fleet Comms plane recording exact event order."""
+    from types import SimpleNamespace
+
+    from lu_machinery.dispatcher import ownership, store, verdict_record
+    from lu_machinery.fleet_comms import authority, peer_relay
+
+    tasks, comments, calls = _setup_p2_carry_record(monkeypatch, tmp_path)
+    monkeypatch.delenv(ownership.PLACED_WORKTREE_ENV, raising=False)
+    monkeypatch.setattr(recorder, "pr_review_facts", lambda *_a, **_k: facts_for({"anthropic"}))
+    monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr("lu_machinery.common.task_store_paths.tasks_dir", lambda: tasks)
+    monkeypatch.setattr(verdict_record.git, "resolve_repo", lambda _repo: (tmp_path / "repo", {}))
+    (tmp_path / "repo").mkdir(exist_ok=True)
+    monkeypatch.setattr(recorder, "_repo_root", lambda: tmp_path / "repo")
+    monkeypatch.setattr(peer_relay, "_ledger_owner", lambda *_pr: None)
+
+    events: list[str] = []
+    mail: list[dict[str, object]] = []
+    seen_keys: dict[str, str] = {}
+    plane_state = {"down": False, "fail_post": False}
+
+    orig_post = recorder._post_verdict
+
+    def traced_post(*args, **kwargs):
+        if plane_state["fail_post"]:
+            raise recorder.RecordError("simulated post failure after open-notes notice")
+        events.append("comment")
+        return orig_post(*args, **kwargs)
+
+    def traced_status(**fields):
+        events.append("status")
+        calls["statuses"] += 1
+
+    class FakeAuthority:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def publish_message(self, *, sender, body, recipients, idempotency_key, provenance):
+            if plane_state["down"]:
+                raise authority.AuthorityServiceError("plane_down")
+            if idempotency_key in seen_keys:
+                return SimpleNamespace(message_id=seen_keys[idempotency_key])
+            msg_id = f"msg-{len(mail) + 1}"
+            seen_keys[idempotency_key] = msg_id
+            events.append("message")
+            mail.append({
+                "sender": sender,
+                "recipients": list(recipients),
+                "body": body,
+                "idempotency_key": idempotency_key,
+                "message_id": msg_id,
+            })
+            return SimpleNamespace(message_id=msg_id)
+
+    monkeypatch.setattr(recorder, "_post_verdict", traced_post)
+    monkeypatch.setattr(recorder, "post_commit_status", traced_status)
+    monkeypatch.setattr(authority, "open_authority_service", lambda *_a, **_k: FakeAuthority())
+
+    def write_seat(task_id: str, status: str, **extra: object) -> None:
+        store.replace(
+            {
+                "schema_version": 2,
+                "task_id": task_id,
+                "run_nonce": f"nonce-{task_id}",
+                "mode": "workspace-write",
+                "status": status,
+                "owner": task_id,
+                "deputy": "claude-cto",
+                **extra,
+            },
+            tasks / f"{task_id}.json",
+        )
+
+    def write_review(task_id: str = "lead12-cast2r", *, reply: str, **extra: object) -> dict[str, object]:
+        write_task(
+            tasks,
+            task_id=task_id,
+            reply=reply,
+            schema_version=2,
+            run_nonce=f"nonce-{task_id}",
+            mode="read-only",
+            review_branch=BRANCH,
+            require_review_verdict=True,
+            review_mode="cross_family",
+            review_profile="code",
+            pr=42,
+            parent_task_id="author-task",
+            owner=task_id,
+            deputy="lead-seat",
+            result_sha256=hashlib.sha256(reply.encode("utf-8")).hexdigest(),
+            **extra,
+        )
+        return json.loads((tasks / f"{task_id}.json").read_text(encoding="utf-8"))
+
+    write_seat("author-task", "running", deputy="lead-seat")
+    write_seat("lead-seat", "running")
+    return SimpleNamespace(
+        tasks=tasks,
+        comments=comments,
+        calls=calls,
+        events=events,
+        mail=mail,
+        plane=plane_state,
+        write_seat=write_seat,
+        write_review=write_review,
+        verdict_record=verdict_record,
+    )
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_approved_with_open_notes_posts_summary_line_and_notifies_author_before_publish(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class (AC-01): an approval carrying P2 notes hides them at the bottom of the comment and publishes to
+    the merge queue before the author receives one message with the full notes."""
+    env = _setup_open_notes_settlement(monkeypatch, tmp_path)
+    record = env.write_review("lead12-cast2r", reply=_cast2r_reply())
+    env.verdict_record.mark(record)
+    (env.tasks / "lead12-cast2r.json").write_text(json.dumps(record), encoding="utf-8")
+
+    env.verdict_record.settle(record)
+
+    assert env.events == ["message", "comment", "status"]
+    assert len(env.mail) == 1
+    msg = env.mail[0]
+    assert msg["recipients"] == ["author-task"]
+    msg_body = str(msg["body"])
+    for expected in (
+        "legacy-leda-lessons",
+        "Legacy Leda links remain in README",
+        "README.md:18-22",
+        "The README still points readers to retired Leda lesson files.",
+        "Replace the retired links with the current module paths.",
+        "missing-cast-reference-samples",
+        "Missing cast reference samples",
+        "README.md:44",
+        "The cast section names the format without showing a concrete example.",
+        "Add one short sample snippet under the cast section.",
+    ):
+        assert expected in msg_body
+
+    [comment] = env.comments
+    after_reply = comment["body"].partition("\n\n</details>\n\n")[2].splitlines()
+    open_notes_line = after_reply[0]
+    assert open_notes_line.startswith("Approved with 2 open notes (P2, not blocking): ")
+    assert "legacy-leda-lessons" in open_notes_line and "Legacy Leda links remain in README" in open_notes_line
+    assert "missing-cast-reference-samples" in open_notes_line and "Missing cast reference samples" in open_notes_line
+    assert open_notes_line.endswith("Fix them now or give each an owner.")
+    assert "Residuals: legacy-leda-lessons (P2), missing-cast-reference-samples (P2)\n" in comment["body"]
+    assert recorder._published_reply(comment) == _cast2r_reply()
+    assert sweep.lookup_verdict(env.comments, SHA, "fleet").state == "APPROVED"
+
+    saved = json.loads((env.tasks / "lead12-cast2r.json").read_text(encoding="utf-8"))
+    assert saved["verdict_record"]["state"] == "recorded"
+    assert saved["verdict_record"]["told"] == msg["message_id"]
+
+    # Withheld (security-sensitive) review keeps its count-only line in the comment while messaging full notes.
+    env_sec = _setup_open_notes_settlement(monkeypatch, tmp_path / "sec")
+    monkeypatch.setattr(
+        recorder,
+        "pr_review_facts",
+        lambda *_a, **_k: facts_for({"anthropic"}, changed_paths=("lu_machinery/review/record_cf_verdict.py",)),
+    )
+    sec_reply = _p2_reply(
+        json.loads(_cast2r_reply())["findings"],
+        correctness="incorrect",
+        explanation=f"{recorder.SECURITY_ATTESTATION}\nTwo non-blocking README notes.",
+    )
+    sec_rec = env_sec.write_review("lead12-cast2r-sec", reply=sec_reply, review_risk="critical")
+    env_sec.verdict_record.mark(sec_rec)
+    (env_sec.tasks / "lead12-cast2r-sec.json").write_text(json.dumps(sec_rec), encoding="utf-8")
+    env_sec.verdict_record.settle(sec_rec)
+
+    assert env_sec.events == ["message", "comment", "status"]
+    sec_body = env_sec.comments[0]["body"]
+    assert "Withheld findings: 2\nFindings are held privately.\n" in sec_body
+    assert "Approved with " not in sec_body
+    assert "Legacy Leda links" not in sec_body
+    assert sweep.lookup_verdict(env_sec.comments, SHA, "fleet").state == "APPROVED"
+    assert len(env_sec.mail) == 1 and "legacy-leda-lessons" in str(env_sec.mail[0]["body"])
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_approved_without_open_notes_comment_is_byte_for_byte_unchanged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class (AC-02): a clean approval with zero open notes alters the comment body or adds an open-notes line."""
+    clean_reply = _p2_reply([], correctness="correct", explanation="No findings.")
+    started = "2026-09-23T12:00:00.000001+00:00"
+    expected = (
+        "### Cross-family review\n"
+        f"head: {SHA}\n"
+        "Reviewer family: openai\n"
+        "VERDICT: APPROVED\n"
+        "Reviewer model: gpt-6.2-sol\n"
+        "Review score: absent\n"
+        "Authored by: claude-opus-5-5\n"
+        "Task id: review-clean\n"
+        "\n"
+        "<details><summary>Reviewer's reply</summary>\n\n"
+        f"{clean_reply}\n\n"
+        "</details>\n\n"
+        f"<!-- cf-verdict v1 sha={SHA} task=review-clean started={started} verdict=APPROVED "
+        "model=gpt-6.2-sol family=openai -->"
+    )
+    actual = recorder.build_comment(
+        sha=SHA,
+        task_id="review-clean",
+        started=started,
+        verdict="APPROVED",
+        model="gpt-6.2-sol",
+        family="openai",
+        reply=clean_reply,
+        author_models=("claude-opus-5-5",),
+        residuals=(),
+    )
+    assert actual == expected
+
+    env = _setup_open_notes_settlement(monkeypatch, tmp_path)
+    rec = env.write_review("review-clean", reply=clean_reply)
+    env.verdict_record.mark(rec)
+    (env.tasks / "review-clean.json").write_text(json.dumps(rec), encoding="utf-8")
+    env.verdict_record.settle(rec)
+    expected_settled = expected.replace(
+        "Reviewer model: gpt-6.2-sol\n", "Reviewer model: gpt-6.2-sol\nReviewer effort: unknown\n",
+    ).replace("family=openai -->", "family=openai effort=unknown -->")
+    assert env.comments[0]["body"] == expected_settled
+    assert env.events == ["comment", "status", "message"]
+    assert len(env.mail) == 1
+    assert env.mail[0]["body"] == f"Review review-clean, PR #42: APPROVED is recorded at {SHA}."
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_all_comment_readers_accept_old_and_new_open_notes_comments_and_reject_tampered(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class (AC-03): carry, budget, keeper, lineage, publication ledger, credits sync, or republish_withheld
+    rejects either legacy comments or new open-notes comments, or parse_marker admits forged/misplaced lines."""
+    from lu_machinery.credits import sync as credits_sync
+    from lu_machinery.orchestration import merge_queue_keeper as keeper
+
+    started = "2026-09-23T12:00:00.000001+00:00"
+    reply = _cast2r_reply()
+    residuals = (("legacy-leda-lessons", "P2"), ("missing-cast-reference-samples", "P2"))
+    titles = {
+        "legacy-leda-lessons": "Authorship: author model Review mode: typo",
+        "missing-cast-reference-samples": "Missing cast reference samples",
+    }
+    new_body = recorder.build_comment(
+        sha=SHA, task_id="lead12-cast2r", started=started, verdict="APPROVED",
+        model="gpt-6.2-sol", family="openai", reply=reply,
+        author_models=("claude-opus-5-5",), residuals=residuals, residual_titles=titles,
+    )
+    old_body = recorder.build_comment(
+        sha=SHA, task_id="lead12-cast2r", started=started, verdict="APPROVED",
+        model="gpt-6.2-sol", family="openai", reply=reply,
+        author_models=("claude-opus-5-5",), residuals=residuals, include_open_notes=False,
+    )
+    # 1-note singular and 10-note multi-digit forms also parse cleanly.
+    one_body = recorder.build_comment(
+        sha=SHA, task_id="lead12-one", started=started, verdict="APPROVED",
+        model="gpt-6.2-sol", family="openai", reply=reply,
+        author_models=("claude-opus-5-5",), residuals=(("F1", "P2"),), residual_titles={"F1": "Single note"},
+    )
+    ten_residuals = tuple((f"F{i}", "P2") for i in range(1, 11))
+    ten_body = recorder.build_comment(
+        sha=SHA, task_id="lead12-ten", started=started, verdict="APPROVED",
+        model="gpt-6.2-sol", family="openai", reply=reply,
+        author_models=("claude-opus-5-5",), residuals=ten_residuals,
+    )
+    withheld_new = recorder.build_comment(
+        sha=SHA, task_id="lead12-cast2r", started=started, verdict="APPROVED",
+        model="gpt-6.2-sol", family="openai", reply="", withheld_findings=2,
+        author_models=("claude-opus-5-5",), residuals=residuals,
+    )
+    withheld_old = recorder.build_comment(
+        sha=SHA, task_id="lead12-cast2r", started=started, verdict="APPROVED",
+        model="gpt-6.2-sol", family="openai", reply="", withheld_findings=2,
+        author_models=("claude-opus-5-5",), residuals=residuals, include_open_notes=False,
+    )
+    carried_sha = "c" * 40
+    carried_new = recorder.build_comment(
+        sha=carried_sha, task_id="lead12-cast2r", started=started, verdict="APPROVED",
+        model="gpt-6.2-sol", family="openai", reply=reply, carried_from=SHA,
+        author_models=("claude-opus-5-5",), residuals=residuals, residual_titles=titles,
+    )
+
+    def mk_comment(body: str, cid: int = 1) -> dict[str, object]:
+        return {
+            "id": cid,
+            "body": body,
+            "user": {"login": "fleet"},
+            "author_association": "OWNER",
+            "created_at": "2026-09-23T12:05:00Z",
+            "updated_at": "2026-09-23T12:05:00Z",
+        }
+
+    for label, body, target_sha in (
+        ("new-public", new_body, SHA),
+        ("old-public", old_body, SHA),
+        ("new-one", one_body, SHA),
+        ("new-ten", ten_body, SHA),
+        ("new-withheld", withheld_new, SHA),
+        ("old-withheld", withheld_old, SHA),
+        ("new-carried", carried_new, carried_sha),
+    ):
+        comment = mk_comment(body)
+        marker = sweep.parse_marker(body)
+        assert marker is not None and marker["verdict"] == "APPROVED", label
+        assert sweep.lookup_verdict([comment], target_sha, "fleet").state == "APPROVED", label
+        assert keeper._ever_approved([comment], "fleet") is True, label
+        assert keeper._recorded_approval_for_head([comment], target_sha, "fleet") is True, label
+        assert keeper._prior_approved_heads([comment], "f" * 40, "fleet") == [target_sha], label
+        if target_sha == SHA:
+            assert recorder.review_round_of([comment], "fleet", "f" * 40) == 2, label
+            assert recorder.require_review_round_within_budget([comment], "f" * 40, "fleet", budget=2, pr=42) == {}, label
+            pub, reason = recorder.publication_of(REPOSITORY, 42, comment)
+            assert pub is not None and reason == "", label
+        else:
+            assert recorder.review_comments([comment]) == [], label
+        parsed_credit = credits_sync._parse_review_comment(comment)
+        assert parsed_credit is not None and parsed_credit["verdict"] == "APPROVED", label
+
+    # republish_withheld accepts both legacy (no open-notes line) and new withheld comments.
+    env = _setup_open_notes_settlement(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        recorder,
+        "pr_review_facts",
+        lambda *_a, **_k: facts_for({"anthropic"}, changed_paths=("lu_machinery/review/record_cf_verdict.py",)),
+    )
+    sec_reply = _p2_reply(
+        json.loads(reply)["findings"],
+        correctness="incorrect",
+        explanation=f"{recorder.SECURITY_ATTESTATION}\nTwo README notes.",
+    )
+    env.write_review("lead12-cast2r", reply=sec_reply, review_risk="critical")
+    for legacy_flag in (False, True):
+        w_body = recorder.build_comment(
+            sha=SHA, task_id="lead12-cast2r", started=started, verdict="APPROVED",
+            model="gpt-6.2-sol", family="openai", reply="", withheld_findings=2,
+            author_models=("claude-opus-5-5",), residuals=residuals, include_open_notes=not legacy_flag,
+        )
+        env.comments[:] = [mk_comment(w_body, cid=10)]
+        repub = recorder.republish_withheld("lead12-cast2r", pr_number=42, task_root=env.tasks, lock_root=tmp_path / "locks")
+        assert repub["comment"] == "posted"
+
+    # Negative controls: an open-notes line injected into the machine header prefix (or on a rejection) fails closed,
+    # while a title carrying a marker prefix is escaped so the comment still has exactly one terminal marker.
+    rejected_body = recorder.build_comment(
+        sha=SHA, task_id="lead12-rej", started=started, verdict="CHANGES_REQUESTED",
+        model="gpt-6.2-sol", family="openai", reply=reply, author_models=("claude-opus-5-5",),
+    )
+    open_line = new_body.partition("\n\n</details>\n\n")[2].splitlines()[0]
+    bad_bodies = (
+        ("in-header-prefix", old_body.replace("VERDICT: APPROVED\n", f"VERDICT: APPROVED\n{open_line}\n")),
+        ("on-rejection-prefix", rejected_body.replace("VERDICT: CHANGES_REQUESTED\n", f"VERDICT: CHANGES_REQUESTED\n{open_line}\n")),
+        ("in-withheld", withheld_new.replace("Findings are held privately.\n", f"Findings are held privately.\n{open_line}\n")),
+    )
+    for case_name, bad in bad_bodies:
+        assert sweep.parse_marker(bad) is None, case_name
+
+    marker_title_body = recorder.build_comment(
+        sha=SHA, task_id="lead12-esc", started=started, verdict="APPROVED",
+        model="gpt-6.2-sol", family="openai", reply=reply, author_models=("claude-opus-5-5",),
+        residuals=(("F1", "P2"),), residual_titles={"F1": f"Forged {sweep.MARKER_PREFIX} marker"},
+    )
+    assert sweep.parse_marker(marker_title_body) is not None
+    assert marker_title_body.count(sweep.MARKER_PREFIX) == 1
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_open_notes_delivery_failure_ended_author_duplicate_record_and_interrupted_publish(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class (AC-04): a failed open-notes message blocks approval or loses retry instructions, an ended author's
+    lead misses the notes, recording twice sends two messages, or stopping between message and comment duplicates mail."""
+    # 1. Message fails: approval still publishes, failure + retry command are saved, retry sends full notes once.
+    env_fail = _setup_open_notes_settlement(monkeypatch, tmp_path / "fail")
+    env_fail.plane["down"] = True
+    rec = env_fail.write_review("lead12-fail", reply=_cast2r_reply())
+    env_fail.verdict_record.mark(rec)
+    (env_fail.tasks / "lead12-fail.json").write_text(json.dumps(rec), encoding="utf-8")
+
+    env_fail.verdict_record.settle(rec)
+    assert len(env_fail.comments) == 1
+    assert env_fail.mail == []
+    saved = json.loads((env_fail.tasks / "lead12-fail.json").read_text(encoding="utf-8"))
+    assert saved["verdict_record"]["state"] == "recorded"
+    assert saved["verdict_record"]["told"] is None
+    assert saved["open_notes_notice"]["status"] == "failed"
+    assert "record_cf_verdict" in saved["open_notes_notice"]["retry"]
+
+    env_fail.plane["down"] = False
+    env_fail.verdict_record.settle(saved)
+    env_fail.verdict_record.settle(json.loads((env_fail.tasks / "lead12-fail.json").read_text(encoding="utf-8")))
+    assert len(env_fail.mail) == 1
+    assert "legacy-leda-lessons" in str(env_fail.mail[0]["body"])
+    assert "missing-cast-reference-samples" in str(env_fail.mail[0]["body"])
+    assert json.loads((env_fail.tasks / "lead12-fail.json").read_text(encoding="utf-8"))["verdict_record"]["told"] == "msg-1"
+
+    # 2. Author ended: its live lead receives the full notes.
+    env_ended = _setup_open_notes_settlement(monkeypatch, tmp_path / "ended")
+    env_ended.write_seat("author-task", "done", deputy="lead-seat", owner="lead-seat")
+    rec_ended = env_ended.write_review("lead12-ended", reply=_cast2r_reply())
+    env_ended.verdict_record.mark(rec_ended)
+    (env_ended.tasks / "lead12-ended.json").write_text(json.dumps(rec_ended), encoding="utf-8")
+
+    env_ended.verdict_record.settle(rec_ended)
+    assert len(env_ended.mail) == 1
+    assert env_ended.mail[0]["recipients"] == ["lead-seat"]
+    assert "legacy-leda-lessons" in str(env_ended.mail[0]["body"])
+
+    # 3. Recorded twice: second record() and second settle() post no second comment and send no second message.
+    second = recorder.record("lead12-ended", pr_number=42, task_root=env_ended.tasks, lock_root=tmp_path / "ended/locks")
+    assert second["comment"] == "existing"
+    env_ended.verdict_record.settle(json.loads((env_ended.tasks / "lead12-ended.json").read_text(encoding="utf-8")))
+    assert len(env_ended.comments) == 1 and len(env_ended.mail) == 1
+
+    # 4. Stopped between message and approval: message sent before post failure, retry publishes without duplicate mail.
+    env_split = _setup_open_notes_settlement(monkeypatch, tmp_path / "split")
+    env_split.plane["fail_post"] = True
+    env_split.write_review("lead12-split", reply=_cast2r_reply())
+    with pytest.raises(RecordError, match="simulated post failure"):
+        recorder.record("lead12-split", pr_number=42, task_root=env_split.tasks, lock_root=tmp_path / "split/locks")
+    assert len(env_split.mail) == 1 and env_split.comments == []
+    split_saved = json.loads((env_split.tasks / "lead12-split.json").read_text(encoding="utf-8"))
+    assert split_saved["open_notes_notice"]["status"] == "sent"
+
+    env_split.plane["fail_post"] = False
+    retried = recorder.record("lead12-split", pr_number=42, task_root=env_split.tasks, lock_root=tmp_path / "split/locks")
+    assert retried["verdict"] == "APPROVED" and retried["comment"] == "posted"
+    assert len(env_split.comments) == 1 and len(env_split.mail) == 1
+
