@@ -10,7 +10,6 @@ import signal
 import sqlite3
 import subprocess
 import sys
-import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -39,7 +38,16 @@ from .model import (
     sha256_text,
 )
 from .store import T3_HOLDER_HARNESS, LeaseConflictError, SessionStreamStore
-from .t3_unit import SLICE, STOP_SIGNALS, SeatBusy, SeatUnit, UnitError, manager_environment
+from .t3_unit import (
+    _CALLER_ONLY,
+    SIGN_IN_VARIABLES,
+    SLICE,
+    STOP_SIGNALS,
+    SeatBusy,
+    SeatUnit,
+    UnitError,
+    manager_environment,
+)
 
 
 class T3ReadError(ValueError):
@@ -517,16 +525,17 @@ export CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1
 export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false
 role_text=$(cat "$CFG/CTO-ROLE-PROMPT.txt")
 [[ -n "$role_text" ]]
-export BASH_ENV="$0" LAUNCHER_DRY_RUN=1 LAUNCHER_DRY_RUN_ARGV_FILE="$0.words"
-"$LAUNCHER" --epic epics --effort "$EFFORT" "$KICK" -- "$@" --append-system-prompt "$role_text"
+export BASH_ENV="$0" LAUNCHER_DRY_RUN=1 LAUNCHER_DRY_RUN_ARGV_FILE=/dev/fd/3
+"$LAUNCHER" --epic epics --effort "$EFFORT" "$KICK" -- "$@" --append-system-prompt "$role_text" 3>&1 1>&2
 """
 # Bash reads this before the launcher, which then ends with the environment that its Claude would get.
+# The private words and values go through the pipe only. A crash leaves no copy of them.
 _LISTEN = r"""
 unset BASH_ENV
 _seat_end() {
-  printf '@@seat@@'
-  "$LU_PYTHON" -I -m lu_machinery.agent_runtime.env_sanitize --provider claude --harness claude-code \
-    --driver-launcher --exec /usr/bin/env -0
+  launcher_drop_unneeded_secrets >&2 || return
+  printf '@@seat@@' >&3
+  "${LC_CHILD_ENV_COMMAND[@]}" /usr/bin/env -0 >&3
 }
 trap _seat_end EXIT
 """
@@ -540,6 +549,7 @@ _LANE_OWN = (
     "--agent",
     "--agents",
     "--mcp-config",
+    "--settings",
     "--append-system-prompt",
     "--append-system-prompt-file",
 )
@@ -598,8 +608,19 @@ def _pairs(text: str) -> dict[str, str]:
     return dict(pair.split("=", 1) for pair in text.split("\0") if pair)
 
 
-def lane_start(name: str, stream: str, project: Path, folder: Path, own: Mapping[str, str], sign_in: str) -> LaneStart:
-    """Verify the lane's folder as its old start does, and read what that start would give to Claude there."""
+def lane_start(
+    name: str,
+    stream: str,
+    project: Path,
+    folder: Path,
+    own: Mapping[str, str],
+    passed: Mapping[str, str],
+    sign_in: str,
+) -> LaneStart:
+    """Verify the lane's folder as its old start does, and read what that start would give to Claude there.
+
+    ``own`` are the operator's values for this seat. ``passed`` adds what T3 Code set.
+    """
     from lu_machinery.common.repo_root import machinery_path
     from lu_machinery.ops.driver_lanes import load_registry
 
@@ -619,17 +640,17 @@ def lane_start(name: str, stream: str, project: Path, folder: Path, own: Mapping
     if _beside([*deploy, str(project)], project, own).returncode:
         raise UnitError("the folder differs from its deployment. Run agent_deploy --workspace --check there")
     host |= {key: value for key, value in policy.items() if not key.startswith("ACCOUNT_")}
-    given = {**own, **host, "CLAUDE_CONFIG_DIR": policy[f"ACCOUNT_{sign_in.upper()}"]}
-    with tempfile.TemporaryDirectory(dir=folder, prefix="listen-") as private:
-        listen = Path(private, "listen")
-        listen.write_text(_LISTEN)
-        ran = _beside(
-            ["bash", "--noprofile", "--norc", "-c", _OLD_START, str(listen), *lane.provider_args], project, given
-        )
-        words = Path(f"{listen}.words").read_text().split("\0")[:-1] if ran.returncode == 0 else []
+    account = policy[f"ACCOUNT_{sign_in.upper()}"]
+    listen = folder / "listen"
+    listen.write_text(_LISTEN)
+    # What T3 Code set goes the same way, so the old launcher's own cleaning applies to it.
+    given = {key: value for key, value in passed.items() if key.isidentifier() and not _CALLER_ONLY.fullmatch(key)}
+    command = ["bash", "--noprofile", "--norc", "-c", _OLD_START, str(listen), *lane.provider_args]
+    ran = _beside(command, project, {**given, **host, "CLAUDE_CONFIG_DIR": account})
     parts = ran.stdout.decode().split("@@seat@@")
-    if ran.returncode or len(parts) != 3 or f"would claim lease stream={stream} " not in parts[1]:
+    if ran.returncode or len(parts) != 3 or f"would claim lease stream={stream} " not in ran.stderr.decode():
         raise UnitError(f"the old start of lane {name} cannot be read for this stream. It ended with {ran.returncode}")
+    words = parts[1].split("\0")[:-1]
 
     def pick(flag: str) -> str:
         at = words.index(flag)
@@ -644,18 +665,19 @@ def lane_start(name: str, stream: str, project: Path, folder: Path, own: Mapping
     if rest != ["claude", *lane.provider_args] or not rules.startswith("<rules-core "):
         raise form
     before, after = _pairs(parts[0]), _pairs(parts[2])
-    changed = {key: value for key, value in after.items() if key in host or before.get(key) != value}
-    changed |= dict.fromkeys(before.keys() - after.keys() - given.keys(), "")
-    # T3 Code passes on the sign-in, and the seat's starter checks it.
-    for key in ("CLAUDE_CONFIG_DIR", "LAUNCHER_DRY_RUN", "LAUNCHER_DRY_RUN_ARGV_FILE", "_", "SHLVL", "PWD", "OLDPWD"):
-        changed.pop(key, None)
-    if wrong := sorted(key for key, value in own.items() if key in changed and changed[key] != value):
-        raise UnitError(f"the lane itself sets {', '.join(wrong)}. Leave it out of --env")
+    if wrong := sorted(key for key, value in own.items() if after.get(key) != value):
+        raise UnitError(f"the lane itself sets or removes {', '.join(wrong)}. Leave it out of --env")
+    # The user manager would add again what the old launcher removed. The seat's service unsets the sign-in values.
+    environment = dict.fromkeys(before.keys() - after.keys() - set(SIGN_IN_VARIABLES), "") | after
+    # T3 Code chooses the sign-in's folder, and the seat's starter checks the account.
+    environment.pop("CLAUDE_CONFIG_DIR", None)
+    if "CLAUDE_CONFIG_DIR" in passed:
+        environment["CLAUDE_CONFIG_DIR"] = passed["CLAUDE_CONFIG_DIR"]
     try:
         text = (project / ".claude/agents" / f"{agent}.md").read_text()
     except OSError as exc:
         raise UnitError(f"the folder has no agent of lane {name}") from exc
-    return LaneStart(model, effort, rules, agent, text, lane.provider_args, prompt, changed)
+    return LaneStart(model, effort, rules, agent, text, lane.provider_args, prompt, environment)
 
 
 def claude_args(
@@ -885,14 +907,14 @@ def _launch(
             checks = Checks(*t3_hooks.read(project, unit.folder / "hooks"))
             rights = coordinator_rights(sign_in, own.get("LU_PRODUCT_ROOT", ""))
         else:
-            old = lane_start(lane, seat.stream, project, unit.folder, own, sign_in)
+            old = lane_start(lane, seat.stream, project, unit.folder, own, surroundings, sign_in)
             # Claude reads the hooks from the verified folder. Ours adds the gate, and no file there can turn it off.
             nothing = unit.folder / "none"
             nothing.mkdir(mode=0o700, exist_ok=True)
             checks = Checks({"hooks": {}, "disableAllHooks": False}, nothing, t3_hooks.digest(nothing))
             rights, mode = old.options(), _LANE_MODES[old.rights]
             args = _without(_LANE_OWN, args)
-            surroundings |= old.environment
+            surroundings = old.environment
         command = [str(claude), *claude_args(args, seat.store.database.path, seat.stream, checks, rights, mode)]
         lease = seat.start(thread, native, resume=flag == "--resume", asked=asked)
         try:

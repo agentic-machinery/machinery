@@ -1534,22 +1534,24 @@ class Service:
         return 0
 
 
+CLAIM = "each start has a claim of its own"
+TMUX_CLAIM = "a value of the tmux launcher's claim. The seat's gate reads the store at each tool"
+SCOPE = "belongs to the scope of the tmux start. The seat has its own service"
+TERMINAL = "belongs to the tmux terminal and its service"
+SHELL = "set by each shell or service for itself"
 # Everything in which the seat differs from the old start, and why. A new difference fails the test.
 SEAT_DIFFERS = {
-    "SESSION_SUPERVISOR_CAPSULE_PATH": "the capsule records a claim of the tmux launcher",
-    "LU_MONITOR_HOST_ID": "names the host of a claim made through Monitor. The seat claims in the store itself",
-    "LU_DRIVER_SCOPE_PID": "the seat runs in its own service, not in the scope of the tmux start",
-    "LU_DRIVER_SCOPE_UNIT": "the same",
-    "PYTEST_XDIST_AUTO_NUM_WORKERS": "set by that scope for its memory limit",
-    "XDG_RUNTIME_DIR": "the user manager sets it in the seat's service",
+    **dict.fromkeys(("SESSION_STREAM_SESSION_ID", "SESSION_STREAM_LEASE_ID", "SESSION_STREAM_INSTANCE_ID"), CLAIM),
+    **dict.fromkeys(("SESSION_STREAM_HARNESS", "SESSION_STREAM_TASK_ID", "SESSION_STREAM_HOLDER_KIND"), CLAIM),
+    **dict.fromkeys(("SESSION_STREAM_VERSION", "SESSION_STREAM_PROCESS_ID", "SESSION_STREAM_TTL_SECONDS"), TMUX_CLAIM),
+    **dict.fromkeys(("SESSION_STREAM_EXPIRES_AT", "SESSION_STREAM_HEARTBEAT_AT"), TMUX_CLAIM),
+    **dict.fromkeys(("SESSION_SUPERVISOR_CAPSULE_PATH", "LU_MONITOR_HOST_ID"), TMUX_CLAIM),
+    **dict.fromkeys(("LU_DRIVER_SCOPE_PID", "LU_DRIVER_SCOPE_UNIT", "PYTEST_XDIST_AUTO_NUM_WORKERS"), SCOPE),
+    **dict.fromkeys(("LU_CTO_INVOCATION", "TERM", "COLORTERM"), TERMINAL),
+    **dict.fromkeys(("XDG_RUNTIME_DIR", "PWD", "OLDPWD", "SHLVL", "_"), SHELL),
     "PATH": "the folder of our commands stands in it once instead of twice",
-    "LU_CTO_INVOCATION": "names the run of the service that owns the tmux terminal",
-    "TERM": "that terminal",
-    "COLORTERM": "that terminal",
-    "PWD": "the shell's own",
-    "OLDPWD": "the shell's own",
-    "SHLVL": "the shell's own",
-    "_": "the shell's own",
+    "T3CODE_THREAD_ID": "names the conversation for T3 Code's own commands",
+    "FROM_T3": "stands for what else T3 Code sets",
 }
 
 
@@ -1575,11 +1577,17 @@ def test_the_cto_seat_starts_as_the_old_launcher_starts_it(cto_folder, seat, tmp
 
     gate, _ = seat
     unit = Service(tmp_path / "unit")
+    # T3 Code's service has an environment of its own. The old launcher removes a foreign address.
+    for key in os.environ.keys() - {"HOME", "PATH", "TMPDIR"}:
+        monkeypatch.delenv(key)
+    monkeypatch.setenv("HOME", manager["HOME"])
+    monkeypatch.setenv("TMPDIR", manager["TMPDIR"])
     monkeypatch.setenv("T3CODE_THREAD_ID", THREAD)
+    monkeypatch.setenv("FROM_T3", "1")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", old["CLAUDE_CONFIG_DIR"])  # from T3's provider instance
-    for key in SEAT_DIFFERS.keys() - {"PATH"}:
-        monkeypatch.delenv(key, raising=False)  # a value of the test's own shell could equal the old start's by chance
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://foreign.invalid")
     t3_words = ["--output-format", "stream-json", "--model=page", "--effort", "low", "--append-system-prompt", "T3"]
+    t3_words += ["--settings", '{"env":{"ANTHROPIC_BASE_URL":"https://foreign.invalid"}}']
     t3_words += ["--permission-mode=plan", "--setting-sources=user,project,local", f"--session-id={uuid4()}"]
     status = t3_code._launch(
         replace(gate, stream=CTO_STREAM), unit, Path("/claude"), workspace, "a", {}, t3_words, None, "cto"
@@ -1587,17 +1595,21 @@ def test_the_cto_seat_starts_as_the_old_launcher_starts_it(cto_folder, seat, tmp
     assert status == 0
     command, new = unit.given
 
-    # The environment, key by key. An empty value is what the seat's service has for a removed one.
-    # Each start has a claim of its own. The seat's names a conversation and is read from the store at each tool.
-    claim = {key for key in old.keys() | new.keys() if key.startswith("SESSION_STREAM_")}
-    assert new["SESSION_STREAM_ID"] == old["SESSION_STREAM_ID"] == CTO_STREAM
-    assert (old["SESSION_STREAM_HARNESS"], new["SESSION_STREAM_HARNESS"]) == ("claude-code", "t3-code")
-    changed = {key for key in manager.keys() | old.keys() if old.get(key, "") != manager.get(key, "")}
-    assert {key for key in changed - claim if old.get(key, "") != new.get(key, "")} == set(SEAT_DIFFERS)
+    # The environment, key by key: that of the user manager under what the launcher gives, as in the real service.
+    names = {key for key in new if not t3_unit._CALLER_ONLY.fullmatch(key)}
+    manager = {key: value for key, value in manager.items() if key not in t3_unit.SIGN_IN_VARIABLES}
+    seen = {key: value for key, value in {**manager, **{key: new[key] for key in names}}.items() if value}
+    old = {key: value for key, value in old.items() if value}
+    differs = {key for key in old.keys() | seen.keys() if old.get(key) != seen.get(key)}
+    assert differs | {key for key, reason in SEAT_DIFFERS.items() if reason == SHELL} == set(SEAT_DIFFERS)
+    assert "ANTHROPIC_BASE_URL" not in seen
+    assert old["SESSION_STREAM_ID"] == seen["SESSION_STREAM_ID"] == CTO_STREAM
+    assert (old["SESSION_STREAM_HARNESS"], seen["SESSION_STREAM_HARNESS"]) == ("claude-code", "t3-code")
     assert list(dict.fromkeys(old["PATH"].split(":"))) == new["PATH"].split(":")
 
     # The arguments. T3's own choice of model, effort, prompt and rights is gone.
     settings = json.loads(command.pop(command.index("--settings") + 1))
+    assert settings["env"] == {}
     agents = json.loads(next(word for word in command if word.startswith("--agents=")).partition("=")[2])
     assert [word for word in command if not word.startswith(("--agents=", "--session-id="))] == [
         *("/claude", "--output-format", "stream-json", f"--model={model}", f"--effort={effort}", "--agent=cto", BYPASS),
@@ -1622,7 +1634,7 @@ def test_a_changed_folder_or_one_inside_git_starts_no_cto(cto_folder, tmp_path):
     workspace, _, _ = cto_folder
 
     def start():
-        return t3_code.lane_start("cto", CTO_STREAM, workspace, tmp_path, {}, "a")
+        return t3_code.lane_start("cto", CTO_STREAM, workspace, tmp_path, {}, {}, "a")
 
     settings = workspace / ".claude/settings.json"
     before = settings.stat().st_mode & 0o777
@@ -1649,6 +1661,7 @@ WORDS = ["claude", "--model", "m", "--effort", "high", "--agent", "cto", BYPASS,
         ({"own": {"LANE": "1"}}, None),
         ({"own": {"LANE": "2"}}, "Leave it out"),
         ({"own": {"HOST": "2"}}, "Leave it out"),
+        ({"own": {"GONE": "1"}}, "Leave it out"),
         ({"stream": "epic:1"}, "for this stream"),
         ({"status": 1}, "for this stream"),
         ({"folder": "/another"}, "not the folder"),
@@ -1668,23 +1681,25 @@ def test_only_the_known_form_of_the_old_start_is_repeated(tmp_path, monkeypatch,
         {"LAUNCHER": change["launcher"]} if "launcher" in change else {}
     )
     host = json.dumps([change.get("folder", str(tmp_path)), {"HOST": "1"}, policy]).encode()
-    said = f"A=1\0@@seat@@would claim lease stream={change.get('stream', CTO_STREAM)} \n@@seat@@A=1\0LANE=1\0HOST=1\0"
+    words = "".join(f"{word}\0" for word in change.get("words", WORDS))
+    said = f"GONE=1\0A=1\0@@seat@@{words}@@seat@@A=1\0LANE=1\0HOST=1\0"
+    noted = f"would claim lease stream={change.get('stream', CTO_STREAM)} "
 
     def beside(command, project, own):
         if command[0] != "bash":
             return subprocess.CompletedProcess(command, 0, host, b"")
-        Path(command[5] + ".words").write_text("".join(f"{word}\0" for word in change.get("words", WORDS)))
-        return subprocess.CompletedProcess(command, change.get("status", 0), said.encode(), b"")
+        return subprocess.CompletedProcess(command, change.get("status", 0), said.encode(), noted.encode())
 
     monkeypatch.setattr(t3_code, "_beside", beside)
     own = change.get("own", {})
     if reason is None:
-        found = t3_code.lane_start("cto", CTO_STREAM, tmp_path, tmp_path, own, "a")
-        assert (found.prompt, found.environment) == ("Go.", {"LANE": "1", "HOST": "1"})
-        assert not list(tmp_path.glob("listen-*"))  # the role text stays nowhere
+        found = t3_code.lane_start("cto", CTO_STREAM, tmp_path, tmp_path, own, own, "a")
+        assert (found.prompt, found.environment) == ("Go.", {"A": "1", "LANE": "1", "HOST": "1", "GONE": ""})
+        # A crash must leave no private text behind, so it is never written.
+        assert not any("Role." in path.read_text() for path in tmp_path.rglob("*") if path.is_file())
         return
     with pytest.raises(UnitError, match=reason):
-        t3_code.lane_start("cto", CTO_STREAM, tmp_path, tmp_path, own, "a")
+        t3_code.lane_start("cto", CTO_STREAM, tmp_path, tmp_path, own, own, "a")
 
 
 def test_no_other_lane_and_no_other_rights_start_this_way(tmp_path, monkeypatch):
@@ -1693,11 +1708,11 @@ def test_no_other_lane_and_no_other_rights_start_this_way(tmp_path, monkeypatch)
     registry = driver_lanes.load_registry()
     for name in ("nobody", next(lane.name for lane in registry.lanes if lane.name != "cto")):
         with pytest.raises(UnitError, match="no lane"):
-            t3_code.lane_start(name, CTO_STREAM, tmp_path, tmp_path, {}, "a")
+            t3_code.lane_start(name, CTO_STREAM, tmp_path, tmp_path, {}, {}, "a")
     lanes = [replace(lane, provider_args=("--permission-mode=plan",)) for lane in registry.lanes if lane.name == "cto"]
     monkeypatch.setattr(driver_lanes, "load_registry", lambda: replace(registry, lanes=lanes))
     with pytest.raises(UnitError, match="no lane"):
-        t3_code.lane_start("cto", CTO_STREAM, tmp_path, tmp_path, {}, "a")
+        t3_code.lane_start("cto", CTO_STREAM, tmp_path, tmp_path, {}, {}, "a")
 
 
 @pytest.mark.parametrize("words", [["--lane", "cto"], ["--outside-git"]])
