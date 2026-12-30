@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from lu_machinery.dispatcher import seat_parent
 from lu_machinery.fleet_comms import t3_waker
 from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.orchestration import pr_wait
@@ -90,6 +91,10 @@ class Server:
 @pytest.fixture
 def seat(request: pytest.FixtureRequest) -> tuple[t3_waker.Waker, Server]:
     plane, _, _ = request.getfixturevalue("isolated_env")
+    # Fleet knows the mailbox of a seat by the folder that its launcher made.
+    state = plane.parent / "state"
+    (state / "t3-seat-491").mkdir(parents=True)
+    request.getfixturevalue("monkeypatch").setattr(seat_parent, "default_database_path", lambda: state / "store.db")
     holder = plane / "holder"
     holder.write_text("driver scratch")
     server = Server()
@@ -311,17 +316,21 @@ def letter(recipient: str, waker: t3_waker.Waker) -> None:
     _publish(waker.root, sender="worker", recipient=recipient, body="private payload")
 
 
-def test_the_owner_hears_once_that_the_cto_is_stopped_and_has_mail(seat):
-    """The notice went to claude-cto only, and that is the seat that stands still."""
+def test_the_owner_hears_once_that_the_cto_is_stopped_and_has_mail(seat, capsys):
+    """The notice went to claude-cto only, and that is the seat that stands still. There it was one more waiting letter."""
     owner = Owner(seat, "claude-cto")
-    owner.server.turn("user", "interrupted")
+    stop = owner.server.turn("user", "interrupted")
     start = owner.time
     assert owner.run(60) <= {"timeout"} and not owner.mails  # a Stop without mail is no news
     letter("claude-cto", owner.waker)
-    assert owner.run(3600) == {"stopped"}
+    assert owner.run(400) == {"stopped"}
+    letter("claude-cto", owner.waker)
+    assert owner.run(400) == {"stopped"}
     ((at, body),) = owner.mails
     assert 60 <= at - start - 60 < 300
     assert "write in that conversation" in body and "private payload" not in body
+    assert set(alerts(owner.waker)) == {"private payload"}
+    assert f"--release {stop}" in capsys.readouterr().err  # no letter of this seat names the run
 
 
 def test_an_owner_who_writes_on_after_the_stop_gets_no_mail(seat):
@@ -334,6 +343,38 @@ def test_an_owner_who_writes_on_after_the_stop_gets_no_mail(seat):
     assert not owner.mails
 
 
+@pytest.mark.parametrize("deaths", [1, 2])
+@pytest.mark.parametrize("accepted", [False, True])
+def test_a_waker_that_dies_while_it_sends_tries_once_more(seat, monkeypatch, accepted, deaths):
+    """After such an end nobody knows whether the mail went out. Two are better than none, and a third never goes out."""
+    owner = Owner(seat, "claude-cto")
+    owner.answers = ["sent"] * 3
+    owner.server.turn("user", "interrupted")
+    letter("claude-cto", owner.waker)
+    write, lost, before = t3_waker.atomic_write_json, [], 0
+
+    def dies(*args):
+        lost.append(args)
+        raise KeyboardInterrupt
+
+    def dies_after(path, record):
+        if len(owner.mails) > before:
+            raise KeyboardInterrupt
+        write(path, record)
+
+    for _ in range(deaths):
+        before = len(owner.mails)
+        with monkeypatch.context() as patch:
+            if accepted:
+                patch.setattr(t3_waker, "atomic_write_json", dies_after)
+            else:
+                patch.setattr(owner, "waker", replace(owner.waker, mail=dies))
+            with pytest.raises(KeyboardInterrupt):
+                owner.run(100)
+    assert owner.run(200) == {"stopped"}
+    assert len(owner.mails) + len(lost) == 2
+
+
 @pytest.mark.parametrize(
     ("answers", "gaps"),
     [(["failed", "failed", "sent"], [60, 60]), (["unconfirmed"], [])],
@@ -343,7 +384,7 @@ def test_only_a_mail_that_surely_failed_is_sent_again(seat, answers, gaps):
     owner.server.turn("user", "interrupted")
     letter("claude-cto", owner.waker)
     owner.answers = list(answers)
-    owner.run(1200)
+    owner.run(300)
     times = [at for at, _ in owner.mails]
     assert [later - earlier for earlier, later in pairwise(times)] == gaps
 
@@ -355,6 +396,7 @@ def test_the_owner_hears_at_once_that_the_cto_cannot_be_woken(seat):
     letter("claude-cto", owner.waker)
     assert owner.run(40) == {"fault"}
     assert len(owner.mails) == 1
+    assert set(alerts(owner.waker)) == {"private payload"}
 
 
 def test_no_other_seat_writes_to_the_owner(seat):
@@ -370,27 +412,64 @@ def test_no_other_seat_writes_to_the_owner(seat):
     assert len(alerts(owner.waker)) == 2
 
 
-@pytest.mark.parametrize("other_seat", [False, True])
-def test_nothing_is_written_while_the_terminal_holds_the_seat(seat, tmp_path, other_seat):
-    """The terminal's coordinator reads the mail itself. A line here starts a turn that the launcher refuses."""
-    owner = Owner(seat, "claude-cto")
+def terminal(owner: Owner, tmp_path, stream: str) -> SessionStreamStore:
+    """A coordinator in the terminal claims ``stream`` for a quarter of an hour, in the store that the waker reads."""
     streams = SessionStreamStore(SessionStreamDatabase(tmp_path / "store.db"))
-    streams.database.connect().close()
-    (tmp_path / "t3-seat-10453").mkdir()
-    (tmp_path / "t3-seat-491").mkdir()
     streams.claim_remote_session(
-        stream_id="epic:491" if other_seat else "epic:10453",
-        holder=LeaseHolder("claude", "tmux", "driver", process_id=1),
-        lineage_id="driver", ttl_seconds=900, session_id="tmux", lease_id="tmux", now=datetime.fromtimestamp(owner.time, UTC),
+        stream_id=stream, holder=LeaseHolder("claude", "tmux", "driver", process_id=1), lineage_id="driver",
+        ttl_seconds=900, session_id="tmux", lease_id="tmux", now=datetime.fromtimestamp(owner.time, UTC),
     )  # fmt: skip
     handover = t3_handover.Handover(streams.database.path, lambda _: 0, lambda: owner.time)
     owner.waker = replace(owner.waker, handover=handover)
-    letter("claude-cto", owner.waker)
-    if not other_seat:
-        assert owner.run(880) == {"held"}
-        assert not owner.server.calls
-        owner.time += 60  # the claim has run out, so T3 Code can win the seat
+    return streams
+
+
+@pytest.mark.parametrize(("recipient", "stream"), [("claude-cto", "epic:10453"), ("seat-491", "epic:491")])
+def test_nothing_is_written_while_the_terminal_holds_the_seat(seat, tmp_path, recipient, stream):
+    """The terminal's coordinator reads the mail itself. A line here starts a turn that the launcher refuses.
+
+    It refuses also when the claim has run out. Then somebody hears once that the seat is blocked.
+    """
+    owner = Owner(seat, recipient)
+    streams = terminal(owner, tmp_path, stream)
+    letter(recipient, owner.waker)
+    told = (lambda: len(owner.mails)) if recipient == "claude-cto" else (lambda: len(alerts(owner.waker)))
+    assert owner.run(880) == {"held"}
+    assert told() == 0
+    assert owner.run(200) == {"held"}
+    assert told() == 1
+    assert not owner.server.calls
+    streams.force_release_remote_session(
+        stream_id=stream, actor_agent="operator", actor_host_id="local", reason="test",
+        now=datetime.fromtimestamp(owner.time, UTC),
+    )  # fmt: skip
     assert "sent" in owner.run(8)
+
+
+def test_the_terminal_on_another_stream_of_the_cto_holds_no_mail(seat, tmp_path):
+    """Eight streams share the mailbox claude-cto. Only the CTO's own seat stands in this conversation."""
+    owner = Owner(seat, "claude-cto")
+    terminal(owner, tmp_path, "epic:12239")
+    letter("claude-cto", owner.waker)
+    assert "sent" in owner.run(8)
+
+
+def test_a_claim_taken_while_the_waker_reads_the_conversation_is_seen(seat, tmp_path, monkeypatch):
+    """The first look finds the seat free. The terminal takes it before the line is written."""
+    owner = Owner(seat, "seat-491")
+    letter("seat-491", owner.waker)
+    call = owner.server.call
+
+    def claimed_meanwhile(name, **args):
+        if name == "t3_thread_read":
+            terminal(owner, tmp_path, "epic:491")
+        return call(name, **args)
+
+    handover = t3_handover.Handover(tmp_path / "store.db", lambda _: 0, lambda: owner.time)
+    owner.waker = replace(owner.waker, handover=handover)
+    monkeypatch.setattr(owner.server, "call", claimed_meanwhile)
+    assert owner.waker.tick(timeout=0) == "held"
+    assert owner.server.calls == ["t3_thread_read"]
 
 
 @pytest.mark.parametrize(("by", "result"), [("user", "sent"), ("agent", "stopped")])

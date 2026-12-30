@@ -15,14 +15,19 @@ T3 Code gives this token only after a sign-in on its own page, where a person
 picks what the waker may do. Pick the mode of the seat's thread. The tokens of
 `t3 auth session issue` are for other uses and are refused here.
 
-The temporary holder check uses one private, regular file per seat. Its single
-line is the exact recipient, one space and the thread ID. Only the handover
-controller writes it. Keep the same inode and take an exclusive `flock` before
-changing it. The waiter holds that lock from the start of each short Fleet wait
-through dispatch. To hand over, take the lock, clear the line, run the usual
-`--fresh` handover in that thread and restore the binding when the successor is
-ready, then unlock. Flush changes before unlocking. A failed transfer must leave
-the file empty. To turn off, clear the line under lock and leave it empty.
+The holder check uses one private, regular file per seat. Its single line is the
+exact recipient, one space and the thread ID. The waiter holds a lock on it from
+the start of each short Fleet wait through dispatch.
+
+**Do not clear this file for a hand-over and do not send the first message
+yourself.** The waker does the whole [hand-over](t3-code-seats.md#hand-over-and-recovery)
+under its lock and keeps the binding. A message by hand could give the fresh
+session a second first message. By hand only when claude-cto was told that the
+hand-over is stuck, and then as that section says.
+
+Change the file only to turn the waker off or to bind another thread. Keep the
+same inode, take an exclusive `flock`, write, flush and unlock. An empty file
+turns the waker off.
 
 With the matching binding in place, start the installed module from outside a
 worker or seat consumer. Use the local server's loopback port.
@@ -65,10 +70,29 @@ pause:
 
 - A person writes in the conversation on T3 Code's page. The waiting mail then
   wakes the coordinator after that turn. Messages from `t3 thread send` and from
-  other agents do not count, because T3 records them as an agent's.
+  other agents do not count, because T3 records them as an agent's. The button
+  `Resume thread` goes on with the stopped turn, but it leaves no message, so the
+  mail waits until a line is written.
 - claude-cto releases that Stop. Run the waiter's command once more with
-  `--release RUN`. The message to claude-cto names the run. The running waiter
-  needs no restart.
+  `--release RUN`. The message to claude-cto names the run, for the CTO's own
+  seat the waker's log does. The running waiter needs no restart.
+
+**The CTO's own seat.** There claude-cto is the one that was stopped. So this
+notice goes to the owner instead, as one e-mail, by the way that also reports a
+CTO seat that is down. It goes out one minute after the waker first sees mail or
+a hand-over waiting behind the Stop, and not at all if the owner writes on before
+that. The faults under Recovery go the same way, at once.
+
+- A mail that surely failed is tried again each minute. One that may have gone
+  out is not repeated, with one exception: a waker that was killed in the middle
+  of sending tries once more, so the owner can get this mail twice.
+- For `--release` take the run from the waker's log. It writes the whole notice
+  there each time it sends the mail.
+- `t3-owner-*.json` in Fleet's `seat_wait_state` holds one record for each
+  notice. To send a notice again, remove its record.
+- The waker's environment needs the `LU_SIGNALS_SMTP_*` and `LU_SIGNALS_EMAIL_*`
+  settings of the signals service. Without them nobody is told, and the log says
+  `owner email skipped` each minute.
 
 T3 v0.1.18 marks only a stopped run as `interrupted`. A crash of T3 Code gives
 `cancelled` and a failed start gives `failed`. Neither pauses the waking.
@@ -90,7 +114,15 @@ T3 v0.1.18 marks only a stopped run as `interrupted`. A crash of T3 Code gives
   can hide a wake from the timeline. Keep the `t3-fleet-*.json` receipts in
   Fleet's `seat_wait_state`. The waiter checks its own run and text, cancels
   that still-queued wake and replaces it after T3 confirms cancellation.
-- `held` means contention or a changed queue entry. `off` ends the waiter.
+- While the coordinator in the terminal holds the seat, the waker answers `held`
+  and writes nothing into the conversation. It goes on by itself when that
+  claim is released. A claim that ran out without a release still blocks the
+  seat, so the mail goes on waiting and one notice says so: a `wake-fault` to
+  `claude-cto`, or the e-mail for the CTO's own seat. One exception is accepted:
+  when the terminal takes the seat in the very instant in which the waker sends,
+  the line still arrives, the launcher refuses that turn and the letter stays
+  pending.
+- `held` also means contention or a changed queue entry. `off` ends the waiter.
   `unknown` means the probe failed. Check the binding, mailbox, token, server
   and receipts. The loop uses Fleet's seat wait polling interval for retries
   and the local HTTP timeout. A single failed probe exits 3.

@@ -106,7 +106,9 @@ Claude reads hooks, rules and skills from the checked folder, as in the terminal
 
 Everything that T3 Code or `--env` sets goes through the old launcher's own cleaning, which removes for example a foreign model address. What T3 Code chose in its launch settings is dropped. Leave out every `--env` that the lane sets or removes itself. A contradiction refuses the start and names the variable. These things differ from the terminal on purpose: the claim is made in the store and names the conversation, the seat runs in its own service instead of the terminal's scope, T3 Code's own tools are denied, and the start runs no provider probe. The weekly limit of the old start applies here too. The wrapper then ends with 2, as at every refusal, and its reason names the inner exit code 7. The test `test_the_cto_seat_starts_as_the_old_launcher_starts_it` compares both starts key by key and lists each difference with its reason.
 
-T3 Code's page offers `Initialize Git` for such a folder. Do not use it: the next start would be refused.
+A new session in this conversation can begin with the line "Asking about each action: Claude's auto mode is unavailable here". It is not true for this seat, which asks nobody. T3 Code writes it when the conversation's permissions stand on `Auto`. Choose `Full access` there: on the page behind the model's name, at `Permissions`. Then a new session begins without the line, tried with v0.1.18. The choice changes no right, because the launcher drops what T3 Code says about rights. T3 Code also shows a reasoning level that does not count here.
+
+A `.git` in this folder would refuse the next start. T3 Code has a function that makes one, and any page that is signed in could call it. The wall around T3 Code's service refuses it, because T3 Code can only read the folder: tried on 30 December 2026, no `.git` was left. The button `Initialize Git` belongs to the `Git actions`, which the page hides by default, and nobody has seen it for this folder.
 
 ## What holds the seat
 
@@ -139,6 +141,8 @@ When a start fails, T3 Code shows only that Claude ended. The launcher prints th
 systemctl --user status lu-t3-seat-491.service
 python -I -m lu_machinery.session_streams --db /srv/machinery/streams.sqlite3 handoff-status --stream epic:491
 ```
+
+While the coordinator in the terminal holds the seat, the keeper says so once, renews nothing and waits. It rings nobody and needs no restart.
 
 A killed keeper lets the lease expire. Expiry alone supplies no evidence that the commands ended.
 

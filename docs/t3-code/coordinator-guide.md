@@ -57,13 +57,13 @@ run_dispatch stage-result "$TASK" --run-nonce "$NONCE" --to "$RUNNING_TASK"
 
 The operator follows the [waker runbook](../runbooks/t3-code-waker.md#enable-one-seat) to start one external waker per binding.
 
-**5. Hand over** at rollover. Save open work, run nonces and next actions. End the turn. Only the controller sends after drain under the cleared binding lock. Verify new session, lease and note read before rebinding (`t3 thread send --help`).
+**5. Hand over** at rollover. The [waker](../runbooks/t3-code-seats.md#hand-over-and-recovery) asks for it by mail. Save open work, run nonces and next actions, also as a file. Run `ready` and end the turn. The waker then sends the first message with a fresh context and names the note. Send none by hand and clear no binding: that could start a second fresh session.
 
 ```bash
 lu-driver-state add --lane "$LANE" --kind handoff_note --statement "$NOTE" \
   --alias "$KEY" --owner "$SEAT" --done-when "$DONE"
 lu-driver-state show "$KEY"
-t3 thread send "$THREAD" --fresh - < "$NOTE_FILE"
+"$LU_PYTHON" -I -m lu_machinery.session_streams.t3_handover ready "$NOTE_FILE"
 ```
 
 **6. Recover.** Stop ends delegated children. Never use `delegate_task`. Hold the seat, alert the CTO once and await human input or CTO release. Settled keeps the lease and wakes on mail. Archive blocks mail and renewal. Leave mail pending and alert once. After reboot check auto-resume, paused sends and receipts before resuming one waker (`subagents.md`, `thread-sidebar.md`, `updating.md`, `composer.md`).

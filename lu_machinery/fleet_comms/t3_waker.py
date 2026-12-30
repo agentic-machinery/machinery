@@ -26,9 +26,10 @@ from lu_machinery.dispatcher import seat_parent
 from lu_machinery.fleet_comms import peer_relay, seat_wait
 from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT, AuthorityDelivery, AuthorityService
 from lu_machinery.orchestration import pr_wait
+from lu_machinery.orchestration.issue_stream_audit import load_registry
 from lu_machinery.orchestration.task_family.storage import atomic_write_json
 from lu_machinery.session_streams.db import SessionStreamDatabase, default_database_path
-from lu_machinery.session_streams.model import parse_timestamp
+from lu_machinery.session_streams.model import Lease, parse_timestamp
 from lu_machinery.session_streams.store import T3_HOLDER_HARNESS, SessionStreamStore
 from lu_machinery.session_streams.t3_code import timing
 from lu_machinery.session_streams.t3_handover import ENDED, Handover
@@ -122,7 +123,8 @@ class Waker:
                 return "held"
             if gate.read().strip() != f"{self.recipient} {self.t3.thread}":
                 return "off"
-            if self.elsewhere():
+            if claim := self.terminal():
+                self.overdue(claim)
                 return "held"
             if self.handover and (state := self.handover.step(self)):
                 return state
@@ -135,22 +137,31 @@ class Waker:
                 return str(event["event"])
             return self.wake(event["mail"]["delivery_id"])
 
-    def elsewhere(self) -> bool:
-        """Whether the terminal holds this seat. Its coordinator reads the mail, and a turn here would be refused."""
-        if self.handover is None or not self.handover.database.is_file():
-            return False
-        store = SessionStreamStore(SessionStreamDatabase(self.handover.database))
-        # The launcher and the keeper make this folder for each seat of T3 Code.
-        for folder in self.handover.database.parent.glob("t3-seat-[1-9]*"):
-            stream = "epic:" + folder.name.removeprefix("t3-seat-")
-            claim = store.lease_projection(stream)
-            if (
-                claim and claim[1] == "active" and claim[0].holder.harness != T3_HOLDER_HARNESS
-                and parse_timestamp(claim[0].expires_at).timestamp() > self.now()
-                and seat_parent.mailbox(stream) == self.recipient
-            ):
-                return True
-        return False
+    def terminal(self) -> Lease | None:
+        """The terminal's claim on this very seat. Its coordinator reads the mail, and a turn here would be refused.
+
+        The launcher refuses beside such a claim until it is released, also when it has run out.
+        """
+        stream = seat_parent.stream_of(self.recipient)
+        if self.recipient == DURABLE_CTO_RECIPIENT:
+            # Several streams share the CTO's mailbox. Its own is the first.
+            stream = f"epic:{load_registry()['epics'][0]}"
+        if stream is None or self.handover is None or not self.handover.database.is_file():
+            return None
+        claim = SessionStreamStore(SessionStreamDatabase(self.handover.database)).lease_projection(stream)
+        return claim[0] if claim and claim[1] == "active" and claim[0].holder.harness != T3_HOLDER_HARNESS else None
+
+    def overdue(self, claim: Lease) -> None:
+        """A terminal that died without a release would hold the mail for ever, and nobody would hear of it."""
+        if parse_timestamp(claim.expires_at).timestamp() <= self.now():
+            self.alarm(
+                "terminal-gone-" + _digest(self.t3.thread, claim.lease_id),
+                f"The terminal's claim on the seat of {self.recipient} has run out and was not released. Its mail waits "
+                "until the terminal goes on or the claim is released.",
+                "The CTO's seat is blocked",
+                "The CTO's old place in the terminal went silent without giving the seat back. The CTO in T3 Code cannot "
+                "work until that is released. Tell the guard who oversees T3 Code.",
+            )
 
     def read(self) -> dict[str, Any]:
         page = self.t3.call(
@@ -191,8 +202,6 @@ class Waker:
         # the turn over the answer is there. This mail then belongs to the fresh session.
         if self.handover and (state := self.handover.step(self)):
             return state
-        if self.elsewhere():
-            return "held"
 
         runs = {run["runId"]: run["status"] for run in page["recentRuns"]}
         if self.stopped(page):
@@ -235,6 +244,8 @@ class Waker:
             with AuthorityService(root=self.root) as service:
                 if service.get_delivery(did) != delivery:
                     return "handled"
+            if self.terminal():
+                return "held"
             # Unlike the CLI, this tool has no answer branch even when a
             # question opens during the send. Replay uses the same server key.
             sent = self.t3.call("t3_thread_send", message=line, mode="queue", clientRequestId=request)
@@ -274,40 +285,40 @@ class Waker:
                 "t3_thread_read", view="messages", beforePosition=earlier,
                 limit=100, runLimit=0,  # not-a-parameter: page size allowed by the v0.1.18 MCP schema
             )
-        with AuthorityService(root=self.root) as service:
-            service.publish_message(
-                sender=_SENDER, recipients=[DURABLE_CTO_RECIPIENT], kind="wake-fault",
-                body=(
-                    f"The owner stopped {self.recipient}. Its mail waits and nothing wakes it until a person writes in the "
-                    f"conversation. To release this Stop yourself, run the waker's command once with --release {last}"
-                ),
-                idempotency_key="owner-stop-" + _digest(self.t3.thread, last),
-            )
-        self.tell_owner(
-            _digest(self.t3.thread, last), "The CTO is stopped and has mail",
-            "Somebody pressed Stop in the CTO's conversation in T3 Code. New mail waits there, and nothing wakes the CTO "
+        self.alarm(
+            "owner-stop-" + _digest(self.t3.thread, last),
+            f"The owner stopped {self.recipient}. Its mail waits and nothing wakes it until a person writes in the "
+            f"conversation. To release this Stop yourself, run the waker's command once with --release {last}",
+            "The CTO is stopped and work waits",
+            "Somebody pressed Stop in the CTO's conversation in T3 Code. Work waits there, and nothing wakes the CTO "
             "until you write in that conversation. One line is enough.",
             wait=True,
         )
         return True
 
-    def tell_owner(self, key: str, subject: str, body: str, *, wait: bool = False) -> None:
-        """For the CTO's seat, claude-cto is the very one that stands still. So the owner gets one e-mail as well.
+    def alarm(self, key: str, body: str, subject: str, text: str, *, wait: bool = False) -> None:
+        """Tell claude-cto once. For the CTO's own seat that is the one that stands still, so the owner gets one e-mail.
 
-        After a Stop the owner has a minute to write on. A mail that was not sent is tried again after a minute.
+        After a Stop the owner has a minute to write on. A mail that surely failed is tried again after a minute.
         """
         if self.recipient != DURABLE_CTO_RECIPIENT:
+            with AuthorityService(root=self.root) as service:
+                service.publish_message(
+                    sender=_SENDER, recipients=[DURABLE_CTO_RECIPIENT], kind="wake-fault", body=body, idempotency_key=key,
+                )
             return
-        record = self.root / "seat_wait_state" / f"t3-owner-{key}.json"
+        record = self.root / "seat_wait_state" / f"t3-owner-{_digest(key)}.json"
         try:
             last = json_depth.loads(record.read_text(), max_depth=1)  # not-a-parameter: flat record
         except FileNotFoundError:
             last = {"at": self.now() if wait else 0, "mail": "waits"}
             atomic_write_json(record, last)
-        # Nobody knows whether an unconfirmed one arrived, and a second could be one too many.
         if last["mail"] in ("sent", "unconfirmed") or self.now() - last["at"] < timing()["renew_seconds"]:
             return
-        atomic_write_json(record, {"at": self.now(), "mail": self.mail(subject, body, key)})
+        print(body, file=sys.stderr)  # this seat has no letter that names the run for --release
+        # Written first: after a crash in here nobody knows whether it went out. One more try, and never a third.
+        atomic_write_json(record, {"at": self.now(), "mail": "unconfirmed" if last["mail"] == "cut off" else "cut off"})
+        atomic_write_json(record, {"at": self.now(), "mail": self.mail(subject, text, key)})
 
     def release(self, run: str) -> None:
         atomic_write_json(self._released(run), {"released": run})
@@ -316,13 +327,9 @@ class Waker:
         with AuthorityService(root=self.root) as service:
             if service.get_delivery(delivery.delivery_id) != delivery:
                 return "handled"
-            service.publish_message(
-                sender=_SENDER, recipients=[DURABLE_CTO_RECIPIENT], kind="wake-fault",
-                body=f"{reason} Pending delivery {delivery.delivery_id} for {self.recipient}.",
-                idempotency_key="wake-fault-" + key,
-            )
-        self.tell_owner(
-            _digest(key), "The CTO does not get its mail",
+        self.alarm(
+            "wake-fault-" + key, f"{reason} Pending delivery {delivery.delivery_id} for {self.recipient}.",
+            "The CTO does not get its mail",
             f"{reason} Mail waits for the CTO in T3 Code, and its waker has stopped. Tell the guard who oversees T3 Code.",
         )
         return "fault"

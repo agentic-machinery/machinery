@@ -30,14 +30,15 @@ cto_mail settle "$ID:$FENCE" --worker-id "$LU_INBOX_WORKER" --sha256 "$DIGEST"
 
 **4. Decide and yield.** Route work through [dispatch](coordinator-guide.md). Use `AskUserQuestion` for a decision in the conversation (`ClaudeAdapter.ts`). A CLI send can count as the answer. Wait for zero pending requests (`cli/thread.ts`). Preserve the owner’s words privately. Require confirmation in the established channel for unclear origin, money, access or deletion. Drain again, then **end the turn**. The external [waker](../runbooks/t3-code-waker.md) uses the [runbook command](../runbooks/t3-code-waker.md#enable-one-seat) with the CTO recipient. No seat wait.
 
-**5. Hand over.** Give each open item an owner and next step. Save one private note with orders, decisions, holds and full run identities. Read it back by unique alias before retrying. End the old turn.
+**5. Hand over.** Give each open item an owner and next step. Save one private note with orders, decisions, holds and full run identities. Read it back by unique alias before retrying.
 
 ```bash
 lu-driver-state add --lane cto --kind handoff_note --statement "$NOTE" \
   --alias "$KEY" --owner claude-cto --done-when "$DONE"
 lu-driver-state show "$KEY"
+"$LU_PYTHON" -I -m lu_machinery.session_streams.t3_handover ready "$NOTE_FILE"
 ```
 
-Only the controller sends `t3 thread send "$THREAD" --fresh - < "$NOTE_FILE"` under the cleared binding lock after all commands drain. Fresh starts without history. A failed transfer leaves the binding empty. Verify new holder, note, usage and mail before restoring the binding (`t3 thread send --help`).
+End the turn after `ready`. The waker then sends the first message with a fresh context, names the note and keeps its binding. Send no first message by hand and clear no binding: that could start a second fresh session. The [seats runbook](../runbooks/t3-code-seats.md#hand-over-and-recovery) says what happens when it is stuck.
 
 **6. Stop or return.** Use Stop in the app. It ends delegated children, so never delegate workers. Require a hold and one alert until explicit release. Settled wakes on mail. Archive blocks it. After reboot reconcile automatic continuation and paused queues first. Only the guard runs `move_cto_seat back` and verifies `returned`. Alert the owner independently on failure (`subagents.md`, `thread-sidebar.md`, `updating.md`, `composer.md`).
