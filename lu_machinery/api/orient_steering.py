@@ -645,7 +645,7 @@ def _unseen_server_since(ctx: Any, server: str) -> str | None:
         if callable(getter):
             try:
                 raw_entry = getter(server)
-            except Exception:
+            except (KeyError, TypeError, AttributeError, ValueError):
                 raw_entry = None
     if raw_entry is None:
         return None
