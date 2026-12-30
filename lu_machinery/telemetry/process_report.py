@@ -125,7 +125,8 @@ SPECS = (
           "removal cause). Unknown: the PR's queue timeline was not recorded. Detail: failed merge-group attempts."),
     _Spec("stage_data_complete_share", "Tasks with complete stage data", "rate", "higher", TELEMETRY, False,
           "Delivered tasks settled in the week whose queue/review/CI/authoring split is complete "
-          "(telemetry.query stage-aggregate). Unknown: runs settled before delivery was recorded."),
+          "(telemetry.query stage-aggregate). Unknown: a stage without evidence, such as a landing without its CI runs "
+          "or a review that names no author run. Tasks without a merged PR have no such stages and are not counted."),
     _Spec("worker_done_rate", "Worker outcomes: done", "rate", "higher", MODEL_STATS, True,
           "Write tasks that started and settled in the week (model-stats rows by finished_at) that ended done. "
           "Detail: done, no_deliverable, failed, timeout and the other terminal statuses; never-started tasks are "

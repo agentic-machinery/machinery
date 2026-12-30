@@ -10,8 +10,10 @@ import pytest
 from lu_machinery.ai_llm.fallback import (
     AGY_GEMINI_MODEL,
     PRIMARY_GEMINI_MODEL,
+    AttemptOutcome,
     build_gemini_ladder,
     call_gemini_with_fallback,
+    run_gemini_fallback_ladder,
 )
 
 
@@ -78,3 +80,35 @@ def test_frozen_gemini_cli_is_terminal_before_any_provider_call(model, tmp_path)
     assert result.attempts == []
     assert result.elapsed_s == 0.0
     assert list(tmp_path.iterdir()) == []
+
+
+def test_agy_retryable_error_exhausts_ladder_without_flash_cli():
+    outcomes = {
+        (AGY_GEMINI_MODEL, None): AttemptOutcome(
+            status="retryable_error",
+            elapsed_s=0.1,
+            stderr_excerpt="agy unavailable",
+        ),
+    }
+    seen: list[tuple[str, str | None]] = []
+
+    def runner(rung, _attempt_idx, _timeout_s):
+        key = (rung.model, rung.auth_mode)
+        seen.append(key)
+        return outcomes[key]
+
+    result = run_gemini_fallback_ladder(
+        task_name="agy-fallback-test",
+        attempt_runner=runner,
+        allowed_auth_modes=("api", "oauth"),
+        logger=lambda _msg: None,
+        sleep_fn=lambda _seconds, _reason: None,
+    )
+
+    assert result.ok is False
+    assert result.model_used is None
+    assert result.cli_used is None
+    assert "all 1 Gemini fallback rungs exhausted" in result.error_message
+    assert seen == [
+        (AGY_GEMINI_MODEL, None),
+    ]

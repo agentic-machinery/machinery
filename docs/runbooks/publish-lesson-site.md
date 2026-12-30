@@ -115,6 +115,10 @@ pages), and `links` (`old`, `new`, `reason`):
 }
 ```
 
+Write `old` and `new` exactly as the page source spells them: an address with `&` in story HTML is listed with
+`&amp;`. The built page is compared after one HTML decoding, so another address, or a literal `&amp;` in the address
+itself, still differs.
+
 Before running any build, `page_proof` verifies at source level that the input file list is unchanged, no binary
 or non-text input changed, and only receipt-listed outside URLs in link contexts changed (refusing live source
 characters such as `$`, `{`, `}`, `*`, backticks, or `---`). It then builds both the deployed public page and the candidate

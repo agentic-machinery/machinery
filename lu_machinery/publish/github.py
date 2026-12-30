@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Any, NoReturn, cast
+from typing import NoReturn
 from urllib.parse import quote
 
 import yaml
@@ -642,48 +642,6 @@ def _read_file(path, cwd, stdin):
             resolved = cwd / resolved
         return resolved.read_bytes()
     except Exception:
-        raise gate.PublishBlocked("OPSEC: publisher file input unreadable.") from None
-
-
-def _freeze_asset_file(path, cwd, destination: Path, *, max_bytes: int) -> None:
-    """Copy a release asset once into the publisher's temporary folder within ``max_bytes``."""
-    try:
-        if str(path) == "-":
-            written = 0
-            with destination.open("wb") as out:
-                while chunk := sys.stdin.buffer.read(1024 * 1024):
-                    written += len(chunk)
-                    if written > max_bytes:
-                        raise gate.PublishBlocked(
-                            f"OPSEC: release asset size exceeds limit of {max_bytes} bytes; write refused."
-                        )
-                    out.write(chunk)
-            return
-        resolved = Path(path)
-        if not resolved.is_absolute():
-            resolved = cwd / resolved
-        fd = os.open(resolved, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode):
-                raise OSError("not a regular file")
-            with os.fdopen(fd, "rb") as src:
-                fd = -1
-                written = 0
-                with destination.open("wb") as out:
-                    while chunk := src.read(1024 * 1024):
-                        written += len(chunk)
-                        if written > max_bytes:
-                            raise gate.PublishBlocked(
-                                f"OPSEC: release asset size exceeds limit of {max_bytes} bytes; write refused."
-                            )
-                        out.write(chunk)
-        finally:
-            if fd >= 0:
-                os.close(fd)
-    except gate.PublishBlocked:
-        raise
-    except (OSError, ValueError, TypeError):
         raise gate.PublishBlocked("OPSEC: publisher file input unreadable.") from None
 
 
@@ -7372,41 +7330,25 @@ def publish(
                 for index, item in enumerate(value):
                     scan(f"{key}[{index}]", item)
         assets = []
-        frozen_release_assets: list[tuple[int, str, Path]] = []
-        binary_members: tuple[gate.BinaryMember, ...] = ()
         for index, asset in enumerate(fields.get("assets", fields.get("files", []))):
             public_name, source_path = asset.name, asset.path
             Asset(source_path, public_name)  # Revalidate mutable caller objects before writing a snapshot.
             scan(f"asset[{index}].name", public_name)
+            raw = _read_file(source_path, cwd, None)
+            try:
+                decoded = raw.decode("utf-8")
+            except UnicodeError:
+                if verb == "gist-create":
+                    raise gate.PublishBlocked("OPSEC: gist content must be UTF-8.") from None
+            else:
+                scan(f"asset[{index}].content", decoded)
             folder = temp / str(index)
             folder.mkdir()
             frozen = folder / public_name
-            if verb == "gist-create":
-                raw = _read_file(source_path, cwd, None)
-                try:
-                    decoded = raw.decode("utf-8")
-                except UnicodeError:
-                    raise gate.PublishBlocked("OPSEC: gist content must be UTF-8.") from None
-                scan(f"asset[{index}].content", decoded)
-                frozen.write_bytes(raw)
-            else:
-                _freeze_asset_file(source_path, cwd, frozen, max_bytes=gate.RELEASE_ARCHIVE_MAX_UNPACKED_BYTES)
-                frozen_release_assets.append((index, public_name, frozen))
+            frozen.write_bytes(raw)
             assets.append(str(frozen))
         try:
-            if frozen_release_assets:
-                stage_dir = temp / "_scan_stage"
-                stage_dir.mkdir()
-                binary_members = gate.check_release_publish(
-                    dest,
-                    texts,
-                    frozen_release_assets,
-                    stage_dir=stage_dir,
-                    environment=environment,
-                    field_names=names,
-                )
-            else:
-                gate.check_texts(dest, texts, environment=environment, field_names=names)
+            gate.check_texts(dest, texts, environment=environment, field_names=names)
         except gate.PublishBlocked:
             raise
         except Exception:
@@ -7936,14 +7878,6 @@ def publish(
         if jump and result.returncode == 0:
             result.queue_jump = True
             print(f"queue-jump: enqueued at the front of the merge queue at {fields['match_head']}", file=sys.stderr)
-        if verb in {"release-create", "release-upload"}:
-            cast(Any, result).unscanned_binary_members = binary_members
-            if binary_members and result.returncode == 0:
-                listed = ", ".join(f"{item.path} ({item.kind})" for item in binary_members)
-                print(
-                    f"OPSEC_UNSCANNED_BINARY: allowed non-text release members: {listed}",
-                    file=sys.stderr,
-                )
         return result
 
 

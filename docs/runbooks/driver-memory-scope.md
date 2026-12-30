@@ -577,13 +577,17 @@ It also checks the shared `lu.slice` pool (#9975): a new write worker is
 refused when the pool's non-cache use (`memory.current` minus `active_file` and
 `inactive_file` from `memory.stat`) plus the configured per-worker reserve
 (`DISPATCH_WORKER_MEM_RESERVE_GIB`) would exceed `memory.high` (`memory.max`
-only when `memory.high` is the literal `max`). The nightly data tier runs two
-separate checks, each requiring a fixed headroom: for `lu-dispatch.slice` it subtracts
-non-cache use from the slice's systemd `MemoryMax`, and for `lu.slice` it uses
-the same pool check as admission, against `memory.high`. Without the cgroup
-files, or with a `memory.high`/`memory.max` that is neither a number nor `max`,
-the pool check is skipped and the reason appears in the admitted line and in a
-warning (admission) or on stderr (data tier).
+only when `memory.high` is the literal `max`). The same rule holds for
+`lu-dispatch.slice` inside the pool, which has a lower limit of its own (#2960). The
+group with the least room decides, and the refusal names it with its limit. The
+nightly data tier requires a fixed headroom: it subtracts non-cache use from the
+systemd `MemoryMax` of `lu-dispatch.slice`, and then uses the same check of both
+groups as admission, against `memory.high`. Without the cgroup files of `lu.slice`, or
+with a `memory.high`/`memory.max` there that is neither a number nor `max`, the
+check of both groups is skipped and the reason appears in the admitted line and in a
+warning (admission) or on stderr (data tier). When `lu-dispatch.slice` has no limit
+or no memory files, because no worker runs, `lu.slice` alone decides. When its files
+exist but cannot be read, the start is refused as an unknown host reading.
 Persistent charges therefore remain visible after a writer exits. Samples are
 observations, not reservations or guarantees against concurrent growth.
 

@@ -135,12 +135,16 @@ How to read the answers:
   `pr.landed` receipt in the same repository. The opener's execution bounds still apply when a successor or
   keeper lands its PR. A dispatch target, ticket or shared branch alone gives a run no delivery credit.
   Reviews dispatched by an active author run can carry `review_author_span_id`. The dispatcher matches the
-  inherited trace context to that run's record. In public events the link requires a confirmed public author
+  inherited trace context to that run's record. A review that the relay starts for a writer placed on another server
+  carries that writer's trace too. In public events the link requires a confirmed public author
   in the same repository. Public review events still redact the parent's nonce. A review dispatch refused before admission still
   carries its recorded request time. When the request time is unavailable, the review span stays unknown.
   `pr.landed` is written once per merged PR by
   `merge_closeout --apply`, from the PR's own timeline and the PR CI workflow's run attempts on its branch, so heads
-  superseded between keeper passes are covered.
+  superseded between keeper passes are covered. The PR CI workflow is the one with the CI Gate check. Where the final
+  head has no such check, it is every workflow that `required_workflow` in `fleet_repos.yaml` names for the
+  repository, and CI stays unknown unless one of them ran on the final head. When a landing has more attempts than its
+  event may carry, attempts that others of the same head cover end to end are left out; the CI time stays the same.
 - **errors.** `failures_by_stage` and `failures_by_code` count failures using recorded typed causes.
   `review_outcomes` counts approved, changes requested and unrecorded verdicts. `delegated` counts
   turns with recorded `delegated_children` or the typed `settle_cause` `orchestrator_orphaned_children`. A review verdict or delegation

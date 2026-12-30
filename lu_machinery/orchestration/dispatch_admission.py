@@ -33,8 +33,11 @@ memory pool (#2107), along with release and applicable meter holds.
 * **CPU:** the 1-minute load average divided by ``os.cpu_count()`` at or below
   the limit.
 * **Shared pool headroom (#9975, #2107, #2121, #2960).** ``lu.slice`` is the capped
-  pool drivers and workers share. Its committed memory plus the incoming
-  worker's calibrated reserve must stay at or below its ``memory.high``; a
+  pool drivers and workers share; ``lu-dispatch.slice`` inside it holds only the
+  workers and has a lower limit. The committed memory of each plus the incoming
+  worker's calibrated reserve must stay at or below its ``memory.high``. The group
+  with the least room decides and a refusal names it. An inner group without a
+  limit or without memory files sets none; one whose files cannot be read refuses. A
   write-capable dispatch (write worker or orchestrator turn) must also leave
   :data:`ENV_WRITE_ADMISSION_HEADROOM_GIB` free for read-only work.
   Committed is the pool's measured non-reclaimable use (``memory.current`` minus
@@ -120,10 +123,10 @@ memory pool (#2107), along with release and applicable meter holds.
   ``admission_policy`` gets the machinery default policy (no Ukrainian seats,
   no learner payloads) instead; any checkout the catalog cannot identify
   still needs the file.
-* **Slice use is reported, not enforced.** When ``lu-dispatch.slice`` is
-  active, the admission line adds its current memory against ``MemoryMax``.
-  An inactive or missing slice omits that clause. The floor and the caps
-  above do not change.
+* **Raw slice use is reported, not enforced.** When ``lu-dispatch.slice`` is
+  active, the admission line adds its current memory, file cache included,
+  against ``MemoryMax``. An inactive or missing slice omits that clause. The
+  check above enforces the slice's non-cache use against its ``memory.high``.
 
 Without ``/proc`` (macOS) memory and CPU are ``unknown``. Write admission skips
 unknown host readings. Local read-only work defers until load can be measured.
@@ -852,15 +855,16 @@ class AdmissionDecision:
 
     @property
     def pool_committed_bytes(self) -> int | None:
-        """Pool non-cache use plus the reserve every live worker has not used yet; ``None`` when unmeasured."""
-        memory = self.pool.memory if self.pool is not None else None
-        if memory is None or self.pool_pending_bytes is None:
+        """Non-cache use of the group with the least room plus every live worker's unused reserve; ``None`` if unmeasured."""
+        binding = self.pool.binding if self.pool is not None else None
+        if binding is None or self.pool_pending_bytes is None:
             return None
-        return memory.nonreclaimable + self.pool_pending_bytes
+        return binding[1].nonreclaimable + self.pool_pending_bytes
 
     def pool_commitment_clause(self) -> str | None:
         committed = self.pool_committed_bytes
-        if committed is None or self.pool_pending_bytes is None:
+        binding = self.pool.binding if self.pool is not None else None
+        if committed is None or self.pool_pending_bytes is None or binding is None:
             return None
         burst = (
             f", {self.pool_burst_bytes / _GIB:.1f} GiB of it a shared test-burst pool for "
@@ -872,7 +876,7 @@ class AdmissionDecision:
             if self.pool_admission_limit_bytes is not None else ""
         )
         return (
-            f"{pool_headroom.POOL_SLICE} committed {committed / _GIB:.1f} GiB "
+            f"{binding[0]} committed {committed / _GIB:.1f} GiB "
             f"({len(self.live_worker_ids)} live worker(s) of every mode, "
             f"{self.pool_pending_bytes / _GIB:.1f} GiB of their reserves not yet used{burst}{limit})"
         )
@@ -1036,6 +1040,9 @@ class AdmissionDecision:
         pool = self.pool
         pool_memory = pool.memory if pool else None
         pool_limit = pool_memory.limit if pool_memory else None
+        inner = pool.dispatch if pool else None
+        inner_limit = inner.limit if inner else None
+        binding = pool.binding if pool else None
         disk = self.disk
         disk_used = disk.probe.used_percent if disk else None
         disk_free = disk.probe.free_gib if disk else None
@@ -1083,6 +1090,10 @@ class AdmissionDecision:
             "pool_nonreclaimable_gib": round(pool_memory.nonreclaimable / _GIB, 2) if pool_memory else None,
             "pool_file_cache_gib": round(pool_memory.file_cache / _GIB, 2) if pool_memory else None,
             "pool_limit_gib": round(pool_limit / _GIB, 2) if pool_limit is not None else None,
+            "dispatch_nonreclaimable_gib": round(inner.nonreclaimable / _GIB, 2) if inner else None,
+            "dispatch_limit_gib": round(inner_limit / _GIB, 2) if inner_limit is not None else None,
+            # The group that ``pool_committed_gib`` and ``pool_admission_limit_gib`` describe.
+            "pool_binding_group": binding[0] if binding else None,
             "worker_mem_reserve_gib": (
                 self.pool_incoming_reserve_gib
                 if self.pool_incoming_reserve_gib is not None
@@ -1931,7 +1942,7 @@ TEST_HOST_POOL_SKIP = "test host"
 
 
 def probe_pool(reserve_gib: float) -> pool_headroom.PoolCheck:
-    """Shared ``lu.slice`` headroom for one more worker. The seam pool tests replace.
+    """Headroom for one more worker in ``lu.slice`` and its ``lu-dispatch.slice``. The seam pool tests replace.
 
     Under pytest with the healthy-host fixture, the host's real pool is not
     read unless ``LU_SLICE_CGROUP`` points the test at a fake cgroup.
@@ -4942,6 +4953,7 @@ def observe_pressure(
         slots = decision.slots if decision else None
         pool = decision.pool if decision else None
         memory = pool.memory if pool else None
+        inner = pool.dispatch if pool else None
         live = decision.live_task_ids if decision and phase == "evaluate" else None
         effective_mode = "orchestrator" if orchestrator else (decision.mode if decision is not None else mode)
         mem_sample = memory_psi if memory_psi is not None else (decision.memory_psi if decision is not None else None)
@@ -4965,6 +4977,8 @@ def observe_pressure(
                 "live_task_count": len(live) if live is not None else None,
                 "pool_nonreclaimable_bytes": memory.nonreclaimable if memory else None,
                 "pool_limit_bytes": memory.limit if memory else None,
+                "dispatch_nonreclaimable_bytes": inner.nonreclaimable if inner else None,
+                "dispatch_limit_bytes": inner.limit if inner else None,
                 "test_slot_queue_depth": slots.depth if slots else None,
                 "test_slot_pool_size": slots.pool_size if slots else None,
                 "test_slot_holders": [
@@ -5762,10 +5776,10 @@ def evaluate(
             started_at=sampling_started,
         )
         limits = replace(limits, max_live_write_workers=cap)
-        memory = outcome.pool.memory
+        binding = outcome.pool.binding
         warning = (
-            write_cap_feasibility_warning(replace(scaler_limits, max_live_write_workers=cap), memory.limit)
-            if outcome.admission_limit_bytes is not None and memory is not None and memory.limit is not None else None
+            write_cap_feasibility_warning(replace(scaler_limits, max_live_write_workers=cap), *binding)
+            if outcome.admission_limit_bytes is not None and binding is not None else None
         )
         if warning is not None:
             _logger.warning("dispatch admission: %s", warning)
@@ -5896,7 +5910,7 @@ def read_only_routes_admission(
         limits, scan.live_workers, mode="read-only", now=clock, tasks_dir=tasks_dir, record_hwm=False,
         slots=probe_test_slots, incoming_reserve_gib=total, reserve_basis=_basis,
     )
-    memory = outcome.pool.memory
+    group, memory = outcome.pool.binding or (pool_headroom.POOL_SLICE, None)
     if outcome.summary is None or memory is None or memory.limit is None:
         if outcome.failure:
             return outcome.failure, outcome.failure
@@ -5904,7 +5918,7 @@ def read_only_routes_admission(
     committed = memory.nonreclaimable + outcome.summary.pending_bytes
     need = ", ".join(f"{reserve_class} {gib:g}" for reserve_class, gib in reserves)
     status = (
-        f"{pool_headroom.POOL_SLICE} committed {committed / _GIB:.1f} GiB of {memory.limit_name} "
+        f"{group} committed {committed / _GIB:.1f} GiB of {memory.limit_name} "
         f"{memory.limit / _GIB:.1f} GiB ({len(scan.live_workers)} live worker(s)); "
         f"the routes need {total:g} GiB ({need})"
     )
@@ -5951,7 +5965,8 @@ class PoolOutcome:
     reserve_class: str
     incoming_reserve_gib: float
     failure: str | None = None
-    # The limit this dispatch was checked against: memory.high, less the read-only headroom for a writer.
+    # The limit this dispatch was checked against: memory.high of the group with the least room, less the
+    # read-only headroom for a writer.
     admission_limit_bytes: int | None = None
     feasibility_warning: str | None = None
     # How the incoming class reserve was set: measured peaks (#2311), or ``None`` for the configured matrix.
@@ -5966,13 +5981,15 @@ def max_write_class_reserve_gib(limits: Thresholds) -> float:
     )
 
 
-def write_cap_feasibility_warning(limits: Thresholds, memory_limit_bytes: int) -> str | None:
-    """Why the effective write cap cannot all start cold under this pool, or ``None``.
+def write_cap_feasibility_warning(limits: Thresholds, group: str, memory: pool_headroom.SliceMemory) -> str | None:
+    """Why the effective write cap cannot all start cold under this group's limit, or ``None``.
 
     Warn-only (admission-reserve-fix): the pool check still decides. A cap this pool cannot hold means new
     write workers are bounded by pool memory, not by the cap, until earlier workers warm and decay.
     """
-    ceiling = memory_limit_bytes - int(limits.write_admission_headroom_gib * _GIB)
+    if memory.limit is None:
+        return None
+    ceiling = memory.limit - int(limits.write_admission_headroom_gib * _GIB)
     reserve = max_write_class_reserve_gib(limits)
     booked = limits.max_live_write_workers * reserve
     if booked * _GIB <= ceiling:
@@ -5981,7 +5998,7 @@ def write_cap_feasibility_warning(limits: Thresholds, memory_limit_bytes: int) -
     return (
         f"config warning: {cap_setting}={limits.max_live_write_workers} write workers x "
         f"{reserve:g} GiB cold write reserve = {booked:g} GiB exceeds the {max(ceiling, 0) / _GIB:.1f} GiB "
-        f"write ceiling ({pool_headroom.POOL_SLICE} memory.high {memory_limit_bytes / _GIB:.1f} GiB less "
+        f"write ceiling ({group} memory.high {memory.limit / _GIB:.1f} GiB less "
         f"{ENV_WRITE_ADMISSION_HEADROOM_GIB}={limits.write_admission_headroom_gib:g}); "
         "pool memory, not the cap, bounds cold write workers"
     )
@@ -6006,6 +6023,8 @@ def _pool_check(
     The pending summary is ``None`` when the pool check is skipped. An uncapped pool always fits. ``slots`` is
     read only when the pool is measured. A write-capable dispatch (write worker or orchestrator turn) must also
     leave ``write_admission_headroom_gib`` of ``memory.high`` free for read-only work (admission-reserve-fix).
+    Pending reserves, incoming reserve and headroom are the same for the pool and the workers' slice inside it, so
+    the group with the least room decides for both (:attr:`~pool_headroom.PoolCheck.binding`).
     ``incoming_reserve_gib`` replaces the incoming worker's class reserve (several routes checked together).
     ``limits`` carries the decision's resolved class reserves (:func:`measured_class_reserves`) and
     ``reserve_basis`` their basis per class.
@@ -6015,8 +6034,8 @@ def _pool_check(
     if incoming_reserve_gib is None:
         incoming_reserve_gib = class_reserve_gib
     pool = probe_pool(incoming_reserve_gib)
-    memory = pool.memory
-    if pool.skipped is not None or memory is None:
+    binding = pool.binding
+    if pool.skipped is not None or binding is None:
         # WARNING, not INFO: callers such as dispatch.py configure no logging,
         # so only WARNING and above reach stderr. The admitted line also
         # carries the reason through summary().
@@ -6030,6 +6049,9 @@ def _pool_check(
             if active:
                 return PoolOutcome(pool, None, reserve_class, incoming_reserve_gib, _NO_MEMORY_AUTHORITY)
         return PoolOutcome(pool, None, reserve_class, incoming_reserve_gib, reserve_basis=basis)
+    if pool.dispatch_error is not None:
+        return PoolOutcome(pool, None, reserve_class, incoming_reserve_gib, LimitFailure("host_reading", pool.failure()))
+    group, memory = binding
     snapshot = slots() if slots is not None else None
     if snapshot and (snapshot.memory_error or (snapshot.skipped and snapshot.skipped != TEST_HOST_POOL_SKIP
                                                 and snapshot.skipped != "pool disabled")):
@@ -6050,7 +6072,7 @@ def _pool_check(
     headroom = int(limits.write_admission_headroom_gib * _GIB) if writer else 0
     limit = memory.limit - headroom
     warning = (
-        write_cap_feasibility_warning(limits, memory.limit)
+        write_cap_feasibility_warning(limits, group, memory)
         if writer and not orchestrator and limits.write_scaler is None else None
     )
     if warning is not None:
@@ -6085,7 +6107,7 @@ def _pool_check(
     )
     return replace(outcome, failure=LimitFailure(
         "worker_memory_pool",
-        f"{pool_headroom.POOL_SLICE} committed memory {(memory.nonreclaimable + pending) / _GIB:.1f} GiB "
+        f"{group} committed memory {(memory.nonreclaimable + pending) / _GIB:.1f} GiB "
         f"(non-cache use {memory.nonreclaimable / _GIB:.1f} GiB plus {pending / _GIB:.1f} GiB of reserves "
         f"not yet used by {len(workers)} live worker(s) of every mode; "
         f"{summary.unmeasured_workers} unmeasured, {summary.decayed_workers} decayed{burst}) "

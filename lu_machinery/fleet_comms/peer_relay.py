@@ -1722,6 +1722,15 @@ def _emit_json_bounded(payload: Mapping[str, Any], *, code: int = 0) -> int:
     return code
 
 
+def _set_environment(values: Mapping[str, str | None]) -> None:
+    """Set each variable of this process; ``None`` removes it."""
+    for name, value in values.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+
+
 @contextmanager
 def _coordinator_env(record: Mapping[str, Any]) -> Iterator[None]:
     """Bind main's in-process environment to the verified coordinator run without peer/CTO markers."""
@@ -1742,11 +1751,7 @@ def _coordinator_env(record: Mapping[str, Any]) -> Iterator[None]:
     try:
         yield
     finally:
-        for name, value in saved.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
+        _set_environment(saved)
 
 
 def _coordinator_dispatch_fingerprint(request: Mapping[str, Any], body: str) -> str:
@@ -2808,9 +2813,13 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
                     code = _refusal(exc.code, **exc.details)
             elif request["verb"] in _REVIEW_FIELDS:
                 from lu_machinery.dispatcher.ownership import TASK_ID_ENV
+                from lu_machinery.telemetry import emit
 
-                previous = os.environ.get(TASK_ID_ENV)
-                os.environ[TASK_ID_ENV] = request["task"]
+                # The writer's trace goes with its ID: without it the review cannot name the run that wrote the change.
+                caller_env = {TASK_ID_ENV: request["task"], emit.TRACEPARENT_ENV: (
+                    None if (span := emit.trace_of(record)) is None else emit.traceparent(span))}
+                saved = {name: os.environ.get(name) for name in caller_env}
+                _set_environment(caller_env)
                 try:
                     code = _review_operation(request, record, body, caller=caller)
                 except Refused as exc:
@@ -2818,10 +2827,7 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
                 except (OSError, ValueError, subprocess.SubprocessError, SystemExit):
                     code = _refusal("relay_review_operation_unavailable")
                 finally:
-                    if previous is None:
-                        os.environ.pop(TASK_ID_ENV, None)
-                    else:
-                        os.environ[TASK_ID_ENV] = previous
+                    _set_environment(saved)
             else:
                 sys.stdin = io.StringIO(body)
                 try:

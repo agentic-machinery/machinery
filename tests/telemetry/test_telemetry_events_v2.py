@@ -561,6 +561,31 @@ def test_rerun_attempt_keeps_its_own_start() -> None:
         (2, "2026-11-30T09:10:00+00:00", "2026-11-30T09:13:00+00:00")]
 
 
+def test_side_by_side_workflows_of_many_heads_keep_their_exact_ci_time() -> None:
+    """Defect class: a PR with several required workflows per head passes the event's attempt limit, so its CI time
+    is lost. Runs that other runs of the same head cover end to end are left out; time that only one run covers,
+    another head's run and an unfinished run stay."""
+    def run(run_id: int, head: str, start: str, end: str | None) -> dict:
+        return {"id": run_id, "run_attempt": 1, "head_sha": head * 40, "run_started_at": f"2026-11-30T{start}Z",
+                "updated_at": f"2026-11-30T{end or start}Z", "status": "completed" if end else "in_progress"}
+
+    runs = []
+    for index, head in enumerate("abcd"):  # 16 runs: the long one starts last, a chain of two covers a third
+        runs += [run(index * 10 + 1, head, f"0{index}:00:05", f"0{index}:15:00"),
+                 run(index * 10 + 2, head, f"0{index}:00:00", f"0{index}:00:40"),
+                 run(index * 10 + 3, head, f"0{index}:00:02", f"0{index}:14:00"),
+                 run(index * 10 + 4, head, f"0{index}:00:03", f"0{index}:00:30")]
+    state, attempts = emit_mod.ci_attempts(runs)
+    assert state == "recorded"
+    assert [item["run_id"] for item in attempts] == [2, 1, 12, 11, 22, 21, 32, 31]
+    # A run that never ended covers nothing and is never dropped, and one head's runs never stand in for another's.
+    state, attempts = emit_mod.ci_attempts([*runs, run(90, "a", "00:01:00", None), run(91, "e", "00:01:00", "00:02:00")])
+    assert state == "recorded" and {90, 91} <= {item["run_id"] for item in attempts}
+    # Runs one after another all carry time: still too many to record.
+    assert emit_mod.ci_attempts([run(n, "a", f"0{n % 10}:{n // 10}0:00", f"0{n % 10}:{n // 10}5:00")
+                                 for n in range(1, 14)]) == ("oversize", None)
+
+
 
 def test_orchestrator_settle_records_delegated_children(batch_state: Path) -> None:
     """Defect class: a turn that handed live children on settles with no record of them or of its typed cause, so a

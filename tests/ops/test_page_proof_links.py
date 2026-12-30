@@ -180,6 +180,7 @@ def link_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         page: str = "bio/hryhorii-skovoroda",
         version: str = "0.9",
         new_version: str | None = None,
+        old_link: str = OLD_LINK,
         new_link: str = NEW_ARCHIVE,
         pub_html: str | None = None,
         new_html: str | None = None,
@@ -204,7 +205,7 @@ def link_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         _write_dist(
             pub_dist,
             page,
-            pub_html or _built_html(href=OLD_LINK, audio_src=pub_audio[0] if pub_audio else None),
+            pub_html or _built_html(href=old_link, audio_src=pub_audio[0] if pub_audio else None),
             img_bytes=pub_img,
             audio_rel=pub_audio[0] if pub_audio else None,
             audio_bytes=pub_audio[1] if pub_audio else b"MP3-ORIG",
@@ -229,7 +230,7 @@ def link_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             base_story = {
                 "published": published_base,
                 "whats_new": {"published": "2026-12-20T09:54:43Z", "uk": "Сковорода"},
-                "sources": [{"body": [f'<a href="{OLD_LINK}">Коврай</a>']}],
+                "sources": [{"body": [f'<a href="{old_link}">Коврай</a>']}],
             }
             new_story = {
                 "published": published_head,
@@ -240,25 +241,25 @@ def link_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             head_inputs = {src_path: json.dumps(new_story).encode("utf-8")}
         elif kind == "a1" and slug == "index":
             src_path = "site/src/pages/a1/index.astro"
-            base_inputs = {src_path: f'<main><a href="{OLD_LINK}">Коврай</a></main>\n'.encode()}
+            base_inputs = {src_path: f'<main><a href="{old_link}">Коврай</a></main>\n'.encode()}
             head_inputs = {src_path: f'<main><a href="{new_link}">Коврай</a></main>\n{head_src_extra}'.encode()}
         elif kind == "a1":
             src_path = f"site/src/data/a1/lessons/{slug}/lesson.ts"
             if comment_wrapped:
-                base_inputs = {src_path: f"/* [Коврай]({OLD_LINK}) */\nexport const lesson = {{}};\n".encode()}
+                base_inputs = {src_path: f"/* [Коврай]({old_link}) */\nexport const lesson = {{}};\n".encode()}
                 head_inputs = {src_path: f"/* [Коврай]({new_link}) */\nexport const lesson = {{}};\n{head_src_extra}".encode()}
             else:
-                base_inputs = {src_path: f'export const lesson = {{ note: "[Коврай]({OLD_LINK})" }};\n'.encode()}
+                base_inputs = {src_path: f'export const lesson = {{ note: "[Коврай]({old_link})" }};\n'.encode()}
                 head_inputs = {src_path: f'export const lesson = {{ note: "[Коврай]({new_link})" }};\n{head_src_extra}'.encode()}
         else:
             src_path = f"site/src/content/docs/{page}.mdx"
             fm_base = "published: true\n" if published_base else "draft: true\n"
             fm_head = "published: true\n" if published_head else "draft: true\n"
             if comment_wrapped:
-                base_inputs = {src_path: f"---\ntitle: Page\n{fm_base}---\n{{/* [Коврай]({OLD_LINK}) */}}\n".encode()}
+                base_inputs = {src_path: f"---\ntitle: Page\n{fm_base}---\n{{/* [Коврай]({old_link}) */}}\n".encode()}
                 head_inputs = {src_path: f"---\ntitle: Page\n{fm_head}---\n{{/* [Коврай]({new_link}) */}}\n{head_src_extra}".encode()}
             else:
-                base_inputs = {src_path: f"---\ntitle: Page\n{fm_base}---\n[Коврай]({OLD_LINK})\n".encode()}
+                base_inputs = {src_path: f"---\ntitle: Page\n{fm_base}---\n[Коврай]({old_link})\n".encode()}
                 head_inputs = {src_path: f"---\ntitle: Page\n{fm_head}---\n[Коврай]({new_link})\n{head_src_extra}".encode()}
 
         base_sha = _digest(page, base_inputs)
@@ -314,7 +315,7 @@ def link_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                     "date": "2026-12-28",
                     "before_sha256": base_sha,
                     "after_sha256": head_sha,
-                    "links": [{"old": OLD_LINK, "new": new_link, "reason": REASON}],
+                    "links": [{"old": old_link, "new": new_link, "reason": REASON}],
                 },
             ]
             receipt_obj = receipt_override if receipt_override is not None else {
@@ -391,6 +392,63 @@ def test_outside_link_only_repair_passes_without_teacher_reading_and_keeps_versi
         assert saved["steps"]["teacher_read"] == "proved"
         assert saved["steps"]["final_read"] == "proved"
         assert saved["steps"]["link_repair"] == "proved"
+
+
+AMP_OLD = "https://resource.example.org/history.exe?C21COM=S&amp;S21P03=TRN%3D&amp;Z21ID="
+AMP_NEW = "https://museum.example.org/find?id=7&amp;part=2"
+
+
+@pytest.mark.parametrize(
+    ("page", "version", "old_link", "new_link", "built", "answers_at"),
+    [
+        ("hist/kyiv-1240", "1.0", AMP_OLD, AMP_NEW, {}, "https://museum.example.org/find?id=7&part=2"),
+        ("a1/index", "0.9", AMP_OLD, AMP_NEW, {}, "https://museum.example.org/find?id=7&part=2"),
+        ("b1/adjectives-comparative", "0.9", AMP_OLD, AMP_NEW, {}, "https://museum.example.org/find?id=7&part=2"),
+        # An address that itself holds "&amp;" is encoded once more in HTML text and on the page.
+        ("bio/hryhorii-skovoroda", "0.9", OLD_LINK, "https://museum.example.org/find?id=7&amp;amp;part=2", {},
+         "https://museum.example.org/find?id=7&amp;part=2"),
+        # A bare "&" before a name such as "section" or "copy" is not an entity in an address.
+        ("bio/hryhorii-skovoroda", "0.9", OLD_LINK, "https://museum.example.org/find?id=7&section=2&copy=1", {},
+         "https://museum.example.org/find?id=7&section=2&copy=1"),
+        # A1 lesson text is not HTML: the page encodes it, so its source address is already the real one.
+        ("a1/lesson-01", "1.0", OLD_LINK, "https://museum.example.org/find?id=7&amp;part=2",
+         {"href": "https://museum.example.org/find?id=7&amp;amp;part=2"}, "https://museum.example.org/find?id=7&amp;part=2"),
+    ],
+)
+def test_repaired_address_with_ampersand_keeps_the_version(
+    link_env, capsys, page, version, old_link, new_link, built, answers_at,
+):
+    """An encoded "&" in a repaired outside address must not cost a new version, and the real address is probed."""
+    make_case, probed, _, _ = link_env
+    make_case(
+        page=page, version=version, old_link=old_link, new_link=new_link,
+        new_html=_built_html(href=built.get("href", new_link)),
+    )
+    assert proof.main(["--pr", "50"]) == 0
+    out = capsys.readouterr().out
+    assert f"{page}  link_repair  proved" in out
+    if page_state.VERSIONED.fullmatch(page):
+        assert f"{page}  version  proved  {version}" in out
+    assert set(probed) == {answers_at}
+
+
+@pytest.mark.parametrize(
+    ("page", "source", "built"),
+    [
+        ("hist/kyiv-1240", AMP_NEW, "https://museum.example.org/find?id=7&amp;part=3"),
+        ("hist/kyiv-1240", AMP_NEW, "https://museum.example.org/find?id=7&amp;amp;part=2"),
+        ("hist/kyiv-1240", "https://museum.example.org/find?id=7&amp;amp;part=2", AMP_NEW),
+        ("a1/lesson-01", AMP_NEW, AMP_NEW),
+    ],
+    ids=["parameter after &", "literal &amp; only on the page", "literal &amp; only in the source", "A1 text decoded"],
+)
+def test_different_address_with_ampersand_is_refused(link_env, capsys, page, source, built):
+    """A built address that differs after "&", or by one level of encoding, is another address and is refused."""
+    make_case, probed, _, _ = link_env
+    make_case(page=page, new_link=source, new_html=_built_html(href=built))
+    assert proof.main(["--pr", "50"]) == 1
+    assert "built link changes do not match receipt" in capsys.readouterr().out
+    assert not probed
 
 
 @pytest.mark.parametrize(
