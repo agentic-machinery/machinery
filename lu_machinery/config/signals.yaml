@@ -49,6 +49,7 @@ signals:
       - {kind: ui_predicate, ref: "machinery.js:pageAsOf"}
       - {kind: ui_predicate, ref: "index.html:paintBrief"}
       - {kind: ui_predicate, ref: "index.html:refreshBrief"}
+      - {kind: ui_predicate, ref: "index.html:oldReadingNote"}
       - {kind: ui_predicate, ref: "telemetry.html:renderServers"}
 
   # The act-now ladder sends the first notice. Running the proposal handler too would send a duplicate.
@@ -741,9 +742,10 @@ signals:
       - {kind: ui_predicate, ref: "fleet.html:contactCells"}
       - {kind: ui_predicate, ref: "fleet.html:renderCloudSessions"}
       - {kind: ui_predicate, ref: "index.html:renderNeeds"}
-      - {kind: ui_predicate, ref: "index.html:renderWrong"}
+      - {kind: ui_predicate, ref: "index.html:renderStandsStill"}
       - {kind: ui_predicate, ref: "index.html:renderRuns"}
-      - {kind: ui_predicate, ref: "index.html:renderFinished"}
+      - {kind: ui_predicate, ref: "index.html:renderNewSinceYesterday"}
+      - {kind: ui_predicate, ref: "index.html:renderProblems"}
       - {kind: ui_predicate, ref: "fleet.html:ownerStateOf"}
       - {kind: ui_predicate, ref: "fleet.html:ownerLandedCell"}
       - {kind: ui_predicate, ref: "fleet.html:ownerNeedsCell"}
@@ -858,8 +860,8 @@ signals:
       - {kind: ui_predicate, ref: "machinery.js:renderAccountPlanCell"}
       - {kind: ui_predicate, ref: "machinery.js:renderAccountReadingCell"}
       - {kind: ui_predicate, ref: "machinery.js:tickAccountReadingAges"}
-      - {kind: ui_predicate, ref: "index.html:renderBudgetRow"}
-      - {kind: ui_predicate, ref: "index.html:renderBudget"}
+      - {kind: ui_predicate, ref: "index.html:accountWorkingEntry"}
+      - {kind: ui_predicate, ref: "index.html:renderAccounts"}
       - {kind: ui_predicate, ref: "machinery.js:renderPaceTable"}
       - {kind: ui_predicate, ref: "subscriptions.html:routingSummary"}
       - {kind: ui_predicate, ref: "subscriptions.html:renderLimitRow"}

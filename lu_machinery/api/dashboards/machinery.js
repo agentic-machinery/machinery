@@ -23,244 +23,98 @@
   });
 
   const SHORT_ACCOUNT_LABELS = Object.freeze({
-    "claude:a": "Claude a",
-    "claude:b": "Claude b",
-    "Claude a": "Claude a",
-    "Claude b": "Claude b",
-    "codex:sub": "Codex a",
-    "codex:b-sub": "Codex b",
-    "Codex a": "Codex a",
-    "Codex b": "Codex b",
-    "agy:gemini": "Gemini a",
-    "agy:gemini:b": "Gemini b",
-    "AGY Gemini": "Gemini a",
-    "AGY b Gemini": "Gemini b",
-    "Gemini account a (Gemini)": "Gemini a",
-    "Gemini account b (Gemini)": "Gemini b",
-    "agy:claude_gpt": "Gemini a (Claude/GPT)",
-    "agy:claude_gpt:b": "Gemini b (Claude/GPT)",
-    "AGY Claude/GPT": "Gemini a (Claude/GPT)",
-    "AGY b Claude/GPT": "Gemini b (Claude/GPT)",
-    "Gemini account a (Claude/GPT)": "Gemini a (Claude/GPT)",
-    "Gemini account b (Claude/GPT)": "Gemini b (Claude/GPT)",
-    "grok": "Grok bot",
-    "grok:bot": "Grok bot",
-    "Grok": "Grok bot",
-    "Grok bot": "Grok bot",
+    "claude:a": "Claude a", "claude:b": "Claude b", "Claude a": "Claude a", "Claude b": "Claude b", // not-a-parameter: display label map (#3973)
+    "codex:sub": "Codex a", "codex:b-sub": "Codex b", "Codex a": "Codex a", "Codex b": "Codex b", // not-a-parameter: display label map (#3973)
+    "agy:gemini": "Gemini a", "agy:gemini:b": "Gemini b", "AGY Gemini": "Gemini a", "AGY b Gemini": "Gemini b", // not-a-parameter: display label map (#3973)
+    "Gemini account a (Gemini)": "Gemini a", "Gemini account b (Gemini)": "Gemini b",
+    "agy:claude_gpt": "Gemini a (Claude/GPT)", "agy:claude_gpt:b": "Gemini b (Claude/GPT)", // not-a-parameter: display label map (#3973)
+    "AGY Claude/GPT": "Gemini a (Claude/GPT)", "AGY b Claude/GPT": "Gemini b (Claude/GPT)",
+    "Gemini account a (Claude/GPT)": "Gemini a (Claude/GPT)", "Gemini account b (Claude/GPT)": "Gemini b (Claude/GPT)",
+    grok: "Grok bot", "grok:bot": "Grok bot", Grok: "Grok bot", "Grok bot": "Grok bot",
   });
-
   const AREA_LABELS = Object.freeze({
-    devops: "Servers and security",
-    infra: "Technical debt and hygiene",
-    machinery: "Technical debt and hygiene",
-    "tech-debt": "Technical debt and hygiene",
-    monitor: "Monitor: API and pages",
-    core: "A1 lessons",
-    "curriculum-upgrade": "A1 lessons",
-    seminars: "Folk stories",
-    folk: "Folk stories",
-    bio: "History and lives",
-    routing: "Model, account and server routing",
-    "regular-prompts": "Regular prompts",
-    films: "Our films",
-    "our-films": "Our films",
-    cto: "CTO",
-    epics: "CTO",
-    practice: "Practice Hub",
-    atlas: "Word Atlas",
-    "open-model-data": "Word-card data",
-    harness: "Corpus channels",
-    hramatka: "Hramatka",
+    devops: "Servers and security", infra: "Technical debt and hygiene", machinery: "Technical debt and hygiene",
+    "tech-debt": "Technical debt and hygiene", monitor: "Monitor: API and pages", core: "A1 lessons",
+    "curriculum-upgrade": "A1 lessons", seminars: "Folk stories", folk: "Folk stories", bio: "History and lives",
+    routing: "Model, account and server routing", "regular-prompts": "Regular prompts", films: "Our films",
+    "our-films": "Our films", cto: "CTO", epics: "CTO", practice: "Practice Hub", atlas: "Word Atlas",
+    "open-model-data": "Word-card data", harness: "Corpus channels", hramatka: "Hramatka",
   });
-
-  function displayAgent(agent) {
-    if (typeof agent !== "string" || !agent) return agent ?? null;
-    return agent.trim().toLowerCase() === "agy" ? "Gemini" : agent;
-  }
-
-  function displayWho(value) {
-    if (typeof value !== "string" || !value.trim()) return null;
-    const raw = value.trim().toLowerCase();
-    if (raw.includes("claude") || raw.includes("opus") || raw.includes("sonnet") || raw.includes("haiku")) return "Claude";
-    if (raw.includes("codex") || raw.includes("gpt") || raw.includes("openai")) return "Codex";
-    if (raw.includes("gemini") || raw === "agy" || raw.startsWith("agy:") || raw.startsWith("agy/") || raw.includes("neon") || raw.includes("hydrogen")) return "Gemini";
-    if (raw.includes("grok") || raw.includes("xai")) return "Grok";
-    return value.trim();
-  }
-
-  function poolDisplayLabel(label) {
-    if (typeof label !== "string" || !label) return label ?? null;
-    return Object.hasOwn(GEMINI_POOL_LABELS, label) ? GEMINI_POOL_LABELS[label] : label;
-  }
-
-  function shortAccountName(label) {
-    if (typeof label !== "string" || !label.trim()) return label ?? null;
-    const raw = label.trim();
-    if (Object.hasOwn(SHORT_ACCOUNT_LABELS, raw)) return SHORT_ACCOUNT_LABELS[raw];
-    const mapped = poolDisplayLabel(raw);
-    if (mapped && Object.hasOwn(SHORT_ACCOUNT_LABELS, mapped)) return SHORT_ACCOUNT_LABELS[mapped];
-    return mapped || raw;
-  }
-
-  function formatAreaName(value) {
-    if (typeof value !== "string" || !value.trim()) return "";
-    const raw = value.trim();
-    const key = raw.toLowerCase();
-    return Object.hasOwn(AREA_LABELS, key) ? AREA_LABELS[key] : raw;
-  }
-
-  function sameLocalDay(a, b) {
-    return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
-  }
-
-  function formatLocalHHMM(date) {
-    return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-  }
-
-  function formatLocalDayMonth(date, ref = null) {
-    try {
-      const sameYear = !ref || date.getFullYear() === ref.getFullYear();
-      const opts = sameYear ? {day: "numeric", month: "long"} : {day: "numeric", month: "long", year: "numeric"};
-      return new Intl.DateTimeFormat("en-GB", opts).format(date);
-    } catch {
-      return `${date.getDate()} ${date.toLocaleString("en-GB", {month: "long"})}`;
-    }
-  }
-
+  const displayAgent = a => (typeof a !== "string" || !a ? a ?? null : a.trim().toLowerCase() === "agy" ? "Gemini" : a);
+  const displayWho = v => {
+    if (typeof v !== "string" || !v.trim()) return null;
+    const r = v.trim().toLowerCase();
+    if (/claude|opus|sonnet|haiku/.test(r)) return "Claude";
+    if (/codex|gpt|openai/.test(r)) return "Codex";
+    if (r === "agy" || /^agy[:/]|gemini|neon|hydrogen/.test(r)) return "Gemini";
+    if (/grok|xai/.test(r)) return "Grok";
+    return v.trim();
+  };
+  const poolDisplayLabel = l => (typeof l !== "string" || !l ? l ?? null : Object.hasOwn(GEMINI_POOL_LABELS, l) ? GEMINI_POOL_LABELS[l] : l);
+  const shortAccountName = l => {
+    if (typeof l !== "string" || !l.trim()) return l ?? null;
+    const r = l.trim();
+    if (Object.hasOwn(SHORT_ACCOUNT_LABELS, r)) return SHORT_ACCOUNT_LABELS[r];
+    const m = poolDisplayLabel(r);
+    return (m && Object.hasOwn(SHORT_ACCOUNT_LABELS, m)) ? SHORT_ACCOUNT_LABELS[m] : (m || r);
+  };
+  const formatAreaName = v => (typeof v !== "string" || !v.trim() ? "" : Object.hasOwn(AREA_LABELS, v.trim().toLowerCase()) ? AREA_LABELS[v.trim().toLowerCase()] : v.trim());
+  const sameLocalDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  const formatLocalHHMM = d => `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const formatLocalDayMonth = (d, ref = null) => {
+    const opts = !ref || d.getFullYear() === ref.getFullYear() ? {day: "numeric", month: "long"} : {day: "numeric", month: "long", year: "numeric"};
+    try { return new Intl.DateTimeFormat("en-GB", opts).format(d); } catch { return `${d.getDate()} ${d.toLocaleString("en-GB", {month: "long"})}`; }
+  };
   function formatReaderClock(iso, now = Date.now()) {
     const dt = toDate(iso);
     if (!dt) return "";
-    const ref = new Date(now);
+    const ref = new Date(now), yest = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() - 1), tom = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() + 1);
     if (sameLocalDay(dt, ref)) return `today, ${formatLocalHHMM(dt)}`;
-    const yest = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() - 1);
     if (sameLocalDay(dt, yest)) return `yesterday, ${formatLocalHHMM(dt)}`;
-    const tom = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() + 1);
     if (sameLocalDay(dt, tom)) return `tomorrow, ${formatLocalHHMM(dt)}`;
     return formatLocalDayMonth(dt, ref);
   }
-
   function formatReaderDay(iso, now = Date.now()) {
     if (typeof iso !== "string" || !iso.trim()) return "";
-    const raw = iso.trim();
-    const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
-    const dt = dateOnly
-      ? new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]))
-      : toDate(raw);
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso.trim());
+    const dt = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : toDate(iso.trim());
     if (!dt || Number.isNaN(dt.getTime())) return "";
-    const ref = new Date(now);
+    const ref = new Date(now), yest = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() - 1), tom = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() + 1);
     if (sameLocalDay(dt, ref)) return "today";
-    const yest = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() - 1);
     if (sameLocalDay(dt, yest)) return "yesterday";
-    const tom = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() + 1);
     if (sameLocalDay(dt, tom)) return "tomorrow";
     return formatLocalDayMonth(dt, ref);
   }
-
   function formatOldReading(iso, now = Date.now()) {
     const stamp = formatReaderClock(iso, now);
-    return stamp
-      ? `Counted ${stamp}. New numbers come in about half a minute.`
-      : "Old reading. New numbers come in about half a minute.";
+    return stamp ? `Counted ${stamp}. New numbers come in about half a minute.` : "Old reading. New numbers come in about half a minute.";
   }
 
-  // Shared Monitor menu definition: ten agreed entries on the left on desktop, wrapping on narrow screens.
-  // Companion pages stay reachable under their parent entry when that group is active.
+  // Shared Monitor menu: ten agreed entries on the left on desktop, wrapping on narrow screens.
+  const _pg = (url, label, file, aliases) => Object.freeze(aliases ? {url, label, file, aliases: Object.freeze(aliases)} : {url, label, file});
+  const _grp = (key, label, pages) => Object.freeze({key, label, pages: Object.freeze(pages)});
   const TOPBAR_GROUPS = Object.freeze([
-    Object.freeze({
-      key: "home",
-      label: "Home",
-      pages: Object.freeze([
-        Object.freeze({url: "/machinery", label: "Home", file: "index.html", aliases: Object.freeze(["/", "/index", "/index.html"])}),
-      ]),
-    }),
-    Object.freeze({
-      key: "lessons",
-      label: "Lessons and results",
-      pages: Object.freeze([
-        Object.freeze({url: "/pages", label: "Lessons and results", file: "pages.html"}),
-      ]),
-    }),
-    Object.freeze({
-      key: "projects",
-      label: "Projects",
-      pages: Object.freeze([
-        Object.freeze({url: "/projects", label: "Projects", file: "projects.html"}),
-        Object.freeze({url: "/pull-requests", label: "Pull requests", file: "pull-requests.html"}),
-      ]),
-    }),
-    Object.freeze({
-      key: "accounts",
-      label: "Accounts",
-      pages: Object.freeze([
-        Object.freeze({url: "/subscriptions", label: "Accounts", file: "subscriptions.html"}),
-        Object.freeze({url: "/ai-accounts", label: "AI Accounts", file: "ai-accounts.html"}),
-      ]),
-    }),
-    Object.freeze({
-      key: "agents",
-      label: "Agents",
-      pages: Object.freeze([
-        Object.freeze({url: "/fleet", label: "Agents", file: "fleet.html"}),
-        Object.freeze({url: "/prompts", label: "Regular prompts", file: "prompts.html"}),
-      ]),
-    }),
-    Object.freeze({
-      key: "model-stats",
-      label: "Model statistics and efficiency",
-      pages: Object.freeze([
-        Object.freeze({url: "/model-stats", label: "Model statistics and efficiency", file: "model-stats.html"}),
-      ]),
-    }),
-    Object.freeze({
-      key: "servers",
-      label: "Servers and problems",
-      pages: Object.freeze([
-        Object.freeze({url: "/telemetry", label: "Servers and problems", file: "telemetry.html"}),
-        Object.freeze({url: "/routing", label: "Routing", file: "routing.html"}),
-        Object.freeze({url: "/comms", label: "Comms", file: "comms.html"}),
-        Object.freeze({url: "/releases", label: "Releases", file: "releases.html"}),
-      ]),
-    }),
-    Object.freeze({
-      key: "news",
-      label: "News",
-      pages: Object.freeze([
-        Object.freeze({url: "/news", label: "News", file: "news.html"}),
-      ]),
-    }),
-    Object.freeze({
-      key: "journal",
-      label: "Journal",
-      pages: Object.freeze([
-        Object.freeze({url: "/journal", label: "Journal", file: "journal.html"}),
-      ]),
-    }),
-    Object.freeze({
-      key: "decisions",
-      label: "Decisions",
-      pages: Object.freeze([
-        Object.freeze({url: "/retros", label: "Decisions", file: "retros.html"}),
-      ]),
-    }),
+    _grp("home", "Home", [_pg("/machinery", "Home", "index.html", ["/", "/index", "/index.html"])]),
+    _grp("lessons", "Lessons and results", [_pg("/pages", "Lessons and results", "pages.html")]),
+    _grp("projects", "Projects", [_pg("/projects", "Projects", "projects.html"), _pg("/pull-requests", "Pull requests", "pull-requests.html")]),
+    _grp("accounts", "Accounts", [_pg("/subscriptions", "Accounts", "subscriptions.html"), _pg("/ai-accounts", "AI Accounts", "ai-accounts.html")]),
+    _grp("agents", "Agents", [_pg("/fleet", "Agents", "fleet.html"), _pg("/prompts", "Regular prompts", "prompts.html")]),
+    _grp("model-stats", "Model statistics and efficiency", [_pg("/model-stats", "Model statistics and efficiency", "model-stats.html")]),
+    _grp("servers", "Servers and problems", [_pg("/telemetry", "Servers and problems", "telemetry.html"), _pg("/routing", "Routing", "routing.html"), _pg("/comms", "Comms", "comms.html"), _pg("/releases", "Releases", "releases.html")]),
+    _grp("news", "News", [_pg("/news", "News", "news.html")]),
+    _grp("journal", "Journal", [_pg("/journal", "Journal", "journal.html")]),
+    _grp("decisions", "Decisions", [_pg("/retros", "Decisions", "retros.html")]),
   ]);
 
   function normalizeTopBarPath(pathname) {
     if (typeof pathname !== "string" || !pathname) return null;
     const raw = pathname.split(/[?#]/, 1)[0];
     const trimmed = raw.length > 1 ? raw.replace(/\/+$/, "") : raw;
-    const withoutHtml = trimmed.endsWith(".html") ? trimmed.slice(0, -5) : trimmed;
-    for (const group of TOPBAR_GROUPS) {
-      for (const page of group.pages) {
-        const aliases = Array.isArray(page.aliases) ? page.aliases : [];
-        if (
-          trimmed === page.url
-          || withoutHtml === page.url
-          || trimmed === `/${page.file}`
-          || aliases.includes(trimmed)
-          || aliases.includes(withoutHtml)
-        ) {
-          return page.url;
-        }
+    const noHtml = trimmed.endsWith(".html") ? trimmed.slice(0, -5) : trimmed;
+    for (const g of TOPBAR_GROUPS) {
+      for (const p of g.pages) {
+        const al = Array.isArray(p.aliases) ? p.aliases : [];
+        if (trimmed === p.url || noHtml === p.url || trimmed === `/${p.file}` || al.includes(trimmed) || al.includes(noHtml)) return p.url;
       }
     }
     return null;
@@ -274,151 +128,78 @@
 
   function pageLabelForPath(pathname) {
     const norm = normalizeTopBarPath(pathname);
-    for (const group of TOPBAR_GROUPS) {
-      for (const page of group.pages) {
-        if (page.url === norm) return page.label;
-      }
-    }
+    for (const g of TOPBAR_GROUPS) for (const p of g.pages) if (p.url === norm) return p.label;
     return "Home";
   }
 
   function renderTopBarNav(pathname, extraProductHtml = "") {
-    const activeUrl = normalizeTopBarPath(pathname);
-    const parts = [];
-    for (const group of TOPBAR_GROUPS) {
-      const lead = group.pages[0];
-      const groupActive = activeUrl !== null && group.pages.some(page => page.url === activeUrl);
-      const isCurrent = lead.url === activeUrl;
-      const attrs = [`data-nav-group="${escapeHtml(group.key)}"`];
-      if (groupActive && !isCurrent) attrs.push('class="in-group"');
-      if (isCurrent) attrs.push('aria-current="page"');
-      const sr = isCurrent ? '<span class="visually-hidden"> (current page)</span>' : "";
-      parts.push(`<a href="${escapeHtml(lead.url)}" ${attrs.join(" ")}><span class="nav-label">${escapeHtml(group.label)}</span>${sr}</a>`);
-      if (groupActive && group.pages.length > 1) {
-        const subLinks = group.pages.slice(1).map(page => {
-          const subCurrent = page.url === activeUrl;
-          const subAttrs = [`data-nav-group="${escapeHtml(group.key)}"`, 'class="nav-sub-link"'];
-          if (subCurrent) subAttrs.push('aria-current="page"');
-          const subSr = subCurrent ? '<span class="visually-hidden"> (current page)</span>' : "";
-          return `<a href="${escapeHtml(page.url)}" ${subAttrs.join(" ")}><span class="nav-label">${escapeHtml(page.label)}</span>${subSr}</a>`;
+    const activeUrl = normalizeTopBarPath(pathname), parts = [];
+    for (const g of TOPBAR_GROUPS) {
+      const lead = g.pages[0], groupActive = activeUrl !== null && g.pages.some(p => p.url === activeUrl), isCur = lead.url === activeUrl;
+      const attrs = [`data-nav-group="${escapeHtml(g.key)}"`, ...(groupActive && !isCur ? ['class="in-group"'] : []), ...(isCur ? ['aria-current="page"'] : [])];
+      parts.push(`<a href="${escapeHtml(lead.url)}" ${attrs.join(" ")}><span class="nav-label">${escapeHtml(g.label)}</span>${isCur ? '<span class="visually-hidden"> (current page)</span>' : ""}</a>`);
+      if (groupActive && g.pages.length > 1) {
+        const sub = g.pages.slice(1).map(p => {
+          const sc = p.url === activeUrl;
+          return `<a href="${escapeHtml(p.url)}" data-nav-group="${escapeHtml(g.key)}" class="nav-sub-link"${sc ? ' aria-current="page"' : ""}><span class="nav-label">${escapeHtml(p.label)}</span>${sc ? '<span class="visually-hidden"> (current page)</span>' : ""}</a>`;
         }).join("");
-        parts.push(`<span class="nav-sub" data-nav-sub-for="${escapeHtml(group.key)}">${subLinks}</span>`);
+        parts.push(`<span class="nav-sub" data-nav-sub-for="${escapeHtml(g.key)}">${sub}</span>`);
       }
     }
-    const primary = `<span class="nav-row nav-primary">${parts.join("")}</span>`;
     const cto = `<a href="${escapeHtml(CTO_URL)}" class="cto-btn nav-cto" id="cto-chat-link" target="_blank" rel="noopener noreferrer">Talk to the CTO</a>`;
-    return extraProductHtml ? `${primary}${extraProductHtml}${cto}` : `${primary}${cto}`;
+    return `<span class="nav-row nav-primary">${parts.join("")}</span>${extraProductHtml || ""}${cto}`;
   }
 
   function mountTopBar(doc = typeof document === "object" ? document : null, pathname = null) {
     if (!doc || typeof doc.getElementById !== "function") return null;
-    const header = typeof doc.querySelector === "function"
-      ? (doc.querySelector("header[data-machinery-topbar]") || doc.querySelector("header"))
-      : null;
+    const header = typeof doc.querySelector === "function" ? (doc.querySelector("header[data-machinery-topbar]") || doc.querySelector("header")) : null;
     if (header) {
-      if (header.classList && typeof header.classList.add === "function") header.classList.add("machinery-topbar");
-      if (typeof header.setAttribute === "function") {
-        header.setAttribute("data-machinery-topbar", "");
-        header.setAttribute("data-topbar-mounted", "true");
-      }
+      header.classList?.add?.("machinery-topbar");
+      header.setAttribute?.("data-machinery-topbar", "");
+      header.setAttribute?.("data-topbar-mounted", "true");
     }
     const nav = doc.getElementById("machinery-nav");
     if (!nav) return header;
-    let preservedProduct = "";
-    if (typeof nav.querySelectorAll === "function") {
-      const productLinks = [...nav.querySelectorAll("a.product")];
-      if (productLinks.length) {
-        preservedProduct = `<span class="nav-row nav-topbar-group nav-product-group">${
-          productLinks.map(el => el.outerHTML || "").join("")
-        }</span>`;
-      }
-    }
-    const currentPath = typeof pathname === "string"
-      ? pathname
-      : (typeof location === "object" && location && typeof location.pathname === "string" ? location.pathname : "");
-    nav.innerHTML = renderTopBarNav(currentPath, preservedProduct);
+    const prod = typeof nav.querySelectorAll === "function" ? [...nav.querySelectorAll("a.product")] : [];
+    const extra = prod.length ? `<span class="nav-row nav-topbar-group nav-product-group">${prod.map(el => el.outerHTML || "").join("")}</span>` : "";
+    const curPath = typeof pathname === "string" ? pathname : (typeof location === "object" && typeof location?.pathname === "string" ? location.pathname : "");
+    nav.innerHTML = renderTopBarNav(curPath, extra);
     if (typeof nav.addEventListener === "function" && !nav.dataset?.navOverviewBound) {
       if (nav.dataset) nav.dataset.navOverviewBound = "1";
-      nav.addEventListener("click", event => {
-        const anchor = event?.target?.closest?.('a[aria-current="page"]');
-        if (anchor && activeDetailRouter && activeDetailRouter.current()) {
-          event.preventDefault();
-          activeDetailRouter.toOverview();
-        }
+      nav.addEventListener("click", ev => {
+        if (ev?.target?.closest?.('a[aria-current="page"]') && activeDetailRouter?.current()) { ev.preventDefault(); activeDetailRouter.toOverview(); }
       });
     }
-    if (typeof nav.querySelector === "function") {
-      const active = nav.querySelector('a[aria-current="page"]');
-      if (active && typeof active.scrollIntoView === "function") {
-        try { active.scrollIntoView({inline: "nearest", block: "nearest"}); } catch {}
-      }
-    }
+    try { nav.querySelector?.('a[aria-current="page"]')?.scrollIntoView?.({inline: "nearest", block: "nearest"}); } catch {}
     bindDetailLinkTracking(doc);
     return header;
   }
 
   // ---- Shared view/detail router (app pattern: #project/<name>, #account/<name>, #warning/..., #list/...) ----
-
-  function safeStorage(storage) {
-    if (storage) return storage;
-    try { return typeof sessionStorage === "object" && sessionStorage ? sessionStorage : null; } catch { return null; }
-  }
-
-  function readJsonStore(storage, key) {
-    const store = safeStorage(storage);
-    if (!store) return null;
-    try {
-      const raw = store.getItem(key);
-      return raw ? JSON.parse(raw) : null;
-    } catch {
-      return null;
-    }
-  }
-
-  function writeJsonStore(storage, key, value) {
-    const store = safeStorage(storage);
-    if (!store) return;
-    try {
-      if (value === null) store.removeItem(key);
-      else store.setItem(key, JSON.stringify(value));
-    } catch {}
-  }
-
-  function detailHref(pageUrl, kind, ...parts) {
+  const safeStorage = s => { if (s) return s; try { return typeof sessionStorage === "object" && sessionStorage ? sessionStorage : null; } catch { return null; } };
+  const readJsonStore = (s, k) => { const st = safeStorage(s); if (!st) return null; try { const r = st.getItem(k); return r ? JSON.parse(r) : null; } catch { return null; } };
+  const writeJsonStore = (s, k, v) => { const st = safeStorage(s); if (!st) return; try { if (v === null) st.removeItem(k); else st.setItem(k, JSON.stringify(v)); } catch {} };
+  const detailHref = (pageUrl, kind, ...parts) => {
     const base = typeof pageUrl === "string" ? pageUrl.split("#", 1)[0] : "";
-    const segs = [kind, ...parts]
-      .filter(p => p !== null && p !== undefined && String(p).trim() !== "")
-      .map(p => encodeURIComponent(String(p)));
+    const segs = [kind, ...parts].filter(p => p != null && String(p).trim() !== "").map(p => encodeURIComponent(String(p)));
     return segs.length ? `${base}#${segs.join("/")}` : base;
-  }
-
+  };
   function parseDetailHash(hash, allowedKinds = DETAIL_KINDS) {
     const raw = typeof hash === "string" ? hash.replace(/^#/, "") : "";
     if (!raw) return null;
-    const segments = raw.split("/");
-    const kind = segments[0];
-    const allowed = Array.isArray(allowedKinds)
-      ? allowedKinds.includes(kind)
-      : (allowedKinds && typeof allowedKinds === "object" && Object.hasOwn(allowedKinds, kind));
-    if (!allowed) return null;
-    const parts = segments.slice(1).map(seg => {
-      try { return decodeURIComponent(seg); } catch { return seg; }
-    });
-    return {kind, parts, rawHash: `#${raw}`};
+    const [kind, ...rest] = raw.split("/");
+    const ok = Array.isArray(allowedKinds) ? allowedKinds.includes(kind) : (allowedKinds && typeof allowedKinds === "object" && Object.hasOwn(allowedKinds, kind));
+    if (!ok) return null;
+    return {kind, parts: rest.map(s => { try { return decodeURIComponent(s); } catch { return s; } }), rawHash: `#${raw}`};
   }
-
-  function resolveHrefTarget(href, currentLocation) {
+  function resolveHrefTarget(href, loc) {
     if (typeof href !== "string" || !href.includes("#")) return null;
-    const hashIdx = href.indexOf("#");
-    const pathPart = href.slice(0, hashIdx);
-    const hashPart = href.slice(hashIdx);
-    const parsed = parseDetailHash(hashPart, DETAIL_KINDS);
+    const i = href.indexOf("#"), pathPart = href.slice(0, i), parsed = parseDetailHash(href.slice(i), DETAIL_KINDS);
     if (!parsed) return null;
-    const curPath = normalizeTopBarPath(currentLocation?.pathname || "/") || (currentLocation?.pathname || "/");
+    const curPath = normalizeTopBarPath(loc?.pathname || "/") || (loc?.pathname || "/");
     const targetPath = pathPart ? (normalizeTopBarPath(pathPart) || pathPart.split("?", 1)[0]) : curPath;
     return {targetPath, rawHash: parsed.rawHash, samePage: targetPath === curPath, parsed};
   }
-
   function recordOutgoingDetailNav(anchor, win = typeof window === "object" ? window : null, storage = null) {
     if (!anchor || !win?.location) return null;
     const href = typeof anchor.getAttribute === "function" ? anchor.getAttribute("href") : anchor.href;
@@ -427,89 +208,44 @@
     const fromPath = normalizeTopBarPath(win.location.pathname || "/") || (win.location.pathname || "/");
     const fromUrl = `${fromPath}${win.location.search || ""}${win.location.hash || ""}`;
     const entry = {
-      targetKey: `${target.targetPath}${target.rawHash}`,
-      fromUrl,
-      fromPath,
-      fromLabel: pageLabelForPath(fromPath),
+      targetKey: `${target.targetPath}${target.rawHash}`, fromUrl, fromPath, fromLabel: pageLabelForPath(fromPath),
       scrollY: typeof win.scrollY === "number" ? win.scrollY : 0,
-      triggerId: anchor.id || null,
-      triggerKey: anchor.dataset?.detailTrigger || href || null,
-      savedAt: Date.now(),
+      triggerId: anchor.id || null, triggerKey: anchor.dataset?.detailTrigger || href || null, savedAt: Date.now(),
     };
     const store = readJsonStore(storage, NAV_RETURN_KEY) || {};
     store[entry.targetKey] = entry;
     writeJsonStore(storage, NAV_RETURN_KEY, store);
-    // Also persist a pending restore for browser's own Back button when leaving this page.
-    if (!target.samePage) {
-      writeJsonStore(storage, NAV_RESTORE_KEY, {
-        url: fromUrl,
-        fromPath,
-        scrollY: entry.scrollY,
-        triggerId: entry.triggerId,
-        triggerKey: entry.triggerKey,
-        savedAt: entry.savedAt,
-      });
-    }
+    if (!target.samePage) writeJsonStore(storage, NAV_RESTORE_KEY, {url: fromUrl, fromPath, scrollY: entry.scrollY, triggerId: entry.triggerId, triggerKey: entry.triggerKey, savedAt: entry.savedAt});
     return entry;
   }
-
   function bindDetailLinkTracking(doc = typeof document === "object" ? document : null, win = typeof window === "object" ? window : null, storage = null) {
-    if (!doc || typeof doc.addEventListener !== "function") return;
-    if (doc._machineryDetailClickBound) return;
+    if (!doc || typeof doc.addEventListener !== "function" || doc._machineryDetailClickBound) return;
     doc._machineryDetailClickBound = true;
-    doc.addEventListener("click", event => {
-      const anchor = event?.target?.closest?.("a[href]");
-      if (!anchor) return;
-      recordOutgoingDetailNav(anchor, win, storage);
-    }, true);
+    doc.addEventListener("click", ev => { const a = ev?.target?.closest?.("a[href]"); if (a) recordOutgoingDetailNav(a, win, storage); }, true);
   }
-
-  function findTriggerElement(doc, record) {
-    if (!doc || !record) return null;
-    if (record.triggerId && typeof doc.getElementById === "function") {
-      const byId = doc.getElementById(record.triggerId);
-      if (byId) return byId;
-    }
-    if (record.triggerKey && typeof doc.querySelectorAll === "function") {
+  function findTriggerElement(doc, rec) {
+    if (!doc || !rec) return null;
+    if (rec.triggerId && typeof doc.getElementById === "function") { const el = doc.getElementById(rec.triggerId); if (el) return el; }
+    if (rec.triggerKey && typeof doc.querySelectorAll === "function") {
       for (const el of doc.querySelectorAll("a[href], button[data-detail-trigger], [data-detail-trigger]")) {
-        if (el.dataset?.detailTrigger === record.triggerKey || el.getAttribute?.("href") === record.triggerKey) {
-          return el;
-        }
+        if (el.dataset?.detailTrigger === rec.triggerKey || el.getAttribute?.("href") === rec.triggerKey) return el;
       }
     }
     return null;
   }
-
-  function restoreReturnPosition(
-    doc = typeof document === "object" ? document : null,
-    win = typeof window === "object" ? window : null,
-    storage = null,
-  ) {
-    const pending = readJsonStore(storage, NAV_RESTORE_KEY);
-    if (!pending || !win?.location) return false;
+  function restoreReturnPosition(doc = typeof document === "object" ? document : null, win = typeof window === "object" ? window : null, storage = null) {
+    const p = readJsonStore(storage, NAV_RESTORE_KEY);
+    if (!p || !win?.location) return false;
     const curPath = normalizeTopBarPath(win.location.pathname || "/") || (win.location.pathname || "/");
     const curUrl = `${curPath}${win.location.search || ""}${win.location.hash || ""}`;
-    if (pending.url !== curUrl && pending.fromPath !== curPath) return false;
-    // Expire stale return records older than 30 minutes.
-    if (typeof pending.savedAt === "number" && Date.now() - pending.savedAt > 30 * 60 * 1000) {
-      writeJsonStore(storage, NAV_RESTORE_KEY, null);
-      return false;
-    }
-    const trigger = findTriggerElement(doc, pending);
-    const hasTrigger = Boolean(trigger);
-    const scrollTarget = typeof pending.scrollY === "number" && pending.scrollY > 0 ? pending.scrollY : 0;
-    if (typeof win.scrollTo === "function") win.scrollTo(0, scrollTarget);
-    if (trigger && typeof trigger.focus === "function") {
-      try { trigger.focus({preventScroll: true}); } catch { trigger.focus(); }
-    }
-    // Consume once we matched the trigger (or when there was no trigger key to wait for).
-    if (hasTrigger || (!pending.triggerId && !pending.triggerKey)) {
-      writeJsonStore(storage, NAV_RESTORE_KEY, null);
-      return true;
-    }
+    if (p.url !== curUrl && p.fromPath !== curPath) return false;
+    if (typeof p.savedAt === "number" && Date.now() - p.savedAt > 30 * 60 * 1000) { writeJsonStore(storage, NAV_RESTORE_KEY, null); return false; }
+    const trigger = findTriggerElement(doc, p);
+    win.scrollTo?.(0, typeof p.scrollY === "number" && p.scrollY > 0 ? p.scrollY : 0);
+    if (trigger?.focus) { try { trigger.focus({preventScroll: true}); } catch { trigger.focus(); } }
+    if (trigger || (!p.triggerId && !p.triggerKey)) { writeJsonStore(storage, NAV_RESTORE_KEY, null); return true; }
     return false;
   }
-
   function createDetailRouter(config) {
     const doc = config.doc || (typeof document === "object" ? document : null);
     const win = config.win || (typeof window === "object" ? window : null);
@@ -518,275 +254,113 @@
     const pageLabel = config.pageLabel || pageLabelForPath(pageUrl);
     const views = config.views && typeof config.views === "object" ? config.views : {};
     const resolveEl = ref => (typeof ref === "string" ? doc?.getElementById?.(ref) : ref) || null;
-    let inPageReturn = null;
-    let crossPageReturn = null;
-    let lastRouteKey = null;
-    let lastRenderedDetail = null;
-    let lastData = undefined;
-    let closed = false;
-
+    let inPageReturn = null, crossPageReturn = null, lastRouteKey = null, lastRenderedDetail = null, lastData = undefined, closed = false;
+    const backLabel = () => crossPageReturn?.fromLabel || pageLabel;
     function lookupCrossPageReturn(rawHash) {
       const store = readJsonStore(storage, NAV_RETURN_KEY);
-      if (!store || typeof store !== "object") return null;
-      const key = `${pageUrl}${rawHash}`;
-      const hit = store[key];
-      if (!hit || hit.fromPath === pageUrl) return null;
-      if (typeof hit.savedAt === "number" && Date.now() - hit.savedAt > 30 * 60 * 1000) return null;
-      return hit;
+      const hit = store && typeof store === "object" ? store[`${pageUrl}${rawHash}`] : null;
+      return (!hit || hit.fromPath === pageUrl || (typeof hit.savedAt === "number" && Date.now() - hit.savedAt > 30 * 60 * 1000)) ? null : hit;
     }
-
-    function backLabelForCurrent() {
-      if (crossPageReturn?.fromLabel) return crossPageReturn.fromLabel;
-      return pageLabel;
-    }
-
     function buildDetailHtml(spec, route) {
-      const backLabel = backLabelForCurrent();
-      const backHtml = `<div class="detail-bar"><button type="button" class="detail-back" data-detail-back>`
-        + `<span aria-hidden="true">\u2039</span> ${escapeHtml(backLabel)}</button></div>`;
-      if (spec && spec.loading) {
-        const title = spec.title || "Loading\u2026";
-        const msg = spec.message || "Reading the latest data.";
-        return `<article class="detail-shell">${backHtml}`
-          + `<h2 class="detail-title" tabindex="-1">${escapeHtml(title)}</h2>`
-          + `<p class="detail-summary muted">${escapeHtml(msg)}</p></article>`;
-      }
-      if (!spec || spec.notFound) {
-        const title = spec?.title || "Not found";
-        const msg = spec?.message || "This item may have finished or been removed.";
-        return `<article class="detail-shell detail-not-found">${backHtml}`
-          + `<h2 class="detail-title" tabindex="-1">${escapeHtml(title)}</h2>`
-          + `<p class="detail-summary">${escapeHtml(msg)}</p>`
-          + `<div class="detail-actions"><button type="button" class="detail-back-action" data-detail-back>`
-          + `Back to ${escapeHtml(backLabel)}</button></div></article>`;
-      }
+      const bl = backLabel(), backHtml = `<div class="detail-bar"><button type="button" class="detail-back" data-detail-back><span aria-hidden="true">\u2039</span> ${escapeHtml(bl)}</button></div>`;
+      if (spec?.loading) return `<article class="detail-shell">${backHtml}<h2 class="detail-title" tabindex="-1">${escapeHtml(spec.title || "Loading\u2026")}</h2><p class="detail-summary muted">${escapeHtml(spec.message || "Reading the latest data.")}</p></article>`;
+      if (!spec || spec.notFound) return `<article class="detail-shell detail-not-found">${backHtml}<h2 class="detail-title" tabindex="-1">${escapeHtml(spec?.title || "Not found")}</h2><p class="detail-summary">${escapeHtml(spec?.message || "This item may have finished or been removed.")}</p><div class="detail-actions"><button type="button" class="detail-back-action" data-detail-back>Back to ${escapeHtml(bl)}</button></div></article>`;
       const badge = spec.headingBadgeHtml ? `<span class="detail-badge">${spec.headingBadgeHtml}</span>` : "";
       const summary = spec.summary ? `<p class="detail-summary">${escapeHtml(spec.summary)}</p>` : "";
-      const body = spec.bodyHtml
-        ? `<div class="detail-body">${spec.bodyHtml}</div>`
-        : (spec.factsHtml ? `<div class="detail-facts">${spec.factsHtml}</div>` : "");
-      const tech = spec.technicalHtml
-        ? `<details class="detail-tech"><summary>${escapeHtml(spec.technicalLabel || "Technical details")}</summary>`
-          + `<div class="detail-tech-body">${spec.technicalHtml}</div></details>`
-        : "";
-      return `<article class="detail-shell" data-detail-route="${escapeHtml(route.rawHash)}">${backHtml}`
-        + `<div class="detail-head"><h2 class="detail-title" tabindex="-1">${escapeHtml(spec.title || pageLabel)}</h2>${badge}</div>`
-        + `${summary}${body}${tech}</article>`;
+      const body = spec.bodyHtml ? `<div class="detail-body">${spec.bodyHtml}</div>` : (spec.factsHtml ? `<div class="detail-facts">${spec.factsHtml}</div>` : "");
+      const tech = spec.technicalHtml ? `<details class="detail-tech"><summary>${escapeHtml(spec.technicalLabel || "Technical details")}</summary><div class="detail-tech-body">${spec.technicalHtml}</div></details>` : "";
+      return `<article class="detail-shell" data-detail-route="${escapeHtml(route.rawHash)}">${backHtml}<div class="detail-head"><h2 class="detail-title" tabindex="-1">${escapeHtml(spec.title || pageLabel)}</h2>${badge}</div>${summary}${body}${tech}</article>`;
     }
-
-    function focusDetailTitle(detailEl) {
-      const heading = detailEl?.querySelector?.(".detail-title");
-      if (heading && typeof heading.focus === "function") {
-        try { heading.focus({preventScroll: true}); } catch { heading.focus(); }
-      }
-    }
-
     function restoreInPageOverview() {
-      const saved = inPageReturn;
-      inPageReturn = null;
-      if (saved) {
-        if (typeof win?.scrollTo === "function") win.scrollTo(0, saved.scrollY || 0);
-        const target = (saved.triggerEl && (!doc?.contains || doc.contains(saved.triggerEl)))
-          ? saved.triggerEl
-          : findTriggerElement(doc, saved);
-        if (target && typeof target.focus === "function") {
-          try { target.focus({preventScroll: true}); } catch { target.focus(); }
-        }
-      } else {
-        restoreReturnPosition(doc, win, storage);
-      }
+      const saved = inPageReturn; inPageReturn = null;
+      if (!saved) { restoreReturnPosition(doc, win, storage); return; }
+      win?.scrollTo?.(0, saved.scrollY || 0);
+      const target = (saved.triggerEl && (!doc?.contains || doc.contains(saved.triggerEl))) ? saved.triggerEl : findTriggerElement(doc, saved);
+      if (target?.focus) { try { target.focus({preventScroll: true}); } catch { target.focus(); } }
     }
-
     function sync(data = lastData) {
       if (closed) return null;
       if (arguments.length > 0) lastData = data;
-      const overviewEl = resolveEl(config.overview);
-      const detailEl = resolveEl(config.detail);
+      const overviewEl = resolveEl(config.overview), detailEl = resolveEl(config.detail);
       const route = parseDetailHash(win?.location?.hash || "", views);
-
       if (!route) {
         const wasDetail = lastRouteKey !== null;
-        lastRouteKey = null;
-        lastRenderedDetail = null;
-        crossPageReturn = null;
-        if (detailEl) {
-          detailEl.hidden = true;
-          detailEl.innerHTML = "";
-        }
+        lastRouteKey = null; lastRenderedDetail = null; crossPageReturn = null;
+        if (detailEl) { detailEl.hidden = true; detailEl.innerHTML = ""; }
         if (overviewEl) overviewEl.hidden = false;
-        if (wasDetail) {
-          restoreInPageOverview();
-          if (typeof config.onRouteChange === "function") config.onRouteChange(null);
-        } else {
-          restoreReturnPosition(doc, win, storage);
-        }
+        if (wasDetail) { restoreInPageOverview(); config.onRouteChange?.(null); }
+        else restoreReturnPosition(doc, win, storage);
         return null;
       }
-
-      const routeKey = route.rawHash;
-      const entering = routeKey !== lastRouteKey;
-      if (entering) {
-        crossPageReturn = inPageReturn ? null : lookupCrossPageReturn(route.rawHash);
-        lastRouteKey = routeKey;
-        lastRenderedDetail = null;
-      }
-
+      const entering = route.rawHash !== lastRouteKey;
+      if (entering) { crossPageReturn = inPageReturn ? null : lookupCrossPageReturn(route.rawHash); lastRouteKey = route.rawHash; lastRenderedDetail = null; }
       const renderer = Object.hasOwn(views, route.kind) ? views[route.kind] : null;
-      const spec = typeof renderer === "function"
-        ? renderer(route.parts, {
-          route,
-          data: lastData,
-          backLabel: backLabelForCurrent(),
-          pageUrl,
-          pageLabel,
-          open,
-          back,
-          toOverview,
-        })
-        : null;
+      const spec = typeof renderer === "function" ? renderer(route.parts, {route, data: lastData, backLabel: backLabel(), pageUrl, pageLabel, open, back, toOverview}) : null;
       const html = buildDetailHtml(spec, route);
-
       if (overviewEl) overviewEl.hidden = true;
       if (detailEl) {
         detailEl.hidden = false;
         if (entering) {
-          detailEl.innerHTML = html;
-          lastRenderedDetail = html;
-          if (typeof win?.scrollTo === "function") win.scrollTo(0, 0);
-          focusDetailTitle(detailEl);
+          detailEl.innerHTML = html; lastRenderedDetail = html; win?.scrollTo?.(0, 0);
+          const h = detailEl.querySelector?.(".detail-title");
+          if (h?.focus) { try { h.focus({preventScroll: true}); } catch { h.focus(); } }
         } else if (html !== lastRenderedDetail) {
-          // Live 30s update while reading: preserve focus and open <details> state.
-          const techWasOpen = Boolean(detailEl.querySelector?.("details.detail-tech")?.open);
-          if (typeof replaceHtmlPreservingFocus === "function" && doc && detailEl.contains?.(doc.activeElement)) {
-            replaceHtmlPreservingFocus(detailEl, html);
-          } else {
-            detailEl.innerHTML = html;
-          }
+          const techOpen = Boolean(detailEl.querySelector?.("details.detail-tech")?.open);
+          if (typeof replaceHtmlPreservingFocus === "function" && doc && detailEl.contains?.(doc.activeElement)) replaceHtmlPreservingFocus(detailEl, html);
+          else detailEl.innerHTML = html;
           lastRenderedDetail = html;
-          if (techWasOpen) {
-            const techEl = detailEl.querySelector?.("details.detail-tech");
-            if (techEl) techEl.open = true;
-          }
+          if (techOpen) { const t = detailEl.querySelector?.("details.detail-tech"); if (t) t.open = true; }
         }
       }
-      if (entering && typeof config.onRouteChange === "function") config.onRouteChange(route);
+      if (entering) config.onRouteChange?.(route);
       return route;
     }
-
     function open(kind, parts = [], triggerEl = null) {
       const targetHash = detailHref("", kind, ...(Array.isArray(parts) ? parts : [parts]));
       if (!targetHash) return;
-      if (!lastRouteKey) {
-        inPageReturn = {
-          scrollY: typeof win?.scrollY === "number" ? win.scrollY : 0,
-          triggerEl,
-          triggerId: triggerEl?.id || null,
-          triggerKey: triggerEl?.dataset?.detailTrigger || triggerEl?.getAttribute?.("href") || targetHash,
-        };
-      }
-      if (win?.location) {
-        if (win.location.hash !== targetHash) win.location.hash = targetHash;
-        else sync();
-      }
+      if (!lastRouteKey) inPageReturn = {scrollY: typeof win?.scrollY === "number" ? win.scrollY : 0, triggerEl, triggerId: triggerEl?.id || null, triggerKey: triggerEl?.dataset?.detailTrigger || triggerEl?.getAttribute?.("href") || targetHash};
+      if (win?.location) { if (win.location.hash !== targetHash) win.location.hash = targetHash; else sync(); }
     }
-
     function toOverview() {
-      crossPageReturn = null;
-      inPageReturn = null;
+      crossPageReturn = null; inPageReturn = null;
       if (win?.location?.hash) {
         if (typeof win.history?.replaceState === "function") {
           win.history.replaceState(null, "", `${win.location.pathname || pageUrl}${win.location.search || ""}`);
-          sync();
-          if (typeof win.scrollTo === "function") win.scrollTo(0, 0);
-          return;
+          sync(); win.scrollTo?.(0, 0); return;
         }
         win.location.hash = "";
       }
-      sync();
-      if (typeof win?.scrollTo === "function") win.scrollTo(0, 0);
+      sync(); win?.scrollTo?.(0, 0);
     }
-
     function back() {
-      if (inPageReturn && typeof win?.history?.back === "function") {
-        win.history.back();
-        return;
-      }
+      if (inPageReturn && typeof win?.history?.back === "function") { win.history.back(); return; }
       if (crossPageReturn) {
-        const origin = crossPageReturn;
-        writeJsonStore(storage, NAV_RESTORE_KEY, {
-          url: origin.fromUrl,
-          fromPath: origin.fromPath,
-          scrollY: origin.scrollY,
-          triggerId: origin.triggerId,
-          triggerKey: origin.triggerKey,
-          savedAt: Date.now(),
-        });
-        if (typeof win?.history?.back === "function" && (win.history.length === undefined || win.history.length > 1)) {
-          win.history.back();
-          return;
-        }
-        if (win?.location) {
-          win.location.href = origin.fromUrl;
-          return;
-        }
+        const o = crossPageReturn;
+        writeJsonStore(storage, NAV_RESTORE_KEY, {url: o.fromUrl, fromPath: o.fromPath, scrollY: o.scrollY, triggerId: o.triggerId, triggerKey: o.triggerKey, savedAt: Date.now()});
+        if (typeof win?.history?.back === "function" && (win.history.length === undefined || win.history.length > 1)) { win.history.back(); return; }
+        if (win?.location) { win.location.href = o.fromUrl; return; }
       }
       toOverview();
     }
-
-    function onHashChange() {
-      sync();
-    }
-
-    function onDetailClick(event) {
-      const btn = event?.target?.closest?.("[data-detail-back]");
-      if (btn) {
-        event.preventDefault();
-        back();
+    const onHashChange = () => sync();
+    const onDetailClick = ev => { if (ev?.target?.closest?.("[data-detail-back]")) { ev.preventDefault(); back(); } };
+    const onDocClick = ev => {
+      const a = ev?.target?.closest?.("a[href]"); if (!a || !win?.location) return;
+      const href = a.getAttribute?.("href") || "", t = resolveHrefTarget(href, win.location);
+      if (t && t.samePage && Object.hasOwn(views, t.parsed.kind) && !lastRouteKey) {
+        inPageReturn = {scrollY: typeof win.scrollY === "number" ? win.scrollY : 0, triggerEl: a, triggerId: a.id || null, triggerKey: a.dataset?.detailTrigger || href};
       }
-    }
-
-    function onDocClick(event) {
-      const anchor = event?.target?.closest?.("a[href]");
-      if (!anchor || !win?.location) return;
-      const href = anchor.getAttribute?.("href") || "";
-      const target = resolveHrefTarget(href, win.location);
-      if (!target || !target.samePage || !Object.hasOwn(views, target.parsed.kind)) return;
-      if (!lastRouteKey) {
-        inPageReturn = {
-          scrollY: typeof win.scrollY === "number" ? win.scrollY : 0,
-          triggerEl: anchor,
-          triggerId: anchor.id || null,
-          triggerKey: anchor.dataset?.detailTrigger || href,
-        };
-      }
-    }
-
-    function onPageShow() {
-      if (!parseDetailHash(win?.location?.hash || "", views)) {
-        restoreReturnPosition(doc, win, storage);
-      }
-    }
-
+    };
+    const onPageShow = () => { if (!parseDetailHash(win?.location?.hash || "", views)) restoreReturnPosition(doc, win, storage); };
     const detailElInit = resolveEl(config.detail);
-    if (detailElInit && typeof detailElInit.addEventListener === "function") {
-      detailElInit.addEventListener("click", onDetailClick);
-    }
-    if (doc && typeof doc.addEventListener === "function") {
-      doc.addEventListener("click", onDocClick, true);
-    }
-    if (win && typeof win.addEventListener === "function") {
-      win.addEventListener("hashchange", onHashChange);
-      win.addEventListener("pageshow", onPageShow);
-    }
+    detailElInit?.addEventListener?.("click", onDetailClick);
+    doc?.addEventListener?.("click", onDocClick, true);
+    win?.addEventListener?.("hashchange", onHashChange);
+    win?.addEventListener?.("pageshow", onPageShow);
     const router = {
-      render: sync,
-      open,
-      back,
-      toOverview,
-      current: () => parseDetailHash(win?.location?.hash || "", views),
+      render: sync, open, back, toOverview, current: () => parseDetailHash(win?.location?.hash || "", views),
       destroy: () => {
-        closed = true;
-        if (activeDetailRouter === router) activeDetailRouter = null;
+        closed = true; if (activeDetailRouter === router) activeDetailRouter = null;
         detailElInit?.removeEventListener?.("click", onDetailClick);
         doc?.removeEventListener?.("click", onDocClick, true);
         win?.removeEventListener?.("hashchange", onHashChange);

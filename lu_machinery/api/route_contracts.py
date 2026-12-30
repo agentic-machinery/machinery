@@ -1209,15 +1209,15 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "index.html",
         "/machinery",
-        "Home: what needs you, what is wrong, what runs by project (with tap-to-open agents), "
-        "what finished in 24 hours, which accounts run out before they are full again, an optional "
-        "Talk to the CTO link, and a closed Other pages list.",
+        "Home: three desktop columns showing Needs you, Stands still, Works now by project, "
+        "New since yesterday (page history versions, landed journal links, and unread lessons), "
+        "Accounts (working accounts and unused credit), and Problems.",
         "GET /api/monitor/brief/v1.",
         "HTTP reads every 30 seconds; a local one-second monotonic clock advances every section's age and marks "
-        "stale or unreadable readings explicitly without showing zero while preserving focus, selection and opened disclosures.",
+        "old or unreadable readings explicitly without showing zero while preserving focus and selection.",
         ("humans", "operators"),
         "The Monitor home page; full project, budget, health and legacy views live on their dedicated pages.",
-        "medium if a stale reading is read as current",
+        "medium if an old reading is read as current",
         "keep as the machinery home",
         label="Home",
         nav_group="home",

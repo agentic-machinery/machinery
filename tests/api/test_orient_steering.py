@@ -1847,3 +1847,116 @@ def test_monitor_brief_home_repairs_survive_25_planning_blockers_and_weekly_mete
     # Codex b has a stale meter -> unmeasured (and excluded from unforecast_primary_count so it is not double-counted).
     assert brief["running_out"]["unmeasured_weekly_accounts"] == ["Codex b"]
     assert brief["running_out"]["unforecast_primary_count"] == 1
+
+
+def test_monitor_brief_new_home_sections_and_unreadable_states(tmp_path, monkeypatch, clean_caches):
+    """Defect class (#3973 AC-01): prompt_surprises, unread_lessons, new_since_yesterday (<=25 bound),
+    or stands_still drops items, leaks private/unlinked rows, or shows 0 when sources are unreadable."""
+    from fastapi.responses import JSONResponse
+
+    from lu_machinery.api import journal_router, page_life_router, prompts_router, session_streams_router
+
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("public", "learn-ukrainian/learn-ukrainian.github.io")}))
+    monkeypatch.setattr(prompts_router, "view", lambda _dir, _now, waits=None: {
+        "as_of": _z(_NOW),
+        "surprises": {
+            "readable": True,
+            "shown": [
+                {"reported": True, "verdict": None, "status": "finished", "title": "Verb map", "project": "Learn Ukrainian", "private": False, "day": "2026-12-30"},
+                {"reported": False, "verdict": None, "status": "finished", "title": "Secret", "project": "SecretProj", "private": True, "day": "2026-12-29"},
+                {"reported": True, "verdict": "loved", "status": "finished", "title": "Done", "project": "Learn Ukrainian", "private": False, "day": "2026-12-29"},
+                {"reported": False, "verdict": None, "status": "running", "title": "Running", "project": "Learn Ukrainian", "private": False, "day": "2026-12-30"},
+            ],
+        },
+    })
+    pages_snap = {
+        "availability": "ok",
+        "collected_at": _z(_NOW),
+        "pages": {
+            **{
+                f"a1/lesson-{i:02d}": {
+                    "kind": "a1", "slug": f"lesson-{i:02d}", "title": f"Lesson {i}",
+                    "url": f"/a1/lesson-{i:02d}/", "published_at": _z(_NOW - timedelta(hours=i % 12)),
+                    "plan_status": "planned",
+                    "places": {"public_site": {"public": True, "state": "public", "url": f"https://learn-ukrainian.github.io/a1/lesson-{i:02d}/"}},
+                    "versions": {"selected": {"version": "1.2", "date": (_NOW - timedelta(days=i % 2)).date().isoformat(), "change": "Updated exercises."}},
+                    "steps": [{"id": "owner_read", "status": "missing" if i <= 3 else "done"}],
+                }
+                for i in range(1, 28)
+            },
+            "bio/old-entry": {
+                "kind": "bio", "slug": "old-entry", "title": "Old biography",
+                "url": "/bio/old-entry/", "published_at": _z(_NOW - timedelta(days=5)),
+                "plan_status": "planned",
+                "places": {"public_site": {"public": True, "state": "public", "url": "https://learn-ukrainian.github.io/bio/old-entry/"}},
+                "versions": {"selected": {"version": "1.0", "date": (_NOW - timedelta(days=5)).date().isoformat(), "change": "Initial."}},
+                "steps": [],
+            },
+        },
+    }
+    monkeypatch.setattr(page_life_router, "stored_snapshot", lambda _ctx, schedule_refresh=False: (pages_snap, 10.0))
+    with journal_router._JOURNAL_HTTP_CACHE_LOCK:
+        journal_router._JOURNAL_HTTP_CACHE[(tmp_path, None, None, "7d")] = (
+            1.0,
+            {
+                "availability": "available", "observed_at": _z(_NOW), "total": 2, "next_offset": None,
+                "projects": [{"key": "public", "label": "Learn Ukrainian", "private": False}],
+                "entries": [
+                    {"id": 1, "type": "landed", "project": "public", "occurred_at": _z(_NOW - timedelta(hours=2)),
+                     "headline": "feat(a1): Add lesson audio", "links": [{"label": "PR", "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/10"}]},
+                    {"id": 2, "type": "landed", "project": "public", "occurred_at": _z(_NOW - timedelta(hours=3)),
+                     "headline": "Unlinked landed change", "links": []},
+                ],
+            },
+        )
+    monkeypatch.setattr(session_streams_router, "coordinator_status", lambda _req, _ctx: JSONResponse({
+        "registry_available": True, "reporting_policy_available": True,
+        "coordinators": [
+            {"name": "History and lives", "owner_state": "unowned", "state": "missing", "attention": False},
+            {"name": "Our films", "owner_state": "ended_without_successor", "state": "finished", "attention": True, "attention_reason": "ended_without_successor"},
+        ],
+    }, headers={"x-snapshot-age-s": "5"}))
+    monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda _ctx, schedule_refresh=False: ({
+        "status": "ok", "observed_at": _z(_NOW), "repositories": [{
+            "key": "public", "name": "Learn Ukrainian", "repository": "learn-ukrainian/learn-ukrainian.github.io",
+            "private": False, "status": "ok", "open_total": 3, "default_branch": {"ci": "success"},
+            "pull_requests": [
+                {"number": 11, "title": "Add A1 lesson 15", "draft": False, "ci": "success", "merge_state": "clean",
+                 "created_at": _z(_NOW - timedelta(days=3)), "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/11"},
+                {"number": 12, "title": "Fix lesson 12 audio", "draft": False, "ci": "success", "merge_state": "clean",
+                 "created_at": _z(_NOW - timedelta(days=1)), "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/12"},
+                {"number": 13, "title": "Draft lesson 16", "draft": True, "ci": "success", "merge_state": "clean",
+                 "created_at": _z(_NOW - timedelta(days=5)), "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/13"},
+            ],
+        }],
+    }, 5.0))
+
+    brief = orient_steering.build_brief(ctx, now=_NOW)
+    # Prompt surprises: 2 (1 needs_verdict, 1 unshown private), excludes loved and running.
+    assert brief["prompt_surprises"]["total"] == 2
+    assert [s["kind"] for s in brief["prompt_surprises"]["items"]] == ["needs_verdict", "unshown"]
+    assert brief["prompt_surprises"]["items"][1]["title"] is None
+    assert brief["prompt_surprises"]["items"][1]["project"] is None
+    # Unread lessons: 3 (lessons 1..3 have owner_read=missing).
+    assert brief["unread_lessons"]["total"] == 3
+    # New since yesterday: 27 pages + 1 linked landed journal (excludes old-entry and unlinked journal), capped at 25 items.
+    assert brief["new_since_yesterday"]["total"] == 28
+    assert len(brief["new_since_yesterday"]["items"]) == 25
+    journal_rows = [i for i in brief["new_since_yesterday"]["items"] if i["kind"] == "journal"]
+    assert journal_rows and journal_rows[0]["title"] == "Add lesson audio"  # commit prefix stripped
+    # Stands still: 2 areas without lead + 2 waiting lessons (oldest = 3 days ago; draft excluded).
+    assert brief["stands_still"]["areas_without_lead_total"] == 2
+    assert brief["stands_still"]["waiting_lessons"]["total"] == 2
+    assert brief["stands_still"]["waiting_lessons"]["oldest_at"] == _z(_NOW - timedelta(days=3))
+
+    # Unreadable page history & prompts never report 0.
+    monkeypatch.setattr(page_life_router, "stored_snapshot", lambda _ctx, schedule_refresh=False: None)
+    monkeypatch.setattr(prompts_router, "view", lambda *_a, **_kw: (_ for _ in ()).throw(prompts_router.calendar.CalendarError("missing")))
+    _clear_brief_caches()
+    unreadable_brief = orient_steering.build_brief(ctx, now=_NOW)
+    assert unreadable_brief["prompt_surprises"]["state"] == "unknown"
+    assert unreadable_brief["prompt_surprises"]["total"] is None
+    assert unreadable_brief["unread_lessons"]["state"] == "unknown"
+    assert unreadable_brief["unread_lessons"]["total"] is None
+    assert unreadable_brief["new_since_yesterday"]["total"] is None

@@ -322,7 +322,7 @@ def test_home_hides_stale_subscription_quota_and_api_balances():
         + "\nglobalThis.renderUsage = renderUsage; globalThis.renderPrepaidCredits = renderPrepaidCredits;\n})();\n"
         + "(() => {\n"
         + home_script
-        + "\nglobalThis.renderBudget = renderBudget;\n})();\n"
+        + "\nglobalThis.renderAccounts = renderAccounts;\n})();\n"
         + r"""
 const row = {account: 'Codex a', pool: 'codex:a', reading: {status: 'fresh', age_s: 60, read_at: '2026-11-12T00:00:00Z'},
   used_pct: 30, resets_at: '2099-01-02T03:04:00Z', verdict: 'ok',
@@ -340,8 +340,8 @@ for (const reading of [{...row.reading, age_s: 1800}, {...row.reading, status: '
   assert.doesNotMatch(html, /70% left|61% left|84%|91 units|37\.2|2099-01-02|18 pp|lasts to reset|unspent headroom/);
   assert.match(html, /data-label="Plan end"[^>]*>unknown/);
 }
-assert.match(renderBudget({running_out: {source: 'ai_accounts', state: 'unknown', age_s: null, bound_s: 900, reason: 'stale_reading', items: []}}), /Could not read account budgets/);
-assert.match(renderBudget({running_out: {source: 'ai_accounts', state: 'stale', age_s: 1200, bound_s: 900, items: [], unknown_count: 1}}), /Old reading/);
+assert.match(renderAccounts({running_out: {source: 'ai_accounts', state: 'unknown', age_s: null, bound_s: 900, reason: 'stale_reading', items: []}}).html, /Could not read accounts/);
+assert.match(renderAccounts({running_out: {source: 'ai_accounts', state: 'stale', age_s: 1200, bound_s: 900, items: [], unknown_count: 1}}).html, /New numbers come in about half a minute/);
 const renderSignIn = accounts => Machinery.renderAccountTable(Machinery.accountRowsFromBriefPace({accounts}));
 const noReader = renderSignIn([{...row, sign_in: {reason: 'no_sign_in_reader'}}]);
 assert.match(noReader, /no reader/);
@@ -516,6 +516,10 @@ const emptyBrief = {
   lead: {kind: 'quiet', headline: 'Nothing needs you.', reason: null, target: null},
   projects: [],
   needs_answer: {source: 'owner_waits', state: 'fresh', age_s: 5, bound_s: 60, total: 0, items: [], owner_waits: {availability: 'available', items: []}},
+  prompt_surprises: {source: 'prompts', state: 'fresh', age_s: 5, bound_s: 300, total: 0, items: []},
+  unread_lessons: {source: 'page_history', state: 'fresh', age_s: 5, bound_s: 300, total: 0, url: '/pages'},
+  new_since_yesterday: {source: 'page_history,journal', state: 'fresh', age_s: 5, bound_s: 300, sources: {pages: {state: 'fresh', age_s: 5, bound_s: 300}, journal: {state: 'fresh', age_s: 5, bound_s: 300}}, total: 0, items: []},
+  stands_still: {source: 'coordinators,projects,waiting_lessons', state: 'fresh', age_s: 5, bound_s: 60, sources: {areas: {state: 'fresh', age_s: 5, bound_s: 60}, projects: {state: 'fresh', age_s: 5, bound_s: 60}, waiting_lessons: {state: 'fresh', age_s: 5, bound_s: 60}}, areas_without_lead: [], areas_without_lead_total: 0, idle_projects: [], idle_projects_total: 0, waiting_lessons: {state: 'fresh', age_s: 5, bound_s: 60, total: 0, oldest_at: null}},
   blocked: {source: 'coordinators,pull_requests,planning,sign_ins', state: 'fresh', age_s: 5, bound_s: 60, sources: {coordinators: {state: 'fresh', age_s: 5, bound_s: 60, problem: false}, pull_requests: {state: 'fresh', age_s: 5, bound_s: 60}, planning: {state: 'fresh', age_s: 5, bound_s: 60}, sign_ins: {state: 'fresh', age_s: 5, bound_s: 60}}, items: [], total: 0, private_count: 0, more_url: '/projects'},
   running_out: {source: 'ai_accounts', state: 'fresh', age_s: 5, bound_s: 900, items: [], total: 0, runs_out_count: 0, unspent_count: 0, fine_count: 1, unknown_count: 0, more_url: '/subscriptions'},
   delivered: {source: 'milestones_history', state: 'fresh', age_s: 5, bound_s: 5400, sources: {milestones_history: {state: 'fresh', age_s: 5, bound_s: 5400}}, items: [], total_24h: 0, private_24h_total: 0, unreadable_repositories: [], more_url: '/projects'},
@@ -538,16 +542,17 @@ globalThis.fetch = async (url) => {
     `<a href="https://github.com/new-owner/machinery/blob/main/CHANGELOG.md#v${VERSION}" title="What changed in this release">lu-machinery ${VERSION}</a>`);
   const status = document.getElementById('last-refresh');
   const retry = document.getElementById('refresh-retry');
-  assert.match(status.textContent, /^Couldn't refresh, \d{2}:\d{2}:\d{2} UTC$/);
+  assert.match(status.textContent, /^Couldn't refresh, /);
+  assert.doesNotMatch(status.textContent, /UTC/);
   assert.equal(retry.hidden, false);
-  assert.match(document.getElementById('home-wrong-content').innerHTML, /couldn(?:&#39;|')t load/i);
+  assert.match(document.getElementById('home-problems-content').innerHTML, /Could not read Home:/);
   failBrief = false;
   await refreshBrief();
-  assert.match(status.textContent, /\d{1,2} December, \d{2}:\d{2}/);
+  assert.match(status.textContent, /15 December/);
   assert.equal(retry.hidden, true);
   assert.doesNotMatch(status.textContent, /Couldn't refresh/);
-  assert.doesNotMatch(document.getElementById('home-wrong-content').innerHTML, /couldn(?:&#39;|')t load/i);
-  assert.match(document.getElementById('home-needs-content').innerHTML, /Nothing needs you\./);
+  assert.doesNotMatch(document.getElementById('home-problems-content').innerHTML, /Could not read Home:/);
+  assert.match(document.getElementById('home-needs-content').innerHTML, /Nothing waits\./);
 })().catch(error => {console.error(error); process.exitCode = 1;});
 """
     )
@@ -574,7 +579,7 @@ def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
         return found
 
     live = live_regions(index_page)
-    for panel in ("home-needs", "home-wrong", "home-runs", "home-finished", "home-budget"):
+    for panel in ("home-needs", "home-still", "home-runs", "home-new", "home-accounts", "home-problems"):
         assert live.get(f"{panel}-status") == "polite", panel
     assert (dashboards / "projects.html").read_text().count('aria-live="polite"') == 1
     subs_page = (dashboards / "subscriptions.html").read_text()
@@ -665,11 +670,11 @@ globalThis.fetch = async (url) => {
 (async () => {
   await overview.refreshBrief();
   const status = document.getElementById('last-refresh');
-  assert.match(status.textContent, /^Not available in this view, \d{2}:\d{2}:\d{2} UTC$/);
+  assert.match(status.textContent, /^Not available in this view, /);
+  assert.doesNotMatch(status.textContent, /UTC|Couldn't refresh/);
   assert.equal(document.getElementById('refresh-retry').hidden, true);
-  assert.doesNotMatch(status.textContent, /Couldn't refresh/);
-  assert.match(document.getElementById('home-wrong-content').innerHTML, /not available in this view/);
-  assert.doesNotMatch(document.getElementById('home-wrong-content').innerHTML, /class="error"|couldn't load/);
+  assert.match(document.getElementById('home-problems-content').innerHTML, /not available in this view/);
+  assert.doesNotMatch(document.getElementById('home-problems-content').innerHTML, /class="error"|couldn't load/);
   await fleetRunner.refreshAll();
   assert.match(status.textContent, /^Updated \d{2}:\d{2}:\d{2} UTC \u00b7 every 30 s$/);
   assert.equal(document.getElementById('refresh-retry').hidden, true);
@@ -700,24 +705,25 @@ def test_overview_headroom_colours_and_working_now_panel():
     _node(
         _DOM
         + _machinery_js_prelude()
-        + "(() => {\n" + home_script + "\nglobalThis.renderBudget = renderBudget;\n})();\n"
+        + "(() => {\n" + home_script + "\nglobalThis.renderAccounts = renderAccounts;\n})();\n"
         + r"""
 const now = Date.parse('2030-01-10T00:00:00Z');
-const html = renderBudget({
-  running_out: {
-    source: 'ai_accounts', state: 'fresh', age_s: 30, bound_s: 900, unknown_count: 1,
-    unmeasured_weekly_accounts: ['Claude a'],
-    items: [
-      {category: 'runs_out', account: 'Codex a', window: 'session', kind_label: '5-hour', exhausted: true, comes_back_at: '2030-01-10T03:00:00Z'},
-      {category: 'runs_out', account: 'Codex b', window: 'weekly', kind_label: 'Weekly', exhausted: false, runs_out_at: '2030-01-10T12:00:00Z', comes_back_at: '2030-01-12T00:00:00Z'},
-      {category: 'unspent', account: 'Claude b', window: 'weekly', kind_label: 'Weekly', severity: 'amber', forecast: '10 % left over'},
+const html = renderAccounts({
+  pace: {
+    state: 'fresh', age_s: 30, bound_s: 900,
+    accounts: [
+      {pool: 'codex:a', account: 'Codex a', reading_status: 'fresh', used_pct: 100, exhausted: true, verdict: 'used_up', resets_at: '2030-01-11T03:00:00Z'},
+      {pool: 'codex:b', account: 'Codex b', reading_status: 'fresh', used_pct: 70, verdict: 'too_fast', runs_out_at: '2030-01-10T12:00:00Z', resets_at: '2030-01-12T00:00:00Z'},
+      {pool: 'claude:a', account: 'Claude a', reading_status: 'missing', used_pct: null, verdict: 'unknown'},
+      {pool: 'claude:b', account: 'Claude b', reading_status: 'fresh', used_pct: 20, verdict: 'ok'},
     ],
   },
-}, null, now);
-assert.match(html, /Codex a \(5-hour\).*used up now/);
-assert.match(html, /Codex b.*runs out about/);
-assert.doesNotMatch(html, /Claude b/, 'Home Budget must name only accounts that run out before reset');
-assert.match(html, /Not measured: Claude a/);
+  running_out: {source: 'ai_accounts', state: 'fresh', age_s: 30, bound_s: 900, items: []},
+}, null, now).html;
+assert.match(html, /Codex a.*0%.*back/);
+assert.match(html, /Codex b.*30%.*out/);
+assert.match(html, /Claude a.*not measured/);
+assert.match(html, /Claude b.*80%.*enough/);
 """
     )
 
@@ -980,6 +986,16 @@ const briefPayload = {
   lead: {kind: 'quiet', headline: 'Nothing needs you.', reason: null, target: null},
   projects: [],
   needs_answer: {source: 'owner_waits', state: 'fresh', age_s: 10, bound_s: 60, total: 0, items: [], owner_waits: {availability: 'available', items: []}},
+  prompt_surprises: {source: 'prompts', state: 'fresh', age_s: 10, bound_s: 300, total: 0, items: []},
+  unread_lessons: {source: 'page_history', state: 'fresh', age_s: 10, bound_s: 300, total: 0, url: '/pages'},
+  new_since_yesterday: {source: 'page_history,journal', state: 'fresh', age_s: 10, bound_s: 5400,
+    sources: {pages: {source: 'page_history', state: 'fresh', age_s: 10, bound_s: 5400},
+      journal: {source: 'journal', state: 'fresh', age_s: 10, bound_s: 5400}},
+    total: 0, items: []},
+  stands_still: {source: 'coordinators,projects,waiting_lessons', state: 'fresh', age_s: 10, bound_s: 60,
+    sources: {areas: {state: 'fresh', age_s: 10, bound_s: 60}, projects: {state: 'fresh', age_s: 10, bound_s: 60}, waiting_lessons: {state: 'fresh', age_s: 10, bound_s: 60}},
+    areas_without_lead: [], areas_without_lead_total: 0, idle_projects: [], idle_projects_total: 0,
+    waiting_lessons: {state: 'fresh', age_s: 10, bound_s: 60, total: 0, oldest_at: null}},
   blocked: {source: 'coordinators,pull_requests,planning,sign_ins', state: 'fresh', age_s: 10, bound_s: 60,
     sources: {coordinators: {source: 'coordinators', state: 'fresh', age_s: 10, bound_s: 60, problem: false},
       pull_requests: {source: 'pull_requests', state: 'fresh', age_s: 10, bound_s: 60},
@@ -1010,21 +1026,21 @@ globalThis.fetch = async (url) => {
     await refreshBrief();
     // Home fetches ONLY /api/monitor/brief/v1.
     assert.deepEqual(fetches, ['/api/monitor/brief/v1']);
-    assert.match(document.getElementById('home-needs-content').innerHTML, /Nothing needs you\./);
-    assert.match(document.getElementById('home-wrong-content').innerHTML, /Everything works\./);
+    assert.match(document.getElementById('home-needs-content').innerHTML, /Nothing waits\./);
+    assert.match(document.getElementById('home-problems-content').innerHTML, /Nothing you use is down/);
 
-    // Without reloading, advancing clock past 60s turns sections stale.
+    // Without reloading, advancing clock past 60s turns sections stale with plain reader-clock wording.
     briefReading = {...briefReading, receivedAt: fixedNow, receivedMono: undefined, _heldElapsedS: 0};
     paintBrief(fixedNow + 70000);
-    assert.match(document.getElementById('home-wrong-content').innerHTML, /Old reading:/);
+    assert.match(document.getElementById('home-problems-content').innerHTML, /New numbers come in about half a minute/);
 
     // Focus preservation: setHtmlStable does not clobber an element containing document.activeElement.
     const focusedChild = {};
-    const target = document.getElementById('home-finished-content');
+    const target = document.getElementById('home-new-content');
     target.contains = node => node === focusedChild;
     document.activeElement = focusedChild;
     const beforeFocus = target.innerHTML;
-    setHtmlStable('home-finished-content', '<p>replaced</p>');
+    setHtmlStable('home-new-content', '<p>replaced</p>');
     assert.equal(target.innerHTML, beforeFocus);
     document.activeElement = null;
     paintBrief(fixedNow + 3 * 5400000);
@@ -1846,337 +1862,303 @@ def test_stacked_cards_keep_line_breaks_and_block_cells_on_phone():
     assert re.search(r"#last-refresh\s*\{[^}]*text-overflow:\s*ellipsis\s*;", mobile)
 
 
-def test_home_needs_rule_prevents_contradictions_and_separates_wrong():
-    """Defect class (#3973): Home shows contradicting lines ('Needs your answer' + 'Blocked:' + 'Nothing is waiting'),
-    puts a missing coordinator or blocked PR into 'What needs you', or hides unreadable sources behind zero."""
+def test_home_needs_rule_prevents_contradictions_and_separates_problems():
+    """Defect class (#3973 AC-01): Needs you prints 'Nothing waits.' while a question, surprise, sign-in, or
+    owner alert waits or while a source is unreadable; or Problems prints 'Nothing you use is down' when a source is unmeasured."""
     _node(_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nstartBrief();") + r"""
-const now = Date.parse('2026-12-30T11:30:00Z');
-const fresh = {state: 'fresh', age_s: 5, bound_s: 180};
+const now = new Date(2026, 11, 30, 14, 0, 0).getTime();
+const obsNow = new Date(now - 5000).toISOString();
+const fresh = {state: 'fresh', age_s: 5, bound_s: 180, observed_at: obsNow};
 
-// 1. Nothing waiting on owner, even when coordinators/PRs/limits are broken and brief.lead says "Blocked: ...":
-//    "What needs you" says so in one line, never contradicts itself, and never includes coordinators or PRs.
+// 1. All readable and empty -> "Nothing waits." in Needs you; "Nothing you use is down" in Problems.
 const quietBrief = {
-  lead: {kind: 'blocked', headline: 'Blocked: Our films (ended without a successor)', target: '/fleet#owners'},
   needs_answer: {...fresh, total: 0, items: []},
+  prompt_surprises: {...fresh, total: 0, items: []},
   blocked: {
     ...fresh,
     sources: {coordinators: fresh, pull_requests: fresh, planning: fresh, sign_ins: fresh},
     items: [
-      {kind: 'coordinator', title: 'Our films', detail: 'ended without a successor', who: 'CTO / launcher'},
-      {kind: 'pull_request', project_name: 'machinery', title: 'Fix CI', detail: 'checks failed', who: 'PR author'},
-      {kind: 'issue', project_name: 'KubeDojo', title: 'Open ticket', detail: 'blocks 7 issues', who: 'KubeDojo lead'},
+      {kind: 'coordinator', title: 'Our films', detail: 'ended without a successor', who: 'CTO'},
+      {kind: 'pull_request', project_name: 'machinery', title: 'Fix CI', detail: 'checks failed', who: 'Nobody'},
     ],
   },
   machinery: {alerts: {...fresh, firing: 0, heartbeat: true, items: []}, failures: {...fresh, failed_work: 0}},
 };
 const needsQuiet = renderNeeds(quietBrief, null, now);
-assert.equal(needsQuiet.heading, 'What needs you');
-assert.match(needsQuiet.html, /Nothing needs you\./);
-assert.doesNotMatch(needsQuiet.html, /Blocked:|Our films|Fix CI|Needs your answer|Nothing is waiting for the owner/);
+assert.equal(needsQuiet.heading, 'Needs you');
+assert.match(needsQuiet.html, /Nothing waits\./);
+assert.doesNotMatch(needsQuiet.html, /Our films|Fix CI/);
 
-// Coordinator and unattended PR sit behind one calm closed repair line ("We are repairing 2 things"), no red heading;
-// ordinary planning tickets ("blocks 7 issues") leave Home.
-const wrong = renderWrong(quietBrief, null, now);
-assert.equal(wrong.heading, 'What is wrong');
-assert.equal(wrong.hasDown, false);
-assert.match(wrong.html, /We are repairing 2 things/);
-assert.match(wrong.html, /href="\/telemetry#list\/warnings"/);
-assert.doesNotMatch(wrong.html, /<details|Open ticket|blocks 7 issues|ended without a successor|CTO \/ launcher|PR author|See Health for causes/);
+const quietProblems = renderProblems(quietBrief, null, now);
+assert.equal(quietProblems.hasDown, false);
+assert.match(quietProblems.html, /Nothing you use is down · repairing 2 in background/);
+assert.match(quietProblems.html, /href="\/telemetry#list\/warnings"/);
 
-// 2. Sign-in (owner-only action), needs_owner alert, and owner wait appear in "What needs you";
-//    lane maps to plain area name; nothing duplicates into "What is wrong"; nothing to repair -> "Everything works.".
+// 2. Question (even with empty links -> gets Answer link), prompt surprise (waiting for word & unshown),
+//    sign-in, and needs_owner alert all appear in Needs you and NEVER show "Nothing waits.".
 const activeBrief = {
   needs_answer: {...fresh, total: 1, items: [
-    {id: 'C-1', lane: 'devops', what: 'May the second server restart at 14:00?', since: '2026-12-30T10:15:00Z', links: []},
+    {id: 'C-1', lane: 'devops', what: 'May the second server restart at 14:00?', since: obsNow, links: []},
+  ]},
+  prompt_surprises: {...fresh, total: 2, items: [
+    {kind: 'needs_verdict', title: 'Ukrainian idioms map', project: 'Learn Ukrainian', private: false, day: '2026-12-30', url: '/prompts'},
+    {kind: 'unshown', title: null, project: null, private: true, day: '2026-12-29', url: '/prompts'},
   ]},
   blocked: {
     ...fresh,
     sources: {coordinators: fresh, pull_requests: fresh, planning: fresh, sign_ins: fresh},
-    items: [
-      {kind: 'sign_in', title: 'Cursor on main', detail: 'sign in again, it does not work now', urgent: true, who: 'Owner'},
-    ],
+    items: [{kind: 'sign_in', title: 'codex:b-sub', pool_id: 'codex:b-sub', detail: 'sign in again, it does not work now', urgent: true}],
   },
   machinery: {
     alerts: {...fresh, firing: 1, heartbeat: true, items: [
-      {alertname: 'CliSignedOut', severity: 'critical', title: 'Please sign in to Codex', meaning: 'Codex cannot run until signed in.',
-       owner: 'CTO', needs_owner: true, down_for_owner: false, since: '2026-12-30T09:00:00Z', count: 1, subjects: []},
+      {alertname: 'CliSignedOut', severity: 'critical', title: 'Sign in to Codex', meaning: 'Codex cannot run until signed in.',
+       owner: 'CTO', needs_owner: true, down_for_owner: false, since: obsNow, count: 1, subjects: []},
     ]},
     failures: {...fresh, failed_work: 0},
   },
 };
 const needsActive = renderNeeds(activeBrief, null, now);
-assert.equal(needsActive.heading, 'What needs you: 3');
-assert.match(needsActive.html, /is-urgent">urgent<\/span><b>Please sign in to Cursor on main/);
-assert.match(needsActive.html, /Please sign in to Codex/);
+assert.equal(needsActive.heading, 'Needs you: 5');
+assert.match(needsActive.html, /Sign in to Codex b/);
 assert.match(needsActive.html, /May the second server restart at 14:00\?/);
+assert.match(needsActive.html, /href="https:\/\/claude\.ai\/code"[^>]*>Answer<\/a>/);
+assert.match(needsActive.html, /Ukrainian idioms map/);
+assert.match(needsActive.html, /Waits for your word/);
+assert.match(needsActive.html, /A private surprise/);
+assert.match(needsActive.html, /Not shown to you yet/);
 assert.match(needsActive.html, /Servers and security/);
-assert.doesNotMatch(needsActive.html, /\bdevops\b/);
-assert.doesNotMatch(needsActive.html, /Nothing needs you/);
-const cleanWrong = renderWrong(activeBrief, null, now);
-assert.equal(cleanWrong.hasDown, false);
-assert.match(cleanWrong.html, /Everything works\./);
-assert.doesNotMatch(cleanWrong.html, /Please sign in to Codex/);
+assert.doesNotMatch(needsActive.html, /Nothing waits|\bdevops\b/);
 
-// Without alerts.items, renderWrong counts firing alerts behind the calm Health link with no "urgent" badge.
-const legacyAlerts = renderWrong({
-  machinery: {alerts: {...fresh, firing: 8, critical: 2, heartbeat: true}, failures: {...fresh, failed_work: 0}},
-  blocked: {sources: {coordinators: fresh, pull_requests: fresh, planning: fresh}, items: []},
+// 3. Surprise alone (0 questions) STILL prevents "Nothing waits.".
+const surpriseOnly = renderNeeds({
+  needs_answer: {...fresh, total: 0, items: []},
+  prompt_surprises: {...fresh, total: 1, items: [
+    {kind: 'unshown', title: null, project: 'KubeDojo', private: false, day: '2026-12-30', url: '/prompts'},
+  ]},
+  blocked: {sources: {sign_ins: fresh}, items: []},
+  machinery: {alerts: {...fresh, items: []}},
 }, null, now);
-assert.equal(legacyAlerts.hasDown, false);
-assert.match(legacyAlerts.html, /We are repairing 1 thing/);
-assert.match(legacyAlerts.html, /href="\/telemetry#list\/warnings"/);
-assert.doesNotMatch(legacyAlerts.html, /is-urgent|urgent<\/span>/);
+assert.equal(surpriseOnly.heading, 'Needs you: 1');
+assert.doesNotMatch(surpriseOnly.html, /Nothing waits/);
 
-// Without by_project, renderFinished never counts the truncated 20-item list.
-const noByProject = renderFinished({
-  delivered: {...fresh, total_24h: 276, private_24h_total: 72, items: [{project: 'machinery'}, {project: 'Learn Ukrainian'}]},
+// 4. Unreadable sources in Needs you: says what could not be read, NO number, NEVER "Nothing waits.".
+const needsUnread = renderNeeds({
+  needs_answer: {state: 'unknown', total: null, items: []},
+  prompt_surprises: {state: 'unknown', total: null, items: []},
+  blocked: {sources: {sign_ins: {state: 'unknown'}}, items: []},
 }, null, now);
-assert.equal(noByProject.heading, 'Finished in 24 hours: 276');
-assert.match(noByProject.html, /By project: not read yet\./);
-assert.doesNotMatch(noByProject.html, /<i>72<\/i>|<i>1<\/i>/);
+assert.equal(needsUnread.heading, 'Needs you');
+assert.match(needsUnread.html, /Could not read questions waiting for you, regular prompt surprises, account sign-ins/);
+assert.doesNotMatch(needsUnread.html, /Nothing waits|:\s*0/);
 
-// F4: Fresh zero-merge milestones with unreadable/partial journal never claims "Nothing finished" and qualifies the total.
-const journalGapFin = renderFinished({
-  delivered: {
-    ...fresh, state: 'partial', total_24h: 0, by_project: [],
-    sources: {milestones_history: fresh, journal: {state: 'unknown', age_s: null, bound_s: 300, reason: 'journal_not_cached'}},
+// 5. Problems: unmeasured source -> "Nothing we measure is down; not measured: <names>" (never "Nothing you use is down").
+const partialProbs = renderProblems({
+  machinery: {alerts: {state: 'unknown'}, failures: {...fresh, failed_work: 0}},
+  blocked: {sources: {coordinators: fresh, pull_requests: {state: 'unknown'}}, items: []},
+}, null, now);
+assert.equal(partialProbs.hasDown, false);
+assert.match(partialProbs.html, /Nothing we measure is down; not measured: Alerts, Pull requests/);
+assert.doesNotMatch(partialProbs.html, /Nothing you use is down/);
+
+// 6. Problems: red ONLY when down_for_owner is true, naming title, who repairs it, since when.
+const downProbs = renderProblems({
+  machinery: {
+    alerts: {...fresh, firing: 2, heartbeat: true, items: [
+      {alertname: 'LearningSiteDown', severity: 'critical', title: 'The learning site is down',
+       owner: 'devops', down_for_owner: true, needs_owner: false, since: obsNow, count: 1, subjects: []},
+      {alertname: 'OwnCheck1', severity: 'warning', title: 'Probe failed',
+       owner: 'devops', down_for_owner: false, own_check: true, since: obsNow, count: 1, subjects: []},
+    ]},
+    failures: {...fresh, failed_work: 0},
   },
+  blocked: {sources: {coordinators: fresh, pull_requests: fresh}, items: []},
 }, null, now);
-assert.equal(journalGapFin.heading, 'Finished in 24 hours: at least 0');
-assert.match(journalGapFin.html, /Could not read journal entries\./);
-assert.doesNotMatch(journalGapFin.html, /Nothing finished in the last 24 hours\./);
-
-// F4 (stale): Stale zero-merge milestones never claims "Nothing finished in the last 24 hours."
-const staleFin = renderFinished({
-  delivered: {
-    state: 'stale', age_s: 7200, bound_s: 5400, total_24h: 0, by_project: [],
-    sources: {milestones_history: {state: 'stale', age_s: 7200, bound_s: 5400}, journal: fresh},
-  },
-}, null, now);
-assert.match(staleFin.html, /Old reading/);
-assert.doesNotMatch(staleFin.html, /Nothing finished in the last 24 hours\./);
-
-// F6: renderWrong uses blocked.home_repairs so 20+ planning blockers in blocked.items never hide failing PRs.
-const repairsFromDedicated = renderWrong({
-  machinery: {alerts: {...fresh, firing: 0, heartbeat: true, items: []}, failures: {...fresh, failed_work: 0}},
-  blocked: {
-    sources: {coordinators: fresh, pull_requests: fresh},
-    items: Array.from({length: 20}, (_, i) => ({kind: 'issue', title: `Issue ${i}`, detail: 'blocks 2 issues'})),
-    home_repairs: [{kind: 'pull_request', project_name: 'machinery', title: 'Unattended PR', detail: 'checks failed'}],
-  },
-}, null, now);
-assert.match(repairsFromDedicated.html, /We are repairing 1 thing/);
-assert.match(repairsFromDedicated.html, /href="\/telemetry#list\/warnings"/);
-assert.doesNotMatch(repairsFromDedicated.html, /Everything works\./);
-
-// Budget on Home shows ONLY primary routed accounts running out early (never plan credits or Claude/GPT side pools),
-// links each row to /subscriptions#account/<name>, and links >4 items via "All N ›" to /subscriptions#list/budget.
-const budgetHtml = renderBudget({
-  running_out: {
-    ...fresh, unknown_count: 7, unmeasured_weekly_accounts: [],
-    unknown_items: [{window: 'session', account: 'Codex a'}, {window: 'credit', account: 'Claude b'}],
-    items: [
-      {id: 'codex:a:credits', pool_id: 'codex:a:credits', account: 'Codex a', window: 'credit', kind_label: 'Plan credits', category: 'runs_out', exhausted: true, runs_out_at: '2026-12-30T11:00:00Z', comes_back_at: '2027-01-03T00:00:00Z'},
-      {id: 'agy:claude_gpt:weekly', pool_id: 'agy:claude_gpt', account: 'AGY Claude/GPT', window: 'weekly', kind_label: 'Weekly', category: 'runs_out', exhausted: true, runs_out_at: '2026-12-30T11:00:00Z', comes_back_at: '2026-12-31T23:00:00Z'},
-      {id: 'codex:b:weekly', pool_id: 'codex:b', account: 'Codex b', window: 'weekly', kind_label: 'Weekly', category: 'runs_out', exhausted: false, runs_out_at: '2027-01-04T07:00:00Z', comes_back_at: '2027-01-06T01:00:00Z'},
-      {id: 'agy:gemini:b:weekly', pool_id: 'agy:gemini:b', account: 'AGY b Gemini', window: 'weekly', kind_label: 'Weekly', category: 'runs_out', exhausted: false, runs_out_at: '2026-12-31T00:24:00Z', comes_back_at: '2026-12-31T13:44:00Z'},
-      {id: 'codex:a:weekly', pool_id: 'codex:a', account: 'Codex a', window: 'weekly', kind_label: 'Weekly', category: 'runs_out', exhausted: false, runs_out_at: '2027-01-01T20:38:00Z', comes_back_at: '2027-01-06T01:54:00Z'},
-      {id: 'claude:b:weekly', pool_id: 'claude:b', account: 'Claude b', window: 'weekly', kind_label: 'Weekly', category: 'runs_out', exhausted: false, runs_out_at: '2027-01-03T04:05:00Z', comes_back_at: '2027-01-04T22:00:00Z'},
-      {id: 'claude:a:weekly', pool_id: 'claude:a', account: 'Claude a', window: 'weekly', kind_label: 'Weekly', category: 'runs_out', exhausted: false, runs_out_at: '2027-01-05T04:05:00Z', comes_back_at: '2027-01-06T22:00:00Z'},
-    ],
-  },
-}, null, now);
-assert.equal((budgetHtml.match(/<li>/g) || []).length, 4);
-assert.ok(budgetHtml.indexOf('Gemini account b') < budgetHtml.indexOf('Codex a'));
-assert.ok(budgetHtml.indexOf('Codex a') < budgetHtml.indexOf('Claude b'));
-assert.match(budgetHtml, /href="\/subscriptions#account\/agy%3Agemini%3Ab"/);
-assert.match(budgetHtml, /href="\/subscriptions#account\/codex%3Aa"/);
-assert.match(budgetHtml, /href="\/subscriptions#list\/budget">All 5/);
-assert.doesNotMatch(budgetHtml, /<details|Plan credits|Claude\/GPT|not measured/i);
-
-const missingWeeklyHtml = renderBudget({
-  running_out: {...fresh, unknown_count: 1, unmeasured_weekly_accounts: ['Claude a'], unforecast_primary_count: 0, items: []},
-}, null, now);
-assert.match(missingWeeklyHtml, /Not measured: Claude a/);
-
-// F7: When primary weekly accounts have fresh meters without enough recent use for a forecast, qualify the empty state.
-const unforecastHtml = renderBudget({
-  running_out: {...fresh, unknown_count: 1, unmeasured_weekly_accounts: [], unforecast_primary_count: 1, items: []},
-}, null, now);
-assert.match(unforecastHtml, /No forecasted account runs out before it is full again/);
-assert.doesNotMatch(unforecastHtml, /No account runs out before it is full again/);
-
-// 3. Unreadable needs_answer never shows zero or "Nothing needs you".
-const unreadBrief = {
-  needs_answer: {state: 'unknown', age_s: null, bound_s: 180, total: null, items: []},
-  blocked: {sources: {sign_ins: {state: 'unknown', age_s: null, bound_s: 180}}, items: []},
-};
-const needsUnread = renderNeeds(unreadBrief, null, now);
-assert.equal(needsUnread.heading, 'What needs you');
-assert.match(needsUnread.html, /Could not read questions waiting for you or account sign-ins/);
-assert.doesNotMatch(needsUnread.html, /Nothing needs you|:\s*0/);
+assert.equal(downProbs.hasDown, true);
+assert.match(downProbs.html, /is-down/);
+assert.match(downProbs.html, /The learning site is down — Servers and security, today, /);
+assert.match(downProbs.html, /href="\/telemetry#warning\/LearningSiteDown"/);
 """)
 
 
-def test_home_wrong_groups_same_cause_folds_over_five_and_keeps_planned_starts_out():
-    """Defect class (#3973): several warnings with one cause take multiple lines, >5 warnings stay open instead of folding,
-    or a planned area start appears as wrong."""
+def test_home_stands_still_new_since_yesterday_accounts_and_busy_day_rules():
+    """Defect class (#3973 AC-01, AC-02): Stands still, New since yesterday, Accounts, or Works now drops
+    unreadable warnings, prints forbidden jargon/ISO dates/Google estimate dates, or exceeds busy-day line caps."""
     _node(_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nstartBrief();") + r"""
-const now = Date.parse('2026-12-30T11:30:00Z');
-const fresh = {state: 'fresh', age_s: 5, bound_s: 180};
+const now = new Date(2026, 11, 30, 14, 0, 0).getTime();
+const obsNow = new Date(now - 5000).toISOString();
+const obs28h = new Date(now - 28 * 3600 * 1000).toISOString();
+const fresh = {state: 'fresh', age_s: 5, bound_s: 180, observed_at: obsNow};
 
-// 1. Multiple warnings with the same cause collapse to one line behind one calm closed fold;
-//    each warning shows title, meaning, and "<area> is repairing it, since <date>" (not technical next_step);
-//    down_for_owner alerts stand open and red above the calm line.
-const grouped = renderWrong({
-  machinery: {
-    alerts: {...fresh, firing: 5, heartbeat: true, items: [
-      {alertname: 'LearningSiteDown', severity: 'critical', title: 'The learning site is down',
-       meaning: 'Learners cannot open lessons right now.', owner: 'Servers and security',
-       next_step: 'technical next step hidden', down_for_owner: true, needs_owner: false,
-       since: '2026-12-30T11:10:00Z', subjects: [], count: 1},
-      {alertname: 'SecurityAlertsOpen', severity: 'warning', title: 'Security alerts are open',
-       meaning: 'Known dependency issues are awaiting updates.', owner: 'Servers and security',
-       next_step: 'internal agent step', down_for_owner: false, needs_owner: false,
-       since: '2026-12-29T18:00:00Z', subjects: ['Learn Ukrainian', 'machinery'], count: 2},
-      {alertname: 'SecretAgeUnknown', severity: 'warning', title: 'Secret age unknown',
-       meaning: 'Some keys do not have a recorded age yet.', owner: 'Servers and security',
-       next_step: 'internal agent step', down_for_owner: false, needs_owner: false,
-       since: '2026-12-29T15:00:00Z', subjects: ['a'], count: 1},
-      {alertname: 'SecretAgeUnknown', severity: 'warning', title: 'Secret age unknown',
-       meaning: 'Some keys do not have a recorded age yet.', owner: 'Servers and security',
-       next_step: 'internal agent step', down_for_owner: false, needs_owner: false,
-       since: '2026-12-29T15:00:00Z', subjects: ['b'], count: 1},
-    ]},
-    failures: {...fresh, failed_work: 0},
+// 1. Stands still: areas without lead + idle projects ("no reason recorded" fallback) + waiting lessons line.
+const stillOut = renderStandsStill({
+  stands_still: {
+    ...fresh,
+    sources: {areas: fresh, projects: fresh, waiting_lessons: fresh},
+    areas_without_lead: [
+      {name: 'History and lives', owner_state: 'unowned', reason: null, url: '/fleet#owners'},
+      {name: 'Our films', owner_state: 'ended_without_successor', reason: 'previous lead ended without a successor', url: '/fleet#owners'},
+    ],
+    areas_without_lead_total: 2,
+    idle_projects: [{name: 'KubeDojo', reason: null, url: '/projects#project/KubeDojo'}],
+    idle_projects_total: 1,
+    waiting_lessons: {...fresh, total: 4, oldest_at: '2026-12-24T09:00:00Z', url: '/pull-requests'},
   },
-  blocked: {sources: {coordinators: fresh, pull_requests: fresh}, items: []},
 }, null, now);
-assert.equal(grouped.heading, 'What is wrong: 1');
-assert.equal(grouped.hasDown, true);
-assert.match(grouped.html, /href="\/telemetry#warning\/LearningSiteDown"/);
-assert.match(grouped.html, /is-urgent">down<\/span><b>The learning site is down<\/b>/);
-assert.match(grouped.html, /Learners cannot open lessons right now\./);
-assert.match(grouped.html, /Servers and security is repairing it, since \d\d:\d\d/);
-assert.doesNotMatch(grouped.html, /<details|technical next step hidden|internal agent step/);
-assert.match(grouped.html, /href="\/telemetry#list\/warnings"[^>]*><span>We are repairing 2 things<\/span>/);
+assert.match(stillOut.html, /History and lives<\/b> — no lead/);
+assert.match(stillOut.html, /no reason recorded/);
+assert.match(stillOut.html, /KubeDojo<\/b> — nobody works here/);
+assert.match(stillOut.html, /4 written lessons wait to land/);
+assert.match(stillOut.html, /oldest 24 December/);
 
-// 2. 20 background warnings with nothing down for owner: no red heading, single calm link to Health (no inline list).
-const twentyAlerts = Array.from({length: 20}, (_, i) => ({
-  alertname: `WarningCause${i + 1}`, severity: i === 0 ? 'critical' : 'warning',
-  title: `Cause number ${i + 1}`, meaning: `Meaning ${i + 1}.`, owner: 'Servers and security',
-  since: '2026-12-29T10:00:00Z', subjects: [], count: 1,
-}));
-const twenty = renderWrong({
-  machinery: {alerts: {...fresh, firing: 20, heartbeat: true, items: twentyAlerts}, failures: {...fresh, failed_work: 0}},
-  blocked: {sources: {coordinators: fresh, pull_requests: fresh}, items: []},
+// Stands still unreadable state: says what could not be read, never "Nothing stands still." or 0.
+const stillUnread = renderStandsStill({
+  stands_still: {
+    state: 'unknown',
+    sources: {areas: {state: 'unknown'}, projects: {state: 'unknown'}, waiting_lessons: {state: 'unknown'}},
+    areas_without_lead: [], idle_projects: [], waiting_lessons: {state: 'unknown', total: null},
+  },
 }, null, now);
-assert.equal(twenty.heading, 'What is wrong');
-assert.equal(twenty.hasDown, false);
-assert.equal((twenty.html.match(/<li>/g) || []).length, 0);
-assert.doesNotMatch(twenty.html, /<details/);
-assert.match(twenty.html, /href="\/telemetry#list\/warnings"[^>]*><span>We are repairing 20 things<\/span>/);
+assert.match(stillUnread.html, /Could not read areas without a lead, idle projects, waiting lessons/);
+assert.doesNotMatch(stillUnread.html, /Nothing stands still|0 written/);
 
-// 3. Three own_check alerts + one ordinary alert count as "We are repairing 2 things" with no list of names;
-//    needs_owner and down_for_owner win over own_check.
-const ownCheckBrief = {
-  needs_answer: {...fresh, total: 0, items: []},
-  blocked: {sources: {sign_ins: fresh, coordinators: fresh, pull_requests: fresh}, items: []},
-  machinery: {
-    alerts: {...fresh, firing: 4, heartbeat: true, items: [
-      {alertname: 'OwnCheckOne', severity: 'warning', title: 'Probe Alpha failed', meaning: 'Internal probe 1',
-       owner: 'Servers and security', subjects: ['probe-alpha'], own_check: true, since: '2026-12-30T10:00:00Z', count: 1},
-      {alertname: 'OwnCheckTwo', severity: 'warning', title: 'Probe Beta stale', meaning: 'Internal probe 2',
-       owner: 'Servers and security', subjects: ['probe-beta'], own_check: true, since: '2026-12-30T10:05:00Z', count: 1},
-      {alertname: 'OwnCheckThree', severity: 'critical', title: 'Probe Gamma error', meaning: 'Internal probe 3',
-       owner: 'Servers and security', subjects: ['probe-gamma'], own_check: true, since: '2026-12-30T10:10:00Z', count: 1},
-      {alertname: 'OrdinaryWarn', severity: 'warning', title: 'Temporary files growing', meaning: 'Clean-up is ordered.',
-       owner: 'Technical debt and hygiene', subjects: ['host-peer'], since: '2026-12-30T09:00:00Z', count: 1},
-    ]},
-    failures: {...fresh, failed_work: 0},
+// 2. New since yesterday: at most 5 lines + "All 25" + "7 lessons not read yet" as last line.
+const newItems = Array.from({length: 25}, (_, i) => i % 2 === 0
+  ? {kind: 'page', title: `Lesson ${i + 1}`, what_changed: 'Added audio check.', version: '1.2', at: obsNow, url: `https://learn-ukrainian.github.io/a1/lesson-${i + 1}/`}
+  : {kind: 'journal', project: 'machinery', title: `Landed change ${i + 1}`, at: obsNow, url: `https://github.com/agentic-machinery/machinery/pull/${4100 + i}`}
+);
+const newOut = renderNewSinceYesterday({
+  new_since_yesterday: {
+    ...fresh, sources: {pages: fresh, journal: fresh}, total: 25, items: newItems,
   },
-};
-const ownCheckOut = renderWrong(ownCheckBrief, null, now);
-assert.equal(ownCheckOut.heading, 'What is wrong');
-assert.equal(ownCheckOut.hasDown, false);
-assert.match(ownCheckOut.html, /We are repairing 2 things/);
-assert.match(ownCheckOut.html, /href="\/telemetry#list\/warnings"/);
-assert.doesNotMatch(ownCheckOut.html, /Probe Alpha|Probe Beta|Probe Gamma|probe-alpha|probe-beta|probe-gamma/);
+  unread_lessons: {...fresh, total: 7, url: '/pages'},
+}, null, now);
+assert.equal(newOut.heading, 'New since yesterday: 25');
+assert.equal((newOut.html.match(/<li>/g) || []).length, 5);
+assert.match(newOut.html, /href="#list\/new-since-yesterday">All 25/);
+assert.match(newOut.html, /href="https:\/\/learn-ukrainian\.github\.io\/a1\/lesson-1\/"/);
+assert.match(newOut.html, /v1\.2 · Added audio check\./);
+assert.match(newOut.html, /Machinery · today, /);
+assert.match(newOut.html, /7 lessons not read yet/);
+assert.ok(newOut.html.indexOf('All 25') < newOut.html.indexOf('7 lessons not read yet'));
 
-const precedenceBrief = {
-  needs_answer: {...fresh, total: 0, items: []},
-  blocked: {sources: {sign_ins: fresh, coordinators: fresh, pull_requests: fresh}, items: []},
-  machinery: {
-    alerts: {...fresh, firing: 2, heartbeat: true, items: [
-      {alertname: 'OwnerSignIn', severity: 'critical', title: 'Please sign in again', meaning: 'Only you can sign in.',
-       owner: 'CTO', needs_owner: true, own_check: true, since: '2026-12-30T10:00:00Z', count: 1},
-      {alertname: 'SiteDown', severity: 'critical', title: 'The learning site is down', meaning: 'Site unreachable.',
-       owner: 'Servers and security', down_for_owner: true, own_check: true, since: '2026-12-30T10:05:00Z', count: 1},
-    ]},
-    failures: {...fresh, failed_work: 0},
+// Unreadable page history omits exact total and says so.
+const newUnread = renderNewSinceYesterday({
+  new_since_yesterday: {
+    state: 'partial', sources: {pages: {state: 'unknown'}, journal: fresh}, total: null, items: [],
   },
-};
-assert.match(renderNeeds(precedenceBrief, null, now).html, /Please sign in again/);
-const precWrong = renderWrong(precedenceBrief, null, now);
-assert.equal(precWrong.heading, 'What is wrong: 1');
-assert.equal(precWrong.hasDown, true);
-assert.match(precWrong.html, /The learning site is down/);
-assert.doesNotMatch(precWrong.html, /We are repairing|Please sign in again/);
+  unread_lessons: {state: 'unknown', total: null},
+}, null, now);
+assert.equal(newUnread.heading, 'New since yesterday');
+assert.match(newUnread.html, /Could not read page history/);
+assert.doesNotMatch(newUnread.html, /:\s*0|Nothing new since yesterday/);
+
+// 3. Accounts: up to 12 working single-line rows, trouble first, short names, Google credit says "end not known, see AI Studio" never a date!
+const acctsOut = renderAccounts({
+  pace: {
+    ...fresh,
+    accounts: [
+      {pool: 'claude:a', account: 'Claude a', reading_status: 'fresh', used_pct: 20, verdict: 'ok', resets_at: '2027-01-05T00:00:00Z'},
+      {pool: 'codex:b-sub', account: 'Codex b', reading_status: 'fresh', used_pct: 60, verdict: 'ok', sign_in: {servers: [{logged_in: false}]}},
+      {pool: 'agy:gemini:b', account: 'AGY b Gemini', reading_status: 'fresh', used_pct: 100, exhausted: true, verdict: 'used_up', resets_at: '2027-01-02T12:00:00Z'},
+      {pool: 'codex:sub', account: 'Codex a', reading_status: 'fresh', used_pct: 72, verdict: 'too_fast', runs_out_at: '2026-12-31T18:00:00Z', resets_at: '2027-01-04T00:00:00Z'},
+      {pool: 'grok:bot', account: 'Grok', reading_status: 'missing', used_pct: null, verdict: 'unknown'},
+      ...Array.from({length: 9}, (_, i) => ({pool: `extra:${i}`, account: `Extra ${i + 1}`, reading_status: 'fresh', used_pct: 10 + i, verdict: 'ok'})),
+    ],
+    credit_pools: [
+      {id: 'gemini:a:api_credit', account: 'Google AI plan a', unit: 'USD', left: {value: 145}, expiry: {value: '2027-01-15T00:00:00Z'}},
+    ],
+  },
+  running_out: {
+    ...fresh,
+    items: [
+      {id: 'gemini:a:api_credit', account: 'Google AI plan a', window: 'credit', category: 'unspent', balance: 145, unit: 'USD', comes_back_at: '2027-01-15T00:00:00Z'},
+      {id: 'claude:extra', account: 'Claude extra credit', window: 'credit', category: 'unspent', balance: 40, unit: 'USD', comes_back_at: '2027-01-03T00:00:00Z'},
+    ],
+  },
+}, null, now);
+assert.equal((acctsOut.html.match(/<li>/g) || []).length, 12);
+assert.match(acctsOut.html, /href="\/subscriptions#list\/all">All 14/);
+assert.ok(acctsOut.html.indexOf('Codex b') < acctsOut.html.indexOf('Gemini b'));
+assert.ok(acctsOut.html.indexOf('Gemini b') < acctsOut.html.indexOf('Codex a'));
+assert.ok(acctsOut.html.indexOf('Codex a') < acctsOut.html.indexOf('Grok bot'));
+assert.ok(acctsOut.html.indexOf('Grok bot') < acctsOut.html.indexOf('Claude a'));
+assert.match(acctsOut.html, /Gemini b<\/span><span class="acct-p">0%<\/span><span class="acct-s is-bad">back 2 January/);
+assert.match(acctsOut.html, /Codex a<\/span><span class="acct-p">28%<\/span><span class="acct-s is-warn">out tomorrow/);
+assert.match(acctsOut.html, /Claude a<\/span><span class="acct-p">80%<\/span><span class="acct-s is-ok">enough/);
+assert.match(acctsOut.html, /Google AI plan a<\/b>: \$145 left, end not known, see AI Studio/);
+assert.doesNotMatch(acctsOut.html, /15 January|2027-01-15/);
+assert.match(acctsOut.html, /Claude extra credit<\/b>: \$40 left, ends 3 January/);
+
+// Unreadable accounts shows warning, no number.
+const acctsUnread = renderAccounts({pace: {state: 'unknown'}, running_out: {state: 'unknown'}}, null, now);
+assert.match(acctsUnread.html, /Could not read accounts/);
+
+// 4. Stale reading (28 hours old) uses shared formatOldReading sentence, never bare "stale".
+const staleRuns = renderRuns({
+  running: {state: 'stale', age_s: 28 * 3600, bound_s: 180, observed_at: obs28h, total: 3, items: []},
+}, null, now);
+assert.match(staleRuns.html, /Counted yesterday, 10:00\. New numbers come in about half a minute\./);
+assert.doesNotMatch(staleRuns.html, /\bstale\b/i);
+
+// 5. Forbidden words check across all rendered Home text on a busy day.
+const allText = [stillOut.html, newOut.html, acctsOut.html, staleRuns.html]
+  .join(' ').replace(/<[^>]+>/g, ' ');
+for (const banned of [/\btask\b/i, /\bdispatch\b/i, /\blane\b/i, /\bseat\b/i, /\bpool\b/i, /\bepic\b/i, /\bstale\b/i, /\bdegraded\b/i, /\bbound\b/i, /\bUTC\b/, /\b2026-12-\d\d\b/, /\bfeat\([^)]+\):/i]) {
+  assert.doesNotMatch(allText, banned, `Forbidden wording matched ${banned}`);
+}
 """)
 
 
 def test_home_names_every_running_agent_and_never_shows_an_unread_store_as_idle():
-    """Defect class (#3973): What runs links each project to /projects#project/<name> without inline agent folds,
-    keeps private work without approved titles under 'Private work', or shows zero when unread or partial."""
+    """Defect class (#3973): Works now links each project to /projects#project/<name>, writes Machinery
+    with capital M, gives plain sentence for missing peer server, and omits exact total when partial/unread."""
     _node(_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nstartBrief();") + r"""
-const now = Date.parse('2026-12-30T11:30:00Z');
-const fresh = {state: 'fresh', age_s: 5, bound_s: 180};
+const now = new Date(2026, 11, 30, 14, 0, 0).getTime();
+const obsNow = new Date(now - 5000).toISOString();
+const fresh = {state: 'fresh', age_s: 5, bound_s: 180, observed_at: obsNow};
 const brief = {
   running: {
     ...fresh, total: 5, waiting: 1,
     items: [
-      {task_id: 'lu-1', project: 'Learn Ukrainian', private: false, title: 'Add voices to A1 lesson <1>',
-       started_at: '2026-12-30T10:05:00Z', state: 'working', progress: 'pull_request_open'},
-      {task_id: 'm-1', project: 'machinery', private: false, title: 'Tighten Home layout',
-       started_at: '2026-12-30T11:00:00Z', state: 'working', progress: null},
-      {task_id: 'priv-task-7', project: 'Private infrastructure', private: true, title: 'SECRET TITLE', title_withheld: true,
-       started_at: '2026-12-30T11:10:00Z', state: 'working', progress: 'working'},
-      {task_id: 'infra-approved-1', project: 'machinery-infra', private: true, title: 'Renew host certificate', title_withheld: false,
-       started_at: '2026-12-30T11:12:00Z', state: 'working', progress: null},
-      {task_id: 'wait-1', project: 'machinery', private: false, title: 'Queued cleanup',
-       started_at: '2026-12-30T11:25:00Z', state: 'waiting', progress: 'waiting'},
-      {task_id: 'fail-1', project: 'machinery', private: false, title: 'Repair failing check',
-       started_at: '2026-12-30T11:20:00Z', state: 'working', progress: 'checks_failed'},
+      {task_id: 'lu-1', project: 'Learn Ukrainian', private: false, title: 'Add voices', state: 'working'},
+      {task_id: 'm-1', project: 'machinery', private: false, title: 'Tighten Home layout', state: 'working'},
+      {task_id: 'priv-task-7', project: 'Private infrastructure', private: true, title: 'SECRET TITLE', title_withheld: true, state: 'working'},
+      {task_id: 'infra-approved-1', project: 'machinery-infra', private: true, title: 'Renew host certificate', title_withheld: false, state: 'working'},
+      {task_id: 'wait-1', project: 'machinery', private: false, title: 'Queued cleanup', state: 'waiting'},
+      {task_id: 'fail-1', project: 'machinery', private: false, title: 'Repair check', state: 'working'},
     ],
   },
   blocked: {sources: {coordinators: {planned_starts: [
-    {name: 'A1 lessons', at: '2026-12-30T09:02:00Z'},
-    {name: 'Our films', at: '2026-12-30T09:05:00Z'},
+    {name: 'A1 lessons', at: obsNow},
   ]}}},
 };
 const out = renderRuns(brief, null, now);
-assert.equal(out.heading, 'What runs: 5');
-assert.doesNotMatch(out.html, /<details|at least|did not report|not reported|SECRET TITLE/);
-assert.match(out.html, /href="\/projects#project\/machinery"[^>]*><span>machinery<\/span><i>2/);
+assert.equal(out.heading, 'Works now: 5 agents');
+assert.doesNotMatch(out.html, /<details|SECRET TITLE/);
+assert.match(out.html, /href="\/projects#project\/Machinery"[^>]*><span>Machinery<\/span><i>2/);
 assert.match(out.html, /href="\/projects#project\/Learn%20Ukrainian"[^>]*><span>Learn Ukrainian<\/span><i>1/);
 assert.match(out.html, /href="\/projects#project\/Private%20work"[^>]*><span>Private work<\/span><i>1/);
 assert.match(out.html, /href="\/projects#project\/machinery-infra"[^>]*><span>machinery-infra<\/span><i>1/);
 assert.match(out.html, /href="\/projects#list\/waiting"[^>]*><span>Waiting to start<\/span><i>1/);
-// Planned starts appear under What runs.
-assert.match(out.html, /A1 lessons starts at \d\d:\d\d, Our films at \d\d:\d\d/);
-// Unreadable running store shows no zero.
+assert.match(out.html, /A1 lessons starts today, /);
+
 const unread = renderRuns({running: {state: 'unknown', total: null, items: []}}, null, now);
-assert.equal(unread.heading, 'What runs');
+assert.equal(unread.heading, 'Works now');
 assert.match(unread.html, /Could not read running agents/);
 assert.doesNotMatch(unread.html, /:\s*0/);
 
-// F8: Partial running store (some task records unreadable) omits exact 0 total and never says "Nothing running right now."
-const partialRuns = renderRuns({
+const peerMissing = renderRuns({
+  running: {state: 'partial', age_s: 5, bound_s: 180, reason: 'peer_task_report_missing', total: 2, items: []},
+}, null, now);
+assert.equal(peerMissing.heading, 'Works now');
+assert.match(peerMissing.html, /The second server has not reported; its agents are missing here\./);
+assert.doesNotMatch(peerMissing.html, /peer task report missing|Nobody works/);
+
+const partialUnreadable = renderRuns({
   running: {state: 'partial', age_s: 5, bound_s: 180, reason: 'some_task_records_unreadable', total: 0, items: []},
 }, null, now);
-assert.equal(partialRuns.heading, 'What runs');
-assert.match(partialRuns.html, /Not complete:/);
-assert.doesNotMatch(partialRuns.html, /Nothing running right now/);
+assert.equal(partialUnreadable.heading, 'Works now');
+assert.doesNotMatch(partialUnreadable.html, /Nobody works|:\s*0/);
 """)
 
 
@@ -2185,11 +2167,11 @@ def test_home_cto_button_other_pages_and_no_t3_links():
     html = TestClient(app).get("/machinery").text
     assert 'href="https://claude.ai/code"' in html
     assert "Talk to the CTO" in html
+    assert "Other pages" not in html
     assert "t3" not in re.sub(r"[^a-z0-9]", " ", html.lower()).split()
     for url in ("/machinery", "/pages", "/projects", "/subscriptions", "/fleet",
                 "/model-stats", "/telemetry", "/news", "/journal", "/retros"):
         assert f'href="{url}"' in html, url
-    # Companion pages stay reachable from their parent page's menu.
     for parent_url, companions in (
         ("/subscriptions", ("/ai-accounts",)),
         ("/telemetry", ("/routing", "/comms", "/releases")),
@@ -2202,52 +2184,47 @@ def test_home_cto_button_other_pages_and_no_t3_links():
 
 
 def test_home_phone_gate_403_shows_single_message_not_five_error_cards():
-    """Defect class (#3973): HTTP 403 forwarding_header_present renders five error cards instead of one plain
+    """Defect class (#3973): HTTP 403 forwarding_header_present renders error cards instead of one plain
     'Not open on the phone yet' notice, or another 403/500 error triggers the phone-gate message."""
     _node(_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nstartBrief();") + r"""
 const nodes = {};
 for (const id of [
-  'home-gate-notice', 'home-col-main', 'home-col-side', 'last-refresh', 'refresh-retry',
-  'home-needs-head', 'home-wrong-head', 'home-runs-head', 'home-finished-head', 'home-wrong',
-  'home-needs-content', 'home-wrong-content', 'home-runs-content', 'home-finished-content', 'home-budget-content',
+  'home-gate-notice', 'home-overview', 'home-detail', 'last-refresh', 'refresh-retry',
+  'home-needs-head', 'home-still-head', 'home-runs-head', 'home-new-head', 'home-accounts-head', 'home-problems-head',
+  'home-problems', 'home-needs-content', 'home-still-content', 'home-runs-content',
+  'home-new-content', 'home-accounts-content', 'home-problems-content',
 ]) {
-  nodes[id] = {id, hidden: id === 'home-gate-notice', innerHTML: '', textContent: '', className: '',
+  nodes[id] = {id, hidden: id === 'home-gate-notice' || id === 'home-detail', innerHTML: '', textContent: '', className: '',
     classList: {toggle() {}, remove() {}}, contains: () => false};
 }
 document.getElementById = id => nodes[id] || null;
 document.getSelection = () => null;
 
 (async () => {
-  // 1. Exact 403 forwarding_header_present -> single gate notice, both card columns hidden, no five error cards.
   globalThis.fetch = async () => ({
     ok: false, status: 403,
     text: async () => JSON.stringify({detail: 'Forbidden', reason: 'forwarding_header_present'}),
   });
   await refreshBrief();
   assert.equal(nodes['home-gate-notice'].hidden, false);
-  assert.equal(nodes['home-col-main'].hidden, true);
-  assert.equal(nodes['home-col-side'].hidden, true);
-  assert.equal(nodes['last-refresh'].textContent, 'Not open on the phone yet');
+  assert.equal(nodes['home-overview'].hidden, true);
+  assert.equal(nodes['home-detail'].hidden, true);
   assert.equal(nodes['refresh-retry'].hidden, true);
   assert.equal(nodes['home-needs-content'].innerHTML, '');
 
-  // 2. Any other 403 reason -> normal refusal behavior, columns visible, gate notice hidden.
   globalThis.fetch = async () => ({
     ok: false, status: 403,
     text: async () => JSON.stringify({detail: 'Forbidden', reason: 'non_loopback_peer'}),
   });
   await refreshBrief();
   assert.equal(nodes['home-gate-notice'].hidden, true);
-  assert.equal(nodes['home-col-main'].hidden, false);
-  assert.equal(nodes['home-col-side'].hidden, false);
+  assert.equal(nodes['home-overview'].hidden, false);
   assert.match(nodes['home-needs-content'].innerHTML, /This page is not available in this view/);
-  assert.doesNotMatch(nodes['last-refresh'].textContent, /Not open on the phone yet/);
 
-  // 3. HTTP 500 -> normal error behavior, retry shown, gate notice hidden.
   globalThis.fetch = async () => ({ok: false, status: 500, text: async () => 'Internal error'});
   await refreshBrief();
   assert.equal(nodes['home-gate-notice'].hidden, true);
-  assert.equal(nodes['home-col-main'].hidden, false);
+  assert.equal(nodes['home-overview'].hidden, false);
   assert.equal(nodes['refresh-retry'].hidden, false);
   assert.match(nodes['home-needs-content'].innerHTML, /source failed/);
 })().catch(err => { console.error(err); process.exit(1); });

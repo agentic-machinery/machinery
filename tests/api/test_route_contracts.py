@@ -657,27 +657,30 @@ const extractScript = (file, until) => {
 
 // Home renderers (index.html)
 const overviewBody = extractScript('index.html', '\nstartBrief();');
-const overview = new Function('Machinery', overviewBody + '\nreturn {renderNeeds, renderWrong, renderRuns, renderFinished, renderBudget, briefSectionState};')(M);
+const overview = new Function('Machinery', overviewBody + '\nreturn {renderNeeds, renderStandsStill, renderRuns, renderNewSinceYesterday, renderAccounts, renderProblems, briefSectionState};')(M);
 
 const staleReading = {receivedAt: Date.parse('2030-01-01T00:05:00Z')};
-const unknownWrong = overview.renderWrong({
+const unknownProblems = overview.renderProblems({
   machinery: {alerts: {source: 'alerts', state: 'unknown', age_s: null, bound_s: 60}, failures: {source: 'telemetry', state: 'unknown', age_s: null, bound_s: 60}},
   blocked: {sources: {coordinators: {state: 'unknown'}, pull_requests: {state: 'unknown'}, planning: {state: 'unknown'}}, items: []},
 });
-assert.match(unknownWrong.html, /Could not read:/);
-assert.doesNotMatch(unknownWrong.html, /Everything works/);
-const healthyWrong = overview.renderWrong({
+assert.match(unknownProblems.html, /Nothing we measure is down; not measured:/);
+assert.doesNotMatch(unknownProblems.html, /Nothing you use is down/);
+const healthyProblems = overview.renderProblems({
   machinery: {alerts: {source: 'alerts', state: 'fresh', age_s: 5, bound_s: 60, firing: 0, heartbeat: true, items: []},
     failures: {source: 'telemetry', state: 'fresh', age_s: 5, bound_s: 60, failed_work: 0}},
   blocked: {sources: {coordinators: {state: 'fresh', age_s: 5, bound_s: 60}, pull_requests: {state: 'fresh', age_s: 5, bound_s: 60}, planning: {state: 'fresh', age_s: 5, bound_s: 60}}, items: []},
 });
-assert.match(healthyWrong.html, /Everything works\./);
+assert.match(healthyProblems.html, /Nothing you use is down/);
 
-const unknownLimits = overview.renderBudget({running_out: {source: 'ai_accounts', state: 'unknown', age_s: null, bound_s: 900, reason: 'no_limit_reading', items: [], unknown_count: 2}});
-assert.match(unknownLimits, /Could not read account budgets/);
-assert.doesNotMatch(unknownLimits, /No account runs out/);
-const healthyLimits = overview.renderBudget({running_out: {source: 'ai_accounts', state: 'fresh', age_s: 10, bound_s: 900, reason: null, items: [], unknown_count: 0}});
-assert.match(healthyLimits, /No account runs out before it is full again\./);
+const unknownLimits = overview.renderAccounts({running_out: {source: 'ai_accounts', state: 'unknown', age_s: null, bound_s: 900, reason: 'no_limit_reading', items: [], unknown_count: 2}});
+assert.match(unknownLimits.html, /Could not read accounts/);
+assert.doesNotMatch(unknownLimits.html, /enough/);
+const healthyLimits = overview.renderAccounts({
+  pace: {state: 'fresh', age_s: 10, bound_s: 900, accounts: [{pool: 'claude:a', account: 'Claude a', reading_status: 'fresh', used_pct: 20, verdict: 'ok'}]},
+  running_out: {source: 'ai_accounts', state: 'fresh', age_s: 10, bound_s: 900, reason: null, items: [], unknown_count: 0},
+});
+assert.match(healthyLimits.html, /Claude a.*80%.*enough/);
 
 const unreadableRepoPrs = {
   status: 'ok',
@@ -1122,7 +1125,7 @@ void staleReading;
     assert.doesNotMatch(rolledFleet, /queued 1/);
 
     // F6 Home brief: monotonic expiry flips a fresh brief section to stale without a reload, and rolling back never re-freshens.
-    const briefApi = new Function('Machinery', extractScript('index.html', '\nstartBrief();') + '\nreturn {briefSectionState, renderWrong};')(M);
+    const briefApi = new Function('Machinery', extractScript('index.html', '\nstartBrief();') + '\nreturn {briefSectionState, renderProblems};')(M);
     const briefRead = {receivedAt: fakeNow, receivedMono: monoNow};
     const freshBrief = {
       machinery: {alerts: {source: 'alerts', state: 'fresh', age_s: 5, bound_s: 60, firing: 0, heartbeat: true, items: []},
@@ -1133,10 +1136,10 @@ void staleReading;
           planning: {source: 'planning', state: 'fresh', age_s: 10, bound_s: 210, reason: null}}},
     };
     assert.equal(briefApi.briefSectionState(freshBrief.blocked, briefRead, fakeNow).state, 'fresh');
-    assert.match(briefApi.renderWrong(freshBrief, briefRead, fakeNow).html, /Everything works\./);
+    assert.match(briefApi.renderProblems(freshBrief, briefRead, fakeNow).html, /Nothing you use is down/);
     monoNow += 10000;
     assert.equal(briefApi.briefSectionState(freshBrief.blocked, briefRead, fakeNow).state, 'stale');
-    assert.match(briefApi.renderWrong(freshBrief, briefRead, fakeNow).html, /Old reading:/);
+    assert.match(briefApi.renderProblems(freshBrief, briefRead, fakeNow).html, /New numbers come in about half a minute/);
     monoNow -= 20000;
     assert.equal(briefApi.briefSectionState(freshBrief.blocked, briefRead, fakeNow).state, 'stale');
 
@@ -1337,7 +1340,7 @@ const marker = '<script src="/machinery.js"></script>';
 const after = html.slice(html.indexOf(marker) + marker.length);
 const inline = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('</script>'));
 const body = inline.slice(0, inline.indexOf('\nstartBrief();'));
-const {renderFinished} = new Function('Machinery', body + '\nreturn {renderFinished};')(M);
+const {renderNewSinceYesterday} = new Function('Machinery', body + '\nreturn {renderNewSinceYesterday};')(M);
 
 const sixteenPrs = {
   status: 'ok',
@@ -1351,21 +1354,36 @@ const sixteenPrs = {
   ],
 };
 
-// Fresh 2-minute-old reading renders the exact plain wording for both chip and finished card.
+// Fresh 2-minute-old reading renders the exact plain wording for both chip and new-since-yesterday card.
 const freshChip = M.prChips(sixteenPrs, '/pull-requests', 'fresh', 125).join('');
 assert.match(freshChip, /<b>16<\/b> open PRs, 0 queued \(2 min old\)/);
 assert.doesNotMatch(freshChip, /observed|cached/);
-const freshFinished = renderFinished({delivered: {source: 'milestones_history', state: 'fresh', age_s: 125, bound_s: 5400, total_24h: 1, private_24h_total: 0, by_project: [{project: 'Machinery', count: 1}], unreadable_repositories: [], items: []}});
-assert.equal(freshFinished.heading, 'Finished in 24 hours: 1');
-assert.doesNotMatch(freshFinished.html, /observed|cached/);
+const nowMs = Date.parse('2026-12-30T14:00:00Z');
+const freshNew = renderNewSinceYesterday({
+  new_since_yesterday: {
+    source: 'page_history,journal', state: 'fresh', age_s: 125, bound_s: 5400, total: 1,
+    sources: {pages: {state: 'fresh', age_s: 125, bound_s: 5400}, journal: {state: 'fresh', age_s: 125, bound_s: 5400}},
+    items: [{kind: 'page', title: 'Lesson 1', what_changed: 'Added audio', version: '1.1', at: '2026-12-30T13:00:00Z', url: 'https://learn-ukrainian.github.io/a1/lesson-01/'}],
+  },
+  unread_lessons: {state: 'fresh', age_s: 125, bound_s: 5400, total: 0, url: '/pages'},
+}, null, nowMs);
+assert.equal(freshNew.heading, 'New since yesterday: 1');
+assert.doesNotMatch(freshNew.html, /observed|cached/);
 
-// Stale 7-minute-old reading keeps plain age wording, never 'observed' or 'cached'.
+// Stale reading uses plain reader-clock old-reading wording, never 'observed', 'cached', or 'stale'.
 const staleChip = M.prChips(sixteenPrs, '/pull-requests', 'expired', 441).join('');
 assert.match(staleChip, /<b>16<\/b> open PRs, 0 queued \(7 min old, stale\)/);
 assert.doesNotMatch(staleChip, /observed|cached/);
-const staleFinished = renderFinished({delivered: {source: 'milestones_history', state: 'stale', age_s: 441, bound_s: 300, total_24h: 1, private_24h_total: 0, by_project: [{project: 'Machinery', count: 1}], unreadable_repositories: [], items: []}});
-assert.match(staleFinished.html, /7 min old/);
-assert.doesNotMatch(staleFinished.html, /observed|cached|snapshot is expired/i);
+const staleNew = renderNewSinceYesterday({
+  new_since_yesterday: {
+    source: 'page_history,journal', state: 'stale', age_s: 441, bound_s: 300, total: 1,
+    sources: {pages: {state: 'stale', age_s: 441, bound_s: 300, observed_at: '2026-12-30T13:52:00Z'}, journal: {state: 'fresh', age_s: 10, bound_s: 300}},
+    items: [{kind: 'page', title: 'Lesson 1', what_changed: 'Added audio', version: '1.1', at: '2026-12-30T13:00:00Z', url: 'https://learn-ukrainian.github.io/a1/lesson-01/'}],
+  },
+  unread_lessons: {state: 'fresh', age_s: 10, bound_s: 5400, total: 0, url: '/pages'},
+}, null, nowMs);
+assert.match(staleNew.html, /Counted .*New numbers come in about half a minute/);
+assert.doesNotMatch(staleNew.html, /observed|cached|snapshot is expired|stale/i);
 
 // A healthy collector cannot establish zero after the Monitor configuration removed its rows.
 const unreadable = {status: 'ok', repositories: [], coverage_partial: true,
@@ -1396,24 +1414,25 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const M = require(process.argv[1]);
 const indexPage = fs.readFileSync(process.argv[2], 'utf8');
-assert.match(indexPage, /id="home-wrong"/);
+assert.match(indexPage, /id="home-problems"/);
 assert.doesNotMatch(indexPage, /id="coordinators-content"/);
 const idxInline = indexPage.split('<script>')[1].split('</script>')[0];
 const idxFns = idxInline.slice(0, idxInline.indexOf('\nstartBrief();'));
-const {renderWrong, renderRuns} = new Function('Machinery', idxFns + '\nreturn {renderWrong, renderRuns};')(M);
-const wrongOut = renderWrong({
+const {renderProblems, renderRuns} = new Function('Machinery', idxFns + '\nreturn {renderProblems, renderRuns};')(M);
+const probOut = renderProblems({
   machinery: {alerts: {state: 'fresh', age_s: 5, bound_s: 60, firing: 0, heartbeat: true, items: []},
     failures: {state: 'fresh', age_s: 5, bound_s: 60, failed_work: 0}},
   blocked: {sources: {coordinators: {state: 'fresh', age_s: 5, bound_s: 60}, pull_requests: {state: 'fresh', age_s: 5, bound_s: 60}, planning: {state: 'fresh', age_s: 5, bound_s: 60}},
     items: [{kind: 'coordinator', title: 'Our films', detail: 'ended without a successor', who: 'CTO / launcher'}]},
 });
-assert.match(wrongOut.html, /We are repairing 1 thing/);
-assert.match(wrongOut.html, /href="\/telemetry#list\/warnings"/);
+assert.match(probOut.html, /repairing 1 in background/);
+assert.match(probOut.html, /href="\/telemetry#list\/warnings"/);
+const nowMs = Date.parse('2026-12-30T10:00:00Z');
 const runsOut = renderRuns({
   running: {state: 'fresh', age_s: 5, bound_s: 60, total: 0, items: []},
   blocked: {sources: {coordinators: {state: 'fresh', age_s: 5, bound_s: 60, planned_starts: [{name: 'A1 lessons', at: '2026-12-30T09:02:00Z'}]}}},
-});
-assert.match(runsOut.html, /A1 lessons starts at \d\d:\d\d/);
+}, null, nowMs);
+assert.match(runsOut.html, /A1 lessons starts today, \d\d:\d\d/);
 
 const fleetPage = fs.readFileSync(process.argv[3], 'utf8');
 assert.match(fleetPage, /id="owners-content"/);
