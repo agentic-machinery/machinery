@@ -13,6 +13,22 @@ isolated temporary venv on self-hosted runners).
 Select the default branch for manual runs. Branch and tag selections elsewhere
 are refused. There is no local apply mode, host timer or local worktree purge.
 
+In machinery, **Run workflow** defaults to a dry run. Leave `dry_run`
+checked to run the same eligibility checks without calling Git push.
+The JSON and job summary list proposed removals in `would_delete` and
+leave `deleted` empty. Clearing the checkbox enables deletion. Scheduled
+runs still delete eligible branches. The other repositories have their
+own workflows. Check their inputs before starting a manual run.
+
+A dry run spends one additional read within the same budget to query the
+default ref through the discovery batch. Check `default_protection` in the
+summary against a known protected default branch. The `rest` flag comes
+from the branch API. GraphQL supplies `classic` (a classic rule is visible)
+and `rules` (the active rule count). A changed ref, malformed result or
+disagreement between REST and combined GraphQL protection fails the preview.
+A successful preview on an unprotected branch cannot prove visibility of
+a rule. Check each expected rule type in the report.
+
 The job grants only `contents: write` and `pull-requests: read`. Checkout pins
 the event SHA and does not persist credentials. The helper verifies the
 repository identity, canonical GitHub origin URL and current default-branch
@@ -45,40 +61,43 @@ any pull request and branches with commits pushed after their pull request
 closed are retained and every deleted branch stays restorable on GitHub.
 Fork heads are repository-qualified, so an unrelated fork/name collision does
 not exclude a local branch. Unknown PR repository identity fails closed.
-Future or malformed timestamps never qualify. Listings follow complete
-pagination and reject malformed or incomplete pagination evidence. Same-page
-duplicate branch or PR records fail closed immediately; cross-page duplicates
-caused by a concurrent PR open or branch push during multi-page listing trigger
-a bounded retry and still fail closed if the listing does not stabilize.
+Future or malformed timestamps never qualify.
 
 ## Discovery and request budget
 
-The initial REST inventory supplies head SHAs, protection and exclusions.
-Kept names consume no individual requests or batch slots. The default head
-still has one shared read to authenticate the keep file. For up to 50
-remaining names per GraphQL request, the helper reads each exact ref, its
-head SHA and committer date. With `--require-closed-pr` it also requests
-closed and merged PRs by head name, checks the head repository and SHA,
-and follows additional pages for reused names. A null ref means the branch
-is gone (`gone before read`), and a valid ref whose head SHA changed since
-the listing is retained (`head changed before read`) while the run continues.
-Missing aliases, GraphQL errors, invalid ref names or SHAs, duplicate PRs or
-a page count inconsistent with the reported total stop discovery before any
-deletion.
+One Git protocol v0 ref advertisement supplies branch names and head SHAs.
+Duplicate names, malformed refs or a default head that disagrees with the
+REST branch read stop the run. The helper lists open PRs in creation order
+through GraphQL, following cursors in groups of up to 100. Duplicate PR
+numbers, inconsistent totals and missing or repeated continuation cursors
+stop the run. A new inventory starts with a fresh advertisement and PR query.
 
-With one open-PR page, stable listings, only the default branch excluded
-and at most 100 closed PRs per name, the first pass costs the following.
+The default branch, keep entries and other excluded names consume no
+discovery batch slots. For up to 50 remaining names per GraphQL request,
+the helper reads each exact ref, its head SHA, committer date, classic
+protection rule and count of active matching rules. Only a null
+`branchProtectionRule` and an integer `rules.totalCount` of zero let a ref
+pass this protection check. Missing protection evidence retains the branch.
+With `--require-closed-pr` the batch also requests closed and merged PRs by
+head name, checks the head repository and SHA, and follows additional
+cursors for reused names. A null ref means the branch is gone
+(`gone before read`). A changed SHA retains the branch
+(`head changed before read`). Missing aliases, GraphQL errors and
+contradictory results stop discovery before any deletion.
 
-| Branches | Repository, default, keep | Branch pages | Open PRs | GraphQL batches | Total requests |
+With one open-PR page, only the default branch excluded and at most 100
+closed PRs per name, the first pass costs the following.
+
+| Branches | Repository, default, keep | Git listing | Open PRs | GraphQL batches | Total reads |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 149 | 3 | 2 | 1 | 3 | 9 |
-| 300 | 3 | 4 | 1 | 6 | 14 |
+| 149 | 3 | 1 | 1 | 3 | 8 |
+| 300 | 3 | 1 | 1 | 6 | 11 |
 
-The fourth branch request at 300 confirms the end after a full page.
-Each additional PR page or listing retry also counts. The helper limits a
-run to 500 requests and reduces the available budget when REST rate headers
-show less room above the shared client's reserve. It processes the oldest
-eligible heads first. If another final check cannot fit, even during
+Each final check needs at least seven reads, or eight with
+`--require-closed-pr`. Every additional PR page counts. The helper limits
+a run to 500 reads including Git listings and reduces the available budget
+when REST rate headers show less room above the shared client's reserve.
+It processes the oldest eligible heads first. If another final check cannot fit, even during
 pagination, the helper discards partial evidence and reports the number
 of unchecked candidates in `deferred` in JSON and the Actions summary.
 This is a successful pause. The next daily run inventories the remaining
@@ -88,11 +107,14 @@ the job.
 
 ## Final checks
 
-Immediately before each deletion the helper rereads open PR heads, the trusted
-keep file, default/protection state and the candidate's head commit through
-REST. It checks the 48-hour age again and, when required, independently
-confirms a closed PR with the exact repository, name and head SHA. Any
-observed change retains the candidate; unknown evidence stops the run. Git
+Before each deletion the helper repeats the Git listing, GraphQL open-PR
+query and REST reads of the repository, default branch and keep file.
+It checks the candidate's head, protection and commit date again through
+REST. When required, it independently checks the closed PRs through REST
+with the same repository, head name and SHA. A full final page of 100
+requires an empty page to confirm completion. A changed default branch,
+revision or default protection stops the run. Changed candidate, keep or
+open-PR evidence retains the candidate. Unknown evidence stops the run. Git
 receives an argument array with an explicit expected-SHA condition:
 
 ```bash
@@ -169,6 +191,6 @@ proof with the local positive deletion/refusal oracle before closing #10945.
 
 References: [Git push lease semantics](https://git-scm.com/docs/git-push),
 [branch API](https://docs.github.com/en/rest/branches/branches),
-[open PR API](https://docs.github.com/en/rest/pulls/pulls),
+[closed PR API](https://docs.github.com/en/rest/pulls/pulls),
 [workflow events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows),
 [Restore branch](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-branches-in-your-repository/deleting-and-restoring-branches-in-a-pull-request).
