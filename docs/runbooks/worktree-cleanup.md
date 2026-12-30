@@ -1257,7 +1257,7 @@ entirely; migrate each producer by pointing its output flags at
 "$PRIMARY_REPO/.venv/bin/python" -m lu_machinery.tools.task_scratch recover --apply
 ```
 
-`scheduled_worktree_cleanup.py` runs the same recovery after the `/tmp` leak sweep.
+`scheduled_worktree_cleanup.py` runs the same recovery after the review-temp sweep.
 A lease is reclaimed only when **all** of the following hold:
 
 1. the entry is a plain directory owned by the current uid on the namespace's device,

@@ -1064,7 +1064,6 @@ Before resuming, set `archive` to the absolute `.jsonl.gz` path. With no existin
 | Auto mode report | Scans older sessions once across both forms. Read errors propagate. Subagent files stay plain. |
 | Context guard, CTO service, driver state, stop and start hooks, session canary | Live or resumable lanes stay plain even after long idle periods. No archive lookup for missing live identities. |
 | Claude and ACPX adapters | Inspect their own run before settlement. Missing evidence stays unavailable. ACP sessions lack the native dispatch init record. |
-| Home session inventory and retention check | Enumerate all regular files including gzip by age. Unmeasurable roots remain unknown. |
 | Codex adapter, dispatcher, watchdog, digest and native resume | Older rollouts stay plain. Native Codex 0.180.0 dropped a synthetic gzip-only session from thread/list and refused thread/read while the database retained its plain path. |
 
 ## uv cache size and growth (#10827)

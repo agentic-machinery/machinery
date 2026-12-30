@@ -2678,10 +2678,9 @@ def test_gone_upstreams_screened_together_and_rechecked_on_delete(tmp_path, monk
 
 
 def test_host_sweeps_run_once_for_fleet_and_retry_an_incomplete_pass(tmp_path, monkeypatch):
-    calls = []
     reviews = []
     recoveries = []
-    _stub_repo_hooks(monkeypatch, leak_sweep_calls=calls)
+    _stub_repo_hooks(monkeypatch)
     monkeypatch.setattr(cleanup, "_fetch_origin", lambda _: subprocess.CompletedProcess([], 0, "", ""))
     monkeypatch.setattr(cleanup, "settle_unrecorded_worktrees", lambda *a, **kw: [])
     monkeypatch.setattr(cleanup, "report_terminal_worktrees", lambda _: {"tasks": []})
@@ -2698,7 +2697,7 @@ def test_host_sweeps_run_once_for_fleet_and_retry_an_incomplete_pass(tmp_path, m
         (repo / ".git").mkdir(parents=True)
         results.append(cleanup._repo_result_unlocked(repo, apply=True, github=github))
     assert [len(row["errors"]) for row in results] == [1, 0, 0]
-    assert len(calls) == len(reviews) == len(recoveries) == 2
+    assert len(reviews) == len(recoveries) == 2
     assert "task_scratch_recovery" in results[1]
     assert "task_scratch_recovery" not in results[2]
 
