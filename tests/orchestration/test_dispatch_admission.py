@@ -2222,6 +2222,80 @@ def test_full_shared_pool_refuses_a_write_worker(tmp_path, probe, monkeypatch):
     assert record["pool_check_skipped"] is None
 
 
+def _slice_limits() -> adm.Thresholds:
+    """Reserves and headroom of the slice tests, whatever the deployment configures."""
+    return replace(
+        _LIMITS, write_admission_headroom_gib=3.5,
+        worker_mem_reserve_matrix_gib=(("agy:read-only", 0.6), ("codex:read-only", 0.6), ("codex:workspace-write", 2.5)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "used", "ceiling"),
+    [
+        # Reader: 0.6 GiB reserve against the whole inner limit. Writer: 2.5 GiB, and 3.5 GiB must stay free for readers.
+        ("read-only", 9.4, "MemoryHigh 10.0 GiB ("),
+        ("workspace-write", 4.0, "MemoryHigh 10.0 GiB less 3.5 GiB read-only headroom "),
+    ],
+)
+def test_start_waits_for_room_in_the_workers_own_slice_while_the_pool_has_plenty(
+    tmp_path, probe, monkeypatch, mode, used, ceiling
+):
+    """A full lu-dispatch.slice inside a half-empty lu.slice admitted workers that did not fit (#2960)."""
+    pool = _fake_pool(tmp_path / "lu.slice", current=12 * _GIB, file_cache=2 * _GIB, high=40 * _GIB)
+    inner = pool / "lu-dispatch.slice"
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    limits = _slice_limits()
+
+    def start(noncache: float) -> adm.AdmissionDecision:
+        _fake_pool(inner, current=math.floor(noncache * _GIB) + 2 * _GIB, file_cache=2 * _GIB, high=10 * _GIB)
+        return adm.evaluate(mode, tmp_path / "tasks", thresholds=limits, agent="codex")
+
+    roomy, full = start(used), start(used + 0.1)
+
+    assert roomy.admitted, roomy.failures
+    assert not full.admitted
+    [failure] = full.failures
+    assert failure.limit == "worker_memory_pool"  # The queue waits for this limit.
+    assert failure.startswith("lu-dispatch.slice committed memory ")
+    assert f"exceeds {ceiling}" in failure
+    record = full.to_record()
+    assert record["pool_binding_group"] == "lu-dispatch.slice"
+    assert record["pool_limit_gib"] == 40.0
+    assert record["dispatch_limit_gib"] == 10.0
+    assert record["dispatch_nonreclaimable_gib"] == round(used + 0.1, 2)
+    assert record["pool_committed_gib"] == record["dispatch_nonreclaimable_gib"]
+    # A later replay needs the inner group's exact sample, which no record held before.
+    attribution = record["psi_shadow"]["attribution"]
+    assert (attribution["pool_limit_bytes"], attribution["dispatch_limit_bytes"]) == (40 * _GIB, 10 * _GIB)
+
+
+@pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
+def test_unreadable_worker_slice_refuses_as_an_unknown_host_reading(tmp_path, probe, monkeypatch, mode):
+    pool = _fake_pool(tmp_path / "lu.slice", current=_GIB, file_cache=0, high=40 * _GIB)
+    inner = _fake_pool(pool / "lu-dispatch.slice", current=_GIB, file_cache=0, high=30 * _GIB)
+    (inner / "memory.high").write_text("30G\n", encoding="ascii")
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+
+    decision = adm.evaluate(mode, tmp_path / "tasks", thresholds=_LIMITS)
+
+    assert not decision.admitted
+    [failure] = decision.failures
+    assert failure.limit == "host_reading"
+    assert "lu-dispatch.slice memory.high is neither a number nor 'max'" in failure
+
+
+def test_release_preflight_reads_the_workers_own_slice(tmp_path, probe, monkeypatch):
+    pool = _fake_pool(tmp_path / "lu.slice", current=9 * _GIB, file_cache=0, high=40 * _GIB)
+    _fake_pool(pool / "lu-dispatch.slice", current=9 * _GIB, file_cache=0, high=10 * _GIB)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+
+    refusal, status = adm.read_only_routes_admission(tmp_path / "tasks", ("agy", "codex"), thresholds=_slice_limits())
+
+    assert refusal is not None and refusal.limit == "worker_memory_pool"
+    assert status.startswith("lu-dispatch.slice committed 9.0 GiB of MemoryHigh 10.0 GiB")
+
+
 def test_file_cache_does_not_count_against_the_pool(tmp_path, probe, monkeypatch):
     pool = _fake_pool(tmp_path / "lu.slice", current=28 * _GIB, file_cache=14 * _GIB)
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))

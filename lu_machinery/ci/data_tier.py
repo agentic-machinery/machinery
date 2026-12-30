@@ -339,19 +339,18 @@ def require_dispatch_slice_headroom(properties: dict[str, str]) -> None:
 
 
 def require_pool_headroom() -> None:
-    """Refuse when the shared lu.slice pool cannot hold the run (#9975); skip without cgroup files."""
+    """Refuse when lu.slice or lu-dispatch.slice inside it cannot hold the run (#9975, #2960); skip without cgroup files."""
     pool = pool_headroom.check_pool(DISPATCH_HEADROOM_BYTES)
     if pool.skipped is not None:
         print(f"data-tier: {safe_text(pool.clause())}", file=sys.stderr)
         return
-    if pool.memory is not None and pool.memory.limit is None:
+    if not pool.fits:
+        raise DataTierError(pool.failure())
+    if pool.headroom_bytes is None:
         print(
             "data-tier: lu.slice has no memory.high or memory.max limit; pool headroom not enforced",
             file=sys.stderr,
         )
-        return
-    if not pool.fits:
-        raise DataTierError(pool.failure())
 
 
 def prune_stale_worktrees(primary: Path, removed: list[worktree_claims.WorktreeRemoval] | None = None) -> None:

@@ -1,4 +1,4 @@
-"""Shared lu.slice pool headroom from fake cgroup v2 files (#9975)."""
+"""Headroom of lu.slice and of the workers' own slice inside it, from fake cgroup v2 files (#9975, #2960)."""
 
 from __future__ import annotations
 
@@ -150,3 +150,67 @@ def test_ambiguous_cache_cannot_lower_shared_charge(tmp_path, stat):
     pool = fake_cgroup(tmp_path / "pool", current=100, stat=stat)
     assert pool_headroom.file_cache_bytes(pool) is None
     assert isinstance(pool_headroom.read_slice_memory(pool), str)
+
+
+def _nested(tmp_path: Path, *, pool_high: int | str, inner_high: int | str, used: int, drivers: int = 0) -> Path:
+    """A pool whose workers use ``used`` and whose drivers use ``drivers`` more; both hold the same file cache."""
+    cache = 3 * _GIB
+    pool = fake_cgroup(tmp_path / "lu.slice", current=used + drivers + cache, inactive_file=cache, high=pool_high)
+    fake_cgroup(pool / "lu-dispatch.slice", current=used + cache, inactive_file=cache, high=inner_high)
+    return pool
+
+
+@pytest.mark.parametrize(
+    ("pool_high", "inner_high", "drivers", "group", "limit"),
+    [
+        (40 * _GIB, 10 * _GIB, 0, "lu-dispatch.slice", "10.0"),
+        # The lower limit is not always the tighter one: drivers may have filled the pool around the workers.
+        (12 * _GIB, 10 * _GIB, 3 * _GIB, "lu.slice", "12.0"),
+        ("max", 10 * _GIB, 0, "lu-dispatch.slice", "10.0"),
+        (10 * _GIB, "max", 0, "lu.slice", "10.0"),
+    ],
+)
+def test_worker_must_fit_under_the_tighter_group_and_the_refusal_names_it(
+    tmp_path, pool_high, inner_high, drivers, group, limit
+):
+    pool = _nested(tmp_path, pool_high=pool_high, inner_high=inner_high, used=8 * _GIB, drivers=drivers)
+    room = 1 * _GIB if drivers else 2 * _GIB
+
+    assert pool_headroom.check_pool(room, pool).fits
+    full = pool_headroom.check_pool(room + 1, pool)
+
+    assert not full.fits
+    assert full.failure().startswith(f"{group} non-cache use ")
+    assert full.failure().endswith(f" exceeds MemoryHigh {limit} GiB")
+
+
+def _unlimited(inner: Path) -> None:
+    fake_cgroup(inner, current=_GIB)
+
+
+def _without_memory_files(inner: Path) -> None:
+    inner.mkdir()
+
+
+@pytest.mark.parametrize("setup", [lambda inner: None, _without_memory_files, _unlimited])
+def test_inner_group_without_a_limit_leaves_the_decision_to_the_pool(tmp_path, setup):
+    pool = fake_cgroup(tmp_path / "lu.slice", current=8 * _GIB, high=10 * _GIB)
+    setup(pool / "lu-dispatch.slice")
+
+    assert pool_headroom.check_pool(2 * _GIB, pool).fits
+    full = pool_headroom.check_pool(2 * _GIB + 1, pool)
+    assert not full.fits
+    assert full.failure().startswith("lu.slice non-cache use ")
+
+
+@pytest.mark.parametrize("name", ["memory.current", "memory.stat", "memory.high", "memory.max"])
+def test_unreadable_inner_group_refuses_although_the_pool_has_room(tmp_path, name):
+    pool = _nested(tmp_path, pool_high=40 * _GIB, inner_high=10 * _GIB, used=_GIB)
+    (pool / "lu-dispatch.slice" / name).write_text("garbage\n", encoding="ascii")
+
+    check = pool_headroom.check_pool(_GIB, pool)
+
+    assert not check.fits
+    assert check.failure().startswith("lu-dispatch.slice memory use and limit cannot be read (")
+    assert name in check.failure()
+    assert str(tmp_path) not in check.failure()
