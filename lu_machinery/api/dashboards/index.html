@@ -308,6 +308,33 @@ function renderStandsStill(brief, reading = null, now = Date.now()) {
   return {heading: "Stands still", html: notes.join("") + (items.length ? `<ul class="home-list home-link-list">${items.slice(0, MAX_LIST_LINES).join("")}</ul>` : "") + more + waitingLine, items, totalItems, waitingLine};
 }
 
+function formatRunTitles(titles, maxChars = 72) { // not-a-parameter: 2-line width at 1440px (#3973)
+  if (!titles.length) return "";
+  const shown = [];
+  for (let i = 0; i < titles.length; i++) {
+    const rest = titles.length - i - 1, suffix = rest > 0 ? ` and ${rest} more` : "";
+    if ([...shown, titles[i]].join(", ").length + suffix.length <= maxChars) shown.push(titles[i]);
+    else break;
+  }
+  const rest = titles.length - shown.length;
+  if (shown.length) return rest > 0 ? `${shown.join(", ")} and ${rest} more` : shown.join(", ");
+  const suffix = titles.length > 1 ? ` and ${titles.length - 1} more` : "";
+  const budget = Math.max(12, maxChars - suffix.length - 1);
+  const head = titles[0].slice(0, budget).replace(/\s+\S*$/, "").replace(/[ ,;:-]+$/, "") || titles[0].slice(0, budget);
+  return `${head}\u2026${suffix}`;
+}
+
+function fitRunTitles(titleLists) {
+  const root = typeof window === "object" && window?.getComputedStyle && document.getElementById("home-runs-content");
+  if (!root || !titleLists?.size) return;
+  for (const el of root.querySelectorAll?.(".home-who") || []) {
+    const titles = titleLists.get(el.previousElementSibling?.textContent || "");
+    if (!titles?.length) continue;
+    const lh = parseFloat(window.getComputedStyle(el).lineHeight) || 18;
+    for (let cap = 64; cap >= 24 && el.getBoundingClientRect().height > lh * 2.25; cap -= 8) el.textContent = formatRunTitles(titles, cap); // not-a-parameter: 2-line width clamp step at 1440px (#3973)
+  }
+}
+
 // ---- Column 2A: Works now: N agents ----
 function renderRuns(brief, reading = null, now = Date.now()) {
   const section = brief?.running, st = briefSectionState(section, reading, now);
@@ -351,6 +378,7 @@ function renderRuns(brief, reading = null, now = Date.now()) {
     }
   }
   const groups = [...byProject.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const titleLists = new Map();
   const rows = groups.slice(0, MAX_RUN_LINES).map(([name, count]) => {
     let sub = "";
     if (name === "Private work") {
@@ -359,8 +387,11 @@ function renderRuns(brief, reading = null, now = Date.now()) {
       if (parts.length) sub = `<span class="home-who">${escapeHtml(parts.join(", "))}</span>`;
     } else {
       const tm = titlesByProject.get(name);
-      const ranked = tm ? [...tm.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])) : [];
-      if (ranked.length) sub = `<span class="home-who">${escapeHtml(ranked.slice(0, 3).map(e => e[0]).join(", ") + (ranked.length > 3 ? ", \u2026" : ""))}</span>`;
+      const ranked = tm ? [...tm.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(e => e[0]) : [];
+      if (ranked.length) {
+        titleLists.set(name, ranked);
+        sub = `<span class="home-who">${escapeHtml(formatRunTitles(ranked))}</span>`;
+      }
     }
     const catalogKey = projectKeyByName.get(name.toLowerCase());
     const href = catalogKey ? `/projects#project-${encodeURIComponent(catalogKey)}` : (name === "Private work" ? "/fleet" : "/projects#projects");
@@ -369,7 +400,7 @@ function renderRuns(brief, reading = null, now = Date.now()) {
   if (waitingCount > 0) rows.push(`<li>${rowLink("/fleet", '<span class="home-row-text">Waiting to start</span>', {right: `<i class="home-num">${waitingCount}</i>`})}</li>`);
   const more = groups.length > MAX_RUN_LINES ? `<a class="home-all-link" href="/projects#projects">All ${groups.length} projects \u203A</a>` : "";
   const body = rows.length ? `<ul class="home-list home-link-list">${rows.join("")}</ul>${more}` : (isPartial ? "" : '<p class="home-quiet">Nobody works right now.</p>');
-  return {heading, html: notes.join("") + body + plannedHtml};
+  return {heading, html: notes.join("") + body + plannedHtml, titleLists};
 }
 
 // ---- Column 2B: New since yesterday: N ----
@@ -587,7 +618,7 @@ function paintBrief(now = Date.now()) {
   const still = renderStandsStill(brief, briefReading, now);
   setTextStable("home-still-head", still.heading); setHtmlStable("home-still-content", still.html);
   const runs = renderRuns(brief, briefReading, now);
-  setTextStable("home-runs-head", runs.heading); setHtmlStable("home-runs-content", runs.html);
+  setTextStable("home-runs-head", runs.heading); setHtmlStable("home-runs-content", runs.html); fitRunTitles(runs.titleLists);
   const fresh = renderNewSinceYesterday(brief, briefReading, now);
   setTextStable("home-new-head", fresh.heading); setHtmlStable("home-new-content", fresh.html);
   const accts = renderAccounts(brief, briefReading, now);

@@ -339,84 +339,45 @@ function renderAccounts(pace, reading, now, credits, creditReading) {
 function findAccountEntry(query, rows) {
   if (!query || !Array.isArray(rows)) return null;
   const q = String(query).trim().toLowerCase();
-  return rows.find(({row}) => {
-    const pool = String(row.pool || "").toLowerCase();
-    const acct = String(row.account || "").toLowerCase();
-    const disp = String(labelAccount(row.account) || "").toLowerCase();
-    return q === pool || q === acct || q === disp;
-  }) || null;
+  return rows.find(({row}) => [row.pool, row.account, labelAccount(row.account)].some(v => String(v || "").toLowerCase() === q)) || null;
 }
 
 function accountDetailSentence(row, state, view) {
-  const plainTimes = accountTimesText(row, state, view.now, view);
-  if (state.word === "signed out") return `${plainTimes}. Only you can sign in again.`;
-  if (state.word === "runs out") return `${plainTimes}.`;
-  if (state.word === "lasts") return `On track to last until refill: ${plainTimes}.`;
-  return `${plainTimes}.`;
+  const plain = accountTimesText(row, state, view.now, view);
+  return state.word === "signed out" ? `${plain}. Only you can sign in again.` : state.word === "lasts" ? `On track to last until refill: ${plain}.` : `${plain}.`;
 }
 
 function accountDetailSpec(name) {
-  if (!latestAccountView.loaded) {
-    return {loading: true, title: labelAccount(name) || name || "Account"};
-  }
+  if (!latestAccountView.loaded) return {loading: true, title: labelAccount(name) || name || "Account"};
   const hit = findAccountEntry(name, latestAccountView.rows);
-  if (!hit) {
-    return {notFound: true, title: "Account not found", message: "This account is not in the current Monitor reading."};
-  }
-  const {row, state} = hit;
-  const display = labelAccount(row.account);
-  const d = accountDetails(row, latestAccountView.now, latestAccountView.boundS, latestAccountView.receivedAt);
+  if (!hit) return {notFound: true, title: "Account not found", message: "This account is not in the current Monitor reading."};
+  const {row, state} = hit, d = accountDetails(row, latestAccountView.now, latestAccountView.boundS, latestAccountView.receivedAt);
   const notes = [
     row.word && row.word !== "unknown" && !/\bUTC\b/.test(row.word) ? capFirst(row.word) : "",
-    row.routingHeld ? `Held: ${row.routingHeld}` : "",
-    row.planProblem ? `Plan not used: ${row.planProblem}` : "",
+    row.routingHeld ? `Held: ${row.routingHeld}` : "", row.planProblem ? `Plan not used: ${row.planProblem}` : "",
     row.watchOnly ? "Watched only — no fleet work runs here" : "",
   ].filter(Boolean);
+  const card = (h, body) => `<div class="detail-fact-card"><h3>${h}</h3>${body}</div>`;
   const factsHtml = [
-    `<div class="detail-fact-card"><h3>Weekly allowance</h3><p>${escapeHtml(d.leftDetail)}</p>${notes.length ? `<p class="muted">${escapeHtml(notes.join(" · "))}</p>` : ""}</div>`,
-    `<div class="detail-fact-card"><h3>Full again</h3><p>${escapeHtml(d.reset)}</p></div>`,
-    `<div class="detail-fact-card"><h3>Speed and use</h3><p>${escapeHtml(`${d.speed} · ${d.inUseDetail}`)}</p></div>`,
-    `<div class="detail-fact-card"><h3>5-hour window</h3><p>${escapeHtml(d.fiveHour)}</p></div>`,
-    `<div class="detail-fact-card"><h3>Credit</h3><div>${d.creditLines.map(l => `<div>${escapeHtml(l)}</div>`).join("")}</div></div>`,
-    `<div class="detail-fact-card"><h3>Plan</h3><p>${escapeHtml(d.plan)}</p></div>`,
-    `<div class="detail-fact-card"><h3>Sign-in</h3><div>${d.signInLines.map(l => `<div class="${escapeHtml(l.tone)}">${escapeHtml(l.text)}</div>`).join("")}</div></div>`,
-    `<div class="detail-fact-card"><h3>Last checked</h3><p>${d.checkedDetail}</p></div>`,
+    card("Weekly allowance", `<p>${escapeHtml(d.leftDetail)}</p>${notes.length ? `<p class="muted">${escapeHtml(notes.join(" · "))}</p>` : ""}`),
+    card("Full again", `<p>${escapeHtml(d.reset)}</p>`),
+    card("Speed and use", `<p>${escapeHtml(`${d.speed} · ${d.inUseDetail}`)}</p>`),
+    card("5-hour window", `<p>${escapeHtml(d.fiveHour)}</p>`),
+    card("Credit", `<div>${d.creditLines.map(l => `<div>${escapeHtml(l)}</div>`).join("")}</div>`),
+    card("Plan", `<p>${escapeHtml(d.plan)}</p>`),
+    card("Sign-in", `<div>${d.signInLines.map(l => `<div class="${escapeHtml(l.tone)}">${escapeHtml(l.text)}</div>`).join("")}</div>`),
+    card("Last checked", `<p>${d.checkedDetail}</p>`),
   ].join("");
-  const techRows = [
-    row.pool ? `Pool: ${row.pool}` : "",
-    row.reading?.status ? `Reading: ${row.reading.status}${row.reading.reason ? ` (${row.reading.reason})` : ""}` : "",
-    row.verdict ? `Verdict: ${row.verdict}` : "",
-    row.resetsAt ? `Reset timestamp: ${row.resetsAt}` : "",
-  ].filter(Boolean);
-  return {
-    title: display,
-    headingBadgeHtml: `<span class="acct-s-word ${state.cls}">${escapeHtml(state.word)}</span>`,
-    summary: accountDetailSentence(row, state, latestAccountView),
-    factsHtml,
-    technicalHtml: techRows.length ? techRows.map(line => `<div>${escapeHtml(line)}</div>`).join("") : "",
-  };
+  const techRows = [row.pool && `Pool: ${row.pool}`, row.reading?.status && `Reading: ${row.reading.status}${row.reading.reason ? ` (${row.reading.reason})` : ""}`, row.verdict && `Verdict: ${row.verdict}`, row.resetsAt && `Reset timestamp: ${row.resetsAt}`].filter(Boolean);
+  return {title: labelAccount(row.account), headingBadgeHtml: `<span class="acct-s-word ${state.cls}">${escapeHtml(state.word)}</span>`, summary: accountDetailSentence(row, state, latestAccountView), factsHtml, technicalHtml: techRows.map(l => `<div>${escapeHtml(l)}</div>`).join("")};
 }
 
 function budgetListSpec(kind) {
   if (!latestAccountView.loaded) return {loading: true, title: "Accounts"};
-  const onlyRunningOut = kind === "budget" || kind === "runs-out";
-  const rows = onlyRunningOut
-    ? latestAccountView.rows.filter(({state}) => state.word === "runs out" || state.word === "signed out")
-    : latestAccountView.rows;
-  const title = onlyRunningOut ? "Accounts running out early" : "All accounts";
-  if (!rows.length) {
-    return {
-      title,
-      summary: onlyRunningOut ? "No account runs out before it is full again." : "No active accounts reported.",
-      bodyHtml: "",
-    };
-  }
-  const cards = rows.map(entry => accountRowLinkHtml(entry, latestAccountView)).join("");
-  return {
-    title: `${title}: ${rows.length}`,
-    summary: "Tap any account for its full allowance, refill time, credit, and sign-in details.",
-    bodyHtml: `<div class="acct-cards">${cards}</div>`,
-  };
+  const onlyOut = kind === "budget" || kind === "runs-out", title = onlyOut ? "Accounts running out early" : "All accounts";
+  const rows = onlyOut ? latestAccountView.rows.filter(({state}) => state.word === "runs out" || state.word === "signed out") : latestAccountView.rows;
+  if (!rows.length) return {title, summary: onlyOut ? "No account runs out before it is full again." : "No active accounts reported.", bodyHtml: ""};
+  return {title: `${title}: ${rows.length}`, summary: "Tap any account for its full allowance, refill time, credit, and sign-in details.", bodyHtml: `<div class="acct-cards">${rows.map(e => accountRowLinkHtml(e, latestAccountView)).join("")}</div>`};
 }
 
 // ---- Prepaid API credits closed list (from /api/ai-accounts/v1) ----

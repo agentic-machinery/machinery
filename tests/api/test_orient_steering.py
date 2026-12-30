@@ -2518,3 +2518,115 @@ def test_monitor_brief_alerts_preserve_unknown_and_none_severity_and_pick_highes
     assert by_name["TempRootBytesHigh"]["severity"] == "warning"
     assert by_name["SystemdUnitFailed"]["severity"] == "warning"
     assert by_name["CliHealthSignedOut"]["severity"] == "critical"
+
+
+def test_monitor_brief_matches_display_and_registry_keys_against_confirmed_public(tmp_path, monkeypatch, clean_caches):
+    """Defect class (#3973): display keys ('lu', 'kd') fail confirmed_keys checks against registry keys
+    ('public', 'kube-dojo'), turning Learn Ukrainian and KubeDojo into 'Private repository', losing
+    waiting_lessons.oldest_at, dropping project reasons, or letting serve-time withholding drop confirmed PRs."""
+    from fastapi.responses import JSONResponse
+
+    from lu_machinery.api import (
+        fleet_workers_router,
+        page_life_router,
+        page_live,
+        session_streams_router,
+        snapshot_store,
+    )
+
+    ctx = fixture_context(tmp_path)
+    confirmed = frozenset({
+        ("public", "learn-ukrainian/learn-ukrainian.github.io"),
+        ("kube-dojo", "kube-dojo/kube-dojo.github.io"),
+    })
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: confirmed)
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, kind: (
+        {"readable": True, "complete": True, "queue_readable": True, "total": 0, "waiting": 0, "items": []}, 2.0,
+    ) if kind == fleet_workers_router.RUNNING_WORK else None)
+    # Live-shaped pull_requests rows using display keys ("lu", "kd") for the two named projects, plus an unconfirmed repo.
+    monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda _ctx, schedule_refresh=False: ({
+        "status": "ok", "observed_at": _z(_NOW), "repositories": [
+            {
+                "key": "lu", "name": "Learn Ukrainian", "repository": "learn-ukrainian/learn-ukrainian.github.io",
+                "private": False, "status": "ok", "open_total": 3, "default_branch": {"ci": "success"},
+                "pull_requests": [
+                    {"number": 15001, "title": "Write A1 lesson 12", "draft": False, "ci": "success", "merge_state": "clean",
+                     "created_at": "2026-12-27T08:00:00Z", "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/15001"},
+                    {"number": 15002, "title": "Write bio Taras", "draft": True, "ci": "success", "merge_state": "clean",
+                     "created_at": "2026-12-29T10:00:00Z", "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/15002"},
+                    {"number": 15003, "title": "Fix broken lesson link", "draft": False, "ci": "failure", "merge_state": "clean",
+                     "created_at": "2026-12-28T11:00:00Z", "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/15003"},
+                ],
+            },
+            {
+                "key": "kd", "name": "KubeDojo", "repository": "kube-dojo/kube-dojo.github.io",
+                "private": False, "status": "ok", "open_total": 1, "default_branch": {"ci": "success"},
+                "pull_requests": [
+                    {"number": 88, "title": "Add cluster lab", "draft": False, "ci": "success", "merge_state": "clean",
+                     "created_at": "2026-12-28T09:00:00Z", "url": "https://github.com/kube-dojo/kube-dojo.github.io/pull/88"},
+                ],
+            },
+            {
+                "key": "machinery", "name": "Machinery", "repository": "agentic-machinery/machinery",
+                "private": False, "status": "ok", "open_total": 1, "default_branch": {"ci": "success"},
+                "pull_requests": [
+                    {"number": 4185, "title": "Unconfirmed machinery PR", "draft": False, "ci": "failure", "merge_state": "clean",
+                     "created_at": "2026-12-24T09:00:00Z", "url": "https://github.com/agentic-machinery/machinery/pull/4185"},
+                ],
+            },
+        ],
+    }, 5.0))
+    pages_snap = {"availability": "ok", "collected_at": _z(_NOW), "pages": {
+        "a1/lesson-12": {"kind": "a1", "slug": "lesson-12", "title": "Lesson 12", "plan_status": "planned_without_files",
+                         "places": {"public_site": {"public": False, "state": "not_public"}}, "versions": {}, "steps": []},
+        "bio/taras": {"kind": "life", "slug": "taras", "title": "Taras", "plan_status": "planned_without_files",
+                      "places": {"public_site": {"public": False, "state": "not_public"}}, "versions": {}, "steps": []},
+    }}
+    monkeypatch.setattr(page_life_router, "stored_snapshot", lambda _ctx, schedule_refresh=False: (pages_snap, 5.0))
+    monkeypatch.setattr(page_live, "live", lambda _ctx: SimpleNamespace(
+        overview=lambda: {
+            "pulls": {"a1/lesson-12": [15001], "bio/taras": [15002]},
+            "github": {"id": "github", "state": "ok", "read_at": _z(_NOW)},
+            "activity": {"id": "tasks", "state": "ok", "read_at": _z(_NOW)},
+        },
+        _github=SimpleNamespace(pulls=(
+            SimpleNamespace(number=15001, title="Write A1 lesson 12"),
+            SimpleNamespace(number=15002, title="Write bio Taras"),
+        )),
+    ))
+    monkeypatch.setattr(session_streams_router, "coordinator_status", lambda _req, _ctx: JSONResponse({
+        "registry_available": True, "reporting_policy_available": True,
+        "coordinators": [
+            {"name": "A1 lessons", "owner_state": "resting", "resting": True, "repository": "lu"},
+            {"name": "KubeDojo", "owner_state": "resting", "resting": True, "repository": "kube-dojo"},
+            {"name": "Machinery", "owner_state": "resting", "resting": True, "repository": "machinery", "need": "Unconfirmed secret reason"},
+        ],
+    }, headers={"x-snapshot-age-s": "5"}))
+
+    brief = orient_steering.build_brief(ctx, now=_NOW)
+    repos = brief["repo_status"]["repositories"]
+    by_name = {r["name"]: r for r in repos}
+    assert by_name["Learn Ukrainian"]["private"] is False
+    assert by_name["KubeDojo"]["private"] is False
+    # Unconfirmed repository becomes private and loses its key and PR title.
+    priv_rows = [r for r in repos if r["private"] is True]
+    assert len(priv_rows) == 1 and priv_rows[0]["key"] is None and priv_rows[0]["name"] == "Private repository"
+    assert "Unconfirmed machinery PR" not in json.dumps(brief)
+    assert "Unconfirmed secret reason" not in json.dumps(brief)
+
+    # Waiting lessons recovers its oldest_at date (27 December) from confirmed Learn Ukrainian PRs.
+    wl = brief["stands_still"]["waiting_lessons"]
+    assert wl["total"] == 2
+    assert wl["oldest_at"] == "2026-12-27T08:00:00Z"
+
+    # Idle projects keeps confirmed reasons (both display key 'lu' and registry key 'kube-dojo') without duplicates.
+    idle_by_name = {p["name"]: p for p in brief["stands_still"]["idle_projects"]}
+    assert len(brief["stands_still"]["idle_projects"]) == len(idle_by_name)
+    assert idle_by_name["Learn Ukrainian"]["reason"] == "resting"
+    assert idle_by_name["KubeDojo"]["reason"] == "resting"
+
+    # Serve-time withholding preserves the confirmed Learn Ukrainian PR because its repository is the registry key.
+    served = json.loads(json.dumps(brief))
+    snapshot_store._withhold_unconfirmed_titles(served, confirmed)
+    pr_refs = [i["ref_label"] for i in served["blocked"]["items"] if i.get("kind") == "pull_request"]
+    assert pr_refs == ["#15003"]

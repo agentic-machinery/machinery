@@ -2312,6 +2312,53 @@ assert.equal(matchedAcct?.row?.pool, 'codex:a');
 """)
 
 
+def test_home_works_now_caps_project_titles_at_two_lines_with_and_n_more():
+    """Defect class (#3973): a project under Works now wraps past two lines of titles at 1440px or omits 'and N more'."""
+    _node(_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nstartBrief();") + r"""
+const now = Date.UTC(2026, 11, 30, 12, 0, 0);
+const obsNow = new Date(now - 5 * 1000).toISOString();
+const fresh = {state: 'fresh', age_s: 5, bound_s: 180, observed_at: obsNow};
+const brief = {
+  projects: {projects: [{key: 'machinery', name: 'Machinery'}, {key: 'lu', name: 'Learn Ukrainian'}]},
+  running: {
+    ...fresh, total: 6, waiting: 0,
+    items: [
+      {task_id: 'm1', project: 'machinery', private: false, title: 'Home: three last points', state: 'working'},
+      {task_id: 'm2', project: 'machinery', private: false, title: 'Alert copy and owner marks', state: 'working'},
+      {task_id: 'm3', project: 'machinery', private: false, title: 'Snapshot collector visibility proof', state: 'working'},
+      {task_id: 'm4', project: 'machinery', private: false, title: 'Routing budget refill boundary', state: 'working'},
+      {task_id: 'l1', project: 'Learn Ukrainian', private: false, title: 'Add A1 lesson-words and Ukrainian instructions schedule, guide, and checker for module two', state: 'working'},
+      {task_id: 'l2', project: 'Learn Ukrainian', private: false, title: 'Write lesson 14 dialogue and audio script', state: 'working'},
+    ],
+  },
+};
+const out = renderRuns(brief, null, now);
+const machSub = out.html.match(/<b>Machinery<\/b><span class="home-who">([^<]+)<\/span>/)?.[1] || '';
+assert.ok(machSub.length <= 76, `Machinery subtitle too long for 2 lines at 1440: ${machSub.length} (${machSub})`);
+assert.match(machSub, / and 2 more$/, `Expected 'and 2 more' suffix, got: ${machSub}`);
+assert.doesNotMatch(machSub, /, \u2026$/);
+
+const luSub = out.html.match(/<b>Learn Ukrainian<\/b><span class="home-who">([^<]+)<\/span>/)?.[1] || '';
+assert.ok(luSub.length <= 76, `Learn Ukrainian subtitle too long for 2 lines at 1440: ${luSub.length} (${luSub})`);
+assert.match(luSub, / and 1 more$/, `Expected 'and 1 more' suffix, got: ${luSub}`);
+
+// Short titles that fit within two lines keep all titles with no 'and N more'.
+const shortOut = renderRuns({
+  projects: brief.projects,
+  running: {
+    ...fresh, total: 3, waiting: 0,
+    items: [
+      {task_id: 's1', project: 'machinery', private: false, title: 'Home page', state: 'working'},
+      {task_id: 's2', project: 'machinery', private: false, title: 'Alert copy', state: 'working'},
+      {task_id: 's3', project: 'machinery', private: false, title: 'Snapshot fix', state: 'working'},
+    ],
+  },
+}, null, now);
+const shortSub = shortOut.html.match(/<b>Machinery<\/b><span class="home-who">([^<]+)<\/span>/)?.[1] || '';
+assert.equal(shortSub, 'Alert copy, Home page, Snapshot fix');
+""")
+
+
 def test_home_cto_button_other_pages_and_no_t3_links():
     """Defect class (#3973): Talk to the CTO does not point to https://claude.ai/code, any primary menu destination is missing, or Home links to T3 Code."""
     html = TestClient(app).get("/machinery").text

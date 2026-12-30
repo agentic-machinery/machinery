@@ -1610,3 +1610,118 @@ def test_running_work_tracks_placed_tasks_across_three_servers_from_main_store(w
     assert (rows["third-priv"]["title"], rows["third-priv"]["server"], rows["third-priv"]["progress"], rows["third-priv"]["results"]) == (
         None, "host-third", None, [],
     )
+
+
+@pytest.mark.parametrize("collector", [False, True])
+def test_running_work_resolves_public_area_for_private_records_of_real_shape_without_leaking_order_title(
+    work_store, monkeypatch, collector: bool,
+) -> None:
+    """Defect class (#3973): private leads and children lose their public area when /api/delegate/active omits
+    parent_stream/orchestrator/parent_task_id, leak a private order title or private area name into the stored or
+    served brief, or leave dead _active_task_areas behind."""
+    import hashlib
+    from collections import Counter
+
+    from lu_machinery.api import (
+        delegate_router,
+        fleet_workers_router,
+        git_hygiene_router,
+        orient_steering,
+        snapshot_collector,
+        snapshot_store,
+    )
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+
+    def _real_shape_record(task_id: str, minute: int, **overrides: object) -> dict[str, object]:
+        base: dict[str, object] = {
+            "account_choice": {}, "admission": {}, "admitted_at": f"2026-12-30T16:{minute:02}:00+00:00",
+            "agent": "agy", "agy_account": "a", "allowance": {}, "audit_before": {}, "claude_account": None,
+            "codex_account": None, "commits_ahead": None, "cwd": "/tmp/work", "deputy": "", "duration_s": None,
+            "effort": "high", "error": None, "finished_at": None, "first_output_at": f"2026-12-30T16:{minute:02}:01+00:00",
+            "fleet_repo_selector": {}, "hard_timeout": 3600.0, "head_sha": None, "initial_response_timeout": 120.0,
+            "initiator": "turn-lead", "job_shadow": {}, "last_output_at": f"2026-12-30T16:{minute:02}:05+00:00",
+            "launch_cgroup": "test.scope", "launch_mode": "service", "launch_unit": "test.scope",
+            "launch_user_bus": {}, "log_paths": {}, "mode": "workspace-write", "model": "gemini-4-neon-high",
+            "never_started_reason": None, "options": {}, "owned_path_grants": [], "owned_path_overlap": [],
+            "owned_path_overlap_not_checked": [], "owned_paths": [], "owner": "", "parent_run_nonce": "lead-nonce",
+            "parent_span_id": "span-parent", "parent_stream": None, "parent_task_id": None, "pid": os.getpid(),
+            "placement": {}, "pool_shadow": {}, "priority": "normal", "priority_inherited": False,
+            "priority_reason": "", "process_start": "1", "prompt_file": f"{task_id}.prompt", "prompt_sha256": None,
+            "provider": None, "provider_pgid": os.getpid(), "provider_started_at": f"2026-12-30T16:{minute:02}:00+00:00",
+            "push_state": "none", "remote_head_sha": None, "repo": work_store.hidden, "repository": work_store.hidden,
+            "repository_id": work_store.hidden, "requested_at": f"2026-12-30T16:{minute:02}:00+00:00",
+            "research_owned_paths": [], "research_role": None, "research_task_family": None, "research_track": None,
+            "resolved_model": "gemini-4-neon-high", "resolved_model_known": True, "resolved_model_source": "cli",
+            "result_file": f"{task_id}.result", "result_sha256": None, "returncode": None, "rules_seat": "worker",
+            "run_nonce": f"nonce-{task_id}", "running_at": f"2026-12-30T16:{minute:02}:00+00:00",
+            "runtime_input_sha256": "0" * 64, "schema_version": 2, "server": "main", "silence_timeout": 600.0,
+            "span_id": f"span-{task_id}", "start_page": "", "start_page_sha256": "0" * 64,
+            "started_at": f"2026-12-30T16:{minute:02}:00+00:00", "status": "running", "task_id": task_id,
+            "task_scratch": {}, "task_start_remote_refs": [], "ticket": "", "trace_id": f"trace-{task_id}",
+            "usage": None, "worker_memory_cap_bytes": 1024, "worker_memory_swap_max_bytes": 0,
+            "worktree_base_ref": "main", "worktree_base_sha": "0" * 40, "worktree_branch": f"agy/{task_id}",
+            "worktree_dirty_on_exit": None, "worktree_path": "/tmp/work", "worktree_remote_url": "",
+            "worktree_reserved_at": f"2026-12-30T16:{minute:02}:00+00:00", "worktree_start_sha": "0" * 40,
+        }
+        base.update(overrides)
+        return base
+
+    def _write_real(task_id: str, minute: int, prompt_text: str | None = None, **overrides: object) -> None:
+        rec = _real_shape_record(task_id, minute, **overrides)
+        if prompt_text is not None:
+            raw = prompt_text.encode("utf-8")
+            (work_store.tasks / f"{task_id}.prompt").write_bytes(raw)
+            rec["prompt_sha256"] = hashlib.sha256(raw).hexdigest()
+        (work_store.tasks / f"{task_id}.json").write_text(json.dumps(rec), encoding="utf-8")
+
+    secret_order_title = "Rotate secret vault keys for private host"
+    # 1. Private lead on its own stream (epic:5703 -> Servers and security)
+    _write_real("turn-devops-priv", 1, orchestrator={"stream": "epic:5703"}, parent_stream=None, parent_task_id=None)
+    # 2. Private child with parent_stream epic:5703 AND a private order prompt file
+    _write_real("priv-sec-1", 2, prompt_text=f"# {secret_order_title}\n\nPrivate body.\n",
+                parent_stream="epic:5703", parent_task_id="turn-devops-priv")
+    # 3. Private child whose lead is NOT running, using secondary stream epic:10844 -> Servers and security
+    _write_real("priv-sec-2", 3, parent_stream="epic:10844", parent_task_id="turn-devops-ended")
+    # 4. Private child with parent_stream=None under the running private lead -> inherits Servers and security
+    _write_real("priv-sec-3", 4, parent_stream=None, parent_task_id="turn-devops-priv")
+    # 5. Private child under Technical debt and hygiene (epic:11254)
+    _write_real("priv-hyg-1", 5, parent_stream="epic:11254", parent_task_id="turn-hyg-ended")
+    # 6. Private child under non-public area stream (epic:4542 Hramatka) -> must stay None and never leak "Hramatka"
+    _write_real("priv-nonpub", 6, parent_stream="epic:4542", parent_task_id="turn-hramatka-ended")
+    # 7. Private child with no stream and no running parent -> None (other private work)
+    _write_real("priv-orphan", 7, parent_stream=None, parent_task_id=None)
+
+    index = CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task)
+    with CollectorTaskBatch(index).use() if collector else contextlib.nullcontext():
+        work = workers_collect.running_work(work_store.ctx)
+
+    by_id = {row["task_id"]: row for row in work["items"]}
+    for tid in ("turn-devops-priv", "priv-sec-1", "priv-sec-2", "priv-sec-3"):
+        assert by_id[tid]["private"] is True
+        assert by_id[tid].get("area") == "Servers and security"
+        assert by_id[tid]["title"] is None
+    assert by_id["priv-hyg-1"].get("area") == "Technical debt and hygiene" and by_id["priv-hyg-1"]["title"] is None
+    assert by_id["priv-nonpub"].get("area") is None and by_id["priv-nonpub"]["title"] is None
+    assert by_id["priv-orphan"].get("area") is None and by_id["priv-orphan"]["title"] is None
+    assert not hasattr(orient_steering, "_active_task_areas")
+
+    # Feed real collected running_work into build_brief with /api/delegate/active returning null parent fields
+    # (the exact live server shape) and verify stored and served briefs keep areas and never leak private titles.
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, kind: (work, 2.0) if kind == fleet_workers_router.RUNNING_WORK else None)
+    monkeypatch.setattr(delegate_router, "active_snapshot", lambda _ctx: SimpleNamespace(read_stored=lambda wake=False: ({
+        "tasks": [{"task_id": tid, "parent_stream": None, "orchestrator": None, "parent_task_id": None} for tid in by_id],
+    }, 2.0)))
+    confirmed = git_hygiene_router.confirmed_public_by_key(work_store.ctx)
+    brief = orient_steering.build_brief(work_store.ctx, now=datetime(2026, 12, 30, 16, 25, tzinfo=UTC))
+    stored_wire = json.dumps(brief)
+    served = json.loads(stored_wire)
+    snapshot_store._withhold_unconfirmed_titles(served, confirmed)
+    served_wire = json.dumps(served)
+    for forbidden in (secret_order_title, "Rotate secret vault", "Hramatka"):
+        assert forbidden not in stored_wire
+        assert forbidden not in served_wire
+    brief_by_id = {row["task_id"]: row for row in served["running"]["items"]}
+    area_counts = Counter(row["area"] for row in brief_by_id.values() if row["private"])
+    assert area_counts["Servers and security"] == 4
+    assert area_counts["Technical debt and hygiene"] == 1
+    assert area_counts[None] == 2

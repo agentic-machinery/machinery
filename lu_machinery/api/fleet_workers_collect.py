@@ -835,7 +835,7 @@ _RULES_BLOCK_RE = re.compile(r"(?is)<(rules(?:-[a-z0-9_-]+)?)\b[^>]*>.*?(?:</\1>
 _HTML_COMMENT_RE = re.compile(r"(?s)<!--.*?(?:-->|\Z)")
 _APPENDED_DOCS_MARKER = "## Delivered Onboarding and Runbooks ("
 _SKIP_H1 = frozenset({"welcome", "rules core", "how you work", "how we work", "outcome", "cleanup"})
-_INTERNAL_ROW_KEYS = frozenset({"card", "order_title", "stream", "_branches", "_prs", "_merged", "_page"})
+_INTERNAL_ROW_KEYS = frozenset({"card", "order_title", "stream", "_area_stream", "_branches", "_prs", "_merged", "_page"})
 
 
 def _area_names() -> dict[str, str]:
@@ -991,9 +991,12 @@ def _work_rows(*, tasks_dir: Path | None = None) -> Callable[..., dict[str, Any]
         private, card = record_visibility(record, repos=repos) != PUBLIC, record.get("ticket")
         repo_key = next((k for k, r in repos.items() if r.local_name == shown["repo"] and r.authorized_visibility == "public"), None)
         try:
-            stream = None if (private or review) else orchestrator_stream(record)
+            own_stream = orchestrator_stream(record)
         except ValueError:
-            stream = None
+            own_stream = None
+        stream = None if (private or review) else own_stream
+        parent_stream = record.get("parent_stream")
+        area_stream = own_stream or (parent_stream.strip() if isinstance(parent_stream, str) and parent_stream.strip() else None)
         may_read = (not private) and (not queued) and not review and stream is None
         order_title = _order_title(record, tasks_dir) if may_read else None
         slugs = frozenset(s.lower() for s in repos[repo_key].slugs if s.isascii()) if repo_key in repos else frozenset()
@@ -1013,7 +1016,7 @@ def _work_rows(*, tasks_dir: Path | None = None) -> Callable[..., dict[str, Any]
             "title": _review_title(record) if review and not private else None,
             "card": card if isinstance(card, str) and not private else None, "private": private,
             "started_at": panel_values.timestamp(record.get("started_at")),
-            "order_title": order_title, "stream": stream,
+            "order_title": order_title, "stream": stream, "_area_stream": area_stream,
             "_branches": branches, "_prs": prs, "_merged": False if (private or review) else _record_is_merged(record, prs),
             "_page": None if (private or review) else telemetry_emit.page_reference(record.get("page")),
         }
@@ -1047,11 +1050,12 @@ def _open_pr_maps(ctx: MonitorContext, confirmed: set[str], slug_by_key: dict[st
 
 def _titled(ctx: MonitorContext) -> Callable[..., dict[str, Any]]:
     """Give each row its title, progress and results, gated by GitHub's latest public confirmation."""
-    from . import planning  # noqa: PLC0415  # lazy-ok: import cycle
+    from . import orient_steering, planning  # noqa: PLC0415  # lazy-ok: import cycle
 
     confirmed_pairs = git_hygiene_router.confirmed_public_by_key(ctx)
     confirmed, slug_by_key = {k for k, _ in confirmed_pairs}, dict(confirmed_pairs)
     stored, areas = planning.stored_issues(ctx), _area_names()
+    public_areas, area_labels = orient_steering._area_catalog()
     open_by_branch, open_by_task, open_by_number, display_slug_by_key = _open_pr_maps(ctx, confirmed, slug_by_key)
 
     def issue_title(card: str | None, repository: str | None) -> str | None:
@@ -1072,9 +1076,13 @@ def _titled(ctx: MonitorContext) -> Callable[..., dict[str, Any]]:
         title = _clean_brief_title(raw_title) if isinstance(raw_title, str) else None
         confirmed_public = (not private) and isinstance(repo_key, str) and repo_key in confirmed
         withheld = title is not None and not confirmed_public
+        raw_area = row.get("_area_stream")
+        cand_area = (areas.get(raw_area) or area_labels.get(raw_area.lower())) if isinstance(raw_area, str) and raw_area else None
+        resolved_area = cand_area if cand_area in public_areas else None
         out: dict[str, Any] = {
             **{k: v for k, v in row.items() if k not in _INTERNAL_ROW_KEYS},
             "title": None if withheld else title, "title_withheld": withheld,
+            **({"area": resolved_area} if mode == "running" else {}),
         }
         if mode not in ("running", "ended"):
             return out
@@ -1351,12 +1359,15 @@ def _below_their_starter(items: Mapping[str, dict[str, Any]]) -> list[dict[str, 
         children.setdefault(parent if parent in items and parent != task_id else None, []).append(task_id)
     ordered: dict[str, dict[str, Any]] = {}
 
-    def place(task_id: str, depth: int) -> None:
+    def place(task_id: str, depth: int, parent_area: str | None = None) -> None:
         if task_id in ordered:
             return
-        ordered[task_id] = {**{name: value for name, value in items[task_id].items() if name not in {"parent", "review"}}, "depth": depth}
+        row = items[task_id]
+        area = row.get("area") or parent_area
+        ordered[task_id] = {**{name: value for name, value in row.items() if name not in {"parent", "review"}},
+                            **({"area": area} if "area" in row or area is not None else {}), "depth": depth}
         for child in children.get(task_id, ()):
-            place(child, depth + 1)
+            place(child, depth + 1, area)
 
     for task_id in children.get(None, ()):
         place(task_id, 0)

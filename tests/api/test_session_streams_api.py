@@ -63,11 +63,12 @@ def test_fleet_shows_the_videos_coordinator_and_its_report(monkeypatch, tmp_path
     assert (films["owner_label"], films["task"], films["state"]) == ("codex", "Preparing the first film.", "running")
 
 
-def test_fleet_shows_the_t3_code_coordinator_and_its_report(monkeypatch, tmp_path):
-    """Detect a missing t3-code area or a reporting row that fails to join its active turn."""
-    stream = f"epic:{coordinators.load_registry(repo='public')['t3-code'][0]}"
+def test_fleet_shows_the_devops_coordinator_and_its_report(monkeypatch, tmp_path):
+    """Detect a missing devops area, a reporting row that fails to join its active turn, or retired T3 Code reappearing."""
+    stream = f"epic:{coordinators.load_registry(repo='public')['devops'][0]}"
+    t3_stream = f"epic:{coordinators.load_registry(repo='public')['t3-code'][0]}"
     now = datetime.now(UTC)
-    turn = {"task_id": "turn-t3-code", "run_nonce": "test-run", "status": "running",
+    turn = {"task_id": "turn-devops", "run_nonce": "test-run", "status": "running",
             "started_at": now.isoformat(), "orchestrator": {"stream": stream}}
     lease = {"stream_id": stream, "state": "active", "holder_harness": "dispatch-turn", "holder_agent": "codex",
              "holder_task_id": turn["task_id"], "expires_at": (now + timedelta(minutes=20)).isoformat()}
@@ -75,7 +76,7 @@ def test_fleet_shows_the_t3_code_coordinator_and_its_report(monkeypatch, tmp_pat
     monkeypatch.setattr(coordinators, "_coordinator_tasks", lambda ctx: ({turn["task_id"]: turn}, 0.0))
     monkeypatch.setattr(coordinators, "_turn_for_lease", lambda ctx, stream_id, lease: turn)
     monkeypatch.setattr(coordinators, "_last_report",
-                        lambda ctx, turn, now: (now.isoformat(), {"moving": "Standing up the T3 Code centre.", "stuck": ""}))
+                        lambda ctx, turn, now: (now.isoformat(), {"moving": "Checking host reliability.", "stuck": ""}))
     monkeypatch.setattr(coordinators, "_coordinator_links", lambda ctx: (
         {"public": "learn-ukrainian/learn-ukrainian.github.io"}, [], True,
     ))
@@ -85,12 +86,15 @@ def test_fleet_shows_the_t3_code_coordinator_and_its_report(monkeypatch, tmp_pat
     response = local.get("/api/session-streams/v1/coordinators")
     assert response.status_code == 200
     assert response.json()["reporting_policy_available"] is True
-    t3_code = next(row for row in response.json()["coordinators"] if row["id"] == stream)
-    assert t3_code["name"] == "T3 Code"
-    assert t3_code["milestone"]["name"] == "Agents and coordinators work in T3 Code"
-    assert t3_code["milestone"]["url"].endswith(f"/issues/{stream.removeprefix('epic:')}")
-    assert (t3_code["owner_label"], t3_code["task"], t3_code["state"]) == (
-        "codex", "Standing up the T3 Code centre.", "running",
+    rows = response.json()["coordinators"]
+    t3 = next((row for row in rows if row["id"] == t3_stream), None)
+    assert t3 is None or (t3["owner_state"] == "resting" and t3["name"] != "T3 Code")
+    devops = next(row for row in rows if row["id"] == stream)
+    assert devops["name"] == "Servers and security"
+    assert devops["milestone"]["name"] == "Server reliability, host operations and security"
+    assert devops["milestone"]["url"].endswith(f"/issues/{stream.removeprefix('epic:')}")
+    assert (devops["owner_label"], devops["task"], devops["state"]) == (
+        "codex", "Checking host reliability.", "running",
     )
 
 
