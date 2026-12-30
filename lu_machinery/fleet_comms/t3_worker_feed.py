@@ -421,17 +421,19 @@ class Feed:
         item = json_depth.loads(raw, max_depth=_T3_DEPTH)
         if item["id"] != thread or item["creationSource"] != "mcp":
             raise ValueError("wrong thread")
+        # A run can close and end between two passes. Its words leave the app before the thread leaves the list.
+        stale = not off and not item["title"].endswith(row["name"])
         if item["archivedAt"]:
-            if off or archive or row["finished"]:
+            if off or ((archive or row["finished"]) and not stale):
                 return bool(row["finished"])  # also after a lost reply, or it would hold a place unseen
             client.call("organize", threadId=thread, action="unarchive")
-        if archive and not off:
-            client.call("organize", threadId=thread, action="archive")
-            return False  # forget only after observing the archive
-        if not off and item["title"] != title:
+        if stale or (not off and not archive and item["title"] != title):
             changed = client.call("update", threadId=thread, action="rename", title=title)
             if changed["threadId"] != thread or changed["title"] != title:
                 raise ValueError("wrong rename")
+        if archive and not off:
+            client.call("organize", threadId=thread, action="archive")
+            return False  # forget only after observing the archive
         pin = not off and row["state"] == "asks"
         if pin != bool(item.get("pinnedAt")):
             result = client.call("organize", threadId=thread, action="pin" if pin else "unpin")

@@ -266,6 +266,7 @@ def test_a_start_that_asks_for_state_alone_reaches_main_with_that_wish(monkeypat
     from lu_machinery.fleet_comms import cli as fleet_cli
 
     sent: list[dict] = []
+    monkeypatch.delenv("LU_WRITE_BOUNDARY_BROKER", raising=False)  # a read-only reviewer runs this test inside one
     monkeypatch.setattr(peer_relay, "coordinator_forward", lambda _verb, fields, _body=None, **_kw: sent.append(fields) or 1)
     order = ["--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "read-only", "--task-id", "worker-1", "--prompt", "Work",
              "--app-shows", "state"]

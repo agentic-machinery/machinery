@@ -907,8 +907,10 @@ def stage_result(
         check_target_authorization(caller, target_task_id, target_record)
         check_target_visibility(target_record.get("agent"), (verified,))
         local = placement.is_local_task(target_record)
-        if not local and target_record.get(shown.KEY) == shown.TEXT and taints_app_view(verified.record):
-            # Before the file leaves: a lost answer would otherwise leave the run's text open.
+        if (not local and target_record.get(shown.KEY) == shown.TEXT and not source_is_private(verified.record)
+                and taints_app_view(verified.record)):
+            # Before the file leaves: a lost answer would otherwise leave the run's text open. A private source is
+            # refused before anything is sent.
             target_record[shown.KEY] = shown.STATE
             store.replace(target_record, path=target_path, require_existing=True)
         if local:

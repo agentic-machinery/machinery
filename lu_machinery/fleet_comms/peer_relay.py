@@ -102,7 +102,7 @@ _REVIEW_FIELDS = {
     },
     "review-dispatch": _REVIEW_TARGET | _REVIEW_POLICY | {
         "agent", "model", "effort", "job_kind", "review_task", "dry_run", "no_queue", "hard_timeout",
-        "silence_timeout", *_ACCOUNT_FLAGS, "provider",
+        "silence_timeout", *_ACCOUNT_FLAGS, "provider", "app_shows",
     },
     "review-budget": _REVIEW_TARGET | {"profile"},
     "helper-status": frozenset({"review_task", "review_nonce"}),
@@ -162,7 +162,7 @@ _COORDINATOR_FIELDS = {
 # so one that the dispatcher gains later stays refused until it is added here.
 _HELPER_FIELDS = frozenset({
     "agent", "model", "mode", "effort", "job_kind", "task_id", "repo", "research_role", "research_task_family",
-    "research_track", "dry_run",
+    "research_track", "dry_run", "app_shows",
 })
 _HELPER_REFUSED = {
     "stream": "relay_helper_orchestrator_forbidden",
@@ -371,7 +371,7 @@ def _validate_coordinator_fields(request: Mapping[str, Any]) -> None:
             raise Refused("relay_request_invalid")
         if "rules" in request and request["rules"] != "short":
             raise Refused("relay_request_invalid")
-        if "app_shows" in request and request["app_shows"] != "state":
+        if request.get("app_shows", "state") != "state":
             raise Refused("relay_request_invalid")
         if "server" in request:
             _token(request["server"], _SERVER)
@@ -622,6 +622,8 @@ def _validate_review_fields(request: Mapping[str, Any]) -> None:
     for key in ("dry_run", "no_queue"):
         if key in request and type(request[key]) is not bool:
             raise Refused("relay_request_invalid")
+    if request.get("app_shows", "state") != "state":
+        raise Refused("relay_request_invalid")
     for key in ("timeout", "silence_timeout"):
         if key in request and (type(request[key]) is not int or not 0 <= request[key] <= 86_400):
             raise Refused("relay_request_invalid")
@@ -1551,7 +1553,7 @@ def _dispatch_review(
             f"--repo={repo}", f"--pr={pr}", f"--pinned-head={head}", f"--branch={branch}", f"--review-author-model={model}",
             f"--review-profile={request['profile']}", f"--prompt={body}"]
     for key in ("agent", "model", "effort", "job_kind", "risk", "hard_timeout", "silence_timeout", *_ACCOUNT_FLAGS,
-                "provider"):
+                "provider", "app_shows"):
         if key in request:
             argv.append(f"--{key.replace('_', '-')}={request[key]}")
     for key in ("owned_path", "subject_seat", "subject_family"):
@@ -2089,7 +2091,8 @@ def _helper_request(task: str, fields: object) -> dict[str, Any]:
     # The dispatcher's own classifiers: it treats each alias and a Ukrainian task family as a review.
     if normalize_role(str(fields.get("research_role") or "")) == "review" or is_ukrainian_review(fields):
         raise Refused("relay_helper_review_forbidden")
-    if type(fields.get("dry_run", False)) is not bool or not {"agent", "model"} <= fields.keys():
+    if (type(fields.get("dry_run", False)) is not bool or not {"agent", "model"} <= fields.keys()
+            or fields.get("app_shows", "state") != "state"):
         raise Refused("relay_request_invalid")
     for key in fields.keys() - {"dry_run", "repo", "task_id"}:
         _token(fields[key])

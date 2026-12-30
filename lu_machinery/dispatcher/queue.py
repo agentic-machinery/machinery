@@ -60,7 +60,7 @@ from typing import IO, Any, cast, overload
 from lu_machinery import config, config_layer
 from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import tasks_dir
-from lu_machinery.dispatcher import placement, seat_parent, store
+from lu_machinery.dispatcher import placement, seat_parent, shown, store
 from lu_machinery.dispatcher.types import NEVER_STARTED, StartRefusal
 from lu_machinery.orchestration.task_record_store import display_status, task_state_lock
 
@@ -229,6 +229,15 @@ def _held(ticket: Ticket) -> Ticket | None:
 
 def _save(ticket: Ticket) -> None:
     placement._write_json(directory() / ticket["file"], ticket, root=tasks_dir())
+
+
+def close_app_view(key: str) -> None:
+    """A repeat asked for ``state``: the job that it joins keeps that, waiting or prepared. Under ``_locked``."""
+    from lu_machinery.dispatcher.prepared_work import PREPARED_SUFFIX
+
+    for path in (directory() / f"{key}.json", directory() / f"{key}{PREPARED_SUFFIX}"):
+        if (job := _load(path)) is not None:
+            placement._write_json(path, {**job, shown.KEY: shown.STATE}, root=tasks_dir())
 
 
 def _priority(ticket: Mapping[str, Any]) -> str:
@@ -864,6 +873,7 @@ class Submission:
         self.account_pinned = False
         self.asked = placement.MAIN  # the server the first placement of this try chose
         self.decides = False  # past the early checks, which read no subscription
+        self.asks_state = False  # the start or a repeat that joined it: the owner's app shows no text
         # Removed here, so no worker or nested dispatch inherits it.
         if own := os.environ.pop(TICKET_ENV, None):
             name, _, run_nonce = own.partition(":")
@@ -902,7 +912,7 @@ class Submission:
 
     def bind(self, args: argparse.Namespace, agent: str, repo: str, task_id: str, brief: bytes,
              account: str | None = None, *, priority: str | None = None, priority_reason: str | None = None,
-             priority_inherited: bool = False) -> None:
+             priority_inherited: bool = False, asks_state: bool = False) -> None:
         """Name the job by what it resolves to. A repeat of a queued one joins it; one id cannot name two jobs.
 
         ``account``: the one the caller pinned, None for one that dispatch chose, which may choose another next time.
@@ -911,6 +921,7 @@ class Submission:
         from lu_machinery.orchestration import dispatch_admission
 
         self.brief = brief
+        self.asks_state = asks_state
         self.account_pinned = account is not None
         # ``no_queue`` is absent unless given.
         self.overrides_pace = getattr(args, "pace_override", None) is not None  # absent unless given
@@ -966,6 +977,8 @@ class Submission:
                     raise Conflict(
                         f"start_already_queued: cancel {ticket['task_id']} before starting the same job with --priority owner"
                     )
+                if self.asks_state:
+                    close_app_view(str(ticket["file"]).removesuffix(".json"))
                 raise Queued(ticket, joined=True)
             if ticket["task_id"] == request["task_id"]:
                 raise Conflict(_ID_TAKEN)
@@ -1092,6 +1105,7 @@ class Submission:
                 self._join(request)
             else:
                 self._own()
+                self.asks_state |= shown.KEY in (_held(self.ticket) or {})  # no repeat can join after this lock
             if (_priority(request) == OWNER_PRIORITY and not request.get("priority_inherited")
                     and not _is_orchestrator_turn(request)):
                 check_owner_cap(exclude_task_id=request["task_id"], exclude_file=request["file"], before=request)

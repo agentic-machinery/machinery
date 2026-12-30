@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import IO, Any, cast
 
 from lu_machinery.common.task_store_paths import tasks_dir
-from lu_machinery.dispatcher import placement, pool_pace, pool_selector, queue, scope, store
+from lu_machinery.dispatcher import placement, pool_pace, pool_selector, queue, scope, shown, store
 from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.orchestration.dispatch_admission import (
     NEVER_STARTED_LAUNCH_FIELDS,
@@ -370,6 +370,7 @@ def enqueue_prepared(
     public_card: str | None = None,
     submitter: str | None = None,
     effort: str | None = None,
+    asks_state: bool = False,
     max_duration_s: float | int,
     key: str | None = None,
     now: datetime | None = None,
@@ -423,6 +424,7 @@ def enqueue_prepared(
         "held_reason": None,
         "notified_keys": [],
         "active_ticket_file": None,
+        **({shown.KEY: shown.STATE} if asks_state else {}),
     }
     with queue._locked():
         # Idempotent join or conflict check against existing prepared jobs.
@@ -432,6 +434,8 @@ def enqueue_prepared(
                     raise queue.Conflict(
                         f"start_already_prepared: {existing['task_id']} is being cancelled; submit again once it ended"
                     )
+                if asks_state:
+                    queue.close_app_view(job_digest)
                 return {"joined": True, "already_started": False, "ticket": existing}
             if task_id in {existing["task_id"], existing.get("current_task_id")}:
                 raise queue.Conflict(queue._ID_TAKEN)
@@ -675,6 +679,8 @@ def _launch_argv(item: Mapping[str, Any], pool_id: str) -> list[str]:
         cmd.extend(["--effort", str(item["effort"])])
     if item.get("task_card"):
         cmd.extend(["--task-card", str(item["task_card"])])
+    if shown.KEY in item:
+        cmd.extend(["--app-shows", shown.STATE])
     paths = list(item.get("owned_paths") or ())
     for path in paths:
         cmd.append(f"--owned-path={path}")
@@ -1348,6 +1354,7 @@ def handle_cli_hand_in(
     raw_argv: Sequence[str],
     public_card: str | None,
     job_kind: object,
+    asks_state: bool = False,
 ) -> int:
     """Validate and store a ``dispatch --when expiring --deadline ...`` hand-in, then run ``sweep()``."""
     from lu_machinery.dispatcher import checks
@@ -1412,6 +1419,7 @@ def handle_cli_hand_in(
         public_card=public_card,
         submitter=submitter,
         effort=getattr(args, "effort", None),
+        asks_state=asks_state,
         max_duration_s=duration,
         key=key,
         now=clock,

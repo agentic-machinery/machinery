@@ -21,13 +21,16 @@ from the task ID, and shows no log. One function answers for titles and logs,
 only if all of this holds:
 
 - The project is public in `lu_machinery/config/fleet_repos.yaml`, or it is
-  `infra-private`. The same goes for the project of its card.
+  `infra-private`. The same goes for the project of its card. A review takes over
+  the card of its author's run, and then both cards have to allow it. A card that
+  cannot be read makes the run `state`.
 - The run has no private data class.
 - Every staged result comes from a public run that may show text itself. A file
   from `--input`, or one laid into `.inputs` by hand, makes the run `state`.
 - A continued run continues one that may show text.
 - The starter did not ask for `state`. Use `--app-shows state` for work with
-  private material in a project that would show text. No flag asks for more.
+  private material in a project that would show text. No flag asks for more. A
+  repeat with this flag also closes the waiting or prepared start that it joins.
 
 A private result that is staged during the run turns it to `state` for good. A
 record without the field, or with an unknown value, is `state`. The field changes

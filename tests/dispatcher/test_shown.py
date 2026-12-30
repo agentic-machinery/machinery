@@ -15,6 +15,7 @@ from lu_machinery.dispatcher import (
     git,
     host_admission,
     placement,
+    queue,
     shown,
     store,
     task_inputs,
@@ -60,8 +61,7 @@ def test_an_unreadable_registry_shows_no_text(monkeypatch):
 @pytest.mark.parametrize("change", [
     {shown.KEY: None}, {shown.KEY: "state"}, {shown.KEY: "all"}, {shown.KEY: ["text"]},
     {"data_class": "private-code"}, {"data_class": "private-input"}, {"data_class": 1},
-    {"options": {"data_class": "private-docs"}}, {"options": {"app_shows": "state"}},
-    {"options": {"app_shows": "text"}}, {"ticket": "learn-ukrainian/hramatka#1"},
+    {"options": {"data_class": "private-docs"}}, {"ticket": "learn-ukrainian/hramatka#1"},
 ], ids=str)
 def test_the_reader_shows_only_what_was_allowed(change):
     """Defect class: an old, unknown, contradicting or later narrowed record is read as text."""
@@ -124,7 +124,7 @@ def test_a_run_of_a_public_project_and_its_public_input_show_text(start):
 
 
 @pytest.mark.parametrize("way", [
-    "asked", "private project", "card of a private project", "private input", "input of a run that was state",
+    "asked", "private project", "card of a private project", "two cards", "private input", "input of a run that was state",
     "input of a run without the field", "file laid in by hand",
 ])
 def test_each_way_a_start_becomes_state(start, way):
@@ -135,6 +135,8 @@ def test_each_way_a_start_becomes_state(start, way):
         repo = "willow"
     elif way == "card of a private project":
         flags = "--prompt", "Card: learn-ukrainian/hramatka#1\n\nLook at this."
+    elif way == "two cards":  # the dispatcher cannot tell which one counts
+        flags = "--prompt", "Card: agentic-machinery/machinery#1\nCard: agentic-machinery/machinery#2\n\nLook at this."
     elif way == "private input":
         flags = _source(start.tasks, repo="infra-private", repository="agentic-machinery/machinery-infra")
     elif way == "input of a run that was state":
@@ -145,6 +147,24 @@ def test_each_way_a_start_becomes_state(start, way):
         (start.tasks / "run.inputs").mkdir(parents=True)
         (start.tasks / "run.inputs" / "notes.txt").write_text("unknown", encoding="utf-8")
     assert start(*flags, repo=repo)[1][shown.KEY] == "state"
+
+
+PRIVATE_CARD, PUBLIC_CARD = "learn-ukrainian/hramatka#1", "agentic-machinery/machinery#1"
+
+
+@pytest.mark.parametrize(("own", "authors", "expected"), [
+    (PUBLIC_CARD, PUBLIC_CARD, "text"), (PRIVATE_CARD, "none", "state"), (PRIVATE_CARD, PUBLIC_CARD, "state"),
+    (PUBLIC_CARD, PRIVATE_CARD, "state"),
+])
+def test_a_review_needs_both_cards_to_allow_text(start, monkeypatch, own, authors, expected):
+    """Defect class: the author's card takes the place of the review's private one, and the review shows its text."""
+    _write_task(start.tasks, "author", run_nonce=NONCE, extra={**OPEN, "ticket": authors})
+    monkeypatch.setattr(cli.checks, "check_branch_author_families", lambda *_a, **_kw: "author")
+    monkeypatch.setattr(git, "review_branch_start", lambda *_a, **_kw: "a" * 40)
+    record = start("--branch", "claude/change", "--review-mode", "cross_family", "--review-author-model", "claude-opus-5-6",
+                   "--prompt", f"Card: {own}\n\nReview this change.")[1]
+    assert record["ticket"] == authors
+    assert record[shown.KEY] == shown.answer(record) == expected
 
 
 def test_a_dry_run_says_what_the_start_would_record(start, capsys):
@@ -168,6 +188,29 @@ def test_a_private_data_class_and_a_bound_host_file_are_state(tmp_path):
 def test_a_continued_run_shows_no_more_than_the_run_before(before, expected):
     record = {**MACHINERY, **({shown.KEY: before} if before else {})}
     assert shown.at_start(MACHINERY, continues=record) == expected
+
+
+def test_a_source_that_the_other_server_never_gets_closes_nothing(start):
+    """Defect class: a refused private source leaves the target without text, although nothing was sent."""
+    start()
+    store.replace({**store.read("run"), "status": "running", "server": "peer", "placement": {"server": "peer"}},
+                  store.record_path("run"))
+    _source(start.tasks, repo="willow", repository="krisztiankoos/willow")
+    with pytest.raises(ValueError, match="private_source_unsupported"):
+        task_inputs.stage_result("source", NONCE, "run", env={"SESSION_SEAT": "cto"})
+    assert store.read("run")[shown.KEY] == "text"
+
+
+def test_the_wish_for_state_is_no_part_of_the_job_or_of_an_advisory_digest(start, monkeypatch):
+    """Defect class: a repeat with the flag counts as another job, or an approved envelope no longer fits it."""
+    seen = []
+    real = cli.checks.check_helper_admission
+    monkeypatch.setattr(cli.checks, "check_helper_admission", lambda args, model, repo, tree, sha, prompt: (
+        seen.append((queue.job_key(args, "codex", "machinery", "b"), cli.checks.advisory_binding(args, prompt)[2])),
+        real(args, model, repo, tree, sha, prompt))[1])
+    start("--dry-run")
+    start("--dry-run", "--app-shows", "state")
+    assert len(seen) == 2 and seen[0] == seen[1]
 
 
 def test_no_starter_can_ask_for_more(start, capsys):

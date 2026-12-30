@@ -19,14 +19,14 @@ _PRIVATE_WITH_TEXT = frozenset({"infra-private"})
 
 
 def _may_have_text(record: Mapping[str, Any]) -> bool:
-    """Whether project, card, data class and the starter's own word allow text. Doubt means no."""
+    """Whether project, card and data class allow text. Doubt means no."""
     from lu_machinery.orchestration.fleet_repos import load_fleet_repos
     from lu_machinery.telemetry import emit
 
     raw_options = record.get("options")
     options: Mapping[str, Any] = raw_options if isinstance(raw_options, Mapping) else {}
     classes = [source["data_class"] for source in (record, options) if source.get("data_class") is not None]
-    if options.get(KEY) is not None or not all(isinstance(c, str) and c.startswith("public-") for c in classes):
+    if not all(isinstance(c, str) and c.startswith("public-") for c in classes):
         return False
     try:
         repos = {key: replace(repo, visibility=emit.PUBLIC) if key in _PRIVATE_WITH_TEXT else repo
@@ -38,11 +38,17 @@ def _may_have_text(record: Mapping[str, Any]) -> bool:
     return emit.record_visibility(project, repos) == emit.PUBLIC
 
 
-def at_start(record: Mapping[str, Any], *, private_input: bool = False, continues: Mapping[str, Any] | None = None) -> str:
-    """The answer for a run that starts now. ``continues`` is the record of the run whose session goes on."""
-    if private_input or (continues is not None and answer(continues) != TEXT):
+def at_start(record: Mapping[str, Any], *, card: str | None = "none", closed: bool = False,
+             continues: Mapping[str, Any] | None = None) -> str:
+    """The answer for a run that starts now.
+
+    ``card`` is the one that the starter named, ``none``, or None for one that cannot be read. The record of a review
+    holds the card of the author's run in its place. ``closed``: the starter asked for ``state``, or a private input
+    waits. ``continues`` is the record of the run whose session goes on.
+    """
+    if closed or card is None or (continues is not None and answer(continues) != TEXT):
         return STATE
-    return TEXT if _may_have_text(record) else STATE
+    return TEXT if _may_have_text(record) and _may_have_text({**record, "ticket": card}) else STATE
 
 
 def answer(record: Mapping[str, Any]) -> str:

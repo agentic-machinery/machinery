@@ -465,6 +465,34 @@ def test_review_of_a_placed_writer_names_the_run_that_wrote_the_change(placed, m
     assert os.environ[emit.TRACEPARENT_ENV] == foreign
 
 
+@pytest.mark.parametrize("kind", ["helper", "review"])
+def test_a_placed_writers_helper_and_review_keep_the_wish_for_state(placed, monkeypatch, capsys, kind):
+    """Defect class (#4063): the relay refuses or drops the flag, so a writer cannot close the view of its child."""
+    order = b"Follow-up cap: 2.\n"
+    placed.path.with_suffix(".prompt").write_bytes(order)
+    placed.path.write_text(json.dumps({**json.loads(placed.path.read_text()), "prompt_sha256": store.digest(order)}))
+    started = []
+
+    def admit(args, _submission=None):
+        started.append(getattr(args, "app_shows", None))
+        print("child", "e" * 32, sep="\n")
+        return 0
+
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    monkeypatch.setattr(cli, "_dispatch", admit)
+    command = ["dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only", "--worktree",
+               "--prompt", "Read this", "--app-shows", "state"]
+    if kind == "review":
+        command += ["--effort", "high", "--require-review-verdict", "--review-profile", "code", "--risk", "high",
+                    "--repo", "machinery", "--pr", "17", "--pinned-head", placed.pr["headRefOid"], "--branch", BRANCH]
+    cli.main(command)
+    assert started == ["state"], capsys.readouterr()
+    fields = {"agent": "claude", "model": "claude-opus-5-5", "mode": "read-only"}
+    assert peer_relay._helper_request(TASK, {**fields, "app_shows": "state"})
+    with pytest.raises(peer_relay.Refused):
+        peer_relay._helper_request(TASK, {**fields, "app_shows": "text"})
+
+
 def test_placed_helper_registers_on_authority_and_uses_its_own_inbox(placed, monkeypatch, capsys, tmp_path):
     """A peer-local start leaves the helper unknown to the authority, unable to ask or collect a reply."""
     from lu_machinery.fleet_comms import cli as mail

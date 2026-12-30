@@ -706,6 +706,23 @@ def test_a_run_that_closes_loses_its_words(trial):
     assert titles(server) == ["Machinery: Alarms", "Private project: review"]
 
 
+@pytest.mark.parametrize("fault", [None, "lost rename", "lost archive", "archived by the owner"])
+def test_a_run_that_closes_and_ends_between_two_passes_loses_its_words(trial, fault):
+    """Defect class: the thread is archived before its title is changed, and the words stay in the app's archive."""
+    service, server = trial
+    path, tid = start(service, server, "review-1", "# Alarms", repo="machinery")
+    change(path, app_shows="state", status="cancelled", finished_at=datetime.now(UTC).isoformat())
+    if fault == "archived by the owner":
+        server.save(dict(server.thread(tid), archivedAt=datetime.now(UTC).isoformat()))
+    server.fault = fault
+    service.tick(server)
+    server.fault = None
+    for _ in range(3):
+        assert service.tick(server)
+    thread = server.thread(tid)
+    assert thread["archivedAt"] and thread["title"].endswith("Private project: review")
+
+
 def test_a_refused_heading_neither_leaves_nor_holds_back_its_neighbours(trial, monkeypatch, tmp_path):
     """Defect class: headings are checked together, and the refusal of one frees or blanks another."""
     service, server = trial

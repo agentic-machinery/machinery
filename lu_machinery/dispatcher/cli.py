@@ -1198,6 +1198,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     refusal_context: dict = {**trace, "requested_at": store.now()}
     # Never include this label in a TaskSpec, an advisory digest or the pacing decision.
     observation = {"kind": vars(args).pop("job_kind", None), "mode": args.mode}
+    # Out of args like the label: it is no part of the job, of an advisory digest or of the launch.
+    asks_state = vars(args).pop(shown.KEY, None) is not None
     record_refusal = functools.partial(admission.record_refusal, trace=refusal_context, observation=observation,
                                        submission=submission)
     aliases_map = _agent_aliases()
@@ -1445,6 +1447,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             raw_argv=submission.argv if submission is not None else [],
             public_card=queue._public_card(args, prepared_info["key"], prompt_bytes),
             job_kind=observation["kind"],
+            asks_state=asks_state,
         )
     for change in report.header_changes:
         print(f"dispatcher: brief header: {brief_gate.sanitize_for_display(change)}", file=sys.stderr)
@@ -1506,6 +1509,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         submission.bind(
             args, agent, info["key"], task_id, brief.encode(), pin,
             priority=priority, priority_reason=priority_reason, priority_inherited=priority_inherited,
+            asks_state=asks_state,
         )
     if (priority == queue.OWNER_PRIORITY and not priority_inherited
             and orchestrator is None and not args.print_advisory_binding):
@@ -1793,7 +1797,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     # Work that cannot land yet, or that collides with a live worker, is caught before anything is spent (#583).
     if args.allow_open_dependency and not args.task_card:
         raise ValueError("--allow-open-dependency requires --task-card")
-    gate_fields: dict[str, object] = {"ticket": _dispatch_ticket(args.task_card, brief, github)}
+    own_card = _dispatch_ticket(args.task_card, brief, github)
+    gate_fields: dict[str, object] = {"ticket": own_card}  # a review takes its author's card later
     if page_label is not None:
         gate_fields["page"] = page_label
     if pace_override is not None:
@@ -2080,10 +2085,10 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
 
     def app_shows(record: dict[str, object]) -> str:
         """What the owner's app may show of this run. Nothing here reads the answer again."""
-        private_input = any(task_inputs.taints_app_view(item.record) for item in verified_task_inputs)
-        return shown.at_start(
-            record, continues=source_record if continuation else None,
-            private_input=private_input or shown.unknown_inputs(options, path.with_suffix(".inputs")))
+        closed = (asks_state or (submission is not None and submission.asks_state)
+                  or any(task_inputs.taints_app_view(item.record) for item in verified_task_inputs)
+                  or shown.unknown_inputs(options, path.with_suffix(".inputs")))
+        return shown.at_start(record, card=own_card, closed=closed, continues=source_record if continuation else None)
 
     spec_env: dict[str, str] | None = None
 
@@ -2782,6 +2787,9 @@ def _relay_review_dispatch(args, *, broker: str | None = None) -> int:
     if getattr(args, "no_queue", False):  # absent unless given
         fields["no_queue"] = True
         allowed.add("no_queue")
+    if hasattr(args, "app_shows"):
+        fields["app_shows"] = args.app_shows
+        allowed.add("app_shows")
     defaults = vars(build_parser().parse_args(["dispatch", "--agent", args.agent, "--model", args.model]))
     if (args.mode != "read-only" or not args.require_review_verdict or args.worktree not in (None, "")
             or args.review_mode not in (None, "cross_family") or not all((args.pr, args.repo, args.branch, args.pinned_head))

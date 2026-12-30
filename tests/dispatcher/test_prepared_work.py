@@ -178,6 +178,7 @@ def _hand_in(
     key: str | None = None,
     now: datetime = NOW,
     config: dict[str, Any] = ENABLED_CFG,
+    asks_state: bool = False,
 ) -> dict[str, Any]:
     paths = owned_paths if owned_paths is not None else (["lu_machinery/dispatcher/prepared_work.py"] if mode == "workspace-write" else [])
     return prepared_work.enqueue_prepared(
@@ -200,6 +201,7 @@ def _hand_in(
         key=key,
         now=now,
         config=config,
+        asks_state=asks_state,
     )
 
 
@@ -816,6 +818,23 @@ def test_hand_in_allowlist_refuses_unsupported_cli_options(prepared_env, extra_f
             public_card="agentic-machinery/machinery#3584",
             job_kind="fact_gathering",
         )
+
+
+@pytest.mark.parametrize("asked", ["at once", "by a repeat", "after the release"])
+def test_a_prepared_job_keeps_the_wish_for_state(prepared_env, asked):
+    """Defect class (#4063): the release builds the command again without the flag, and the app shows the text."""
+    item = _hand_in(task_id="prep-state", asks_state=asked == "at once")["ticket"]
+    if asked == "after the release":
+        snap = _budget({"codex:b": _pool_row("codex:b", used=20.0, reset_hours=20.0, projected_expire_pct=60.0)})
+        prepared_work.sweep(budget=snap, config=ENABLED_CFG, now_fn=lambda: NOW, notify_fn=prepared_env.notify)
+        assert "app_shows" not in queue.tickets()[0]
+    if asked != "at once":
+        assert _hand_in(task_id="prep-again", asks_state=True)["joined"]
+    [item] = prepared_work.list_prepared()
+    # The same command as the hand-in takes it: the wish is no option that the hand-in has to know.
+    argv = prepared_work._launch_argv(item, "codex:b")
+    assert cli.build_parser().parse_args(argv).app_shows == "state"
+    assert all(ticket["app_shows"] == "state" for ticket in queue.tickets())
 
 
 def test_held_prepared_job_expires_past_deadline_without_overwriting_uncertain_record(prepared_env):

@@ -327,7 +327,7 @@ def _queue_with_parked_waiters(tasks, monkeypatch):
 
 def _queue_submit(task_id, *flags, brief=b"work", mode="workspace-write", refusal=None,
                   priority=None, priority_reason=None, priority_inherited=False,
-                  meter=None, keeps_line=True, decision=None):
+                  meter=None, keeps_line=True, decision=None, asks_state=False):
     from lu_machinery.dispatcher import admission, cli, store
     from lu_machinery.dispatcher.types import StartRefusal
     from lu_machinery.orchestration import dispatch_admission as adm
@@ -342,6 +342,7 @@ def _queue_submit(task_id, *flags, brief=b"work", mode="workspace-write", refusa
         submission.bind(
             args, "codex", "public", task_id, brief,
             priority=resolved_priority, priority_reason=resolved_reason, priority_inherited=priority_inherited,
+            asks_state=asks_state,
         )
         with admission.record_refusal(args, "codex", StartRefusal.CAPACITY, submission=submission,
                                       refusal_reason=store.RefusalReason.HOST_CAPACITY):
@@ -956,6 +957,30 @@ def test_cadence_deferral_queues_once_joins_repeats_and_keeps_fifo_order(tmp_pat
     assert isinstance(started, queue.Submission)
     assert store.read("agy-cadence-1")["run_nonce"] == first.ticket["run_nonce"]
     assert not adm.is_admission_deferred(store.read("agy-cadence-1"))
+
+
+def test_a_repeat_that_asks_for_state_closes_the_start_that_it_joins(tmp_path, monkeypatch):
+    """Defect class (#4063): the repeat joins a wider start, its wish is lost and the owner's app shows the text."""
+    from lu_machinery.dispatcher import cli, store
+
+    _isolated_queue(tmp_path, monkeypatch)
+    busy = _capacity_refusal("subscription", reason=store.RefusalReason.SUBSCRIPTION_CAPACITY, meter="agy:b",
+                             meter_defer="cadence", meter_effective_cap=3)
+    first = _queue_submit("wide", brief=b"job", mode="read-only", refusal=busy)
+
+    def publishes():
+        monkeypatch.setenv(queue.TICKET_ENV, f"{first.ticket['file']}:{first.ticket['run_nonce']}")
+        waiter = queue.Submission(first.ticket.get("argv") or [])
+        args = cli.build_parser().parse_args(["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--prompt", "job"])
+        waiter.bind(args, "codex", "public", "wide", b"job")
+        return waiter
+
+    waiter = publishes()  # it read its ticket before the repeat came
+    repeat = _queue_submit("again", brief=b"job", mode="read-only", refusal=busy, asks_state=True)
+    assert repeat.joined and repeat.ticket["task_id"] == "wide" and len(queue.tickets()) == 1
+    assert _queue_submit("third", brief=b"job", mode="read-only", refusal=busy).joined  # a wider repeat opens nothing
+    with waiter.publishing("main"):
+        assert waiter.asks_state
 
 
 def test_no_queue_cadence_records_deferred_while_controls_still_refuse_as_real_failures(tmp_path, monkeypatch):
