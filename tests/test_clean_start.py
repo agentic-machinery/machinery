@@ -379,6 +379,7 @@ def test_run_language_uk_preflight_refuses_one_english_word_before_real_work(
     fake_server.write_text("# stub\n", encoding="utf-8")
     monkeypatch.setattr(clean_start, "_sources_launch", lambda: (Path("/usr/bin/python3"), fake_server))
     monkeypatch.setattr(clean_start, "sources_tool_sets", lambda _srv: (("verify_word",), ()))
+    monkeypatch.setattr(clean_start, "probe_mcp_tools", lambda _srv: [{"name": "verify_word", "description": "Check word", "inputSchema": {}}])
     monkeypatch.setattr(clean_start.shutil, "which", lambda name: f"/usr/bin/{name}")
 
     seen_prompts: list[str] = []
@@ -445,6 +446,7 @@ def test_run_writer_builds_isolated_home_symlinks_auth_and_uses_message_override
     fake_server.write_text("# stub\n", encoding="utf-8")
     monkeypatch.setattr(clean_start, "_sources_launch", lambda: (Path("/usr/bin/python3"), fake_server))
     monkeypatch.setattr(clean_start, "sources_tool_sets", lambda _srv: (("verify_word",), ("query_wikipedia",)))
+    monkeypatch.setattr(clean_start, "probe_mcp_tools", lambda _srv: [{"name": "verify_word", "description": "Check word", "inputSchema": {}}])
     monkeypatch.setattr(clean_start.shutil, "which", lambda name: f"/usr/bin/{name}")
 
     captured: dict[str, Any] = {}
@@ -525,6 +527,7 @@ def test_run_reviewer_builds_isolated_agy_home_without_hooks_and_symlinks_token(
     fake_server.write_text("# stub\n", encoding="utf-8")
     monkeypatch.setattr(clean_start, "_sources_launch", lambda: (Path("/usr/bin/python3"), fake_server))
     monkeypatch.setattr(clean_start, "sources_tool_sets", lambda _srv: (("verify_word",), ("query_wikipedia",)))
+    monkeypatch.setattr(clean_start, "probe_mcp_tools", lambda _srv: [{"name": "verify_word", "description": "Check word", "inputSchema": {}}])
     monkeypatch.setattr(clean_start.shutil, "which", lambda name: f"/usr/bin/{name}")
 
     captured: dict[str, Any] = {}
@@ -598,6 +601,7 @@ def test_run_writer_files_timeout_and_tools_file(
     real_codex_home.mkdir()
     (real_codex_home / "auth.json").write_text('{"token":"placeholder"}\n', encoding="utf-8")
     monkeypatch.setenv("CODEX_HOME", str(real_codex_home))
+    monkeypatch.setattr(clean_start, "probe_mcp_tools", lambda _srv: [{"name": "perevir_slovo", "description": "Перевірка слова.", "inputSchema": {"type": "object", "properties": {"slovo": {"type": "string", "description": "Слово"}}}}])
     monkeypatch.setattr(clean_start.shutil, "which", lambda name: f"/usr/bin/{name}")
 
     captured: dict[str, Any] = {}
@@ -673,6 +677,7 @@ def test_run_reviewer_files_and_tools_file(tmp_path: Path, monkeypatch: pytest.M
     real_app_data.mkdir()
     (real_app_data / "antigravity-oauth-token").write_text("tok\n", encoding="utf-8")
     monkeypatch.setenv("AGY_APP_DATA_DIR", str(real_app_data))
+    monkeypatch.setattr(clean_start, "probe_mcp_tools", lambda _srv: [{"name": "slovo", "description": "Пошук слова.", "inputSchema": {}}])
     monkeypatch.setattr(clean_start.shutil, "which", lambda name: f"/usr/bin/{name}")
 
     captured: dict[str, Any] = {}
@@ -741,4 +746,52 @@ def test_run_reviewer_files_and_tools_file(tmp_path: Path, monkeypatch: pytest.M
     assert "mcp(dovidnyk/slovo)" in settings["permissions"]["allow"]
     report = clean_start.count_session(out_dir)
     assert any(r.block == "file read" and r.uk_words == 2 for r in report.rows)
+
+
+def test_probe_mcp_tools_records_sent_as_tool_description_with_parameters(tmp_path: Path) -> None:
+    """probe_mcp_tools queries the stdio MCP server via tools/list and count reports 'sent as tool description' with parameter words."""
+    stub = tmp_path / "stub_mcp.py"
+    stub.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    if req.get('method') == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': {'protocolVersion': '2024-11-05', 'capabilities': {}}}), flush=True)\n"
+        "    elif req.get('method') == 'tools/list':\n"
+        "        tools = [\n"
+        "            {'name': 'slovo', 'description': 'Перевірити слово у словнику.', 'inputSchema': {'type': 'object', 'required': ['word'], 'properties': {'word': {'type': 'string', 'description': 'Ukrainian word to verify'}}}},\n"
+        "            {'name': 'blocked_writer', 'description': 'Should be filtered out', 'inputSchema': {}},\n"
+        "        ]\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': {'tools': tools}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    import sys as _sys
+
+    spec = clean_start._McpServerSpec(
+        name="slovnyk",
+        command=_sys.executable,
+        args=(str(stub),),
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
+        allowed_tools=("slovo",),
+    )
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    _codex_fixture(out_dir)
+    clean_start._write_tool_descriptions(out_dir, spec)
+
+    report = clean_start.count_session(out_dir)
+    sent = [r for r in report.rows if r.block == "sent as tool description"]
+    assert len(sent) == 1
+    assert sent[0].origin == "slovnyk/slovo"
+    assert sent[0].is_tool is True
+    assert sent[0].visible is True
+    assert (sent[0].uk_words or 0) == 4  # Перевірити слово у словнику
+    assert (sent[0].en_words or 0) >= 6  # slovnyk, slovo, parameters, word, string, required, Ukrainian, word, to, verify
+    assert report.tool_descriptions_source is not None
+    assert "tools/list" in report.tool_descriptions_source
+    # Because tool descriptions came from the server, no opaque MCP placeholder remains.
+    assert not any(r.block == "tool descriptions (MCP / top-level)" for r in report.rows)
+    # Tool descriptions do not fail --language uk.
+    assert clean_start.main(["count", "--out", str(out_dir), "--language", "uk"]) == 0
+
 

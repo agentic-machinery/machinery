@@ -22,9 +22,11 @@ import argparse
 import json
 import os
 import re
+import selectors
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,6 +54,7 @@ NOT_VISIBLE = "not visible"
 _PREFLIGHT_UK_SENTENCE = "Привітайся одним реченням."
 
 _META_FILE = "clean_start_meta.json"
+_TOOL_DESC_FILE = "tool_descriptions.json"
 _AGY_TOKEN_NAME = "antigravity-oauth-token"
 _AGY_CLEAN_AGENT_NAME = "clean"
 _DEFAULT_RUN_TIMEOUT_S = 3000  # not-a-parameter: specification default for run --timeout
@@ -143,6 +146,7 @@ class CountReport:
     session_path: Path
     rows: tuple[CountRow, ...]
     input_tokens: int | None = None
+    tool_descriptions_source: str | None = None
 
 
 def word_counts(text: str) -> tuple[int, int]:
@@ -573,12 +577,118 @@ def _detect_session_record(out_dir: Path) -> tuple[str, Path]:
     raise FileNotFoundError(f"no Codex rollout or AGY transcript found under {out_dir}")
 
 
+def _format_tool_schema_text(server_name: str, tool: Mapping[str, Any]) -> str:
+    """Format one MCP tool's name, description, and parameter schema for word counting and proof."""
+    name = str(tool.get("name") or "tool")
+    desc = str(tool.get("description") or "").strip()
+    schema = tool.get("inputSchema")
+    parts = [f"{server_name}/{name}"]
+    if desc:
+        parts.append(desc)
+    if isinstance(schema, Mapping):
+        props = schema.get("properties")
+        required = set(schema.get("required") or ()) if isinstance(schema.get("required"), list) else set()
+        if isinstance(props, Mapping) and props:
+            param_lines: list[str] = []
+            for pname, pspec in props.items():
+                if isinstance(pspec, Mapping):
+                    ptype = pspec.get("type")
+                    pdesc = str(pspec.get("description") or "").strip()
+                    req_mark = " (required)" if pname in required else ""
+                    type_part = f": {ptype}" if ptype else ""
+                    desc_part = f" - {pdesc}" if pdesc else ""
+                    param_lines.append(f"{pname}{type_part}{req_mark}{desc_part}")
+                else:
+                    param_lines.append(str(pname))
+            parts.append("parameters: " + "; ".join(param_lines))
+        elif schema:
+            parts.append(json.dumps(schema, ensure_ascii=False))
+    return "\n".join(parts)
+
+
+def _load_tool_description_rows(out_dir: Path) -> tuple[list[CountRow], str | None]:
+    """Read queried MCP tool descriptions from ``out_dir / tool_descriptions.json`` if present."""
+    path = out_dir / _TOOL_DESC_FILE
+    if not path.is_file():
+        return [], None
+    data = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
+    if not isinstance(data, Mapping):
+        return [], None
+    server_name = str(data.get("server_name") or "sources")
+    source_note = str(
+        data.get("source")
+        or f"Queried directly from the stdio MCP server '{server_name}' via tools/list with the same start command."
+    )
+    raw_tools = data.get("tools")
+    if not isinstance(raw_tools, list):
+        return [], source_note
+    rows: list[CountRow] = []
+    for entry in raw_tools:
+        if not isinstance(entry, Mapping):
+            continue
+        tname = str(entry.get("name") or "tool")
+        full_text = _format_tool_schema_text(server_name, entry)
+        uk, en = word_counts(full_text)
+        rows.append(
+            CountRow(
+                block="sent as tool description",
+                origin=f"{server_name}/{tname}",
+                uk_words=uk,
+                en_words=en,
+                preview=preview_text(full_text),
+                is_tool=True,
+                visible=True,
+                full_text=full_text,
+            )
+        )
+    return rows, source_note
+
+
 def count_session(out_dir: Path) -> CountReport:
-    """Detect and parse the session record inside ``out_dir``."""
+    """Detect and parse the session record inside ``out_dir``, merging queried MCP tool descriptions."""
     cli, session_path = _detect_session_record(out_dir)
-    if cli == "codex":
-        return parse_codex_rollout(session_path)
-    return parse_agy_transcript(session_path)
+    base = parse_codex_rollout(session_path) if cli == "codex" else parse_agy_transcript(session_path)
+
+    tool_rows, tool_source = _load_tool_description_rows(out_dir)
+    if not tool_rows and tool_source is None:
+        return base
+
+    meta: Mapping[str, Any] = {}
+    meta_path = out_dir / _META_FILE
+    if meta_path.is_file():
+        loaded = json_depth.loads(meta_path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
+        if isinstance(loaded, Mapping):
+            meta = loaded
+    has_staged_files = bool(meta.get("files_staged"))
+
+    merged: list[CountRow] = []
+    for row in base.rows:
+        if cli == "codex" and not row.visible and row.block == "tool descriptions (MCP / top-level)":
+            merged.extend(tool_rows)
+            if has_staged_files:
+                merged.append(
+                    CountRow(
+                        block="built-in file-read tool description",
+                        origin="cli",
+                        uk_words=None,
+                        en_words=None,
+                        preview=f"{NOT_VISIBLE} (Codex rollout omits built-in shell_tool schema)",
+                        is_tool=True,
+                        visible=False,
+                    )
+                )
+            continue
+        merged.append(row)
+        if cli == "agy" and not row.visible and row.block == "tool descriptions":
+            merged.extend(tool_rows)
+
+    return CountReport(
+        cli=base.cli,
+        session_path=base.session_path,
+        rows=tuple(merged),
+        input_tokens=base.input_tokens,
+        tool_descriptions_source=tool_source,
+    )
 
 
 def format_table(report: CountReport) -> str:
@@ -615,6 +725,8 @@ def format_table(report: CountReport) -> str:
         summary += f" | turn-1 input_tokens={report.input_tokens}"
     lines.append("")
     lines.append(summary)
+    if report.tool_descriptions_source:
+        lines.append(f"Tool descriptions source: {report.tool_descriptions_source}")
     if hidden:
         lines.append(f"Not visible in CLI record: {', '.join(hidden)}")
     return "\n".join(lines)
@@ -809,6 +921,111 @@ def _agy_mcp_config(server: _McpServerSpec) -> dict[str, Any]:
     }
 
 
+def probe_mcp_tools(server: _McpServerSpec, *, timeout: float = _PROBE_TIMEOUT_S) -> list[dict[str, Any]]:
+    """Query the exact stdio MCP server via JSON-RPC ``tools/list`` and filter to enabled tools."""
+    requests = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "clean-start-tool-probe", "version": "1"},
+            },
+        },
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+    ]
+    payload = ("\n".join(json.dumps(req, ensure_ascii=False) for req in requests) + "\n").encode("utf-8")
+    with subprocess.Popen(
+        [server.command, *server.args],
+        env=dict(server.env),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ) as proc:
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+            deadline = time.monotonic() + timeout
+            pending = b""
+            max_bytes = 8 * 1024 * 1024  # not-a-parameter: memory bound for MCP tools/list response
+            total_read = 0
+            with selectors.DefaultSelector() as sel:
+                sel.register(proc.stdout, selectors.EVENT_READ)
+                while time.monotonic() < deadline:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    if not sel.select(remaining):
+                        break
+                    chunk = os.read(proc.stdout.fileno(), 65536)  # not-a-parameter: single pipe read size
+                    if not chunk:
+                        break
+                    total_read += len(chunk)
+                    if total_read > max_bytes:
+                        raise RuntimeError("MCP tools/list response exceeded 8 MiB")
+                    pending += chunk
+                    while b"\n" in pending:
+                        raw_line, pending = pending.split(b"\n", 1)
+                        text = raw_line.decode("utf-8", errors="replace").strip()
+                        if not text:
+                            continue
+                        try:
+                            msg = json_depth.loads(text, max_depth=_JSON_MAX_DEPTH)
+                        except ValueError:
+                            continue
+                        if isinstance(msg, Mapping) and msg.get("id") == 2:
+                            result = msg.get("result")
+                            raw_tools = result.get("tools") if isinstance(result, Mapping) else None
+                            if not isinstance(raw_tools, list):
+                                raise RuntimeError("MCP tools/list returned no tools list")
+                            allowed = set(server.allowed_tools) if server.allowed_tools is not None else None
+                            filtered: list[dict[str, Any]] = []
+                            for item in raw_tools:
+                                if not isinstance(item, Mapping):
+                                    continue
+                                name = str(item.get("name") or "")
+                                if not name:
+                                    continue
+                                if allowed is not None and name not in allowed:
+                                    continue
+                                filtered.append(
+                                    {
+                                        "name": name,
+                                        "description": str(item.get("description") or ""),
+                                        "inputSchema": item.get("inputSchema") if isinstance(item.get("inputSchema"), Mapping) else {},
+                                    }
+                                )
+                            return filtered
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)  # not-a-parameter: graceful stdio child shutdown
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    raise RuntimeError(f"timed out waiting for MCP tools/list from {server.name!r}")
+
+
+def _write_tool_descriptions(out: Path, server: _McpServerSpec) -> str | None:
+    """Query ``server`` via ``tools/list`` and persist ``tool_descriptions.json`` in ``out``."""
+    tools = probe_mcp_tools(server)
+    payload = {
+        "source": (
+            f"Queried directly from the stdio MCP server {server.name!r} via JSON-RPC tools/list "
+            f"using the same command as the run ({Path(server.command).name} {' '.join(server.args)})."
+        ),
+        "server_name": server.name,
+        "command": server.command,
+        "args": list(server.args),
+        "tools": tools,
+    }
+    target = out / _TOOL_DESC_FILE
+    target.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return target.name
+
+
 def _real_codex_auth_path() -> Path:
     """Locate the existing Codex ``auth.json`` without copying or reading its contents."""
     base = Path(os.environ.get("CODEX_HOME") or default_codex_home())
@@ -985,6 +1202,7 @@ def run_writer(
     os.symlink(real_auth, auth_link)
     try:
         _verify_codex_sources_only(codex_bin, work_dir, env, expected_server=server.name)
+        tool_desc_file = _write_tool_descriptions(out, server)
         proc = subprocess.run(
             cmd,
             input=prompt_text,
@@ -1013,6 +1231,7 @@ def run_writer(
         "timeout_s": timeout,
         "server_name": server.name,
         "mcp_server": server.to_meta(),
+        "tool_descriptions_file": tool_desc_file,
         "files_staged": files_staged,
         "session_record": session_rel,
         "response_file": response_path.name if response_path.is_file() else None,
@@ -1142,6 +1361,7 @@ def run_reviewer(
     os.symlink(real_token, token_link)
     try:
         _verify_agy_sources_only(agy_bin, work_dir, env, expected_server=server.name)
+        tool_desc_file = _write_tool_descriptions(out, server)
         proc = subprocess.run(
             cmd,
             input=stdin_payload,
@@ -1176,6 +1396,7 @@ def run_reviewer(
         "timeout_s": timeout,
         "server_name": server.name,
         "mcp_server": server.to_meta(),
+        "tool_descriptions_file": tool_desc_file,
         "files_staged": files_staged,
         "session_record": session_rel,
         "response_file": response_path.name,
