@@ -833,6 +833,7 @@ _GITHUB_PR_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]{1,39}/[A-Za
 _SAFE_TASK_STEM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
 _RULES_BLOCK_RE = re.compile(r"(?is)<(rules(?:-[a-z0-9_-]+)?)\b[^>]*>.*?(?:</\1>|\Z)")
 _HTML_COMMENT_RE = re.compile(r"(?s)<!--.*?(?:-->|\Z)")
+_PROMPT_HEADER_LINE_RE = re.compile(r"^(?:X-[A-Za-z0-9-]{1,32}|Task-ID|Card|Delivery|Repo|Repository|Branch|Base|PR|Owner|Seat|Agent|Model|Mode|Effort|Priority|Risk|Ticket|Epic|Stream|Parent|Scope|Target):[ \t]*\S", re.IGNORECASE)
 _APPENDED_DOCS_MARKER = "## Delivered Onboarding and Runbooks ("
 _SKIP_H1 = frozenset({"welcome", "rules core", "how you work", "how we work", "outcome", "cleanup"})
 _INTERNAL_ROW_KEYS = frozenset({"card", "order_title", "stream", "_branches", "_prs", "_merged", "_page", "_title_repo"})
@@ -864,8 +865,8 @@ def _clean_brief_title(value: object) -> str | None:
 
 
 @lru_cache(maxsize=2048)
-def _read_brief_title(path: Path, _stamp: tuple[int, int, int]) -> tuple[str, str | None] | None:
-    """Hash ``path`` once per file version (bounded) and parse only its first ``_BRIEF_HEAD_BYTES`` for one ``# `` line."""
+def _read_brief_title(path: Path, _stamp: tuple[int, int, int], *, private: bool = False) -> tuple[str, str | None] | None:
+    """Hash ``path`` once per file version (bounded) and take its top-level CommonMark ATX H1 from ``_BRIEF_HEAD_BYTES``."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as handle:
@@ -879,21 +880,26 @@ def _read_brief_title(path: Path, _stamp: tuple[int, int, int]) -> tuple[str, st
                 digest.update(chunk)
     except OSError:
         return None
-    text = _HTML_COMMENT_RE.sub("", _RULES_BLOCK_RE.sub("", head.decode("utf-8", errors="replace").lstrip("\ufeff").replace("\x00", "").split(_APPENDED_DOCS_MARKER, 1)[0]))
+    raw = head.decode("utf-8", errors="replace").lstrip("\ufeff").replace("\x00", "").split(_APPENDED_DOCS_MARKER, 1)[0]
+    text = raw if private else _RULES_BLOCK_RE.sub("", raw)
     parser = MarkdownIt("commonmark")
-    tokens, max_nesting = parser.parse(text), parser.options["maxNesting"]
+    tokens, max_nesting, lines = parser.parse(text), parser.options["maxNesting"], re.split(r"\r\n|\n|\r", text)
     for idx, token in enumerate(tokens):
         if token.type in {"list_item_open", "blockquote_open"} and token.level + 1 >= max_nesting:
             return digest.hexdigest(), None
         if token.type == "heading_open" and token.tag == "h1" and token.level == 0 and token.markup == "#" and idx + 1 < len(tokens) and tokens[idx + 1].type == "inline":
-            heading = tokens[idx + 1].content.strip()
+            if private and (not token.map or not all(not ln.strip() or _PROMPT_HEADER_LINE_RE.match(ln) for ln in lines[: token.map[0]])):
+                return digest.hexdigest(), None
+            heading = _HTML_COMMENT_RE.sub("", tokens[idx + 1].content).strip()
             norm = " ".join(heading.lower().split()).split(" — ", 1)[0].split(" - ", 1)[0].strip(" :;-")
             if norm not in _SKIP_H1 and (cleaned := _clean_brief_title(heading)) is not None:
                 return digest.hexdigest(), cleaned
+            if private:
+                return digest.hexdigest(), None
     return digest.hexdigest(), None
 
 
-def _order_title(record: Mapping[str, Any], tasks_dir: Path | None) -> str | None:
+def _order_title(record: Mapping[str, Any], tasks_dir: Path | None, *, private: bool = False) -> str | None:
     task_id, sha = record.get("task_id"), record.get("prompt_sha256")
     if tasks_dir is None or not isinstance(task_id, str) or not _SAFE_TASK_STEM_RE.fullmatch(task_id) or not isinstance(sha, str) or not _SHA64_RE.fullmatch(sha):
         return None
@@ -904,7 +910,7 @@ def _order_title(record: Mapping[str, Any], tasks_dir: Path | None) -> str | Non
         return None
     if not stat.S_ISREG(info.st_mode) or info.st_size > _BRIEF_MAX_BYTES:
         return None
-    found = _read_brief_title(brief, (info.st_mtime_ns, info.st_size, info.st_ino))
+    found = _read_brief_title(brief, (info.st_mtime_ns, info.st_size, info.st_ino), private=private)
     return found[1] if found is not None and found[0] == sha else None
 
 
@@ -1007,7 +1013,7 @@ def _work_rows(*, tasks_dir: Path | None = None) -> Callable[..., dict[str, Any]
         except ValueError:
             stream = None
         may_read = (not queued) and not review and ((not private and stream is None) or title_repo is not None)
-        order_title = _order_title(record, tasks_dir) if may_read else None
+        order_title = _order_title(record, tasks_dir, private=private) if may_read else None
         slugs = frozenset(s.lower() for s in repos[repo_key].slugs if s.isascii()) if repo_key in repos else frozenset()
         prs = [] if (private or review or not slugs) else _task_pr_numbers(record, slugs)
         branches = [b for b in dict.fromkeys((record.get("publish_branch"), record.get("worktree_branch"))) if isinstance(b, str) and b and len(b) <= 512] if not private else []

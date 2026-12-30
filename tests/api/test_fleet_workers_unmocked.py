@@ -1402,7 +1402,18 @@ def test_private_tasks_and_unconfirmed_repos_withhold_title_progress_and_results
     }, 1.0))
 
     work_store.add("infra-task", 1, repo="infra-private", worktree_branch="agy/infra-task", page="a1/lesson-01")
-    _write_bound_prompt(work_store, "infra-task", "<pre>\n# private shell example must never become title\n</pre>\n\n# Rotate infra backups\n")
+    _write_bound_prompt(
+        work_store, "infra-task",
+        "X-Agent: agy/infra-task\nTask-ID: infra-task\nCard: org/infra#1\nDelivery: full-stop\n\n# Rotate infra backups\n",
+    )
+    work_store.add("infra-pre-before-h1", 7, repo="infra-private")
+    _write_bound_prompt(work_store, "infra-pre-before-h1", "<pre>\n# shell example\n</pre>\n\n# Rotate infra backups\n")
+    work_store.add("infra-html-before-h1", 8, repo="infra-private")
+    _write_bound_prompt(work_store, "infra-html-before-h1", "<div>\ninternal note\n</div>\n\n# Rotate infra backups\n")
+    work_store.add("infra-sentence-before-h1", 9, repo="infra-private")
+    _write_bound_prompt(work_store, "infra-sentence-before-h1", "Please check the vault first.\n\n# Rotate infra backups\n")
+    work_store.add("infra-fence-before-h1", 10, repo="infra-private")
+    _write_bound_prompt(work_store, "infra-fence-before-h1", "```bash\n# shell example\n```\n\n# Rotate infra backups\n")
     work_store.add("infra-placed", 2, repo="infra-private", server="host-peer")
     _write_bound_prompt(work_store, "infra-placed", "# Placed infra task from main prompt\n")
     work_store.add("infra-placed-noprompt", 3, repo="infra-private", server="host-peer")
@@ -1415,6 +1426,7 @@ def test_private_tasks_and_unconfirmed_repos_withhold_title_progress_and_results
 
     # Default: ONLY infra-private is opted in for the local brief title line (claude-cto decision, 30 Dec 2026);
     # every other private repo stays unopened and empty, and infra-private never exposes progress/results or leaves main.
+    # For a private repo, a heading counts ONLY when nothing but header lines and blank lines stands before it (F8).
     assert set(snapshot_store.LOCAL_BRIEF_TITLE_REPOS) == {"infra-private"}
     opened: list[str] = []
     real_open = os.open
@@ -1433,6 +1445,10 @@ def test_private_tasks_and_unconfirmed_repos_withhold_title_progress_and_results
     assert (rows["infra-task"]["title"], rows["infra-task"]["private"], rows["infra-task"]["progress"], rows["infra-task"]["results"]) == (
         "Rotate infra backups", True, None, [],
     )
+    for rejected_id in ("infra-pre-before-h1", "infra-html-before-h1", "infra-sentence-before-h1", "infra-fence-before-h1"):
+        assert (rows[rejected_id]["title"], rows[rejected_id]["repository"], rows[rejected_id]["progress"], rows[rejected_id]["results"]) == (
+            None, None, None, [],
+        ), rejected_id
     assert (rows["infra-placed"]["title"], rows["infra-placed"]["server"], rows["infra-placed"]["progress"], rows["infra-placed"]["results"]) == (
         "Placed infra task from main prompt", "host-peer", None, [],
     )
