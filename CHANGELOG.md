@@ -9,6 +9,19 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.186"></a>
+## [0.1.186] - 2026-12-30
+
+### Added
+
+- Let an old public life go public with a few judged sentences repaired ([#4191](https://github.com/agentic-machinery/machinery/pull/4191))
+
+### Changed
+
+- Record the 30 December 20:00 UTC observation ([#4190](https://github.com/agentic-machinery/machinery/pull/4190))
+- Isolate load_samples state dir from tmp_path runtime-scratch (#3973) ([#4193](https://github.com/agentic-machinery/machinery/pull/4193))
+- Keep the shared Monitor app across work and control-plane fixtures (#3973) ([#4195](https://github.com/agentic-machinery/machinery/pull/4195))
+
 <a id="v0.1.185"></a>
 ## [0.1.185] - 2026-12-30
 
@@ -4644,7 +4657,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.185...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.186...HEAD
+[0.1.186]: https://github.com/agentic-machinery/machinery/compare/v0.1.185...v0.1.186
 [0.1.185]: https://github.com/agentic-machinery/machinery/compare/v0.1.184...v0.1.185
 [0.1.184]: https://github.com/agentic-machinery/machinery/compare/v0.1.183...v0.1.184
 [0.1.183]: https://github.com/agentic-machinery/machinery/compare/v0.1.181...v0.1.183
