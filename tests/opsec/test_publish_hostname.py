@@ -2500,7 +2500,7 @@ def test_zip_layout_rejects_inconsistent_member_sizes(tmp_path, method):
     with zipfile.ZipFile(path) as archive:
         archive.infolist()[0].file_size += 1
         with pytest.raises(gate.PublishBlocked):
-            gate._check_zip_layout(path, archive)
+            gate._check_zip_layout(path, archive, lambda _: None)
 
 
 @pytest.mark.usefixtures("catalog", "synthetic_opsec")
@@ -2531,3 +2531,69 @@ def test_tar_rejects_ignored_fields_and_nonzero_padding(part, tmp_path):
         path.write_bytes(b"".join(records) + path.read_bytes())
     with pytest.raises(gate.PublishBlocked):
         gate.check_release_publish("unit/public", [], [(0, path.name, path)], stage_dir=tmp_path, environment={})
+
+
+@pytest.mark.usefixtures("catalog", "synthetic_opsec")
+@pytest.mark.parametrize(
+    "part", ["sparse", "sparse-gzip", "path", "uname", "longname", "size", "extension", "after-nul", "local-zip"]
+)
+def test_release_checks_physical_records_before_upload(part, tmp_path):
+    """A marker in the original records must stop the upload even when the member view is clean."""
+    import tarfile
+
+    from tests.opsec_fixtures import TOKEN
+
+    path = tmp_path / "bundle.tar"
+    if part == "local-zip":
+        path = tmp_path / "bundle.zip"
+        data = bytearray(_make_zip_bytes([("note.txt", b"ok")]))
+        data[4:4 + len(TOKEN)] = TOKEN.encode()
+        path.write_bytes(data)
+    else:
+        info = tarfile.TarInfo("note.txt")
+        payload = b"ok"
+        if part.startswith("sparse"):
+            payload += b"a" * (1024 * 1024) + TOKEN.encode()
+            info.pax_headers = {"GNU.sparse.size": "2", "GNU.sparse.map": "0,2"}
+        elif part == "size":
+            payload += TOKEN.encode()
+            info.pax_headers = {"size": "2"}
+        elif part == "path":
+            info.name = TOKEN
+            info.pax_headers = {"path": "note.txt"}
+        elif part == "uname":
+            info.uname = TOKEN
+            info.pax_headers = {"uname": "fixture"}
+        elif part == "after-nul":
+            info.name += "\0" + TOKEN
+        with tarfile.open(path, "w") as archive:
+            if part in ("extension", "longname"):
+                record = tarfile.TarInfo(TOKEN if part == "extension" else "././@LongLink")
+                record.type = tarfile.XHDTYPE if part == "extension" else tarfile.GNUTYPE_LONGNAME
+                content = b"17 path=note.txt\n" if part == "extension" else b"note.txt\0"
+                record.size = len(content)
+                archive.addfile(record, io.BytesIO(content))
+                if part == "longname":
+                    info.name = TOKEN
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+        if part == "sparse-gzip":
+            data = _make_gzip_bytes(path.read_bytes())
+            path = tmp_path / "bundle.tar.gz"
+            path.write_bytes(data)
+
+    def send(argv, **kwargs):
+        pytest.fail("unexpected upload")
+
+    with pytest.raises(gate.PublishBlocked):
+        pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(path)], env={}, runner=send)
+
+
+@pytest.mark.usefixtures("catalog", "synthetic_opsec")
+def test_release_accepts_repetitive_deflated_member_past_chunk_boundary(tmp_path):
+    """A valid final byte buffered by the decoder must count toward the member length."""
+    path = tmp_path / "bundle.zip"
+    path.write_bytes(_make_zip_bytes([("digits.txt", b"0" * (1024 * 1024 + 1))]))
+    with zipfile.ZipFile(path) as archive:
+        assert archive.testzip() is None
+    assert gate.check_release_publish("unit/public", [], [(0, path.name, path)], stage_dir=tmp_path, environment={}) == ()

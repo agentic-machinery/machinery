@@ -999,20 +999,45 @@ def _check_zip_payload(source: IO[bytes], info: zipfile.ZipInfo) -> None:
             if expected < 0 or decoder.unused_data:
                 raise PublishBlocked(refusal)
             chunk = decoder.unconsumed_tail
+    # zlib can consume the last input byte before emitting the last run.
+    while not decoder.eof:
+        decoded = decoder.decompress(b"", min(expected + 1, _ARCHIVE_READ_CHUNK))
+        if not decoded:
+            break
+        expected -= len(decoded)
+        if expected < 0:
+            raise PublishBlocked(refusal)
     if expected or not decoder.eof:
         raise PublishBlocked(refusal)
 
 
-def _check_zip_layout(path: Path, archive: zipfile.ZipFile) -> None:
+def _check_zip_layout(path: Path, archive: zipfile.ZipFile, scan: Callable[[str], None]) -> None:
     """Require contiguous local records, central records and a single end record.
 
     zipfile reads by offset and accepts padding. Admit only fields we inspect or
     can reconstruct from the directory, including a writer's local ZIP64 sizes.
     """
     refusal = "OPSEC: unsupported zip layout or extra data; write refused."
-    offset = central_size = 0
+    offset = 0
     entries = archive.infolist()
     with path.open("rb") as source:
+        # Directory order need not match physical order. Keep the shared fields
+        # verbatim so DOS timestamps and version bytes need no second parser.
+        shared = {}
+        source.seek(archive.start_dir)
+        for info in entries:
+            central = source.read(46)
+            name = info.filename.encode("utf-8" if info.flag_bits & 0x800 else "cp437")
+            if (
+                len(central) != 46 or central[:4] != b"PK\x01\x02"
+                or central[28:34] != struct.pack("<HHH", len(name), 0, len(info.comment))
+                or central[42:] != struct.pack("<I", info.header_offset)
+                or source.read(len(name)) != name or source.read(len(info.comment)) != info.comment
+            ):
+                raise PublishBlocked(refusal)
+            scan(central.replace(b"\0", b"\n").decode("utf-8", "backslashreplace"))
+            shared[info.header_offset] = central[6:16]
+        central_size = source.tell() - archive.start_dir
         for info in sorted(entries, key=lambda item: item.header_offset):
             if info.header_offset != offset or info.extra or info.filename != info.orig_filename:
                 raise PublishBlocked(refusal)
@@ -1023,26 +1048,37 @@ def _check_zip_layout(path: Path, archive: zipfile.ZipFile) -> None:
             if len(header) != 30 or header[:4] != b"PK\x03\x04":
                 raise PublishBlocked(refusal)
             name_len, extra_len = struct.unpack_from("<HH", header, 26)
+            streamed = bool(info.flag_bits & 8)
+            crc, compressed, size = struct.unpack_from("<III", header, 14)
+            if header[4:14] != shared[offset] or (crc != info.CRC and not (streamed and crc == 0)):
+                raise PublishBlocked(refusal)
+            sizes = (info.compress_size, info.file_size)
+            if extra_len:
+                sizes = (0xFFFFFFFF, 0xFFFFFFFF)
+            if (compressed, size) != sizes and not (streamed and compressed == size == 0):
+                raise PublishBlocked(refusal)
             name = info.filename.encode("utf-8" if info.flag_bits & 0x800 else "cp437")
             if name_len != len(name) or source.read(name_len) != name:
                 raise PublishBlocked(refusal)
-            if extra_len and (
-                extra_len != 20
-                or source.read(extra_len) != struct.pack("<HHQQ", 1, 16, info.file_size, info.compress_size)
-            ):
-                raise PublishBlocked(refusal)
+            if extra_len:
+                extra = source.read(extra_len)
+                if extra != struct.pack("<HHQQ", 1, 16, info.file_size, info.compress_size) and not (
+                    streamed and extra == struct.pack("<HHQQ", 1, 16, 0, 0)
+                ):
+                    raise PublishBlocked(refusal)
             offset = source.tell() + info.compress_size
             _check_zip_payload(source, info)
-            if info.flag_bits & 8:  # Size and CRC follow streamed member data.
+            if streamed:  # Size and CRC follow streamed member data.
                 source.seek(offset)
-                descriptor = struct.pack("<III", info.CRC, info.compress_size, info.file_size)
+                descriptor = struct.pack("<IQQ" if extra_len else "<III", info.CRC, info.compress_size, info.file_size)
                 first = source.read(4)
                 if first == b"PK\x07\x08":
                     first = b""
                 if first + source.read(len(descriptor) - len(first)) != descriptor:
                     raise PublishBlocked(refusal)
                 offset = source.tell()
-            central_size += 46 + name_len + len(info.comment)
+        if offset != archive.start_dir:
+            raise PublishBlocked(refusal)
         source.seek(offset + central_size)
         end = struct.pack("<4s4H2IH", b"PK\x05\x06", 0, 0, len(entries), len(entries), central_size, offset,
                           len(archive.comment))
@@ -1181,6 +1217,7 @@ class _TarRecordReader(_BoundedMemberReader):
         self._scan = scan
         self._pending = bytearray()
         self._remaining = 0
+        self.physical_size = 0
         self._metadata: bytearray | None = None
 
     def readinto(self, buffer) -> int:
@@ -1214,7 +1251,10 @@ class _TarRecordReader(_BoundedMemberReader):
             raise PublishBlocked("OPSEC: release archive is damaged or unreadable; write refused.") from None
         if header.linkname or header.size < 0 or (header.isdir() and header.size):
             raise PublishBlocked("OPSEC: unsupported tar record; write refused.")
-        self._remaining = header.size
+        # Include extension headers, superseded fields and bytes beyond NULs.
+        # GNU numeric fields may use base-256 even with UTF-8 names.
+        self._scan(block.replace(b"\0", b"\n").decode("utf-8", "backslashreplace"))
+        self.physical_size = self._remaining = header.size
         if header.type in (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE, tarfile.GNUTYPE_LONGNAME):
             if not 0 < header.size <= _ARCHIVE_READ_CHUNK:
                 raise PublishBlocked("OPSEC: unsupported tar metadata size; write refused.")
@@ -1424,7 +1464,9 @@ class _ReleaseAssetInspector:
                             field_base=f"asset[{asset_index}].member[{member_num}].content",
                             depth=depth + 1,
                         )
-                _check_zip_layout(zip_path, archive)
+                _check_zip_layout(
+                    zip_path, archive, lambda text: self.session.scan_text(text, field_name=f"asset[{asset_index}].meta")
+                )
         except PublishBlocked:
             raise
         except (OSError, EOFError, ValueError, RuntimeError, NotImplementedError, struct.error, zlib.error, zipfile.BadZipFile):
@@ -1451,6 +1493,8 @@ class _ReleaseAssetInspector:
                 fileobj=counted, mode="r|", tarinfo=_StrictTarInfo, bufsize=tarfile.BLOCKSIZE
             ) as archive:
                 for member in archive:
+                    if member.sparse is not None or member.size != counted.physical_size:
+                        raise PublishBlocked("OPSEC: sparse or resized tar member; write refused.")
                     member_num = self.budget.charge_member()
                     _validate_archive_member_path(member.name)
                     self.session.scan_text(
