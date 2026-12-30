@@ -1589,7 +1589,7 @@ def _brief_page_history_and_new(ctx: Any, readers: Any, monitor: Any, confirmed:
                         "what_changed": None, "version": None, "link_label": first_link[0], "at": at, "url": first_link[1],
                     })
             j_trunc = j_payload.get("next_offset") is not None and (oldest is None or oldest > yesterday_dt)
-            window_short = j_window == "24h" and (now - timedelta(hours=24)) > yesterday_dt
+            window_short = j_window == "24h" and (now - timedelta(hours=24)) > yesterday_dt  # not-a-parameter: 24h journal window coverage check (#3973)
             if j_raw_meta["state"] == "fresh" and (j_trunc or j_partial or window_short):
                 reason = "journal_partial" if j_partial else ("journal_truncated" if j_trunc else "journal_window_shorter_than_yesterday")
                 j_meta = {**j_raw_meta, "state": "partial", "reason": reason}
