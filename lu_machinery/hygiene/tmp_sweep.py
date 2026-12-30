@@ -3662,15 +3662,22 @@ def ledger_rows(
     selected = []
     for record in records:
         origin = origins.get(record["ledger_id"], "")
-        try:
-            at = parse_iso(record["at"])
-        except (KeyError, TypeError, ValueError):
-            at = None
-        if (path and path not in origin) or (run_id and record.get("run_id") != run_id):
+        if (path and path not in origin) or (entry_id and record["ledger_id"] != entry_id):
             continue
-        if (entry_id and record["ledger_id"] != entry_id) or (since is not None and (at is None or at < since)):
-            continue
-        if until is not None and (at is None or at >= until):
+        pairs = [(record.get("run_id"), record.get("at"))]
+        if record.get("compacted") is True and ("outcome_run_id" in record or "outcome_at" in record):
+            pairs.append((record.get("outcome_run_id"), record.get("outcome_at")))
+
+        def _matches(rid: Any, ts: Any) -> bool:
+            if run_id and rid != run_id:
+                return False
+            try:
+                at = parse_iso(ts)
+            except (KeyError, TypeError, ValueError):
+                at = None
+            return not ((since is not None and (at is None or at < since)) or (until is not None and (at is None or at >= until)))
+
+        if not any(_matches(rid, ts) for rid, ts in pairs):
             continue
         shown = {"original_path": origin} | record
         if not manifest:

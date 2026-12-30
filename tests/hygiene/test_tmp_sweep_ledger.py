@@ -1404,3 +1404,357 @@ def test_tmpfs_external_link_does_not_trigger_repeated_copy_and_ledger_growth(tm
     assert not tmpfs.entries() and outside.samefile(path / "run.sh")
     outside.unlink()
     assert tmpfs.run(apply=True)["bytes_to_disk"] > 0
+
+
+def test_compaction_shortens_terminal_entries_and_preserves_held_restore(box, capsys, monkeypatch):
+    """Defect class: compaction drops held-entry manifests, breaks restore, or hides compacted entries from readers."""
+    held_path = box.tree("held-keep")
+    purged_path = box.tree("purged-done")
+    restored_path = box.tree("restored-done")
+    returned_path = box.tree("returned-done")
+    held_before = snapshot(held_path)
+    real_problem = sweep.quarantined_problem
+    monkeypatch.setattr(
+        sweep,
+        "quarantined_problem",
+        lambda path, *a: "quarantine_write" if path.name == returned_path.name else real_problem(path, *a),
+    )
+    box.run(apply=True)
+    monkeypatch.setattr(sweep, "quarantined_problem", real_problem)
+    by_name = {e.original.name: e for e in box.entries().values()}
+    assert sweep.main(["restore", by_name[restored_path.name].ledger_id]) == 0
+    capsys.readouterr()
+    shutil.rmtree(restored_path)
+    shutil.rmtree(returned_path)
+    # Age only purged-done past the window while keeping held-keep inside the window.
+    box.at(8)
+    raw_lines = (box.state / "ledger.jsonl").read_bytes().splitlines(keepends=True)
+    held_id = by_name[held_path.name].ledger_id
+    purged_id = by_name[purged_path.name].ledger_id
+    restored_id = by_name[restored_path.name].ledger_id
+    returned_id = by_name[returned_path.name].ledger_id
+    # Give held-keep a newer quarantine timestamp so purge leaves it held.
+    patched = []
+    for raw in raw_lines:
+        rec = json.loads(raw)
+        if rec["ledger_id"] == held_id and rec["event"] == "quarantine":
+            rec["at"] = ledger_mod.utc_iso(sweep.time.time() - DAY)
+            patched.append((json.dumps(rec, sort_keys=True, separators=(",", ":")) + "\n").encode())
+        else:
+            patched.append(raw)
+    (box.state / "ledger.jsonl").write_bytes(b"".join(patched))
+    assert box.run(apply=True)["purged_entries"] == 1
+    before_raw = (box.state / "ledger.jsonl").read_bytes().splitlines(keepends=True)
+    held_raw_before = [ln for ln in before_raw if json.loads(ln)["ledger_id"] == held_id]
+
+    ledger = ledger_mod.Ledger(box.state, prefix=ledger_mod.LedgerPrefix())
+    result = ledger.compact(min_reclaim_bytes=0)
+    assert result.compacted and result.compacted_entries == 3 and result.kept_entries == 1
+    assert result.bytes_after < result.bytes_before and result.damaged_lines == ()
+    assert ledger.compact(min_reclaim_bytes=0).compacted is False  # idempotent on second run
+
+    after_raw = (box.state / "ledger.jsonl").read_bytes().splitlines(keepends=True)
+    assert [ln for ln in after_raw if json.loads(ln)["ledger_id"] == held_id] == held_raw_before
+    for tid, expected_outcome in ((purged_id, "purged"), (restored_id, "restored"), (returned_id, "returned")):
+        rows = [json.loads(ln) for ln in after_raw if json.loads(ln)["ledger_id"] == tid]
+        assert len(rows) == 1
+        row = rows[0]
+        assert (row["compacted"], row["outcome"]) == (True, expected_outcome)
+        assert "manifest" not in row and "xattr_paths" not in row
+        assert {"original_path", "kind", "owner_uid", "task", "at", "outcome_at", "allocated_bytes", "total_bytes", "file_count", "reason"} <= set(row)
+
+    # Readers still find compacted entries by --path, --run-id (both quarantine and outcome), and --since/--until.
+    assert sweep.main(["ledger", "--path", purged_path.name, "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert len(listed) == 1 and listed[0]["ledger_id"] == purged_id and listed[0]["outcome"] == "purged"
+    outcome_run = listed[0]["outcome_run_id"]
+    outcome_day = listed[0]["outcome_at"][:10]
+    assert outcome_run != listed[0]["run_id"] and outcome_day != listed[0]["at"][:10]
+    assert sweep.main(["ledger", "--run-id", outcome_run, "--json"]) == 0
+    assert [r["ledger_id"] for r in json.loads(capsys.readouterr().out)] == [purged_id]
+    assert sweep.main(["ledger", "--since", outcome_day, "--until", outcome_day, "--ledger-id", purged_id, "--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)) == 1
+    assert sweep.main(["quarantine", "--json"]) == 0
+    assert [r["ledger_id"] for r in json.loads(capsys.readouterr().out)] == [held_id]
+    assert sweep.main(["restore", purged_id]) == 1
+    assert json.loads(capsys.readouterr().out)["reason"] == "state_purged"
+    assert sweep.main(["restore", held_id]) == 0
+    assert json.loads(capsys.readouterr().out)["verified"] is True
+    assert snapshot(held_path) == held_before
+
+
+def test_compaction_stopped_halfway_leaves_original_ledger_intact(box, monkeypatch):
+    """Defect class: interrupted compaction corrupts ledger.jsonl, leaks temp files, or leaves a stale prefix cache."""
+    held_path = box.tree("held-item")
+    box.tree("purged-item")
+    held_before = snapshot(held_path)
+    box.run(apply=True)
+    by_name = {e.original.name: e for e in box.entries().values()}
+    held_id = by_name[held_path.name].ledger_id
+    # Purge only purged-item by marking held-item newer.
+    box.at(8)
+    raw = (box.state / "ledger.jsonl").read_bytes().splitlines(keepends=True)
+    patched = []
+    for ln in raw:
+        rec = json.loads(ln)
+        if rec["ledger_id"] == held_id and rec["event"] == "quarantine":
+            rec["at"] = ledger_mod.utc_iso(sweep.time.time() - DAY)
+            patched.append((json.dumps(rec, sort_keys=True, separators=(",", ":")) + "\n").encode())
+        else:
+            patched.append(ln)
+    (box.state / "ledger.jsonl").write_bytes(b"".join(patched))
+    assert box.run(apply=True)["purged_entries"] == 1
+
+    path = box.state / "ledger.jsonl"
+    original_bytes = path.read_bytes()
+    original_ino = path.stat().st_ino
+    real_fsync = os.fsync
+
+    def fail_tmp_fsync(fd):
+        if Path(os.readlink(f"/proc/self/fd/{fd}")).name.startswith(ledger_mod.COMPACT_TMP_PREFIX):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_tmp_fsync)
+    with pytest.raises(ledger_mod.LedgerError, match="compaction failed"):
+        ledger_mod.Ledger(box.state).compact(min_reclaim_bytes=0)
+    assert path.read_bytes() == original_bytes and path.stat().st_ino == original_ino
+    assert not list(box.state.glob(ledger_mod.COMPACT_TMP_PREFIX + "*"))
+
+    # Simulate a SIGKILL orphan temp file plus a failed directory sync after atomic replace.
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    stale = box.state / f"{ledger_mod.COMPACT_TMP_PREFIX}99999.deadbeef.tmp"
+    stale.write_bytes(b"partial")
+    prefix = ledger_mod.LedgerPrefix()
+    ledger = ledger_mod.Ledger(box.state, prefix=prefix)
+    ledger.ensure_directory()
+    ledger.entries()
+    assert prefix.size == len(original_bytes)
+    real_sync = ledger_mod.sync_directory
+
+    def fail_dir_sync(directory):
+        if directory == box.state:
+            raise ledger_mod.DurabilityError("directory sync failed: EIO")
+        real_sync(directory)
+
+    monkeypatch.setattr(ledger_mod, "sync_directory", fail_dir_sync)
+    with pytest.raises(ledger_mod.DurabilityError):
+        ledger.compact(min_reclaim_bytes=0)
+    assert not stale.exists()
+    assert path.stat().st_ino != original_ino and os.stat(path).st_mode & 0o777 == 0o600
+    assert prefix.size == 0  # prefix reset even when directory sync failed
+    monkeypatch.setattr(ledger_mod, "sync_directory", real_sync)
+    assert sweep.restore(ledger, held_id)["verified"] is True
+    assert snapshot(held_path) == held_before
+
+
+def test_compaction_serializes_concurrent_runs_and_keeps_open_readers_consistent(box, tmp_path):
+    """Defect class: concurrent runs race on ledger.jsonl or readers observe a partial rewrite during compaction."""
+    box.tree("to-purge")
+    box.run(apply=True)
+    box.at(8)
+    assert box.run(apply=True)["purged_entries"] == 1
+    path = box.state / "ledger.jsonl"
+    before_bytes = path.read_bytes()
+
+    # Non-blocking compact refuses while another writer holds the lock.
+    with ledger_mod.Ledger(box.state).exclusive(wait=False), pytest.raises(ledger_mod.LedgerError, match="holds the ledger"):
+        ledger_mod.Ledger(box.state).compact(min_reclaim_bytes=0, wait=False)
+    assert path.read_bytes() == before_bytes
+
+    # Child process holds lock, signals ready, waits for go, then compacts atomically.
+    child_code = "\n".join([
+        "import sys",
+        "from pathlib import Path",
+        "from lu_machinery.hygiene import tmp_sweep_ledger as m",
+        "ledger = m.Ledger(Path(sys.argv[1]))",
+        "with ledger.exclusive(wait=True):",
+        "    sys.stdout.write('locked\\n')",
+        "    sys.stdout.flush()",
+        "    sys.stdin.readline()",
+        "    res = ledger.compact(min_reclaim_bytes=0)",
+        "    assert res.compacted",
+    ])
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_code, str(box.state)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=REPO_ROOT,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        assert proc.stdout.readline() == "locked\n"
+        # An open reader holding the old fd stays consistent across atomic os.replace.
+        old_reader = path.open("rb")
+        try:
+            with pytest.raises(ledger_mod.LedgerError, match="holds the ledger"):
+                ledger_mod.Ledger(box.state).compact(min_reclaim_bytes=0, wait=False)
+            proc.stdin.write("go\n")
+            proc.stdin.flush()
+            assert proc.wait(timeout=30) == 0, proc.stderr.read() if proc.stderr else ""
+            assert old_reader.read() == before_bytes
+        finally:
+            old_reader.close()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    entries, malformed = ledger_mod.Ledger(box.state).entries()
+    assert malformed == 0 and len(entries) == 1 and next(iter(entries.values())).state == "purged"
+    assert path.stat().st_size < len(before_bytes)
+
+
+def test_compaction_keeps_and_names_damaged_lines_without_dropping(box, capsys):
+    """Defect class: damaged or invalid lines are silently dropped during compaction or break held entries."""
+    held_path = box.tree("held-ok")
+    box.tree("purged-ok")
+    held_before = snapshot(held_path)
+    box.run(apply=True)
+    by_name = {e.original.name: e for e in box.entries().values()}
+    held_id, purged_id = by_name[held_path.name].ledger_id, by_name["purged-ok"].ledger_id
+    box.at(8)
+    raw = (box.state / "ledger.jsonl").read_bytes().splitlines(keepends=True)
+    patched = []
+    for ln in raw:
+        rec = json.loads(ln)
+        if rec["ledger_id"] == held_id and rec["event"] == "quarantine":
+            rec["at"] = ledger_mod.utc_iso(sweep.time.time() - DAY)
+            patched.append((json.dumps(rec, sort_keys=True, separators=(",", ":")) + "\n").encode())
+        else:
+            patched.append(ln)
+    (box.state / "ledger.jsonl").write_bytes(b"".join(patched))
+    assert box.run(apply=True)["purged_entries"] == 1
+
+    path = box.state / "ledger.jsonl"
+    # Append damaged lines of every class, including a >4 KiB line with broken JSON inside its manifest.
+    big_broken = (
+        b'{"event":"quarantine","ledger_id":"badbig","manifest":['
+        + b'{"path":"a","type":"file","size":1},' * 200
+        + b'{"path":"broken","size":?}],"newest_ctime":"old"}\n'
+    )
+    damaged_payloads = [
+        b"[1,2,3]\n",
+        b'{"event":"purged","ledger_id":"orphan000001"}\n',
+        b'{"event":"quarantine","compacted":true,"ledger_id":"badcomp","outcome":"quarantined"}\n',
+        b'{"event":"quarantine","compacted":true,"ledger_id":"badlist","outcome":["purged"]}\n',
+        b'{"event":"quarantine","ledger_id":"tainted00001","original_path":"/tmp/t"}\n',
+        b'{"event":"purged","ledger_id":"tainted00001"}\n',
+        b'{"event":"mystery_event","ledger_id":"tainted00001"}\n',
+        b'{"event":"quarantine","ledger_id":"badrec000001","original_path":"/tmp/r"}\n',
+        b'{"event":"purged","ledger_id":"badrec000001"}\n',
+        b'{"event":"reconciled","ledger_id":"badrec000001","outcome":["missing"]}\n',
+        b'{"event":"quarantine","ledger_id":"badutf000001","original_path":"/tmp/u\xff"}\n',
+        b'{"event":"purged","ledger_id":"badutf000001"}\n',
+        big_broken,
+        b"\xff\xfe not utf8\n",
+        *(b"bad-extra\n" for _ in range(5)),
+        b'{"event":"quar',  # torn last line without newline
+    ]
+    with path.open("ab") as handle:
+        for line in damaged_payloads:
+            handle.write(line)
+    before_entries, before_malformed = ledger_mod.Ledger(box.state).entries()
+    assert before_malformed == 14  # badutf parses via errors="replace" in entries(); all other 14 fail
+
+    capsys.readouterr()
+    result = ledger_mod.Ledger(box.state).compact(min_reclaim_bytes=0)
+    err = capsys.readouterr().err
+    assert result.compacted and result.compacted_entries == 1
+    assert len(result.damaged_lines) == 16  # strict UTF-8 catches badutf000001 quarantine + orphaned purged
+    assert "kept 16 damaged line(s)" in err and "..." not in err
+    assert str(result.damaged_lines[-1]) in err and "purged-ok" not in err and "held-ok" not in err
+    after_bytes = path.read_bytes()
+    for expected in (
+        b"[1,2,3]\n",
+        b'{"event":"purged","ledger_id":"orphan000001"}\n',
+        b'{"event":"quarantine","compacted":true,"ledger_id":"badcomp","outcome":"quarantined"}\n',
+        b'{"event":"quarantine","compacted":true,"ledger_id":"badlist","outcome":["purged"]}\n',
+        b'{"event":"mystery_event","ledger_id":"tainted00001"}\n',
+        b'{"event":"reconciled","ledger_id":"badrec000001","outcome":["missing"]}\n',
+        b'{"event":"quarantine","ledger_id":"badutf000001","original_path":"/tmp/u\xff"}\n',
+        big_broken,
+        b"\xff\xfe not utf8\n",
+    ):
+        assert expected in after_bytes
+    assert after_bytes.endswith(b'{"event":"quar')  # torn suffix kept byte-for-byte verbatim
+    after_entries, after_malformed = ledger_mod.Ledger(box.state).entries()
+    assert after_malformed == before_malformed
+    assert set(after_entries) == set(before_entries)
+    assert after_entries[purged_id].intent["compacted"] is True and after_entries[purged_id].state == "purged"
+    assert after_entries["tainted00001"].intent.get("compacted") is not True
+    assert after_entries["badrec000001"].intent.get("compacted") is not True
+    assert after_entries["badutf000001"].intent.get("compacted") is not True
+    assert sweep.restore(ledger_mod.Ledger(box.state), held_id)["verified"] is True
+    assert snapshot(held_path) == held_before
+
+
+def test_compaction_auto_triggers_on_apply_lock_exit_and_refuses_unsafe_inputs(box, tmp_path, monkeypatch):
+    """Defect class: auto-compaction skips apply lock exit, runs on failed/non-blocking locks, or follows symlinks."""
+    # Missing and empty ledgers are safe no-ops.
+    empty_dir = tmp_path / "empty_state"
+    assert ledger_mod.Ledger(empty_dir).compact().compacted is False
+    (empty_dir / "ledger.jsonl").write_bytes(b"")
+    assert ledger_mod.Ledger(empty_dir).compact().compacted is False
+
+    # Symlinked ledger and FIFO are refused immediately without blocking or touching targets.
+    sym_dir = tmp_path / "sym_state"
+    sym_dir.mkdir(mode=0o700)
+    target = tmp_path / "outside.jsonl"
+    target.write_text('{"event":"quarantine","ledger_id":"x"}\n{"event":"purged","ledger_id":"x"}\n')
+    (sym_dir / "ledger.jsonl").symlink_to(target)
+    with pytest.raises(ledger_mod.LedgerError, match="not readable"):
+        ledger_mod.Ledger(sym_dir).compact()
+    assert target.read_text().count("\n") == 2
+
+    fifo_dir = tmp_path / "fifo_state"
+    fifo_dir.mkdir(mode=0o700)
+    os.mkfifo(fifo_dir / "ledger.jsonl", 0o600)
+    with pytest.raises(ledger_mod.LedgerError, match="regular file"):
+        ledger_mod.Ledger(fifo_dir).compact()
+    with pytest.raises(ledger_mod.LedgerError, match="regular file"):
+        ledger_mod.Ledger(fifo_dir).read()
+
+    # Auto-compaction runs only on clean exclusive(wait=True), never on wait=False or exception.
+    box.tree("auto-purge")
+    box.run(apply=True)
+    box.at(8)
+    assert box.run(apply=True)["purged_entries"] == 1
+    monkeypatch.setattr(ledger_mod, "COMPACT_RECLAIM_BYTES", 100)
+    with ledger_mod.Ledger(box.state).exclusive(wait=False):
+        pass
+    assert len(box.records()) == 4  # wait=False did not compact
+    with pytest.raises(RuntimeError), ledger_mod.Ledger(box.state).exclusive(wait=True):
+        raise RuntimeError("abort")
+    assert len(box.records()) == 4  # exception did not compact
+    assert box.run(apply=True)["errors"] == 0
+    records = box.records()
+    assert len(records) == 1 and records[0]["compacted"] is True and records[0]["outcome"] == "purged"
+    # A bogus record appended after a compacted entry is rejected as malformed, never flipping state back to held.
+    ledger_mod.Ledger(box.state).append({"event": "quarantined", "ledger_id": records[0]["ledger_id"]})
+    entries, malformed = ledger_mod.Ledger(box.state).entries()
+    assert malformed == 1 and entries[records[0]["ledger_id"]].state == "purged"
+
+
+def test_compaction_keeps_relocated_residue_protected_after_disk_purge(tmpfs, monkeypatch):
+    """Defect class (F1): compacting a purged disk copy drops relocation residue so the next sweep restores partial data."""
+    path = tmpfs.tree()
+
+    def interrupted(source, **kwargs):
+        (source / "run.sh").unlink()
+        raise OSError(errno.EIO, "interrupted")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(sweep, "reap_attributed_temp", interrupted)
+        assert tmpfs.run(apply=True)["errors"]
+    tmpfs.run(apply=True, scratch=None)
+    entry = only(tmpfs.entries())
+    assert entry.relocation and entry.relocation.get("residue") is True
+    partial_source = Path(entry.intent["quarantine_path"])
+    assert partial_source.is_dir() and not path.exists()
+    monkeypatch.setattr(ledger_mod, "COMPACT_RECLAIM_BYTES", 1)
+    tmpfs.at(2)
+    purged = tmpfs.run(apply=True, scratch=None)
+    assert purged["purged_entries"] == 1
+    assert only(tmpfs.entries()).state == "purged"
+    assert only(tmpfs.entries()).relocation and only(tmpfs.entries()).relocation.get("residue") is True
+    follow_up = tmpfs.run(apply=True, scratch=None)
+    assert not path.exists() and partial_source.is_dir()
+    assert any(r["reason"] == "copy_residue" for r in follow_up["rows"])

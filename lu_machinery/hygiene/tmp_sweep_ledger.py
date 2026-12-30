@@ -4,8 +4,10 @@ Every entry the sweep takes from its original path gets a ``quarantine``
 record here first, written with ``O_APPEND`` and flushed with ``fsync`` before
 the rename. Each later step of the same entry (confirmed, returned, restored,
 purged, reconciled after a crash) is another appended record with the same
-``ledger_id``; no record is ever rewritten. Folding the records by
-``ledger_id`` gives each entry's current state.
+``ledger_id``; normal appends never rewrite prior records. Folding the records by
+``ledger_id`` gives each entry's current state. Under the exclusive lock, terminal
+entries can be compacted atomically into one short summary line without their
+file manifest while held entries and damaged lines remain verbatim.
 
 The ledger lives in the XDG state home under the repository's namespace
 (``$XDG_STATE_HOME/learn-ukrainian/tmp-sweep/ledger.jsonl``, default
@@ -22,6 +24,7 @@ import json
 import os
 import secrets
 import stat
+import sys
 import zlib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -35,6 +38,10 @@ SCHEMA = "tmp-sweep-ledger.v1"
 STATE_NAMESPACE = ("learn-ukrainian", "tmp-sweep")
 LEDGER_NAME = "ledger.jsonl"
 LOCK_NAME = "ledger.lock"
+COMPACT_TMP_PREFIX = ".ledger.compact."
+COMPACT_RECLAIM_BYTES = 1 << 20  # not-a-parameter: skip rewriting under 1 MiB reclaimable
+_COMPACT_KEYS = ("at", "run_id", "original_path", "kind", "owner_uid", "task", "allocated_bytes", "total_bytes", "file_count", "reason")
+_OUTCOME_KEYS = ("found", "error", "verification", "verified")
 DEFAULT_DIGEST_LIMIT = 64 * 1024 * 1024
 DEFAULT_QUARANTINE_S = 7 * 86400
 # Event -> state. "reconciled" takes its state from the record's outcome, and
@@ -186,7 +193,22 @@ class _PackedManifest:
             yield from json_depth.loads(zlib.decompress(chunk), max_depth=json_depth.MAX_DEPTH_CEILING - 1)
 
 
-def _sweep_record(line: bytes) -> Any:
+_FoldState = tuple[list[tuple[int, int, dict[str, Any]]], set[int], set[str], dict[int, str], dict[str, int], dict[str, int]]
+
+
+@dataclass(frozen=True)
+class CompactionResult:
+    """Outcome of one ledger compaction attempt."""
+
+    compacted: bool
+    bytes_before: int
+    bytes_after: int
+    compacted_entries: int
+    kept_entries: int
+    damaged_lines: tuple[int, ...] = ()
+
+
+def _sweep_record(line: bytes, *, pack: bool = True, strict: bool = False) -> Any:
     """Decode large writer-produced manifests in batches. Other layouts use the ordinary reader."""
     marker = b',"manifest":['
     start = line.find(marker)
@@ -199,7 +221,7 @@ def _sweep_record(line: bytes) -> Any:
             # Round-trip the envelope to prove this is the unique top-level manifest.
             if (isinstance(record, dict) and record.get("manifest") == [] and header.count(marker) == 1
                     and json.dumps(record, sort_keys=True, separators=(",", ":")).encode() == header):
-                chunks = []
+                chunks: list[bytes] = []
                 while start < end:
                     boundary = line.find(b"},{", start + 32768, end)
                     stop = end if boundary < 0 else boundary + 1
@@ -207,13 +229,40 @@ def _sweep_record(line: bytes) -> Any:
                     # Validate every batch even for terminal entries. A delimiter in a
                     # string splits invalid JSON, so retry the original line below.
                     json_depth.loads(chunk.decode("ascii"), max_depth=json_depth.MAX_DEPTH_CEILING - 1)
-                    chunks.append(zlib.compress(chunk, level=1))
+                    if pack:
+                        chunks.append(zlib.compress(chunk, level=1))
                     start = stop + 1
-                record["manifest"] = _PackedManifest(chunks)
+                if pack:
+                    record["manifest"] = _PackedManifest(chunks)
                 return record
         except (ValueError, RecursionError):
             pass
-    return json_depth.loads(line.decode("utf-8", errors="replace"), max_depth=json_depth.MAX_DEPTH_CEILING)
+    text = line.decode("utf-8") if strict else line.decode("utf-8", errors="replace")
+    return json_depth.loads(text, max_depth=json_depth.MAX_DEPTH_CEILING)
+
+
+def _format_line_ranges(lines: tuple[int, ...]) -> str:
+    parts: list[str] = []
+    start = end = lines[0]
+    for n in lines[1:]:
+        if n == end + 1:
+            end = n
+        else:
+            parts.append(str(start) if start == end else f"{start}-{end}")
+            start = end = n
+    parts.append(str(start) if start == end else f"{start}-{end}")
+    return ", ".join(parts)
+
+
+def _compact_line(entry: Entry) -> bytes:
+    intent, last = entry.intent, entry.records[-1]
+    row: dict[str, Any] = {
+        "schema": SCHEMA, "event": "quarantine", "compacted": True, "ledger_id": entry.ledger_id, "outcome": entry.state,
+        **{k: intent[k] for k in _COMPACT_KEYS if k in intent},
+        **{k: last[k] for k in _OUTCOME_KEYS if k in last},
+        **{f"outcome_{k}": last[k] for k in ("at", "run_id") if k in last},
+    }
+    return (json.dumps(row, sort_keys=True, ensure_ascii=True, separators=(",", ":")) + "\n").encode()
 
 
 class Ledger:
@@ -223,6 +272,7 @@ class Ledger:
         self.directory = directory
         self.path = directory / LEDGER_NAME
         self._synced = False
+        self._locked = False
         self._prefix = prefix
 
     def ensure_directory(self) -> None:
@@ -272,6 +322,11 @@ class Ledger:
     @contextlib.contextmanager
     def exclusive(self, *, wait: bool) -> Iterator[None]:
         """Hold the writer lock; with ``wait=False`` a held lock raises ``LedgerError`` at once."""
+        with self._exclusive(wait=wait, auto_compact=wait):
+            yield
+
+    @contextlib.contextmanager
+    def _exclusive(self, *, wait: bool, auto_compact: bool) -> Iterator[None]:
         if self._prefix is not None:
             self._prefix.preview_quiet = None
         self.ensure_directory()
@@ -284,9 +339,130 @@ class Ledger:
                 fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
             except BlockingIOError as error:
                 raise LedgerError("another sweep or restore holds the ledger; retry later") from error
-            yield
+            self._locked = True
+            try:
+                yield
+            except BaseException:
+                raise
+            else:
+                if auto_compact:
+                    self._compact_locked(COMPACT_RECLAIM_BYTES)
+            finally:
+                self._locked = False
         finally:
             os.close(fd)
+
+    def compact(self, *, min_reclaim_bytes: int = 0, wait: bool = False) -> CompactionResult:
+        """Compact terminal entries into one short line each while keeping held and damaged lines verbatim."""
+        if self._locked:
+            return self._compact_locked(min_reclaim_bytes)
+        with self._exclusive(wait=wait, auto_compact=False):
+            return self._compact_locked(min_reclaim_bytes)
+
+    def _compact_locked(self, min_reclaim_bytes: int) -> CompactionResult:
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK | _FILE_FLAGS)
+        except FileNotFoundError:
+            return CompactionResult(False, 0, 0, 0, 0)
+        except OSError as error:
+            raise LedgerError(f"ledger not readable: {error.strerror}") from error
+        try:
+            with os.fdopen(fd, "rb") as handle:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                    raise LedgerError("ledger is not a regular file owned by this user")
+                bytes_before = info.st_size
+                if not bytes_before or (min_reclaim_bytes > 0 and bytes_before < min_reclaim_bytes):
+                    return CompactionResult(False, bytes_before, bytes_before, 0, 0)
+                parsed, with_manifest, bad, pre_tainted = [], set(), [], set()
+                for lineno, raw in enumerate(handle, 1):
+                    if raw in (b"\n", b"\r\n", b"\r"):
+                        continue
+                    try:
+                        rec = _sweep_record(raw, pack=False, strict=True) if len(raw) > 4096 else json_depth.loads(raw.decode("utf-8"), max_depth=json_depth.MAX_DEPTH_CEILING)
+                    except UnicodeDecodeError:
+                        bad.append(lineno)
+                        with contextlib.suppress(ValueError, RecursionError):
+                            fallback = _sweep_record(raw, pack=False) if len(raw) > 4096 else json_depth.loads(raw.decode("utf-8", errors="replace"), max_depth=json_depth.MAX_DEPTH_CEILING)
+                            if isinstance(fallback, dict) and isinstance(fallback.get("ledger_id"), str):
+                                pre_tainted.add(fallback["ledger_id"])
+                        continue
+                    except (ValueError, RecursionError):
+                        bad.append(lineno)
+                        continue
+                    if not (isinstance(rec, dict) and isinstance(rec.get("ledger_id"), str) and rec.get("event")):
+                        bad.append(lineno)
+                        continue
+                    if rec["event"] == "reconciled" and not isinstance(rec.get("outcome"), str):
+                        bad.append(lineno)
+                        pre_tainted.add(rec["ledger_id"])
+                        continue
+                    if rec["event"] == "quarantine" and ("manifest" in rec or "xattr_paths" in rec):
+                        with_manifest.add(rec["ledger_id"])
+                        rec.pop("manifest", None)
+                        rec.pop("xattr_paths", None)
+                    parsed.append((lineno, len(raw), rec))
+                fold_state: _FoldState = (parsed, set(), pre_tainted, {}, {}, {})
+                entries, _ = self.entries(_fold_state=fold_state)
+                _, fold_bad, tainted, line_ids, counts, sizes = fold_state
+                damaged = tuple(sorted(set(bad) | fold_bad))
+                compactable = {
+                    lid: _compact_line(e) for lid, e in entries.items()
+                    if e.state in TERMINAL_STATES
+                    and lid not in tainted
+                    and not (e.relocation and e.relocation.get("residue"))
+                    and (counts[lid] > 1 or e.intent.get("compacted") is not True or lid in with_manifest)
+                }
+                if not compactable or (min_reclaim_bytes > 0 and sum(sizes[lid] - len(ln) for lid, ln in compactable.items()) < min_reclaim_bytes):
+                    return CompactionResult(False, bytes_before, bytes_before, 0, len(entries), damaged)
+                for stale in os.listdir(self.directory):
+                    if stale.startswith(COMPACT_TMP_PREFIX):
+                        with contextlib.suppress(OSError):
+                            os.unlink(self.directory / stale)
+                tmp_path = self.directory / f"{COMPACT_TMP_PREFIX}{os.getpid()}.{secrets.token_hex(6)}.tmp"
+                tmp_fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FILE_FLAGS, 0o600)
+                replaced, bytes_after = False, 0
+                try:
+                    handle.seek(0)
+                    emitted: set[str] = set()
+                    for lineno, raw in enumerate(handle, 1):
+                        if raw in (b"\n", b"\r\n", b"\r"):
+                            continue
+                        lid = line_ids.get(lineno)
+                        if lid in compactable:
+                            if lid in emitted:
+                                continue
+                            out = compactable[lid]
+                            emitted.add(lid)
+                        else:
+                            out = raw
+                        view = memoryview(out)
+                        while view:
+                            view = view[os.write(tmp_fd, view) :]
+                        bytes_after += len(out)
+                    os.fsync(tmp_fd)
+                    os.close(tmp_fd)
+                    tmp_fd = -1
+                    os.replace(tmp_path, self.path)
+                    replaced = True
+                    if self._prefix is not None:
+                        self._prefix.size, self._prefix.digest, self._prefix.records, self._prefix.malformed, self._prefix.stamp = 0, b"", [], 0, None
+                finally:
+                    if tmp_fd >= 0:
+                        os.close(tmp_fd)
+                    if not replaced:
+                        with contextlib.suppress(OSError):
+                            os.unlink(tmp_path)
+        except LedgerError:
+            raise
+        except OSError as error:
+            raise LedgerError(f"ledger compaction failed: {error.strerror}") from error
+        self._synced = False
+        sync_directory(self.directory)
+        self._synced = True
+        if damaged:
+            print(f"tmp-sweep ledger: kept {len(damaged)} damaged line(s) during compaction (lines {_format_line_ranges(damaged)})", file=sys.stderr)
+        return CompactionResult(True, bytes_before, bytes_after, len(compactable), len(entries) - len(compactable), damaged)
 
     def append(self, record: dict[str, Any]) -> dict[str, Any]:
         """Append one record durably: ``O_APPEND`` write, then ``fsync`` (and the directory's on creation).
@@ -329,7 +505,7 @@ class Ledger:
 
     def _read(self, prefix: LedgerPrefix | None) -> tuple[list[dict[str, Any]], int]:
         try:
-            fd = os.open(self.path, os.O_RDONLY | _FILE_FLAGS)
+            fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK | _FILE_FLAGS)
         except FileNotFoundError:
             return [], 0
         except OSError as error:
@@ -339,6 +515,8 @@ class Ledger:
         digest = hashlib.sha256()
         try:
             with os.fdopen(fd, "rb") as handle:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise LedgerError("ledger is not a regular file")
                 # Only a read-only scheduled preview can supply a watch. An
                 # apply pass always verifies the bytes, even under the writer lock.
                 stamp = None
@@ -373,10 +551,15 @@ class Ledger:
                             record = _sweep_record(line)
                         else:
                             record = json_depth.loads(line.decode("utf-8", errors="replace"), max_depth=json_depth.MAX_DEPTH_CEILING)
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         malformed += 1
                         continue
-                    if isinstance(record, dict) and isinstance(record.get("ledger_id"), str) and record.get("event"):
+                    if (
+                        isinstance(record, dict)
+                        and isinstance(record.get("ledger_id"), str)
+                        and record.get("event")
+                        and not (record["event"] == "reconciled" and not isinstance(record.get("outcome"), str))
+                    ):
                         records.append(record)
                     else:
                         malformed += 1
@@ -390,23 +573,38 @@ class Ledger:
             raise LedgerError(f"ledger not readable: {error.strerror}") from error
         return records, malformed
 
-    def entries(self) -> tuple[dict[str, Entry], int]:
+    def entries(self, *, _fold_state: _FoldState | None = None) -> tuple[dict[str, Entry], int]:
         """Fold records into entries by ``ledger_id``; records without a ``quarantine`` intent count as malformed."""
-        records, malformed = self._read(self._prefix)
+        if _fold_state is None:
+            records, malformed = self._read(self._prefix)
+            _fold_state = ([(0, 0, r) for r in records], set(), set(), {}, {}, {})
+        else:
+            malformed = 0
+        items, damaged, tainted, line_ids, counts, sizes = _fold_state
         entries: dict[str, Entry] = {}
-        for record in records:
+        for lineno, raw_len, record in items:
             ledger_id, event = record["ledger_id"], record["event"]
             if event == "quarantine":
-                if ledger_id in entries:
+                outcome = record.get("outcome")
+                if ledger_id in entries or (
+                    record.get("compacted") is True
+                    and (not isinstance(outcome, str) or outcome not in TERMINAL_STATES or ("original_path" in record and not isinstance(record["original_path"], str)))
+                ):
                     malformed += 1
+                    damaged.add(lineno)
+                    tainted.add(ledger_id)
                     continue
-                entries[ledger_id] = Entry(ledger_id, record, "pending", [record])
+                entries[ledger_id] = Entry(ledger_id, record, outcome if record.get("compacted") is True and isinstance(outcome, str) else "pending", [record])
+                line_ids[lineno], counts[ledger_id], sizes[ledger_id] = ledger_id, 1, raw_len
                 continue
             entry = entries.get(ledger_id)
-            if entry is None:
+            if entry is None or entry.intent.get("compacted") is True:
                 malformed += 1
+                damaged.add(lineno)
+                tainted.add(ledger_id)
                 continue
             entry.records.append(record)
+            line_ids[lineno], counts[ledger_id], sizes[ledger_id] = ledger_id, counts[ledger_id] + 1, sizes[ledger_id] + raw_len
             if event == "restore":
                 entry.prior_state = entry.state
                 entry.transfer = record if "stage" in record else None
@@ -430,6 +628,9 @@ class Ledger:
                 entry.state = EVENT_STATES[event]
             else:
                 malformed += 1
+                damaged.add(lineno)
+                tainted.add(ledger_id)
+                line_ids.pop(lineno, None)
         return entries, malformed
 
 
