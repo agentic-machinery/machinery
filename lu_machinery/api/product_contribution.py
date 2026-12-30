@@ -29,6 +29,7 @@ from __future__ import annotations
 import errno
 import functools
 import os
+import re
 import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -59,6 +60,12 @@ _PRODUCT_DATA_MAX_BYTES = 64 * 1024
 
 class ProductEntryError(RuntimeError):
     """The configured product entry is missing, malformed or returned the wrong shape."""
+
+    @property
+    def log_entry(self) -> str:
+        """Only a relative declaration or contract index, never paths or arbitrary exception text."""
+        match = re.match(r"(static_files\['[\w.-]+(?:/[\w.-]+)*'\]|page_contracts\[\d+\](?:\.\w+)?):", str(self))
+        return match[1] if match else ""
 
 
 @dataclass(frozen=True)
@@ -132,6 +139,8 @@ class ProductContribution:
     health: Callable[[MonitorContext], Mapping[str, Any]] | None = None
     atlas: AtlasProvider | None = None
     fleet_batches: FleetBatches | None = None
+    # dataclasses.replace resets this even when replacing just one declaration.
+    _checked: bool = field(default=False, init=False, repr=False, compare=False)
 
 
 EMPTY = ProductContribution()
@@ -220,6 +229,10 @@ def checked_product(
     to the product's map later is never served. A checked file that disappears later
     is runtime state: its route answers 404.
     """
+    # An explicit root (including every fresh load_product) always requires validation.
+    if product_root is None and product._checked:
+        return product
+
     # route_contracts imports this module, so a top-level import is a cycle.
     from .route_contracts import PageContract  # noqa: PLC0415  # lazy-ok: import cycle
 
@@ -260,7 +273,9 @@ def checked_product(
             value = getattr(page, attr, None)
             if type(value) is not str:
                 raise ProductEntryError(f"page_contracts[{index}].{attr}: {type(value).__name__}, not a str")
-    return replace(product, static_files=MappingProxyType(static))
+    checked = replace(product, static_files=MappingProxyType(static))
+    object.__setattr__(checked, "_checked", True)
+    return checked
 
 
 def product_file(product: ProductContribution | None, name: str) -> Path | None:

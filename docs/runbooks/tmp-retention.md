@@ -8,9 +8,9 @@ stale `batch_state/` directories. The report never deletes anything.
 
 The sweep records system-temp scratch in an append-only ledger before moving
 it into quarantine (#9887). By default it waits 24 hours on tmpfs and 7 days
-elsewhere, then repeats the safety checks before deletion. A restart can clear
-tmpfs sooner. The next hourly run can delete a settled task's recorded scratch
-without this wait (see
+elsewhere, then repeats the safety checks before deletion. It copies confirmed
+tmpfs holds to disk under `/var/tmp` and keeps the original deadline. The next
+hourly run can delete a settled task's recorded scratch without this wait (see
 [Dispatched task scratch](#dispatched-task-scratch)). Until then
 `tmp_sweep restore <ledger-id>` puts it back. See
 [Deletion ledger and quarantine](#deletion-ledger-and-quarantine). Inactive
@@ -149,6 +149,7 @@ rules use filesystem ages and their own exclusions.
 | Registered Git worktree | Worktree closeout and scheduled worktree cleanup. |
 | Unregistered Git tree or directory with hard-linked content (outside a recorded `task_scratch`) | Ended worker scratch saves and verifies unpublished Git work under `<state-root>/batch_state/cto-scratch-saved/<YYYYMMDD>/` before quarantine, checks external worktrees and `objects/info/alternates` borrowers, and allows directory hard links while keeping outside links intact; top-level hard-linked files stay preserved. |
 | Tree containing sockets or FIFOs (outside a recorded `task_scratch`) | The producer owns the endpoints and their cleanup. The settled-task sweep keeps these trees and can report `live_socket` or `special_file`. |
+| `.lu-tmp-sweep-transfer-*` | The original root's ledger owns verified disk copies and incomplete transfers. |
 | `.lu-tmp-sweep-quarantine-*` | The sweep's ledger owns reconciliation, restore and scheduled purge. |
 | Other quarantine or recovery staging | The recovery job or staging owner. An entry with unknown provenance has no task-aware cleanup job. |
 | `systemd-private-*` | systemd owns service-private temp directories. Its tmpfiles rules cover orphaned private paths. |
@@ -596,6 +597,36 @@ Removal crosses one defined boundary: a rename.
    such leftovers as `quarantine_leftover`. Ledgered entries follow the
    reconciliation rules below.
 
+### Moving quarantine off tmpfs
+
+For a system temp root on tmpfs, the sweep uses the rename above to close
+the original path before copying. It checks free space before quarantine and
+again before committing each copy. If the estimated allocation would leave
+less than 15% free on disk, the entry stays put with `disk_space_low`.
+An unknown, remote or memory-backed destination gives `disk_unavailable`.
+The original root's sweep handles both new and older holds. The worker pass
+over `/var/tmp` skips the private `.lu-tmp-sweep-transfer-*` directories,
+even if its own ledger is empty.
+
+A `copy` record names the private destination. GNU `cp -a` preserves links,
+permissions and times. The sweep syncs files and directories and compares
+both trees, including extended attributes, ownership, internal hard links and
+SHA-256 of every regular file regardless of the ledger digest limit. It also
+checks the source fingerprint again. The initial scan reports `copy_unsupported`
+for sockets, files without owner read permission and hard links outside the
+tree. This avoids repeating a doomed transfer every hour. A failed transfer
+keeps an existing hold in place or returns a new candidate to its original
+name if free. Only after a durable `copied` record can the common reaper
+remove the source. The `relocated` record supplies the new path, device,
+inode and change-time baseline under the same ledger ID.
+
+Age alone never authorizes deletion. For example, an expired directory
+containing unbacked collected files stays under `purge_collected_files`.
+The sweep can transfer that directory intact after the other checks pass.
+The next purge checks for collected files again. Use the dry run's
+`rows` keyed by `ledger_id` alongside `quarantine --json` to distinguish a
+hold from a deadline that has yet to pass.
+
 Residuals outside the boundary: after the re-check, a process of the same
 user could still open the entry by deliberately listing the temp root and
 entering the sweep's own quarantine directory. A descriptor in flight inside
@@ -625,8 +656,8 @@ at a time; a restore during a sweep is refused with exit code 1.
 **How it is read.** The sweep reads the ledger line by line. It validates
 large manifests in batches and keeps them compressed in memory. Each
 verification can replay the full sequence of nodes. No cache survives
-the command. Restore and ledger inspection still read the original JSON
-lines. An unreadable ledger stops the pass. If a scheduled preview loses
+the command. Restore and the quarantine listing use the same compact
+reader. Ledger inspection reads the original JSON lines. An unreadable ledger stops the pass. If a scheduled preview loses
 its directory watch, later passes verify the previous bytes again. The
 writer lock always disables preview reuse, even when the file looks
 unchanged.
@@ -646,7 +677,7 @@ before the rename. It holds:
 | Field | Meaning |
 | --- | --- |
 | `ledger_id`, `run_id`, `at` | Entry id (12 hex), the sweep run, UTC time |
-| `original_path`, `quarantine_path` | Where it was and where it now is |
+| `original_path`, `quarantine_path` | Original and initial holding paths. A later `relocated` record gives the current holding path. |
 | `owner_uid`, `identity` | Owner, and device and inode (a rename keeps them) |
 | `kind`, `reason`, `task` | File or directory, why it was proven removable, owning task if any |
 | `recorded_task_scratch`, `purge_next_run` | Present for a settled task's recorded scratch; the second one, that the next run deletes it |
@@ -682,6 +713,11 @@ before anything is written into it.
   still there, the purge pass retries it (see Purge).
 - `restore` record: `restored` (verified now) if it is back at its path,
   otherwise `restore_failed`.
+- Interrupted transfer before removal. With the source intact the sweep
+  discards its private staging copy and retries normally. After removal it
+  uses the proven destination. A partial source stays as `copy_residue`
+  for inspection and the complete disk copy remains restorable. Conflicting
+  evidence gives `copy_unresolved` and blocks automatic removal.
 - A retained entry that vanished (for example, a reboot cleared a tmpfs
   `/tmp`): `reconciled` / `missing`.
 
@@ -690,7 +726,7 @@ A dry run changes nothing and lists such entries as `ledger_unreconciled`.
 **Purge.** Before scanning for new candidates, each apply run checks entries
 whose quarantine window has elapsed. The sweep and the `quarantine` listing
 use the original ledger timestamp, including for entries already held. The
-default window is 24 hours when the quarantine root is on tmpfs and 7 days
+default window is 24 hours when the original temp root is on tmpfs and 7 days
 on disk or when the filesystem type is unknown. An explicit
 `--quarantine-days` overrides that default. An entry marked `purge_next_run`
 skips the wait. The separate 14-day retention of saved Git work is unchanged.
@@ -750,7 +786,9 @@ either of two ways:
    `reconciled` / `missing`.
 
 **Restore.** `restore <ledger-id>` works for a retained entry. It refuses if
-anything exists at the original path, then renames the entry back with
+anything exists at the original path. For a disk copy it first copies into
+a private directory on the original filesystem, verifies and syncs it, and
+records `restore_ready`. It publishes the verified copy or local entry with
 `renameat2(RENAME_NOREPLACE)`, so a path created in between is never
 replaced (`restore_failed`, `EEXIST`). It then compares the restored tree
 with the manifest and reports `verification`, which the `restored` ledger
@@ -771,13 +809,15 @@ A refused or failed restore also exits 1; an unknown ledger id exits 2.
 `quarantine_kept_ambiguous_entries` (retained entries waiting for a person,
 see above), `purgeable_entries` and `bytes_purgeable` (dry run), `purged_entries` and
 `bytes_reclaimed` (bytes actually freed this run). `projected_free_bytes`
-is free space plus `bytes_purgeable`: a newly quarantined entry frees nothing
-until its purge.
+includes only purges that free space on the original filesystem and the
+estimated allocated bytes moving off tmpfs. `bytes_to_disk` sums those
+transfers in preview or completed transfers on apply. The matching rows
+carry `to_disk`. A dry run performs no copy, so a later copy failure or a
+new hold can reduce the actual savings.
 
-**Residuals.** On a host whose `/tmp` is a tmpfs, a reboot empties the
-quarantine together with everything else in `/tmp`; the ledger survives and
-records those entries as `missing`. A rewrite with identical bytes and the
-mtime put back, within one kernel clock tick after the `quarantined` record,
+**Residuals.** A reboot can empty entries still on tmpfs. The ledger survives
+and records missing entries. Confirmed disk copies survive a tmpfs reset.
+A rewrite with identical bytes and the mtime put back, within one kernel clock tick after the `quarantined` record,
 leaves no trace, but by definition it leaves the content unchanged. Above the
 digest limit, a same-size rewrite with the mtime put back is not detected by
 the manifest; the purge still sees its change time, and a restore reports

@@ -84,7 +84,7 @@ from lu_machinery.orchestration.fleet_repos import (
     repository_identity,
 )
 from lu_machinery.orchestration.task_record_causes import counts_as_lost_work
-from lu_machinery.orchestration.task_record_store import REVIEW_TASK_FLAG_FIELDS, iter_task_records
+from lu_machinery.orchestration.task_record_store import REVIEW_TASK_FLAG_FIELDS, display_status, iter_task_records
 from lu_machinery.review.findings import (
     EVIDENCED_OUTCOME_LABELS,
     FINDING_OUTCOME_LABELS,
@@ -377,12 +377,11 @@ _PRE_START_ERRORS = {
 def start_refusal(record: Mapping[str, Any], counts: tuple[int, int, int]) -> str | None:
     """Use the typed dispatcher reason, or require pre-start evidence from a legacy record."""
     status = record.get("status")
-    if status not in ("failed", "rate_limited", "crashed") or any(counts):
+    if any(counts):
         return None
     if "never_started_reason" in record:
         # A modern settlement can rule out a refusal even when its last launch exited 125.
-        reason = record["never_started_reason"]
-        return reason if isinstance(reason, str) and reason in _REFUSAL_CODES else None
+        return record["never_started_reason"] if display_status(record) == NEVER_STARTED else None
     if status != "failed" or record.get("result_sha256") or record.get("resolved_model_known") is True:
         return None
 

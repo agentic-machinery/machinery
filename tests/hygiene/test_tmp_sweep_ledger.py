@@ -1223,3 +1223,184 @@ def test_scheduled_preview_reads_quiet_ledger_once_and_rejects_rewritten_history
     assert sweep.main(["scheduled", "--worker-scratch-hours", "23", "--apply"]) == 0
     assert seen[1][1] - seen[0][1] == len(raw)
     assert seen[2][0] == ["other"]
+
+
+@pytest.fixture
+def tmpfs(box, monkeypatch):
+    box.disk = box.tmp / "disk"
+    box.disk.mkdir()
+    monkeypatch.setattr(sweep, "_VAR_TMP", box.disk)
+    monkeypatch.setattr(sweep.topology, "_fs_type_for_path", lambda path: "tmpfs" if path == box.root else "ext4")
+    usage = shutil.disk_usage
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(path)._replace(free=usage(path).total // 2))
+    box.ledger = ledger_mod.Ledger(box.state)
+    return box
+
+
+def test_tmpfs_copy_round_trip_and_worker_pass(tmpfs):
+    """Catch the worker sweep stealing disk holds or restore losing bytes, hard links or extended attributes."""
+    path = tmpfs.tree()
+    os.link(path / "run.sh", path / "second")
+    os.setxattr(path / "run.sh", "user.test", b"saved")
+    before = snapshot(path)
+    preview = tmpfs.run()
+    assert preview["bytes_to_disk"] > 0 and not list(tmpfs.disk.iterdir())
+    assert preview["projected_free_bytes"] == preview["free_bytes"] + preview["bytes_to_disk"]
+    result = tmpfs.run(apply=True)
+    entry = only(tmpfs.entries())
+    assert result["bytes_to_disk"] == preview["bytes_to_disk"]
+    assert entry.location.is_relative_to(tmpfs.disk) and not quarantines(tmpfs.root)
+    sweep.sweep(temp_root=tmpfs.disk, task_root=tmpfs.tasks, repo_root=tmpfs.tmp, settled_task_only=True, apply=True)
+    assert snapshot(entry.location) == before
+    path.mkdir()
+    assert not sweep.restore(tmpfs.ledger, entry.ledger_id)["restored"]
+    path.rmdir()
+    assert sweep.restore(tmpfs.ledger, entry.ledger_id)["verified"]
+    assert snapshot(path) == before
+    assert (path / "second").samefile(path / "run.sh")
+    assert os.getxattr(path / "second", "user.test") == b"saved"
+    assert not list(tmpfs.disk.iterdir())
+
+
+def test_tmpfs_legacy_quarantine_moves_without_resetting_expiry(tmpfs, monkeypatch):
+    tmpfs.tree()
+    with monkeypatch.context() as old:
+        old.setattr(sweep.topology, "_fs_type_for_path", lambda path: "ext4")
+        tmpfs.run(apply=True)
+    prior = only(tmpfs.entries())
+    tmpfs.at(0.75)
+    assert tmpfs.run()["bytes_to_disk"] == prior.intent["allocated_bytes"]
+    assert prior.location.exists()
+    tmpfs.run(apply=True)
+    current = only(tmpfs.entries())
+    assert current.location.is_relative_to(tmpfs.disk) and not prior.location.exists()
+    row, = sweep.quarantine_rows(tmpfs.ledger, now=sweep.time.time(), quarantine_s=None)
+    assert row["present"] and sweep.parse_iso(row["purge_after"]) == prior.quarantined_at + DAY
+    tmpfs.at(1.1)
+    assert tmpfs.run(quarantine_s=7 * DAY)["purgeable_entries"] == 0
+    assert tmpfs.run(apply=True)["purged_entries"] == 1
+    assert not current.location.exists()
+
+
+@pytest.mark.parametrize("fault", ["low", "full", "source", "copy"])
+def test_tmpfs_copy_refusal_leaves_source(tmpfs, monkeypatch, fault):
+    path = tmpfs.tree()
+    payload = path / "deep" / "payload"
+    expected = payload.read_bytes()
+    if fault == "low":
+        usage = shutil.disk_usage(tmpfs.disk)
+        monkeypatch.setattr(shutil, "disk_usage", lambda path: usage._replace(free=usage.total * 14 // 100))
+    else:
+        run = subprocess.run
+
+        def inject(args, **kwargs):
+            if args[0] != "cp":
+                return run(args, **kwargs)
+            done = run(args, **kwargs)
+            if fault == "full":
+                raise OSError(errno.ENOSPC, "full")
+            target = Path(args[-2 if fault == "source" else -1]) / "deep" / "payload"
+            stamp = target.stat().st_mtime_ns
+            target.write_bytes(b"X" * len(expected))
+            os.utime(target, ns=(stamp, stamp))
+            return done
+
+        monkeypatch.setattr(subprocess, "run", inject)
+    result = tmpfs.run(apply=True, digest_limit=1)
+    assert payload.read_bytes() == (b"X" * len(expected) if fault == "source" else expected)
+    assert result["rows"][0]["decision"] == "preserve" and not list(tmpfs.disk.iterdir())
+    assert result["rows"][0]["reason"] == ("disk_space_low" if fault in {"low", "full"} else "copy_failed")
+
+
+@pytest.mark.parametrize("point", ["copy", "copied", "removed", "restore", "restore_ready", "published", "returned"])
+def test_tmpfs_interrupted_copy_keeps_a_recoverable_tree(tmpfs, monkeypatch, point):
+    path = tmpfs.tree()
+    before = snapshot(path)
+    restoring = point in {"restore", "restore_ready", "published", "returned"}
+    if restoring:
+        tmpfs.run(apply=True)
+        assert only(tmpfs.entries()).location.is_relative_to(tmpfs.disk)
+    append, reap, rename = ledger_mod.Ledger.append, sweep.reap_attributed_temp, sweep._rename_path
+
+    class Crash(BaseException):
+        pass
+
+    def stop_after_record(self, record):
+        value = append(self, record)
+        if record["event"] == point:
+            raise Crash
+        return value
+
+    def stop_after_removal(*args, **kwargs):
+        reap(*args, **kwargs)
+        if point in {"removed", "returned"}:
+            raise Crash
+
+    def stop_after_publish(*args):
+        rename(*args)
+        if point == "published":
+            raise Crash
+
+    with monkeypatch.context() as interrupt:
+        interrupt.setattr(ledger_mod.Ledger, "append", stop_after_record)
+        interrupt.setattr(sweep, "reap_attributed_temp", stop_after_removal)
+        interrupt.setattr(sweep, "_rename_path", stop_after_publish)
+        if restoring:
+            ledger_id = only(tmpfs.entries()).ledger_id
+            with pytest.raises(Crash):
+                sweep.restore(tmpfs.ledger, ledger_id)
+        else:
+            with pytest.raises(Crash):
+                tmpfs.run(apply=True)
+    tmpfs.run(apply=True, scratch=None)
+    entry = only(tmpfs.entries())
+    if not path.exists():
+        assert entry.location.is_relative_to(tmpfs.disk)
+        assert sweep.restore(tmpfs.ledger, entry.ledger_id)["verified"]
+    assert snapshot(path) == before
+    assert only(tmpfs.entries()).state == "restored"
+    assert not list(tmpfs.disk.iterdir()) and list(tmpfs.root.iterdir()) == [path]
+
+
+def test_tmpfs_interrupted_source_removal_still_restores_complete_copy(tmpfs, monkeypatch):
+    path = tmpfs.tree()
+    before = snapshot(path)
+
+    def interrupted(source, **kwargs):
+        (source / "run.sh").unlink()
+        raise OSError(errno.EIO, "interrupted")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(sweep, "reap_attributed_temp", interrupted)
+        assert tmpfs.run(apply=True)["errors"]
+    tmpfs.run(apply=True, scratch=None)
+    entry = only(tmpfs.entries())
+    assert entry.location.is_relative_to(tmpfs.disk) and not path.exists()
+    assert sweep.restore(tmpfs.ledger, entry.ledger_id)["verified"]
+    assert snapshot(path) == before
+
+
+def test_tmpfs_collected_hold_moves_and_remains_protected(tmpfs, monkeypatch):
+    path = tmpfs.tree()
+    with monkeypatch.context() as old:
+        old.setattr(sweep.topology, "_fs_type_for_path", lambda path: "ext4")
+        tmpfs.run(apply=True)
+    monkeypatch.setattr(sweep, "collected_files", lambda location: 1)
+    tmpfs.at(2)
+    result = tmpfs.run(apply=True)
+    entry = only(tmpfs.entries())
+    assert result["purged_entries"] == 0 and entry.location.is_relative_to(tmpfs.disk)
+    assert tmpfs.run(apply=True)["rows"][0]["reason"] == "purge_collected_files"
+    assert sweep.restore(tmpfs.ledger, entry.ledger_id)["verified"]
+    assert (path / "deep" / "payload").exists()
+
+
+def test_tmpfs_external_link_does_not_trigger_repeated_copy_and_ledger_growth(tmpfs):
+    path = tmpfs.tree()
+    outside = tmpfs.tmp / "outside"
+    os.link(path / "run.sh", outside)
+    assert tmpfs.run()["bytes_to_disk"] == 0
+    assert tmpfs.run(apply=True)["rows"][0]["decision"] == "preserve"
+    assert not tmpfs.entries() and outside.samefile(path / "run.sh")
+    outside.unlink()
+    assert tmpfs.run(apply=True)["bytes_to_disk"] > 0

@@ -4037,3 +4037,80 @@ def test_failed_shared_read_stays_unknown_until_next_interval(isolated_env, monk
             assert bool(events) == (state == "MERGED")
         clock.advance(45)
     assert calls == [1000, 1045]
+
+
+@pytest.mark.parametrize("announced", [False, True])
+def test_refused_start_wakes_orderer_once_and_remains_waitable(isolated_env, monkeypatch, announced):
+    """An immediate refusal was silent or sent both a handover and the queue completion."""
+    from lu_machinery.dispatcher import item_owner, ownership, store, worker
+    from lu_machinery.dispatcher.types import StartRefusal
+
+    plane, tasks, _ = isolated_env
+    monkeypatch.delenv(ownership.TASK_ID_ENV, raising=False)
+    clock = FakeClock()
+    task = "refused-start"
+    hold = {"schema_version": 2, "task_id": task, "run_nonce": "a" * 32, "started_at": store.now(),
+            "status": "spawning", "admission_hold": True, "owner": task, "deputy": "claude-cto"}
+    if announced:
+        (tasks / f"{task}.json").write_text(json.dumps(hold))
+
+    def refuse(seconds):
+        clock.sleep(seconds)
+        if len(clock.sleeps) == 1:
+            store.record_admission_refusal(
+                task, "codex", {"initiator": "claude-cto"}, StartRefusal.ELIGIBILITY,
+                detail="private diagnostics", hold=hold if announced else None,
+                trace={"announced_run_nonce": hold["run_nonce"]} if announced else None,
+            )
+
+    payload, ok = run_seat_wait(recipient="claude-cto", timeout=10, root=plane, tasks_dir=tasks,
+                                clock=clock.monotonic, sleep_fn=refuse, utc_now=clock.utc_now)
+    assert ok and payload["event"] == "mail"
+    [record] = store.list_tasks()
+    waited, code = worker.wait(record["task_id"], record["run_nonce"], timeout=1)
+    assert code == 1 and waited["never_started_reason"] == "route_eligibility"
+    assert record["status"] == "failed"
+    assert (record["task_id"] == task) == announced
+    item_owner.hand_over([record])
+    with AuthorityService(root=plane) as service:
+        [lease] = service.claim_deliveries("claude-cto", "reader", lease_seconds=60, max_attempts=3)
+        assert payload["mail"]["message_id"] == lease.delivery.message_id
+        body = service.read_message_body(lease.delivery.message_id)
+        assert task in body and "route_eligibility" in body and "private diagnostics" not in body
+        assert "will not start automatically" in body
+
+
+@pytest.mark.parametrize("handover", ["immediate", "delayed", "archived"])
+def test_watched_refusal_does_not_wake_again_as_a_worker_end(isolated_env, handover):
+    """The worker watch could wake the seat before or after its refusal mail for the same run."""
+    from lu_machinery.dispatcher import item_owner, store
+
+    plane, tasks, _ = isolated_env
+    clock = FakeClock()
+    path = _write_task(tasks, "child")
+    record = json.loads(path.read_text())
+
+    def settle(seconds):
+        clock.sleep(seconds)
+        if record["status"] == "running":
+            record.update(owner="child", status="failed", never_started_reason="worker_placement")
+            store._write(path, record)
+            if handover == "delayed":
+                return
+        if not record.get("owner_handover"):
+            item_owner.hand_over([record])
+            if handover == "archived":
+                archive = tasks / "archive"
+                archive.mkdir(exist_ok=True)
+                path.rename(archive / path.name)
+
+    def wait():
+        event, ok = run_seat_wait(recipient="claude-cto", timeout=10, root=plane, tasks_dir=tasks,
+                                  watch_cto_tasks=True, clock=clock.monotonic, sleep_fn=settle, utc_now=clock.utc_now)
+        assert ok
+        return event["event"]
+
+    assert wait() == "mail"
+    with AuthorityService(root=plane) as service:
+        assert service.claim_next_delivery("claude-cto", "reader", lease_seconds=300)
+    assert wait() == "timeout"

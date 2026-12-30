@@ -14,10 +14,11 @@ from statistics import mean, median
 from typing import Any
 
 from lu_machinery.common import json_depth
-from lu_machinery.dispatcher.types import StartRefusal
+from lu_machinery.dispatcher.types import NEVER_STARTED
 from lu_machinery.fleet_comms.efficiency_metrics import _parse_timestamp, _read_task_record, _task_record_paths
 from lu_machinery.model_families import canonical_cursor_model
 from lu_machinery.orchestration.task_record_causes import counts_as_lost_work
+from lu_machinery.orchestration.task_record_store import display_status
 from lu_machinery.review.model_catalog import ModelCatalogError, load_model_catalog, model_aliases
 from lu_machinery.review.record_cf_verdict import RecordError, normalize_verdict
 from lu_machinery.review.verdict_parser import _commonmark_lines, _without_code_fences, review_score
@@ -447,9 +448,8 @@ def collect_agent_success(
             if not since <= start < until:
                 coverage["outside_window"] += 1
                 continue
-            status = record.get("status")
-            refusal = record.get("never_started_reason")
-            if status in ("failed", "rate_limited", "crashed") and isinstance(refusal, str) and refusal in StartRefusal:
+            status = display_status(record)
+            if status == NEVER_STARTED:
                 continue
             requested = _label(record.get("model"))
             # Runtime identity wins when recorded as known; display aliases use the shared normalizer.

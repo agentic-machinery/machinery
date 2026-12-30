@@ -118,6 +118,7 @@ class GitHub:
         self.opener = build_opener(NoRedirect())
         # Bound the entire run even without rate headers. Never spend the landing reserve.
         self.remaining = 500
+        self.reads = 0
 
     def get(self, endpoint: str = "", *, graphql: dict | None = None) -> tuple[object, str]:
         """Read a repository endpoint or send a query to the fixed GraphQL endpoint."""
@@ -127,6 +128,7 @@ class GitHub:
         if self.remaining <= 0:
             raise BudgetReached("budget exhausted during discovery")
         self.remaining -= 1
+        self.reads += 1
         request = Request(
             url,
             data=json.dumps(graphql).encode() if graphql is not None else None,
@@ -169,7 +171,7 @@ class GitHub:
             definitions.append(f"$ref{i}:String!")
             aliases.add(f"r{i}")
             fields.append(
-                f"r{i}:ref(qualifiedName:$ref{i}) {{name prefix branchProtectionRule {{id}} rules(first:1) {{totalCount}} "
+                f"r{i}:ref(qualifiedName:$ref{i}) {{name prefix "
                 "target {oid ... on Commit {committedDate}}}"
             )
             if cursors is not None:
@@ -225,6 +227,7 @@ class GitHub:
         if self.remaining <= 0:
             raise BudgetReached("budget exhausted during discovery")
         self.remaining -= 1
+        self.reads += 1
         return git("-c", "protocol.version=0", "ls-remote", "--heads", "--refs", f"https://github.com/{self.repo}.git")
 
     def iter_pages(self, endpoint: str) -> Iterator[list[dict]]:
@@ -294,10 +297,14 @@ class GitHub:
 
 
 @dataclass(frozen=True)
-class Candidate:
+class _Head:
     name: str
     sha: str
     committed: datetime
+
+
+@dataclass(frozen=True)
+class Candidate(_Head):
     protected: bool
 
 
@@ -312,16 +319,16 @@ class Evidence:
     private: bool = False
 
 
-def branch_record(data: dict) -> tuple[str, str, bool]:
+def branch_record(data: dict, *, default: bool = False) -> tuple[str, str, bool]:
     name = branch_name(data.get("name"))
     commit = data.get("commit")
-    if not isinstance(commit, dict) or type(data.get("protected")) is not bool:
+    if not isinstance(commit, dict) or (default and type(data.get("protected")) is not bool):
         raise Unknown("unknown branch protection or commit")
-    return name, sha(commit.get("sha")), data["protected"]
+    return name, sha(commit.get("sha")), data.get("protected") is not False
 
 
 def _read_branches(api: GitHub) -> dict[str, str]:
-    """Take one ref advertisement. Protection comes from the exact ref batch and final REST read."""
+    """Take one ref advertisement. Check protection separately through REST."""
     heads = {}
     for line in api.ls_remote().splitlines():
         oid, sep, ref = line.partition("\t")
@@ -387,7 +394,7 @@ def read_evidence(api: GitHub, *, allow_private: bool = False) -> tuple[Evidence
         raise Unknown("repository ID unknown or changed")
     api.repository_id = repo_id
     default = branch_name(repo.get("default_branch"))
-    name, revision, protected = branch_record(api.object(f"branches/{quote(default, safe='')}"))
+    name, revision, protected = branch_record(api.object(f"branches/{quote(default, safe='')}"), default=True)
     if name != default:
         raise Unknown("default branch mismatch")
     content = api.object(f"contents/{KEEP_PATH}?ref={revision}")
@@ -417,7 +424,7 @@ def read_evidence(api: GitHub, *, allow_private: bool = False) -> tuple[Evidence
     ), branches
 
 
-def read_candidate(api: GitHub, name: str) -> Candidate:
+def _read_branch(api: GitHub, name: str) -> tuple[str, bool]:
     try:
         data = api.object(f"branches/{quote(name, safe='')}")
     except NotFound as exc:
@@ -425,6 +432,11 @@ def read_candidate(api: GitHub, name: str) -> Candidate:
     actual, head, protected = branch_record(data)
     if actual != name:
         raise Unknown("candidate name mismatch")
+    return head, protected
+
+
+def read_candidate(api: GitHub, name: str) -> Candidate:
+    head, protected = _read_branch(api, name)
     commit = api.object(f"git/commits/{head}")
     committer = commit.get("committer")
     if sha(commit.get("sha")) != head or not isinstance(committer, dict):
@@ -487,7 +499,7 @@ def eligible(candidate: Candidate, evidence: Evidence, repo: str, now: datetime)
     )
 
 
-def _batch_candidate(ref: object, name: str) -> Candidate | None:
+def _batch_head(ref: object, name: str) -> _Head | None:
     if ref is None:  # Explicit null from repository.ref, never an omitted alias or a GraphQL error.
         return None
     target = ref.get("target") if isinstance(ref, dict) else None
@@ -498,16 +510,7 @@ def _batch_candidate(ref: object, name: str) -> Candidate | None:
         or not isinstance(target, dict)
     ):
         raise Unknown("inconsistent branch batch")
-    # Classic branch protection and active rulesets both veto deletion. Missing fields are unknown.
-    rules = ref.get("rules")
-    protected = (
-        "branchProtectionRule" not in ref
-        or ref["branchProtectionRule"] is not None
-        or not isinstance(rules, dict)
-        or type(rules.get("totalCount")) is not int
-        or rules["totalCount"] != 0
-    )
-    return Candidate(name, sha(target.get("oid")), utc_timestamp(target.get("committedDate")), protected)
+    return _Head(name, sha(target.get("oid")), utc_timestamp(target.get("committedDate")))
 
 
 def _pr_nodes(page: object, total: object) -> list[dict]:
@@ -611,28 +614,6 @@ def validate_source(api: GitHub, evidence: Evidence) -> None:
         raise Unknown("execution requires the current trusted default-branch revision")
 
 
-def _default_protection(api: GitHub, evidence: Evidence) -> dict:
-    """Compare discovery's exact-ref fields with REST on a ref normally excluded from batches."""
-    name = evidence.default
-    ref = api.batch((name,), None)["r0"]
-    candidate = _batch_candidate(ref, name)
-    if candidate is None or candidate.sha != evidence.revision:
-        raise Unknown("default ref absent or changed during protection check")
-    classic = ref.get("branchProtectionRule")
-    classic_id = classic.get("id") if isinstance(classic, dict) else None
-    rules = ref.get("rules")
-    count = rules.get("totalCount") if isinstance(rules, dict) else None
-    if (
-        "branchProtectionRule" not in ref
-        or (classic is not None and (not isinstance(classic_id, str) or not classic_id))
-        or type(count) is not int
-        or count < 0
-        or candidate.protected != (name in evidence.protected)
-    ):
-        raise Unknown("unknown or inconsistent default branch protection")
-    return {"name": name, "rest": name in evidence.protected, "classic": classic is not None, "rules": count}
-
-
 def cleanup(
     api: GitHub,
     now: datetime,
@@ -658,7 +639,7 @@ def cleanup(
         validate_source(api, initial)
         report["source_sha"] = initial.revision
         if dry_run:
-            report["default_protection"] = _default_protection(api, initial)
+            report["default_protection"] = {"name": initial.default, "rest": initial.default in initial.protected}
         excluded = _excluded(initial, api.repo)
         pending = []
         for name in heads:
@@ -669,7 +650,7 @@ def cleanup(
             else:
                 pending.append(name)
 
-        # Validate the entire discovery pass before attempting even the first deletion.
+        # Validate all batches before spending individual REST reads on possible removals.
         candidates = []
         numbers: set[int] = set()
         for names in batched(pending, 50, strict=False):
@@ -677,7 +658,7 @@ def cleanup(
             for i, name in enumerate(names):
                 try:
                     ref = data[f"r{i}"]
-                    candidate = _batch_candidate(ref, name)
+                    candidate = _batch_head(ref, name)
                     matched = not require_closed_pr or _closed_match(
                         api, data[f"p{i}"], name, heads[name], ref, numbers
                     )
@@ -685,7 +666,7 @@ def cleanup(
                         reason = "gone before read"
                     elif candidate.sha != heads[name]:
                         reason = "head changed before read"
-                    elif not eligible(candidate, initial, api.repo, now):
+                    elif now - candidate.committed < MIN_AGE:
                         reason = "ineligible"
                     elif not matched:
                         reason = "no matching closed PR"
@@ -699,13 +680,25 @@ def cleanup(
 
         # Completed deletions leave the inventory. Newly aged heads wait behind older work.
         candidates.sort(key=lambda item: item.committed)
+        if dry_run:
+            report["candidates"] = len(candidates)
         report["deferred"] = 0
         for index, candidate in enumerate(candidates):
             name = candidate.name
             try:
-                # At least five evidence reads, two candidate reads and optionally the closed PR.
-                if api.remaining < 7 + int(require_closed_pr):
+                # Check protection on the exact head, then independently repeat it after fresh evidence.
+                # Reserving the entire minimum avoids authorizing a partially checked candidate.
+                if api.remaining < 8 + int(require_closed_pr):
                     raise BudgetReached
+                try:
+                    head, protected = _read_branch(api, name)
+                except BranchNotFound:
+                    report["retained"].append({"name": name, "reason": "gone before read"})
+                    continue
+                if protected or head != candidate.sha:
+                    reason = "protected or unknown" if protected else "eligibility evidence changed"
+                    report["retained"].append({"name": name, "reason": reason})
+                    continue
                 fresh, inventory = read_evidence(api, allow_private=allow_private)
                 if (
                     fresh.default != initial.default
@@ -721,7 +714,8 @@ def cleanup(
                     current is None
                     or inventory.get(name) != candidate.sha
                     or fresh != initial
-                    or current != candidate
+                    or current.sha != candidate.sha
+                    or current.committed != candidate.committed
                     or not eligible(current, fresh, api.repo, now)
                     or (require_closed_pr and not has_matching_closed_pr(api, current))
                 ):
@@ -749,6 +743,9 @@ def cleanup(
                 break
     except Unknown as exc:
         report["failures"].append({"reason": str(exc)})
+    finally:
+        if dry_run:
+            report["reads"] = api.reads
     return report
 
 
@@ -769,7 +766,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Compare default branch protection and report eligible branches without deleting them (default off)",
+        help="Report eligible branches and read counts without deleting anything (default off)",
     )
     parser.add_argument(
         "--allow-private",

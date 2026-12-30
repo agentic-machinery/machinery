@@ -33,7 +33,7 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Callable, Generator, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -532,6 +532,31 @@ def parse_utc_timestamp(value: object) -> datetime | None:
         return None
 
 
+REFUSAL_STATUSES = frozenset({"failed", "rate_limited", "crashed"})
+
+
+def display_status(record: Mapping[str, Any]) -> str | None:
+    """Project a typed start refusal for reports only. Control decisions use the stored status."""
+    status = record.get("status")
+    if not isinstance(status, str) or status == "never_started":
+        return None  # The display label alone is not a valid stored status.
+    reason = record.get("never_started_reason")
+    if status in REFUSAL_STATUSES and isinstance(reason, str):
+        from lu_machinery.dispatcher.types import NEVER_STARTED, StartRefusal
+
+        if reason in StartRefusal:
+            return NEVER_STARTED
+    return status
+
+
+def with_display_status(record: dict[str, Any]) -> dict[str, Any]:
+    """Status and wait replies retain the control status that existing clients retry on."""
+    status = display_status(record)
+    if status is not None and status != record.get("status"):
+        return {**record, "display_status": status}
+    return record
+
+
 _TASK_INDEX_HEADER = "# task-index-v1"
 _TASK_INDEX_DIR_NAME = "dispatcher-cache"
 _TASK_INDEX_SETTLE_S = 2.0  # not-a-parameter: filesystem timestamp settle guard matching dispatch_admission
@@ -615,16 +640,21 @@ def _encode_task_index_row(name: str, stat_sig: str, record: dict[str, Any]) -> 
     # The optional v1 tail lets list render settled records without opening their payloads.
     # An empty column means null, so keep unusual values on the original reader.
     extra = [record.get("model"), record.get("server")]
-    if all(v is None or (isinstance(v, str) and v and not _has_bad_index_char(v)) for v in extra):
+    compact = all(v is None or (isinstance(v, str) and v and not _has_bad_index_char(v)) for v in extra)
+    if compact:
         values.extend(v or "" for v in extra)
     when = parse_utc_timestamp(record.get("finished_at") or record.get("started_at"))
     values.append(when.isoformat(timespec="microseconds") if when else "")
+    if compact and status in REFUSAL_STATUSES:
+        # Keep the raw status column for ownership and retry scans. An empty
+        # final field distinguishes a checked non-refusal from an older row.
+        values.append(record["never_started_reason"] if display_status(record) != status else "")
     return "\t".join(values) + "\n"
 
 
 def _decode_task_index_rest(name: str, status: str, rest: str) -> TaskIndexRow | None:
     parts = rest.rstrip("\n").split("\t")
-    if len(parts) not in (13, 14, 16):
+    if len(parts) not in (13, 14, 16, 17):
         return None
     pr_text = parts[1]
     if pr_text:
@@ -654,7 +684,7 @@ def _decode_task_index_rest(name: str, status: str, rest: str) -> TaskIndexRow |
 
 
 class ListedTask(dict[str, Any]):
-    """Seven fields of a settled index hit. No recovery or sanitization is due."""
+    """Compact list fields of a settled index hit. No recovery or sanitization is due."""
 
 
 def _listed_task(
@@ -664,7 +694,8 @@ def _listed_task(
     """None requires a payload read. An empty projection is outside the window.
 
     After name, signature and status, v1 stores 13 columns. The optional tail
-    adds a normalized date, preceded by model and server when both are encodable.
+    adds a normalized date, preceded by model and server when both are encodable,
+    then a checked refusal reason for statuses that can represent a refused start.
     """
     terminal, cutoff = window
     columns = rest.count("\t") + 1
@@ -680,7 +711,10 @@ def _listed_task(
         if updates is not None:
             updates[name] = line[:-1] + "\t" + when + "\n"
         return ListedTask()
-    if columns not in (14, 16):
+    reason = ""
+    if columns == 17:
+        rest, _, reason = rest.removesuffix("\n").rpartition("\t")
+    if columns not in (14, 16, 17):
         return None
     # Fixed-width UTC timestamps compare in chronological order, including fractional seconds.
     when = rest.rpartition("\t")[2].removesuffix("\n")
@@ -688,12 +722,18 @@ def _listed_task(
         return None
     if status in terminal and when and when < cutoff:
         return ListedTask()
-    if columns == 14:
+    if columns == 14 or (columns == 16 and status in REFUSAL_STATUSES):
+        # A legacy compact hit cannot distinguish a refusal from a failed run.
         return None
     fields = rest.split("\t")
-    return ListedTask(task_id=fields[0], status=status, agent=fields[11] or None,
-                      model=fields[13] or None, server=fields[14] or None,
-                      started_at=fields[9] or None, finished_at=fields[10] or None)
+    row = ListedTask(task_id=fields[0], status=status, agent=fields[11] or None,
+                     model=fields[13] or None, server=fields[14] or None,
+                     started_at=fields[9] or None, finished_at=fields[10] or None)
+    if reason:
+        row["never_started_reason"] = reason
+        if display_status(row) == status:
+            return None
+    return row
 
 
 def _open_index_reader(path: Path) -> Any | None:
