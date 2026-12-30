@@ -15,10 +15,11 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import jsonl_lines
 from lu_machinery.common.repo_root import product_root
 from lu_machinery.dispatcher import store
+from lu_machinery.dispatcher.environment import write_boundary_scratch_tmp
 from lu_machinery.dispatcher.providers import is_ukrainian_content_task, load_product_sources_server
 from lu_machinery.dispatcher.providers.stream_json import SOURCES_SERVER, one_model
 from lu_machinery.dispatcher.types import ClaudeProviderRefusal, Invocation, ParsedResult, TaskSpec, mcp_failure_counts
-from lu_machinery.dispatcher.write_boundary import PLACEMENT_HOST_CONTEXT_ENV, scratch_tmp, sources_command
+from lu_machinery.dispatcher.write_boundary import PLACEMENT_HOST_CONTEXT_ENV, sources_command
 from lu_machinery.lib import rules_core
 
 # Static permission profile from adapters/claude.py; account env belongs to core.
@@ -337,7 +338,7 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         # The boundary binds this ephemeral TMPDIR writable and deletes it on exit.
         # --restricted confines Read/Glob/Grep to --add-dir, so granting scratch lets
         # reviewers inspect captures, diffs and probes without touching <task>.artifacts/.
-        argv += ["--add-dir", str(scratch_tmp(spec.task_id))]
+        argv += ["--add-dir", str(write_boundary_scratch_tmp(spec.task_id))]
         if spec.options.get("require_review_verdict") not in (True, "True"):
             # Non-verdict read-only runs (recon/audits) also inspect saved deliverables here.
             argv += ["--add-dir", str(artifacts)]

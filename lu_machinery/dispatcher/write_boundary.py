@@ -50,9 +50,10 @@ from lu_machinery.common.repo_root import (
     project_interpreter,
 )
 from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
-from lu_machinery.common.scratch import ensure_scratch_root, resolve_scratch_root
+from lu_machinery.common.scratch import ensure_scratch_root
 from lu_machinery.dispatcher import agy_sandbox
 from lu_machinery.dispatcher.agy_sandbox import REFUSED, Refused, _now, _remove, _write_private, _write_receipt
+from lu_machinery.dispatcher.environment import write_boundary_scratch_tmp
 from lu_machinery.dispatcher.providers import is_ukrainian_content_task
 from lu_machinery.ops.page_browser import HostBrowser, PageBrowserError
 from lu_machinery.review.language_lane import is_ukrainian_review
@@ -373,9 +374,7 @@ def scratch(task_id: str) -> Path:
 
 def scratch_tmp(task_id: str) -> Path:
     """The read-only boundary's private ``TMPDIR`` for ``task_id`` without creating any directory."""
-    if not _TASK_ID.fullmatch(task_id):
-        raise ValueError("write boundary: the task id is unsafe as a scratch name")
-    return resolve_scratch_root() / f"write-boundary-{task_id}" / "tmp"
+    return write_boundary_scratch_tmp(task_id)
 
 
 def discard(task_id: str) -> str | None:
