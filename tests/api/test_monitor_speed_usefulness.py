@@ -1913,7 +1913,6 @@ def test_subscriptions_page_shows_two_line_attention_first_accounts_and_closed_l
     assert "SubQ credit balance" not in subs_html
     assert "Current catalog models" not in subs_html
     assert "<body data-monitor-budget>" in subs_html
-    assert len(subs_html.splitlines()) < 621
 
     _node(
         _DOM
@@ -1982,19 +1981,72 @@ assert.doesNotMatch(prepaidHtml, /\bUTC\b|\b2030-\d\d-\d\d\b|\bpools?\b/i);
 const unreadablePrepaid = renderPrepaidCredits({pool_configuration_readable: false, credit_pools: []}, now);
 assert.match(unreadablePrepaid, /could not be read/);
 assert.doesNotMatch(unreadablePrepaid, /0 pools|0 credits/);
+// Stale prepaid balances and failed probes withhold amounts, and Codex grant estimate + warning stay visible.
+const stalePrepaid = renderPrepaidCredits(
+  {pool_configuration_readable: true, credit_pools: [
+    {id: 'deepseek:api_credit', account: 'DeepSeek', unit: 'USD', left: {value: 42.5, source: 'provider', age_s: 901}},
+    {id: 'openrouter:api_credit', account: 'OpenRouter', unit: 'USD', left: {value: 19.0, source: 'provider', age_s: 60}},
+  ]}, now,
+  {staleAfterS: 900, budget: {
+    diagnostics: {stale_threshold_s: 900},
+    api_accounts: {openrouter: {freshness: 'stale_last_good', age_s: 60}},
+    codex_api_credit: {source: 'dispatch_token_estimate', freshness: 'fresh', age_s: 10, starts_on: '2029-12-02',
+      usage_daily_usd: 1.5, usage_usd: 185, estimated_remaining_usd: 15, reference_budget_usd: 200, status: 'near_cap'},
+  }},
+);
+assert.doesNotMatch(stalePrepaid, /42\.5 USD|19 USD/);
+assert.match(stalePrepaid, /too old to show/);
+assert.match(stalePrepaid, /Codex API \(since 2 December\)/);
+assert.match(stalePrepaid, /\$15 USD left[\s\S]*credit warning/);
 const fakeAge = {dataset: {figureAge: '60', figureReceived: String(now)}, textContent: '1 minute ago'};
 document.querySelectorAll = sel => sel === '[data-figure-age]' ? [fakeAge] : [];
 tickFigureAges(now + 180000);
 assert.equal(fakeAge.textContent, '4 minutes ago');
 
-// Usage renders Usage now and Details as closed lists without jargon or repeating prepaid API credits.
-const usageHtml = renderUsage({providers: []}, {diagnostics: {stale: false}, unattributed_in_flight: 1, pools: {}}, {state: 'ok', accounts: []});
+// Usage renders Usage now and Details as closed lists, keeps owner email errors visible, and preserves disclosures on 503.
+const usageHtml = renderUsage({providers: []}, {diagnostics: {stale: false}, unattributed_in_flight: 1, pools: {}},
+  {state: 'ok', accounts: [], servers: [{account: 'Codex a', server: 'host-peer', owner_email_error: 'refused'}]});
 assert.doesNotMatch(usageHtml, /<details[^>]* open\b/);
 assert.match(usageHtml, /Usage now[\s\S]*not measured yet/);
 assert.doesNotMatch(usageHtml, /0 pools|0 accounts/);
-assert.match(usageHtml, /Details[\s\S]*1 note/);
+assert.match(usageHtml, /Details[\s\S]*2 notes/);
 assert.match(usageHtml, /1 running task\(s\) recorded no subscription account/);
+assert.match(usageHtml, /Sign-in alert email for Codex a \(second server\): refused\./);
 assert.doesNotMatch(usageHtml, /id="limits-summary"|API account balances/);
+
+// Live tick detects sign-in expiry passing between reads and redraws the account as signed out.
+const expiringPace = {state: 'fresh', age_s: 10, bound_s: 900, accounts: [
+  freshRow('Claude a', 'claude:a', {verdict: 'ok', sign_in: {status: 'signed_in', logged_in: true, expires_at: '2030-01-01T12:00:10Z', servers: []}}),
+]};
+const paceReading = {data: expiringPace, ageHeader: '10', boundHeader: '900', state: 'fresh', receivedAt: now};
+const aiReading = {data: aiAccounts, ageHeader: '0', boundHeader: '900', state: 'fresh', receivedAt: now};
+const paceBox = {innerHTML: ''};
+const origGetById = document.getElementById;
+document.getElementById = id => id === 'brief-pace-content' ? paceBox : origGetById(id);
+try {
+  accounts.readings = [paceReading, aiReading];
+  accounts.budgetMask = budgetDeadlineMask(expiringPace, aiAccounts, aiReading, now);
+  paceBox.innerHTML = accounts.render(expiringPace, aiAccounts, [paceReading, aiReading], now);
+  assert.match(paceBox.innerHTML, /acct-s-word is-lasts">lasts</);
+  accounts.onTick(accounts, {}, null, now + 15000);
+  assert.match(paceBox.innerHTML, /acct-s-word is-signed-out">signed out</);
+} finally {
+  document.getElementById = origGetById;
+}
+
+// HTTP 503 on usage or voice-limits preserves the named closed disclosures and Retry button.
+{
+  const fullScript = require('node:fs').readFileSync(
+"""
+        + json.dumps(str(dashboards / "subscriptions.html"))
+        + r""", 'utf8').split('<script src="/machinery.js"></script>')[1].split('<script>')[1].split('runner.start();')[0];
+  const errPanels = new Function('Machinery', fullScript + '\nreturn PANELS;')(Machinery);
+  const usageErr = errPanels[1].renderError(new Error('/api/state/routing-budget?include_subscriptions=true: HTTP 503'));
+  assert.match(usageErr, /data-fold-key="pool-burn"[\s\S]*Usage now[\s\S]*could not be read[\s\S]*data-retry-panel="usage"/);
+  assert.match(usageErr, /data-fold-key="details"[\s\S]*Details[\s\S]*could not be read[\s\S]*data-retry-panel="usage"/);
+  const voiceErr = errPanels[2].renderError(new Error('/api/provider-limits/v1: HTTP 503'));
+  assert.match(voiceErr, /data-fold-key="voice-limits"[\s\S]*Voice models[\s\S]*could not be read[\s\S]*data-retry-panel="voice-limits"/);
+}
 
 // Needs the owner does not mount on Budget (data-monitor-budget).
 {

@@ -1453,7 +1453,7 @@ progress.goal-progress.is-stale::-moz-progress-bar {
 .budget-fold > summary { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; justify-content: space-between; min-height: 44px; padding: 8px 12px; font-size: 14px; font-weight: 600; color: var(--fg); cursor: pointer; }
 .budget-fold-meta { font-size: 12.5px; font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; }
 .budget-fold-body { padding: 8px 12px 12px; border-top: 1px solid var(--line); overflow-x: auto; }
-@media (min-width: 1120px) {
+@media (min-width: 1360px) {
   .acct-grid-head { display: grid; grid-template-columns: minmax(150px, 1.3fr) 86px minmax(220px, 1.85fr) 80px 96px 86px 86px 100px 102px 76px 96px; gap: 8px; padding: 0 10px 6px 14px; font-size: 11.5px; font-weight: 600; color: var(--muted); border-bottom: 1px solid var(--line); margin-bottom: 6px; }
   .acct-summary { grid-template-columns: minmax(150px, 1.3fr) 86px minmax(220px, 1.85fr) 80px 96px 86px 86px 100px 102px 76px 96px; gap: 8px; min-height: 44px; }
   .acct-s-word { justify-self: start; }

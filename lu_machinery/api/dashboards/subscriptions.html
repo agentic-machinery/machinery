@@ -48,7 +48,7 @@
 <script>
 "use strict";
 const {
-  escapeHtml, toDate, validPct, pct, table, td, text, unknown, readingState,
+  escapeHtml, toDate, validPct, pct, table, td, text, unknown, readingState, subscriptionChips,
   PLAN_PROBLEMS, createPanelRunner, poolDisplayLabel, accountPanel,
   accountRowsFromBriefPace, fetchJson, replaceHtmlPreservingFocus,
 } = Machinery;
@@ -314,44 +314,63 @@ function renderAccounts(pace, reading, now, credits, creditReading) {
 // ---- Prepaid API credits closed list (from /api/ai-accounts/v1) ----
 
 const FIGURE_SOURCES = {provider: "Provider", estimate: "Estimate"};
-function creditFigureCell(figure, format, note, receivedAt) {
-  const age = typeof figure?.age_s === "number" && Number.isFinite(figure.age_s) && figure.age_s >= 0 ? plainAgo(figure.age_s) : "";
-  if (figure?.value == null || !Object.hasOwn(FIGURE_SOURCES, figure.source) || !age) return text("Unknown", "muted");
-  return td(`${escapeHtml(format(figure.value))}<br><span class="muted">${escapeHtml(FIGURE_SOURCES[figure.source])}`
-    + ` · <span data-figure-age="${escapeHtml(figure.age_s)}" data-figure-received="${escapeHtml(receivedAt)}">${escapeHtml(age)}</span>${note ? ` · ${escapeHtml(note)}` : ""}</span>`);
+const PROBE_REASONS = {ok: null, fresh: null, NEED_KEY: "needs an API key", NEED_PROBE: "not checked yet",
+  unknown: "check result unknown", unavailable: "check unavailable", unsupported: "balance check not supported",
+  error: "check failed", stale: "too old to show", binding_unavailable: "credit budget unavailable",
+  invalid_credit_settings: "invalid credit settings", grant_not_started: "credit grant has not started", incomplete_estimate: "incomplete task usage"};
+function creditFigureCell(figure, format, note, receivedAt, {staleAfterS = null, forceStale = false} = {}) {
+  const ageS = typeof figure?.age_s === "number" && Number.isFinite(figure.age_s) && figure.age_s >= 0 ? figure.age_s : null;
+  if (figure?.value == null || !Object.hasOwn(FIGURE_SOURCES, figure.source) || ageS === null) return text("Unknown", "muted");
+  if (forceStale || (typeof staleAfterS === "number" && staleAfterS > 0 && ageS > staleAfterS)) {
+    return td(`Unknown<br><span class="muted">too old to show (<span data-figure-age="${escapeHtml(ageS)}" data-figure-received="${escapeHtml(receivedAt)}" data-age-mode="dur">${escapeHtml(plainDuration(ageS))}</span>)</span>`, "muted");
+  }
+  return td(`${escapeHtml(format(figure.value))}<br><span class="muted">${escapeHtml(FIGURE_SOURCES[figure.source])} · <span data-figure-age="${escapeHtml(ageS)}" data-figure-received="${escapeHtml(receivedAt)}">${escapeHtml(plainAgo(ageS))}</span>${note ? ` · ${escapeHtml(note)}` : ""}</span>`);
 }
 function tickFigureAges(now = Date.now()) {
   if (typeof document !== "object" || !document || typeof document.querySelectorAll !== "function") return;
   for (const el of document.querySelectorAll("[data-figure-age]")) {
     const base = Number(el.dataset?.figureAge), received = Number(el.dataset?.figureReceived);
     if (!Number.isFinite(base) || !Number.isFinite(received)) continue;
-    const next = plainAgo(base + Math.max(0, (now - received) / 1000));
+    const total = base + Math.max(0, (now - received) / 1000), next = el.dataset?.ageMode === "dur" ? plainDuration(total) : plainAgo(total);
     if (next && el.textContent !== next) el.textContent = next;
   }
 }
-function renderPrepaidCredits(aiAccounts, receivedAt = Date.now()) {
+function renderCodexGrantNote(budget) {
+  const row = budget?.codex_api_credit;
+  if (!row || row.source !== "dispatch_token_estimate") return "";
+  const st = readingState(row.freshness, row.age_s, budget.diagnostics?.stale_threshold_s);
+  const usd = v => (typeof v === "number" && Number.isFinite(v) ? `$${NUM.format(v)} USD` : "unknown");
+  const period = row.starts_on ? `since ${fmtDay(row.starts_on) || row.starts_on}` : "since grant";
+  const parts = st === "fresh" ? [`${usd(row.usage_daily_usd)} today`, `${usd(row.usage_usd)} ${period}`, `${usd(row.estimated_remaining_usd)} left`] : ["too old to show"];
+  if (typeof row.reference_budget_usd === "number") parts.push(`${usd(row.reference_budget_usd)} grant`);
+  const probe = row.balance_probe_state ? (Object.hasOwn(PROBE_REASONS, row.balance_probe_state) ? PROBE_REASONS[row.balance_probe_state] : String(row.balance_probe_state).replaceAll("_", " ")) : "";
+  if (probe) parts.push(probe);
+  return `<p class="limits-scope"><strong>Codex API (${escapeHtml(period)}):</strong> ${escapeHtml(parts.join(" · "))}.${st === "fresh" && row.status === "near_cap" ? ' <span class="budget-notice is-stale">credit warning</span>' : ""}</p>`;
+}
+function renderPrepaidCredits(aiAccounts, receivedAt = Date.now(), {staleAfterS = null, elapsedS = 0, budget = null} = {}) {
   if (!aiAccounts || !Array.isArray(aiAccounts.credit_pools)) {
-    return fold("budget-prepaid", "prepaid-credits", "Prepaid API credits", "could not be read",
-      '<p class="muted">Prepaid API credits could not be read: the source did not answer.</p>');
+    return fold("budget-prepaid", "prepaid-credits", "Prepaid API credits", "could not be read", '<p class="muted">Prepaid API credits could not be read: the source did not answer.</p>' + renderCodexGrantNote(budget));
   }
   const pools = aiAccounts.credit_pools, configBad = aiAccounts.pool_configuration_readable !== true;
-  const expiring = pools.filter(r => r.pace_reason === "credit_expiring_unspent").length;
-  const meta = configBad ? "could not be read" : !pools.length ? "none configured"
-    : [unit(pools.length, "credit", "credits"), expiring ? `${expiring} run out of time before they are used` : ""].filter(Boolean).join(" · ");
+  const boundS = typeof staleAfterS === "number" && staleAfterS > 0 ? staleAfterS : (budget?.diagnostics?.stale_threshold_s || null);
+  const apiMap = budget?.api_accounts || {}, expiring = pools.filter(r => r.pace_reason === "credit_expiring_unspent").length;
+  const meta = configBad ? "could not be read" : !pools.length ? "none configured" : [unit(pools.length, "credit", "credits"), expiring ? `${expiring} run out of time before they are used` : ""].filter(Boolean).join(" · ");
+  const ageFig = f => (f && typeof f.age_s === "number" && Number.isFinite(f.age_s) ? {...f, age_s: f.age_s + Math.max(0, elapsedS)} : f);
   const rows = pools.map(row => {
-    const money = v => [NUM.format(v), row.unit].filter(Boolean).join(" ");
-    const name = row.kind === "plan_credits" ? `${row.account} plan credits` : row.account;
+    const money = v => [NUM.format(v), row.unit].filter(Boolean).join(" "), name = row.kind === "plan_credits" ? `${row.account} plan credits` : row.account;
     const spendNote = row.spent_lower_bound ? "Lower bound" : row.spend_since ? `Since ${fmtDay(row.spend_since) || row.spend_since}` : row.spend_scope || "";
     const expNote = row.pace_reason === "credit_expiring_unspent" ? "Runs out of time before it is used" : /^gemini:/.test(String(row.id || "")) ? "Our own end date" : "";
-    return [text(name), creditFigureCell(row.granted, money, "", receivedAt), creditFigureCell(row.spent, money, spendNote, receivedAt),
-      creditFigureCell(row.left, money, "", receivedAt), creditFigureCell(row.expires_at, fmtDay, expNote, receivedAt)];
+    const apiKey = String(row.id || "").split(":")[0], probeState = apiMap[apiKey] ? readingState(apiMap[apiKey].freshness, apiMap[apiKey].age_s, boundS) : null;
+    const opts = {staleAfterS: boundS, forceStale: probeState === "stale" || probeState === "last_good"};
+    return [text(name), creditFigureCell(ageFig(row.granted), money, "", receivedAt, opts), creditFigureCell(ageFig(row.spent), money, spendNote, receivedAt, opts),
+      creditFigureCell(ageFig(row.left), money, "", receivedAt, opts), creditFigureCell(ageFig(row.expires_at), fmtDay, expNote, receivedAt, opts)];
   });
   const projects = pools.filter(r => r.project_usage_24h);
   const projectHtml = projects.length ? "<h3>Gemini project usage (24 hours)</h3>" + table(["Account", "Requests", "Input tokens"], projects.map(r => [
-    text(r.account), creditFigureCell(r.project_usage_24h.requests, v => NUM.format(v), "", receivedAt),
-    creditFigureCell(r.project_usage_24h.input_tokens, v => NUM.format(v), "", receivedAt),
+    text(r.account), creditFigureCell(ageFig(r.project_usage_24h.requests), v => NUM.format(v), "", receivedAt, {staleAfterS: boundS}),
+    creditFigureCell(ageFig(r.project_usage_24h.input_tokens), v => NUM.format(v), "", receivedAt, {staleAfterS: boundS}),
   ]), true) : "";
-  const body = (configBad ? '<p class="budget-notice is-stale">The prepaid credit settings could not be read.</p>' : "")
+  const body = (configBad ? '<p class="budget-notice is-stale">The prepaid credit settings could not be read.</p>' : "") + renderCodexGrantNote(budget)
     + (configBad && !rows.length ? "" : table(["Account", "Granted", "Spent", "Left", "Ends"], rows, true) + projectHtml);
   return fold("budget-prepaid", "prepaid-credits", "Prepaid API credits", meta, body);
 }
@@ -439,6 +458,12 @@ function renderUsage(subs, budget, logins) {
   const ended = rows.filter(r => r.plan?.ended).map(r => `${labelAccount(r.account)} (ended ${fmtDay(r.plan.ends_on) || r.plan.ends_on})`);
   if (ended.length) notes.push(`Hidden, subscription ended: ${ended.join(", ")}.`);
   if (logins === null || logins === undefined) notes.push("Sign-in state unknown: the sign-in reader did not answer.");
+  const emailErrors = {unconfigured: "not configured", refused: "refused", unconfirmed: "unconfirmed", unavailable: "unavailable"};
+  for (const login of [logins?.accounts, logins?.servers].flatMap(r => (Array.isArray(r) ? r : []))) {
+    if (Object.hasOwn(emailErrors, login?.owner_email_error)) {
+      notes.push(`Sign-in alert email for ${labelAccount(login.account)} (${serverLabel(login.server || "main")}): ${emailErrors[login.owner_email_error]}.`);
+    }
+  }
   const oldHtml = old ? '<p class="warn">The last usage reading is too old to show — figures withheld until refreshed.</p>' : "";
   const detailMeta = old ? "too old to show" : notes.length ? unit(notes.length, "note", "notes") : "Cursor & notes";
   return renderPoolBurn(budget) + fold("budget-details", "details", "Details", detailMeta,
@@ -512,31 +537,61 @@ function renderVoiceLimits(data, now = Date.now()) {
     + table(["Model", "Account", "Used today", "Left", "Limit a day", "State", "Checked"], rows, true));
 }
 
-function paintPrepaidCredits(aiAccounts, receivedAt) {
+let latestPrepaid = {aiAccounts: null, reading: null, paceBoundS: null, budget: null};
+function paintPrepaidCredits(now = Date.now()) {
   const box = typeof document === "object" && document ? document.getElementById("prepaid-credits-content") : null;
-  if (box) replaceHtmlPreservingFocus(box, renderPrepaidCredits(aiAccounts, receivedAt));
+  if (!box) return;
+  const elapsedS = latestPrepaid.reading ? (Machinery.panelAgeSeconds(latestPrepaid.reading, now) ?? 0) : 0;
+  const staleAfterS = (latestPrepaid.reading && Machinery.panelBoundSeconds(latestPrepaid.reading)) || latestPrepaid.paceBoundS || null;
+  replaceHtmlPreservingFocus(box, renderPrepaidCredits(latestPrepaid.aiAccounts, now, {staleAfterS, elapsedS, budget: latestPrepaid.budget}));
+}
+function budgetDeadlineMask(pace, credits, creditReading, now) {
+  const passed = stamp => Boolean(reportedDate(stamp) && reportedDate(stamp).getTime() <= now);
+  const cBound = (creditReading && Machinery.panelBoundSeconds(creditReading)) || pace?.bound_s || null;
+  const cElapsed = creditReading ? (Machinery.panelAgeSeconds(creditReading, now) ?? 0) : 0;
+  const signIns = items => (Array.isArray(items) ? items : []).flatMap(x => [passed(x?.runs_out_at), passed(x?.sign_in?.expires_at),
+    ...(Array.isArray(x?.sign_in?.servers) ? x.sign_in.servers.map(s => passed(s?.expires_at)) : [])]);
+  const creditExp = (Array.isArray(credits?.credit_pools) ? credits.credit_pools : []).flatMap(p =>
+    ["granted", "spent", "left", "expires_at"].map(k => typeof p?.[k]?.age_s === "number" && cBound !== null && p[k].age_s + cElapsed > cBound));
+  return [...signIns(pace?.accounts), ...signIns(pace?.other_server_sign_ins), ...creditExp].join("|");
 }
 const accounts = accountPanel(["/api/state/pace/v1", "/api/ai-accounts/v1"], renderAccounts);
 const baseAccountsTick = accounts.onTick;
-accounts.onData = (data, _latest, readings, now) => { paintPrepaidCredits(data[1], readings?.[1]?.receivedAt ?? now); refreshOwnReports(); };
-accounts.onError = () => { paintPrepaidCredits(null, Date.now()); ownReports = undefined; paintComputers(); };
-accounts.onTick = (panel, latest, chips, now) => { baseAccountsTick(panel, latest, chips, now); tickBudgetAges(now); tickFigureAges(now); };
+accounts.onData = (data, _latest, readings, now) => {
+  latestPrepaid = {...latestPrepaid, aiAccounts: data[1], reading: readings?.[1] || null, paceBoundS: data[0]?.bound_s || null};
+  accounts.budgetMask = budgetDeadlineMask(data[0], data[1], readings?.[1] || null, now);
+  paintPrepaidCredits(now); refreshOwnReports();
+};
+accounts.onError = () => { latestPrepaid = {...latestPrepaid, aiAccounts: null, reading: null}; paintPrepaidCredits(Date.now()); ownReports = undefined; paintComputers(); };
+accounts.onTick = (panel, latest, chips, now) => {
+  baseAccountsTick(panel, latest, chips, now);
+  const r = panel.readings;
+  if (Array.isArray(r?.[0]?.data?.accounts)) {
+    const nextMask = budgetDeadlineMask(r[0].data, r[1]?.data, r[1] || null, now);
+    if (panel.budgetMask !== nextMask) {
+      panel.budgetMask = nextMask;
+      const content = typeof document === "object" && document ? document.getElementById("brief-pace-content") : null;
+      if (content) replaceHtmlPreservingFocus(content, panel.render(r[0].data, r[1]?.data, r, now));
+      paintPrepaidCredits(now);
+    }
+  }
+  tickBudgetAges(now); tickFigureAges(now);
+};
 
 const PANELS = [
   accounts,
   {
-    id: "usage", label: "Subscriptions",
-    urls: ["/api/state/routing-budget?include_subscriptions=true", "/api/runtime/logins"],
-    sourceLabels: ["Usage", "Sign-in"],
+    id: "usage", label: "Subscriptions", urls: ["/api/state/routing-budget?include_subscriptions=true", "/api/runtime/logins"], sourceLabels: ["Usage", "Sign-in"],
     render: (budget, logins) => renderUsage(budget?.subscriptions, budget, logins),
-    onData: (data, latest) => { latest.logins = data[1]; },
-    onError: latest => { latest.logins = null; },
+    renderError(error) { const e = Machinery.panelError(this, error); return fold("budget-pool-burn", "pool-burn", "Usage now", "could not be read", e) + fold("budget-details", "details", "Details", "could not be read", e); },
+    onData: (data, latest) => { latest.logins = data[1]; latestPrepaid.budget = data[0]; paintPrepaidCredits(Date.now()); },
+    onError: latest => { latest.logins = null; latestPrepaid.budget = null; },
     retry: (budget, logins) => !budget?.subscriptions || !logins || logins.state === "pending",
   },
   {
-    id: "voice-limits", label: "Daily voice limits",
-    urls: ["/api/provider-limits/v1"], sourceLabels: ["Daily limits"],
+    id: "voice-limits", label: "Daily voice limits", urls: ["/api/provider-limits/v1"], sourceLabels: ["Daily limits"],
     render: data => renderVoiceLimits(data),
+    renderError(error) { return fold("budget-voice", "voice-limits", "Voice models", "could not be read", Machinery.panelError(this, error)); },
     onTick: (panel, _latest, _chips, now) => {
       if (!panel.ok) return;
       const html = renderVoiceLimits(panel.readings[0].data, now), content = document.getElementById("voice-limits-content");
@@ -545,11 +600,7 @@ const PANELS = [
   },
 ];
 
-const runner = createPanelRunner({
-  panels: PANELS,
-  optionalUrls: new Set(["/api/runtime/logins", ...accounts.urls]),
-  singleAsOf: true,
-});
+const runner = createPanelRunner({panels: PANELS, optionalUrls: new Set(["/api/runtime/logins", ...accounts.urls]), singleAsOf: true});
 runner.start();
 </script>
 </body>
