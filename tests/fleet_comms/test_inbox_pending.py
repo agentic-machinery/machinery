@@ -298,7 +298,7 @@ def test_imported_authority_identifier(stores):
     assert inbox_pending.probe("gemini-infra")["ids"] == [identifier]
 
 
-def test_cli_returns_only_metadata(stores):
+def test_cli_returns_only_metadata(inbox_hook_binding):
     result = subprocess.run(
         [sys.executable, "-m", "lu_machinery.inbox_pending", "--recipient", "gemini-infra"],
         cwd=ROOT,

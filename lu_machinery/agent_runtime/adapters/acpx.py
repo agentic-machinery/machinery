@@ -97,7 +97,6 @@ import sys
 import tarfile
 import threading
 import time
-from collections import ChainMap
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -116,7 +115,6 @@ from lu_machinery.common.repo_root import (
 from lu_machinery.config_layer.agent_defaults import (
     LiveDefault,
     LiveMapping,
-    load_agent_defaults,
 )
 from lu_machinery.guardrails import worktree_containment as _worktree_containment
 
@@ -124,6 +122,10 @@ from ..binary_resolve import resolve_agent_binary
 from ..jsonl import jsonl_lines
 from ..result import ParseResult
 from ..routes import deepseek_first_party_error, is_deepseek_first_party_forbidden_in_ci
+from ..target_admission import _ACP_INVOCATION_DEFAULTS
+from ..target_admission import ACPX_PARTICIPANT_CATALOG_TRANSPORTS as ACPX_PARTICIPANT_CATALOG_TRANSPORTS
+from ..target_admission import ACPX_SUPPORTED_PARTICIPANTS as ACPX_SUPPORTED_PARTICIPANTS
+from ..target_admission import _acp_settings as _settings
 from .base import InvocationPlan
 from .cursor import _load_cursor_api_key_from_env_file
 from .glm import assert_glm_egress_allowed
@@ -185,17 +187,10 @@ _AGY_REQUIRED_FLAGS: tuple[str, ...] = (
 _OPENCODE_REQUIRED_ACP_FLAGS: tuple[str, ...] = ("--pure",)
 
 
-_INVOCATION_DEFAULTS: ContextVar[dict[str, Any] | None] = ContextVar("acp_defaults", default=None)
-
-
-def _settings() -> dict[str, Any]:
-    return _INVOCATION_DEFAULTS.get() or load_agent_defaults()
-
-
 @contextmanager
 def _pin_settings() -> Iterator[None]:
     """Use one revision for admission, CLI probes, argv, environment and telemetry."""
-    with _INVOCATION_DEFAULTS.set(_settings()):
+    with _ACP_INVOCATION_DEFAULTS.set(_settings()):
         yield
 
 
@@ -664,23 +659,6 @@ def _claude_inline_chunk_count(
     return count
 
 
-# The adapter registry is the only source of ACP provider/model selection.
-# These values describe routes that are already implemented above; they do
-# not advertise an ACP route for a provider merely because it appears in the
-# broader fleet catalog.  A caller may request only the exact pinned model or
-# effort for a participant that has one.  Unpinned ACP built-ins intentionally
-# retain their adapter-owned defaults and reject model/effort overrides.
-ACPX_PARTICIPANT_CATALOG_TRANSPORTS: dict[str, str] = {
-    "codex": "native_codex",
-    "grok": "native_grok",
-    "claude": "native_claude",
-    "cursor": "cursor",
-    "pool": "opencode",
-    "agy": "agy",
-    "glm": "opencode",
-    "gemma": "opencode",
-    "deepseek": "opencode",
-}
 # Seats whose provider cannot be started without tools, and why. Text-only talk
 # with them is refused before the prompt is sent, and health never offers them (#3410).
 ACPX_TEXT_ONLY_REFUSALS: dict[str, str] = {
@@ -689,30 +667,6 @@ ACPX_TEXT_ONLY_REFUSALS: dict[str, str] = {
     "cursor": "no way to start the Cursor CLI without its tools is proven",
     "pool": "no way to start the Pool CLI without its tools is proven",
 }
-
-
-def _participants() -> dict[str, dict[str, str | None]]:
-    # Admission and serialization require plain dictionary rows. The runner
-    # advertises a model only for participants that reject all other pins.
-    agents = _settings()["acpx"]
-    routes = {}
-    for agent in ACPX_PARTICIPANT_CATALOG_TRANSPORTS:
-        seat = f"acpx-{agent}-shadow"
-        row = agents[seat]
-        model = None
-        if agent == "grok":
-            model = row["adapter_default_model"]
-        elif agent in {"agy", "glm", "gemma", "deepseek"}:
-            model = row["default_model"]
-        routes[agent] = {"seat": seat, "agent": agent, "model": model}
-    return routes
-
-
-# Keep the existing mutable registry interface. ChainMap writes only to the
-# first dictionary, so the lower mapping can be a read-only live view.
-ACPX_SUPPORTED_PARTICIPANTS: ChainMap[str, dict[str, str | None]] = ChainMap(
-    {}, LiveMapping(_participants),  # type: ignore[arg-type]
-)
 
 
 def _participant_efforts() -> dict[str, str]:

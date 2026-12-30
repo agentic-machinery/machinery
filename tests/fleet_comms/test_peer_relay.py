@@ -93,6 +93,58 @@ def ssh(monkeypatch, tmp_path):
     return calls
 
 
+def _cold_receive(plane, tmp_path, task):
+    # A child interpreter has neither pytest's imported modules nor its host binding override.
+    code = """
+import json, os, sys
+from pathlib import Path
+from lu_machinery import host_context
+host_context.DEFAULT_PATH = Path(os.environ["HOME"]) / "absent"
+from lu_machinery.fleet_comms import peer_relay
+status = peer_relay.main(["--server", sys.argv[1]])
+heavy = {"lu_machinery.agent_runtime.adapters.acpx", "lu_machinery.fleet_comms.fleet_overview",
+         "lu_machinery.session_streams.store", "lu_machinery.dispatcher.worker",
+         "lu_machinery.orchestration.validate_fleet_taxonomy", "lu_machinery.review.security_paths",
+         "lu_machinery.fleet_comms.message_plane", "lu_machinery.fleet_comms.adapter_conformance"}
+print(json.dumps(sorted(heavy.intersection(sys.modules))), file=sys.stderr)
+sys.exit(status)
+"""
+    overrides = tmp_path / "overrides"
+    overrides.mkdir(exist_ok=True)
+    return subprocess.run(
+        [sys.executable, "-c", code, PEER], cwd=Path(__file__).resolve().parents[2],
+        env={"HOME": str(tmp_path), "LU_STATE_ROOT": str(tmp_path), "LU_TASKS_DIR": os.environ["LU_TASKS_DIR"],
+             "FLEET_COMMS_ROOT": str(plane), "LU_CONFIG_DIR": str(overrides),
+             "SSH_ORIGINAL_COMMAND": json.dumps({"verb": "receive", "task": task, "nonce": "a" * 32})},
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+
+
+def test_empty_receive_does_not_load_provider_adapters_or_fleet_overview(plane, tasks, tmp_path):
+    """A fresh forced command must not pay for provider launches or session reporting just to check mail."""
+    tasks(TASK, run_nonce="a" * 32)
+    other = tasks("other-live-worker")
+    with AuthorityService(root=plane) as service:
+        service.publish_message(sender="claude-cto", body="still queued", recipients=(other,))
+    result = _cold_receive(plane, tmp_path, TASK)
+    assert result.returncode == EXIT_OK, result.stderr
+    assert json.loads(result.stdout) == {"delivery": None, "content_included": False}
+    assert json.loads(result.stderr.splitlines()[-1]) == []
+
+
+def test_first_receive_refuses_retired_adapter_pin_before_opening_store(plane, tasks, tmp_path):
+    """An alias can select a forbidden adapter model even when the recipient itself looks safe."""
+    tasks("gemini", run_nonce="a" * 32)
+    overrides = tmp_path / "overrides"
+    overrides.mkdir()
+    (overrides / "agent_defaults.yaml").write_text(
+        "acpx:\n  acpx-agy-shadow: {default_model: kimi-retired, fixed_effort: medium}\n"
+    )
+    result = _cold_receive(plane, tmp_path, "gemini")
+    assert result.returncode == EXIT_ERROR and "kimi-retired" in result.stderr
+    assert not (plane / "comms.sqlite3").exists()
+
+
 def test_placed_worker_publishes_receives_and_acks_on_mains_authority(plane, tasks, ssh, capsys, monkeypatch):
     """Defect class: a placed worker's Fleet publish and receive reach the peer's own empty store
     (channel_not_found), so its messages never reach claude-cto and replies never reach it; or a message sent from

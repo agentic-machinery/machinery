@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+from collections import ChainMap
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -34,6 +35,8 @@ from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
+
+from lu_machinery.config_layer.agent_defaults import LiveMapping, load_agent_defaults
 
 from .retired_seat_admission import (
     BRIDGE_MODE,
@@ -45,6 +48,57 @@ from .retired_seat_admission import (
 
 if TYPE_CHECKING:
     from lu_machinery.fleet.claude_account_lane import ClaudeAccount
+
+# The adapter registry is the only source of ACP provider/model selection.
+# These values describe routes that are already implemented in adapters.acpx; they do
+# not advertise an ACP route for a provider merely because it appears in the
+# broader fleet catalog.  A caller may request only the exact pinned model or
+# effort for a participant that has one.  Unpinned ACP built-ins intentionally
+# retain their adapter-owned defaults and reject model/effort overrides.
+ACPX_PARTICIPANT_CATALOG_TRANSPORTS: dict[str, str] = {
+    "codex": "native_codex",
+    "grok": "native_grok",
+    "claude": "native_claude",
+    "cursor": "cursor",
+    "pool": "opencode",
+    "agy": "agy",
+    "glm": "opencode",
+    "gemma": "opencode",
+    "deepseek": "opencode",
+}
+
+# Keep the adapter and the delivery gate on one live registry and the same
+# invocation snapshot without importing provider launch code to inspect pins.
+_ACP_INVOCATION_DEFAULTS: ContextVar[dict[str, Any] | None] = ContextVar("acp_defaults", default=None)
+
+
+def _acp_settings() -> dict[str, Any]:
+    return _ACP_INVOCATION_DEFAULTS.get() or load_agent_defaults()
+
+
+def _acp_participants() -> dict[str, dict[str, str | None]]:
+    # Admission and serialization require plain dictionary rows. The runner
+    # advertises a model only for participants that reject all other pins.
+    agents = _acp_settings()["acpx"]
+    routes = {}
+    for agent in ACPX_PARTICIPANT_CATALOG_TRANSPORTS:
+        seat = f"acpx-{agent}-shadow"
+        row = agents[seat]
+        model = None
+        if agent == "grok":
+            model = row["adapter_default_model"]
+        elif agent in {"agy", "glm", "gemma", "deepseek"}:
+            model = row["default_model"]
+        routes[agent] = {"seat": seat, "agent": agent, "model": model}
+    return routes
+
+
+# Keep the existing mutable registry interface. ChainMap writes only to the
+# first dictionary, so the lower mapping can be a read-only live view.
+ACPX_SUPPORTED_PARTICIPANTS: ChainMap[str, dict[str, str | None]] = ChainMap(
+    {}, LiveMapping(_acp_participants),  # type: ignore[arg-type]
+)
+
 
 # Legacy ``ask-<name>`` command names and the ACP participant each one selects.
 COMPAT_TARGETS: dict[str, str] = {
@@ -984,8 +1038,6 @@ def _compat_names(seats: Iterable[str | None]) -> list[str]:
 
 
 def _acp_routes(seats: Iterable[str | None]) -> list[dict[str, Any]]:
-    from .adapters.acpx import ACPX_SUPPORTED_PARTICIPANTS
-
     routes = (ACPX_SUPPORTED_PARTICIPANTS.get(str(seat or "").strip().lower()) for seat in seats)
     return [route for route in routes if isinstance(route, dict)]
 

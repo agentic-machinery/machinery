@@ -18,7 +18,6 @@ from lu_machinery.review.model_catalog import (
 from lu_machinery.review.model_catalog import (
     MECHANICAL_ROLES as MECHANICAL_ROLES,
 )
-from lu_machinery.review.security_paths import is_security_sensitive_change
 
 
 class MechanicalAdmissionRefused(ValueError):
@@ -117,6 +116,8 @@ def refuse_mechanical_task(
         refuse("declare narrow owned paths for the mechanical task")
     if any(PurePosixPath(path).is_absolute() or ".." in PurePosixPath(path).parts or "\\" in path for path in owned):
         refuse("owned paths must be repository-relative without traversal")
+    from lu_machinery.review.security_paths import is_security_sensitive_change
+
     if is_security_sensitive_change((), owned):
         refuse("security-sensitive owned paths are excluded")
     if language_lane or (not opaque_recon and (research_track or "").casefold().startswith("l2-uk")):

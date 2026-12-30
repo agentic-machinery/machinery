@@ -46,27 +46,19 @@ from lu_machinery.control_plane.health import authority_collector_payload
 from lu_machinery.control_plane.storage import StoreId, assert_component_supported
 from lu_machinery.control_plane.storage import connect as cp_connect
 from lu_machinery.fleet_comms import peer_relay
-from lu_machinery.fleet_comms.artifacts import validate_plane_root
-from lu_machinery.fleet_comms.efficiency_metrics import (
-    collect_dead_letters_authority,
-    collect_delivery_backlog_authority,
-    collect_efficiency_metrics_authority,
-    collect_stream_bottleneck_metrics,
-)
-from lu_machinery.fleet_comms.fleet_overview import OMITTED
-from lu_machinery.fleet_comms.message_plane import default_plane_root, read_plane_status
 from lu_machinery.fleet_comms.opsec_store import (
     COMMS_RESPONSE_SCHEMA_VERSION,
     batch_tasks_store,
     comms_plane_store,
 )
-from lu_machinery.fleet_comms.paths import PlaneRootAnchorError
+from lu_machinery.fleet_comms.paths import PlaneRootAnchorError, default_plane_root, validate_plane_root
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection
 
 # This package's import name, as ``python -m`` runs it: from this module's unresolved location
 # (design-v1 amendment 1), never __package__.
 _PACKAGE = f"{Path(os.path.abspath(__file__)).parents[1].name}.fleet_comms"
 
+_OMITTED = object()
 EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_NOT_FOUND = 1
@@ -98,6 +90,8 @@ def _json_dump(payload: Any, *, indent: int | None = 2) -> str:
 
 def cmd_plane_status(args: argparse.Namespace) -> int:
     """Dump ``read_plane_status`` JSON (same surface as Monitor API)."""
+    from lu_machinery.fleet_comms.message_plane import read_plane_status
+
     root = Path(args.root).expanduser() if args.root else None
     repo_root = Path(args.repo_root).expanduser() if args.repo_root else None
     telemetry = Path(args.telemetry).expanduser() if args.telemetry else None
@@ -114,17 +108,17 @@ def cmd_plane_status(args: argparse.Namespace) -> int:
 def fleet_status_payload(
     status: dict[str, Any],
     repo_root: Path | None = None,
-    epics_store: Any = OMITTED,
+    epics_store: Any = _OMITTED,
     overview: dict[str, Any] | None = None,
     monitor_url: str | None = None,
 ) -> dict[str, Any]:
     """Return the shared facade status payload for CLI and Monitor callers."""
-    from lu_machinery.fleet_comms.fleet_overview import build_fleet_overview
-
     if overview is None:
+        from lu_machinery.fleet_comms.fleet_overview import OMITTED, build_fleet_overview
+
         overview = build_fleet_overview(
             repo_root=repo_root,
-            epics_store=epics_store,
+            epics_store=OMITTED if epics_store is _OMITTED else epics_store,
             monitor_url=monitor_url,
         )
     return {
@@ -160,6 +154,8 @@ def _short_plane_health(status: dict[str, Any]) -> dict[str, Any]:
 
 def cmd_fleet_status(args: argparse.Namespace) -> int:
     """Facade status: existing plane-status data plus a short health summary."""
+    from lu_machinery.fleet_comms.message_plane import read_plane_status
+
     root = Path(args.root).expanduser() if args.root else None
     repo_root = Path(args.repo_root).expanduser() if args.repo_root else None
     telemetry = Path(args.telemetry).expanduser() if args.telemetry else None
@@ -435,6 +431,8 @@ def _resolve_plane_db(args: argparse.Namespace) -> Path:
 
 def cmd_metrics(args: argparse.Namespace) -> int:
     """Efficiency metrics from durable authority timestamps (no content)."""
+    from lu_machinery.fleet_comms.efficiency_metrics import collect_efficiency_metrics_authority
+
     payload = authority_collector_payload(
         collect_efficiency_metrics_authority, _resolve_plane_db(args),
     )
@@ -444,6 +442,8 @@ def cmd_metrics(args: argparse.Namespace) -> int:
 
 def cmd_bottleneck_metrics(args: argparse.Namespace) -> int:
     """Per-stream lifecycle bottlenecks from task, plane, and GitHub metadata."""
+    from lu_machinery.fleet_comms.efficiency_metrics import collect_stream_bottleneck_metrics
+
     tasks_dir = Path(args.tasks_dir).expanduser() if args.tasks_dir else default_tasks_dir()
     plane_db = _resolve_plane_db(args)
     # Always call the collector: it is fail-open per source and refuses to
@@ -464,6 +464,8 @@ def cmd_bottleneck_metrics(args: argparse.Namespace) -> int:
 
 def cmd_backlog(args: argparse.Namespace) -> int:
     """Pending delivery backlog excluding retired endpoints by default."""
+    from lu_machinery.fleet_comms.efficiency_metrics import collect_delivery_backlog_authority
+
     payload = authority_collector_payload(
         collect_delivery_backlog_authority, _resolve_plane_db(args),
         empty_fields={"total": 0, "by_agent": {}, "by_status": {}, "rows": []},
@@ -475,6 +477,8 @@ def cmd_backlog(args: argparse.Namespace) -> int:
 
 def cmd_dead_letters(args: argparse.Namespace) -> int:
     """Dead-letter inventory (metadata only)."""
+    from lu_machinery.fleet_comms.efficiency_metrics import collect_dead_letters_authority
+
     payload = authority_collector_payload(
         collect_dead_letters_authority, _resolve_plane_db(args),
         empty_fields={"total": 0, "by_reason": {}, "rows": []},
@@ -630,8 +634,8 @@ def _refuse_kimi_recipients(recipients: list[str] | tuple[str, ...]) -> None:
 def _refuse_unreadable_recipient(args: argparse.Namespace) -> int | None:
     """Refuse claim or receive when ``deliveries pending`` classifies the recipient as not drained.
 
-    Calls ``pending_delivery_snapshot`` directly so claim, receive and pending share
-    one classifier with no second roster, alias or task lookup. Only proven
+    A live task is readable regardless of roster or alias membership. For
+    every other name defer to the full pending classifier. Only proven
     ``recipient_not_registered`` and ``recipient_settled`` refuse; unknown standing
     (``recipient_standing_unverified``) and store/probe errors admit so doubt never
     hides mail. Never opens, initializes or writes the store on refusal.
@@ -639,9 +643,12 @@ def _refuse_unreadable_recipient(args: argparse.Namespace) -> int | None:
     from lu_machinery.fleet_comms.authority import (
         RECIPIENT_NOT_REGISTERED_REASON,
         RECIPIENT_SETTLED_REASON,
+        _task_standing,
         pending_delivery_snapshot,
     )
 
+    if _task_standing(args.recipient, include_queue=False) == "live":
+        return None
     snapshot = pending_delivery_snapshot(args.recipient, root=_authority_root(args), limit=1)
     reason = snapshot.get("reason")
     if reason not in {RECIPIENT_NOT_REGISTERED_REASON, RECIPIENT_SETTLED_REASON}:
@@ -1787,7 +1794,7 @@ def cmd_retention(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(*, deliveries_only: bool = False) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=f"python -m {_PACKAGE}",
         description=(
@@ -1808,6 +1815,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
     _add_deliveries_parser(sub)
+    if deliveries_only:
+        return parser
     _add_coordinator_relay_parser(sub)
 
     seat_wait = sub.add_parser(
@@ -2513,7 +2522,7 @@ def cmd_cold_start_board(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
+    parser = build_parser(deliveries_only=(sys.argv[1:] if argv is None else argv)[:1] == ["deliveries"])
     args = parser.parse_args(argv)
     func = getattr(args, "func", None)
     if func is None:
