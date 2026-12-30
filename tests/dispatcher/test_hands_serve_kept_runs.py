@@ -1210,6 +1210,24 @@ def test_a_folder_put_in_place_of_the_link_is_reported(placed):
     assert json.loads((placed.target / worker.NOT_COLLECTED).read_text())["files"] == ["handoff.md"]
 
 
+@pytest.mark.parametrize("own", ["removed", "a link"])
+def test_the_list_survives_a_worker_that_damages_its_own_folder(placed, tmp_path, monkeypatch, own):
+    """Defect class: the list needs the launch's folder, or follows a link out of it, so left files go unreported."""
+    placed.shared.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    damage = f"import os; os.rmdir({str(placed.source)!r})\n"
+    if own == "a link":
+        damage += f"os.symlink({str(outside)!r}, {str(placed.source)!r})\n"
+    placed.write(code=damage + _TOOL)
+    alert = Mock()
+    monkeypatch.setattr(worker.change_audit, "_alert", alert)
+    worker._collect_placed_artifacts(placed.run)
+    assert alert.call_count == 1 and tree_of(outside) == {}
+    if own == "removed":
+        assert json.loads((placed.target / worker.NOT_COLLECTED).read_text())["files"] == ["handoff.md"]
+
+
 @pytest.mark.parametrize("first", ["ended", "crashed"])
 def test_the_next_launch_of_a_run_takes_over_the_folder(placed, first):
     """Defect class: a link left between its creation and the provider's start sends the next launch's files to the old one."""

@@ -3796,8 +3796,8 @@ def _collected_artifacts(record: dict, own: Path, peer_state: Path) -> Iterator[
         try:
             if (link := launch_link()) == str(own):
                 shared.unlink()
-            elif not link and (left := sorted({name for name, *_ in _files_below(shared) - before})):
-                placement._write_json(own / NOT_COLLECTED, {"count": len(left), "files": left[:200]}, root=own)
+            elif not link and not own.is_symlink() and (left := sorted({name for name, *_ in _files_below(shared) - before})):
+                placement._write_json(own / NOT_COLLECTED, {"count": len(left), "files": left[:200]}, root=own.parent)
         except OSError as exc:  # never at the cost of a finished answer
             print(f"placement: artifact_link_unsettled: {type(exc).__name__}", file=sys.stderr)
 
