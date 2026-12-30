@@ -2774,7 +2774,7 @@ class PlacementRun:
         # A read-only run is trusted through its write-boundary receipt. A write run has no boundary (it runs as
         # main runs a write worker), so it lists no receipt; main checks its commits itself before landing them.
         # A run that was stopped in T3 Code settles as cancelled, as after ``dispatch cancel``. None of its files is
-        # used, so neither a missing receipt nor a large output may turn the Stop into a failure.
+        # used, so no missing receipt, large output or full disk may turn the Stop into a failure.
         stopped = seal.get("stopped_in_app") is True and seal.get("exit_status") == STOPPED_IN_APP_EXIT
         if stopped:
             files = {}
@@ -2807,7 +2807,7 @@ class PlacementRun:
         # Main's own budget, checked before the first blob byte is written.
         if total > self.settings.import_budget_bytes:
             raise PlacementImportRefused("import_budget", f"{total} > {self.settings.import_budget_bytes}")
-        if shutil.disk_usage(staged).free - total < self.settings.import_free_floor_bytes:
+        if not stopped and shutil.disk_usage(staged).free - total < self.settings.import_free_floor_bytes:
             raise PlacementImportRefused("import_disk_floor")
         exit_status = seal.get("exit_status")
         if isinstance(exit_status, bool) or not isinstance(exit_status, int):

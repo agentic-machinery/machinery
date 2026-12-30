@@ -69,9 +69,10 @@ state only. Stop works the same way for all of them.
 Today the dispatcher takes `--data-class` only for the Savant test route, so no Claude or Codex order states one and
 every run shows its state only. A separate change has to come first.
 
-A provider can cut a secret in two and send the pieces one after the other. The connector therefore looks at each message
-together with the last 4096 characters before it. If both together look like a secret, the later one is not shown. Pieces
-with other words between them are not recognised.
+A provider can cut a secret into pieces and send them one after the other. The connector therefore looks at each message
+together with the last messages before it, up to 4096 characters, starting at each of them. If they look like a secret
+together, the last one is not shown. The connector keeps these words beside the saved position, so another connector
+goes on with them after a restart. Pieces with other words between them are not recognised.
 
 The supervisor decides once, before the worker starts. A project changes its place through the list alone. The names of
 private projects stand in the settings of the server and never in this repository. Test:
@@ -93,8 +94,10 @@ them. A stronger separation is on the list for the security work after 4 January
 | Settings unreadable, or a provider other than Claude and Codex | Direct start. The worker's stderr names unreadable settings. |
 | T3 Code is down | Direct start. The conversation appears once T3 Code answers. |
 | The answer to the request is lost | The same request again. One conversation, one run. |
-| Stop is pressed before the supervisor has noted the conversation | It waits for the note, which normally takes less than a second. After ten seconds T3 Code gives up on the connector. Then use `dispatch cancel`. |
-| T3 Code does not name the turn that is running | The worker is shown. A Stop is not believed, and the conversation says to use the dispatcher. |
+| T3 Code's access cannot be read in the way of v0.1.18 | Direct start without a conversation. The worker's stderr says so. |
+| An answer of T3 Code names another conversation | It is not believed. The supervisor asks again, and the connector finds its worker without that answer. |
+| T3 Code does not prove which turn is running | The worker is shown. A Stop is not believed, and the conversation says to use the dispatcher. |
+| Somebody types a worker's order into another conversation | That one says that no running worker belongs to it. |
 | Model or sign-in is not the ordered one | The launch is refused: `t3_model_mismatch` or `t3_account_mismatch`. An alias and its catalog name are the same model. An order without an account name has to use the host's own login. |
 | T3 Code stops or crashes | The worker runs on. After its restart T3 Code continues the conversation by itself. |
 | T3 Code crashes more than three times in five minutes | T3 Code waits for a message. Any message continues the display. |
@@ -106,14 +109,17 @@ A place is free again only when the dispatcher has proved the end: the unit is i
 its seal is present. A Stop in T3 Code changes none of these steps.
 
 A Stop is told apart from a typed message by T3 Code's own record. T3 Code cancels the turn in both cases, but it
-records an interrupt request only for a Stop. The connector asks T3 Code which turn is running when its prompt comes. It
-takes only an interrupt request of that turn and this conversation, looks for it back to the beginning of the
-conversation, and ignores one that a retry took back. If the record cannot be read, the worker runs on and the
-conversation says to use the dispatcher.
+records an interrupt request only for a Stop. It takes only an interrupt request of this conversation and this turn,
+looks for it back to the beginning of the conversation, and ignores one that a retry took back.
+
+A prompt does not name its turn, and an answer of T3 Code can be late. So the connector believes a turn only if its
+newest message stands in the prompt and comes after the last message that was proved in this way. It asks until T3 Code
+shows that, but not after the turn was cancelled. If the turn is not proved or the record cannot be read, the worker
+runs on and the conversation says to use the dispatcher.
 
 After a Stop the dispatcher settles the run as after `dispatch cancel`. It takes the end and the memory from the seal,
 fetches the unfinished work of a write order, and reads none of the worker's other output. So neither a missing receipt
-nor a very large output turns a Stop into a failure.
+nor a very large output nor a full disk turns a Stop into a failure.
 
 ## The task record
 
@@ -165,6 +171,9 @@ line twice and none missing.
 - The first answer to the launch request was dropped. The second request found the same conversation.
 - A message was typed while the worker ran, once queued and once as an interruption. The worker ran on. A Stop after that
   ended it.
+- After the second round of the review: the ID that the supervisor derives is the one T3 Code gave. The turn was proved
+  for the first prompt, for two typed messages with the same words and after a `SIGKILL` of T3 Code. A Stop after each of
+  the two runs reached the worker.
 
 ### Write orders
 
@@ -212,8 +221,10 @@ The council's second vote on 29 December 2026 was no. This is what became of eac
 | A Stop is believed from stderr | repaired | The same test, case `lookalike`, and `test_the_seal_names_a_stop_only_if_there_was_one` |
 | The default Claude order is not checked for its account | repaired | `test_the_default_claude_order_runs_on_the_hosts_own_login` |
 | Found by us: a stopped write worker could go on editing for up to 30 seconds | repaired | `test_a_stopped_write_worker_does_not_go_on_editing` |
-| Found by the review: a conversation could claim another's worker, a Stop could be lost beside its prompt or taken for another turn | repaired | `test_only_the_proved_conversation_shows_and_stops_a_worker`, `test_a_stop_that_comes_together_with_its_prompt_is_kept`, `test_a_stop_is_found_wherever_it_stands_and_only_this_one` |
-| Found by the review: a secret in two pieces, a stopped run with a large output | repaired | `test_a_secret_in_two_pieces_is_not_shown_whole`, `test_only_a_stop_changes_what_a_run_does_and_how_it_settles`, case `stopped-large` |
+| Found by the review: a conversation could claim another's worker, also because two wrong answers agree, or call a running worker ended | repaired | `test_only_the_workers_own_conversation_shows_and_stops_it`, `test_a_start_is_repeated_until_one_conversation_is_read_back`, case `foreign` |
+| Found by the review: a Stop could be lost beside its prompt, or one of an earlier turn be believed | repaired | `test_a_stop_that_comes_together_with_its_prompt_is_kept`, `test_a_stop_of_an_earlier_turn_never_ends_the_worker`, `test_a_stop_is_found_wherever_it_stands_and_only_this_one` |
+| Found by the review: a secret in pieces | repaired | `test_a_secret_in_pieces_is_not_shown_whole` |
+| Found by the review: a stopped run with a large output or on a full disk | repaired | `test_only_a_stop_changes_what_a_run_does_and_how_it_settles`, cases `stopped-large` and `stopped-full-disk` |
 | Found by us: the drafts wrote Codex's model into every task record, also with the setting off | taken out | Switched off, no record may change. It needs a change of its own. |
 | No trial with write orders | done | [Write orders](#write-orders) |
 | #4105 changed the same line | done | Both parts are on main's current state |

@@ -11,8 +11,10 @@ The connector holds the memory of one process for each worker.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -44,11 +46,14 @@ _STOP_ANSWER_S = 7.0  # not-a-parameter: T3 Code v0.1.18 gives an ACP agent 10 s
 _ITEMS = 100  # not-a-parameter: the largest page that T3 Code v0.1.18 returns
 _PAGES = 50  # not-a-parameter: ends a search for a Stop if T3 Code never says that a page is the last
 _LINE_BYTES = 1 << 20  # not-a-parameter: longest provider event that is shown
-_TAIL = 4096  # not-a-parameter: how much of the earlier words is searched together with the next ones for a secret
+_SAID = 4096  # not-a-parameter: how much of the earlier words is searched together with the next ones for a secret
+_PIECES = 100  # not-a-parameter: and into how many pieces a secret may be cut
+_PROMPT = 400  # not-a-parameter: enough of a message's text to know it again in the prompt
 _NOTE = "This conversation shows a running worker. Messages do not reach it. Stop ends it.\n\n"
 _SILENT = "This conversation shows only the state of a running worker. Messages do not reach it. Stop ends it.\n\n"
 _UNSUPPORTED = {"code": -32601, "message": "Unsupported method"}
 _ENDED = "This worker has ended. The dispatcher has its result."
+_NOBODY = "No running worker belongs to this conversation. The dispatcher has the results."
 _WITHHELD = "(Not shown: together with the words before it this could be a secret.)\n\n"
 
 
@@ -144,12 +149,24 @@ def _words_allowed(run: Path, spec: TaskSpec, settings: dict[str, Any]) -> bool:
             and str(spec.options.get("data_class")).startswith("public-"))
 
 
+def _thread_of(token: str, key: str) -> str:
+    """The ID that T3 Code v0.1.18 gives the conversation of this client and key: ``launchCommandId`` in its source.
+
+    Known before T3 Code is asked, so no answer of T3 Code can put the worker into another conversation.
+    """
+    claims = token.strip().partition(".")[0]
+    session = json_depth.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)), max_depth=_DEPTH)["sid"]
+    if not isinstance(session, str) or not session:
+        raise ValueError("no session")
+    named = json.dumps([f"client:{session}", key], separators=(",", ":"))
+    return f"mcp:launch:{hashlib.sha256(named.encode()).hexdigest()}"
+
+
 class Conversation:
     """The supervisor's side: ask for the conversation beside the running provider, and look for a Stop."""
 
-    def __init__(self, root: Path, key: str, spec: TaskSpec, settings: dict[str, Any]) -> None:
-        self.stop_file = root / f"{key}.stop"
-        self.thread_file = root / f"{key}.thread"
+    def __init__(self, root: Path, key: str, thread: str, spec: TaskSpec, settings: dict[str, Any]) -> None:
+        self.stop_file, self.thread = root / f"{key}.stop", thread
         self.ended = threading.Event()
         self.arguments = dict(
             projectId=settings["project"], clientRequestId=key, title=f"{spec.agent} · {spec.mode} · {key[:6]}",
@@ -168,13 +185,11 @@ class Conversation:
         while not self.ended.is_set():
             with contextlib.suppress(*_UNAVAILABLE):
                 # T3 Code derives the conversation from this client and the key, so asking again finds the first one.
-                receipt = client.call("launch", **self.arguments)
+                client.call("launch", **self.arguments)
                 # An answer alone does not prove it. Read back that this key has one conversation, and that it is ours.
                 item, = [row for old in (False, True) for row in client.call("list", **target, archived=old)["threads"]]
                 if (item["threadId"], item["providerInstanceId"], item["projectId"]) == (
-                        receipt["threadId"], INSTANCE, target["projectId"]):
-                    # No connector shows or stops the worker before this names its conversation.
-                    placement._write_json(self.thread_file, {"thread": item["threadId"]}, root=self.thread_file.parent)
+                        self.thread, INSTANCE, target["projectId"]):
                     return
             self.ended.wait(_RETRY_S)
 
@@ -196,14 +211,22 @@ def open_run(peer: Path, spec: TaskSpec, record: dict[str, Any], number: int,
         return None
     verify(spec, invocation, record)
     h = placement.run_hash(spec.task_id, record["run_nonce"])
+    key = f"{h}-{number}"
     with contextlib.suppress(OSError):
         for old in root.iterdir():
             if (match := re.match(_KEY + r"\.", old.name)) and not (peer / "runs" / match[1]).exists():
                 old.unlink(missing_ok=True)  # the run was released
     if _words_allowed(peer / "runs" / h, spec, settings):
         with contextlib.suppress(OSError):  # without this file the connector shows the state only
-            (root / f"{h}-{number}.words").touch(mode=0o600)
-    return Conversation(root, f"{h}-{number}", spec, settings)
+            (root / f"{key}.words").touch(mode=0o600)
+    try:
+        thread = _thread_of(settings["token"].read_text(), key)
+        # The connector finds its worker by this file alone, never by what somebody typed.
+        placement._write_json(root / f"{key}.thread", {"thread": thread}, root=root)
+    except (OSError, ValueError, LookupError, TypeError, RecursionError):
+        print("t3: unreadable access, no conversation", file=sys.stderr)
+        return None
+    return Conversation(root, key, thread, spec, settings)
 
 
 # --- The connector, started by T3 Code ---
@@ -238,39 +261,45 @@ class Worker:
         self.launch = self.run / "launches" / match[2]
         self.state = root / "t3" / f"{key}.json"
         self.stop_file = self.state.with_suffix(".stop")
-        self.tail: str | None = None  # the last words that were shown
+        self.said: list[str] = []  # the last words that the conversation shows
+        self.message = -1  # where the newest message stands whose turn was proved
         self.words = self.state.with_suffix(".words").exists()  # the supervisor decided it before the start
         self.cgroups = cgroups
 
-    def claim(self, thread: str) -> int | None:
-        """How much of the output this conversation has shown. None until the supervisor has proved whose worker it is.
-
-        The launch's key alone proves nothing: anybody can type it into another conversation.
-        """
+    def claim(self) -> int:
+        """How much of the output the conversation has shown, by any connector."""
         if not self.launch.is_dir():
             raise FileNotFoundError(self.launch)
-        try:
-            proved = placement._read_json(self.state.with_suffix(".thread"))["thread"]
-        except FileNotFoundError:
-            return None
-        if proved != thread:
-            raise ValueError("another conversation shows this worker")
         with contextlib.suppress(FileExistsError):
-            placement._write_json(self.state, {"thread": thread, "shown": 0}, root=self.state.parent, exclusive=True)
-        return int(placement._read_json(self.state)["shown"])
+            placement._write_json(self.state, {"shown": 0, "said": [], "message": -1}, root=self.state.parent,
+                                  exclusive=True)
+        state = placement._read_json(self.state)
+        self.said, self.message = list(state["said"]), int(state["message"])
+        return int(state["shown"])
+
+    def save(self, shown: int) -> None:
+        """Not synced: after a power loss a message is shown twice."""
+        part = self.state.with_suffix(".part")
+        part.write_text(json.dumps({"shown": shown, "said": self.said, "message": self.message}))
+        part.replace(self.state)
 
     def _clean(self, spoken: bool, text: str) -> str:
-        """The text without secrets. A provider can also cut one in two, so look at it together with the words before.
+        """The text without secrets. A provider can also cut one into pieces, so look at it after the words before.
 
-        The first part is shown by then. Without the second it is no secret.
+        The first pieces are shown by then. Without the last one they are no secret.
         """
         clean = redact_text(text) or ""
-        if spoken:
-            before, words = self.tail or "", clean.strip()
-            if redact_text(before + words) != f"{redact_text(before)}{redact_text(words)}":
-                self.tail = ""
-                return _WITHHELD
-            self.tail = (before + words)[-_TAIL:]
+        if spoken and (words := clean.strip()):
+            start = words[:_SAID]
+            alone = redact_text(start)
+            for first in range(len(self.said)):  # joined to an ordinary word, the start of a secret is not found
+                before = "".join(self.said[first:])
+                if redact_text(before + start) != f"{redact_text(before)}{alone}":
+                    self.said = []
+                    return _WITHHELD
+            self.said = [*self.said[-_PIECES:], words[-_SAID:]]
+            while sum(map(len, self.said)) > _SAID:
+                del self.said[0]
         return clean + "\n\n"
 
     def read(self, shown: int) -> Iterator[tuple[int, str]]:
@@ -282,11 +311,7 @@ class Worker:
         except FileNotFoundError:
             return
         with stream:
-            if self.tail is None:  # a new connector: read the words before that position once more, but do not show them
-                self.tail = ""
-                stream.seek(max(0, shown - _LINE_BYTES))
-            else:
-                stream.seek(shown)
+            stream.seek(shown)
             while line := stream.readline(_LINE_BYTES):
                 text = ""
                 if line.endswith(b"\n"):
@@ -298,8 +323,7 @@ class Worker:
                     while not line.endswith(b"\n"):
                         if not (line := stream.readline(_LINE_BYTES)):
                             return
-                if stream.tell() > shown:
-                    yield stream.tell(), text
+                yield stream.tell(), text
 
     def end(self) -> dict[str, Any] | None:
         """How the run ended, once its unit is proved gone. The seal is written after the main process exits."""
@@ -323,14 +347,13 @@ def _said(text: str) -> dict[str, Any]:
     return {"say": text, "result": {"stopReason": "end_turn"}}
 
 
-def _find(root: Path, thread: str, text: str) -> str | None:
-    """The launch of this conversation. T3 Code's own prompt after a restart does not name it."""
-    for state in (root / "t3").glob("*.json"):
+def _find(root: Path, thread: str) -> str | None:
+    """The launch whose conversation this is, as its supervisor noted it before T3 Code was asked."""
+    for note in (root / "t3").glob("*.thread"):
         with contextlib.suppress(FileNotFoundError):  # the next start removes the files of released runs
-            if re.fullmatch(_KEY, state.stem) and placement._read_json(state).get("thread") == thread:
-                return state.stem
-    match = re.search(rf"\bDispatch {_KEY}\b", text)
-    return f"{match[1]}-{match[2]}" if match else None
+            if re.fullmatch(_KEY, note.stem) and placement._read_json(note).get("thread") == thread:
+                return note.stem
+    return None
 
 
 def _read_thread(root: Path, thread: str, **more: Any) -> dict[str, Any]:
@@ -342,7 +365,7 @@ def _read_thread(root: Path, thread: str, **more: Any) -> dict[str, Any]:
         raise RuntimeError("no settings")
     client = Local(settings["port"], settings["token"], settings["project"], 2)  # not-a-parameter: part of those 10 seconds
     try:
-        page = client.call("read", threadId=thread, view="activity", maxCharsPerItem=1, **more)
+        page = client.call("read", threadId=thread, view="activity", limit=_ITEMS, maxCharsPerItem=_PROMPT, **more)
     except _UNAVAILABLE as exc:
         raise RuntimeError("no answer from T3 Code") from exc
     if page["thread"]["threadId"] != thread:
@@ -350,11 +373,22 @@ def _read_thread(root: Path, thread: str, **more: Any) -> dict[str, Any]:
     return page
 
 
-def _turn(root: Path, thread: str) -> str | None:
-    """The turn that T3 Code is running in this conversation. None if it does not say."""
-    with contextlib.suppress(RuntimeError, LookupError, TypeError):
-        run = _read_thread(root, thread, limit=1)["thread"]["activeRunId"]
-        return run if isinstance(run, str) else None
+def _turn(root: Path, thread: str, prompt: str, worker: Worker) -> str | None:
+    """The turn that this prompt belongs to, or None if T3 Code's answer does not prove one.
+
+    A prompt does not name its turn. So the newest message of the turn that T3 Code calls active has to stand in the
+    prompt, and to come after the last one that did. An answer that is late, or about another turn, fails one of both.
+    """
+    with contextlib.suppress(RuntimeError, LookupError, TypeError, AttributeError):
+        page = _read_thread(root, thread)
+        run = page["thread"]["activeRunId"]
+        message = [item for item in page["items"] if item["type"] in ("user_message", "notification")
+                   and item["runId"] == run and item["sourceThreadId"] == thread][-1]
+        # T3 Code puts a line of its own before what it says to a provider after a restart.
+        text = (message["text"].partition("\n")[2] if message["type"] == "notification" else message["text"]).strip()
+        if isinstance(run, str) and text and text in prompt and message["position"] > worker.message:
+            worker.message = int(message["position"])
+            return run
     return None
 
 
@@ -362,17 +396,17 @@ def _stop_recorded(root: Path, thread: str, run: str | None) -> bool:
     """Whether T3 Code recorded a Stop of this turn. It also cancels a turn to restart it with a typed message.
 
     It records only a Stop, before it cancels. The record can be older than the newest page, so read back to the start
-    of the conversation. The turn was read when its prompt came, so an answer about another one proves nothing.
+    of the conversation. The turn is known before the cancel, so an answer about another one proves nothing.
     """
     if run is None:
-        raise RuntimeError("T3 Code did not name the turn")
+        raise RuntimeError("the turn is not proved")
     before: dict[str, int] = {}
     for _ in range(_PAGES):
-        page = _read_thread(root, thread, limit=_ITEMS, **before)
+        page = _read_thread(root, thread, **before)
         for item in page["items"]:
             # A retry of the turn cancels the record of an earlier Stop.
             if (item["type"] == "run_interrupt_request" and item["runId"] == run
-                    and item.get("sourceThreadId", thread) == thread and item.get("status") != "cancelled"):
+                    and item["sourceThreadId"] == thread and item["status"] != "cancelled"):
                 return True
         if page.get("earlierPosition") is None:
             return False
@@ -408,38 +442,34 @@ class Connector:
         self.send(method="session/update", params={"sessionId": session, "update": update})
 
     def follow(self, session: str, text: str) -> dict[str, Any]:
-        key = _find(self.root, self.thread, text)
+        key = _find(self.root, self.thread)
         if key is None:
-            return _said(_ENDED)
+            return _said(_NOBODY)
         worker = Worker(self.root, key)
-        run = _turn(self.root, self.thread)
         try:
-            while (shown := worker.claim(self.thread)) is None:
-                if worker.end() is not None:
-                    return _said(_ENDED)
-                time.sleep(_POLL_S / 5)  # a Stop waits in the pipe
+            shown = worker.claim()
         except FileNotFoundError:
             return _said(_ENDED)
+        run = None
         if worker.end() is None:
             self.say(session, _NOTE if worker.words else _SILENT)
         stopping: float | None = None
         while True:
+            # Never after its cancel, which a turn found then could fit by chance.
+            if run is None and (run := _turn(self.root, self.thread, text, worker)):
+                worker.save(shown)
             outcome = worker.end()  # read before the output, so nothing written before the end is missed
             for position, message in worker.read(shown):
                 if message:
                     self.say(session, message)
                 shown = position
-                # Not synced: after a power loss a message is shown twice.
-                part = worker.state.with_suffix(".part")
-                part.write_text(json.dumps({"thread": self.thread, "shown": shown}))
-                part.replace(worker.state)
+                worker.save(shown)
             if outcome is not None:
                 return outcome
             if stopping is not None and time.monotonic() >= stopping:
                 self.say(session, "Stopping. The dispatcher proves the end.")
                 return {"result": {"stopReason": "cancelled"}}
             request = self.receive(_POLL_S)
-            run = run or _turn(self.root, self.thread)
             if request is None:
                 continue
             if request.get("method") != "session/cancel":
