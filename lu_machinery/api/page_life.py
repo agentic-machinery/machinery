@@ -96,6 +96,7 @@ _ACTIVE_TASK_STATUSES = (*sorted(dispatch_admission.ACTIVE_STATUSES), "queued", 
 _PLAN_FP_KEYS = page_state.PLAN_FIELDS
 _DEFAULT_PUBLIC_BASELINE_PATH = "plans/teacher-reads/before-check.json"
 _LINK_REPAIRS_DIR = "plans/link-repairs"
+_TEXT_REPAIRS_DIR = "plans/text-repairs"
 _DEFAULT_PLANNED_LISTS: dict[str, dict[str, Any]] = {
     "a1": {
         "path": "plans/a1-course/lessons.tsv",
@@ -1132,7 +1133,7 @@ def _workflow_git_prefixes(workflows: Sequence[Mapping[str, Any]]) -> list[str]:
         elif isinstance(pub_cfg, Mapping):
             _add_template(pub_cfg.get("path"), kind)
         _add_template(_DEFAULT_PUBLIC_BASELINE_PATH, kind)
-        prefixes.add(_LINK_REPAIRS_DIR)
+        prefixes.update((_LINK_REPAIRS_DIR, _TEXT_REPAIRS_DIR))
         for step in wf["steps"]:
             proof = step["proof"]
             _add_template(proof.get("path"), kind)
@@ -2824,6 +2825,7 @@ def _update_histories(
     now: datetime,
     since: datetime | None = None,
     link_repairs_by_page: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    text_repairs_by_page: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> None:
     """Complete each page's permanent record from what this refresh found and put its state on the page.
 
@@ -2888,7 +2890,8 @@ def _update_histories(
             logging.getLogger(__name__).warning("page history of %s not read or written: %s", key, fault)
         if key in pages:
             repairs = (link_repairs_by_page or {}).get(key, ())
-            pages[key]["history"] = _shown_history(complete, fault, messages_reason, repairs)
+            texts = (text_repairs_by_page or {}).get(key, ())
+            pages[key]["history"] = _shown_history(complete, fault, messages_reason, repairs, texts)
 
 
 _SCANNED: dict[bytes, bool] = {}
@@ -2916,6 +2919,7 @@ def _shown_history(
     fault: str | None,
     messages_reason: str | None,
     link_repairs: Sequence[Mapping[str, Any]] = (),
+    text_repairs: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """The record as the calls show it; its public tasks stand in the page's ``tasks``."""
     messages = record["fleet_messages"]
@@ -2940,6 +2944,7 @@ def _shown_history(
         "messages_total": len(messages),
         "messages_reason": messages_reason,
         "link_repairs": [dict(row) for row in reversed(link_repairs)],
+        "text_repairs": [{**row, "sentence_count": len(row["sentences"])} for row in reversed(text_repairs)],
     }
 
 
@@ -3865,20 +3870,26 @@ def _evaluate_places(
     }
 
 
-def _page_link_repairs(root: Path, public_key: str) -> list[dict[str, Any]] | None:
-    """Read and validate plans/link-repairs/<page>.json. Returns [] when absent, None when invalid."""
-    path = _resolve_under(root, f"{_LINK_REPAIRS_DIR}/{public_key}.json")
-    if path is None or not path.exists():
-        return []
-    raw = _read_regular_bytes(path, max_bytes=_MAX_WORKFLOW_BYTES)
-    if raw is None:
-        return None
+def _page_repairs(root: Path, public_key: str) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
+    """Read and validate a page's link repairs and text repairs. Each is [] when absent, None when invalid."""
     from lu_machinery.ops import page_proof  # noqa: PLC0415  # lazy-ok: the publisher imports this reader
 
-    try:
-        return page_proof.parse_link_repairs(public_key, raw) or []
-    except (page_state.Invalid, ValueError):
-        return None
+    raws: list[bytes | None] = []
+    unreadable: list[bool] = []
+    for folder in (_LINK_REPAIRS_DIR, _TEXT_REPAIRS_DIR):
+        path = _resolve_under(root, f"{folder}/{public_key}.json")
+        present = path is not None and path.exists()
+        raws.append(_read_regular_bytes(path, max_bytes=_MAX_WORKFLOW_BYTES) if path is not None and present else None)
+        unreadable.append(present and raws[-1] is None)
+    found: list[list[dict[str, Any]] | None] = []
+    for parse, raw, other, bad in zip(
+        (page_proof.parse_link_repairs, page_proof.parse_text_repairs), raws, reversed(raws), unreadable, strict=True,
+    ):
+        try:
+            found.append(None if bad else parse(public_key, raw, other) or [])
+        except (page_state.Invalid, ValueError):
+            found.append(None)
+    return found[0], found[1]
 
 
 @lru_cache(maxsize=1024)
@@ -5433,7 +5444,7 @@ def page_paths(root: Path, kind: str, slug: str) -> tuple[set[str], set[str]] | 
             if page_state.VERSIONED.fullmatch(page):
                 exact.add(f"site/page-versions/{page}/index.json")
                 folders.update(folder + "/" for folder in page_state.directories(page))
-            exact.add(f"{_LINK_REPAIRS_DIR}/{page}.json")
+            exact.update(f"{folder}/{page}.json" for folder in (_LINK_REPAIRS_DIR, _TEXT_REPAIRS_DIR))
             return exact, folders
     return None
 
@@ -5508,6 +5519,7 @@ def collect_page_life_snapshot(
     all_tasks, verdicts_by_pr, verdicts_by_page = task_index.tasks, task_index.verdicts_by_pr, task_index.verdicts_by_page
     histories: dict[str, tuple[dict[str, Any], str | None]] = {}
     link_repairs_by_page: dict[str, list[dict[str, Any]]] = {}
+    text_repairs_by_page: dict[str, list[dict[str, Any]]] = {}
     read_history = look.read_history if look and look.read_history else partial(_load_history, ctx.roots.batch_state_dir)
     history_rows: dict[str, dict[str, list[dict[str, Any]]]] = {}
 
@@ -5741,7 +5753,8 @@ def collect_page_life_snapshot(
             page_exact_paths, page_dir_prefixes = _collect_page_paths_and_dirs(
                 {**wf, "steps": steps}, kind=kind, slug=slug,
             )
-            page_exact_paths.add(f"{_LINK_REPAIRS_DIR}/{_public_page(wf, slug)}.json")
+            page_exact_paths.update(
+                f"{folder}/{_public_page(wf, slug)}.json" for folder in (_LINK_REPAIRS_DIR, _TEXT_REPAIRS_DIR))
             page_pr_set: set[int] = set()
             page_commits_by_pr: dict[int, list[dict[str, Any]]] = {}
             for rel_p in page_exact_paths:
@@ -5826,9 +5839,11 @@ def collect_page_life_snapshot(
             record, record_fault = read_history(page_key)
             public_key = _public_page(wf, slug)
             versions = _page_versions(root, public_key, listed)
-            page_link_repairs = _page_link_repairs(root, public_key)
+            page_link_repairs, page_text_repairs = _page_repairs(root, public_key)
             if page_link_repairs:
                 link_repairs_by_page[page_key] = page_link_repairs
+            if page_text_repairs:
+                text_repairs_by_page[page_key] = page_text_repairs
             current_page_inputs = (
                 _current_page_inputs(root, public_key, page_rel, listed) if page_link_repairs else None
             )
@@ -6599,6 +6614,7 @@ def collect_page_life_snapshot(
         all_tasks=all_tasks, private_tasks=task_index.private_page_tasks, verdicts_by_page=verdicts_by_page,
         fleet_repos=task_index.fleet_repos, now=clock, since=look.since if look else None,
         link_repairs_by_page=link_repairs_by_page,
+        text_repairs_by_page=text_repairs_by_page,
     )
     pages_by_key.update(coverage)
     return {

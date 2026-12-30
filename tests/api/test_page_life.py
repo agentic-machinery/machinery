@@ -4709,6 +4709,47 @@ def test_non_link_edit_with_link_repair_receipt_still_marks_steps_outdated(
     assert snapshot["pages"]["life/skovoroda"]["steps"][0]["reason"] == "outdated", tamper
 
 
+def test_page_history_shows_text_repairs_with_date_and_number_of_sentences(tmp_path: Path) -> None:
+    """A text repair stands in the page's history beside its link repair. A damaged receipt shows nothing."""
+    ctx = fixture_context(tmp_path)
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    wf["kind"] = "life"
+    wf["url_template"] = "/bio/{slug}/"
+    _write_json(repo / "plans/workflow/life.json", wf)
+    entry_rel = "site/src/data/bio/entries/skovoroda/entry.json"
+    _write_json(repo / entry_rel, {"published": True, "title": "Григорій Сковорода"})
+    run = {"task": "reader-1", "sha256": "d" * 64}
+
+    def text(before: str, after: str, day: str, count: int) -> dict[str, Any]:
+        return {"date": day, "before_sha256": before * 64, "after_sha256": after * 64, "sentences": [
+            {"old": f"Старе {n}.", "new": f"Нове {n}.", "point": "1", "authority": "СУМ-20", "comparison": run, "reading": run}
+            for n in range(count)]}
+
+    link = {"date": "2026-12-28", "before_sha256": "2" * 64, "after_sha256": "3" * 64, "links": [
+        {"old": "https://old.example.org/a", "new": "https://new.example.org/a", "reason": "Dead."}]}
+    texts = [text("1", "2", "2026-12-27", 2), text("3", "4", "2026-12-29", 1)]
+    _write_json(repo / "plans/link-repairs/bio/skovoroda.json",
+                {"schema": "link-repairs.v1", "page": "bio/skovoroda", "repairs": [link]})
+    receipt = repo / "plans/text-repairs/bio/skovoroda.json"
+    _write_json(receipt, {"schema": "text-repairs.v1", "page": "bio/skovoroda", "repairs": texts})
+    _git_commit_all(repo, "Repair three sentences (#102)")
+
+    snapshot = page_life.collect_page_life_snapshot(ctx, repo_root=repo)
+    page = snapshot["pages"]["life/skovoroda"]
+    assert [(row["date"], row["sentence_count"]) for row in page["history"]["text_repairs"]] == [("2026-12-29", 1), ("2026-12-27", 2)]
+    assert page["history"]["text_repairs"][1]["sentences"] == texts[0]["sentences"]
+    assert page["history"]["link_repairs"] == [link]
+    assert 102 in {pr["number"] for pr in page["pull_requests"]}
+    detail = page_life.project_detail_response(page_life.packed_snapshot(snapshot), kind="life", slug="skovoroda")
+    assert detail is not None and detail["page"]["history"]["text_repairs"] == page["history"]["text_repairs"]
+
+    receipt.write_text("{damaged")
+    history = page_life.collect_page_life_snapshot(ctx, repo_root=repo)["pages"]["life/skovoroda"]["history"]
+    assert history["text_repairs"] == [] and history["link_repairs"] == [link]
+
+
 def test_page_life_markdown_link_repair_keeps_proved_steps_current(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Defect class: Markdown [text](url) closing ')' and trailing punctuation must not mark proved steps outdated."""
     old_url = "https://old.example.org/a"

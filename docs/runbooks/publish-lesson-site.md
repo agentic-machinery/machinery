@@ -133,6 +133,17 @@ Wayback Machine snapshot, `archive.org` item, `archive.today` mirror, or `perma.
 passes, the page keeps its version number, previously proved steps remain valid in `page_life` and `page_history`,
 and the Monitor history shows the repair entry with its date.
 
+## A few judged mistakes in an old life
+
+A life in `before-check.json` can go public with judged sentences repaired and nothing else changed. Append an entry to
+`plans/text-repairs/bio/<slug>.json` with the fields of a link repair, but `sentences` (at most ten) for `links`:
+
+    {"old": "<whole sentence>", "new": "<whole sentence>", "point": "<judged point>", "authority": "<Правопис 2019, § and words>",
+     "comparison": {"task": "<finished run>", "sha256": "<digest of its answer>"}, "reading": {"task": "…", "sha256": "…"}}
+
+Another company runs both. Its order lists each new sentence as `- [<8 hex>] …` with its paragraph; its JSON lines answer
+`id` with `verdict`, and `must`. To delete, set `new` to `""` and omit `comparison`. Headings, pictures, links and new items wait.
+
 ## Reading the result
 
 The Monitor and publisher check the version index against all inputs to the selected edition, including audio.
