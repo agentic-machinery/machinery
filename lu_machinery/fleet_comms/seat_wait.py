@@ -42,7 +42,7 @@ import sys
 import weakref
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic, sleep
@@ -52,7 +52,7 @@ from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 
 from lu_machinery import cto_safe_mode
-from lu_machinery.common import json_depth
+from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
 from lu_machinery.config_layer.loader import ConfigLayerError, packaged_config_path, read_runtime_yaml
 from lu_machinery.dispatcher import queue as dispatch_queue
@@ -82,6 +82,7 @@ from lu_machinery.orchestration.dispatch_admission import (
     orchestrator_stream,
     read_regular_task_record_bytes,
 )
+from lu_machinery.orchestration.task_family.storage import atomic_write_json
 
 _SAFE_SENDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 _UNPRINTABLE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
@@ -2667,6 +2668,62 @@ def _deserialize_repo_cache_entry(raw: Mapping[str, Any]) -> tuple[float, bool, 
     return float(fetched_at), include_open, pr_numbers, batch
 
 
+def _read_watched_prs(
+    client: github_client.GitHubClient, numbers: dict[str, set[int]], branches: dict[str, set[str]], login: str | None,
+) -> dict[str, pr_wait.RepoPRBatch]:
+    """One lightweight branch index, then the ordinary PR fields for just the watched numbers."""
+    repos = sorted(numbers)
+    prefixes = {}
+    for i, repo in enumerate(repos):
+        if not _REPO_SLUG_RE.fullmatch(repo):
+            raise ValueError("invalid_repository")
+        owner, name = repo.split("/")
+        prefixes[repo] = f'r{i}: repository(owner:"{owner}",name:"{name}")'
+
+    def query(fields: dict[str, str], fragment: str = "") -> dict[str, Any]:
+        body = " ".join(f"{prefixes[r]} {{ {field} }}" for r, field in fields.items())
+        if not body:
+            return {}
+        document = f"query {{ rateLimit {{ cost }} viewer {{ login }} {body} }}" + fragment
+        result = client.request("POST", "graphql", payload={"query": document}, fresh=True)
+        absent = result.reason == "graphql_errors" and all(e["type"] == "NOT_FOUND" for e in result.value["errors"])
+        return dict((result.value if absent else result.require_fresh())["data"])
+
+    index = query({
+        r: "pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: DESC})"
+           " { pageInfo { hasNextPage } nodes { number isCrossRepository headRefName } }"
+        for r in repos if branches[r]
+    })
+    truncated, discovered = set(), set()
+    for i, repo in enumerate(repos):
+        if not branches[repo] or not index.get(f"r{i}"):
+            continue
+        page = index[f"r{i}"]["pullRequests"]
+        if page["pageInfo"]["hasNextPage"]:
+            truncated.add(repo)
+        for node in page["nodes"]:
+            if node["headRefName"] in branches[repo] and node["isCrossRepository"] is False:
+                numbers[repo].add(node["number"])
+                discovered.add((repo, node["number"]))
+
+    details = query({
+        r: " ".join(f"p_{n}: pullRequest(number: {n}) {{ ...PrWaitFields }}" for n in sorted(nums) if type(n) is int)
+        for r, nums in numbers.items() if nums
+    }, pr_wait._PR_WAIT_GQL_FRAGMENT)
+    batches = {}
+    for i, repo in enumerate(repos):
+        def reply(_query: str, _variables: dict[str, Any], alias: str = f"r{i}") -> dict[str, Any]:
+            return {"data": {"repository": details.get(alias), "viewer": details.get("viewer")}}
+
+        batch = pr_wait.read_repo_pull_requests(
+            repo, pr_numbers=sorted(numbers[repo]), include_open=False, verdict_login=login, graphql_fn=reply,
+        )
+        opened = tuple(p for n, p in batch.by_number.items() if (repo, n) in discovered)
+        missing = branches[repo] and not index.get(f"r{i}")
+        batches[repo] = replace(batch, open_prs=opened, open_truncated=bool(missing or repo in truncated))
+    return batches
+
+
 class _PRWatcher:
     """Watch worker and explicit pull requests via ``pr_wait.read_repo_pull_requests``."""
 
@@ -2686,9 +2743,9 @@ class _PRWatcher:
         self._explicit_prs: tuple[tuple[str, int], ...] = tuple(dict.fromkeys(explicit_prs))
         self._explicit_set: frozenset[tuple[str, int]] = frozenset(self._explicit_prs)
         self._pr_poll_interval_s = max(0.0, float(pr_poll_interval_s))
-        self._reader: RepoPRReader = repo_pr_reader or pr_wait.read_repo_pull_requests
+        self._reader = repo_pr_reader
         self._verdict_login = verdict_login
-        self._last_repo_poll: dict[str, float] = {}
+        self._next_refresh: float | None = None
         self._last_repo_batch: dict[str, pr_wait.RepoPRBatch] = {}
         self._persisted_repo_cache: dict[str, dict[str, Any]] = {}
         self._reported_facts: dict[str, list[str]] = {}
@@ -2837,14 +2894,78 @@ class _PRWatcher:
                 self._persisted_repo_cache[repo] = entry
             self._save_state_unlocked()
 
+    def _shared_poll(
+        self, wanted: dict[str, set[int]], branches: dict[str, dict[str, str]], now: float, *, takeover: bool,
+    ) -> tuple[float, dict[str, pr_wait.RepoPRBatch]]:
+        """Lease demand for two polls. A killed reader releases the lock, leaving the old expiry intact."""
+        client = github_client.GitHubClient()
+        interval = self._pr_poll_interval_s
+        scope = json.dumps([client.scope, self._verdict_login, interval, self._reader is None])
+        path = self._state_path.parent / f"shared-pr-v1-{hashlib.sha256(scope.encode()).hexdigest()}.json"
+        with FileLock(str(path.with_suffix(".lock")), timeout=0):
+            try:
+                state = json_depth.loads(path.read_bytes(), max_depth=12)  # not-a-parameter: shared PR snapshot depth bound
+                demands = {k: v for k, v in state["demands"].items() if 0 <= now - v["at"] <= 2 * interval}
+                expires = float(state["expires"])
+                if state["hold"] and now < expires and math.isfinite(expires):
+                    return expires, {r: pr_wait.RepoPRBatch(repo=r, ok=False, reason="github_rate_limited") for r in wanted}
+                reads = state["reads"] if 0 < expires - now <= interval else []
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                demands, reads = {}, []
+            current: dict[str, Any] = {
+                "at": now, "numbers": {r: sorted(ns) for r, ns in wanted.items()},
+                "branches": {r: sorted(bs) for r, bs in branches.items()},
+            }
+            demands[self._state_path.name] = current
+            if not reads:
+                expires = now + interval
+            state = {"expires": expires, "demands": demands, "reads": reads, "hold": False}
+            # A predecessor may have exited just before the PR merged. Recheck on adoption.
+            for snapshot in () if takeover else reversed(reads):
+                batches = {}
+                for r, ns in wanted.items():
+                    raw = snapshot.get(r, {})
+                    entry = _deserialize_repo_cache_entry(raw)
+                    if entry and entry[3].repo == r and ns <= entry[2] and set(branches.get(r, {})) <= set(raw["branches"]):
+                        batches[r] = entry[3]
+                if len(batches) == len(wanted):
+                    atomic_write_json(path, state)
+                    return expires, batches
+
+            # Joiners fill only their own gap. Never slide the original expiry forward.
+            numbers: dict[str, set[int]] = {}
+            refs: dict[str, set[str]] = {}
+            for demand in [current] if reads else demands.values():
+                for r, nums in demand["numbers"].items():
+                    numbers.setdefault(r, set()).update(nums)
+                    refs.setdefault(r, set()).update(demand["branches"].get(r, []))
+            try:
+                if self._reader is None:
+                    batches = _read_watched_prs(client, numbers, refs, self._verdict_login)
+                else:
+                    batches = {
+                        r: self._reader(r, pr_numbers=sorted(ns), include_open=bool(refs[r]), verdict_login=self._verdict_login)
+                        for r, ns in numbers.items()
+                    }
+            except github_client.GitHubRateLimited as exc:
+                expires = exc.reset_at if exc.reset_at and exc.reset_at > now else expires
+                state.update(hold=True, expires=expires)
+                print(f"seat-wait: GitHub {exc.reason or exc.code}, waiting until {expires}", file=sys.stderr)
+                batches = {r: pr_wait.RepoPRBatch(repo=r, ok=False, reason=exc.code) for r in numbers}
+            except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError) as exc:
+                reason = f"github_unavailable:{type(exc).__name__}"
+                batches = {r: pr_wait.RepoPRBatch(repo=r, ok=False, reason=reason) for r in numbers}
+            reads.append({
+                r: {**_serialize_repo_batch(batch, fetched_at=now, include_open=bool(refs[r]),
+                                            pr_numbers=sorted(numbers[r] | set(batch.by_number))),
+                    "branches": sorted(refs[r])}
+                for r, batch in batches.items()
+            })
+            atomic_write_json(path, state)
+            return expires, batches
+
     def next_due_in(self, now_mono: float) -> float | None:
-        if not self._last_repo_poll:
-            return None
-        waits = [
-            max(0.0, self._pr_poll_interval_s - (now_mono - ts))
-            for ts in self._last_repo_poll.values()
-        ]
-        return min(waits) if waits else None
+        return None if self._next_refresh is None else max(0.0, self._next_refresh - now_mono)
 
     @staticmethod
     def _pr_dict(obs: pr_wait.ObservedPR, *, worker: str | None, ejected: bool) -> dict[str, Any]:
@@ -2948,42 +3069,18 @@ class _PRWatcher:
             return [], []
 
         cache_updates: dict[str, dict[str, Any]] = {}
-        for repo in repos_to_watch:
-            numbers = sorted(wanted_prs.get(repo, set()))
-            include_open = bool(wanted_branches.get(repo))
-            last_ts = self._last_repo_poll.get(repo)
-            if last_ts is not None and (now_mono - last_ts) < self._pr_poll_interval_s:
-                continue
-            raw_cached = self._persisted_repo_cache.get(repo)
-            if isinstance(raw_cached, Mapping):
-                parsed_cache = _deserialize_repo_cache_entry(raw_cached)
-                if parsed_cache is not None:
-                    fetched_at, cached_open, cached_nums, cached_batch_obj = parsed_cache
-                    age = now_utc - fetched_at
-                    if (
-                        0.0 <= age < self._pr_poll_interval_s
-                        and set(numbers).issubset(cached_nums)
-                        and (not include_open or cached_open)
-                    ):
-                        self._last_repo_poll[repo] = now_mono - age
-                        self._last_repo_batch[repo] = cached_batch_obj
-                        continue
+        if self._next_refresh is None or now_mono >= self._next_refresh or set(repos_to_watch) - self._last_repo_batch.keys():
+            wanted = {r: wanted_prs.get(r, set()) for r in repos_to_watch}
             try:
-                batch = self._reader(
-                    repo,
-                    pr_numbers=numbers,
-                    include_open=include_open,
-                    verdict_login=self._verdict_login,
-                )
-            except (pr_wait.ProbeError, OSError, ValueError, RuntimeError, TypeError) as exc:
-                batch = pr_wait.RepoPRBatch(repo=repo, ok=False, reason=f"github_unavailable:{type(exc).__name__}")
-            self._last_repo_poll[repo] = now_mono
-            self._last_repo_batch[repo] = batch
-            serialized = _serialize_repo_batch(
-                batch, fetched_at=now_utc, include_open=include_open, pr_numbers=numbers
-            )
-            self._persisted_repo_cache[repo] = serialized
-            cache_updates[repo] = serialized
+                expires, batches = self._shared_poll(wanted, wanted_branches, now_utc, takeover=bool(seeded_tracked))
+            except FileLockTimeout:
+                # A peer is fetching. Keep checking mail and workers on the ordinary local tick.
+                expires, batches = now_utc, {}
+            except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+                expires = now_utc + self._pr_poll_interval_s
+                batches = {r: pr_wait.RepoPRBatch(repo=r, ok=False, reason=f"cache_unavailable:{type(exc).__name__}") for r in wanted}
+            self._next_refresh = now_mono + (expires - now_utc)
+            self._last_repo_batch = batches
 
         all_pr_rows: list[dict[str, Any]] = []
         wake_events: list[dict[str, Any]] = []
@@ -3040,6 +3137,13 @@ class _PRWatcher:
                     pr_id = f"{repo}#{obs.number}"
                     if pr_id not in self._tracked_prs:
                         tracked_add[pr_id] = owner
+
+            # Distinguish a worker opening its first PR from an already open PR at startup.
+            previously_empty = self._persisted_repo_cache.get(repo, {}).get("empty_branches", [])
+            if consume_events and not cached_batch.open_truncated:
+                empty = sorted(set(repo_branches) - matched_branches)
+                if empty != previously_empty:
+                    cache_updates[repo] = {"empty_branches": empty}
 
             if cached_batch.open_truncated:
                 missing_workers = sorted({tid for br, tid in repo_branches.items() if br not in matched_branches})
@@ -3126,6 +3230,9 @@ class _PRWatcher:
                         and not obs.draft
                     ):
                         candidate_events.append(("ready", f"ready:{obs.head_sha}:{obs.verdict_task or ''}"))
+
+                if obs.state == "OPEN" and obs.head_ref in matched_branches and obs.head_ref in previously_empty:
+                    candidate_events.append(("opened", "opened"))
 
                 if consume_events and candidate_events:
                     seen_facts = self._reported_facts.get(pr_id, [])
