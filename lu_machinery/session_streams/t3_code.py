@@ -185,13 +185,15 @@ class T3Code:
             or not latest.startswith(prefix)
             or not latest[len(prefix) :].isdigit()
             or int(run[len(prefix) :]) > int(latest[len(prefix) :])
-            or row["status"] not in ("running", "completed", "interrupted", "cancelled", "failed")
+            or row["status"] not in ("running", "waiting", "completed", "interrupted", "cancelled", "failed")
             or "activeRunId" not in row
             or "error" not in detail
             or (row["status"] in ("running", "completed") and detail["error"] is not None)
         ):
             raise T3ReadError("unsupported T3 thread")
-        running = row["status"] == "running"
+        # T3 says "waiting" for a run with an open question, and then names that run as active. It says the same
+        # when the turn is over and only a background command still works, and then no run is active.
+        running = row["status"] == "running" or (row["status"] == "waiting" and active is not None)
         terminal = archived
         if (active is not None) != running or (running and (archived or row["settled"])):
             raise T3ReadError("contradictory T3 run")
@@ -666,6 +668,16 @@ def _keep(seat: Seat, unit: SeatUnit, thread: str, stop: Event) -> None:
             return
 
 
+def _settings_probe(args: list[str]) -> bool:
+    """T3's hook-disabled settings and account probe. It has no thread, no seat and T3's own folder."""
+    return (
+        not any(arg.partition("=")[0] in ("--session-id", "--resume", "--model") for arg in args)
+        and "--no-session-persistence" in args
+        and "--strict-mcp-config" in args
+        and "T3CODE_THREAD_ID" not in os.environ
+    )
+
+
 def _launch(
     seat: Seat,
     unit: SeatUnit,
@@ -680,14 +692,7 @@ def _launch(
     flags = [
         (i, arg.partition("=")) for i, arg in enumerate(args) if arg.partition("=")[0] in ("--session-id", "--resume")
     ]
-    if (
-        not flags
-        and "--no-session-persistence" in args
-        and "--strict-mcp-config" in args
-        and "T3CODE_THREAD_ID" not in os.environ
-        and "--model" not in args
-    ):
-        # T3's hook-disabled settings/usage probe has no thread and no seat credentials.
+    if _settings_probe(args):
         return subprocess.call(
             ["claude", *args],
             executable=claude,
@@ -778,7 +783,7 @@ def main() -> int:
         if args in (["--version"], ["auth", "status", "--json"]):
             return subprocess.call(["claude", *args], executable=options.claude, timeout=timing()["command_seconds"])
         # Hooks and rules protect the folder in which Claude stands. From a worktree the project itself is open.
-        if not Path.cwd().samefile(options.project):
+        if not _settings_probe(args) and not Path.cwd().samefile(options.project):
             raise UnitError(
                 "a coordinator works in its project folder. Start its conversation in the current checkout, not in a worktree"
             )
