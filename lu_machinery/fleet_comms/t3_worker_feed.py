@@ -203,7 +203,7 @@ def listed(tasks: Path, since: float) -> tuple[set[str], list[str] | None]:
     from lu_machinery.orchestration import dispatch_admission, task_record_store
 
     settled = dispatch_admission._load_terminal_cache(dispatch_admission._terminal_cache_path(tasks))
-    names, unsettled, unknown = set(), [], False
+    names, unsettled, indexed, unknown = set(), [], False, False
     # The dispatcher's own listing calls a folder empty that it cannot read.
     with os.scandir(tasks) as entries:
         for entry in entries:
@@ -214,11 +214,15 @@ def listed(tasks: Path, since: float) -> tuple[set[str], list[str] | None]:
             except FileNotFoundError:  # just archived
                 continue
             names.add(entry.name)
-            if stat.S_ISREG(info.st_mode) and (info.st_mtime >= since or settled.get(entry.name, ())[:5] != (
-                    info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)):
+            current = settled.get(entry.name, ())[:5] == (
+                info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
+            indexed |= current
+            if stat.S_ISREG(info.st_mode) and (info.st_mtime >= since or not current):
                 unsettled.append(entry.name)
-                unknown |= not settled and info.st_mtime < since
-    return names, None if unknown and len(names) >= dispatch_admission._TERMINAL_CACHE_MIN_FILES else unsettled
+                unknown |= info.st_mtime < since
+    # An index can also hold archived records alone, and then it says nothing about these.
+    missing = unknown and not indexed and len(names) >= dispatch_admission._TERMINAL_CACHE_MIN_FILES
+    return names, None if missing else unsettled
 
 
 def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float, recent: float) -> bool:

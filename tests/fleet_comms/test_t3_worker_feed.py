@@ -395,7 +395,8 @@ def test_a_pass_opens_no_settled_record_and_misses_no_worker(full_store):
 
 @pytest.mark.parametrize("full_store", [3000, dispatch_admission._TERMINAL_CACHE_MIN_FILES], indirect=True)
 def test_without_the_index_a_pass_keeps_its_rows_and_reads_no_store(full_store):
-    """Defect class: a missing or old index makes a pass read every record, or its rows look ended."""
+    """Defect class: a missing or old index, or one of archived records alone, makes a pass read every record, or its
+    rows look ended."""
     service, server, opened = full_store
     _write_task(service.tasks, "known")
     index(service)
@@ -404,7 +405,9 @@ def test_without_the_index_a_pass_keeps_its_rows_and_reads_no_store(full_store):
     kept = cache.read_bytes()
     before = service.load()
     _write_task(service.tasks, "new")
-    for damage in (cache.unlink, lambda: cache.write_text("something else\n")):
+    archived_only = kept.replace(b"\nold", b"\narchive/old")
+    assert archived_only.count(b"\narchive/old") >= dispatch_admission._TERMINAL_CACHE_MIN_FILES
+    for damage in (cache.unlink, lambda: cache.write_text("something else\n"), lambda: cache.write_bytes(archived_only)):
         damage()
         opened.clear()
         assert not service.tick(server)
