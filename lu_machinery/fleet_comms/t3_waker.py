@@ -129,8 +129,9 @@ class Waker:
 
     def idle(self, page: dict[str, Any]) -> bool:
         thread = page["thread"]
+        # "waiting" without an active run or a request: the turn is over, only a background command still works.
         return (thread["pendingRequestCount"] == 0 and not thread.get("pendingQuestionRequestIds")
-                and thread["activeRunId"] is None and thread["status"] in ENDED | {"idle", "queued"})
+                and thread["activeRunId"] is None and thread["status"] in ENDED | {"idle", "queued", "waiting"})
 
     def wake(self, did: str) -> str:
         if not re.fullmatch(r"authority-delivery_[0-9a-f]{32}", did):
