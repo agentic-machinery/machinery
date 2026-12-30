@@ -1762,6 +1762,10 @@ def test_monitor_brief_alert_owner_and_down_fields(tmp_path, monkeypatch, clean_
              "meaning": "A tool needs you to sign in.", "owner": "CTO",
              "next_step": "Owner signs in", "subject": None, "starts_at": _z(_NOW - timedelta(minutes=20)),
              "needs_owner": True, "down_for_owner": False},
+            {"alertname": "SelfCheckStale", "severity": "warning", "title": "Internal check stale",
+             "meaning": "Monitoring rule needs attention.", "owner": "Servers and security",
+             "next_step": "Repair rule", "subject": "alertmanager", "starts_at": _z(_NOW - timedelta(minutes=5)),
+             "own_check": True},
         ],
     })
 
@@ -1769,9 +1773,12 @@ def test_monitor_brief_alert_owner_and_down_fields(tmp_path, monkeypatch, clean_
     alerts_by_name = {a["alertname"]: a for a in brief["machinery"]["alerts"]["items"]}
     assert alerts_by_name["LearningSiteDown"]["down_for_owner"] is True
     assert alerts_by_name["LearningSiteDown"]["needs_owner"] is False
+    assert alerts_by_name["LearningSiteDown"]["own_check"] is False
     assert alerts_by_name["LearningSiteDown"]["meaning"] == "Learners cannot open lessons."
     assert alerts_by_name["CliSignedOut"]["needs_owner"] is True
     assert alerts_by_name["CliSignedOut"]["down_for_owner"] is False
+    assert alerts_by_name["CliSignedOut"]["own_check"] is False
+    assert alerts_by_name["SelfCheckStale"]["own_check"] is True
 
 
 def test_monitor_brief_home_repairs_survive_25_planning_blockers_and_weekly_meter_vs_forecast(tmp_path, monkeypatch, clean_caches):

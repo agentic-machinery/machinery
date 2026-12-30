@@ -285,6 +285,7 @@ function groupAlertCauses(rawAlerts) {
         owner: a.owner ? String(a.owner) : "",
         needs_owner: a.needs_owner === true,
         down_for_owner: a.down_for_owner === true,
+        own_check: a.own_check === true,
         subjects: [...new Set(subjects)],
         count,
         since,
@@ -295,6 +296,7 @@ function groupAlertCauses(rawAlerts) {
       if (meaning && !existing.meaning) existing.meaning = meaning;
       if (a.needs_owner === true) existing.needs_owner = true;
       if (a.down_for_owner === true) existing.down_for_owner = true;
+      existing.own_check = existing.own_check && (a.own_check === true);
       if (since && (!existing.since || since < existing.since)) existing.since = since;
       for (const s of subjects) if (!existing.subjects.includes(s)) existing.subjects.push(s);
     }
@@ -452,11 +454,23 @@ function renderWrong(brief, reading = null, now = Date.now()) {
       repairItems.push({title: "Alert heartbeat is missing", meaning: "", who: "Servers and security is repairing it"});
     }
     if (Array.isArray(alerts.items) && alerts.items.length) {
+      let hasOwnCheck = false;
       for (const g of groupAlertCauses(alerts.items)) {
         if (g.needs_owner) continue;
-        const entry = alertRepairEntry(g, now);
-        if (entry.down) downItems.push(entry);
-        else repairItems.push(entry);
+        if (g.down_for_owner) {
+          downItems.push(alertRepairEntry(g, now));
+        } else if (g.own_check) {
+          hasOwnCheck = true;
+        } else {
+          repairItems.push(alertRepairEntry(g, now));
+        }
+      }
+      if (hasOwnCheck) {
+        repairItems.push({
+          title: "Some of our own checks need repair",
+          meaning: "Nothing you use is touched.",
+          who: "",
+        });
       }
     } else if (typeof alerts.firing === "number" && alerts.firing > 0) {
       repairItems.push({

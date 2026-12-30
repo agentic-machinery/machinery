@@ -1529,6 +1529,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
             sev = "critical" if alert.get("severity") == "critical" else "warning"
             needs_owner = alert.get("needs_owner") is True
             down_for_owner = alert.get("down_for_owner") is True
+            own_check = alert.get("own_check") is True
             starts_at = _stamp(alert.get("starts_at"))
             raw_name = alert.get("alertname")
             alertname = raw_name if isinstance(raw_name, str) and _ALERT.fullmatch(raw_name) else None
@@ -1543,6 +1544,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
                     "next_step": next_step,
                     "needs_owner": needs_owner,
                     "down_for_owner": down_for_owner,
+                    "own_check": own_check,
                     "subjects": [subject] if subject else [],
                     "count": 1,
                     "since": starts_at,
@@ -1557,6 +1559,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
                     entry["needs_owner"] = True
                 if down_for_owner:
                     entry["down_for_owner"] = True
+                entry["own_check"] = entry["own_check"] and own_check
                 if subject and subject not in entry["subjects"]:
                     entry["subjects"].append(subject)
                 if starts_at and (entry["since"] is None or starts_at < entry["since"]):

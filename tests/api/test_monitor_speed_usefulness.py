@@ -2016,6 +2016,53 @@ assert.ok(foldPart, 'expected closed disclosure for background repairs');
 assert.doesNotMatch(foldPart.split('>')[0], /\bopen\b/);
 assert.match(foldPart, /We are repairing 20 things/);
 assert.equal((foldPart.match(/<li>/g) || []).length, 20);
+
+// 3. Three own_check alerts + one ordinary alert collapse to "We are repairing 2 things" with no list of names;
+//    needs_owner and down_for_owner win over own_check.
+const ownCheckBrief = {
+  needs_answer: {...fresh, total: 0, items: []},
+  blocked: {sources: {sign_ins: fresh, coordinators: fresh, pull_requests: fresh}, items: []},
+  machinery: {
+    alerts: {...fresh, firing: 4, heartbeat: true, items: [
+      {alertname: 'OwnCheckOne', severity: 'warning', title: 'Probe Alpha failed', meaning: 'Internal probe 1',
+       owner: 'Servers and security', subjects: ['probe-alpha'], own_check: true, since: '2026-12-30T10:00:00Z', count: 1},
+      {alertname: 'OwnCheckTwo', severity: 'warning', title: 'Probe Beta stale', meaning: 'Internal probe 2',
+       owner: 'Servers and security', subjects: ['probe-beta'], own_check: true, since: '2026-12-30T10:05:00Z', count: 1},
+      {alertname: 'OwnCheckThree', severity: 'critical', title: 'Probe Gamma error', meaning: 'Internal probe 3',
+       owner: 'Servers and security', subjects: ['probe-gamma'], own_check: true, since: '2026-12-30T10:10:00Z', count: 1},
+      {alertname: 'OrdinaryWarn', severity: 'warning', title: 'Temporary files growing', meaning: 'Clean-up is ordered.',
+       owner: 'Technical debt and hygiene', subjects: ['host-peer'], since: '2026-12-30T09:00:00Z', count: 1},
+    ]},
+    failures: {...fresh, failed_work: 0},
+  },
+};
+const ownCheckOut = renderWrong(ownCheckBrief, null, now);
+assert.equal(ownCheckOut.heading, 'What is wrong');
+assert.equal(ownCheckOut.hasDown, false);
+assert.match(ownCheckOut.html, /We are repairing 2 things/);
+assert.match(ownCheckOut.html, /<b>Some of our own checks need repair<\/b><span class="home-who">Nothing you use is touched\.<\/span>/);
+assert.match(ownCheckOut.html, /Temporary files growing/);
+assert.doesNotMatch(ownCheckOut.html, /Probe Alpha|Probe Beta|Probe Gamma|probe-alpha|probe-beta|probe-gamma/);
+
+const precedenceBrief = {
+  needs_answer: {...fresh, total: 0, items: []},
+  blocked: {sources: {sign_ins: fresh, coordinators: fresh, pull_requests: fresh}, items: []},
+  machinery: {
+    alerts: {...fresh, firing: 2, heartbeat: true, items: [
+      {alertname: 'OwnerSignIn', severity: 'critical', title: 'Please sign in again', meaning: 'Only you can sign in.',
+       owner: 'CTO', needs_owner: true, own_check: true, since: '2026-12-30T10:00:00Z', count: 1},
+      {alertname: 'SiteDown', severity: 'critical', title: 'The learning site is down', meaning: 'Site unreachable.',
+       owner: 'Servers and security', down_for_owner: true, own_check: true, since: '2026-12-30T10:05:00Z', count: 1},
+    ]},
+    failures: {...fresh, failed_work: 0},
+  },
+};
+assert.match(renderNeeds(precedenceBrief, null, now).html, /Please sign in again/);
+const precWrong = renderWrong(precedenceBrief, null, now);
+assert.equal(precWrong.heading, 'What is wrong: 1');
+assert.equal(precWrong.hasDown, true);
+assert.match(precWrong.html, /The learning site is down/);
+assert.doesNotMatch(precWrong.html, /Some of our own checks need repair|Please sign in again/);
 """)
 
 
