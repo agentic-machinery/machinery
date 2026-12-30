@@ -1522,8 +1522,7 @@ def test_brief_verdict_distinguishes_unforecastable_limits_from_failed_readings(
     monkeypatch.setattr(milestones_router, "stored_milestones", lambda *a, **kw: {
         "history": {"status": "ok", "observed_at": stamp, "repositories": []},
     })
-    work = {"readable": True, "complete": True, "queue_readable": True, "total": 0, "waiting": 0,
-            "items": [], "unseen_servers": [], "server_reports": [{"server": "peer", "age_s": 5, "complete": True}]}
+    work = {"readable": True, "complete": True, "queue_readable": True, "total": 0, "waiting": 0, "items": []}
     cloud = {"readable": True, "unreadable": 0, "branches_age_s": 1, "items": []}
     ended = {"readable": True, "complete": True, "read_at": stamp, "window_hours": 24, "other_servers": [],
              "total": 0, "failed": 0, "items": []}
@@ -1602,13 +1601,11 @@ def test_brief_verdict_distinguishes_unforecastable_limits_from_failed_readings(
     journal["observed_at"] = stamp
     work["readable"] = False
     fault("Running agents", "unknown", "task_store_unreadable")
-    work.update(readable=True, unseen_servers=["peer"], server_reports=[])
-    fault("Running agents", "partial", "peer_task_report_missing")
-    work.update(unseen_servers=[], server_reports=[{"server": "peer", "age_s": 1, "complete": False}])
-    fault("Running agents", "partial", "peer_task_report_incomplete")
-    work["server_reports"][0].update(complete=True, age_s=3600)
-    fault("Running agents", "partial", "peer_task_report_stale")
-    work["server_reports"][0]["age_s"] = 5
+    work.update(readable=True, complete=False)
+    fault("Running agents", "partial", "some_task_records_unreadable")
+    work.update(complete=True, queue_readable=False)
+    fault("Running agents", "partial", "waiting_starts_unreadable")
+    work["queue_readable"] = True
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (stores[which], 1.0) if which != fleet_workers_router.CLOUD_WORK else None)
     fault("Cloud agents", "unknown", "cloud_agents_not_read_yet")
 
@@ -1717,8 +1714,7 @@ def test_a_reading_of_the_brief_is_not_stale_before_the_next_brief_replaces_it(t
 
     schedule = snapshot_store.SNAPSHOT_SPECS_BY_KEY["monitor:brief:v1"]
     ctx, age = fixture_context(tmp_path), 15.0
-    work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "server_reports": [], "total": 0,
-            "waiting": 0, "items": []}
+    work = {"readable": True, "complete": True, "queue_readable": True, "total": 0, "waiting": 0, "items": []}
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (work, age) if which == fleet_workers_router.RUNNING_WORK else None)
     monkeypatch.setattr(ops_router, "stored_alerts", lambda _ctx: {
         "status": "ok", "observed_at": _z(_NOW - timedelta(seconds=age)), "heartbeat": True, "alerts": []})
@@ -1754,8 +1750,7 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
             "state": "working", "server": "main", "depth": 0, "private": False, "repository": "pub", "project": "Pub",
             "title_withheld": False, "progress": "approved",
             "results": [{"kind": "pull_request", "url": "https://github.com/own/pub/pull/12", "label": "PR #12"}]}
-    work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "total": 1, "waiting": 0, "items": [item],
-            "server_reports": [{"server": "host-peer", "age_s": 100.4, "complete": True}]}
+    work = {"readable": True, "complete": True, "queue_readable": True, "total": 1, "waiting": 0, "items": [item]}
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, _which: (work, 4.0))
     unconfirmed = orient_steering.build_brief(ctx, now=_NOW)["running"]["items"][0]
     assert [unconfirmed[name] for name in ("title", "title_withheld", "repository", "project", "progress", "results")] == [
@@ -1764,14 +1759,12 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
     monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
     running = orient_steering.build_brief(ctx, now=_NOW)["running"]
     assert (running["state"], running["age_s"], running["total"], running["waiting"]) == ("fresh", 4.0, 1, 0)
-    assert running["server_reports"] == [{"server": "host-peer", "age_s": 104, "complete": True}]
+    assert "server_reports" not in running and "unseen_servers" not in running
     assert (running["items"][0]["age_s"], running["items"][0]["title_withheld"], running["items"][0]["repository"]) == (300, False, "pub")
     assert (running["items"][0]["progress"], running["items"][0]["results"]) == ("approved", item["results"])
     assert running["items"][0]["title"].startswith("Repair ") and "/home/someone" not in running["items"][0]["title"]
 
-    for gap, reason in (({"server_reports": [{"server": "host-peer", "age_s": 1.0, "complete": False}]}, "peer_task_report_incomplete"),
-                        ({"unseen_servers": ["host-peer"], "server_reports": []}, "peer_task_report_missing"),
-                        ({"queue_readable": False}, "waiting_starts_unreadable"),
+    for gap, reason in (({"queue_readable": False}, "waiting_starts_unreadable"),
                         ({"complete": False}, "some_task_records_unreadable")):
         work.update(gap)
         partial = orient_steering.build_brief(ctx, now=_NOW)["running"]

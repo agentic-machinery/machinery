@@ -571,21 +571,15 @@ def _confirmed_title(item: Mapping[str, Any], confirmed: frozenset[tuple[str, st
 
 def _brief_running(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
     """Who works on what: running, starting and queued tasks, helpers below their starter."""
-    from .project_state_store import freshness_from_age  # noqa: PLC0415 - server reader only
-
     bound = int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S)
-    empty: dict[str, Any] = {"total": None, "waiting": None, "unseen_servers": [], "server_reports": [], "items": []}
+    empty: dict[str, Any] = {"total": None, "waiting": None, "items": []}
     stored = readers.workers.stored_work(ctx, readers.workers.RUNNING_WORK)
     if stored is None:
         return {**_brief_src("task_store", None, bound, now, reason="task_store_not_read_yet"), **empty}
     work, age = stored
     if not work["readable"]:
         return {**_brief_src("task_store", None, bound, now, reason="task_store_unreadable"), **empty}
-    reports = [{**report, "age_s": report["age_s"] + age} for report in work["server_reports"]]
-    reason = ("some_task_records_unreadable" if not work["complete"] else "waiting_starts_unreadable" if not work["queue_readable"]
-              else "peer_task_report_missing" if work["unseen_servers"]
-              else "peer_task_report_incomplete" if any(r["complete"] is not True for r in reports)
-              else "peer_task_report_stale" if any(freshness_from_age(r["age_s"]) != "fresh" for r in reports) else None)
+    reason = ("some_task_records_unreadable" if not work["complete"] else "waiting_starts_unreadable" if not work["queue_readable"] else None)
     items = []
     for item in work["items"]:
         started = _stamp(item["started_at"])
@@ -593,9 +587,7 @@ def _brief_running(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]]
         items.append({**_confirmed_title(item, confirmed, readers),
                       "age_s": round(since) if since is not None and since >= 0 else None})
     meta = _brief_src("task_store", None, bound, now, age_s=age, state="partial" if reason else None, reason=reason)
-    return {**meta, "total": work["total"], "waiting": work["waiting"] if work["queue_readable"] else None,
-            "unseen_servers": work["unseen_servers"], "items": items,
-            "server_reports": [{**r, "age_s": round(r["age_s"])} for r in reports]}
+    return {**meta, "total": work["total"], "waiting": work["waiting"] if work["queue_readable"] else None, "items": items}
 
 
 def _brief_ended(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], now: datetime, request: Any) -> dict[str, Any]:
@@ -1270,7 +1262,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
                     wait_refs.add(f"{slug}#{num}".lower())
             if isinstance(r.get("url"), str) and (m := re.match(r"^https://github\.com/([^/]+/[^/]+)/(?:issues|pull)/(\d+)$", r["url"])):
                 wait_refs.add(f"{m.group(1)}#{m.group(2)}".lower())
-    running = safe("task_store", lambda: _brief_running(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "total": None, "waiting": None, "unseen_servers": [], "server_reports": [], "items": []})
+    running = safe("task_store", lambda: _brief_running(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "total": None, "waiting": None, "items": []})
     ended = safe("task_store", lambda: _brief_ended(ctx, readers, confirmed, now, request), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), **_NOTHING_ENDED})
     cloud = safe("cloud_agents", lambda: _brief_cloud(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "branches_age_s": None, "items": []})
     coord_meta, coord_items, coord_prob = safe("coordinators", lambda: _brief_coordinators(ctx, readers, now, request, wait_whats), lambda r: (_brief_src("coordinators", None, 60, now, reason=r), [], True))

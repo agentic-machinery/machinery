@@ -553,15 +553,7 @@ def work_store(tmp_path: Path, monkeypatch):
     return SimpleNamespace(ctx=ctx, tasks=tasks, add=add, wait=wait, card=card, public=public, hidden=hidden, unconfirmed=unconfirmed)
 
 
-def _own_report(store, monkeypatch) -> dict:
-    """What this store's server would report of it, as the main server receives it."""
-    from lu_machinery.api import config
-
-    monkeypatch.setattr(config, "BATCH_STATE_DIR", store.tasks.parent)
-    return json.loads(json.dumps(workers_collect.own_work()))
-
-
-def test_own_work_skips_only_verified_inactive_files(work_store, monkeypatch) -> None:
+def test_own_active_records_skips_only_verified_inactive_files(work_store, monkeypatch) -> None:
     """Reopening the whole store wastes a timer tick, but stale rows must not hide starts or damage."""
     from lu_machinery.orchestration import task_record_store
 
@@ -569,9 +561,8 @@ def test_own_work_skips_only_verified_inactive_files(work_store, monkeypatch) ->
         work_store.add(f"old-{n}", 1, status="done")
         os.utime(work_store.tasks / f"old-{n}.json", (1, 1))
     work_store.add("live", 2)
-    work_store.wait("queued", 3)
-    cold = _own_report(work_store, monkeypatch)
-    assert cold["complete"] and [item["id"] for item in cold["items"]] == ["live", "queued"]
+    cold, complete = workers_collect._own_active_records(work_store.tasks)
+    assert complete and [rec["task_id"] for _p, rec in cold] == ["live"]
 
     opened = []
     real_open = os.open
@@ -582,19 +573,20 @@ def test_own_work_skips_only_verified_inactive_files(work_store, monkeypatch) ->
         return real_open(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", track)
-    assert _own_report(work_store, monkeypatch) == cold
+    warm, warm_complete = workers_collect._own_active_records(work_store.tasks)
+    assert warm_complete and [rec["task_id"] for _p, rec in warm] == ["live"]
     assert opened == ["live.json"]
 
     work_store.add("old-1", 4, status="spawning")
     os.utime(work_store.tasks / "old-1.json", (1, 1))
     for raw in ('{"task_id":"old-2"}', '{"task_id":"old-2","status":[]}', "{"):
         (work_store.tasks / "old-2.json").write_text(raw, encoding="utf-8")
-        report = _own_report(work_store, monkeypatch)
-        assert not report["complete"]
-        assert [item["id"] for item in report["items"]] == ["live", "old-1", "queued"]
+        active, ok = workers_collect._own_active_records(work_store.tasks)
+        assert not ok
+        assert sorted(rec["task_id"] for _p, rec in active) == ["live", "old-1"]
 
 
-def test_own_work_does_not_follow_a_link_swapped_in_after_stat(work_store, monkeypatch) -> None:
+def test_own_active_records_does_not_follow_a_link_swapped_in_after_stat(work_store, monkeypatch) -> None:
     """A task replaced with a link during a cache miss must not expose an outside record."""
     path = work_store.tasks / "swapped.json"
     outside = work_store.tasks.parent / "outside.json"
@@ -610,16 +602,9 @@ def test_own_work_does_not_follow_a_link_swapped_in_after_stat(work_store, monke
         return real_open(candidate, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", swap)
-    report = _own_report(work_store, monkeypatch)
+    active, ok = workers_collect._own_active_records(work_store.tasks)
     assert path.is_symlink()
-    assert report["complete"] and report["items"] == []
-
-
-def _peer_report(store, running_work: object) -> None:
-    upsert_report({
-        "host_id": "host-peer", "collected_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "workers": [], "running_work": running_work,
-    }, store=store.ctx.stores.report_store)
+    assert ok and active == []
 
 
 def test_running_work_names_every_active_record_below_its_starter(work_store) -> None:
@@ -651,7 +636,8 @@ def test_running_work_names_every_active_record_below_its_starter(work_store) ->
         public_text = running.get("/api/fleet/workers/v1").text
     assert stored is not None
     work = stored[0]
-    assert (work["readable"], work["complete"], work["queue_readable"], work["unseen_servers"]) == (True, True, True, ["host-peer"])
+    assert (work["readable"], work["complete"], work["queue_readable"]) == (True, True, True)
+    assert "unseen_servers" not in work and "server_reports" not in work
     assert (work["total"], work["waiting"]) == (8, 5)
     assert [(row["title"], row["private"], row["state"], row["server"], row["depth"]) for row in work["items"]] == [
         ("Repair the queue", False, "in_review", "main", 0),
@@ -938,73 +924,6 @@ def test_ended_work_lists_every_finished_task_that_it_counts(work_store) -> None
     assert (work["total"], len(work["items"])) == (count, count)
 
 
-def test_running_work_has_the_tasks_that_another_server_started_itself(work_store, monkeypatch) -> None:
-    """Defect class: a helper or a waiting start in the other server's own store is missing, has no title, stands on the
-    wrong server or not below its starter; its report carries the card of private work or words of a brief, or the page
-    shows a title that GitHub has not confirmed; a public route serves the list; a task that this server knows is shown
-    twice or as still running."""
-    long_id = "helper-" + "x" * 90
-    work_store.add(long_id, 2, "Find the slow test", parent_task_id="starter", server=None)
-    work_store.add("their-review", 3, parent_task_id="starter", pr=78, server=None)
-    hidden_card = work_store.card("Rotate the vault", work_store.hidden)
-    work_store.add("secret", 4, repo=work_store.hidden, ticket=hidden_card)
-    work_store.add("unconfirmed", 5, pr=79, repo=work_store.unconfirmed)
-    work_store.add("ended", 6, "Ended meanwhile")
-    work_store.add("starter", 7, "The other copy")
-    work_store.wait("next", 8, review=False, ticket=work_store.card("Sort the shelves"), submitter=long_id)
-    report = _own_report(work_store, monkeypatch)
-    assert (report["complete"], report["queue_readable"], len(report["items"])) == (True, True, 7)
-    assert not any(words in json.dumps(report) for words in (hidden_card, "Rotate the vault", "How you work"))
-    for path in work_store.tasks.rglob("*.*"):
-        path.unlink()
-    work_store.add("starter", 1, "Repair the queue")
-    work_store.add("ended", 6, status="done")
-    _peer_report(work_store, report)
-
-    with _snapshot_client(work_store.ctx) as running:
-        stored = fleet_workers_router.stored_work(work_store.ctx, fleet_workers_router.RUNNING_WORK)
-        public_text = running.get("/api/fleet/workers/v1").text + running.get("/api/fleet/projects/v1").text
-    assert stored is not None
-    work = stored[0]
-    assert (work["complete"], work["queue_readable"], work["unseen_servers"]) == (True, True, [])
-    assert (work["total"], work["waiting"], [report["server"] for report in work["server_reports"]]) == (5, 1, ["host-peer"])
-    assert [(row["title"], row["private"], row["title_withheld"], row["state"], row["server"], row["depth"]) for row in work["items"]] == [
-        ("Repair the queue", False, False, "in_review", "main", 0),
-        ("Find the slow test", False, False, "working", "host-peer", 1),
-        ("Sort the shelves", False, False, "waiting", None, 2),
-        ("Review of pull request #78", False, False, "working", "host-peer", 1),
-        (None, True, False, "working", "host-peer", 0),
-        (None, False, True, "working", "host-peer", 0),
-    ]
-    assert (work["items"][1]["claude_account"], work["items"][1]["model"]) == ("a", "claude-opus-5-6")
-    assert all("card" not in row for row in work["items"])
-    assert "host-peer" in public_text
-    assert not any(title in public_text for title in ("Repair the queue", "Find the slow test", "Sort the shelves", "running_work"))
-
-
-def test_a_damaged_list_of_another_server_is_told_and_costs_only_its_own_rows(work_store, monkeypatch) -> None:
-    """Defect class: a malformed or partly read list of another server passes for complete, or hides its healthy rows,
-    or puts words of its own where a title belongs."""
-    work_store.add("helper", 2, "Find the slow test")
-    report = _own_report(work_store, monkeypatch)
-    (work_store.tasks / "helper.json").unlink()
-    good = report["items"][0]
-    for change, whole in (
-        ({}, True), ({"complete": False}, False), ({"queue_readable": None}, False),
-        ({"items": [good, {**good, "id": "../helper"}]}, False), ({"items": [good, {**good, "id": "b", "limits": "disk"}]}, False),
-        ({"items": [good, {**good, "id": "b", "title": "Words of a brief"}]}, False),
-        ({"items": [good, None]}, False), ({"items": [{**good, "of_a_newer_release": 1}]}, True),
-    ):
-        _peer_report(work_store, {**report, **change})
-        work = workers_collect.running_work(work_store.ctx)
-        assert (work["complete"], work["queue_readable"], work["total"], work["unseen_servers"]) == (True, True, 1, []), change
-        assert [(entry["server"], entry["complete"]) for entry in work["server_reports"]] == [("host-peer", whole)], change
-    _peer_report(work_store, {**report, "items": "none"})
-    assert workers_collect.running_work(work_store.ctx)["server_reports"][0]["complete"] is False
-    _peer_report(work_store, None)  # an older release, or a store that it could not read
-    assert workers_collect.running_work(work_store.ctx)["unseen_servers"] == ["host-peer"]
-
-
 def test_cloud_agents_are_told_by_their_last_sign_and_never_as_running(work_store, monkeypatch) -> None:
     """Defect class: a cloud agent is called running, or idle although it pushed; the commit that its branch began with
     counts as its work; a merged one whose branch is gone stays on the page as if it had pushed nothing, or an old pull
@@ -1072,11 +991,12 @@ def test_running_work_sees_a_start_that_left_the_queue_after_the_pinned_scan(wor
 
 
 def test_running_work_says_what_it_could_not_read(work_store) -> None:
-    """Defect class: a damaged record or ticket, or a server that reports nothing, passes for a complete idle reading."""
+    """Defect class: a damaged record or ticket passes for a complete idle reading."""
     from lu_machinery.dispatcher import queue
 
     first = workers_collect.running_work(work_store.ctx)
-    assert (first["complete"], first["queue_readable"], first["unseen_servers"]) == (True, True, ["host-peer"])
+    assert (first["complete"], first["queue_readable"]) == (True, True)
+    assert "unseen_servers" not in first and "server_reports" not in first
     assert workers_collect.collect_local_workers_for_reporter(tasks_dir=work_store.tasks) == []
     assert workers_collect.collect_local_workers_for_reporter(tasks_dir=work_store.tasks / "missing") is None
     for name in ("a", "b"):  # names that dispatch accepts and that differ only behind the width of a row
@@ -1509,12 +1429,9 @@ def test_private_tasks_and_unconfirmed_repos_withhold_title_progress_and_results
     assert (rows["unconf-task"]["title"], rows["unconf-task"]["title_withheld"], rows["unconf-task"]["progress"], rows["unconf-task"]["results"]) == (None, True, None, [])
 
     with _snapshot_client(work_store.ctx) as client:
-        public_text = client.get("/api/fleet/workers/v1").text
+        public_text = client.get("/api/fleet/workers/v1").text + client.get("/api/fleet/projects/v1").text
     for secret in ("Rotate infra backups", "Placed infra task from main prompt", "Secret other private heading", "Private marked heading"):
         assert secret not in public_text
-    peer_report = _own_report(work_store, monkeypatch)
-    for secret in ("Rotate infra backups", "Placed infra task from main prompt", "Secret other private heading", "Private marked heading"):
-        assert secret not in json.dumps(peer_report)
 
     # With an empty allowlist, even infra-private prompts are never opened and stay empty.
     monkeypatch.setattr(snapshot_store, "LOCAL_BRIEF_TITLE_REPOS", frozenset())
@@ -1677,73 +1594,29 @@ def test_progress_and_results_cover_all_states_and_read_prompt_head_once(work_st
     assert (end_by_id["e-deferred"]["progress"], end_by_id["e-deferred"]["results"]) == (None, [])
 
 
-def test_peer_reports_support_older_releases_multiple_servers_and_reject_private_words(work_store, monkeypatch) -> None:
-    """Defect class: an older peer release without order_title/stream fails validation, a third server is ignored, an
-    unconfirmed peer sends prompt words across hosts (F2), or a peer report carries private words into main."""
-    from lu_machinery.api import config as api_config
-
+def test_running_work_tracks_placed_tasks_across_three_servers_from_main_store(work_store, monkeypatch) -> None:
+    """Defect class: placed work on a second or third server loses its server tag, title or progress after peer
+    running_work reporting is removed."""
     settings = work_store.tasks.parent / "placement-three.json"
     _placement_settings(settings, ("host-peer", "host-third"))
     monkeypatch.setenv(placement.SETTINGS_ENV, str(settings))
 
-    # Generate reports from host-third: without public confirmation no prompt heading leaves the peer (F2);
-    # with public confirmation only confirmed-public work includes order_title, never private or unconfirmed work.
-    work_store.add("third-pub", 2, "Third ticket", server=None)
+    work_store.add("main-pub", 1, "Main ticket", server="main")
+    _write_bound_prompt(work_store, "main-pub", "# Clean the main queue\n")
+    work_store.add("peer-pub", 2, "Peer ticket", server="host-peer")
+    _write_bound_prompt(work_store, "peer-pub", "# Clean the peer cache\n")
+    work_store.add("third-pub", 3, "Third ticket", server="host-third")
     _write_bound_prompt(work_store, "third-pub", "# Clean the third server cache\n")
-    work_store.add("third-unconf", 3, repo=work_store.unconfirmed, server=None)
-    _write_bound_prompt(work_store, "third-unconf", "# Unconfirmed third heading\n")
-    work_store.add("third-priv", 4, repo=work_store.hidden, server=None)
-    _write_bound_prompt(work_store, "third-priv", "# Top secret third work\n")
-    unconfirmed_report = _own_report(work_store, monkeypatch)
-    assert not any(
-        words in json.dumps(unconfirmed_report)
-        for words in ("Clean the third server cache", "Unconfirmed third heading", "Top secret third work")
-    )
-    monkeypatch.setattr(api_config, "BATCH_STATE_DIR", work_store.tasks.parent)
-    newer_report = json.loads(json.dumps(workers_collect.own_work(confirmed_public={work_store.public})))
-    assert "Top secret third work" not in json.dumps(newer_report)
-    assert "Unconfirmed third heading" not in json.dumps(newer_report)
-    assert "Clean the third server cache" in json.dumps(newer_report)
-
-    # Clear local store and synthesize an older-release report from host-peer (no order_title or stream keys).
-    for path in work_store.tasks.rglob("*.*"):
-        path.unlink()
-    newer_by_id = {row["id"]: row for row in newer_report["items"]}
-    older_row = {
-        k: v for k, v in newer_by_id["third-pub"].items() if k not in {"order_title", "stream"}
-    }
-    older_row.update(id="old-peer-task", task_id="old-peer-task", card=work_store.card("Older release ticket"))
-    older_report = {"complete": True, "queue_readable": True, "items": [older_row]}
-
-    now = datetime.now(UTC)
-    first_iso = (now - timedelta(seconds=5)).isoformat().replace("+00:00", "Z")
-    upsert_report({"host_id": "host-peer", "collected_at": first_iso, "workers": [], "running_work": older_report},
-                  store=work_store.ctx.stores.report_store)
-    upsert_report({"host_id": "host-third", "collected_at": first_iso, "workers": [], "running_work": newer_report},
-                  store=work_store.ctx.stores.report_store)
+    work_store.add("third-priv", 4, repo=work_store.hidden, server="host-third")
+    _write_bound_prompt(work_store, "third-priv", "# Infra work on third server\n")
 
     work = workers_collect.running_work(work_store.ctx)
-    assert work["unseen_servers"] == []
-    assert sorted(r["server"] for r in work["server_reports"]) == ["host-peer", "host-third"]
-    assert all(r["complete"] is True for r in work["server_reports"])
+    assert (work["readable"], work["complete"], work["queue_readable"], work["total"]) == (True, True, True, 4)
+    assert "unseen_servers" not in work and "server_reports" not in work
     rows = {row["task_id"]: row for row in work["items"]}
-    assert (rows["old-peer-task"]["title"], rows["old-peer-task"]["server"], rows["old-peer-task"]["progress"]) == (
-        "Older release ticket", "host-peer", "working",
+    assert (rows["main-pub"]["title"], rows["main-pub"]["server"], rows["main-pub"]["progress"]) == ("Clean the main queue", "main", "working")
+    assert (rows["peer-pub"]["title"], rows["peer-pub"]["server"], rows["peer-pub"]["progress"]) == ("Clean the peer cache", "host-peer", "working")
+    assert (rows["third-pub"]["title"], rows["third-pub"]["server"], rows["third-pub"]["progress"]) == ("Clean the third server cache", "host-third", "working")
+    assert (rows["third-priv"]["title"], rows["third-priv"]["server"], rows["third-priv"]["progress"], rows["third-priv"]["results"]) == (
+        "Infra work on third server", "host-third", None, [],
     )
-    assert (rows["third-pub"]["title"], rows["third-pub"]["server"], rows["third-pub"]["progress"]) == (
-        "Clean the third server cache", "host-third", "working",
-    )
-    assert (rows["third-priv"]["title"], rows["third-priv"]["private"], rows["third-priv"]["progress"], rows["third-priv"]["results"]) == (
-        None, True, None, [],
-    )
-
-    # A rogue peer sending order_title on a private row is rejected by PeerWork validation.
-    rogue_priv = {**newer_by_id["third-priv"], "order_title": "Smuggled private title"}
-    later_iso = now.isoformat().replace("+00:00", "Z")
-    upsert_report({"host_id": "host-third", "collected_at": later_iso, "workers": [],
-                   "running_work": {**newer_report, "items": [newer_by_id["third-pub"], rogue_priv]}},
-                  store=work_store.ctx.stores.report_store)
-    rogue_work = workers_collect.running_work(work_store.ctx)
-    third_report = next(r for r in rogue_work["server_reports"] if r["server"] == "host-third")
-    assert third_report["complete"] is False
-    assert "Smuggled private title" not in json.dumps(rogue_work)

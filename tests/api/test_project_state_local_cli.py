@@ -86,12 +86,17 @@ def test_project_state_local_collect_reports_unresolvable_running_service(
     assert {services[name]["state"] for name in ("sources", "astro")} == {"stopped"}
 
 
-@pytest.mark.parametrize("refusal", [None, 422, 413])
-def test_the_report_carries_the_own_running_list_and_a_monitor_that_refuses_it_still_gets_the_rest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: int | None,
+def test_the_report_omits_running_work_and_ingest_ignores_a_legacy_running_work_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect class: the report lacks the tasks of its own store, or a Monitor of an older release, which refuses an
-    unknown key, or one for which the list is too large, loses the whole server."""
+    """Defect class: project_state_local still attaches running_work to project-state reports, or Monitor refuses an
+    older reporter carrying running_work with 422 instead of ignoring and dropping the field."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from lu_machinery.api import project_state_router, project_state_store
+    from lu_machinery.api.monitor_context import fixture_context
+
     tasks = tmp_path / "batch_state" / "tasks"
     tasks.mkdir(parents=True)
     (tasks / "helper.json").write_text(json.dumps({
@@ -105,10 +110,27 @@ def test_the_report_carries_the_own_running_list_and_a_monitor_that_refuses_it_s
 
     def post(_url: str, document: dict, *, timeout_s: float) -> tuple[int, str]:
         received.append(json.loads(json.dumps(document)))
-        return (refusal, "refused") if refusal and "running_work" in document else (200, "{}")
+        return 200, "{}"
 
     monkeypatch.setattr(project_state_local, "_post_json", post)
     assert project_state_local.main(["--host-id", "mac-operator", "--repo-root", str(_init_repo(tmp_path)), "report"]) == 0
-    assert [(row["id"], row["state"]) for row in received[0]["running_work"]["items"]] == [("helper", "working")]
-    assert ["running_work" in report for report in received] == ([True, False] if refusal else [True])
-    assert [row["id"] for row in received[-1]["workers"]] == ["helper"]
+    assert len(received) == 1
+    assert "running_work" not in received[0]
+    assert [row["id"] for row in received[0]["workers"]] == ["helper"]
+
+    # An older reporter that still sends running_work must be accepted (200, not 422) and running_work must not be stored.
+    ctx = fixture_context(tmp_path)
+    app = FastAPI()
+    app.state.ctx = ctx
+    app.include_router(project_state_router.router, prefix="/api/fleet")
+    monkeypatch.setattr(project_state_router, "_direct_loopback_peer", lambda _req: True)
+    monkeypatch.setattr(project_state_router, "allowed_reporter_host_ids", lambda _ctx: {"mac-operator"})
+    monkeypatch.setattr(project_state_router, "mirror_pushed_reports", lambda *_a: None)
+    legacy_payload = {
+        **received[0],
+        "running_work": {"complete": True, "queue_readable": True, "items": [{"id": "helper", "state": "working"}]},
+    }
+    resp = TestClient(app).post("/api/fleet/projects/v1/report", json=legacy_payload)
+    assert resp.status_code == 200, resp.text
+    stored = project_state_store.get_live_report("mac-operator", store=ctx.stores.report_store)
+    assert stored is not None and "running_work" not in stored.document
