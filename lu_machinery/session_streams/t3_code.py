@@ -470,6 +470,7 @@ _OUR_RIGHTS = ("--permission-mode", "--allowedTools", "--disallowedTools", "--mc
 
 
 MODE = "dontAsk"  # not-a-parameter: the mode of the dispatcher's own command
+ONLY_QUESTIONS = "--only-questions"  # not-a-parameter: the gate module's word for its place between T3 Code and Claude
 
 
 def coordinator_rights(sign_in: str, product: str) -> list[str]:
@@ -543,6 +544,12 @@ trap _seat_end EXIT
 """
 # T3 Code's own tools are no part of the old start.
 _NO_T3_TOOLS = "--disallowedTools=mcp__t3-code"
+# T3 Code shows a question of Claude only through its prompt tool. In Claude 2.1.358 that brings four more tools,
+# which the lane did not have before. The rest of what goes through the prompt tool is answered by ``only_questions``.
+QUESTIONS = (
+    "--permission-prompt-tool=stdio",
+    "--disallowedTools=EnterPlanMode,ExitPlanMode,SendToProject,SendToProjectContext",
+)
 # The mode in which Claude runs with a lane's own options. Other options start no seat.
 _LANE_MODES: dict[tuple[str, ...], str] = {("--dangerously-skip-permissions",): "bypassPermissions"}
 _LANE_OWN = (
@@ -938,7 +945,7 @@ def _launch(
     with unit.admission(policy["stop_seconds"] + policy["command_seconds"], allowed):
         unit.refuse_barred()  # the seat can be ended between the last question and the lock
         settle(seat, unit)
-        surroundings, mode = seat_environment(own), MODE
+        surroundings, mode, program = seat_environment(own), MODE, [str(claude)]
         if lane is None:
             checks = Checks(*t3_hooks.read(project, unit.folder / "hooks"))
             rights = coordinator_rights(sign_in, own.get("LU_PRODUCT_ROOT", ""))
@@ -951,7 +958,11 @@ def _launch(
             rights, mode = old.options(), _LANE_MODES[old.rights]
             args = _without(_LANE_OWN, args)
             surroundings = old.environment
-        command = [str(claude), *claude_args(args, seat.store.database.path, seat.stream, checks, rights, mode)]
+            rights += QUESTIONS
+            # The seat's starter calls the program by the name "claude". Python would look for its packages there.
+            program = ["/usr/bin/env", sys.executable, "-I", "-m", "lu_machinery.hooks.t3_seat_gate", ONLY_QUESTIONS]
+            program.append(str(claude))
+        command = [*program, *claude_args(args, seat.store.database.path, seat.stream, checks, rights, mode)]
         lease = seat.start(thread, native, resume=flag == "--resume", asked=asked)
         try:
             return unit.run(

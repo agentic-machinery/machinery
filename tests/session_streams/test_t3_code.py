@@ -12,7 +12,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier, Event, Timer
 from uuid import UUID, uuid4
 
 import pytest
@@ -1665,12 +1665,16 @@ def test_the_cto_seat_starts_as_the_old_launcher_starts_it(cto_folder, seat, tmp
     settings = json.loads(command.pop(command.index("--settings") + 1))
     assert settings["env"] == {}
     agents = json.loads(next(word for word in command if word.startswith("--agents=")).partition("=")[2])
-    assert [word for word in command if not word.startswith(("--agents=", "--session-id="))] == [
+    words = [word for word in command if not word.startswith(("--agents=", "--session-id="))]
+    assert words[words.index("/claude") :] == [
         *("/claude", "--output-format", "stream-json", f"--model={model}", f"--effort={effort}", "--agent=cto", BYPASS),
         "--disallowedTools=mcp__t3-code",
         "--setting-sources=user,project",
+        *t3_code.QUESTIONS,
         "--settings",
     ]
+    # T3 Code gets questions of this lane and nothing else, so its page can decide no right.
+    assert words[: words.index("/claude")][-2:] == ["lu_machinery.hooks.t3_seat_gate", t3_code.ONLY_QUESTIONS]
     # T3 replaces an added system prompt and Claude ignores a prompt argument there, so the agent carries both.
     text = agents["cto"].pop("prompt")
     assert agents == {"cto": {"description": "Leads."}}
@@ -1681,6 +1685,78 @@ def test_the_cto_seat_starts_as_the_old_launcher_starts_it(cto_folder, seat, tmp
     for groups in settings["hooks"].values():
         ((hook_command,),) = [group["hooks"] for group in groups]
         assert shlex.split(hook_command["command"])[-1] == "bypassPermissions"
+
+
+def test_only_the_cto_lane_can_ask_with_buttons(launcher, monkeypatch):
+    """The prompt tool in another seat would show T3's permission cards there, or offer tools that the seat never had."""
+    run, root, _ = launcher
+    given = []
+    monkeypatch.setattr(SeatUnit, "run", lambda _, command, *__, **___: given.append(command) or 0)
+    assert run(root) == 0
+    ((claude, *words),) = given
+    assert claude == "/claude"
+    assert not {*t3_code.QUESTIONS, "--permission-prompt-tool"} & set(words)
+
+
+# A stand-in for Claude. It asks three things at once, says a line that only speaks of asking, and reports the answers.
+ASKING = """
+import json, sys
+def ask(number, tool):
+    request = {"subtype": "can_use_tool", "tool_name": tool, "input": {"questions": []}}
+    print(json.dumps({"type": "control_request", "request_id": number, "request": request}), flush=True)
+print(json.dumps({"type": "assistant", "text": "can_use_tool"}), flush=True)
+for number, tool in (("1", "Bash"), ("2", "AskUserQuestion"), ("3", "ExitPlanMode")):
+    ask(number, tool)
+seen = sorted((json.loads(sys.stdin.readline())["response"] for _ in range(3)), key=lambda item: item["request_id"])
+print(json.dumps({"type": "result", "answers": [item["response"]["behavior"] for item in seen]}), flush=True)
+sys.exit(7)
+"""
+
+
+def only_questions(program: str) -> subprocess.Popen:
+    words = ["-I", "-m", "lu_machinery.hooks.t3_seat_gate", t3_code.ONLY_QUESTIONS, sys.executable, "-c", program]
+    started = subprocess.Popen([sys.executable, *words], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    limit = Timer(30, started.kill)
+    limit.daemon = True
+    limit.start()
+    return started
+
+
+def test_only_questions_reach_the_page_and_permissions_are_refused_before_it():
+    """A permission card on the page would let a click decide what the lane decides today."""
+    seat_process = only_questions(ASKING)
+    shown = [json.loads(seat_process.stdout.readline()) for _ in range(2)]
+    assert [item.get("request", {}).get("tool_name") for item in shown] == [None, "AskUserQuestion"]
+    # T3 Code answers late and keeps the line open, as it does for a whole conversation.
+    answer = {"subtype": "success", "request_id": "2", "response": {"behavior": "allow"}}
+    seat_process.stdin.write(json.dumps({"type": "control_response", "response": answer}).encode() + b"\n")
+    seat_process.stdin.flush()
+    rest = seat_process.stdout.read().splitlines()
+    assert [json.loads(line) for line in rest] == [{"type": "result", "answers": ["deny", "allow", "deny"]}]
+    assert seat_process.wait(30) == 7
+    seat_process.stdin.close()
+
+
+def test_a_request_that_cannot_be_read_ends_the_seat():
+    """Passed on, it would be a card. Dropped, it would hold the turn for ever."""
+    request = """{"type": "control_request", "request_id": "1", "request": {"subtype": "can_use_tool"}}"""
+    seat_process = only_questions(f"print({request!r}, flush=True)\nimport signal; signal.pause()")
+    assert seat_process.stdout.read() == b""
+    assert seat_process.wait(30) == 128 + signal.SIGTERM
+    seat_process.stdin.close()
+
+
+def test_claude_ends_before_the_program_around_it():
+    """A stop that ended the outer program first would cut off what Claude still writes."""
+    program = "import signal, sys\nsignal.signal(signal.SIGTERM, lambda *_: (print('last', flush=True), sys.exit(3)))\n"
+    seat_process = only_questions(program + "print('up', flush=True)\nwhile True: signal.pause()")
+    assert seat_process.stdout.readline() == b"up\n"
+    seat_process.send_signal(signal.SIGTERM)
+    (child,) = Path(f"/proc/{seat_process.pid}/task/{seat_process.pid}/children").read_text().split()
+    os.kill(int(child), signal.SIGTERM)
+    assert seat_process.stdout.read() == b"last\n"
+    assert seat_process.wait(30) == 3
+    seat_process.stdin.close()
 
 
 def test_a_changed_folder_or_one_inside_git_starts_no_cto(cto_folder, tmp_path):
