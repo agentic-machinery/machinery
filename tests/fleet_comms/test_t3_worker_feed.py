@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 import sqlite3
 import uuid
 from contextlib import closing
@@ -17,6 +18,7 @@ from lu_machinery.fleet_comms import t3_worker_feed as feed
 from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.lib.readonly_sqlite import open_readonly
 from lu_machinery.opsec.needles import ENV_NEEDLES_FILE
+from lu_machinery.orchestration import dispatch_admission
 from tests.fleet_comms.test_seat_wait import _write_task
 from tests.fleet_comms.test_seat_wait import isolated_env as isolated_env
 
@@ -336,6 +338,81 @@ def test_failure_after_a_good_run_of_the_same_task_is_shown(trial):
     assert states["done"] == first and not server.thread(states["failed"])["archivedAt"]
 
 
+@pytest.fixture
+def full_store(trial, monkeypatch):
+    """Thousands of settled records from yesterday, the dispatcher's index of them, and what a pass opens."""
+    service, server = trial
+    template = json.loads(_write_task(service.tasks, "old0", status="done").read_text())
+    template["finished_at"] = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    for number in range(3000):
+        name = f"old{number}"
+        (service.tasks / f"{name}.json").write_text(json.dumps({**template, "task_id": name}))
+        aged(service.tasks / f"{name}.json")
+    opened = []
+    read = feed.read_cached_task_record
+    monkeypatch.setattr(feed, "read_cached_task_record", lambda path, **kw: opened.append(path.stem) or read(path, **kw))
+    return service, server, opened
+
+
+def aged(path, hours=24):
+    then = datetime.now(UTC).timestamp() - hours * 3600
+    os.utime(path, (then, then))
+
+
+def index(service):
+    """What the dispatcher does at every start of a worker."""
+    return [record["task_id"] for _, record in dispatch_admission.iter_active_records(service.tasks)]
+
+
+def test_a_pass_opens_no_settled_record_and_misses_no_worker(full_store):
+    """Defect class: each pass reads the whole store (30,585 records and 860 MB on the main server), or a cheaper
+    one loses a worker that wrote nothing for hours, or never settles one that ended while the feed was off."""
+    service, server, opened = full_store
+    for name in ("ended", "archived"):
+        _write_task(service.tasks, name)
+    silent = _write_task(service.tasks, "silent")
+    aged(silent, hours=9)
+    assert set(index(service)) == {"ended", "archived", "silent"}
+    assert service.tick(server)
+    assert {row["task"]: row["state"] for row in service.load()["rows"].values()} == dict.fromkeys(
+        ("ended", "archived", "silent"), "runs")
+    assert set(opened) == {"ended", "archived", "silent"}
+
+    # The feed was off for five hours. Both ended soon after that, and the index has them by now.
+    for name in ("ended", "archived"):
+        path = service.tasks / f"{name}.json"
+        change(path, status="done", finished_at=(datetime.now(UTC) - timedelta(hours=5)).isoformat())
+        aged(path, hours=5)
+    (service.tasks / "archive").mkdir()
+    (service.tasks / "archived.json").rename(service.tasks / "archive" / "archived.json")
+    assert index(service) == ["silent"]
+    opened.clear()
+    assert service.tick(server)
+    assert {row["task"]: row["state"] for row in service.load()["rows"].values()} == {
+        "ended": "done", "archived": "done", "silent": "runs"}
+    assert set(opened) == {"ended", "archived", "silent"}
+
+
+def test_without_the_index_a_pass_keeps_its_rows_and_reads_no_store(full_store):
+    """Defect class: a missing or old index makes a pass read every record, or its rows look ended."""
+    service, server, opened = full_store
+    _write_task(service.tasks, "known")
+    index(service)
+    assert service.tick(server)
+    cache = dispatch_admission._terminal_cache_path(service.tasks)
+    kept = cache.read_bytes()
+    before = service.load()
+    _write_task(service.tasks, "new")
+    for damage in (cache.unlink, lambda: cache.write_text("something else\n")):
+        damage()
+        opened.clear()
+        assert not service.tick(server)
+        assert service.load() == before and opened == ["known"]
+    cache.write_bytes(kept)
+    assert service.tick(server)
+    assert {row["task"] for row in service.load()["rows"].values()} == {"known", "new"}
+
+
 def test_run_replaced_by_an_unlisted_one_does_not_stay_live(trial):
     service, server = trial
     path, tid = start(service, server, "build")
@@ -480,6 +557,28 @@ def test_heading_with_a_private_detail_never_leaves(trial, monkeypatch, tmp_path
     # The detail stands past the cut, so shortening first would hide it from the check.
     start(service, server, "review-1", f"# Repair the slow search index for the team {planted} today", repo="machinery")
     assert titles(server) == ["Machinery: review"]
+
+
+def test_a_refused_heading_neither_leaves_nor_holds_back_its_neighbours(trial, monkeypatch, tmp_path):
+    """Defect class: headings are checked together, and the refusal of one frees or blanks another."""
+    service, server = trial
+    (tmp_path / "rules").mkdir()
+
+    def check_texts(slug, texts, *, environment):
+        for word in ("Amber", "Birch"):  # the real check also names one kind of private word at a time
+            if hits := frozenset(index for index, text in enumerate(texts) if word in text):
+                refusal = feed.prepublish.PublishBlocked("refused")
+                refusal.indices = hits
+                raise refusal
+
+    monkeypatch.setattr(feed.prepublish, "check_texts", check_texts)
+    for name, word in (("audit-1", "Amber"), ("build-1", "Birch"), ("mail-1", "Queue"), ("review-1", "Amber")):
+        path = _write_task(service.tasks, name)
+        order = f"# {word} repair"
+        change(path, repo="machinery", prompt_sha256=hashlib.sha256(order.encode()).hexdigest())
+        path.with_suffix(".prompt").write_text(order)
+    assert service.tick(server)
+    assert sorted(titles(server)) == ["Machinery: Queue repair", "Machinery: audit", "Machinery: build", "Machinery: review"]
 
 
 def test_unreadable_private_lists_keep_the_heading_back(trial, monkeypatch, tmp_path):
