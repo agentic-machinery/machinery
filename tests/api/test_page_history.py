@@ -16,6 +16,8 @@ import pytest
 from lu_machinery import regular_prompts
 from lu_machinery.api import page_history, page_life
 from lu_machinery.api.monitor_context import MonitorContext, fixture_context
+from lu_machinery.api.snapshot_collector import _project_task
+from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher import store
 from lu_machinery.fleet_comms import authority
@@ -296,6 +298,98 @@ def test_a_record_and_its_calls_hold_no_secret_server_path_tutor_text_or_private
     assert page["history"]["private_tasks"][0]["status"] == "done"
     assert sorted(str(message.get("text_withheld")) for message in page["history"]["messages"]) == [
         "None", "private_task", "private_tutor_text"]
+
+
+def test_undecided_recipient_skips_the_message_before_reading_its_body(
+    ctx: MonitorContext, tmp_path: Path, seats: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unknown recipient in a group causes private text to be read as public."""
+    with AuthorityService(root=tmp_path / "plane") as service:
+        service.publish_message(sender="claude-cto", body=f"Read {PAGE}", recipients=("codex", "hidden"))
+
+    def forbidden(*args: object) -> bytes:
+        pytest.fail("read an undecided message body")
+
+    monkeypatch.setattr(ArtifactStore, "read_bytes", forbidden)
+    assert not page_history.message_rows(
+        tmp_path / "plane", since=datetime.now(UTC) - timedelta(days=1), pages={PAGE}, pages_of_task={}, known={},
+        is_private=lambda name: None if name == "hidden" else False,
+    )
+
+
+@pytest.mark.parametrize("race", ["created_after_scan", "replaced_before_open"])
+def test_unreadable_party_waits_one_round_without_losing_public_text(
+    ctx: MonitorContext, tmp_path: Path, seats: None, monkeypatch: pytest.MonkeyPatch, race: str,
+) -> None:
+    """A missing inventory version permanently withholds a public message or delays unrelated orders."""
+    root = ctx.roots.resolved_tasks_dir
+    index = CollectorTaskIndex(root, _project_task)
+    batch = CollectorTaskBatch(index)
+    path = root / "writer.json"
+    task = _record("writer", status="running")
+    if race == "replaced_before_open":
+        _write_json(path, task)
+        read = index._read_version
+
+        def replace_before_open(fd, candidate, info):
+            if candidate == path:
+                replacement = tmp_path / "replacement"
+                _write_json(replacement, task)
+                replacement.replace(path)
+            return read(fd, candidate, info)
+
+        monkeypatch.setattr(index, "_read_version", replace_before_open)
+    with batch.use():
+        inventory = batch.directories()[root]
+        if race == "created_after_scan":
+            _write_json(path, task)
+        else:
+            assert path in inventory.failures
+            monkeypatch.setattr(index, "_read_version", read)
+        body = f"Read {PAGE} again"
+        _send(tmp_path, body, sender="writer")
+        other = f"Check {PAGE} tomorrow"
+        _send(tmp_path, other)
+        first = _page(ctx, tmp_path)["history"]["messages"]
+        kept = page_history.read(ctx.roots.batch_state_dir, PAGE)["fleet_messages"]
+    with CollectorTaskBatch(index).use():
+        second = _page(ctx, tmp_path)["history"]["messages"]
+    assert {m.get("text") for m in second} == {body, other}
+    assert [m.get("text") for m in first] == [other]
+    assert [m.get("text") for m in kept] == [other]
+    assert {m.get("text") for m in page_history.read(ctx.roots.batch_state_dir, PAGE)["fleet_messages"]} == {body, other}
+
+
+@pytest.mark.parametrize("change", ["private", "deleted", "damaged", "unknown_repo"])
+def test_stale_public_task_never_authorizes_message_text(
+    ctx: MonitorContext, tmp_path: Path, seats: None, change: str,
+) -> None:
+    """A public version from before a task changed or disappeared exposes a new message, even for one refresh."""
+    root = ctx.roots.resolved_tasks_dir
+    index = CollectorTaskIndex(root, _project_task)
+    path = root / "writer.json"
+    task = _record("writer", status="running")
+    _write_json(path, task)
+    body = f"Confidential order about {PAGE}"
+    batch = CollectorTaskBatch(index)
+    with batch.use():
+        batch.directories()
+        _send(tmp_path, body, recipient="writer")
+        if change == "deleted":
+            path.unlink()
+        elif change == "damaged":
+            path.write_text("{", encoding="utf-8")
+        elif change == "private":
+            _write_json(path, {**task, "ticket_source_private": True})
+        else:
+            _write_json(path, {**task, "repo": "unregistered"})
+        first = _page(ctx, tmp_path)["history"]["messages"]
+        assert body not in json.dumps(first)
+        assert body not in json.dumps(page_history.read(ctx.roots.batch_state_dir, PAGE))
+    with CollectorTaskBatch(index).use():
+        assert body not in json.dumps(_page(ctx, tmp_path)["history"]["messages"])
+    assert body not in json.dumps(_page(ctx, tmp_path)["history"]["messages"])
+    assert body not in json.dumps(page_history.read(ctx.roots.batch_state_dir, PAGE))
 
 
 def _unreadable(*_: object) -> bytes:

@@ -38,7 +38,7 @@ from lu_machinery.api.monitor_context import MonitorContext
 from lu_machinery.common import json_depth
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import configured_product_root
-from lu_machinery.common.task_store_paths import collector_task_batch, read_monitor_task
+from lu_machinery.common.task_store_paths import _record_stamp, collector_task_batch, read_monitor_task
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.fleet_comms import authority, message_plane
 from lu_machinery.fleet_comms.artifacts import ArtifactStore
@@ -2776,33 +2776,36 @@ def _with_recorded(live: Sequence[Mapping[str, Any]], recorded: Sequence[Mapping
     return [*rows.values(), *(dict(row) for key, row in known.items() if key not in rows)]
 
 
-def _private_party(tasks_dir: Path, public_ids: set[str], repos: Mapping[str, Any]) -> Callable[[str], bool]:
-    """Whether a message's sender or recipient is a private task; one whose record cannot be read counts as private."""
+def _private_party(tasks_dir: Path, repos: Mapping[str, Any]) -> Callable[[str], bool | None]:
+    """Classify each party once per refresh. None means the next refresh must try again."""
     from lu_machinery.dispatcher import store  # noqa: PLC0415  # lazy-ok: needed only when a message is new
 
-    answers: dict[str, bool] = {}
+    batch = collector_task_batch(tasks_dir)
 
-    def private(name: str) -> bool:
-        if name in public_ids:
-            return False
-        if name not in answers:
-            try:
-                store.record_path(name)
-            except ValueError:
-                return False  # a seat's name that no task can have
-            try:
-                if collector_task_batch(tasks_dir) is None:
-                    record = store.read(name, missing_ok=True, tasks_root=tasks_dir)
-                elif (path := store._locate_record(tasks_dir, name)) is not None:
-                    record = read_monitor_task(path, tasks_dir=tasks_dir)
-                    if record is None or record.get("task_id") != name:
-                        return True
-                else:
-                    record = None
-                answers[name] = record is not None and _is_private_task(record, repos)
-            except (OSError, ValueError):
-                answers[name] = True
-        return answers[name]
+    @cache
+    def private(name: str) -> bool | None:
+        try:
+            store.record_path(name)
+        except ValueError:
+            return False  # a seat's name that no task can have
+        try:
+            # A public telemetry event or an earlier inventory can predate this message.
+            path = store._locate_record(tasks_dir, name)
+            if path is None:
+                return False if name in authority._registered_recipients() else None
+            before = path.lstat()
+            if not stat.S_ISREG(before.st_mode):
+                return None
+            record = read_monitor_task(path, tasks_dir=tasks_dir)
+            if record is None or record.get("task_id") != name or not repos:
+                return None
+            # The batch already read the file. A standalone look reads it between these two stats.
+            other = batch.directories()[path.parent].files[path].info if batch else path.lstat()
+            if _record_stamp(before) != _record_stamp(other):
+                return None
+            return _is_private_task(record, repos)
+        except (OSError, ValueError):
+            return None
 
     return private
 
@@ -2865,7 +2868,7 @@ def _update_histories(
             pages_of_task=pages_of_task,
             known={key: {row.get("message_id") for row in record["fleet_messages"]}
                    for key, (record, _) in histories.items()},
-            is_private=_private_party(ctx.roots.resolved_tasks_dir, {str(t["task_id"]) for t in all_tasks}, fleet_repos),
+            is_private=_private_party(ctx.roots.resolved_tasks_dir, fleet_repos),
         )
     except page_history.HistoryError as exc:
         found, messages_reason = {}, exc.code
