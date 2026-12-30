@@ -1207,6 +1207,7 @@ class _BoundedGzipReader(io.RawIOBase):
 
 
 _TAR_EOF_HEADER_ERROR: type[BaseException] = getattr(tarfile, "EOFHeaderError", tarfile.HeaderError)
+_TAR_HEADER_OFFSETS = (0, 100, 108, 116, 124, 136, 148, 156, 157, 257, 263, 265, 297, 329, 337, 345, 500, 512)
 
 
 class _TarRecordReader(_BoundedMemberReader):
@@ -1252,8 +1253,14 @@ class _TarRecordReader(_BoundedMemberReader):
         if header.linkname or header.size < 0 or (header.isdir() and header.size):
             raise PublishBlocked("OPSEC: unsupported tar record; write refused.")
         # Include extension headers, superseded fields and bytes beyond NULs.
+        # Scan both the whole header block and each fixed field by itself.
         # GNU numeric fields may use base-256 even with UTF-8 names.
-        self._scan(block.replace(b"\0", b"\n").decode("utf-8", "backslashreplace"))
+        self._scan(block.replace(b"\0", b"\n").decode("utf-8", "replace"))
+        self._scan(
+            b"\n".join(block[start:end] for start, end in pairwise(_TAR_HEADER_OFFSETS))
+            .replace(b"\0", b"\n")
+            .decode("utf-8", "replace")
+        )
         self.physical_size = self._remaining = header.size
         if header.type in (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE, tarfile.GNUTYPE_LONGNAME):
             if not 0 < header.size <= _ARCHIVE_READ_CHUNK:

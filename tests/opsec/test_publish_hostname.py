@@ -2597,3 +2597,178 @@ def test_release_accepts_repetitive_deflated_member_past_chunk_boundary(tmp_path
     with zipfile.ZipFile(path) as archive:
         assert archive.testzip() is None
     assert gate.check_release_publish("unit/public", [], [(0, path.name, path)], stage_dir=tmp_path, environment={}) == ()
+
+
+def _make_pax_record(key: str, value: str) -> bytes:
+    body = f" {key}={value}\n".encode()
+    length = len(body) + 1
+    while len(str(length).encode()) + len(body) != length:
+        length = len(str(length).encode()) + len(body)
+    return str(length).encode() + body
+
+
+def _make_raw_tar_header(
+    *,
+    typeflag: bytes,
+    size: int,
+    name: bytes = b"note.txt",
+    linkname: bytes = b"",
+    uname: bytes = b"user",
+    gname: bytes = b"group",
+    devminor: bytes = b"0000000\0",
+    prefix: bytes = b"",
+    pad: bytes = b"",
+) -> bytes:
+    block = bytearray(512)
+    for start, width, value in (
+        (0, 100, name),
+        (100, 8, b"0000644\0"),
+        (108, 8, b"0000000\0"),
+        (116, 8, b"0000000\0"),
+        (124, 12, f"{size:011o}\0".encode()),
+        (136, 12, b"00000000000\0"),
+        (148, 8, b" " * 8),
+        (156, 1, typeflag),
+        (157, 100, linkname),
+        (257, 6, b"ustar\0"),
+        (263, 2, b"00"),
+        (265, 32, uname),
+        (297, 32, gname),
+        (329, 8, b"0000000\0"),
+        (337, 8, devminor),
+        (345, 155, prefix),
+        (500, 12, pad),
+    ):
+        assert len(value) <= width
+        block[start : start + len(value)] = value
+    block[148:156] = f"{sum(block):06o}\0 ".encode()
+    return bytes(block)
+
+
+def _make_header_edge_tar(header_kind: str, field_overrides: dict[str, bytes]) -> bytes:
+    import tarfile
+
+    def pad_512(data: bytes) -> bytes:
+        rem = len(data) % 512
+        return data + (b"\0" * (512 - rem) if rem else b"")
+
+    pax_payload = (
+        _make_pax_record("path", "note.txt")
+        + _make_pax_record("uname", "clean")
+        + _make_pax_record("gname", "clean")
+    )
+    if header_kind == "extension":
+        ext_hdr = _make_raw_tar_header(typeflag=tarfile.XHDTYPE, size=len(pax_payload), **field_overrides)
+        reg_hdr = _make_raw_tar_header(typeflag=tarfile.REGTYPE, name=b"note.txt", size=2)
+    else:
+        ext_hdr = _make_raw_tar_header(typeflag=tarfile.XHDTYPE, name=b"PaxHeaders/note.txt", size=len(pax_payload))
+        reg_hdr = _make_raw_tar_header(typeflag=tarfile.REGTYPE, size=2, **field_overrides)
+    return ext_hdr + pad_512(pax_payload) + reg_hdr + pad_512(b"ok") + b"\0" * 1024
+
+
+@pytest.mark.usefixtures("catalog")
+@pytest.mark.parametrize("header_kind", ["normal", "extension"])
+@pytest.mark.parametrize(
+    "placement",
+    [
+        "name-first",
+        "name-last",
+        "linkname-first",
+        "linkname-last",
+        "uname-first",
+        "uname-last",
+        "gname-first",
+        "gname-last",
+        "prefix-first",
+        "prefix-last",
+        "non-utf8-lead",
+        "cross-offset",
+    ],
+)
+def test_release_scans_each_tar_header_field_at_boundaries(header_kind, placement, tmp_path, monkeypatch):
+    """Defect class: boundary-anchored OPSEC rules miss markers at fixed TAR header field edges."""
+    import re
+
+    from tests.opsec_fixtures import make_tooling, synthetic_rules
+
+    marker = "unit-edge-tag"
+    marker_bytes = marker.encode()
+    boundary_pattern = rf"(?<![\w-]){re.escape(marker)}(?![\w-])"
+    tooling = make_tooling(tmp_path / "tooling")
+    (tooling / "rules.json").write_text(json.dumps(synthetic_rules(pattern=boundary_pattern)), encoding="utf-8")
+    monkeypatch.setattr(gate, "private_tooling", lambda: tooling)
+
+    overrides_by_placement: dict[str, dict[str, bytes]] = {
+        "name-first": {"name": marker_bytes},
+        "name-last": {"name": b"/" * (100 - len(marker_bytes)) + marker_bytes},
+        "linkname-first": {"linkname": b"\0" + marker_bytes},
+        "linkname-last": {"linkname": b"\0" + b"/" * (99 - len(marker_bytes)) + marker_bytes},
+        "uname-first": {"uname": marker_bytes},
+        "uname-last": {"uname": b"/" * (32 - len(marker_bytes)) + marker_bytes, "gname": b"staff"},
+        "gname-first": {"uname": b"u" * 32, "gname": marker_bytes},
+        "gname-last": {"gname": b"/" * (32 - len(marker_bytes)) + marker_bytes},
+        "prefix-first": {"devminor": b"00000000", "prefix": marker_bytes},
+        "prefix-last": {"prefix": b"/" * (155 - len(marker_bytes)) + marker_bytes, "pad": b"p" * 12},
+        "non-utf8-lead": {"name": b"note.txt\0\xff" + marker_bytes},
+        "cross-offset": {"prefix": b"/" * 150 + marker_bytes[:5], "pad": marker_bytes[5:]},
+    }
+    path = tmp_path / f"{header_kind}-{placement}.tar"
+    path.write_bytes(_make_header_edge_tar(header_kind, overrides_by_placement[placement]))
+
+    sent: list[list[str]] = []
+
+    def send(argv, **kwargs):
+        sent.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    with pytest.raises(gate.PublishBlocked, match="OPSEC blocked"):
+        pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(path)], env={}, runner=send)
+    assert sent == []
+
+    # Same boundary check must hold for private_name_pattern with a clean matcher.
+    (tooling / "rules.json").write_text(json.dumps(synthetic_rules(pattern=r"(?!)")), encoding="utf-8")
+    monkeypatch.setattr(
+        "lu_machinery.common.git_credentials.private_name_pattern",
+        lambda: re.compile(boundary_pattern, re.IGNORECASE),
+    )
+    with pytest.raises(gate.PublishBlocked, match="names a private repository"):
+        pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(path)], env={}, runner=send)
+    assert sent == []
+
+
+@pytest.mark.usefixtures("catalog")
+@pytest.mark.parametrize("header_kind", ["normal", "extension"])
+def test_release_accepts_clean_full_width_tar_header_neighbours(header_kind, tmp_path, monkeypatch):
+    """Defect class: per-field TAR header scanning falsely refuses clean full-width neighbour fields."""
+    import re
+
+    from tests.opsec_fixtures import make_tooling, synthetic_rules
+
+    marker = "unit-edge-tag"
+    boundary_pattern = rf"(?<![\w-]){re.escape(marker)}(?![\w-])"
+    tooling = make_tooling(tmp_path / "tooling")
+    (tooling / "rules.json").write_text(json.dumps(synthetic_rules(pattern=boundary_pattern)), encoding="utf-8")
+    monkeypatch.setattr(gate, "private_tooling", lambda: tooling)
+
+    neighbour = f"x{marker}x".encode()
+    overrides = {
+        "name": b"a" * (100 - len(neighbour)) + neighbour,
+        "linkname": b"\0" + b"b" * (99 - len(neighbour)) + neighbour,
+        "uname": b"u" * (32 - len(neighbour)) + neighbour,
+        "gname": neighbour + b"g" * (32 - len(neighbour)),
+        "devminor": b"00000000",
+        "prefix": b"p" * (155 - len(neighbour)) + neighbour,
+        "pad": b"z" * 12,
+    }
+    path = tmp_path / f"clean-{header_kind}.tar"
+    path.write_bytes(_make_header_edge_tar(header_kind, overrides))
+
+    sent: list[list[str]] = []
+
+    def send(argv, **kwargs):
+        sent.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    res = pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(path)], env={}, runner=send)
+    assert res.returncode == 0
+    assert len(sent) == 1
