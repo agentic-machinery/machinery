@@ -1344,10 +1344,12 @@ def test_tmpfs_interrupted_copy_keeps_a_recoverable_tree(tmpfs, monkeypatch, poi
         interrupt.setattr(ledger_mod.Ledger, "append", stop_after_record)
         interrupt.setattr(sweep, "reap_attributed_temp", stop_after_removal)
         interrupt.setattr(sweep, "_rename_path", stop_after_publish)
-        with pytest.raises(Crash):
-            if restoring:
-                sweep.restore(tmpfs.ledger, only(tmpfs.entries()).ledger_id)
-            else:
+        if restoring:
+            ledger_id = only(tmpfs.entries()).ledger_id
+            with pytest.raises(Crash):
+                sweep.restore(tmpfs.ledger, ledger_id)
+        else:
+            with pytest.raises(Crash):
                 tmpfs.run(apply=True)
     tmpfs.run(apply=True, scratch=None)
     entry = only(tmpfs.entries())

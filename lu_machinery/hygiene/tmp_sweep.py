@@ -2388,7 +2388,8 @@ def _confirm_transfer(
 def _recover_transfer(entry: Entry, ledger: Ledger, run_id: str, repo_root: Path) -> None:
     """Before commitment the original wins. After publication only remove a proven duplicate."""
     record = entry.transfer
-    assert record is not None
+    if record is None:
+        raise LedgerError("missing transfer record")
     restoring = entry.state == "restoring"
     published = restoring and record["event"] == "restore_ready" and _identity_at(entry.original, record["identity"])
     source = _identity_at(entry.location, entry.identity)
