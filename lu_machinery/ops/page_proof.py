@@ -1726,6 +1726,15 @@ def _build_page_pair(page: str, base: Reader, read: Reader, get, head: str | Non
         yield pub_tree / "site/dist", new_tree / "site/dist"
 
 
+def _built_address(page: str, url: str) -> str:
+    """Return the address the built page links to for one source address, as our HTML parser reads it."""
+    if page.startswith("a1/") and page != "a1/index":
+        return url  # A1 lesson text is not HTML: the build encodes its addresses.
+    # One attribute decoding, not html.unescape: that would also change a bare "&section=" or "&copy=".
+    link = _find_tags(_parse_built_html(f'<a href="{url}">'), "a")[0]
+    return str(link.attrs["href"])
+
+
 def link_only_repair(page: str, read: Reader, base: Reader, get, head: str | None) -> list[Step]:
     """Prove a public page changed only in outside link targets, with a valid receipt and unchanged version."""
     kind, slug = page.split("/")
@@ -1805,10 +1814,11 @@ def link_only_repair(page: str, read: Reader, base: Reader, get, head: str | Non
 
     with _build_page_pair(page, base, read, get, head) as (public_dist, new_dist):
         observed_pairs = set(compare_built_pages(page, public_dist, new_dist))
-    if observed_pairs != expected_pairs:
+    built_pairs = {(_built_address(page, old), _built_address(page, new)) for old, new in expected_pairs}
+    if observed_pairs != built_pairs:
         raise page_state.Invalid("built link changes do not match receipt")
 
-    for new_url in sorted({new for _, new in expected_pairs}):
+    for new_url in sorted({new for _, new in built_pairs}):
         if is_archive_copy(new_url):
             continue
         ok, detail = _check_link_answers(new_url)
