@@ -2773,9 +2773,11 @@ class PlacementRun:
             raise PlacementImportRefused("seal_invalid", "no file list")
         # A read-only run is trusted through its write-boundary receipt. A write run has no boundary (it runs as
         # main runs a write worker), so it lists no receipt; main checks its commits itself before landing them.
-        # A run that was stopped in T3 Code settles as cancelled and nothing of it is used, so it needs no receipt:
-        # its boundary may have ended before it wrote one.
+        # A run that was stopped in T3 Code settles as cancelled, as after ``dispatch cancel``. None of its files is
+        # used, so neither a missing receipt nor a large output may turn the Stop into a failure.
         stopped = seal.get("stopped_in_app") is True and seal.get("exit_status") == STOPPED_IN_APP_EXIT
+        if stopped:
+            files = {}
         bounded = record["mode"] == "read-only"
         if bounded and RECEIPT_BLOB not in files and not stopped:
             # No boundary ran: the peer's exec ended first and wrote why to its sealed stderr (#2325).

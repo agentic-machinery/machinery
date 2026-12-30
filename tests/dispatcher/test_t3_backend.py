@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -40,10 +41,11 @@ def settings(root, port=1, tasks=("*",), **more):
 
 
 @pytest.mark.usefixtures("configured_roots")
-@pytest.mark.parametrize("case", ["off", "other-order", "damaged", "down", "stopped", "stopped-early", "lookalike"])
+@pytest.mark.parametrize("case", ["off", "other-order", "damaged", "down", "stopped", "stopped-early", "stopped-large",
+                                  "lookalike"])
 def test_only_a_stop_changes_what_a_run_does_and_how_it_settles(world, tmp_path, monkeypatch, case):
     """Defect class: T3 Code off, down or wrongly set up changes, delays or fails an order; or a provider's own exit
-    status and last line pass for a Stop; or a run that was stopped before its boundary wrote a receipt is invalid."""
+    status and last line pass for a Stop; or a stopped run without a receipt, or with a large output, has failed."""
     calls, started, stopped = [], [], case.startswith("stopped")
 
     def call(self, operation, **args):
@@ -102,13 +104,19 @@ def test_only_a_stop_changes_what_a_run_does_and_how_it_settles(world, tmp_path,
                  "stderr": (out / "stderr").read_bytes(), "receipt": json.dumps(receipt).encode()}
         if case == "stopped-early":
             files = {"stdout": b"", "stderr": files["stderr"]}
+        elif case == "stopped-large":
+            files["stdout"] = b"x" * 1001
         # What a command of the worker leaves in the output after a Stop changes nothing.
         elif stopped:
             files["stderr"] += b"\nlate words\n"
         return placement.FakeProvider(files, exit_status=code, stopped_in_app=stopped)
 
     world.hands.provider = launch
-    world.enable()
+    config = world.enable()
+    if case == "stopped-large":
+        limits = json.loads(config.read_text())
+        limits["settings"]["parser_input_bytes"] = 1000
+        config.write_text(json.dumps(limits))
     code, output = world.dispatch("--server", PEER)
     assert code == 0, output.err
     result = world.supervise()
@@ -215,6 +223,7 @@ def test_a_start_is_repeated_until_one_conversation_is_read_back(tmp_path, monke
     key = placement.run_hash("check", "c" * 32) + "-1"
     assert len(launches) == 3 and all(item == launches[0] for item in launches)
     assert {args["clientRequestId"] for _, args in asked} == {key}
+    assert json.loads((tmp_path / "t3" / f"{key}.thread").read_text()) == {"thread": THREAD}
 
 
 def order(tmp_path, **changes):
@@ -300,8 +309,8 @@ ORIGIN = "https://github.com/example/shown.git"
 
 
 @pytest.mark.parametrize(("case", "allowed"), [
-    ("listed", True), ("listed, public class", True), ("another project", False), ("no list", False),
-    ("private class", False), ("unknown class", False), ("staged input", False), ("session of an earlier run", False),
+    ("public class", True), ("no class", False), ("private class", False), ("unknown class", False),
+    ("another project", False), ("no list", False), ("staged input", False), ("session of an earlier run", False),
     ("no run record", False), ("damaged run record", False),
 ])
 def test_only_words_that_are_known_to_be_allowed_reach_the_app(app, monkeypatch, case, allowed):
@@ -318,8 +327,11 @@ def test_only_words_that_are_known_to_be_allowed_reach_the_app(app, monkeypatch,
         (run / "run.json").unlink()
     if case == "damaged run record":
         (run / "run.json").write_text("{")
-    options = {"listed, public class": {"data_class": "public-code"}, "private class": {"data_class": "private-learner"},
-               "unknown class": {"data_class": "other"}, "session of an earlier run": {"continuation": "{}"}}.get(case, {})
+    options = {"data_class": {"private class": "private-learner", "unknown class": "other"}.get(case, "public-code")}
+    if case == "no class":
+        options = {}
+    if case == "session of an earlier run":
+        options["continuation"] = "{}"
     t3_backend.open_run(app.root, order(app.root, options=options), {"run_nonce": "c" * 32}, 1,
                         Invocation(["codex", "-m", "model"], None, {}, None))
     app.output("the worker's words")
@@ -354,9 +366,9 @@ class App:
     """T3 Code's side: the ACP program on pipes, and the one MCP question that the program asks."""
 
     def __init__(self, root):
-        self.root, self.programs, self.stop_recorded = root, [], False
+        self.root, self.programs, self.stop_recorded, self.turn = root, [], False, "run"
         self.page = lambda args: {"items": [{"type": "user_message", "runId": "run"}, *(
-            [{"type": "run_interrupt_request", "runId": "run", "status": "completed"}] if self.stop_recorded else [])]}
+            [{"type": "run_interrupt_request", "runId": self.turn, "status": "completed"}] if self.stop_recorded else [])]}
         self.launch = root / "runs" / KEY[:24] / "launches" / "1"
         (self.launch / "out").mkdir(parents=True)
         self.gate("/not/there")
@@ -372,7 +384,7 @@ class App:
                     self.wfile.write(b"not HTTP\r\n\r\n")
                     return
                 assert request["params"]["name"] == "t3_thread_read"
-                page = {"thread": {"threadId": THREAD, "activeRunId": "run", "latestRunId": "run"},
+                page = {"thread": {"threadId": THREAD, "activeRunId": app.turn, "latestRunId": app.turn},
                         **app.page(request["params"]["arguments"])}
                 body = json.dumps({"id": 1, "result": {"structuredContent": page}}).encode()
                 self.send_response(200)
@@ -384,6 +396,11 @@ class App:
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
         settings(root / "t3", self.server.server_port)
+        self.prove(THREAD)
+
+    def prove(self, thread):
+        """What the supervisor writes once T3 Code has shown that this conversation is the launch's own."""
+        placement._write_json(self.root / "t3" / f"{KEY}.thread", {"thread": thread}, root=self.root)
 
     def output(self, *texts, end="\n"):
         with (self.launch / "out" / "stdout").open("a") as stream:
@@ -399,13 +416,19 @@ class App:
         placement._write_json(self.launch / "seal", {"exit_status": status}, root=self.root)
 
     def open(self, text, thread=THREAD):
-        program = subprocess.Popen([sys.executable, "-m", "lu_machinery.dispatcher.t3_backend", str(self.root)],
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                                   env={**os.environ, "T3CODE_THREAD_ID": thread})
-        self.programs.append(program)
+        program = self.start(thread)
         self.send(program, "initialize", {}, 0)
-        assert json.loads(program.stdout.readline())["result"]["agentCapabilities"]["loadSession"] is True
+        assert self.until(program)[1]["agentCapabilities"]["loadSession"] is True
         self.prompt(program, text)
+        return program
+
+    def start(self, thread=THREAD, umask=-1):
+        program = subprocess.Popen([sys.executable, "-m", "lu_machinery.dispatcher.t3_backend", str(self.root)],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, umask=umask,
+                                   env={**os.environ, "T3CODE_THREAD_ID": thread})
+        limit = threading.Timer(60, program.kill)  # a program that says nothing ends the test, see ``until``
+        limit.start()
+        self.programs.append((program, limit))
         return program
 
     def prompt(self, program, text):
@@ -428,7 +451,7 @@ class App:
             said.append(message["params"]["update"]["content"]["text"])
             if text is not None and text in said[-1]:
                 return said, None
-        raise AssertionError("the program ended")
+        raise AssertionError(f"the program ended, or said nothing for a minute, before {text or 'its answer'}: {said}")
 
 
 @pytest.fixture
@@ -437,9 +460,10 @@ def app(tmp_path):
     yield app
     app.server.shutdown()
     app.server.server_close()
-    for program in app.programs:
+    for program, limit in app.programs:
+        limit.cancel()
         program.kill()
-        program.wait()
+        program.wait(timeout=10)
         program.stdin.close()
         program.stdout.close()
 
@@ -493,6 +517,10 @@ def test_only_a_recorded_stop_reaches_the_worker(app):
     app.prompt(program, "go on")
     app.until(program, "Messages do not reach it")
     app.stop_recorded = True
+    app.send(program, "session/cancel", {"sessionId": "another"})
+    app.output("goes on")
+    app.until(program, "goes on")
+    assert not stop.exists()
     app.send(program, "session/cancel", {"sessionId": "s"})
     wait_until(stop.exists, timeout=5, message="the Stop")
     app.gate("/not/there")
@@ -515,13 +543,18 @@ def test_a_stop_is_found_wherever_it_stands_and_only_this_one(app):
             return {"items": history[number], "earlierPosition": earlier, **more}
 
         app.page = page
-        return t3_backend._stop_recorded(app.root, THREAD)
+        return t3_backend._stop_recorded(app.root, THREAD, "run")
 
     assert recorded(stop) is True
     assert recorded() is False
     assert recorded({**stop, "status": "cancelled"}) is False
     assert recorded({**stop, "runId": "an earlier run"}) is False
     assert recorded({**stop, "sourceThreadId": "another"}) is False
+    later = {"threadId": THREAD, "activeRunId": "later", "latestRunId": "later"}
+    assert recorded({**stop, "runId": "later"}, thread=later) is False
+    assert recorded(stop, thread=later) is True  # a message came right after the Stop
+    with pytest.raises(RuntimeError, match="did not name the turn"):
+        t3_backend._stop_recorded(app.root, THREAD, None)
     with pytest.raises(RuntimeError, match="another conversation"):
         recorded(stop, thread={"threadId": "another", "activeRunId": "run", "latestRunId": "run"})
     with pytest.raises(RuntimeError, match="no beginning"):
@@ -561,6 +594,51 @@ def test_the_end_is_shown_only_when_the_unit_is_gone(app):
     assert [text for _, text in shown.read(0)] == [""]
 
 
+def test_only_the_proved_conversation_shows_and_stops_a_worker(app):
+    """Defect class: somebody types the launch's key into another conversation before its own one has begun, and that
+    one shows and stops the worker while the right one is refused."""
+    (app.root / "t3" / f"{KEY}.words").touch()
+    (app.root / "t3" / f"{KEY}.thread").unlink()
+    app.gate("/")
+    app.output("one")
+    stranger, own = (app.open(f"Dispatch {KEY}", thread=thread) for thread in ("mcp:launch:" + "f" * 64, THREAD))
+    time.sleep(0.5)  # both wait: nothing says yet whose worker it is
+    assert not (app.root / "t3" / f"{KEY}.json").exists()
+    app.prove(THREAD)
+    assert "one\n\n" in app.until(own, "one")[0]
+    said, answer = app.until(stranger)
+    assert said == [] and "Use the dispatcher" in answer["message"]
+    app.gate("/not/there")
+    app.seal(0)
+    assert app.until(own)[1] == {"stopReason": "end_turn"}
+
+
+def test_a_stop_that_comes_together_with_its_prompt_is_kept(app):
+    """Defect class: one read brings the prompt and the Stop, and the Stop is dropped while the worker edits on."""
+    app.gate("/")
+    app.stop_recorded = True
+    program = app.start()
+    requests = [{"method": "session/prompt", "id": 1,
+                 "params": {"sessionId": "s", "prompt": [{"type": "text", "text": f"Dispatch {KEY}"}]}},
+                {"method": "session/cancel", "params": {"sessionId": "s"}}]
+    program.stdin.write("".join(json.dumps({"jsonrpc": "2.0", **request}) + "\n" for request in requests))
+    program.stdin.flush()
+    wait_until((app.root / "t3" / f"{KEY}.stop").exists, timeout=20, message="the Stop")
+
+
+def test_files_of_the_connector_are_for_nobody_else(app):
+    """Defect class: T3 Code runs with a wide umask, and the saved position is readable for others."""
+    (app.root / "t3" / f"{KEY}.words").touch()
+    app.gate("/")
+    app.output("one")
+    program = app.start(umask=0o022)
+    app.prompt(program, f"Dispatch {KEY}")
+    app.until(program, "one")
+    state = app.root / "t3" / f"{KEY}.json"
+    wait_until(lambda: json.loads(state.read_text())["shown"] > 0, timeout=5, message="the saved position")
+    assert state.stat().st_mode & 0o777 == 0o600
+
+
 def test_a_large_event_is_left_out_and_a_secret_is_not_shown(app, monkeypatch):
     """Defect class: a large event stops the display for good, or a key in the output leaves in the clear."""
     (app.root / "t3" / f"{KEY}.words").touch()
@@ -570,6 +648,20 @@ def test_a_large_event_is_left_out_and_a_secret_is_not_shown(app, monkeypatch):
     texts = [text for _, text in t3_backend.Worker(app.root, KEY).read(0)]
     assert len(texts) == 3 and texts[0] == "" and texts[2] == "after\n\n"
     assert secret not in texts[1] and texts[1].startswith("token ")
+
+
+def test_a_secret_in_two_pieces_is_not_shown_whole(app):
+    """Defect class: a provider cuts a key in two, each piece looks harmless, and both together stand in the app; also
+    when T3 Code starts another program between them. Or ordinary words are held back."""
+    (app.root / "t3" / f"{KEY}.words").touch()
+    first, second = "ghp_" + "A1b2" * 2, "C3d4" * 7
+    app.output("I found this:", first)
+    worker_ = t3_backend.Worker(app.root, KEY)
+    shown = list(worker_.read(0))
+    assert [text for _, text in shown] == ["I found this:\n\n", first + "\n\n"]
+    app.output(second, "Next I run the tests.")
+    for reader in (worker_, t3_backend.Worker(app.root, KEY)):
+        assert [text for _, text in reader.read(shown[-1][0])] == [t3_backend._WITHHELD, "Next I run the tests.\n\n"]
 
 
 # --- Main learns of the conversation, so the worker view leaves the run out ---
