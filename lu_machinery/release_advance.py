@@ -1664,10 +1664,16 @@ def _advance_pr(
             )
     tracked_head = pr_state.get("head")
     if isinstance(tracked_head, str) and tracked_head != head_sha:
-        raise AdvanceStopError(
-            f"{step_prefix}_head",
-            f"PR {repository}#{pr.number} head moved from {tracked_head[:12]} to {head_sha[:12]}",
-        )
+        if not allow_pr_replacement or tracked_pr != pr.number or not _SHA40_RE.fullmatch(tracked_head):
+            raise AdvanceStopError(
+                f"{step_prefix}_head",
+                f"PR {repository}#{pr.number} head moved from {tracked_head[:12]} to {head_sha[:12]}",
+            )
+        # A push can beat the next CI probe. Supersede only this PR's previous head
+        # and let the normal CI gate decide when the replacement can be reviewed.
+        for head_key in _PR_HEAD_KEYS:
+            pr_state.pop(head_key, None)
+        pr_state["red_ci_head"] = tracked_head
     if pr_state.get("pr") != pr.number or pr_state.get("head") != head_sha:
         pr_state["pr"] = pr.number
         pr_state["head"] = head_sha
@@ -2108,6 +2114,9 @@ def advance_release(
                 for stage_key in stages_to_clear:
                     stage_state = rel_state.get(stage_key)
                     if isinstance(stage_state, dict):
+                        if resume and repaired is None and halted_step in {f"{stage_key}_head", f"{stage_key}_ci"}:
+                            # Keep the PR/head binding through pending checks and same-head CI retries.
+                            continue
                         old_head = stage_state.get("head")
                         for tracked_key in ("pr", *_PR_HEAD_KEYS):
                             stage_state.pop(tracked_key, None)

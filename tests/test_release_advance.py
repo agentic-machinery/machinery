@@ -3196,6 +3196,58 @@ def test_red_ci_stop_stays_after_a_new_head_of_the_same_pr_is_green(tmp_path: Pa
     assert len(ports.messages) == 1
 
 
+@pytest.mark.parametrize("stage", ["adopt", "post_release"])
+@pytest.mark.parametrize("replacement_ci", ["moved_before_red", "pending", "red"])
+def test_resume_supersedes_old_review_and_waits_for_replacement_ci(
+    tmp_path: Path, stage: str, replacement_ci: str,
+) -> None:
+    """A rerun can fail after dispatch, with the replacement arriving before the next tick."""
+    ports = ReplayPorts(task_root=tmp_path / "tasks", release=_release_134(REL_134_COMMIT))
+    post = stage == "post_release"
+    adopt_key = (PRODUCT_REPO, "release/lu-machinery-0.1.134")
+    ports.prs[adopt_key] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD, state="MERGED" if post else "OPEN")]
+    key = (MACHINERY_REPO, "release/start-0.1.135") if post else adopt_key
+    if post:
+        ports.prs[key] = [_post_pr("0.1.134", 2904, REL_134_POST_HEAD)]
+    pr = ports.prs[key][0]
+    pr_key = (key[0], pr.number)
+    ports.qstatus[pr_key] = _qstatus(pr.head_sha)
+    ports.rollups[pr_key] = _green_rollup(pr.head_sha)
+    assert _advance_after(ports, tmp_path, 0).step == f"{stage}_dispatch_review"
+    ports.runs[(*pr_key, key[1])] = [_write_review_task(
+        ports.task_root, task_id="early", repository=key[0], pr_number=pr.number, branch=key[1],
+        head=pr.head_sha, status="running",
+    )]
+    ports.rollups[pr_key] = _failing_rollup(pr.head_sha)
+    if replacement_ci != "moved_before_red":
+        assert _advance_after(ports, tmp_path, 1).step == f"{stage}_ci"
+
+    new_head = "b" * 40
+    ports.prs[key] = [dataclasses.replace(pr, head_sha=new_head)]
+    ports.qstatus[pr_key] = _qstatus(new_head)
+    if replacement_ci == "moved_before_red":
+        ports.rollups[pr_key] = _green_rollup(new_head)
+        assert _advance_after(ports, tmp_path, 2).step == f"{stage}_head"
+    else:
+        ports.rollups[pr_key] = (_pending_rollup if replacement_ci == "pending" else _failing_rollup)(new_head)
+    ports.events.clear()
+
+    def resume() -> release_advance.AdvanceReport:
+        return release_advance.advance_release(
+            ports, state_dir=tmp_path / "state", environ={release_advance.CONFIG_ENV: str(tmp_path / "missing.json")},
+            resume=True,
+        )
+
+    report = resume()
+    if replacement_ci != "moved_before_red":
+        assert (report.status, report.step) == ("waiting" if replacement_ci == "pending" else "stopped", f"{stage}_ci")
+        assert all(event == "notify" for event, _ in ports.events)
+        ports.rollups[pr_key] = _green_rollup(new_head)
+        report = resume() if replacement_ci == "red" else _advance_after(ports, tmp_path, 3)
+    assert (report.status, report.step) == ("advanced", f"{stage}_dispatch_review")
+    assert [event for event, _ in ports.events if event != "notify"] == ["dispatch_review"]
+
+
 @pytest.mark.parametrize("case", ["rejected_review", "wrong_digest", "closed_pr", "closed_after_red_ci", "replaced_after_red_ci"])
 def test_stop_that_green_ci_does_not_repair_clears_itself(tmp_path: Path, case: str) -> None:
     """Defect class (#3357): a new green head lifts a stop whose cause was not red CI on that open pull request."""
