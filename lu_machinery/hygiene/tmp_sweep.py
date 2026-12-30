@@ -147,6 +147,8 @@ COLLECTED_SUFFIXES = frozenset(
 # A smaller one is a test's stand-in: the smallest real one of 447 on the host had 3,566 bytes, the largest stand-in 919.
 COLLECTED_MIN_BYTES = 1024  # not-a-parameter: tells a real file from a test stand-in
 _PACKAGE_DIRS = frozenset({"site-packages", "node_modules"})
+_CACHEDIR_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+_UV_SDIST_DIR_RE = re.compile(r"^sdists-v\d+$")
 # Build, package and VCS cache directories skipped when scanning/hashing collected files (#3198 AC-04).
 _COLLECTED_SKIP_DIRS = _PACKAGE_DIRS | frozenset(
     {".git", ".astro", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".npm", "npm-cache", "pip-cache"}
@@ -1191,6 +1193,39 @@ def _plain_git(directory: Path, *, bare: bool) -> bool:
         return False
 
 
+def _is_uv_cache_git_marker(dot_git: Path, root: Path, device: int) -> bool:
+    """True only for uv's empty regular ``.git`` marker inside ``<cache>/sdists-v<N>/`` with a valid ``CACHEDIR.TAG``."""
+    if dot_git.name != ".git":
+        return False
+    bucket = dot_git.parent
+    cache_dir = bucket.parent
+    if bucket == root or not _UV_SDIST_DIR_RE.fullmatch(bucket.name) or not _path_under(cache_dir, root):
+        return False
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        for directory in (bucket, cache_dir):
+            dir_st = directory.lstat()
+            if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_dev != device:
+                return False
+        git_fd = os.open(dot_git, flags)
+        try:
+            git_st = os.fstat(git_fd)
+            if not stat.S_ISREG(git_st.st_mode) or git_st.st_dev != device or git_st.st_size != 0 or os.read(git_fd, 1):
+                return False
+        finally:
+            os.close(git_fd)
+        tag_fd = os.open(cache_dir / "CACHEDIR.TAG", flags)
+        try:
+            tag_st = os.fstat(tag_fd)
+            if not stat.S_ISREG(tag_st.st_mode) or tag_st.st_dev != device:
+                return False
+            return os.read(tag_fd, len(_CACHEDIR_TAG_SIGNATURE)) == _CACHEDIR_TAG_SIGNATURE
+        finally:
+            os.close(tag_fd)
+    except OSError:
+        return False
+
+
 def _find_git_repos(path: Path, *, allow_stub: bool = False, screen: bool = False) -> tuple[list[Path], str | None]:
     """Locate Git repos below ``path``; refuse external worktrees (both directions) and invalid ``.git``."""
     resolved_root, repos = path.resolve(), []
@@ -1198,7 +1233,7 @@ def _find_git_repos(path: Path, *, allow_stub: bool = False, screen: bool = Fals
         dev, pending = path.lstat().st_dev, [path]
         while pending:
             cand: Path | None = None
-            if os.path.lexists(ge := (cur := pending.pop()) / ".git"):
+            if os.path.lexists(ge := (cur := pending.pop()) / ".git") and not _is_uv_cache_git_marker(ge, path, dev):
                 if stat.S_ISREG((st := ge.lstat()).st_mode):
                     first = next(iter(ge.read_text(errors="surrogateescape").splitlines()), "")
                     target = (Path(raw) if os.path.isabs(raw := first.split(":", 1)[1].strip()) else cur / raw).resolve() if first.startswith("gitdir:") else None
@@ -1482,7 +1517,9 @@ def tree_facts(
                     reason = reason or "special_file"
             if info.st_uid != owner:
                 reason = reason or "foreign_tree_owner"
-            if not allow_scratch_artifacts and node.rpartition("/")[2] == ".git":
+            if not allow_scratch_artifacts and node.rpartition("/")[2] == ".git" and not (
+                dead_endpoints and _is_uv_cache_git_marker(Path(node), path, device)
+            ):
                 has_git = True
             if info.st_dev != device or node in mounts:
                 reason = reason or "mount_point"

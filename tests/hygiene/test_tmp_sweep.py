@@ -2024,3 +2024,142 @@ def test_socket_unbound_rejects_non_socket_and_missing(tmp_path):
     with _bind(tmp_path / "live.sock", socket.SOCK_STREAM), _bind(tmp_path / "dgram.sock", socket.SOCK_DGRAM):
         assert sweep.socket_unbound(tmp_path / "live.sock") is False
         assert sweep.socket_unbound(tmp_path / "dgram.sock") is False
+
+
+def test_uv_cache_empty_git_marker_reclaims_while_other_git_and_running_workers_stay(inventory, monkeypatch, tmp_path):
+    """Defect class (#3198): uv's empty sdists-v<N>/.git marker pinned ended scratch as git_metadata, while real/ambiguous .git and running workers must stay."""
+    policy = sweep.ScratchPolicy(min_age_s=3600, quiet_s=3600)
+    old = time.time() - 7200
+    tag_bytes = b"Signature: 8a477f597d28d172789f06886806bc55\n"
+
+    def make_uv(name: str, *, bucket: str = "sdists-v11", tag: bytes | None = tag_bytes, git_kind: str = "empty") -> Path:
+        path = inventory.root / name
+        cache = path / "uv-cache"
+        sdist = cache / bucket
+        sdist.mkdir(parents=True)
+        (path / "payload").write_bytes(b"p" * 4096)
+        if tag is not None:
+            (cache / "CACHEDIR.TAG").write_bytes(tag)
+        dot_git = sdist / ".git"
+        if git_kind == "empty":
+            dot_git.write_bytes(b"")
+        elif git_kind == "nonempty":
+            dot_git.write_bytes(b"gitdir: /nonexistent\n")
+        elif git_kind == "dir":
+            dot_git.mkdir()
+        elif git_kind == "symlink":
+            target = path / "empty-target"
+            target.write_bytes(b"")
+            dot_git.symlink_to(target)
+        return path
+
+    # Reclaimable: valid uv-cache/sdists-v11/.git empty marker (unattributed and alongside a real git repo).
+    uv_only = make_uv("uv-only")
+    uv_with_repo = make_uv("uv-with-repo")
+    repo = uv_with_repo / "version-fixture"
+    subprocess.run(["git", "init", "-q", "--template=", str(repo)], check=True, timeout=30)
+    (repo / "work.txt").write_text("unpublished\n")
+
+    # Controls that MUST keep git_metadata:
+    uv_nonempty = make_uv("uv-nonempty", git_kind="nonempty")
+    uv_dir = make_uv("uv-dir", git_kind="dir")
+    uv_symlink = make_uv("uv-symlink", git_kind="symlink")
+    uv_no_tag = make_uv("uv-no-tag", tag=None)
+    uv_bad_tag = make_uv("uv-bad-tag", tag=b"Signature: 00000000000000000000000000000000\n")
+    uv_symlink_tag = make_uv("uv-symlink-tag", tag=None)
+    (uv_symlink_tag / "real-tag").write_bytes(tag_bytes)
+    (uv_symlink_tag / "uv-cache" / "CACHEDIR.TAG").symlink_to(uv_symlink_tag / "real-tag")
+    uv_wrong_bucket = make_uv("uv-wrong-bucket", bucket="other-dir")
+    outside_empty = inventory.root / "outside-empty-git"
+    (outside_empty / "version-fixture").mkdir(parents=True)
+    (outside_empty / "version-fixture" / ".git").write_bytes(b"")
+    nested_bad_git = make_uv("uv-nested-bad-git")
+    (nested_bad_git / "uv-cache" / "sdists-v11" / "pkg" / ".git").mkdir(parents=True)
+    # Outer CACHEDIR.TAG above candidate root must never authorize a top-level sdists-v11 folder.
+    outer_tag = inventory.root / "CACHEDIR.TAG"
+    outer_tag.write_bytes(tag_bytes)
+    top_sdist = inventory.root / "sdists-v11"
+    top_sdist.mkdir()
+    (top_sdist / ".git").write_bytes(b"")
+
+    # Secondary hold: uv marker + unbacked collected file stays collected_files.
+    uv_with_pdf = make_uv("uv-with-pdf")
+    (uv_with_pdf / "clip.pdf").write_bytes(b"%PDF-1.4\n" + b"x" * 2048)
+
+    # Running worker controls (nothing under a running worker's folder is touched):
+    running_task = make_uv("running-worker-task")
+    (inventory.tasks / "running-worker-task.json").write_text(
+        json.dumps({"task_id": "running-worker-task", "status": "running"})
+    )
+    live_proc_worker = make_uv("live-proc-worker")
+    young_worker = make_uv("young-worker")
+
+    for node in [*sorted(inventory.root.rglob("*"), reverse=True)]:
+        if young_worker not in (node, *node.parents):
+            os.utime(node, (old, old), follow_symlinks=False)
+
+    now = time.time() + 7200
+    os.utime(outer_tag, (now - 60, now - 60))
+    os.utime(young_worker / "payload", (now - 60, now - 60))
+    os.utime(young_worker, (now - 60, now - 60))
+    recovery = tmp_path / "recovery"
+
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(sweep, "local_git_clones", lambda: [])
+    monkeypatch.setattr(sweep, "process_snapshot", lambda: ([(4242, live_proc_worker / "payload")], True))
+
+    dry = inventory.run(scratch=policy, recovery_dir=recovery)
+    rows = {r["name"]: (r["decision"], r["reason"]) for r in dry["rows"]}
+    assert rows["uv-only"] == ("would_reap", "unattributed_scratch")
+    assert rows["uv-with-repo"] == ("would_reap", "unattributed_scratch")
+    for kept_git in (
+        "uv-nonempty", "uv-dir", "uv-symlink", "uv-no-tag", "uv-bad-tag",
+        "uv-symlink-tag", "uv-wrong-bucket", "outside-empty-git", "uv-nested-bad-git", "sdists-v11",
+    ):
+        assert rows[kept_git] == ("preserve", "git_metadata"), kept_git
+    assert rows["uv-with-pdf"] == ("preserve", "collected_files")
+    assert rows["running-worker-task"] == ("preserve", "task_not_settled")
+    assert rows["live-proc-worker"] == ("preserve", "live_process")
+    assert rows["young-worker"] == ("preserve", "too_young")
+
+    applied = inventory.run(scratch=policy, recovery_dir=recovery, apply=True)
+    assert applied["errors"] == 0 and applied["quarantined_entries"] == 2
+    assert not uv_only.exists() and not uv_with_repo.exists()
+    # Unpublished work in uv-with-repo/version-fixture was saved to recovery_dir before quarantine.
+    assert any(recovery.rglob("manifest.json"))
+    # Running workers and all non-uv .git folders stay untouched on disk.
+    for untouched in (
+        uv_nonempty, uv_dir, uv_symlink, uv_no_tag, uv_bad_tag, uv_symlink_tag, uv_wrong_bucket,
+        outside_empty, nested_bad_git, top_sdist, uv_with_pdf, running_task, live_proc_worker, young_worker,
+    ):
+        assert untouched.is_dir(), untouched.name
+
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: now + 8 * 86400))
+    purged = inventory.run(scratch=policy, recovery_dir=recovery, apply=True)
+    assert purged["errors"] == 0 and purged["purged_entries"] == 2
+
+
+def test_uv_cache_git_marker_mutated_before_apply_stays(inventory, monkeypatch):
+    """Defect class (#3198): an empty uv .git marker written between listing and quarantine must veto removal."""
+    path = inventory.make(name="impl-8755-uv-race")
+    sdist = path / "uv-cache" / "sdists-v11"
+    sdist.mkdir(parents=True)
+    (path / "uv-cache" / "CACHEDIR.TAG").write_bytes(b"Signature: 8a477f597d28d172789f06886806bc55\n")
+    (sdist / ".git").write_bytes(b"")
+    old = time.time() - 86400
+    for node in [*sorted(path.rglob("*"), reverse=True), path]:
+        os.utime(node, (old, old), follow_symlinks=False)
+    calls = 0
+
+    def mutate_before_apply():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            (sdist / ".git").write_bytes(b"gitdir: /outside\n")
+        return [], True
+
+    monkeypatch.setattr(sweep, "process_snapshot", mutate_before_apply)
+    report = inventory.run(apply=True)
+    assert report["rows"][0]["decision"] == "preserve"
+    assert report["rows"][0]["reason"] == "proof_changed"
+    assert path.is_dir()
