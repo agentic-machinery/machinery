@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import ctypes
+import fcntl
 import gc
 import logging
 import math
@@ -27,6 +28,7 @@ import multiprocessing
 import os
 import resource
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -35,7 +37,7 @@ import time
 import traceback
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
-from contextlib import ExitStack, asynccontextmanager, nullcontext, suppress
+from contextlib import ExitStack, asynccontextmanager, closing, nullcontext, suppress
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from dataclasses import fields as dataclass_fields
@@ -94,6 +96,7 @@ from lu_machinery.api.snapshot_store import (
     SnapshotStoreWriteError,
     SnapshotStoreWriter,
     VisibilityProof,
+    _ensure_real_dir,
     collect_page_batch,
     demand_path,
     load_pushed_reports,
@@ -2258,6 +2261,35 @@ async def _run_cli(args: argparse.Namespace) -> int:
 
     ctx = production_context()
     db_path = Path(args.db).expanduser() if args.db else snapshot_db_path(ctx)
+    # Lock the store inode before either contender can publish its first heartbeat.
+    # Older collectors do not hold this lock, so also check their heartbeat read-only.
+    _ensure_real_dir(db_path.parent)
+    with os.fdopen(os.open(db_path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), "rb") as store:
+        if not stat.S_ISREG(os.fstat(store.fileno()).st_mode):
+            raise SnapshotStoreWriteError("snapshot_db_not_regular")
+        try:
+            fcntl.flock(store, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            logger.error("collector_already_running: snapshot store locked")
+            return 1
+        # mode=ro still creates -wal and -shm on a checkpointed database.
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        if not db_path.with_name(db_path.name + "-wal").exists():
+            uri += "&immutable=1"
+        try:
+            with closing(sqlite3.connect(uri, uri=True)) as reader:
+                exists = reader.execute("SELECT 1 FROM sqlite_schema WHERE name='collector_heartbeat'").fetchone()
+                hb = exists and reader.execute("SELECT pid, heartbeat_at FROM collector_heartbeat WHERE id=1").fetchone()
+        except sqlite3.Error:
+            logger.error("collector_heartbeat_unreadable: cannot check snapshot store ownership")
+            return 1
+        if hb and hb[0] != os.getpid() and time.time() - hb[1] < _STALE_HEARTBEAT_S:
+            logger.error("collector_already_running: fresh snapshot heartbeat from pid %d", hb[0])
+            return 1
+        return await _collect(args, ctx, db_path)
+
+
+async def _collect(args: argparse.Namespace, ctx: MonitorContext, db_path: Path) -> int:
     collector = SnapshotCollector(ctx, db_path=db_path, concurrency=args.concurrency)
     stop_event = asyncio.Event()
 

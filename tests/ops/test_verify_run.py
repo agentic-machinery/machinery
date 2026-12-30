@@ -191,7 +191,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"no")
             return
-        if self.path == "/ok":
+        if self.path in {"/ok", "/api/health"}:
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b"yes")
@@ -201,6 +201,53 @@ class _Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt: str, *args: object) -> None:
         return
+
+
+def test_checkout_catches_broken_route_while_installed_monitor_passes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from lu_machinery.api import main, snapshot_store
+    from lu_machinery.api.product_contribution import ProductContribution
+
+    db = tmp_path / "live.db"
+    monkeypatch.setenv(snapshot_store.SNAPSHOT_DB_ENV, str(db))
+    monkeypatch.setenv("LU_TASK_SCRATCH", str(tmp_path))
+    writer = snapshot_store.SnapshotStoreWriter(db)
+    writer.write_heartbeat(pid=42, started_at=1, heartbeat_at=2, cycle_count=3, rss_bytes=4, cpu_seconds=5)
+    writer.close()
+    observed = []
+    health = main._snapshot_health_summary
+
+    def broken_health(request, ctx):
+        summary = health(request, ctx)
+        observed.append((snapshot_store.snapshot_db_path(ctx), summary["collector_heartbeat"]["pid"],
+                         summary["collector_mode"]))
+        raise RuntimeError("broken checkout route")
+
+    monkeypatch.setattr(main, "load_product", lambda ctx: ProductContribution())
+    monkeypatch.setattr(main, "_snapshot_health_summary", broken_health)
+    monkeypatch.setattr(verify_run, "discover_api_paths", lambda base, budget: (["/api/health"], False))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(verify_run, "DEFAULT_MONITOR", f"http://127.0.0.1:{server.server_port}")
+    try:
+        assert verify_run.main(["--area", "api"]) == 0
+        capsys.readouterr()
+        assert verify_run.main(["--area", "api", "--checkout"]) == 1
+        receipt = json.loads(capsys.readouterr().out)
+        assert receipt["areas"][0]["checks"][0]["status"] == 500
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeout=10).strip()
+        assert receipt["checkout"]["commit"] == head
+        assert isinstance(receipt["checkout"]["clean"], bool)
+        [(path, pid, mode)] = observed
+        assert pid == 42 and mode == "external" and path != db and not path.exists()
+        port = urlsplit(receipt["areas"][0]["base_url"]).port
+        assert port and port != server.server_port
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", port), timeout=1)
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_a_5xx_route_fails_and_a_fast_200_does_not(monkeypatch, tmp_path) -> None:

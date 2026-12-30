@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import json
+import os
 import sys
 import threading
 import time
@@ -404,6 +405,68 @@ def test_health_reports_snapshot_mode_and_collector_heartbeat(tmp_path: Path) ->
         assert hb["pid"] == 12345
         assert hb["cycle_count"] == 7
         assert hb["rss_bytes"] == 200_000_000
+
+
+@pytest.mark.parametrize("checkpointed", [False, True])
+def test_collector_refuses_live_store_and_can_take_over_stale_heartbeat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, checkpointed: bool,
+) -> None:
+    """A second CLI collector must leave a live writer's store untouched, even during startup."""
+    ctx = fixture_context(tmp_path)
+    db = snapshot_db_path(ctx)
+    writer = SnapshotStoreWriter(db)
+    monkeypatch.setattr(snapshot_collector, "production_context", lambda: ctx)
+    for key in (snapshot_collector.SNAPSHOT_MODE_ENV, snapshot_collector.SNAPSHOT_COLLECTOR_ENV, "GIT_OPTIONAL_LOCKS"):
+        monkeypatch.delenv(key, raising=False)
+    starts = []
+
+    async def collect(self: SnapshotCollector) -> None:
+        starts.append(self.db_path)
+        self._emit_heartbeat(force=True)
+
+    monkeypatch.setattr(SnapshotCollector, "run_once", collect)
+    now = time.time()
+    try:
+        for age in (0, snapshot_collector._STALE_HEARTBEAT_S + 1):
+            writer.write_heartbeat(pid=os.getppid(), started_at=now - 1000, heartbeat_at=now - age,
+                                   cycle_count=7, rss_bytes=1, cpu_seconds=0)
+            if checkpointed:
+                writer.close()
+            before = {p: p.read_bytes() for p in db.parent.iterdir() if not p.name.endswith("-shm")}
+            result = snapshot_collector.main(["--once", "--db", str(db)])
+            if not age:
+                assert result != 0 and "collector_already_running" in caplog.text
+                assert not starts
+                assert before == {p: p.read_bytes() for p in db.parent.iterdir() if not p.name.endswith("-shm")}
+            else:
+                assert result == 0 and starts == [db]
+                reader = SnapshotStoreReader(db)
+                try:
+                    assert reader.read_heartbeat().pid == os.getpid()
+                finally:
+                    reader.close()
+    finally:
+        writer.close()
+
+
+def test_collector_excludes_concurrent_start_before_first_heartbeat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(snapshot_collector, "production_context", lambda: ctx)
+    for key in (snapshot_collector.SNAPSHOT_MODE_ENV, snapshot_collector.SNAPSHOT_COLLECTOR_ENV, "GIT_OPTIONAL_LOCKS"):
+        monkeypatch.delenv(key, raising=False)
+    args = SimpleNamespace(once=True, db=None, concurrency=1)
+    starts = []
+
+    async def collect(self: SnapshotCollector) -> None:
+        starts.append(self.db_path)
+        if len(starts) == 1:
+            assert await snapshot_collector._run_cli(args) != 0
+
+    monkeypatch.setattr(SnapshotCollector, "run_once", collect)
+    assert asyncio.run(snapshot_collector._run_cli(args)) == 0
+    assert starts == [snapshot_db_path(ctx)]
 
 
 def test_embedded_collector_subprocess_restarts_after_crash(
