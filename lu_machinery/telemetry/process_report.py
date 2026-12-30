@@ -401,6 +401,7 @@ _MAX_LINK_LINE_CHARS = 4_096  # not-a-parameter: per-line scan cap to keep _link
 _PREFIX_LOOKBACK = 64  # not-a-parameter: fixed prefix slice bound for explicit relation prefixes
 _FIX_TITLE = re.compile(r"^(?:fix|bugfix|hotfix)\b", re.I)
 _REVERT_TITLE = re.compile(r"^revert\b", re.I)
+_PARENTHETICAL_REFS = re.compile(r"\(\s*refs?\b[^()]*$", re.I)
 _QUOTED_REVERT = re.compile(r'^revert\s+"(.+)"\s*$', re.I)
 _REVERT_TITLE_LEAD = re.compile(
     r"^(?:revert(?:\([^)]*\))?!?:\s*(?:revert(?:s|ed)?(?::\s*|\s+))?|revert(?:s|ed)?(?::\s*|\s+))(?:pr\s+)?$",
@@ -496,8 +497,10 @@ def _links(title: str, body: str, slugs: frozenset[str], earlier: Mapping[str, i
                     if slug and slug.lower() not in slugs:
                         continue
                     pr_num = int(url_pr or named_pr)
-                    unquoted_revert_refs.add(pr_num)
                     end = ref.start()
+                    if _PARENTHETICAL_REFS.search(bounded_title, 0, end):
+                        continue
+                    unquoted_revert_refs.add(pr_num)
                     if end <= _PREFIX_LOOKBACK and _REVERT_TITLE_LEAD.match(bounded_title, 0, end):
                         links.add((pr_num, True))
                         explicit_title_revert = True
