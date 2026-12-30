@@ -816,17 +816,32 @@ def test_drift_hardening_encoding_identity_peer_binding_span_and_retry(tmp_path,
     from lu_machinery.fleet_comms import authority
 
     root, units, changed, plane = _setup_units_replay(tmp_path, monkeypatch, file_count=1)
-    # 1. Non-UTF-8 surrogate and credential-shaped filenames in units.user publish valid, redacted UTF-8 notices.
+    # 1. Non-UTF-8 surrogate, credential-shaped, and prefixed-credential filenames are redacted in both audit_before and notice.
+    (units / "pre_ghp_abcdefghijklmnopqrstuvwxyz1234.service").write_text("before")
     r_utf = dict(task(root), task_id="bad-utf8", run_nonce="1" * 32)
+    assert "ghp_abcdefghijklmnopqrstuvwxyz1234" not in json.dumps(r_utf["audit_before"])
     (units / "bad-\udcff.service").write_text("x")
-    (units / "ghp_abcdefghijklmnopqrstuvwxyz1234.service").write_text("x")
+    (units / "pre_ghp_abcdefghijklmnopqrstuvwxyz1234.service").write_text("after")
+    (units / "foo_sk-ant-api03-abcdefghijklmnop1234.service").write_text("x")
     (units / "token=mysecretvalue.service").write_text("x")
     change_audit.settle(r_utf, root, placed=False)
     assert "alert_delivery_failed" not in r_utf["change_audit"]["gaps"]
     d_utf = _claim_all(plane)
     assert len(d_utf) == 1 and "bad-?.service" in d_utf[0][1]
-    assert "ghp_abcdefghijklmnopqrstuvwxyz1234" not in d_utf[0][1] and "mysecretvalue" not in d_utf[0][1]
+    for secret in ("ghp_abcdefghijklmnopqrstuvwxyz1234", "sk-ant-api03-abcdefghijklmnop1234", "mysecretvalue"):
+        assert secret not in d_utf[0][1]
     assert "[REDACTED_SECRET]" in d_utf[0][1]
+
+    # 1b. Tracked checkout edits include the changed filename in the immediate drift notice.
+    primary = tmp_path / "primary-tracked"
+    run_git(root, "clone", ".", str(primary))
+    monkeypatch.setattr(change_capture, "resources", lambda: {"checkout.primary": primary})
+    r_chk = dict(task(root), task_id="chk-edit", run_nonce="9" * 32)
+    (primary / "old").write_text("tracked-edit")
+    change_audit.settle(r_chk, root, placed=False)
+    d_chk = _claim_all(plane)
+    assert len(d_chk) == 1 and d_chk[0][0] == "message" and "old" in d_chk[0][1]
+    monkeypatch.setattr(change_capture, "resources", lambda: {"units.user": units})
 
     # 2. Same transition across new settle, merged(), and an older audit_before lacking protected_entries shares one key -> 1 notice.
     r_new = dict(task(root, {"files": ["old"], "outside": []}), task_id="rel-new", run_nonce="2" * 32)
