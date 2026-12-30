@@ -79,6 +79,7 @@ from lu_machinery.api.comms_prometheus import CommsCollector
 from lu_machinery.api.git_prometheus import FleetGitCollector
 from lu_machinery.api.goatcounter_prometheus import GoatCounterCollector
 from lu_machinery.api.monitor_context import MonitorContext, MonitorRoots, MonitorStores, production_context
+from lu_machinery.api.product_contribution import EMPTY, ProductEntryError
 from lu_machinery.api.project_state_store import StoredReport
 from lu_machinery.api.snapshot_store import (
     METRICS_LOCAL_KEY,
@@ -611,7 +612,8 @@ async def _render_analytics(batch: _AnalyticsBatch, output: Connection) -> None:
     try:
         batch.check(reader)
         ctx.runtime.get_or_create_derived("telemetry-wave-inputs", lambda: batch.readings)
-        app = create_app(ctx, snapshot_mode="legacy", collector_mode="off", disable_background_loops=True)
+        # Only machinery routes answer analytics. A checkout update cannot invalidate this batch.
+        app = create_app(ctx, product=EMPTY, snapshot_mode="legacy", collector_mode="off", disable_background_loops=True)
 
         async def render(key: str, observed: float) -> None:
             spec = SNAPSHOT_SPECS_BY_KEY[key]
@@ -691,7 +693,10 @@ def _analytics_child(batch: _AnalyticsBatch, index: _SnapshotTaskIndex, output: 
             output.send(("row-index", 0.0, batch.row_index))
     except Exception as exc:
         last = traceback.extract_tb(exc.__traceback__)[-1]
-        output.send(("failed", last.name, type(exc).__name__))
+        where = last.name
+        if isinstance(exc, ProductEntryError) and (entry := exc.log_entry):
+            where = f"{where} {entry}"
+        output.send(("failed", where, type(exc).__name__))
         return
     usage = resource.getrusage(resource.RUSAGE_SELF)
     jobs = resource.getrusage(resource.RUSAGE_CHILDREN)

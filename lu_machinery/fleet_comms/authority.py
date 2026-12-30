@@ -414,6 +414,8 @@ def _task_standing(
     if not _TASK_ID_RE.fullmatch(name) or ".." in name:
         return None
     from lu_machinery.dispatcher import store
+    from lu_machinery.dispatcher.types import NEVER_STARTED
+    from lu_machinery.orchestration.task_record_store import display_status
 
     try:
         record = store.read(name, missing_ok=True)
@@ -423,15 +425,15 @@ def _task_standing(
             return "live" if include_queue and _waiting_worker(name) else None
     except (OSError, ValueError, KeyError, TypeError):
         return "unknown"
-    status = record.get("status") if isinstance(record, Mapping) else None
-    if not isinstance(status, str):
+    status = display_status(record) if isinstance(record, Mapping) else None
+    if status is None:
         return "unknown"
     if status in store.ACTIVE:
         if worker_only and (record.get("task_id") != name or record.get("settling_at") or "orchestrator" in record
                             or record.get("mode") not in ("workspace-write", "read-only")):
             return "unknown"
         return "live"
-    if status in _TASK_TERMINAL_STATUSES:
+    if status == NEVER_STARTED or status in _TASK_TERMINAL_STATUSES:
         return "settled"
     return "unknown"
 

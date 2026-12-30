@@ -318,6 +318,7 @@ def test_telemetry_tasks_endpoint_caller_scoping_and_private_isolation(
     assert trusted_by_id["heldout-fix-1"]["failed_stage"] == "ci"
     assert trusted_by_id["heldout-fix-1"]["review_rounds"] == 1
     assert trusted_by_id["heldout-capacity-1"]["never_started_reason"] == "admission_capacity"
+    assert trusted_by_id["heldout-capacity-1"]["status"] == "never_started"
     assert trusted_by_id["heldout-capacity-1"]["visibility"] == "private"
     assert trusted_body["result"]["observability"]["grafana_state"] == "configured"
     assert trusted_body["result"]["observability"]["grafana_url"] == "https://grafana.example.invalid"

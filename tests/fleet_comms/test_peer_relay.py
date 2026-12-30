@@ -2816,3 +2816,32 @@ def test_review_wait_sends_bound_nonce_but_grants_always_use_fresh_scope(placed_
     tasks(TASK, run_nonce=mail.record["run_nonce"], owned_paths=["new-grant"])
     assert peer_relay.task_scope(ALIAS, TASK)["owned_paths"] == ["new-grant"]
     assert json.loads(mail.calls[-1][-1])["verb"] == "scope"
+
+
+def test_review_wait_reports_a_typed_refusal_even_when_rate_limited(capsys):
+    """The relay hid a refused start behind its stored control status and lost the reason."""
+    from lu_machinery.fleet_comms import peer_relay
+
+    record = {"task_id": "review", "run_nonce": "a" * 32, "status": "rate_limited",
+              "never_started_reason": "headroom", "error": "private text"}
+    assert peer_relay._review_reply(record) == 1
+    reply = json.loads(capsys.readouterr().out)
+    assert reply["status"] == record["status"]
+    assert reply["display_status"] == "never_started"
+    assert reply["refusal_reason"] == "headroom"
+    assert "private text" not in str(reply)
+
+
+def test_helper_status_preserves_refusal_display_for_placed_writer(tasks, capsys):
+    """The helper projection stripped the reason before single and batch status could classify it."""
+    repo = "agentic-machinery/machinery"
+    tasks(TASK, repository=repo, run_nonce="a" * 32)
+    tasks("helper", status="failed", mode="read-only", repository=repo, run_nonce="b" * 32,
+          parent_task_id=TASK, parent_run_nonce="a" * 32, never_started_reason="worker_placement")
+    request = {"task": TASK, "nonce": "a" * 32, "verb": "helper-status",
+               "review_task": "helper", "review_nonce": "b" * 32}
+    assert peer_relay._helper_control(PEER, request) == 0
+    reply = json.loads(capsys.readouterr().out)
+    assert reply["status"] == "failed"
+    assert reply["display_status"] == "never_started"
+    assert reply["never_started_reason"] == "worker_placement"

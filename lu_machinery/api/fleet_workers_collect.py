@@ -57,14 +57,16 @@ from lu_machinery.control_plane import storage
 from lu_machinery.dispatcher import placement, queue
 from lu_machinery.dispatcher.admission import review_typed
 from lu_machinery.dispatcher.providers.opencode import GEMINI_ENDPOINTS, OPENAI_ENDPOINTS
+from lu_machinery.dispatcher.types import NEVER_STARTED
 from lu_machinery.lib.readonly_sqlite import open_readonly
-from lu_machinery.orchestration.dispatch_admission import _ACTIVE_STATUS_MARKERS, classify_never_started_refusal
+from lu_machinery.orchestration.dispatch_admission import _ACTIVE_STATUS_MARKERS, NEVER_STARTED_LAUNCH_FIELDS
 from lu_machinery.orchestration.dispatch_admission import (
     ACTIVE_STATUSES as _DELEGATE_ACTIVE_STATUSES,
 )
 from lu_machinery.orchestration.task_record_causes import counts_as_lost_work
 from lu_machinery.orchestration.task_record_store import (
     TaskInventory,
+    display_status,
     iter_indexed_task_records,
     iter_task_record_stats,
 )
@@ -1191,11 +1193,11 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
                 continue
             if status not in _ENDED_STATUSES:
                 raise ValueError(status)
-            # A refusal marker can survive a launch. The dispatcher checks the launch
-            # evidence, and telemetry supplies only validated reason and deferral codes.
-            pre_launch, contradiction = classify_never_started_refusal(record)
-            if contradiction:
+            # The fleet breakdown also distinguishes a supervisor that actually launched.
+            refused = display_status(record) == NEVER_STARTED
+            if record.get("never_started_reason") is not None and not refused:
                 raise ValueError("never_started_reason")
+            pre_launch = refused and all(record.get(key) is None for key in NEVER_STARTED_LAUNCH_FIELDS)
             event = telemetry_emit.settlement_event(record) if pre_launch or status not in {"done", "cancelled"} else {}
             if "never_started_reason" in event.get("invalid_fields", ()):
                 raise ValueError("never_started_reason")

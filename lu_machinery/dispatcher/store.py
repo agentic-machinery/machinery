@@ -958,6 +958,8 @@ def record_admission_refusal(
     Both paths carry the attempt's trace identity: the dispatch's own (``trace``), else its hold's, else a new one.
     The dispatch context may also carry its observed request time and verified review-author link.
     """
+    from lu_machinery.dispatcher import item_owner, ownership
+
     when = now()
     refusal_id = uuid.uuid4().hex
     record: dict[str, Any] = {name: metadata.get(name) for name in (
@@ -1018,9 +1020,15 @@ def record_admission_refusal(
             if announced or worktree_may_exist(current.get("worktree_path")):
                 current.update(record, task_id=task_id, run_nonce=hold["run_nonce"], repo=current.get("repo", record["repo"]))
                 _write(path, current)
-                return
-    # Other callers without a tree release the hold. The refused attempt has its own id.
-    _write(record_path(refusal_id), record, exclusive=True)
+                record = current
+    if record["task_id"] == refusal_id:
+        # Keep the requested id free. Use the same handover (including its retry
+        # on lost mail) as a supervisor, without inventing a launched child.
+        orderer = os.environ.get(ownership.TASK_ID_ENV) or metadata.get("initiator")
+        if orderer:
+            record.update(owner=refusal_id, deputy=orderer)
+        _write(record_path(refusal_id), record, exclusive=True)
+    item_owner.hand_over([record])
 
 
 def _refusal_trace(trace: dict | None, hold: dict | None) -> dict:

@@ -714,11 +714,6 @@
     },
     {
       "path": "lu_machinery/api/delegate_router.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"_delegate_task_rows\" has incompatible type \"None | set[Literal['cancelled', 'crashed', 'done', 'dry_run', 'failed', 'needs_finalize', 'no_deliverable', 'rate_limited', 'running', 'spawning', 'timeout']]\"; expected \"None | set[str]\""
-    },
-    {
-      "path": "lu_machinery/api/delegate_router.py",
       "code": "operator",
       "message": "Unsupported right operand type for in (\"None | set[str]\")"
     },

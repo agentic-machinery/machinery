@@ -69,6 +69,8 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, BinaryIO, TextIO
 
 from lu_machinery.common import json_depth
+from lu_machinery.dispatcher.types import NEVER_STARTED
+from lu_machinery.orchestration.task_record_store import display_status, with_display_status
 
 RELAY_ENV = "LU_FLEET_COMMS_RELAY"
 SSH_CONFIG_ENV = "LU_FLEET_COMMS_SSH_CONFIG"
@@ -964,7 +966,7 @@ def _queued_review(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dic
         and found.get("parent_run_nonce") == parent["run_nonce"])
     if not own:
         return None
-    if found["status"] in {"failed", "crashed"}:
+    if display_status(found) in {"failed", "crashed", NEVER_STARTED}:
         found["refusal_reason"] = _never_ran_because(found)
     found["limits"] = [code for code in found.get("limits") or () if isinstance(code, str) and _SAFE_DEFER_CODE.fullmatch(code)]
     return found
@@ -1122,8 +1124,11 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
         raise Refused("relay_review_parent_unbound")
     child, own = None, False
     if verb == "review-wait" and (queued := _queued_review(request, record)) is not None:
-        print(json.dumps({key: queued.get(key) for key in (
-            "task_id", "run_nonce", "status", "agent", "model", "limits", "position", "refusal_reason")}))
+        reply = {key: queued.get(key) for key in (
+            "task_id", "run_nonce", "status", "agent", "model", "limits", "position", "refusal_reason")}
+        if display_status(queued) == NEVER_STARTED:
+            reply["display_status"] = NEVER_STARTED
+        print(json.dumps(reply))
         return 124 if queued["status"] == "queued" else 1
     if verb == "review-wait" and (helper := _own_helper(request, record)) is not None:
         from lu_machinery.dispatcher import worker
@@ -1706,7 +1711,7 @@ def _child_summary(child: Mapping[str, Any]) -> dict[str, Any]:
             for key in ("returncode", "residue_free", "status")
             if key in closeout
         }
-    return summary
+    return with_display_status(summary)
 
 
 def _emit_json_bounded(payload: Mapping[str, Any], *, code: int = 0) -> int:
@@ -2172,8 +2177,10 @@ def _helper_control(server: str, request: Mapping[str, Any]) -> int:
         child = queue.cancel(task, run) or worker.cancel(task, run)
     elif ticket is None:
         child = worker._observe(child)
-    return _emit_json_bounded({key: child[key] for key in ("task_id", "run_nonce", "status", "position", "cancelling")
-                               if key in child})
+    reply: dict[str, Any] = {key: child[key] for key in ("task_id", "run_nonce", "status", "position", "cancelling") if key in child}
+    if display_status(child) == NEVER_STARTED:
+        reply.update(display_status=NEVER_STARTED, never_started_reason=child["never_started_reason"])
+    return _emit_json_bounded(reply)
 
 
 def _coordinator_queued_child(
@@ -2673,7 +2680,10 @@ def _review_reply(child: dict[str, Any], *, include_result: bool = True) -> int:
               "pinned_head", "pr", "result_sha256")
     reply = {key: child.get(key) for key in fields}
     code = 124 if child["status"] in store.ACTIVE else 1
-    if child["status"] in {"failed", "crashed"} and child.get("provider_started_at") is None:
+    if display_status(child) == NEVER_STARTED:
+        reply["display_status"] = NEVER_STARTED
+        reply["refusal_reason"] = _never_ran_because(child)
+    elif child["status"] in {"failed", "crashed"} and child.get("provider_started_at") is None:
         reply["refusal_reason"] = _never_ran_because(child)
     if child["status"] == "done":
         from lu_machinery.review import record_cf_verdict as recorder

@@ -58,6 +58,7 @@ from lu_machinery.config_layer.loader import ConfigLayerError, packaged_config_p
 from lu_machinery.dispatcher import queue as dispatch_queue
 from lu_machinery.dispatcher import seat_parent
 from lu_machinery.dispatcher import store as task_store
+from lu_machinery.dispatcher.types import NEVER_STARTED
 from lu_machinery.fleet_comms.artifacts import ArtifactStore, ArtifactStoreError
 from lu_machinery.fleet_comms.authority import (
     _SUPERVISORY_CLAIM_PREDICATE,
@@ -1019,7 +1020,7 @@ def _worker_summary_from_record(record: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "task_id": str(record.get("task_id") or ""),
         "run_nonce": str(record.get("run_nonce") or ""),
-        "status": str(record.get("status") or "unknown"),
+        "status": task_record_store.display_status(record) or "unknown",
         "head_sha": head_sha,
         "delivery_merge_sha": merge_sha,
         "repo": repo,
@@ -1550,12 +1551,12 @@ class _WorkerWatcher:
             return None
         return (task_id, nonce)
 
-    def _lookup_disappeared(self, task_id: str, run_nonce: str) -> str:
+    def _lookup_disappeared(self, task_id: str, run_nonce: str) -> dict[str, Any]:
         """Resolve a previously watched task without scanning the entire archive directory."""
         try:
             rec = task_store.read(task_id, run_nonce, missing_ok=True, tasks_root=self._tasks_dir)
             if isinstance(rec, dict) and isinstance(rec.get("status"), str):
-                return str(rec["status"])
+                return rec
         except task_store.TaskRecordError as exc:
             if exc.code == "TASK_RECORD_DAMAGED":
                 raise WorkerWatcherError("task_record_corrupt") from exc
@@ -1585,8 +1586,8 @@ class _WorkerWatcher:
                 if parsed.get("task_id") == task_id and parsed.get("run_nonce") == run_nonce:
                     status = parsed.get("status")
                     if isinstance(status, str):
-                        return status
-        return "missing"
+                        return parsed
+        return {"status": "missing"}
 
     def poll_ended(self, *, before_report: EventSink | None = None) -> list[dict[str, str]]:
         """Discover new active workers and return unreported terminal workers, persisting reported ones."""
@@ -1636,19 +1637,20 @@ class _WorkerWatcher:
                 hot_by_key[key] = (name, fp, rec)
                 self._current_workers[key] = _worker_summary_from_record(rec)
 
-        disappeared_statuses: dict[tuple[str, str], str] = {}
+        disappeared: dict[tuple[str, str], dict[str, Any]] = {}
         for key in watched_snapshot:
             if key in hot_by_key or key in reported_snapshot:
                 continue
-            disappeared_statuses[key] = self._lookup_disappeared(key[0], key[1])
+            disappeared[key] = self._lookup_disappeared(key[0], key[1])
+            displayed = task_record_store.display_status(disappeared[key]) or "unknown"
             existing = self._current_workers.get(key)
             if existing is not None:
-                self._current_workers[key] = {**existing, "status": disappeared_statuses[key]}
+                self._current_workers[key] = {**existing, "status": displayed}
             else:
                 self._current_workers[key] = {
                     "task_id": key[0],
                     "run_nonce": key[1],
-                    "status": disappeared_statuses[key],
+                    "status": displayed,
                     "head_sha": None,
                     "delivery_merge_sha": None,
                     "repo": None,
@@ -1660,8 +1662,9 @@ class _WorkerWatcher:
             existed = self._load_persisted()
             # A peer can add watched keys during the scan. An archived run
             # can also advance without producing any hot-directory event.
-            can_reuse = self._state_identity == snapshot and not disappeared_statuses
-            ended: dict[tuple[str, str], str] = {}
+            can_reuse = self._state_identity == snapshot and not disappeared
+            ended: dict[tuple[str, str], dict[str, Any]] = {}
+            events: list[dict[str, str]] = []
             changed = not existed
             for key, (name, fp, rec) in hot_by_key.items():
                 status = rec.get("status")
@@ -1670,18 +1673,23 @@ class _WorkerWatcher:
                         self._watched.add(key)
                         changed = True
                 elif status in task_store.TERMINAL and key not in self._reported_set:
-                    ended[key] = str(status)
+                    ended[key] = rec
                     if self._parent_task_id is None:
                         next_settled[name] = fp
-            for key, status in disappeared_statuses.items():
+            for key, rec in disappeared.items():
                 if key in self._reported_set or key in ended:
                     continue
-                if status not in task_store.ACTIVE:
-                    ended[key] = status
+                if rec["status"] not in task_store.ACTIVE:
+                    ended[key] = rec
             if ended:
-                for key in sorted(ended):
-                    if before_report is not None:
-                        before_report({"event": "worker-ended", "task_id": key[0], "run_nonce": key[1]})
+                for key, rec in sorted(ended.items()):
+                    status = task_record_store.display_status(rec) or "unknown"
+                    # The first owner handover is the refusal mail. Consume the watch
+                    # even between settlement and publication, or after an archive move.
+                    if status != NEVER_STARTED or not isinstance(rec.get("owner"), str):
+                        if before_report is not None:
+                            before_report({"event": "worker-ended", "task_id": key[0], "run_nonce": key[1]})
+                        events.append({"task_id": key[0], "run_nonce": key[1], "status": status})
                     self._watched.discard(key)
                     if key not in self._reported_set:
                         self._reported.append(key)
@@ -1696,10 +1704,7 @@ class _WorkerWatcher:
             if can_reuse and self._scanned_dir is not None:
                 self._active_files = {name: fp for key, (name, fp, _) in hot_by_key.items() if key in self._watched}
                 self._full_scan_due = monotonic() + 60.0 if changed_files is None else deadline
-            return [
-                {"task_id": task_id, "run_nonce": run_nonce, "status": status}
-                for (task_id, run_nonce), status in sorted(ended.items())
-            ]
+            return events
 
 
 def _mail_event_payload(

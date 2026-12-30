@@ -421,12 +421,12 @@ WHERE d.message_id = m.message_id AND m.recipient IS NULL AND m.created_at >= ? 
 
 
 def message_rows(plane_root: Path, *, since: datetime, pages: Collection[str], pages_of_task: Mapping[str, set[str]],
-                 known: Mapping[str, Collection[str]], is_private: Callable[[str], bool]) -> dict[str, list[dict[str, Any]]]:
+                 known: Mapping[str, Collection[str]], is_private: Callable[[str], bool | None]) -> dict[str, list[dict[str, Any]]]:
     """The new messages of each page since ``since``: a message belongs to a page by three links.
 
     Its own page label, a task of the page that sent or received it, or the page's name (``<kind>/<slug>``) in the
     first characters the store keeps inline. ``known`` holds the message ids a page's record already has.
-    ``is_private`` tells whether a sender or recipient is a private task; such a message keeps no text.
+    A private party withholds the text. An undecided party (None) defers the message until the next refresh.
     """
     from lu_machinery.fleet_comms.artifacts import (  # noqa: PLC0415  # lazy-ok: a settling task reads no messages
         ArtifactStore,
@@ -440,10 +440,13 @@ def message_rows(plane_root: Path, *, since: datetime, pages: Collection[str], p
     start = since.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
     try:
         with ArtifactStore.open_readonly(root=plane_root) as store:
+            # A group and its deliveries commit together. Read messages first so a concurrent
+            # publish cannot give us a message whose recipients we already missed.
+            messages = store.connection.execute(_MESSAGES, (start,)).fetchall()
             recipients: defaultdict[str, list[str]] = defaultdict(list)
             for message_id, name in store.connection.execute(_RECIPIENTS, (start,)):
                 recipients[message_id].append(name)
-            for row in store.connection.execute(_MESSAGES, (start,)).fetchall():
+            for row in messages:
                 message_id, kind, sender, recipient, created_at, inline, artifact_id, provenance = tuple(row)
                 parties = [sender, *([recipient] if recipient else recipients.get(message_id, []))]
                 text_hint = inline if inline and any(prefix in inline for prefix in prefixes) else ""
@@ -452,11 +455,14 @@ def message_rows(plane_root: Path, *, since: datetime, pages: Collection[str], p
                 links = {page: link for page, link in links.items() if message_id not in known.get(page, ())}
                 if not links:
                     continue
+                privacy = [is_private(name) for name in parties]
+                if None in privacy:
+                    continue  # Even a row without text would make this id permanent.
                 message: dict[str, Any] = {
                     "message_id": message_id, "kind": _text(kind, _LABEL), "sender": _text(sender, _LABEL),
                     "recipients": [name for name in parties[1:] if _text(name, _LABEL)], "created_at": _when(created_at),
                 }
-                if any(is_private(name) for name in parties):
+                if any(privacy):
                     message.update(private=True, text_withheld="private_task")
                 elif about_prompt:
                     message.update(text_withheld="prompt_run")
