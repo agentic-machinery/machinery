@@ -635,7 +635,8 @@ function renderRuns(brief, reading = null, now = Date.now()) {
     };
   }
 
-  const countText = `What runs: ${section.total}`;
+  const isPartial = st.state === "partial";
+  const countText = isPartial ? "What runs" : `What runs: ${section.total}`;
 
   const notes = [];
   if (st.state === "stale") notes.push(`<p class="home-note warn">Old reading (${escapeHtml(formatAge(st.ageS))}) — running agents may have changed.</p>`);
@@ -677,7 +678,11 @@ function renderRuns(brief, reading = null, now = Date.now()) {
 
   const body = folds.length
     ? folds.join("")
-    : '<p class="home-quiet">Nothing running right now.</p>';
+    : (isPartial
+      ? ""
+      : (st.state === "stale"
+        ? '<p class="home-quiet">Last reading: none running.</p>'
+        : '<p class="home-quiet">Nothing running right now.</p>'));
   return {
     heading: countText,
     html: notes.join("") + body + plannedHtml,
@@ -711,10 +716,14 @@ function renderFinished(brief, reading = null, now = Date.now()) {
   const hasByProject = Array.isArray(section.by_project);
   const rows = hasByProject ? section.by_project.filter(r => r && typeof r.count === "number" && r.count > 0) : [];
 
-  const incomplete = unreadable.length > 0 || journalGap;
+  const incomplete = unreadable.length > 0 || journalGap || st.state === "partial";
   const heading = `Finished in 24 hours: ${incomplete ? "at least " : ""}${section.total_24h}`;
-  if (!rows.length && section.total_24h === 0 && !incomplete) {
-    return {heading, html: notes.join("") + '<p class="home-quiet">Nothing finished in the last 24 hours.</p>'};
+  if (!rows.length && section.total_24h === 0) {
+    if (st.state === "fresh" && !incomplete) {
+      return {heading, html: notes.join("") + '<p class="home-quiet">Nothing finished in the last 24 hours.</p>'};
+    }
+    const quiet = !incomplete ? '<p class="home-quiet">Last reading: 0.</p>' : "";
+    return {heading, html: notes.join("") + quiet};
   }
   if (!rows.length && section.total_24h > 0) {
     return {heading, html: notes.join("") + '<p class="home-quiet">By project: not read yet.</p>'};
@@ -794,11 +803,21 @@ function renderBudget(brief, reading = null, now = Date.now()) {
     .filter(item => item && item.category === "runs_out" && isPrimaryRoutedBudget(item))
     .sort((a, b) => compareBudgetItems(a, b, now));
   const missingWeekly = unmeasuredWeeklyAccounts(section);
+  const unforecastPrimary = typeof section?.unforecast_primary_count === "number"
+    ? section.unforecast_primary_count
+    : (Array.isArray(section?.unknown_items)
+      ? section.unknown_items.filter(item => item && item.window === "weekly" && isPrimaryRoutedBudget(item) && item.left_pct !== null && item.left_pct !== undefined).length
+      : 0);
 
   if (!items.length) {
-    const quiet = missingWeekly.length
-      ? `No measured account runs out before it is full again. Not measured: ${missingWeekly.join(", ")}.`
-      : "No account runs out before it is full again.";
+    let quiet = "No account runs out before it is full again.";
+    if (missingWeekly.length && unforecastPrimary > 0) {
+      quiet = `No forecasted account runs out before it is full again. Not measured: ${missingWeekly.join(", ")}. Some measured accounts do not have a forecast yet.`;
+    } else if (missingWeekly.length) {
+      quiet = `No measured account runs out before it is full again. Not measured: ${missingWeekly.join(", ")}.`;
+    } else if (unforecastPrimary > 0) {
+      quiet = "No forecasted account runs out before it is full again (some accounts do not have a forecast yet).";
+    }
     return notes.join("") + `<p class="home-quiet">${escapeHtml(quiet)}</p>`;
   }
 

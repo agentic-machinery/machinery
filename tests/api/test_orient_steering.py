@@ -1836,5 +1836,7 @@ def test_monitor_brief_home_repairs_survive_25_planning_blockers_and_weekly_mete
     assert len(brief["blocked"]["items"]) == 20
     assert all(i["kind"] == "issue" for i in brief["blocked"]["items"])
     assert [i["ref_label"] for i in brief["blocked"]["home_repairs"] if i["kind"] == "pull_request"] == ["#77"]
-    # Codex a has a fresh weekly meter (88% left) -> NOT unmeasured; Codex b has a stale meter -> unmeasured.
+    # Codex a has a fresh weekly meter (88% left) -> NOT unmeasured, but its forecast is still unknown -> counted in unforecast_primary_count.
+    # Codex b has a stale meter -> unmeasured (and excluded from unforecast_primary_count so it is not double-counted).
     assert brief["running_out"]["unmeasured_weekly_accounts"] == ["Codex b"]
+    assert brief["running_out"]["unforecast_primary_count"] == 1

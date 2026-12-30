@@ -1910,6 +1910,16 @@ assert.equal(journalGapFin.heading, 'Finished in 24 hours: at least 0');
 assert.match(journalGapFin.html, /Could not read journal entries\./);
 assert.doesNotMatch(journalGapFin.html, /Nothing finished in the last 24 hours\./);
 
+// F4 (stale): Stale zero-merge milestones never claims "Nothing finished in the last 24 hours."
+const staleFin = renderFinished({
+  delivered: {
+    state: 'stale', age_s: 7200, bound_s: 5400, total_24h: 0, by_project: [],
+    sources: {milestones_history: {state: 'stale', age_s: 7200, bound_s: 5400}, journal: fresh},
+  },
+}, null, now);
+assert.match(staleFin.html, /Old reading/);
+assert.doesNotMatch(staleFin.html, /Nothing finished in the last 24 hours\./);
+
 // F6: renderWrong uses blocked.home_repairs so 20+ planning blockers in blocked.items never hide failing PRs.
 const repairsFromDedicated = renderWrong({
   machinery: {alerts: {...fresh, firing: 0, heartbeat: true, items: []}, failures: {...fresh, failed_work: 0}},
@@ -1951,9 +1961,16 @@ assert.match(restPart, /Claude a/);
 assert.doesNotMatch(budgetHtml, /not measured/i);
 
 const missingWeeklyHtml = renderBudget({
-  running_out: {...fresh, unknown_count: 1, unmeasured_weekly_accounts: ['Claude a'], items: []},
+  running_out: {...fresh, unknown_count: 1, unmeasured_weekly_accounts: ['Claude a'], unforecast_primary_count: 0, items: []},
 }, null, now);
 assert.match(missingWeeklyHtml, /Not measured: Claude a/);
+
+// F7: When primary weekly accounts have fresh meters without enough recent use for a forecast, qualify the empty state.
+const unforecastHtml = renderBudget({
+  running_out: {...fresh, unknown_count: 1, unmeasured_weekly_accounts: [], unforecast_primary_count: 1, items: []},
+}, null, now);
+assert.match(unforecastHtml, /No forecasted account runs out before it is full again/);
+assert.doesNotMatch(unforecastHtml, /No account runs out before it is full again/);
 
 // 3. Unreadable needs_answer never shows zero or "Nothing needs you".
 const unreadBrief = {
@@ -2101,6 +2118,14 @@ const unread = renderRuns({running: {state: 'unknown', total: null, items: []}},
 assert.equal(unread.heading, 'What runs');
 assert.match(unread.html, /Could not read running agents/);
 assert.doesNotMatch(unread.html, /:\s*0/);
+
+// F8: Partial running store (some task records unreadable) omits exact 0 total and never says "Nothing running right now."
+const partialRuns = renderRuns({
+  running: {state: 'partial', age_s: 5, bound_s: 180, reason: 'some_task_records_unreadable', total: 0, items: []},
+}, null, now);
+assert.equal(partialRuns.heading, 'What runs');
+assert.match(partialRuns.html, /Not complete:/);
+assert.doesNotMatch(partialRuns.html, /Nothing running right now/);
 """)
 
 

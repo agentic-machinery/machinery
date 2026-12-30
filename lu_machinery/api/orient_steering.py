@@ -1221,10 +1221,18 @@ def _brief_running_out(
             or subs._window_used_pct(_map(row.get("weekly"))) is None
         )
     })
+    unforecast_primary_count = sum(
+        1 for item in limits["unknown"]
+        if isinstance(item, Mapping)
+        and item.get("window") == "weekly"
+        and _is_primary_routed(item)
+        and str(item.get("account") or "") not in unmeasured_weekly
+    )
     return {**meta, "lead": runs_out_sorted[0] if runs_out_sorted else limits["lead"], "items": ranked[:20], "total": len(ranked),
             "runs_out_count": len(limits["runs_out"]), "unspent_count": len(limits["unspent"]),
             "fine_count": len(limits["fine"]), "unknown_count": len(limits["unknown"]),
             "unmeasured_weekly_accounts": unmeasured_weekly,
+            "unforecast_primary_count": unforecast_primary_count,
             "unknown_items": limits["unknown"][:5], "more_url": "/subscriptions"}
 
 
@@ -1498,7 +1506,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
         return credits_bundle
 
     limits = safe("ai_accounts", lambda: _brief_running_out(ctx, readers, now, credit_bundle=_load_credits(), **dict(zip(("snapshot", "config", "pool_states"), _load_subs(), strict=True))),
-                  {"bound_s": 900, "lead": None, "items": [], "total": None, "runs_out_count": 0, "unspent_count": 0, "fine_count": 0, "unknown_count": 0, "unknown_items": [], "more_url": "/subscriptions"})
+                  {"bound_s": 900, "lead": None, "items": [], "total": None, "runs_out_count": 0, "unspent_count": 0, "fine_count": 0, "unknown_count": 0, "unmeasured_weekly_accounts": [], "unforecast_primary_count": 0, "unknown_items": [], "more_url": "/subscriptions"})
     pace = safe("pace", lambda: readers.state.build_pace_snapshot(now=now, ctx=ctx, in_flight_by_pool=_pool_worker_counts(ctx, readers), credit_pools=_brief_pace_credit_rows(ctx, readers, _load_credits()[0], _load_credits()[2]), **dict(zip(("snapshot", "config", "pool_states"), _load_subs(), strict=True))),
                 {"schema_version": readers.state.PACE_SCHEMA_VERSION, "generated_at": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
                  "bound_s": 900, "active_count": 0, "accounts": []})

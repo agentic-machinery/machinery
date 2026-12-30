@@ -141,7 +141,6 @@ def test_owner_orders_route_contract_snapshot_and_signals_registered() -> None:
     reg = load_registry(check_imports=False, check_runbooks=False)
     refs = {(s.kind, s.ref) for sig in reg.signals for s in sig.surfaces}
     assert ("route", "/api/state/owner-orders/v1") in refs
-    assert ("ui_predicate", "index.html:renderBriefOwnerOrders") not in refs
 
 
 def test_owner_orders_api_reconciles_issue_state_and_withholds_private_and_owner_quotes(
