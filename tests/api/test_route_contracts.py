@@ -637,13 +637,13 @@ const unknownWrong = overview.renderWrong({
   blocked: {sources: {coordinators: {state: 'unknown'}, pull_requests: {state: 'unknown'}, planning: {state: 'unknown'}}, items: []},
 });
 assert.match(unknownWrong.html, /Could not read:/);
-assert.doesNotMatch(unknownWrong.html, /Nothing is wrong/);
+assert.doesNotMatch(unknownWrong.html, /Everything works/);
 const healthyWrong = overview.renderWrong({
   machinery: {alerts: {source: 'alerts', state: 'fresh', age_s: 5, bound_s: 60, firing: 0, heartbeat: true, items: []},
     failures: {source: 'telemetry', state: 'fresh', age_s: 5, bound_s: 60, failed_work: 0}},
   blocked: {sources: {coordinators: {state: 'fresh', age_s: 5, bound_s: 60}, pull_requests: {state: 'fresh', age_s: 5, bound_s: 60}, planning: {state: 'fresh', age_s: 5, bound_s: 60}}, items: []},
 });
-assert.match(healthyWrong.html, /Nothing is wrong\./);
+assert.match(healthyWrong.html, /Everything works\./);
 
 const unknownLimits = overview.renderBudget({running_out: {source: 'ai_accounts', state: 'unknown', age_s: null, bound_s: 900, reason: 'no_limit_reading', items: [], unknown_count: 2}});
 assert.match(unknownLimits, /Could not read account budgets/);
@@ -1105,7 +1105,7 @@ void staleReading;
           planning: {source: 'planning', state: 'fresh', age_s: 10, bound_s: 210, reason: null}}},
     };
     assert.equal(briefApi.briefSectionState(freshBrief.blocked, briefRead, fakeNow).state, 'fresh');
-    assert.match(briefApi.renderWrong(freshBrief, briefRead, fakeNow).html, /Nothing is wrong\./);
+    assert.match(briefApi.renderWrong(freshBrief, briefRead, fakeNow).html, /Everything works\./);
     monoNow += 10000;
     assert.equal(briefApi.briefSectionState(freshBrief.blocked, briefRead, fakeNow).state, 'stale');
     assert.match(briefApi.renderWrong(freshBrief, briefRead, fakeNow).html, /Old reading:/);
@@ -1379,8 +1379,9 @@ const wrongOut = renderWrong({
   blocked: {sources: {coordinators: {state: 'fresh', age_s: 5, bound_s: 60}, pull_requests: {state: 'fresh', age_s: 5, bound_s: 60}, planning: {state: 'fresh', age_s: 5, bound_s: 60}},
     items: [{kind: 'coordinator', title: 'Our films', detail: 'ended without a successor', who: 'CTO / launcher'}]},
 });
+assert.match(wrongOut.html, /We are repairing 1 thing/);
 assert.match(wrongOut.html, /Our films: has no lead now/);
-assert.match(wrongOut.html, /The CTO starts a successor/);
+assert.match(wrongOut.html, /The CTO is starting a successor/);
 const runsOut = renderRuns({
   running: {state: 'fresh', age_s: 5, bound_s: 60, total: 0, items: [], unseen_servers: []},
   blocked: {sources: {coordinators: {state: 'fresh', age_s: 5, bound_s: 60, planned_starts: [{name: 'A1 lessons', at: '2026-12-30T09:02:00Z'}]}}},

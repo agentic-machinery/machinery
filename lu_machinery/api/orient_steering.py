@@ -603,7 +603,7 @@ def _confirmed_title(item: Mapping[str, Any], confirmed: frozenset[tuple[str, st
     withheld = item["title_withheld"] or (item["title"] is not None and not title_allowed)
     # The store checks a shown repository once more when it serves an older brief. Without a key the label is a general one.
     out = {**item, "repository": item["repository"] if public else None,
-           "project": item["project"] if public or item["repository"] is None else None,
+           "project": item["project"] if public or title_allowed or item["repository"] is None else None,
            "title": None if withheld else _clean_text(item["title"], readers), "title_withheld": withheld}
     if "progress" in item:
         raw_progress = item.get("progress")
@@ -615,12 +615,54 @@ def _confirmed_title(item: Mapping[str, Any], confirmed: frozenset[tuple[str, st
     return out
 
 
+def _server_display_name(raw: object) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return "Another server"
+    text = raw.strip()
+    low = text.lower()
+    if low == "host-peer":
+        return "The second server"
+    if low in ("host-main", "host-teacher", "main"):
+        return "The main server"
+    if low == "the other servers":
+        return "The other servers"
+    if low == "another server":
+        return "Another server"
+    if low.startswith("host-"):
+        return f"The {text[5:]} server"
+    return text
+
+
+def _unseen_server_since(ctx: Any, server: str) -> str | None:
+    store = getattr(getattr(ctx, "stores", None), "report_store", None)
+    if store is None:
+        return None
+    raw_entry = None
+    if isinstance(store, Mapping):
+        raw_entry = store.get(server)
+    else:
+        getter = getattr(store, "get", None)
+        if callable(getter):
+            try:
+                raw_entry = getter(server)
+            except Exception:
+                raw_entry = None
+    if raw_entry is None:
+        return None
+    doc = getattr(raw_entry, "document", None)
+    if isinstance(doc, Mapping):
+        return _stamp(doc.get("collected_at"))
+    if isinstance(raw_entry, Mapping):
+        return _stamp(raw_entry.get("collected_at") or _map(raw_entry.get("document")).get("collected_at"))
+    return None
+
+
 def _brief_running(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
     """Who works on what: running, starting and queued tasks, helpers below their starter."""
     from .project_state_store import freshness_from_age  # noqa: PLC0415 - server reader only
 
     bound = int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S)
-    empty: dict[str, Any] = {"total": None, "waiting": None, "unseen_servers": [], "server_reports": [], "items": []}
+    empty: dict[str, Any] = {"total": None, "waiting": None, "unseen_servers": [], "unseen_server_details": [], "server_reports": [], "items": []}
     stored = readers.workers.stored_work(ctx, readers.workers.RUNNING_WORK)
     if stored is None:
         return {**_brief_src("task_store", None, bound, now, reason="task_store_not_read_yet"), **empty}
@@ -638,9 +680,14 @@ def _brief_running(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]]
         since = (now - datetime.fromisoformat(started.replace("Z", "+00:00"))).total_seconds() if started else None
         items.append({**_confirmed_title(item, confirmed, readers),
                       "age_s": round(since) if since is not None and since >= 0 else None})
+    unseen_details = [
+        {"name": _server_display_name(srv), "since": _unseen_server_since(ctx, srv)}
+        for srv in work["unseen_servers"]
+        if isinstance(srv, str) and srv.strip()
+    ]
     meta = _brief_src("task_store", None, bound, now, age_s=age, state="partial" if reason else None, reason=reason)
     return {**meta, "total": work["total"], "waiting": work["waiting"] if work["queue_readable"] else None,
-            "unseen_servers": work["unseen_servers"], "items": items,
+            "unseen_servers": work["unseen_servers"], "unseen_server_details": unseen_details, "items": items,
             "server_reports": [{**r, "age_s": round(r["age_s"])} for r in reports]}
 
 
@@ -701,30 +748,28 @@ def _brief_cloud(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], 
 @cache
 def _lane_area_labels() -> dict[str, str]:
     """Build lane/alias -> human area name map from coordinator_reporting.yaml and fleet_taxonomy.yaml."""
-    import yaml  # noqa: PLC0415 - server reader only
-
-    from lu_machinery.common.repo_root import machinery_path  # noqa: PLC0415 - server reader only
+    from lu_machinery.config_layer import ConfigLayerError, load_config_data  # noqa: PLC0415 - server reader only
 
     epic_labels: dict[int, str] = {}
     labels: dict[str, str] = {}
     try:
-        rep = yaml.safe_load(machinery_path("config/coordinator_reporting.yaml").read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError):
+        rep = load_config_data("coordinator_reporting.yaml")
+    except (ConfigLayerError, OSError, ValueError):
         rep = {}
-    for stream in rep.get("streams") or []:
+    for stream in (rep.get("streams") if isinstance(rep, Mapping) else None) or []:
         if not isinstance(stream, Mapping):
             continue
         name = stream.get("area_name") or stream.get("name")
         if isinstance(stream.get("epic"), int) and isinstance(name, str) and name.strip():
             epic_labels[stream["epic"]] = name.strip()
-    for area in rep.get("areas") or []:
+    for area in (rep.get("areas") if isinstance(rep, Mapping) else None) or []:
         if isinstance(area, Mapping) and isinstance(area.get("id"), str) and isinstance(area.get("name"), str):
             labels[area["id"].strip().lower()] = area["name"].strip()
     try:
-        tax = yaml.safe_load(machinery_path("config/fleet_taxonomy.yaml").read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError):
+        tax = load_config_data("fleet_taxonomy.yaml")
+    except (ConfigLayerError, OSError, ValueError):
         tax = {}
-    for area_key, area_cfg in (tax.get("areas") or {}).items():
+    for area_key, area_cfg in ((tax.get("areas") if isinstance(tax, Mapping) else None) or {}).items():
         if not isinstance(area_key, str) or not isinstance(area_cfg, Mapping):
             continue
         matched: str | None = None
@@ -1451,7 +1496,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
     active_task_ids: set[str] = set()
     active_pr_urls: set[str] = set()
     for row in running.get("items") or []:
-        if not isinstance(row, Mapping) or row.get("state") in {"gone", "waiting_gone"}:
+        if not isinstance(row, Mapping) or row.get("state") in ("gone", "waiting_gone"):
             continue
         if isinstance(tid := row.get("task_id"), str) and tid:
             active_task_ids.add(tid)
@@ -1514,10 +1559,13 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
         for alert in probs:
             key = str(alert.get("alertname") or alert.get("title") or "unknown")
             title = _clean_text(alert.get("title"), readers) or "Unknown alert"
+            meaning = _clean_text(alert.get("meaning"), readers)
             owner = _clean_text(alert.get("owner"), readers)
             next_step = _clean_text(alert.get("next_step"), readers)
             subject = _clean_text(alert.get("subject"), readers)
             sev = "critical" if alert.get("severity") == "critical" else "warning"
+            needs_owner = alert.get("needs_owner") is True
+            down_for_owner = alert.get("down_for_owner") is True
             starts_at = _stamp(alert.get("starts_at"))
             raw_name = alert.get("alertname")
             alertname = raw_name if isinstance(raw_name, str) and _ALERT.fullmatch(raw_name) else None
@@ -1527,8 +1575,11 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
                     "alertname": alertname,
                     "severity": sev,
                     "title": title,
+                    "meaning": meaning,
                     "owner": owner,
                     "next_step": next_step,
+                    "needs_owner": needs_owner,
+                    "down_for_owner": down_for_owner,
                     "subjects": [subject] if subject else [],
                     "count": 1,
                     "since": starts_at,
@@ -1537,6 +1588,12 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
                 entry["count"] += 1
                 if sev == "critical":
                     entry["severity"] = "critical"
+                if meaning and not entry["meaning"]:
+                    entry["meaning"] = meaning
+                if needs_owner:
+                    entry["needs_owner"] = True
+                if down_for_owner:
+                    entry["down_for_owner"] = True
                 if subject and subject not in entry["subjects"]:
                     entry["subjects"].append(subject)
                 if starts_at and (entry["since"] is None or starts_at < entry["since"]):

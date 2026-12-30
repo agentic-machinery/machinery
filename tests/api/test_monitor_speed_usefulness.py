@@ -944,7 +944,7 @@ globalThis.fetch = async (url) => {
     // Home fetches ONLY /api/monitor/brief/v1.
     assert.deepEqual(fetches, ['/api/monitor/brief/v1']);
     assert.match(document.getElementById('home-needs-content').innerHTML, /Nothing needs you\./);
-    assert.match(document.getElementById('home-wrong-content').innerHTML, /Nothing is wrong\./);
+    assert.match(document.getElementById('home-wrong-content').innerHTML, /Everything works\./);
 
     // Without reloading, advancing clock past 60s turns sections stale.
     briefReading = {...briefReading, receivedAt: fixedNow, receivedMono: undefined, _heldElapsedS: 0};
@@ -1834,17 +1834,20 @@ assert.equal(needsQuiet.heading, 'What needs you');
 assert.match(needsQuiet.html, /Nothing needs you\./);
 assert.doesNotMatch(needsQuiet.html, /Blocked:|Our films|Fix CI|Needs your answer|Nothing is waiting for the owner/);
 
-// Coordinator and unattended PR belong in "What is wrong"; ordinary planning tickets ("blocks 7 issues") leave Home.
+// Coordinator and unattended PR sit behind one calm closed repair line ("We are repairing 2 things"), no red heading;
+// ordinary planning tickets ("blocks 7 issues") leave Home.
 const wrong = renderWrong(quietBrief, null, now);
-assert.equal(wrong.heading, 'What is wrong: 2');
-assert.equal(wrong.hasProblems, true);
+assert.equal(wrong.heading, 'What is wrong');
+assert.equal(wrong.hasDown, false);
+assert.match(wrong.html, /We are repairing 2 things/);
 assert.match(wrong.html, /Our films: has no lead now/);
-assert.match(wrong.html, /The CTO starts a successor/);
+assert.match(wrong.html, /The CTO is starting a successor/);
 assert.match(wrong.html, /machinery: Fix CI — checks failed/);
 assert.match(wrong.html, /Nobody has it yet/);
 assert.doesNotMatch(wrong.html, /Open ticket|blocks 7 issues|ended without a successor|CTO \/ launcher|PR author|See Health for causes/);
 
-// 2. Sign-in (owner-only action) and owner wait appear in "What needs you"; lane maps to plain area name; sign-in never duplicates into "What is wrong".
+// 2. Sign-in (owner-only action), needs_owner alert, and owner wait appear in "What needs you";
+//    lane maps to plain area name; nothing duplicates into "What is wrong"; nothing to repair -> "Everything works.".
 const activeBrief = {
   needs_answer: {...fresh, total: 1, items: [
     {id: 'C-1', lane: 'devops', what: 'May the second server restart at 14:00?', since: '2026-12-30T10:15:00Z', links: []},
@@ -1856,25 +1859,34 @@ const activeBrief = {
       {kind: 'sign_in', title: 'Cursor on main', detail: 'sign in again, it does not work now', urgent: true, who: 'Owner'},
     ],
   },
-  machinery: {alerts: {...fresh, firing: 0, heartbeat: true, items: []}, failures: {...fresh, failed_work: 0}},
+  machinery: {
+    alerts: {...fresh, firing: 1, heartbeat: true, items: [
+      {alertname: 'CliSignedOut', severity: 'critical', title: 'Please sign in to Codex', meaning: 'Codex cannot run until signed in.',
+       owner: 'CTO', needs_owner: true, down_for_owner: false, since: '2026-12-30T09:00:00Z', count: 1, subjects: []},
+    ]},
+    failures: {...fresh, failed_work: 0},
+  },
 };
 const needsActive = renderNeeds(activeBrief, null, now);
-assert.equal(needsActive.heading, 'What needs you: 2');
+assert.equal(needsActive.heading, 'What needs you: 3');
 assert.match(needsActive.html, /is-urgent">urgent<\/span><b>Please sign in to Cursor on main/);
+assert.match(needsActive.html, /Please sign in to Codex/);
 assert.match(needsActive.html, /May the second server restart at 14:00\?/);
 assert.match(needsActive.html, /Servers and security/);
 assert.doesNotMatch(needsActive.html, /\bdevops\b/);
 assert.doesNotMatch(needsActive.html, /Nothing needs you/);
 const cleanWrong = renderWrong(activeBrief, null, now);
-assert.equal(cleanWrong.hasProblems, false);
-assert.match(cleanWrong.html, /Nothing is wrong\./);
+assert.equal(cleanWrong.hasDown, false);
+assert.match(cleanWrong.html, /Everything works\./);
+assert.doesNotMatch(cleanWrong.html, /Please sign in to Codex/);
 
-// Without alerts.items, renderWrong shows how many alerts are firing with a Health link and never an "urgent" badge.
+// Without alerts.items, renderWrong shows how many alerts are firing behind the calm fold with a Health link and no "urgent" badge.
 const legacyAlerts = renderWrong({
   machinery: {alerts: {...fresh, firing: 8, critical: 2, heartbeat: true}, failures: {...fresh, failed_work: 0}},
   blocked: {sources: {coordinators: fresh, pull_requests: fresh, planning: fresh}, items: []},
 }, null, now);
-assert.equal(legacyAlerts.hasProblems, true);
+assert.equal(legacyAlerts.hasDown, false);
+assert.match(legacyAlerts.html, /We are repairing 1 thing/);
 assert.match(legacyAlerts.html, /8 alerts are firing/);
 assert.match(legacyAlerts.html, /href="\/telemetry"/);
 assert.doesNotMatch(legacyAlerts.html, /is-urgent|urgent<\/span>/);
@@ -1887,8 +1899,8 @@ assert.equal(noByProject.heading, 'Finished in 24 hours: 276');
 assert.match(noByProject.html, /By project: not read yet\./);
 assert.doesNotMatch(noByProject.html, /<i>72<\/i>|<i>1<\/i>/);
 
-// Budget orders primary routed subscription pools ahead of used-up credit / side pools, folds >4 items for phone,
-// and never counts non-weekly windows as unmeasured accounts.
+// Budget on Home shows ONLY primary routed accounts running out early (never plan credits or Claude/GPT side pools),
+// folds >4 items for phone while showing all on desktop, and never counts non-weekly windows as unmeasured accounts.
 const budgetHtml = renderBudget({
   running_out: {
     ...fresh, unknown_count: 7, unmeasured_weekly_accounts: [],
@@ -1900,6 +1912,7 @@ const budgetHtml = renderBudget({
       {id: 'agy:gemini:b:weekly', pool_id: 'agy:gemini:b', account: 'AGY b Gemini', window: 'weekly', kind_label: 'Weekly', category: 'runs_out', exhausted: false, runs_out_at: '2026-12-31T00:24:00Z', comes_back_at: '2026-12-31T13:44:00Z'},
       {id: 'codex:a:weekly', pool_id: 'codex:a', account: 'Codex a', window: 'weekly', kind_label: 'Weekly', category: 'runs_out', exhausted: false, runs_out_at: '2027-01-01T20:38:00Z', comes_back_at: '2027-01-06T01:54:00Z'},
       {id: 'claude:b:weekly', pool_id: 'claude:b', account: 'Claude b', window: 'weekly', kind_label: 'Weekly', category: 'runs_out', exhausted: false, runs_out_at: '2027-01-03T04:05:00Z', comes_back_at: '2027-01-04T22:00:00Z'},
+      {id: 'claude:a:weekly', pool_id: 'claude:a', account: 'Claude a', window: 'weekly', kind_label: 'Weekly', category: 'runs_out', exhausted: false, runs_out_at: '2027-01-05T04:05:00Z', comes_back_at: '2027-01-06T22:00:00Z'},
     ],
   },
 }, null, now);
@@ -1907,10 +1920,10 @@ const [firstList, restPart] = budgetHtml.split('budget-rest-desk');
 assert.equal((firstList.match(/<li>/g) || []).length, 4);
 assert.ok(firstList.indexOf('Gemini account b') < firstList.indexOf('Codex a'));
 assert.ok(firstList.indexOf('Codex a') < firstList.indexOf('Claude b'));
-assert.doesNotMatch(firstList, /Plan credits|Claude\/GPT/);
+assert.doesNotMatch(budgetHtml, /Plan credits|Claude\/GPT/);
 assert.match(restPart, /budget-rest-phone/);
-assert.match(restPart, /Show 2 more/);
-assert.match(restPart, /Plan credits/);
+assert.match(restPart, /Show 1 more/);
+assert.match(restPart, /Claude a/);
 assert.doesNotMatch(budgetHtml, /not measured/i);
 
 const missingWeeklyHtml = renderBudget({
@@ -1937,42 +1950,66 @@ def test_home_wrong_groups_same_cause_folds_over_five_and_keeps_planned_starts_o
 const now = Date.parse('2026-12-30T11:30:00Z');
 const fresh = {state: 'fresh', age_s: 5, bound_s: 180};
 
-// 1. Multiple warnings with the same cause collapse to one line; Critical alert promotes its subject and deduplicates owner.
+// 1. Multiple warnings with the same cause collapse to one line behind one calm closed fold;
+//    each warning shows title, meaning, and "<area> is repairing it, since <date>" (not technical next_step);
+//    down_for_owner alerts stand open and red above the calm line.
 const grouped = renderWrong({
   machinery: {
     alerts: {...fresh, firing: 5, heartbeat: true, items: [
-      {alertname: 'CriticalAlertNotClearing', severity: 'critical', title: 'Critical alert is not clearing', owner: 'CTO', next_step: 'The CTO opens that alert in this list.', subjects: ['Command-line tool is signed out'], count: 1},
-      {alertname: 'SecurityAlertsOpen', severity: 'warning', title: 'Security alerts are open', owner: 'Servers lead', next_step: 'repairs ordered', subjects: ['Learn Ukrainian', 'machinery'], count: 2},
-      {alertname: 'SecretAgeUnknown', severity: 'warning', title: 'Secret age unknown', owner: 'Servers lead', next_step: 'check record', subjects: ['a'], count: 1},
-      {alertname: 'SecretAgeUnknown', severity: 'warning', title: 'Secret age unknown', owner: 'Servers lead', next_step: 'check record', subjects: ['b'], count: 1},
+      {alertname: 'LearningSiteDown', severity: 'critical', title: 'The learning site is down',
+       meaning: 'Learners cannot open lessons right now.', owner: 'Servers and security',
+       next_step: 'technical next step hidden', down_for_owner: true, needs_owner: false,
+       since: '2026-12-30T11:10:00Z', subjects: [], count: 1},
+      {alertname: 'SecurityAlertsOpen', severity: 'warning', title: 'Security alerts are open',
+       meaning: 'Known dependency issues are awaiting updates.', owner: 'Servers and security',
+       next_step: 'internal agent step', down_for_owner: false, needs_owner: false,
+       since: '2026-12-29T18:00:00Z', subjects: ['Learn Ukrainian', 'machinery'], count: 2},
+      {alertname: 'SecretAgeUnknown', severity: 'warning', title: 'Secret age unknown',
+       meaning: 'Some keys do not have a recorded age yet.', owner: 'Servers and security',
+       next_step: 'internal agent step', down_for_owner: false, needs_owner: false,
+       since: '2026-12-29T15:00:00Z', subjects: ['a'], count: 1},
+      {alertname: 'SecretAgeUnknown', severity: 'warning', title: 'Secret age unknown',
+       meaning: 'Some keys do not have a recorded age yet.', owner: 'Servers and security',
+       next_step: 'internal agent step', down_for_owner: false, needs_owner: false,
+       since: '2026-12-29T15:00:00Z', subjects: ['b'], count: 1},
     ]},
     failures: {...fresh, failed_work: 0},
   },
   blocked: {sources: {coordinators: fresh, pull_requests: fresh}, items: []},
 }, null, now);
-assert.equal(grouped.heading, 'What is wrong: 3');
-assert.match(grouped.html, /<b>Command-line tool is signed out<\/b><span class="home-who">The CTO opens that alert in this list\.<\/span>/);
-assert.doesNotMatch(grouped.html, /Critical alert is not clearing|CTO: The CTO/);
-assert.match(grouped.html, /Security alerts are open \(2\)/);
-assert.match(grouped.html, /Learn Ukrainian, machinery\. Servers lead: repairs ordered/);
-assert.match(grouped.html, /Secret age unknown \(2\)/);
+assert.equal(grouped.heading, 'What is wrong: 1');
+assert.equal(grouped.hasDown, true);
+const [openDownPart, calmFoldPart] = grouped.html.split('<details ');
+assert.match(openDownPart, /is-urgent">down<\/span><b>The learning site is down<\/b>/);
+assert.match(openDownPart, /Learners cannot open lessons right now\./);
+assert.match(openDownPart, /Servers and security is repairing it, since \d\d:\d\d/);
+assert.doesNotMatch(grouped.html, /technical next step hidden|internal agent step/);
+assert.ok(calmFoldPart, 'expected closed repair fold below open down item');
+assert.doesNotMatch(calmFoldPart.split('>')[0], /\bopen\b/);
+assert.match(calmFoldPart, /We are repairing 2 things/);
+assert.match(calmFoldPart, /Security alerts are open \(2\)/);
+assert.match(calmFoldPart, /Known dependency issues are awaiting updates\./);
+assert.match(calmFoldPart, /Learn Ukrainian, machinery\. Servers and security is repairing it, since 29 December/);
+assert.match(calmFoldPart, /Secret age unknown \(2\)/);
 
-// 2. 20 distinct warnings: first 5 visible, rest (15) in a closed disclosure.
+// 2. 20 background warnings with nothing down for owner: no red heading, all 20 behind one closed calm fold.
 const twentyAlerts = Array.from({length: 20}, (_, i) => ({
   alertname: `WarningCause${i + 1}`, severity: i === 0 ? 'critical' : 'warning',
-  title: `Cause number ${i + 1}`, owner: 'Servers lead', next_step: `Step ${i + 1}`, subjects: [], count: 1,
+  title: `Cause number ${i + 1}`, meaning: `Meaning ${i + 1}.`, owner: 'Servers and security',
+  since: '2026-12-29T10:00:00Z', subjects: [], count: 1,
 }));
 const twenty = renderWrong({
   machinery: {alerts: {...fresh, firing: 20, heartbeat: true, items: twentyAlerts}, failures: {...fresh, failed_work: 0}},
-  blocked: {sources: {coordinators: fresh, pull_requests: fresh, planning: fresh}, items: []},
+  blocked: {sources: {coordinators: fresh, pull_requests: fresh}, items: []},
 }, null, now);
-assert.equal(twenty.heading, 'What is wrong: 20');
+assert.equal(twenty.heading, 'What is wrong');
+assert.equal(twenty.hasDown, false);
 const [beforeFold, foldPart] = twenty.html.split('<details ');
-assert.equal((beforeFold.match(/<li>/g) || []).length, 5);
-assert.ok(foldPart, 'expected closed disclosure for overflow warnings');
+assert.equal((beforeFold.match(/<li>/g) || []).length, 0);
+assert.ok(foldPart, 'expected closed disclosure for background repairs');
 assert.doesNotMatch(foldPart.split('>')[0], /\bopen\b/);
-assert.match(foldPart, /Show 15 more/);
-assert.equal((foldPart.match(/<li>/g) || []).length, 15);
+assert.match(foldPart, /We are repairing 20 things/);
+assert.equal((foldPart.match(/<li>/g) || []).length, 20);
 """)
 
 
@@ -1998,9 +2035,11 @@ const brief = {
       {task_id: 'm-1', project: 'machinery', private: false, title: 'Tighten Home layout',
        started_at: '2026-12-30T11:00:00Z', state: 'working', progress: null, results: [],
        agent: 'agy', model: 'gemini-4-neon', agy_account: 'a'},
-      {task_id: 'priv-task-7', project: 'Private infrastructure', private: true, title: 'SECRET TITLE',
+      {task_id: 'priv-task-7', project: 'Private infrastructure', private: true, title: 'SECRET TITLE', title_withheld: true,
        started_at: '2026-12-30T11:10:00Z', state: 'working', progress: 'working',
        results: [{kind: 'pull_request', url: 'https://github.com/org/secret/pull/1', label: 'SECRET PR'}]},
+      {task_id: 'infra-approved-1', project: 'machinery-infra', private: true, title: 'Renew host certificate', title_withheld: false,
+       started_at: '2026-12-30T11:12:00Z', state: 'working', progress: null, results: []},
       {task_id: 'wait-1', project: 'machinery', private: false, title: 'Queued cleanup',
        started_at: '2026-12-30T11:25:00Z', state: 'waiting', progress: 'waiting', results: []},
       {task_id: 'fail-1', project: 'machinery', private: false, title: 'Repair failing check',
@@ -2014,10 +2053,15 @@ const brief = {
 };
 const out = renderRuns(brief, null, now);
 assert.equal(out.heading, 'What runs: at least 3');
-assert.match(out.html, /3 servers did not report\./);
+assert.match(out.html, /The b server has not reported\./);
+assert.match(out.html, /The c server has not reported\./);
+assert.match(out.html, /The d server has not reported\./);
 assert.doesNotMatch(out.html, /host-b|host-c|host-d/);
-const oneUnseen = renderRuns({running: {...brief.running, unseen_servers: ['host-peer']}}, null, now);
-assert.match(oneUnseen.html, /One server did not report\./);
+const oneUnseen = renderRuns({running: {...brief.running,
+  unseen_servers: ['host-peer'],
+  unseen_server_details: [{name: 'The second server', since: '2026-12-30T11:05:00Z'}],
+}}, null, now);
+assert.match(oneUnseen.html, /The second server has not reported since \d\d:\d\d\./);
 assert.doesNotMatch(oneUnseen.html, /host-peer/);
 assert.match(out.html, /Add voices to A1 lesson &lt;1&gt;/);
 assert.match(out.html, /Pull request open/);
@@ -2030,10 +2074,12 @@ assert.match(out.html, /class="agent-desk"[^>]*>[^<]*claude-opus-5-6 · Claude b
 // Null progress and empty results render nothing (no guess).
 const mRow = out.html.split('Tighten Home layout')[0].split('<li').pop();
 assert.doesNotMatch(mRow, /is-prog/);
-// Private work stands as "Private work" with its agents by task name only, never title or results.
+// Private work without approved title stands as "Private work" with task name only; approved machinery-infra shows under its own project name.
 assert.match(out.html, /<span class="fold-label">Private work<\/span><i>1<\/i>/);
 assert.match(out.html, /priv-task-7/);
 assert.doesNotMatch(out.html, /SECRET TITLE|SECRET PR/);
+assert.match(out.html, /<span class="fold-label">machinery-infra<\/span><i>1<\/i>/);
+assert.match(out.html, /Renew host certificate/);
 // Planned starts appear under What runs.
 assert.match(out.html, /A1 lessons starts at \d\d:\d\d, Our films at \d\d:\d\d/);
 // Unreadable running store shows no zero.

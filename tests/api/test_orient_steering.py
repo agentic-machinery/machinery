@@ -1742,3 +1742,42 @@ def test_monitor_brief_excludes_failing_prs_with_active_author_and_maps_lane_and
         "codex:a:weekly", "agy:claude_gpt:weekly", "codex:a:credits",
     ]
     assert [item["routed_primary"] for item in brief["running_out"]["items"]] == [True, False, False]
+    assert brief["running_out"]["unmeasured_weekly_accounts"] == []
+
+
+def test_monitor_brief_alert_fields_and_unseen_server_details(tmp_path, monkeypatch, clean_caches):
+    """Defect class (#3973): needs_owner, down_for_owner, and meaning from alert snapshots are dropped by the brief,
+    or unseen servers lose their human name and last-reported timestamp."""
+    from types import SimpleNamespace
+
+    from lu_machinery.api import fleet_workers_router, ops_router
+
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(ops_router, "stored_alerts", lambda _ctx: {
+        "status": "ok", "observed_at": _z(_NOW), "heartbeat": True,
+        "alerts": [
+            {"alertname": "LearningSiteDown", "severity": "critical", "title": "The learning site is down",
+             "meaning": "Learners cannot open lessons.", "owner": "Servers and security",
+             "next_step": "Check nginx", "subject": None, "starts_at": _z(_NOW - timedelta(minutes=10)),
+             "needs_owner": False, "down_for_owner": True},
+            {"alertname": "CliSignedOut", "severity": "critical", "title": "Please sign in again",
+             "meaning": "A tool needs you to sign in.", "owner": "CTO",
+             "next_step": "Owner signs in", "subject": None, "starts_at": _z(_NOW - timedelta(minutes=20)),
+             "needs_owner": True, "down_for_owner": False},
+        ],
+    })
+    work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": ["host-peer"],
+            "total": 0, "waiting": 0, "items": [], "server_reports": []}
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (work, 2.0) if which == fleet_workers_router.RUNNING_WORK else None)
+    ctx.stores.report_store["host-peer"] = SimpleNamespace(document={"collected_at": _z(_NOW - timedelta(minutes=15))})
+
+    brief = orient_steering.build_brief(ctx, now=_NOW)
+    alerts_by_name = {a["alertname"]: a for a in brief["machinery"]["alerts"]["items"]}
+    assert alerts_by_name["LearningSiteDown"]["down_for_owner"] is True
+    assert alerts_by_name["LearningSiteDown"]["needs_owner"] is False
+    assert alerts_by_name["LearningSiteDown"]["meaning"] == "Learners cannot open lessons."
+    assert alerts_by_name["CliSignedOut"]["needs_owner"] is True
+    assert alerts_by_name["CliSignedOut"]["down_for_owner"] is False
+    assert brief["running"]["unseen_server_details"] == [
+        {"name": "The second server", "since": _z(_NOW - timedelta(minutes=15))},
+    ]
