@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import html
 import json
 import os
 import posixpath
@@ -2511,7 +2512,9 @@ def _named_route(task: Mapping[str, Any], family: str) -> str | None:
     return GEMINI_API_ROUTE if (task.get("agent"), family) == (GEMINI_API_ROUTE, GEMINI) else None
 
 
-def _withheld_comment(fields: Mapping[str, Any], finding_count: int | Literal["unknown"]) -> str:
+def _withheld_comment(
+    fields: Mapping[str, Any], finding_count: int | Literal["unknown"], *, include_residuals: bool = False,
+) -> str:
     """The comment already decided, with the reply omitted and the finding count kept."""
     return build_comment(
         sha=fields["sha"],
@@ -2532,7 +2535,7 @@ def _withheld_comment(fields: Mapping[str, Any], finding_count: int | Literal["u
         denominator=fields["denominator"],
         coverage=fields["coverage"],
         void=fields["void"],
-        residuals=fields["residuals"],
+        residuals=fields["residuals"] if include_residuals else (),
         scope_commits=fields["scope_commits"],
         second_review=fields["second_review"],
         shared_commit=bool(fields.get("shared_commit")),
@@ -2553,8 +2556,7 @@ def _open_notes_line(
     for item, _ in residual_items:
         raw = (titles or {}).get(item)
         clean = " ".join(raw.split())[:80] if isinstance(raw, str) else ""
-        for pfx in (MARKER_PREFIX, REVIEW_ROUND_EXTENSION_MARKER_PREFIX):
-            clean = clean.replace(pfx, "&lt;" + pfx[1:])
+        clean = re.sub(r"([\\`*_\[\]()~|])", r"\\\1", html.escape(clean, quote=False))
         parts.append(f"{item} ({clean})" if clean else item)
     return f"Approved with {n} open {noun} ({priorities}, not blocking): {', '.join(parts)}. {action}\n\n"
 
@@ -6687,7 +6689,7 @@ def republish_withheld(
         withheld_forms = [_withheld_comment(comment_fields, review.finding_count)]
         full_forms = [comment]
         if residuals:
-            withheld_forms.append(_withheld_comment({**comment_fields, "residuals": ()}, review.finding_count))
+            withheld_forms.append(_withheld_comment(comment_fields, review.finding_count, include_residuals=True))
             full_forms.append(build_comment(**{**comment_fields, "include_open_notes": False}))
         if verdict == review.verdict:
             if residuals:

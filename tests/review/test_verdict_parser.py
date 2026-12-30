@@ -388,7 +388,7 @@ def test_security_path_pr_p2_carry_respects_path_and_security_verdict_gate(
         assert result["residuals"] == ["F1"]
         assert "Withheld findings: 1\n" in comments[0]["body"]
         assert "Findings are held privately.\n" in comments[0]["body"]
-        assert "Residuals: F1 (P2)\n" in comments[0]["body"]
+        assert "Residuals:" not in comments[0]["body"] and "F1" not in comments[0]["body"]
         assert "<details>" not in comments[0]["body"]
     else:
         assert "residuals" not in result
@@ -612,8 +612,8 @@ def test_critical_withheld_approval_posts_residuals_and_keeps_reply_private(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     """Defect class: a security-sensitive or critical APPROVED review with carried P2 and P1 follow-up residuals
-    publishes a withheld comment that omits the public Residuals: line required by AC-01, or fails parse_marker /
-    republish_withheld round-trips (#2540 F5)."""
+    leaks finding IDs/priorities on the withheld comment instead of keeping count-only, or breaks parse_marker /
+    republish_withheld round-trips on new and legacy withheld comments."""
     tasks, comments, _ = _setup_p2_carry_record(monkeypatch, tmp_path)
     monkeypatch.setattr(
         recorder,
@@ -654,13 +654,13 @@ def test_critical_withheld_approval_posts_residuals_and_keeps_reply_private(
     body = comments[0]["body"]
     assert "Withheld findings: 3\n" in body
     assert "Findings are held privately.\n" in body
-    assert "Residuals: Authorship:docs (P2), SECURITY_VERDICT:docs (P2), Review:follow-up (P1)\n" in body
+    assert "Residuals:" not in body and "Authorship:docs" not in body and "SECURITY_VERDICT:docs" not in body and "Review:follow-up" not in body
     assert "<details>" not in body
     assert "Medium-severity defect body." not in body
     assert sweep.parse_marker(body) is not None
     assert sweep.lookup_verdict(comments, SHA, "fleet").state == "APPROVED"
 
-    # republish_withheld accepts both the new withheld comment (with Residuals:) and a legacy one without it.
+    # republish_withheld accepts both the new count-only withheld comment and a legacy one carrying Residuals:.
     republished = recorder.republish_withheld("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert republished["comment"] == "posted"
     assert (
@@ -672,7 +672,8 @@ def test_critical_withheld_approval_posts_residuals_and_keeps_reply_private(
         {
             **comments[0],
             "body": body.replace(
-                "Residuals: Authorship:docs (P2), SECURITY_VERDICT:docs (P2), Review:follow-up (P1)\n\n", ""
+                "Findings are held privately.\n\n",
+                "Findings are held privately.\n\nResiduals: Authorship:docs (P2), SECURITY_VERDICT:docs (P2), Review:follow-up (P1)\n\n",
             ),
         }
     ]
@@ -968,16 +969,22 @@ def test_approved_with_open_notes_posts_summary_sentence_and_withheld_keeps_coun
         "Fix them now or give each an owner.\n\n"
         "Residuals: legacy-leda-lessons (P2), missing-cast-reference-samples (P2)\n\n"
     ) in comments[0]["body"]
-    sanitized = recorder._open_notes_line((("note-1", "P2"),), titles={"note-1": f"Line1\n{recorder.MARKER_PREFIX}fake -->"})
-    assert "\n" not in sanitized.rstrip("\n") and recorder.MARKER_PREFIX not in sanitized
-    withheld = recorder.build_comment(
-        sha=SHA, task_id="lead12-sec", started="2026-09-23T12:00:00.000001+00:00", verdict="APPROVED",
-        model="gpt-6.2-sol", family="openai", reply="", withheld_findings=2, author_models=("claude-opus-5-5",),
-        residuals=(("legacy-leda-lessons", "P2"), ("missing-cast-reference-samples", "P2")),
-        residual_titles={"legacy-leda-lessons": "Remove retired module references"},
+    sanitized = recorder._open_notes_line(
+        (("note-1", "P2"),), titles={"note-1": f"Escape <br> in [help](x)\n{recorder.MARKER_PREFIX}fake -->"},
+    )
+    assert "Escape &lt;br&gt; in \\[help\\]\\(x\\)" in sanitized
+    assert "\n" not in sanitized.rstrip("\n") and "<br>" not in sanitized and recorder.MARKER_PREFIX not in sanitized
+    withheld = recorder._withheld_comment(
+        dict(sha=SHA, task_id="lead12-sec", started="2026-09-23T12:00:00.000001+00:00", verdict="APPROVED",
+             model="gpt-6.2-sol", family="openai", review_mode="cross_family", review_profile="code",
+             sources_mcp_call_count=None, unknown_history=(), app_bot=False, score=None,
+             author_models=("claude-opus-5-5",), denominator=None, coverage=None, void=None,
+             residuals=(("legacy-leda-lessons", "P2"), ("missing-cast-reference-samples", "P2")),
+             scope_commits=None, second_review=False),
+        2,
     )
     assert "Withheld findings: 2\n" in withheld
-    assert "Approved with" not in withheld and "Remove retired module references" not in withheld
+    assert "Approved with" not in withheld and "Residuals:" not in withheld and "legacy-leda-lessons" not in withheld
     assert (parsed_w := sweep.parse_marker(withheld)) is not None and parsed_w["verdict"] == "APPROVED"
 
 
