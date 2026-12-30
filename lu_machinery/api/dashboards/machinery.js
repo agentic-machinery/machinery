@@ -156,6 +156,13 @@
     return formatLocalDayMonth(dt, ref);
   }
 
+  function formatOldReading(iso, now = Date.now()) {
+    const stamp = formatReaderClock(iso, now);
+    return stamp
+      ? `Counted ${stamp}. New numbers come in about half a minute.`
+      : "Old reading. New numbers come in about half a minute.";
+  }
+
   // Shared Monitor menu definition: ten agreed entries on the left on desktop, wrapping on narrow screens.
   // Companion pages stay reachable under their parent entry when that group is active.
   const TOPBAR_GROUPS = Object.freeze([
@@ -262,7 +269,7 @@
   const CTO_URL = "https://claude.ai/code"; // not-a-parameter: owner-facing Talk to the CTO link
   const NAV_RETURN_KEY = "machinery-nav-return";
   const NAV_RESTORE_KEY = "machinery-scroll-restore";
-  const DETAIL_KINDS = Object.freeze(["project", "agent", "warning", "server", "failure", "account", "list", "lesson", "page", "result", "change"]);
+  const DETAIL_KINDS = Object.freeze(["project", "area", "agent", "warning", "server", "failure", "account", "list", "lesson", "page", "result", "change"]);
   let activeDetailRouter = null;
 
   function pageLabelForPath(pathname) {
@@ -3168,6 +3175,7 @@
     formatAreaName,
     formatReaderClock,
     formatReaderDay,
+    formatOldReading,
     taskAccountPool,
     signInAccount,
     signInCell,

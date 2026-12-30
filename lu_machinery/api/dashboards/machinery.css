@@ -415,7 +415,7 @@ nav.pages a.nav-cto:hover {
     text-align: center;
     min-height: 38px;
   }
-  .header-nav:has(#chips:empty) {
+  #chips:empty {
     display: none;
   }
 }

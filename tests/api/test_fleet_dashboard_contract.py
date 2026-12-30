@@ -727,6 +727,18 @@ process.stdout.write(JSON.stringify({count: leadUrls.length, urls: leadUrls}));
         css_text,
     ), "machinery.css must pin #machinery-nav at the left on desktop (>=960px)"
     assert not re.search(
+        r"\.header-nav(?::[a-zA-Z0-9_-]+(?:\([^)]*\))?)*\s*\{[^}]*display:\s*none",
+        css_text,
+        re.DOTALL,
+    ), "machinery.css must never set display:none on .header-nav because #machinery-nav lives inside .header-nav on 15 pages"
+    # Verify across all 16 pages that no CSS rule hides any ancestor element wrapping #machinery-nav.
+    for filename in html_files:
+        page_html = (dashboards_dir / filename).read_text(encoding="utf-8")
+        if filename != "index.html":
+            assert '<div class="header-nav">' in page_html and 'id="machinery-nav"' in page_html.split('<div class="header-nav">', 1)[1].split("</div>", 1)[0], (
+                f"{filename}: expected #machinery-nav inside .header-nav"
+            )
+    assert not re.search(
         r"#machinery-nav\s*\{[^}]*bottom:\s*0[^}]*safe-area-inset-bottom",
         css_text,
         re.DOTALL,

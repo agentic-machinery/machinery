@@ -104,6 +104,10 @@ assert.equal(Machinery.formatReaderClock(olderIso, now), "27 December");
 assert.equal(Machinery.formatReaderDay("2026-12-27", now), "27 December");
 assert.equal(Machinery.formatReaderDay("2026-12-30", now), "today");
 assert.equal(Machinery.formatReaderDay("2026-12-29", now), "yesterday");
+const reading28hAgo = new Date(now - 28 * 3600 * 1000).toISOString();
+assert.equal(Machinery.formatOldReading(reading28hAgo, now), "Counted yesterday, 10:00. New numbers come in about half a minute.");
+assert.equal(Machinery.formatOldReading(null, now), "Old reading. New numbers come in about half a minute.");
+assert.equal(Machinery.parseDetailHash("#area/monitor")?.kind, "area");
 
 assert.equal(Machinery.shortAccountName("claude:a"), "Claude a");
 assert.equal(Machinery.shortAccountName("codex:b-sub"), "Codex b");
