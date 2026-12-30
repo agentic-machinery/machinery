@@ -96,6 +96,7 @@ def prompt(spec: TaskSpec, launch_prompt: bytes | None = None, *, placed_tasks: 
                 f"under $LU_TASKS_DIR/{spec.task_id}.inputs/ on this worker.\n")
         if spec.mode == "workspace-write":
             resources["task_record"] = str(placed_tasks / "task.json")
+            hint += f"Put files for the recipient in $LU_TASKS_DIR/{spec.task_id}.artifacts/.\n"
     context = json.dumps(resources, ensure_ascii=False)
     header = (
         "Dispatcher-provided shared skills and task records are available for this session.\n"

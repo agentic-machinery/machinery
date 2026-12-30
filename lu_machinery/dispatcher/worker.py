@@ -40,6 +40,7 @@ from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
 from lu_machinery.common import json_depth, task_log_io, task_scratch
 from lu_machinery.common.repo_root import (
     PRODUCT_ROOT_ENV,
+    configured_host_state_root,
     configured_primary_root,
     in_tree_source,
     machinery_path,
@@ -3685,7 +3686,6 @@ def _supervisor_trace_env(record: dict) -> dict[str, str]:
     boundary. Without a binding the view is this process's task store too, so the supervisor keeps it.
     """
     from lu_machinery.agent_runtime.env_sanitize import without_parent_claude_login
-    from lu_machinery.common.repo_root import configured_host_state_root
     from lu_machinery.telemetry import emit
 
     env = canonical_host_roots({name: value for name, value in without_parent_claude_login(os.environ).items()
@@ -3752,6 +3752,54 @@ def _admit_invocation(spec: TaskSpec, invocation: Invocation, record: dict) -> I
             spec.claude_account, source=record.get("claude_account_source")
         )
     return admitted
+
+
+NOT_COLLECTED = "not-collected.json"
+
+
+def _files_below(folder: Path) -> set[tuple[str, int, int]]:
+    """The files in ``folder``, each with what changes when somebody writes it. A file that goes meanwhile is no file."""
+    found: set[tuple[str, int, int]] = set()
+    for path in folder.rglob("*"):
+        with contextlib.suppress(OSError):
+            if not path.is_dir():
+                found.add((str(path.relative_to(folder)), path.lstat().st_ino, path.lstat().st_mtime_ns))
+    return found
+
+
+@contextlib.contextmanager
+def _collected_artifacts(record: dict, own: Path, peer_state: Path) -> Iterator[None]:
+    """While a placed writer runs, the host store's artifact folder of this task is a link to ``own``, which main collects.
+
+    Under a host binding ``tasks_dir()`` names the host's store also inside a launch, so a worker can write there. A real
+    folder or a foreign link of that name stays: the record says so, and ``own`` gets a list of the files left there."""
+    # The ID is one plain name, or ``record_path`` refuses it.
+    shared = store.record_path(record["task_id"]).with_suffix(".artifacts")
+
+    def launch_link() -> str:
+        target = os.readlink(shared) if shared.is_symlink() else ""
+        return target if target.startswith(f"{peer_state}/runs/") and target.endswith(f"/out/.task/{own.name}") else ""
+
+    before: set[tuple[str, int, int]] = set()
+    own.mkdir(mode=0o700, exist_ok=True)
+    try:
+        shared.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if launch_link():
+            shared.unlink()  # a launch that crashed left it
+        shared.symlink_to(own)
+    except OSError as exc:
+        record["artifacts_not_linked"] = type(exc).__name__
+        before = _files_below(shared)
+    try:
+        yield
+    finally:
+        try:
+            if (link := launch_link()) == str(own):
+                shared.unlink()
+            elif not link and (left := sorted({name for name, *_ in _files_below(shared) - before})):
+                placement._write_json(own / NOT_COLLECTED, {"count": len(left), "files": left[:200]}, root=own)
+        except OSError as exc:  # never at the cost of a finished answer
+            print(f"placement: artifact_link_unsettled: {type(exc).__name__}", file=sys.stderr)
 
 
 def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, worktree: Path, run_dir: Path,
@@ -3886,7 +3934,9 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
         initial = _read_own_cgroup_memory_stats()
         runaway_check = _runaway_check(initial["oom_kill"] if initial else None)
         with (tempfile.TemporaryFile(dir=ensure_scratch_root()) as stdin, stdout_path.open("xb") as out,
-              (run_dir / "stderr").open("xb") as err):
+              (run_dir / "stderr").open("xb") as err,
+              _collected_artifacts(record, state_dir / f"{task_id}.artifacts", peer_state)
+              if start is not None and configured_host_state_root() is not None else contextlib.nullcontext()):
             stdin.write(invocation.stdin or b"")
             stdin.seek(0)
             child = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
@@ -4676,6 +4726,11 @@ def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
         change_audit._alert(key, f"The artifact files of task {record['task_id']} could not be copied from "
                                  f"{outcome['server']} ({outcome['error']}). That server keeps the run directory as "
                                  f"trash/{outcome['run']} in its state root. See docs/runbooks/placement.md.")
+    if outcome.get("path") and (run.result_root / outcome["path"] / NOT_COLLECTED).is_file():
+        record = run.read()
+        key = store.digest(f"placed-artifacts-elsewhere:{record['task_id']}:{record['nonce']}".encode())
+        change_audit._alert(key, f"Task {record['task_id']} left files in the task store of {record['server']} that main does "
+                                 f"not collect. {outcome['path']}/{NOT_COLLECTED} names them. See docs/runbooks/placement.md.")
     recovery = run.collect_recovery()
     if recovery["state"] == "kept":
         keep = True

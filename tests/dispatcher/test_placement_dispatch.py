@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1300,6 +1301,10 @@ def test_peer_dispatch_preserves_nested_staging_without_other_task_files(world, 
     context = json.loads(body.split("<dispatch-context>")[1].split("</dispatch-context>")[0])
     assert Path(context["tasks_dir"]) == state and "task_record" not in context
     assert prompt in body and str(world.tasks) not in body
+    # Only a writer is told where its files go. A reader's brief names no place it cannot write to.
+    place = f"$LU_TASKS_DIR/{TASK}.artifacts/"
+    written = worker.runtime_context.prompt(replace(spec, mode="workspace-write"), placed_tasks=state).decode()
+    assert place in written and place not in body
     assert worker.runtime_context.task_reads(TASK, root=state) == [state / root.name]
     assert not (state / "other.inputs").exists()
     assert (state / root.name / "empty").read_bytes() == b""
@@ -5220,7 +5225,6 @@ def test_main_records_peer_silence_once_then_resumption_on_last_check(world, mon
 ])
 def test_a_pinned_start_keeps_its_turn_until_a_fresh_hello_allows_placement(world, queued_peer, monkeypatch, reason, closed):
     """The head retries an unchanged reading or loses its place after load or a planned closure."""
-    from dataclasses import replace
 
     snapshot = placement.PlacementConfiguration.snapshot
     if closed:
