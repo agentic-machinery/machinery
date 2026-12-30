@@ -84,6 +84,8 @@ CACHE_SCHEMA = (
 CALLS_PER_MINUTE = 60
 PACE_STALL_SECONDS = 65  # not-a-parameter: max wait without queue progress before refusing (#3170)
 """How long the pacing queue may sit without advancing before refusing with reason ``pacing``."""
+PACE_SHORT_LIMIT_SECONDS = 100  # not-a-parameter: AC-03 short caller time_limit threshold (#3170)
+"""Callers with a remaining ``time_limit`` below this keep live-capacity admission without queueing."""
 RESERVE = 10
 """GraphQL and search pools: a non-landing call is refused at or below this many remaining."""
 LANDING_RESERVE = 500
@@ -1728,6 +1730,10 @@ _HTTPS = _HTTPSState()
 _PACE_LOCK = threading.Lock()
 
 
+class _CachePaceError(Exception):
+    """Isolate nested cache.sqlite3 failures from pace.sqlite3 corruption recovery."""
+
+
 def _after_fork():
     global _HTTPS, _PACE_LOCK
     # Neither a lock held by a vanished thread nor the parent's TLS stream
@@ -2270,6 +2276,7 @@ class GitHubClient:
     def _pace(self, request, endpoint, pool, timeout):
         """Reserve a send in usage before I/O, FIFO per caller across processes. Never sleep with SQLite open."""
         requests_end, caller = _REQUESTS_END.get(), github_usage.caller()
+        short_limit = requests_end is not None and requests_end - time.monotonic() < PACE_SHORT_LIMIT_SECONDS
         waited, slot, ticket, inspected = False, None, None, False
         best_ahead, last_granted, progress_at = None, None, time.monotonic()
         try:
@@ -2287,33 +2294,37 @@ class GitHubClient:
                             ahead = pace_db.execute("SELECT count(*) FROM pace_queue WHERE caller=?", (caller,)).fetchone()[0]
                         else:
                             ahead = pace_db.execute("SELECT count(*) FROM pace_queue WHERE caller=? AND id<?", (caller, ticket)).fetchone()[0]
-                        with self._db(quick=True) as db:
-                            db.execute("BEGIN IMMEDIATE")
-                            github_usage.record(db, endpoint=endpoint, status=None, pool=pool, now=at)
-                            rowid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
-                            rows = db.execute(
-                                "SELECT at FROM usage WHERE at>? AND at<=? AND caller=? AND coalesce(outcome,'sent')='sent' "
-                                "AND rowid!=? ORDER BY at ASC", (at - 60, at, caller, rowid),
-                            ).fetchall()
-                            prior = [r[0] for r in rows]
-                            # Earlier tickets reserve slots for queued callers; a fresh timed caller still uses live free slots.
-                            effective_ahead = 0 if requests_end is not None and ticket is None else ahead
-                            if len(prior) + effective_ahead < CALLS_PER_MINUTE:
-                                slot = rowid, at
-                                pace_db.execute(
-                                    "INSERT INTO pace_progress(caller, granted) VALUES(?,1) ON CONFLICT(caller) DO UPDATE SET granted=granted+1",
-                                    (caller,),
-                                )
-                                if ticket is not None:
-                                    pace_db.execute("DELETE FROM pace_queue WHERE id=?", (ticket,))
-                                    ticket = None
-                                break
-                            db.rollback()
+                        effective_ahead = 0 if short_limit else ahead
+                        try:
+                            with self._db(quick=True) as db:
+                                db.execute("BEGIN IMMEDIATE")
+                                github_usage.record(db, endpoint=endpoint, status=None, pool=pool, now=at)
+                                rowid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+                                rows = db.execute(
+                                    "SELECT at FROM usage WHERE at>? AND at<=? AND caller=? AND coalesce(outcome,'sent')='sent' "
+                                    "AND rowid!=? ORDER BY at ASC", (at - 60, at, caller, rowid),
+                                ).fetchall()
+                                prior = [r[0] for r in rows]
+                                # Queued callers reserve slots FIFO; short-limit callers (<100s) keep live-capacity behavior.
+                                if len(prior) + effective_ahead < CALLS_PER_MINUTE:
+                                    slot = rowid, at
+                                    if not short_limit:
+                                        pace_db.execute(
+                                            "INSERT INTO pace_progress(caller, granted) VALUES(?,1) ON CONFLICT(caller) DO UPDATE SET granted=granted+1",
+                                            (caller,),
+                                        )
+                                        if ticket is not None:
+                                            pace_db.execute("DELETE FROM pace_queue WHERE id=?", (ticket,))
+                                            ticket = None
+                                    break
+                                db.rollback()
+                        except (sqlite3.Error, OSError) as error:
+                            raise _CachePaceError from error
                         granted = (pace_db.execute("SELECT granted FROM pace_progress WHERE caller=?", (caller,)).fetchone() or (0,))[0]
                         now_mono = time.monotonic()
                         if best_ahead is None or (ahead < best_ahead and granted > last_granted):
                             best_ahead, last_granted, progress_at = ahead, granted, now_mono
-                        need = len(prior) + ahead - CALLS_PER_MINUTE + 1
+                        need = len(prior) + effective_ahead - CALLS_PER_MINUTE + 1
                         wait = max(0.0, prior[min(need, len(prior)) - 1] + 60 - at) if prior else 0.05  # not-a-parameter: yield for open slot claim
                         stall_end = progress_at + PACE_STALL_SECONDS
                         wait_end = stall_end if requests_end is None else min(stall_end, requests_end)
@@ -2322,13 +2333,13 @@ class GitHubClient:
                                 pace_db.execute("DELETE FROM pace_queue WHERE id=?", (ticket,))
                                 ticket = None
                             refusal = ("pacing", math.ceil(self.clock() + (wait or 1)))
-                        elif request.inspect is None or inspected:
+                        elif not short_limit and (request.inspect is None or inspected):
                             expires = at + wait + 30
                             if ticket is None:
                                 ticket = pace_db.execute("INSERT INTO pace_queue(caller, expires) VALUES(?,?)", (caller, expires)).lastrowid
                             elif not pace_db.execute("UPDATE pace_queue SET expires=? WHERE id=?", (expires, ticket)).rowcount:
                                 pace_db.execute("INSERT OR IGNORE INTO pace_queue(id, caller, expires) VALUES(?,?,?)", (ticket, caller, expires))
-                except (sqlite3.Error, OSError):
+                except (sqlite3.Error, OSError, _CachePaceError):
                     slot = None  # Usage is best effort, independently of admission and budget observations.
                     break
                 finally:

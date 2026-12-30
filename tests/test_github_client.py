@@ -973,7 +973,7 @@ def test_released_reservations_admit_timed_follower_immediately(tmp_path, monkey
 
 
 def test_pace_queue_keeps_cache_sqlite_schema_exact_for_maintenance(tmp_path, monkeypatch):
-    """Pacing stores queue state in sibling pace.sqlite3 so cache.sqlite3 physical maintenance succeeds."""
+    """F9: pacing uses sibling pace.sqlite3, preserves cache.sqlite3 schema, and isolates cache corruption."""
     from lu_machinery.maintenance import github_cache
 
     cache_dir = tmp_path / "cache"
@@ -991,9 +991,138 @@ def test_pace_queue_keeps_cache_sqlite_schema_exact_for_maintenance(tmp_path, mo
         db.execute("INSERT INTO cache VALUES('deleted','payload',zeroblob(2097152),'invalid',NULL)")
         db.execute("DELETE FROM cache WHERE scope='deleted'")
     assert (cache_dir / "pace.sqlite3").is_file()
-    # Physical maintenance accepts the untouched cache.sqlite3 schema (and reclaims when ancestors are private).
     result = github_cache.maintain(apply=True)
     assert result.get("reason") != "wrong_schema", result
+
+    # F9: corrupting cache.sqlite3 while pace.sqlite3 holds a live ticket must NOT set aside pace.sqlite3.
+    with client._pace_db() as pace_db:
+        pace_db.execute("INSERT INTO pace_queue(caller, expires) VALUES(?, ?)", (gh.github_usage.caller(), START + 120))
+    (cache_dir / "cache.sqlite3").write_bytes(b"not a sqlite database" * 32)
+    recovery_client = gh.GitHubClient(
+        cache_dir=cache_dir,
+        env={},
+        clock=clock.time,
+        transport=lambda *_: gh.Response(200, {}, b"{}"),
+    )
+    assert recovery_client.request("GET", "repos/o/r/issues/2", fresh=True).error is None
+    assert not (cache_dir / "pace.sqlite3.corrupt").exists()
+    with gh._open_cache(cache_dir / "pace.sqlite3") as pace_db:
+        assert pace_db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert pace_db.execute("SELECT count(*) FROM pace_queue").fetchone()[0] == 1
+
+
+def test_long_deadline_respects_fifo_and_short_deadline_uses_live_slot_timing(tmp_path, monkeypatch):
+    """F7/F8: time_limit>=100s cannot steal a queued reader's reserved slot; time_limit<100s uses live slot timing."""
+    # 1) F7: 60 sends at START; earlier untimed reader queues. At START + 60, 59 later reads take unreserved slots,
+    # and a later read under time_limit(170) cannot take the 60th reserved slot; earlier reader claims it at START + 60.
+    f7_dir = tmp_path / "f7"
+    early_sleeping = threading.Event()
+    long_sleeping = threading.Event()
+    release_early = threading.Event()
+    release_long = threading.Event()
+    role = threading.local()
+
+    class F7Clock:
+        def __init__(self):
+            self.now = float(START)
+            self._lock = threading.Lock()
+            monkeypatch.setattr(gh, "time", self)
+            monkeypatch.setattr(gh.github_usage, "time", self)
+
+        def time(self):
+            with self._lock:
+                return self.now
+
+        monotonic = time
+
+        def set_now(self, value):
+            with self._lock:
+                self.now = float(value)
+
+        def sleep(self, seconds):
+            assert 0 < seconds <= 60
+            who = getattr(role, "name", "")
+            if who == "early":
+                early_sleeping.set()
+                assert release_early.wait(timeout=5)
+            elif who == "long":
+                long_sleeping.set()
+                assert release_long.wait(timeout=5)
+
+    clock = F7Clock()
+    with gh.GitHubClient(cache_dir=f7_dir)._db() as db:
+        for _ in range(60):
+            gh.github_usage.record(db, endpoint="GET user", status=200, now=START)
+
+    def send(method, endpoint, headers, body, timeout):
+        return gh.Response(200, {}, b"{}")
+
+    early_res: list[gh.Result] = []
+    long_res: list[gh.Result] = []
+
+    def run_early():
+        role.name = "early"
+        c = gh.GitHubClient(cache_dir=f7_dir, env={}, clock=clock.time, transport=send)
+        early_res.append(c.request("GET", "repos/o/r/issues/1", timeout=30, fresh=True))
+
+    t_early = threading.Thread(target=run_early)
+    t_early.start()
+    assert early_sleeping.wait(timeout=5)
+
+    # Minute 2 opens: 59 later ordinary reads take the 59 unreserved slots.
+    clock.set_now(START + 60)
+    later = gh.GitHubClient(cache_dir=f7_dir, env={}, clock=clock.time, transport=send)
+    for i in range(59):
+        assert later.request("GET", f"repos/o/r/branches/b{i}", timeout=30, fresh=True).error is None
+
+    # Now a later reader with time_limit(170) arrives: it must NOT steal the 60th slot reserved for early.
+    def run_long():
+        role.name = "long"
+        c = gh.GitHubClient(cache_dir=f7_dir, env={}, clock=clock.time, transport=send)
+        with gh.time_limit(170):
+            long_res.append(c.request("GET", "repos/o/r/pulls/1", timeout=30, fresh=True))
+
+    t_long = threading.Thread(target=run_long)
+    t_long.start()
+    assert long_sleeping.wait(timeout=5)
+
+    # Wake early at START + 60: early immediately gets its reserved 60th slot of minute 2.
+    release_early.set()
+    t_early.join(timeout=10)
+    assert not t_early.is_alive()
+    assert early_res[0].error is None
+
+    # Minute 3 opens at START + 120: long-deadline reader succeeds within its 170s limit.
+    clock.set_now(START + 120)
+    release_long.set()
+    t_long.join(timeout=10)
+    assert not t_long.is_alive()
+    assert long_res[0].error is None
+
+    # 2) F8: 60 staggered sends (1st opens in 2s, 2nd in 50s) with an earlier queued ticket.
+    # A fresh time_limit(5) reader uses live slot timing: sleeps 2s and sends with 3s left.
+    f8_dir = tmp_path / "f8"
+    f8_clock = Minute(monkeypatch)
+    f8_sent: list[tuple[float, float | None]] = []
+
+    def f8_send(method, endpoint, headers, body, timeout):
+        f8_sent.append((f8_clock.now, timeout))
+        return gh.Response(200, {}, b"{}")
+
+    f8_client = gh.GitHubClient(cache_dir=f8_dir, env={}, clock=f8_clock.time, transport=f8_send)
+    with f8_client._db() as db:
+        gh.github_usage.record(db, endpoint="GET user", status=200, now=START - 58)
+        for _ in range(59):
+            gh.github_usage.record(db, endpoint="GET user", status=200, now=START - 10)
+    with f8_client._pace_db() as pace_db:
+        pace_db.execute("CREATE TABLE IF NOT EXISTS pace_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, caller TEXT, expires REAL)")
+        pace_db.execute("INSERT INTO pace_queue(caller, expires) VALUES(?, ?)", (gh.github_usage.caller(), START + 120))
+
+    with gh.time_limit(5):
+        ok_short = f8_client.request("GET", "repos/o/r/issues/99", timeout=30, fresh=True)
+    assert ok_short.error is None
+    assert f8_clock.waits == [2]
+    assert f8_sent == [(START + 2, 3)]
 
 
 def test_queued_waiters_honour_time_limit_stall_github_hold_and_landing_bypass(tmp_path, monkeypatch):
