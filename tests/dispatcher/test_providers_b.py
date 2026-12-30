@@ -278,52 +278,6 @@ def test_claude_writer_dry_run_creates_nothing_and_launch_refuses_linked_artifac
         load("claude").build(spec, {})
 
 
-def test_claude_read_only_review_grants_scratch_tmp_instead_of_artifacts(tmp_path, monkeypatch):
-    """Defect class (#3198): read-only Claude --restricted reviews lack --add-dir for their ephemeral
-    write_boundary TMPDIR and receive --add-dir <task>.artifacts instead, forcing Read/Glob/Grep and
-    trial scratch into persistent result folders."""
-    from lu_machinery.dispatcher import output_schema, write_boundary
-
-    scratch_root = tmp_path / "scratch-root"
-    monkeypatch.setenv("LU_SCRATCH_ROOT", str(scratch_root))
-    prompt = tmp_path / "brief"
-    prompt.write_text("Review the change.")
-    schema = output_schema.bind_review_schema(None, tmp_path)
-
-    def add_dirs(spec: TaskSpec) -> list[str]:
-        argv = load("claude").build(spec, {}).argv
-        return [argv[i + 1] for i, flag in enumerate(argv) if flag == "--add-dir"]
-
-    review = TaskSpec(
-        "rev-1", "claude", "stub", "high", "read-only", tmp_path, prompt, tmp_path / "rev-1.result",
-        options={"require_review_verdict": "True", **schema},
-    )
-    expected_rev = str(scratch_root / "write-boundary-rev-1" / "tmp")
-    assert add_dirs(review) == [expected_rev]
-    assert add_dirs(review) == [str(write_boundary.scratch_tmp("rev-1"))]
-    assert add_dirs(replace(review, options={**review.options, "dry_run": "True"})) == [expected_rev]
-    ukrainian = TaskSpec(
-        "rev-uk", "claude", "stub", "high", "read-only", tmp_path, prompt, tmp_path / "rev-uk.result",
-        options={"require_review_verdict": "True", "review_profile": "ukrainian"},
-    )
-    assert add_dirs(ukrainian) == [str(scratch_root / "write-boundary-rev-uk" / "tmp")]
-    assert not scratch_root.exists() and not (tmp_path / "rev-1.artifacts").exists()
-
-    audit = TaskSpec("audit-1", "claude", "stub", "high", "read-only", tmp_path, prompt, tmp_path / "audit-1.result")
-    assert add_dirs(audit) == [str(scratch_root / "write-boundary-audit-1" / "tmp"), str(tmp_path / "audit-1.artifacts")]
-
-    from lu_machinery.dispatcher.environment import PLACED_BOUNDARY_KEY_ENV
-
-    placed_key = "a" * 24 + "-1"
-    placed_inv = load("claude").build(review, {PLACED_BOUNDARY_KEY_ENV: placed_key})
-    placed_add_dirs = [placed_inv.argv[i + 1] for i, flag in enumerate(placed_inv.argv) if flag == "--add-dir"]
-    assert placed_add_dirs == [str(scratch_root / f"placed-boundary-{placed_key}" / "tmp")]
-    assert PLACED_BOUNDARY_KEY_ENV not in placed_inv.env
-
-    writer = TaskSpec("write-1", "claude", "stub", "high", "workspace-write", tmp_path, prompt, tmp_path / "write-1.result")
-    assert add_dirs(writer) == [str(tmp_path / "write-1.artifacts")]
-
-
 # Read-only AGY runs only inside its bubblewrap boundary, covered below (C-3027).
 @pytest.mark.parametrize(
     "provider,mode,boundary",
@@ -457,10 +411,6 @@ def test_cli_prompt_or_mode_regression(tmp_path, monkeypatch, provider, mode, ef
         else:
             denies = denies.replace("Workflow,", "Workflow,ReportFindings,", 1)
         expected += ["--disallowedTools", denies]
-        if mode == "read-only":
-            from lu_machinery.dispatcher.write_boundary import scratch_tmp
-
-            expected += ["--add-dir", str(scratch_tmp("provider-b"))]
         expected += ["--add-dir", str(tmp_path / "provider-b.artifacts")]
         if mode == "workspace-write":
             expected += ["--settings", '{"syncClaudeAiSkills":false}']

@@ -70,12 +70,9 @@ def report_instruction(spec: TaskSpec) -> str:
     # Standalone skill catalog readers render the header without any task options.
     options = getattr(spec, "options", {})
     instruction = change_report.STRUCTURED if options.get("output_schema_path") else change_report.TEXT
-    if options.get("require_review_verdict") in (True, "True") and spec.mode == "read-only":
-        instruction += (
-            "Put all scratch work (unpacked checkouts, probes, captures, test runs, builds and downloads) "
-            "under $TMPDIR or $LU_TASK_SCRATCH; it is readable with file tools and cleaned at exit. "
-            f"Put nothing in {spec.task_id}.artifacts/ unless the brief asks for a saved file.\n"
-        )
+    if options.get("require_review_verdict") == "True" and spec.mode == "read-only":
+        instruction += ("Unpack checkouts, builds and downloads under $TMPDIR. "
+                        f"Put only files the recipient needs in {spec.task_id}.artifacts/.\n")
     return instruction
 
 
