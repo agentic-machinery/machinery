@@ -846,6 +846,8 @@ def test_real_uvicorn_socket_before_and_after_opens_only_brief(
 
     monkeypatch.setenv(SNAPSHOT_DB_ENV, str(db_path))
     _configure_gate(monkeypatch, tmp_path)
+    allowlisted_https_host = "allowlisted.internal.example"
+    monkeypatch.setenv(runtime_router.MONITOR_ALLOWED_HOSTS_ENV, allowlisted_https_host)
 
     # All _direct_loopback_peer mutation routes plus all 29 guarded refusal routes plus /metrics and audience routes.
     direct_loopback_routes: tuple[tuple[str, str, dict[str, Any]], ...] = (
@@ -907,6 +909,13 @@ def test_real_uvicorn_socket_before_and_after_opens_only_brief(
                 # send Origin on /api/monitor/brief/v1 to prove the full browser + gate flow end to end.
                 brief_hdrs = _gate_headers(host=f"{host}:{port}")
                 route_hdrs = _gate_headers(host=f"{host}:{port}", origin=None)
+                https_allowlisted_hdrs = {
+                    "Host": allowlisted_https_host,
+                    "Origin": f"https://{allowlisted_https_host}",
+                    "Sec-Fetch-Site": "same-origin",
+                    "X-Forwarded-For": "203.0.113.10",
+                    "X-Forwarded-Proto": "https",
+                }
                 results: dict[tuple[str, str], tuple[int, str]] = {}
                 for _tpl, method, url, body in _GUARDED_REFUSAL_ROUTES:
                     hdrs = brief_hdrs if (method, url) == ("GET", _BRIEF_PATH) else route_hdrs
@@ -915,6 +924,13 @@ def test_real_uvicorn_socket_before_and_after_opens_only_brief(
                     results[(method, url)] = send(method, url, route_hdrs, body)
                 for url in audience_get_routes:
                     results[("GET", url)] = send("GET", url, route_hdrs)
+                # Existing allowlisted HTTPS callers behind a loopback TLS proxy (no private-gate header).
+                results[("GET", "https_allowlisted:/api/health")] = send("GET", "/api/health", https_allowlisted_hdrs)
+                results[("GET", "https_allowlisted:/metrics")] = send("GET", "/metrics", https_allowlisted_hdrs)
+                results[("GET", "https_allowlisted:/api/journal")] = send("GET", "/api/journal", https_allowlisted_hdrs)
+                results[("GET", "https_allowlisted_wrong_scheme:/api/health")] = send(
+                    "GET", "/api/health", {**https_allowlisted_hdrs, "Origin": f"http://{allowlisted_https_host}"}
+                )
                 return results
             finally:
                 server.should_exit = True
@@ -953,3 +969,44 @@ def test_real_uvicorn_socket_before_and_after_opens_only_brief(
     for url in audience_get_routes[1:]:
         assert after[("GET", url)][0] == before[("GET", url)][0], (url, before[("GET", url)][0], after[("GET", url)][0])
         assert _TEST_SECRET not in after[("GET", url)][1]
+
+    # 6) Existing allowlisted HTTPS origins behind a loopback TLS proxy preserve 200 on public routes, 403 on local routes.
+    assert before[("GET", "https_allowlisted:/api/health")][0] == 200
+    assert after[("GET", "https_allowlisted:/api/health")][0] == 200
+    assert before[("GET", "https_allowlisted:/metrics")][0] == 200
+    assert after[("GET", "https_allowlisted:/metrics")][0] == 200
+    assert "process_cpu_seconds_total" not in after[("GET", "https_allowlisted:/metrics")][1]
+    assert before[("GET", "https_allowlisted:/api/journal")][0] == 403
+    assert after[("GET", "https_allowlisted:/api/journal")][0] == 403
+    assert before[("GET", "https_allowlisted_wrong_scheme:/api/health")][0] == 403
+    assert after[("GET", "https_allowlisted_wrong_scheme:/api/health")][0] == 403
+
+
+def test_proxied_https_origin_trusts_only_singular_loopback_forwarded_proto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: proxied HTTPS Origin check trusts non-loopback or duplicate X-Forwarded-Proto, or opens local guard."""
+    allowlisted = "allowlisted.internal.example"
+    monkeypatch.setenv(runtime_router.MONITOR_ALLOWED_HOSTS_ENV, allowlisted)
+    _clear_gate(monkeypatch)
+    base_headers = [
+        (b"host", allowlisted.encode("ascii")),
+        (b"origin", f"https://{allowlisted}".encode("ascii")),
+        (b"sec-fetch-site", b"same-origin"),
+        (b"x-forwarded-proto", b"https"),
+    ]
+    # Direct loopback peer with singular X-Forwarded-Proto: https passes browser middleware, never local body-read guard.
+    ok_req = _raw_gate_request(path="/api/health", headers=base_headers)
+    assert runtime_router.browser_request_access_refusal(ok_req) is None
+    assert runtime_router.local_body_read_access_refusal(ok_req) == "forwarding_header_present"
+
+    # Non-loopback peer cannot spoof X-Forwarded-Proto: https.
+    remote_req = _raw_gate_request(path="/api/health", client=("198.51.100.7", 50000), headers=base_headers)
+    assert runtime_router.browser_request_access_refusal(remote_req) == "invalid_origin"
+
+    # Duplicate X-Forwarded-Proto headers are refused.
+    dup_req = _raw_gate_request(
+        path="/api/health",
+        headers=[*base_headers, (b"x-forwarded-proto", b"https")],
+    )
+    assert runtime_router.browser_request_access_refusal(dup_req) == "invalid_origin"

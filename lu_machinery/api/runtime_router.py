@@ -1938,12 +1938,15 @@ def _bound_acp_listener(request: Request) -> tuple[str, int] | None:
 
 
 def _browser_header_access_refusal(
-    request: Request, hosts: list[str], *, private_host: str | None = None
+    request: Request, hosts: list[str], *, private_host: str | None = None, proxied_https: bool = False
 ) -> str | None:
     origins = request.headers.getlist("origin")
     if origins:
         if private_host is not None:
             if len(origins) != 1 or origins[0] != f"https://{private_host}":
+                return "invalid_origin"
+        elif proxied_https:
+            if len(origins) != 1 or len(hosts) != 1 or origins[0] != f"https://{hosts[0]}":
                 return "invalid_origin"
         else:
             scheme = request.scope.get("scheme")
@@ -2008,6 +2011,13 @@ def _authorized_private_gate_host(request: Request) -> str | None:
     return private_host if hmac.compare_digest(secrets[0], expected_secret) and f_hosts[0] == private_host else None
 
 
+def _is_loopback_proxied_https(request: Request) -> bool:
+    if request.scope.get("scheme") != "http" or not _is_loopback_peer(request):
+        return False
+    protos = [v.decode("latin-1") for k, v in request.headers.raw if k.decode("latin-1").strip().lower() == "x-forwarded-proto"]
+    return protos == ["https"]
+
+
 def browser_request_access_refusal(request: Request) -> str | None:
     """Require a local listener and accepted Host, checking browser headers when present."""
     listener = _bound_acp_listener(request)
@@ -2015,8 +2025,9 @@ def browser_request_access_refusal(request: Request) -> str | None:
         return "invalid_listener"
     hosts = request.headers.getlist("host")
     private_host = _authorized_private_gate_host(request)
+    proxied_https = private_host is None and _is_loopback_proxied_https(request)
     return _monitor_host_access_refusal(hosts, listener, private_host=private_host) or _browser_header_access_refusal(
-        request, hosts, private_host=private_host
+        request, hosts, private_host=private_host, proxied_https=proxied_https
     )
 
 
