@@ -449,6 +449,14 @@ def test_full_trial_replay_preserves_serialized_admission(host, tmp_path, monkey
             snapshots=lambda snap=snap: {"peer": snap}, now=1, quarantined=lambda _: False, max_load_per_cpu=1,
             server_full_limits=limits.server_full,
         ).to_record())
+    # The workers' own slice was added later (#2960). Without its fields every other byte must stay as it was.
+    for record in records:
+        if record is not None and "psi_shadow" in record:
+            added = [record.pop(key) for key in ("dispatch_nonreclaimable_gib", "dispatch_limit_gib")]
+            added += [record["psi_shadow"]["attribution"].pop(key)
+                      for key in ("dispatch_nonreclaimable_bytes", "dispatch_limit_bytes")]
+            assert added == [None] * 4
+            assert record.pop("pool_binding_group") in (None, "lu.slice")  # A precheck measures no pool.
     # Canonical task and placement record bytes captured at 37d0280832eb with the clock held fixed.
     assert hashlib.sha256(json.dumps(records, sort_keys=True).encode()).hexdigest() == "9c30a3ed515fbd0a823e938bd194ff0c01fbd954f301555a0a4afb63b39cf414"
     rows = (journal / "server-full" / "decisions.jsonl").read_text().splitlines()

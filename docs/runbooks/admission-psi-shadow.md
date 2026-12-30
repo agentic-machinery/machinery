@@ -243,7 +243,9 @@ day's decisions. The deployment owner verifies the one-day trace for #2355.
 
 The shared `lu.slice` pool check (#9975, #2107) prevents bursts of any mode (read-only,
 orchestrator, or write-capable) from over-committing `lu.slice` `memory.high` (`memory.max`
-when `high` is unset). Instead of charging one flat reserve to every live worker forever,
+when `high` is unset). The workers' own group inside it, `lu-dispatch.slice`, is held to the
+same rule against its own lower limit (#2960). Reserves and headroom below apply to both, so the
+group with the least room decides and the refusal names it. Instead of charging one flat reserve to every live worker forever,
 `dispatch_admission` books each worker from a configurable `(provider, mode)` reserve matrix
 and adjusts warm, measured scopes using their recent non-cache memory:
 
@@ -373,7 +375,10 @@ and adjusts warm, measured scopes using their recent non-cache memory:
   `pool_committed_gib`, `pool_pending_gib`, `pool_measured_worker_bytes`,
   `pool_unmeasured_workers`, `pool_decayed_workers`, `pool_burst_gib`,
   `pool_decayed_write_workers`, `pool_admission_limit_gib`, `write_admission_headroom_gib`
-  and `pool_feasibility_warning`. A memory refusal also lists the measured
+  and `pool_feasibility_warning`. `pool_binding_group` names the group that `pool_committed_gib` and
+  `pool_admission_limit_gib` describe. `pool_nonreclaimable_gib` and `pool_limit_gib` are always
+  those of `lu.slice`, `dispatch_nonreclaimable_gib` and `dispatch_limit_gib` those of
+  `lu-dispatch.slice`. The journal's `attribution` holds the last four in bytes. A memory refusal also lists the measured
   memory, unused reserve and any unmeasured workers for each worker class.
   Disk, subscription meter,
   `MemAvailable`, load, test-slot queue, `memory.high`, and release-pause hard stops are
