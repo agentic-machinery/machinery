@@ -46,26 +46,15 @@ def mark(record: dict[str, Any]) -> None:
         record[KEY] = {"state": PENDING}
 
 
-def _open_notes_due(record: Mapping[str, Any]) -> bool:
-    notice = record.get(OPEN_NOTES_KEY)
-    if not (isinstance(notice, dict) and notice.get("status") == "failed"):
-        return False
-    if notice.get("published") is True:
-        return True
-    receipt = _receipt(record) if isinstance(record.get(KEY), dict) and "text" in record[KEY] else None
-    return isinstance(receipt, dict) and receipt.get("verdict") == "APPROVED" and bool(receipt.get("residuals"))
-
-
 def due(record: dict[str, Any]) -> bool:
-    """Whether the verdict is still to be recorded, its author told, or its open notes delivered."""
+    """Whether the verdict is still to be recorded, or its author still to be told."""
     noted = record.get(KEY)
-    return (isinstance(noted, dict) and (noted.get("state") == PENDING or noted.get("told") is None)) or _open_notes_due(record)
+    return isinstance(noted, dict) and (noted.get("state") == PENDING or noted.get("told") is None)
 
 
 def unfinished(record: dict[str, Any]) -> bool:
     """Whether settlement stopped halfway. What GitHub's limit stopped waits for the hourly cleanup instead."""
-    noted = record.get(KEY)
-    return due(record) and not (isinstance(noted, dict) and noted.get("state") == PENDING and "text" in noted)
+    return due(record) and not (record[KEY]["state"] == PENDING and "text" in record[KEY])
 
 
 def settle(record: dict[str, Any]) -> None:
@@ -80,22 +69,16 @@ def settle(record: dict[str, Any]) -> None:
             current = store.read(record["task_id"], record["run_nonce"])
             if current is None:
                 raise LookupError("the review's record is gone")
-            if KEY in current:
-                record[KEY] = current[KEY]
-                if record[KEY]["state"] == PENDING:
-                    state, text = _record(record)
-                    if state != PENDING or "text" not in record[KEY]:  # a limit that lasts for hours is told once
-                        rec = _receipt({"task_id": record["task_id"], KEY: {"text": text}}) if state == RECORDED else None
-                        n = rec.get(OPEN_NOTES_KEY) if isinstance(rec, dict) else None
-                        mid = n.get("message_id") if isinstance(n, dict) and n.get("status") == "sent" else None
-                        told = mid if isinstance(mid, str) and mid else None
-                        _save(record, {"state": state, "text": text, "at": store.now(), "told": told})
-                if record[KEY]["told"] is None:
-                    _save(record, {**record[KEY], "told": _tell(record)})
-            latest = store.read(record["task_id"], record["run_nonce"])
-            if isinstance(latest, dict) and _open_notes_due(latest):
-                record[OPEN_NOTES_KEY] = latest[OPEN_NOTES_KEY]
-                _retry_open_notes(record)
+            record[KEY] = current[KEY]
+            if record[KEY]["state"] == PENDING:
+                state, text = _record(record)
+                if state != PENDING or "text" not in record[KEY]:  # a limit that lasts for hours is told once
+                    _save(record, {"state": state, "text": text, "at": store.now(), "told": None})
+            if record[KEY]["told"] is None:
+                latest = store.read(record["task_id"], record["run_nonce"]) or current
+                notice = (latest.get(OPEN_NOTES_KEY) or (_receipt(record) or {}).get(OPEN_NOTES_KEY)) if record[KEY]["state"] == RECORDED else None
+                mid = notice.get("message_id") if isinstance(notice, dict) and notice.get("status") == "sent" else None
+                _save(record, {**record[KEY], "told": mid if isinstance(mid, str) and mid else _tell(record)})
     except _FAILURES as exc:
         _LOG.warning("verdict of %s not settled: %s", record.get("task_id"), type(exc).__name__)
 
@@ -173,68 +156,14 @@ def format_open_notes_message(task_id: str, pr: int, head: str, notes: Sequence[
     return "\n".join(lines)
 
 
-def _author_record(task_id: str) -> dict[str, Any] | None:
-    if isinstance(hot := item_owner._task(task_id), dict):
-        return hot
-    from lu_machinery.orchestration.task_record_store import task_archive_lock
-    from lu_machinery.review.record_cf_verdict import _hot_or_archived
-
-    root = store.tasks_dir()
-    with contextlib.suppress(*_FAILURES), task_archive_lock(root):
-        path = _hot_or_archived(root, f"{task_id}.json")
-        if path.is_file():
-            raw = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=32)  # not-a-parameter: task record depth
-            return raw if isinstance(raw, dict) else None
-    return None
-
-
-def _authorized_author_record(author_rec: Mapping[str, Any], record: Mapping[str, Any], pr: int | None) -> bool:
-    """Require an authority-side task-store binding to this PR or reviewed branch before routing notes."""
-    from lu_machinery.orchestration.fleet_repos import same_repository
-
-    repo, author_repo = record.get("repository"), author_rec.get("repository")
-    if not (isinstance(repo, str) and isinstance(author_repo, str) and same_repository(author_repo, repo)):
-        return False
-    if pr is not None and (author_rec.get("pr") == pr or author_rec.get("delivery_pr") == pr):
-        return True
-    branch = record.get("review_branch")
-    return isinstance(branch, str) and bool(branch) and branch in (
-        author_rec.get("worktree_branch"), author_rec.get("branch"), author_rec.get("review_branch"),
-    )
-
-
-def _seat(record: Mapping[str, Any], pr: int | None, author_tasks: Sequence[str] = ()) -> str:
+def _seat(record: Mapping[str, Any], pr: int | None) -> str:
     from lu_machinery.fleet_comms import peer_relay
 
     owner = None
     if pr is not None and isinstance(record.get("repository"), str):
         with contextlib.suppress(peer_relay.Refused, *_FAILURES):
             owner = peer_relay._ledger_owner(record["repository"], pr)
-    if isinstance(owner, str) and owner:
-        return item_owner.seat_for({**record, "owner": owner})
-    for tid in author_tasks:
-        if not isinstance(tid, str) or not tid or tid == record.get("task_id"):
-            continue
-        with contextlib.suppress(*_FAILURES):
-            author_rec = _author_record(tid)
-            if not isinstance(author_rec, dict) or not _authorized_author_record(author_rec, record, pr):
-                continue
-            if item_owner._live(tid):
-                return tid
-            return item_owner.seat_for({**author_rec, "task_id": tid})
-    return item_owner.seat_for(dict(record))
-
-
-def _publish(record: Mapping[str, Any], *, pr: int | None, body: str) -> tuple[str, str]:
-    from lu_machinery.fleet_comms.authority import open_authority_service
-
-    seat = _seat(record, pr)
-    key = hashlib.sha256(json.dumps([record.get("run_nonce") or record.get("task_id") or "", seat, body]).encode()).hexdigest()
-    with open_authority_service() as service:
-        return seat, service.publish_message(
-            sender=_SENDER, body=body, recipients=[seat], idempotency_key="verdict-record-" + key,
-            provenance={"Source": "dispatcher", "Agent": "dispatcher", "Via": "fleet-comms"},
-        ).message_id
+    return item_owner.seat_for({**record, "owner": owner} if isinstance(owner, str) and owner else dict(record))
 
 
 def _committed_notice(service: Any, key: str) -> tuple[str, str] | None:
@@ -250,9 +179,7 @@ def _committed_notice(service: Any, key: str) -> tuple[str, str] | None:
     return str(msg.recipient or ""), msg.message_id
 
 
-def _publish_open_notes(
-    record: Mapping[str, Any], *, pr: int, target_head: str, body: str, author_tasks: Sequence[str] = (),
-) -> tuple[str, str]:
+def _publish_open_notes(record: Mapping[str, Any], *, pr: int, target_head: str, body: str) -> tuple[str, str]:
     """Send open notes with a run/PR/head-bound key, reconciling any committed attempt before rerouting."""
     from lu_machinery.fleet_comms.authority import AuthorityServiceError, open_authority_service
 
@@ -261,7 +188,7 @@ def _publish_open_notes(
     with open_authority_service() as service:
         if committed := _committed_notice(service, key):
             return committed
-        seat = _seat(record, pr, author_tasks)
+        seat = _seat(record, pr)
         try:
             mid = service.publish_message(
                 sender=_SENDER, body=body, recipients=[seat], idempotency_key=key,
@@ -295,29 +222,17 @@ def _notice_store(
                 cur = raw.get(OPEN_NOTES_KEY) if isinstance(raw.get(OPEN_NOTES_KEY), dict) else None
                 if outcome is None:
                     return cur
-                saved = dict(outcome)
-                if isinstance(cur, dict) and cur.get("pr") == saved.get("pr") and cur.get("head") == saved.get("head"):
-                    if cur.get("status") == "sent" and isinstance(cur.get("message_id"), str) and cur["message_id"]:
-                        return cur
-                    if cur.get("published") is True and saved.get("status") == "failed":
-                        saved["published"] = True
-                store.replace({**raw, OPEN_NOTES_KEY: saved}, path, require_existing=True, settlement_retry=True)
-                return saved
+                if (isinstance(cur, dict) and cur.get("pr") == outcome.get("pr") and cur.get("head") == outcome.get("head")
+                        and cur.get("status") == "sent" and isinstance(cur.get("message_id"), str) and cur["message_id"]):
+                    return cur
+                store.replace({**raw, OPEN_NOTES_KEY: outcome}, path, require_existing=True, settlement_retry=True)
+                return outcome
     return None
-
-
-def mark_open_notes_published(
-    task: Mapping[str, Any], *, task_id: str, task_root: Path, notice: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Bind a failed open-notes notice to a verified published approval comment so cleanup may retry it."""
-    updated = {**notice, "published": True}
-    return _notice_store(task_root, task_id, task, updated) or updated
 
 
 def notify_open_notes(
     task: Mapping[str, Any], *, task_id: str, task_root: Path, pr: int, head: str,
     notes: Sequence[Mapping[str, Any]], reviewed_head: str | None = None,
-    author_tasks: Sequence[str] = (), published: bool = False,
 ) -> dict[str, Any]:
     """Send open notes before publishing an approval; record failure on the task and never raise."""
     from lu_machinery.review.record_cf_verdict import RECORDER_COMMAND
@@ -328,76 +243,24 @@ def notify_open_notes(
             and prior.get("head") == target_head
             and isinstance(prior.get("message_id"), str) and prior["message_id"]):
         return prior
-    if not author_tasks and isinstance(prior, dict) and isinstance(prior.get("author_tasks"), list):
-        author_tasks = [t for t in prior["author_tasks"] if isinstance(t, str) and t]
     try:
         body = format_open_notes_message(task_id, pr, head, notes)
-        seat, mid = _publish_open_notes({**task, "task_id": task_id}, pr=pr, target_head=target_head,
-                                        body=body, author_tasks=author_tasks)
+        seat, mid = _publish_open_notes({**task, "task_id": task_id}, pr=pr, target_head=target_head, body=body)
         outcome: dict[str, Any] = {"status": "sent", "pr": pr, "head": target_head, "recipient": seat, "message_id": mid, "at": store.now()}
     except _FAILURES as exc:
-        outcome = {"status": "failed", "pr": pr, "head": target_head, "published": published, "error": type(exc).__name__,
+        outcome = {"status": "failed", "pr": pr, "head": target_head, "error": type(exc).__name__,
                    "retry": f"{RECORDER_COMMAND} --task-id {task_id} --pr {pr}", "at": store.now()}
-        if author_tasks:
-            outcome["author_tasks"] = list(author_tasks)
     return _notice_store(task_root, task_id, task, outcome) or outcome
 
 
-def _load_retry_notes(task_id: str) -> Sequence[Mapping[str, Any]]:
-    """Read open notes using the same repository-relative normalization as initial publication."""
-    from lu_machinery.review import record_cf_verdict as recorder
-
-    with contextlib.suppress(recorder.RecordError):
-        task, reply = recorder._task(task_id, store.tasks_dir())
-        if isinstance(repo := task.get("repository"), str) and repo:
-            with contextlib.suppress(recorder.RecordError):
-                reply = recorder.repository_relative_reply(
-                    reply, task=task, primary_root=recorder._review_repository_root(repo),
-                )
-        return recorder._open_note_findings(reply, carry_p2=recorder._carry_p2_profile(task))
-    return ()
-
-
-def _retry_open_notes(record: dict[str, Any]) -> None:
-    """Retry a failed open-notes notice once an approval comment exists, regardless of commit-status outcome."""
-    if not _open_notes_due(record):
-        return
-    raw_notice = record.get(OPEN_NOTES_KEY)
-    notice: Mapping[str, Any] = raw_notice if isinstance(raw_notice, Mapping) else {}
-    receipt = _receipt(record) if isinstance(record.get(KEY), dict) and "text" in record[KEY] else None
-    if notice.get("published") is True and isinstance(notice.get("pr"), int) and isinstance(notice.get("head"), str):
-        pr, head, reviewed_head = notice["pr"], notice["head"], notice["head"]
-    elif isinstance(receipt, dict) and receipt.get("verdict") == "APPROVED" and receipt.get("residuals"):
-        pr, head, reviewed_head = receipt.get("pr"), receipt.get("head"), receipt.get("carried_from") or receipt.get("head")
-    else:
-        return
-    if not isinstance(pr, int) or not isinstance(head, str) or not head:
-        return
-    raw_authors = notice.get("author_tasks")
-    author_tasks = [t for t in raw_authors if isinstance(t, str) and t] if isinstance(raw_authors, list) else []
-    if notes := _load_retry_notes(record["task_id"]):
-        record[OPEN_NOTES_KEY] = notify_open_notes(
-            record, task_id=record["task_id"], task_root=store.tasks_dir(), pr=pr,
-            head=head, notes=notes, reviewed_head=str(reviewed_head or head),
-            author_tasks=author_tasks, published=True,
-        )
-
-
 def _tell(record: dict[str, Any]) -> str:
-    """Send one line (or full open notes on retry) to the PR owner or live lead; its message id."""
+    """Send one line to the pull request's owner of today, else to whoever ordered the review; its message id."""
+    from lu_machinery.fleet_comms.authority import open_authority_service
+
     state, text, number = record[KEY]["state"], record[KEY]["text"], record.get("pr")
     receipt = _receipt(record)
     if receipt is not None:
         number = receipt["pr"]  # a review ordered for a branch names no pull request itself
-        if state == RECORDED and receipt.get("residuals") and (notes := _load_retry_notes(record["task_id"])):
-            res = notify_open_notes(
-                record, task_id=record["task_id"], task_root=store.tasks_dir(), pr=number,
-                head=receipt["head"], notes=notes, reviewed_head=receipt.get("carried_from") or receipt["head"],
-                published=True,
-            )
-            if res.get("status") != "sent":
-                raise RuntimeError(str(res.get("error") or "open_notes_send_failed"))
-            return str(res["message_id"])
         said = f"{receipt['verdict']} is recorded at {receipt['head']}."
         if state != RECORDED:
             said = (f"{receipt['verdict']} is on the pull request at {receipt['head']}, but its commit status "
@@ -413,4 +276,12 @@ def _tell(record: dict[str, Any]) -> str:
     else:
         said = f"the verdict is not recorded: {text}"
     target = f"branch {record.get('review_branch')}" if number is None else f"PR #{number}"
-    return _publish(record, pr=number, body=f"Review {record['task_id']}, {target}: {said}")[1]
+    line = f"Review {record['task_id']}, {target}: {said}"
+    seat = _seat(record, number)
+    key = hashlib.sha256(json.dumps([record["run_nonce"], seat, line]).encode()).hexdigest()
+    with open_authority_service() as service:
+        # Alone, not in the digest: the author is waiting for this review.
+        return service.publish_message(
+            sender=_SENDER, body=line, recipients=[seat], idempotency_key="verdict-record-" + key,
+            provenance={"Source": "dispatcher", "Agent": "dispatcher", "Via": "fleet-comms"},
+        ).message_id
