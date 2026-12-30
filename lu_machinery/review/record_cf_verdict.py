@@ -6228,13 +6228,14 @@ def record(
 
             author_tasks = tuple(dict.fromkeys(
                 tid
-                for commit in reversed(facts.commits)
+                for commit in facts.commits
                 for tid in (commit.task_store_id, commit.record_task_id, commit.task_id)
                 if isinstance(tid, str) and tid and REVIEW_TASK_ID.fullmatch(tid) and ".." not in tid
             ))
             open_notes_notice = verdict_record.notify_open_notes(
                 task, task_id=task_id, task_root=task_root, pr=number, head=sha,
-                notes=open_notes, reviewed_head=carried_from or sha, author_tasks=author_tasks,
+                notes=open_notes, reviewed_head=carried_from or sha,
+                author_tasks=author_tasks, published=existing is not None,
             )
         if existing is None:
             posted_comment = _post_verdict(github.active, number, comment, login)

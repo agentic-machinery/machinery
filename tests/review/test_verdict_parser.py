@@ -1667,9 +1667,12 @@ def test_open_notes_routes_to_live_attributed_author_when_coordinator_ordered_re
     env = _setup_open_notes_settlement(monkeypatch, tmp_path)
     env.write_seat("coord-turn", "running")
     env.write_seat("author-lead", "running")
-    env.write_seat("author-task", "running", parent_task_id="author-lead", deputy="author-lead")
+    env.write_seat("older-author", "running", repository=REPOSITORY, worktree_branch=BRANCH, parent_task_id="author-lead", deputy="author-lead")
+    env.write_seat("author-task", "running", repository=REPOSITORY, worktree_branch=BRANCH, parent_task_id="author-lead", deputy="author-lead")
+    env.write_seat("unrelated-live", "running", repository=REPOSITORY, worktree_branch="codex/unrelated")
 
     base_facts = facts_for({"anthropic"})
+    # facts.commits is newest-first (git rev-list order): author-task is latest, older-author is earlier.
     attributed_facts = recorder.BranchReviewFacts(
         **{
             **base_facts.__dict__,
@@ -1678,12 +1681,16 @@ def test_open_notes_routes_to_live_attributed_author_when_coordinator_ordered_re
                     SHA, "anthropic", "task-record", task_id="author-task", record_task_id="author-task",
                     author_models=("claude-opus-5-5",), task_store_id="author-task",
                 ),
+                recorder.CommitAttribution(
+                    "d" * 40, "anthropic", "task-record", task_id="older-author", record_task_id="older-author",
+                    author_models=("claude-opus-5-5",), task_store_id="older-author",
+                ),
             ),
         }
     )
     monkeypatch.setattr(recorder, "pr_review_facts", lambda *_a, **_k: attributed_facts)
 
-    # 1. Live author receives the notes even though coord-turn ordered the review.
+    # 1. Latest authorized author receives the notes even though coord-turn ordered the review.
     rec = env.write_review("lead12-coord", reply=_cast2r_reply(), parent_task_id="coord-turn", deputy="coord-turn")
     env.verdict_record.mark(rec)
     (env.tasks / "lead12-coord.json").write_text(json.dumps(rec), encoding="utf-8")
@@ -1691,11 +1698,34 @@ def test_open_notes_routes_to_live_attributed_author_when_coordinator_ordered_re
     assert len(env.mail) == 1
     assert env.mail[0]["recipients"] == ["author-task"]
 
-    # 2. If Fleet Comms fails and author ends before hourly retry, retry routes to author-lead (not coord-turn).
+    # 2. An attributed task without a dispatcher-side PR/branch binding is refused (routes to coord-turn instead).
+    env_unauth = _setup_open_notes_settlement(monkeypatch, tmp_path / "unauth-author")
+    env_unauth.write_seat("coord-turn", "running")
+    env_unauth.write_seat("unrelated-live", "running", repository=REPOSITORY, worktree_branch="codex/unrelated")
+    unauth_facts = recorder.BranchReviewFacts(
+        **{
+            **base_facts.__dict__,
+            "commits": (
+                recorder.CommitAttribution(
+                    SHA, "anthropic", "task-record", task_id="unrelated-live", record_task_id="unrelated-live",
+                    author_models=("claude-opus-5-5",), task_store_id="unrelated-live",
+                ),
+            ),
+        }
+    )
+    monkeypatch.setattr(recorder, "pr_review_facts", lambda *_a, **_k: unauth_facts)
+    rec_unauth = env_unauth.write_review("lead12-unauth", reply=_cast2r_reply(), parent_task_id="coord-turn", deputy="coord-turn")
+    env_unauth.verdict_record.mark(rec_unauth)
+    (env_unauth.tasks / "lead12-unauth.json").write_text(json.dumps(rec_unauth), encoding="utf-8")
+    env_unauth.verdict_record.settle(rec_unauth)
+    assert len(env_unauth.mail) == 1
+    assert env_unauth.mail[0]["recipients"] == ["coord-turn"]
+
+    # 3. If Fleet Comms fails and author ends before hourly retry, retry routes to author-lead (not coord-turn).
     env2 = _setup_open_notes_settlement(monkeypatch, tmp_path / "ended-author")
     env2.write_seat("coord-turn", "running")
     env2.write_seat("author-lead", "running")
-    env2.write_seat("author-task", "running", parent_task_id="author-lead", deputy="author-lead")
+    env2.write_seat("author-task", "running", repository=REPOSITORY, worktree_branch=BRANCH, parent_task_id="author-lead", deputy="author-lead")
     monkeypatch.setattr(recorder, "pr_review_facts", lambda *_a, **_k: attributed_facts)
     env2.plane["down"] = True
     rec2 = env2.write_review("lead12-coord2", reply=_cast2r_reply(), parent_task_id="coord-turn", deputy="coord-turn")
@@ -1704,11 +1734,108 @@ def test_open_notes_routes_to_live_attributed_author_when_coordinator_ordered_re
     env2.verdict_record.settle(rec2)
     assert env2.mail == []
 
-    env2.write_seat("author-task", "done", parent_task_id="author-lead", owner="author-lead", deputy="author-lead")
+    env2.write_seat("author-task", "done", repository=REPOSITORY, worktree_branch=BRANCH, parent_task_id="author-lead", owner="author-lead", deputy="author-lead")
     env2.plane["down"] = False
     env2.verdict_record.settle(json.loads((env2.tasks / "lead12-coord2.json").read_text(encoding="utf-8")))
     assert len(env2.mail) == 1
     assert env2.mail[0]["recipients"] == ["author-lead"]
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_open_notes_interrupted_manual_rerun_preserves_published_and_retry_normalizes_payload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect classes (open-notes-manual-retry-receipt, open-notes-retry-payload, open-notes-archive-cleanup-discovery):
+    an interrupted second manual rerun on an existing comment erases published=True, retrying from raw reply mismatches
+    a checkout-normalized initial send, or a hot failed notice retains a stale hourly hint after archival."""
+    from lu_machinery.fleet_comms import authority
+
+    # 1. Interrupted second manual rerun on existing comment must never downgrade published=True to False.
+    env = _setup_open_notes_settlement(monkeypatch, tmp_path / "manual-int")
+    rec = env.write_review("lead12-int", reply=_cast2r_reply())
+    env.verdict_record.mark(rec)
+    (env.tasks / "lead12-int.json").write_text(json.dumps(rec), encoding="utf-8")
+    env.plane["down"] = True
+    env.plane["fail_post"] = True
+    env.verdict_record.settle(rec)
+    env.plane["down"] = False
+    env.verdict_record.settle(json.loads((env.tasks / "lead12-int.json").read_text(encoding="utf-8")))
+
+    env.plane["fail_post"] = False
+    env.plane["down"] = True
+    first_manual = recorder.record("lead12-int", pr_number=42, task_root=env.tasks, lock_root=tmp_path / "manual-int/locks")
+    assert first_manual["open_notes_notice"]["published"] is True
+    assert "hourly" not in first_manual["open_notes_notice"]["retry"]
+
+    class InterruptedBeforeMark(BaseException):
+        pass
+
+    monkeypatch.setattr(
+        env.verdict_record, "mark_open_notes_published",
+        lambda *_a, **_k: (_ for _ in ()).throw(InterruptedBeforeMark("killed between notify and mark")),
+    )
+    with pytest.raises(InterruptedBeforeMark):
+        recorder.record("lead12-int", pr_number=42, task_root=env.tasks, lock_root=tmp_path / "manual-int/locks")
+    after_int = json.loads((env.tasks / "lead12-int.json").read_text(encoding="utf-8"))
+    assert after_int["open_notes_notice"]["published"] is True
+    assert env.verdict_record.due(after_int) is True
+
+    # 2. Retry after lost acknowledgment reconciles against a normalized initial send and never leaks raw checkout paths.
+    env_p = _setup_open_notes_settlement(monkeypatch, tmp_path / "payload")
+    plane_root = tmp_path / "payload/plane"
+    real_cls = authority.AuthorityService
+    sent_bodies: list[str] = []
+
+    class RecordingPlane(real_cls):
+        def publish_message(self, **kwargs):
+            msg = super().publish_message(**kwargs)
+            sent_bodies.append(str(kwargs["body"]))
+            return msg
+
+    monkeypatch.setattr(authority, "open_authority_service", lambda *_a, **_k: RecordingPlane(root=plane_root))
+    fake_repo = tmp_path / "payload/repo"
+    (fake_repo / "README.md").write_text("# sample\n", encoding="utf-8")
+    monkeypatch.setattr(recorder, "_review_repository_root", lambda *_a, **_k: fake_repo)
+
+    raw_findings = json.loads(_cast2r_reply())["findings"]
+    abs_readme = str(fake_repo / "README.md")
+    raw_findings[0]["why_wrong"] = f"Outdated link in {abs_readme}:18 (retired)"
+    raw_reply = _p2_reply(raw_findings, correctness="incorrect", explanation="Two P2 notes.")
+    rec_p = env_p.write_review("lead12-pay", reply=raw_reply, worktree_path=str(fake_repo))
+
+    # First send runs via record() with repository_relative_reply, then loses its task-record write.
+    orig_store = env_p.verdict_record._notice_store
+
+    class LostAck(BaseException):
+        pass
+
+    def drop_write(task_root, task_id, task, outcome=None):
+        if outcome is not None:
+            raise LostAck("lost ack after commit")
+        return orig_store(task_root, task_id, task, outcome)
+
+    monkeypatch.setattr(env_p.verdict_record, "_notice_store", drop_write)
+    with pytest.raises(LostAck):
+        recorder.record("lead12-pay", pr_number=42, task_root=env_p.tasks, lock_root=tmp_path / "payload/locks")
+    assert len(sent_bodies) == 1 and abs_readme not in sent_bodies[0] and "README.md:18" in sent_bodies[0]
+
+    # Retry via _retry_open_notes must reconcile to that single committed message (0 new sends, 1 row in SQLite).
+    monkeypatch.setattr(env_p.verdict_record, "_notice_store", orig_store)
+    rec_p["open_notes_notice"] = {"status": "failed", "published": True, "pr": 42, "head": SHA}
+    env_p.verdict_record._retry_open_notes(rec_p)
+    assert rec_p["open_notes_notice"]["status"] == "sent"
+    assert len(sent_bodies) == 1
+    with RecordingPlane(root=plane_root) as svc:
+        assert svc._conn.execute("SELECT COUNT(*) FROM comms_messages").fetchone()[0] == 1
+
+    # And when the first send failed before commit, retry itself sends the normalized repository-relative citation.
+    rec_p2 = env_p.write_review("lead12-pay2", reply=raw_reply, worktree_path=str(fake_repo))
+    rec_p2["open_notes_notice"] = {"status": "failed", "published": True, "pr": 42, "head": SHA}
+    (env_p.tasks / "lead12-pay2.json").write_text(json.dumps(rec_p2), encoding="utf-8")
+    env_p.verdict_record._retry_open_notes(rec_p2)
+    assert rec_p2["open_notes_notice"]["status"] == "sent"
+    assert len(sent_bodies) == 2 and abs_readme not in sent_bodies[1] and "README.md:18" in sent_bodies[1]
+
 
 
 
