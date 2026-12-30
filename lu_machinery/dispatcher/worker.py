@@ -3743,20 +3743,19 @@ def _trace_refusal(record: dict, spec: TaskSpec) -> str | None:
     return emit.task_trace_refusal(record, spec.options, os.environ)
 
 
-def _provider_env(spec: TaskSpec, *, placed_boundary_key: str | None = None) -> dict[str, str]:
+def _provider_env(spec: TaskSpec) -> dict[str, str]:
     """Mark the trusted Claude launch before build; supervise always wraps it before Popen."""
     env = child_env(spec)
     if spec.mode == "read-only" and spec.agent == "claude":
         env[write_boundary.BROKER_ENV] = write_boundary._BROKER_INSIDE
-    if placed_boundary_key is not None:
-        env[PLACED_BOUNDARY_KEY_ENV] = placed_boundary_key
     return env
 
 
 def _build_invocation(spec: TaskSpec, *, placed_boundary_key: str | None = None, **options) -> Invocation:
-    invocation: Invocation = runtime_context.build(
-        spec, _provider_env(spec, placed_boundary_key=placed_boundary_key), **options,
-    )
+    env = _provider_env(spec)
+    if placed_boundary_key is not None:
+        env = {**env, PLACED_BOUNDARY_KEY_ENV: placed_boundary_key}
+    invocation: Invocation = runtime_context.build(spec, env, **options)
     return invocation
 
 

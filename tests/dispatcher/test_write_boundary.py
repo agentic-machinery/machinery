@@ -3382,17 +3382,27 @@ def test_placed_read_only_run_uses_run_specific_scratch_and_preserves_foreign_sa
     seen_build: dict[str, object] = {}
     seen_boundary: dict[str, object] = {}
 
-    def fake_build(spec, *, placed_boundary_key=None, **kw):
+    real_build = worker._build_invocation
+
+    def spy_build(spec, *, placed_boundary_key=None, **kw):
         seen_build["placed_boundary_key"] = placed_boundary_key
-        env = worker._provider_env(spec, placed_boundary_key=placed_boundary_key)
-        seen_build["env_key"] = env.get(PLACED_BOUNDARY_KEY_ENV)
-        return Invocation(["/bin/false"], b"", env, None)
+        captured_env: dict[str, str] = {}
+        monkeypatch.setattr(worker, "_provider_env", lambda _s: {})
+
+        def fake_rt_build(_spec, env, **_opts):
+            captured_env.update(env)
+            return Invocation(["/bin/false"], b"", dict(env), None)
+
+        monkeypatch.setattr(worker.runtime_context, "build", fake_rt_build)
+        inv = real_build(spec, placed_boundary_key=placed_boundary_key, **kw)
+        seen_build["env_key"] = captured_env.get(PLACED_BOUNDARY_KEY_ENV)
+        return inv
 
     def fake_boundary(_spec, inv, _p, **kw):
         seen_boundary.update(kw)
         return inv
 
-    monkeypatch.setattr(worker, "_build_invocation", fake_build)
+    monkeypatch.setattr(worker, "_build_invocation", spy_build)
     monkeypatch.setattr(worker, "_admit_invocation", lambda _s, inv, _rec: inv)
     monkeypatch.setattr(worker.providers, "read_only_refusal", lambda *_a: None)
     monkeypatch.setattr(worker, "_boundary_invocation", fake_boundary)
