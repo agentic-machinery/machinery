@@ -66,15 +66,18 @@ never signals or starts anything for a missing session.
 
 For the lead Claude lane (including when the CTO user service owns restarts),
 the guard also tracks unread ``claude-cto`` Fleet Comms mail and idle pane
-state under ``state[session]["inbox_wake"]`` (#3091 AC-02). When ``claude-cto``
-has unread mail while the lead Claude pane is idle (not in a tmux mode and with
-input enabled) on two consecutive ticks, and no human is active or pane
-synchronization enabled, the guard re-checks the pane snapshot, idle state,
-human activity, and tmux input flags before typing one ``INBOX WAKE`` line, and
-re-checks human activity, pane/agent ownership, the exact typed draft, and tmux
-input flags again before pressing Enter, at most once per 15 minutes. Unreadable
-mail or tmux telemetry fails closed without typing, and no handoff, exit,
-respawn or owner alert is triggered by this path.
+state under ``state[session]["inbox_wake"]`` (#3091 AC-02). The bordered input
+check accepts either a plain top border or a top border carrying one short
+session label (``────…──── cto ─``) directly above the empty prompt row and a
+plain bottom border of the same uniform rule character and exact terminal width.
+When ``claude-cto`` has unread mail while the lead Claude pane is idle (not in a
+tmux mode and with input enabled) on two consecutive ticks, and no human is
+active or pane synchronization enabled, the guard re-checks the pane snapshot,
+idle state, human activity, and tmux input flags before typing one ``INBOX WAKE``
+line, and re-checks human activity, pane/agent ownership, the exact typed draft,
+and tmux input flags again before pressing Enter, at most once per 15 minutes.
+Unreadable mail or tmux telemetry fails closed without typing, and no handoff,
+exit, respawn or owner alert is triggered by this path.
 
 The same path wakes the seat for work that arrives without mail (#3179): settled
 CTO tasks that ``seat-wait`` has not reported yet, or fewer live CTO tasks than
@@ -119,6 +122,7 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -173,6 +177,8 @@ CLAUDE_BORDERED_PROMPT_RE = re.compile(r"^\s*❯\s*$")
 CLAUDE_BORDERED_DRAFT_RE = re.compile(r"^\s*❯(.*)$")
 CLAUDE_RULE_LINE_RE = re.compile(r"^(?:─|━|═){10,}\s*$")
 CLAUDE_DIVIDER_LINE_RE = re.compile(r"^\s*(?:─|━|═){3,}\s*$")
+_CLAUDE_RULE_CHARS = frozenset(("─", "━", "═"))
+_CLAUDE_TOP_LABEL_MAX_LEN = 64  # not-a-parameter: Claude Code session label display bound
 PANE_SAFE_SEND_FORMAT = "#{&&:#{==:#{pane_in_mode},0},#{&&:#{==:#{pane_synchronized},0},#{==:#{pane_input_off},0}}}"
 # A response line, optionally behind the CLI's response bullet. The guard's own
 # prompt quotes the token mid-sentence, so its echo never starts a line with it.
@@ -1192,12 +1198,106 @@ class Guard:
         except ValueError:
             return None
 
+    @staticmethod
+    def _claude_plain_rule(line: str) -> tuple[str, int] | None:
+        """Return ``(rule_char, width)`` for a uniform plain Claude input-box border, else None."""
+        if CLAUDE_RULE_LINE_RE.match(line) is None:
+            return None
+        stripped = line.rstrip()
+        ch = stripped[0]
+        return (ch, len(stripped)) if stripped == ch * len(stripped) else None
+
+    @staticmethod
+    def _claude_label_cell_width(label: str) -> int | None:
+        """Terminal display width of ``label`` in cells, or None when any character's width is indeterminate."""
+        total = 0
+        for idx, ch in enumerate(label):
+            code = ord(ch)
+            cat = unicodedata.category(ch)
+            if cat[0] == "C" or cat in ("Mc", "Me", "Zl", "Zp"):
+                return None
+            if (
+                0xFE00 <= code <= 0xFE0F
+                or 0xE0100 <= code <= 0xE01EF
+                or 0x1F1E6 <= code <= 0x1F1FF
+                or 0x1F3FB <= code <= 0x1F3FF
+                or 0x1160 <= code <= 0x11FF
+                or 0xD7B0 <= code <= 0xD7FF
+            ):
+                return None
+            if cat == "Mn":
+                if idx == 0 or label[idx - 1] == " ":
+                    return None
+                continue
+            eaw = unicodedata.east_asian_width(ch)
+            if eaw in ("F", "W"):
+                total += 2
+            elif eaw in ("N", "Na", "H") or (eaw == "A" and cat[0] == "L"):
+                total += 1
+            else:
+                return None
+        return total
+
+    @classmethod
+    def _claude_labelled_rule(cls, line: str, *, rule_char: str | None = None, width: int | None = None) -> bool:
+        """True when ``line`` is a Claude top border carrying one short label (``─── label ─``)."""
+        stripped = line.rstrip()
+        if not stripped:
+            return False
+        ch = stripped[0]
+        if ch not in _CLAUDE_RULE_CHARS or (rule_char is not None and ch != rule_char):
+            return False
+        left = len(stripped) - len(stripped.lstrip(ch))
+        right = len(stripped) - len(stripped.rstrip(ch))
+        if left < 1 or right < 1 or left + right < 4 or left + right + 2 >= len(stripped):
+            return False
+        if stripped[left] != " " or stripped[len(stripped) - right - 1] != " ":
+            return False
+        label = stripped[left + 1 : len(stripped) - right - 1]
+        if not (1 <= len(label) <= _CLAUDE_TOP_LABEL_MAX_LEN):
+            return False
+        if label != label.strip() or "  " in label or not label.isprintable():
+            return False
+        if any(c in _CLAUDE_RULE_CHARS or (c.isspace() and c != " ") for c in label):
+            return False
+        label_width = cls._claude_label_cell_width(label)
+        if label_width is None or not (1 <= label_width <= _CLAUDE_TOP_LABEL_MAX_LEN):
+            return False
+        total_width = left + 1 + label_width + 1 + right
+        if width is not None:
+            return width >= 10 and total_width == width
+        return total_width >= 10
+
+    @classmethod
+    def _claude_box_borders_match(cls, top_line: str, bottom_line: str) -> bool:
+        """True when ``bottom_line`` is a plain rule and ``top_line`` matches it (plain or one short label)."""
+        bottom = cls._claude_plain_rule(bottom_line)
+        if bottom is None:
+            return False
+        ch, width = bottom
+        return top_line.rstrip() == bottom_line.rstrip() or cls._claude_labelled_rule(
+            top_line, rule_char=ch, width=width
+        )
+
+    @classmethod
+    def _is_claude_rule_line(cls, line: str) -> bool:
+        return CLAUDE_RULE_LINE_RE.match(line) is not None or cls._claude_labelled_rule(line)
+
+    @classmethod
+    def _is_claude_divider_line(cls, line: str) -> bool:
+        return CLAUDE_DIVIDER_LINE_RE.match(line) is not None or cls._claude_labelled_rule(line)
+
+    @staticmethod
+    def _strip_prompt_leading_space(raw: str) -> str:
+        """Strip at most one separator space (ASCII space or NBSP) right after the prompt glyph."""
+        return (raw[1:] if raw[:1] in {" ", "\xa0"} else raw).rstrip()
+
     def _claude_wake_idle(self, text: str) -> bool:
         """True when a Claude pane shows an identifiable, completely empty input box and is not busy or exiting."""
         return self._claude_wake_idle_layout(text) is not None
 
-    @staticmethod
-    def _claude_wake_idle_layout(text: str) -> str | None:
+    @classmethod
+    def _claude_wake_idle_layout(cls, text: str) -> str | None:
         """Return ``"bordered"`` or ``"unbordered"`` for an unambiguous empty idle Claude prompt, else None."""
         lines = text.splitlines()
         while lines and not lines[-1].strip():
@@ -1205,25 +1305,25 @@ class Guard:
         if not lines:
             return None
         tail_8 = "\n".join(lines[-8:])
-        if CLAUDE_BUSY_RE.search(tail_8) is not None or any(marker in tail_8 for marker in EXIT_DIALOG):
+        if (
+            CLAUDE_BUSY_RE.search(tail_8) is not None
+            or any(marker in tail_8 for marker in EXIT_DIALOG)
+            or CLAUDE_QUESTION_RE.search(lines[-1]) is not None
+        ):
             return None
         tail_lines = lines[-12:]
         offset = len(lines) - len(tail_lines)
-        divider_indices = [i for i, line in enumerate(tail_lines) if CLAUDE_DIVIDER_LINE_RE.match(line) is not None]
+        divider_indices = [i for i, line in enumerate(tail_lines) if cls._is_claude_divider_line(line)]
         if divider_indices:
-            # Bordered Claude Code input box: inspect the active bottom box (last two dividers),
-            # deferring whenever its boundaries are ambiguous or span more than one empty prompt row.
+            # Bordered Claude Code input box: inspect the active bottom box (last two borders),
+            # accepting one short label on the top border when it matches the plain bottom border's width.
             if len(divider_indices) < 2:
                 return None
             top_rule, bottom_rule = divider_indices[-2], divider_indices[-1]
             if bottom_rule != top_rule + 2:
                 return None
             top_line, bottom_line = tail_lines[top_rule], tail_lines[bottom_rule]
-            if (
-                CLAUDE_RULE_LINE_RE.match(top_line) is None
-                or top_line.rstrip() != bottom_line.rstrip()
-                or len(tail_lines) - 1 - bottom_rule > 4
-            ):
+            if not cls._claude_box_borders_match(top_line, bottom_line) or len(tail_lines) - 1 - bottom_rule > 4:
                 return None
             if CLAUDE_BORDERED_PROMPT_RE.match(tail_lines[top_rule + 1]) is None:
                 return None
@@ -1233,7 +1333,7 @@ class Guard:
             prefix_end = offset + top_rule
             for idx in range(prefix_end - 1):
                 if (
-                    CLAUDE_RULE_LINE_RE.match(lines[idx]) is not None
+                    cls._is_claude_rule_line(lines[idx])
                     and CLAUDE_PROMPT_LINE_RE.match(lines[idx + 1]) is not None
                 ):
                     return None
@@ -1277,11 +1377,15 @@ class Guard:
         if not lines:
             return False
         tail_8 = "\n".join(lines[-8:])
-        if CLAUDE_BUSY_RE.search(tail_8) is not None or any(marker in tail_8 for marker in EXIT_DIALOG):
+        if (
+            CLAUDE_BUSY_RE.search(tail_8) is not None
+            or any(marker in tail_8 for marker in EXIT_DIALOG)
+            or CLAUDE_QUESTION_RE.search(lines[-1]) is not None
+        ):
             return False
         tail_lines = lines[-16:]
         offset = len(lines) - len(tail_lines)
-        divider_indices = [i for i, line in enumerate(tail_lines) if CLAUDE_DIVIDER_LINE_RE.match(line) is not None]
+        divider_indices = [i for i, line in enumerate(tail_lines) if cls._is_claude_divider_line(line)]
         use_bordered = (layout == "bordered") if layout is not None else bool(divider_indices)
         if use_bordered:
             if len(divider_indices) < 2:
@@ -1290,18 +1394,14 @@ class Guard:
             if bottom_rule < top_rule + 2:
                 return False
             top_line, bottom_line = tail_lines[top_rule], tail_lines[bottom_rule]
-            if (
-                CLAUDE_RULE_LINE_RE.match(top_line) is None
-                or top_line.rstrip() != bottom_line.rstrip()
-                or len(tail_lines) - 1 - bottom_rule > 4
-            ):
+            if not cls._claude_box_borders_match(top_line, bottom_line) or len(tail_lines) - 1 - bottom_rule > 4:
                 return False
             if any(CLAUDE_PROMPT_LINE_RE.match(line) is not None for line in tail_lines[bottom_rule + 1 :]):
                 return False
             prefix_end = offset + top_rule
             for idx in range(prefix_end - 1):
                 if (
-                    CLAUDE_RULE_LINE_RE.match(lines[idx]) is not None
+                    cls._is_claude_rule_line(lines[idx])
                     and CLAUDE_PROMPT_LINE_RE.match(lines[idx + 1]) is not None
                 ):
                     return False
@@ -1309,17 +1409,16 @@ class Guard:
             first_match = CLAUDE_BORDERED_DRAFT_RE.match(box_lines[0])
             if first_match is None:
                 return False
-            first_raw = first_match.group(1)
-            first_part = (first_raw[1:] if first_raw.startswith(" ") else first_raw).rstrip()
+            first_part = cls._strip_prompt_leading_space(first_match.group(1))
             parts = [first_part, *(row.strip() for row in box_lines[1:])]
             return cls._wrapped_parts_equal(parts, expected)
         for idx in range(len(tail_lines) - 1, -1, -1):
             match = CLAUDE_PROMPT_LINE_RE.match(tail_lines[idx])
             if match is None:
                 continue
-            if idx > 0 and CLAUDE_RULE_LINE_RE.match(tail_lines[idx - 1]) is not None:
+            if idx > 0 and cls._is_claude_rule_line(tail_lines[idx - 1]):
                 return False
-            if any(CLAUDE_DIVIDER_LINE_RE.match(line) is not None for line in tail_lines[idx:]):
+            if any(cls._is_claude_divider_line(line) for line in tail_lines[idx:]):
                 return False
             pct_idx = next(
                 (i for i in range(idx + 1, len(tail_lines)) if CLAUDE_PCT_RE.search(tail_lines[i]) is not None),
@@ -1329,8 +1428,7 @@ class Guard:
                 return False
             if any(CLAUDE_PROMPT_LINE_RE.match(line) is not None for line in tail_lines[pct_idx + 1 :]):
                 return False
-            first_raw = match.group(1)
-            first_part = (first_raw[1:] if first_raw.startswith(" ") else first_raw).rstrip()
+            first_part = cls._strip_prompt_leading_space(match.group(1))
             parts = [first_part, *(row.strip() for row in tail_lines[idx + 1 : pct_idx])]
             return cls._wrapped_parts_equal(parts, expected)
         return False
