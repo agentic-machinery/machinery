@@ -114,20 +114,25 @@ _FIELD_LINE_RE = re.compile(r"^((?:-\s+)?)\*\*([^*]+)\*\*:(.*)$")
 _PLAIN_FIELD_LINE_RE = re.compile(r"^((?:-\s+)?)([^:*\n]+?):(.*)$")
 _BOLD_HEADING_RE = re.compile(r"^(\*\*)([^*]+)(\*\*)(.*)$")
 _PIPE_FIELD_RE = re.compile(r"^\*\*([^*]+)\*\*:\s*(.*)$")
-_CYRILLIC_RE = re.compile(r"[А-Яа-яіїєґІЇЄҐ]")
+# Letters are escaped because the Semgrep regex-dos rule cannot read a literal Cyrillic letter in a class.
+_CYRILLIC_RE = re.compile(r"[\u0410-\u042f\u0430-\u044f\u0456\u0457\u0454\u0491\u0406\u0407\u0404\u0490]")
 _URL_RE = re.compile(r"https?://\S+")
 _PIPE_SEP = "  |  "
+# Linear: the separator is not in the repeated class, so no text matches two ways (200k chars: <40 ms).
+# nosemgrep: python.lang.security.audit.regex_dos
 _VESUM_BACKTICK_RE = re.compile(r"^`([a-z0-9_]+(?::[a-z0-9_]+)*)`$")
 _PROTECTED_SPAN_RE = re.compile(
-    r"https?://\S+|`[^`\n]+`|«[^»\n]+»|\"[^\"\n]+\""
-    r"|(?<![А-Яа-яіїєґІЇЄҐA-Za-z])'[^'\n]+'(?![А-Яа-яіїєґІЇЄҐA-Za-z])"
+    r"https?://\S+|`[^`\n]+`|\u00ab[^\u00bb\n]+\u00bb|\"[^\"\n]+\""
+    r"|(?<![\u0410-\u042f\u0430-\u044f\u0456\u0457\u0454\u0491\u0406\u0407\u0404\u0490A-Za-z])'[^'\n]+'(?![\u0410-\u042f\u0430-\u044f\u0456\u0457\u0454\u0491\u0406\u0407\u0404\u0490A-Za-z])"
 )
 _HEX_DIGEST_RE = re.compile(r"\b[0-9a-fA-F]{16,}\b")
 _PCT_ESCAPE_RE = re.compile(r"%[0-9a-fA-F]{2}")
+# Linear: the separator is not in the repeated class, so no text matches two ways (200k chars: <40 ms).
+# nosemgrep: python.lang.security.audit.regex_dos
 _LATIN_WORD_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]+(?:[_'-][A-Za-z]+)*(?:[0-9]+)?(?![A-Za-z0-9])")
 _FORBIDDEN_SUM11_TEXT = "11 томах"
-_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
-_INLINE_HEADWORD_ENTRY_RE = re.compile(r"(?:^|(?<=\s))([А-Яа-яіїєґІЇЄҐ'’ʼ-]+)\s+—\s+")
+_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s+")
+_INLINE_HEADWORD_ENTRY_RE = re.compile(r"(?:^|(?<=\s))([\u0410-\u042f\u0430-\u044f\u0456\u0457\u0454\u0491\u0406\u0407\u0404\u0490'\u2019\u02bc-]+)\s+\u2014\s+")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 
@@ -1351,6 +1356,8 @@ class StdioUpstreamClient:
     def _ensure_started(self) -> subprocess.Popen[str]:
         if self._proc is None:
             try:
+                # No shell: the installed server's own command, or the operator's --upstream-cmd.
+                # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit, python.lang.compatibility.python36-compatibility-Popen2
                 self._proc = subprocess.Popen(
                     self._command,
                     stdin=subprocess.PIPE,

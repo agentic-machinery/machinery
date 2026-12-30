@@ -46,14 +46,15 @@ from lu_machinery.common import json_depth
 from lu_machinery.config_layer.agent_defaults import load_agent_defaults
 from lu_machinery.ops import sources_layer
 
-UK_WORD_RE = re.compile(r"[А-Яа-яіїєґІЇЄҐ][А-Яа-яіїєґІЇЄҐ'’ʼ\u0301-]*")
+# Letters are escaped because the Semgrep regex-dos rule cannot read a literal Cyrillic letter in a class.
+UK_WORD_RE = re.compile(r"[\u0410-\u042f\u0430-\u044f\u0456\u0457\u0454\u0491\u0406\u0407\u0404\u0490][\u0410-\u042f\u0430-\u044f\u0456\u0457\u0454\u0491\u0406\u0407\u0404\u0490'\u2019\u02bc\u0301-]*")
 EN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z']+|(?<![A-Za-z0-9_])[AIa](?![A-Za-z0-9_])")
-_WORD_JOIN_RE = re.compile(r"[A-Za-z0-9_'А-Яа-яіїєґІЇЄҐ]")
+_WORD_JOIN_RE = re.compile(r"[A-Za-z0-9_'\u0410-\u042f\u0430-\u044f\u0456\u0457\u0454\u0491\u0406\u0407\u0404\u0490]")
 ROMAN_NUMERAL_RE = re.compile(
-    r"(?<![A-Za-z0-9_'А-Яа-яіїєґІЇЄҐ])"
-    r"(?=[IVXLCDM]+(?![A-Za-z0-9_'А-Яа-яіїєґІЇЄҐ]))"
+    r"(?<![A-Za-z0-9_'\u0410-\u042f\u0430-\u044f\u0456\u0457\u0454\u0491\u0406\u0407\u0404\u0490])"
+    r"(?=[IVXLCDM]+(?![A-Za-z0-9_'\u0410-\u042f\u0430-\u044f\u0456\u0457\u0454\u0491\u0406\u0407\u0404\u0490]))"
     r"M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})"
-    r"(?![A-Za-z0-9_'А-Яа-яіїєґІЇЄҐ])"
+    r"(?![A-Za-z0-9_'\u0410-\u042f\u0430-\u044f\u0456\u0457\u0454\u0491\u0406\u0407\u0404\u0490])"
 )
 _ROMAN_ENGLISH_WORDS: frozenset[str] = frozenset({"MIX"})
 
@@ -99,7 +100,7 @@ class CountRow:
     uk_words: int | None
     en_words: int | None
     preview: str
-    is_tool: bool
+    from_tool: bool
     visible: bool = True
     full_text: str = ""
 
@@ -136,7 +137,7 @@ class _LookupRecord:
     name: str
     arguments: str
     answer: str
-    is_file_read: bool = False
+    reads_file: bool = False
 
 
 @dataclass(frozen=True)
@@ -201,9 +202,9 @@ def preview_text(text: str, limit: int = PREVIEW_CHARS) -> str:
     return " ".join(text.split())[:limit]
 
 
-def _make_row(block: str, origin: str, text: str, *, is_tool: bool) -> CountRow:
+def _make_row(block: str, origin: str, text: str, *, from_tool: bool) -> CountRow:
     uk, en = word_counts(text)
-    return CountRow(block=block, origin=origin, uk_words=uk, en_words=en, preview=preview_text(text), is_tool=is_tool, full_text=text)
+    return CountRow(block=block, origin=origin, uk_words=uk, en_words=en, preview=preview_text(text), from_tool=from_tool, full_text=text)
 
 
 def _iter_jsonl(path: Path, *, strict_label: str | None = None) -> Iterator[Mapping[str, Any]]:
@@ -259,7 +260,7 @@ def find_english_violations(
     for row in report.rows:
         if not row.visible:
             continue
-        if row.is_tool and not (check_tool_descriptions and row.block in _TOOL_DESC_BLOCKS):
+        if row.from_tool and not (check_tool_descriptions and row.block in _TOOL_DESC_BLOCKS):
             continue
         residual = strip_allowed_text(row.full_text or row.preview, allow_rest)
         words = tuple(find_english_words(residual))
@@ -272,7 +273,7 @@ def find_tool_answer_latin_words(report: CountReport) -> dict[str, int]:
     """Return counts of Latin/English words remaining in tool answers (reported, never fatal)."""
     counts: Counter[str] = Counter()
     for row in report.rows:
-        if row.visible and row.is_tool and row.block in {"tool answer", "file read"}:
+        if row.visible and row.from_tool and row.block in {"tool answer", "file read"}:
             counts.update(find_english_words(row.full_text or row.preview))
     return dict(counts.most_common())
 
@@ -338,9 +339,9 @@ def _parse_agy_session(
         etype = str(event.get("type") or "")
         source = str(event.get("source") or "unknown").lower()
         if etype == "USER_INPUT":
-            rows.append(_make_row("user message", source, _extract_content_text(event.get("content")), is_tool=False))
+            rows.append(_make_row("user message", source, _extract_content_text(event.get("content")), from_tool=False))
         elif etype == "SYSTEM_MESSAGE":
-            rows.append(_make_row("system message", source, _extract_content_text(event.get("content")), is_tool=False))
+            rows.append(_make_row("system message", source, _extract_content_text(event.get("content")), from_tool=False))
         elif etype == "PLANNER_RESPONSE":
             if input_tokens is None and isinstance(event.get("input_tokens"), int):
                 input_tokens = event["input_tokens"]
@@ -372,14 +373,14 @@ def _parse_agy_session(
             if payload is None:
                 payload = event.get("output") if event.get("output") is not None else event.get("result")
             text = _extract_content_text(payload)
-            rows.append(_make_row("file read" if origin in _FILE_READ_TOOLS else "tool answer", origin, text, is_tool=True))
+            rows.append(_make_row("file read" if origin in _FILE_READ_TOOLS else "tool answer", origin, text, from_tool=True))
             lookups.append(
                 _LookupRecord(
                     kind="command" if origin in {"run_command", "shell", "exec_command"} else "tool call",
                     name=origin,
                     arguments=args_str,
                     answer=text,
-                    is_file_read=is_read,
+                    reads_file=is_read,
                 )
             )
 
@@ -390,7 +391,7 @@ def _parse_agy_session(
                 name=name,
                 arguments=args_str,
                 answer="(no output recorded)",
-                is_file_read=is_read,
+                reads_file=is_read,
             )
         )
     return CountReport(cli="agy", session_path=path, rows=tuple(rows), input_tokens=input_tokens), lookups, thoughts, answers, has_hidden
@@ -411,7 +412,7 @@ def _parse_codex_app_server_session(
     if instructions_file.is_file():
         inst_text = instructions_file.read_text(encoding="utf-8")
         if inst_text.strip():
-            rows.append(_make_row("developer message", "instructions.md", inst_text, is_tool=False))
+            rows.append(_make_row("developer message", "instructions.md", inst_text, from_tool=False))
 
     lookups: list[_LookupRecord] = []
     thoughts: list[_ThoughtRecord] = []
@@ -472,7 +473,7 @@ def _parse_codex_app_server_session(
                     continue
                 if iid:
                     seen_users.add(iid)
-                rows.append(_make_row("user message", "user", _extract_content_text(item.get("content")), is_tool=False))
+                rows.append(_make_row("user message", "user", _extract_content_text(item.get("content")), from_tool=False))
             elif itype == "dynamicToolCall":
                 if iid and iid in seen_tools:
                     continue
@@ -481,7 +482,7 @@ def _parse_codex_app_server_session(
                     pending_tools.pop(iid, None)
                 tname = str(item.get("tool") or "tool")
                 ans = _extract_dynamic_tool_output(item.get("contentItems"))
-                rows.append(_make_row("tool answer", tname, ans, is_tool=True))
+                rows.append(_make_row("tool answer", tname, ans, from_tool=True))
                 lookups.append(_LookupRecord("tool call", tname, _format_arguments(item.get("arguments")), ans))
             elif itype == "reasoning":
                 if iid and iid in seen_reasoning:
@@ -635,13 +636,13 @@ def _extract_request_tool_rows(tools: Sequence[Any], prefix: str = "") -> list[C
         if etype == "namespace" or (isinstance(nested, list) and nested):
             ns_name = f"{prefix}/{raw_name}" if prefix and raw_name else (raw_name or prefix or "namespace")
             if ns_desc := str(entry.get("description") or "").strip():
-                rows.append(_make_row("tool namespace", ns_name, ns_desc, is_tool=True))
+                rows.append(_make_row("tool namespace", ns_name, ns_desc, from_tool=True))
             if isinstance(nested, list):
                 rows.extend(_extract_request_tool_rows(nested, prefix=ns_name))
             continue
         tname = raw_name or etype or "tool"
         origin = f"{prefix}/{tname}" if prefix else tname
-        rows.append(_make_row("sent as tool description", origin, _format_tool_schema_text(entry), is_tool=True))
+        rows.append(_make_row("sent as tool description", origin, _format_tool_schema_text(entry), from_tool=True))
     return rows
 
 
@@ -652,7 +653,7 @@ def parse_codex_request(path: Path) -> CountReport:
         raise ValueError(f"captured request body must be a JSON object: {path}")
     rows: list[CountRow] = []
     if isinstance(inst := body.get("instructions"), str) and inst.strip():
-        rows.append(_make_row("basic instructions", "request.instructions", inst, is_tool=False))
+        rows.append(_make_row("basic instructions", "request.instructions", inst, from_tool=False))
 
     raw_input = body.get("input")
     call_names: dict[str, str] = {}
@@ -664,7 +665,7 @@ def parse_codex_request(path: Path) -> CountReport:
             if itype == "message":
                 role = str(item.get("role") or "unknown").lower()
                 if role != "assistant":
-                    rows.append(_make_row(f"{role} message", role, _extract_content_text(item.get("content")), is_tool=False))
+                    rows.append(_make_row(f"{role} message", role, _extract_content_text(item.get("content")), from_tool=False))
             elif itype == "additional_tools" and isinstance(item.get("tools"), list):
                 rows.extend(_extract_request_tool_rows(item["tools"]))
             elif itype in {"function_call", "custom_tool_call", "mcp_tool_call"}:
@@ -673,9 +674,9 @@ def parse_codex_request(path: Path) -> CountReport:
             elif itype in _CODEX_TOOL_OUTPUT_TYPES:
                 cid = str(item.get("call_id") or "")
                 origin = str(item.get("name") or call_names.get(cid) or "tool")
-                rows.append(_make_row("tool answer", origin, _extract_content_text(item.get("output")), is_tool=True))
+                rows.append(_make_row("tool answer", origin, _extract_content_text(item.get("output")), from_tool=True))
     elif isinstance(raw_input, str) and raw_input.strip():
-        rows.append(_make_row("user message", "user", raw_input, is_tool=False))
+        rows.append(_make_row("user message", "user", raw_input, from_tool=False))
 
     if isinstance(body.get("tools"), list) and body["tools"]:
         rows.extend(_extract_request_tool_rows(body["tools"]))
@@ -709,7 +710,7 @@ def _load_tool_description_rows(out_dir: Path) -> tuple[list[CountRow], str | No
     if not isinstance(raw_tools, list):
         return [], source_note
     rows = [
-        _make_row("sent as tool description", f"{server_name}/{entry.get('name') or 'tool'}", _format_tool_schema_text(entry), is_tool=True)
+        _make_row("sent as tool description", f"{server_name}/{entry.get('name') or 'tool'}", _format_tool_schema_text(entry), from_tool=True)
         for entry in raw_tools
         if isinstance(entry, Mapping)
     ]
@@ -719,7 +720,7 @@ def _load_tool_description_rows(out_dir: Path) -> tuple[list[CountRow], str | No
 def _merge_tool_rows(base: CountReport, out_dir: Path, request_path: Path | None) -> CountReport:
     if base.cli == "codex" and request_path is not None:
         req_report = parse_codex_request(request_path)
-        answer_rows = [r for r in base.rows if r.is_tool and r.block in {"tool answer", "file read"}]
+        answer_rows = [r for r in base.rows if r.from_tool and r.block in {"tool answer", "file read"}]
         return CountReport(base.cli, base.session_path, tuple([*req_report.rows, *answer_rows]), base.input_tokens, req_report.tool_descriptions_source, base.token_usage)
     tool_rows, tool_source = _load_tool_description_rows(out_dir)
     if not tool_rows and tool_source is None:
@@ -771,10 +772,10 @@ def format_table(report: CountReport) -> str:
         return "| " + " | ".join(cells[i].ljust(widths[i]) for i in range(5)) + " |"
 
     lines = [_fmt(headers), "| " + " | ".join("-" * w for w in widths) + " |", *(_fmt(r) for r in body), ""]
-    non_tool_uk = sum(r.uk_words or 0 for r in report.rows if not r.is_tool and r.visible)
-    non_tool_en = sum(r.en_words or 0 for r in report.rows if not r.is_tool and r.visible)
-    tool_uk = sum(r.uk_words or 0 for r in report.rows if r.is_tool and r.visible)
-    tool_en = sum(r.en_words or 0 for r in report.rows if r.is_tool and r.visible)
+    non_tool_uk = sum(r.uk_words or 0 for r in report.rows if not r.from_tool and r.visible)
+    non_tool_en = sum(r.en_words or 0 for r in report.rows if not r.from_tool and r.visible)
+    tool_uk = sum(r.uk_words or 0 for r in report.rows if r.from_tool and r.visible)
+    tool_en = sum(r.en_words or 0 for r in report.rows if r.from_tool and r.visible)
     summary = f"CLI: {report.cli} | visible non-tool words: UK={non_tool_uk} EN={non_tool_en} | visible tool words: UK={tool_uk} EN={tool_en}"
     if report.input_tokens is not None:
         summary += f" | turn-1 input_tokens={report.input_tokens}"
@@ -888,7 +889,7 @@ def _stage_files(files_dir: Path, work_dir: Path) -> list[str]:
         elif entry.is_file():
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(entry, dest)
-            os.chmod(dest, 0o444)
+            os.chmod(dest, 0o400)
             staged.append(rel.as_posix())
     return staged
 
@@ -1058,6 +1059,8 @@ def _run_codex_app_server(
     agent_messages: list[str] = []
     delta_chunks: list[str] = []
 
+    # No shell: the program comes from PATH, and the prompt goes over stdin.
+    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
     with subprocess.Popen(cmd, cwd=work_dir, env=dict(env), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         stdin, stdout, stderr = proc.stdin, proc.stdout, proc.stderr
         if stdin is None or stdout is None or stderr is None:
@@ -1269,6 +1272,8 @@ def _active_agy_token_path() -> Path:
 
 
 def _verify_agy_sources_only(agy_bin: str, work_dir: Path, env: Mapping[str, str], *, expected_server: str = "sources") -> None:
+    # No shell: a fixed command of the program found on PATH.
+    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
     proc = subprocess.run([agy_bin, "mcp", "list"], cwd=work_dir, env=dict(env), capture_output=True, text=True, timeout=_PROBE_TIMEOUT_S, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"agy mcp list failed with exit {proc.returncode}")
@@ -1658,6 +1663,8 @@ def run_reviewer(
     try:
         _verify_agy_sources_only(agy_bin, work_dir, env, expected_server=server.name)
         tool_desc_file = _write_tool_descriptions(out, server)
+        # No shell: the program comes from PATH, and the prompt goes over stdin.
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
         proc = subprocess.run(cmd, input=stdin_payload, cwd=work_dir, env=env, capture_output=True, text=True, timeout=timeout + _AGY_TIMEOUT_GRACE_S, check=False)
     finally:
         if token_link.is_symlink():
@@ -1838,7 +1845,7 @@ def _collect_english_words(
         if not row.visible:
             continue
         text = row.full_text or row.preview
-        if not row.is_tool:
+        if not row.from_tool:
             _add(text, "received text", f"#{idx} {row.block} ({row.origin})")
         elif row.block in _TOOL_DESC_BLOCKS:
             if row.block == "tool namespace":
@@ -1880,7 +1887,7 @@ def _count_roman_numerals(
         if not row.visible:
             continue
         text = row.full_text or row.preview
-        if row.is_tool and row.block in {"sent as tool description", "tool description"}:
+        if row.from_tool and row.block in {"sent as tool description", "tool description"}:
             text = text.removeprefix(row.origin)
         total += len(find_roman_numerals(text))
     total += sum(len(find_roman_numerals(lk.arguments)) for lk in lookups if lk.arguments)
@@ -1969,13 +1976,13 @@ def render_session_page(out_dir: Path) -> str:
     """Render one standalone, phone-readable HTML proof page for ``out_dir``."""
     data = build_session_proof(out_dir)
     report, meta, esc = data.report, data.meta, html.escape
-    received_non_tool = [r for r in report.rows if not r.is_tool]
-    tool_desc_rows = [r for r in report.rows if r.is_tool and r.block in _TOOL_DESC_BLOCKS]
+    received_non_tool = [r for r in report.rows if not r.from_tool]
+    tool_desc_rows = [r for r in report.rows if r.from_tool and r.block in _TOOL_DESC_BLOCKS]
     hidden_blocks = [r.block for r in report.rows if not r.visible]
     non_tool_uk = sum(r.uk_words or 0 for r in received_non_tool if r.visible)
     non_tool_en = sum(r.en_words or 0 for r in received_non_tool if r.visible)
-    tool_uk = sum(r.uk_words or 0 for r in report.rows if r.is_tool and r.visible)
-    tool_en = sum(r.en_words or 0 for r in report.rows if r.is_tool and r.visible)
+    tool_uk = sum(r.uk_words or 0 for r in report.rows if r.from_tool and r.visible)
+    tool_en = sum(r.en_words or 0 for r in report.rows if r.from_tool and r.visible)
     received_leaks = [w for w in data.english_words if w.category == "received text"]
     staged_files = meta.get("files_staged") if isinstance(meta.get("files_staged"), list) else []
     role_label, model_label, effort_label = str(meta.get("role") or report.cli), str(meta.get("model") or "unknown"), str(meta.get("effort") or "default")
@@ -2012,8 +2019,8 @@ def render_session_page(out_dir: Path) -> str:
         cat_totals[entry.category] += entry.count
 
     parts = [
-        f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
-        f"<title>Clean-Start Proof ({esc(role_label)} / {esc(model_label)})</title><style>{_PAGE_CSS}</style></head><body><main>",
+        '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+        + f"<title>Clean-Start Proof ({esc(role_label)} / {esc(model_label)})</title><style>{_PAGE_CSS}</style></head><body><main>",
         f"<h1>Clean-Start Session Proof — {esc(role_label)} ({esc(model_label)})</h1>",
         '<section class="banner"><strong>What this page cannot see (read first)</strong><ul>' + "".join(f"<li>{esc(i)}</li>" for i in cannot_see) + "</ul></section>",
         f'<div class="verdict {v_cls}">{esc(v_txt)}</div>',
@@ -2043,7 +2050,7 @@ def render_session_page(out_dir: Path) -> str:
     if not data.lookups:
         parts.append('<p style="color:var(--muted)">No tool calls or file reads were recorded in this session.</p>')
     for idx, lk in enumerate(data.lookups, start=1):
-        read_tag = ' <span class="badge file">file read</span>' if lk.is_file_read else ""
+        read_tag = ' <span class="badge file">file read</span>' if lk.reads_file else ""
         arg_html = f"<h3>Request / command</h3><pre>{esc(lk.arguments)}</pre>" if lk.arguments else ""
         parts.append(f'<div class="block"><div class="block-head"><span class="badge {"cmd" if lk.kind == "command" else "tool"}">{esc(lk.kind)}</span>{read_tag}<strong>#{idx} {esc(lk.name)}</strong></div>{arg_html}<h3>Answer received</h3><pre>{esc(lk.answer)}</pre></div>')
     parts.append("</section>")
