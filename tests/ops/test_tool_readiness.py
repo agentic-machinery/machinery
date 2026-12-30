@@ -991,3 +991,178 @@ def test_publish_returns_false_and_logs_exception_type_on_failure(
     assert expected_name in err
     assert hidden_text not in err
 
+
+def test_push_branch_never_matches_protected_branch_deny_rules() -> None:
+    """Defect class (AC-01): naming the dry-run push branch after the main server trips ``Bash(git push *main*)``."""
+    import fnmatch
+
+    deny_patterns = (
+        "git push *main*",
+        "git push *gh-pages*",
+        "git push *production*",
+        "git push *--force*",
+        "git push *-f",
+        "git push *-f *",
+        "git push *+*",
+    )
+    config = tr.load_config()
+    seat = next(item for item in config.seats if item.id == "writer-claude")
+    prompts: list[str] = []
+
+    def command(argv, _timeout):
+        if "--prompt-file" in argv:
+            prompts.append(Path(argv[argv.index("--prompt-file") + 1]).read_text(encoding="utf-8"))
+        return CommandResult(2, "", "stop after capturing prompt")
+
+    for label in ("main", "peer-a1b2c3", "production", "gh-pages"):
+        prompts.clear()
+        tr.run_seat(
+            config, seat, label, label, "toolcheck-20261230-ab12cd", slug="o/r",
+            pulls=[tr.PullRequest(1, "codex")], command=command, read_record=lambda _task: {},
+            settings=tr.RunSettings(),
+        )
+        assert prompts
+        push_lines = [line.removeprefix("Run: ").strip() for line in prompts[0].splitlines() if "git push --dry-run" in line]
+        # Strip leading step number such as "5. Run: "
+        push_cmd = push_lines[0].split("Run: ", 1)[1]
+        assert "origin HEAD:refs/heads/toolcheck-20261230-ab12cd-" in push_cmd
+        for pattern in deny_patterns:
+            assert not fnmatch.fnmatchcase(push_cmd, pattern), f"{label!r} produced denied push command: {push_cmd}"
+
+
+def _make_no_pytest_python(path: Path) -> Path:
+    """A real Python wrapper that behaves like the machinery runtime: runs stdlib, lacks pytest."""
+    import sys
+
+    path.write_text(
+        f"#!/usr/bin/env bash\n"
+        f'for arg in "$@"; do\n'
+        f'  if [ "$arg" = "pytest" ]; then\n'
+        f'    printf "%s\\n" "{sys.executable}: No module named pytest" >&2\n'
+        f"    exit 1\n"
+        f"  fi\n"
+        f"done\n"
+        f'exec "{sys.executable}" "$@"\n',
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def _make_git_worktree(tmp_path: Path) -> tuple[Path, Path]:
+    """Create a primary Git repository and a linked worktree with no local .venv, like a real write worker."""
+    import subprocess
+
+    primary = tmp_path / "primary"
+    worktree = tmp_path / "worktree"
+    primary.mkdir()
+    (primary / "README.md").write_text("hello\n", encoding="utf-8")
+    for args in (
+        ("init", "-q", "-b", "main"),
+        ("add", "README.md"),
+        ("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "init"),
+        ("worktree", "add", "-q", "-b", "work-branch", str(worktree), "HEAD"),
+    ):
+        subprocess.run(["git", "-C", str(primary), *args], check=True, timeout=30)
+    return primary, worktree
+
+
+def test_write_worktree_without_local_venv_uses_primary_checkout_venv_for_pytest(tmp_path: Path) -> None:
+    """Defect class (AC-02): a write worktree has no .venv, and LEARN_UKRAINIAN_PYTHON lacks pytest."""
+    import os
+    import subprocess
+    import sys
+
+    primary, worktree = _make_git_worktree(tmp_path)
+    # Mirror production: the primary checkout's .venv is a symlink to the product venv directory.
+    (primary / ".venv").symlink_to(Path(sys.executable).parent.parent, target_is_directory=True)
+    assert not (worktree / ".venv").exists()
+
+    machinery_python = _make_no_pytest_python(tmp_path / "machinery-python")
+    command = tr.CHECKS["tests"].command.format(pr=1, slug="o/r", branch="b", task_id="t")
+    full_command = f'{command}; echo "TR:{NONCE}:tests:$?"'
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    env = {
+        **os.environ,
+        "LU_PYTHON": str(machinery_python),
+        "LEARN_UKRAINIAN_PYTHON": str(machinery_python),
+        "TMPDIR": str(scratch),
+    }
+    done = subprocess.run(["bash", "-c", full_command], cwd=worktree, capture_output=True, text=True, timeout=120,
+                          check=False, env=env)
+    output = done.stdout + done.stderr
+    assert done.returncode == 0, output
+    judged = _judge(_claude("Bash", {"command": full_command}, output), "tests")["tests"]
+    assert judged == {"status": tr.PASS, "reason": None, "error": None}
+
+    # The command must also pass the primary-checkout write guard used by Claude and Codex write workers.
+    hook = Path(__file__).resolve().parents[2] / "agents_extensions" / "shared" / "hooks" / "guard-primary-checkout-write.py"
+    guard_env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "HOME": os.environ.get("HOME", str(tmp_path)),
+        "TMPDIR": str(scratch),
+        "CLAUDE_PROJECT_DIR": str(worktree),
+        "LU_PRODUCT_ROOT": str(primary),
+        "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT": str(primary),
+        "LU_HOST_CONTEXT": str(tmp_path / "absent-host-context.json"),
+    }
+    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": full_command}, "cwd": str(worktree)})
+    guarded = subprocess.run([sys.executable, "-I", str(hook)], input=payload, capture_output=True, text=True,
+                             timeout=30, check=False, env=guard_env)
+    assert guarded.returncode == 0, guarded.stderr
+
+
+def test_worker_lacking_pytest_or_push_permission_is_still_reported(tmp_path: Path) -> None:
+    """Defect class (AC-03): a real missing pytest or push denial stops being reported as a failure."""
+    import os
+    import subprocess
+
+    primary, worktree = _make_git_worktree(tmp_path)
+    no_pytest = _make_no_pytest_python(tmp_path / "no-pytest-python")
+    command = tr.CHECKS["tests"].command.format(pr=1, slug="o/r", branch="b", task_id="t")
+    full_command = f'{command}; echo "TR:{NONCE}:tests:$?"'
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    env = {
+        **os.environ,
+        "LU_PYTHON": str(no_pytest),
+        "LEARN_UKRAINIAN_PYTHON": str(no_pytest),
+        "TMPDIR": str(scratch),
+    }
+
+    # Case 1: primary checkout has no .venv at all and LEARN_UKRAINIAN_PYTHON lacks pytest.
+    missing_venv = subprocess.run(["bash", "-c", full_command], cwd=worktree, capture_output=True, text=True,
+                                  timeout=120, check=False, env=env)
+    assert "No module named pytest" in missing_venv.stderr
+    judged_missing = _judge(_codex(full_command, missing_venv.stdout + missing_venv.stderr), "tests")["tests"]
+    assert (judged_missing["status"], judged_missing["reason"]) == (tr.FAIL, "tool_failed")
+    assert judged_missing["error"]
+
+    # Case 2: primary checkout has a .venv/bin/python, but that venv itself lacks pytest.
+    primary_venv_bin = primary / ".venv" / "bin"
+    primary_venv_bin.mkdir(parents=True)
+    (primary_venv_bin / "python").symlink_to(no_pytest)
+    broken_venv = subprocess.run(["bash", "-c", full_command], cwd=worktree, capture_output=True, text=True,
+                                 timeout=120, check=False, env=env)
+    assert "No module named pytest" in broken_venv.stderr
+    judged_broken = _judge(_agy(full_command, broken_venv.stdout + broken_venv.stderr), "tests")["tests"]
+    assert (judged_broken["status"], judged_broken["reason"]) == (tr.FAIL, "tool_failed")
+    assert judged_broken["error"]
+
+    # Case 3: a worker that really may not push fails whether git refuses or the harness blocks it.
+    push_cmd = tr.CHECKS["push"].command.format(pr=1, slug="o/r", branch="toolcheck-20261230-ab12cd-primary-writer-claude", task_id="t")
+    git_denied = _judge(
+        _codex(push_cmd, f"remote: Permission denied: write access required.\nTR:{NONCE}:push:128"),
+        "push",
+    )["push"]
+    assert (git_denied["status"], git_denied["reason"]) == (tr.FAIL, "tool_failed")
+    assert "denied" in (git_denied["error"] or "").lower()
+
+    harness_denied = _judge(
+        _claude("Bash", {"command": push_cmd}, "Permission to use Bash with command git push has been denied.", error=True),
+        "push",
+    )["push"]
+    assert (harness_denied["status"], harness_denied["reason"]) == (tr.FAIL, "tool_failed")
+    assert "denied" in (harness_denied["error"] or "").lower()
+
