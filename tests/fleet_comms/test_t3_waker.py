@@ -25,6 +25,7 @@ class Server:
     def __init__(self) -> None:
         self.question = self.race = self.lose_reply = False
         self.settled = self.archived = False
+        self.background = False
         self.calls: list[str] = []
         self.items: list[dict[str, Any]] = []
         self.receipts: dict[str, dict[str, Any]] = {}
@@ -35,10 +36,12 @@ class Server:
         if name == "t3_thread_read":
             end = args.get("beforePosition", len(self.items))
             start = max(0, end - args["limit"])
-            active = next((r["runId"] for r in runs if r["status"] == "running"), None)
+            active = next((r["runId"] for r in runs if r["status"] in ("running", "waiting")), None)
+            # T3 v0.1.18 says "waiting" for a run with a request, and for a turn that left a background command.
+            status = "waiting" if self.background or any(r["status"] == "waiting" for r in runs) else "idle"
             return {
                 "thread": {"threadId": self.thread, "archived": self.archived, "settled": self.settled, "activeRunId": active,
-                           "status": "idle", "pendingRequestCount": int(self.question)},
+                           "status": status, "pendingRequestCount": int(self.question)},
                 "items": self.items[start:end], "recentRuns": runs[-50:] if args["runLimit"] else [],
                 **({"earlierPosition": start} if start else {}),
             }
@@ -109,6 +112,27 @@ def test_settled_conversation_still_gets_mail(seat):
     did = mail(waker)
     waker.tick(timeout=0)
     assert [item["text"] for item in server.items] == [f"You have mail {did}"]
+
+
+def test_a_background_command_after_the_turn_does_not_hold_the_mail(seat):
+    """T3 then says "waiting" without an active run. The letter waited as long as the command ran."""
+    waker, server = seat
+    server.turn("user")
+    server.background = True
+    did = mail(waker)
+    waker.tick(timeout=0)
+    assert [item["text"] for item in server.items][1:] == [f"You have mail {did}"]
+
+
+@pytest.mark.parametrize("request_count", [0, 1])
+def test_an_open_question_or_permission_holds_the_mail(seat, request_count):
+    """T3 says "waiting" here too, but names the run or counts the request. A wake would disturb the owner's answer."""
+    waker, server = seat
+    server.turn("user", "completed" if request_count else "waiting")
+    server.question, server.background = bool(request_count), True
+    mail(waker)
+    assert waker.tick(timeout=0) == "busy"
+    assert len(server.items) == 1
 
 
 def test_archived_conversation_reports_once_without_taking_mail_or_changing_threads(seat):
