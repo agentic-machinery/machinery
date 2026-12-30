@@ -569,23 +569,32 @@ def parse_units(raw: bytes | None) -> dict[str, str | None]:
 
 
 def parse_prompt_languages(raw: bytes | None) -> dict[tuple[str, str], str | None]:
-    """Read plans/prompt-language.tsv (kind, slug, prompt_language). Ambiguous or invalid rows prove nothing."""
-    if not raw:
+    """Read plans/prompt-language.tsv (kind, slug, prompt_language). Raises Invalid when present but unreadable."""
+    if raw is None:
         return {}
-    result: dict[tuple[str, str], str | None] = {}
     cols = ("kind", "slug", "prompt_language")
     try:
-        rows = csv.DictReader(io.StringIO(raw.decode("utf-8-sig")), delimiter="\t", strict=True)
+        lines = raw.decode("utf-8-sig").splitlines(keepends=True)
+        start = 0
+        while start < len(lines) and lines[start].startswith("#"):
+            start += 1
+        if start >= len(lines) or not lines[start].strip():
+            raise Invalid("missing prompt language header")
+        rows = csv.DictReader(io.StringIO("".join(lines[start:])), delimiter="\t", strict=True)
         if not rows.fieldnames or any(rows.fieldnames.count(k) != 1 for k in cols):
-            return {}
+            raise Invalid("invalid prompt language header")
+        result: dict[tuple[str, str], str | None] = {}
         for row in rows:
-            if None in row or any(row[k] is None for k in cols):
+            if not any(isinstance(v, str) and v.strip() for v in row.values()):
                 continue
+            if None in row or any(row[k] is None for k in cols):
+                raise Invalid("malformed prompt language row")
             kind, slug, lang = (row[k].strip() for k in cols)
-            if kind and slug:
-                result[kind, slug] = lang if (kind, slug) not in result and lang in _PROMPT_LANGUAGES else None
-    except (UnicodeDecodeError, csv.Error):
-        return {}
+            if not kind or not slug:
+                raise Invalid("missing kind or slug")
+            result[kind, slug] = lang if (kind, slug) not in result and lang in _PROMPT_LANGUAGES else None
+    except (UnicodeDecodeError, csv.Error) as exc:
+        raise Invalid("unreadable prompt language table") from exc
     return result
 
 

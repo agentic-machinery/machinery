@@ -5627,12 +5627,18 @@ def collect_page_life_snapshot(
     if accepted_path is not None and accepted_path.is_file():
         accepted_words = page_state.accepted_words(_read_json_file(accepted_path))
 
-    prompt_languages_path = _resolve_under(root, "plans/prompt-language.tsv")
-    prompt_languages = page_state.parse_prompt_languages(
-        _read_regular_bytes(prompt_languages_path, max_bytes=_MAX_WORKFLOW_BYTES)
-        if prompt_languages_path is not None and prompt_languages_path.is_file()
-        else None
-    )
+    prompt_languages: dict[tuple[str, str], str | None] = {}
+    prompt_languages_unreadable = False
+    pl_path = _resolve_under(root, "plans/prompt-language.tsv")
+    if pl_path is not None and (pl_path.exists() or pl_path.is_symlink()):
+        raw_pl = _read_regular_bytes(pl_path, max_bytes=_MAX_WORKFLOW_BYTES)
+        try:
+            if raw_pl is None:
+                raise page_state.Invalid("unreadable")
+            prompt_languages = page_state.parse_prompt_languages(raw_pl)
+        except page_state.Invalid:
+            prompt_languages_unreadable = True
+            workflow_errors.append({"file": "plans/prompt-language.tsv", "error": "prompt_language_table_unreadable"})
 
     # Cache waiting lists keyed by repo-relative path.
     waiting_lists: dict[str, dict[str, str]] = {}
@@ -6518,11 +6524,16 @@ def collect_page_life_snapshot(
                 except (OSError, ValueError, subprocess.SubprocessError):
                     versions = None
 
+            lang_hits = [prompt_languages[k] for k in dict.fromkeys(((kind, slug), (public_key.partition("/")[0], slug))) if k in prompt_languages]
+            prompt_lang: str | None = (
+                None if use_deployed
+                else "unreadable" if prompt_languages_unreadable
+                else None if not lang_hits or any(v is None for v in lang_hits) or len(set(lang_hits)) != 1
+                else lang_hits[0]
+            )
             editions: dict[str, Any] | None = None
             if versions is not None:
                 step_order = {s["id"]: i for i, s in enumerate(wf["steps"])}
-                lang_hits = [prompt_languages[k] for k in dict.fromkeys(((kind, slug), (public_key.partition("/")[0], slug))) if k in prompt_languages]
-                prompt_lang = None if use_deployed or not lang_hits or any(v is None for v in lang_hits) or len(set(lang_hits)) != 1 else lang_hits[0]
                 editions = {
                     "selected": _selected_edition(
                         root, public_key, versions["selected"], evaluated_steps, step_order,
@@ -6660,6 +6671,7 @@ def collect_page_life_snapshot(
                 "published_at": published_at if announcement and places["public_site"]["public"] else None,
                 "versions": versions,
                 "editions": editions,
+                "prompt_language": prompt_lang,
                 "publication": publication,
                 "release": page_state.release(None if use_deployed else versions, checked, evaluated_steps),
                 "workflow_file": wf["workflow_file"],

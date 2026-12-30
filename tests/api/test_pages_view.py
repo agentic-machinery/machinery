@@ -993,5 +993,20 @@ const vDraft = page("lesson-02", {
   release: {ready: false, missing: ["sound"], verdict: "missing"},
 });
 assert.match(visible(renderRow(vDraft)), /For 2\.0: Sound and release version/);
+
+// Unreadable prompt-language.tsv surfaces both as a page-level .warn fault and in noticeHtml workflow_errors, never as "not recorded".
+const vBrokenLang = page("lesson-02", {
+  versions: {selected: {version: "1.0", date: "2026-12-26", change: "Released.", sha256: sha("3")}, kept: []},
+  editions: {selected: {version: "1.0", date: "2026-12-26", change: "Released.", sha256: sha("3"), prompt_language: "unreadable", status: "none", steps: []}, kept: []},
+  release: {ready: true, missing: [], verdict: "proved"},
+});
+const brokenHtml = renderPage({page: vBrokenLang});
+assert.match(brokenHtml, /<span class="warn">Language of the prompt cannot be read<\/span>/);
+assert.doesNotMatch(visible(brokenHtml), /Language of the prompt not recorded/);
+const errNotice = noticeHtml(
+  {availability: "ok", stale: false, git_available: true, workflow_errors: [{file: "plans/prompt-language.tsv", error: "prompt_language_table_unreadable"}]},
+  {ageHeader: "1", boundHeader: "420", state: "fresh", receivedAt: Date.now()},
+);
+assert.match(errNotice, /plans\/prompt-language\.tsv: prompt language table unreadable/);
 """)
 

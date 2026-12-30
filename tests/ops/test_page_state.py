@@ -342,14 +342,17 @@ def test_edition_manifest_record_sha_distinguishes_absent_record_from_damaged_ma
 
 
 def test_parse_prompt_languages_accepts_en_uk_and_rejects_ambiguous_or_unknown():
-    """Defect class: unknown prompt language values or duplicate conflicting rows are accepted as recorded."""
+    """Defect class: leading # comments hide the header, unknown/duplicate values count, or an unreadable table looks empty."""
     tsv = (
-        b"kind\tslug\tprompt_language\n"
-        b"a1\tlesson-01\ten\n"
-        b"bio\tivan-bohun\tuk\n"
-        b"a1\tlesson-02\tfr\n"
-        b"a1\tlesson-03\ten\n"
-        b"a1\tlesson-03\tuk\n"
+        b"# From which prompt each text was written: en = an English prompt, uk = a Ukrainian prompt.\n"
+        b"# For our own comparison only: no page reads this file and no learner sees it.\n"
+        b"# A new text adds its own line, sorted by kind and slug, in the pull request that brings it.\n"
+        b"kind\tslug\tprompt_language\twritten\tnote\n"
+        b"a1\tlesson-01\ten\t2026-12-25\ten by the owner's word\n"
+        b"bio\tivan-bohun\tuk\t2026-12-30\t\n"
+        b"a1\tlesson-02\tfr\t\t\n"
+        b"a1\tlesson-03\ten\t\t\n"
+        b"a1\tlesson-03\tuk\t\t\n"
     )
     parsed = page_state.parse_prompt_languages(tsv)
     assert parsed == {
@@ -359,4 +362,6 @@ def test_parse_prompt_languages_accepts_en_uk_and_rejects_ambiguous_or_unknown()
         ("a1", "lesson-03"): None,
     }
     assert page_state.parse_prompt_languages(None) == {}
-    assert page_state.parse_prompt_languages(b"wrong\theader\n") == {}
+    for unreadable in (b"", b"# only comments\n", b"wrong\theader\n", b"\xff\xfe", b"kind\tslug\tprompt_language\na1\tlesson-01\n"):
+        with pytest.raises(page_state.Invalid):
+            page_state.parse_prompt_languages(unreadable)

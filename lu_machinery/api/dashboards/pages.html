@@ -482,8 +482,10 @@ function reasonLine(page) {
 }
 
 const nextVersion = sel => !sel?.version || sel.version === "0.9" ? "1.0" : sel.version.replace(/^draft of /, "");
-const promptLanguageText = lang => lang === "en" ? "Language of the prompt: English"
-  : lang === "uk" ? "Language of the prompt: Ukrainian" : "Language of the prompt not recorded";
+const promptLanguageHtml = lang => lang === "unreadable"
+  ? '<span class="warn">Language of the prompt cannot be read</span>'
+  : escapeHtml(lang === "en" ? "Language of the prompt: English"
+    : lang === "uk" ? "Language of the prompt: Ukrainian" : "Language of the prompt not recorded");
 
 function renderEditionSteps(edition) {
   const ed = object(edition);
@@ -524,7 +526,8 @@ function versionHistory(page, detail = false) {
     .map(([id, verdict]) => escapeHtml(stepName({id}) + " · " + verdict));
   const note = release?.ready ? "Release checks passed" : `For ${nextVersion(selected)}: ${names(missing) || "proof unknown"}`;
   const selEd = object(editions?.selected);
-  const lang = selEd ? ` · ${escapeHtml(promptLanguageText(selEd.prompt_language))}` : "";
+  const lang = detail && (selEd || Object.hasOwn(page, "prompt_language"))
+    ? ` · ${promptLanguageHtml(selEd ? selEd.prompt_language : page.prompt_language)}` : "";
   return `<div class="pl-editions"><b>${current}</b> · ${escapeHtml(note)}${lang}`
     + (selEd ? renderEditionSteps(selEd) : "")
     + (extra.length ? "<p>" + extra.join(", ") + "</p>" : "")
@@ -1196,7 +1199,7 @@ function renderVersions(page, work) {
     const open = list(item.steps).filter(step => !settled(step));
     const sel = object(item.versions?.selected);
     const when = sel?.date && day(sel.date) ? ` · ${escapeHtml(day(sel.date))}` : "";
-    const lang = sel ? ` · ${escapeHtml(promptLanguageText(item.editions?.selected?.prompt_language ?? item.prompt_language))}` : "";
+    const lang = sel ? ` · ${promptLanguageHtml(item.editions?.selected?.prompt_language ?? item.prompt_language)}` : "";
     const forNext = sel && open.length ? ` · For ${escapeHtml(nextVersion(sel))}: ${escapeHtml(names(open.map(stepName)))}` : "";
     return `<li data-detail-key="work:${escapeHtml(item.number)}"><h3>New version in work</h3>`
       + (sel ? `<p><b>Version ${escapeHtml(sel.version)}</b>${when} · ${escapeHtml(sel.change)}${forNext}${lang}</p>` : "")

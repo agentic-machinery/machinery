@@ -5280,7 +5280,13 @@ def test_page_editions_separate_steps_per_edition_proposal_and_bundle_manifest_w
              "state": "former", "bundle_sha256": bundle_11_sha},
         ],
     })
-    (repo / "plans/prompt-language.tsv").write_text("kind\tslug\tprompt_language\na1\tlesson-01\tuk\n", encoding="utf-8")
+    (repo / "plans/prompt-language.tsv").write_text(
+        "# From which prompt each text was written: en = an English prompt, uk = a Ukrainian prompt.\n"
+        "# For our own comparison only: no page reads this file and no learner sees it.\n"
+        "kind\tslug\tprompt_language\twritten\tnote\n"
+        "a1\tlesson-01\tuk\t2026-12-29\t\n",
+        encoding="utf-8",
+    )
     _git_commit_all(repo, "Lesson 1 with 0.9, 1.0, 1.1 and 1.2")
 
     page_life._read_edition_blob.cache_clear()
@@ -5417,4 +5423,10 @@ def test_missing_or_tampered_kept_edition_record_is_unreadable_not_pre_recording
     kept2 = page_life.collect_page_life_snapshot(ctx, repo_root=repo)["pages"]["bio/story"]["editions"]["kept"]
     assert [row["status"] for row in kept2] == ["ok", "unreadable", "unreadable"]
     assert kept2[0]["writer"] == "claude-opus-5-6"
+
+    # Unreadable plans/prompt-language.tsv surfaces as a workflow_errors fault and prompt_language="unreadable" (never None).
+    (repo / "plans/prompt-language.tsv").write_text("not\ta\tvalid\theader\n", encoding="utf-8")
+    broken_snap = page_life.collect_page_life_snapshot(ctx, repo_root=repo)
+    assert {"file": "plans/prompt-language.tsv", "error": "prompt_language_table_unreadable"} in broken_snap["workflow_errors"]
+    assert broken_snap["pages"]["bio/story"]["editions"]["selected"]["prompt_language"] == "unreadable"
 
