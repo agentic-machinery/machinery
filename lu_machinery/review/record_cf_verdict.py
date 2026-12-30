@@ -6226,14 +6226,26 @@ def record(
         if open_notes:
             from lu_machinery.dispatcher import verdict_record
 
+            author_tasks = tuple(dict.fromkeys(
+                tid
+                for commit in reversed(facts.commits)
+                for tid in (commit.task_store_id, commit.record_task_id, commit.task_id)
+                if isinstance(tid, str) and tid and REVIEW_TASK_ID.fullmatch(tid) and ".." not in tid
+            ))
             open_notes_notice = verdict_record.notify_open_notes(
                 task, task_id=task_id, task_root=task_root, pr=number, head=sha,
-                notes=open_notes, reviewed_head=carried_from or sha,
+                notes=open_notes, reviewed_head=carried_from or sha, author_tasks=author_tasks,
             )
         if existing is None:
             posted_comment = _post_verdict(github.active, number, comment, login)
             posted = True
             comments = [*comments, posted_comment]
+        if open_notes_notice is not None and open_notes_notice.get("status") == "failed":
+            from lu_machinery.dispatcher import verdict_record
+
+            open_notes_notice = verdict_record.mark_open_notes_published(
+                task, task_id=task_id, task_root=task_root, notice=open_notes_notice,
+            )
         if repair is not None:
             from lu_machinery.review.repair_round import record_consumption
 

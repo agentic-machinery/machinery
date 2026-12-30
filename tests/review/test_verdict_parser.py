@@ -1050,24 +1050,22 @@ def _setup_open_notes_settlement(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
         )
 
     def write_review(task_id: str = "lead12-cast2r", *, reply: str, **extra: object) -> dict[str, object]:
-        write_task(
-            tasks,
-            task_id=task_id,
-            reply=reply,
-            schema_version=2,
-            run_nonce=f"nonce-{task_id}",
-            mode="read-only",
-            review_branch=BRANCH,
-            require_review_verdict=True,
-            review_mode="cross_family",
-            review_profile="code",
-            pr=42,
-            parent_task_id="author-task",
-            owner=task_id,
-            deputy="lead-seat",
-            result_sha256=hashlib.sha256(reply.encode("utf-8")).hexdigest(),
+        fields: dict[str, object] = {
+            "schema_version": 2,
+            "run_nonce": f"nonce-{task_id}",
+            "mode": "read-only",
+            "review_branch": BRANCH,
+            "require_review_verdict": True,
+            "review_mode": "cross_family",
+            "review_profile": "code",
+            "pr": 42,
+            "parent_task_id": "author-task",
+            "owner": task_id,
+            "deputy": "lead-seat",
+            "result_sha256": hashlib.sha256(reply.encode("utf-8")).hexdigest(),
             **extra,
-        )
+        }
+        write_task(tasks, task_id=task_id, reply=reply, **fields)
         return json.loads((tasks / f"{task_id}.json").read_text(encoding="utf-8"))
 
     write_seat("author-task", "running", deputy="lead-seat")
@@ -1560,5 +1558,157 @@ def test_open_notes_reads_and_saves_receipt_on_archived_review_task(
     assert failed_res["verdict"] == "APPROVED" and failed_res["open_notes_notice"]["status"] == "failed"
     archived_saved = json.loads((arch2 / "lead12-arch-fail.json").read_text(encoding="utf-8"))
     assert archived_saved["open_notes_notice"]["status"] == "failed"
+    # Archived tasks are not enumerated by hourly hot-store cleanup, so retry names only the manual command.
+    assert "hourly" not in archived_saved["open_notes_notice"]["retry"]
+    assert "record_cf_verdict" in archived_saved["open_notes_notice"]["retry"]
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_open_notes_archive_move_between_lookup_and_lock_still_persists_receipt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class (open-notes-archived-receipt): checking path.is_file() after releasing task_archive_lock drops
+    a failed notice when archiving moves the task record at that boundary."""
+    from contextlib import contextmanager
+
+    from lu_machinery.orchestration import task_record_store
+
+    env = _setup_open_notes_settlement(monkeypatch, tmp_path)
+    env.write_review("lead12-race", reply=_cast2r_reply())
+    env.plane["down"] = True
+
+    orig_lock = task_record_store.task_archive_lock
+    moved = {"done": False}
+    archive_dir = env.tasks / "archive"
+
+    @contextmanager
+    def move_on_first_exit(tasks_dir: Path, *, moving: bool = False):
+        with orig_lock(tasks_dir, moving=moving):
+            yield
+        if (not moved["done"] and env.calls["posts"] == 0 and tasks_dir == env.tasks
+                and (env.tasks / "lead12-race.json").is_file()):
+            # Simulate archiver moving the task immediately after the initial lookup releases the archive lock.
+            moved["done"] = True
+            archive_dir.mkdir(exist_ok=True)
+            for ext in (".json", ".result"):
+                (env.tasks / f"lead12-race{ext}").rename(archive_dir / f"lead12-race{ext}")
+
+    # Trigger move only during _notice_store's write lookup (not _task's initial read).
+    orig_notice = env.verdict_record._notice_store
+
+    def wrapped_notice(task_root, task_id, task, outcome=None):
+        if outcome is not None:
+            with monkeypatch.context() as mp:
+                mp.setattr(task_record_store, "task_archive_lock", move_on_first_exit)
+                return orig_notice(task_root, task_id, task, outcome)
+        return orig_notice(task_root, task_id, task, outcome)
+
+    monkeypatch.setattr(env.verdict_record, "_notice_store", wrapped_notice)
+    res = recorder.record("lead12-race", pr_number=42, task_root=env.tasks, lock_root=tmp_path / "locks")
+    assert res["verdict"] == "APPROVED" and res["open_notes_notice"]["status"] == "failed"
+    assert moved["done"] is True
+    archived = json.loads((archive_dir / "lead12-race.json").read_text(encoding="utf-8"))
+    assert archived["open_notes_notice"]["status"] == "failed"
+    assert archived["open_notes_notice"]["published"] is True
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_open_notes_manual_rerun_after_automatic_refusal_authorizes_hourly_retry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class (open-notes-manual-retry-receipt): when automatic settlement fails comment posting (saving a
+    refusal without an approval receipt) and a manual rerun publishes the approval while Fleet Comms is down, hourly
+    cleanup declines to retry because the stale refusal lacks an approval receipt."""
+    env = _setup_open_notes_settlement(monkeypatch, tmp_path)
+    rec = env.write_review("lead12-manual-retry", reply=_cast2r_reply())
+    env.verdict_record.mark(rec)
+    (env.tasks / "lead12-manual-retry.json").write_text(json.dumps(rec), encoding="utf-8")
+
+    # 1. Automatic settlement fails both Fleet Comms and GitHub post -> saves stale refusal with no approval receipt.
+    env.plane["down"] = True
+    env.plane["fail_post"] = True
+    env.verdict_record.settle(rec)
+    # Deliver the refusal notice so told is non-None (just like when Fleet Comms is transiently up for refusal mail).
+    env.plane["down"] = False
+    env.verdict_record.settle(json.loads((env.tasks / "lead12-manual-retry.json").read_text(encoding="utf-8")))
+    after_refusal = json.loads((env.tasks / "lead12-manual-retry.json").read_text(encoding="utf-8"))
+    assert after_refusal["verdict_record"]["state"] == "refused"
+    assert after_refusal["verdict_record"]["told"] is not None
+    assert env.comments == []
+    # Unpublished approval must not stay due for open-notes retry.
+    assert env.verdict_record.due(after_refusal) is False
+
+    # 2. Manual rerun publishes the approval while Fleet Comms is down again.
+    env.plane["fail_post"] = False
+    env.plane["down"] = True
+    manual = recorder.record("lead12-manual-retry", pr_number=42, task_root=env.tasks, lock_root=tmp_path / "locks")
+    assert manual["verdict"] == "APPROVED" and manual["comment"] == "posted"
+    assert manual["open_notes_notice"]["status"] == "failed"
+    assert manual["open_notes_notice"]["published"] is True
+
+    # 3. Fleet Comms recovers -> hourly settle() retries and delivers the full notes once.
+    env.plane["down"] = False
+    saved = json.loads((env.tasks / "lead12-manual-retry.json").read_text(encoding="utf-8"))
+    assert env.verdict_record.due(saved) is True
+    env.verdict_record.settle(saved)
+    final = json.loads((env.tasks / "lead12-manual-retry.json").read_text(encoding="utf-8"))
+    assert final["open_notes_notice"]["status"] == "sent"
+    assert env.verdict_record.due(final) is False
+    notes_mail = [m for m in env.mail if "legacy-leda-lessons" in str(m["body"])]
+    assert len(notes_mail) == 1
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_open_notes_routes_to_live_attributed_author_when_coordinator_ordered_review(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class (open-notes-author-routing): when a live coordinator dispatches a review of another live task's
+    PR with no ownership-ledger handoff, _seat routes open notes to the coordinator instead of the attributed author."""
+    env = _setup_open_notes_settlement(monkeypatch, tmp_path)
+    env.write_seat("coord-turn", "running")
+    env.write_seat("author-lead", "running")
+    env.write_seat("author-task", "running", parent_task_id="author-lead", deputy="author-lead")
+
+    base_facts = facts_for({"anthropic"})
+    attributed_facts = recorder.BranchReviewFacts(
+        **{
+            **base_facts.__dict__,
+            "commits": (
+                recorder.CommitAttribution(
+                    SHA, "anthropic", "task-record", task_id="author-task", record_task_id="author-task",
+                    author_models=("claude-opus-5-5",), task_store_id="author-task",
+                ),
+            ),
+        }
+    )
+    monkeypatch.setattr(recorder, "pr_review_facts", lambda *_a, **_k: attributed_facts)
+
+    # 1. Live author receives the notes even though coord-turn ordered the review.
+    rec = env.write_review("lead12-coord", reply=_cast2r_reply(), parent_task_id="coord-turn", deputy="coord-turn")
+    env.verdict_record.mark(rec)
+    (env.tasks / "lead12-coord.json").write_text(json.dumps(rec), encoding="utf-8")
+    env.verdict_record.settle(rec)
+    assert len(env.mail) == 1
+    assert env.mail[0]["recipients"] == ["author-task"]
+
+    # 2. If Fleet Comms fails and author ends before hourly retry, retry routes to author-lead (not coord-turn).
+    env2 = _setup_open_notes_settlement(monkeypatch, tmp_path / "ended-author")
+    env2.write_seat("coord-turn", "running")
+    env2.write_seat("author-lead", "running")
+    env2.write_seat("author-task", "running", parent_task_id="author-lead", deputy="author-lead")
+    monkeypatch.setattr(recorder, "pr_review_facts", lambda *_a, **_k: attributed_facts)
+    env2.plane["down"] = True
+    rec2 = env2.write_review("lead12-coord2", reply=_cast2r_reply(), parent_task_id="coord-turn", deputy="coord-turn")
+    env2.verdict_record.mark(rec2)
+    (env2.tasks / "lead12-coord2.json").write_text(json.dumps(rec2), encoding="utf-8")
+    env2.verdict_record.settle(rec2)
+    assert env2.mail == []
+
+    env2.write_seat("author-task", "done", parent_task_id="author-lead", owner="author-lead", deputy="author-lead")
+    env2.plane["down"] = False
+    env2.verdict_record.settle(json.loads((env2.tasks / "lead12-coord2.json").read_text(encoding="utf-8")))
+    assert len(env2.mail) == 1
+    assert env2.mail[0]["recipients"] == ["author-lead"]
+
 
 
