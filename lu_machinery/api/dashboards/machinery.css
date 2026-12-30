@@ -1698,6 +1698,121 @@ table.acct-table td.acct-name {
   #owners-content .owner-times { display: none; }
 }
 
+/* ---- Health page (/telemetry) ---- */
+body[data-monitor-health] main { width: min(100%, 1360px); margin-inline: auto; padding: 12px clamp(10px, 2.5vw, 20px) 28px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; align-items: start; }
+body[data-monitor-health] .health-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+body[data-monitor-health] section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; min-width: 0; overflow-x: visible; }
+body[data-monitor-health] h2 { margin: 0 0 8px; font: 400 20px/1.25 Georgia, serif; color: var(--fg); display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 10px; }
+body[data-monitor-health] section.is-problem h2 { color: var(--bad); }
+body[data-monitor-health] h3 { margin: 10px 0 6px; font-size: 14px; color: var(--fg); }
+body[data-monitor-health] main :is(a, button, summary, input, select) { min-height: 44px; }
+body[data-monitor-health] main a { display: inline-flex; align-items: center; }
+body[data-monitor-health] .health-banner { grid-column: 1 / -1; border: 1px solid var(--warn); border-left: 4px solid var(--warn); border-radius: 10px; padding: 10px 14px; background: var(--warn-fill); color: var(--fg); font-size: 14px; }
+body[data-monitor-health] .health-banner[hidden] { display: none; }
+.health-lead-line { margin: 0 0 6px; font-size: 15px; font-weight: 600; color: var(--fg); overflow-wrap: anywhere; }
+.health-lead-line.is-ok { color: var(--ok); }
+.health-lead-line.is-bad { color: var(--bad); }
+.health-lead-line.is-warn { color: var(--warn); }
+.health-note { margin: 0 0 8px; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.health-fold { margin: 0; border-top: 1px solid var(--line); }
+.health-fold:first-child { border-top: 0; }
+.health-fold > summary { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 4px 0; color: var(--fg); list-style: none; cursor: pointer; font-size: 14.5px; }
+.health-fold > summary::-webkit-details-marker, .srv-row > summary::-webkit-details-marker, .health-card-fold > summary::-webkit-details-marker { display: none; }
+.fold-label { display: inline-flex; align-items: center; gap: 7px; min-width: 0; overflow-wrap: anywhere; }
+.fold-label::before { content: "\25B8"; color: var(--muted); font-size: 12px; width: 11px; flex: 0 0 auto; }
+details[open] > summary .fold-label::before { content: "\25BE"; }
+.fold-count { font-variant-numeric: tabular-nums; font-weight: 700; flex: 0 0 auto; white-space: nowrap; }
+.fold-count.is-bad { color: var(--bad); }
+.fold-count.is-warn { color: var(--warn); }
+.fold-count.is-muted { color: var(--muted); font-weight: 500; font-size: 13px; }
+body[data-monitor-health] .work-list { list-style: none; margin: 0 0 8px; padding: 0 0 0 14px; display: grid; gap: 6px; }
+.work-item { border: 1px solid var(--line); border-left: 3px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--bg); display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.work-item-top, .work-foot { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 10px; }
+.work-title { font-weight: 600; color: var(--fg); font-size: 14px; }
+.work-project { font-size: 12px; font-weight: 700; padding-left: 6px; border-left: 3px solid var(--muted); color: var(--fg); }
+.work-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; color: var(--muted); align-items: center; }
+.srv-list { display: grid; gap: 8px; }
+.srv-row { margin: 0; border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 8px; background: var(--bg); overflow: hidden; }
+.srv-row.is-ok { border-left-color: var(--ok); }
+.srv-row.is-warn { border-left-color: var(--warn); }
+.srv-row.is-bad { border-left-color: var(--bad); }
+.srv-row.is-unk { border-left-color: var(--unknown); }
+.srv-row > summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; align-items: center; padding: 8px 10px; list-style: none; cursor: pointer; }
+.srv-name { font-weight: 700; font-size: 14.5px; color: var(--fg); min-width: 0; overflow-wrap: anywhere; }
+.srv-state { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); font-size: 12px; font-weight: 700; white-space: nowrap; }
+.srv-state.is-ok { border-color: var(--ok); color: var(--ok); background: var(--ok-fill); }
+.srv-state.is-warn, .srv-state.is-bad { border-color: var(--warn); color: var(--warn); background: var(--warn-fill); }
+.srv-state.is-bad { border-color: var(--bad); color: var(--bad); }
+.srv-state.is-unk { border-color: var(--unknown); color: var(--unknown); background: var(--unknown-fill); }
+.srv-line2 { grid-column: 1 / -1; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; line-height: 1.35; overflow-wrap: anywhere; }
+.srv-body { padding: 8px 10px 10px; border-top: 1px solid var(--line); font-size: 13px; display: grid; gap: 6px; }
+.version-row { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 10px; font-size: 14px; }
+.version-label { color: var(--muted); font-weight: 600; }
+.health-folds-stack { background: transparent; border: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.health-card-fold { margin: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--card); overflow: hidden; }
+.health-card-fold > summary { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 10px; padding: 8px 12px; font-size: 14.5px; font-weight: 600; color: var(--fg); list-style: none; cursor: pointer; }
+.health-card-fold > summary .fold-meta { font-size: 13px; font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.health-card-fold > summary .fold-meta.is-warn { color: var(--warn); font-weight: 600; }
+.health-card-fold > summary .fold-meta.is-bad { color: var(--bad); font-weight: 600; }
+.health-fold-body { padding: 8px 12px 12px; border-top: 1px solid var(--line); overflow-x: auto; }
+body[data-monitor-health] .controls { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: end; margin: 4px 0 8px; }
+body[data-monitor-health] .controls label { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; color: var(--muted); min-width: 0; max-width: 100%; }
+body[data-monitor-health] .controls :is(input, select) { font: inherit; font-size: 14px; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; min-width: 8rem; max-width: 100%; }
+body[data-monitor-health] .btn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+body[data-monitor-health] button.primary { font: inherit; font-size: 14px; font-weight: 600; color: var(--bg); background: var(--link); border: 1px solid var(--link); border-radius: 8px; padding: 6px 14px; cursor: pointer; }
+body[data-monitor-health] button.link-btn { font: inherit; color: var(--link); background: none; border: 0; padding: 0; cursor: pointer; text-align: left; text-decoration: underline; overflow-wrap: anywhere; }
+body[data-monitor-health] .meta-strip { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; margin: 6px 0; font-size: 13px; }
+body[data-monitor-health] .source-meta { font-size: 12px; color: var(--muted); margin: 0 0 8px; overflow-wrap: anywhere; }
+body[data-monitor-health] .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; overflow-wrap: anywhere; }
+body[data-monitor-health] :is(.stage-grid, .summary-grid, .fault-grid) { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 8px; margin: 6px 0; }
+body[data-monitor-health] :is(.stage-tile, .summary-card, .fault-card) { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--bg); min-width: 0; overflow-wrap: anywhere; }
+body[data-monitor-health] .fault-card { border-left: 4px solid var(--unknown); }
+body[data-monitor-health] .fault-card.ok { border-left-color: var(--ok); }
+body[data-monitor-health] .fault-card.warn { border-left-color: var(--warn); }
+body[data-monitor-health] .stage-tile-name { font-size: 12px; color: var(--muted); font-weight: 600; }
+body[data-monitor-health] .stage-tile-val { font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; margin: 2px 0; }
+body[data-monitor-health] .stage-tile-sub { font-size: 12px; color: var(--muted); }
+body[data-monitor-health] .pipeline { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px 16px; margin: 8px 0; }
+body[data-monitor-health] .pstage { position: relative; border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; background: var(--bg); min-width: 0; }
+body[data-monitor-health] .pstage + .pstage::before { content: "\2192"; position: absolute; left: -14px; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 14px; }
+body[data-monitor-health] .pstage.ok { border-color: var(--ok); }
+body[data-monitor-health] .pstage.bad { border-color: var(--bad); }
+body[data-monitor-health] .pstage.warn { border-color: var(--warn); }
+body[data-monitor-health] .pstage.idle { border-style: dashed; background: transparent; }
+body[data-monitor-health] .pstage .stage-name { font-size: 12px; color: var(--muted); }
+body[data-monitor-health] .pstage .stage-state { font-size: 14px; font-weight: 600; margin-top: 2px; }
+body[data-monitor-health] .kv-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 13px; }
+body[data-monitor-health] .kv-list li { display: flex; justify-content: space-between; gap: 8px; }
+body[data-monitor-health] .kv-list .val { font-variant-numeric: tabular-nums; font-weight: 600; }
+body[data-monitor-health] .kv-list button.kv-btn { display: flex; flex-direction: column; justify-content: center; gap: 3px; width: 100%; font: inherit; color: inherit; background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 4px 6px; cursor: pointer; text-align: left; }
+body[data-monitor-health] .kv-list button.kv-btn:hover, body[data-monitor-health] .kv-list button.kv-btn.active { background: var(--soft); border-color: var(--link); }
+body[data-monitor-health] .kv-btn-row { display: flex; justify-content: space-between; gap: 8px; width: 100%; }
+body[data-monitor-health] .kv-bar { display: block; height: 4px; width: 100%; background: var(--line); border-radius: 2px; overflow: hidden; }
+body[data-monitor-health] .kv-bar > span { display: block; height: 100%; background: var(--bad); border-radius: 2px; }
+body[data-monitor-health] .links-box { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--bg); margin: 8px 0; }
+body[data-monitor-health] .links-row { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
+body[data-monitor-health] .query-list { display: grid; gap: 6px; margin-top: 6px; }
+body[data-monitor-health] .query-item code { display: inline-block; background: var(--card); border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; overflow-wrap: anywhere; }
+body[data-monitor-health] .subpanel { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
+body[data-monitor-health] .table-scroll { overflow-x: auto; max-width: 100%; }
+@media (min-width: 900px) {
+  body[data-monitor-health] main { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+}
+@media (max-width: 960px) {
+  body[data-monitor-health] .pipeline { grid-template-columns: repeat(6, minmax(115px, 1fr)); gap: 8px 16px; overflow-x: auto; padding-bottom: 4px; }
+}
+@media (max-width: 899px) {
+  body[data-monitor-health] .health-col { display: contents; }
+  body[data-monitor-health] #stale-banner { order: 1; }
+  body[data-monitor-health] #errors { order: 2; }
+  body[data-monitor-health] #servers { order: 3; }
+  body[data-monitor-health] #not-started { order: 4; }
+  body[data-monitor-health] #picker { order: 5; }
+  body[data-monitor-health] #more-health { order: 6; }
+  body[data-monitor-health] .controls label { flex: 1 1 100%; }
+  body[data-monitor-health] .controls :is(input, select) { width: 100%; min-width: 0; }
+}
+
 @media (forced-colors: active) {
   :is(a, button, input, select, summary, [tabindex]):focus-visible {
     outline: 2px solid Highlight;

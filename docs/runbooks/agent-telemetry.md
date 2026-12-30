@@ -423,23 +423,13 @@ task listing supports additional pages. Query defaults live in `QuerySettings` a
 
 ## Monitor UI (`/telemetry`)
 
-The Monitor page at `/telemetry` (`lu_machinery/api/dashboards/telemetry.html`) reads only `/api/telemetry/v1/*`:
+The Monitor Health page at `/telemetry` (`lu_machinery/api/dashboards/telemetry.html`) reads `/api/telemetry/v1/*` and `/api/ops/v1/tool-readiness`:
 
-- Leads with **Work health & failures** (`GET /api/telemetry/v1/errors?view=monitor`): started work that did not deliver, one line per piece of work in plain English (project, safe work summary, failed stage, observed symptom, known cause or `Cause unknown`, recorded owner or `Owner not recorded`, next check, and exact-attempt drill-down). Recovered work moves down; work cancelled on purpose is not counted as a failure.
-- Keeps **Work not started (refused before running)** apart, counted once per logical task with try count and whether it started later.
-- Keeps **Faults in measuring and reporting** apart: token & cost data freshness (reusing `TokenDataStale` copy and responsible role, marking cost unknown when stale or missing, and never reading the absence of an alert as proof of freshness), missing traces, log completeness, unclassified outcomes, and unrelated reporting/infrastructure alerts. Ages keep advancing while the tab stays open.
-- Shows **Time per stage for delivered work** (from `stage-aggregate`): queue, writing & uncovered execution (`authoring_other`), review, and non-overlapping CI, with complete/incomplete task denominators and explicit non-double-counting of concurrent review and CI.
-- Keeps run IDs, nonces, raw codes, and stage/code filters inside the **Attempt drill-down** and collapsed technical breakdown.
-- Lists recent visible tasks inside a collapsible section and fetches the next page when you select **Load more tasks**. Search and filters apply to the pages you have loaded. You can also open any visible `task_id` via `?task_id=<id>`.
-- The **Project** and **Server** selectors filter the health view (and **Server** filters the API queries). Trace links can connect events emitted on different servers. `unknown` is a separate choice for records with no attributed server.
-- Shows the selected task's timeline through admission, execution, review, CI, the merge group and the merge.
-  The page also shows PR trigger coverage, admission constraints, exact-attempt CI test failures, errors and
-  deploy regression checks.
-- **Process health** builds the [weekly process report](#weekly-process-report) when you ask for it. It shows each
-  core metric this week against last week, with item counts, unknown shares and the top bottleneck. For trusted
-  callers it links the Grafana process dashboard, which charts the weekly gauges as series.
-  A server-filtered report selects each metric's event cohort by emitter and uses linked events as evidence.
-  It withholds metrics from ledgers without server attribution. `--prom-out` exports the all-server report.
+- Leads in the first screen with **Failed work** (`GET /api/telemetry/v1/errors?view=monitor`) grouped as one closed line per plain cause with its count (tapping opens each failed piece of work once with its attempts counted, owner area name, local time, and timeline button), **Servers** (`GET /api/telemetry/v1/servers`) as two lines per server (well or not, then disk, memory and load in words and numbers for any number of servers), and the **Running version**.
+- Keeps **Work not started** apart from failed work, grouped by reason with try counts and whether each task started later.
+- Keeps **Filters**, **Measuring and reporting** (token freshness, missing traces, log completeness, unclassified outcomes, and unrelated alerts), **Time per stage**, **Single task**, **Recent tasks**, **Tests and release check**, **Tool checks** (`GET /api/ops/v1/tool-readiness`), **Weekly process report** (`GET /api/telemetry/v1/process-report`), and **Technical breakdown** closed by default with their count or one summary in the closed line.
+- Withholds readings older than their snapshot freshness limit instead of showing old figures as today's, announces that they are being read again, and automatically updates without a tap once the fresh reading arrives (waking the collector on demand per #4004).
+- Does not mount "Needs the owner" (which lives on Home only).
 - Inherits the exact `/api/telemetry/v1` caller boundary: untrusted callers see confirmed-public tasks only, receive uniform `404 not_found` for private/unclassified/unknown task IDs, and never receive host Grafana URLs.
 - Rebuilds no charting library; links to Grafana dashboards and Loki Explore are enabled only for trusted local callers when configured through host environment settings (never hardcoded to `localhost:PORT`):
   - `LU_GRAFANA_URL`: base `https://`/`http://` URL or root-relative prefix (e.g. `/grafana`); unset or invalid fails closed.

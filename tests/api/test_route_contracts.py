@@ -600,6 +600,7 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
             "/api/telemetry/v1/capacity",
             "/api/telemetry/v1/servers",
             "/api/telemetry/v1/process-report",
+            "/api/ops/v1/tool-readiness",
         },
     }
     assert set(expected_apis) == set(html_files)

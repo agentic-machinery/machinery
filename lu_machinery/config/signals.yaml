@@ -244,14 +244,14 @@ signals:
       - {kind: ui_predicate, ref: "telemetry.html:renderReportingFaultsSection"}
       - {kind: ui_predicate, ref: "telemetry.html:renderRawBreakdownDetails"}
       - {kind: ui_predicate, ref: "telemetry.html:renderErrors"}
-      - {kind: ui_predicate, ref: "telemetry.html:renderCapacityMeter"}
-      - {kind: ui_predicate, ref: "telemetry.html:renderServerCard"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderNotStarted"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderReadingNotice"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderTools"}
       - {kind: ui_predicate, ref: "telemetry.html:renderDeployCheck"}
       - {kind: ui_predicate, ref: "telemetry.html:renderProcessReport"}
       - {kind: ui_predicate, ref: "telemetry.html:renderChips"}
       - {kind: ui_predicate, ref: "telemetry.html:renderLogCompletenessNote"}
       - {kind: ui_predicate, ref: "telemetry.html:renderEntryDetails"}
-      - {kind: ui_predicate, ref: "telemetry.html:renderWorkRow"}
       - {kind: ui_predicate, ref: "telemetry.html:renderRefusedRow"}
 
   - id: operator-cli-signed-out

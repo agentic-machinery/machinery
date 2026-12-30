@@ -667,7 +667,7 @@ _CODE_COPY: dict[str, tuple[str, str, str | None]] = {
     "stdout_silence_timeout": ("Timed out with no output", "No output before the silence limit", None),
     "process_deadline_timeout": ("Timed out before finishing", "Exceeded the hard time limit", None),
     "placed_provider_deadline_timeout": ("Timed out before finishing", "Exceeded the placed provider time limit", None),
-    "scope_runtime_max_timeout": ("Timed out before finishing", "Exceeded systemd unit maximum runtime", None),
+    "scope_runtime_max_timeout": ("Timed out before finishing", "Exceeded the maximum run time", None),
     "initial_response_timeout": ("Timed out waiting for first response", "No initial response from the agent", "Check provider health."),
     "startup_gate_timeout": ("Timed out during startup", "Startup gate did not complete in time", "Check startup hook health."),
     "admission_lock_timeout": ("Timed out waiting for admission lock", "Another dispatch held the admission lock", "Check for wedged admission locks."),
@@ -730,8 +730,9 @@ def _stream_names() -> dict[str, str]:
         pass
     try:
         for row in load_config_data("coordinator_reporting.yaml").get("streams") or ():
-            if isinstance(row, dict) and type(row.get("epic")) is int and isinstance(n := row.get("name"), str) and n.strip():
-                names[f"epic:{row['epic']}"] = f"{n.strip()} coordinator"
+            area = row.get("area_name") or row.get("name") if isinstance(row, dict) else None
+            if isinstance(row, dict) and type(row.get("epic")) is int and isinstance(area, str) and area.strip():
+                names[f"epic:{row['epic']}"] = area.strip()
     except (OSError, KeyError, TypeError, ValueError, RuntimeError):
         pass
     return names
@@ -868,6 +869,9 @@ def _project_attribution(repo: str | None, visibility: str, ticket: object, mp: 
     return _proj("Project unknown", "unknown", note="Repository not in active catalog")
 
 
+_HEX_TASK_ID_RE = re.compile(r"^[0-9a-fA-F]{8,}$")
+
+
 def _work_label(item: dict[str, Any], project: dict[str, Any], drill: dict[str, Any], mp: api_config.MonitorProjects,
                 issue_titles: dict[tuple[str, int], str], pr_titles: dict[tuple[str, int], tuple[str, str | None]],
                 ) -> tuple[str, dict[str, str] | None]:
@@ -884,8 +888,10 @@ def _work_label(item: dict[str, Any], project: dict[str, Any], drill: dict[str, 
     if isinstance(ticket := item.get("ticket"), str) and "#" in ticket and (raw_num := ticket.rsplit("#", 1)[1]).isascii() and raw_num.isdigit() and (num := int(raw_num)) > 0 and slug:
         title = issue_titles.get((slug.lower(), num))
         return title or f"issue #{num}", {"label": f"#{num}", "url": f"https://github.com/{slug}/issues/{num}"}
-    if repo == "machinery" and slug and (ref := item.get("logical_task_id") or drill.get("requested_task_id") or drill.get("task_id")):
-        return str(ref), None
+    if repo == "machinery" and slug:
+        for candidate in (item.get("logical_task_id"), drill.get("requested_task_id"), drill.get("task_id")):
+            if isinstance(candidate, str) and candidate and not _HEX_TASK_ID_RE.match(candidate):
+                return candidate, None
     return "Recorded task", None
 
 
@@ -943,7 +949,7 @@ def _token_freshness_reading(ctx: MonitorContext, caller: telemetry_query.Caller
     copy = ops_router.alert_copy("TokenDataStale") or {
         "alertname": "TokenDataStale", "title": "Token usage readings are stale",
         "meaning": "Token usage data has not been updated in time.",
-        "next_step": "The infrastructure lane checks the usage collector and restores reporting.", "owner": "Monitor: API and pages",
+        "next_step": "Monitor: API and pages checks the usage collector and restores reporting.", "owner": "Monitor: API and pages",
     }
     bound_s = model_stats_router.FRESHNESS_BOUND_SECONDS
     alert_firing = (any(r.get("alertname") == "TokenDataStale" for r in alerts.get("alerts") or ())
@@ -1990,11 +1996,13 @@ def _server_health_reading(ctx: MonitorContext) -> dict[str, Any]:
             host_id=_bound_remote_host_id(second_key, len(remote_keys)),
         ),
     ]
+    _remote_ordinals = ("Third", "Fourth", "Fifth", "Sixth")
     for idx, key in enumerate(remote_keys[1:], start=2):
+        ordinal = _remote_ordinals[idx - 2] if idx - 2 < len(_remote_ordinals) else None
         servers.append(
             build_slot(
                 f"remote-{idx}",
-                f"Remote server {idx}",
+                f"{ordinal} server" if ordinal else f"Server {idx + 1}",
                 "node_remote",
                 key,
                 host_id=_bound_remote_host_id(key, len(remote_keys)),

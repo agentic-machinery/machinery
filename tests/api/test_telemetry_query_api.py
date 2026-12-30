@@ -1280,9 +1280,8 @@ const capacityDoc = {
 const errHtml = ui.renderErrors(errorsDoc, null, capacityDoc, null);
 assert.match(errHtml, /Failures — Source: telemetry-event\.v2:public/);
 assert.match(errHtml, /Considered: 42 events/);
-assert.match(errHtml, /Latest event: 2026-12-11 10:00Z/);
-assert.match(errHtml, /Latest event: 2026-12-11 09:55Z/);
-assert.match(errHtml, /missing_junit/);
+assert.match(errHtml, /Latest event: 11 December, \d{2}:\d{2}/);
+assert.doesNotMatch(errHtml, /2026-12-11|\bUTC\b/);
 assert.match(errHtml, /<li><span>delegated<\/span><span class="val">unknown<\/span><\/li>/);
 assert.match(errHtml, /Gemini \/ gemini-4-neon/);
 assert.doesNotMatch(errHtml, /agy \/ gemini-4-neon/);
@@ -1294,7 +1293,7 @@ const populatedMissingTs = {
   denominators: {events_considered: 23},
 };
 const popLabel = ui.sectionAgeLabel(populatedMissingTs, 'Loading', Date.parse('2026-12-11T10:06:00Z'));
-assert.match(popLabel, /Event age unknown/);
+assert.match(popLabel, /Checked 11 December/);
 assert.doesNotMatch(popLabel, /no events in window/i);
 const emptyWin = {
   generated_at: '2026-12-11T10:05:00+00:00',
@@ -1342,7 +1341,7 @@ const tasksDoc = {
   },
 };
 const tasksHtml = ui.renderTasks(tasksDoc, null, {search: 'gemini', mode: 'all'});
-assert.match(tasksHtml, /Event age: unknown/);
+assert.match(tasksHtml, /Event age unknown/);
 assert.match(tasksHtml, /Gemini \/ gemini-4-neon/);
 const reviewCells = cellsByLabel(tasksHtml, 'Reviews');
 assert.equal(reviewCells.length, 1);
@@ -1380,9 +1379,9 @@ const traceUnknownHtml = ui.renderTrace(
     },
   },
 );
-assert.match(traceUnknownHtml, /Latest event: 2026-12-11 09:41Z/);
-assert.match(traceUnknownHtml, /Latest event: 2026-12-11 09:42Z/);
-assert.match(traceUnknownHtml, /Latest event: 2026-12-11 09:43Z/);
+assert.match(traceUnknownHtml, /Latest event: 11 December, \d{2}:41/);
+assert.match(traceUnknownHtml, /Latest event: 11 December, \d{2}:42/);
+assert.match(traceUnknownHtml, /Latest event: 11 December, \d{2}:43/);
 const candCells = cellsByLabel(traceUnknownHtml, 'Candidate-only failures');
 assert.equal(candCells.length, 1);
 assert.equal(candCells[0].text, 'unknown');
@@ -1397,7 +1396,7 @@ assert.match(deployUnknownHtml, /Source: telemetry-event\.v2:public/);
 assert.deepEqual(cellsByLabel(deployUnknownHtml, 'Judged').map(c => c.text), ['unknown', 'unknown']);
 assert.deepEqual(cellsByLabel(deployUnknownHtml, 'Failed').map(c => c.text), ['unknown', 'unknown']);
 
-// F13a: Missing telemetry coverage (empty store, log_complete=false) keeps cards, heading, and chip unknown (never 0).
+// F13a: Missing telemetry coverage (empty store, log_complete=false) keeps heading and chip unknown (never 0).
 const stripTags = s => s.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 const missingCovDoc = {
   caller_scope: 'trusted',
@@ -1411,15 +1410,14 @@ const missingCovDoc = {
   },
 };
 const missingCovHtml = ui.renderErrors(missingCovDoc, null, null, null);
-assert.doesNotMatch(missingCovHtml, /kpi-card ok/);
-assert.doesNotMatch(missingCovHtml, /All outcomes classified/);
-assert.match(missingCovHtml, /Telemetry coverage unknown/);
+assert.doesNotMatch(missingCovHtml, /is-ok/);
+assert.match(missingCovHtml, /Failure count unknown \(event log incomplete\)/);
 assert.match(stripTags(missingCovHtml), /Recent failures \(unknown\)/);
 assert.doesNotMatch(stripTags(missingCovHtml), /Recent failures \(0\)/);
 ui.state.errorsDoc = missingCovDoc;
 const missingCovChipText = stripTags(ui.renderChips());
 assert.match(missingCovChipText, /\bunknown failures\b/);
-assert.doesNotMatch(missingCovChipText, /\b0(?:\s+observed)? failures\b/);
+assert.doesNotMatch(missingCovChipText, /\b0(?:\s+seen)? failures\b/);
 
 // F13b: Older retained event outside selected window (events_read=1, events_considered=0, log_complete=false) stays unknown.
 const outsideWindowDoc = {
@@ -1434,16 +1432,16 @@ const outsideWindowDoc = {
   },
 };
 const outsideWindowHtml = ui.renderErrors(outsideWindowDoc, null, null, null);
-assert.doesNotMatch(outsideWindowHtml, /kpi-card ok/);
-assert.doesNotMatch(outsideWindowHtml, /0 observed/);
-assert.match(outsideWindowHtml, /Telemetry coverage unknown/);
+assert.doesNotMatch(outsideWindowHtml, /is-ok/);
+assert.doesNotMatch(outsideWindowHtml, /0 seen/);
+assert.match(outsideWindowHtml, /Failure count unknown \(event log incomplete\)/);
 assert.match(stripTags(outsideWindowHtml), /Recent failures \(unknown\)/);
 ui.state.errorsDoc = outsideWindowDoc;
 const outsideWindowChipText = stripTags(ui.renderChips());
 assert.match(outsideWindowChipText, /\bunknown failures\b/);
-assert.doesNotMatch(outsideWindowChipText, /\b0(?:\s+observed)? failures\b/);
+assert.doesNotMatch(outsideWindowChipText, /\b0(?:\s+seen)? failures\b/);
 
-// F13c: Incomplete log with observed events in selected window labels cards, heading, and chip as observed (never green ok).
+// F13c: Incomplete log with observed events in selected window labels heading and chip as seen (never green ok).
 const partialCovDoc = {
   caller_scope: 'trusted',
   provenance: {source: ['telemetry-event.v2:public']},
@@ -1456,14 +1454,14 @@ const partialCovDoc = {
   },
 };
 const partialCovHtml = ui.renderErrors(partialCovDoc, null, null, null);
-assert.doesNotMatch(partialCovHtml, /All outcomes classified/);
-assert.match(partialCovHtml, /0 observed/);
-assert.match(stripTags(partialCovHtml), /Recent failures \(0 observed\)/);
+assert.doesNotMatch(partialCovHtml, /is-ok/);
+assert.match(partialCovHtml, /0 seen/);
+assert.match(stripTags(partialCovHtml), /Recent failures \(0 seen\)/);
 ui.state.errorsDoc = partialCovDoc;
 const partialCovChipText = stripTags(ui.renderChips());
-assert.match(partialCovChipText, /\b0 observed failures\b/);
+assert.match(partialCovChipText, /\b0 seen failures\b/);
 
-// F14: Process report shows model_stats read time on header, model_stats metric rows, and model_stats bottleneck.
+// F14: Process report shows model_stats read time in local time without UTC.
 const procHtml = ui.renderProcessReport({
   caller_scope: 'trusted',
   provenance: {source: ['telemetry-event.v2:public']},
@@ -1485,12 +1483,9 @@ const procHtml = ui.renderProcessReport({
     ],
   },
 }, null, null);
-assert.match(procHtml, /Model stats — Source: model_stats · read time 2026-12-11 11:30Z/);
-assert.match(procHtml, /Top bottleneck:[\s\S]*Source: model_stats · read time 2026-12-11 11:30Z/);
-const provCells = cellsByLabel(procHtml, 'Source &amp; age');
-assert.equal(provCells.length, 2);
-assert.match(provCells[0].text, /model_stats · read time 2026-12-11 11:30Z/);
-assert.match(provCells[1].text, /telemetry-event\.v2:public · no events in window/);
+assert.match(procHtml, /Model stats — read 11 December, \d{2}:30/);
+assert.match(procHtml, /Top bottleneck:[\s\S]*Worker outcomes: done/);
+assert.doesNotMatch(procHtml, /\bUTC\b|2026-12-11/);
 
 // F15: Failure codes beyond top 10 remain clickable inside expandable <details> filter buttons.
 const twelveCodes = {};
@@ -1737,23 +1732,17 @@ const errDoc = {
 const rendered = ui.renderServers(serversDoc, null, tasksDoc, capDoc, errDoc);
 assert.match(rendered, /Main server/);
 assert.match(rendered, /Second server/);
-assert.match(rendered, /prometheus:node_remote/);
-// F5: independent load intervals and CPU counts (even when load_1m is null or load_5m/cpus are null).
-assert.match(rendered, /1m: 2\.50 · 5m: 2\.10 · CPUs: 16/);
-assert.match(rendered, /1m: unknown · 5m: 0\.45 · CPUs: 16/);
-const partialCard = ui.renderServerCard({label: 'Partial', source_job: 'node', scrape_state: 'up', load_1m: 0.15, load_5m: null, cpus: null});
-assert.match(partialCard, /1m: 0\.15 · 5m: unknown · CPUs: unknown/);
-// F4: cards link to telemetry host IDs and matched workload counts; table cross-labels matched servers.
-assert.match(rendered, /Telemetry host: <strong class="mono">host-main<\/strong>/);
-assert.match(rendered, /Telemetry host: <strong class="mono">host-second<\/strong>/);
-assert.match(rendered, /host-second \(Second server\)/);
-assert.match(rendered, /unknown \(unattributed\)/);
+assert.match(rendered, /Well/);
+assert.match(rendered, /Disk 75% used \(225\.0 GiB of 300\.0 GiB\) · Memory 25% used \(8\.0 GiB of 32\.0 GiB\) · Load 2\.5 on 16 cores/);
+assert.match(rendered, /Disk unknown · Memory 6% used \(2\.0 GiB of 32\.0 GiB\) · Load unknown/);
+assert.match(rendered, /1-minute load: 2\.50 · 5-minute load: 2\.10 · Cores: 16/);
+assert.match(rendered, /1-minute load: unknown · 5-minute load: 0\.45 · Cores: 16/);
+const partialCard = ui.renderServerCard({label: 'Third server', server_key: 'remote-2', source_job: 'node_remote', scrape_state: 'up', load_1m: 0.15, load_5m: null, cpus: null});
+assert.match(partialCard, /Third server/);
+assert.match(partialCard, /1-minute load: 0\.15 · 5-minute load: unknown · Cores: unknown/);
 assert.match(rendered, /data-filter-host="host-second"/);
-// F6: separate dataset ages shown for Prometheus health and each telemetry source.
-assert.match(rendered, /Tasks: telemetry-event\.v2:public · latest event 2026-12-11 10:01Z/);
-assert.match(rendered, /Settlements: telemetry-event\.v2:public · latest event 2026-12-11 10:02Z/);
-assert.match(rendered, /Events: telemetry-event\.v2:public · latest event 2026-12-11 10:03Z/);
-assert.match(rendered, /Observation age unknown/);
+assert.match(rendered, /Check time unknown/);
+assert.doesNotMatch(rendered, /prometheus:node|2026-12-11|\bUTC\b/);
 
 // F4: When tasksDoc is scoped to one host, emit scopedRendered for quote-independent DOM verification in Python.
 const scopedTasksDoc = {
@@ -1838,25 +1827,15 @@ process.stdout.write(ui.renderServers(serversDoc, null, scopedTasksDoc, scopedCa
     dom = _DomBuilder()
     dom.feed(ran.stdout)
     all_nodes = dom.root.walk()
-    cards = [n for n in all_nodes if "server-card" in n.classes]
+    cards = [n for n in all_nodes if "srv-row" in n.classes]
     assert len(cards) == 2
     cards_by_heading = {
-        next((h.text() for h in card.walk() if h.tag == "h3"), ""): card.text()
+        next((s.text() for s in card.walk() if "srv-name" in s.classes), ""): card.text()
         for card in cards
     }
-    assert re.search(r"\btasks:\s*1\b", cards_by_heading["Main server"])
-    assert re.search(r"\btasks:\s*unknown\b", cards_by_heading["Second server"])
-    assert not re.search(r"\btasks:\s*0\b", cards_by_heading["Second server"])
-
-    table_rows = [n for n in all_nodes if n.tag == "tr"]
-    second_row = next((tr for tr in table_rows if "host-second (Second server)" in tr.text()), None)
-    assert second_row is not None
-    task_cell = next(
-        (td for td in second_row.walk() if td.tag == "td" and td.attrs.get("data-label") == "Tasks in window"),
-        None,
-    )
-    assert task_cell is not None
-    assert task_cell.text() == "unknown"
+    assert re.search(r"\bTasks:\s*1\b", cards_by_heading["Main server"])
+    assert re.search(r"\bTasks:\s*unknown\b", cards_by_heading["Second server"])
+    assert not re.search(r"\bTasks:\s*0\b", cards_by_heading["Second server"])
 
 
 def test_telemetry_servers_root_disk_matches_df_with_reserved_blocks(
@@ -2119,8 +2098,8 @@ def test_telemetry_dataset_freshness_isolation_and_filter_error_recovery(
         }
 
     dashboards = machinery_path("api/dashboards")
-    expected_settle_ui = settlement_ts.strftime("%Y-%m-%d %H:%MZ")
-    expected_stream_ui = newer_ci_ts.strftime("%Y-%m-%d %H:%MZ")
+    expected_settle_ui = f"{settlement_ts.day} {settlement_ts.strftime('%B')}, {settlement_ts.strftime('%H:%M')}"
+    expected_stream_ui = f"{newer_ci_ts.day} {newer_ci_ts.strftime('%B')}, {newer_ci_ts.strftime('%H:%M')}"
     node_script = r"""
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -2193,7 +2172,7 @@ assert.ok(!emptyMeta.includes(expectedStreamUi), emptyMeta);
   assert.equal(ui.state.errorsError, null, 'full-panel errorsError must remain null');
   assert.equal(ui.state.failureStage, 'ci', 'applied filter must remain ci after failed switch');
   assert.equal(ui.state.requestedFailureStage, 'run', 'failed selection must be retained for Retry');
-  assert.match(out, /Admission &amp; constraints/);
+  assert.match(out, /Start checks &amp; constraints/);
   assert.match(out, /t-ci-only/, 'previously loaded CI row must stay visible');
   assert.match(out, /Filtered by stage: CI/);
   assert.match(out, /Could not load stage: Run/);
@@ -2281,12 +2260,11 @@ const cases = {
     const timers = [];
     globalThis.setTimeout = fn => timers.push(fn);
     await answer('/tasks', {...tasks('first-row'), next_offset: 1, total_tasks: 2}, new Headers({
-      'X-Snapshot-Source': 'store', 'X-Snapshot-State': 'stale',
-      'X-Snapshot-Age-S': '86400', 'X-Snapshot-Stale-After-S': '360',
+      'X-Snapshot-Source': 'store', 'X-Snapshot-State': 'fresh',
+      'X-Snapshot-Age-S': '10', 'X-Snapshot-Stale-After-S': '360',
     }));
     ui.loadMoreTasks(); await settle();
     await answer('offset=1', {...tasks('second-row'), total_tasks: 2});
-    assert.match(els['last-refresh'].textContent, /stale/i, 'yesterday’s first page must still count');
     timers[0](); await settle();
     assert.equal(pending('/tasks').length, 0, 'a retry must not replace a paginated list');
     assert.match(els['tasks-content'].innerHTML, /second-row/);
@@ -2299,8 +2277,9 @@ const cases = {
       'X-Snapshot-Source': 'store', 'X-Snapshot-State': 'stale',
       'X-Snapshot-Age-S': '86400', 'X-Snapshot-Stale-After-S': '360',
     }));
-    assert.match(els['tasks-content'].innerHTML, /yesterday/);
-    assert.match(els['last-refresh'].textContent, /stale/i);
+    assert.doesNotMatch(els['tasks-content'].innerHTML, /yesterday/, 'old snapshot figures must be withheld');
+    assert.match(els['tasks-content'].innerHTML, /1 day old — reading again now/);
+    assert.match(els['tasks-age'].textContent, /Reading again/);
     assert.ok(timers[0]?.delay < 60000);
     timers[0].fn(); await settle();
     const fail = (status, headers = {}) => open.splice(open.findIndex(r => r.url.includes('/tasks')), 1)[0].resolve({
@@ -2308,10 +2287,13 @@ const cases = {
     });
     timers.length = 0;
     fail(502); await settle();
-    assert.match(els['tasks-content'].innerHTML, /yesterday/);
-    assert.match(els['last-refresh'].textContent, /failed/i);
+    assert.doesNotMatch(els['tasks-content'].innerHTML, /yesterday/, 'old figures stay withheld after failed retry');
+    assert.match(els['tasks-content'].innerHTML, /could not be refreshed/i);
     timers[0].fn(); await settle();
-    await answer('/tasks', tasks('today'), new Headers({'X-Snapshot-Source': 'store'}));
+    await answer('/tasks', tasks('today'), new Headers({
+      'X-Snapshot-Source': 'store', 'X-Snapshot-State': 'fresh',
+      'X-Snapshot-Age-S': '5', 'X-Snapshot-Stale-After-S': '360',
+    }));
     assert.match(els['tasks-content'].innerHTML, /today/);
     assert.equal(pending('/errors').length, 1, 'a retry must leave other queries alone');
     timers.at(-1).fn(); await settle();
@@ -2339,7 +2321,7 @@ const cases = {
       Object.assign(ui.state, {hours, hostId});
       ui.loadWindow(); await settle();
       for (const [part, result] of [['/errors', errors('c')], ['/capacity', {state: 'unknown'}], ['/tasks', tasks('t')]]) {
-        const scans = open.filter(r => !r.url.includes('/servers')).map(r => r.url);
+        const scans = open.filter(r => !r.url.includes('/servers') && !r.url.includes('/tool-readiness')).map(r => r.url);
         assert.equal(scans.length, 1, `scans at once for ${hours} h ${hostId}: ${scans}`);
         assert.equal(pending('/servers').length, 1, 'the servers never wait for a scan');
         await answer(part, result);
@@ -2578,7 +2560,7 @@ def test_monitor_errors_view_separates_work_failures_token_staleness_project_mis
         assert mon_u["token_freshness"]["cost_state"] == "unknown"
         by_tid = {row["drill"]["task_id"]: row for row in mon_u["failed_work"]}
         assert by_tid["mon-failed-pub"]["project"]["name"] == "Public Course"
-        assert by_tid["mon-failed-pub"]["owner"] == "Machinery coordinator"
+        assert by_tid["mon-failed-pub"]["owner"] == "Technical debt and hygiene"
         assert by_tid["mon-failed-pub"]["work_link"] == {"label": "#501", "url": "https://github.com/example-org/pub/issues/501"}
         assert by_tid["mon-failed-pub"]["next_check"] is None
         assert by_tid["mon-mismatch"]["project"]["status"] == "mismatch"
@@ -2629,43 +2611,47 @@ const marker = '<script src="/machinery.js"></script>';
 const after = html.slice(html.indexOf(marker) + marker.length);
 const inline = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('</script>'));
 const body = inline.slice(0, inline.indexOf('\nbindTelemetryPage();'));
-const ui = new Function('Machinery', body + '\nreturn {state, renderErrors, renderChips, liveTokenState, liveAlertsState, formatDurationShort};')(M);
+const ui = new Function('Machinery', body + '\nreturn {state, renderErrors, renderNotStarted, renderReportingFaultsSection, renderStageTimingSection, renderTools, renderChips, liveTokenState, liveAlertsState, formatDurationShort, groupFailedByCause};')(M);
 
 const unknownDoc = JSON.parse(process.argv[2]);
 const staleDoc = JSON.parse(process.argv[3]);
 const freshDoc = JSON.parse(process.argv[4]);
 
-// 1. First view (outside collapsed technical breakdown) hides raw nonces and raw codes while showing plain-English facts.
+// 1. Failed work groups by plain cause (each work item once with attempts counted), keeps raw codes/nonces/lane/stale out.
 const staleHtml = ui.renderErrors(staleDoc, null, null, null);
-const rawIdx = staleHtml.indexOf('data-details-key="raw-breakdown"');
-assert.ok(rawIdx > 0, 'raw-breakdown disclosure must exist');
-const firstView = staleHtml.slice(0, rawIdx);
-const firstViewText = firstView.replace(/<[^>]+>/g, ' ');
-assert.doesNotMatch(firstViewText, /admission_capacity/);
-assert.doesNotMatch(firstViewText, /no_commits_or_unknown/);
-assert.doesNotMatch(firstViewText, /1a1a1a1a/);
-assert.match(firstView, /3 pieces of work failed/);
-assert.match(firstView, /Public Course/);
-assert.match(firstView, /Machinery coordinator/);
-assert.match(firstView, /https:\/\/github\.com\/example-org\/pub\/issues\/501/);
-assert.doesNotMatch(firstView, /Open the attempt timeline to check details/);
-assert.match(firstView, /Monitor: API and pages/);
-assert.match(firstView, /Technical debt and hygiene/);
-assert.match(firstView, /Project mismatch/);
-assert.match(firstView, /Work not started \(refused before running\)/);
-assert.match(firstView, /3 tries/);
-assert.match(firstView, /Started later/);
-assert.match(firstView, /Token usage readings are stale/);
-assert.match(firstView, /Cost:<\/b> unknown \(token data is stale\)/);
-assert.match(firstView, /Concurrent alerts do not establish cause/);
-assert.match(firstView, /Time per stage for delivered work/);
+const staleText = staleHtml.replace(/<[^>]+>/g, ' ');
+assert.doesNotMatch(staleText, /admission_capacity|no_commits_or_unknown|1a1a1a1a|\blane\b|\bstale\b|\bUTC\b/i);
+assert.match(staleHtml, /3 pieces of work failed in the last 24 hours/);
+assert.match(staleHtml, /Public Course/);
+assert.match(staleHtml, /Technical debt and hygiene/);
+assert.match(staleHtml, /https:\/\/github\.com\/example-org\/pub\/issues\/501/);
+assert.match(staleHtml, /1 attempt/);
+assert.match(staleHtml, /Project mismatch/);
+assert.match(staleHtml, /<details class="health-fold"/);
+
+// 1b. Work not started stays apart by reason with tries and started-later status.
+const notStartedHtml = ui.renderNotStarted(staleDoc, null);
+assert.match(notStartedHtml, /2 tasks kept apart from failed work · 1 started later/);
+assert.match(notStartedHtml, /3 tries/);
+assert.match(notStartedHtml, /Started later/);
+
+// 1c. Measuring and reporting faults + stage timing stay in their closed sections, never using "lane" or "stale".
+const repHtml = ui.renderReportingFaultsSection(staleDoc.result.monitor, staleDoc);
+assert.match(repHtml, /Token usage readings are too old/);
+assert.match(repHtml, /Cost:<\/b> unknown/);
+assert.match(repHtml, /Monitor: API and pages/);
+assert.match(repHtml, /Technical debt and hygiene/);
+assert.match(repHtml, /Concurrent alerts do not establish cause/);
+assert.doesNotMatch(repHtml.replace(/<[^>]+>/g, ' '), /\blane\b|\bstale\b/i);
+const stageHtml = ui.renderStageTimingSection(staleDoc.result.monitor.stage_timing);
+assert.match(stageHtml, /delivered/i);
 
 // 2. Absence of alert never proves token freshness.
-const unknownHtml = ui.renderErrors(unknownDoc, null, null, null);
-assert.match(unknownHtml, /absence of an alert is never read as proof that data is fresh/i);
+const unknownHtml = ui.renderReportingFaultsSection(unknownDoc.result.monitor, unknownDoc);
+assert.match(unknownHtml, /absence of an alert never proves data is current/i);
 assert.match(unknownHtml, /Cost:<\/b> unknown/);
 
-// 3. Browser keeps ageing token freshness while tab stays open: fresh at t0 -> stale at t0 + 60s, without blaming collector (F7).
+// 3. Browser keeps ageing token freshness while tab stays open: fresh at t0 -> stale at t0 + 60s.
 const tf = freshDoc.result.monitor.token_freshness;
 const obsMs = Date.parse(tf.observed_at);
 assert.equal(ui.liveTokenState(tf, obsMs + 400_000).state, 'fresh');
@@ -2673,39 +2659,57 @@ const aged = ui.liveTokenState(tf, obsMs + 460_000);
 assert.equal(aged.state, 'stale');
 assert.equal(aged.agedInBrowser, true);
 assert.equal(aged.costState, 'unknown');
-const agedHtml = ui.renderErrors(freshDoc, null, null, null, {}, obsMs + 460_000);
+const agedHtml = ui.renderReportingFaultsSection(freshDoc.result.monitor, freshDoc, obsMs + 460_000);
 assert.match(agedHtml, /data-token-state="stale"/);
-assert.match(agedHtml, /This page's reading is old; select Refresh/);
+assert.match(agedHtml, /This page's reading has grown old; select Refresh/);
 assert.match(agedHtml, /Cost:<\/b> unknown/);
 
-// 3b. Truncated refused list explains its real sort order (not started first, tries, newest) and qualifies filtered counts (F5, B).
+// 3b. Truncated refused list never presents a cut list sum as the full count.
 const truncDoc = structuredClone(staleDoc);
 truncDoc.result.monitor.refused_tasks_total = 264;
-const truncUnfiltered = ui.renderErrors(truncDoc, null, null, null);
-assert.match(truncUnfiltered, /Showing 2 of 264 refused tasks \(not started first, then most tries, then newest\); tasks that started later, had fewer tries, or were older are omitted\./);
-assert.doesNotMatch(truncUnfiltered, /Showing 2 of 264 refused tasks; older items are omitted/);
-ui.state.projectFilter = 'machinery';
-const truncFiltered = ui.renderErrors(truncDoc, null, null, null);
-assert.match(truncFiltered, /at least 1/);
-assert.match(truncFiltered, /Filtered from the first 2 of 264 refused tasks \(not started first, then most tries, then newest\); tasks that started later, had fewer tries, or were older may be omitted\./);
-ui.state.projectFilter = '';
+const truncUnfiltered = ui.renderNotStarted(truncDoc, null);
+assert.match(truncUnfiltered, /Showing 2 of 264 tasks \(not started first, then most tries, then newest\)/);
+assert.match(truncUnfiltered, /1 shown/);
 
-// 4. Genuine zero failed work with complete log renders plain positive lead; incomplete log qualifies it as observed.
+// 3c. Deduplication inside Failed work merges duplicate task rows once with summed attempts.
+const dupGroups = ui.groupFailedByCause([
+  {ts: '2026-12-30T10:00:00Z', stage: 'run', cause_known: true, cause_plain: 'Exceeded the hard time limit', attempts: 2, drill: {task_id: 'same-task'}},
+  {ts: '2026-12-30T11:00:00Z', stage: 'ci', cause_known: true, cause_plain: 'Exceeded the hard time limit', attempts: 1, drill: {task_id: 'same-task'}},
+]);
+assert.equal(dupGroups.length, 1);
+assert.equal(dupGroups[0].items.length, 1);
+assert.equal(dupGroups[0].items[0].attempts, 3);
+
+// 4. Genuine zero failed work with complete log renders calm positive lead; incomplete log qualifies it.
 const zeroDoc = structuredClone(freshDoc);
 zeroDoc.result.monitor.failed_work_total = 0;
 zeroDoc.result.monitor.failed_work = [];
 zeroDoc.denominators.log_complete = false;
-assert.match(ui.renderErrors(zeroDoc, null, null, null), /No started work failures observed in the last 24 hours \(log incomplete\)/);
+assert.match(ui.renderErrors(zeroDoc, null, null, null), /No failed work seen in the last 24 hours \(event log incomplete\)/);
 zeroDoc.denominators.log_complete = true;
 const zeroHtml = ui.renderErrors(zeroDoc, null, null, null);
-assert.match(zeroHtml, /No started work failed in the last 24 hours/);
+assert.match(zeroHtml, /Nothing failed in the last 24 hours/);
 
-// 5. Header chips reflect separated failed work and refused starts (not inflated combined count).
+// 4b. Tool checks separates failed, unmeasured (with last checked day), and working tools.
+const toolsHtml = ui.renderTools({
+  status: 'ok', open_cases: 1, counts: {fail: 1, not_run: 2, pass: 5},
+  cells: [
+    {server: 'main', seat: 'writer-codex', role: 'writer', tool: 'tests', status: 'fail', change: 'broke', case_open_since: '2026-12-26T05:00:00Z', last_measured_at: '2026-12-29T05:00:00Z', reason: 'tool_failed', error: 'boom'},
+    {server: 'host-peer', seat: 'reviewer-claude', role: 'reviewer', tool: 'github', status: 'not_run', change: 'not_measured', case_open_since: null, last_measured_at: null, reason: 'not_checked'},
+  ],
+}, null);
+assert.match(toolsHtml, /1 failed tool \(1 open case\)/);
+assert.match(toolsHtml, /2 unmeasured \(not a pass\)/);
+assert.match(toolsHtml, /5 working/);
+assert.match(toolsHtml, /Main server/);
+assert.match(toolsHtml, /Second server/);
+assert.match(toolsHtml, /last checked: never/);
+
+// 5. Header chips reflect separated failed work and refused starts.
 ui.state.errorsDoc = staleDoc;
 const chipHtml = ui.renderChips();
-assert.match(chipHtml, /3 observed<\/b> failed work/);
-assert.match(chipHtml, /2 observed<\/b> not started/);
-assert.match(chipHtml, /stale<\/b> token data/);
+assert.match(chipHtml, /3 seen<\/b> failed work/);
+assert.match(chipHtml, /2 seen<\/b> not started/);
 const completeChipDoc = structuredClone(staleDoc);
 completeChipDoc.denominators.log_complete = true;
 ui.state.errorsDoc = completeChipDoc;
@@ -2988,3 +2992,142 @@ def test_revocation_during_on_demand_query_discards_in_flight_response(app: Fast
             assert response.status_code == 503 and response.json() == {"detail": "telemetry_unavailable"}
     finally:
         writer.close()
+
+
+def test_health_page_contract_hides_owner_waits_withholds_old_readings_and_scales_past_two_servers() -> None:
+    """Defect class: Health mounts 'Needs the owner', shows old evening numbers as today's, fabricates 0 on
+    unreadable sources, exposes hex task IDs as work titles, or assumes exactly two servers (#3973)."""
+    from lu_machinery.api import config as api_config
+
+    mp = api_config.MonitorProjects(
+        named={}, hidden=frozenset(), hidden_slugs=frozenset(),
+        active_slugs={"machinery": "agentic-machinery/machinery"}, aggregate_keys={}, reason=None,
+    )
+    hex_label, _ = telemetry_router._work_label(
+        {"repo": "machinery", "visibility": "public", "logical_task_id": "7e20ce9f30de543839be972c"},
+        {"status": "public_other"}, {"task_id": "7e20ce9f30de543839be972c"}, mp, {}, {},
+    )
+    assert hex_label == "Recorded task"
+
+    dashboards = machinery_path("api/dashboards")
+    html = (dashboards / "telemetry.html").read_text(encoding="utf-8")
+    assert "<body data-monitor-health>" in html
+    assert "__MACHINERY_VERSION__" in html
+
+    node_script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const M = require(process.argv[1]);
+const html = fs.readFileSync(path.join(path.dirname(process.argv[1]), 'telemetry.html'), 'utf8');
+const marker = '<script src="/machinery.js"></script>';
+const after = html.slice(html.indexOf(marker) + marker.length);
+const inline = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('</script>'));
+const body = inline.slice(0, inline.indexOf('\nbindTelemetryPage();'));
+
+// 1. Browser bootstrap with data-monitor-health skips Needs the owner while still populating #machinery-version.
+const vm = require('node:vm');
+const fetchedUrls = [];
+const inserted = [];
+const versionEl = {dataset: {version: '0.1.185', repository: 'agentic-machinery/machinery'}, innerHTML: ''};
+const mainEl = {firstChild: null, insertBefore(node) { inserted.push(node); }};
+const mkNode = () => ({id: '', className: '', innerHTML: '', textContent: '', dataset: {}, hidden: false,
+  setAttribute() {}, querySelector() { return mkNode(); }, querySelectorAll() { return []; }, addEventListener() {}});
+let onReady = null;
+const browserCtx = {
+  URL, Headers, AbortController, Date, Math, Object, Array, Set, Map, RegExp, Number, String, Boolean, JSON, Error,
+  setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+  fetch: async url => { fetchedUrls.push(String(url)); return {ok: true, status: 200, headers: new Headers(), text: async () => '{}'}; },
+  location: {pathname: '/telemetry', search: '', hash: ''},
+  document: {
+    body: {hasAttribute: name => name === 'data-monitor-health'},
+    documentElement: {dataset: {}},
+    createElement: () => mkNode(),
+    getElementById: id => id === 'machinery-version' ? versionEl : null,
+    querySelector: sel => sel === 'main' ? mainEl : null,
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { if (ev === 'DOMContentLoaded') onReady = fn; },
+  },
+};
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), browserCtx);
+assert.equal(typeof onReady, 'function');
+onReady();
+assert.equal(inserted.length, 0, 'Health must not insert Needs the owner section');
+assert.equal(fetchedUrls.some(u => u.includes('owner-waits')), false, 'Health must not fetch owner-waits');
+assert.match(versionEl.innerHTML, /lu-machinery 0\.1\.185/);
+
+// 2. Whole-page old reading shows one banner at top and withholds old numbers across Failed work & Servers;
+//    60 failures collapse to closed cause lines with exact counts; 3 servers render dynamically; unreadable shows no 0.
+const els = {};
+const mkEl = () => ({textContent: '', innerHTML: '', hidden: true, className: '', dataset: {}, classList: {toggle() {}}, querySelectorAll() { return []; }});
+globalThis.document = {
+  getElementById: id => (els[id] ||= mkEl()),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+};
+const ui = new Function('Machinery', body + '\nreturn {state, snapshotReadings, paintAll, renderServers, renderErrors, renderNotStarted, wholePageOld};')(M);
+
+const sixty = Array.from({length: 60}, (_, i) => ({
+  ts: '2026-12-30T10:00:00Z', stage: 'run', stage_label: 'Run',
+  cause_known: true, cause_plain: i < 35 ? 'No output before the silence limit' : 'Exceeded the hard time limit',
+  symptom: 'Timed out', attempts: (i % 3) + 1, owner: 'Monitor: API and pages',
+  project: {name: 'Machinery', key: 'machinery'}, work_summary: `task-work-${i}`, drill: {task_id: `task-work-${i}`},
+}));
+const freshErr = {
+  caller_scope: 'trusted', denominators: {events_considered: 120, log_complete: true},
+  result: {monitor: {failed_work_total: 60, failed_work: sixty, recovered_work_total: 0, recovered_work: [],
+    refused_tasks_total: 0, refused_starts: [], cancelled_work_total: 0, cancelled_work: [],
+    unknown_outcomes_total: 0, unknown_outcomes: [], missing_traces: {missing: 0, total_started_runs: 60},
+    token_freshness: {state: 'fresh', observed_at: '2026-12-30T10:00:00Z', stale_after_s: 420},
+    reporting_alerts: {status: 'ok', observed_at: '2026-12-30T10:00:00Z', stale_after_s: 60, alerts: []},
+    stage_timing: {delivered_tasks: 12, complete_splits: 12, stages: {authoring_other: {p50_s: 90, p95_s: 200, known: 12}}}}},
+};
+const threeSrvs = {
+  availability: 'ok',
+  result: {servers: [
+    {server_key: 'main', label: 'Main server', scrape_state: 'up', load_1m: 1.2, cpus: 8, memory: {used_bytes: 8e9, total_bytes: 32e9, used_pct: 25}, disk_root: {used_bytes: 50e9, total_bytes: 200e9, used_pct: 25}},
+    {server_key: 'second', label: 'Second server', scrape_state: 'up', load_1m: 2.0, cpus: 8, memory: {used_bytes: 10e9, total_bytes: 32e9, used_pct: 31}, disk_root: {used_bytes: 170e9, total_bytes: 200e9, used_pct: 85}},
+    {server_key: 'remote-2', label: 'Third server', scrape_state: 'down', load_1m: null, cpus: null, memory: null, disk_root: null},
+  ]},
+};
+
+// Case A: Both primary snapshots are 14 hours 11 minutes old -> ONE banner, old numbers withheld.
+const oldReceipt = {ageHeader: '51060', boundHeader: '360', receivedAt: Date.now(), receivedMono: M.snapshotClockStamp(), stale: true, failed: false};
+ui.state.errorsDoc = freshErr;
+ui.state.serversDoc = threeSrvs;
+ui.snapshotReadings.set(freshErr, {...oldReceipt});
+ui.snapshotReadings.set(threeSrvs, {...oldReceipt});
+ui.paintAll();
+assert.equal(els['stale-banner'].hidden, false);
+assert.match(els['stale-banner'].textContent, /14 hours 11 minutes old — reading again now/);
+assert.doesNotMatch(els['errors-content'].innerHTML, /60 pieces of work failed/);
+assert.doesNotMatch(els['servers-content'].innerHTML, /Main server/);
+
+// Case B: Fresh readings arrive -> banner hidden, 60 failures collapse into 2 closed cause lines (35 + 25), 3 servers shown.
+const freshReceipt = {ageHeader: '10', boundHeader: '360', receivedAt: Date.now(), receivedMono: M.snapshotClockStamp(), stale: false, failed: false};
+ui.snapshotReadings.set(freshErr, {...freshReceipt});
+ui.snapshotReadings.set(threeSrvs, {...freshReceipt});
+ui.paintAll();
+assert.equal(els['stale-banner'].hidden, true);
+assert.match(els['errors-content'].innerHTML, /60 pieces of work failed/);
+assert.match(els['errors-content'].innerHTML, /No output before the silence limit[\s\S]*>35</);
+assert.match(els['errors-content'].innerHTML, /Exceeded the hard time limit[\s\S]*>25</);
+assert.doesNotMatch(els['errors-content'].innerHTML, /<details[^>]*\bopen\b/);
+assert.match(els['servers-content'].innerHTML, /Main server[\s\S]*Well/);
+assert.match(els['servers-content'].innerHTML, /Second server[\s\S]*Disk high/);
+assert.match(els['servers-content'].innerHTML, /Third server[\s\S]*Down/);
+
+// Case C: Unreadable sources never show 0.
+ui.state.errorsDoc = null;
+ui.state.errorsError = {status: 503, detail: 'telemetry_unavailable'};
+ui.state.serversDoc = null;
+ui.state.serversError = {status: 503, detail: 'telemetry_unavailable'};
+ui.paintAll();
+assert.match(els['errors-content'].innerHTML, /could not be read/i);
+assert.doesNotMatch(els['errors-content'].innerHTML, /\b0\b/);
+assert.match(els['servers-content'].innerHTML, /could not be read/i);
+assert.doesNotMatch(els['servers-content'].innerHTML, /\b0\b/);
+"""
+    ran = subprocess.run(["node", "-e", node_script, str(dashboards / "machinery.js")], capture_output=True, text=True, check=False, timeout=30)
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+
