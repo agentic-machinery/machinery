@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
-import html
 import json
 import os
 import posixpath
@@ -2555,9 +2554,15 @@ def _open_notes_line(
     parts: list[str] = []
     for item, _ in residual_items:
         raw = (titles or {}).get(item)
-        clean = " ".join(raw.split())[:80] if isinstance(raw, str) else ""
-        clean = re.sub(r"([\\`*_\[\]()~|])", r"\\\1", html.escape(clean, quote=False))
-        parts.append(f"{item} ({clean})" if clean else item)
+        clean = " ".join(raw.split())[:80].rstrip() if isinstance(raw, str) else ""
+        for pfx in (MARKER_PREFIX, REVIEW_ROUND_EXTENSION_MARKER_PREFIX):
+            clean = clean.replace(pfx, "&lt;" + pfx[1:])
+        if clean:
+            fence = "`" * (max((len(m.group(0)) for m in re.finditer(r"`+", clean)), default=0) + 1)
+            pad = " " if clean.startswith("`") or clean.endswith("`") else ""
+            parts.append(f"{item} ({fence}{pad}{clean}{pad}{fence})")
+        else:
+            parts.append(item)
     return f"Approved with {n} open {noun} ({priorities}, not blocking): {', '.join(parts)}. {action}\n\n"
 
 

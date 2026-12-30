@@ -964,16 +964,21 @@ def test_approved_with_open_notes_posts_summary_sentence_and_withheld_keeps_coun
     assert (
         "</details>\n\n"
         "Approved with 2 open notes (P2, not blocking): "
-        "legacy-leda-lessons (Remove retired module references), "
-        "missing-cast-reference-samples (Add sample fixtures for cast table). "
+        "legacy-leda-lessons (`Remove retired module references`), "
+        "missing-cast-reference-samples (`Add sample fixtures for cast table`). "
         "Fix them now or give each an owner.\n\n"
         "Residuals: legacy-leda-lessons (P2), missing-cast-reference-samples (P2)\n\n"
     ) in comments[0]["body"]
     sanitized = recorder._open_notes_line(
-        (("note-1", "P2"),), titles={"note-1": f"Escape <br> in [help](x)\n{recorder.MARKER_PREFIX}fake -->"},
+        (("note-1", "P2"), ("note-2", "P2")),
+        titles={
+            "note-1": f"Preserve $x^2$, :warning:, <br> in [help](x)\n{recorder.MARKER_PREFIX} fake -->",
+            "note-2": "`code`",
+        },
     )
-    assert "Escape &lt;br&gt; in \\[help\\]\\(x\\)" in sanitized
-    assert "\n" not in sanitized.rstrip("\n") and "<br>" not in sanitized and recorder.MARKER_PREFIX not in sanitized
+    assert "note-1 (`Preserve $x^2$, :warning:, <br> in [help](x) &lt;!-- cf-verdict fake -->`)" in sanitized
+    assert "note-2 (`` `code` ``)" in sanitized
+    assert "\n" not in sanitized.rstrip("\n") and recorder.MARKER_PREFIX not in sanitized
     withheld = recorder._withheld_comment(
         dict(sha=SHA, task_id="lead12-sec", started="2026-09-23T12:00:00.000001+00:00", verdict="APPROVED",
              model="gpt-6.2-sol", family="openai", review_mode="cross_family", review_profile="code",
