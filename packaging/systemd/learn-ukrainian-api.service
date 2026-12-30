@@ -16,7 +16,7 @@ Environment=PYTHONUNBUFFERED=1
 # log configuration ships inside the release, so its path is resolved at start.
 Environment=LU_PRODUCT_ROOT=@REPO_ROOT@
 Environment=LEARN_UKRAINIAN_PRIMARY_REPO_ROOT=@REPO_ROOT@
-ExecStart=@REPO_ROOT@/.venv/bin/python -c "import sys, scripts, uvicorn; from lu_machinery.common.repo_root import machinery_path; sys.argv[1:1] = ['--log-config', str(machinery_path('api/logging.json'))]; uvicorn.main()" lu_machinery.api.main:app --host 127.0.0.1 --port 8765 --timeout-graceful-shutdown 8
+ExecStart=@REPO_ROOT@/.venv/bin/python -c "import sys, scripts, uvicorn; from lu_machinery.common.repo_root import machinery_path; sys.argv[1:1] = ['--log-config', str(machinery_path('api/logging.json'))]; uvicorn.main()" lu_machinery.api.main:app --host 127.0.0.1 --port 8765 --no-proxy-headers --timeout-graceful-shutdown 8
 Restart=on-failure
 RestartSec=5
 

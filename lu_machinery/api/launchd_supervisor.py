@@ -539,6 +539,7 @@ def _prepare_api_command(repo_root: Path, *, live_mode: bool, port: int) -> tupl
         "127.0.0.1",
         "--port",
         str(port),
+        "--no-proxy-headers",
         "--log-config",
         os.fspath(machinery_path("api/logging.json")),
         "--timeout-graceful-shutdown",
