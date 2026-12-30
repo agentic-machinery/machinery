@@ -63,7 +63,7 @@ def _drop_scripts() -> None:
             del sys.modules[name]
 
 
-def _forget(product: Path) -> None:
+def _forget(product: Path, keep_app: object | None = None) -> None:
     _drop_scripts()
     del product
     config = sys.modules.get("lu_machinery.api.config")
@@ -74,8 +74,19 @@ def _forget(product: Path) -> None:
     if context is not None and hasattr(context, "_cached_production_context"):
         context._cached_production_context.cache_clear()
     main = sys.modules.get("lu_machinery.api.main")
-    if main is not None:
-        vars(main).pop("app", None)
+    if main is not None and vars(main).get("app") is not keep_app:
+        # Stop the discarded app's background jobs while they can still be found through it.
+        main.reset_detached_orient_state_for_tests()
+        if keep_app is None:
+            del vars(main)["app"]
+        else:
+            vars(main)["app"] = keep_app
+
+
+def _shared_app() -> object | None:
+    """The Monitor app that exists already; a test module may hold a client of it since collection."""
+    main = sys.modules.get("lu_machinery.api.main")
+    return None if main is None else vars(main).get("app")
 
 
 @pytest.fixture(autouse=True)
@@ -90,8 +101,9 @@ def release_monitor_app(monkeypatch):
 
     for name in ("_atlas", "_fleet_batches", "_product"):
         monkeypatch.setattr(product_contribution, name, getattr(product_contribution, name))
+    before = _shared_app()
     yield
-    _forget(Path("."))
+    _forget(Path("."), before)
 
 
 @pytest.fixture(scope="module")
@@ -112,6 +124,7 @@ def monitor_roots(tmp_path_factory: pytest.TempPathFactory):
     previous = {name: os.environ.get(name) for name in names}
     os.environ["LU_PRODUCT_ROOT"] = str(product)
     os.environ["LEARN_UKRAINIAN_PRIMARY_REPO_ROOT"] = str(primary)
+    before = _shared_app()
     _forget(product)
     yield
     for name, value in previous.items():
@@ -119,4 +132,4 @@ def monitor_roots(tmp_path_factory: pytest.TempPathFactory):
             os.environ.pop(name, None)
         else:
             os.environ[name] = value
-    _forget(product)
+    _forget(product, before)

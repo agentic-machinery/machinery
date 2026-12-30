@@ -7,7 +7,9 @@ import json
 import shlex
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -359,3 +361,54 @@ def test_pool_pace_renders_spend_down_and_credit_used_up_for_codex_a(
     _reader(monkeypatch, unmeasured, expected=pool_cmd)
     refused = cto_report.render("Codex a: {{pool_pace codex:a}}\n")
     assert refused == cto_report.RefusedDraft("unknown_reading", "pool_pace", shlex.join(pool_cmd))
+
+
+def test_release_monitor_app_keeps_preexisting_app_and_monitor_roots_restores_it(tmp_path, tmp_path_factory) -> None:
+    """Defect class (#3973): control-plane fixture teardown drops a Monitor app collected by another module."""
+    import lu_machinery.api.main as api_main
+    from lu_machinery.api.monitor_context import fixture_context
+    from tests.control_plane.conftest import monitor_roots, release_monitor_app
+
+    existing = SimpleNamespace(state=SimpleNamespace(ctx=fixture_context(tmp_path)))
+    with pytest.MonkeyPatch.context() as outer, pytest.MonkeyPatch.context() as inner:
+        outer.setitem(vars(api_main), "app", existing)
+        gen = release_monitor_app.__wrapped__(inner)
+        next(gen)
+        with pytest.raises(StopIteration):
+            next(gen)
+        assert vars(api_main).get("app") is existing
+
+        roots = monitor_roots.__wrapped__(tmp_path_factory)
+        try:
+            next(roots)
+            assert "app" not in vars(api_main)
+        finally:
+            with pytest.raises(StopIteration):
+                next(roots)
+        assert vars(api_main).get("app") is existing
+
+
+def test_release_monitor_app_drains_jobs_of_discarded_app(tmp_path) -> None:
+    """Defect class (#3973): dropping a test-built Monitor app without draining leaves detached orient jobs orphaned."""
+    import lu_machinery.api.main as api_main
+    from lu_machinery.api.monitor_context import fixture_context
+    from tests.control_plane.conftest import release_monitor_app
+
+    ctx = fixture_context(tmp_path)
+    with pytest.MonkeyPatch.context() as outer, pytest.MonkeyPatch.context() as inner:
+        outer.delitem(vars(api_main), "app", raising=False)
+        try:
+            gen = release_monitor_app.__wrapped__(inner)
+            next(gen)
+            vars(api_main)["app"] = SimpleNamespace(state=SimpleNamespace(ctx=ctx))
+            started = threading.Event()
+            worker = api_main._schedule_detached_orient_refresh(
+                "probe", lambda: (started.set(), {"ok": True})[1], api_main._orient_state(ctx), collect_slot=False
+            )
+            assert started.wait(5)
+            with pytest.raises(StopIteration):
+                next(gen)
+            state = api_main._orient_state(ctx)
+            assert "app" not in vars(api_main) and not worker.is_alive() and not state.refresh_threads and not state.values
+        finally:
+            api_main.reset_detached_orient_state_for_tests(ctx)
