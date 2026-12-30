@@ -20,14 +20,11 @@ leave `deleted` empty. Clearing the checkbox enables deletion. Scheduled
 runs still delete eligible branches. The other repositories have their
 own workflows. Check their inputs before starting a manual run.
 
-A dry run spends one additional read within the same budget to query the
-default ref through the discovery batch. Check `default_protection` in the
-summary against a known protected default branch. The `rest` flag comes
-from the branch API. GraphQL supplies `classic` (a classic rule is visible)
-and `rules` (the active rule count). A changed ref, malformed result or
-disagreement between REST and combined GraphQL protection fails the preview.
-A successful preview on an unprotected branch cannot prove visibility of
-a rule. Check each expected rule type in the report.
+A preview reports the REST protection flag on the default branch in
+`default_protection.rest`. The `reads` count includes each API request and
+Git listing. The `candidates` count covers old heads that passed the batch
+checks, before individual protection and final checks. See `retained` for
+each reason and `deferred` for heads left unchecked.
 
 The job grants only `contents: write` and `pull-requests: read`. Checkout pins
 the event SHA and does not persist credentials. The helper verifies the
@@ -74,10 +71,10 @@ stop the run. A new inventory starts with a fresh advertisement and PR query.
 
 The default branch, keep entries and other excluded names consume no
 discovery batch slots. For up to 50 remaining names per GraphQL request,
-the helper reads each exact ref, its head SHA, committer date, classic
-protection rule and count of active matching rules. Only a null
-`branchProtectionRule` and an integer `rules.totalCount` of zero let a ref
-pass this protection check. Missing protection evidence retains the branch.
+the helper reads each exact ref, its head SHA and committer date.
+Protection comes from the REST branch endpoint. The workflow token could
+not establish it through the GraphQL protection fields in
+[preview 52667493353](https://github.com/agentic-machinery/machinery/actions/runs/52667493353).
 With `--require-closed-pr` the batch also requests closed and merged PRs by
 head name, checks the head repository and SHA, and follows additional
 cursors for reused names. A null ref means the branch is gone
@@ -93,8 +90,10 @@ closed PRs per name, the first pass costs the following.
 | 149 | 3 | 1 | 1 | 3 | 8 |
 | 300 | 3 | 1 | 1 | 6 | 11 |
 
-Each final check needs at least seven reads, or eight with
-`--require-closed-pr`. Every additional PR page counts. The helper limits
+After batching, each candidate needs one REST branch read for protection
+and at least seven reads for final checks, or eight for final checks with
+`--require-closed-pr`. The helper reserves the minimum of eight or nine
+reads before starting a candidate. Every additional PR page counts. It limits
 a run to 500 reads including Git listings and reduces the available budget
 when REST rate headers show less room above the shared client's reserve.
 It processes the oldest eligible heads first. If another final check cannot fit, even during
@@ -106,6 +105,11 @@ is carried forward. A failed request or incomplete discovery still fails
 the job.
 
 ## Final checks
+
+The helper first checks the REST branch name, SHA and protection. A moved
+head, or any protection value other than the boolean `false`, including a
+missing flag, retains the branch. The final REST branch read must independently
+return `false` on that same head.
 
 Before each deletion the helper repeats the Git listing, GraphQL open-PR
 query and REST reads of the repository, default branch and keep file.
