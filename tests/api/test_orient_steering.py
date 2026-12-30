@@ -1880,7 +1880,7 @@ def test_monitor_brief_new_home_sections_and_unreadable_states(tmp_path, monkeyp
     or stands_still drops items, leaks private/unlinked rows, or shows 0 when sources are unreadable."""
     from fastapi.responses import JSONResponse
 
-    from lu_machinery.api import journal_router, page_life_router, prompts_router, session_streams_router
+    from lu_machinery.api import journal_router, page_life_router, page_live, prompts_router, session_streams_router
 
     ctx = fixture_context(tmp_path)
     monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("public", "learn-ukrainian/learn-ukrainian.github.io")}))
@@ -1889,8 +1889,8 @@ def test_monitor_brief_new_home_sections_and_unreadable_states(tmp_path, monkeyp
         "surprises": {
             "readable": True,
             "shown": [
-                {"reported": True, "verdict": None, "status": "finished", "title": "Verb map", "project": "Learn Ukrainian", "private": False, "day": "2026-12-30"},
                 {"reported": False, "verdict": None, "status": "finished", "title": "Secret", "project": "SecretProj", "private": True, "day": "2026-12-29"},
+                {"reported": True, "verdict": None, "status": "finished", "title": "Verb map", "project": "Learn Ukrainian", "private": False, "day": "2026-12-30"},
                 {"reported": True, "verdict": "loved", "status": "finished", "title": "Done", "project": "Learn Ukrainian", "private": False, "day": "2026-12-29"},
                 {"reported": False, "verdict": None, "status": "running", "title": "Running", "project": "Learn Ukrainian", "private": False, "day": "2026-12-30"},
             ],
@@ -1911,6 +1911,31 @@ def test_monitor_brief_new_home_sections_and_unreadable_states(tmp_path, monkeyp
                 }
                 for i in range(1, 28)
             },
+            # Offline A1 lessons 11..29 (via offline slugs) + 2 offline lives + 1 offline source-pack page.
+            **{
+                f"a1/offline-{i:02d}": {
+                    "kind": "a1", "slug": f"offline-{i:02d}", "title": f"Offline A1 {i}",
+                    "url": f"/a1/offline-{i:02d}/", "published_at": None, "plan_status": "planned_without_files",
+                    "places": {"public_site": {"public": False, "state": "not_public", "url": None}},
+                    "versions": {}, "steps": [],
+                }
+                for i in range(11, 30)
+            },
+            "a1/source-only": {
+                "kind": "a1", "slug": "source-only", "title": "Source only", "url": "/a1/source-only/",
+                "published_at": None, "plan_status": "planned_without_files",
+                "places": {"public_site": {"public": False, "state": "not_public", "url": None}}, "versions": {}, "steps": [],
+            },
+            "bio/life-1": {
+                "kind": "bio", "slug": "life-1", "title": "Life 1", "url": "/bio/life-1/",
+                "published_at": None, "plan_status": "planned_without_files",
+                "places": {"public_site": {"public": False, "state": "not_public", "url": None}}, "versions": {}, "steps": [],
+            },
+            "bio/life-2": {
+                "kind": "bio", "slug": "life-2", "title": "Life 2", "url": "/bio/life-2/",
+                "published_at": None, "plan_status": "planned_without_files",
+                "places": {"public_site": {"public": False, "state": "not_public", "url": None}}, "versions": {}, "steps": [],
+            },
             "bio/old-entry": {
                 "kind": "bio", "slug": "old-entry", "title": "Old biography",
                 "url": "/bio/old-entry/", "published_at": _z(_NOW - timedelta(days=5)),
@@ -1922,6 +1947,19 @@ def test_monitor_brief_new_home_sections_and_unreadable_states(tmp_path, monkeyp
         },
     }
     monkeypatch.setattr(page_life_router, "stored_snapshot", lambda _ctx, schedule_refresh=False: (pages_snap, 10.0))
+    # Page-live overview pulls map: 19 offline A1 lessons (incl. draft #14899), 2 offline lives,
+    # 1 online lesson new edition (excluded), and 1 source pack PR (excluded).
+    live_pulls_map = {
+        **{f"a1/offline-{i:02d}": [14899 if i == 11 else 15000 + i] for i in range(11, 30)},
+        "bio/life-1": [15101],
+        "bio/life-2": [15102],
+        "a1/lesson-05": [15190],  # online already -> excluded
+        "a1/source-only": [15191],  # source pack -> excluded
+    }
+    monkeypatch.setattr(page_live, "live", lambda _ctx: SimpleNamespace(
+        overview=lambda: {"pulls": live_pulls_map, "github": {"id": "github", "state": "ok", "read_at": _z(_NOW)}},
+        _github=SimpleNamespace(pulls=()),
+    ))
     with journal_router._JOURNAL_HTTP_CACHE_LOCK:
         journal_router._JOURNAL_HTTP_CACHE[(tmp_path, None, None, "7d")] = (
             1.0,
@@ -1940,27 +1978,51 @@ def test_monitor_brief_new_home_sections_and_unreadable_states(tmp_path, monkeyp
         "registry_available": True, "reporting_policy_available": True,
         "coordinators": [
             {"name": "History and lives", "owner_state": "unowned", "state": "missing", "attention": False},
-            {"name": "Our films", "owner_state": "ended_without_successor", "state": "finished", "attention": True, "attention_reason": "ended_without_successor"},
+            {"name": "Our films", "owner_state": "ended_without_successor", "state": "finished", "attention": True,
+             "attention_reason": "ended_without_successor", "ended_at": "2026-12-29T11:00:00Z", "need": "Waiting for film list"},
         ],
     }, headers={"x-snapshot-age-s": "5"}))
     monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda _ctx, schedule_refresh=False: ({
         "status": "ok", "observed_at": _z(_NOW), "repositories": [{
             "key": "public", "name": "Learn Ukrainian", "repository": "learn-ukrainian/learn-ukrainian.github.io",
-            "private": False, "status": "ok", "open_total": 3, "default_branch": {"ci": "success"},
+            "private": False, "status": "ok", "open_total": 30, "default_branch": {"ci": "success"},
             "pull_requests": [
-                {"number": 11, "title": "Add A1 lesson 15", "draft": False, "ci": "success", "merge_state": "clean",
-                 "created_at": _z(_NOW - timedelta(days=3)), "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/11"},
-                {"number": 12, "title": "Fix lesson 12 audio", "draft": False, "ci": "success", "merge_state": "clean",
-                 "created_at": _z(_NOW - timedelta(days=1)), "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/12"},
-                {"number": 13, "title": "Draft lesson 16", "draft": True, "ci": "success", "merge_state": "clean",
-                 "created_at": _z(_NOW - timedelta(days=5)), "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/13"},
+                # Non-page PRs that contain 'lesson' in title (must NOT be counted):
+                {"number": 15181, "title": "Word list tool for lessons", "draft": False, "ci": "success", "merge_state": "clean",
+                 "created_at": _z(_NOW - timedelta(days=6)), "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/15181"},
+                {"number": 14895, "title": "Repair lesson build script", "draft": False, "ci": "success", "merge_state": "clean",
+                 "created_at": _z(_NOW - timedelta(days=5)), "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14895"},
+                {"number": 15175, "title": "Repair lesson audio links", "draft": False, "ci": "success", "merge_state": "clean",
+                 "created_at": _z(_NOW - timedelta(days=4)), "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/15175"},
+                {"number": 14563, "title": "Atlas lesson cross-links", "draft": False, "ci": "success", "merge_state": "clean",
+                 "created_at": _z(_NOW - timedelta(days=9)), "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14563"},
+                # Online lesson new edition (must NOT be counted):
+                {"number": 15190, "title": "New edition of A1 lesson 5", "draft": False, "ci": "success", "merge_state": "clean",
+                 "created_at": _z(_NOW - timedelta(days=4)), "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/15190"},
+                # Source pack PR (must NOT be counted):
+                {"number": 15191, "title": "A1 lesson source pack", "draft": False, "ci": "success", "merge_state": "clean",
+                 "created_at": _z(_NOW - timedelta(days=4)), "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/15191"},
+                # Draft #14899 for offline A1 lesson 11 (MUST be included, oldest = 27 Dec!):
+                {"number": 14899, "title": "Draft A1 lesson 11", "draft": True, "ci": "success", "merge_state": "clean",
+                 "created_at": _z(_NOW - timedelta(days=3)), "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14899"},
+                *[
+                    {"number": 15000 + i, "title": f"Write A1 lesson {i}", "draft": False, "ci": "success", "merge_state": "clean",
+                     "created_at": _z(_NOW - timedelta(days=1)), "url": f"https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/{15000 + i}"}
+                    for i in range(12, 30)
+                ],
+                {"number": 15101, "title": "Write biography 1", "draft": False, "ci": "success", "merge_state": "clean",
+                 "created_at": _z(_NOW - timedelta(days=2)), "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/15101"},
+                {"number": 15102, "title": "Write biography 2", "draft": False, "ci": "success", "merge_state": "clean",
+                 "created_at": _z(_NOW - timedelta(days=1)), "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/15102"},
             ],
         }],
     }, 5.0))
 
     brief = orient_steering.build_brief(ctx, now=_NOW)
-    # Prompt surprises: 2 (1 needs_verdict, 1 unshown private), excludes loved and running.
+    # Prompt surprises: needs_verdict sorted FIRST before unshown; totals tracked separately.
     assert brief["prompt_surprises"]["total"] == 2
+    assert brief["prompt_surprises"]["needs_verdict_total"] == 1
+    assert brief["prompt_surprises"]["unshown_total"] == 1
     assert [s["kind"] for s in brief["prompt_surprises"]["items"]] == ["needs_verdict", "unshown"]
     assert brief["prompt_surprises"]["items"][1]["title"] is None
     assert brief["prompt_surprises"]["items"][1]["project"] is None
@@ -1971,10 +2033,20 @@ def test_monitor_brief_new_home_sections_and_unreadable_states(tmp_path, monkeyp
     assert len(brief["new_since_yesterday"]["items"]) == 25
     journal_rows = [i for i in brief["new_since_yesterday"]["items"] if i["kind"] == "journal"]
     assert journal_rows and journal_rows[0]["title"] == "Add lesson audio"  # commit prefix stripped
-    # Stands still: 2 areas without lead + 2 waiting lessons (oldest = 3 days ago; draft excluded).
+    # Stands still: 2 areas without lead (with since + last_word) + exact 19 A1 lessons + 2 lives waiting via page-live pulls.
     assert brief["stands_still"]["areas_without_lead_total"] == 2
-    assert brief["stands_still"]["waiting_lessons"]["total"] == 2
-    assert brief["stands_still"]["waiting_lessons"]["oldest_at"] == _z(_NOW - timedelta(days=3))
+    by_area = {a["name"]: a for a in brief["stands_still"]["areas_without_lead"]}
+    assert by_area["Our films"]["since"] == "2026-12-29T11:00:00Z"
+    assert by_area["Our films"]["last_word"] == "Waiting for film list"
+    assert by_area["History and lives"]["last_word"] is None
+    wl = brief["stands_still"]["waiting_lessons"]
+    assert wl["total"] == 21
+    assert [(g["kind"], g["count"], g["url"]) for g in wl["by_kind"]] == [
+        ("a1", 19, "/pages#list/course/a1"),
+        ("bio", 2, "/pages#list/bio"),
+    ]
+    assert wl["url"] == "/pages#list/course/a1"
+    assert wl["oldest_at"] == _z(_NOW - timedelta(days=3))  # #14899 draft, NOT #15181/#14563/#15190/#15191!
 
     # Unreadable page history & prompts never report 0.
     monkeypatch.setattr(page_life_router, "stored_snapshot", lambda _ctx, schedule_refresh=False: None)

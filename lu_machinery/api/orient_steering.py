@@ -70,7 +70,6 @@ OWNER_WAITS_FRESH_S = 90.0
 TELEMETRY_FRESH_S = 300.0
 _PROMPTS_FRESH_S = 600.0  # not-a-parameter: matches prompts.html 10-minute age display bound
 _HOME_BRIEF_ITEMS_LIMIT = 25  # not-a-parameter: agreed Home brief result bound (#3973)
-_LESSON_TITLE_RE = re.compile(r"(?<![a-z])lessons?(?![a-z])", re.IGNORECASE)
 _COMMIT_PREFIX_RE = re.compile(
     r"^(?:feat|fix|chore|docs|refactor|perf|test|build|ci|style|revert)(?:\([^)]+\))?!?:\s*",
     re.IGNORECASE,
@@ -188,6 +187,7 @@ def _readers() -> Any:
         owner_orders_router,
         page_life,
         page_life_router,
+        page_live,
         planning,
         prompts_router,
         session_streams_router,
@@ -203,7 +203,7 @@ def _readers() -> Any:
                            sanitize=occupancy_sanitize, config=config, delegate=delegate_router, prs=git_hygiene_router,
                            journal=journal_router, milestones=milestones_router, model_stats=model_stats_router,
                            ops=ops_router, opsec=opsec_sanitize, owner_orders=owner_orders_router,
-                           page_life=page_life, page_life_router=page_life_router, planning=planning,
+                           page_life=page_life, page_life_router=page_life_router, page_live=page_live, planning=planning,
                            prompts=prompts_router, session_streams=session_streams_router,
                            snapshot_store=snapshot_store, state_helpers=state_helpers, state=state_router,
                            sub_usage=subscription_usage, subscriptions=subscriptions, telemetry=telemetry_router,
@@ -820,16 +820,10 @@ def _brief_coordinators(ctx: Any, readers: Any, now: datetime, request: Any, wai
             elif row.get("resting") is True or os_val == "resting":
                 project_reasons[row_repo] = "resting"
         if isinstance(os_val, str) and os_val in _UNOWNED_AREA_STATES:
-            area_reason = recorded_reason
-            if area_reason is None and os_val == "ended_without_successor":
-                area_reason = "previous lead ended without a successor"
-            elif area_reason is None and os_val == "missing":
-                area_reason = "lead not running"
             areas_without_lead.append({
-                "name": name,
-                "owner_state": os_val,
-                "reason": area_reason,
-                "url": "/fleet#owners",
+                "name": name, "owner_state": os_val,
+                "since": _stamp(row.get("ended_at") or row.get("last_report_at")),
+                "last_word": recorded_reason, "reason": recorded_reason, "url": "/fleet#owners",
             })
         if row.get("attention") is True:
             counts["attention"] += 1
@@ -928,9 +922,7 @@ def _brief_prs_and_repos(
     items: list[dict[str, Any]] = []
     auto_deps: list[tuple[str, bool]] = []
     private_count, repo_rows, unreadable, main_ci_problem = 0, [], [], False
-    waiting_lessons_count = 0
-    oldest_lesson_at: str | None = None
-    unreadable_public_repos = False
+    open_prs_by_number: dict[int, dict[str, Any]] = {}
     for row in payload.get("repositories") or []:
         if not isinstance(row, Mapping) or (key := _token(row.get("key"))) is None or key in monitor.hidden:
             continue
@@ -949,8 +941,6 @@ def _brief_prs_and_repos(
         repo_rows.append(summary)
         if row.get("status") != "ok":
             unreadable.append(label)
-            if not private:
-                unreadable_public_repos = True
             continue
         drafts = held = queued = 0
         for pr in pr_list:
@@ -961,13 +951,8 @@ def _brief_prs_and_repos(
             drafts += draft
             held += on_hold
             queued += bool(pr.get("queue"))
-            if not private and not draft:
-                raw_pr_title = str(pr.get("title") or "")
-                if _LESSON_TITLE_RE.search(raw_pr_title):
-                    waiting_lessons_count += 1
-                    pr_created = _stamp(pr.get("created_at"))
-                    if pr_created is not None and (oldest_lesson_at is None or pr_created < oldest_lesson_at):
-                        oldest_lesson_at = pr_created
+            if not private and (pr_num := _count(pr.get("number"))) is not None:
+                open_prs_by_number[pr_num] = {"number": pr_num, "title": str(pr.get("title") or ""), "created_at": _stamp(pr.get("created_at")), "draft": draft}
             if draft or on_hold:
                 continue
             if not (ci_bad or ms in {"blocked", "dirty", "behind"}):
@@ -1011,16 +996,9 @@ def _brief_prs_and_repos(
     if not reason and any(row["coverage_note"] for row in repo_rows):
         reason = "pull_request_counts_incomplete"
     meta = _brief_src("pull_requests", payload.get("observed_at"), bound, now, state="partial" if reason else None, reason=reason)
-    waiting_lessons = {
-        "complete": not unreadable_public_repos and not payload.get("coverage_partial"),
-        "count": waiting_lessons_count,
-        "oldest_at": oldest_lesson_at,
-    }
     return meta, items, private_count, {
-        "repositories": repo_rows,
-        "unattributed_workers": _count(payload.get("live_workers_unattributed")),
-        "main_ci_problem": main_ci_problem,
-        "waiting_lessons": waiting_lessons,
+        "repositories": repo_rows, "unattributed_workers": _count(payload.get("live_workers_unattributed")),
+        "main_ci_problem": main_ci_problem, "_open_prs_by_number": open_prs_by_number,
     }, unreadable
 
 
@@ -1418,7 +1396,14 @@ def _brief_prompt_surprises(ctx: Any, readers: Any, owner_waits_payload: Mapping
             "project": None if priv else _clean_text(row.get("project"), readers, max_len=80),  # not-a-parameter: UI text clamp (#3973)
             "private": priv, "day": str(day_raw)[:10] if isinstance(day_raw, str) and len(day_raw) >= 10 else None, "url": "/prompts",
         })
-    return {**meta, "total": len(items) if meta["state"] != "unknown" else None, "items": items[:_HOME_BRIEF_ITEMS_LIMIT], "more_url": "/prompts"}
+    items.sort(key=lambda s: (0 if s["kind"] == "needs_verdict" else 1, s["day"] or ""))
+    nv = sum(1 for s in items if s["kind"] == "needs_verdict")
+    return {
+        **meta, "total": len(items) if meta["state"] != "unknown" else None,
+        "needs_verdict_total": nv if meta["state"] != "unknown" else None,
+        "unshown_total": (len(items) - nv) if meta["state"] != "unknown" else None,
+        "items": items[:_HOME_BRIEF_ITEMS_LIMIT], "more_url": "/prompts",
+    }
 
 
 def _stored_pages_snapshot(ctx: Any, readers: Any, now: datetime) -> tuple[Mapping[str, Any], float] | None:
@@ -1589,8 +1574,76 @@ def _brief_page_history_and_new(ctx: Any, readers: Any, monitor: Any, confirmed:
     }
 
 
-def _brief_stands_still(coord_meta: Mapping[str, Any], running: Mapping[str, Any], repo_status: Mapping[str, Any], pr_meta: Mapping[str, Any], monitor: Any, needs: Mapping[str, Any], now: datetime) -> dict[str, Any]:
-    """Areas without a lead, projects on which nobody works, and written lessons waiting to land."""
+_WAITING_KIND_META: dict[str, tuple[str, str, str, int]] = {
+    "a1": ("A1 lessons", "A1 lesson", "/pages#list/course/a1", 0), "a2": ("A2 lessons", "A2 lesson", "/pages#list/course/a2", 1),
+    "b1": ("B1 lessons", "B1 lesson", "/pages#list/course/b1", 2), "b2": ("B2 lessons", "B2 lesson", "/pages#list/course/b2", 3),
+    "c1": ("C1 lessons", "C1 lesson", "/pages#list/course/c1", 4), "c2": ("C2 lessons", "C2 lesson", "/pages#list/course/c2", 5),
+    "bio": ("lives", "life", "/pages#list/bio", 10), "hist": ("history pages", "history page", "/pages#list/hist", 11),
+    "lit": ("literature pages", "literature page", "/pages#list/lit", 12),
+}
+
+
+def waiting_written_pages(
+    pages_snapshot: Mapping[str, Any], page_live_overview: Mapping[str, Any],
+    open_prs_by_number: Mapping[int, Mapping[str, Any]], *, page_live_pulls: tuple[Any, ...] = (),
+) -> dict[str, Any]:
+    """Count offline pages linked to non-source-pack open PRs in page-live's ``pulls`` map (#3973)."""
+    pages_by_key: dict[str, tuple[Mapping[str, Any], Mapping[str, Any]]] = {
+        f"{k}/{sl}": (p, st) for p, st in _iter_stored_pages(pages_snapshot)
+        if (k := str(p.get("kind") or "").strip().lower()) and (sl := str(p.get("slug") or "").strip())
+    }
+    pr_titles = {int(n): str(pr.get("title") or "") for n, pr in open_prs_by_number.items() if isinstance(pr, Mapping)}
+    pr_created = {int(n): _stamp(pr.get("created_at")) for n, pr in open_prs_by_number.items() if isinstance(pr, Mapping)}
+    for pull in page_live_pulls:
+        if isinstance(n := getattr(pull, "number", None), int) and n not in pr_titles:
+            pr_titles[n] = str(getattr(pull, "title", "") or "")
+    raw_pulls = page_live_overview.get("pulls")
+    pulls_map: Mapping[str, Any] = raw_pulls if isinstance(raw_pulls, Mapping) else {}
+    counts: dict[str, int] = {}
+    oldest_at: str | None = None
+    for raw_key, raw_nums in pulls_map.items():
+        if not isinstance(raw_key, str) or "/" not in raw_key or not isinstance(raw_nums, list):
+            continue
+        k, _, sl = raw_key.partition("/")
+        kind_l, slug_s = k.strip().lower(), sl.strip()
+        if not kind_l or not slug_s:
+            continue
+        if (entry := pages_by_key.get(f"{kind_l}/{slug_s}")) is not None:
+            ps = _map(_map(entry[1].get("places")).get("public_site"))
+            if ps.get("public") is True or ps.get("state") == "public" or entry[0].get("published") is True:
+                continue
+        qual = [n for n in raw_nums if isinstance(n, int) and "source pack" not in pr_titles.get(n, "").lower()]
+        if not qual:
+            continue
+        counts[kind_l] = counts.get(kind_l, 0) + 1
+        for n in qual:
+            if (created := pr_created.get(n)) is not None and (oldest_at is None or created < oldest_at):
+                oldest_at = created
+    by_kind = [
+        {"kind": k, "label": m[0], "singular": m[1], "count": cnt, "url": m[2]}
+        for k, cnt in sorted(counts.items(), key=lambda kv: (_WAITING_KIND_META.get(kv[0], ("", "", "", 50))[3], -kv[1], kv[0]))
+        for m in [_WAITING_KIND_META.get(k, (f"{k} pages", f"{k} page", f"/pages#list/{k}", 50))]
+    ]
+    return {"total": sum(g["count"] for g in by_kind), "by_kind": by_kind, "oldest_at": oldest_at, "url": by_kind[0]["url"] if by_kind else "/pages"}
+
+
+def _stored_page_live(ctx: Any, readers: Any) -> tuple[Mapping[str, Any] | None, tuple[Any, ...]]:
+    live_fn = getattr(readers.page_live, "live", None)
+    if not callable(live_fn):
+        return None, ()
+    if ctx.root is not None and live_fn.__module__ == "lu_machinery.api.page_live" and not (hasattr(ctx.runtime, "_derived") and "page-live" in ctx.runtime._derived):
+        return None, ()
+    live_obj = live_fn(ctx)
+    ov = live_obj.overview() if hasattr(live_obj, "overview") else None
+    gh = getattr(live_obj, "_github", None)
+    return (ov if isinstance(ov, Mapping) else None), (tuple(getattr(gh, "pulls", ()) or ()) if gh is not None else ())
+
+
+def _brief_stands_still(
+    ctx: Any, readers: Any, coord_meta: Mapping[str, Any], running: Mapping[str, Any], repo_status: Mapping[str, Any],
+    open_prs_by_number: Mapping[int, Mapping[str, Any]], monitor: Any, needs: Mapping[str, Any], now: datetime,
+) -> dict[str, Any]:
+    """Areas without a lead, projects on which nobody works, and written pages waiting to land."""
     coord_ok = coord_meta.get("state") != "unknown"
     areas = list(coord_meta.get("areas_without_lead") or []) if coord_ok else []
     run_st, run_bound = running.get("state"), int(running.get("bound_s") or 180)
@@ -1629,15 +1682,25 @@ def _brief_stands_still(coord_meta: Mapping[str, Any], running: Mapping[str, Any
             for rk, lbl in candidates if lbl.lower() not in active and rk.lower() not in active
         ]
         idle_total = len(idle_projects)
-    wl_raw = _map(repo_status.get("waiting_lessons"))
-    wl_ok = pr_meta.get("state") != "unknown" and wl_raw.get("complete") is True
-    wl_meta = dict(pr_meta) if wl_ok else _brief_src("waiting_lessons", pr_meta.get("observed_at"), int(pr_meta.get("bound_s") or 210), now, reason=pr_meta.get("reason") or "pull_requests_incomplete")
+    p_bound, stored_pages = int(readers.page_life_router.STALE_AFTER_SECONDS), _stored_pages_snapshot(ctx, readers, now)
+    live_ov, live_pulls = _stored_page_live(ctx, readers)
+    gh_src = _map(live_ov.get("github")) if isinstance(live_ov, Mapping) else {}
+    gh_state = gh_src.get("state")
+    if stored_pages is not None and stored_pages[0].get("availability") == "ok" and isinstance(live_ov, Mapping) and gh_state in ("ok", "late"):
+        wl_calc = waiting_written_pages(stored_pages[0], live_ov, open_prs_by_number, page_live_pulls=live_pulls)
+        wl_meta = _brief_src("waiting_lessons", gh_src.get("read_at") or stored_pages[0].get("collected_at"), p_bound, now,
+                             state="stale" if gh_state == "late" else None, reason="page_live_stale" if gh_state == "late" else None)
+        waiting_lessons: dict[str, Any] = {**wl_meta, **wl_calc}
+    else:
+        wl_reason = "page_life_not_ready" if stored_pages is None else ("page_live_not_ready" if live_ov is None else f"page_live_{_token(gh_state) or 'unavailable'}")
+        wl_meta = _brief_src("waiting_lessons", None, p_bound, now, reason=wl_reason)
+        waiting_lessons = {**wl_meta, "total": None, "by_kind": [], "oldest_at": None, "url": "/pages"}
     sources = {"areas": dict(coord_meta), "projects": proj_meta, "waiting_lessons": wl_meta}
     return {
         **_combine_brief(sources), "sources": sources,
         "areas_without_lead": areas[:_HOME_BRIEF_ITEMS_LIMIT], "areas_without_lead_total": len(areas) if coord_ok else None,
         "idle_projects": idle_projects[:_HOME_BRIEF_ITEMS_LIMIT], "idle_projects_total": idle_total,
-        "waiting_lessons": {**wl_meta, "total": _count(wl_raw.get("count")) if wl_ok else None, "oldest_at": wl_raw.get("oldest_at") if wl_ok else None, "url": "/pull-requests"},
+        "waiting_lessons": waiting_lessons,
     }
 
 
@@ -1822,17 +1885,15 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
              "sources": {}, "total": None, "pages_total": None, "journal_total": None, "items": [], "more_url": "/pages"},
         ),
     )
+    open_prs_by_number = repo_status.pop("_open_prs_by_number", {}) if isinstance(repo_status, dict) else {}
     stands_still = safe(
         "stands_still",
-        lambda: _brief_stands_still(coord_meta, running, repo_status, pr_meta, monitor, needs, now),
+        lambda: _brief_stands_still(ctx, readers, coord_meta, running, repo_status, open_prs_by_number, monitor, needs, now),
         {
-            "bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S),
-            "sources": {},
-            "areas_without_lead": [],
-            "areas_without_lead_total": None,
-            "idle_projects": [],
-            "idle_projects_total": None,
-            "waiting_lessons": {"state": "unknown", "reason": "stands_still_reader_failed", "total": None, "oldest_at": None, "url": "/pull-requests"},
+            "bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "sources": {},
+            "areas_without_lead": [], "areas_without_lead_total": None,
+            "idle_projects": [], "idle_projects_total": None,
+            "waiting_lessons": {"state": "unknown", "reason": "stands_still_reader_failed", "total": None, "by_kind": [], "oldest_at": None, "url": "/pages"},
         },
     )
 
@@ -1905,7 +1966,8 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
                     entry["since"] = starts_at
         alert_items = sorted(grouped.values(), key=lambda x: (0 if x["severity"] == "critical" else 1, x["since"] or "", x["title"]))
         meta, hb = _brief_src("alerts", raw.get("observed_at"), bound, now), raw.get("heartbeat") is True
-        return {**meta, "firing": len(probs), "critical": sum(a.get("severity") == "critical" for a in probs), "heartbeat": hb, "problem": bool(probs) or not hb or meta["state"] != "fresh", "items": alert_items, "url": "/machinery#alerts"}
+        public_site_measured = raw.get("public_site_measured") is True or any(a.get("alertname") == "PublicSiteDown" for a in probs)
+        return {**meta, "firing": len(probs), "critical": sum(a.get("severity") == "critical" for a in probs), "heartbeat": hb, "public_site_measured": public_site_measured, "problem": bool(probs) or not hb or meta["state"] != "fresh", "items": alert_items, "url": "/machinery#alerts"}
 
     alerts = safe("alerts", _alerts, {"bound_s": 60, "firing": None, "critical": 0, "heartbeat": None, "problem": True, "items": [], "url": "/machinery#alerts"})
     failures = safe("telemetry", lambda: _brief_failures(ctx, readers, now), {"bound_s": int(TELEMETRY_FRESH_S), "failed_work": None, "refused_starts": None, "reporting_faults": None, "window_hours": 24, "log_complete": None, "url": "/telemetry"})

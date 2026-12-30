@@ -1238,8 +1238,7 @@ progress.goal-progress.is-stale::-moz-progress-bar {
 
 .goal-details summary:focus-visible,
 .activity-details summary:focus-visible,
-.project-card a:focus-visible,
-.overview-projects-list a:focus-visible {
+.project-card a:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
@@ -1329,18 +1328,6 @@ progress.goal-progress.is-stale::-moz-progress-bar {
   opacity: 0.75;
 }
 
-.landed-section {
-  border-top: 1px solid var(--line);
-  padding-top: 8px;
-}
-
-.landed-section h4 {
-  margin: 0 0 6px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--muted);
-}
-
 .landed-list {
   list-style: none;
   margin: 0;
@@ -1360,65 +1347,6 @@ progress.goal-progress.is-stale::-moz-progress-bar {
   align-items: center;
   min-height: 32px;
   font-weight: 600;
-}
-
-.overview-projects-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.overview-project-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 12px;
-  align-items: baseline;
-  justify-content: space-between;
-  padding: 6px 0;
-  border-bottom: 1px solid var(--line);
-}
-
-.overview-project-row:last-child {
-  border-bottom: 0;
-  padding-bottom: 0;
-}
-
-.overview-project-main {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 8px;
-  align-items: baseline;
-  min-width: 0;
-  flex: 1 1 14rem;
-}
-
-.overview-project-link {
-  font-weight: 600;
-  text-decoration: none;
-  min-height: 32px;
-  display: inline-flex;
-  align-items: center;
-}
-
-.overview-project-link:hover {
-  text-decoration: underline;
-}
-
-.overview-project-goal {
-  color: var(--fg);
-  overflow-wrap: anywhere;
-}
-
-.overview-project-right {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 10px;
-  align-items: baseline;
-  font-size: 13px;
-  font-variant-numeric: tabular-nums;
 }
 
 @media (max-width: 899px) {
@@ -1582,13 +1510,14 @@ body[data-monitor-home] h2 a:hover { text-decoration: underline; }
 .home-note { margin: 0 0 6px; font-size: 13px; }
 .home-quiet { margin: 2px 0 0; font-size: 14px; color: var(--muted); }
 .home-more { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
-.home-row-link { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 2px; color: var(--fg); text-decoration: none; border-radius: 6px; }
+.home-row-link { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 2px; color: var(--fg); text-decoration: none; border-radius: 0; }
 .home-row-link:hover { background: var(--bg); }
 .home-row-text { display: block; min-width: 0; flex: 1 1 auto; overflow-wrap: anywhere; }
 .home-row-link > i { font-style: normal; font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; flex: 0 0 auto; }
+.home-num { min-width: 2.2em; text-align: right; font-weight: 700; }
 .home-chev { color: var(--muted); font-weight: 600; font-size: 16px; line-height: 1; }
-.home-sub-line { margin-top: 4px; border-top: 1px solid var(--line); padding-top: 7px; font-size: 13.5px; }
-.home-all-link { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; padding: 6px 2px 0; border-top: 1px solid var(--line); color: var(--ok); font-size: 13.5px; font-weight: 600; text-decoration: none; }
+.home-sub-line { margin-top: 0; border-top: 1px solid var(--line); padding-top: 6px; font-size: 13.5px; border-radius: 0; }
+.home-all-link { display: flex; align-items: center; justify-content: space-between; margin-top: 0; padding: 6px 2px 0; border-top: 1px solid var(--line); color: var(--ok); font-size: 13.5px; font-weight: 600; text-decoration: none; border-radius: 0; }
 .home-all-link:hover { text-decoration: underline; }
 .home-links { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 2px; }
 .home-links a { font-size: 13px; font-weight: 600; color: var(--ok); text-decoration: none; }
@@ -1624,7 +1553,6 @@ body[data-monitor-home] h2 a:hover { text-decoration: underline; }
 .owner-ledger-head { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; margin-bottom: 6px; }
 .owner-ledger-head h3 { margin: 0; color: var(--fg); font-size: 14px; }
 #owners { scroll-margin-top: 11rem; }
-.brief-owners-line { font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: baseline; }
 @media (max-width: 640px) {
   .owner-ledger-btn { min-height: 36px; display: inline-flex; align-items: center; }
   #owners-content > table td:first-child { width: auto; }

@@ -1007,7 +1007,7 @@ const briefPayload = {
     sources: {milestones_history: {source: 'milestones_history', state: 'fresh', age_s: 120, bound_s: 5400}},
     items: [], total_24h: 0, private_24h_total: 0, unreadable_repositories: [], more_url: '/projects'},
   machinery: {source: 'alerts,telemetry', state: 'fresh', age_s: 10, bound_s: 60, ok: true,
-    alerts: {source: 'alerts', state: 'fresh', age_s: 10, bound_s: 60, firing: 0, critical: 0, heartbeat: true, problem: false},
+    alerts: {source: 'alerts', state: 'fresh', age_s: 10, bound_s: 60, firing: 0, critical: 0, heartbeat: true, public_site_measured: true, problem: false},
     failures: {source: 'telemetry', state: 'fresh', age_s: 10, bound_s: 180, failed_work: 0, reporting_faults: 0, log_complete: true, window_hours: 24},
     disk: {source: 'disk', state: 'unknown', reason: 'disk_not_cached', problem: null},
     untrusted_readings: []},
@@ -1882,7 +1882,7 @@ const quietBrief = {
       {kind: 'pull_request', project_name: 'machinery', title: 'Fix CI', detail: 'checks failed', who: 'Nobody'},
     ],
   },
-  machinery: {alerts: {...fresh, firing: 0, heartbeat: true, items: []}, failures: {...fresh, failed_work: 0}},
+  machinery: {alerts: {...fresh, firing: 0, heartbeat: true, public_site_measured: true, items: []}, failures: {...fresh, failed_work: 0}},
 };
 const needsQuiet = renderNeeds(quietBrief, null, now);
 assert.equal(needsQuiet.heading, 'Needs you');
@@ -1891,17 +1891,28 @@ assert.doesNotMatch(needsQuiet.html, /Our films|Fix CI/);
 
 const quietProblems = renderProblems(quietBrief, null, now);
 assert.equal(quietProblems.hasDown, false);
-assert.match(quietProblems.html, /Nothing you use is down · repairing 2 in background/);
+assert.match(quietProblems.html, /Nothing you use is down\. · 2 small problems wait/);
 assert.match(quietProblems.html, /href="\/telemetry#list\/warnings"/);
 
-// 2. Question (even with empty links -> gets Answer link), prompt surprise (waiting for word & unshown),
-//    sign-in, and needs_owner alert all appear in Needs you and NEVER show "Nothing waits.".
+// Without PublicSiteDown measured, Problems states "Not measured: the learning site." and distinguishes running repairs vs waiting problems.
+const siteUnmeasured = renderProblems({
+  machinery: {alerts: {...fresh, firing: 2, heartbeat: true, public_site_measured: false, items: [
+    {alertname: 'Bg1', severity: 'warning', title: 'Check 1', repairing: true, count: 1, subjects: []},
+    {alertname: 'Bg2', severity: 'warning', title: 'Check 2', count: 1, subjects: []},
+  ]}, failures: {...fresh, failed_work: 0}},
+  blocked: {sources: {coordinators: fresh, pull_requests: fresh}, items: []},
+}, null, now);
+assert.match(siteUnmeasured.html, /Nothing we measure is down\. Not measured: the learning site\. · 1 small repair runs, 1 small problem waits/);
+
+// 2. Question (even with empty links -> gets Answer link), 2 judged-missing surprises FIRST, 5 unshown collapsed
+//    into ONE line ("5 surprises were not shown to you yet"), sign-in, and needs_owner alert -> exact line count!
 const activeBrief = {
   needs_answer: {...fresh, total: 1, items: [
     {id: 'C-1', lane: 'devops', what: 'May the second server restart at 14:00?', since: obsNow, links: []},
   ]},
-  prompt_surprises: {...fresh, total: 2, items: [
+  prompt_surprises: {...fresh, total: 7, needs_verdict_total: 2, unshown_total: 5, items: [
     {kind: 'needs_verdict', title: 'Ukrainian idioms map', project: 'Learn Ukrainian', private: false, day: '2026-12-30', url: '/prompts'},
+    {kind: 'needs_verdict', title: 'Learn Ukrainian grammar card', project: 'Learn Ukrainian', private: false, day: '2026-12-29', url: '/prompts'},
     {kind: 'unshown', title: null, project: null, private: true, day: '2026-12-29', url: '/prompts'},
   ]},
   blocked: {
@@ -1918,27 +1929,44 @@ const activeBrief = {
   },
 };
 const needsActive = renderNeeds(activeBrief, null, now);
-assert.equal(needsActive.heading, 'Needs you: 5');
+assert.equal(needsActive.heading, 'Needs you: 6');
 assert.match(needsActive.html, /Sign in to Codex b/);
 assert.match(needsActive.html, /May the second server restart at 14:00\?/);
 assert.match(needsActive.html, /href="https:\/\/claude\.ai\/code"[^>]*>Answer<\/a>/);
 assert.match(needsActive.html, /Ukrainian idioms map/);
-assert.match(needsActive.html, /Waits for your word/);
-assert.match(needsActive.html, /A private surprise/);
-assert.match(needsActive.html, /Not shown to you yet/);
+assert.match(needsActive.html, /Your word is missing: loved, liked or no/);
 assert.match(needsActive.html, /Servers and security/);
 assert.doesNotMatch(needsActive.html, /Nothing waits|\bdevops\b/);
+// Full rows include the collapsed unshown line and never repeat project name twice on "Learn Ukrainian grammar card".
+const allActiveRows = needsActive.rows.join('');
+assert.match(allActiveRows, /5 surprises were not shown to you yet/);
+assert.doesNotMatch(allActiveRows, /Learn Ukrainian grammar card<\/b><span class="home-who">[^<]*Learn Ukrainian/);
+
+// 2b. Two judged-missing surprises + 5 unshown -> heading counts exactly 3 lines!
+const surprises3 = renderNeeds({
+  needs_answer: {...fresh, total: 0, items: []},
+  prompt_surprises: {...fresh, total: 7, needs_verdict_total: 2, unshown_total: 5, items: [
+    {kind: 'needs_verdict', title: 'Map A', project: 'Learn Ukrainian', private: false, day: '2026-12-30', url: '/prompts'},
+    {kind: 'needs_verdict', title: 'Map B', project: 'Learn Ukrainian', private: false, day: '2026-12-29', url: '/prompts'},
+  ]},
+  blocked: {sources: {sign_ins: fresh}, items: []},
+  machinery: {alerts: {...fresh, items: []}},
+}, null, now);
+assert.equal(surprises3.heading, 'Needs you: 3');
+assert.match(surprises3.html, /5 surprises were not shown to you yet/);
+assert.ok(surprises3.html.indexOf('Map A') < surprises3.html.indexOf('5 surprises were not shown to you yet'));
 
 // 3. Surprise alone (0 questions) STILL prevents "Nothing waits.".
 const surpriseOnly = renderNeeds({
   needs_answer: {...fresh, total: 0, items: []},
-  prompt_surprises: {...fresh, total: 1, items: [
+  prompt_surprises: {...fresh, total: 1, unshown_total: 1, items: [
     {kind: 'unshown', title: null, project: 'KubeDojo', private: false, day: '2026-12-30', url: '/prompts'},
   ]},
   blocked: {sources: {sign_ins: fresh}, items: []},
   machinery: {alerts: {...fresh, items: []}},
 }, null, now);
 assert.equal(surpriseOnly.heading, 'Needs you: 1');
+assert.match(surpriseOnly.html, /1 surprise was not shown to you yet/);
 assert.doesNotMatch(surpriseOnly.html, /Nothing waits/);
 
 // 4. Unreadable sources in Needs you: says what could not be read, NO number, NEVER "Nothing waits.".
@@ -1951,13 +1979,13 @@ assert.equal(needsUnread.heading, 'Needs you');
 assert.match(needsUnread.html, /Could not read questions waiting for you, regular prompt surprises, account sign-ins/);
 assert.doesNotMatch(needsUnread.html, /Nothing waits|:\s*0/);
 
-// 5. Problems: unmeasured source -> "Nothing we measure is down; not measured: <names>" (never "Nothing you use is down").
+// 5. Problems: unmeasured source -> "Nothing we measure is down. Not measured: <names>." (never "Nothing you use is down").
 const partialProbs = renderProblems({
   machinery: {alerts: {state: 'unknown'}, failures: {...fresh, failed_work: 0}},
   blocked: {sources: {coordinators: fresh, pull_requests: {state: 'unknown'}}, items: []},
 }, null, now);
 assert.equal(partialProbs.hasDown, false);
-assert.match(partialProbs.html, /Nothing we measure is down; not measured: Alerts, Pull requests/);
+assert.match(partialProbs.html, /Nothing we measure is down\. Not measured: Alerts, Pull requests\./);
 assert.doesNotMatch(partialProbs.html, /Nothing you use is down/);
 
 // 6. Problems: red ONLY when down_for_owner is true, naming title, who repairs it, since when.
@@ -1989,26 +2017,37 @@ const obsNow = new Date(now - 5000).toISOString();
 const obs28h = new Date(now - 28 * 3600 * 1000).toISOString();
 const fresh = {state: 'fresh', age_s: 5, bound_s: 180, observed_at: obsNow};
 
-// 1. Stands still: areas without lead + idle projects ("no reason recorded" fallback) + waiting lessons line.
+// 1. Stands still: areas without lead (since + one-line quote, "no reason written down" ONCE),
+//    one-line idle projects, and grouped waiting written pages line linking to /pages#list/course/a1.
 const stillOut = renderStandsStill({
   stands_still: {
     ...fresh,
     sources: {areas: fresh, projects: fresh, waiting_lessons: fresh},
     areas_without_lead: [
-      {name: 'History and lives', owner_state: 'unowned', reason: null, url: '/fleet#owners'},
-      {name: 'Our films', owner_state: 'ended_without_successor', reason: 'previous lead ended without a successor', url: '/fleet#owners'},
+      {name: 'History and lives', owner_state: 'unowned', reason: null, last_word: null, url: '/fleet#owners'},
+      {name: 'Folk stories', owner_state: 'unowned', reason: null, last_word: null, url: '/fleet#owners'},
+      {name: 'Our films', owner_state: 'ended_without_successor', since: '2026-12-29T10:00:00Z', last_word: 'Waiting for film list', url: '/fleet#owners'},
     ],
-    areas_without_lead_total: 2,
-    idle_projects: [{name: 'KubeDojo', reason: null, url: '/projects#project/KubeDojo'}],
-    idle_projects_total: 1,
-    waiting_lessons: {...fresh, total: 4, oldest_at: '2026-12-24T09:00:00Z', url: '/pull-requests'},
+    areas_without_lead_total: 3,
+    idle_projects: [
+      {name: 'KubeDojo', reason: null},
+      {name: 'KubeDojo labs', reason: null},
+      {name: 'Ukrainian test for models', reason: null},
+    ],
+    idle_projects_total: 3,
+    waiting_lessons: {
+      ...fresh, total: 21, oldest_at: '2026-12-27T09:00:00Z', url: '/pages#list/course/a1',
+      by_kind: [
+        {kind: 'a1', label: 'A1 lessons', singular: 'A1 lesson', count: 19, url: '/pages#list/course/a1'},
+        {kind: 'bio', label: 'lives', singular: 'life', count: 2, url: '/pages#list/bio'},
+      ],
+    },
   },
 }, null, now);
-assert.match(stillOut.html, /History and lives<\/b> — no lead/);
-assert.match(stillOut.html, /no reason recorded/);
-assert.match(stillOut.html, /KubeDojo<\/b> — nobody works here/);
-assert.match(stillOut.html, /4 written lessons wait to land/);
-assert.match(stillOut.html, /oldest 24 December/);
+assert.match(stillOut.html, /Our films: no lead since yesterday<\/b><span class="home-who">\u201CWaiting for film list\u201D<\/span>/);
+assert.equal((stillOut.html.match(/no reason written down/g) || []).length, 1);
+assert.match(stillOut.html, /Nobody works on KubeDojo, KubeDojo labs, Ukrainian test for models/);
+assert.match(stillOut.html, /href="\/pages#list\/course\/a1"[^>]*><span class="home-row-text"><b>19 written A1 lessons and 2 lives wait, the oldest since 27 December<\/b>/);
 
 // Stands still unreadable state: says what could not be read, never "Nothing stands still." or 0.
 const stillUnread = renderStandsStill({
@@ -2071,7 +2110,8 @@ const acctsOut = renderAccounts({
   running_out: {
     ...fresh,
     items: [
-      {id: 'gemini:a:api_credit', account: 'Google AI plan a', window: 'credit', category: 'unspent', balance: 145, unit: 'USD', comes_back_at: '2027-01-15T00:00:00Z'},
+      {id: 'gemini:a:api_credit', account: 'Google AI plan a', window: 'credit', category: 'unspent', balance: 317, unit: 'USD', comes_back_at: '2027-01-15T00:00:00Z'},
+      {id: 'claude:b:credit', account: 'Claude b', window: 'credit', category: 'unspent', balance: 50, unit: 'USD', comes_back_at: '2027-01-15T00:00:00Z'},
       {id: 'claude:extra', account: 'Claude extra credit', window: 'credit', category: 'unspent', balance: 40, unit: 'USD', comes_back_at: '2027-01-03T00:00:00Z'},
     ],
   },
@@ -2082,12 +2122,13 @@ assert.ok(acctsOut.html.indexOf('Codex b') < acctsOut.html.indexOf('Gemini b'));
 assert.ok(acctsOut.html.indexOf('Gemini b') < acctsOut.html.indexOf('Codex a'));
 assert.ok(acctsOut.html.indexOf('Codex a') < acctsOut.html.indexOf('Grok bot'));
 assert.ok(acctsOut.html.indexOf('Grok bot') < acctsOut.html.indexOf('Claude a'));
-assert.match(acctsOut.html, /Gemini b<\/span><span class="acct-p">0%<\/span><span class="acct-s is-bad">back 2 January/);
+assert.match(acctsOut.html, /Gemini b<\/span><span class="acct-p">0%<\/span><span class="acct-s is-bad">back 2 January<\/span>/);
+assert.doesNotMatch(acctsOut.html, /\b2027\b/);
 assert.match(acctsOut.html, /Codex a<\/span><span class="acct-p">28%<\/span><span class="acct-s is-warn">out tomorrow/);
 assert.match(acctsOut.html, /Claude a<\/span><span class="acct-p">80%<\/span><span class="acct-s is-ok">enough/);
-assert.match(acctsOut.html, /Google AI plan a<\/b>: \$145 left, end not known, see AI Studio/);
-assert.doesNotMatch(acctsOut.html, /15 January|2027-01-15/);
-assert.match(acctsOut.html, /Claude extra credit<\/b>: \$40 left, ends 3 January/);
+assert.match(acctsOut.html, /Gemini a<\/b>: \$317 prepaid, end not known, see AI Studio/);
+assert.doesNotMatch(acctsOut.html, /Google AI plan a|Claude b<\/b>: \$50|15 January|2027-01-15/);
+assert.match(acctsOut.html, /Claude extra credit<\/b>: \$40 prepaid, ends 3 January/);
 
 // Unreadable accounts shows warning, no number.
 const acctsUnread = renderAccounts({pace: {state: 'unknown'}, running_out: {state: 'unknown'}}, null, now);
@@ -2135,11 +2176,11 @@ const brief = {
 const out = renderRuns(brief, null, now);
 assert.equal(out.heading, 'Works now: 5 agents');
 assert.doesNotMatch(out.html, /<details|SECRET TITLE/);
-assert.match(out.html, /href="\/projects#project\/Machinery"[^>]*><span>Machinery<\/span><i>2/);
-assert.match(out.html, /href="\/projects#project\/Learn%20Ukrainian"[^>]*><span>Learn Ukrainian<\/span><i>1/);
-assert.match(out.html, /href="\/projects#project\/Private%20work"[^>]*><span>Private work<\/span><i>1/);
-assert.match(out.html, /href="\/projects#project\/machinery-infra"[^>]*><span>machinery-infra<\/span><i>1/);
-assert.match(out.html, /href="\/projects#list\/waiting"[^>]*><span>Waiting to start<\/span><i>1/);
+assert.match(out.html, /href="\/projects#project\/Machinery"[^>]*><span class="home-row-text"><b>Machinery<\/b><span class="home-who">Repair check, Tighten Home layout<\/span><\/span><i class="home-num">2<\/i>/);
+assert.match(out.html, /href="\/projects#project\/Learn%20Ukrainian"[^>]*><span class="home-row-text"><b>Learn Ukrainian<\/b><span class="home-who">Add voices<\/span><\/span><i class="home-num">1<\/i>/);
+assert.match(out.html, /href="\/projects#project\/Private%20work"[^>]*><span class="home-row-text"><b>Private work<\/b><\/span><i class="home-num">1<\/i>/);
+assert.match(out.html, /href="\/projects#project\/machinery-infra"[^>]*><span class="home-row-text"><b>machinery-infra<\/b><span class="home-who">Renew host certificate<\/span><\/span><i class="home-num">1<\/i>/);
+assert.match(out.html, /href="\/projects#list\/waiting"[^>]*><span class="home-row-text">Waiting to start<\/span><i class="home-num">1<\/i>/);
 assert.match(out.html, /A1 lessons starts today, /);
 
 const unread = renderRuns({running: {state: 'unknown', total: null, items: []}}, null, now);

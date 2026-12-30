@@ -30,6 +30,8 @@
     "agy:claude_gpt": "Gemini a (Claude/GPT)", "agy:claude_gpt:b": "Gemini b (Claude/GPT)", // not-a-parameter: display label map (#3973)
     "AGY Claude/GPT": "Gemini a (Claude/GPT)", "AGY b Claude/GPT": "Gemini b (Claude/GPT)",
     "Gemini account a (Claude/GPT)": "Gemini a (Claude/GPT)", "Gemini account b (Claude/GPT)": "Gemini b (Claude/GPT)",
+    "Google AI plan a": "Gemini a", "Google AI plan b": "Gemini b", "Google AI credit": "Gemini a",
+    "gemini:api_credit": "Gemini a", "gemini:api_credit:b": "Gemini b", // not-a-parameter: display label map (#3973)
     grok: "Grok bot", "grok:bot": "Grok bot", Grok: "Grok bot", "Grok bot": "Grok bot",
   });
   const AREA_LABELS = Object.freeze({
@@ -61,9 +63,8 @@
   const formatAreaName = v => (typeof v !== "string" || !v.trim() ? "" : Object.hasOwn(AREA_LABELS, v.trim().toLowerCase()) ? AREA_LABELS[v.trim().toLowerCase()] : v.trim());
   const sameLocalDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
   const formatLocalHHMM = d => `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-  const formatLocalDayMonth = (d, ref = null) => {
-    const opts = !ref || d.getFullYear() === ref.getFullYear() ? {day: "numeric", month: "long"} : {day: "numeric", month: "long", year: "numeric"};
-    try { return new Intl.DateTimeFormat("en-GB", opts).format(d); } catch { return `${d.getDate()} ${d.toLocaleString("en-GB", {month: "long"})}`; }
+  const formatLocalDayMonth = d => {
+    try { return new Intl.DateTimeFormat("en-GB", {day: "numeric", month: "long"}).format(d); } catch { return `${d.getDate()} ${d.toLocaleString("en-GB", {month: "long"})}`; }
   };
   function formatReaderClock(iso, now = Date.now()) {
     const dt = toDate(iso);
@@ -72,7 +73,7 @@
     if (sameLocalDay(dt, ref)) return `today, ${formatLocalHHMM(dt)}`;
     if (sameLocalDay(dt, yest)) return `yesterday, ${formatLocalHHMM(dt)}`;
     if (sameLocalDay(dt, tom)) return `tomorrow, ${formatLocalHHMM(dt)}`;
-    return formatLocalDayMonth(dt, ref);
+    return formatLocalDayMonth(dt);
   }
   function formatReaderDay(iso, now = Date.now()) {
     if (typeof iso !== "string" || !iso.trim()) return "";
@@ -83,7 +84,7 @@
     if (sameLocalDay(dt, ref)) return "today";
     if (sameLocalDay(dt, yest)) return "yesterday";
     if (sameLocalDay(dt, tom)) return "tomorrow";
-    return formatLocalDayMonth(dt, ref);
+    return formatLocalDayMonth(dt);
   }
   function formatOldReading(iso, now = Date.now()) {
     const stamp = formatReaderClock(iso, now);

@@ -664,14 +664,14 @@ const unknownProblems = overview.renderProblems({
   machinery: {alerts: {source: 'alerts', state: 'unknown', age_s: null, bound_s: 60}, failures: {source: 'telemetry', state: 'unknown', age_s: null, bound_s: 60}},
   blocked: {sources: {coordinators: {state: 'unknown'}, pull_requests: {state: 'unknown'}, planning: {state: 'unknown'}}, items: []},
 });
-assert.match(unknownProblems.html, /Nothing we measure is down; not measured:/);
+assert.match(unknownProblems.html, /Nothing we measure is down\. Not measured:/);
 assert.doesNotMatch(unknownProblems.html, /Nothing you use is down/);
 const healthyProblems = overview.renderProblems({
-  machinery: {alerts: {source: 'alerts', state: 'fresh', age_s: 5, bound_s: 60, firing: 0, heartbeat: true, items: []},
+  machinery: {alerts: {source: 'alerts', state: 'fresh', age_s: 5, bound_s: 60, firing: 0, heartbeat: true, public_site_measured: true, items: []},
     failures: {source: 'telemetry', state: 'fresh', age_s: 5, bound_s: 60, failed_work: 0}},
   blocked: {sources: {coordinators: {state: 'fresh', age_s: 5, bound_s: 60}, pull_requests: {state: 'fresh', age_s: 5, bound_s: 60}, planning: {state: 'fresh', age_s: 5, bound_s: 60}}, items: []},
 });
-assert.match(healthyProblems.html, /Nothing you use is down/);
+assert.match(healthyProblems.html, /Nothing you use is down\./);
 
 const unknownLimits = overview.renderAccounts({running_out: {source: 'ai_accounts', state: 'unknown', age_s: null, bound_s: 900, reason: 'no_limit_reading', items: [], unknown_count: 2}});
 assert.match(unknownLimits.html, /Could not read accounts/);
@@ -1128,7 +1128,7 @@ void staleReading;
     const briefApi = new Function('Machinery', extractScript('index.html', '\nstartBrief();') + '\nreturn {briefSectionState, renderProblems};')(M);
     const briefRead = {receivedAt: fakeNow, receivedMono: monoNow};
     const freshBrief = {
-      machinery: {alerts: {source: 'alerts', state: 'fresh', age_s: 5, bound_s: 60, firing: 0, heartbeat: true, items: []},
+      machinery: {alerts: {source: 'alerts', state: 'fresh', age_s: 5, bound_s: 60, firing: 0, heartbeat: true, public_site_measured: true, items: []},
         failures: {source: 'telemetry', state: 'fresh', age_s: 5, bound_s: 60, failed_work: 0}},
       blocked: {source: 'coordinators,pull_requests', state: 'fresh', age_s: 55, bound_s: 60, reason: null, items: [], total: 0, private_count: 0,
         sources: {coordinators: {source: 'coordinators', state: 'fresh', age_s: 55, bound_s: 60, reason: null},
@@ -1425,7 +1425,7 @@ const probOut = renderProblems({
   blocked: {sources: {coordinators: {state: 'fresh', age_s: 5, bound_s: 60}, pull_requests: {state: 'fresh', age_s: 5, bound_s: 60}, planning: {state: 'fresh', age_s: 5, bound_s: 60}},
     items: [{kind: 'coordinator', title: 'Our films', detail: 'ended without a successor', who: 'CTO / launcher'}]},
 });
-assert.match(probOut.html, /repairing 1 in background/);
+assert.match(probOut.html, /1 small problem waits/);
 assert.match(probOut.html, /href="\/telemetry#list\/warnings"/);
 const nowMs = Date.parse('2026-12-30T10:00:00Z');
 const runsOut = renderRuns({
