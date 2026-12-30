@@ -82,6 +82,8 @@ CACHE_SCHEMA = (
 )
 
 CALLS_PER_MINUTE = 60
+PACE_WAIT_SECONDS = 65  # not-a-parameter: fixed rolling-minute slot wait bound (#3170)
+"""How long one call may wait for a pacing slot, independent of its own single-read timeout."""
 RESERVE = 10
 """GraphQL and search pools: a non-landing call is refused at or below this many remaining."""
 LANDING_RESERVE = 500
@@ -98,7 +100,7 @@ Retry-After expiries are not primary windows. :func:`_observation_reset_ignored`
 MAX_BUDGET_REMAINING = 15_000
 """Inclusive ceiling for a plausible remaining count. GitHub's highest published primary limit is 15_000."""
 _IMPLAUSIBLE_RESET_LOGGED = False
-REFUSAL_REASONS = frozenset({"retry_after", "secondary_hold", "core_below_landing_reserve", "pool_exhausted"})
+REFUSAL_REASONS = frozenset({"retry_after", "secondary_hold", "core_below_landing_reserve", "pool_exhausted", "pacing"})
 """The closed set of reasons; every local refusal names exactly one."""
 SPILL_BYTES = 8 * 1024 * 1024
 """Most bytes a spool (:func:`_spool`) keeps in memory before it moves to a private temporary file.
@@ -2238,9 +2240,10 @@ class GitHubClient:
 
     def _pace(self, request, endpoint, pool, timeout):
         """Reserve a send in usage before I/O, across processes. Never sleep with SQLite open."""
-        deadline = _REQUESTS_END.get()
-        if timeout is not None:
-            deadline = min(deadline or math.inf, time.monotonic() + timeout)
+        requests_end = _REQUESTS_END.get()
+        wait_end = time.monotonic() + PACE_WAIT_SECONDS
+        if requests_end is not None:
+            wait_end = min(wait_end, requests_end)
         waited, slot = False, None
         while request.call_class != "landing":
             kept = self.cache_dir, self._memory_db
@@ -2265,20 +2268,22 @@ class GitHubClient:
                 self.cache_dir, self._memory_db = kept
             if request.inspect is not None and request.inspect():
                 break
-            wait = max(0, row[0] + 60 - time.time())
-            if deadline is not None and time.monotonic() + wait >= deadline:
-                return timeout, None, ("secondary_hold", math.ceil(self.clock() + wait))
-            time.sleep(wait)
+            wait = max(0.0, row[0] + 60 - time.time())
+            if time.monotonic() + wait >= wait_end:
+                return timeout, None, ("pacing", math.ceil(self.clock() + (wait or 1)))
+            if wait:
+                time.sleep(wait)
             waited = True
             refusal = self._read(lambda db: _admit(db, self.scope, request, self.clock(), caller_budget=self._effective_budget()))
             if refusal:
                 return timeout, None, refusal
-        if waited and deadline is not None:
-            timeout = deadline - time.monotonic()
-            if timeout <= 0:
+        if waited and requests_end is not None:
+            left = requests_end - time.monotonic()
+            if left <= 0:
                 if slot:
                     self._count(endpoint, 599, pool=pool, slot=slot)
-                return timeout, None, ("secondary_hold", math.ceil(self.clock() + 1))
+                return timeout, None, ("pacing", math.ceil(self.clock() + 1))
+            timeout = left if timeout is None else min(timeout, left)
         return timeout, slot, None
 
     def _count(self, endpoint, status, *, pool, outcome="sent", limit=None, slot=None):
