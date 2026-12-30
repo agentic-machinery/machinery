@@ -1330,18 +1330,19 @@ def test_dismissal_batches_pr_states_in_bounded_requests_and_fails_closed_on_reo
             super().__init__(**kwargs)
 
     monkeypatch.setattr(github_client, "GitHubClient", RawHttpClient)
-    # Pacing must stop a dismissal before the write, even with entirely valid evidence.
+    # Pacing must stop a dismissal before the write when the caller's total deadline cannot fit the wait.
     with monkeypatch.context() as paced:
         paced.setattr(github_client.github_usage, "caller", lambda: "busy-reader")
         with RawHttpClient()._db() as db:
             for _ in range(60):
                 github_client.github_usage.record(db, endpoint="GET user", status=200)
-        limited = pub.publish(
-            "code-scanning-dismiss", repo="unit/public", number=1, reason="false positive",
-            comment=comment, runner=None, capture_output=True, text=True,
-        )
+        with github_client.time_limit(5):
+            limited = pub.publish(
+                "code-scanning-dismiss", repo="unit/public", number=1, reason="false positive",
+                comment=comment, runner=None, capture_output=True, text=True,
+            )
         assert limited.returncode == 75 and http_writes == [] and http_state["gql_calls"] == 0
-        assert json.loads(limited.stdout)["reason"] == "secondary_hold"
+        assert json.loads(limited.stdout)["reason"] == "pacing"
     answer = pub.publish(
         "code-scanning-dismiss", repo="unit/public", number=1, reason="false positive",
         comment=comment, runner=None, capture_output=True, text=True,

@@ -27,7 +27,7 @@ NOW = 1_000
 OPEN = 2_000  # a reset in the future: the rate-limit window is open
 EXPIRED = NOW - 1
 HEAD = "a" * 40
-REASONS = {"retry_after", "secondary_hold", "core_below_landing_reserve", "pool_exhausted"}
+REASONS = {"retry_after", "secondary_hold", "core_below_landing_reserve", "pool_exhausted", "pacing"}
 ENQUEUE = 'mutation { enqueuePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'
 VIEWER = "query { viewer { login } }"
 

@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import threading
 from datetime import UTC, datetime
 
 import pytest
@@ -217,8 +218,8 @@ def test_incident_minute_preserves_starts_reviews_and_ordinary_reads(tmp_path, m
 
 
 @pytest.mark.parametrize("native", [True, False])
-def test_last_slot_is_reserved_before_io_and_wait_spends_the_deadline(tmp_path, monkeypatch, native):
-    """A second client can't spend a slot in flight, or give the transport the whole timeout after waiting."""
+def test_last_slot_is_reserved_before_io_and_wait_honours_total_deadline(tmp_path, monkeypatch, native):
+    """A second client can't spend a slot in flight; waiting keeps the call timeout and honours time_limit."""
     clock = Minute(monkeypatch)
     sent = []
     with gh.GitHubClient(cache_dir=tmp_path)._db() as db:
@@ -248,7 +249,7 @@ def test_last_slot_is_reserved_before_io_and_wait_spends_the_deadline(tmp_path, 
         if native:
             assert refused.returncode == 75
             refused = refused.github_result
-        assert (refused.error, refused.reset_at) == ("github_rate_limited", START + 3)
+        assert (refused.error, refused.reason, refused.reset_at) == ("github_rate_limited", "pacing", START + 3)
         assert not sent and not clock.waits
         return gh.Response(200, {}, b"{}")
 
@@ -256,7 +257,211 @@ def test_last_slot_is_reserved_before_io_and_wait_spends_the_deadline(tmp_path, 
     assert first.request("GET", "user").error is None
     result = call(5)
     assert (result.returncode == 0 if native else result.error is None)
-    assert clock.waits == [3] and sent == [2]
+    assert clock.waits == [3] and sent == [5]
     totals = gh.github_usage.pools(tmp_path)
     assert sum(row["sent"] for row in totals) == 61
     assert sum(row["refused"] for row in totals) == 2
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_burst_of_110_reads_with_30s_timeout_all_arrive(tmp_path, monkeypatch, native):
+    """AC-01: 110 reads with a 30s per-call timeout all wait for slots and arrive with full timeout."""
+    clock = Minute(monkeypatch)
+    arrivals = []
+    timeouts = []
+
+    def send(method, endpoint, headers, body, timeout):
+        arrivals.append(clock.now)
+        timeouts.append(timeout)
+        return gh.Response(200, {}, b"{}")
+
+    def runner(argv, **kwargs):
+        arrivals.append(clock.now)
+        timeouts.append(kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+
+    client = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send, runner=runner)
+    for index in range(110):
+        if native:
+            res = gh.run(VIEW, client=client, native=True, timeout=30, capture_output=True)
+            assert res.returncode == 0, (index, res.stderr)
+        else:
+            res = client.request("GET", f"repos/o/r/git/commits/{index:040x}", timeout=30, fresh=True)
+            assert res.error is None, (index, res.error, res.reason)
+    assert len(arrivals) == 110
+    assert timeouts == [30] * 110
+    assert clock.waits == [60]
+    assert all(sum(t > at - 60 and t <= at for t in arrivals) <= 60 for at in arrivals)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_total_deadline_fits_wait_plus_read_or_refuses_immediately(tmp_path, monkeypatch, native):
+    """AC-02: time_limit bounds wait + read when wait fits and refuses immediately with pacing when it cannot."""
+    clock = Minute(monkeypatch)
+    sent = []
+
+    def send(method, endpoint, headers, body, timeout):
+        sent.append((clock.now, timeout))
+        return gh.Response(200, {}, b"{}")
+
+    def runner(argv, **kwargs):
+        sent.append((clock.now, kwargs["timeout"]))
+        return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+
+    client = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send, runner=runner)
+    with client._db() as db:
+        for _ in range(60):
+            gh.github_usage.record(db, endpoint="GET user", status=200, now=START - 50)
+
+    def call(timeout=30):
+        if native:
+            return gh.run(VIEW, client=client, native=True, timeout=timeout, capture_output=True)
+        return client.request("GET", "user", timeout=timeout, fresh=True)
+
+    # Wait needed is 10s; a 5s total deadline cannot fit it -> immediate pacing refusal with reset_at = START + 10.
+    with gh.time_limit(5):
+        refused = call(30)
+    obs = refused.github_result if native else refused
+    assert (obs.error, obs.reason, obs.reset_at) == ("github_rate_limited", "pacing", START + 10)
+    assert not sent and not clock.waits
+
+    # Exact boundary (10s total deadline leaves 0s for the read) -> immediate refusal.
+    with gh.time_limit(10):
+        boundary = call(30)
+    b_obs = boundary.github_result if native else boundary
+    assert (b_obs.error, b_obs.reason, b_obs.reset_at) == ("github_rate_limited", "pacing", START + 10)
+    assert not sent and not clock.waits
+
+    # Wait fits inside 15s total deadline -> waits 10s, read gets remaining 5s (wait + read = 15s).
+    with gh.time_limit(15):
+        ok = call(30)
+    assert (ok.returncode == 0 if native else ok.error is None)
+    assert clock.waits == [10] and sent == [(START + 10, 5)]
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_two_same_caller_waiters_both_arrive_and_stay_within_60_per_minute(tmp_path, monkeypatch, native):
+    """AC-03: two callers with the same name contend for one slot; loser waits again and both arrive <= 60/min."""
+    midnight_start = int(datetime(2026, 12, 30, 23, 59, 30, tzinfo=UTC).timestamp())
+
+    class ContendedClock:
+        def __init__(self):
+            self.now = float(midnight_start)
+            self.waits = []
+            self._lock = threading.Lock()
+            self._arrived = 0
+            self._first_wave = threading.Event()
+            monkeypatch.setattr(gh, "time", self)
+            monkeypatch.setattr(gh.github_usage, "time", self)
+
+        def time(self):
+            with self._lock:
+                return self.now
+
+        monotonic = time
+
+        def sleep(self, seconds):
+            assert 0 < seconds <= 60
+            with self._lock:
+                self.waits.append(seconds)
+                self._arrived += 1
+                if self._arrived == 2:
+                    self.now += seconds
+                    self._first_wave.set()
+                    return
+                if self._arrived > 2:
+                    self.now += seconds
+                    return
+            assert self._first_wave.wait(timeout=5), "second contender never reached sleep"
+
+    clock = ContendedClock()
+    arrivals = [midnight_start - 58.0, *([midnight_start - 10.0] * 59)]
+    timeouts = []
+    arrival_lock = threading.Lock()
+    with gh.GitHubClient(cache_dir=tmp_path)._db() as db:
+        for at in arrivals:
+            gh.github_usage.record(db, endpoint="GET user", status=200, now=at)
+
+    def send(method, endpoint, headers, body, timeout):
+        with arrival_lock:
+            arrivals.append(clock.time())
+            timeouts.append(timeout)
+        return gh.Response(200, {}, b"{}")
+
+    def runner(argv, **kwargs):
+        with arrival_lock:
+            arrivals.append(clock.time())
+            timeouts.append(kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+
+    start_barrier = threading.Barrier(2, timeout=5)
+    results = []
+
+    def worker(idx):
+        c = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send, runner=runner)
+        start_barrier.wait()
+        if native:
+            r = gh.run(VIEW, client=c, native=True, timeout=30, capture_output=True)
+            results.append((idx, r.returncode == 0, getattr(r, "github_result", None)))
+        else:
+            r = c.request("GET", f"repos/o/r/issues/{idx}", timeout=30, fresh=True)
+            results.append((idx, r.error is None, r))
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+        assert not t.is_alive()
+
+    assert len(results) == 2 and all(ok for _, ok, _ in results), results
+    assert timeouts == [30, 30]
+    assert sorted(clock.waits) == [2, 2, 48]
+    # Crossed midnight UTC (23:59:30 -> 00:00:20) and never exceeded 60 sends in any 60s window.
+    assert clock.now == midnight_start + 50
+    assert all(sum(at - 60 < t <= at for t in arrivals) <= 60 for at in arrivals)
+
+
+def test_pacing_wait_cap_and_oversleep_release_slot(tmp_path, monkeypatch):
+    """Pacing refuses with reason='pacing' once total wait exceeds its cap, and releases provisional slot on oversleep."""
+    clock = Minute(monkeypatch)
+    sent = []
+
+    def send(method, endpoint, headers, body, timeout):
+        sent.append(timeout)
+        return gh.Response(200, {}, b"{}")
+
+    client = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send)
+    # 1) Loser whose second wait would exceed PACE_WAIT_SECONDS (65s) is refused with reason='pacing' and free time.
+    with client._db() as db:
+        gh.github_usage.record(db, endpoint="GET user", status=200, now=START - 50)
+        for _ in range(59):
+            gh.github_usage.record(db, endpoint="GET user", status=200, now=START)
+
+    advance = clock.sleep
+
+    def steal_slot(seconds):
+        advance(seconds)
+        # Another caller takes the slot that just opened at START + 10; next slot is START + 60 (+50s, total 60s).
+        # Fill 60 rows at START + 10 so the next slot is START + 70 (total wait 70s > 65s cap).
+        with client._db() as db:
+            for _ in range(60):
+                gh.github_usage.record(db, endpoint="GET user", status=200, now=clock.now)
+
+    monkeypatch.setattr(clock, "sleep", steal_slot)
+    refused = client.request("GET", "user", timeout=30, fresh=True)
+    assert (refused.error, refused.reason, refused.reset_at) == ("github_rate_limited", "pacing", START + 70)
+    assert clock.waits == [10] and not sent
+
+    # 2) Oversleeping past a total deadline deletes the provisional slot and refuses with reason='pacing'.
+    clock.waits.clear()
+    monkeypatch.setattr(clock, "sleep", lambda s: (clock.waits.append(s), setattr(clock, "now", clock.now + s + 10)))
+    with gh.time_limit(65):
+        overslept = client.request("GET", "user", timeout=30, fresh=True)
+    assert (overslept.error, overslept.reason) == ("github_rate_limited", "pacing")
+    assert overslept.reset_at == clock.now + 1
+    assert not sent
+    # Provisional slot was deleted, not left as a sent row at clock.now.
+    with client._db() as db:
+        provisional = db.execute("SELECT count(*) FROM usage WHERE at=? AND outcome='sent'", (clock.now,)).fetchone()[0]
+    assert provisional == 0
