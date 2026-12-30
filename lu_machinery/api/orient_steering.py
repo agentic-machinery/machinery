@@ -551,14 +551,17 @@ def _confirmed_title(item: Mapping[str, Any], confirmed: frozenset[tuple[str, st
     from . import snapshot_store  # noqa: PLC0415 - server reader only
 
     confirmed_keys = {key for key, _slug in confirmed}
-    public = item["repository"] in confirmed_keys
-    title_ok = snapshot_store.may_show_brief_title(item["repository"], confirmed_keys)
+    is_private = item.get("private") is True
+    repo = item["repository"]
+    repo_public = repo in confirmed_keys
+    public = not is_private and repo_public
+    title_ok = snapshot_store.may_show_brief_title(repo, frozenset()) if is_private else repo_public
     withheld = item["title_withheld"] or (item["title"] is not None and not title_ok)
     # The store checks a shown repository once more when it serves an older brief. Without a key the label is a general one.
     return {
         **item,
-        "repository": item["repository"] if title_ok else None,
-        "project": item["project"] if (public or item["repository"] is None or (item.get("private") and title_ok)) else None,
+        "repository": repo if (repo_public or (is_private and title_ok)) else None,
+        "project": item["project"] if (repo_public or repo is None or (is_private and title_ok)) else None,
         "title": None if withheld else _clean_text(item["title"], readers),
         "title_withheld": withheld,
         **({"progress": None} if not public and "progress" in item else {}),
@@ -624,7 +627,12 @@ def _brief_ended(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], 
         if visible:
             items.append(row)
         if seat_rows is not None:
-            seat_rows.append({k: row.get(k) for k in ("task_id", "result", "code", "agent", "model", "repository", "title", "ended_at")})
+            seat_row = {k: row.get(k) for k in ("task_id", "result", "code", "agent", "model", "repository", "title", "ended_at")}
+            if row.get("private") is True:
+                seat_row["title"] = None
+                if row.get("repository") not in {key for key, _slug in confirmed}:
+                    seat_row["repository"] = None
+            seat_rows.append(seat_row)
     return {**meta, "window_hours": work["window_hours"], "other_servers": work["other_servers"],
             "total": work["total"], "stopped": stopped, "failed": work["failed"],
             "deferred": sum(reasons["deferred"].values()), "not_started": sum(reasons["not_started"].values()),

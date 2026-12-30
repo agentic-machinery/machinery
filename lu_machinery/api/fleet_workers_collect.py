@@ -75,6 +75,7 @@ from lu_machinery.orchestration.task_record_store import (
     iter_indexed_task_records,
     iter_task_record_stats,
 )
+from lu_machinery.review.verdict_parser import _without_code_fences
 from lu_machinery.secret_redactor import redact_text
 from lu_machinery.session_streams.model import parse_timestamp
 from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
@@ -881,8 +882,12 @@ def _read_brief_title(path: Path, _stamp: tuple[int, int, int]) -> tuple[str, st
                 digest.update(chunk)
     except OSError:
         return None
-    text = head.decode("utf-8", errors="replace").lstrip("\ufeff").split(_APPENDED_DOCS_MARKER, 1)[0]
-    for raw_line in _HTML_COMMENT_RE.sub("", _RULES_BLOCK_RE.sub("", text)).splitlines():
+    text = _HTML_COMMENT_RE.sub("", _RULES_BLOCK_RE.sub("", head.decode("utf-8", errors="replace").lstrip("\ufeff").split(_APPENDED_DOCS_MARKER, 1)[0]))
+    try:
+        visible = _without_code_fences(text, keep_unclosed=False)
+    except ValueError:
+        return digest.hexdigest(), None
+    for raw_line in visible.splitlines():
         if (line := raw_line.strip()).startswith("# "):
             heading = line[2:].rstrip("# \t").strip()
             norm = " ".join(heading.lower().split()).split(" — ", 1)[0].split(" - ", 1)[0].strip(" :;-")
@@ -920,11 +925,9 @@ def _private_title_repo(record: Mapping[str, Any], repos: Mapping[str, Any]) -> 
 def _task_pr_numbers(record: Mapping[str, Any], repo_slugs: frozenset[str]) -> list[int]:
     found: list[int] = []
     for raw in (*(v for n in ("delivery_prs", "opened_prs", "prs") if isinstance(vals := record.get(n), list) for v in vals), record.get("delivery_pr")):
-        num = (
-            raw if type(raw) is int and 0 < raw < 1_000_000_000
-            else int(m.group(2)) if isinstance(raw, str) and (m := _PR_REF_RE.fullmatch(raw.strip())) is not None and (m.group(1) is None or m.group(1).lower() in repo_slugs)
-            else None
-        )
+        num = (raw if type(raw) is int and 0 < raw < 1_000_000_000
+               else int(m.group(2)) if isinstance(raw, str) and (m := _PR_REF_RE.fullmatch(raw.strip())) is not None and (m.group(1) is None or m.group(1).lower() in repo_slugs)
+               else None)
         if num is not None and num not in found:
             found.append(num)
     return found
@@ -933,10 +936,8 @@ def _task_pr_numbers(record: Mapping[str, Any], repo_slugs: frozenset[str]) -> l
 def _record_is_merged(record: Mapping[str, Any], pr_numbers: list[int]) -> bool:
     msha, per_pr = record.get("delivery_merge_sha"), record.get("delivery_pr_merged_at")
     return bool(pr_numbers) and (
-        (isinstance(msha, str) and bool(_SHA40_RE.fullmatch(msha)))
-        or panel_values.timestamp(record.get("delivery_merged_at")) is not None
-        or (isinstance(per_pr, Mapping) and any(panel_values.timestamp(v) is not None for v in per_pr.values()))
-    )
+        (isinstance(msha, str) and bool(_SHA40_RE.fullmatch(msha))) or panel_values.timestamp(record.get("delivery_merged_at")) is not None
+        or (isinstance(per_pr, Mapping) and any(panel_values.timestamp(v) is not None for v in per_pr.values())))
 
 
 def _review_title(record: Mapping[str, Any]) -> str:
@@ -1028,9 +1029,7 @@ def _work_rows(
         except ValueError:
             stream = None
         peer_confirmed = (not for_peer) or (repo_key is not None and repo_key in confirmed_public)
-        may_read = (not queued) and not review and (
-            (not private and stream is None and peer_confirmed) or (title_repo is not None)
-        )
+        may_read = (not queued) and not review and ((not private and stream is None and peer_confirmed) or title_repo is not None)
         order_title = _order_title(record, tasks_dir) if may_read else None
         base: dict[str, Any] = {
             **{name: shown[name] for name in ("task_id", "agent", "model", "observed_model", "project",
@@ -1076,7 +1075,7 @@ def _open_pr_maps(ctx: MonitorContext, confirmed: set[str], slug_by_key: dict[st
             p = dict(pr)
             if type(num := p.get("number")) is int and 0 < num < 1_000_000_000:
                 by_num[(rkey, num)] = p
-            if isinstance(hb := p.get("_head_branch"), str) and hb:
+            if isinstance(hb := p.get("_head_branch") or p.get("_same_repo_branch"), str) and hb:
                 by_branch.setdefault((rkey, hb), []).append(p)
             if isinstance(tr := p.get("task_reference"), str) and tr:
                 by_task.setdefault((rkey, tr), []).append(p)
@@ -1115,7 +1114,7 @@ def _titled(ctx: MonitorContext) -> Callable[..., dict[str, Any]]:
         withheld = title is not None and not title_allowed
         out: dict[str, Any] = {
             **{k: v for k, v in row.items() if k not in _INTERNAL_ROW_KEYS},
-            "repository": title_repo if (private and title_allowed) else repo_key,
+            "repository": title_repo if (private and title_allowed and title is not None) else repo_key,
             "title": None if withheld else title, "title_withheld": withheld,
         }
         if mode not in ("running", "ended"):

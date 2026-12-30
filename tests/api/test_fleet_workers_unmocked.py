@@ -1362,6 +1362,21 @@ def test_order_title_extraction_skips_shared_rules_sections_and_odd_headings(wor
             "Ticket fallback",
             "Repair the queue cleanly",
         ),
+        "fenced-shell-only": (
+            "X-Agent: agy/fenced-shell-only\n\n```bash\n# shell comment not a heading\necho ok\n```\n",
+            "Ticket fallback",
+            "Ticket fallback",
+        ),
+        "fenced-then-heading": (
+            "```bash\n# shell comment inside fence\n```\n\n# Real heading after fence\n",
+            "Ticket fallback",
+            "Real heading after fence",
+        ),
+        "unclosed-fence-only": (
+            "~~~sh\n# unclosed shell comment\necho ok\n",
+            "Ticket fallback",
+            "Ticket fallback",
+        ),
         "no-heading": (
             "X-Agent: agy/no-heading\n\nPlease fix the queue right away.\n",
             "Ticket fallback",
@@ -1420,13 +1435,14 @@ def test_order_title_extraction_skips_shared_rules_sections_and_odd_headings(wor
 
 def test_private_tasks_and_unconfirmed_repos_withhold_title_progress_and_results(work_store, monkeypatch) -> None:
     """Defect class: private tasks or unconfirmed repositories leak order headings, progress or results, or
-    LOCAL_BRIEF_TITLE_REPOS leaks outside the local brief or to other private repositories."""
+    LOCAL_BRIEF_TITLE_REPOS leaks outside the local brief, to peer reports, or to other private repositories."""
     from lu_machinery.api import git_hygiene_router, snapshot_store
     from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 
     repos = load_fleet_repos()
     public_slug = repos[work_store.public].github
     unconfirmed_slug = repos[work_store.unconfirmed].github
+    other_private = next(k for k, r in repos.items() if r.authorized_visibility != "public" and k != "infra-private")
     monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({(work_store.public, public_slug.lower())}))
     monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda _ctx, **_kw: ({
         "status": "ok",
@@ -1450,15 +1466,21 @@ def test_private_tasks_and_unconfirmed_repos_withhold_title_progress_and_results
         ],
     }, 1.0))
 
-    work_store.add("priv-repo", 1, repo=work_store.hidden, worktree_branch="agy/priv-repo", page="a1/lesson-01")
-    _write_bound_prompt(work_store, "priv-repo", "# Secret private heading\n")
-    work_store.add("priv-marked", 2, ticket_source_private=True, worktree_branch="agy/priv-marked", page="a1/lesson-02")
+    work_store.add("infra-task", 1, repo="infra-private", worktree_branch="agy/infra-task", page="a1/lesson-01")
+    _write_bound_prompt(work_store, "infra-task", "# Rotate infra backups\n")
+    work_store.add("infra-placed", 2, repo="infra-private", server="host-peer")
+    _write_bound_prompt(work_store, "infra-placed", "# Placed infra task from main prompt\n")
+    work_store.add("infra-placed-noprompt", 3, repo="infra-private", server="host-peer")
+    work_store.add("other-priv", 4, repo=other_private, worktree_branch="agy/other-priv", page="a1/lesson-01")
+    _write_bound_prompt(work_store, "other-priv", "# Secret other private heading\n")
+    work_store.add("priv-marked", 5, ticket_source_private=True, worktree_branch="agy/priv-marked", page="a1/lesson-02")
     _write_bound_prompt(work_store, "priv-marked", "# Private marked heading\n")
-    work_store.add("unconf-task", 3, repo=work_store.unconfirmed, worktree_branch="agy/unconf-task", page="a1/lesson-03")
+    work_store.add("unconf-task", 6, repo=work_store.unconfirmed, worktree_branch="agy/unconf-task", page="a1/lesson-03")
     _write_bound_prompt(work_store, "unconf-task", "# Unconfirmed public heading\n")
 
-    # Default: LOCAL_BRIEF_TITLE_REPOS is empty — nothing private or unconfirmed is shown.
-    assert not snapshot_store.LOCAL_BRIEF_TITLE_REPOS
+    # Default: ONLY infra-private is opted in for the local brief title line (claude-cto decision, 30 Dec 2026);
+    # every other private repo stays unopened and empty, and infra-private never exposes progress/results or leaves main.
+    assert set(snapshot_store.LOCAL_BRIEF_TITLE_REPOS) == {"infra-private"}
     opened: list[str] = []
     real_open = os.open
 
@@ -1472,25 +1494,39 @@ def test_private_tasks_and_unconfirmed_repos_withhold_title_progress_and_results
         patch.setattr(os, "open", spy_open)
         work = workers_collect.running_work(work_store.ctx)
     rows = {row["task_id"]: row for row in work["items"]}
-    assert "priv-repo.prompt" not in opened and "priv-marked.prompt" not in opened
-    assert (rows["priv-repo"]["title"], rows["priv-repo"]["progress"], rows["priv-repo"]["results"]) == (None, None, [])
+    assert "other-priv.prompt" not in opened and "priv-marked.prompt" not in opened
+    assert (rows["infra-task"]["title"], rows["infra-task"]["private"], rows["infra-task"]["progress"], rows["infra-task"]["results"]) == (
+        "Rotate infra backups", True, None, [],
+    )
+    assert (rows["infra-placed"]["title"], rows["infra-placed"]["server"], rows["infra-placed"]["progress"], rows["infra-placed"]["results"]) == (
+        "Placed infra task from main prompt", "host-peer", None, [],
+    )
+    assert (rows["infra-placed-noprompt"]["title"], rows["infra-placed-noprompt"]["repository"], rows["infra-placed-noprompt"]["progress"], rows["infra-placed-noprompt"]["results"]) == (
+        None, None, None, [],
+    )
+    assert (rows["other-priv"]["title"], rows["other-priv"]["progress"], rows["other-priv"]["results"]) == (None, None, [])
     assert (rows["priv-marked"]["title"], rows["priv-marked"]["progress"], rows["priv-marked"]["results"]) == (None, None, [])
     assert (rows["unconf-task"]["title"], rows["unconf-task"]["title_withheld"], rows["unconf-task"]["progress"], rows["unconf-task"]["results"]) == (None, True, None, [])
 
-    # With one private key opted in: ONLY that repo's title line appears in the local brief; never progress/results,
-    # never another private task, never peer reports, never the public workers route.
-    monkeypatch.setattr(snapshot_store, "LOCAL_BRIEF_TITLE_REPOS", frozenset({work_store.hidden}))
-    workers_collect.reset_workers_payload_cache()
     with _snapshot_client(work_store.ctx) as client:
         public_text = client.get("/api/fleet/workers/v1").text
-    opted_rows = {row["task_id"]: row for row in workers_collect.running_work(work_store.ctx)["items"]}
-    assert opted_rows["priv-repo"]["title"] == "Secret private heading"
-    assert (opted_rows["priv-repo"]["private"], opted_rows["priv-repo"]["progress"], opted_rows["priv-repo"]["results"]) == (True, None, [])
-    assert (opted_rows["priv-marked"]["title"], opted_rows["priv-marked"]["progress"], opted_rows["priv-marked"]["results"]) == (None, None, [])
-    assert "Secret private heading" not in public_text
+    for secret in ("Rotate infra backups", "Placed infra task from main prompt", "Secret other private heading", "Private marked heading"):
+        assert secret not in public_text
     peer_report = _own_report(work_store, monkeypatch)
-    assert "Secret private heading" not in json.dumps(peer_report)
-    assert "Private marked heading" not in json.dumps(peer_report)
+    for secret in ("Rotate infra backups", "Placed infra task from main prompt", "Secret other private heading", "Private marked heading"):
+        assert secret not in json.dumps(peer_report)
+
+    # With an empty allowlist, even infra-private prompts are never opened and stay empty.
+    monkeypatch.setattr(snapshot_store, "LOCAL_BRIEF_TITLE_REPOS", frozenset())
+    opened.clear()
+    workers_collect.reset_workers_payload_cache()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", spy_open)
+        empty_rows = {row["task_id"]: row for row in workers_collect.running_work(work_store.ctx)["items"]}
+    assert "infra-task.prompt" not in opened and "infra-placed.prompt" not in opened
+    assert (empty_rows["infra-task"]["title"], empty_rows["infra-task"]["repository"], empty_rows["infra-task"]["progress"], empty_rows["infra-task"]["results"]) == (
+        None, None, None, [],
+    )
 
 
 def test_progress_and_results_cover_all_states_and_read_prompt_head_once(work_store, monkeypatch) -> None:
@@ -1501,8 +1537,36 @@ def test_progress_and_results_cover_all_states_and_read_prompt_head_once(work_st
 
     repos = load_fleet_repos()
     slug = repos[work_store.public].github
+    now = datetime.now(UTC)
     monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({(work_store.public, slug.lower())}))
-    monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda _ctx, **_kw: ({
+    # Explicit --branch publish_branch whose suffix differs from task_id (no matching task_reference) still matches
+    # via git_hygiene_router._pull_request_row's internal _same_repo_branch, while forks/private/redacted/HTTP strip it (F7).
+    slugs = frozenset({slug.lower()})
+    explicit_node = {
+        "number": 108, "title": "Custom branch PR", "isDraft": False, "createdAt": now.isoformat().replace("+00:00", "Z"),
+        "mergeStateStatus": "UNSTABLE", "headRefName": "claude/custom-explicit-branch", "headRefOid": "c" * 40,
+        "isCrossRepository": False,
+        "headRef": {"target": {"oid": "c" * 40, "statusCheckRollup": {"state": "FAILURE"}, "status": {"context": None}}},
+    }
+    explicit_pr_row = git_hygiene_router._pull_request_row(
+        explicit_node, private=False, repository=slug, slugs=slugs, tasks_dir=work_store.tasks,
+    )
+    fork_pr_row = git_hygiene_router._pull_request_row(
+        {**explicit_node, "number": 109, "isCrossRepository": True}, private=False, repository=slug, slugs=slugs, tasks_dir=work_store.tasks,
+    )
+    priv_pr_row = git_hygiene_router._pull_request_row(
+        {**explicit_node, "number": 110}, private=True, repository=slug, slugs=slugs, tasks_dir=work_store.tasks,
+    )
+    assert explicit_pr_row["task_reference"] is None and "_head_branch" not in explicit_pr_row
+    assert explicit_pr_row["_same_repo_branch"] == "claude/custom-explicit-branch"
+    assert "_same_repo_branch" not in fork_pr_row and "_same_repo_branch" not in priv_pr_row
+    redacted_payload = git_hygiene_router.redact_unconfirmed(
+        {"repositories": [{"key": work_store.public, "repository": slug, "private": False, "pull_requests": [explicit_pr_row]}]},
+        frozenset(),
+    )
+    assert "_same_repo_branch" not in redacted_payload["repositories"][0]["pull_requests"][0]
+
+    pr_payload = {
         "status": "ok",
         "repositories": [{
             "key": work_store.public, "repository": slug, "status": "ok", "private": False,
@@ -1512,11 +1576,23 @@ def test_progress_and_results_cover_all_states_and_read_prompt_head_once(work_st
                 {"number": 103, "url": f"https://github.com/{slug}/pull/103", "task_reference": "pr-rev", "_head_branch": "agy/pr-rev", "ci": "success", "review": "pending"},
                 {"number": 104, "url": f"https://github.com/{slug}/pull/104", "task_reference": "pr-ok", "_head_branch": "agy/pr-ok", "ci": "success", "review": "success"},
                 {"number": 105, "url": f"https://github.com/{slug}/pull/105", "task_reference": "pr-pub-base", "_head_branch": "claude/pr-pub-base", "ci": "success", "review": "success"},
+                explicit_pr_row,
             ],
         }],
-    }, 1.0))
+    }
+    monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda _ctx, **_kw: (pr_payload, 1.0))
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    pr_app = FastAPI()
+    pr_app.state.ctx = work_store.ctx
+    pr_app.include_router(git_hygiene_router.router, prefix="/api/git")
+    monkeypatch.setattr(git_hygiene_router, "cache_get_stored", lambda _k: (pr_payload, 1.0))
+    monkeypatch.setattr(git_hygiene_router, "_live_workers", lambda _ctx: {})
+    pr_http = TestClient(pr_app).get("/api/git/pull-requests")
+    assert pr_http.status_code == 200
+    assert "_same_repo_branch" not in pr_http.text and "custom-explicit-branch" not in pr_http.text
     # Earlier merged PR on a reused branch updated after a later task started must NOT attribute merged to the later task (F5).
-    now = datetime.now(UTC)
     monkeypatch.setattr(git_hygiene_router, "_pr_indexes", {
         slug.lower(): git_hygiene_router._PrIndex(ready=True, complete=True, rows={
             90: {"number": 90, "state": "merged", "head_ref": "agy/w-plain", "updated_at": now.isoformat().replace("+00:00", "Z")},
@@ -1531,6 +1607,7 @@ def test_progress_and_results_cover_all_states_and_read_prompt_head_once(work_st
     work_store.add("w-pr-rev", 5, worktree_branch="agy/pr-rev")
     work_store.add("w-pr-ok", 6, worktree_branch="agy/pr-ok")
     work_store.add("w-pub-cont", 7, worktree_branch="claude/w-pub-cont", publish_branch="claude/pr-pub-base")
+    work_store.add("w-custom-branch", 16, worktree_branch="claude/w-custom-branch", publish_branch="claude/custom-explicit-branch")
     work_store.add("w-child-rev", 8, worktree_branch="agy/w-child-rev")
     work_store.add("w-child-reviewer", 9, parent_task_id="w-child-rev", pr=200)
     work_store.add("w-gone", 10, pid=2**31 - 1)
@@ -1575,6 +1652,9 @@ def test_progress_and_results_cover_all_states_and_read_prompt_head_once(work_st
     assert run_by_id["w-pr-ok"]["progress"] == "approved"
     assert (run_by_id["w-pub-cont"]["progress"], run_by_id["w-pub-cont"]["results"]) == (
         "approved", [{"kind": "pull_request", "url": f"https://github.com/{slug}/pull/105", "label": "PR #105"}],
+    )
+    assert (run_by_id["w-custom-branch"]["progress"], run_by_id["w-custom-branch"]["results"]) == (
+        "checks_failed", [{"kind": "pull_request", "url": f"https://github.com/{slug}/pull/108", "label": "PR #108"}],
     )
     assert run_by_id["w-child-rev"]["progress"] == "in_review"
     assert (run_by_id["w-child-reviewer"]["progress"], run_by_id["w-child-reviewer"]["results"]) == ("working", [])
