@@ -594,12 +594,18 @@ def test_all_dashboard_pages_share_single_topbar_contract_and_highlight_current_
         header_attrs = parser.headers[0]
         assert "machinery-topbar" in (header_attrs.get("class") or "").split(), f"{filename}: missing machinery-topbar class"
         assert "data-machinery-topbar" in header_attrs, f"{filename}: missing data-machinery-topbar attribute"
-        assert {"header-top", "title", "header-utils", "refresh", "header-nav", "pages", "chips"} <= parser.header_classes, (
-            f"{filename}: missing shared top-bar classes: {parser.header_classes}"
-        )
-        assert {"machinery-sites", "theme-toggle", "last-refresh", "machinery-nav", "chips"} <= parser.header_ids, (
-            f"{filename}: missing shared top-bar IDs: {parser.header_ids}"
-        )
+        if filename == "index.html":
+            assert {"home-bar", "pages"} <= parser.header_classes, f"{filename}: missing home top-bar classes: {parser.header_classes}"
+            assert {"machinery-sites", "theme-toggle", "last-refresh", "machinery-nav"} <= parser.header_ids, (
+                f"{filename}: missing home top-bar IDs: {parser.header_ids}"
+            )
+        else:
+            assert {"header-top", "title", "header-utils", "refresh", "header-nav", "pages", "chips"} <= parser.header_classes, (
+                f"{filename}: missing shared top-bar classes: {parser.header_classes}"
+            )
+            assert {"machinery-sites", "theme-toggle", "last-refresh", "machinery-nav", "chips"} <= parser.header_ids, (
+                f"{filename}: missing shared top-bar IDs: {parser.header_ids}"
+            )
         assert parser.has_h1 and parser.has_purpose and parser.has_refresh_button, f"{filename}: incomplete shared top-bar chrome"
         assert parser.nav_anchors == [], f"{filename}: hardcoded nav links found in #machinery-nav: {parser.nav_anchors}"
         assert "".join(parser.nav_text_chunks).strip() == "__MACHINERY_NAV__", f"{filename}: #machinery-nav must contain only __MACHINERY_NAV__"
@@ -608,8 +614,10 @@ def test_all_dashboard_pages_share_single_topbar_contract_and_highlight_current_
             f"{filename}: inline <style> must not override shared header styling"
         )
 
-    # Verify Machinery.mountTopBar renders the exact same navigation links across every page URL and highlights only the active page.
+    # Verify Machinery.mountTopBar renders the exact same 4 navigation links across every page URL
+    # and marks aria-current on the 4 lead pages or class="in-group" on secondary pages.
     page_urls = [page.url for page in PAGE_CONTRACTS]
+    lead_urls = ["/machinery", "/projects", "/subscriptions", "/telemetry"]
     node_out = subprocess.run(
         [
             "node", "-e",
@@ -617,6 +625,7 @@ def test_all_dashboard_pages_share_single_topbar_contract_and_highlight_current_
 const assert = require("node:assert/strict");
 const M = require("./machinery.js");
 const urls = JSON.parse(process.argv[1]);
+const leadUrls = JSON.parse(process.argv[2]);
 assert.equal(typeof M.mountTopBar, "function");
 assert.equal(typeof M.renderTopBarNav, "function");
 assert.equal(typeof M.normalizeTopBarPath, "function");
@@ -644,21 +653,30 @@ const allRendered = urls.map(url => {
     .map(m => ({href: m[1], attrs: m[2], inner: m[3]}));
   const current = links.filter(l => l.attrs.includes('aria-current="page"')).map(l => l.href);
   const srCurrent = links.filter(l => l.inner.includes('(current page)')).map(l => l.href);
-  assert.deepEqual(current, [url], `wrong aria-current on ${url}`);
-  assert.deepEqual(srCurrent, [url], `wrong screen-reader current marker on ${url}`);
+  const inGroup = links.filter(l => l.attrs.includes('class="in-group"')).map(l => l.href);
+  if (leadUrls.includes(url)) {
+    assert.deepEqual(current, [url], `wrong aria-current on ${url}`);
+    assert.deepEqual(srCurrent, [url], `wrong screen-reader current marker on ${url}`);
+    assert.deepEqual(inGroup, [], `unexpected in-group on lead ${url}`);
+  } else {
+    assert.deepEqual(current, [], `unexpected aria-current on secondary ${url}`);
+    assert.deepEqual(srCurrent, [], `unexpected sr current on secondary ${url}`);
+    assert.equal(inGroup.length, 1, `missing in-group parent on secondary ${url}`);
+  }
   return links.map(l => l.href);
 });
 
 for (let i = 1; i < allRendered.length; i += 1) {
   assert.deepEqual(allRendered[i], allRendered[0], `divergent top bar link list on ${urls[i]}`);
 }
-assert.equal(new Set(allRendered[0]).size, urls.length);
+assert.deepEqual(allRendered[0], leadUrls);
 assert.equal(M.normalizeTopBarPath("/"), "/machinery");
 assert.equal(M.normalizeTopBarPath("/index.html"), "/machinery");
 assert.equal(M.normalizeTopBarPath("/news.html"), "/news");
 process.stdout.write(JSON.stringify({count: allRendered[0].length, urls: allRendered[0]}));
 """,
             json.dumps(page_urls),
+            json.dumps(lead_urls),
         ],
         cwd=dashboards_dir,
         check=True,
@@ -667,19 +685,24 @@ process.stdout.write(JSON.stringify({count: allRendered[0].length, urls: allRend
         timeout=10,
     ).stdout
     summary = json.loads(node_out)
-    assert summary["count"] == 16
-    assert set(summary["urls"]) == set(page_urls)
+    assert summary["count"] == 4
+    assert summary["urls"] == lead_urls
 
-    # Defect class (mobile cascade): desktop header selector must not out-specify @media (max-width: 640px) header { position: static; }.
+    # Defect class (mobile app chrome): phone <=700px keeps a sticky compact top line and fixed safe-area bottom bar.
     css_text = (dashboards_dir / "machinery.css").read_text(encoding="utf-8")
     assert "header.machinery-topbar" not in css_text, (
         "machinery.css must not use higher-specificity header.machinery-topbar selector that overrides mobile @media header rule"
     )
     assert re.search(
-        r"@media\s*\(max-width:\s*640px\)\s*\{\s*header\s*\{[^}]*position:\s*static",
+        r"@media\s*\(max-width:\s*700px\)\s*\{\s*header\s*\{[^}]*position:\s*sticky",
         css_text,
         re.DOTALL,
-    ), "machinery.css must preserve compact static mobile header rule at <=640px"
+    ), "machinery.css must keep compact sticky mobile top line at <=700px"
+    assert re.search(
+        r"#machinery-nav\s*\{[^}]*position:\s*fixed[^}]*bottom:\s*0[^}]*safe-area-inset-bottom",
+        css_text,
+        re.DOTALL,
+    ), "machinery.css must pin #machinery-nav to the bottom with safe-area-inset-bottom on phone"
 
 
 def test_fleet_owners_panel_attention_unowned_resting_and_ledger() -> None:

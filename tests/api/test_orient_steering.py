@@ -1161,10 +1161,7 @@ def test_monitor_brief_delivered_never_masks_uncached_journal_and_home_fetches_2
     """Defect class (#2592 B4): brief reports Delivered as fresh while journal is uncached/unknown, or home
     page omits 24h journal entries, omits the /journal link, polls faster than the journal bound, or fails to
     say Journal entries are unknown on failure/refusal."""
-    import subprocess
-
     from lu_machinery.api import config as api_config
-    from lu_machinery.common.repo_root import machinery_path
     from lu_machinery.orchestration import fleet_repos
 
     ctx = fixture_context(tmp_path)
@@ -1199,301 +1196,111 @@ def test_monitor_brief_delivered_never_masks_uncached_journal_and_home_fetches_2
     assert brief["delivered"]["state"] == "partial"
     assert brief["delivered"]["reason"] == "journal_not_cached"
     assert any(u["label"] == "Journal" and u["state"] == "unknown" for u in brief["machinery"]["untrusted_readings"])
+    assert brief["delivered"]["by_project"] == [{"project": "Learn Ukrainian", "count": 1, "private": False}]
 
-    dashboards = machinery_path("api/dashboards")
-    node_code = r"""
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const M = require(path.join(process.argv[1], "machinery.js"));
-const html = fs.readFileSync(path.join(process.argv[1], "index.html"), "utf8");
-const marker = '<script src="/machinery.js"></script>';
-const after = html.slice(html.indexOf(marker) + marker.length);
-const script = after.slice(after.indexOf("<script>") + "<script>".length, after.indexOf("</script>"));
-const trimmed = script.split("\nstartBrief();")[0];
 
-const elems = new Map();
-const getEl = (id) => {
-  if (!elems.has(id)) elems.set(id, {id, textContent: "", innerHTML: "", className: "", hidden: false, dataset: {}, addEventListener: () => {}});
-  return elems.get(id);
-};
-globalThis.document = {getElementById: getEl, querySelector: () => null, addEventListener: () => {}};
-globalThis.window = {addEventListener: () => {}};
-let nowMs = Date.parse("2026-12-15T12:00:00Z");
-Date.now = () => nowMs;
-globalThis.performance = {now: () => nowMs - Date.parse("2026-12-15T12:00:00Z")};
+def test_brief_home_projections_cto_url_planned_starts_grouped_alerts_and_homework_fields(
+    tmp_path, monkeypatch, clean_caches,
+):
+    """Defect class (#3973): brief accepts non-claude.ai CTO URLs, treats planned areas as wrong,
+    fails to group alerts by cause, omits 24h by_project totals, or leaks private results."""
+    from fastapi.responses import JSONResponse
 
-const baseBrief = {
-  schema_version: "monitor-brief.v1",
-  generated_at: "2026-12-15T12:00:00Z",
-  lead: {kind: "quiet", headline: "Nothing needs you.", reason: null, target: null},
-  projects: [],
-  needs_answer: {source: "owner_waits", state: "fresh", age_s: 5, bound_s: 60, total: 0, items: [], owner_waits: {availability: "available", as_of: "2026-12-15T11:59:55Z", total: 0, items: []}},
-  blocked: {source: "coordinators", state: "fresh", age_s: 5, bound_s: 60, sources: {coordinators: {state: "fresh", age_s: 5, bound_s: 60, problem: false}}, items: [], total: 0, private_count: 0, more_url: "/projects"},
-  running_out: {source: "ai_accounts", state: "fresh", age_s: 5, bound_s: 900, items: [], total: 0, runs_out_count: 0, unspent_count: 0, fine_count: 1, unknown_count: 0, more_url: "/subscriptions"},
-  delivered: {
-    source: "milestones_history,journal", state: "partial", reason: "journal_not_cached", age_s: 10, bound_s: 5400,
-    sources: {
-      milestones_history: {source: "milestones_history", state: "fresh", age_s: 10, bound_s: 5400, reason: null},
-      journal: {source: "journal", state: "unknown", age_s: null, bound_s: 60, reason: "journal_not_cached"},
-    },
-    items: [{kind: "pr", source: "milestones_history", project: "Learn Ukrainian", number: 501, title: "Fresh PR", url: "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/501", at: "2026-12-15T10:00:00Z"}],
-    total_24h: 1, journal_24h_total: null, private_24h_total: 0, unreadable_repositories: [], more_url: "/projects",
-  },
-  machinery: {
-    source: "alerts,telemetry", state: "fresh", age_s: 5, bound_s: 60, ok: false,
-    alerts: {source: "alerts", state: "fresh", age_s: 5, bound_s: 60, firing: 0, critical: 0, heartbeat: true, problem: false},
-    failures: {source: "telemetry", state: "fresh", age_s: 5, bound_s: 180, failed_work: 0, reporting_faults: 0, log_complete: true, window_hours: 24},
-    disk: {source: "disk", state: "unknown", reason: "disk_not_cached", problem: null},
-    untrusted_readings: [{label: "Journal", source: "journal", state: "unknown", reason: "journal_not_cached", url: "/journal"}],
-  },
-  repo_status: {source: "pull_requests", state: "fresh", age_s: 5, bound_s: 210, repositories: [], unattributed_workers: 0, main_ci_problem: false},
-};
+    from lu_machinery.api import config as api_config
+    from lu_machinery.api import fleet_workers_router, session_streams_router
+    from lu_machinery.orchestration import fleet_repos
 
-const intervals = [];
-globalThis.setInterval = (fn, ms) => { intervals.push({fn, ms}); return intervals.length; };
-let currentBrief = baseBrief;
-const journalCalls = [];
-let resolveJournal = null;
-globalThis.fetch = (url) => {
-  const s = String(url);
-  if (s === "/api/monitor/brief/v1") {
-    return Promise.resolve({ok: true, status: 200, text: async () => JSON.stringify(currentBrief), headers: {get: () => null}});
-  }
-  if (s === "/api/journal?since=24h&limit=100&view=monitor") {
-    journalCalls.push(nowMs);
-    return new Promise((resolve) => { resolveJournal = resolve; });
-  }
-  throw new Error("unexpected fetch: " + s);
-};
+    ctx = fixture_context(tmp_path)
+    recent = _z(_NOW - timedelta(seconds=10))
+    monitor = api_config.MonitorProjects(
+        named={"public": fleet_repos.MonitorProject("lu", "Learn Ukrainian", "#e7ac32", ("milestones", "pull_requests"), 10)},
+        hidden=frozenset(),
+        hidden_slugs=frozenset(),
+        active_slugs={"public": "learn-ukrainian/learn-ukrainian.github.io"},
+        aggregate_keys={"public": "public", "infra-private": "infra-private"},
+    )
+    monkeypatch.setattr(api_config, "monitor_projects", lambda: monitor)
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({
+        ("public", "learn-ukrainian/learn-ukrainian.github.io"),
+    }))
+    monkeypatch.setattr(ops_router, "stored_alerts", lambda _ctx: {
+        "status": "ok", "observed_at": recent, "heartbeat": True,
+        "alerts": [
+            {"alertname": "SecurityAlertsOpen", "severity": "warning", "title": "Security alerts are open",
+             "owner": "Servers and security", "next_step": "Repairs ordered", "subject": "Learn Ukrainian", "starts_at": recent},
+            {"alertname": "SecurityAlertsOpen", "severity": "warning", "title": "Security alerts are open",
+             "owner": "Servers and security", "next_step": "Repairs ordered", "subject": "machinery", "starts_at": recent},
+            {"alertname": "HostCheckFailed", "severity": "critical", "title": "Daily server check failed",
+             "owner": "Servers and security", "next_step": "Repair ordered", "subject": "main", "starts_at": recent},
+        ],
+    })
+    monkeypatch.setattr(session_streams_router, "coordinator_status", lambda *_a, **_k: JSONResponse(
+        {"registry_available": True, "reporting_policy_available": True, "coordinators": [
+            {"name": "A1 lessons", "owner_state": "planned", "state": "finished", "roster_state": "ended",
+             "resting": True, "attention": False, "next_start": "2026-12-30T09:02:00Z"},
+            {"name": "Our films", "owner_state": "ended_without_successor", "state": "missing", "roster_state": "ended",
+             "resting": False, "attention": True, "attention_reason": "ended_without_successor"},
+        ]},
+        headers={"X-Snapshot-Age-S": "5", "X-Snapshot-Stale-After-S": "60", "X-Snapshot-State": "fresh"},
+    ))
+    monkeypatch.setattr(milestones_router, "stored_milestones", lambda *_a, **_k: {
+        "status": "ok", "observed_at": recent, "repositories": [],
+        "history": {"status": "ok", "observed_at": recent, "stale": False, "repositories": [
+            {"key": "public", "name": "Learn Ukrainian", "private": False, "status": "ok", "covered": True, "landed_24h_total": 12, "landed_recently": []},
+            {"key": "infra-private", "name": "secret", "private": True, "status": "ok", "covered": True, "landed_24h_total": 5, "landed_recently": []},
+        ]},
+    })
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, kind: (
+        {
+            "readable": True, "complete": True, "queue_readable": True, "total": 2, "waiting": 0,
+            "unseen_servers": ["host-b", "host-c"], "server_reports": [],
+            "items": [
+                {"task_id": "pub-1", "repository": "public", "project": "Learn Ukrainian", "private": False,
+                 "title": "Improve lesson audio", "title_withheld": False, "started_at": recent, "state": "working",
+                 "progress": "pull_request_open", "results": [
+                     {"kind": "pull_request", "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/9", "label": "PR #9"},
+                     {"kind": "page", "url": "javascript:alert(1)", "label": "Bad"},
+                 ]},
+                {"task_id": "priv-1", "repository": "infra-private", "project": "Private", "private": True,
+                 "title": "Secret work", "title_withheld": True, "started_at": recent, "state": "working",
+                 "progress": "working", "results": [
+                     {"kind": "pull_request", "url": "https://github.com/org/secret/pull/1", "label": "Secret PR"},
+                 ]},
+            ],
+        },
+        5.0,
+    ) if kind == fleet_workers_router.RUNNING_WORK else None)
 
-const api = new Function("Machinery", trimmed + "\nreturn {startBrief, refreshBrief, paintBrief, renderBriefDelivered};")(M);
+    brief = orient_steering.build_brief(ctx, now=_NOW)
 
-(async () => {
-  // 1. startBrief registers the 30s brief loop and the 1s paint+expiry tick; first paint completes before Journal resolves.
-  api.startBrief();
-  await new Promise((r) => setImmediate(r));
-  await new Promise((r) => setImmediate(r));
-  const tick1s = intervals.find((entry) => entry.ms === 1000)?.fn;
-  assert.ok(tick1s, "expected existing 1s paint interval");
-  assert.equal(journalCalls.length, 1);
-  assert.match(getEl("brief-delivered-content").innerHTML, /Fresh PR/);
+    # 1. Grouped alerts collapse duplicate causes into one entry; critical comes first.
+    alert_items = brief["machinery"]["alerts"]["items"]
+    assert [(a["alertname"], a["severity"], a["count"], a["subjects"]) for a in alert_items] == [
+        ("HostCheckFailed", "critical", 1, ["main"]),
+        ("SecurityAlertsOpen", "warning", 2, ["Learn Ukrainian", "machinery"]),
+    ]
 
-  // A live page can update Delivered, but cannot reverse the server's verdict.
-  resolveJournal({
-    ok: true, status: 200,
-    headers: {get: (k) => ({ "X-Snapshot-Age-S": "2", "X-Snapshot-Stale-After-S": "60", "X-Snapshot-State": "fresh" }[k] ?? null)},
-    text: async () => JSON.stringify({
-      availability: "available",
-      observed_at: "2026-12-15T12:00:00Z",
-      next_offset: null,
-      coverage_partial: false,
-      projects: [{key: "lu", label: "Learn Ukrainian", private: false}],
-      entries: [
-        {id: 1, type: "decision", project: "lu", headline: "Shipped Morning Edition", occurred_at: "2026-12-15T11:30:00Z"},
-        {id: 2, type: "incident", project: "lu", headline: "Ignored incident", occurred_at: "2026-12-15T11:45:00Z"},
-      ],
-    }),
-  });
-  await new Promise((r) => setImmediate(r));
-  const okHtml = getEl("brief-delivered-content").innerHTML;
-  assert.match(okHtml, /Shipped Morning Edition/);
-  assert.doesNotMatch(okHtml, /Ignored incident/);
-  assert.match(okHtml, /href="\/journal"/);
-  assert.match(okHtml, /Journal →/);
-  assert.match(okHtml, /<strong>2<\/strong> delivered in last 24h/);
-  assert.match(okHtml, /brief-tag ok">fresh/);
-  assert.match(getEl("brief-machinery-content").innerHTML, /Journal \(unknown\)/);
-  assert.doesNotMatch(getEl("brief-machinery-content").innerHTML, /healthy —/);
+    # 2. Planned area goes to planned_starts and NOT into blocked items.
+    assert brief["blocked"]["sources"]["coordinators"]["planned_starts"] == [
+        {"name": "A1 lessons", "at": "2026-12-30T09:02:00Z"},
+    ]
+    assert [i["title"] for i in brief["blocked"]["items"] if i["kind"] == "coordinator"] == ["Our films"]
 
-  // 3. Refreshing within the 60s Journal bound does NOT re-fetch /api/journal.
-  nowMs += 30000;
-  await api.refreshBrief();
-  assert.equal(journalCalls.length, 1);
+    # 3. Delivered by_project sums to total_24h and groups private repos as "Private work".
+    assert brief["delivered"]["by_project"] == [
+        {"project": "Learn Ukrainian", "count": 12, "private": False},
+        {"project": "Private work", "count": 5, "private": True},
+    ]
 
-  // 4. F2 defect class: brief arrives at t=59s reporting Journal still fresh (age_s=59 < 60), so refreshBrief
-  //    does not fetch; 2s later the 1s tick ages Journal past 60s and triggers renewal immediately (not 30s later).
-  nowMs += 29000; // total elapsed: 59s
-  currentBrief = {
-    ...baseBrief,
-    delivered: {
-      ...baseBrief.delivered,
-      state: "fresh",
-      reason: null,
-      sources: {
-        milestones_history: baseBrief.delivered.sources.milestones_history,
-        journal: {source: "journal", state: "fresh", age_s: 59, bound_s: 60, reason: null},
-      },
-    },
-    machinery: {...baseBrief.machinery, ok: true, untrusted_readings: []},
-  };
-  await api.refreshBrief();
-  assert.equal(journalCalls.length, 1);
-  nowMs += 2000; // total elapsed: 61s (aged past 60s bound)
-  tick1s();
-  assert.equal(journalCalls.length, 2, "1s tick must renew aged Journal without waiting for 30s brief tick");
-  // F4 defect class: truncated Journal page (next_offset != null) marks Journal and Delivered partial, never fresh.
-  resolveJournal({
-    ok: true, status: 200,
-    headers: {get: (k) => ({ "X-Snapshot-Age-S": "0", "X-Snapshot-Stale-After-S": "60", "X-Snapshot-State": "fresh" }[k] ?? null)},
-    text: async () => JSON.stringify({
-      availability: "available",
-      observed_at: "2026-12-15T12:01:01Z",
-      next_offset: 100,
-      coverage_partial: false,
-      projects: [{key: "lu", label: "Learn Ukrainian", private: false}],
-      entries: [
-        {id: 3, type: "applied", project: "lu", headline: "Applied busy-day item", occurred_at: "2026-12-15T12:00:30Z"},
-      ],
-    }),
-  });
-  await new Promise((r) => setImmediate(r));
-  const partialHtml = getEl("brief-delivered-content").innerHTML;
-  assert.match(partialHtml, /Applied busy-day item/);
-  assert.match(partialHtml, /Journal list is truncated/);
-  assert.match(partialHtml, /brief-tag warn">partial/);
-  assert.doesNotMatch(partialHtml, /brief-tag ok">fresh/);
-  assert.match(getEl("brief-machinery-content").innerHTML, /Journal \(partial\)/);
-  assert.doesNotMatch(getEl("brief-machinery-content").innerHTML, /Journal \(stale\)/);
-  // A partial browser page cannot erase the stale source in the server brief.
-  const briefWithStaleJournal = {
-    ...baseBrief,
-    delivered: {
-      ...baseBrief.delivered,
-      state: "stale",
-      sources: {
-        milestones_history: baseBrief.delivered.sources.milestones_history,
-        journal: {source: "journal", state: "stale", age_s: 120, bound_s: 60, reason: "journal_stale"},
-      },
-    },
-    machinery: {
-      ...baseBrief.machinery,
-      untrusted_readings: [{label: "Journal", source: "journal", state: "stale", reason: "journal_stale", url: "/journal"}],
-    },
-  };
-  currentBrief = briefWithStaleJournal;
-  await api.refreshBrief();
-  assert.match(getEl("brief-machinery-content").innerHTML, /Journal \(stale\)/);
-  assert.doesNotMatch(getEl("brief-machinery-content").innerHTML, /healthy —/);
-  // Throttle stays bounded: ticking again within 60s does not refetch.
-  nowMs += 10000;
-  tick1s();
-  assert.equal(journalCalls.length, 2);
-
-  // 5. After the 60s bound, refresh triggers one new read; a 403 refusal says Journal entries are unknown.
-  currentBrief = baseBrief;
-  nowMs += 55000;
-  await api.refreshBrief();
-  assert.equal(journalCalls.length, 3);
-  resolveJournal({ok: false, status: 403, headers: {get: () => null}, text: async () => "{}"});
-  await new Promise((r) => setImmediate(r));
-  const refusedHtml = getEl("brief-delivered-content").innerHTML;
-  assert.match(refusedHtml, /Journal entries are unknown \(not available in this view\)/);
-  assert.doesNotMatch(refusedHtml, /brief-tag ok">fresh/);
-  assert.match(getEl("brief-machinery-content").innerHTML, /Journal \(unknown\)/);
-
-  // 6. After another 60s, a 503 failure also says Journal entries are unknown.
-  nowMs += 65000;
-  await api.refreshBrief();
-  assert.equal(journalCalls.length, 4);
-  resolveJournal({ok: false, status: 503, headers: {get: () => null}, text: async () => "{}"});
-  await new Promise((r) => setImmediate(r));
-  const failedHtml = getEl("brief-delivered-content").innerHTML;
-  assert.match(failedHtml, /Journal entries are unknown/);
-  assert.doesNotMatch(failedHtml, /brief-tag ok">fresh/);
-
-  // 7. Controlled-clock multi-cycle check (F2): across 200s on a healthy host with 30s brief ticks (200ms latency)
-  //    and a 60s server Journal cache, Delivered never stays stale for more than a single request renewal (<= 1 tick)
-  //    and Journal reads remain throttled to at most once per 60s bound.
-  const simStart = nowMs + 70000;
-  nowMs = simStart;
-  let serverJournalAt = null;
-  let simJournalFetches = 0;
-  let queue = [];
-  globalThis.fetch = (url) => {
-    const s = String(url);
-    if (s === "/api/monitor/brief/v1") {
-      return new Promise((resolve) => {
-        queue.push({
-          at: nowMs + 200,
-          run: () => {
-            const jAge = serverJournalAt === null ? null : (nowMs - serverJournalAt) / 1000;
-            const jFresh = jAge !== null && jAge <= 60;
-            const jState = jAge === null ? "unknown" : (jFresh ? "fresh" : "stale");
-            resolve({
-              ok: true, status: 200, headers: {get: () => null},
-              text: async () => JSON.stringify({
-                ...baseBrief,
-                generated_at: new Date(nowMs).toISOString(),
-                delivered: {
-                  ...baseBrief.delivered,
-                  state: jFresh ? "fresh" : (jState === "stale" ? "stale" : "partial"),
-                  reason: jFresh ? null : (jState === "stale" ? "journal_stale" : "journal_not_cached"),
-                  sources: {
-                    milestones_history: {source: "milestones_history", state: "fresh", age_s: 10, bound_s: 5400, reason: null},
-                    journal: {source: "journal", state: jState, age_s: jAge, bound_s: 60, reason: jFresh ? null : "journal_stale"},
-                  },
-                },
-                machinery: {
-                  ...baseBrief.machinery,
-                  ok: jFresh,
-                  untrusted_readings: jFresh ? [] : [{label: "Journal", source: "journal", state: jState, reason: "journal_stale", url: "/journal"}],
-                },
-              }),
-            });
-          },
-        });
-      });
-    }
-    if (s === "/api/journal?since=24h&limit=100&view=monitor") {
-      simJournalFetches += 1;
-      return new Promise((resolve) => {
-        queue.push({
-          at: nowMs + 150,
-          run: () => {
-            serverJournalAt = nowMs;
-            resolve({
-              ok: true, status: 200,
-              headers: {get: (k) => ({"X-Snapshot-Age-S": "0", "X-Snapshot-Stale-After-S": "60", "X-Snapshot-State": "fresh"}[k] ?? null)},
-              text: async () => JSON.stringify({availability: "available", observed_at: new Date(nowMs).toISOString(), next_offset: null, coverage_partial: false, projects: [], entries: []}),
-            });
-          },
-        });
-      });
-    }
-    throw new Error("unexpected fetch in sim: " + s);
-  };
-  const tick30s = intervals.find((entry) => entry.ms === 30000)?.fn;
-  assert.ok(tick30s, "expected existing 30s brief interval");
-  tick30s();
-  let consecutiveStaleTicks = 0;
-  let maxConsecutiveStaleTicks = 0;
-  for (let ms = 0; ms <= 200000; ms += 50) {
-    nowMs = simStart + ms;
-    const due = queue.filter((item) => item.at <= nowMs);
-    queue = queue.filter((item) => item.at > nowMs);
-    for (const item of due) item.run();
-    await new Promise((r) => setImmediate(r));
-    await new Promise((r) => setImmediate(r));
-    if (ms > 0 && ms % 30000 === 0) tick30s();
-    if (ms > 0 && ms % 1000 === 0) {
-      tick1s();
-      if (ms >= 2000) {
-        if (/Stale/.test(getEl("brief-delivered-age").textContent)) {
-          consecutiveStaleTicks += 1;
-          if (consecutiveStaleTicks > maxConsecutiveStaleTicks) maxConsecutiveStaleTicks = consecutiveStaleTicks;
-        } else {
-          consecutiveStaleTicks = 0;
-        }
-      }
-    }
-    await new Promise((r) => setImmediate(r));
-  }
-  assert.ok(maxConsecutiveStaleTicks <= 1, `Delivered stayed stale for ${maxConsecutiveStaleTicks} consecutive 1s ticks`);
-  assert.ok(simJournalFetches >= 3 && simJournalFetches <= 4, `expected 3-4 throttled journal reads over 200s, got ${simJournalFetches}`);
-})().catch((e) => { console.error(e); process.exitCode = 1; });
-"""
-    subprocess.run(["node", "-e", node_code, str(dashboards)], check=True, timeout=15)
+    # 4. Running items keep sanitized progress/results for public work and clear BOTH progress and results when not confirmed public.
+    pub, priv = brief["running"]["items"]
+    assert pub["progress"] == "pull_request_open"
+    assert pub["results"] == [
+        {"kind": "pull_request", "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/9", "label": "PR #9"},
+    ]
+    assert priv["progress"] is None
+    assert priv["results"] == []
+    assert "Secret PR" not in json.dumps(brief)
 
 
 def test_brief_verdict_distinguishes_unforecastable_limits_from_failed_readings(tmp_path, monkeypatch, clean_caches):
@@ -1602,13 +1409,11 @@ def test_brief_verdict_distinguishes_unforecastable_limits_from_failed_readings(
     journal["observed_at"] = stamp
     work["readable"] = False
     fault("Running agents", "unknown", "task_store_unreadable")
-    work.update(readable=True, unseen_servers=["peer"], server_reports=[])
-    fault("Running agents", "partial", "peer_task_report_missing")
-    work.update(unseen_servers=[], server_reports=[{"server": "peer", "age_s": 1, "complete": False}])
-    fault("Running agents", "partial", "peer_task_report_incomplete")
-    work["server_reports"][0].update(complete=True, age_s=3600)
-    fault("Running agents", "partial", "peer_task_report_stale")
-    work["server_reports"][0]["age_s"] = 5
+    work.update(readable=True, complete=False)
+    fault("Running agents", "partial", "some_task_records_unreadable")
+    work.update(complete=True, queue_readable=False)
+    fault("Running agents", "partial", "waiting_starts_unreadable")
+    work["queue_readable"] = True
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (stores[which], 1.0) if which != fleet_workers_router.CLOUD_WORK else None)
     fault("Cloud agents", "unknown", "cloud_agents_not_read_yet")
 
@@ -1752,8 +1557,7 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
 
     item = {"task_id": "job", "title": "Repair /home/someone/queue", "started_at": _z(_NOW - timedelta(minutes=5)),
             "state": "working", "server": "main", "depth": 0, "private": False, "repository": "pub", "project": "Pub", "title_withheld": False}
-    work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "total": 1, "waiting": 0, "items": [item],
-            "server_reports": [{"server": "host-peer", "age_s": 100.4, "complete": True}]}
+    work = {"readable": True, "complete": True, "queue_readable": True, "total": 1, "waiting": 0, "items": [item]}
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, _which: (work, 4.0))
     unconfirmed = orient_steering.build_brief(ctx, now=_NOW)["running"]["items"][0]
     assert [unconfirmed[name] for name in ("title", "title_withheld", "repository", "project")] == [None, True, None, None]
@@ -1761,13 +1565,11 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
     monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
     running = orient_steering.build_brief(ctx, now=_NOW)["running"]
     assert (running["state"], running["age_s"], running["total"], running["waiting"]) == ("fresh", 4.0, 1, 0)
-    assert running["server_reports"] == [{"server": "host-peer", "age_s": 104, "complete": True}]
+    assert "unseen_servers" not in running and "server_reports" not in running
     assert (running["items"][0]["age_s"], running["items"][0]["title_withheld"], running["items"][0]["repository"]) == (300, False, "pub")
     assert running["items"][0]["title"].startswith("Repair ") and "/home/someone" not in running["items"][0]["title"]
 
-    for gap, reason in (({"server_reports": [{"server": "host-peer", "age_s": 1.0, "complete": False}]}, "peer_task_report_incomplete"),
-                        ({"unseen_servers": ["host-peer"], "server_reports": []}, "peer_task_report_missing"),
-                        ({"queue_readable": False}, "waiting_starts_unreadable"),
+    for gap, reason in (({"queue_readable": False}, "waiting_starts_unreadable"),
                         ({"complete": False}, "some_task_records_unreadable")):
         work.update(gap)
         partial = orient_steering.build_brief(ctx, now=_NOW)["running"]
@@ -1866,3 +1668,182 @@ def test_monitor_brief_cloud_agents_say_unknown_and_withhold_an_unconfirmed_titl
     work["readable"] = False
     unread = orient_steering.build_brief(ctx, now=_NOW)["cloud"]
     assert (unread["state"], unread["reason"], unread["items"]) == ("unknown", "cloud_agents_unreadable", [])
+
+
+def test_monitor_brief_excludes_failing_prs_with_active_author_and_maps_lane_and_budget_order(tmp_path, monkeypatch, clean_caches):
+    """Defect class (#3973): failing PRs whose author is still working appear as wrong, raw lane slugs reach Home,
+    or used-up credit/side pools rank ahead of primary routed pools in Budget."""
+    from lu_machinery.api import ai_accounts, fleet_workers_router, subscriptions
+
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
+    monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda _ctx, schedule_refresh=False: ({
+        "status": "ok", "observed_at": _z(_NOW), "repositories": [{
+            "key": "pub", "name": "Pub", "repository": "own/pub", "private": False, "status": "ok", "open_total": 3,
+            "default_branch": {"ci": "success"},
+            "pull_requests": [
+                {"number": 10, "title": "Active task PR", "ci": "failure", "merge_state": "blocked", "draft": False, "held": False,
+                 "task_reference": "active-worker-1", "url": "https://github.com/own/pub/pull/10", "created_at": _z(_NOW)},
+                {"number": 11, "title": "Active result URL PR", "ci": "failure", "merge_state": "blocked", "draft": False, "held": False,
+                 "task_reference": None, "url": "https://github.com/own/pub/pull/11", "created_at": _z(_NOW)},
+                {"number": 12, "title": "Abandoned failing PR", "ci": "failure", "merge_state": "blocked", "draft": False, "held": False,
+                 "task_reference": "ended-worker-9", "url": "https://github.com/own/pub/pull/12", "created_at": _z(_NOW)},
+            ],
+        }],
+    }, 1.0))
+    running_work = {
+        "readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "total": 2, "waiting": 0,
+        "server_reports": [],
+        "items": [
+            {"task_id": "active-worker-1", "title": "Fixing tests", "started_at": _z(_NOW), "state": "working",
+             "server": "main", "depth": 0, "private": False, "repository": "pub", "project": "Pub", "title_withheld": False},
+            {"task_id": "active-worker-2", "title": "Repairing PR 11", "started_at": _z(_NOW), "state": "working",
+             "server": "main", "depth": 0, "private": False, "repository": "pub", "project": "Pub", "title_withheld": False,
+             "results": [{"kind": "pull_request", "url": "https://github.com/own/pub/pull/11", "label": "PR #11"}]},
+        ],
+    }
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (running_work, 1.0) if which == fleet_workers_router.RUNNING_WORK else None)
+    monkeypatch.setattr(journal_router, "stored_owner_waits", lambda _ctx: {
+        "response_schema_version": "owner_waits.v1", "availability": "available", "observed_at": _z(_NOW), "as_of": _z(_NOW),
+        "total": 1, "items": [{"id": "C-9", "lane": "devops", "what": "Restart peer?", "since": _z(_NOW), "resolved_at": None,
+                               "blocks": {"items": [], "public": [], "private_count": 0}}]})
+    monkeypatch.setattr(ai_accounts, "build_limits", lambda **_kw: {
+        "lead": None, "fine": [], "unspent": [], "unknown": [],
+        "runs_out": [
+            {"id": "codex:a:credits", "pool_id": "codex:a:credits", "account": "Codex a", "window": "credit",
+             "kind_label": "Plan credits", "category": "runs_out", "exhausted": True, "runs_out_in_s": 0,
+             "shortfall_s": 3600, "reading_at": _z(_NOW), "reading_source": "provider"},
+            {"id": "agy:claude_gpt:weekly", "pool_id": "agy:claude_gpt", "account": "AGY Claude/GPT", "window": "weekly",
+             "kind_label": "Weekly", "category": "runs_out", "exhausted": True, "runs_out_in_s": 0,
+             "shortfall_s": 3600, "reading_at": _z(_NOW), "reading_source": "provider"},
+            {"id": "codex:a:weekly", "pool_id": "codex:a", "account": "Codex a", "window": "weekly",
+             "kind_label": "Weekly", "category": "runs_out", "exhausted": False, "runs_out_in_s": 7200,
+             "shortfall_s": 3600, "reading_at": _z(_NOW), "reading_source": "provider"},
+        ],
+    })
+    monkeypatch.setattr(subscriptions, "subscriptions_snapshot", lambda now=None: {
+        "providers": [{"accounts": [
+            {"account": "Codex a", "plan": {"ended": False},
+             "reading": {"status": "fresh", "read_at": _z(_NOW)},
+             "weekly": {"status": "ok", "used_pct": 17.0}},
+        ]}],
+    })
+    monkeypatch.setattr(subscriptions, "pool_statuses", lambda *_a, **_kw: {})
+    monkeypatch.setattr(subscriptions, "with_announced_reset", lambda states, *_a, **_kw: states)
+    monkeypatch.setattr(subscriptions, "pace_config_or_none", lambda: {
+        "subscription_pools": {"codex:a": {}}, "credit_pools": {}, "unspent_headroom": {},
+    })
+
+    brief = orient_steering.build_brief(ctx, now=_NOW)
+    pr_items = [item for item in brief["blocked"]["items"] if item["kind"] == "pull_request"]
+    assert [item["ref_label"] for item in pr_items] == ["#12"]
+    assert pr_items[0]["who"] == "Nobody has it yet"
+    assert brief["needs_answer"]["items"][0]["lane_label"] == "Servers and security"
+    assert [item["id"] for item in brief["running_out"]["items"]] == [
+        "codex:a:weekly", "agy:claude_gpt:weekly", "codex:a:credits",
+    ]
+    assert [item["routed_primary"] for item in brief["running_out"]["items"]] == [True, False, False]
+    assert brief["running_out"]["unmeasured_weekly_accounts"] == []
+
+
+def test_monitor_brief_alert_owner_and_down_fields(tmp_path, monkeypatch, clean_caches):
+    """Defect class (#3973): needs_owner, down_for_owner, and meaning from alert snapshots are dropped by the brief."""
+    from lu_machinery.api import ops_router
+
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(ops_router, "stored_alerts", lambda _ctx: {
+        "status": "ok", "observed_at": _z(_NOW), "heartbeat": True,
+        "alerts": [
+            {"alertname": "LearningSiteDown", "severity": "critical", "title": "The learning site is down",
+             "meaning": "Learners cannot open lessons.", "owner": "Servers and security",
+             "next_step": "Check nginx", "subject": None, "starts_at": _z(_NOW - timedelta(minutes=10)),
+             "needs_owner": False, "down_for_owner": True},
+            {"alertname": "CliSignedOut", "severity": "critical", "title": "Please sign in again",
+             "meaning": "A tool needs you to sign in.", "owner": "CTO",
+             "next_step": "Owner signs in", "subject": None, "starts_at": _z(_NOW - timedelta(minutes=20)),
+             "needs_owner": True, "down_for_owner": False},
+            {"alertname": "SelfCheckStale", "severity": "warning", "title": "Internal check stale",
+             "meaning": "Monitoring rule needs attention.", "owner": "Servers and security",
+             "next_step": "Repair rule", "subject": "alertmanager", "starts_at": _z(_NOW - timedelta(minutes=5)),
+             "own_check": True},
+        ],
+    })
+
+    brief = orient_steering.build_brief(ctx, now=_NOW)
+    alerts_by_name = {a["alertname"]: a for a in brief["machinery"]["alerts"]["items"]}
+    assert alerts_by_name["LearningSiteDown"]["down_for_owner"] is True
+    assert alerts_by_name["LearningSiteDown"]["needs_owner"] is False
+    assert alerts_by_name["LearningSiteDown"]["own_check"] is False
+    assert alerts_by_name["LearningSiteDown"]["meaning"] == "Learners cannot open lessons."
+    assert alerts_by_name["CliSignedOut"]["needs_owner"] is True
+    assert alerts_by_name["CliSignedOut"]["down_for_owner"] is False
+    assert alerts_by_name["CliSignedOut"]["own_check"] is False
+    assert alerts_by_name["SelfCheckStale"]["own_check"] is True
+
+
+def test_monitor_brief_home_repairs_survive_25_planning_blockers_and_weekly_meter_vs_forecast(tmp_path, monkeypatch, clean_caches):
+    """Defect class (PR #4177 F6, F7): 20+ planning blockers push failing PRs out of blocked.items[:20],
+    or a freshly measured weekly meter with no forecast yet is labeled as unmeasured."""
+    from lu_machinery.api import ai_accounts, model_stats_router, subscriptions
+
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
+    monkeypatch.setattr(model_stats_router, "stored_planning", lambda _ctx, cache_only=True, monitor=False: {
+        "issues": {
+            "status": "ok", "observed_at": _z(_NOW),
+            "blockers": [
+                {"ref": f"own/pub#{i}", "private": False, "title": f"Blocker {i}", "total": 30 - i, "direct": 1}
+                for i in range(1, 26)
+            ],
+        },
+    })
+    monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda _ctx, schedule_refresh=False: ({
+        "status": "ok", "observed_at": _z(_NOW), "repositories": [{
+            "key": "pub", "name": "Pub", "repository": "own/pub", "private": False, "status": "ok", "open_total": 1,
+            "default_branch": {"ci": "success"},
+            "pull_requests": [
+                {"number": 77, "title": "Unattended red PR", "ci": "failure", "merge_state": "blocked",
+                 "draft": False, "held": False, "task_reference": None,
+                 "url": "https://github.com/own/pub/pull/77", "created_at": _z(_NOW)},
+            ],
+        }],
+    }, 1.0))
+    monkeypatch.setattr(subscriptions, "shown_pool_ids", lambda: {"Codex a": "codex:a", "Codex b": "codex:b"})
+    monkeypatch.setattr(subscriptions, "subscriptions_snapshot", lambda now=None: {
+        "providers": [{
+            "accounts": [
+                # Fresh weekly meter (12% used -> 88% left) even if forecast is unknown (recent_use_unknown): NOT unmeasured!
+                {"account": "Codex a", "plan": {"ended": False},
+                 "reading": {"status": "fresh", "read_at": _z(_NOW)},
+                 "weekly": {"status": "ok", "used_pct": 12.0}},
+                # Stale/missing weekly meter: IS unmeasured!
+                {"account": "Codex b", "plan": {"ended": False},
+                 "reading": {"status": "stale", "read_at": _z(_NOW - timedelta(hours=2))},
+                 "weekly": {"status": "unknown"}},
+            ],
+        }],
+    })
+    monkeypatch.setattr(subscriptions, "pool_statuses", lambda *_a, **_kw: {})
+    monkeypatch.setattr(subscriptions, "with_announced_reset", lambda states, *_a, **_kw: states)
+    monkeypatch.setattr(subscriptions, "pace_config_or_none", lambda: {
+        "subscription_pools": {"codex:a": {}, "codex:b": {}}, "credit_pools": {}, "unspent_headroom": {},
+    })
+    monkeypatch.setattr(ai_accounts, "build_limits", lambda **_kw: {
+        "lead": None, "runs_out": [], "unspent": [], "fine": [],
+        "unknown": [
+            {"id": "codex:a:weekly", "pool_id": "codex:a", "account": "Codex a", "window": "weekly",
+             "reason": "recent_use_unknown", "left_pct": 88.0, "reading_at": _z(_NOW), "reading_source": "provider"},
+            {"id": "codex:b:weekly", "pool_id": "codex:b", "account": "Codex b", "window": "weekly",
+             "reason": "stale_reading", "left_pct": None, "reading_at": _z(_NOW - timedelta(hours=2)), "reading_source": "provider"},
+        ],
+    })
+
+    brief = orient_steering.build_brief(ctx, now=_NOW)
+    # Legacy blocked.items[:20] is full of planning issues, but blocked.home_repairs still carries PR #77!
+    assert len(brief["blocked"]["items"]) == 20
+    assert all(i["kind"] == "issue" for i in brief["blocked"]["items"])
+    assert [i["ref_label"] for i in brief["blocked"]["home_repairs"] if i["kind"] == "pull_request"] == ["#77"]
+    # Codex a has a fresh weekly meter (88% left) -> NOT unmeasured, but its forecast is still unknown -> counted in unforecast_primary_count.
+    # Codex b has a stale meter -> unmeasured (and excluded from unforecast_primary_count so it is not double-counted).
+    assert brief["running_out"]["unmeasured_weekly_accounts"] == ["Codex b"]
+    assert brief["running_out"]["unforecast_primary_count"] == 1

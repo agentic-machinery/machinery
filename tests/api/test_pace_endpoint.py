@@ -1200,23 +1200,14 @@ def test_daily_brief_pace_bars_render_all_statuses_accessibility_and_staleness()
     """Defect class: daily brief pace bars misorder or drop active accounts, fail to cap runs_dry visually at 100%,
     omit non-colour status labels or sign-in flags, fabricate zero for unknown burn, or display stale figures."""
     js_path = machinery_path("api/dashboards/machinery.js")
-    index_path = machinery_path("api/dashboards/index.html")
+    subs_path = machinery_path("api/dashboards/subscriptions.html")
     node_code = r"""
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const Machinery = require(process.argv[1]);
 const html = fs.readFileSync(process.argv[2], "utf8");
-assert.match(html, /id="brief-pace"/);
 assert.match(html, /id="brief-pace-content"/);
-
-const marker = '<script src="/machinery.js"></script>';
-const after = html.slice(html.indexOf(marker) + marker.length);
-const inline = after.slice(after.indexOf("<script>") + "<script>".length, after.indexOf("</script>"));
-const body = inline.slice(0, inline.indexOf("\nconst FOLD_PANELS = {"));
-const api = new Function(
-  "Machinery",
-  body + "\nreturn {renderBriefPace};"
-)(Machinery);
+const api = {renderBriefPace: (section, reading, now, credits, creditReading) => Machinery.renderPaceTable(section, reading, now, credits, creditReading)};
 
 const nowMs = Date.parse("2026-12-18T20:00:00Z");
 const section = {
@@ -1382,7 +1373,7 @@ assert.match(verdictOut, /Used up/);
 assert.match(verdictOut, /Unknown/);
 """
     res = subprocess.run(
-        ["node", "-e", node_code, str(js_path), str(index_path)],
+        ["node", "-e", node_code, str(js_path), str(subs_path)],
         capture_output=True,
         text=True,
         timeout=15,
@@ -1527,20 +1518,10 @@ def test_daily_brief_pace_bars_render_codex_a_credits_left_and_unknown_never_gue
     """Defect class (#3009): daily brief pace UI omits Codex a 'credits left', guesses a balance
     when unreadable/missing, or fails to withhold credits left when the section ages stale."""
     js_path = machinery_path("api/dashboards/machinery.js")
-    index_path = machinery_path("api/dashboards/index.html")
     node_code = r"""
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
 const Machinery = require(process.argv[1]);
-const html = fs.readFileSync(process.argv[2], "utf8");
-const marker = '<script src="/machinery.js"></script>';
-const after = html.slice(html.indexOf(marker) + marker.length);
-const inline = after.slice(after.indexOf("<script>") + "<script>".length, after.indexOf("</script>"));
-const body = inline.slice(0, inline.indexOf("\nconst FOLD_PANELS = {"));
-const api = new Function(
-  "Machinery",
-  body + "\nreturn {renderBriefPace};"
-)(Machinery);
+const api = {renderBriefPace: (section, reading, now, credits, creditReading) => Machinery.renderPaceTable(section, reading, now, credits, creditReading)};
 
 const nowMs = Date.parse("2026-12-19T07:20:00Z");
 function mkSection(creditsLeft) {
@@ -1603,7 +1584,7 @@ assert.match(staleHtml, /⚠ stale/);
 assert.doesNotMatch(staleHtml, /1,250\.5 credits/);
 """
     res = subprocess.run(
-        ["node", "-e", node_code, str(js_path), str(index_path)],
+        ["node", "-e", node_code, str(js_path)],
         capture_output=True,
         text=True,
         timeout=15,
@@ -2079,43 +2060,39 @@ def test_rolling_early_reset_even_pace_matches_across_apis_and_pages(tmp_path, m
     assert plain_states["agy:gemini"]["target_used_pct"] == plain_by_pool["agy:gemini"]["target_used_pct"] == 82.7
     assert plain_states["agy:gemini:b"]["target_used_pct"] == plain_by_pool["agy:gemini:b"]["target_used_pct"] == 16.1
 
-    # Both pages render the exact same reset wording and even-pace numbers, and Overview omits the non-blocking 5h window.
+    # Subscriptions renders the shared account table with the exact reset wording and even-pace numbers.
     dashboards = machinery_path("api/dashboards")
     node_code = r"""
 const assert = require("node:assert/strict"), fs = require("node:fs");
 const Machinery = require(process.argv[1]);
-const idxHtml = fs.readFileSync(process.argv[2], "utf8");
-const subsHtml = fs.readFileSync(process.argv[3], "utf8");
+const subsHtml = fs.readFileSync(process.argv[2], "utf8");
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
 const nowMs = Date.parse(input.now);
 Date.now = () => nowMs;
 const stripTags = s => String(s).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
 
-const idxAfter = idxHtml.slice(idxHtml.indexOf('<script src="/machinery.js"></script>'));
-const idxInline = idxAfter.slice(idxAfter.indexOf("<script>") + 8);
-const {renderBriefPace} = new Function("Machinery", idxInline.slice(0, idxInline.indexOf("\nconst FOLD_PANELS = {")) + "\nreturn {renderBriefPace};")(Machinery);
-
 const subsAfter = subsHtml.slice(subsHtml.indexOf('<script src="/machinery.js"></script>'));
 const subsInline = subsAfter.slice(subsAfter.indexOf("<script>") + 8);
-const {accounts} = new Function("Machinery", subsInline.slice(0, subsInline.indexOf("\nconst PANELS = [")) + "\nreturn {accounts};")(Machinery);
+const {accounts, accountDetailSpec} = new Function("Machinery", subsInline.slice(0, subsInline.indexOf("\nconst PANELS = [")) + "\nreturn {accounts, accountDetailSpec};")(Machinery);
 const reading = {receivedAt: nowMs, ageHeader: "0"};
 
-const overviewOut = renderBriefPace(input.pace, reading, nowMs, input.pace, reading);
+const overviewOut = Machinery.renderPaceTable(input.pace, reading, nowMs, input.pace, reading);
 const overviewText = stripTags(overviewOut);
-const subsOut = accounts.render(input.pace, input.pace, [reading, reading], nowMs);
-const subsText = stripTags(subsOut);
+accounts.render(input.pace, input.pace, [reading, reading], nowMs);
+const detailA = stripTags(accountDetailSpec("agy:gemini").factsHtml);
+const detailB = stripTags(accountDetailSpec("agy:gemini:b").factsHtml);
 
 const expectedResetA = "Sat 26 Dec, 21:51 UTC in 1 d 5 h";
 const expectedResetB = "Thu 31 Dec, 13:44 UTC in 5 d 21 h";
 assert.ok(overviewText.includes(expectedResetA), overviewText);
-assert.ok(subsText.includes("in 1 day 5 hours"), subsText);
+assert.ok(detailA.includes("in 1 day 5 hours"), detailA);
 assert.ok(overviewText.includes(expectedResetB), overviewText);
-assert.ok(subsText.includes("in 5 days 21 hours"), subsText);
+assert.ok(detailB.includes("in 5 days 21 hours"), detailB);
 // Both pages render the exact same share-left and expected-left numbers from the same pace projection.
 assert.ok(overviewText.includes("63% left should be 63%"), overviewText);
-assert.ok(subsText.includes("63 % left · 63 % expected by now"), subsText);
+assert.ok(detailA.includes("63 % left · 63 % expected by now"), detailA);
 assert.ok(overviewText.includes("91% left should be 89%"), overviewText);
-assert.ok(subsText.includes("91 % left · 89 % expected by now"), subsText);
+assert.ok(detailB.includes("91 % left · 89 % expected by now"), detailB);
 assert.equal(Machinery.formatAccountTimeLeft(30), "in 1 m");
 assert.equal(Machinery.formatAccountTimeLeft(2400), "in 40 m");
 assert.equal(Machinery.formatAccountTimeLeft(3600), "in 1 h");
@@ -2125,7 +2102,7 @@ assert.equal(Machinery.formatAccountTimeLeft(104400), "in 1 d 5 h");
 assert.equal(Machinery.formatAccountTimeLeft(172800), "in 2 d");
 """
     res = subprocess.run(
-        ["node", "-e", node_code, str(dashboards / "machinery.js"), str(dashboards / "index.html"), str(dashboards / "subscriptions.html")],
+        ["node", "-e", node_code, str(dashboards / "machinery.js"), str(dashboards / "subscriptions.html")],
         input=json.dumps({"now": _iso(now), "pace": pace}),
         capture_output=True, text=True, timeout=15, check=False,
     )
@@ -2299,13 +2276,11 @@ const extractTableRows = html => {
     cells: [...m[2].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map(c => stripTags(c[1])),
   }));
 };
-const idxInline = idxHtml.slice(idxHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst FOLD_PANELS = {")[0];
 const subsInline = subsHtml.slice(subsHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst PANELS = [")[0];
-const {renderBriefPace} = new Function("Machinery", idxInline + "\nreturn {renderBriefPace};")(Machinery);
-const {accounts, renderPrepaidCredits} = new Function("Machinery", subsInline + "\nreturn {accounts, renderPrepaidCredits};")(Machinery);
+const {accounts, accountDetailSpec, renderPrepaidCredits} = new Function("Machinery", subsInline + "\nreturn {accounts, accountDetailSpec, renderPrepaidCredits};")(Machinery);
 const reading = {receivedAt: nowMs, ageHeader: "0"};
 
-const briefOut = renderBriefPace(input.pace, reading, nowMs, input.pace, reading);
+const briefOut = Machinery.renderPaceTable(input.pace, reading, nowMs, input.pace, reading);
 const subsOut = accounts.render(input.pace, input.pace, [reading, reading], nowMs);
 const prepaidOut = renderPrepaidCredits(input.pace, nowMs);
 const briefRows = extractTableRows(briefOut);
@@ -2317,12 +2292,12 @@ const gemA = briefRows.find(r => r.pool === "gemini:a:api_credit");
 const gemB = briefRows.find(r => r.pool === "gemini:b:api_credit");
 assert.ok(gemA.cells[7].includes("$63.72 USD"), gemA.cells[7]);
 assert.ok(gemB.cells[7].includes("not measured"), gemB.cells[7]);
-// Budget shows the same peer sign-ins (signed-out first) and places Google AI plan credits in the closed prepaid list.
-const subsCards = [...subsOut.matchAll(/<details class="acct-card[^"]*" data-pool="([^"]*)"[^>]*>([\s\S]*?)<\/details>/g)]
+// Budget shows signed-out first on overview, serves per-server sign-ins in /subscriptions#account/<name>, and folds prepaid credits.
+const subsCards = [...subsOut.matchAll(/<a class="acct-card[^"]*" data-pool="([^"]*)"[^>]*>([\s\S]*?)<\/a>/g)]
   .map(m => ({pool: m[1], text: stripTags(m[2])}));
 assert.ok(subsCards[0].text.includes("AGY b") && subsCards[0].text.includes("signed out"), JSON.stringify(subsCards[0]));
-const subsCodexA = subsCards.find(c => c.pool === "codex:a");
-assert.ok(subsCodexA && subsCodexA.text.includes("main server · ") && subsCodexA.text.includes("second server · "), JSON.stringify(subsCodexA));
+const subsCodexDetail = stripTags(accountDetailSpec("codex:a").factsHtml);
+assert.ok(subsCodexDetail.includes("main server · ") && subsCodexDetail.includes("second server · "), subsCodexDetail);
 assert.ok(stripTags(prepaidOut).includes("63.72 USD"), prepaidOut);
 assert.ok(stripTags(prepaidOut).includes("Google AI plan b") && stripTags(prepaidOut).includes("Unknown"), prepaidOut);
 """
@@ -2416,24 +2391,22 @@ const extractTableRows = html => {
     cells: [...r[2].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map(c => stripTags(c[1])),
   }));
 };
-const idxInline = idxHtml.slice(idxHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst FOLD_PANELS = {")[0];
 const subsInline = subsHtml.slice(subsHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst PANELS = [")[0];
-const {renderBriefPace} = new Function("Machinery", idxInline + "\nreturn {renderBriefPace};")(Machinery);
-const {accounts} = new Function("Machinery", subsInline + "\nreturn {accounts};")(Machinery);
+const {accounts, accountDetailSpec} = new Function("Machinery", subsInline + "\nreturn {accounts, accountDetailSpec};")(Machinery);
 const reading = {receivedAt: nowMs, ageHeader: "0"};
 
-const briefRows = extractTableRows(renderBriefPace(input.pace, reading, nowMs, input.pace, reading));
-const subsOut = accounts.render(input.pace, input.pace, [reading, reading], nowMs);
-const subsCard = pool => stripTags(subsOut.match(new RegExp(`<details[^>]*data-pool="${pool}"[^>]*>[\\s\\S]*?</details>`))?.[0] || "");
+const briefRows = extractTableRows(Machinery.renderPaceTable(input.pace, reading, nowMs, input.pace, reading));
+accounts.render(input.pace, input.pace, [reading, reading], nowMs);
+const subsDetail = pool => stripTags(accountDetailSpec(pool).factsHtml);
 const claudeA = briefRows.find(r => r.pool === "claude:a");
 const claudeB = briefRows.find(r => r.pool === "claude:b");
 const codexA = briefRows.find(r => r.pool === "codex:a");
 assert.ok(claudeA.cells[2].includes("80% left should be 75%"), claudeA.cells[2]);
 assert.ok(claudeB.cells[1].includes("held: 5-hour window used up"), claudeB.cells[1]);
 assert.ok(codexA.cells[3].includes("+2 free resets (ends 2027-01-14)"), codexA.cells[3]);
-assert.ok(subsCard("claude:a").includes("80 % left · 75 % expected by now"), subsCard("claude:a"));
-assert.ok(subsCard("claude:b").includes("Held: 5-hour window used up"), subsCard("claude:b"));
-assert.ok(subsCard("codex:a").includes("+2 free resets (until 14 January)"), subsCard("codex:a"));
+assert.ok(subsDetail("claude:a").includes("80 % left · 75 % expected by now"), subsDetail("claude:a"));
+assert.ok(subsDetail("claude:b").includes("Held: 5-hour window used up"), subsDetail("claude:b"));
+assert.ok(subsDetail("codex:a").includes("+2 free resets (until 14 January)"), subsDetail("codex:a"));
 """
     res = subprocess.run(
         ["node", "-e", node_code, str(dashboards / "machinery.js"), str(dashboards / "index.html"), str(dashboards / "subscriptions.html")],
