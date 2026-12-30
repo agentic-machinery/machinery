@@ -104,7 +104,9 @@ def test_slots_status(ctx: MonitorContext = Depends(get_ctx)) -> dict:
 # The host Alertmanager listens on loopback only.
 ALERTMANAGER_HOST = "127.0.0.1"
 ALERTMANAGER_PORT = 9093
-ALERTMANAGER_ALERTS_PATH = "/api/v2/alerts?active=true&silenced=false&inhibited=false"
+# Include silenced and inhibited alerts so CtoCriticalIncident can be suppressed when its target
+# alert is silenced (even if also inhibited); suppressed items are never emitted as firing alerts.
+ALERTMANAGER_ALERTS_PATH = "/api/v2/alerts?active=true&silenced=true&inhibited=true"
 ALERTS_TTL_S = 15.0
 ALERTS_TIMEOUT_S = 3.0
 # A second reader may keep a cache hit 15 s old. Include the 3 s collector, 30 s page cycle,
@@ -116,549 +118,528 @@ HEARTBEAT_ALERTNAMES = frozenset({"Watchdog"})
 # Alertmanager v2 alert states; anything else is a malformed reading.
 ALERT_STATES = frozenset({"active", "suppressed", "unprocessed"})
 _STATE_ROOT_DISK_GROWTH = "StateRootDiskGrowth"
-# Public names and copy for firing alert rows: (title, meaning, next step, subject kind(s)).
+# Public names and copy for firing alert rows: (title, meaning, next step, subject kind(s), marks).
 # The disk growth family uses one public name so its per-root suffixes stay server-side.
 # Unlisted names become UnrecognizedAlert. Rule annotations stay server-side.
 # Subject kinds name the fixed/configured-set label(s) that identify what the alert is about;
 # any value outside its set and any unlisted label stay server-side.
-_ALERT_TEXT: dict[str, tuple[str, str, str, str | tuple[str, ...] | None]] = {
+# Marks name the boolean owner flags (needs_owner, down_for_owner, own_check) emitted only when true.
+_ALERT_MARKS = frozenset({"needs_owner", "down_for_owner", "own_check"})
+_ALERT_TEXT: dict[str, tuple[str, str, str, str | tuple[str, ...] | None, tuple[str, ...]]] = {
     "AccessEndsNow": (
-        "Access or plan is ending", "A plan, key or certificate ends within three days or has already ended.",
-        "The CTO gets the owner's decision today: renew it, or remove its end date once it is meant to be over.", None),
+        "A plan, key or certificate ends now", "It ends within three days or has ended; you must renew it or let it end.",
+        "The CTO gets the owner's decision today: renew it, or remove its end date once it is meant to be over.", None, ("needs_owner",)),
     "AccessEndsSoon": (
-        "Access or plan ends soon", "A plan, key or bot access ends within two weeks.",
-        "The CTO asks the owner to renew it or let it end, and records the new end date.", None),
+        "A plan, key or access ends soon", "It ends within two weeks; you need to decide whether to renew it or let it end.",
+        "The CTO asks the owner to renew it or let it end, and records the new end date.", None, ("needs_owner",)),
     "AlloyScrapeDown": (
-        "Collector metrics unavailable", "The monitoring system cannot read the collector's metrics.",
-        "The infrastructure lane checks the collector and restores metrics collection.", None),
+        "Server monitoring feed is missing", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane checks the collector and restores metrics collection.", None, ("own_check",)),
     "ApprovedNotLanded30m": (
-        "Approved change not merged", "A change has had its approval for over 30 minutes but has not merged.",
-        "The owning worker or the CTO lands it, or says why it is held.", "repo"),
+        "An approved change has not landed", "Changes in a project are waiting longer than usual; nothing you use is touched.",
+        "The owning worker or the CTO lands it, or says why it is held.", "repo", ()),
     "BackupSuccessOverdue": (
-        "Scheduled data copy overdue", "The regular data copy has not completed successfully in time.",
-        "The infrastructure lane checks the last run and repeats it.", "host"),
+        "Scheduled server backup is overdue", "The regular backup did not finish in time; nothing is down now, and we check it.",
+        "The infrastructure lane checks the last run and repeats it.", "host", ()),
     "BotGatewayDeliveryUnwaked": (
-        "Bot message is waiting", "A message for a bot has waited over five minutes without waking it.",
-        "The infrastructure lane checks the recovery job and its failed wakes.", None),
+        "A message to a helper bot is waiting", "A message to a background bot did not wake it; nothing you use is touched.",
+        "The infrastructure lane checks the recovery job and its failed wakes.", None, ()),
     "BotGatewayWakeProbeFailed": (
-        "Bot wake readings unavailable", "The readings that show whether bots are woken are missing or stale.",
-        "The infrastructure lane restores the reading.", None),
+        "Helper bot wake check is not running", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane restores the reading.", None, ("own_check",)),
     "CappedScopeOomKill": (
-        "Limited task hit its memory cap", "A task running under a memory limit was stopped for using too much memory.",
-        "Informational: the limit did its job. The task owner may rerun it or raise the limit.", ("unit", "host")),
+        "A limited task hit its memory limit", "A background task hit its memory limit and stopped; nothing you use is touched.",
+        "Informational: the limit did its job. The task owner may rerun it or raise the limit.", ("unit", "host"), ()),
     "CertExpirySoon": (
-        "Certificate expires soon", "A security certificate is close to its end date.",
-        "The infrastructure lane renews it before it expires.", None),
+        "A site certificate expires soon", "A security certificate is close to its end date; we check that it gets renewed.",
+        "The infrastructure lane renews it before it expires.", None, ()),
     "CfRunnerStuck": (
-        "Check runner is stuck", "A continuous-integration job has stopped making progress.",
-        "The infrastructure lane cancels and reruns it.", "repo"),
+        "An automatic check is stuck", "An automatic check on a project stopped making progress; nothing you use is touched.",
+        "The infrastructure lane cancels and reruns it.", "repo", ()),
     "CgroupCapOomKill": (
-        "Task hit its memory cap", "A task was stopped for using more memory than its limit allows.",
-        "The task owner reduces its memory use or raises the limit.", ("unit", "host")),
+        "A background task hit its memory limit", "A background task hit its memory limit and stopped; nothing you use is touched.",
+        "The task owner reduces its memory use or raises the limit.", ("unit", "host"), ()),
     "CiRecoveriesOver3PerDay": (
-        "Too many CI recoveries today", "More than three infrastructure recoveries of checks happened in one day.",
-        "The CTO looks for the common cause before more reruns.", "repo"),
+        "Automatic checks failed several times today", "Automatic checks had to be restarted over three times today; nothing you use is down.",
+        "The CTO looks for the common cause before more reruns.", "repo", ()),
     "CleanupJobStale": (
-        "Cleanup job has not succeeded", "A scheduled cleanup job has not completed successfully in time.",
-        "The infrastructure lane reads the job's log and fixes the first error.", ("unit", "host")),
+        "A scheduled cleanup job failed", "A scheduled cleanup job did not finish; nothing you use is touched.",
+        "The infrastructure lane reads the job's log and fixes the first error.", ("unit", "host"), ()),
     "CleanupOutputMissing": (
-        "Cleanup result is missing", "A cleanup job was due but has not recorded a successful run.",
-        "The infrastructure lane checks why the job did not finish and runs it again.", ("unit", "host")),
+        "A scheduled cleanup result is missing", "A scheduled cleanup job did not finish; nothing you use is touched.",
+        "The infrastructure lane checks why the job did not finish and runs it again.", ("unit", "host"), ()),
     "CliHealthBehind": (
-        "Command-line tool is out of date", "An installed agent tool is older than the latest release.",
-        "The tool is updated at the next maintenance pass.", "cli"),
+        "An agent program is out of date", "An installed agent program has a newer version; nothing you use is touched.",
+        "The tool is updated at the next maintenance pass.", "cli", ()),
     "CliHealthCheckFailed": (
-        "Command-line tool health check failed", "The routine health check of an agent tool did not pass.",
-        "The infrastructure lane reads the check result and repairs the tool.", "cli"),
+        "An agent program failed its check", "One of the agent programs failed its health check; work on it may be paused.",
+        "The infrastructure lane reads the check result and repairs the tool.", "cli", ()),
     "CliHealthSignedOut": (
-        "Command-line tool is signed out", "An agent tool is not signed in, so it cannot run work.",
-        "The operator signs the account in again.", "cli"),
+        "An account is signed out", "Agents on this account stand still until you sign in again.",
+        "The operator signs the account in again.", "cli", ("needs_owner",)),
     "CliHealthTextfileStale": (
-        "Tool health report is stale", "The tool health report has not been refreshed recently.",
-        "The infrastructure lane restarts the report job.", None),
+        "Agent program health report is out of date", "One of our own reports is out of date; nothing you use is touched.",
+        "The infrastructure lane restarts the report job.", None, ("own_check",)),
     "ControlPlanePgBackupTelemetryStale": (
-        "Database backup report is stale", "The database backup report has not been refreshed in time.",
-        "The infrastructure lane checks and restores backup reporting.", None),
+        "Database backup report is out of date", "One of our own reports is out of date; nothing you use is touched.",
+        "The infrastructure lane checks and restores backup reporting.", None, ("own_check",)),
     "ControlPlanePgRepo2BackupOverdue": (
-        "Secondary database backup overdue", "The secondary database backup is older than allowed.",
-        "The infrastructure lane checks the last backup and runs a fresh one.", None),
+        "Second database backup is overdue", "A database backup is behind or failing; nothing is down now, and we check it.",
+        "The infrastructure lane checks the last backup and runs a fresh one.", None, ()),
     "ControlPlanePgRepo2FullBackupOverdue": (
-        "Full secondary database backup overdue", "The last full secondary database backup is older than allowed.",
-        "The infrastructure lane checks the backup schedule and runs a full backup.", None),
+        "Full second database backup is overdue", "A database backup is behind or failing; nothing is down now, and we check it.",
+        "The infrastructure lane checks the backup schedule and runs a full backup.", None, ()),
     "ControlPlanePgRepoArchiveBehind": (
-        "Backup archive falling behind", "The database backup archive is behind the latest changes.",
-        "The infrastructure lane checks the archive status and clears the backlog.", None),
+        "Database backup archive is behind", "A database backup is behind or failing; nothing is down now, and we check it.",
+        "The infrastructure lane checks the archive status and clears the backlog.", None, ()),
     "ControlPlanePgRepoUnhealthy": (
-        "Database backup check failed", "A database backup store failed its health check.",
-        "The infrastructure lane checks the failed reading and restores backup health.", None),
+        "Database backup store failed its check", "A database backup is behind or failing; nothing is down now, and we check it.",
+        "The infrastructure lane checks the failed reading and restores backup health.", None, ()),
     "ControlPlanePgWalArchiveFailing": (
-        "Database change log archive failing", "The database cannot finish archiving its change logs.",
-        "The infrastructure lane checks the archive errors and restores archiving.", None),
+        "Database change backup is failing", "A database backup is behind or failing; nothing is down now, and we check it.",
+        "The infrastructure lane checks the archive errors and restores archiving.", None, ()),
     "ControlPlanePgWalArchiveLagging": (
-        "Database change log archive delayed", "Database change logs are taking too long to archive.",
-        "The infrastructure lane finds the delay and checks that archiving catches up.", None),
+        "Database change backup is delayed", "A database backup is behind or failing; nothing is down now, and we check it.",
+        "The infrastructure lane finds the delay and checks that archiving catches up.", None, ()),
     "CtoCoordinatorUnresponsive": (
-        "Coordinator is not responding", "The coordinating agent has left a question unanswered or shown no activity for too long.",
-        "The infrastructure lane checks its session and wakes or restarts it.", None),
+        "The CTO is not responding", "The CTO has not answered or shown activity for too long; chat with the CTO is stuck.",
+        "The infrastructure lane checks its session and wakes or restarts it.", None, ("down_for_owner",)),
     "CtoCriticalIncident": (
-        "Critical alert is not clearing", "Another critical alert keeps firing and has not been resolved.",
-        "The CTO opens that alert in this list and makes sure its next step is being done.", "incident"),
+        "A serious warning has not cleared", "Another critical warning keeps firing and needs follow-up from the CTO.",
+        "The CTO opens that alert in this list and makes sure its next step is being done.", "incident", ()),
     "CtoNoLiveCli": (
-        "No live coordinator session", "The coordinating agent has no running session.",
-        "The launcher restarts it; the infrastructure lane checks if it does not return.", None),
+        "The CTO is not running", "The CTO session is down, so chat with the CTO does not answer until it restarts.",
+        "The launcher restarts it; the infrastructure lane checks if it does not return.", None, ("down_for_owner",)),
     "CtoWatchCheckFailing": (
-        "Coordinator check keeps failing", "One of the coordinator's scheduled checks has not succeeded for three runs.",
-        "The infrastructure lane reads its log and repairs it.", ("unit", "source", "category", "reason")),
+        "A CTO check keeps failing", "One of our own checks failed; nothing you use is touched.",
+        "The infrastructure lane reads its log and repairs it.", ("unit", "source", "category", "reason"), ("own_check",)),
     "CtoWatchDown": (
-        "Coordinator checks have stopped", "The job that runs the coordinator's scheduled checks is not running.",
-        "The infrastructure lane restores the job.", None),
+        "CTO scheduled checks have stopped", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane restores the job.", None, ("own_check",)),
     "DatasetCopyMissing": (
-        "Dataset copy is missing", "The scheduled copy of the datasets did not finish or is incomplete.",
-        "The infrastructure lane checks what the last run left out and repeats the copy.", "host"),
+        "Scheduled data backup is incomplete", "The scheduled backup of datasets did not finish; nothing is down now, and we check it.",
+        "The infrastructure lane checks what the last run left out and repeats the copy.", "host", ()),
     "DiskAlmostFull": (
-        "Storage is almost full", "Free storage is running low.",
-        "The infrastructure lane clears old data before it fills.", "host"),
-    "DiskCritical": (
-        "Storage is critically full", "Free storage is nearly gone and work may start failing.",
-        "The infrastructure lane clears space now.", "host"),
+        "Server storage is getting full", "Free space on a server is getting low; nothing is down now, and we make room.",
+        "The infrastructure lane clears old data before it fills.", "host", ()),
     "DiskCensusCategoryGrowth": (
-        "Storage category growing fast", "One kind of stored data grew much faster than usual over the last day.",
-        "The infrastructure lane finds what is writing it and whether retention should catch it.", ("category", "host")),
+        "Server storage is growing fast", "One kind of stored files grew much faster than usual; nothing you use is touched.",
+        "The infrastructure lane finds what is writing it and whether retention should catch it.", ("category", "host"), ()),
     "DiskCensusCategoryOverLimit": (
-        "Stored data past its retention limit", "One kind of stored data holds items older than its agreed limit.",
-        "The retention job or its owner removes the expired items.", ("category", "host")),
+        "Old server files past their keep limit", "Some stored files are older than their keep limit; nothing you use is touched.",
+        "The retention job or its owner removes the expired items.", ("category", "host"), ()),
     "DiskCensusIncomplete": (
-        "Disk census is incomplete", "The disk census could not account for all used space within its tolerance.",
-        "The infrastructure lane reads the census reason and fixes access or the time budget.", ("reason", "host")),
+        "Server storage check is incomplete", "Our server storage check could not measure all space; nothing you use is touched.",
+        "The infrastructure lane reads the census reason and fixes access or the time budget.", ("reason", "host"), ()),
     "DiskCensusStale": (
-        "Disk census has not run", "The hourly disk census has not reported for several hours.",
-        "The infrastructure lane checks the census timer and its last run.", "host"),
+        "Server storage check did not run", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane checks the census timer and its last run.", "host", ("own_check",)),
+    "DiskCritical": (
+        "Server storage is nearly full", "A server is nearly out of free space; work could fail until space is freed.",
+        "The infrastructure lane clears space now.", "host", ()),
     "DriverKeeperCollectErrors": (
-        "Driver keeper cannot collect state", "The service that watches drivers failed to collect their state.",
-        "The infrastructure lane reads its log and repairs it.", None),
+        "Area status check cannot read state", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane reads its log and repairs it.", None, ("own_check",)),
     "DriverKeeperCtoInboxWait": (
-        "Coordinator inbox is waiting", "Messages to the coordinator have waited longer than usual.",
-        "The coordinator drains its inbox on its next turn.", None),
+        "Messages to the CTO are waiting", "Internal messages for the CTO are waiting longer than usual; nothing you use is down.",
+        "The coordinator drains its inbox on its next turn.", None, ()),
     "DriverKeeperCtoInboxWaitLong": (
-        "Coordinator inbox waiting too long", "Messages to the coordinator have waited a long time unread.",
-        "The infrastructure lane checks that the coordinator is alive and reading.", None),
+        "Messages to the CTO waited too long", "Internal messages for the CTO sat unread for a long time; we check if the CTO is live.",
+        "The infrastructure lane checks that the coordinator is alive and reading.", None, ()),
     "DriverKeeperHealthStale": (
-        "Driver health reading is stale", "The driver health reading has not been refreshed recently.",
-        "The infrastructure lane checks the keeper service.", None),
+        "Area health report is out of date", "One of our own reports is out of date; nothing you use is touched.",
+        "The infrastructure lane checks the keeper service.", None, ("own_check",)),
     "DriverKeeperLaneAlert": (
-        "A work lane raised an alert", "A lane driver reported a problem with its own work.",
-        "The lane's driver handles it; the CTO steps in if it persists.", None),
+        "An area reported a problem", "One of the areas reported a problem with its own work; nothing you use is touched.",
+        "The lane's driver handles it; the CTO steps in if it persists.", None, ()),
     "DriverKeeperStale": (
-        "Driver keeper is not reporting", "The service that watches drivers has stopped reporting.",
-        "The infrastructure lane restarts it.", None),
+        "Area watcher is not reporting", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane restarts it.", None, ("own_check",)),
     "DriverPaneNoLiveCli": (
-        "A driver has no live session", "A lane driver is running without a live agent session.",
-        "The launcher restarts the session.", None),
+        "An area has no running agent", "Nobody is leading one area at the moment; nothing you use is touched.",
+        "The launcher restarts the session.", None, ()),
     "DriverTextfileStale": (
-        "Driver report is stale", "The driver status report has not been refreshed recently.",
-        "The infrastructure lane restarts the report job.", None),
+        "Area status report is out of date", "One of our own reports is out of date; nothing you use is touched.",
+        "The infrastructure lane restarts the report job.", None, ("own_check",)),
     "EvidenceStoreCheckFailed": (
-        "Evidence storage check failed", "A check of stored evidence returned an error.",
-        "The infrastructure lane reads the failed check and fixes the cause.", ("reason", "source")),
+        "Stored work-records check failed", "One of our own checks failed; nothing you use is touched.",
+        "The infrastructure lane reads the failed check and fixes the cause.", ("reason", "source"), ("own_check",)),
     "EvidenceStoreCheckStale": (
-        "Evidence storage check is stale", "The evidence storage check has not reported in time.",
-        "The infrastructure lane checks the scheduled run and restores reporting.", None),
+        "Stored work-records check is out of date", "One of our own reports is out of date; nothing you use is touched.",
+        "The infrastructure lane checks the scheduled run and restores reporting.", None, ("own_check",)),
     "EvidenceStoreCopyFailed": (
-        "Evidence copy failed", "A copy of stored evidence did not complete successfully.",
-        "The infrastructure lane checks the failed run and retries the copy.", ("reason", "source")),
+        "Stored work-records backup failed", "A backup copy of stored work records did not finish; nothing you use is touched.",
+        "The infrastructure lane checks the failed run and retries the copy.", ("reason", "source"), ()),
     "EvidenceStoreUnexpectedBucket": (
-        "Unexpected evidence storage container", "The evidence check detected a storage container it did not expect.",
-        "The infrastructure lane checks whether the container belongs in the inventory.", ("reason", "source")),
+        "Unexpected folder in stored work records", "Our storage check found an unexpected storage folder; nothing you use is touched.",
+        "The infrastructure lane checks whether the container belongs in the inventory.", ("reason", "source"), ()),
     "EvidenceStoreUsageJump": (
-        "Evidence storage use rose quickly", "Evidence storage use increased much faster than expected.",
-        "The infrastructure lane checks what caused the increase.", ("reason", "source")),
+        "Stored work records grew fast", "Our stored work records grew much faster than expected; nothing you use is touched.",
+        "The infrastructure lane checks what caused the increase.", ("reason", "source"), ()),
     "FleetCommsCollectionFailed": (
-        "Messaging status unavailable", "The agent messaging status could not be collected.",
-        "The infrastructure lane checks the messaging service.", None),
+        "Agent messaging check is not running", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane checks the messaging service.", None, ("own_check",)),
     "FleetCommsNewDeadLetters": (
-        "Messages could not be delivered", "Some agent messages failed delivery for good.",
-        "The CTO reads the failed messages and resends what matters.", None),
+        "Some agent messages could not be delivered", "Some internal messages between agents failed; nothing you use is touched.",
+        "The CTO reads the failed messages and resends what matters.", None, ()),
     "FleetCommsNewFailedDeliveries": (
-        "Message deliveries are failing", "Some agent message deliveries failed.",
-        "The infrastructure lane checks the recipients and retries.", None),
+        "Agent message deliveries are failing", "Some internal messages between agents failed; nothing you use is touched.",
+        "The infrastructure lane checks the recipients and retries.", None, ()),
     "FleetCommsNewFailedJobs": (
-        "Messaging jobs are failing", "Some agent messaging jobs failed.",
-        "The infrastructure lane reads the job errors and repairs them.", None),
+        "Agent messaging jobs are failing", "Some internal messages between agents failed; nothing you use is touched.",
+        "The infrastructure lane reads the job errors and repairs them.", None, ()),
     "GitHubActionsRunQueuedTooLong": (
-        "A CI run has waited too long", "A GitHub Actions run has been queued far longer than usual.",
-        "It starts when a runner frees up; the infrastructure lane checks runner capacity.", "repo"),
+        "An automatic check waited too long", "An automatic check has waited longer than usual to start; nothing you use is touched.",
+        "It starts when a runner frees up; the infrastructure lane checks runner capacity.", "repo", ()),
     "GoatCounterExporterStale": (
-        "Visit metrics are stale", "The collector has not refreshed the website visit metrics in time.",
-        "The infrastructure lane checks the collector and restores the readings.", "source"),
+        "Website visit counts are out of date", "Website visit counts are not updating; the learning site still works.",
+        "The infrastructure lane checks the collector and restores the readings.", "source", ()),
     "GoatCounterHistoryDown": (
-        "Visitor history unavailable", "The store of past visitor numbers is not answering.",
-        "The infrastructure lane restarts it and restores the missing days.", None),
+        "Past website visit counts are unavailable", "Website visit counts are not updating; the learning site still works.",
+        "The infrastructure lane restarts it and restores the missing days.", None, ()),
     "GoatCounterHistoryStale": (
-        "Visitor history is stale", "The store of past visitor numbers receives no new daily figures.",
-        "The infrastructure lane checks the daily visitor report and restores it.", None),
+        "Daily website visit counts stopped", "Website visit counts are not updating; the learning site still works.",
+        "The infrastructure lane checks the daily visitor report and restores it.", None, ()),
     "GoatCounterSiteZeroVisits": (
-        "No website visits reported", "The visit metrics show zero visits for a site.",
-        "The infrastructure lane checks whether visits are being recorded.", None),
+        "Website visit counts show zero", "Visit counts show zero for a site; we check whether counts broke or the site is quiet.",
+        "The infrastructure lane checks whether visits are being recorded.", None, ()),
     "GoatCounterSourceDown": (
-        "Visit metrics source unavailable", "The collector cannot read the source of the website visit metrics.",
-        "The infrastructure lane checks the source and restores the readings.", "source"),
+        "Website visit counts source is unreachable", "Website visit counts are not updating; the learning site still works.",
+        "The infrastructure lane checks the source and restores the readings.", "source", ()),
     "HelperCheckOverdue": (
-        "Helper check is overdue", "The regular round of the helper has not finished in time.",
-        "The CTO checks the helper's timer and its last run.", None),
+        "Scheduled helper check is overdue", "Our scheduled helper round did not finish in time; nothing you use is touched.",
+        "The CTO checks the helper's timer and its last run.", None, ()),
     "HelperProjectsFailed": (
-        "Helper projects not saved", "Some helper projects could not be fetched, created or saved.",
-        "The CTO finds the project that fails and repairs it.", None),
+        "Scheduled helper could not save a project", "Our scheduled helper failed to load or save a project; nothing you use is touched.",
+        "The CTO finds the project that fails and repairs it.", None, ()),
     "HelperRequestWaiting": (
-        "Helper request is waiting", "A question, a request or finished work has waited too long.",
-        "The CTO answers it or clears what blocks it.", None),
+        "A scheduled helper request is waiting", "An internal helper question or task waited too long; nothing you use is touched.",
+        "The CTO answers it or clears what blocks it.", None, ()),
     "HostCheckFailed": (
-        "Daily server check failed", "The last daily check of a server found a fault or could not read something.",
-        "The infrastructure lane reads the result of the check and repairs what failed.", "host"),
+        "Daily server check found a fault", "The daily check of a server found a fault or unread item; we check what failed.",
+        "The infrastructure lane reads the result of the check and repairs what failed.", "host", ()),
     "HostCheckOverdue": (
-        "Daily server check has not run", "The daily check of a server has not reported in time.",
-        "The infrastructure lane checks the timer and the last run of the check.", "host"),
+        "Daily server check did not run", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane checks the timer and the last run of the check.", "host", ("own_check",)),
     "HostCpuPressure": (
-        "Processor under pressure", "Work is waiting too long for processor time.",
-        "The infrastructure lane finds the work using the most processor time.", "host"),
+        "A server is overloaded", "Too much work is competing for processor time; background tasks may run slower.",
+        "The infrastructure lane finds the work using the most processor time.", "host", ()),
     "HostMemoryPressure": (
-        "Memory is running low", "The machine is short of free memory.",
-        "Heavy jobs finish or are stopped; the infrastructure lane finds the cause.", "host"),
+        "A server is low on memory", "A server is short of free memory; heavy background tasks may slow down or stop.",
+        "Heavy jobs finish or are stopped; the infrastructure lane finds the cause.", "host", ()),
     "HostOomKill": (
-        "Out of memory: process killed", "The machine ran out of memory and stopped a process.",
-        "The infrastructure lane finds which job caused it and limits it.", "host"),
+        "A server ran out of memory", "A server ran out of memory and stopped a program; we check which task caused it.",
+        "The infrastructure lane finds which job caused it and limits it.", "host", ()),
     "HostSettingUnconfirmed": (
-        "Server setting not confirmed", "A required setting on a server could not be confirmed.",
-        "The CTO checks the setting on that server.", "host"),
+        "A server setting could not be confirmed", "A required setting on a server could not be verified; nothing you use is touched.",
+        "The CTO checks the setting on that server.", "host", ()),
     "JobScheduleUnavailable": (
-        "Job schedule cannot be read", "The record of when reports and cleanup jobs are due is incomplete or stale, so a missed run could go unnoticed.",
-        "The infrastructure lane restores the record and checks for missed runs.", None),
+        "Scheduled-jobs list cannot be read", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane restores the record and checks for missed runs.", None, ("own_check",)),
     "ListenerEvidenceUnavailable": (
-        "Cannot check open network ports", "The check for unexpected open network ports could not run.",
-        "The infrastructure lane restores the check.", "host"),
+        "Open-port check could not run", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane restores the check.", "host", ("own_check",)),
     "LitestreamReplicaLag": (
-        "Database copy is behind", "A replica has fallen behind the latest database changes.",
-        "The infrastructure lane checks replication and confirms the copy catches up.", None),
+        "Database live backup is behind", "A database backup is behind or failing; nothing is down now, and we check it.",
+        "The infrastructure lane checks replication and confirms the copy catches up.", None, ()),
     "LitestreamRestoreUnproven": (
-        "Data copy restore not proven", "No recent test shows that a data copy can be restored.",
-        "The infrastructure lane fixes the restore test and runs it again.", None),
+        "Database backup restore not tested lately", "No recent test proved a backup can be restored; nothing is down now, and we retest it.",
+        "The infrastructure lane fixes the restore test and runs it again.", None, ()),
     "LokiDailyIntakeNearCap": (
-        "Log intake nearing its daily limit", "The volume of logs received today is close to its daily limit.",
-        "The infrastructure lane checks which sources are sending the most logs.", None),
+        "Server logs near their daily limit", "Internal server logs are near or over their limit; nothing you use is touched.",
+        "The infrastructure lane checks which sources are sending the most logs.", None, ()),
     "LokiDiskUsageOverBudget": (
-        "Logs exceed their storage budget", "Stored logs are using more space than planned.",
-        "The infrastructure lane checks log volume and retention.", None),
+        "Server logs use more space than planned", "Internal server logs are near or over their limit; nothing you use is touched.",
+        "The infrastructure lane checks log volume and retention.", None, ()),
     "LokiDiskUsageTelemetryStale": (
-        "Log storage reading is stale", "Log storage usage has not been measured recently.",
-        "The infrastructure lane restores the storage usage reading.", None),
+        "Server log storage report is out of date", "One of our own reports is out of date; nothing you use is touched.",
+        "The infrastructure lane restores the storage usage reading.", None, ("own_check",)),
     "LokiIngestionRateLimited": (
-        "Log intake is being throttled", "Logs are arriving faster than the service will accept them.",
-        "The infrastructure lane checks which sources are sending too many logs.", None),
+        "Server logs are arriving too fast", "Internal server logs are near or over their limit; nothing you use is touched.",
+        "The infrastructure lane checks which sources are sending too many logs.", None, ()),
     "LokiRulerEvaluationFailed": (
-        "Log rule evaluation failed", "The log service could not evaluate a rule.",
-        "The infrastructure lane checks the evaluation error and fixes the cause.", None),
+        "A server log check failed", "One of our own checks failed; nothing you use is touched.",
+        "The infrastructure lane checks the evaluation error and fixes the cause.", None, ("own_check",)),
     "LokiScrapeDown": (
-        "Log service metrics unavailable", "The monitoring system cannot read the log service's metrics.",
-        "The infrastructure lane restores the metrics reading.", None),
+        "Server log monitoring feed is missing", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane restores the metrics reading.", None, ("own_check",)),
     "LuApiProbeDown": (
-        "Monitor API is not answering", "The Monitor API failed its health probe.",
-        "The infrastructure lane restarts it.", None),
+        "The Monitor is not answering", "The Monitor failed its health check and does not work until it is restarted.",
+        "The infrastructure lane restarts it.", None, ("down_for_owner",)),
     "LuApiProbeSlow": (
-        "Monitor API is slow", "The Monitor API answers its health probe slowly.",
-        "The infrastructure lane finds the slow route.", None),
+        "The Monitor is responding slowly", "The Monitor works, but its pages are loading slower than normal.",
+        "The infrastructure lane finds the slow route.", None, ()),
     "LuFleetRepositoryGrowth": (
-        "Repository storage is growing", "A Fleet repository is using more storage than expected.",
-        "The infrastructure lane checks what is driving the growth.", "repo"),
+        "Project files are using more space", "A project's files are using more space than expected; nothing you use is touched.",
+        "The infrastructure lane checks what is driving the growth.", "repo", ()),
     "LuPaceStale": (
-        "Usage pace reading is stale", "The subscription pace reading has not been refreshed recently.",
-        "The infrastructure lane restarts the usage reader.", None),
+        "Account pace report is out of date", "Account usage numbers are missing or stale; work still runs, with less routing data.",
+        "The infrastructure lane restarts the usage reader.", None, ()),
     "MergeQueueStalled": (
-        "Merge queue is stuck", "Changes sit in the merge queue without progress.",
-        "The CTO finds the blocking change and clears or ejects it.", "repo"),
+        "Landing changes is stuck", "Approved changes are stuck waiting to land in a project; nothing you use is touched.",
+        "The CTO finds the blocking change and clears or ejects it.", "repo", ()),
     "ModelStatisticsMissing": (
-        "Model statistics are missing", "The model statistics are missing or have not been refreshed in time.",
-        "The infrastructure lane checks the refresh job and restores the statistics.", None),
+        "Model statistics on the Monitor are missing", "Some numbers on the Monitor are missing; the rest works normally.",
+        "The infrastructure lane checks the refresh job and restores the statistics.", None, ()),
     "MonitorApiErrors": (
-        "Monitor API is returning errors", "Some Monitor API routes are answering with errors.",
-        "The infrastructure lane reads the logs and fixes the failing route.", None),
+        "Parts of the Monitor are returning errors", "One or more Monitor pages answer with errors; the others work, and we check what broke.",
+        "The infrastructure lane reads the logs and fixes the failing route.", None, ()),
     "MonitorApiSlowRoute": (
-        "A Monitor API route is slow", "One Monitor API route takes much longer than it should.",
-        "The infrastructure lane profiles and speeds up that route.", None),
+        "One Monitor page is slow", "The Monitor works, but one of its pages takes longer than it should to load.",
+        "The infrastructure lane profiles and speeds up that route.", None, ()),
     "NonLoopbackListener": (
-        "Unexpected open network port", "A service is listening on a network address it should not.",
-        "The infrastructure lane stops it and finds out why.", "host"),
+        "Unexpected open port on a server", "A program on a server can be reached in a way we did not plan; we check what it is.",
+        "The infrastructure lane stops it and finds out why.", "host", ()),
     "OffsiteBackupFreshnessUnknown": (
-        "Off-site copy age unknown", "The age of the latest off-site copy cannot be determined.",
-        "The infrastructure lane restores the check.", ("reason", "host")),
+        "Off-site backup age is unknown", "We cannot tell how recent the latest off-site backup is; nothing is down now.",
+        "The infrastructure lane restores the check.", ("reason", "host"), ()),
     "OffsiteBackupOverdue": (
-        "Off-site copy overdue", "The latest off-site copy of the data is older than allowed.",
-        "The infrastructure lane runs the copy and finds the cause.", ("reason", "host")),
+        "Off-site backup is overdue", "An off-site backup is behind or failed; nothing is down now, and we check it.",
+        "The infrastructure lane runs the copy and finds the cause.", ("reason", "host"), ()),
     "OffsiteBackupRunFailed": (
-        "Off-site copy failed", "The last off-site copy run did not finish.",
-        "The infrastructure lane reads its log and repeats it.", ("reason", "host")),
+        "Off-site backup failed", "An off-site backup is behind or failed; nothing is down now, and we check it.",
+        "The infrastructure lane reads its log and repeats it.", ("reason", "host"), ()),
     "OffsitePrimaryCapacityCritical": (
-        "Off-site storage is critically full", "The main off-site storage is nearly full.",
-        "The operator frees or adds space.", None),
+        "Main off-site backup storage is nearly full", "Off-site backup storage is nearly full; you must decide whether to add or free space.",
+        "The operator frees or adds space.", None, ("needs_owner",)),
     "OffsitePrimaryCapacityWarning": (
-        "Off-site storage is filling up", "The main off-site storage is getting full.",
-        "The infrastructure lane plans cleanup before it fills.", None),
+        "Main off-site backup storage is filling up", "Off-site backup storage is getting full; nothing is down now, and we make room.",
+        "The infrastructure lane plans cleanup before it fills.", None, ()),
     "OffsiteSecondaryCoverageStale": (
-        "Second off-site copy is stale", "The second off-site copy is out of date.",
-        "The infrastructure lane refreshes it.", None),
+        "Second off-site backup is out of date", "An off-site backup is behind or failed; nothing is down now, and we check it.",
+        "The infrastructure lane refreshes it.", None, ()),
     "OomEvidenceUnavailable": (
-        "Cannot check for memory kills", "The check for out-of-memory kills could not run.",
-        "The infrastructure lane restores the check.", "host"),
+        "Memory-limit check could not run", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane restores the check.", "host", ("own_check",)),
     "OomKillUnclassified": (
-        "Unexplained out-of-memory kill", "A process was stopped for lack of memory and the cause is not yet known.",
-        "The infrastructure lane classifies it.", ("unit", "host")),
+        "A program stopped for lack of memory", "A server stopped a program for lack of memory; we check which task caused it.",
+        "The infrastructure lane classifies it.", ("unit", "host"), ()),
     "PRBacklogRising3Days": (
-        "Open changes keep piling up", "The number of open changes in a repository has risen for three days.",
-        "The CTO reviews what is blocking merges.", "repo"),
+        "Open changes keep piling up", "Changes in a project are waiting longer than usual; nothing you use is touched.",
+        "The CTO reviews what is blocking merges.", "repo", ()),
     "PRNeedsOwner": (
-        "Open change needs an owner", "An open change has no recorded owner.",
-        "The CTO assigns someone to take it through review and landing.", "repo"),
+        "Nobody is looking after an open change", "A change in a project has no agent working on it; nothing you use is touched.",
+        "The CTO assigns someone to take it through review and landing.", "repo", ()),
     "PROpenOver60m": (
-        "Change open over an hour", "A change has stayed open for over an hour without landing.",
-        "Its owner pushes it through review or reports the blocker.", "repo"),
+        "A change has waited over an hour", "Changes in a project are waiting longer than usual; nothing you use is touched.",
+        "Its owner pushes it through review or reports the blocker.", "repo", ()),
     "PageListMissing": (
-        "Page list is missing", "The Monitor's list of pages is missing, empty or out of date.",
-        "The infrastructure lane checks the job that collects the list and restores it.", None),
+        "Monitor page list is missing or old", "The Monitor's list of pages is missing or out of date; the rest works normally.",
+        "The infrastructure lane checks the job that collects the list and restores it.", None, ()),
     "ProcessReportMissing": (
-        "Daily process report is missing", "The daily report on how work is flowing was not produced on time.",
-        "The infrastructure lane checks the last run and produces the report.", None),
+        "Daily work-flow report is missing", "Some numbers on the Monitor are missing; the rest works normally.",
+        "The infrastructure lane checks the last run and produces the report.", None, ()),
+    "PublicSiteDown": (
+        "A public learning site is down", "Learners cannot open the site: it has not answered properly for five minutes.",
+        "The CTO opens the site, looks at the last publication and GitHub's status page, and has the last good version published again.", "site", ("down_for_owner",)),
     "PublicTelemetryEmitOrDropActive": (
-        "Public telemetry emission or drops detected", "The telemetry counters show events being emitted or dropped.",
-        "The infrastructure lane checks whether the event activity is expected.", None),
+        "Work-event counts changed unexpectedly", "Internal work-event counters saw drops or extra activity; nothing you use is touched.",
+        "The infrastructure lane checks whether the event activity is expected.", None, ()),
     "PublicTelemetryEventsMissing": (
-        "Public telemetry events missing", "The expected public telemetry events are missing.",
-        "The infrastructure lane checks the event source and restores reporting.", None),
+        "Monitor work-event feed is missing", "Some numbers on the Monitor are missing; the rest works normally.",
+        "The infrastructure lane checks the event source and restores reporting.", None, ()),
     "PublicTelemetryEventsStale": (
-        "Public telemetry events are stale", "Public telemetry events have not been refreshed in time.",
-        "The infrastructure lane checks whether the event feed is still updating.", None),
+        "Monitor work-event feed is out of date", "Some numbers on the Monitor are out of date; the rest works normally.",
+        "The infrastructure lane checks whether the event feed is still updating.", None, ()),
     "PublicTelemetryScrapeDown": (
-        "Public telemetry metrics unavailable", "The monitoring system cannot read the public telemetry metrics.",
-        "The infrastructure lane restores metrics collection.", None),
+        "Monitor work-event check is not running", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane restores metrics collection.", None, ("own_check",)),
     "ReleaseRehearsalFailed": (
-        "Release rehearsal failed", "The release rehearsal did not complete successfully.",
-        "The release owner checks the failed step and fixes the cause.", None),
+        "Test release failed", "A practice release check failed; live sites and tools are not touched.",
+        "The release owner checks the failed step and fixes the cause.", None, ()),
     "ReleaseRehearsalMissed": (
-        "Release rehearsal missed", "The scheduled release rehearsal did not report in time.",
-        "The release owner checks the schedule and runs the rehearsal.", None),
+        "Test release did not run", "A scheduled practice release check did not report; live sites are not touched.",
+        "The release owner checks the schedule and runs the rehearsal.", None, ()),
     "RemoteHostDiskAlmostFull": (
-        "Remote storage is almost full", "Free storage on a remote machine is running low.",
-        "The infrastructure lane checks usage and plans cleanup before it fills.", "host"),
+        "Second server storage is getting full", "Free space on the second server is getting low; nothing is down now.",
+        "The infrastructure lane checks usage and plans cleanup before it fills.", "host", ()),
     "RemoteHostDiskCritical": (
-        "Remote storage is critically full", "A remote machine is nearly out of free storage.",
-        "The infrastructure lane checks what can be cleared safely and frees space.", "host"),
+        "Second server storage is nearly full", "The second server is nearly out of free space; work on it could fail until freed.",
+        "The infrastructure lane checks what can be cleared safely and frees space.", "host", ()),
     "RemoteHostListenerEvidenceUnavailable": (
-        "Remote port check unavailable", "The remote check for unexpected open network ports produced no result.",
-        "The infrastructure lane restores the check.", "host"),
+        "Second server open-port check failed", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane restores the check.", "host", ("own_check",)),
     "RemoteHostLogHeartbeatProbeFailed": (
-        "Remote log heartbeat check failed", "The check for a remote logging heartbeat failed.",
-        "The infrastructure lane checks the heartbeat probe and its result.", "host"),
+        "Second server log check failed", "One of our own checks failed; nothing you use is touched.",
+        "The infrastructure lane checks the heartbeat probe and its result.", "host", ("own_check",)),
     "RemoteHostLogShippingStopped": (
-        "Remote log delivery stopped", "Logs from a remote machine are no longer arriving.",
-        "The infrastructure lane checks the log sender and restores delivery.", "host"),
+        "Second server logs stopped arriving", "Logs from the second server stopped arriving; nothing you use is touched.",
+        "The infrastructure lane checks the log sender and restores delivery.", "host", ()),
     "RemoteHostMemoryPressure": (
-        "Remote machine is low on memory", "A remote machine is short of available memory.",
-        "The infrastructure lane checks which workloads are using the memory.", "host"),
+        "The second server is low on memory", "The second server is short of memory; heavy background tasks on it may slow or stop.",
+        "The infrastructure lane checks which workloads are using the memory.", "host", ()),
     "RemoteHostPatchingTelemetryStale": (
-        "Remote update report is stale", "The status of remote system updates has not been refreshed in time.",
-        "The infrastructure lane checks the update report job and restores it.", "host"),
+        "Second server update report is out of date", "One of our own reports is out of date; nothing you use is touched.",
+        "The infrastructure lane checks the update report job and restores it.", "host", ("own_check",)),
     "RemoteHostRebootRequired": (
-        "Remote machine needs a restart", "A remote machine reports that it needs a restart.",
-        "The operator schedules the restart and checks that the machine returns.", "host"),
+        "The second server needs a restart", "It works; security updates take effect after the restart.",
+        "The operator schedules the restart and checks that the machine returns.", "host", ()),
     "RemoteHostSystemdUnitCrashLooping": (
-        "Remote service keeps crashing", "A service on a remote machine is repeatedly restarting.",
-        "The infrastructure lane checks the service errors and fixes the cause.", ("unit", "host")),
+        "A second-server program keeps crashing", "A background program on the second server keeps restarting; we check why.",
+        "The infrastructure lane checks the service errors and fixes the cause.", ("unit", "host"), ()),
     "RemoteHostSystemdUnitFailed": (
-        "Remote service has failed", "A service on a remote machine stopped with an error.",
-        "The infrastructure lane finds the cause and restores the service.", ("unit", "host")),
+        "A second-server program stopped", "A background program on the second server stopped with an error; we check why.",
+        "The infrastructure lane finds the cause and restores the service.", ("unit", "host"), ()),
     "RemoteHostTargetDown": (
-        "Remote monitoring target unavailable", "The monitoring system cannot read metrics from a remote target.",
-        "The infrastructure lane checks the target and restores the reading.", "host"),
+        "Second server monitoring feed is missing", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane checks the target and restores the reading.", "host", ("own_check",)),
     "RemoteHostUnattendedUpgradeFailed": (
-        "Automatic remote update failed", "An automatic system update on a remote machine failed.",
-        "The operator checks the failed update and schedules a retry.", "host"),
+        "Second server automatic update failed", "An automatic system update on the second server failed; the server still runs.",
+        "The operator checks the failed update and schedules a retry.", "host", ()),
     "RequiredServiceInactive": (
-        "Required service is not running", "A service that must run on every server is stopped or missing on one of them.",
-        "The infrastructure lane starts it again and finds out why it stopped.", ("unit", "host")),
+        "A required server program is not running", "A background program that should run is stopped on a server; we check why.",
+        "The infrastructure lane starts it again and finds out why it stopped.", ("unit", "host"), ()),
     "ReviewRoundsOver2": (
-        "Change needs more than two review rounds", "A change has needed more than two review rounds.",
-        "The CTO checks whether the brief or the change should be reshaped.", "repo"),
+        "A change needed over two review rounds", "A change in a project needs more checking than usual; nothing you use is touched.",
+        "The CTO checks whether the brief or the change should be reshaped.", "repo", ()),
     "ScorecardSourceDown": (
-        "Scorecard data unavailable", "The data behind the scorecard cannot be read.",
-        "The infrastructure lane restores the source.", "source"),
+        "Monitor summary data is unavailable", "Some numbers on the Monitor are missing; the rest works normally.",
+        "The infrastructure lane restores the source.", "source", ()),
     "SecretAgeUnknown": (
-        "Secret age unknown", "The age of a secret cannot be determined.",
-        "The operator checks and restores the secret age record.", "reason"),
+        "A password's age is not written down", "Nothing is open or broken; we check when it was last changed.",
+        "The operator checks and restores the secret age record.", "reason", ()),
     "SecretFileUnsafe": (
-        "Secret file needs attention", "A secret file failed its safety check.",
-        "The operator checks the file and corrects the unsafe condition.", None),
+        "A password file failed its safety check", "A stored password or key file has an unsafe setting; we correct it and check why.",
+        "The operator checks the file and corrects the unsafe condition.", None, ()),
     "SecretInventoryUntrackedFile": (
-        "Secret file missing from inventory", "A secret file has no matching inventory entry.",
-        "The operator verifies the file and reconciles the inventory.", None),
+        "An unlisted password file was found", "A password or key file is missing from our list; we find out what it is.",
+        "The operator verifies the file and reconciles the inventory.", None, ()),
     "SecretRetiredStillPresent": (
-        "Retired secret still present", "A secret marked retired is still present.",
-        "The operator checks that it is no longer needed and removes it.", None),
+        "An old password file is still on a server", "A password or key we no longer use is still stored; we ask you before it is deleted.",
+        "The operator checks that it is no longer needed and removes it.", None, ()),
     "SecretRotationDue": (
-        "Secret rotation due soon", "A secret is approaching its rotation deadline.",
-        "The operator schedules the rotation.", None),
+        "A password or key is due for a change", "Its planned change date is near; we prepare it and ask you if your sign-in is needed.",
+        "The operator schedules the rotation.", None, ()),
     "SecretRotationOverdue": (
-        "Secret rotation overdue", "A secret is past its rotation deadline.",
-        "The operator rotates the secret and updates the record.", None),
+        "A password or key is overdue for a change", "Its planned change date has passed; replacing it needs your sign-in or your yes.",
+        "The operator rotates the secret and updates the record.", None, ("needs_owner",)),
     "SecretStalenessSourceDown": (
-        "Secret age readings unavailable", "The monitoring system cannot read the secret age reports.",
-        "The infrastructure lane restores reporting.", "source"),
+        "Password-age check is not running", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane restores reporting.", "source", ("own_check",)),
     "SecretStalenessTextfileStale": (
-        "Secret age report is stale", "The secret age report has not been refreshed in time.",
-        "The infrastructure lane checks the report job and restores it.", None),
+        "Password-age report is out of date", "One of our own reports is out of date; nothing you use is touched.",
+        "The infrastructure lane checks the report job and restores it.", None, ("own_check",)),
     "SecurityAlertsOpen": (
-        "Security alerts are open", "A repository has open security alerts.",
-        "The owning lane fixes or dismisses each with a reason.", "repo"),
+        "Known weak points in parts we use", "Automated checks flagged weak points in a project; the owning area reviews them.",
+        "The owning lane fixes or dismisses each with a reason.", "repo", ()),
     "SecurityAlertsSourceDown": (
-        "Security alert data unavailable", "The security alert source could not be read.",
-        "The infrastructure lane restores the source.", "repo"),
+        "Security-alert check is not running", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane restores the source.", "repo", ("own_check",)),
     "SecurityAlertsTextfileStale": (
-        "Security alert report is stale", "The security alert report has not been refreshed recently.",
-        "The infrastructure lane restarts the report job.", None),
+        "Security-alert report is out of date", "One of our own reports is out of date; nothing you use is touched.",
+        "The infrastructure lane restarts the report job.", None, ("own_check",)),
     "ServiceLogErrorBurst": (
-        "Service errors increased suddenly", "A service logged an unusually large number of errors.",
-        "The service owner checks the errors and fixes the cause.", ("unit", "host")),
+        "A server program logged many errors", "A background program logged a burst of errors; the owning area checks the cause.",
+        "The service owner checks the errors and fixes the cause.", ("unit", "host"), ()),
     "ShutDownUnitBecameActive": (
-        "A shut-down service restarted", "A service that was turned off on purpose is running again.",
-        "The infrastructure lane stops it again and finds what restarted it.", ("unit", "host")),
+        "A turned-off program started again", "A background program we turned off is running again; nothing you use is touched.",
+        "The infrastructure lane stops it again and finds what restarted it.", ("unit", "host"), ()),
     "SourcesSelectionVerificationFailed": (
-        "Sources data selection check failed", "The selected Sources data failed verification.",
-        "The infrastructure lane checks the reported failure and corrects the selection.", ("reason", "source")),
+        "Ukrainian sources data check failed", "A check of the Ukrainian sources data failed; the learning site still works.",
+        "The infrastructure lane checks the reported failure and corrects the selection.", ("reason", "source"), ()),
     "SourcesSelectionVerificationMissing": (
-        "Sources data selection check missing", "There is no result for the Sources data selection check.",
-        "The infrastructure lane runs the selection check and restores reporting.", ("reason", "source")),
+        "Ukrainian sources data check is missing", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane runs the selection check and restores reporting.", ("reason", "source"), ("own_check",)),
     "SourcesSelectionVerificationStale": (
-        "Sources data selection check is stale", "The Sources data selection check has not reported in time.",
-        "The infrastructure lane checks its schedule and runs it again.", ("reason", "source")),
+        "Ukrainian sources data check is out of date", "One of our own reports is out of date; nothing you use is touched.",
+        "The infrastructure lane checks its schedule and runs it again.", ("reason", "source"), ("own_check",)),
     "SreWatchTimerMissed": (
-        "Reliability check did not run", "The scheduled reliability check missed its run.",
-        "The infrastructure lane runs it and fixes the schedule.", None),
+        "Scheduled reliability check did not run", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane runs it and fixes the schedule.", None, ("own_check",)),
     "StalePRsIdleOver24h": (
-        "Changes idle for over a day", "Open changes in a repository have seen no activity for over 24 hours.",
-        "Their owners continue or close them.", "repo"),
+        "Open changes have sat idle over a day", "Changes in a project are waiting longer than usual; nothing you use is touched.",
+        "Their owners continue or close them.", "repo", ()),
     "StartStandstill": (
-        "Start lock is held", "One job holds the start lock and others have waited for it for more than five minutes.",
-        "Look at the named task and its program, and end it if it does not move.", None),
+        "Agent tasks are waiting to start", "One stuck task is holding back other agents from starting; nothing you use is touched.",
+        "Look at the named task and its program, and end it if it does not move.", None, ()),
     "StartStandstillProbeFailed": (
-        "Start standstill readings unavailable", "The check for a standstill gives no reading.",
-        "Look at its collector.", None),
+        "Task-start check is not running", "One of our own checks is not running; nothing you use is touched.",
+        "Look at its collector.", None, ("own_check",)),
     _STATE_ROOT_DISK_GROWTH: (
-        "Stored state is growing quickly", "An area used to keep application state is growing faster than expected.",
-        "The infrastructure lane checks what is writing the data and whether retention is working.", "host"),
+        "Server app data is growing fast", "Stored application data on a server grew faster than usual; nothing you use is down.",
+        "The infrastructure lane checks what is writing the data and whether retention is working.", "host", ()),
     "StateRootUsageCollectionDown": (
-        "State storage readings unavailable", "The monitoring system cannot collect state storage usage.",
-        "The infrastructure lane restores usage collection.", "host"),
+        "App-storage check is not running", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane restores usage collection.", "host", ("own_check",)),
     "StateRootUsageTelemetryStale": (
-        "State storage readings are stale", "State storage usage has not been measured in time.",
-        "The infrastructure lane checks the usage collector and restores fresh readings.", "host"),
+        "App-storage report is out of date", "One of our own reports is out of date; nothing you use is touched.",
+        "The infrastructure lane checks the usage collector and restores fresh readings.", "host", ("own_check",)),
     "SubscriptionPoolDrainPlanStale": (
-        "Pool drain plan no longer applies",
-        "This pool's drain plan entry is bound to a different reset than the meter shows, is unreadable or past its deadline, or the reset tolerance setting is invalid, so the entry does not steer the pool.",
-        "The CTO rebinds or removes the entry, or fixes the reset tolerance setting.", "pool"),
+        "An account usage plan is out of date", "An account's planned usage rule no longer matches its reset; nothing you use is down.",
+        "The CTO rebinds or removes the entry, or fixes the reset tolerance setting.", "pool", ()),
     "SubscriptionPoolMetricsMissing": (
-        "Subscription readings missing", "No subscription capacity readings are being published.",
-        "The infrastructure lane restores the reader.", None),
+        "Account usage numbers are missing", "Account usage numbers are missing or stale; work still runs, with less routing data.",
+        "The infrastructure lane restores the reader.", None, ()),
     "SubscriptionPoolRunsOutBeforeReset": (
-        "Subscription pool will run out early", "At the current pace this pool's allowance ends before it resets.",
-        "New work is routed to other pools until the pool resets.", "pool"),
+        "An account will run out before reset", "At this pace the account's allowance ends early; work shifts to other accounts.",
+        "New work is routed to other pools until the pool resets.", "pool", ()),
     "SubscriptionPoolStatusUnknown": (
-        "Subscription pool state unknown", "The capacity state of a pool cannot be read.",
-        "The infrastructure lane restores the reading.", "pool"),
+        "An account's capacity cannot be read", "Account usage numbers are missing or stale; work still runs, with less routing data.",
+        "The infrastructure lane restores the reading.", "pool", ()),
     "SystemdUnitCrashLooping": (
-        "A service keeps crashing", "A background service restarts again and again.",
-        "The infrastructure lane reads its log and fixes the cause.", ("unit", "host")),
+        "A server program keeps crashing", "A background program keeps stopping and restarting; we check why.",
+        "The infrastructure lane reads its log and fixes the cause.", ("unit", "host"), ()),
     "SystemdUnitFailed": (
-        "A service has failed", "A background service stopped with an error.",
-        "The infrastructure lane restarts it and finds the cause.", ("unit", "host")),
-    "T3CentreAlarmsProbeFailed": (
-        "T3 Code alarm readings missing",
-        "The alarm collector has stopped reporting, so we cannot tell whether T3 Code is healthy.",
-        "Check the collector and confirm that fresh readings arrive.", None),
-    "T3CentreBindingMismatch": (
-        "T3 Code release mismatch", "The T3 Code binding points to a different release from the one installed.",
-        "Compare the binding with the installed release and correct the mismatch.", None),
-    "T3CentreConnectDown": (
-        "T3 Code link is down", "The link for the phone and Mac is enabled but has been down for fifteen minutes.",
-        "Check the T3 Connect status and restore the link.", None),
-    "T3CentreFrequentRestarts": (
-        "T3 Code keeps restarting", "T3 Code has restarted more than three times in the past hour.",
-        "Check the service log for the cause of the restarts.", None),
-    "T3CentreMemoryHigh": (
-        "T3 Code memory use is high", "T3 Code has used more than 80% of its memory limit for two minutes.",
-        "Check which tasks are using the most memory.", None),
-    "T3CentreUnresponsive": (
-        "T3 Code is not responding",
-        "The service is running, but T3 Code has not answered at its local address for five minutes.",
-        "Check the service log and try the local address again.", None),
-    "T3CentreWorktreesOverBudget": (
-        "T3 Code working copies over budget",
-        "The working copies exceed the size warning threshold or there are more than ten of them.",
-        "Check the size and number of working copies and identify any that are no longer in use.", None),
+        "A server program stopped with an error", "A background program stopped with an error; we check why.",
+        "The infrastructure lane restarts it and finds the cause.", ("unit", "host"), ()),
     "TeacherApiProbeDown": (
-        "Teacher API is not answering", "The teacher API failed its health probe.",
-        "The infrastructure lane restarts it.", None),
+        "The teacher's page is not answering", "The teacher's page failed its health check and does not work until it is restarted.",
+        "The infrastructure lane restarts it.", None, ("down_for_owner",)),
     "TeacherApiScrapeDown": (
-        "Teacher API metrics missing", "The teacher API metrics cannot be read.",
-        "The infrastructure lane restores the reading.", None),
+        "Teacher's page status check is not running", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane restores the reading.", None, ("own_check",)),
     "TempHygieneStale": (
-        "Temporary storage check is stale", "The temporary storage check has not reported in time.",
-        "The infrastructure lane checks the cleanup job and restores reporting.", "host"),
+        "Temporary-files check is out of date", "One of our own reports is out of date; nothing you use is touched.",
+        "The infrastructure lane checks the cleanup job and restores reporting.", "host", ("own_check",)),
     "TempHygieneUnreadable": (
-        "Temporary storage check unreadable", "The temporary storage check could not be read.",
-        "The infrastructure lane checks the report and restores access to it.", "host"),
+        "Temporary-files check cannot be read", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane checks the report and restores access to it.", "host", ("own_check",)),
     "TempRootBytesHigh": (
-        "Temporary storage use is high", "Temporary data is taking up more space than allowed.",
-        "The infrastructure lane finds what is using the space and clears expired temporary data.", "host"),
+        "Temporary server files use too much space", "Temporary files are taking more space than planned; nothing you use is touched.",
+        "The infrastructure lane finds what is using the space and clears expired temporary data.", "host", ()),
     "TempoDiskUsageOverBudget": (
-        "Trace storage over budget", "Stored traces take up more space than planned.",
-        "The infrastructure lane finds the largest sender and checks that old traces are removed.", None),
+        "Activity records use more space than planned", "Stored agent activity records exceed their space limit; nothing you use is touched.",
+        "The infrastructure lane finds the largest sender and checks that old traces are removed.", None, ()),
     "TempoScrapeDown": (
-        "Trace storage metrics missing", "The trace storage metrics cannot be read.",
-        "The infrastructure lane checks the service and restores the reading.", None),
+        "Activity-records check is not running", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane checks the service and restores the reading.", None, ("own_check",)),
     "ThroughputReportMissing": (
-        "Throughput report is missing", "The scheduled throughput report did not run or produced no result.",
-        "The infrastructure lane checks the last run and produces the report.", None),
+        "Work-speed report is missing", "Some numbers on the Monitor are missing; the rest works normally.",
+        "The infrastructure lane checks the last run and produces the report.", None, ()),
     "ThroughputReportTimerMissed": (
-        "Throughput report did not run", "The scheduled throughput report missed its run.",
-        "The infrastructure lane runs it and fixes the schedule.", None),
+        "Work-speed report did not run", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane runs it and fixes the schedule.", None, ("own_check",)),
     "TokenDataStale": (
-        "Token usage readings are stale", "Token usage data has not been updated in time.",
-        "The infrastructure lane checks the usage collector and restores reporting.", None),
+        "Account usage totals are out of date", "Some numbers on the Monitor are out of date; the rest works normally.",
+        "The infrastructure lane checks the usage collector and restores reporting.", None, ()),
     "TokenWasteShareHigh": (
-        "Token waste is high", "A larger than expected share of tokens is counted as waste.",
-        "The CTO checks which work is driving the waste and addresses the cause.", None),
+        "Too much account usage went to failed work", "A larger share of account usage was spent on wasted work; nothing you use is touched.",
+        "The CTO checks which work is driving the waste and addresses the cause.", None, ()),
     "ToolReadinessMissing": (
-        "Tool readiness result is missing", "The daily check that agent tools are ready for work has no current result.",
-        "The infrastructure lane checks the last run and repeats the check.", None),
+        "Daily agent-programs check is missing", "One of our own checks is not running; nothing you use is touched.",
+        "The infrastructure lane checks the last run and repeats the check.", None, ("own_check",)),
     "TraceArrivalStalled": (
-        "Traces have stopped arriving", "No trace arrived for an hour while agents were working.",
-        "The infrastructure lane checks the collector and the sender.", None),
+        "Agent activity records stopped arriving", "No agent activity records arrived for an hour; nothing you use is touched.",
+        "The infrastructure lane checks the collector and the sender.", None, ()),
     "UsageCacheStale": (
-        "Usage data is stale", "The cached subscription usage data has not been refreshed recently.",
-        "The infrastructure lane restarts the usage reader.", None),
+        "Saved account usage is out of date", "Account usage numbers are missing or stale; work still runs, with less routing data.",
+        "The infrastructure lane restarts the usage reader.", None, ()),
     "UsageFleetAvailabilityLow": (
-        "Fleet capacity is low", "Too little agent capacity is available across the fleet.",
-        "The CTO checks which pools can take work and adjusts dispatches.", None),
+        "Little agent capacity left across accounts", "Few accounts have free allowance left; background work may slow down until reset.",
+        "The CTO checks which pools can take work and adjusts dispatches.", None, ()),
     "UsagePoolExpiringUnspent": (
-        "Pool allowance may go unused", "This pool is on course to reset with allowance left over.",
-        "Informational: more work can be routed to it.", "pool"),
+        "An account may reset with unused allowance", "More work can be sent to this account before its allowance resets; nothing is wrong.",
+        "Informational: more work can be routed to it.", "pool", ()),
     "UsagePoolLowBeforeReset": (
-        "Pool allowance is low", "This pool has little allowance left and is not due to reset soon.",
-        "New work is routed to other pools until it recovers.", "pool"),
+        "An account's allowance is running low", "Little allowance is left on this account before reset; work shifts to other accounts.",
+        "New work is routed to other pools until it recovers.", "pool", ()),
     "UsagePoolReadingStale": (
-        "Pool reading is stale", "A pool's usage reading has not been refreshed recently.",
-        "The infrastructure lane restarts the usage reader.", "pool"),
+        "An account's usage report is out of date", "Account usage numbers are missing or stale; work still runs, with less routing data.",
+        "The infrastructure lane restarts the usage reader.", "pool", ()),
     "UsagePoolRestored": (
-        "Pool allowance is back", "This pool had run low and has recovered.",
-        "Informational: no action needed; it is available for work again.", "pool"),
+        "An account's allowance is back", "This account recovered from low allowance and can take work again; nothing is wrong.",
+        "Informational: no action needed; it is available for work again.", "pool", ()),
 }
-
 
 def alert_owner(alertname: str) -> str | None:
     """Return the Fleet area that owns ``alertname`` from ``alert_owners.yaml``, or ``None``."""
@@ -667,16 +648,18 @@ def alert_owner(alertname: str) -> str | None:
     return owner if isinstance(owner, str) and owner else None
 
 
-def alert_copy(alertname: str) -> dict[str, str | None] | None:
-    """Return public title, meaning, next_step, and owner area for a known alert."""
+def alert_copy(alertname: str) -> dict[str, Any] | None:
+    """Return public title, meaning, next_step, owner area, and any true owner marks for a known alert."""
     entry = _ALERT_TEXT.get(alertname)
     if entry is None:
         return None
-    return {"alertname": alertname, "title": entry[0], "meaning": entry[1], "next_step": entry[2],
-            "owner": alert_owner(alertname)}
+    return {
+        "alertname": alertname, "title": entry[0], "meaning": entry[1], "next_step": entry[2],
+        "owner": alert_owner(alertname), **dict.fromkeys(entry[4], True),
+    }
 
 
-# Fixed sets for pool, cli and incident subjects; host, source, unit, category and reason come from alert_owners.yaml.
+# Fixed sets for pool, cli, site and incident subjects; host, source, unit, category and reason come from alert_owners.yaml.
 _POOL_LABELS = {
     **{pool_id: name for name, pool_id in POOL_IDS.items()},
     "claude-a": "Claude a", "claude-b": "Claude b", "codex-a": "Codex a", "codex-b": "Codex b",
@@ -685,6 +668,10 @@ _POOL_LABELS = {
 _CLI_LABELS = {
     "agy": "AGY", "claude": "Claude", "codex": "Codex", "codexbar": "CodexBar",
     "cursor-agent": "Cursor agent", "grok": "Grok", "opencode": "OpenCode",
+}
+_SITE_LABELS = {
+    "learn-ukrainian": "Learn Ukrainian",
+    "kube-dojo": "KubeDojo",
 }
 _SEVERITY_RANK = {"critical": 4, "warning": 3, "info": 2, "none": 1, "unknown": 0}
 _EXPORTER_LABELS = frozenset({"instance", "job", "severity"})
@@ -699,6 +686,7 @@ _UNLISTED_SUBJECT: dict[str, str] = {
     "reason": "a reason (name not listed)",
     "pool": "a subscription pool (name not listed)",
     "cli": "a tool (name not listed)",
+    "site": "a site (name not listed)",
     "incident": "an alert (name not listed)",
 }
 _SAFE_REPO_FALLBACKS = frozenset({
@@ -757,6 +745,37 @@ def redact_unconfirmed_alert_repos(payload: dict[str, Any], confirmed: frozenset
         subject = row.get("subject")
         if isinstance(subject, str) and subject not in _SAFE_REPO_FALLBACKS and subject not in allowed:
             row["subject"] = _UNCONFIRMED_REPO_SUBJECT
+            changed = True
+    return changed
+
+
+def redact_unconfirmed_brief_alert_repos(brief: dict[str, Any], confirmed: frozenset[tuple[str, str]]) -> bool:
+    """Mask any repository subject in a stored brief's ``machinery.alerts.items`` not currently confirmed public."""
+    machinery = brief.get("machinery")
+    alerts = machinery.get("alerts") if isinstance(machinery, dict) else None
+    rows = alerts.get("items") if isinstance(alerts, dict) else None
+    if not isinstance(rows, list):
+        return False
+    allowed = _confirmed_public_repo_names(confirmed)
+    changed = False
+    for row in rows:
+        if not isinstance(row, dict) or not _is_repo_alert(row.get("alertname")):
+            continue
+        subjects = row.get("subjects")
+        if not isinstance(subjects, list):
+            continue
+        updated: list[Any] = []
+        row_changed = False
+        for subject in subjects:
+            if isinstance(subject, str) and subject not in _SAFE_REPO_FALLBACKS and subject not in allowed:
+                value: Any = _UNCONFIRMED_REPO_SUBJECT
+                row_changed = True
+            else:
+                value = subject
+            if value not in updated:
+                updated.append(value)
+        if row_changed:
+            row["subjects"] = updated
             changed = True
     return changed
 
@@ -940,7 +959,7 @@ def missing_alert_units(
 def _alert_subject_tables(cfg: Mapping[str, Any]) -> tuple[dict[str, dict[str, str]], dict[str, FleetRepo], api_config.MonitorProjects]:
     raw = cfg.get("subjects")
     subjects: dict[str, dict[str, str]] = {
-        "pool": _POOL_LABELS, "cli": _CLI_LABELS,
+        "pool": _POOL_LABELS, "cli": _CLI_LABELS, "site": _SITE_LABELS,
         "incident": {name: entry[0] for name, entry in _ALERT_TEXT.items()},
         **{k: dict(raw.get(k) or {}) if isinstance(raw, Mapping) else {} for k in ("host", "source", "unit", "category", "reason")},
     }
@@ -987,7 +1006,12 @@ def _resolve_subject(
     unlisted_host: str | None = None
     resolved_labels: set[str] = set()
     for kind in ((subject_kind,) if isinstance(subject_kind, str) else subject_kind):
-        raw = labels.get("host") if kind == "host" and "host" in labels else labels.get("server" if kind == "host" else kind)
+        if kind == "host":
+            raw = labels.get("host") if "host" in labels else labels.get("server")
+        elif kind == "site":
+            raw = labels.get("name")
+        else:
+            raw = labels.get(kind)
         if not isinstance(raw, str) or not raw.strip():
             continue
         key: str | None = None
@@ -1007,8 +1031,8 @@ def _resolve_subject(
             stem = _unit_stem(raw)
             val = subjects.get("unit", {}).get(stem)
             key = stem if val is not None else None
-        elif kind == "incident":
-            val = subjects.get("incident", {}).get(raw)
+        elif kind in {"incident", "site"}:
+            val = subjects.get(kind, {}).get(raw)
             key = raw if val is not None else None
         else:
             key = val = subjects.get(kind, {}).get(raw)
@@ -1030,7 +1054,7 @@ def _resolve_subject(
                 resolved_labels.add("exported_host")
         elif primary is None:
             primary = (kind, key, val)
-            resolved_labels.add(kind)
+            resolved_labels.add("name" if kind == "site" else kind)
     names = frozenset(resolved_labels)
     subject_keys = tuple(
         part
@@ -1090,7 +1114,8 @@ def _alerts_reading() -> dict:
     cfg = load_config_data("alert_owners.yaml")
     subjects, repo_index, projects = _alert_subject_tables(cfg)
     owners = cfg.get("owners") if isinstance(cfg.get("owners"), Mapping) else {}
-    deduped: dict[tuple[str, tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]], dict] = {}
+    active_items: list[dict[str, Any]] = []
+    suppressed_incident_targets: set[str] = set()
     heartbeat = False
     for item in raw:
         labels = item.get("labels") if isinstance(item, dict) else None
@@ -1102,21 +1127,41 @@ def _alerts_reading() -> dict:
         if (
             not isinstance(labels, dict)
             or not isinstance(labels.get("alertname"), str)
+            or not isinstance(status, dict)
             or not isinstance(state, str)
             or state not in ALERT_STATES
             or not isinstance(annotations, dict)
         ):
             return {"status": "unknown", "reason_code": "alertmanager_invalid_response", "observed_at": observed_at,
                     "heartbeat": None, "alerts": []}
+        raw_alertname = labels["alertname"]
+        normalized = _STATE_ROOT_DISK_GROWTH if raw_alertname.startswith(_STATE_ROOT_DISK_GROWTH) else raw_alertname
+        if state == "suppressed":
+            silenced_by = status.get("silencedBy")
+            if isinstance(silenced_by, list) and any(isinstance(sid, str) and sid.strip() for sid in silenced_by):
+                suppressed_incident_targets.add(raw_alertname)
+                suppressed_incident_targets.add(normalized)
+            continue
         if state != "active":
             continue
-        raw_alertname = labels["alertname"]
         if raw_alertname in HEARTBEAT_ALERTNAMES:
             heartbeat = True
             continue
+        active_items.append(item)
+        if raw_alertname != "CtoCriticalIncident":
+            suppressed_incident_targets.add(raw_alertname)
+            suppressed_incident_targets.add(normalized)
+    deduped: dict[tuple[str, tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]], dict] = {}
+    for item in active_items:
+        labels = item["labels"]
+        raw_alertname = labels["alertname"]
+        if raw_alertname == "CtoCriticalIncident":
+            incident = labels.get("incident")
+            if isinstance(incident, str) and (stripped := incident.strip()) and stripped in suppressed_incident_targets:
+                continue
         normalized = _STATE_ROOT_DISK_GROWTH if raw_alertname.startswith(_STATE_ROOT_DISK_GROWTH) else raw_alertname
         alertname = panel_values.choice(normalized, _ALERT_TEXT, "UnrecognizedAlert")
-        title, meaning, next_step, subject_kind = _ALERT_TEXT.get(alertname, (None, None, None, None))
+        title, meaning, next_step, subject_kind, marks = _ALERT_TEXT.get(alertname, (None, None, None, None, ()))
         subject, subject_keys, resolved_labels = _resolve_subject(
             labels, subject_kind, subjects=subjects, repo_index=repo_index,
             projects=projects, confirmed_keys=confirmed_keys,
@@ -1139,7 +1184,7 @@ def _alerts_reading() -> dict:
             if _start_key(starts_at) < _start_key(existing["starts_at"]):
                 existing["starts_at"] = starts_at
             continue
-        deduped[dedup_key] = {
+        row: dict[str, Any] = {
             "alertname": alertname,
             "title": title,
             "meaning": meaning,
@@ -1149,6 +1194,9 @@ def _alerts_reading() -> dict:
             "severity": severity,
             "starts_at": starts_at,
         }
+        for mark in marks:
+            row[mark] = True
+        deduped[dedup_key] = row
     alerts = list(deduped.values())
     # Problems first (critical, then the rest), then information; oldest first within each.
     alerts.sort(key=lambda row: (row["severity"] == "info", row["severity"] != "critical", _start_key(row["starts_at"])))
@@ -1169,7 +1217,10 @@ def _alerts_cache_read(ctx: MonitorContext, confirmed: frozenset[tuple[str, str]
 async def firing_alerts(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """Alerts firing now in the loopback Alertmanager, allow-listed fields only.
 
-    ``status`` is ``unknown`` with a ``reason`` when Alertmanager cannot be read,
+    Each row carries ``alertname``, ``title``, ``meaning``, ``next_step``, ``subject`` (including fixed
+    public ``site`` names from label ``name``), ``owner``, ``severity``, ``starts_at``, and optional
+    true-only owner marks (``needs_owner``, ``down_for_owner``, ``own_check``; omitted on ``UnrecognizedAlert``).
+    ``status`` is ``unknown`` with a ``reason_code`` when Alertmanager cannot be read,
     so an outage never reads as "nothing firing".
     """
     confirmed = _confirmed_public(ctx)

@@ -1658,6 +1658,7 @@ def _pull_request_row(
             "state": panel_values.choice(_lower(queue.get("state")), _QUEUE_STATES, "unknown"),
         } if queue else None,
         **({"_head_branch": valid_branch} if task_ref is not None and valid_branch is not None else {}),
+        **({"_same_repo_branch": valid_branch} if not private and same_repository and valid_branch is not None else {}),
     }
 
 
@@ -2099,7 +2100,7 @@ def _withhold_repository_row(row: dict[str, Any]) -> dict[str, Any]:
         "private": True, "pin": {"state": "withheld", "version": None},
         "pull_requests": [
             {
-                **{k: v for k, v in pr.items() if k != "_head_branch"},
+                **{k: v for k, v in pr.items() if k not in ("_head_branch", "_same_repo_branch")},
                 "number": None, "title": None, "url": None, "task_reference": None, "created_at": None,
             }
             if isinstance(pr, dict) else pr
@@ -2215,7 +2216,7 @@ async def pull_requests(ctx: MonitorContext = Depends(get_ctx), view: str | None
     if isinstance(payload.get("repositories"), list):
         payload = {**payload, "repositories": [
             {**{k: v for k, v in r.items() if k != "_milestone_issues"},
-             "pull_requests": [{k: v for k, v in p.items() if k != "_head_branch"} if isinstance(p, dict) else p
+             "pull_requests": [{k: v for k, v in p.items() if k not in ("_head_branch", "_same_repo_branch")} if isinstance(p, dict) else p
                                for p in r["pull_requests"]]}
             if isinstance(r, dict) and isinstance(r.get("pull_requests"), list) else r
             for r in payload["repositories"]

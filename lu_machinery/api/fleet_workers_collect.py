@@ -8,6 +8,7 @@ import hashlib
 import os
 import re
 import sqlite3
+import stat
 import threading
 import time
 from collections import Counter
@@ -19,17 +20,15 @@ from functools import cache, lru_cache
 from pathlib import Path
 from typing import Any
 
-from pydantic import ValidationError
+from markdown_it import MarkdownIt
 
-from lu_machinery.api import config, delegate_router, git_hygiene_router, panel_values
+from lu_machinery.api import config, delegate_router, git_hygiene_router, opsec_sanitize, panel_values
 from lu_machinery.api.delegate_router import _derived_task_status
 from lu_machinery.api.fleet_workers_models import (
     _AGENT_RE,
     _EPIC_RE,
     _ID_CHARS,
     _ID_RE,
-    MAX_WORKERS_PER_REPORT,
-    PeerWork,
     WorkerRow,
     worker_row_dict,
 )
@@ -59,7 +58,11 @@ from lu_machinery.dispatcher.admission import review_typed
 from lu_machinery.dispatcher.providers.opencode import GEMINI_ENDPOINTS, OPENAI_ENDPOINTS
 from lu_machinery.dispatcher.types import NEVER_STARTED
 from lu_machinery.lib.readonly_sqlite import open_readonly
-from lu_machinery.orchestration.dispatch_admission import _ACTIVE_STATUS_MARKERS, NEVER_STARTED_LAUNCH_FIELDS
+from lu_machinery.orchestration.dispatch_admission import (
+    _ACTIVE_STATUS_MARKERS,
+    NEVER_STARTED_LAUNCH_FIELDS,
+    orchestrator_stream,
+)
 from lu_machinery.orchestration.dispatch_admission import (
     ACTIVE_STATUSES as _DELEGATE_ACTIVE_STATUSES,
 )
@@ -70,6 +73,7 @@ from lu_machinery.orchestration.task_record_store import (
     iter_indexed_task_records,
     iter_task_record_stats,
 )
+from lu_machinery.secret_redactor import redact_text
 from lu_machinery.session_streams.model import parse_timestamp
 from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
 from lu_machinery.telemetry import emit as telemetry_emit
@@ -111,6 +115,9 @@ def reset_workers_payload_cache() -> None:
         _WORKERS_PAYLOAD_CACHE.clear()
     with _SETTLED_TASK_STAMPS_LOCK:
         _SETTLED_TASK_STAMPS.clear()
+    with _AREA_NAMES_LOCK:
+        _AREA_NAMES_CACHE.clear()
+    _read_brief_title.cache_clear()
 
 
 def _workers_payload_cache_key(host_id: str | None) -> str:
@@ -757,7 +764,7 @@ def collect_local_workers_for_reporter(
     clock = now or datetime.now(UTC)
     store = tasks_dir or delegate_router._tasks_dir()
     # A standalone reporter starts with cold in-memory caches. Reuse the same
-    # stat-checked index as own_work, keeping pinned Monitor batches on their
+    # stat-checked index, keeping pinned Monitor batches on their
     # own inventory and the original error handling on an incomplete scan.
     if collector_task_batch(store) is None and not store.is_symlink():
         try:
@@ -814,6 +821,109 @@ def _placement_servers() -> tuple[str, ...] | None:
 _CLOCK_SLACK_S = 1.0  # not-a-parameter: a file system stamps a change a little before the clock says so
 _WORK_STATES = {"starting": "starting", "live": "working"}
 _QUEUED = ("waiting", "waiting_gone")
+_BRIEF_HEAD_BYTES = 32 * 1024  # not-a-parameter: bounded prefix parsed for title
+_BRIEF_MAX_BYTES = 4 * 1024 * 1024  # not-a-parameter: read bound, matches prior prompt digest cap
+_BRIEF_TITLE_MAX_LEN = 160  # not-a-parameter: matches orient_steering._clean_text
+_AREA_NAMES_TTL_S = 60.0  # not-a-parameter: matches coordinator roster staleness
+_AREA_NAMES_CACHE: dict[str, tuple[float, dict[str, str]]] = {}
+_AREA_NAMES_LOCK = threading.Lock()
+_SHA40_RE, _SHA64_RE = re.compile(r"^[0-9a-f]{40}$"), re.compile(r"^[0-9a-f]{64}$")
+_PR_REF_RE = re.compile(r"^(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]{0,8})$", re.ASCII)
+_GITHUB_PR_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100}/pull/[1-9][0-9]{0,8}$", re.ASCII)
+_SAFE_TASK_STEM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
+_RULES_BLOCK_RE = re.compile(r"(?is)<(rules(?:-[a-z0-9_-]+)?)\b[^>]*>.*?(?:</\1>|\Z)")
+_HTML_COMMENT_RE = re.compile(r"(?s)<!--.*?(?:-->|\Z)")
+_APPENDED_DOCS_MARKER = "## Delivered Onboarding and Runbooks ("
+_SKIP_H1 = frozenset({"welcome", "rules core", "how you work", "how we work", "outcome", "cleanup"})
+_INTERNAL_ROW_KEYS = frozenset({"card", "order_title", "stream", "_branches", "_prs", "_merged", "_page"})
+
+
+def _area_names() -> dict[str, str]:
+    now = time.monotonic()
+    with _AREA_NAMES_LOCK:
+        if (cached := _AREA_NAMES_CACHE.get("names")) is not None and now - cached[0] < _AREA_NAMES_TTL_S:
+            return cached[1]
+    from . import session_streams_router  # noqa: PLC0415  # lazy-ok: avoid import cycle
+
+    roster = session_streams_router._coordinator_roster() or {}
+    if roster:
+        session_streams_router._expected_coordinators(roster)
+    names = {s: str(spec["name"]) for spec in roster.values() if isinstance(spec.get("name"), str) for s in spec.get("stream_ids") or () if isinstance(s, str)}
+    with _AREA_NAMES_LOCK:
+        _AREA_NAMES_CACHE["names"] = (now, names)
+    return names
+
+
+def _clean_brief_title(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = "".join(ch for ch in " ".join(opsec_sanitize.sanitize_text(redact_text(value) or "").split()) if ch.isprintable()).strip()
+    if not cleaned or not any(ch.isalnum() for ch in cleaned):
+        return None
+    return cleaned if len(cleaned) <= _BRIEF_TITLE_MAX_LEN else f"{cleaned[: _BRIEF_TITLE_MAX_LEN - 1].rstrip()}…"
+
+
+@lru_cache(maxsize=2048)
+def _read_brief_title(path: Path, _stamp: tuple[int, int, int]) -> tuple[str, str | None] | None:
+    """Hash ``path`` once per file version (bounded) and take its top-level CommonMark ATX H1 from ``_BRIEF_HEAD_BYTES``."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None
+            head = handle.read(_BRIEF_HEAD_BYTES)
+            digest, total = hashlib.sha256(head), len(head)
+            while chunk := handle.read(_BRIEF_HEAD_BYTES):
+                if (total := total + len(chunk)) > _BRIEF_MAX_BYTES:
+                    return None
+                digest.update(chunk)
+    except OSError:
+        return None
+    text = _RULES_BLOCK_RE.sub("", head.decode("utf-8", errors="replace").lstrip("\ufeff").replace("\x00", "").split(_APPENDED_DOCS_MARKER, 1)[0])
+    parser = MarkdownIt("commonmark")
+    tokens, max_nesting = parser.parse(text), parser.options["maxNesting"]
+    for idx, token in enumerate(tokens):
+        if token.type in {"list_item_open", "blockquote_open"} and token.level + 1 >= max_nesting:
+            return digest.hexdigest(), None
+        if token.type == "heading_open" and token.tag == "h1" and token.level == 0 and token.markup == "#" and idx + 1 < len(tokens) and tokens[idx + 1].type == "inline":
+            heading = _HTML_COMMENT_RE.sub("", tokens[idx + 1].content).strip()
+            norm = " ".join(heading.lower().split()).split(" — ", 1)[0].split(" - ", 1)[0].strip(" :;-")
+            if norm not in _SKIP_H1 and (cleaned := _clean_brief_title(heading)) is not None:
+                return digest.hexdigest(), cleaned
+    return digest.hexdigest(), None
+
+
+def _order_title(record: Mapping[str, Any], tasks_dir: Path | None) -> str | None:
+    task_id, sha = record.get("task_id"), record.get("prompt_sha256")
+    if tasks_dir is None or not isinstance(task_id, str) or not _SAFE_TASK_STEM_RE.fullmatch(task_id) or not isinstance(sha, str) or not _SHA64_RE.fullmatch(sha):
+        return None
+    brief = tasks_dir / f"{task_id}.prompt"
+    try:
+        info = brief.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > _BRIEF_MAX_BYTES:
+        return None
+    found = _read_brief_title(brief, (info.st_mtime_ns, info.st_size, info.st_ino))
+    return found[1] if found is not None and found[0] == sha else None
+
+
+def _task_pr_numbers(record: Mapping[str, Any], repo_slugs: frozenset[str]) -> list[int]:
+    found: list[int] = []
+    for raw in (*(v for n in ("delivery_prs", "opened_prs", "prs") if isinstance(vals := record.get(n), list) for v in vals), record.get("delivery_pr")):
+        num = (raw if type(raw) is int and 0 < raw < 1_000_000_000
+               else int(m.group(2)) if isinstance(raw, str) and (m := _PR_REF_RE.fullmatch(raw.strip())) is not None and (m.group(1) is None or m.group(1).lower() in repo_slugs)
+               else None)
+        if num is not None and num not in found:
+            found.append(num)
+    return found
+
+
+def _record_is_merged(record: Mapping[str, Any], pr_numbers: list[int]) -> bool:
+    msha, per_pr = record.get("delivery_merge_sha"), record.get("delivery_pr_merged_at")
+    return bool(pr_numbers) and (
+        (isinstance(msha, str) and bool(_SHA40_RE.fullmatch(msha))) or panel_values.timestamp(record.get("delivery_merged_at")) is not None
+        or (isinstance(per_pr, Mapping) and any(panel_values.timestamp(v) is not None for v in per_pr.values())))
 
 
 def _review_title(record: Mapping[str, Any]) -> str:
@@ -864,39 +974,31 @@ def _queued_starts(tasks_dir: Path) -> tuple[list[dict[str, Any]], set[str], boo
     return waiting, answered, readable
 
 
-def _peer_reports(ctx: MonitorContext) -> tuple[list[tuple[str, float, dict[str, Any]]], list[str]]:
-    """What each placement server says of its own store (:func:`own_work`) and how long ago; those that said nothing lately."""
-    servers = _placement_servers()
-    reports: list[tuple[str, float, dict[str, Any]]] = []
-    unseen: list[str] = [] if servers is not None else ["the other servers"]
-    for server in servers or ():
-        name = server if _publishable_placement_id(server) else "another server"
-        now = time.monotonic()
-        stored = get_live_report(server, now_mono=now, store=ctx.stores.report_store)
-        report = stored.document.get("running_work") if stored is not None else None  # an older release sends no such list
-        if stored is None or not isinstance(report, dict) or freshness_from_age(now - stored.received_at_mono) != "fresh":
-            unseen.append(name)
-        else:
-            reports.append((name, now - stored.received_at_mono, report))
-    return reports, unseen
-
-
 def _other_servers() -> list[str]:
     return [name if _publishable_placement_id(name) else "another server" for name in _placement_servers() or ()]
 
 
-def _work_rows() -> Callable[..., dict[str, Any]]:
+def _work_rows(*, tasks_dir: Path | None = None) -> Callable[..., dict[str, Any]]:
     """What a page may show of one task record: valid identifiers and its accounts, with the public card for :func:`_titled`."""
     catalog = cache(delegate_router._fleet_catalog)
     projects = config.monitor_projects()
 
-    def row(record: Mapping[str, Any], *, review: bool, ended: bool = False) -> dict[str, Any]:
-        claimed = delegate_router._authoritative_task_repository(dict(record)) or record.get("repo")
-        if claimed in catalog():  # a queue ticket holds the registry key alone
-            claimed = catalog()[claimed].local_name
+    def row(record: Mapping[str, Any], *, review: bool, ended: bool = False, queued: bool = False) -> dict[str, Any]:
+        claimed, repos = delegate_router._authoritative_task_repository(dict(record)) or record.get("repo"), catalog()
+        if claimed in repos:  # a queue ticket holds the registry key alone
+            claimed = repos[claimed].local_name
         shown = delegate_router._panel_task({**record, "repo": claimed}, catalog, projects)
-        private = record_visibility(record, repos=catalog()) != PUBLIC
-        card = record.get("ticket")
+        private, card = record_visibility(record, repos=repos) != PUBLIC, record.get("ticket")
+        repo_key = next((k for k, r in repos.items() if r.local_name == shown["repo"] and r.authorized_visibility == "public"), None)
+        try:
+            stream = None if (private or review) else orchestrator_stream(record)
+        except ValueError:
+            stream = None
+        may_read = (not private) and (not queued) and not review and stream is None
+        order_title = _order_title(record, tasks_dir) if may_read else None
+        slugs = frozenset(s.lower() for s in repos[repo_key].slugs if s.isascii()) if repo_key in repos else frozenset()
+        prs = [] if (private or review or not slugs) else _task_pr_numbers(record, slugs)
+        branches = [b for b in dict.fromkeys((record.get("publish_branch"), record.get("worktree_branch"))) if isinstance(b, str) and b and len(b) <= 512] if not private else []
         return {
             **{name: shown[name] for name in ("task_id", "agent", "model", "observed_model", "project",
                                              "claude_account", "agy_account", "research_role")},
@@ -907,25 +1009,50 @@ def _work_rows() -> Callable[..., dict[str, Any]]:
             "codex_account": shown["codex_account"] if record.get("codex_account") is not None else None,
             "endpoint": panel_values.choice(record.get("provider"), {*OPENAI_ENDPOINTS, *GEMINI_ENDPOINTS}),
             # Only a public repository has a key here and its own name as the project; any other has a general label.
-            "repository": next((key for key, repo in catalog().items() if repo.local_name == shown["repo"] and repo.authorized_visibility == "public"), None),
+            "repository": repo_key,
             "title": _review_title(record) if review and not private else None,
             "card": card if isinstance(card, str) and not private else None, "private": private,
             "started_at": panel_values.timestamp(record.get("started_at")),
+            "order_title": order_title, "stream": stream,
+            "_branches": branches, "_prs": prs, "_merged": False if (private or review) else _record_is_merged(record, prs),
+            "_page": None if (private or review) else telemetry_emit.page_reference(record.get("page")),
         }
 
     return row
 
 
-def _titled(ctx: MonitorContext) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Gives a row its title: that of the open issue on the task's card, never words of its brief.
+def _open_pr_maps(ctx: MonitorContext, confirmed: set[str], slug_by_key: dict[str, str]) -> tuple[
+    dict[tuple[str, str], list[dict[str, Any]]], dict[tuple[str, str], list[dict[str, Any]]], dict[tuple[str, int], dict[str, Any]], dict[str, str],
+]:
+    by_branch: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    by_task: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    by_num: dict[tuple[str, int], dict[str, Any]] = {}
+    display_slug = dict(slug_by_key)
+    stored_prs = git_hygiene_router.stored_pull_requests(ctx, schedule_refresh=False)
+    for repo_row in (stored_prs[0].get("repositories") or ()) if stored_prs and isinstance(stored_prs[0], dict) else ():
+        if not isinstance(repo_row, Mapping) or repo_row.get("status") != "ok" or repo_row.get("private") is not False or not isinstance(rkey := repo_row.get("key"), str) or rkey not in confirmed:
+            continue
+        if isinstance(repo_slug := repo_row.get("repository"), str) and repo_slug:
+            display_slug[rkey] = repo_slug
+        for pr in (p for p in repo_row.get("pull_requests") or () if isinstance(p, Mapping)):
+            p = dict(pr)
+            if type(num := p.get("number")) is int and 0 < num < 1_000_000_000:
+                by_num[(rkey, num)] = p
+            if isinstance(hb := p.get("_head_branch") or p.get("_same_repo_branch"), str) and hb:
+                by_branch.setdefault((rkey, hb), []).append(p)
+            if isinstance(tr := p.get("task_reference"), str) and tr:
+                by_task.setdefault((rkey, tr), []).append(p)
+    return by_branch, by_task, by_num, display_slug
 
-    Without a stored one, or when the issue belongs to another repository than the task, there is none, and the page
-    shows the task's name.
-    """
+
+def _titled(ctx: MonitorContext) -> Callable[..., dict[str, Any]]:
+    """Give each row its title, progress and results, gated by GitHub's latest public confirmation."""
     from . import planning  # noqa: PLC0415  # lazy-ok: import cycle
 
-    confirmed = {key for key, _slug in git_hygiene_router.confirmed_public_by_key(ctx)}
-    stored = planning.stored_issues(ctx)
+    confirmed_pairs = git_hygiene_router.confirmed_public_by_key(ctx)
+    confirmed, slug_by_key = {k for k, _ in confirmed_pairs}, dict(confirmed_pairs)
+    stored, areas = planning.stored_issues(ctx), _area_names()
+    open_by_branch, open_by_task, open_by_number, display_slug_by_key = _open_pr_maps(ctx, confirmed, slug_by_key)
 
     def issue_title(card: str | None, repository: str | None) -> str | None:
         slug, _, number = (card or "").lower().partition("#")
@@ -938,24 +1065,63 @@ def _titled(ctx: MonitorContext) -> Callable[[dict[str, Any]], dict[str, Any]]:
         issue = open_issues.issues.get((slug, int(number)))
         return None if issue is None else issue.title
 
-    def titled(row: dict[str, Any]) -> dict[str, Any]:
-        title = None if row["private"] else row["title"] or issue_title(row["card"], row["repository"])
-        # The registry calls the repository public; its title waits until GitHub's last reading does too.
-        withheld = title is not None and row["repository"] not in confirmed
-        return {**{name: value for name, value in row.items() if name != "card"},
-                "title": None if withheld else title, "title_withheld": withheld}
+    def titled(row: dict[str, Any], *, mode: str = "cloud", result: str | None = None) -> dict[str, Any]:
+        private, repo_key = row["private"], row["repository"]
+        area_title = areas.get(stream) if isinstance(stream := row.get("stream"), str) else None
+        raw_title = None if private else (row["title"] or area_title or row.get("order_title") or issue_title(row.get("card"), repo_key))
+        title = _clean_brief_title(raw_title) if isinstance(raw_title, str) else None
+        confirmed_public = (not private) and isinstance(repo_key, str) and repo_key in confirmed
+        withheld = title is not None and not confirmed_public
+        out: dict[str, Any] = {
+            **{k: v for k, v in row.items() if k not in _INTERNAL_ROW_KEYS},
+            "title": None if withheld else title, "title_withheld": withheld,
+        }
+        if mode not in ("running", "ended"):
+            return out
+        if not confirmed_public or (mode == "ended" and result in ("deferred", "not_started")):
+            return {**out, "progress": None, "results": []}
+        state = row.get("state")
+        if row.get("review"):
+            return {**out, "progress": ("waiting" if state == "waiting" else "working" if state in ("starting", "working") else None) if mode == "running" else None, "results": []}
+
+        task_id = row.get("task_id") if isinstance(row.get("task_id"), str) else None
+        branches: list[str] = raw_b if isinstance(raw_b := row.get("_branches"), list) else []
+        pr_numbers: list[int] = raw_p if isinstance(raw_p := row.get("_prs"), list) else []
+        record_merged, dslug = bool(row.get("_merged")), display_slug_by_key.get(repo_key, slug_by_key[repo_key])
+        cands = [*(p for b in branches for p in open_by_branch.get((repo_key, b), ())), *(open_by_task.get((repo_key, task_id), ()) if task_id else ()), *(p for n in pr_numbers if (p := open_by_number.get((repo_key, n))) is not None)]
+        open_pr = max((p for p in cands if type(p.get("number")) is int), key=lambda p: p["number"], default=None)
+
+        pr_entries = [
+            *([(raw_u if isinstance(raw_u := open_pr.get("url"), str) else f"https://github.com/{dslug}/pull/{open_pr['number']}", open_pr["number"])] if open_pr is not None else []),
+            *((f"https://github.com/{dslug}/pull/{n}", n) for n in pr_numbers),
+        ]
+        results = list(dict.fromkeys((u, n) for u, n in pr_entries if _GITHUB_PR_URL_RE.fullmatch(u)))
+        res_rows = [{"kind": "pull_request", "url": u, "label": f"PR #{n}"} for u, n in results]
+        if isinstance(page_ref := row.get("_page"), str) and page_ref:
+            res_rows.append({"kind": "page", "url": f"/pages?page={page_ref}", "label": page_ref})
+
+        if record_merged:
+            progress: str | None = "merged"
+        elif open_pr is not None:
+            ci, rev = open_pr.get("ci"), open_pr.get("review")
+            progress = "checks_failed" if ci in ("failure", "error") else "in_review" if (mode == "running" and state == "in_review") or rev in ("pending", "expected") else "approved" if rev == "success" else "pull_request_open"
+        elif mode == "running":
+            progress = "waiting" if state == "waiting" else "in_review" if state == "in_review" else "working" if state in ("starting", "working") else None
+        else:
+            progress = None
+        return {**out, "progress": progress, "results": res_rows}
 
     return titled
 
 
 def _store_work(
-    active: Iterable[tuple[Path, dict[str, Any]]], queued: Iterable[dict[str, Any]],
+    active: Iterable[tuple[Path, dict[str, Any]]], queued: Iterable[dict[str, Any]], *, tasks_dir: Path | None = None,
 ) -> tuple[dict[str, dict[str, Any]], bool, bool]:
     """The rows of one task store by task, each with its ``parent``; whether all its records and all its tickets fit."""
-    shown = _work_rows()
+    shown = _work_rows(tasks_dir=tasks_dir)
 
-    def row(record: Mapping[str, Any], *, state: str, review: bool, parent: object) -> dict[str, Any]:
-        return {**shown(record, review=review), "state": state, "review": review,
+    def row(record: Mapping[str, Any], *, state: str, review: bool, parent: object, queued: bool = False) -> dict[str, Any]:
+        return {**shown(record, review=review, queued=queued), "state": state, "review": review,
                 "parent": parent if isinstance(parent, str) else None, "limits": [], "server": _work_server(record)}
 
     items: dict[str, dict[str, Any]] = {}
@@ -972,7 +1138,7 @@ def _store_work(
             continue
         try:
             item = row({**start, "started_at": start["queued_at"]}, state="waiting" if start["waiter_alive"] else "waiting_gone",
-                       review=start["review"] is True, parent=start.get("submitter"))
+                       review=start["review"] is True, parent=start.get("submitter"), queued=True)
             if not isinstance(start["limits"], list):
                 raise TypeError("limits")
             item["limits"] = [limit for limit in start["limits"] if re.fullmatch(r"[a-z_]{1,64}", limit)]
@@ -1011,41 +1177,13 @@ def _own_active_records(tasks_dir: Path) -> tuple[list[tuple[Path, dict[str, Any
     return active, not failures
 
 
-def own_work() -> dict[str, Any] | None:
-    """The running, starting and queued tasks of this server's own store for its report, or None when it is unreadable.
-
-    The report goes to the main server alone, which looks up the titles. Private work has no card in it.
-    """
-    tasks_dir = delegate_router._tasks_dir()
-    try:
-        queued, _answered, tickets_readable = _queued_starts(tasks_dir)  # the queue first, as in running_work
-        if collector_task_batch(tasks_dir) is not None:  # Never index a pinned projection against today's stat.
-            records, records_readable = delegate_router.records_since(tasks_dir, 0.0)
-            if records is None:
-                return None
-            active = [(path, rec) for path, rec, _ in records if rec["status"] in delegate_router.ACTIVE_TASK_STATUSES]
-        else:
-            if tasks_dir.is_symlink():
-                return None
-            active, records_readable = _own_active_records(tasks_dir)
-        items, complete, queue_readable = _store_work(active, queued)
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return {
-        "complete": records_readable and complete and len(items) <= MAX_WORKERS_PER_REPORT,
-        "queue_readable": tickets_readable and queue_readable,
-        "items": [{**item, "id": task_id} for task_id, item in list(items.items())[:MAX_WORKERS_PER_REPORT]],
-    }
-
-
 def running_work(ctx: MonitorContext) -> dict[str, Any]:
-    """What every running, starting and queued task does on every server, each one below the task that started it.
+    """What every running, starting and queued task does, each one below the task that started it.
 
     ``private`` marks work that no registered public repository covers and
     ``repository`` is the registry key, so this view is for the local-only brief: the workers route is open to public
     readers and never serves it. ``total`` counts running and starting tasks, ``waiting`` the starts that still wait;
-    a row whose process is gone is in neither. ``complete`` and ``queue_readable`` speak of this server's own store;
-    each entry of ``server_reports`` says whether that server's list is ``complete``.
+    a row whose process is gone is in neither. ``complete`` and ``queue_readable`` speak of this server's task store.
     """
     tasks_dir = delegate_router._tasks_dir(ctx)
     # The queue first, then the records: a start that leaves the queue in between is then in the records, never in
@@ -1062,25 +1200,7 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
         with batch.recheck_hot():
             scan = delegate_router._active_snapshot_tasks(ctx)
     active: list[tuple[Path, dict[str, Any]]] | None = scan["active_records"]
-    items, complete, queue_readable = _store_work(active or (), queued)
-    reports, unseen = _peer_reports(ctx)
-    server_reports = []
-    for server, age_s, report in reports:
-        whole = report.get("complete") is True and report.get("queue_readable") is True
-        rows = report.get("items")
-        for given in rows if isinstance(rows, list) else (None,):
-            try:
-                peer = PeerWork.model_validate(given)
-            except ValidationError:
-                whole = False
-                continue
-            # A placed run is in both stores; one that this server has settled may still be in the last report.
-            if peer.id not in items and not (tasks_dir / f"{peer.id}.json").exists():
-                owner_place = (delegate_router._panel_owner_place(given.get("owner_place"))
-                               if peer.state == "waiting" and peer.limits == ["queue_order"] and isinstance(given, dict) else {})
-                items[peer.id] = {**peer.model_dump(exclude={"id"}), **owner_place,
-                                  "server": None if peer.state in _QUEUED and peer.server is None else server}
-        server_reports.append({"server": server, "age_s": age_s, "complete": whole})
+    items, complete, queue_readable = _store_work(active or (), queued, tasks_dir=tasks_dir)
     in_review = {item["parent"] for item in items.values() if item["review"] and item["state"] in _WORK_STATES.values()}
     for task_id in in_review & items.keys():
         if items[task_id]["state"] == "working":
@@ -1088,10 +1208,9 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
     states, titled = [item["state"] for item in items.values()], _titled(ctx)
     return {
         "readable": active is not None, "complete": complete and not scan["coordinator_incomplete"],
-        "queue_readable": tickets_readable and queue_readable, "unseen_servers": unseen,
-        "server_reports": server_reports,
+        "queue_readable": tickets_readable and queue_readable,
         "total": sum(state != "gone" and state not in _QUEUED for state in states), "waiting": states.count("waiting"),
-        "items": _below_their_starter({task_id: titled(item) for task_id, item in items.items()}),
+        "items": _below_their_starter({task_id: titled(item, mode="running") for task_id, item in items.items()}),
     }
 
 
@@ -1175,7 +1294,7 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
     since = (read_at - _ENDED_WINDOW).timestamp()
     found, complete = delegate_router.records_since(tasks_dir, since, archive=True)
     items: list[dict[str, Any]] = []
-    shown, titled = _work_rows(), _titled(ctx)
+    shown, titled = _work_rows(tasks_dir=tasks_dir), _titled(ctx)
     seen: set[tuple[str, str]] = set()
     for path, record, changed in found or ():
         status, run = record["status"], (str(record.get("task_id")), str(record.get("run_nonce")))
@@ -1210,7 +1329,7 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
                 result, code = "failed", _failure_code(event)
             else:
                 result, code = "finished", None
-            row = titled(shown(record, review=review_typed(record), ended=True))
+            row = titled(shown(record, review=review_typed(record), ended=True), mode="ended", result=result)
             items.append({**row, "result": result, "code": code,
                           "ended_at": datetime.fromtimestamp(ended, UTC).isoformat()})
         except (TypeError, ValueError, AttributeError, OverflowError):  # a damaged field costs this task, not the others

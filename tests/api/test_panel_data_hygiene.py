@@ -171,7 +171,9 @@ def _inputs(monkeypatch, ctx, dirty):
          "annotations": {}, "startsAt": STAMP, "status": {"state": "active"}},
         {"labels": {"alertname": "SecretAgeUnknown", "severity": "warning", "reason": dirty},
          "annotations": {}, "startsAt": STAMP, "status": {"state": "active"}},
-        {"labels": {"alertname": "CtoCriticalIncident", "severity": "critical", "incident": dirty},
+        {"labels": {"alertname": "CtoCriticalIncident", "severity": "critical", "incident": f"incident-{dirty}"},
+         "annotations": {}, "startsAt": STAMP, "status": {"state": "active"}},
+        {"labels": {"alertname": "PublicSiteDown", "severity": "critical", "name": dirty},
          "annotations": {}, "startsAt": STAMP, "status": {"state": "active"}},
     ]
     connection = SimpleNamespace(request=lambda *_args, **_kwargs: None, close=lambda: None,
@@ -259,7 +261,7 @@ def test_panel_response_never_echoes_unvetted_provider_values(panel_client, monk
         assert data["repositories"][0]["pull_requests"][0]["number"] == 7
         assert data["repositories"][0]["pull_requests"][0]["url"] == "https://github.com/example-owner/first/pull/7"
     elif route.endswith("alerts"):
-        assert data["status"] == "ok" and len(data["alerts"]) == 9
+        assert data["status"] == "ok" and len(data["alerts"]) == 10
         assert any(row["alertname"] == "UnrecognizedAlert" for row in data["alerts"])
         for row in data["alerts"]:
             if row["alertname"] == "UnrecognizedAlert":

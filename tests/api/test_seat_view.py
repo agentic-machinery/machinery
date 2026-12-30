@@ -93,8 +93,6 @@ def _seed_all_sources(ctx: MonitorContext, tmp_path: Path, monkeypatch: pytest.M
         "readable": True,
         "complete": True,
         "queue_readable": True,
-        "unseen_servers": [],
-        "server_reports": [],
         "total": 2,
         "waiting": 1,
         "items": [
@@ -420,7 +418,7 @@ def test_gone_and_unrecognized_workers_never_count_as_running(
     """A missing process or a new worker state must not inflate the seat or server workload."""
     ctx = fixture_context(tmp_path)
     _seed_all_sources(ctx, tmp_path, monkeypatch)
-    # PeerWork states plus the parent's in_review state added by the fleet collector.
+    # Task states plus the parent's in_review state added by the fleet collector.
     groups = {
         "running": ("starting", "working", "in_review"),
         "queued": ("waiting", "waiting_gone"),
@@ -941,23 +939,16 @@ def test_legacy_seat_view_withholds_a_title_whose_public_confirmation_ended(
     assert ("machinery", "Seat view") in shown(), "the check must not change the stored reading"
 
 
-@pytest.mark.parametrize("gap", [
-    {"unseen_servers": ["host-peer"]},
-    {"server_reports": [{"server": "host-peer", "age_s": 5.0, "complete": False}]},
-])
 @pytest.mark.parametrize("mode", ["legacy", "snapshot"])
-def test_seat_view_counts_no_workers_while_a_server_has_not_reported_its_tasks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gap: dict[str, Any], mode: str,
+def test_seat_view_servers_completeness_follows_the_task_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
 ) -> None:
-    """Defect class (#3584): a server whose worker report is missing or incomplete, while its load is still
-    measured, is shown with a fresh count of zero workers, so a coordinator starts work on a full server."""
+    """Defect class (#3584): an incomplete task store is shown with a fresh count of zero workers, or a complete store
+    is marked incomplete solely because no peer sent a dead running_work report."""
     ctx = fixture_context(tmp_path)
     _seed_all_sources(ctx, tmp_path, monkeypatch)
-    work = {
-        "readable": True, "complete": True, "queue_readable": True, "total": 0, "waiting": 0,
-        "unseen_servers": [], "server_reports": [], "items": [],
-    }
-    reading = {**work, **gap}
+    work = {"readable": True, "complete": True, "queue_readable": True, "total": 0, "waiting": 0, "items": []}
+    reading = {**work, "complete": False}
     monkeypatch.setattr(
         fleet_workers_router, "stored_work",
         lambda _ctx, which: (reading, 2.0) if which == fleet_workers_router.RUNNING_WORK else None,

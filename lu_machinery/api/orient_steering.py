@@ -492,51 +492,6 @@ def build_packet(ctx: Any, *, now: datetime | None = None) -> dict[str, Any]:
 _BRIEF_TELEMETRY_TTL_S = 60.0
 _FUTURE_SKEW_S = 5.0
 _AUTO_DEP_RE = re.compile(r"^(?:build|chore)\(deps(?:-dev)?\)\s*:|^deps\s*:|\bdependabot\b", re.IGNORECASE)
-_UNSAFE_URL_RE = re.compile(r"[\s\x00-\x1f\x7f\\\u202a-\u202e\u2066-\u2069\u200e\u200f\u2028\u2029]")
-_WORK_PROGRESS_VALUES = frozenset({
-    "waiting", "working", "pull_request_open", "checks_failed", "in_review", "approved", "merged",
-})
-_WORK_RESULT_KINDS = frozenset({"pull_request", "page", "picture", "sound"})
-_HOST_FS_PREFIX_RE = re.compile(r"^/(?:home|users|volumes|private|opt|srv|tmp|var|etc|proc|root)(?:/|$)", re.IGNORECASE)
-
-
-def _safe_work_result_url(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    cleaned = value.strip()
-    if not cleaned or cleaned != value or len(cleaned) > 1024 or _UNSAFE_URL_RE.search(cleaned):
-        return None
-    if cleaned.startswith("/"):
-        if cleaned.startswith("//"):
-            return None
-        path_only = cleaned.split("?", 1)[0].split("#", 1)[0]
-        if any(seg in {".", ".."} for seg in path_only.split("/")) or _HOST_FS_PREFIX_RE.match(path_only):
-            return None
-        return cleaned
-    try:
-        parsed = urlsplit(cleaned)
-    except ValueError:
-        return None
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-        return None
-    return cleaned
-
-
-def _clean_work_results(raw: object, public: bool, readers: Any) -> list[dict[str, str]]:
-    if not public or not isinstance(raw, list):
-        return []
-    out: list[dict[str, str]] = []
-    for entry in raw:
-        if not isinstance(entry, Mapping):
-            continue
-        kind = entry.get("kind")
-        if not isinstance(kind, str) or kind not in _WORK_RESULT_KINDS:
-            continue
-        url = _safe_work_result_url(entry.get("url"))
-        label = _clean_text(entry.get("label"), readers)
-        if url and label:
-            out.append({"kind": kind, "url": url, "label": label})
-    return out
 
 
 def _clean_text(value: object, readers: Any, *, max_len: int = 160) -> str | None:
@@ -616,25 +571,22 @@ def _combine_brief(sources: Mapping[str, dict[str, Any]]) -> dict[str, Any]:
 
 def _confirmed_title(item: Mapping[str, Any], confirmed: frozenset[tuple[str, str]], readers: Any) -> dict[str, Any]:
     """The row as the page gets it. Checked again: an old snapshot may outlive GitHub's last confirmation."""
-    from . import snapshot_store  # noqa: PLC0415 - server reader only
-
     confirmed_keys = {key for key, _slug in confirmed}
-    public = item["repository"] in confirmed_keys
-    may_show = getattr(snapshot_store, "may_show_brief_title", None)
-    title_allowed = may_show(item["repository"], confirmed_keys) if callable(may_show) else public
-    withheld = item["title_withheld"] or (item["title"] is not None and not title_allowed)
+    is_private = item.get("private") is True
+    repo = item["repository"]
+    repo_public = repo in confirmed_keys
+    public = not is_private and repo_public
+    withheld = item["title_withheld"] or (item["title"] is not None and not public)
     # The store checks a shown repository once more when it serves an older brief. Without a key the label is a general one.
-    out = {**item, "repository": item["repository"] if public else None,
-           "project": item["project"] if public or title_allowed or item["repository"] is None else None,
-           "title": None if withheld else _clean_text(item["title"], readers), "title_withheld": withheld}
-    if "progress" in item:
-        raw_progress = item.get("progress")
-        out["progress"] = (
-            raw_progress if public and isinstance(raw_progress, str) and raw_progress in _WORK_PROGRESS_VALUES else None
-        )
-    if "results" in item:
-        out["results"] = _clean_work_results(item.get("results"), public and not item.get("private"), readers)
-    return out
+    return {
+        **item,
+        "repository": repo if repo_public else None,
+        "project": item["project"] if (repo_public or repo is None) else None,
+        "title": None if withheld else _clean_text(item["title"], readers),
+        "title_withheld": withheld,
+        **({"progress": None} if not public and "progress" in item else {}),
+        **({"results": []} if not public and "results" in item else {}),
+    }
 
 
 def _brief_running(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
@@ -647,8 +599,7 @@ def _brief_running(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]]
     work, age = stored
     if not work["readable"]:
         return {**_brief_src("task_store", None, bound, now, reason="task_store_unreadable"), **empty}
-    reason = ("some_task_records_unreadable" if not work["complete"]
-              else "waiting_starts_unreadable" if not work["queue_readable"] else None)
+    reason = ("some_task_records_unreadable" if not work["complete"] else "waiting_starts_unreadable" if not work["queue_readable"] else None)
     items = []
     for item in work["items"]:
         started = _stamp(item["started_at"])
@@ -688,7 +639,12 @@ def _brief_ended(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], 
         if visible:
             items.append(row)
         if seat_rows is not None:
-            seat_rows.append({k: row.get(k) for k in ("task_id", "result", "code", "agent", "model", "repository", "title", "ended_at")})
+            seat_row = {k: row.get(k) for k in ("task_id", "result", "code", "agent", "model", "repository", "title", "ended_at")}
+            if row.get("private") is True:
+                seat_row["title"] = None
+                if row.get("repository") not in {key for key, _slug in confirmed}:
+                    seat_row["repository"] = None
+            seat_rows.append(seat_row)
     return {**meta, "window_hours": work["window_hours"], "other_servers": work["other_servers"],
             "total": work["total"], "stopped": stopped, "failed": work["failed"],
             "deferred": sum(reasons["deferred"].values()), "not_started": sum(reasons["not_started"].values()),
@@ -1867,49 +1823,65 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
         raw, bound = readers.ops.stored_alerts(ctx), int(readers.ops.ALERTS_STALE_AFTER_S)
         if raw is None or raw.get("status") != "ok":
             return {**_brief_src("alerts", (raw or {}).get("observed_at"), bound, now, reason="alerts_pending" if raw is None else f"alerts_{_token(raw.get('reason_code')) or 'unknown'}"), "firing": None, "critical": 0, "heartbeat": None, "problem": True, "items": [], "url": "/machinery#alerts"}
-        probs = [a for a in raw.get("alerts") or [] if isinstance(a, Mapping) and a.get("severity") != "info"]
+        raw_probs = [a for a in raw.get("alerts") or [] if isinstance(a, Mapping) and a.get("severity") != "info"]
+        present_names = {
+            name for a in raw_probs
+            if isinstance(name := a.get("alertname"), str) and name not in {"CtoCriticalIncident", "UnrecognizedAlert"}
+        }
+        present_titles = {
+            title for a in raw_probs
+            if a.get("alertname") != "CtoCriticalIncident"
+            and isinstance(title := _clean_text(a.get("title"), readers), str)
+        }
+        probs = [
+            a for a in raw_probs
+            if not (
+                a.get("alertname") == "CtoCriticalIncident"
+                and isinstance(subj := _clean_text(a.get("subject"), readers), str)
+                and (subj in present_names or subj in present_titles)
+            )
+        ]
+        sev_rank = readers.ops._SEVERITY_RANK
         grouped: dict[str, dict[str, Any]] = {}
         for alert in probs:
-            key = str(alert.get("alertname") or alert.get("title") or "unknown")
+            raw_name = alert.get("alertname")
+            alertname = raw_name if isinstance(raw_name, str) and _ALERT.fullmatch(raw_name) else None
             title = _clean_text(alert.get("title"), readers) or "Unknown alert"
+            key = alertname or title
             meaning = _clean_text(alert.get("meaning"), readers)
             owner = _clean_text(alert.get("owner"), readers)
             next_step = _clean_text(alert.get("next_step"), readers)
             subject = _clean_text(alert.get("subject"), readers)
-            sev = "critical" if alert.get("severity") == "critical" else "warning"
-            needs_owner = alert.get("needs_owner") is True
-            down_for_owner = alert.get("down_for_owner") is True
-            own_check = alert.get("own_check") is True
+            raw_sev = alert.get("severity")
+            sev = raw_sev if isinstance(raw_sev, str) and raw_sev in sev_rank else "unknown"
+            marks = () if alertname in {None, "UnrecognizedAlert"} else tuple(
+                mark for mark in ("needs_owner", "down_for_owner", "own_check") if alert.get(mark) is True
+            )
             starts_at = _stamp(alert.get("starts_at"))
-            raw_name = alert.get("alertname")
-            alertname = raw_name if isinstance(raw_name, str) and _ALERT.fullmatch(raw_name) else None
             entry = grouped.get(key)
             if entry is None:
-                grouped[key] = {
+                entry = {
                     "alertname": alertname,
                     "severity": sev,
                     "title": title,
                     "meaning": meaning,
                     "owner": owner,
                     "next_step": next_step,
-                    "needs_owner": needs_owner,
-                    "down_for_owner": down_for_owner,
-                    "own_check": own_check,
                     "subjects": [subject] if subject else [],
                     "count": 1,
                     "since": starts_at,
                 }
+                for mark in marks:
+                    entry[mark] = True
+                grouped[key] = entry
             else:
                 entry["count"] += 1
-                if sev == "critical":
-                    entry["severity"] = "critical"
+                if sev_rank[sev] > sev_rank[entry["severity"]]:
+                    entry["severity"] = sev
                 if meaning and not entry["meaning"]:
                     entry["meaning"] = meaning
-                if needs_owner:
-                    entry["needs_owner"] = True
-                if down_for_owner:
-                    entry["down_for_owner"] = True
-                entry["own_check"] = entry["own_check"] and own_check
+                for mark in marks:
+                    entry[mark] = True
                 if subject and subject not in entry["subjects"]:
                     entry["subjects"].append(subject)
                 if starts_at and (entry["since"] is None or starts_at < entry["since"]):

@@ -1329,8 +1329,7 @@ def test_brief_verdict_distinguishes_unforecastable_limits_from_failed_readings(
     monkeypatch.setattr(milestones_router, "stored_milestones", lambda *a, **kw: {
         "history": {"status": "ok", "observed_at": stamp, "repositories": []},
     })
-    work = {"readable": True, "complete": True, "queue_readable": True, "total": 0, "waiting": 0,
-            "items": [], "unseen_servers": [], "server_reports": [{"server": "peer", "age_s": 5, "complete": True}]}
+    work = {"readable": True, "complete": True, "queue_readable": True, "total": 0, "waiting": 0, "items": []}
     cloud = {"readable": True, "unreadable": 0, "branches_age_s": 1, "items": []}
     ended = {"readable": True, "complete": True, "read_at": stamp, "window_hours": 24, "other_servers": [],
              "total": 0, "failed": 0, "items": []}
@@ -1522,8 +1521,7 @@ def test_a_reading_of_the_brief_is_not_stale_before_the_next_brief_replaces_it(t
 
     schedule = snapshot_store.SNAPSHOT_SPECS_BY_KEY["monitor:brief:v1"]
     ctx, age = fixture_context(tmp_path), 15.0
-    work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "server_reports": [], "total": 0,
-            "waiting": 0, "items": []}
+    work = {"readable": True, "complete": True, "queue_readable": True, "total": 0, "waiting": 0, "items": []}
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (work, age) if which == fleet_workers_router.RUNNING_WORK else None)
     monkeypatch.setattr(ops_router, "stored_alerts", lambda _ctx: {
         "status": "ok", "observed_at": _z(_NOW - timedelta(seconds=age)), "heartbeat": True, "alerts": []})
@@ -1556,17 +1554,21 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
     assert orient_steering.build_brief(ctx, now=_NOW)["running"]["state"] == "unknown"
 
     item = {"task_id": "job", "title": "Repair /home/someone/queue", "started_at": _z(_NOW - timedelta(minutes=5)),
-            "state": "working", "server": "main", "depth": 0, "private": False, "repository": "pub", "project": "Pub", "title_withheld": False}
+            "state": "working", "server": "main", "depth": 0, "private": False, "repository": "pub", "project": "Pub",
+            "title_withheld": False, "progress": "approved",
+            "results": [{"kind": "pull_request", "url": "https://github.com/own/pub/pull/12", "label": "PR #12"}]}
     work = {"readable": True, "complete": True, "queue_readable": True, "total": 1, "waiting": 0, "items": [item]}
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, _which: (work, 4.0))
     unconfirmed = orient_steering.build_brief(ctx, now=_NOW)["running"]["items"][0]
-    assert [unconfirmed[name] for name in ("title", "title_withheld", "repository", "project")] == [None, True, None, None]
+    assert [unconfirmed[name] for name in ("title", "title_withheld", "repository", "project", "progress", "results")] == [
+        None, True, None, None, None, []]
 
     monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
     running = orient_steering.build_brief(ctx, now=_NOW)["running"]
     assert (running["state"], running["age_s"], running["total"], running["waiting"]) == ("fresh", 4.0, 1, 0)
-    assert "unseen_servers" not in running and "server_reports" not in running
+    assert "server_reports" not in running and "unseen_servers" not in running
     assert (running["items"][0]["age_s"], running["items"][0]["title_withheld"], running["items"][0]["repository"]) == (300, False, "pub")
+    assert (running["items"][0]["progress"], running["items"][0]["results"]) == ("approved", item["results"])
     assert running["items"][0]["title"].startswith("Repair ") and "/home/someone" not in running["items"][0]["title"]
 
     for gap, reason in (({"queue_readable": False}, "waiting_starts_unreadable"),
@@ -1589,21 +1591,45 @@ def test_monitor_brief_ended_tasks_say_unknown_and_withhold_an_unconfirmed_title
     empty = orient_steering.build_brief(ctx, now=_NOW)["ended"]
     assert (empty["state"], empty["total"], empty["failed"]) == ("unknown", None, None)
 
-    row = {"task_id": "job", "title": "Repair the queue", "repository": "pub", "project": "Pub", "private": False, "title_withheld": False}
-    private = {**row, "title": None, "private": True, "result": "finished", "code": None}  # private work in a public repository
+    row = {"task_id": "job", "title": "Repair the queue", "repository": "pub", "project": "Pub", "private": False,
+           "title_withheld": False, "progress": "merged",
+           "results": [{"kind": "pull_request", "url": "https://github.com/own/pub/pull/12", "label": "PR #12"}]}
+    private = {**row, "title": None, "private": True, "progress": None, "results": [], "result": "finished", "code": None}  # private work in a public repository
     elsewhere = {**private, "repository": None, "project": "Private project"}
     work = {"readable": True, "complete": True, "read_at": _NOW.isoformat(), "window_hours": 12, "other_servers": [], "total": 1, "failed": 1,
             "items": [{**row, "result": "failed", "code": "crashed"}, {**row, "title": None, "result": "finished", "code": None}, private, elsewhere]}
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (work, 4.0) if which == fleet_workers_router.ENDED_WORK else None)
     held = orient_steering.build_brief(ctx, now=_NOW)["ended"]
-    shown = ("title", "title_withheld", "repository", "project")
+    shown = ("title", "title_withheld", "repository", "project", "progress", "results")
     assert [[item[name] for name in shown] for item in held["items"]] == [
-        [None, True, None, None], [None, False, None, None], [None, False, None, None], [None, False, None, "Private project"]]
+        [None, True, None, None, None, []], [None, False, None, None, None, []],
+        [None, False, None, None, None, []], [None, False, None, "Private project", None, []]]
     monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
     ended = orient_steering.build_brief(ctx, now=_NOW)["ended"]
     assert (ended["state"], ended["total"], ended["failed"]) == ("fresh", 1, 1)
     assert [[item[name] for name in ("title", "repository", "project", "code")] for item in ended["items"]] == [
         ["Repair the queue", "pub", "Pub", "crashed"], [None, "pub", "Pub", None], [None, "pub", "Pub", None], [None, None, "Private project", None]]
+
+    # Private ended rows never expose titles, progress, or results in either the local brief or seat_ended (F4).
+    infra_row = {
+        "task_id": "infra-done", "title": "Rotate infra keys", "repository": "infra-private",
+        "project": "Private infrastructure", "private": True, "title_withheld": False,
+        "progress": "merged", "results": [{"kind": "page", "url": "/pages?page=a1/lesson-01", "label": "a1/lesson-01"}],
+        "result": "finished", "code": None, "agent": "agy", "model": "m", "ended_at": _NOW.isoformat(),
+    }
+    other_priv_row = {**infra_row, "task_id": "other-priv", "title": "Secret other", "repository": "hramatka"}
+    work_priv = {**work, "items": [infra_row, other_priv_row]}
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (work_priv, 4.0) if which == fleet_workers_router.ENDED_WORK else None)
+    seat_rows: list[dict[str, object]] = []
+    req = SimpleNamespace(scope={"seat_ended": seat_rows})
+    priv_ended = orient_steering.build_brief(ctx, now=_NOW, request=req)["ended"]["items"]
+    for item_row in priv_ended:
+        assert (item_row["title"], item_row["repository"], item_row["progress"], item_row["results"]) == (None, None, None, [])
+    assert [(r["task_id"], r["title"], r["repository"]) for r in seat_rows] == [
+        ("infra-done", None, None), ("other-priv", None, None),
+    ]
+    # Restore original work fixture for staleness/error assertions below.
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (work, 4.0) if which == fleet_workers_router.ENDED_WORK else None)
 
     bound = timedelta(seconds=fleet_workers_router.WORKERS_SNAPSHOT_STALE_AFTER_S)
     kept = orient_steering.build_brief(ctx, now=_NOW + bound * 2)["ended"]
@@ -1960,3 +1986,107 @@ def test_monitor_brief_new_home_sections_and_unreadable_states(tmp_path, monkeyp
     assert unreadable_brief["unread_lessons"]["state"] == "unknown"
     assert unreadable_brief["unread_lessons"]["total"] is None
     assert unreadable_brief["new_since_yesterday"]["total"] is None
+
+
+def test_monitor_brief_alerts_carry_owner_marks_and_suppress_duplicate_cto_incident(tmp_path, monkeypatch, clean_caches):
+    """Defect class (#3973): brief alerts omit true-only owner marks, leak marks onto unknown warnings,
+    or keep CtoCriticalIncident when its subject alert is already in the list."""
+    ctx = fixture_context(tmp_path)
+    recent = _z(_NOW - timedelta(seconds=10))
+    monkeypatch.setattr(ops_router, "stored_alerts", lambda _ctx: {
+        "status": "ok", "observed_at": recent, "heartbeat": True,
+        "alerts": [
+            {"alertname": "CliHealthSignedOut", "severity": "critical", "title": "An account is signed out",
+             "meaning": "Agents on this account stand still until you sign in again.", "owner": "Technical debt and hygiene",
+             "next_step": "The operator signs the account in again.", "subject": "Codex", "starts_at": recent,
+             "needs_owner": True},
+            {"alertname": "CtoCriticalIncident", "severity": "critical", "title": "A serious warning has not cleared",
+             "meaning": "Another critical warning keeps firing and needs follow-up from the CTO.", "owner": "CTO",
+             "next_step": "Open that alert.", "subject": "An account is signed out", "starts_at": recent},
+            {"alertname": "CtoCriticalIncident", "severity": "critical", "title": "A serious warning has not cleared",
+             "meaning": "Another critical warning keeps firing and needs follow-up from the CTO.", "owner": "CTO",
+             "next_step": "Open that alert.", "subject": None, "starts_at": recent},
+            {"alertname": "PublicSiteDown", "severity": "critical", "title": "A public learning site is down",
+             "meaning": "Learners cannot open the site: it has not answered properly for five minutes.", "owner": "CTO",
+             "next_step": "Republish.", "subject": "Learn Ukrainian", "starts_at": recent, "down_for_owner": True},
+            {"alertname": "AlloyScrapeDown", "severity": "warning", "title": "Server monitoring feed is missing",
+             "meaning": "One of our own checks is not running; nothing you use is touched.", "owner": "Servers and security",
+             "next_step": "Check.", "subject": None, "starts_at": recent, "own_check": True},
+            {"alertname": "UnrecognizedAlert", "severity": "warning", "title": None, "meaning": None,
+             "owner": None, "next_step": None, "subject": None, "starts_at": recent,
+             "needs_owner": True, "down_for_owner": True, "own_check": True},
+        ],
+    })
+    brief = orient_steering.build_brief(ctx, now=_NOW)
+    alerts = brief["machinery"]["alerts"]
+    assert alerts["firing"] == 5  # duplicate CtoCriticalIncident dropped
+    by_name = {item["alertname"]: item for item in alerts["items"]}
+    assert by_name["CliHealthSignedOut"]["needs_owner"] is True
+    assert "down_for_owner" not in by_name["CliHealthSignedOut"] and "own_check" not in by_name["CliHealthSignedOut"]
+    assert by_name["PublicSiteDown"]["down_for_owner"] is True
+    assert "needs_owner" not in by_name["PublicSiteDown"] and "own_check" not in by_name["PublicSiteDown"]
+    assert by_name["AlloyScrapeDown"]["own_check"] is True
+    assert "needs_owner" not in by_name["AlloyScrapeDown"] and "down_for_owner" not in by_name["AlloyScrapeDown"]
+    for mark in ("needs_owner", "down_for_owner", "own_check"):
+        assert mark not in by_name["UnrecognizedAlert"]
+    assert by_name["CtoCriticalIncident"]["count"] == 1
+    assert by_name["CtoCriticalIncident"]["subjects"] == []
+
+
+def test_monitor_brief_alerts_preserve_unknown_and_none_severity_and_pick_highest_in_group(
+    tmp_path, monkeypatch, clean_caches,
+):
+    """Defect class (PR #4180 F4): brief alert grouping coerces 'unknown' or 'none' severities to 'warning' or
+    fails to pick the highest severity in a multi-row group by ops_router._SEVERITY_RANK order."""
+    ctx = fixture_context(tmp_path)
+    recent = _z(_NOW - timedelta(seconds=10))
+    monkeypatch.setattr(ops_router, "stored_alerts", lambda _ctx: {
+        "status": "ok", "observed_at": recent, "heartbeat": True,
+        "alerts": [
+            {"alertname": "DiskAlmostFull", "severity": "unknown", "title": "Disk is nearly full",
+             "meaning": "Free space is low.", "owner": "Servers and security", "next_step": "Free space.",
+             "subject": "server-1", "starts_at": recent},
+            {"alertname": "AlloyScrapeDown", "severity": "none", "title": "Server monitoring feed is missing",
+             "meaning": "One of our own checks is not running.", "owner": "Servers and security",
+             "next_step": "Check.", "subject": None, "starts_at": recent, "own_check": True},
+            # Group with unknown + none -> highest is none (none > unknown).
+            {"alertname": "SecurityAlertsOpen", "severity": "unknown", "title": "Known weak points in parts we use",
+             "meaning": "Security alert.", "owner": "Servers and security", "next_step": "Inspect.",
+             "subject": "machinery", "starts_at": recent},
+            {"alertname": "SecurityAlertsOpen", "severity": "none", "title": "Known weak points in parts we use",
+             "meaning": "Security alert.", "owner": "Servers and security", "next_step": "Inspect.",
+             "subject": "labs", "starts_at": recent},
+            # Group with none + warning -> highest is warning (warning > none).
+            {"alertname": "TempRootBytesHigh", "severity": "none", "title": "Temporary server files use too much space",
+             "meaning": "Temp high.", "owner": "Technical debt and hygiene", "next_step": "Clean.",
+             "subject": "server-1", "starts_at": recent},
+            {"alertname": "TempRootBytesHigh", "severity": "warning", "title": "Temporary server files use too much space",
+             "meaning": "Temp high.", "owner": "Technical debt and hygiene", "next_step": "Clean.",
+             "subject": "server-2", "starts_at": recent},
+            # Group with warning then unknown -> stays warning (does not downgrade).
+            {"alertname": "SystemdUnitFailed", "severity": "warning", "title": "A background job failed",
+             "meaning": "Failed.", "owner": "Servers and security", "next_step": "Inspect.",
+             "subject": "job-a", "starts_at": recent},
+            {"alertname": "SystemdUnitFailed", "severity": "unknown", "title": "A background job failed",
+             "meaning": "Failed.", "owner": "Servers and security", "next_step": "Inspect.",
+             "subject": "job-b", "starts_at": recent},
+            # Group with unknown + critical -> highest is critical.
+            {"alertname": "CliHealthSignedOut", "severity": "unknown", "title": "An account is signed out",
+             "meaning": "Signed out.", "owner": "Technical debt and hygiene", "next_step": "Sign in.",
+             "subject": "Codex", "starts_at": recent, "needs_owner": True},
+            {"alertname": "CliHealthSignedOut", "severity": "critical", "title": "An account is signed out",
+             "meaning": "Signed out.", "owner": "Technical debt and hygiene", "next_step": "Sign in.",
+             "subject": "Claude", "starts_at": recent, "needs_owner": True},
+        ],
+    })
+    brief = orient_steering.build_brief(ctx, now=_NOW)
+    alerts = brief["machinery"]["alerts"]
+    assert alerts["firing"] == 10
+    assert alerts["critical"] == 1
+    by_name = {item["alertname"]: item for item in alerts["items"]}
+    assert by_name["DiskAlmostFull"]["severity"] == "unknown"
+    assert by_name["AlloyScrapeDown"]["severity"] == "none"
+    assert by_name["SecurityAlertsOpen"]["severity"] == "none"
+    assert by_name["TempRootBytesHigh"]["severity"] == "warning"
+    assert by_name["SystemdUnitFailed"]["severity"] == "warning"
+    assert by_name["CliHealthSignedOut"]["severity"] == "critical"

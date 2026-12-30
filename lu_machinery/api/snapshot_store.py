@@ -1963,19 +1963,57 @@ def _load_json_dict(body: bytes) -> dict[str, Any] | None:
 
 
 def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs) -> bool:
-    """Drop the titles and project names of a stored brief that ``confirmed``, GitHub's latest decision, no longer covers.
+    """Drop the titles, project names, progress, results and alert repository subjects of a stored brief that
+    ``confirmed``, GitHub's latest decision, no longer covers.
 
-    True when one was dropped.
+    True when any entry was masked.
     """
+    from lu_machinery.api import ops_router  # noqa: PLC0415  # lazy-ok: other readers stay light
+
     sections = [section for name in ("running", "ended", "cloud") if isinstance(section := brief.get(name), dict)]
     public = {key for key, _slug in confirmed}
     dropped = False
     for item in (row for section in sections for row in section.get("items") or ()):
+        repo = item.get("repository")
+        is_private = item.get("private") is True
+        repo_confirmed = isinstance(repo, str) and repo in public
         titled = item.get("title") is not None
-        if (titled or item.get("repository") is not None) and item.get("repository") not in public:
-            item.update(title=None, title_withheld=titled or item.get("title_withheld"), repository=None, project=None)
+        has_progress = item.get("progress") is not None
+        has_results = bool(item.get("results"))
+        if is_private:
+            updates: dict[str, Any] = {}
+            if titled:
+                updates["title"] = None
+                updates["title_withheld"] = bool(item.get("title_withheld"))
+            if not repo_confirmed and (titled or has_progress or has_results or repo is not None):
+                updates["title"] = None
+                updates["title_withheld"] = bool(item.get("title_withheld"))
+                updates["repository"] = None
+                updates["project"] = None
+            if has_progress and "progress" in item:
+                updates["progress"] = None
+            if has_results and "results" in item:
+                updates["results"] = []
+            if updates:
+                item.update(updates)
+                dropped = True
+            continue
+        if repo_confirmed:
+            continue
+        if titled or has_progress or has_results or repo is not None:
+            updates = {
+                "title": None,
+                "title_withheld": titled or item.get("title_withheld"),
+                "repository": None,
+                "project": None,
+            }
+            if "progress" in item:
+                updates["progress"] = None
+            if "results" in item:
+                updates["results"] = []
+            item.update(updates)
             dropped = True
-    return dropped
+    return dropped | ops_router.redact_unconfirmed_brief_alert_repos(brief, confirmed)
 
 
 def _apply_dynamic_aging(

@@ -351,7 +351,6 @@ class ProjectStateReport(BaseModel):
     services: list[dict[str, Any]] = Field(max_length=MAX_REPORT_SERVICES)
     collected_at: str
     workers: list[dict[str, Any]] | None = None
-    running_work: dict[str, Any] | None = None  # for the local-only brief, which checks each row; no public view has it
     lane_usage: list[dict[str, Any]] | None = Field(None, max_length=MAX_REPORT_LANE_USAGE)
 
 
@@ -374,9 +373,11 @@ async def post_project_report(
     if not _direct_loopback_peer(request):
         return JSONResponse(status_code=403, content={"detail": "Forbidden"}, headers=no_store)
     try:
-        body = ProjectStateReport.model_validate(
-            await read_json_body_bounded(request, max_bytes=MAX_REPORT_BODY_BYTES)
-        )
+        raw = await read_json_body_bounded(request, max_bytes=MAX_REPORT_BODY_BYTES)
+        if isinstance(raw, dict) and "running_work" in raw:
+            # One-release rolling-upgrade tolerance: ignore legacy running_work without storing it.
+            raw = {key: value for key, value in raw.items() if key != "running_work"}
+        body = ProjectStateReport.model_validate(raw)
     except BodyTooLargeError:
         return JSONResponse(status_code=413, content={"detail": "request body too large"}, headers=no_store)
     except (ValueError, ValidationError):
