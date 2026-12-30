@@ -647,7 +647,16 @@ The summary shows the location as `ledger_path`.
 
 **How it is written.** One JSON object per line, schema
 `tmp-sweep-ledger.v1`. Each write opens the file with `O_APPEND`, writes one
-whole record and calls `fsync`. Records are never rewritten. If a crash left
+whole record and calls `fsync`. Normal appends never rewrite prior records.
+When an apply sweep releases its exclusive lock cleanly and at least 1 MiB can
+be reclaimed from terminal entries (`purged`, `restored`, `returned`,
+`missing`, `at_origin`), the ledger compacts each terminal entry into one
+short `quarantine` line (`compacted: true`, `outcome`, path, owner, task,
+timestamps, sizes, file count, reason) without its `manifest` or `xattr_paths`.
+Held entries stay byte-identical; damaged lines are kept verbatim and their
+line numbers are named on stderr. Compaction writes a mode-0600 temporary file
+in the ledger directory, calls `fsync`, replaces `ledger.jsonl` atomically via
+`os.replace`, and syncs the directory. If a crash left
 a torn last line, the next write first ends it with a newline, so it stays
 one malformed line (`ledger_malformed_lines`) and never merges with a new
 record. Apply runs and restores hold `ledger.lock`, so only one writer runs
@@ -822,7 +831,7 @@ leaves no trace, but by definition it leaves the content unchanged. Above the
 digest limit, a same-size rewrite with the mtime put back is not detected by
 the manifest; the purge still sees its change time, and a restore reports
 such files as unverified rather than identical.
-The ledger is never compacted.
+Terminal entries drop their per-file manifests once compacted; rolling back to a release without `compacted` support fails closed on compacted lines during sweep reconciliation while still allowing held-entry restores.
 
 ### Run it by hand
 
