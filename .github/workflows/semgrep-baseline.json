@@ -1410,11 +1410,6 @@
    "sha256": "012b46b5641aef6056f7d85c9b9fa051a7b13d50f0ba9262a82c85fbb160c997"
   },
   {
-   "path": "lu_machinery/orchestration/archived_thread_cleanup.py",
-   "rule": "python.lang.security.audit.dangerous-subprocess-use-audit",
-   "sha256": "d3ece6753a2604b40cbc545985d87a43c50dd7ee29763d9e9d1577fa579731f2"
-  },
-  {
    "path": "lu_machinery/orchestration/backup_failure_alert.py",
    "rule": "python.lang.security.audit.dangerous-subprocess-use-audit",
    "sha256": "1ad504be58bf3809d18e1d7624f0591f20f2db63c952fa2669533bc97ed23262"
@@ -2090,16 +2085,6 @@
    "sha256": "4a65a5ec3f93e37c3469a98d65ef55f583f0170a904cff88cda464599560b9df"
   },
   {
-   "path": "lu_machinery/orchestration/archived_thread_cleanup.py",
-   "rule": "python.lang.security.audit.insecure-file-permissions",
-   "sha256": "bca61d8eb474074379c474b4d09aeafcf455f55b98c0ab5e296acd8f80dc473d"
-  },
-  {
-   "path": "lu_machinery/orchestration/archived_thread_cleanup.py",
-   "rule": "python.lang.security.audit.insecure-file-permissions",
-   "sha256": "c3f5e7a70a912ee6017f0a18ca5f33afcd7e716cc3013e4e8f70ef2a39b7c4bf"
-  },
-  {
    "path": "lu_machinery/orchestration/scheduled_worktree_cleanup.py",
    "rule": "python.lang.security.audit.insecure-file-permissions",
    "sha256": "6a7e5a99101e6f532da1edfc8fca7aa681be07584ba128f13b136bcd63c89321"
@@ -2271,11 +2256,6 @@
   },
   {
    "path": "lu_machinery/hygiene/check_worktree_cleanup_integrity.py",
-   "rule": "python.lang.security.use-defused-xml",
-   "sha256": "aa456136f0d315da030a60f80d45351bf14ca7a50aeb927e139121fefc0559af"
-  },
-  {
-   "path": "lu_machinery/orchestration/install_archived_thread_cleanup_launchd.py",
    "rule": "python.lang.security.use-defused-xml",
    "sha256": "aa456136f0d315da030a60f80d45351bf14ca7a50aeb927e139121fefc0559af"
   },

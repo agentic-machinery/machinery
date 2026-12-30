@@ -6509,27 +6509,6 @@
       "occurrence": 0
     },
     {
-      "path": "lu_machinery/orchestration/archived_thread_cleanup.py",
-      "code": "BLE001",
-      "scope": "_write_json",
-      "line_fingerprint": "0c4ad1ea9c580224f70723925de491b1b518f3f9a4fed00d51df08f000f0dff7",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/orchestration/archived_thread_cleanup.py",
-      "code": "BLE001",
-      "scope": "_write_json",
-      "line_fingerprint": "e95f66a350f1c678451641a90c6df02da05fe2d1a94cb2a5b198685e5b30c826",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/orchestration/archived_thread_cleanup.py",
-      "code": "BLE001",
-      "scope": "run_cleanup",
-      "line_fingerprint": "762a0332b304f1ddf9510a2119e517540c1766f56a63c16a2f1df3615b5bf5a4",
-      "occurrence": 0
-    },
-    {
       "path": "lu_machinery/orchestration/claudex_supervisor.py",
       "code": "BLE001",
       "scope": "_load_valid_lease",
@@ -7822,13 +7801,6 @@
       "code": "S310",
       "scope": "http_get_json",
       "line_fingerprint": "7618704b5405ae5c50a51de3d046c92582b4631e52873339bcfa555dcb17ec81",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/orchestration/tmp_leak_sweep.py",
-      "code": "S108",
-      "scope": "default_tmp_roots",
-      "line_fingerprint": "a7ed122ad42ceb013420dcde9f53af08e03d42fac049f375bc62a5d05fb39ada",
       "occurrence": 0
     },
     {
@@ -13842,34 +13814,6 @@
       "code": "PT011",
       "scope": "test_arbitrary_evidence_paths_cannot_touch_lease",
       "line_fingerprint": "b9a131a48d3d37827548e48a9410b302afa81dc2dfb48d3489aaa0b3f78fde24",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/orchestration/test_install_archived_thread_cleanup_launchd.py",
-      "code": "PLW0108",
-      "scope": "test_status_rejects_loaded_plist_that_does_not_run_cleanup_code",
-      "line_fingerprint": "76da6aa339f2ea84340e72e393c27a6825f9e7fed97bee9bb5b3d26b88366c4f",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/orchestration/test_install_archived_thread_cleanup_launchd.py",
-      "code": "PLW0108",
-      "scope": "test_status_rejects_venv_python_as_program",
-      "line_fingerprint": "76da6aa339f2ea84340e72e393c27a6825f9e7fed97bee9bb5b3d26b88366c4f",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/orchestration/test_install_archived_thread_cleanup_launchd.py",
-      "code": "PLW0108",
-      "scope": "test_status_reports_a_truncated_xml_plist",
-      "line_fingerprint": "76da6aa339f2ea84340e72e393c27a6825f9e7fed97bee9bb5b3d26b88366c4f",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/orchestration/test_install_archived_thread_cleanup_launchd.py",
-      "code": "PLW0108",
-      "scope": "test_uninstall_preserves_cleanup_receipts",
-      "line_fingerprint": "76da6aa339f2ea84340e72e393c27a6825f9e7fed97bee9bb5b3d26b88366c4f",
       "occurrence": 0
     },
     {

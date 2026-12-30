@@ -206,3 +206,30 @@ def test_opencode_retention_skips_blocked_family_but_deletes_unrelated_old_famil
         "session delete ses_unrelated_parent --pure"
     )
     assert not any("session delete ses_parent" in call or "session delete ses_old_child" in call for call in calls)
+
+
+def test_opencode_cannot_run_a_coordinator_seat() -> None:
+    """Defect class: enabling an OpenCode coordinator while retention deletes all >7d sessions blindly.
+
+    ``opencode_session_retention.py`` deletes every OpenCode session family older
+    than 7 days without consulting task records (``orchestrator.stream``). That is
+    only safe because OpenCode cannot run a coordinator seat, driver lane, or
+    handoff slot. If OpenCode ever gains coordinator eligibility, this test fails
+    so coordinator-record protection is added to ``opencode_session_retention.py``
+    before any coordinator runs on OpenCode.
+    """
+    from lu_machinery.dispatcher.checks import check_coordinator_model
+    from lu_machinery.orchestration import handoff_slot_registry
+    from lu_machinery.review.model_catalog import load_current_model_catalog
+
+    catalog = load_current_model_catalog()
+    assert "opencode" not in catalog["orchestrator_seats"]
+
+    driver_lanes = json.loads(machinery_path("config/driver_lanes.json").read_text(encoding="utf-8"))
+    assert all(lane.get("kind") != "opencode" for lane in driver_lanes["lanes"])
+
+    assert handoff_slot_registry.registered_slots("opencode") == []
+
+    for model_id in ("", *sorted(catalog["models"])):
+        with pytest.raises(ValueError, match="orchestrator_model_refused"):
+            check_coordinator_model("opencode", model_id)
