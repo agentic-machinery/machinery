@@ -17,6 +17,7 @@ import pytest
 
 from lu_machinery.dispatcher import cli, host_admission, item_owner, queue, seat_parent, store, task_inputs, worker
 from lu_machinery.fleet_comms import authority, seat_wait
+from lu_machinery.orchestration import dead_worker_state
 from lu_machinery.session_streams import LeaseHolder, SessionStreamDatabase, SessionStreamStore, db
 from lu_machinery.session_streams.t3_code import Seat, T3Code, environment
 from tests.dispatcher.test_queued_start import host as host
@@ -153,6 +154,11 @@ def box(host):
     """The dispatcher as processes. The seat's store is the default one of that scratch host."""
     with (host.repo / "lu_machinery/dispatcher/seat_parent.py").open("a") as overlay:
         overlay.write('\n\ndef _service(**_):\n    return os.environ.get("TEST_SEAT_SERVICE")\n')
+    # The queue's processes leave the seat's service, so they lose its name here as well.
+    waiting = host.repo / "lu_machinery/dispatcher/queue.py"
+    text = waiting.read_text()
+    assert text.count('"NOTIFY_SOCKET", ') == 1
+    waiting.write_text(text.replace('"NOTIFY_SOCKET", ', '"NOTIFY_SOCKET", "TEST_SEAT_SERVICE", '))
     host.tasks.mkdir(exist_ok=True)
     host.streams = Streams(host.repo / db.DEFAULT_RELATIVE_DATABASE)
     host.plain = {key: value for key, value in host.env.items() if key not in CALLER}
@@ -306,6 +312,7 @@ def test_the_kernel_names_the_seat(tmp_path):
 
 def test_only_the_queue_uses_a_waiting_start(streams, monkeypatch):
     """Whoever can read a waiting start gets the rights of the seat that ordered it, or hides its own seat behind it."""
+    monkeypatch.setattr(dead_worker_state, "INITIAL_PID_NAMESPACE", dead_worker_state._pid_namespace())
     env = streams.seat()
     tried = {"pid": os.getppid(), "process_start": worker._identity(os.getppid())}
     ordered = {**ordered_by(env), "submitter": "seat-491", "pid": 1, "process_start": None}
@@ -315,16 +322,21 @@ def test_only_the_queue_uses_a_waiting_start(streams, monkeypatch):
     assert seat_parent.caller(outside, {**plain, "trying": tried}) is None
     assert seat_parent.caller(outside, {**ordered, **tried}).stream == STREAM  # the one waiter of a prepared start
     assert seat_parent.caller(outside, plain) is None
-    another = {"pid": os.getpid(), "process_start": worker._identity(os.getpid())}
+    another = {**tried, "pid": os.getpid()}
     ended = {**tried, "process_start": "gone"}
     damaged = {**ordered, "parent_seat": {"generation": 1}, "trying": tried}
-    for ticket in (ordered, {**ordered, "trying": another}, {**ordered, "trying": ended}, damaged):
+    unread = [{**ordered, "trying": {**tried, "process_start": start}} for start in ("", None)]
+    for ticket in (ordered, {**ordered, "trying": another}, {**ordered, "trying": ended}, damaged, *unread):
         with pytest.raises(seat_parent.SeatRefused):
             seat_parent.caller(outside, ticket)
     become(monkeypatch, env)
-    for ticket in (ordered, plain):
+    for ticket in (ordered, plain, {**ordered, "trying": tried}, {**plain, "trying": tried}):
         with pytest.raises(seat_parent.SeatRefused):
             seat_parent.caller(os.environ, ticket)
+    become(monkeypatch, {})
+    monkeypatch.setattr(dead_worker_state, "INITIAL_PID_NAMESPACE", "another")  # process numbers mean nothing here
+    with pytest.raises(seat_parent.SeatRefused):
+        seat_parent.caller(outside, {**ordered, "trying": tried})
 
     (store.tasks_dir() / "admission-queue").mkdir()
     (store.tasks_dir() / "forged.json").write_text(json.dumps({"run_nonce": "f" * 32}))
@@ -479,6 +491,6 @@ def test_a_damaged_store_proves_nothing_and_stops_no_turn(streams, monkeypatch, 
     streams.store.database.path.write_bytes(b"damaged")
     with pytest.raises(seat_parent.SeatRefused):
         seat_parent.caller(os.environ)
-    turn = {"orchestrator": {"stream": STREAM}}
+    turn = {"run_nonce": "a" * 32, "orchestrator": {"stream": STREAM}}
     worker._take_over_from_seat(turn)
-    assert "adopted_children" not in turn and "unknown" in capsys.readouterr().err
+    assert "adopted_children" not in turn and "DatabaseError" in capsys.readouterr().err

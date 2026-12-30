@@ -92,12 +92,16 @@ def _service(pid: int | None = None, proc: Path = Path("/proc")) -> str | None:
 
 
 def _tried_by_the_queue(ticket: Mapping[str, Any]) -> bool:
-    """Whether the live process that claimed this start in the queue is the parent of this one."""
-    from lu_machinery.dispatcher import queue
+    """Whether the process that claimed this start in the queue is the parent of this one. Unknown is no."""
+    from lu_machinery.orchestration.dead_worker_state import worker_liveness
 
-    # A start that was prepared for later has one waiter of its own, which claims nothing.
-    claimed = dict(ticket.get("trying") or ticket)
-    return claimed.get("pid") == os.getppid() and queue._alive_member(claimed)
+    # A waiter of one start claims nothing: the ticket itself names it.
+    claimed = ticket.get("trying") or ticket
+    if not isinstance(claimed, Mapping) or claimed.get("pid") != os.getppid():
+        return False
+    started = claimed.get("process_start")
+    seen = {"schema_version": 2, "pid": os.getppid(), "process_start": started}
+    return isinstance(started, str) and started != "" and worker_liveness(seen) is True
 
 
 def caller(env: Mapping[str, str], ticket: Mapping[str, Any] | None = None) -> Seat | None:
@@ -106,18 +110,18 @@ def caller(env: Mapping[str, str], ticket: Mapping[str, Any] | None = None) -> S
     A start that waited runs again outside the service, perhaps after the seat has ended. The queue's own
     ``ticket`` then says who ordered it, as it does for a turn, but only to the process that the queue made for it.
     """
-    if ticket is not None and _tried_by_the_queue(ticket):
-        if not (kept := ticket.get(KEY)):
-            return None
-        try:
-            return Seat(ticket["parent_stream"], ticket["submitter"], **kept)
-        except (LookupError, TypeError) as exc:
-            raise SeatRefused(
-                f"seat_not_proved: the waiting start names no whole seat ({type(exc).__name__})"
-            ) from None
     number = _service()
-    if ticket is not None and (number is not None or ticket.get(KEY)):
-        raise SeatRefused("seat_not_proved: only the queue can use a waiting start")
+    if ticket is not None:
+        kept = ticket.get(KEY)
+        if number is None and _tried_by_the_queue(ticket):
+            try:
+                return Seat(ticket["parent_stream"], ticket["submitter"], **kept) if kept else None
+            except (LookupError, TypeError) as exc:
+                raise SeatRefused(
+                    f"seat_not_proved: the waiting start names no whole seat ({type(exc).__name__})"
+                ) from None
+        if number is not None or kept:
+            raise SeatRefused("seat_not_proved: only the queue can use a waiting start")
     if cto_safe_mode.is_worker(env):
         # The seat's service is no parent of a worker: the start that made the worker has ended.
         if number is not None:
