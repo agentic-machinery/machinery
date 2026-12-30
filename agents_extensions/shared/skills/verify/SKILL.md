@@ -5,11 +5,18 @@ description: Run verify_run for the api, sources, or host area, or one real task
 
 # Verify
 
-One command checks the area a change can break. Run it from a machinery checkout. Repeat `--area` to check several at once:
+For a Monitor change, run this from the machinery checkout root before commit and before enqueue.
 
 ```bash
-.venv/bin/python -m lu_machinery.ops.verify_run --area api
+"${LU_PYTHON:-.venv/bin/python}" -m lu_machinery.ops.verify_run --area api --checkout
 ```
+
+It serves this checkout on a temporary loopback port using a private snapshot copy, without a collector or GitHub calls.
+The receipt records `checkout.commit` and `checkout.clean`. Snapshot routes check stored responses. Test changed collectors separately.
+If the server has no store, set `LU_MONITOR_SNAPSHOT_DB` to a local snapshot copy.
+
+For the installed Monitor, omit `--checkout` and run `"${LU_PYTHON:-.venv/bin/python}" -m lu_machinery.ops.verify_run --area api`.
+Without `--checkout`, repeat `--area` to check several areas at once.
 
 | Area | Run when the diff touches | What must hold |
 | --- | --- | --- |
