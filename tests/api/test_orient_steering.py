@@ -1751,18 +1751,22 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
     assert orient_steering.build_brief(ctx, now=_NOW)["running"]["state"] == "unknown"
 
     item = {"task_id": "job", "title": "Repair /home/someone/queue", "started_at": _z(_NOW - timedelta(minutes=5)),
-            "state": "working", "server": "main", "depth": 0, "private": False, "repository": "pub", "project": "Pub", "title_withheld": False}
+            "state": "working", "server": "main", "depth": 0, "private": False, "repository": "pub", "project": "Pub",
+            "title_withheld": False, "progress": "approved",
+            "results": [{"kind": "pull_request", "url": "https://github.com/own/pub/pull/12", "label": "PR #12"}]}
     work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "total": 1, "waiting": 0, "items": [item],
             "server_reports": [{"server": "host-peer", "age_s": 100.4, "complete": True}]}
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, _which: (work, 4.0))
     unconfirmed = orient_steering.build_brief(ctx, now=_NOW)["running"]["items"][0]
-    assert [unconfirmed[name] for name in ("title", "title_withheld", "repository", "project")] == [None, True, None, None]
+    assert [unconfirmed[name] for name in ("title", "title_withheld", "repository", "project", "progress", "results")] == [
+        None, True, None, None, None, []]
 
     monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
     running = orient_steering.build_brief(ctx, now=_NOW)["running"]
     assert (running["state"], running["age_s"], running["total"], running["waiting"]) == ("fresh", 4.0, 1, 0)
     assert running["server_reports"] == [{"server": "host-peer", "age_s": 104, "complete": True}]
     assert (running["items"][0]["age_s"], running["items"][0]["title_withheld"], running["items"][0]["repository"]) == (300, False, "pub")
+    assert (running["items"][0]["progress"], running["items"][0]["results"]) == ("approved", item["results"])
     assert running["items"][0]["title"].startswith("Repair ") and "/home/someone" not in running["items"][0]["title"]
 
     for gap, reason in (({"server_reports": [{"server": "host-peer", "age_s": 1.0, "complete": False}]}, "peer_task_report_incomplete"),
@@ -1787,16 +1791,19 @@ def test_monitor_brief_ended_tasks_say_unknown_and_withhold_an_unconfirmed_title
     empty = orient_steering.build_brief(ctx, now=_NOW)["ended"]
     assert (empty["state"], empty["total"], empty["failed"]) == ("unknown", None, None)
 
-    row = {"task_id": "job", "title": "Repair the queue", "repository": "pub", "project": "Pub", "private": False, "title_withheld": False}
-    private = {**row, "title": None, "private": True, "result": "finished", "code": None}  # private work in a public repository
+    row = {"task_id": "job", "title": "Repair the queue", "repository": "pub", "project": "Pub", "private": False,
+           "title_withheld": False, "progress": "merged",
+           "results": [{"kind": "pull_request", "url": "https://github.com/own/pub/pull/12", "label": "PR #12"}]}
+    private = {**row, "title": None, "private": True, "progress": None, "results": [], "result": "finished", "code": None}  # private work in a public repository
     elsewhere = {**private, "repository": None, "project": "Private project"}
     work = {"readable": True, "complete": True, "read_at": _NOW.isoformat(), "window_hours": 12, "other_servers": [], "total": 1, "failed": 1,
             "items": [{**row, "result": "failed", "code": "crashed"}, {**row, "title": None, "result": "finished", "code": None}, private, elsewhere]}
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (work, 4.0) if which == fleet_workers_router.ENDED_WORK else None)
     held = orient_steering.build_brief(ctx, now=_NOW)["ended"]
-    shown = ("title", "title_withheld", "repository", "project")
+    shown = ("title", "title_withheld", "repository", "project", "progress", "results")
     assert [[item[name] for name in shown] for item in held["items"]] == [
-        [None, True, None, None], [None, False, None, None], [None, False, None, None], [None, False, None, "Private project"]]
+        [None, True, None, None, None, []], [None, False, None, None, None, []],
+        [None, False, None, None, None, []], [None, False, None, "Private project", None, []]]
     monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
     ended = orient_steering.build_brief(ctx, now=_NOW)["ended"]
     assert (ended["state"], ended["total"], ended["failed"]) == ("fresh", 1, 1)

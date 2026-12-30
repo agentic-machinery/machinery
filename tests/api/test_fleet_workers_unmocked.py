@@ -1302,9 +1302,21 @@ def test_ended_work_keeps_typed_refusals_stored_as_crashed(work_store) -> None:
     assert work["items"][0]["code"] == "worker_placement"
 
 
+def _write_bound_prompt(work_store, task_id: str, prompt_text: str) -> None:
+    """Write ``<task_id>.prompt`` and bind its SHA-256 into ``<task_id>.json`` as the dispatcher does."""
+    import hashlib
+
+    raw = prompt_text.encode("utf-8")
+    (work_store.tasks / f"{task_id}.prompt").write_bytes(raw)
+    record_path = work_store.tasks / f"{task_id}.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["prompt_sha256"] = hashlib.sha256(raw).hexdigest()
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+
+
 def test_order_title_extraction_skips_shared_rules_sections_and_odd_headings(work_store) -> None:
-    """Defect class: running/ended rows pick up shared rules, section headings, body prose, or unsanitized/overlong
-    headings instead of the order's own H1 title (or ticket fallback when none is usable)."""
+    """Defect class: running/ended rows pick up shared rules, section headings, appended docs, inline HTML comments,
+    body prose, or unsanitized/overlong headings instead of the order's own H1 title (or ticket fallback)."""
     long_heading = (
         "# " + "Repair the background worker queue cleanly so every waiting task starts on time "
         "without dropping a single valid record or re-reading megabytes of old files across rounds "
@@ -1338,6 +1350,18 @@ def test_order_title_extraction_skips_shared_rules_sections_and_odd_headings(wor
             "Ticket fallback",
             "Ticket fallback",
         ),
+        "appended-docs-only": (
+            "X-Agent: agy/appended-docs-only\n\nFix the thing.\n\n---\n"
+            "## Delivered Onboarding and Runbooks (from `module README`)\n\n"
+            "### Module README: `lu_machinery/storage/windows/README.md`\n\n# Windows Storage README\n",
+            "Ticket fallback",
+            "Ticket fallback",
+        ),
+        "commented-h1": (
+            "# Repair the queue <!-- internal comment --> cleanly\n",
+            "Ticket fallback",
+            "Repair the queue cleanly",
+        ),
         "no-heading": (
             "X-Agent: agy/no-heading\n\nPlease fix the queue right away.\n",
             "Ticket fallback",
@@ -1358,17 +1382,23 @@ def test_order_title_extraction_skips_shared_rules_sections_and_odd_headings(wor
     }
     for idx, (task_id, (prompt_text, ticket_title, _expected)) in enumerate(cases.items(), 1):
         work_store.add(task_id, idx, ticket_title)
-        (work_store.tasks / f"{task_id}.prompt").write_text(prompt_text, encoding="utf-8")
+        _write_bound_prompt(work_store, task_id, prompt_text)
+
+    # Unbound prompt (missing prompt_sha256) and mismatched prompt_sha256 (reused task_id) must fall back to ticket (F1).
+    work_store.add("unbound-prompt", 18, "Unbound ticket")
+    (work_store.tasks / "unbound-prompt.prompt").write_text("# Private successor heading\n", encoding="utf-8")
+    work_store.add("reused-id", 19, "Older public ticket", prompt_sha256="a" * 64)
+    (work_store.tasks / "reused-id.prompt").write_text("# Private successor heading\n", encoding="utf-8")
 
     # Area lead gets its area name from the registry of area owners, not its prompt H1 or ticket.
     work_store.add("lead-monitor", 20, "Monitor epic ticket", orchestrator={"stream": "epic:7919"})
-    (work_store.tasks / "lead-monitor.prompt").write_text("# You own the Monitor: its API and pages\n", encoding="utf-8")
+    _write_bound_prompt(work_store, "lead-monitor", "# You own the Monitor: its API and pages\n")
     # Secondary epic in a multi-epic stream maps to the same area name.
     work_store.add("lead-debt", 21, "Debt epic ticket", orchestrator={"stream": "epic:6943"})
-    (work_store.tasks / "lead-debt.prompt").write_text("# You keep the house in order\n", encoding="utf-8")
+    _write_bound_prompt(work_store, "lead-debt", "# You keep the house in order\n")
     # Review keeps its review title even when its prompt has an H1.
     work_store.add("rev-pr", 22, "Writer ticket", pr=91)
-    (work_store.tasks / "rev-pr.prompt").write_text("# Independent review of PR 91\n", encoding="utf-8")
+    _write_bound_prompt(work_store, "rev-pr", "# Independent review of PR 91\n")
 
     work = workers_collect.running_work(work_store.ctx)
     by_id = {row["task_id"]: row for row in work["items"]}
@@ -1379,6 +1409,8 @@ def test_order_title_extraction_skips_shared_rules_sections_and_odd_headings(wor
             assert title.startswith("Repair the background worker queue")
         else:
             assert by_id[task_id]["title"] == expected, task_id
+    assert by_id["unbound-prompt"]["title"] == "Unbound ticket"
+    assert by_id["reused-id"]["title"] == "Older public ticket"
     assert by_id["lead-monitor"]["title"] == "Monitor: API and pages"
     assert by_id["lead-debt"]["title"] == "Technical debt and hygiene"
     assert by_id["rev-pr"]["title"] == "Review of pull request #91"
@@ -1419,11 +1451,11 @@ def test_private_tasks_and_unconfirmed_repos_withhold_title_progress_and_results
     }, 1.0))
 
     work_store.add("priv-repo", 1, repo=work_store.hidden, worktree_branch="agy/priv-repo", page="a1/lesson-01")
-    (work_store.tasks / "priv-repo.prompt").write_text("# Secret private heading\n", encoding="utf-8")
+    _write_bound_prompt(work_store, "priv-repo", "# Secret private heading\n")
     work_store.add("priv-marked", 2, ticket_source_private=True, worktree_branch="agy/priv-marked", page="a1/lesson-02")
-    (work_store.tasks / "priv-marked.prompt").write_text("# Private marked heading\n", encoding="utf-8")
+    _write_bound_prompt(work_store, "priv-marked", "# Private marked heading\n")
     work_store.add("unconf-task", 3, repo=work_store.unconfirmed, worktree_branch="agy/unconf-task", page="a1/lesson-03")
-    (work_store.tasks / "unconf-task.prompt").write_text("# Unconfirmed public heading\n", encoding="utf-8")
+    _write_bound_prompt(work_store, "unconf-task", "# Unconfirmed public heading\n")
 
     # Default: LOCAL_BRIEF_TITLE_REPOS is empty — nothing private or unconfirmed is shown.
     assert not snapshot_store.LOCAL_BRIEF_TITLE_REPOS
@@ -1462,8 +1494,8 @@ def test_private_tasks_and_unconfirmed_repos_withhold_title_progress_and_results
 
 
 def test_progress_and_results_cover_all_states_and_read_prompt_head_once(work_store, monkeypatch) -> None:
-    """Defect class: progress guesses or misclassifies PR/review/merge states, results omit PR/page links, or a prompt
-    file is re-read on every collector round or read past its bounded prefix."""
+    """Defect class: progress guesses or misclassifies PR/review/merge states (including attributing an earlier branch
+    merge from _pr_indexes to a later task), results omit PR/page links, or a prompt file is re-read on every round."""
     from lu_machinery.api import git_hygiene_router
     from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 
@@ -1483,11 +1515,17 @@ def test_progress_and_results_cover_all_states_and_read_prompt_head_once(work_st
             ],
         }],
     }, 1.0))
-
+    # Earlier merged PR on a reused branch updated after a later task started must NOT attribute merged to the later task (F5).
     now = datetime.now(UTC)
+    monkeypatch.setattr(git_hygiene_router, "_pr_indexes", {
+        slug.lower(): git_hygiene_router._PrIndex(ready=True, complete=True, rows={
+            90: {"number": 90, "state": "merged", "head_ref": "agy/w-plain", "updated_at": now.isoformat().replace("+00:00", "Z")},
+        }),
+    })
+
     work_store.wait("q-wait", 1, review=False, ticket=work_store.card("Waiting task"))
     work_store.add("w-plain", 2, worktree_branch="agy/w-plain")
-    (work_store.tasks / "w-plain.prompt").write_text("# Plain working task\n" + ("x" * (48 * 1024)), encoding="utf-8")
+    _write_bound_prompt(work_store, "w-plain", "# Plain working task\n" + ("x" * (48 * 1024)))
     work_store.add("w-pr-open", 3, worktree_branch="agy/pr-open", page="a1/lesson-01")
     work_store.add("w-pr-red", 4, worktree_branch="agy/pr-red")
     work_store.add("w-pr-rev", 5, worktree_branch="agy/pr-rev")
@@ -1498,15 +1536,15 @@ def test_progress_and_results_cover_all_states_and_read_prompt_head_once(work_st
     work_store.add("w-gone", 10, pid=2**31 - 1)
     work_store.add("w-merged-run", 11, delivery_pr=f"{slug}#106", delivery_merge_sha="a" * 40)
 
-    # Ended tasks: merged via record, open PR, plain finished without PR, deferred.
+    # Ended tasks: merged via record, open PR, plain finished without PR (even with an older merged PR on same branch), deferred.
     work_store.add("e-merged", 12, status="done", finished_at=now.isoformat(),
                    delivery_pr=f"{slug}#107", delivery_merge_sha="b" * 40, page="bio/monomakh")
     work_store.add("e-open", 13, status="done", finished_at=now.isoformat(), worktree_branch="agy/pr-ok")
-    work_store.add("e-plain", 14, status="done", finished_at=now.isoformat())
+    work_store.add("e-plain", 14, status="done", finished_at=now.isoformat(), worktree_branch="agy/w-plain")
     work_store.add("e-deferred", 15, status="failed", pid=None, finished_at=now.isoformat(),
                    never_started_reason="admission_capacity", admission_class="deferred", refusal_reason="subscription_capacity")
 
-    # Verify each prompt is opened at most once across repeated collector rounds, and large prompts are head-only.
+    # Verify each prompt is opened at most once across repeated collector rounds, including >32 KiB prompts.
     workers_collect.reset_workers_payload_cache()
     prompt_opens: list[str] = []
     real_open = os.open
@@ -1521,7 +1559,7 @@ def test_progress_and_results_cover_all_states_and_read_prompt_head_once(work_st
         running_1 = workers_collect.running_work(work_store.ctx)
         opens_after_first = len(prompt_opens)
         running_2 = workers_collect.running_work(work_store.ctx)
-    assert opens_after_first > 0 and len(prompt_opens) == opens_after_first
+    assert opens_after_first == 1 and len(prompt_opens) == opens_after_first
     assert running_1["items"] == running_2["items"]
 
     run_by_id = {row["task_id"]: row for row in running_1["items"]}
@@ -1560,19 +1598,31 @@ def test_progress_and_results_cover_all_states_and_read_prompt_head_once(work_st
 
 
 def test_peer_reports_support_older_releases_multiple_servers_and_reject_private_words(work_store, monkeypatch) -> None:
-    """Defect class: an older peer release without order_title/stream fails validation, a third server is ignored, or
-    a peer report carries private words into the main server."""
+    """Defect class: an older peer release without order_title/stream fails validation, a third server is ignored, an
+    unconfirmed peer sends prompt words across hosts (F2), or a peer report carries private words into main."""
+    from lu_machinery.api import config as api_config
+
     settings = work_store.tasks.parent / "placement-three.json"
     _placement_settings(settings, ("host-peer", "host-third"))
     monkeypatch.setenv(placement.SETTINGS_ENV, str(settings))
 
-    # Generate a newer-release report from host-third (including a public order with an H1 and a private task with an H1).
+    # Generate reports from host-third: without public confirmation no prompt heading leaves the peer (F2);
+    # with public confirmation only confirmed-public work includes order_title, never private or unconfirmed work.
     work_store.add("third-pub", 2, "Third ticket", server=None)
-    (work_store.tasks / "third-pub.prompt").write_text("# Clean the third server cache\n", encoding="utf-8")
-    work_store.add("third-priv", 3, repo=work_store.hidden, server=None)
-    (work_store.tasks / "third-priv.prompt").write_text("# Top secret third work\n", encoding="utf-8")
-    newer_report = _own_report(work_store, monkeypatch)
+    _write_bound_prompt(work_store, "third-pub", "# Clean the third server cache\n")
+    work_store.add("third-unconf", 3, repo=work_store.unconfirmed, server=None)
+    _write_bound_prompt(work_store, "third-unconf", "# Unconfirmed third heading\n")
+    work_store.add("third-priv", 4, repo=work_store.hidden, server=None)
+    _write_bound_prompt(work_store, "third-priv", "# Top secret third work\n")
+    unconfirmed_report = _own_report(work_store, monkeypatch)
+    assert not any(
+        words in json.dumps(unconfirmed_report)
+        for words in ("Clean the third server cache", "Unconfirmed third heading", "Top secret third work")
+    )
+    monkeypatch.setattr(api_config, "BATCH_STATE_DIR", work_store.tasks.parent)
+    newer_report = json.loads(json.dumps(workers_collect.own_work(confirmed_public={work_store.public})))
     assert "Top secret third work" not in json.dumps(newer_report)
+    assert "Unconfirmed third heading" not in json.dumps(newer_report)
     assert "Clean the third server cache" in json.dumps(newer_report)
 
     # Clear local store and synthesize an older-release report from host-peer (no order_title or stream keys).

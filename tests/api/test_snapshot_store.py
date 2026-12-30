@@ -1213,8 +1213,15 @@ def test_local_brief_private_title_opt_in_is_empty_by_default_and_scoped_to_one_
         assert (row["title"], row["progress"], row["results"], row["repository"]) == (None, None, [], None)
 
     monkeypatch.setattr(snapshot_store, "LOCAL_BRIEF_TITLE_REPOS", frozenset({"infra-private"}))
+    # Default caller (such as seat_view) does NOT receive opted-in private titles (F4).
+    seat_brief = brief_template()
+    assert snapshot_store._withhold_unconfirmed_titles(seat_brief, frozenset()) is True
+    for row in seat_brief["running"]["items"]:
+        assert (row["title"], row["progress"], row["results"], row["repository"]) == (None, None, [], None)
+
+    # Local Monitor brief serving gate explicitly enables allow_private_titles=True (title line only).
     opted_brief = brief_template()
-    assert snapshot_store._withhold_unconfirmed_titles(opted_brief, frozenset()) is True
+    assert snapshot_store._withhold_unconfirmed_titles(opted_brief, frozenset(), allow_private_titles=True) is True
     infra, other = opted_brief["running"]["items"]
     assert (infra["title"], infra["progress"], infra["results"]) == ("Rotate infra keys", None, [])
     assert (other["title"], other["progress"], other["results"], other["repository"]) == (None, None, [], None)

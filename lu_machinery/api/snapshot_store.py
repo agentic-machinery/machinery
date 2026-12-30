@@ -1980,10 +1980,13 @@ def may_show_brief_title(repository: str | None, confirmed: Collection[str]) -> 
     )
 
 
-def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs) -> bool:
+def _withhold_unconfirmed_titles(
+    brief: dict[str, Any], confirmed: PublicPairs, *, allow_private_titles: bool = False,
+) -> bool:
     """Drop the titles, project names, progress and results of a stored brief that ``confirmed``, GitHub's latest decision, no longer covers.
 
-    True when one was dropped.
+    ``allow_private_titles`` is enabled only at the local Monitor brief serving gate; all other callers (such as
+    ``seat_view``) keep strictly confirmed-public titles. True when one was dropped.
     """
     sections = [section for name in ("running", "ended", "cloud") if isinstance(section := brief.get(name), dict)]
     public = {key for key, _slug in confirmed}
@@ -1996,7 +1999,7 @@ def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs) 
         titled = item.get("title") is not None
         has_progress = item.get("progress") is not None
         has_results = bool(item.get("results"))
-        if may_show_brief_title(repo if isinstance(repo, str) else None, public):
+        if allow_private_titles and may_show_brief_title(repo if isinstance(repo, str) else None, public):
             if has_progress or has_results:
                 updates: dict[str, Any] = {}
                 if "progress" in item:
@@ -2066,7 +2069,9 @@ def _apply_dynamic_aging(
 
     if spec.aging_kind == "monitor_brief":
         data = _load_json_dict(record.body)
-        if data is None or not _withhold_unconfirmed_titles(data, options.get("confirmed_public") or frozenset()):
+        if data is None or not _withhold_unconfirmed_titles(
+            data, options.get("confirmed_public") or frozenset(), allow_private_titles=True,
+        ):
             return record.body, record.etag, False
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
         return body, compute_etag(body), False

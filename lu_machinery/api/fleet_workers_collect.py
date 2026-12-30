@@ -12,7 +12,7 @@ import stat
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -823,15 +823,19 @@ def _placement_servers() -> tuple[str, ...] | None:
 _CLOCK_SLACK_S = 1.0  # not-a-parameter: a file system stamps a change a little before the clock says so
 _WORK_STATES = {"starting": "starting", "live": "working"}
 _QUEUED = ("waiting", "waiting_gone")
-_BRIEF_HEAD_BYTES = 32 * 1024  # not-a-parameter: bounded prefix read, clears shared rules
+_BRIEF_HEAD_BYTES = 32 * 1024  # not-a-parameter: bounded prefix parsed for title
+_BRIEF_MAX_BYTES = 4 * 1024 * 1024  # not-a-parameter: read bound, matches prior prompt digest cap
 _BRIEF_TITLE_MAX_LEN = 160  # not-a-parameter: matches orient_steering._clean_text
 _AREA_NAMES_TTL_S = 60.0  # not-a-parameter: matches coordinator roster staleness
 _AREA_NAMES_CACHE: dict[str, tuple[float, dict[str, str]]] = {}
 _AREA_NAMES_LOCK = threading.Lock()
-_SHA40_RE, _PR_REF_RE = re.compile(r"^[0-9a-f]{40}$"), re.compile(r"^(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]{0,8})$", re.ASCII)
+_SHA40_RE, _SHA64_RE = re.compile(r"^[0-9a-f]{40}$"), re.compile(r"^[0-9a-f]{64}$")
+_PR_REF_RE = re.compile(r"^(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]{0,8})$", re.ASCII)
 _GITHUB_PR_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100}/pull/[1-9][0-9]{0,8}$", re.ASCII)
 _SAFE_TASK_STEM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
 _RULES_BLOCK_RE = re.compile(r"(?is)<(rules(?:-[a-z0-9_-]+)?)\b[^>]*>.*?(?:</\1>|\Z)")
+_HTML_COMMENT_RE = re.compile(r"(?s)<!--.*?(?:-->|\Z)")
+_APPENDED_DOCS_MARKER = "## Delivered Onboarding and Runbooks ("
 _SKIP_H1 = frozenset({"welcome", "rules core", "how you work", "how we work", "outcome", "cleanup"})
 _INTERNAL_ROW_KEYS = frozenset({"card", "order_title", "stream", "_branches", "_prs", "_merged", "_page", "_title_repo"})
 
@@ -862,35 +866,44 @@ def _clean_brief_title(value: object) -> str | None:
 
 
 @lru_cache(maxsize=2048)
-def _read_brief_title(path: Path, _stamp: tuple[int, int, int]) -> str | None:
-    """Read at most ``_BRIEF_HEAD_BYTES`` once per file version; skip ``<rules...>`` and take the first usable ``# `` line."""
+def _read_brief_title(path: Path, _stamp: tuple[int, int, int]) -> tuple[str, str | None] | None:
+    """Hash ``path`` once per file version (bounded) and parse only its first ``_BRIEF_HEAD_BYTES`` for one ``# `` line."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as handle:
-            head = handle.read(_BRIEF_HEAD_BYTES) if stat.S_ISREG(os.fstat(handle.fileno()).st_mode) else b""
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None
+            head = handle.read(_BRIEF_HEAD_BYTES)
+            digest, total = hashlib.sha256(head), len(head)
+            while chunk := handle.read(_BRIEF_HEAD_BYTES):
+                if (total := total + len(chunk)) > _BRIEF_MAX_BYTES:
+                    return None
+                digest.update(chunk)
     except OSError:
         return None
-    for raw_line in _RULES_BLOCK_RE.sub("", head.decode("utf-8", errors="replace").lstrip("\ufeff")).splitlines():
-        line = raw_line.strip()
-        if not line.startswith("# "):
-            continue
-        heading = line[2:].rstrip("# \t").strip()
-        norm = " ".join(heading.lower().split()).split(" — ", 1)[0].split(" - ", 1)[0].strip(" :;-")
-        if norm not in _SKIP_H1 and (cleaned := _clean_brief_title(heading)) is not None:
-            return cleaned
-    return None
+    text = head.decode("utf-8", errors="replace").lstrip("\ufeff").split(_APPENDED_DOCS_MARKER, 1)[0]
+    for raw_line in _HTML_COMMENT_RE.sub("", _RULES_BLOCK_RE.sub("", text)).splitlines():
+        if (line := raw_line.strip()).startswith("# "):
+            heading = line[2:].rstrip("# \t").strip()
+            norm = " ".join(heading.lower().split()).split(" — ", 1)[0].split(" - ", 1)[0].strip(" :;-")
+            if norm not in _SKIP_H1 and (cleaned := _clean_brief_title(heading)) is not None:
+                return digest.hexdigest(), cleaned
+    return digest.hexdigest(), None
 
 
 def _order_title(record: Mapping[str, Any], tasks_dir: Path | None) -> str | None:
-    task_id = record.get("task_id")
-    if tasks_dir is None or not isinstance(task_id, str) or not _SAFE_TASK_STEM_RE.fullmatch(task_id):
+    task_id, sha = record.get("task_id"), record.get("prompt_sha256")
+    if tasks_dir is None or not isinstance(task_id, str) or not _SAFE_TASK_STEM_RE.fullmatch(task_id) or not isinstance(sha, str) or not _SHA64_RE.fullmatch(sha):
         return None
     brief = tasks_dir / f"{task_id}.prompt"
     try:
         info = brief.stat(follow_symlinks=False)
     except OSError:
         return None
-    return _read_brief_title(brief, (info.st_mtime_ns, info.st_size, info.st_ino)) if stat.S_ISREG(info.st_mode) else None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > _BRIEF_MAX_BYTES:
+        return None
+    found = _read_brief_title(brief, (info.st_mtime_ns, info.st_size, info.st_ino))
+    return found[1] if found is not None and found[0] == sha else None
 
 
 def _private_title_repo(record: Mapping[str, Any], repos: Mapping[str, Any]) -> str | None:
@@ -995,12 +1008,14 @@ def _other_servers() -> list[str]:
     return [name if _publishable_placement_id(name) else "another server" for name in _placement_servers() or ()]
 
 
-def _work_rows(*, tasks_dir: Path | None = None, for_peer: bool = False) -> Callable[..., dict[str, Any]]:
+def _work_rows(
+    *, tasks_dir: Path | None = None, for_peer: bool = False, confirmed_public: Collection[str] = (),
+) -> Callable[..., dict[str, Any]]:
     """What a page may show of one task record: valid identifiers and its accounts, with the public card for :func:`_titled`."""
     catalog = cache(delegate_router._fleet_catalog)
     projects = config.monitor_projects()
 
-    def row(record: Mapping[str, Any], *, review: bool, ended: bool = False) -> dict[str, Any]:
+    def row(record: Mapping[str, Any], *, review: bool, ended: bool = False, queued: bool = False) -> dict[str, Any]:
         claimed, repos = delegate_router._authoritative_task_repository(dict(record)) or record.get("repo"), catalog()
         if claimed in repos:  # a queue ticket holds the registry key alone
             claimed = repos[claimed].local_name
@@ -1012,7 +1027,11 @@ def _work_rows(*, tasks_dir: Path | None = None, for_peer: bool = False) -> Call
             stream = None if (private or review) else orchestrator_stream(record)
         except ValueError:
             stream = None
-        order_title = _order_title(record, tasks_dir) if ((not private and not review and stream is None) or (title_repo is not None and not review)) else None
+        peer_confirmed = (not for_peer) or (repo_key is not None and repo_key in confirmed_public)
+        may_read = (not queued) and not review and (
+            (not private and stream is None and peer_confirmed) or (title_repo is not None)
+        )
+        order_title = _order_title(record, tasks_dir) if may_read else None
         base: dict[str, Any] = {
             **{name: shown[name] for name in ("task_id", "agent", "model", "observed_model", "project",
                                              "claude_account", "agy_account", "research_role")},
@@ -1038,24 +1057,6 @@ def _work_rows(*, tasks_dir: Path | None = None, for_peer: bool = False) -> Call
                 "_page": None if (private or review) else telemetry_emit.page_reference(record.get("page")), "_title_repo": title_repo}
 
     return row
-
-
-def _merged_pr_from_index(slug: str, task_id: str | None, branches: list[str], started_at: str | None) -> int | None:
-    with git_hygiene_router._pr_indexes_lock:
-        index = git_hygiene_router._pr_indexes.get(slug.lower())
-    if index is None:
-        return None
-    started, branch_set = panel_values.parse_iso_datetime(started_at) if isinstance(started_at, str) else None, set(branches)
-    with index.state:
-        if not (index.ready and index.complete) or index.failure is not None:
-            return None
-        return max((
-            num for row in index.rows.values()
-            if row.get("state") == "merged" and isinstance(head := row.get("head_ref"), str) and head
-            and (head in branch_set if branch_set else bool(task_id) and head.rsplit("/", 1)[-1] == task_id)
-            and (started is None or ((upd := panel_values.parse_iso_datetime(row.get("updated_at"))) is not None and upd >= started))
-            and type(num := row.get("number")) is int and 0 < num < 1_000_000_000
-        ), default=None)
 
 
 def _open_pr_maps(ctx: MonitorContext, confirmed: set[str], slug_by_key: dict[str, str]) -> tuple[
@@ -1131,19 +1132,17 @@ def _titled(ctx: MonitorContext) -> Callable[..., dict[str, Any]]:
         record_merged, dslug = bool(row.get("_merged")), display_slug_by_key.get(repo_key, slug_by_key[repo_key])
         cands = [*(p for b in branches for p in open_by_branch.get((repo_key, b), ())), *(open_by_task.get((repo_key, task_id), ()) if task_id else ()), *(p for n in pr_numbers if (p := open_by_number.get((repo_key, n))) is not None)]
         open_pr = max((p for p in cands if type(p.get("number")) is int), key=lambda p: p["number"], default=None)
-        idx_merged = None if (record_merged or open_pr is not None) else _merged_pr_from_index(slug_by_key[repo_key], task_id, branches, row.get("started_at"))
 
         pr_entries = [
             *([(raw_u if isinstance(raw_u := open_pr.get("url"), str) else f"https://github.com/{dslug}/pull/{open_pr['number']}", open_pr["number"])] if open_pr is not None else []),
             *((f"https://github.com/{dslug}/pull/{n}", n) for n in pr_numbers),
-            *([(f"https://github.com/{dslug}/pull/{idx_merged}", idx_merged)] if idx_merged is not None else []),
         ]
         results = list(dict.fromkeys((u, n) for u, n in pr_entries if _GITHUB_PR_URL_RE.fullmatch(u)))
         res_rows = [{"kind": "pull_request", "url": u, "label": f"PR #{n}"} for u, n in results]
         if isinstance(page_ref := row.get("_page"), str) and page_ref:
             res_rows.append({"kind": "page", "url": f"/pages?page={page_ref}", "label": page_ref})
 
-        if record_merged or (open_pr is None and idx_merged is not None):
+        if record_merged:
             progress: str | None = "merged"
         elif open_pr is not None:
             ci, rev = open_pr.get("ci"), open_pr.get("review")
@@ -1158,13 +1157,14 @@ def _titled(ctx: MonitorContext) -> Callable[..., dict[str, Any]]:
 
 
 def _store_work(
-    active: Iterable[tuple[Path, dict[str, Any]]], queued: Iterable[dict[str, Any]], *, tasks_dir: Path | None = None, for_peer: bool = False,
+    active: Iterable[tuple[Path, dict[str, Any]]], queued: Iterable[dict[str, Any]], *, tasks_dir: Path | None = None,
+    for_peer: bool = False, confirmed_public: Collection[str] = (),
 ) -> tuple[dict[str, dict[str, Any]], bool, bool]:
     """The rows of one task store by task, each with its ``parent``; whether all its records and all its tickets fit."""
-    shown = _work_rows(tasks_dir=tasks_dir, for_peer=for_peer)
+    shown = _work_rows(tasks_dir=tasks_dir, for_peer=for_peer, confirmed_public=confirmed_public)
 
-    def row(record: Mapping[str, Any], *, state: str, review: bool, parent: object) -> dict[str, Any]:
-        return {**shown(record, review=review), "state": state, "review": review,
+    def row(record: Mapping[str, Any], *, state: str, review: bool, parent: object, queued: bool = False) -> dict[str, Any]:
+        return {**shown(record, review=review, queued=queued), "state": state, "review": review,
                 "parent": parent if isinstance(parent, str) else None, "limits": [], "server": _work_server(record)}
 
     items: dict[str, dict[str, Any]] = {}
@@ -1181,7 +1181,7 @@ def _store_work(
             continue
         try:
             item = row({**start, "started_at": start["queued_at"]}, state="waiting" if start["waiter_alive"] else "waiting_gone",
-                       review=start["review"] is True, parent=start.get("submitter"))
+                       review=start["review"] is True, parent=start.get("submitter"), queued=True)
             if not isinstance(start["limits"], list):
                 raise TypeError("limits")
             item["limits"] = [limit for limit in start["limits"] if re.fullmatch(r"[a-z_]{1,64}", limit)]
@@ -1220,10 +1220,11 @@ def _own_active_records(tasks_dir: Path) -> tuple[list[tuple[Path, dict[str, Any
     return active, not failures
 
 
-def own_work() -> dict[str, Any] | None:
+def own_work(*, confirmed_public: Collection[str] = ()) -> dict[str, Any] | None:
     """The running, starting and queued tasks of this server's own store for its report, or None when it is unreadable.
 
-    The report goes to the main server alone, which looks up the titles. Private work has no card in it.
+    The report goes to the main server alone, which looks up the titles. Private work has no card in it, and prompt
+    headings leave a server only when ``confirmed_public`` confirms that repository is currently public on GitHub.
     """
     tasks_dir = delegate_router._tasks_dir()
     try:
@@ -1237,7 +1238,9 @@ def own_work() -> dict[str, Any] | None:
             if tasks_dir.is_symlink():
                 return None
             active, records_readable = _own_active_records(tasks_dir)
-        items, complete, queue_readable = _store_work(active, queued, tasks_dir=tasks_dir, for_peer=True)
+        items, complete, queue_readable = _store_work(
+            active, queued, tasks_dir=tasks_dir, for_peer=True, confirmed_public=confirmed_public,
+        )
     except (OSError, RuntimeError, ValueError):
         return None
     return {
