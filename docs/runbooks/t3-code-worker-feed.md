@@ -38,8 +38,13 @@ running workers stand below. The feed does not place a worker under its own
 coordinator. T3's experimental thread groups (Labs) might allow that. They are
 untried here.
 
+- A worker is listed once its record shows a process. A start that the dispatcher
+  refused or put off is not listed, whatever the reason. If it begins later, it
+  appears then. A run that began and failed is `failed`, also when it broke while
+  its place was set up. A record without the field `pid` counts as begun. Rows of an
+  older map that never began are archived in the first pass.
 - No state word means the dispatcher reports a running worker. `waits` includes
-  startup, settlement, missing or damaged records and unknown states.
+  settlement, missing or damaged records and unknown states.
 - `done` requires an explicit successful result and finish time. It settles
   after ten minutes. `failed` settles after the next recorded open.
 - Everything live is always listed. Of the last 2 hours the list keeps the 20
