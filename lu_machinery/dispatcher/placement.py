@@ -81,6 +81,7 @@ WEIGHTS = {"prefer": 1.5, "normal": 1.0, "less_often": 0.5, "manual_only": 0.0}
 # Files a seal may list besides declared result files; the parser reads the first three in full.
 PARSER_INPUTS = ("stdout", "stderr", "final")
 RECEIPT_BLOB = "receipt"
+STOPPED_IN_APP_EXIT = 126  # not-a-parameter: the placed supervisor's exit status after a Stop in T3 Code
 AUDIT_BLOB = "change-audit"
 SOURCES_BLOB = "sources-capture"
 DELIVERY_BLOB = "final-delivery"
@@ -254,6 +255,7 @@ class CheckReply:
     launches: Mapping[int, LaunchState]
     # Advisory only. Older peers and unreadable samples provide no times.
     output: Mapping[int, tuple[str, str | None]] = field(default_factory=dict)
+    conversations: frozenset[int] = frozenset()  # launches that have a T3 Code conversation of their own
 
 
 @dataclass(frozen=True)
@@ -2771,8 +2773,11 @@ class PlacementRun:
             raise PlacementImportRefused("seal_invalid", "no file list")
         # A read-only run is trusted through its write-boundary receipt. A write run has no boundary (it runs as
         # main runs a write worker), so it lists no receipt; main checks its commits itself before landing them.
+        # A run that was stopped in T3 Code settles as cancelled and nothing of it is used, so it needs no receipt:
+        # its boundary may have ended before it wrote one.
+        stopped = seal.get("stopped_in_app") is True and seal.get("exit_status") == STOPPED_IN_APP_EXIT
         bounded = record["mode"] == "read-only"
-        if bounded and RECEIPT_BLOB not in files:
+        if bounded and RECEIPT_BLOB not in files and not stopped:
             # No boundary ran: the peer's exec ended first and wrote why to its sealed stderr (#2325).
             tail = self._no_receipt_stderr(h, n, files.get("stderr"), deadline, staged)
             raise PlacementImportRefused("seal_invalid", stderr_tail=tail)
@@ -2824,7 +2829,7 @@ class PlacementRun:
             session_doc = session_retention.validate_session_record(raw_session)
         tests = (_test_counts(_load_json((staged / TEST_ARTIFACTS_BLOB).read_bytes(), "artifacts_invalid"))
                  if TEST_ARTIFACTS_BLOB in files else None)
-        boundary = self._verify_receipt(record, launch, staged) if bounded else None
+        boundary = self._verify_receipt(record, launch, staged) if bounded and not stopped else None
         _artifact_paths(files, staged, bounded=bounded)
         if DELIVERY_BLOB in files:
             validate_final_delivery(_load_json((staged / DELIVERY_BLOB).read_bytes(), "delivery_invalid"),
@@ -2838,6 +2843,7 @@ class PlacementRun:
             current["launches"][str(n)].update(
                 state="imported", exit_status=exit_status, boundary=boundary, memory=memory, tasks=tasks,
                 change_capture=capture,
+                **({"stopped_in_app": True} if stopped else {}),
                 **({"test_artifacts": tests} if tests else {}),
                 **({"session": session_doc} if session_doc is not None else {}),
                 files={name: {"size": entry["size"], "sha256": entry["sha256"]}
@@ -3049,6 +3055,7 @@ class RemoteChild:
         self._next_wait_check = run.clock.now()
         self._watch: LaunchWatch | None = None
         self.on_output_sample: Callable[[int, str, str | None], None] | None = None
+        self.conversation = False  # T3 Code shows this launch, so the worker view must not
 
     def poll(self) -> int | None:
         if self.returncode is not None:
@@ -3101,6 +3108,7 @@ class RemoteChild:
         if not _check_reply_valid(reply):
             self.run._quarantine("check_invalid")  # the same evidence reconciliation treats as invalid
             raise PlacementImportRefused("check_invalid")
+        self.conversation = self.conversation or self.n in reply.conversations
         state = reply.launches.get(self.n)
         if state is None:
             # The server no longer knows a started launch: no evidence can ever arrive, so end typed.
@@ -3617,6 +3625,7 @@ class FakeProvider:
     hold_cgroup: bool = False  # a double-forked child keeps the cgroup until ``release_cgroup``
     memory: Mapping[str, Any] | None = None  # optional seal memory evidence; None simulates an older peer seal
     tasks: Mapping[str, Any] | None = None  # the same for the seal's task counts
+    stopped_in_app: bool = False  # the seal's word that a Stop file of T3 Code was there
 
 
 @dataclass
@@ -3718,6 +3727,8 @@ class InProcessHands:
             payload["memory"] = dict(unit.provider.memory)
         if unit.provider.tasks is not None:
             payload["tasks"] = dict(unit.provider.tasks)
+        if unit.provider.stopped_in_app:
+            payload["stopped_in_app"] = True
         unit.seal = json.dumps(payload).encode()
 
     def _finish(self, unit: _Unit, service_result: str) -> None:

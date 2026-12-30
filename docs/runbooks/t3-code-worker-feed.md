@@ -40,6 +40,8 @@ untried here.
 
 - No state word means the dispatcher reports a running worker. `waits` includes
   startup, settlement, missing or damaged records and unknown states.
+- A run with a conversation of its own, see the [worker layer](../t3-code/worker-layer.md),
+  is left out here. A row that it had is archived.
 - `done` requires an explicit successful result and finish time. It settles
   after ten minutes. `failed` settles after the next recorded open.
 - Everything live is always listed. Of the last 2 hours the list keeps the 20
@@ -99,14 +101,16 @@ needs this file. Supervise one instance per server.
 The loop polls the hot task directory at the Fleet seat wait interval
 (`seat_wait.poll_interval_seconds`, also the MCP timeout). It opens only records
 that are recent, unfinished in its own map, or missing from the dispatcher's
-index of settled records. If that index is missing or old, or the directory
-cannot be listed, the loop finds no new workers and prints `worker feed
-incomplete, retrying`. The rows that it has are kept. The next start of a worker
-renews the index. The loop checks the archive for missing tracked runs and looks
-for unexpired queued or claimed questions without consuming them. T3 launches
-are idle. Each composer turn starts a short
-ACP handler. The provider uses the active run's original web or mobile message,
-ignoring ACP prompt instructions. No model is needed.
+index of settled records. If that index is missing or old while the directory
+holds records from before the recent hours, or if the directory cannot be listed,
+the loop finds no new workers and prints `worker feed incomplete, retrying`.
+Recent records are opened with or without the index, at most 2,000 in a pass.
+The rows that it has are kept. The next start of a worker renews the index. The
+loop checks the archive for missing tracked runs and looks for unexpired queued
+or claimed questions without consuming them. T3 launches are idle. Each
+composer turn starts a short ACP handler. The provider uses the active run's
+original web or mobile message, ignoring ACP prompt instructions. No model is
+needed.
 
 ## Recover or switch off
 

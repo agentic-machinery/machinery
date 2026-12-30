@@ -3509,6 +3509,7 @@ def _read_own_cgroup_memory_stats() -> dict[str, int | None] | None:
 
 
 _PLACED_RUNAWAY_EXIT = 125
+_PLACED_STOP_EXIT = placement.STOPPED_IN_APP_EXIT
 
 
 class _WorkerRunaway(Exception):
@@ -3758,7 +3759,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                         peer_state: Path, blobs: Mapping[str, bytes],
                         put_quota_bytes: int = placement.PlacementSettings.upload_budget_bytes) -> int:
     """Peer unit entry point. Build the provider launch from the verified upload."""
-    from lu_machinery.dispatcher import checks, hands_serve, output_schema
+    from lu_machinery.dispatcher import checks, hands_serve, output_schema, t3_backend
 
     request = placement.validate_request(blobs, task_id, run_nonce, put_quota_bytes=put_quota_bytes)
     needs_sources = agy_sandbox.placed_sources_required(request["agent"], request["options"], prompt=blobs["prompt"])
@@ -3869,7 +3870,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             placement._write_json(path, record, root=run_dir)
         if launch_number == 1:  # A Claude login retry keeps this checkout and its already seeded transcript.
             _prepare_native_session(spec)
-        invocation = _admit_invocation(spec, _build_invocation(spec, placed_tasks=state_dir), record)
+        invocation = admitted = _admit_invocation(spec, _build_invocation(spec, placed_tasks=state_dir), record)
         launch_env = dict(invocation.env)
         if start is None:
             if refusal := providers.read_only_refusal(spec.agent, invocation.env):
@@ -3885,6 +3886,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
         stdout_path = run_dir / "stdout"
         initial = _read_own_cgroup_memory_stats()
         runaway_check = _runaway_check(initial["oom_kill"] if initial else None)
+        conversation = t3_backend.open_run(peer_state, spec, record, launch_number, admitted)
         with (tempfile.TemporaryFile(dir=ensure_scratch_root()) as stdin, stdout_path.open("xb") as out,
               (run_dir / "stderr").open("xb") as err):
             stdin.write(invocation.stdin or b"")
@@ -3909,6 +3911,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
 
             def checkpoint() -> None:
                 runaway_check()
+                if conversation is not None:
+                    conversation.checkpoint()
                 report(record.get("last_output_at"))
 
             def sample() -> None:
@@ -3949,12 +3953,19 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 # The peer owns the limit. Send the trip sample through the existing sealed launch.
                 err.write(f"\nworker_runaway {exc.kills} {exc.tasks} {exc.limit}\n".encode("ascii"))
                 return _PLACED_RUNAWAY_EXIT
+            except t3_backend.Stopped:
+                if start is not None:
+                    child.terminate()  # no launcher has a receipt to write, and a write worker must not go on editing
+                _end_lingering(child, spec)
+                return _PLACED_STOP_EXIT
             except DeadlineExpired:
                 child.terminate()
                 return 124
             finally:
                 if child.returncode is None:
                     _end_lingering(child, spec)
+                if conversation is not None:
+                    conversation.close()
     finally:
         _mark_provider_ended(record, path)
         retain_sources = spec.mode == "read-only" and providers.is_ukrainian_content_task(spec.options)
@@ -4773,6 +4784,10 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
                 stderr.write_bytes(match[0])
                 run.abandon("failed", stop.record_stop(record))
                 return
+    # The exit code alone can be the provider's own, and stderr is open to its commands. The peer's seal names the Stop.
+    if code == _PLACED_STOP_EXIT and run.read()["launches"][str(n)].get("stopped_in_app") is True:
+        run.abandon("cancelled", "stopped_in_app")
+        return
     # Keep the original stream for the provider parser. Only a bounded, redacted diagnostic leaves
     # staging on a failed launch, even when the provider never opened stdout.
     output_text = output.decode(errors="replace")
@@ -5074,6 +5089,10 @@ def _supervise_placed_provider(run: placement.PlacementRun, spec: TaskSpec, reco
         def checkpoint():
             if cancelled():
                 raise _Cancelled()
+            if remote is not None and remote.conversation and not record.get("t3_conversation"):
+                record["t3_conversation"] = True  # ``t3_worker_feed`` leaves this run out
+                with contextlib.suppress(OSError, ValueError):
+                    store.replace(record, path, require_existing=True)
 
         silence = dispatch_settle.SilenceWatch(spec.task_id, record["run_nonce"], spec.agent)
 
@@ -5110,6 +5129,8 @@ def _supervise_placed_provider(run: placement.PlacementRun, spec: TaskSpec, reco
                 if not run.cancel_marked():
                     run.cancel(record["run_nonce"])
                 return
+            if remote.conversation:  # a short run can end before the next checkpoint
+                record["t3_conversation"] = True
             _settle_placed_provider(run, spec, record, remote, stdout, stderr, schema)
             if remote.n != 1 or not record.get("claude_login_retry"):
                 return

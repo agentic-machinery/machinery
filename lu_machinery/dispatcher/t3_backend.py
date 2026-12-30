@@ -1,0 +1,437 @@
+"""Show a placed Claude or Codex run as a conversation in T3 Code v0.1.18, and take its Stop.
+
+The dispatcher starts, watches and settles the provider exactly as without T3 Code. T3 Code starts
+this module once more as an ACP program. That connector reads the run's own files, so losing T3
+Code, or an answer from it, cannot start, delay, end or double a worker. Only a Stop that T3 Code
+has recorded travels back, as one file that the run's supervisor looks for. A worker's words are shown
+only for the projects that the settings name. For every other run the conversation shows the state alone.
+
+The connector holds the memory of one process for each worker. It imports the T3 client only for a Stop.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fnmatch
+import json
+import os
+import re
+import select
+import sys
+import threading
+import uuid
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from lu_machinery.common import json_depth
+from lu_machinery.dispatcher import placement_base as placement
+from lu_machinery.secret_redactor import redact_text
+
+if TYPE_CHECKING:
+    from lu_machinery.dispatcher.types import Invocation, TaskSpec
+
+INSTANCE = "acpRegistry_dispatch"
+_MODEL_FLAG = {"claude": "--model", "codex": "-m"}
+_KEY = r"([0-9a-f]{24})-([1-9][0-9]{0,3})"  # a run's hash and its launch number
+_DEPTH = 64  # not-a-parameter: parser bound for nested provider and ACP events
+_CALL_S = 10  # not-a-parameter: bound one local request to T3 Code
+_RETRY_S = 10  # not-a-parameter: pause before a lost launch is asked for again
+_POLL_S = 1.0  # not-a-parameter: how often the connector looks for new output
+_STOP_ANSWER_S = 7.0  # not-a-parameter: T3 Code v0.1.18 gives an ACP agent 10 seconds to confirm a Stop
+_ITEMS = 100  # not-a-parameter: the largest page that T3 Code v0.1.18 returns
+_PAGES = 50  # not-a-parameter: ends a search for a Stop if T3 Code never says that a page is the last
+_LINE_BYTES = 1 << 20  # not-a-parameter: longest provider event that is shown
+_NOTE = "This conversation shows a running worker. Messages do not reach it. Stop ends it.\n\n"
+_SILENT = "This conversation shows only the state of a running worker. Messages do not reach it. Stop ends it.\n\n"
+_UNSUPPORTED = {"code": -32601, "message": "Unsupported method"}
+_ENDED = "This worker has ended. The dispatcher has its result."
+
+
+class Stopped(Exception):
+    """The run was stopped in the app."""
+
+
+# --- The run's supervisor ---
+
+
+def _settings(root: Path) -> dict[str, Any] | None:
+    try:
+        settings = placement._read_json(root / "settings.json")
+        port, tasks = settings["port"], settings["tasks"]
+        if type(port) is not int or not isinstance(tasks, list) or not all(isinstance(t, str) for t in tasks):
+            raise ValueError
+        words = settings.get("words", [])
+        if not isinstance(words, list) or not all(isinstance(origin, str) for origin in words):
+            raise ValueError
+        return dict(port=port, tasks=tasks, token=Path(settings["token"]), project=str(settings["project"]), words=words)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, LookupError, TypeError, RecursionError):
+        # A view that is wrongly set up must never keep an order from starting.
+        print("t3: unreadable settings, no conversation", file=sys.stderr)
+        return None
+
+
+def _same_model(agent: str, ordered: str, started: str) -> bool:
+    """An advised Claude run starts with the catalog name of its ordered alias, so compare the catalog names."""
+    if started == ordered:
+        return True
+    if agent != "claude":
+        return False
+    from lu_machinery.dispatcher.providers.claude import model_id
+
+    # What follows the name, as in ``haiku[1m]``, sets the context size and has to stay.
+    return model_id(ordered) is not None and (model_id(ordered), ordered.partition("[")[1:]) == (
+        model_id(started), started.partition("[")[1:])
+
+
+def _default_claude_login(env: Mapping[str, str]) -> bool:
+    """Whether Claude would use the host's own login. The dispatcher does not probe it, so it leaves no receipt."""
+    from lu_machinery.agent_runtime import attempt_boundary, codex_accounts
+
+    home = Path.home()
+    if any(env.get(name) for name in attempt_boundary._CLAUDE_AMBIENT_AUTH_ENV):
+        return False  # each of these wins over a login
+    login = home / ".claude"
+    own = [login / ".credentials.json"]
+    with contextlib.suppress(ValueError):  # without a recorded owner there is no shared view of the login
+        owner = attempt_boundary._claude_config_account_uuid(home / ".claude.json")
+        own.append(login / codex_accounts._access_name(owner or "") / ".credentials.json")
+    used = Path(env.get("CLAUDE_CONFIG_DIR") or Path(env.get("HOME") or home) / ".claude") / ".credentials.json"
+    return used.resolve() in [path.resolve() for path in own]
+
+
+def verify(spec: TaskSpec, invocation: Invocation, record: dict[str, Any]) -> None:
+    """Refuse a start whose sign-in or model is not the ordered one. Takes the launch before a sandbox wraps it."""
+    argv, flag = invocation.argv, _MODEL_FLAG[spec.agent]
+    if argv.count(flag) != 1 or not _same_model(spec.agent, spec.model, "".join(argv[argv.index(flag) + 1:][:1])):
+        raise placement.PlacementError("t3_model_mismatch")
+    if spec.agent == "codex":
+        from lu_machinery.agent_runtime import codex_accounts
+
+        ordered = spec.codex_account or codex_accounts.DEFAULT_CODEX_ACCOUNT
+        if codex_accounts.codex_account_of_environment(invocation.env) != ordered:
+            raise placement.PlacementError("t3_account_mismatch")
+        return
+    from lu_machinery.agent_runtime.attempt_boundary import DEFAULT_CLAUDE_ACCOUNT
+
+    if spec.claude_account in (None, DEFAULT_CLAUDE_ACCOUNT):
+        proved = _default_claude_login(invocation.env)
+    else:
+        receipt = record.get("claude_account_auth") or {}
+        proved = receipt.get("label") == spec.claude_account and receipt.get("verified") is True
+    if not proved:
+        raise placement.PlacementError("t3_account_mismatch")
+
+
+def _words_allowed(run: Path, spec: TaskSpec, settings: dict[str, Any]) -> bool:
+    """Whether the worker's words may stand in the app. Everything that is not known to be allowed is refused.
+
+    The project decides, by the origin that the dispatcher recorded for the run. A run with a staged input, a
+    session of an earlier run or a data class that is not public shows its state only, whatever its project.
+    """
+    try:
+        origin = placement._read_json(run / "run.json")["origin_url"]
+        staged = placement._read_json(run / "inputs" / "data" / "spec").get("staged_inputs")
+    except (OSError, ValueError, LookupError, RecursionError):
+        return False
+    return (origin in settings["words"] and not staged and "continuation" not in spec.options
+            and spec.options.get("data_class", "public-").startswith("public-"))
+
+
+class Conversation:
+    """The supervisor's side: ask for the conversation beside the running provider, and look for a Stop."""
+
+    def __init__(self, root: Path, key: str, spec: TaskSpec, settings: dict[str, Any]) -> None:
+        self.stop_file = root / f"{key}.stop"
+        self.ended = threading.Event()
+        self.arguments = dict(
+            projectId=settings["project"], clientRequestId=key, title=f"{spec.agent} · {spec.mode} · {key[:6]}",
+            modelSelection=dict(instanceId=INSTANCE, model=spec.model), message=f"Dispatch {key}",
+            workspaceStrategy=dict(type="root"),  # else T3 Code v0.1.18 makes a worktree for each conversation
+        )
+        self.settings = settings
+        threading.Thread(target=self._launch, name="t3-conversation", daemon=True).start()
+
+    def _launch(self) -> None:
+        # Imported here: the connector shares this module and must stay small.
+        from lu_machinery.fleet_comms.t3_worker_feed import _UNAVAILABLE, Local
+
+        client = Local(self.settings["port"], self.settings["token"], self.settings["project"], _CALL_S)
+        target = {name: self.arguments[name] for name in ("projectId", "clientRequestId")}
+        while not self.ended.is_set():
+            with contextlib.suppress(*_UNAVAILABLE):
+                # T3 Code derives the conversation from this client and the key, so asking again finds the first one.
+                receipt = client.call("launch", **self.arguments)
+                # An answer alone does not prove it. Read back that this key has one conversation, and that it is ours.
+                item, = [row for old in (False, True) for row in client.call("list", **target, archived=old)["threads"]]
+                if (item["threadId"], item["providerInstanceId"], item["projectId"]) == (
+                        receipt["threadId"], INSTANCE, target["projectId"]):
+                    return
+            self.ended.wait(_RETRY_S)
+
+    def checkpoint(self) -> None:
+        if self.stop_file.exists():
+            raise Stopped
+
+    def close(self) -> None:
+        self.ended.set()
+
+
+def open_run(peer: Path, spec: TaskSpec, record: dict[str, Any], number: int,
+             invocation: Invocation) -> Conversation | None:
+    """A conversation for this launch if the settings name its order. Without the settings nothing changes."""
+    root = peer / "t3"
+    settings = _settings(root)
+    if (settings is None or spec.agent not in _MODEL_FLAG
+            or not any(fnmatch.fnmatchcase(spec.task_id, pattern) for pattern in settings["tasks"])):
+        return None
+    verify(spec, invocation, record)
+    h = placement.run_hash(spec.task_id, record["run_nonce"])
+    with contextlib.suppress(OSError):
+        for old in root.iterdir():
+            if (match := re.match(_KEY + r"\.", old.name)) and not (peer / "runs" / match[1]).exists():
+                old.unlink(missing_ok=True)  # the run was released
+    if _words_allowed(peer / "runs" / h, spec, settings):
+        with contextlib.suppress(OSError):  # without this file the connector shows the state only
+            (root / f"{h}-{number}.words").touch(mode=0o600)
+    return Conversation(root, f"{h}-{number}", spec, settings)
+
+
+# --- The connector, started by T3 Code ---
+
+
+def _messages(event: object) -> Iterator[str]:
+    """What one line of the provider's output says. Unknown shapes say nothing."""
+    if not isinstance(event, dict):
+        return
+    message, item = event.get("message"), event.get("item")
+    if event.get("type") == "assistant" and isinstance(message, dict) and isinstance(message.get("content"), list):
+        for block in message["content"]:
+            if isinstance(block, dict) and block.get("type") == "text":
+                yield f"{block.get('text')}\n\n"
+            elif isinstance(block, dict) and block.get("type") == "tool_use":
+                yield f"`{block.get('name')}`\n\n"
+    elif event.get("type") == "item.completed" and isinstance(item, dict):
+        if item.get("type") == "agent_message":
+            yield f"{item.get('text')}\n\n"
+        elif item.get("type") in ("command_execution", "mcp_tool_call", "file_change"):
+            yield f"`{item['type']}`\n\n"
+
+
+class Worker:
+    """One launch as its files show it. Everything here may be read by any number of connectors."""
+
+    def __init__(self, root: Path, key: str, cgroups: Path = Path("/sys/fs/cgroup")) -> None:
+        match = re.fullmatch(_KEY, key)
+        if match is None:
+            raise ValueError("not a launch")
+        self.run = root / "runs" / match[1]
+        self.launch = self.run / "launches" / match[2]
+        self.state = root / "t3" / f"{key}.json"
+        self.stop_file = self.state.with_suffix(".stop")
+        self.words = self.state.with_suffix(".words").exists()  # the supervisor decided it before the start
+        self.cgroups = cgroups
+
+    def claim(self, thread: str) -> int:
+        """Bind the first conversation to this launch. Returns how much of the output it has shown."""
+        if not self.launch.is_dir():
+            raise FileNotFoundError(self.launch)
+        with contextlib.suppress(FileExistsError):
+            placement._write_json(self.state, {"thread": thread, "shown": 0}, root=self.state.parent, exclusive=True)
+        bound = placement._read_json(self.state)
+        if bound["thread"] != thread:
+            raise ValueError("another conversation shows this worker")
+        return int(bound["shown"])
+
+    def read(self, shown: int) -> Iterator[tuple[int, str]]:
+        """Each new message with the position after it. An unfinished last line waits."""
+        if not self.words:
+            return
+        try:
+            stream = (self.launch / "out" / "stdout").open("rb")
+        except FileNotFoundError:
+            return
+        with stream:
+            stream.seek(shown)
+            while line := stream.readline(_LINE_BYTES):
+                text = ""
+                if line.endswith(b"\n"):
+                    with contextlib.suppress(ValueError, RecursionError):  # the dispatcher judges the stream, not this
+                        text = "".join(_messages(json_depth.loads(line, max_depth=_DEPTH)))
+                elif len(line) < _LINE_BYTES:
+                    return
+                else:
+                    while not line.endswith(b"\n"):
+                        if not (line := stream.readline(_LINE_BYTES)):
+                            return
+                yield stream.tell(), redact_text(text) or ""
+
+    def end(self) -> dict[str, Any] | None:
+        """How the run ended, once its unit is proved gone. The seal is written after the main process exits."""
+        try:
+            cgroup = placement._read_json(self.launch / "gate.json")["cgroup"]
+            if (self.cgroups / str(cgroup).lstrip("/")).exists():
+                return None
+            status = placement._read_json(self.launch / "seal")["exit_status"]
+        except FileNotFoundError:
+            status = None  # released, or the server restarted under it
+        if self.stop_file.exists() or (self.run / "fence").exists():
+            return {"result": {"stopReason": "cancelled"}}
+        if status == 0:
+            return {"result": {"stopReason": "end_turn"}}
+        if status is None:
+            return _said(_ENDED)
+        return {"error": {"code": -32000, "message": f"The worker ended with exit status {status}."}}
+
+
+def _said(text: str) -> dict[str, Any]:
+    return {"say": text, "result": {"stopReason": "end_turn"}}
+
+
+def _find(root: Path, thread: str, text: str) -> str | None:
+    """The launch of this conversation. T3 Code's own prompt after a restart does not name it."""
+    for state in (root / "t3").glob("*.json"):
+        with contextlib.suppress(FileNotFoundError):  # the next start removes the files of released runs
+            if re.fullmatch(_KEY, state.stem) and placement._read_json(state).get("thread") == thread:
+                return state.stem
+    match = re.search(rf"\bDispatch {_KEY}\b", text)
+    return f"{match[1]}-{match[2]}" if match else None
+
+
+def _stop_recorded(root: Path, thread: str) -> bool:
+    """T3 Code also cancels a turn to restart it with a typed message. It records only a Stop, before it cancels.
+
+    The record can be older than the newest page, so read back to the start of the conversation.
+    """
+    from lu_machinery.fleet_comms.t3_worker_feed import _UNAVAILABLE, Local
+
+    settings = _settings(root / "t3")
+    if settings is None:
+        raise RuntimeError("no settings")
+    client = Local(settings["port"], settings["token"], settings["project"], 2)  # not-a-parameter: part of those 10 seconds
+    before: dict[str, int] = {}
+    run = None
+    for _ in range(_PAGES):
+        try:
+            page = client.call("read", threadId=thread, view="activity", limit=_ITEMS, maxCharsPerItem=1, **before)
+        except _UNAVAILABLE as exc:
+            raise RuntimeError("no answer from T3 Code") from exc
+        if page["thread"]["threadId"] != thread:
+            raise RuntimeError("an answer about another conversation")
+        run = run or page["thread"].get("activeRunId") or page["thread"]["latestRunId"]
+        for item in page["items"]:
+            # A retry of the turn cancels the record of an earlier Stop.
+            if (item["type"] == "run_interrupt_request" and item["runId"] == run
+                    and item.get("sourceThreadId", thread) == thread and item.get("status") != "cancelled"):
+                return True
+        if page.get("earlierPosition") is None:
+            return False
+        before = {"beforePosition": page["earlierPosition"]}
+    raise RuntimeError("the conversation has no beginning")
+
+
+class Connector:
+    """ACP on stdin and stdout: any number of prompts, each of which follows this conversation's worker."""
+
+    def __init__(self, root: Path, thread: str, source: int = 0) -> None:
+        self.root, self.thread, self.source = root, thread, source
+        self.rest = b""
+
+    def receive(self, timeout: float | None) -> list[dict[str, Any]]:
+        """Whole requests that have arrived. T3 Code closing the pipe ends this program and nothing else."""
+        if not select.select([self.source], [], [], timeout)[0]:
+            return []
+        data = os.read(self.source, 1 << 16)
+        if not data:
+            raise EOFError
+        *lines, self.rest = (self.rest + data).split(b"\n")
+        return [json_depth.loads(line, max_depth=_DEPTH) for line in lines if line.strip()]
+
+    @staticmethod
+    def send(**fields: Any) -> None:
+        sys.stdout.buffer.write(json.dumps({"jsonrpc": "2.0", **fields}).encode() + b"\n")
+        sys.stdout.buffer.flush()
+
+    def say(self, session: str, text: str) -> None:
+        update = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
+        self.send(method="session/update", params={"sessionId": session, "update": update})
+
+    def follow(self, session: str, text: str) -> dict[str, Any]:
+        key = _find(self.root, self.thread, text)
+        if key is None:
+            return _said(_ENDED)
+        worker = Worker(self.root, key)
+        try:
+            shown = worker.claim(self.thread)
+        except FileNotFoundError:
+            return _said(_ENDED)
+        if worker.end() is None:
+            self.say(session, _NOTE if worker.words else _SILENT)
+        stopping: float | None = None
+        while True:
+            outcome = worker.end()  # read before the output, so nothing written before the end is missed
+            for position, message in worker.read(shown):
+                if message:
+                    self.say(session, message)
+                shown = position
+                # Not synced: after a power loss a message is shown twice.
+                part = worker.state.with_suffix(".part")
+                part.write_text(json.dumps({"thread": self.thread, "shown": shown}))
+                part.replace(worker.state)
+            if outcome is not None:
+                return outcome
+            if stopping is not None and (stopping := stopping - _POLL_S) <= 0:
+                self.say(session, "Stopping. The dispatcher proves the end.")
+                return {"result": {"stopReason": "cancelled"}}
+            for request in self.receive(_POLL_S):
+                if request.get("method") != "session/cancel":
+                    if "id" in request:
+                        self.send(id=request["id"], error=_UNSUPPORTED)
+                    continue
+                if stopping is not None:
+                    continue
+                if not _stop_recorded(self.root, self.thread):
+                    return {"result": {"stopReason": "cancelled"}}  # a typed message: its own prompt comes next
+                worker.stop_file.touch(mode=0o600)
+                stopping = _STOP_ANSWER_S
+
+    def serve(self) -> None:
+        while True:
+            for request in self.receive(None):
+                if "id" not in request:
+                    continue
+                method, params = request.get("method"), request.get("params") or {}
+                answer: dict[str, Any] = {"result": {}}
+                if method == "initialize":
+                    # T3 Code continues a conversation after its own restart only if the agent can load it.
+                    answer["result"] = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+                elif method == "session/new":
+                    answer["result"] = {"sessionId": uuid.uuid4().hex}
+                elif method == "session/prompt":
+                    session = params["sessionId"]
+                    text = "\n".join(str(part.get("text", "")) for part in params["prompt"])
+                    try:
+                        answer = self.follow(session, text)
+                    except (OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError) as exc:
+                        # The worker runs on, so say how to reach it.
+                        print(f"t3: {type(exc).__name__}", file=sys.stderr)
+                        answer = {"error": {"code": -32603, "message": "This worker cannot be shown or stopped here. "
+                                                                       "Use the dispatcher."}}
+                    if said := answer.pop("say", None):
+                        self.say(session, said)
+                elif method != "session/load":
+                    answer = {"error": _UNSUPPORTED}
+                self.send(id=request["id"], **answer)
+
+
+def main() -> None:
+    try:
+        Connector(Path(sys.argv[1]), os.environ["T3CODE_THREAD_ID"]).serve()
+    except (EOFError, BrokenPipeError):
+        os._exit(0)  # T3 Code is gone. Nothing is left to flush to it.
+
+
+if __name__ == "__main__":
+    main()

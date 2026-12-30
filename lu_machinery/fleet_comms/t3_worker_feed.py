@@ -258,10 +258,15 @@ def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float, recent: 
                 state = status if status in ("done", "cancelled") else "failed"
             elif status == "running" and not task.get("settling_at"):
                 state = "asks" if pending.get(tid, 0) >= int(started) else "runs"
+            elsewhere = bool(task.get("t3_conversation"))  # ``dispatcher.t3_backend`` shows this run itself
+            if elsewhere and key not in rows:
+                continue
             row = rows.setdefault(key, dict(task=tid, nonce=nonce, started=started))
             if not row.get("plain"):
                 untitled.append((row, task))
             row.update(state=state, finished=finished)
+            if elsewhere:
+                row["shown_elsewhere"] = True
             if state == "failed":
                 row.setdefault("failed_since", now)
         except _UNAVAILABLE:
@@ -374,7 +379,7 @@ class Feed:
                 ok = False
                 pending = {r["task"]: r["started"] for r in rows.values() if r["state"] == "asks"}
             ok &= scan(self.tasks, rows, pending, now, self.recent())
-        keep = self.shown(rows, now)
+        keep = {key for key in self.shown(rows, now) if not rows[key].get("shown_elsewhere")}
         for key in list(rows.keys() - keep):
             if key not in saved["rows"]:
                 del rows[key]
@@ -410,7 +415,7 @@ class Feed:
         if item["id"] != thread or item["creationSource"] != "mcp":
             raise ValueError("wrong thread")
         if item["archivedAt"]:
-            if off or row["finished"]:
+            if off or row["finished"] or archive:
                 return bool(row["finished"])  # also after a lost reply, or it would hold a place unseen
             client.call("organize", threadId=thread, action="unarchive")
         if archive and not off:

@@ -903,8 +903,10 @@ class Host:
                 }
                 if sample := _output_sample(self.launch_dir(h, n), h):
                     output[str(n)] = sample
+            # Launches that a T3 Code conversation shows (``t3_backend``). An older main ignores the key.
+            shown = [int(n) for n in launches if (self.root / "t3" / f"{h}-{n}.json").exists()]
             return {"fence": self._tombstoned(h) or self._fenced(h), "launches": launches,
-                    **({"output": output} if output else {})}
+                    **({"output": output} if output else {}), **({"conversations": shown} if shown else {})}
 
     def watch(self, h: str, n: int) -> dict[str, bool]:
         """Main saw a live cgroup. Wait for it to disappear without holding the lock needed by stop.
@@ -1667,6 +1669,8 @@ class Host:
             "launch_digest": recorded.get("launch_digest"), "invocation_id": invocation,
             "service_result": os.environ.get("SERVICE_RESULT"), "exit_code": os.environ.get("EXIT_CODE"),
             "exit_status": exit_status, "files": files, "memory": mem_stats, "tasks": tasks,
+            # Only for a Stop from T3 Code (``t3_backend``), which the settlement must not believe from the output.
+            **({"stopped_in_app": True} if (self.root / "t3" / f"{h}-{n}.stop").exists() else {}),
         }, root=self.root, exclusive=True)
         return 0
 

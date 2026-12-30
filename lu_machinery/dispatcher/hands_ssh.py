@@ -440,7 +440,10 @@ class SshHands:
                 if (isinstance(row, list) and len(row) == 2 and isinstance(row[0], str)
                         and (row[1] is None or isinstance(row[1], str))):
                     output[n] = (row[0], row[1])
-        return CheckReply(fence, launches, output)  # placement._check_reply_valid checks launch state
+        shown = reply.get("conversations")
+        # placement._check_reply_valid checks launch state
+        return CheckReply(fence, launches, output,
+                          frozenset(n for n in shown if type(n) is int) if isinstance(shown, list) else frozenset())
 
     def watch_shared(self, h: str, n: int, directory: Path) -> placement.LaunchWatch:
         return self.watch(h, n, directory=directory)
