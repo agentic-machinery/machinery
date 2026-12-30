@@ -1333,11 +1333,12 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "pages.html",
         "/pages",
-        "How each page was made: every lesson, life and history lesson with its planned steps beside what really happened, "
-        "the difference, the proof and what comes next. Pages that wait for something come first; ?page={kind}/{slug} is "
-        "the address of one page, ?view=steps lists the steps and ?view=plan compares the plan, the files and the public site.",
-        "GET /api/state/pages/v1, GET /api/state/page-live/v1/{kind}/{slug} and GET /api/state/page/v1/{kind}/{slug}. "
-        "GET and POST /api/state/page-requests/v1/{kind}/{slug}.",
+        "Lessons and results: newest versions of lessons, history and lives plus landed journal entries with links on the "
+        "left, and how far each course is (online, written and waiting, planned, only a name, read by the owner; KubeDojo "
+        "online, checked, needs work, not checked) on the right, with app-pattern course and lesson details.",
+        "GET /api/state/pages/v1, GET /api/state/page-live/v1, GET /api/state/page-live/v1/{kind}/{slug}, "
+        "GET /api/state/page/v1/{kind}/{slug}, GET /api/journal, GET /api/git/pull-requests, GET /api/monitor/brief/v1, "
+        "and GET/POST /api/state/page-requests/v1/{kind}/{slug}.",
         "The list asks again when its answer is older than the 180-second collection (420-second stale bound). An open "
         "page asks every 5 seconds while it is visible, and names a late source with its age; a failed call keeps "
         "the last answer and says so, and an unknown value shows its reason.",

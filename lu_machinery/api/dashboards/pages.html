@@ -3,125 +3,88 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>How each page was made — Machinery</title>
+<title>Lessons and results — Machinery</title>
 <link rel="icon" href="data:,">
 <script src="/machinery.js"></script>
 <link rel="stylesheet" href="/machinery.css">
 <style>
-  .pl-views { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0 0 8px; }
-  .pl-views a { display: inline-flex; align-items: center; min-height: 32px; }
-  .pl-views a[aria-current] { color: var(--fg); font-weight: 600; text-decoration: none; }
-  .pl-search { font: inherit; font-size: 13px; width: 100%; color: var(--fg); background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; }
-  .pl-search, .filters select { min-height: 32px; }
-  #pages-filters[hidden] { display: none; }
-  .pl-overview { max-width: 72rem; margin: 20px auto 36px; overflow-wrap: anywhere; font-size: 16px; }
-  .pl-overview .pl-total { font-size: clamp(1.35rem, 3vw, 1.75rem); line-height: 1.25; margin: 0 0 6px; }
-  .pl-overview .pl-ready { --swatch: #279562; }
-  .pl-overview .pl-live { --swatch: #daa132; }
-  .pl-overview .pl-danger { --swatch: #c93b3b; }
-  .pl-overview .pl-decision { --swatch: #468bd2; }
-  .pl-overview .pl-last { --swatch: #849bb6; }
-  .pl-overview .pl-work { --swatch: #818980; }
-  .pl-overview ul { display: grid; padding: 0; list-style: none; }
-  .pl-projects { display: grid; gap: 22px; }
-  .pl-top-bars { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr)); gap: 16px; }
-  .pl-project { border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; background: var(--card); min-width: 0; }
-  .pl-project-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
-  .pl-project-head h3 { margin: 0; padding: 0; border: 0; font-size: 18px; }
-  .pl-bar { display: flex; height: 22px; gap: 3px; margin: 14px 0 14px; }
-  .pl-bar i { min-width: 6px; background: var(--swatch); border-radius: 3px; }
-  .pl-kd-bar { height: 12px; margin: 8px 0; }
-  .pl-legend { grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 10px 20px; }
-  .pl-top-bars .pl-legend { grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: 8px 14px; }
-  .pl-legend li, .pl-overview h4 { display: flex; align-items: flex-start; gap: 9px; }
-  .pl-legend li::before, .pl-overview h4::before { content: ""; flex: none; width: 14px; height: 14px; border-radius: 3px; background: var(--swatch); margin-top: 4px; }
-  .pl-kd-note { margin: 10px 0 0; font-size: 14px; color: var(--muted); }
-  .pl-kd-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 17.5rem), 1fr)); gap: 10px; margin: 16px 0 0; }
-  .pl-kd-card { display: flex; flex-direction: column; text-align: left; font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; min-height: 44px; min-width: 0; cursor: pointer; box-sizing: border-box; width: 100%; }
-  .pl-kd-card:hover { border-color: var(--link); }
-  .pl-kd-card[aria-pressed="true"] { border-color: var(--link); box-shadow: 0 0 0 2px color-mix(in srgb, var(--link) 28%, transparent); }
-  .pl-kd-card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 10px; }
-  .pl-kd-card-head b { font-size: 15px; overflow-wrap: anywhere; }
-  .pl-kd-card-sub { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
-  .pl-kd-metrics { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 4px; }
-  .pl-kd-metrics .pl-kd-danger { color: #c93b3b; font-weight: 600; }
-  .pl-kd-metrics .pl-kd-pending { color: var(--warn); font-weight: 600; }
-  .pl-kd-drawer { margin-top: 16px; border: 1px solid var(--link); border-radius: 8px; padding: 14px 16px; background: var(--bg); min-width: 0; }
-  .pl-kd-drawer-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 12px; margin-bottom: 10px; }
-  .pl-kd-drawer-head h4 { margin: 0; font-size: 16px; }
-  .pl-kd-drawer-head h4::before { display: none; }
-  .pl-kd-lessons { list-style: none; margin: 0; padding: 0; }
-  .pl-kd-lessons li { display: grid; grid-template-columns: 12px minmax(0, 1fr); gap: 4px 10px; padding: 9px 0; border-top: 1px solid var(--line); align-items: start; }
-  .pl-kd-lessons li:first-child { border-top: 0; }
-  .pl-kd-dot { width: 10px; height: 10px; border-radius: 3px; background: var(--swatch); margin-top: 6px; }
-  .pl-kd-lesson-top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
-  .pl-kd-lesson-top a { font-weight: 600; overflow-wrap: anywhere; }
-  .pl-kd-lesson-open { font-size: 13px; font-weight: 400; }
-  .pl-kd-lesson-miss { margin: 2px 0 0; font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
-  .pl-kd-apart { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 14px; color: var(--muted); }
-  .pl-kd-apart details { margin-top: 6px; }
-  .pl-overview small { display: block; color: var(--muted); font-size: 14px; margin-top: 2px; }
-  .pl-overview h3 { margin: 26px 0 0; padding-top: 16px; border-top: 1px solid var(--line); font-size: 20px; }
-  .pl-overview .pl-project > h3:first-child, .pl-overview .pl-project-head h3 { margin-top: 0; padding-top: 0; border-top: 0; }
-  .pl-overview h4 { margin: 16px 0 8px; font-size: 16px; }
-  @media (max-width: 640px) {
-    .pl-project { padding: 12px; }
-    .pl-kd-drawer { padding: 12px; }
-  }
-  .pl-tiles { grid-template-columns: repeat(auto-fill, minmax(min(100%, 14.5rem), 1fr)); gap: 8px; margin: 0; }
-  .pl-tiles li { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); }
-  .pl-tiles a { padding: 10px 12px; min-height: 44px; }
-  .pl-tiles a:first-child { flex: 1; text-decoration: none; color: var(--fg); }
-  .pl-tiles a:first-child:hover b { text-decoration: underline; }
-  .pl-tiles a + a { font-size: 14px; border-top: 1px solid var(--line); }
-  .pl-rows, .pl-steps, .pl-key { list-style: none; margin: 0; padding: 0; }
-  .pl-rows li { padding: 8px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
-  .pl-rows p { margin: 2px 0 0; max-width: 80ch; }
-  .pl-rows a { font-weight: 600; }
-  .pl-now { max-width: 80ch; margin: 10px 0; border-top: 1px solid var(--line); }
-  .pl-now h3 { margin: 0 0 2px; color: var(--fg); }
-  #pages-live p { margin: 0 0 4px; }
-  .pl-next ul, .pl-changes { margin: 4px 0; padding-left: 20px; }
-  .pl-changes { max-width: 90ch; overflow-wrap: anywhere; }
-  .pl-changes li { margin: 4px 0; }
-  .pl-group { font-size: 14px; color: var(--fg); margin: 18px 0 2px; }
-  .pl-cells { display: flex; flex-wrap: wrap; gap: 3px; margin: 4px 0; }
-  .pl-mark { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 20px; height: 20px; border: 1px solid; border-radius: 4px; font-size: 12px; font-weight: 700; line-height: 1; }
-  .pl-mark.done { color: var(--ok); background: var(--ok-fill); }
-  .pl-mark.open { color: var(--warn); background: var(--warn-fill); }
-  .pl-mark.unknown { color: var(--unknown); background: var(--unknown-fill); border-style: dashed; }
-  .pl-mark.next { color: var(--pace-unused); background: var(--pace-unused-fill); }
-  .pl-mark.wait { color: var(--muted); }
-  .pl-key { display: flex; flex-wrap: wrap; gap: 6px 18px; }
-  .pl-key li { display: flex; gap: 6px; align-items: center; }
-  .pl-tag { display: inline-block; border: 1px solid var(--line); border-radius: 6px; padding: 0 6px; font-size: 12px; color: var(--muted); }
-  .pl-title { font-size: 20px; margin: 4px 0; color: var(--fg); overflow-wrap: anywhere; }
-  .pl-next { border: 1px solid var(--link); border-radius: 8px; padding: 8px 12px; margin: 10px 0; max-width: 80ch; }
-  .pl-next h3 { margin: 0; color: var(--fg); }
-  .pl-steps > li { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 0 10px; padding: 12px 0; border-top: 1px solid var(--line); }
-  .pl-steps h4 { margin: 0 0 4px; font-size: 14px; }
-  .pl-facts { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr); gap: 4px 10px; margin: 0; overflow-wrap: anywhere; max-width: 90ch; }
-  .pl-facts dt { color: var(--muted); }
-  .pl-facts dd { margin: 0; }
-  .pl-steps summary, #pages-content summary { min-height: 28px; color: var(--link); }
-  .pl-points li { margin: 6px 0; overflow-wrap: anywhere; }
-  .pl-order { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; max-height: 24rem; overflow-y: auto; border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
-  .pl-actions, .pl-receipt { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
-  .pl-receipt { background: var(--soft); border-radius: 6px; justify-content: space-between; padding: 8px 12px; overflow-wrap: anywhere; }
-  .pl-action { min-height: 44px; padding: 8px 14px; font: inherit; font-weight: 600; cursor: pointer; color: var(--link); background: var(--card); border: 1px solid; border-radius: 6px; }
-  .pl-action:hover, .pl-action.primary { background: var(--link); color: var(--card); border-color: var(--link); }
-  .pl-action:disabled { opacity: .7; cursor: wait; }
+  #pages-overview { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-items: start; }
+  @media (min-width: 900px) { #pages-overview { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); } }
+  #pages-overview[hidden], #pages-detail[hidden] { display: none; }
+  .lr-notice { grid-column: 1 / -1; margin: 0; }
+  .lr-notice p { margin: 0 0 6px; }
+  .lr-card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
+  .lr-card h2 { margin: 0 0 8px; font: 400 20px/1.25 Georgia, serif; color: var(--fg); }
+  .lr-list, .lr-courses, .lr-steps, .lr-changes { list-style: none; margin: 0; padding: 0; }
+  .lr-list > li { padding: 8px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  .lr-list > li:first-child, .lr-courses > li:first-child, .lr-changes > li:first-child { border-top: 0; }
+  .lr-new-row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px 12px; }
+  .lr-new-main { min-width: 0; flex: 1 1 auto; }
+  .lr-new-title { font-weight: 600; color: var(--fg); text-decoration: none; }
+  .lr-new-title:hover { color: var(--link); text-decoration: underline; }
+  .lr-new-sub { margin: 2px 0 0; font-size: 13.5px; color: var(--muted); }
+  .lr-new-meta { flex: 0 0 auto; display: flex; align-items: baseline; gap: 8px; font-size: 13px; color: var(--muted); white-space: nowrap; }
+  .lr-kind-tag { display: inline-block; padding: 0 6px; margin-right: 6px; border-radius: 5px; font-size: 12px; font-weight: 600; background: var(--soft); color: var(--ok); }
+  .lr-kind-tag.is-media { background: var(--pace-unused-fill); color: var(--pace-unused); }
+  .lr-all-link { display: flex; align-items: center; justify-content: space-between; min-height: 40px; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); font-weight: 600; color: var(--link); text-decoration: none; }
+  .lr-all-link:hover, .lr-primary-link:hover { text-decoration: underline; }
+  .lr-courses > li { border-top: 1px solid var(--line); }
+  .lr-course-link { display: block; padding: 10px 4px; color: var(--fg); text-decoration: none; border-radius: 6px; }
+  .lr-course-link:hover { background: var(--bg); }
+  .lr-course-head, .lr-part-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .lr-course-head b { font-size: 15.5px; }
+  .lr-chev { color: var(--muted); font-size: 18px; line-height: 1; }
+  .lr-bar { display: flex; height: 8px; gap: 2px; margin: 6px 0; border-radius: 4px; overflow: hidden; background: var(--line); }
+  .lr-bar i { min-width: 4px; display: block; }
+  .lr-bar .is-online { background: var(--ok); }
+  .lr-bar .is-waiting { background: var(--pace-unused); }
+  .lr-bar .is-planned { background: var(--warn); }
+  .lr-bar .is-danger { background: var(--bad); }
+  .lr-bar .is-rest { background: var(--muted); opacity: .35; }
+  .lr-counts { margin: 2px 0 0; font-size: 13.5px; color: var(--muted); font-variant-numeric: tabular-nums; display: flex; flex-wrap: wrap; gap: 2px 12px; }
+  .lr-counts b { color: var(--fg); font-weight: 600; }
+  .lr-counts .is-warn { color: var(--warn); font-weight: 600; }
+  .lr-counts .is-bad { color: var(--bad); font-weight: 600; }
+  .lr-table-wrap { width: 100%; overflow-x: auto; }
+  table.lr-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  table.lr-table th { text-align: left; font-size: 12px; color: var(--muted); padding: 6px 8px 6px 0; border-bottom: 2px solid var(--line); white-space: nowrap; }
+  table.lr-table td { padding: 7px 8px 7px 0; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+  table.lr-table .lr-c { text-align: center; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .lr-mark { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border: 1px solid; border-radius: 4px; font-size: 12px; font-weight: 700; line-height: 1; }
+  .lr-mark.done { color: var(--ok); background: var(--ok-fill); }
+  .lr-mark.open { color: var(--warn); background: var(--warn-fill); }
+  .lr-mark.unknown { color: var(--unknown); background: var(--unknown-fill); border-style: dashed; }
+  .lr-mark.next { color: var(--pace-unused); background: var(--pace-unused-fill); }
+  .lr-mark.wait { color: var(--muted); }
+  .lr-parts { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr)); gap: 10px; margin: 10px 0; }
+  .lr-part { display: block; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); text-decoration: none; }
+  .lr-part:hover { border-color: var(--link); }
+  .lr-primary-link { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 6px 14px; border-radius: 8px; background: var(--soft); border: 1px solid var(--ok); color: var(--ok); font-weight: 600; text-decoration: none; margin: 2px 8px 10px 0; }
+  .lr-section { margin: 14px 0 0; padding-top: 12px; border-top: 1px solid var(--line); }
+  .lr-section h3 { margin: 0 0 6px; font-size: 15px; color: var(--fg); }
+  .lr-facts { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr); gap: 4px 10px; margin: 0; overflow-wrap: anywhere; max-width: 90ch; }
+  .lr-facts dt { color: var(--muted); }
+  .lr-facts dd { margin: 0; }
+  .lr-fold { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 6px; }
+  .lr-fold > summary { min-height: 36px; display: flex; align-items: center; font-weight: 600; color: var(--link); cursor: pointer; }
+  .lr-steps > li { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 0 10px; padding: 10px 0; border-top: 1px solid var(--line); }
+  .lr-steps h4 { margin: 0 0 4px; font-size: 14px; }
+  .lr-changes li { padding: 4px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  .lr-points li { margin: 4px 0; overflow-wrap: anywhere; }
+  .lr-order { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; max-height: 22rem; overflow-y: auto; border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+  .lr-actions, .lr-receipt { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
+  .lr-receipt { background: var(--soft); border-radius: 6px; justify-content: space-between; padding: 8px 12px; overflow-wrap: anywhere; }
+  .lr-action { min-height: 38px; padding: 6px 12px; font: inherit; font-weight: 600; cursor: pointer; color: var(--link); background: var(--card); border: 1px solid; border-radius: 6px; }
+  .lr-action:hover, .lr-action.primary { background: var(--link); color: var(--card); border-color: var(--link); }
+  .lr-action:disabled { opacity: .7; cursor: wait; }
+  .lr-tag { display: inline-block; border: 1px solid var(--line); border-radius: 6px; padding: 0 6px; font-size: 12px; color: var(--muted); text-decoration: none; }
   #page-confirm { color: var(--fg); background: var(--card); width: min(34rem, 94vw); border: 1px solid var(--line); border-radius: 10px; padding: 20px; overflow-wrap: anywhere; }
   #page-confirm::backdrop { background: rgb(0 0 0 / .55); }
   #page-confirm h2 { margin: 0 0 8px; }
   #page-confirm textarea { display: block; width: 100%; margin: 6px 0; padding: 8px; border: 1px solid var(--muted); border-radius: 6px; color: inherit; background: var(--bg); font: inherit; font-size: 16px; }
   #page-confirm [role=alert] { color: var(--warn); }
-  #page-confirm .pl-actions { justify-content: flex-end; }
-  #pages-content td { overflow-wrap: anywhere; }
-  @media (max-width: 640px) {
-    .pl-facts { grid-template-columns: minmax(0, 1fr); gap: 0; }
-    .pl-facts dd { margin-bottom: 6px; }
-  }
+  #page-confirm .lr-actions { justify-content: flex-end; }
+  @media (max-width: 640px) { .lr-facts { grid-template-columns: minmax(0, 1fr); gap: 0; } .lr-facts dd { margin-bottom: 6px; } .lr-new-row { flex-direction: column; gap: 2px; } }
 </style>
 </head>
 <body>
@@ -129,8 +92,8 @@
 <header class="machinery-topbar" data-machinery-topbar>
   <div class="header-top">
     <div class="title">
-      <h1>How each page was made</h1>
-      <p class="purpose">Every lesson and life: what is planned, what really happened, and what comes next.</p>
+      <h1>Lessons and results</h1>
+      <p class="purpose">What is new to read, see or hear, and how far each course is.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -147,93 +110,73 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
-  <section class="wide" id="pages" data-repository="__CONTENT_REPOSITORY__">
-    <h2><span id="pages-heading">All pages</span> <span class="age" id="pages-age">Loading…</span></h2>
-    <p id="pages-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
-    <nav class="pl-views" id="pages-views" aria-label="Views of this page"></nav>
-    <form class="filters" id="pages-filters" role="search" hidden>
-      <label>Kind <select id="filter-kind"><option value="">All kinds</option></select></label>
-      <label>Show <select id="filter-state"></select></label>
-      <label>Find a title <input class="pl-search" id="filter-text" type="search" autocomplete="off"></label>
-    </form>
-    <p id="pages-count" class="muted" role="status" hidden></p>
-    <div id="pages-live" hidden></div>
-    <div id="pages-content" class="stacked">Loading…</div>
-  </section>
+  <div id="pages-overview" class="wide" data-repository="__CONTENT_REPOSITORY__">
+    <div id="pages-notice" class="lr-notice"></div>
+    <section class="lr-card" id="pages-new" aria-labelledby="new-heading">
+      <h2 id="new-heading">New</h2>
+      <p id="pages-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+      <div id="pages-new-content">Loading…</div>
+    </section>
+    <section class="lr-card" id="pages-how-far" aria-labelledby="how-far-heading">
+      <h2 id="how-far-heading">How far</h2>
+      <div id="pages-how-far-content">Loading…</div>
+    </section>
+  </div>
+  <div id="pages-detail" class="wide detail-host" hidden></div>
   <dialog id="page-confirm" aria-labelledby="request-title"></dialog>
 </main>
 <script>
 "use strict";
 const {
-  escapeHtml, safeHttpUrl, toDate, table, td, text, clockUtc, plainAge,
-  panelFreshness, panelAgeSeconds, panelBoundSeconds, createPanelRunner, replaceHtmlPreservingFocus,
+  escapeHtml, safeHttpUrl, toDate, table, td, text, panelFreshness, replaceHtmlPreservingFocus,
+  detailHref, createDetailRouter, restoreReturnPosition,
+  displayWho, shortAccountName, formatAreaName, formatReaderClock, formatReaderDay, formatOldReading,
 } = Machinery;
 
-const LIST_URL = "/api/state/pages/v1";
-const DETAIL_URL = "/api/state/page/v1";
-const LIVE_URL = "/api/state/page-live/v1";
-const LIVE_EVERY_MS = 5000; // not-a-parameter: how often an open page requests the latest observation
-const LIVE_WAKE_MS = 1500; // not-a-parameter: short follow-up while waking an idle live reader
-const REQUESTS_URL = "/api/state/page-requests/v1";
-// Where the content lives: its files and pull requests, and the public site. The server fills in the repository's name.
-const content = {files: null, site: null};
-const ROWS_PER_GROUP = 8;
+const LIST_URL = "/api/state/pages/v1", DETAIL_URL = "/api/state/page/v1", LIVE_URL = "/api/state/page-live/v1";
+const REQUESTS_URL = "/api/state/page-requests/v1", JOURNAL_URL = "/api/journal?type=landed&view=monitor&since=30d&limit=100";
+const PRS_URL = "/api/git/pull-requests", BRIEF_URL = "/api/monitor/brief/v1";
+const LIVE_EVERY_MS = 5000, LIVE_WAKE_MS = 1500, PREVIEW_MS = 5000; // not-a-parameter: UI polling and dialog wait timers
+const NEW_OVERVIEW_LIMIT = 8, COURSE_PREVIEW_LIMIT = 20, PARTS_THRESHOLD = 150, PART_BLOCK_SIZE = 50; // not-a-parameter: screen-height caps
 
-// ---- Plain words ----
-
-// Short names of the steps. A step that is not here shows the title from its own plan.
-const STEP_NAMES = {
+const content = {files: null, site: null, slug: null};
+const KIND_ALIASES = Object.freeze({bio: "life", hist: "history", kubedojo: "kubedojo", "kubedojo-en": "kubedojo"});
+const ROUTE_PREFIX = Object.freeze({life: "bio", history: "hist"});
+const COURSE_ORDER = Object.freeze(["a1", "history", "life"]);
+const STEP_NAMES = Object.freeze({
   sources: "Sources", plan: "Plan", scenes: "Scenes", draft: "First text", first_draft: "First text", write: "Text and page",
   edit: "Edit of the English", second_edit: "Second edit", page_built: "Page", auto_checks: "Automatic checks", sound: "Sound",
-  source_check: "Source check", language_check: "Word check", teacher_read: "Teacher reading", ukrainian_check: "Check of the Ukrainian",
+  source_check: "Source check", language_check: "Word check", fact_check: "Fact check", additions: "Additions", render: "Page",
+  hidden_page: "Hidden page", teacher_read: "Teacher reading", ukrainian_check: "Check of the Ukrainian",
   ukrainian_review: "Ukrainian review", teacher_repairs: "Repairs", teacher_reread: "Second reading", review: "Final review",
-  review_of_record: "Final review", final_read: "Final reading", owner_read: "The owner reads it", publish: "Going public",
-  published: "Going public", live_check: "Look at the public page",
-};
-
-const STATUSES = {
-  not_applicable: ["–", "No lab required", "wait"],
-  done: ["✓", "Done, with proof", "done"],
-  accepted_without_step: ["✓", "Accepted without this step", "unknown"],
-  "done under an older plan": ["↻", "Done under an older plan", "open"],
-  read: ["!", "Read, points not yet recorded", "open"],
-  before_recording: ["–", "Made before this step was recorded", "wait"],
-  missing: ["!", "Missing", "open"],
-  "does not count": ["×", "Does not count", "open"],
-  outdated: ["×", "Out of date", "open"],
-  next: ["→", "Next", "next"],
-  "not yet": ["·", "Not yet", "wait"],
-  unknown: ["?", "Not known", "unknown"],
-};
-
-const REASONS = {
-  publication_missing: "The publication check refused this step.",
-  publication_unknown: "The publication check could not verify this step.",
+  review_of_record: "Final review", final_read: "Final reading", owner_read: "Read by the owner", publish: "Going public",
+  published: "Going public", version: "Version", live_check: "Look at the public page",
+});
+const STATUSES = Object.freeze({
+  not_applicable: ["–", "Not needed", "wait"], done: ["✓", "Done, with proof", "done"],
+  accepted_without_step: ["✓", "Accepted without this step", "unknown"], "done under an older plan": ["↻", "Done under an older plan", "open"],
+  read: ["!", "Read, points not recorded yet", "open"], before_recording: ["–", "Made before record keeping", "wait"],
+  missing: ["!", "Missing", "open"], "does not count": ["×", "Does not count", "open"], outdated: ["×", "Out of date", "open"],
+  next: ["→", "Next", "next"], "not yet": ["·", "Not yet", "wait"], unknown: ["?", "Not known", "unknown"],
+});
+const REASONS = Object.freeze({
+  publication_missing: "The publication check refused this step.", publication_unknown: "The publication check could not verify this step.",
   points_not_recorded: "The teacher finished reading. The points are not recorded on the page yet.",
-  too_early: "It was done before an earlier step was finished, so it does not count.",
-  outdated: "It was done, but the record does not fit today's page or the order of the steps.",
-  checked_with_older_check: "It was done with an older check. Today's check asks for more.",
-  older_plan: "It was done under an older plan. The plan has changed, so it has to be done again.",
-  waiting_in_before_check: "There is no record of this step. The page was public before the step became a rule.",
-  proof_file_missing: "There is no record that this was done.",
-  missing_live_receipt: "There is no record that somebody looked at the public page.",
-  no_recorded_approval: "There is no record of an approval.",
-  needs_owner_approval: "There is no record that the owner said yes.",
-  no_completed_check: "A check was started, but no complete check is recorded.",
-  wrong_review_profile: "The approval record does not confirm the kind of review the plan asks for.",
-  verdict_without_page_file: "The available approval covers other files. No approval for the page file appears in these records.",
-  incomplete_teacher_read_record: "The record of the reading is not complete.",
-  missing_ukrainian_sha256: "The record does not say which text was checked.",
-  fingerprint_unverifiable: "It cannot be shown that the record belongs to the page as it is today.",
-  invalid_fingerprint: "It cannot be shown that the record belongs to the page as it is today.",
-  git_unavailable: "The history of the files could not be read.",
-  a1_unit_unknown: "The plan does not say which unit this lesson belongs to, so its files cannot be found.",
-  proof_file_unreadable: "The record exists, but it cannot be read.",
-  version_not_read_yet: "Its files are being read from GitHub.",
-  version_unreadable: "One of its files could not be read, so its steps are not counted.",
+  too_early: "Done before an earlier step was finished, so it does not count.",
+  outdated: "Done earlier, but the record does not fit today's page or step order.",
+  checked_with_older_check: "Done with an older check. Today's check asks for more.",
+  older_plan: "Done under an older plan. The plan has changed, so it has to be done again.",
+  waiting_in_before_check: "No record of this step; the page was public before this became a rule.",
+  proof_file_missing: "There is no record that this was done.", missing_live_receipt: "No record that somebody looked at the public page.",
+  no_recorded_approval: "No record of an approval.", needs_owner_approval: "No record that the owner said yes.",
+  no_completed_check: "A check started, but no complete check is recorded.", wrong_review_profile: "The approval does not match the review asked for.",
+  verdict_without_page_file: "The recorded approval covers other files, not this page.", incomplete_teacher_read_record: "The reading record is incomplete.",
+  missing_ukrainian_sha256: "The record does not say which text was checked.", fingerprint_unverifiable: "Cannot confirm the record matches today's page.",
+  invalid_fingerprint: "Cannot confirm the record matches today's page.", git_unavailable: "The file history could not be read.",
+  a1_unit_unknown: "The plan does not say which unit this lesson belongs to.", proof_file_unreadable: "The record exists, but cannot be read.",
+  version_not_read_yet: "Its files are being read from GitHub.", version_unreadable: "One of its files could not be read, so steps are not counted.",
   page_not_found: "Its files do not hold this page.",
-};
-
+});
 const COUNTED_REASONS = [
   [/^open_(?:faults|must_items|language_faults):(\d+)$/, n => `${count(n, "point is", "points are")} still open.`],
   [/^russianisms:(\d+)$/, n => `${count(n, "word looks", "words look")} Russian and ${n === "1" ? "is" : "are"} not settled.`],
@@ -243,63 +186,79 @@ const COUNTED_REASONS = [
   [/^field_/, () => "The record does not have the value that the plan asks for."],
   [/^unsupported_proof_kind/, () => "The Monitor does not know this kind of proof."],
 ];
-
-const CALL_REASONS = {
-  workflow_dir_missing: "the content files do not hold a list of steps yet",
-  workflow_dir_unreadable: "the list of steps cannot be read",
-  no_valid_workflows: "no list of steps can be read",
-  snapshot_not_ready: "the records are being collected",
-};
-
-const DECISIONS = {
-  owner_approval: "The owner has to read it and say yes.",
-  publication: "Somebody has to decide that it goes public.",
-  unknown_step: "This step cannot be checked, so somebody has to look at it.",
-  workflow_decision_required: "The plan asks for a decision here.",
+const CALL_REASONS = Object.freeze({
+  workflow_dir_missing: "the content files do not hold a list of steps yet", workflow_dir_unreadable: "the list of steps cannot be read",
+  no_valid_workflows: "no list of steps can be read", snapshot_not_ready: "the records are being collected",
+});
+const DECISIONS = Object.freeze({
+  owner_approval: "The owner has to read it and say yes.", publication: "Somebody has to decide that it goes public.",
+  unknown_step: "This step cannot be checked, so somebody has to look at it.", workflow_decision_required: "The plan asks for a decision here.",
   unplanned_public_page: "Somebody has to decide: add the page to the plan, or take it offline.",
   merged_not_public: "Somebody has to decide: make the page public, or look at the public page and record it.",
-};
+});
+const DISPOSITIONS = Object.freeze({
+  open: "still open", corrected: "corrected", kept: "kept, with a reason", repaired: "repaired",
+  declined: "not changed, with proof", accepted: "accepted", in_ulif: "found in ULIF", from_place: "from a place name", recorded: "noted",
+});
+const RUN_STATES = Object.freeze({
+  done: "finished", failed: "failed", timeout: "ran out of time", cancelled: "was stopped", crashed: "broke off",
+  no_deliverable: "ended without a result", rate_limited: "stopped by a usage limit", blocked: "stands still",
+  running: "works", waiting: "waits", stopped: "was stopped", queued: "waits to start", needs_finalize: "is finishing",
+});
+const CHECK_STATES = Object.freeze({
+  running: "works", success: "passed", neutral: "passed", failure: "failed",
+  cancelled: "was stopped", timed_out: "ran out of time", action_required: "needs an action",
+});
+const VERDICTS = Object.freeze({APPROVED: "approved it", CHANGES_REQUESTED: "asked for changes", BLOCKED: "could not decide"});
+const PLACE_WORDS = Object.freeze({
+  plan: {planned: "Yes", not_in_plan: "No", unknown: "Not known: no list of planned pages of this kind"},
+  repository: {
+    present: "Yes", merged_published: "Yes, finished and marked as public", merged_hidden: "Yes, finished, still hidden",
+    draft_only: "Only a first version, not the page itself", absent: "No, nothing where the plan expects it",
+  },
+  public_site: {
+    public: "Yes", stale: "Yes, not yet confirmed for the newest files",
+    deployed: "Yes, publication succeeded; no look recorded yet",
+    deployed_after_check: "Yes, publication succeeded; last recorded look was at an older version",
+    not_confirmed: "Not known: nobody has recorded a look at the public page", not_public: "No",
+  },
+});
+
+// ---- Pure helpers ----
 
 function useRepository(slug) {
-  const match = /^[A-Za-z0-9-]+\/([A-Za-z0-9._-]+)$/.exec(slug || "");
-  content.files = match ? `https://github.com/${match[0]}` : null;
-  content.site = match && match[1].endsWith(".github.io") ? `https://${match[1]}` : null;
+  const m = /^[A-Za-z0-9-]+\/([A-Za-z0-9._-]+)$/.exec(slug || "");
+  content.slug = m ? m[0] : null;
+  content.files = m ? `https://github.com/${m[0]}` : null;
+  content.site = m && m[1].endsWith(".github.io") ? `https://${m[1]}` : null;
 }
 
-const list = value => (Array.isArray(value) ? value : []);
-const object = value => (value && typeof value === "object" && !Array.isArray(value) ? value : null);
-const words = value => String(value ?? "").replaceAll("_", " ").trim();
-const roleName = value => words(value).replaceAll("-", " ");
+const list = v => (Array.isArray(v) ? v : []);
+const object = v => (v && typeof v === "object" && !Array.isArray(v) ? v : null);
+const words = v => String(v ?? "").replaceAll("_", " ").trim();
+const roleName = v => words(v).replaceAll("-", " ");
 const count = (n, one, many) => `${n} ${Number(n) === 1 ? one : many}`;
-const lower = value => (/^[A-Z][a-z]/.test(value) ? value.charAt(0).toLowerCase() + value.slice(1) : value);
+const names = a => (a.length < 2 ? a.join("") : `${a.slice(0, -1).join(", ")} and ${a[a.length - 1]}`);
+const lower = v => (/^[A-Z][a-z]/.test(v) ? v.charAt(0).toLowerCase() + v.slice(1) : v);
+const titleHtml = t => (/[\u0400-\u04ff]/.test(String(t || "")) ? `<span lang="uk">${escapeHtml(t)}</span>` : escapeHtml(t));
+const normalizeKind = k => (Object.hasOwn(KIND_ALIASES, String(k || "").toLowerCase()) ? KIND_ALIASES[String(k).toLowerCase()] : String(k || ""));
+const routeOf = (kind, slug) => `${Object.hasOwn(ROUTE_PREFIX, kind) ? ROUTE_PREFIX[kind] : kind}/${slug}`;
+const lessonHref = (kind, slug) => detailHref("", "lesson", kind, slug);
+const courseHref = (kind, ...rest) => detailHref("", "list", "course", kind, ...rest);
 
-function reasonText(reason) {
-  const code = String(reason || "");
-  if (Object.hasOwn(REASONS, code)) return REASONS[code];
-  for (const [pattern, say] of COUNTED_REASONS) {
-    const match = pattern.exec(code);
-    if (match) return say(...match.slice(1));
-  }
-  return null;
+function cleanHeadline(raw) {
+  let s = String(raw || "").trim()
+    .replace(/^(?:\[(?:hold|draft|wip)\]\s*)+/gi, "")
+    .replace(/^(?:feat|fix|docs|chore|refactor|style|test|build|ci|perf)(?:\([^)]*\))?!?:\s*/i, "")
+    .replace(/\s*\(#\d+\)\s*$/g, "")
+    .replace(/(?:^|\s)#\d+(?=\s|$|[.,;:])/g, " ")
+    .replace(/\s+/g, " ").trim();
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : "";
 }
 
-function stepName(step) {
-  if (Object.hasOwn(STEP_NAMES, step?.id ?? "")) return STEP_NAMES[step.id];
-  return step?.title || words(step?.id) || "A step without a name";
-}
-
-function statusOf(step) {
-  return Object.hasOwn(STATUSES, step?.status ?? "") ? step.status : "unknown";
-}
-
-const predates = step => step?.status === "before_recording";
-const settled = step => step?.status === "not_applicable" || step?.status === "done" || step?.status === "accepted_without_step" || predates(step);
-
-// "claude-opus-5-6" reads "Claude Opus 5.6"; the exact name stays in the details.
 function modelName(value) {
-  const parts = String(value || "").split("-").filter(part => !/^(high|medium|low|xhigh|max)$/.test(part));
   const out = [];
-  for (const part of parts) {
+  for (const part of String(value || "").split("-").filter(p => !/^(high|medium|low|xhigh|max)$/.test(p))) {
     const last = out[out.length - 1];
     if (/^\d+$/.test(part) && /^\d+$/.test(last ?? "")) out[out.length - 1] = `${last}.${part}`;
     else out.push(part === "gpt" ? "GPT" : part.charAt(0).toUpperCase() + part.slice(1));
@@ -307,726 +266,781 @@ function modelName(value) {
   return out.join(" ");
 }
 
-function day(value) {
-  const moment = toDate(value);
-  if (!moment) return null;
-  const date = moment.toLocaleDateString("en-GB", {day: "numeric", month: "short", year: "numeric", timeZone: "UTC"});
-  return /T\d/.test(String(value)) ? `${date}, ${moment.toISOString().slice(11, 16)} UTC` : date;
+const readerClock = (v, now = Date.now()) => (!v ? "" : /^\d{4}-\d{2}-\d{2}$/.test(String(v).trim()) ? formatReaderDay(String(v).trim(), now) : formatReaderClock(String(v).trim(), now));
+const readerDay = (v, now = Date.now()) => (v ? formatReaderDay(String(v).trim(), now) : "");
+
+function oldReadingLine(iso, now = Date.now()) {
+  return formatOldReading(iso, now);
 }
 
-const names = values => values.length < 2 ? values.join("") : `${values.slice(0, -1).join(", ")} and ${values[values.length - 1]}`;
-const titleHtml = title => (/[\u0400-\u04ff]/.test(title) ? `<span lang="uk">${escapeHtml(title)}</span>` : escapeHtml(title));
-function pageTitle(page) {
-  const match = page.kind === "a1" && /^lesson-(\d+)$/.exec(page.slug);
-  if (!match) return page.title || page.slug || "A page without a title";
-  const name = "Lesson " + Number(match[1]);
-  return page.title && page.title !== page.slug ? name + ": " + page.title : name;
+function reasonText(reason) {
+  const code = String(reason || "");
+  if (Object.hasOwn(REASONS, code)) return REASONS[code];
+  for (const [re, say] of COUNTED_REASONS) { const m = re.exec(code); if (m) return say(...m.slice(1)); }
+  return null;
 }
 
-// ---- What one page or step says ----
+const stepName = s => (Object.hasOwn(STEP_NAMES, s?.id ?? "") ? STEP_NAMES[s.id] : s?.title || words(s?.id) || "A step without a name");
+const statusOf = s => (Object.hasOwn(STATUSES, s?.status ?? "") ? s.status : "unknown");
+const predates = s => s?.status === "before_recording";
+const isAccepted = s => s?.status === "accepted_without_step";
+const settled = s => s?.status === "not_applicable" || s?.status === "done" || isAccepted(s) || predates(s);
+const publicSite = p => object(object(p?.places)?.public_site);
+const isPublic = p => publicSite(p)?.public === true;
+const mergedNotPublic = p => object(p?.places)?.merged_not_public === true;
+const isCoverage = p => p?.plan_status === "coverage";
+const openSteps = p => list(p?.steps).filter(s => !settled(s));
+const isComplete = p => (!isCoverage(p) || p.release?.ready === true) && list(p?.steps).length > 0 && !openSteps(p).length && !p.next_action;
+const isWorking = p => p?.running === true || object(p?.next_action)?.in_progress === true;
 
-function acceptedException(step) {
-  const exception = object(object(step.planned)?.exception);
-  if (!exception) return "Accepted without this step. Who accepted it is not known here.";
-  return `Accepted without this step by ${exception.name || "somebody whose name is not recorded"} on `
-    + `${day(exception.date) || "a day that is not recorded"}. Reason: ${exception.reason || "not recorded"}`;
+function pageTitle(p) {
+  const m = p.kind === "a1" && /^lesson-(\d+)$/.exec(p.slug);
+  if (!m) return p.title || words(p.slug) || "A lesson without a title";
+  const name = `Lesson ${Number(m[1])}`;
+  return p.title && p.title !== p.slug ? `${name}: ${p.title}` : name;
 }
 
-// One plain sentence: planned against actual. An unknown reason shows the words of the record itself.
-function differenceText(step, steps = []) {
-  const status = statusOf(step);
-  if (status === "accepted_without_step") return acceptedException(step);
-  if (status === "done") {
-    const version = object(step.plan_version)?.status;
-    if (version === "current") return "None. It was done under today's plan, and there is a proof.";
-    return version === "older_plan_valid" ? "Done under an older plan. The plan has changed since, but this step still counts."
-      : "It was done, and there is a proof. The record does not name the version of the plan, so it is not known whether the plan has changed since.";
+function publicAddress(p) {
+  if (isCoverage(p)) return safeHttpUrl(p.url);
+  return safeHttpUrl(publicSite(p)?.url) || (content.site && typeof p.url === "string" && /^\/(?!\/)/.test(p.url) ? content.site + p.url : null);
+}
+
+const expandList = d => (!d || !Array.isArray(d.row_states) ? d : {...d, pages: list(d.pages).map(p => ({...d.row_states[p.row_state], ...p}))});
+const markHtml = s => { const [sign, label, cls] = STATUSES[statusOf(s)]; return `<span class="lr-mark ${cls}" title="${escapeHtml(`${stepName(s)}: ${label}`)}" aria-hidden="true">${sign}</span>`; };
+
+// ---- Media, open changes & running owners ----
+
+const FILM_RE = /\.(?:mp4|webm|mov|mkv)(?:[?#]|$)|youtube\.com|youtu\.be|vimeo\.com|\b(?:film|films|video|videos|movie|clip|animation)\b/i;
+const SOUND_RE = /\.(?:mp3|wav|ogg|m4a|flac|opus)(?:[?#]|$)|\b(?:audio|sound|recording|recordings|voice|voices|pronunciation)\b/i;
+const PICTURE_RE = /\.(?:png|jpe?g|webp|avif|gif|svg)(?:[?#]|$)|\b(?:picture|pictures|image|images|illustration|illustrations|photo|photos|portrait|portraits|cover|covers|drawing|drawings|map|maps|diagram|diagrams)\b/i;
+
+function mediaKindFor(entry, link) {
+  const hay = `${link?.url || ""} ${link?.label || ""} ${entry?.headline || ""} ${entry?.body || ""} ${entry?.project || ""}`;
+  if (entry?.project === "films" || entry?.project === "our-films" || FILM_RE.test(hay)) return "Film";
+  if (SOUND_RE.test(hay)) return "Sound";
+  if (PICTURE_RE.test(hay)) return "Picture";
+  return null;
+}
+
+function indexOpenPrs(prsData) {
+  const byNumber = new Map();
+  if (!prsData || prsData.status !== "ok") return {known: false, byNumber};
+  const repos = list(prsData.repositories).filter(object);
+  const contentRepo = repos.find(r => content.slug && r.repository === content.slug)
+    || repos.find(r => r.key === "public") || repos.find(r => /learn-ukrainian\.github\.io/i.test(String(r.repository || "")));
+  const targets = contentRepo ? [contentRepo] : repos.filter(r => !r.private);
+  for (const r of targets) {
+    if (r.status !== "ok") continue;
+    for (const pr of list(r.pull_requests).filter(object)) if (Number.isSafeInteger(pr.number)) byNumber.set(pr.number, pr);
   }
-  if (status === "next") return "Not done yet. No step that it needs is open.";
-  if (status === "not yet") {
-    const open = list(step.needs).map(id => steps.find(other => other.id === id)).filter(other => other && !settled(other));
-    return open.length ? `Not done yet. It waits for: ${open.map(other => lower(stepName(other))).join(", ")}.`
-      : "Not done yet. It waits for an earlier step.";
-  }
-  const known = reasonText(step.reason);
-  if (known) return known;
-  return words(step.explanation || step.difference || step.reason) || "The records give no reason.";
+  return {known: targets.some(r => r.status === "ok"), byNumber};
 }
 
-const publicSite = page => object(object(page.places)?.public_site);
-// Only a recorded look at the site makes a page public. "Published" in our files is an intention.
-const isPublic = page => publicSite(page)?.public === true;
-const placeState = (page, place) => object(object(page.places)?.[place])?.state ?? null;
-const mergedNotPublic = page => object(page.places)?.merged_not_public === true;
-const openSteps = page => list(page.steps).filter(step => !settled(step));
-const isCoverage = page => page.plan_status === "coverage";
-const isComplete = page => (!isCoverage(page) || page.release?.ready === true) && list(page.steps).length > 0 && !openSteps(page).length && !page.next_action;
-const isAccepted = step => step?.status === "accepted_without_step";
-const completeText = page => page.release?.ready === false && list(page.steps).some(step => predates(step) || isAccepted(step))
-  ? "Historical work is settled. Release proof is incomplete."
-  : list(page.steps).some(predates) ? "No recorded steps are open."
-  : (list(page.steps).some(isAccepted) ? "Every step is done or was accepted without being done." : "Every step is done.");
-const isWorking = page => page.running ?? (object(page.next_action)?.in_progress === true);
+function indexRunningOwners(briefData) {
+  const byPage = new Map(), byPr = new Map(), byTask = new Map();
+  const section = object(briefData?.running);
+  if (!section || !Array.isArray(section.items)) return {known: false, byPage, byPr, byTask};
+  const add = (m, k, w) => { if (k && w) { if (!m.has(k)) m.set(k, new Set()); m.get(k).add(w); } };
+  for (const item of section.items) {
+    if (!object(item) || item.state === "gone") continue;
+    const who = displayWho(item.model || item.agent);
+    if (!who) continue;
+    if (item.task_id) add(byTask, String(item.task_id), who);
+    for (const res of list(item.results).filter(object)) {
+      const url = String(res.url || "");
+      const pm = /[?&]page=([a-z0-9_-]+\/[a-z0-9_-]+)/i.exec(url); if (pm) add(byPage, pm[1].toLowerCase(), who);
+      const prm = /\/pull\/(\d+)/.exec(url); if (prm) add(byPr, Number(prm[1]), who);
+    }
+  }
+  return {known: true, byPage, byPr, byTask};
+}
 
-function activePages(data) {
-  const activity = data.activity;
-  if (!activity) return list(data.pages);
-  const running = new Set(activity.running);
-  return list(data.pages).map(page => {
-    if (isCoverage(page)) return page;
-    const key = page.kind + "/" + page.slug;
-    const route = ({life:"bio",history:"hist"}[page.kind] || page.kind) + "/" + page.slug;
-    return {...page, running:running.has(key) || running.has(route), pulls:list(activity.pulls?.[route])};
+const activityGitHubKnown = a => Boolean(object(a?.github)?.read_at && object(a?.pulls));
+const activityTasksKnown = a => Boolean(object(a?.activity)?.read_at && Array.isArray(a?.running));
+
+function waitingMetaFor(page, pulls, state, now) {
+  const prNumbers = list(pulls), prIndex = indexOpenPrs(state.prs), owners = indexRunningOwners(state.brief);
+  const prs = prNumbers.map(n => prIndex.byNumber.get(n)).filter(Boolean);
+  const oldestIso = prs.map(p => p.created_at).filter(Boolean).sort()[0] || null;
+  const dayLabel = oldestIso ? readerDay(oldestIso, now) : (prIndex.known ? "" : "day not known");
+  const foundWho = new Set();
+  for (const k of [`${page.kind}/${page.slug}`.toLowerCase(), routeOf(page.kind, page.slug).toLowerCase()]) {
+    if (owners.byPage.has(k)) for (const w of owners.byPage.get(k)) foundWho.add(w);
+  }
+  for (const n of prNumbers) if (owners.byPr.has(n)) for (const w of owners.byPr.get(n)) foundWho.add(w);
+  for (const pr of prs) if (pr.task_reference && owners.byTask.has(String(pr.task_reference))) {
+    for (const w of owners.byTask.get(String(pr.task_reference))) foundWho.add(w);
+  }
+  const whoLabel = foundWho.size ? names([...foundWho].sort())
+    : isWorking(page) ? "in work" : (activityTasksKnown(state.activity) || owners.known) ? "nobody" : "not known";
+  return {dayLabel, whoLabel, prs, prNumbers};
+}
+
+function attachActivity(data, activity) {
+  const running = new Set(list(activity?.running)), pullsMap = object(activity?.pulls) || {};
+  const enriched = list(data?.pages).filter(object).map(p => {
+    if (isCoverage(p)) return p;
+    const key = `${p.kind}/${p.slug}`, route = routeOf(p.kind, p.slug);
+    return {...p, running: running.has(key) || running.has(route), pulls: [...new Set([...list(pullsMap[route]), ...list(pullsMap[key])])]};
   });
+  const seen = new Set(enriched.map(p => `${p.kind}/${p.slug}`));
+  const seenRoutes = new Set(enriched.map(p => routeOf(p.kind, p.slug)));
+  const kindsById = new Map(list(data?.kinds).filter(object).map(k => [k.kind, k]));
+  const prefixToKind = new Map([["a1", "a1"], ["hist", "history"], ["history", "history"], ["bio", "life"], ["life", "life"]]);
+  for (const k of kindsById.keys()) prefixToKind.set(k, k);
+  for (const [routeKey, nums] of Object.entries(pullsMap)) {
+    if (!Array.isArray(nums) || !nums.length || seen.has(routeKey) || seenRoutes.has(routeKey)) continue;
+    const slash = routeKey.indexOf("/"); if (slash <= 0) continue;
+    const kind = prefixToKind.get(routeKey.slice(0, slash)), slug = routeKey.slice(slash + 1);
+    if (!kind || !slug || seen.has(`${kind}/${slug}`)) continue;
+    enriched.push({
+      kind, kind_title: kindsById.get(kind)?.title || kind, slug, openChangeOnly: true,
+      title: words(slug).replace(/\b\w/g, ch => ch.toUpperCase()), url: `/${routeOf(kind, slug)}/`,
+      plan_status: "open_change_only", places: {public_site: {public: false, state: "not_public"}, merged_not_public: false},
+      steps: [], running: running.has(routeKey) || running.has(`${kind}/${slug}`), pulls: [...new Set(nums)],
+    });
+    seen.add(`${kind}/${slug}`);
+  }
+  return enriched;
+}
+
+// ---- Left: "New" ----
+
+function collectNewItems(state, now = Date.now()) {
+  const items = [], seenUrls = new Set();
+  const normUrl = u => String(u || "").replace(/\/+$/, "").toLowerCase();
+  if (state.pages?.availability === "ok") {
+    for (const p of list(state.pages.pages).filter(object)) {
+      if (isCoverage(p) || !isPublic(p)) continue;
+      const href = publicAddress(p); if (!href) continue;
+      seenUrls.add(normUrl(href));
+      const sel = object(p.versions?.selected), iso = sel?.date || p.published_at || null;
+      items.push({
+        kind: "page", sortMs: toDate(iso)?.getTime() ?? 0, title: pageTitle(p), href,
+        detailUrl: lessonHref(p.kind, p.slug), tag: p.kind_title || p.kind, isMedia: false,
+        change: cleanHeadline(sel?.change || "") || "Online", version: sel?.version ? `v${sel.version}` : "",
+        day: readerDay(iso, now), key: `page:${p.kind}/${p.slug}`,
+      });
+    }
+  }
+  if (state.journal?.availability === "available") {
+    for (const entry of list(state.journal.entries).filter(object)) {
+      if (entry.type !== "landed") continue;
+      const link = list(entry.links).find(l => object(l) && safeHttpUrl(l.url));
+      if (!link) continue;
+      const href = safeHttpUrl(link.url), media = mediaKindFor(entry, link);
+      if (!media && seenUrls.has(normUrl(href))) continue;
+      const iso = entry.occurred_at || entry.recorded_at || null;
+      const headline = cleanHeadline(entry.headline || link.label || "New result");
+      const labelClean = cleanHeadline(link.label || "");
+      items.push({
+        kind: "journal", sortMs: toDate(iso)?.getTime() ?? 0, title: headline, href, detailUrl: null,
+        tag: media || formatAreaName(entry.project) || "Result", isMedia: Boolean(media),
+        change: labelClean && labelClean.toLowerCase() !== headline.toLowerCase() ? labelClean : "",
+        version: "", day: readerDay(iso, now), key: `journal:${entry.id}`,
+      });
+    }
+  }
+  items.sort((a, b) => b.sortMs - a.sortMs || a.title.localeCompare(b.title));
+  return items;
+}
+
+function renderNewRow(item) {
+  const sub = [item.change, item.version].filter(Boolean).join(" · ");
+  const detailLink = item.detailUrl ? `<a href="${escapeHtml(item.detailUrl)}">Details</a>` : "";
+  return `<li data-detail-key="${escapeHtml(item.key)}"><div class="lr-new-row"><div class="lr-new-main">`
+    + `<span class="lr-kind-tag${item.isMedia ? " is-media" : ""}">${escapeHtml(item.tag)}</span>`
+    + `<a class="lr-new-title" href="${escapeHtml(item.href)}" target="_blank" rel="noopener noreferrer">${titleHtml(item.title)}</a>`
+    + `${sub ? `<p class="lr-new-sub">${escapeHtml(sub)}</p>` : ""}</div>`
+    + `<div class="lr-new-meta">${item.day ? `<span>${escapeHtml(item.day)}</span>` : ""}${detailLink}</div></div></li>`;
+}
+
+function journalNotice(state) {
+  return state.journalError || (state.journal && state.journal.availability !== "available")
+    ? '<p class="warn">The journal could not be read. Pictures, sound, films and other landed results may be missing.</p>' : "";
+}
+
+function renderNewColumn(state, now = Date.now()) {
+  const notices = [journalNotice(state)].filter(Boolean);
+  if (state.pagesError && !state.pages) notices.push(`<p class="warn">${escapeHtml(failureText(state.pagesError, false))}</p>`);
+  else if (state.pages && state.pages.availability !== "ok") notices.push(`<p class="warn">Lesson history could not be read: ${escapeHtml(sentenceReason(state.pages.reason))}.</p>`);
+  const items = collectNewItems(state, now);
+  if (!items.length) return notices.join("") + (notices.length ? "" : '<p class="muted">Nothing new to show yet.</p>');
+  const more = items.length > NEW_OVERVIEW_LIMIT
+    ? `<a class="lr-all-link" href="${escapeHtml(detailHref("", "list", "new"))}"><span>All ${items.length}</span><span aria-hidden="true">\u203A</span></a>` : "";
+  return notices.join("") + `<ul class="lr-list">${items.slice(0, NEW_OVERVIEW_LIMIT).map(renderNewRow).join("")}</ul>${more}`;
+}
+
+// ---- Right: "How far" ----
+
+function kdSegmentsFor(segments, stale) {
+  const b = {ready: Number(segments?.ready || 0), needs_work: Number(segments?.needs_work || 0),
+    dangerous_open: Number(segments?.dangerous_open || 0), not_checked: Number(segments?.not_checked || 0)};
+  if (stale && b.ready > 0) { b.needs_work += b.ready; b.ready = 0; }
+  return b;
+}
+
+function summarizeCourse(kindMeta, pages, state) {
+  const ghKnown = activityGitHubKnown(state.activity);
+  const hasPlanList = object(kindMeta.plan_comparison)?.plan_list_available === true;
+  const hasOwnerStep = list(kindMeta.steps).some(s => s?.id === "owner_read") || pages.some(p => list(p.steps).some(s => s?.id === "owner_read"));
+  const hasSoundStep = list(kindMeta.steps).some(s => s?.id === "sound") || pages.some(p => list(p.steps).some(s => s?.id === "sound"));
+  let online = 0, waiting = 0, planned = 0, onlyName = 0, ownerRead = 0;
+  for (const p of pages) {
+    if (hasOwnerStep && list(p.steps).some(s => s?.id === "owner_read" && s.status === "done")) ownerRead += 1;
+    if (isPublic(p)) online += 1;
+    else if (ghKnown && list(p.pulls).length > 0) waiting += 1;
+    else if (p.plan_status === "planned_without_files") onlyName += 1;
+    else planned += 1;
+  }
+  return {
+    kind: kindMeta.kind, title: kindMeta.title || kindMeta.kind, total: pages.length, online,
+    waiting: ghKnown ? waiting : null, planned, onlyName: hasPlanList ? onlyName : null,
+    hasPlanList, hasOwnerStep, hasSoundStep, ownerRead: hasOwnerStep ? (state.pagesStale ? null : ownerRead) : null, pages,
+  };
+}
+
+function buildCourses(state) {
+  const data = state.pages;
+  if (!data || data.availability !== "ok") return {courses: [], kubedojo: null};
+  const enriched = attachActivity(data, state.activity);
+  const byKind = new Map();
+  for (const p of enriched) { if (!isCoverage(p)) { if (!byKind.has(p.kind)) byKind.set(p.kind, []); byKind.get(p.kind).push(p); } }
+  const metas = list(data.kinds).filter(k => object(k) && !String(k.kind).startsWith("kubedojo"));
+  for (const k of byKind.keys()) if (!metas.some(m => m.kind === k)) metas.push({kind: k, title: byKind.get(k)[0]?.kind_title || k, steps: []});
+  metas.sort((a, b) => {
+    const ia = COURSE_ORDER.indexOf(a.kind), ib = COURSE_ORDER.indexOf(b.kind);
+    return (ia !== -1 || ib !== -1) ? (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) : String(a.title || a.kind).localeCompare(String(b.title || b.kind));
+  });
+  const kd = object(data.kubedojo);
+  return {courses: metas.map(m => summarizeCourse(m, byKind.get(m.kind) || [], state)),
+    kubedojo: kd ? {kd, pages: enriched.filter(p => p.kind === "kubedojo-en"), stale: Boolean(state.pagesStale)} : null};
+}
+
+const barHtml = parts => {
+  const vis = parts.filter(([, n]) => typeof n === "number" && n > 0);
+  return vis.length ? `<div class="lr-bar" aria-hidden="true">${vis.map(([c, n]) => `<i class="${c}" style="flex:${n}"></i>`).join("")}</div>` : "";
+};
+
+function renderCourseOverviewRow(c) {
+  const bits = [`<span><b>${c.online}</b> online</span>`,
+    c.waiting === null ? '<span class="is-warn">written and waiting not known</span>' : `<span><b>${c.waiting}</b> written and waiting</span>`,
+    `<span><b>${c.planned}</b> planned</span>`,
+    c.hasPlanList ? `<span><b>${c.onlyName}</b> only a name</span>` : "<span>no plan list</span>"];
+  if (c.hasOwnerStep) bits.push(c.ownerRead === null ? '<span class="is-warn">read by the owner not known</span>' : `<span><b>${c.ownerRead}</b> read by the owner</span>`);
+  const bar = barHtml([["is-online", c.online], ["is-waiting", c.waiting || 0], ["is-planned", c.planned], ["is-rest", c.onlyName || 0]]);
+  return `<li><a class="lr-course-link" href="${escapeHtml(courseHref(c.kind))}" data-detail-key="course:${escapeHtml(c.kind)}">`
+    + `<div class="lr-course-head"><b>${escapeHtml(c.title)}</b><span class="lr-chev" aria-hidden="true">\u203A</span></div>${bar}<div class="lr-counts">${bits.join("")}</div></a></li>`;
+}
+
+function renderKubeDojoOverviewRow({kd, stale}) {
+  const src = object(kd.sources) || {}, tot = object(kd.totals) || {}, segs = kdSegmentsFor(tot.segments, stale);
+  const checkedKnown = src.reviews === "ok" || src.sweep === "ok", onlineKnown = src.deployment === "ok" && Number.isSafeInteger(tot.public);
+  const bits = [
+    onlineKnown ? `<span><b>${tot.public}</b> online</span>` : '<span class="is-warn">online not known</span>',
+    checkedKnown && Number.isSafeInteger(tot.checked) ? `<span><b>${tot.checked}</b> checked</span>` : '<span class="is-warn">checked not known</span>',
+    checkedKnown ? `<span><b>${segs.needs_work + segs.dangerous_open}</b> needs work</span>` : '<span class="is-warn">needs work not known</span>',
+    checkedKnown ? `<span><b>${segs.not_checked}</b> not checked</span>` : '<span class="is-warn">not checked not known</span>',
+  ];
+  if (src.sweep === "ok" && segs.dangerous_open > 0) bits.push(`<span class="is-bad"><b>${segs.dangerous_open}</b> dangerous open</span>`);
+  const bar = barHtml([["is-online", segs.ready], ["is-danger", segs.dangerous_open], ["is-planned", segs.needs_work], ["is-rest", segs.not_checked]]);
+  return `<li><a class="lr-course-link" href="${escapeHtml(courseHref("kubedojo"))}" data-detail-key="course:kubedojo">`
+    + `<div class="lr-course-head"><b>KubeDojo</b><span class="lr-chev" aria-hidden="true">\u203A</span></div>${bar}<div class="lr-counts">${bits.join("")}</div></a></li>`;
+}
+
+function renderHowFarColumn(state) {
+  if (!state.pages) return state.pagesError ? `<p class="warn">${escapeHtml(failureText(state.pagesError, false))}</p>` : '<p class="muted">Loading…</p>';
+  if (state.pages.availability !== "ok") return `<p class="warn">Not known: ${escapeHtml(sentenceReason(state.pages.reason))}.</p>`;
+  const {courses, kubedojo} = buildCourses(state), notes = [], gh = object(state.activity?.github);
+  if (!activityGitHubKnown(state.activity)) notes.push('<p class="warn">Open changes on GitHub could not be read, so written-and-waiting counts are not known.</p>');
+  else if (state.activityError || gh?.state === "late" || gh?.state === "unreachable") {
+    notes.push(`<p class="warn">Open changes on GitHub could not be refreshed. ${escapeHtml(oldReadingLine(gh?.read_at))}</p>`);
+  }
+  const rows = [...courses.map(renderCourseOverviewRow), ...(kubedojo ? [renderKubeDojoOverviewRow(kubedojo)] : [])];
+  return notes.join("") + (rows.length ? `<ul class="lr-courses">${rows.join("")}</ul>` : '<p class="muted">No courses recorded yet.</p>');
+}
+
+// ---- Course detail view (#list/course/<kind>[/part/<id>][/all]) ----
+
+const sortCoursePages = (pages, kind) => [...pages].sort((a, b) => kind === "a1"
+  ? String(a.slug).localeCompare(String(b.slug), "en", {numeric: true})
+  : String(pageTitle(a)).localeCompare(String(pageTitle(b)), "uk", {numeric: true}));
+
+function stepCell(page, ids) {
+  const step = ids.map(id => list(page.steps).find(s => s?.id === id)).find(Boolean);
+  return step ? td(markHtml(step), "lr-c") : text("—", "lr-c muted");
+}
+
+function checkedCell(page) {
+  const ids = ["auto_checks", "teacher_read", "ukrainian_check", "ukrainian_review", "language_check", "source_check", "fact_check", "final_read"];
+  const steps = list(page.steps).filter(s => ids.includes(s?.id));
+  if (!steps.length) return text("—", "lr-c muted");
+  if (steps.every(settled)) return td('<span class="lr-mark done" title="Checked" aria-hidden="true">✓</span>', "lr-c");
+  if (steps.some(s => ["read", "missing", "outdated", "does not count", "done under an older plan"].includes(s.status))) {
+    return td('<span class="lr-mark open" title="Needs check" aria-hidden="true">!</span>', "lr-c");
+  }
+  return td(`<span class="lr-mark ${steps.some(s => s.status === "done") ? "next" : "wait"}" title="${steps.some(s => s.status === "done") ? "Partly checked" : "Not yet"}" aria-hidden="true">${steps.some(s => s.status === "done") ? "→" : "·"}</span>`, "lr-c");
+}
+
+function onlineCell(page, state, now) {
+  const pulls = list(page.pulls), meta = pulls.length ? waitingMetaFor(page, pulls, state, now) : null;
+  if (isPublic(page)) {
+    const ver = page.versions?.selected?.version ? ` v${page.versions.selected.version}` : "";
+    const upd = meta ? ` <span class="muted">· update waiting (${escapeHtml([meta.dayLabel, meta.whoLabel].filter(Boolean).join(", "))})</span>` : "";
+    return td(`<b>Online${escapeHtml(ver)}</b>${upd}`);
+  }
+  if (meta) {
+    const rest = [meta.dayLabel, meta.whoLabel].filter(Boolean).join(" · ");
+    return td(`<span class="warn"><b>Waiting</b></span>${rest ? ` · ${escapeHtml(rest)}` : ""}`);
+  }
+  if (mergedNotPublic(page)) return td('<span class="warn">Ready, not online</span>');
+  return text(page.plan_status === "planned_without_files" ? "Only a name" : isWorking(page) ? "Works" : "Planned", "muted");
+}
+
+function ownerReadCell(page, stale) {
+  const s = list(page.steps).find(x => x?.id === "owner_read");
+  if (!s) return text("—", "lr-c muted");
+  if (stale || s.status === "unknown") return text("Not known", "lr-c muted");
+  if (s.status === "done") return td('<span class="lr-mark done" title="Read in the newest version" aria-hidden="true">✓</span>', "lr-c");
+  return text(s.status === "outdated" ? "Older version" : "Not yet", "lr-c muted");
+}
+
+function renderCourseTable(course, pages, state, now, showAll, allUrl) {
+  const ordered = sortCoursePages(pages, course.kind), shown = showAll ? ordered : ordered.slice(0, COURSE_PREVIEW_LIMIT);
+  const headers = ["Lesson", "Plan", "Text", ...(course.hasSoundStep ? ["Sound"] : []), "Checked", "Online", ...(course.hasOwnerStep ? ["Read by the owner"] : [])];
+  const rows = shown.map(p => {
+    const prUrl = p.openChangeOnly ? waitingMetaFor(p, p.pulls, state, now).prs[0]?.url : null;
+    const href = p.openChangeOnly && safeHttpUrl(prUrl) ? safeHttpUrl(prUrl) : lessonHref(p.kind, p.slug);
+    const ext = p.openChangeOnly && safeHttpUrl(prUrl) ? ' target="_blank" rel="noopener noreferrer"' : "";
+    const cells = [
+      td(`<a href="${escapeHtml(href)}"${ext}>${titleHtml(pageTitle(p))}</a>`),
+      stepCell(p, ["plan", "scenes", "sources"]), stepCell(p, ["write", "draft", "first_draft"]),
+      ...(course.hasSoundStep ? [stepCell(p, ["sound"])] : []),
+      checkedCell(p), onlineCell(p, state, now),
+      ...(course.hasOwnerStep ? [ownerReadCell(p, state.pagesStale)] : []),
+    ];
+    return `<tr>${cells.join("")}</tr>`;
+  }).join("");
+  const head = `<thead><tr>${headers.map((h, i) => `<th${i > 0 && h !== "Online" ? ' class="lr-c"' : ""}>${escapeHtml(h)}</th>`).join("")}</tr></thead>`;
+  const more = !showAll && ordered.length > COURSE_PREVIEW_LIMIT
+    ? `<a class="lr-all-link" href="${escapeHtml(allUrl)}"><span>All ${ordered.length}</span><span aria-hidden="true">\u203A</span></a>` : "";
+  return `<div class="lr-table-wrap"><table class="lr-table">${head}<tbody>${rows}</tbody></table></div>${more}`;
+}
+
+function buildWorkflowParts(course) {
+  const ordered = sortCoursePages(course.pages, course.kind), parts = [];
+  for (let i = 0; i < ordered.length; i += PART_BLOCK_SIZE) {
+    const slice = ordered.slice(i, i + PART_BLOCK_SIZE);
+    parts.push({id: `${i + 1}-${i + slice.length}`, title: `${i + 1}–${i + slice.length}`, pages: slice});
+  }
+  return parts;
+}
+
+const courseSummaryText = c => [
+  `${c.online} online`, c.waiting === null ? "written and waiting not known" : `${c.waiting} written and waiting`,
+  `${c.planned} planned`, c.hasPlanList ? `${c.onlyName} only a name` : "no list of what is planned",
+  ...(c.hasOwnerStep ? [c.ownerRead === null ? "read by the owner not known" : `${c.ownerRead} read by the owner`] : []),
+].join(" · ");
+
+function renderKubeDojoCourse({kd, pages, stale}, rest) {
+  const src = object(kd.sources) || {}, tot = object(kd.totals) || {}, segs = kdSegmentsFor(tot.segments, stale);
+  const tracks = list(kd.tracks).filter(object), bySlug = new Map(pages.map(p => [p.slug, p]));
+  const onlineKnown = src.deployment === "ok" && Number.isSafeInteger(tot.public);
+  const checkedKnown = src.reviews === "ok" || src.sweep === "ok";
+  const summary = [
+    onlineKnown ? `${tot.public} online` : "online not known",
+    checkedKnown && Number.isSafeInteger(tot.checked) ? `${tot.checked} checked` : "checked not known",
+    checkedKnown ? `${segs.needs_work + segs.dangerous_open} needs work` : "needs work not known",
+    checkedKnown ? `${segs.not_checked} not checked` : "not checked not known",
+  ].join(" · ");
+  if (rest[0] === "part" && rest[1]) {
+    const track = tracks.find(t => t.id === rest[1]);
+    if (!track) return {notFound: true, title: "Part not found", message: "This KubeDojo part is not in the current list."};
+    const showAll = rest[2] === "all", lessons = list(track.lesson_slugs).map(s => bySlug.get(s)).filter(Boolean);
+    const rows = (showAll ? lessons : lessons.slice(0, COURSE_PREVIEW_LIMIT)).map(l => {
+      const liveUrl = isPublic(l) ? publicAddress(l) : null;
+      const miss = list(l.missing_words).join(" · ") || (stale ? "Unverified while reading is old." : "All checks passed.");
+      return `<tr><td><a href="${escapeHtml(lessonHref(l.kind, l.slug))}">${titleHtml(pageTitle(l))}</a>`
+        + (liveUrl ? ` <a class="muted" href="${escapeHtml(liveUrl)}" target="_blank" rel="noopener noreferrer">Open ↗</a>` : "")
+        + `</td><td class="lr-c">${l.checked ? "✓" : "·"}</td><td class="lr-c">${l.lab_proven ? "✓" : "·"}</td><td>${escapeHtml(miss)}</td></tr>`;
+    }).join("");
+    const more = !showAll && lessons.length > COURSE_PREVIEW_LIMIT
+      ? `<a class="lr-all-link" href="${escapeHtml(courseHref("kubedojo", "part", track.id, "all"))}"><span>All ${lessons.length}</span><span aria-hidden="true">\u203A</span></a>` : "";
+    return {title: `KubeDojo · ${track.title}`, summary: `${count(lessons.length, "lesson", "lessons")} in course order.`,
+      bodyHtml: `<div class="lr-table-wrap"><table class="lr-table"><thead><tr><th>Lesson</th><th class="lr-c">Checked</th><th class="lr-c">Lab</th><th>Needs</th></tr></thead><tbody>${rows}</tbody></table></div>${more}`};
+  }
+  const cards = tracks.map(t => {
+    const ts = kdSegmentsFor(t.segments, stale);
+    const bits = [
+      Number.isSafeInteger(t.public) ? `${t.public} online` : "online not known",
+      checkedKnown && Number.isSafeInteger(t.checked) ? `${t.checked} checked` : "checked not known",
+      checkedKnown ? `${ts.needs_work + ts.dangerous_open} needs work` : "needs work not known",
+      checkedKnown ? `${ts.not_checked} not checked` : "not checked not known",
+      ...(src.sweep === "ok" && t.dangerous_open > 0 ? [`${t.dangerous_open} dangerous open`] : []),
+    ];
+    return `<a class="lr-part" href="${escapeHtml(courseHref("kubedojo", "part", t.id))}">`
+      + `<div class="lr-part-head"><b>${escapeHtml(t.title)}</b><span class="muted">${escapeHtml(count(t.lessons, "lesson", "lessons"))}</span></div>`
+      + barHtml([["is-online", ts.ready], ["is-danger", ts.dangerous_open], ["is-planned", ts.needs_work], ["is-rest", ts.not_checked]])
+      + `<div class="lr-counts">${bits.map(b => `<span>${escapeHtml(b)}</span>`).join("")}</div></a>`;
+  }).join("");
+  const extra = object(kd.excluded)?.parked_uk
+    ? `<details class="lr-fold"><summary>Parked Ukrainian pages (${kd.excluded.parked_uk})</summary><p class="muted">Ukrainian pages on KubeDojo stand apart from the English lesson totals.</p></details>` : "";
+  return {title: "KubeDojo", summary, bodyHtml: `<div class="lr-parts">${cards || '<p class="muted">No parts recorded.</p>'}</div>${extra}`};
+}
+
+function courseDetailSpec(parts, state, now) {
+  if (!state.pages) return state.pagesError ? {notFound: true, title: "Course unavailable", message: failureText(state.pagesError, false)} : {loading: true, title: "Loading course…"};
+  const rawKind = normalizeKind(parts[0] || ""), rest = parts.slice(1), {courses, kubedojo} = buildCourses(state);
+  if (rawKind === "kubedojo") return kubedojo ? renderKubeDojoCourse(kubedojo, rest) : {notFound: true, title: "KubeDojo not found", message: "KubeDojo is not in the current Monitor reading."};
+  const course = courses.find(c => c.kind === rawKind);
+  if (!course) return {notFound: true, title: "Course not found", message: "This course is not in the current Monitor reading."};
+  if (course.pages.length >= PARTS_THRESHOLD && rest[0] !== "all") {
+    const groups = buildWorkflowParts(course), ghKnown = activityGitHubKnown(state.activity);
+    if (rest[0] === "part" && rest[1]) {
+      const part = groups.find(g => g.id === rest[1]);
+      if (!part) return {notFound: true, title: "Part not found", message: "This part is not in the course."};
+      return {title: `${course.title} · ${part.title}`, summary: `${count(part.pages.length, "lesson", "lessons")} in order.`,
+        bodyHtml: renderCourseTable(course, part.pages, state, now, rest[2] === "all", courseHref(course.kind, "part", part.id, "all"))};
+    }
+    const cards = groups.map(g => {
+      const on = g.pages.filter(isPublic).length, wait = g.pages.filter(p => !isPublic(p) && list(p.pulls).length > 0).length;
+      const waitHtml = ghKnown ? `<span><b>${wait}</b> written and waiting</span>` : '<span class="is-warn">waiting not known</span>';
+      return `<a class="lr-part" href="${escapeHtml(courseHref(course.kind, "part", g.id))}"><div class="lr-part-head"><b>${escapeHtml(g.title)}</b><span class="muted">${escapeHtml(count(g.pages.length, "lesson", "lessons"))}</span></div><div class="lr-counts"><span><b>${on}</b> online</span>${waitHtml}</div></a>`;
+    }).join("");
+    return {title: course.title, summary: courseSummaryText(course),
+      bodyHtml: `<div class="lr-parts">${cards}</div><a class="lr-all-link" href="${escapeHtml(courseHref(course.kind, "all"))}"><span>All ${course.pages.length}</span><span aria-hidden="true">\u203A</span></a>`};
+  }
+  return {title: course.title, summary: courseSummaryText(course),
+    bodyHtml: renderCourseTable(course, course.pages, state, now, rest[0] === "all", courseHref(course.kind, "all"))};
+}
+
+// ---- Lesson detail view (#lesson/<kind>/<slug>) ----
+
+function differenceText(step, steps = []) {
+  const st = statusOf(step);
+  if (st === "accepted_without_step") {
+    const ex = object(object(step.planned)?.exception);
+    return ex ? `Accepted without this step by ${ex.name || "somebody not recorded"} on ${readerDay(ex.date) || "an unrecorded day"}. Reason: ${ex.reason || "not recorded"}`
+      : "Accepted without this step. Who accepted it is not recorded.";
+  }
+  if (st === "done") {
+    const v = object(step.plan_version)?.status;
+    return v === "current" ? "None. Done under today's plan, with proof." : v === "older_plan_valid" ? "Done under an older plan. Still counts." : "Done, with proof. The record does not name the plan version.";
+  }
+  if (st === "next") return "Not done yet. Ready to start.";
+  if (st === "not yet") {
+    const open = list(step.needs).map(id => steps.find(o => o.id === id)).filter(o => o && !settled(o));
+    return open.length ? `Not done yet. Waits for: ${open.map(o => lower(stepName(o))).join(", ")}.` : "Not done yet. Waits for an earlier step.";
+  }
+  return reasonText(step.reason) || words(step.explanation || step.difference || step.reason) || "No reason recorded.";
 }
 
 function startText(action, step) {
-  const working = action.in_progress === true ? "Somebody is working on this page now, so nothing new starts." : "";
-  if (action.needs_decision === true) {
-    return `It needs a decision. ${DECISIONS[action.decision_reason] || "The records do not say which one."}${working && ` ${working}`}`;
-  }
-  if (working) return working;
-  if (step?.status === "read") return "Record the points. No task is active.";
-  if (step?.when) return "No task is active.";
-  // Older snapshots promised an automatic start for every step without a decision.
-  return "Nobody has started this yet.";
+  const working = action.in_progress === true ? "Somebody is working on this lesson now." : "";
+  const dec = Object.hasOwn(DECISIONS, action.decision_reason ?? "") ? DECISIONS[action.decision_reason] : "The records do not say which one.";
+  if (action.needs_decision === true) return `Needs a decision. ${dec}${working ? ` ${working}` : ""}`;
+  return working || (step?.status === "read" ? "Record the points. Nobody is working on it now." : "Nobody has started this yet.");
 }
 
 function nextText(page) {
   const action = object(page.next_action);
   if (!action) {
-    return isComplete(page) ? `Nothing. ${completeText(page)}`
-      : "Not known. The records do not name a next step.";
+    if (!isComplete(page)) return "Not known. The records do not name a next step.";
+    return page.release?.ready === false && list(page.steps).some(s => predates(s) || isAccepted(s))
+      ? "Nothing open in history. Release proof is incomplete." : "Nothing. Every recorded step is settled.";
   }
-  const step = list(page.steps).find(item => item.id === action.step_id);
-  const what = step ? `${stepName(step)}. ${differenceText(step, page.steps)}` : "";
-  return [what, startText(action, step)].filter(Boolean).join(" ");
+  const step = list(page.steps).find(s => s.id === action.step_id);
+  return [step ? `${stepName(step)}. ${differenceText(step, page.steps)}` : "", startText(action, step)].filter(Boolean).join(" ");
 }
 
-const outsidePlan = page => page.plan_status === "unplanned_public";
-const needsDecision = page => object(page.next_action)?.needs_decision === true;
-const publicOpen = page => isPublic(page) && !isComplete(page);
-const GROUPS = [
-  ["unplanned", "Outside the plan. A decision is still open", outsidePlan],
-  ["decision", "Waiting for a decision", needsDecision],
-  ["public", "Public, but not every step is done", publicOpen],
-  ["hidden", "Ready in our files, but not confirmed as public", page => mergedNotPublic(page)],
-  ["complete", "No open work in the history", isComplete],
-  ["planned", "Planned, no files yet", page => page.plan_status === "planned_without_files"],
-  ["making", "Being made", () => true],
-];
-const GROUP_ORDER = ["decision", "public", "hidden", "making", "unplanned", "planned", "complete"];
-const groupOf = page => GROUPS.find(([, , test]) => test(page))[0];
-
-const STATES = [
-  ["", "All pages", () => true],
-  ["decision", "Waiting for a decision", needsDecision],
-  ["open", "Public, but not every step is done", publicOpen],
-  ["hidden", "Merged, but not confirmed as public", mergedNotPublic],
-  ["unplanned", "Public or meant to be, but not in the plan", outsidePlan],
-  ["making", "Being made", page => groupOf(page) === "making"],
-  ["planned", "Planned, no files yet", page => page.plan_status === "planned_without_files"],
-  ["older", "Done under an older plan", page => list(page.older_plan_steps).length > 0],
-  ["accepted", "Accepted without a step", page => list(page.accepted_exception_steps).length > 0],
-  ["working", "Work is going on now", isWorking],
-  ["complete", "No open work in the history", isComplete],
-];
-
-const MERGED = {
-  stale: "Public, but not confirmed for the version in our files", not_public: "Merged, but not public", not_confirmed: "Merged, but nobody has recorded that it is public",
-};
-
-// The tags name what the group heading does not already say.
-function tags(page) {
-  const out = [];
-  if (isPublic(page) && day(page.published_at)) {
-    out.push(`Public since ${day(page.published_at)}`);
-    const open = openSteps(page).map(stepName);
-    if (open.length) out.push(`Still open: ${open.join(", ")}`);
-  }
-  const since = day(object(object(page.places)?.public_site)?.since);
-  if (since) out.push(`This version is public since ${since}`);
-  else if (placeState(page, "public_site") === "deployed") out.push("This version is public");
-  if (isWorking(page)) out.push("Work is going on now");
-  if (page.plan_status === "unplanned_public") out.push("Not in the plan");
-  if (page.plan_status === "planned_without_files") out.push("No files yet");
-  if (mergedNotPublic(page)) out.push(MERGED[placeState(page, "public_site")] || "Merged, but not known whether it is public");
-  if (list(page.older_plan_steps).length) out.push("Done under an older plan");
-  if (list(page.accepted_exception_steps).length) out.push("Accepted without a step");
-  return out.map(tag => ` <span class="pl-tag">${escapeHtml(tag)}</span>`).join("");
-}
-
-function mark(step) {
-  const [sign, label, cls] = STATUSES[statusOf(step)];
-  return `<span class="pl-mark ${cls}" title="${escapeHtml(`${stepName(step)}: ${label}`)}" aria-hidden="true">${sign}</span>`;
-}
-
-const pageAddress = page => `/pages?page=${encodeURIComponent(page.kind)}/${encodeURIComponent(page.slug)}`;
-
-// ---- All pages ----
-
-function reasonLine(page) {
-  if (isCoverage(page)) {
-    const gaps = openSteps(page).map(stepName);
-    return gaps.length ? `Not verified: ${gaps.join(", ")}.` : page.release?.ready ? "All checks passed." : "Proof unverified.";
-  }
-  if (page.plan_status === "unplanned_public") {
-    const decide = page.next_action?.decision_reason === "unplanned_public_page";
-    const where = isPublic(page) ? "The page is public" : "Our files say that the page is public, but nobody has recorded a look at it";
-    return `${where}${isPublic(page) ? ", but" : ". Also,"} the plan does not name it. ${decide ? DECISIONS.unplanned_public_page : `Next: ${nextText(page)}`}`;
-  }
-  if (page.plan_status === "planned_without_files") return `The plan names it, but it has no files yet. First: ${nextText(page)}`;
-  return isComplete(page) ? completeText(page) : `Next: ${nextText(page)}`;
-}
-
-function versionHistory(page) {
-  if (isCoverage(page)) return "";
-  const versions = object(page.versions);
-  const release = object(page.release);
-  const describe = row => escapeHtml(`${row.version} · ${day(row.date)} · ${row.change}`);
-  const selected = versions?.selected;
-  const current = selected ? `Version ${describe(selected)}` : "Version unknown";
-  const kept = list(versions?.kept).map(row => `<li>${escapeHtml(row.state)} · ${describe(row)}</li>`).join("");
-  const missing = list(release?.missing).map(id => stepName({id}));
-  if (!selected) missing.push("version record");
-  if (!release || release.verdict === "unknown") missing.push("publication check unverified");
-  if (selected?.version === "0.9") missing.push("release version");
-  const extra = Object.entries(page.publication?.steps || {}).filter(([id]) => !list(page.steps).some(s => s.id === id))
-    .map(([id, verdict]) => escapeHtml(stepName({id}) + " · " + verdict));
-  const note = release?.ready ? "Release checks passed" : `For 1.0: ${names(missing) || "proof unknown"}`;
-  return `<div class="pl-editions"><b>${current}</b> · ${escapeHtml(note)}`
-    + (extra.length ? "<p>" + extra.join(", ") + "</p>" : "")
-    + (kept ? `<ul aria-label="Kept versions">${kept}</ul>` : "") + "</div>";
-}
-
-function stepCells(page) {
-  const steps = list(page.steps);
-  const earlier = steps.filter(predates).length;
-  const accepted = steps.filter(isAccepted).length, done = steps.filter(step => step.status === "done").length;
-  const label = `${done} of ${steps.length - earlier} steps are done${accepted ? `, ${accepted} accepted without being done` : ""}`
-    + (earlier ? `, ${earlier} predate record keeping` : "");
-  return {label, html: done + accepted + earlier
-    ? `<div class="pl-cells" role="img" aria-label="${label}">${steps.map(mark).join("")}</div>` : ""};
-}
-
-function renderRow(page) {
-  const cells = stepCells(page).html;
-  return `<li data-detail-key="page:${escapeHtml(`${page.kind}/${page.slug}`)}"><a href="${escapeHtml(pageAddress(page))}">${titleHtml(pageTitle(page))}</a>`
-    + ` <span class="muted">${escapeHtml(page.kind_title || page.kind)}${!isCoverage(page) && page.slug && page.slug !== page.title ? ` · ${escapeHtml(page.slug)}` : ""}</span>${tags(page)}`
-    + versionHistory(page) + `${cells}<p>${escapeHtml(reasonLine(page))}</p></li>`;
-}
-
-function matches(page, filter) {
-  const state = STATES.find(([id]) => id === filter.state) || STATES[0];
-  const wanted = filter.text.trim().toLocaleLowerCase("uk");
-  return (!filter.kind || page.kind === filter.kind) && state[2](page)
-    && (!wanted || `${pageTitle(page)} ${page.slug} ${page.url || ""}`.toLocaleLowerCase("uk").includes(wanted));
-}
-
-const byNeed = (a, b) => (a.kind === "a1" && b.kind === "a1"
-  ? String(a.slug).localeCompare(String(b.slug), "en", {numeric: true})
-  : Number(a.kind !== "a1") - Number(b.kind !== "a1"))
-  || Number(isWorking(b)) - Number(isWorking(a))
-  || list(b.attention_steps).length - list(a.attention_steps).length
-  || String(a.kind).localeCompare(String(b.kind))
-  || String(a.slug).localeCompare(String(b.slug), "en", {numeric: true});
-
-const KEY = `<details data-detail-key="signs"><summary>What the signs mean</summary><ul class="pl-key">${
-  Object.values(STATUSES).map(([sign, label, cls]) => `<li><span class="pl-mark ${cls}" aria-hidden="true">${sign}</span> ${label}</li>`).join("")}</ul></details>`;
-
-const OVERVIEW = [
-  ["ready", "Live and ready", "Every step is proven for the edition online."],
-  ["live", "Live but not ready", "The current edition still needs proof or confirmation."],
-  ["decision", "Waiting for a decision", "A decision is needed before work can continue."],
-  ["last", "Almost finished", "Only final checks or publication remain."],
-  ["work", "In work", "Planned or still being made."],
-];
-
-const KD_PARTS = [
-  ["ready", "pl-ready", "Good", "All required checks passed for the live edition."],
-  ["needs_work", "pl-live", "Needs work", "Checked or worked on, with open items or missing checks."],
-  ["dangerous_open", "pl-danger", "Dangerous finding open", "A confirmed dangerous command or claim is still open."],
-  ["not_checked", "pl-work", "Not checked yet", "No current check or lab proof recorded yet."],
-];
-
-function kdMeter(segments, title, extraClass = "") {
-  const parts = KD_PARTS.map(([key, cls, label]) => [key, cls, label, Number(segments?.[key] || 0)]);
-  const aria = `${title}: ${parts.map(([, , label, n]) => `${label} ${n}`).join(", ")}`;
-  const bars = parts.filter(([, , , n]) => n > 0)
-    .map(([, cls, label, n]) => `<i class="${cls}" style="flex:${n}" title="${escapeHtml(`${label}: ${n}`)}"></i>`).join("");
-  return `<div class="pl-bar${extraClass ? ` ${extraClass}` : ""}" role="img" aria-label="${escapeHtml(aria)}">${bars}</div>`;
-}
-
-function kdSegmentsFor(segments, stale) {
-  const base = {
-    ready: Number(segments?.ready || 0),
-    needs_work: Number(segments?.needs_work || 0),
-    dangerous_open: Number(segments?.dangerous_open || 0),
-    not_checked: Number(segments?.not_checked || 0),
-  };
-  if (stale && base.ready > 0) {
-    base.needs_work += base.ready;
-    base.ready = 0;
-  }
-  return base;
-}
-
-function kdUnknownSourcesNote(sources) {
-  const missing = [];
-  if (sources?.deployment !== "ok") missing.push("live status");
-  if (sources?.reviews !== "ok" && sources?.sweep !== "ok") missing.push("checked counts");
-  if (sources?.coverage !== "ok") missing.push("acceptance coverage");
-  if (sources?.lab && sources.lab !== "ok") missing.push("lab CI runs");
-  if (sources?.sweep !== "ok") missing.push("dangerous findings");
-  if (sources?.navigation !== "ok") missing.push("site navigation order");
-  if (!missing.length) return "";
-  return `<p class="pl-kd-note">Not known: ${escapeHtml(names(missing))} (source unavailable or not yet recorded).</p>`;
-}
-
-function kdTrackMetrics(track, sources) {
-  const parts = [];
-  if (Number.isSafeInteger(track.public)) parts.push(`<span>Public <b>${track.public}</b></span>`);
-  if (Number.isSafeInteger(track.checked)) parts.push(`<span>Checked <b>${track.checked}</b></span>`);
-  if (Number.isSafeInteger(track.lab_proven)) parts.push(`<span>Lab proven <b>${track.lab_proven}</b></span>`);
-  if (sources?.sweep === "ok") {
-    if (track.sweep_checked === 0) {
-      parts.push("<span>Findings: not checked</span>");
-    } else {
-      if (Number.isSafeInteger(track.dangerous_open)) {
-        const cls = track.dangerous_open > 0 ? ' class="pl-kd-danger"' : "";
-        parts.push(`<span${cls}>Dangerous open <b>${track.dangerous_open}</b></span>`);
-      }
-      if (Number.isSafeInteger(track.dangerous_not_judged)) {
-        const cls = track.dangerous_not_judged > 0 ? ' class="pl-kd-pending"' : "";
-        parts.push(`<span${cls}>Not judged <b>${track.dangerous_not_judged}</b></span>`);
-      }
-      if (Number.isSafeInteger(track.dangerous_repaired)) {
-        parts.push(`<span>Repaired <b>${track.dangerous_repaired}</b></span>`);
-      }
-    }
-  }
-  return `<div class="pl-kd-metrics">${parts.join("")}</div>`;
-}
-
-function renderKdDrawer(track, pageBySlug, sources, stale) {
-  const lessons = list(track.lesson_slugs).map(slug => pageBySlug.get(slug)).filter(object);
-  const items = lessons.map(lesson => {
-    const seg = stale && lesson.segment === "ready" ? "needs_work" : (lesson.segment || "not_checked");
-    const segMeta = KD_PARTS.find(([k]) => k === seg) || KD_PARTS[3];
-    const missing = list(lesson.missing_words);
-    const missText = missing.length ? `Missing: ${missing.join(" · ")}`
-      : (stale ? "Release proof unverified while snapshot is old." : "All checks passed.");
-    const sw = object(lesson.sweep);
-    const badges = [];
-    if (lesson.lab_proven) badges.push("Lab proven");
-    if (sources?.sweep === "ok") {
-      if (!sw) badges.push("Not checked in sweep");
-      else if (sw.dangerous_repaired > 0) badges.push(`${count(sw.dangerous_repaired, "dangerous repaired", "dangerous repaired")}`);
-    }
-    const liveUrl = isPublic(lesson) ? publicAddress(lesson) : null;
-    return `<li class="${segMeta[1]}"><span class="pl-kd-dot" title="${escapeHtml(segMeta[2])}" aria-hidden="true"></span><div>`
-      + `<div class="pl-kd-lesson-top"><a href="${escapeHtml(pageAddress(lesson))}">${titleHtml(pageTitle(lesson))}</a>`
-      + (liveUrl ? `<a class="pl-kd-lesson-open" href="${escapeHtml(liveUrl)}" target="_blank" rel="noopener">Open live page ↗</a>` : "")
-      + badges.map(tag => `<span class="pl-tag">${escapeHtml(tag)}</span>`).join("")
-      + `</div><p class="pl-kd-lesson-miss">${escapeHtml(missText)}</p></div></li>`;
-  }).join("");
-  return `<div class="pl-kd-drawer" id="kd-track-drawer" tabindex="-1"><div class="pl-kd-drawer-head">`
-    + `<h4>${escapeHtml(track.title)} · ${escapeHtml(count(lessons.length, "lesson", "lessons"))} (course order)</h4>`
-    + `<button type="button" class="retry" data-kd-close="1">Close</button></div>`
-    + (items ? `<ol class="pl-kd-lessons">${items}</ol>` : "<p>No lessons match the current filter.</p>")
-    + `</div>`;
-}
-
-function renderKubeDojoBar(kd, data) {
-  const sources = object(kd.sources) || {};
-  const totals = object(kd.totals) || {};
-  const segs = kdSegmentsFor(totals.segments, data.stale);
-  const lessonsTotal = Number(totals.lessons || 0);
-  const pubTotal = totals.public;
-  const goodUnknown = sources.coverage !== "ok" && segs.ready === 0;
-  const goodBit = goodUnknown
-    ? "Good count is not known."
-    : `${segs.ready || "None"} ${segs.ready > 1 ? "are" : "is"} good.`;
-  const headline = Number.isSafeInteger(pubTotal)
-    ? `${pubTotal === lessonsTotal ? count(pubTotal, "lesson is", "lessons are") : `${pubTotal} of ${count(lessonsTotal, "lesson", "lessons")} ${pubTotal === 1 ? "is" : "are"}`} live. ${goodBit}`
-    : `${count(lessonsTotal, "lesson", "lessons")}. Live count is not known.`;
-  const legend = KD_PARTS.map(([key, cls, label, info]) => {
-    const val = (key === "dangerous_open" && sources.sweep !== "ok") || (key === "ready" && goodUnknown) ? "—" : segs[key];
-    return `<li class="${cls}"><div>${label} <b>${val}</b><small>${info}</small></div></li>`;
-  }).join("");
-  const allTracks = list(kd.tracks).filter(object);
-  const sweepAge = sources.sweep === "ok" && sources.sweep_updated_at ? ` · Sweep ${day(sources.sweep_updated_at) || sources.sweep_updated_at}` : "";
-  return `<section class="pl-project" aria-label="KubeDojo"><div class="pl-project-head"><h3>KubeDojo</h3>`
-    + `<span class="muted">${escapeHtml(`${count(allTracks.length, "track", "tracks")}${sweepAge}`)}</span></div>`
-    + `<p class="pl-total">${escapeHtml(headline)}</p>`
-    + kdMeter(segs, "KubeDojo lessons")
-    + `<ul class="pl-legend">${legend}</ul>`
-    + kdUnknownSourcesNote(sources) + `</section>`;
-}
-
-function renderKubeDojoTracks(kd, shownKd, data, selectedTrack) {
-  const sources = object(kd.sources) || {};
-  const excluded = object(kd.excluded) || {};
-  const pageBySlug = new Map(shownKd.filter(p => p.kind === "kubedojo-en").map(p => [p.slug, p]));
-  const allTracks = list(kd.tracks).filter(object);
-  const activeTrack = selectedTrack ? allTracks.find(t => t.id === selectedTrack) : null;
-  const cards = allTracks.map(track => {
-    const tSegs = kdSegmentsFor(track.segments, data.stale);
-    const pressed = activeTrack?.id === track.id;
-    const sub = count(track.lessons, "lesson", "lessons");
-    return `<button type="button" class="pl-kd-card" data-kd-track="${escapeHtml(track.id)}" aria-pressed="${pressed}">`
-      + `<div class="pl-kd-card-head"><b>${escapeHtml(track.title)}</b><span class="pl-kd-card-sub">${escapeHtml(sub)}</span></div>`
-      + kdMeter(tSegs, track.title, "pl-kd-bar")
-      + kdTrackMetrics(track, sources)
-      + `</button>`;
-  }).join("");
-  const drawer = activeTrack ? renderKdDrawer(activeTrack, pageBySlug, sources, data.stale) : "";
-  const nonLessonBits = [
-    excluded.index ? count(excluded.index, "index page", "index pages") : "",
-    excluded.error ? count(excluded.error, "error page", "error pages") : "",
-    excluded.other ? count(excluded.other, "other page", "other pages") : "",
-  ].filter(Boolean);
-  const ukPages = shownKd.filter(p => p.kind === "kubedojo-uk");
-  const ukCount = Number.isSafeInteger(excluded.parked_uk) ? excluded.parked_uk : ukPages.length;
-  const ukSummary = ukCount
-    ? `<details data-detail-key="kd-parked-uk"><summary>Parked Ukrainian pages (${ukCount}${Number.isSafeInteger(excluded.parked_uk_public) ? `, ${excluded.parked_uk_public} public` : ""})</summary>`
-      + `<p>Ukrainian pages on KubeDojo are on hold and stand apart from the English lesson totals.</p></details>`
-    : "";
-  const apart = (nonLessonBits.length || ukSummary)
-    ? `<div class="pl-kd-apart">${nonLessonBits.length ? `<p>Not counted as lessons: ${escapeHtml(nonLessonBits.join(" · "))}.</p>` : ""}${ukSummary}</div>`
-    : "";
-  return `<section class="pl-kd-section" aria-label="KubeDojo tracks"><h3>KubeDojo tracks</h3>`
-    + (cards ? `<div class="pl-kd-grid">${cards}</div>` : "<p>No tracks found.</p>")
-    + drawer + apart + `</section>`;
-}
-
-function overviewGroup(page, stale) {
-  if (isPublic(page)) {
-    return !stale && ["public", "deployed"].includes(publicSite(page).state) && page.release?.ready === true ? "ready" : "live";
-  }
-  if (needsDecision(page)) return "decision";
-  const remaining = openSteps(page);
-  const last = ["final_read", "review", "review_of_record", "ukrainian_review", "owner_read", "publish", "published", "live_check"];
-  return list(page.steps).some(step => step.status === "done") && remaining.every(step => last.includes(step.id))
-    ? "last" : "work";
-}
-
-function publicAddress(page) {
-  if (isCoverage(page)) return safeHttpUrl(page.url);
-  return safeHttpUrl(publicSite(page)?.url)
-    || (content.site && typeof page.url === "string" && /^\/(?!\/)/.test(page.url) ? content.site + page.url : null);
-}
-
-function overviewTile(page, group) {
-  const version = page.versions?.selected?.version;
-  const gap = list(page.release?.missing)[0];
-  const next = page.next_action?.step_id;
-  const work = list(page.pulls).map(n => "In work #" + n).join(", ");
-  const note = isWorking(page) ? "Work in progress" : work ? "" : group === "ready" ? "Release checks passed"
-    : publicSite(page)?.state === "stale" ? "Current edition unconfirmed"
-    : page.plan_status === "planned_without_files" ? "Planned"
-    : gap || next ? stepName(list(page.steps).find(step => step.id === (gap || next)) || {id: gap || next}) : "Proof unverified";
-  const address = publicAddress(page);
-  const link = isPublic(page) && address
-    ? `<a href="${escapeHtml(address)}" target="_blank" rel="noopener">Open live page ↗</a>` : "";
-  return `<li data-detail-key="tile:${escapeHtml(`${page.kind}/${page.slug}`)}"><a href="${escapeHtml(pageAddress(page))}"><b>${titleHtml(pageTitle(page))}</b>`
-    + `<small>${isCoverage(page) ? "" : escapeHtml(version ? "v" + version : "Version unknown") + " · "}${escapeHtml([note,work].filter(Boolean).join(" · "))}</small></a>${link}</li>`;
-}
-
-function renderLearnUkrainianParts(luPages, data, time, showProjectTitle) {
-  const totals = new Map(OVERVIEW.map(([key]) => [key, 0]));
-  const kinds = new Map();
-  for (const page of luPages) {
-    const key = overviewGroup(page, data.stale);
-    totals.set(key, totals.get(key) + 1);
-    if (!kinds.has(page.kind)) kinds.set(page.kind, {title: page.kind_title || page.kind, groups: new Map()});
-    const groups = kinds.get(page.kind).groups;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(page);
-  }
-  const ready = totals.get("ready"), live = ready + totals.get("live");
-  const bar = OVERVIEW.map(([key]) => totals.get(key) ? `<i class="pl-${key}" style="flex:${totals.get(key)}"></i>` : "").join("");
-  const legend = OVERVIEW.map(([key, title, info]) =>
-    `<li class="pl-${key}"><div>${title} <b>${totals.get(key)}</b><small>${info}</small></div></li>`).join("");
-  const tracks = [...kinds.entries()].sort(([a],[b]) => String(a).localeCompare(String(b))).map(([, {title, groups}]) =>
-    `<h3>${escapeHtml(title)}</h3>` + OVERVIEW.map(([key, label]) => {
-      const pages = groups.get(key);
-      if (!pages) return "";
-      return `<h4 class="pl-${key}">${label} <span class="muted">${pages.length}</span></h4>`
-        + `<ul class="pl-tiles">${pages.map(page => overviewTile(page, key)).join("")}</ul>`;
-    }).join("")).join("");
-  const head = showProjectTitle
-    ? `<div class="pl-project-head"><h3>Learn Ukrainian</h3><span class="muted">${escapeHtml(time)}</span></div>`
-    : `<span class="muted">${escapeHtml(time)}</span>`;
-  const summaryBar = `<section class="pl-project" aria-label="Learn Ukrainian">${head}`
-    + `<p class="pl-total">${count(live, "page is", "pages are")} live. `
-    + `${ready || "None"} ${ready > 1 ? "are" : "is"} fully ready.</p>`
-    + `<div class="pl-bar" aria-hidden="true">${bar}</div><ul class="pl-legend">${legend}</ul></section>`;
-  return {summaryBar, tracks};
-}
-
-function overview(shown, data, filter = {kind: "", state: "", text: ""}, selectedTrack = null) {
-  const moment = toDate(data.collected_at);
-  const time = moment ? new Intl.DateTimeFormat("en-GB", {timeZone:"Europe/Budapest", day:"numeric",
-    month:"short", year:"numeric", hour:"2-digit", minute:"2-digit", hourCycle:"h23"}).format(moment) + " Budapest time" : "Time unknown";
-  const kdData = object(data.kubedojo);
-  const kdPages = shown.filter(isCoverage);
-  const luPages = shown.filter(page => !isCoverage(page));
-  const showKd = kdData && (!filter.kind || filter.kind.startsWith("kubedojo")) && !filter.state && !filter.text.trim();
-  const showLu = luPages.length > 0 || (!showKd && shown.length > 0);
-  const bars = [];
-  let luTracks = "";
-  if (showLu) {
-    const lu = renderLearnUkrainianParts(showKd ? luPages : shown, data, time, Boolean(showKd));
-    bars.push(lu.summaryBar);
-    luTracks = lu.tracks;
-  }
-  if (showKd) bars.push(renderKubeDojoBar(kdData, data));
-  const details = [];
-  if (showKd) details.push(renderKubeDojoTracks(kdData, kdPages, data, selectedTrack));
-  if (luTracks) details.push(`<div class="pl-lu-tracks">${luTracks}</div>`);
-  return `<div class="pl-overview"><div class="pl-projects"><div class="pl-top-bars">${bars.join("")}</div>${details.join("")}</div></div>`;
-}
-
-function renderList(data, filter, opened = new Set(), selectedTrack = null) {
-  const shown = activePages(data).filter(page => object(page) && matches(page, filter)).sort(byNeed);
-  if (!shown.length) return "<p>No page fits this choice.</p>";
-  const kdData = object(data.kubedojo);
-  const filteringKd = Boolean(filter.kind?.startsWith("kubedojo") || filter.state || filter.text?.trim());
-  const historyPages = kdData && !filteringKd ? shown.filter(page => !isCoverage(page)) : shown;
-  const groups = new Map(GROUP_ORDER.map(id => [id, []]));
-  for (const page of historyPages) groups.get(groupOf(page)).push(page);
-  const historyHtml = historyPages.length
-    ? "<h3>Step history</h3>" + KEY + GROUP_ORDER.filter(id => groups.get(id).length).map(id => {
-      const pages = groups.get(id);
-      const label = GROUPS.find(([group]) => group === id)[1];
-      const all = opened.has(id) || pages.length <= ROWS_PER_GROUP;
-      const button = pages.length <= ROWS_PER_GROUP ? ""
-        : `<p><button type="button" class="retry" id="group-${id}" data-group="${id}" aria-expanded="${all}">${all ? `Show the first ${ROWS_PER_GROUP}` : `Show all ${pages.length}`}</button></p>`;
-      // Without a button the heading has its id, so a refresh that takes the button away moves the focus here.
-      const heading = button ? "" : ` id="group-${id}" tabindex="-1"`;
-      return `<h3 class="pl-group"${heading}>${label} (${pages.length})</h3><ul class="pl-rows">${pages.slice(0, all ? undefined : ROWS_PER_GROUP).map(renderRow).join("")}</ul>${button}`;
-    }).join("")
-    : "";
-  return overview(shown, data, filter, selectedTrack) + historyHtml;
-}
-
-// ---- One page ----
-
-const PLACE_WORDS = {
-  plan: {planned: "Yes", not_in_plan: "No", unknown: "Not known: there is no list of planned pages of this kind"},
-  repository: {
-    present: "Yes", merged_published: "Yes, finished and marked as public", merged_hidden: "Yes, finished, but still hidden",
-    draft_only: "Only a first version, not the page itself", absent: "No, nothing where the plan expects it",
-  },
-  public_site: {
-    public: "Yes", stale: "Yes, but not confirmed for the version in our files",
-    deployed: "Yes, its publication succeeded. Nobody has recorded a look at the public page yet",
-    deployed_after_check: "Yes, its publication succeeded. The last recorded look was at an older version",
-    not_confirmed: "Not known: nobody has recorded a look at the public page", not_public: "No",
-  },
-};
-
-function renderPlaces(page) {
-  const places = object(page.places);
-  if (!places) return "<p>Not known: the records do not compare the plan, our files and the public site for this page.</p>";
-  const row = (label, key, dateKey, dateWord) => {
-    const place = object(places[key]);
-    const when = day(place?.[dateKey]);
-    const name = place?.state === "deployed" && when ? "deployed_after_check" : place?.state ?? "";
-    const state = Object.hasOwn(PLACE_WORDS[key], name) ? PLACE_WORDS[key][name] : "Not known";
-    return `<dt>${label}</dt><dd>${escapeHtml(state + (when ? ` (${dateWord} ${when})` : ""))}</dd>`;
-  };
-  return `<dl class="pl-facts">${row("In the plan", "plan")}${row("In our files", "repository", "commit_date", "last change")}`
-    + `${row("On the public site", "public_site", "checked_at", "recorded")}</dl>`;
-}
-
-function pullRequest(number) {
-  if (!Number.isSafeInteger(number) || number <= 0) return "";
-  return content.files ? `<a href="${content.files}/pull/${number}">pull request ${number}</a>` : `pull request ${number}`;
-}
+const changeLink = n => (!Number.isSafeInteger(n) || n <= 0 ? "" : content.files ? `<a href="${content.files}/pull/${n}" target="_blank" rel="noopener noreferrer">open change ${n}</a>` : `open change ${n}`);
 
 function proofLinks(proof) {
   if (!object(proof)) return "";
-  const links = [];
-  if (proof.kind === "task" && proof.task_id) links.push(`task ${escapeHtml(proof.task_id)}`);
-  const url = safeHttpUrl(proof.url);
-  if (url) links.push(`<a href="${escapeHtml(url)}">the public page</a>`);
+  const out = [];
+  if (safeHttpUrl(proof.url)) out.push(`<a href="${escapeHtml(proof.url)}" target="_blank" rel="noopener noreferrer">the public page</a>`);
   if (content.files && typeof proof.path === "string" && /^[0-9a-f]{7,64}$/.test(proof.commit ?? "")) {
-    links.push(`<a href="${content.files}/blob/${proof.commit}/${escapeHtml(proof.path.split("/").map(encodeURIComponent).join("/"))}">the file</a>`);
+    out.push(`<a href="${content.files}/blob/${proof.commit}/${escapeHtml(proof.path.split("/").map(encodeURIComponent).join("/"))}" target="_blank" rel="noopener noreferrer">the file</a>`);
   }
-  const pull = pullRequest(proof.pr_number ?? proof.pr);
-  if (pull) links.push(pull);
-  return links.length ? links.join(" · ") : "recorded, but the record has no link";
+  const pr = changeLink(proof.pr_number ?? proof.pr);
+  if (pr) out.push(pr);
+  return out.length ? out.join(" · ") : "recorded";
 }
-
-function actualHtml(step) {
-  const status = statusOf(step);
-  if (!step.when && !step.proof && !list(step.who).length) {
-    return status === "accepted_without_step" ? "Not done." : status === "unknown" ? "Not known." : "No record.";
-  }
-  const who = list(step.who).map(modelName);
-  return `${escapeHtml(day(step.when) || "The date is not recorded")}. `
-    + `${who.length ? `By ${escapeHtml(names(who))}` : "Who did it is not recorded"}. `
-    + (step.proof ? `Proof: ${proofLinks(step.proof)}.` : "There is no proof.");
-}
-
-const DISPOSITIONS = {
-  open: "still open", corrected: "corrected", kept: "kept, with a reason", repaired: "repaired", declined: "not changed, with proof",
-  accepted: "accepted", in_ulif: "found in the dictionary ULIF", from_place: "from a place name", recorded: "noted",
-};
 
 function renderPoints(step) {
   const points = list(step.points).filter(object);
   if (!points.length) return "";
-  const summary = object(step.points_summary);
-  const total = Number.isSafeInteger(summary?.total) ? summary.total : points.length;
-  const open = Number.isSafeInteger(summary?.open) ? `, ${summary.open} still open` : "";
-  const rows = points.map(point => {
-    const said = point.said || point.issue || point.summary || point.word || "";
-    const more = [point.place, point.why, point.reason ? `Reason: ${point.reason}` : "", point.proof ? `Proof: ${point.proof}` : ""].filter(Boolean);
-    const settledAs = Object.hasOwn(DISPOSITIONS, point.disposition ?? "") ? DISPOSITIONS[point.disposition] : words(point.disposition) || "not known";
-    return `<li>${titleHtml(String(said))} <b>(${escapeHtml(settledAs)})</b>${more.map(line => `<br><span class="muted">${titleHtml(String(line))}</span>`).join("")}</li>`;
-  });
-  return `<details><summary>${count(total, "point", "points")} found${open}${total > points.length ? `; the first ${points.length}` : ""}</summary><ul class="pl-points">${rows.join("")}</ul></details>`;
+  const sum = object(step.points_summary), total = Number.isSafeInteger(sum?.total) ? sum.total : points.length;
+  const open = Number.isSafeInteger(sum?.open) ? `, ${sum.open} still open` : "";
+  const rows = points.map(pt => {
+    const disp = Object.hasOwn(DISPOSITIONS, pt.disposition ?? "") ? DISPOSITIONS[pt.disposition] : words(pt.disposition) || "not known";
+    const more = [pt.place, pt.why, pt.reason ? `Reason: ${pt.reason}` : ""].filter(Boolean);
+    return `<li>${titleHtml(String(pt.said || pt.issue || pt.summary || pt.word || ""))} <b>(${escapeHtml(disp)})</b>${more.map(l => `<br><span class="muted">${titleHtml(String(l))}</span>`).join("")}</li>`;
+  }).join("");
+  return `<details><summary>${count(total, "point", "points")} found${open}</summary><ul class="lr-points">${rows}</ul></details>`;
 }
 
-const PLAN_VERSIONS = {
-  current: "Done under today's plan",
-  older_plan_valid: "Done under an older plan, still counts",
-  older_plan_invalid: "Done under an older plan, does not count any more",
-  not_recorded: "Not known: the record does not name the version of the plan",
-};
-const CHANGED = {workflow: "the list of steps", workflow_version: "the list of steps", prompt: "the order to the agent", inputs: "the files it starts from"};
-
-function planVersionText(version) {
-  if (!object(version)) return null;
-  const label = PLAN_VERSIONS[version.status] || words(version.label) || "Not known";
-  const changed = list(version.changed_fields).map(field => CHANGED[field] || words(field));
-  return changed.length ? `${label}. Changed since: ${[...new Set(changed)].join(", ")}` : label;
+function renderPeopleAndFindings(page, now) {
+  const steps = list(page.steps).filter(object);
+  const gather = ids => {
+    const people = [], whens = [], notes = [];
+    for (const s of steps) {
+      if (!ids.includes(s.id)) continue;
+      for (const w of list(s.who)) { const m = modelName(w); if (m && !people.includes(m)) people.push(m); }
+      if (s.when) whens.push(s.when);
+      const pts = list(s.points).filter(object), sum = object(s.points_summary);
+      if (pts.length || Number.isSafeInteger(sum?.total)) {
+        const total = Number.isSafeInteger(sum?.total) ? sum.total : pts.length;
+        notes.push(`${stepName(s)}: ${count(total, "point", "points")}${Number.isSafeInteger(sum?.open) ? `, ${sum.open} still open` : ""}`);
+      } else if (s.status === "done" && (s.when || list(s.who).length)) notes.push(`${stepName(s)}: passed`);
+      else if (s.status === "read") notes.push(`${stepName(s)}: read, points not recorded yet`);
+    }
+    const latest = whens.sort().at(-1);
+    return {people, day: latest ? readerDay(latest, now) : "", notes};
+  };
+  const wrote = gather(["write", "draft", "first_draft"]);
+  const edited = gather(["edit", "second_edit", "teacher_repairs", "additions"]);
+  const read = gather(["teacher_read", "teacher_reread", "ukrainian_check", "ukrainian_review", "language_check", "source_check", "fact_check", "final_read", "owner_read"]);
+  const line = g => (g.people.length ? `${names(g.people)}${g.day ? ` (${g.day})` : ""}` : "Not recorded");
+  const allPoints = steps.filter(s => list(s.points).length > 0).map(renderPoints).join("");
+  return `<div class="lr-section"><h3>Who worked on it and what they found</h3><dl class="lr-facts">`
+    + `<dt>Wrote</dt><dd>${escapeHtml(line(wrote))}</dd><dt>Edited</dt><dd>${escapeHtml(line(edited))}</dd>`
+    + `<dt>Read and checked</dt><dd>${escapeHtml(line(read))}</dd></dl>`
+    + (read.notes.length ? `<p>${escapeHtml(read.notes.join(" · "))}</p>` : '<p class="muted">No reading findings recorded.</p>')
+    + `${allPoints}</div>`;
 }
 
-function orderHtml(prompt) {
-  if (!object(prompt)) return "";
-  if (prompt.private) return `<p>The order to the agent is private. Only its name is shown: ${escapeHtml(prompt.name || "not recorded")}.</p>`;
-  const name = `The order to the agent: ${escapeHtml(prompt.name || prompt.path || "without a name")}`;
-  return prompt.text ? `<details><summary>${name}</summary><div class="pl-order" tabindex="0">${escapeHtml(prompt.text)}</div></details>` : `<p>${name}. Its text cannot be shown.</p>`;
+function renderVersions(page, work, now) {
+  const out = [];
+  if (!isCoverage(page)) {
+    const sel = object(page.versions?.selected);
+    const cur = sel ? `<b>Version ${escapeHtml(sel.version)}</b>${sel.date ? ` · ${escapeHtml(readerDay(sel.date, now))}` : ""}${sel.change ? ` · ${escapeHtml(cleanHeadline(sel.change))}` : ""}` : "<b>Version not recorded</b>";
+    const kept = list(page.versions?.kept).map(r => `<li>${escapeHtml(r.state || "previous")} · v${escapeHtml(r.version)}${r.date ? ` · ${escapeHtml(readerDay(r.date, now))}` : ""}${r.change ? ` · ${escapeHtml(cleanHeadline(r.change))}` : ""}</li>`).join("");
+    out.push(`<p>${cur}</p>${kept ? `<ul aria-label="Earlier versions">${kept}</ul>` : ""}`);
+  }
+  for (const item of list(work).filter(object)) {
+    const url = safeHttpUrl(item.url), title = cleanHeadline(item.title || "") || `open change ${item.number}`;
+    const stepText = item.steps ? `${list(item.steps).filter(s => s?.status === "done").length} of ${list(item.steps).length} steps done`
+      : `steps not known (${reasonText(item.reason) || words(item.reason)})`;
+    const when = item.merged_at ? `Merged ${readerClock(item.merged_at, now)}` : item.changed_at ? `Updated ${readerClock(item.changed_at, now)}` : "";
+    out.push(`<p><b>New version waiting:</b> ${url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${titleHtml(title)}</a>` : titleHtml(title)} · ${escapeHtml([stepText, when].filter(Boolean).join(" · "))}</p>`);
+  }
+  return out.length ? `<div class="lr-section"><h3>Versions</h3>${out.join("")}</div>` : "";
 }
 
-function stepDetails(step) {
-  const proof = object(step.proof) || {};
-  const planned = object(step.planned) || {};
-  const facts = [
-    ["Step", step.id], ["Planned for", roleName(planned.who)],
-    ["Needed to go public", step.required_for_publish === true ? "yes" : step.required_for_publish === false ? "no" : "not known"],
-    ["Plan", planVersionText(step.plan_version)], ["Record says", step.explanation || step.difference], ["Reason code", step.reason],
-    ["Models", list(step.who).join(", ")], ["File", proof.path], ["Version", proof.commit], ["Task", proof.task_id],
-    ["Starts from", list(step.inputs).filter(object).map(input => `${input.path}${input.exists === false ? " (missing)" : ""}`).join(", ")],
-  ].filter(([, value]) => value);
-  return `<details><summary>Details</summary><dl class="pl-facts">${facts.map(([name, value]) =>
-    `<dt>${name}</dt><dd>${escapeHtml(value)}</dd>`).join("")}</dl>${orderHtml(step.prompt)}</details>`;
+const said = (tbl, v) => (Object.hasOwn(tbl, v ?? "") ? tbl[v] : words(v) || "not known");
+
+function runningText(r) {
+  const who = modelName(r.who) || "Somebody";
+  if (r.what === "task") return `${r.step ? stepName({id: r.step}) : "Review of the new version"}: ${who} ${r.state === "running" ? (r.mode === "read-only" ? "reads and checks it" : "works on it") : said(RUN_STATES, r.state)}`;
+  if (r.what === "private_task") return "A private reading is running.";
+  if (r.what === "runner") return r.state === "decision" ? `Needs a decision${r.reason ? `: ${words(r.reason)}` : ""}` : `${r.step ? stepName({id: r.step}) : "Next step"}: ${said(RUN_STATES, r.state)}${r.reason ? ` (${words(r.reason)})` : ""}`;
+  if (r.what === "queue") return `Waits in the merge queue${Number.isSafeInteger(r.position) ? `, place ${r.position}` : ""}`;
+  if (r.what === "publication") return "Merged and waiting to reach the public site";
+  return `Check “${r.name}” ${said(CHECK_STATES, r.state)}`;
 }
 
-const ACTIONS = {redo: "Do it again", repair: "Repair this page", fault: "Report a fault", stop: "Stop"};
-const requestsUrl = page => `${REQUESTS_URL}/${encodeURIComponent(page.kind)}/${encodeURIComponent(page.slug)}`;
-const repairSteps = page => list(page.steps).filter(step => step.requestable && step.status !== "done");
-const actionButton = (action, key = "") =>
-  `<button type="button" class="pl-action" data-action="${action}" data-key="${escapeHtml(key)}" data-detail-key="${action}:${escapeHtml(key)}">${ACTIONS[action]}</button>`;
+function renderRunning(data, now) {
+  if (!Array.isArray(data.running)) return "";
+  const rows = data.running.filter(object), active = rows.filter(r => (r.what !== "check" || r.state === "running") && r.state !== "decision"), held = rows.filter(r => !active.includes(r));
+  const li = r => `<li>${escapeHtml(runningText(r))}${r.since ? `, since ${escapeHtml(readerClock(r.since, now))}` : ""}${r.pr ? ` · ${changeLink(r.pr)}` : ""}</li>`;
+  return (active.length ? `<ul>${active.map(li).join("")}</ul>` : "") + (held.length ? `<p class="warn">Held:</p><ul>${held.map(li).join("")}</ul>` : "");
+}
 
-function orderState(page, order) {
-  // A Fleet delivery may be running before the coordinator has even read the message.
-  const task = list(page.tasks).find(t => t.match_kind === "page_label" && t.task_id === order.task_id
-    && Date.parse(t.started_at || t.finished_at) >= Date.parse(order.created_at));
+function renderChanges(data, now) {
+  if (!Array.isArray(data.changes) || !data.changes.length) return "";
+  const textOf = r => {
+    const who = modelName(r.who) || "", why = r.reason ? ` ${reasonText(r.reason) || `Reason: ${words(r.reason)}.`}` : "";
+    if (r.what === "review") return `${who || "A reviewer"} ${said(VERDICTS, r.state)}.`;
+    if (r.what === "task") return `${who || "An agent"} (${r.mode === "read-only" ? "reading" : "writing"}) ${said(RUN_STATES, r.state)}.${why}`;
+    if (r.what === "attempt") return `${r.step ? stepName({id: r.step}) : "Step"}, try ${r.try ?? "?"}: ${said(RUN_STATES, r.state)}.${why}`;
+    if (r.what === "step") return `${stepName({id: r.step})}: ${STATUSES[statusOf({status: r.state})][1].toLowerCase()}${who ? `, by ${names(String(r.who).split(", ").map(modelName))}` : ""}.${why}`;
+    if (r.what === "files") return "The files of the new version changed.";
+    if (r.what === "published") return "Reached the public site.";
+    if (r.what === "merged") return "The new version was merged.";
+    if (r.what === "closed") return "The open change was closed.";
+    if (r.what === "queue") return r.state === "removed" ? `Left the merge queue.${why}` : "Entered the merge queue.";
+    return `Check “${r.name}” ${said(CHECK_STATES, r.state)}.`;
+  };
+  const rows = data.changes.filter(object).map(r => `<li><span class="muted">${escapeHtml(readerClock(r.at, now) || "time not known")}</span> ${escapeHtml(textOf(r))}${r.pr ? ` · ${changeLink(r.pr)}` : ""}</li>`).join("");
+  return `<details class="lr-fold" data-detail-key="changes"><summary>Revisions and recent changes (${data.changes.length})</summary><ul class="lr-changes">${rows}</ul></details>`;
+}
+
+function renderPlaces(page, now) {
+  const places = object(page.places);
+  if (!places) return "";
+  const row = (label, key, dateKey, word) => {
+    const place = object(places[key]), when = readerClock(place?.[dateKey], now);
+    const name = place?.state === "deployed" && when ? "deployed_after_check" : place?.state ?? "";
+    const st = Object.hasOwn(PLACE_WORDS[key], name) ? PLACE_WORDS[key][name] : "Not known";
+    return `<dt>${label}</dt><dd>${escapeHtml(st + (when ? ` (${word} ${when})` : ""))}</dd>`;
+  };
+  return `<details class="lr-fold" data-detail-key="places"><summary>Plan, files and public site</summary><dl class="lr-facts">${row("In the plan", "plan")}${row("In our files", "repository", "commit_date", "last change")}${row("On the public site", "public_site", "checked_at", "recorded")}</dl></details>`;
+}
+
+const ACTIONS = Object.freeze({redo: "Do it again", repair: "Repair this lesson", fault: "Report a fault", stop: "Stop"});
+const requestsUrl = p => `${REQUESTS_URL}/${encodeURIComponent(p.kind)}/${encodeURIComponent(p.slug)}`;
+const repairSteps = p => list(p.steps).filter(s => s.requestable && s.status !== "done");
+const actionBtn = (a, k = "") => `<button type="button" class="lr-action" data-action="${a}" data-key="${escapeHtml(k)}">${ACTIONS[a]}</button>`;
+
+function orderState(page, order, now) {
+  const run = list(page.tasks).find(t => t.match_kind === "page_label" && t.task_id === order.task_id && Date.parse(t.started_at || t.finished_at) >= Date.parse(order.created_at));
   if (order.stop === "withdrawn") return ["Withdrawn", false];
-  if (task?.status === "done") return [`Finished · ${day(task.finished_at) || "time unknown"}`, false];
-  if (["failed", "timeout", "rate_limited", "cancelled", "crashed", "no_deliverable", "blocked"].includes(task?.status)) {
-    return [`Work ended · ${words(task.status)}`, false];
-  }
-  if (!task && ["expired", "failed", "dead_lettered"].includes(order.delivery)) return ["Delivery failed", false];
-  const running = task?.status === "running" && day(task.started_at);
-  const state = running ? `Running since ${day(task.started_at)}` : "Ordered";
-  const stop = order.stop === "requested" ? " · Stop requested" : order.stop ? " · Stop message failed" : "";
-  return [state + stop, true];
+  if (run?.status === "done") return [`Finished · ${readerClock(run.finished_at, now) || "time not known"}`, false];
+  if (["failed", "timeout", "rate_limited", "cancelled", "crashed", "no_deliverable", "blocked"].includes(run?.status)) return [`Work ended · ${words(run.status)}`, false];
+  if (!run && ["expired", "failed", "dead_lettered"].includes(order.delivery)) return ["Delivery failed", false];
+  const st = run?.status === "running" && readerClock(run.started_at, now) ? `Works since ${readerClock(run.started_at, now)}` : "Ordered";
+  return [st + (order.stop === "requested" ? " · Stop requested" : order.stop ? " · Stop message failed" : ""), true];
 }
 
-function orderHtmlFor(page, order) {
-  const [state, active] = orderState(page, order);
-  const step = list(page.steps).find(item => item.id === order.step);
-  const label = order.action === "redo" ? stepName(step || {id: order.step}) : ACTIONS[order.action];
-  return `<div class="pl-receipt"><div>${escapeHtml(label)} · <b>${escapeHtml(state)}</b>`
-    + `<br><span class="muted">Requested ${escapeHtml(day(order.created_at) || "at an unknown time")}</span></div>`
-    + (active && !order.stop ? actionButton("stop", order.request_id) : "") + "</div>";
-}
-
-function pageActions(page) {
+function pageActions(page, now) {
   if (!page.workflow_sha256 && !page.orders) return "";
-  const orders = list(page.orders);
-  const active = orders.filter(order => orderState(page, order)[1]);
-  const recent = orders.filter((order, i) => i === 0 || active.includes(order));
-  const history = orders.filter(order => !recent.includes(order));
-  const buttons = page.canRequest ? `<div class="pl-actions">`
-    + (repairSteps(page).length && !active.some(o => o.action === "repair") ? actionButton("repair") : "")
-    + actionButton("fault") + "</div>" : "";
-  return (page.ordersUnavailable ? '<p class="warn">Requests could not be refreshed. New requests are paused.</p>' : "")
-    + recent.map(order => orderHtmlFor(page, order)).join("") + buttons
-    + (history.length ? fold("requests", "Earlier requests", history.map(order => orderHtmlFor(page, order)).join("")) : "");
+  const orders = list(page.orders), active = orders.filter(o => orderState(page, o, now)[1]);
+  const recent = orders.filter((o, i) => i === 0 || active.includes(o));
+  const rowHtml = o => {
+    const [st, isAct] = orderState(page, o, now);
+    const actLabel = Object.hasOwn(ACTIONS, o.action ?? "") ? ACTIONS[o.action] : words(o.action);
+    const label = o.action === "redo" ? stepName(list(page.steps).find(s => s.id === o.step) || {id: o.step}) : actLabel;
+    return `<div class="lr-receipt"><div>${escapeHtml(label)} · <b>${escapeHtml(st)}</b><br><span class="muted">Requested ${escapeHtml(readerClock(o.created_at, now) || "time not known")}</span></div>${isAct && !o.stop ? actionBtn("stop", o.request_id) : ""}</div>`;
+  };
+  const btns = page.canRequest ? `<div class="lr-actions">${repairSteps(page).length && !active.some(o => o.action === "repair") ? actionBtn("repair") : ""}${actionBtn("fault")}</div>` : "";
+  return (page.ordersUnavailable ? '<p class="warn">Requests could not be refreshed. New requests are paused.</p>' : "") + recent.map(rowHtml).join("") + btns;
 }
 
-function stepActions(page, step) {
-  const order = list(page.orders).find(o => o.step === step.id);
-  const repair = list(page.orders).find(o => o.action === "repair" && list(o.steps).includes(step.id) && orderState(page, o)[1]);
-  const show = page.canRequest && step.requestable && !(order && orderState(page, order)[1]);
-  const pending = repair ? `<p>Ordered ${escapeHtml(day(repair.created_at))} as part of the page repair. See its progress above.</p>` : "";
-  return pending + (order ? orderHtmlFor(page, order) : "") + (show && !repair ? actionButton("redo", step.id) : "");
+function renderStepsFold(page, now) {
+  const steps = list(page.steps).filter(object);
+  if (!steps.length) return "";
+  const done = steps.filter(s => s.status === "done").length;
+  const rows = steps.map(s => {
+    const [, label] = STATUSES[statusOf(s)], who = list(s.who).map(modelName);
+    const actual = !s.when && !s.proof && !who.length
+      ? (statusOf(s) === "accepted_without_step" ? "Not done." : statusOf(s) === "unknown" ? "Not known." : "No record.")
+      : `${escapeHtml(readerClock(s.when, now) || "Day not recorded")}. ${who.length ? `By ${escapeHtml(names(who))}` : "Author not recorded"}. ${s.proof ? `Proof: ${proofLinks(s.proof)}.` : "No proof."}`;
+    const prompt = object(s.prompt);
+    const promptHtml = prompt ? (prompt.private ? `<p class="muted">Private instructions: ${escapeHtml(prompt.name || "not recorded")}.</p>`
+      : prompt.text ? `<details><summary>Instructions: ${escapeHtml(prompt.name || prompt.path || "text")}</summary><div class="lr-order" tabindex="0">${escapeHtml(prompt.text)}</div></details>` : "") : "";
+    return `<li>${markHtml(s)}<div><h4>${escapeHtml(stepName(s))}: ${escapeHtml(label.toLowerCase())}</h4>`
+      + (isCoverage(page) ? "" : `<dl class="lr-facts"><dt>Planned</dt><dd>${escapeHtml(object(s.planned)?.title || s.title || "Not known")}</dd><dt>Actual</dt><dd>${actual}</dd><dt>Difference</dt><dd>${escapeHtml(differenceText(s, steps))}</dd></dl>`)
+      + `${promptHtml}${page.canRequest && s.requestable ? actionBtn("redo", s.id) : ""}</div></li>`;
+  }).join("");
+  return `<details class="lr-fold" data-detail-key="steps"><summary>Steps and proofs (${done} of ${steps.length} done)</summary><ol class="lr-steps">${rows}</ol></details>`;
 }
 
-function preview(page, action, key) {
-  const steps = list(page.steps);
-  const step = steps.find(item => item.id === key);
-  const order = list(page.orders).find(item => item.request_id === key);
-  const who = item => roleName(item.planned?.who) || "a worker chosen by the coordinator";
-  let what, after;
-  if (action === "stop") {
-    const target = steps.find(item => item.id === order.step);
-    what = `Withdraw “${target ? stepName(target) : ACTIONS[order.action]}” requested ${day(order.created_at)} if it is still waiting. Otherwise ask the coordinator to stop it.`;
-    after = "Nothing is undone. Existing proof stays. Work may continue until the coordinator responds.";
-  } else if (action === "fault") {
-    what = "The coordinator will ask a worker to investigate the fault you describe.";
-    after = "Reporting changes no proof. If the page changes, its checks and reviews must be repeated.";
-  } else if (action === "repair") {
-    what = "Ask the coordinator to arrange the open steps in order, waiting for proof and stopping at any decision. "
-      + repairSteps(page).map(item => `${stepName(item)} (${who(item)})`).join(" → ") + ".";
-    after = "If the page changes, checks and reviews of the previous text no longer count and must be repeated.";
-  } else {
-    what = `Ask the coordinator to repeat “${stepName(step)}” with ${who(step)}. ${step.planned?.title || step.title || ""}`;
-    const affected = new Set([step.id]);
-    for (const item of steps) if (list(item.needs).some(id => affected.has(id))) affected.add(item.id);
-    const later = steps.filter(item => item.id !== step.id && affected.has(item.id) && item.requestable);
-    after = later.length ? `If their inputs change, these steps need fresh proof: ${names(later.map(stepName))}.`
-      : "If the result changes, checks and reviews that depend on it must be repeated.";
+function renderBackgroundFold(page) {
+  const files = list(page.sources).filter(object), sounds = list(page.recordings).filter(object), pulls = list(page.pull_requests).filter(object);
+  const parts = [];
+  if (pulls.length) parts.push(`<p><b>Changes:</b> ${pulls.map(p => changeLink(p.number)).filter(Boolean).join(", ")}</p>`);
+  if (files.length) parts.push(`<ul>${files.map(f => `<li>${escapeHtml(f.path)}${f.exists === false ? " <b>(missing)</b>" : ""}</li>`).join("")}</ul>`);
+  if (sounds.length) parts.push(table(["Word or sentence", "What the check heard", "Length"], sounds.map(s => [td(titleHtml(s.text || "not recorded")), td(titleHtml(s.heard || "not recorded")), text(Number.isFinite(s.seconds) ? `${s.seconds} s` : "not known")]), true));
+  return parts.length ? `<details class="lr-fold" data-detail-key="behind"><summary>Files and recordings</summary>${parts.join("")}</details>` : "";
+}
+
+const LIVE_SOURCE_LABELS = Object.freeze({files: "Our files", tasks: "Work list", messages: "Messages", history: "Page history", github: "GitHub"});
+
+function liveHtml(live, silent = null, now = Date.now()) {
+  if (!live) return '<p class="warn">Live updates did not answer. Showing the stored reading.</p>';
+  const warnings = list(live.sources).filter(s => s?.state !== "ok").map(s => {
+    const label = Object.hasOwn(LIVE_SOURCE_LABELS, s.id ?? "") ? LIVE_SOURCE_LABELS[s.id] : "A source";
+    const from = s.read_at ? ` Last reading from ${readerClock(s.read_at, now)}.` : "";
+    return s.state === "reading" ? `${label} is being read.` : s.state === "late" ? `${label} was not read in time.${from}` : `${label} could not be read.${from}`;
+  });
+  if (silent) warnings.unshift(`${silent} Newer changes may be missing.`);
+  return warnings.map(w => `<p class="warn">${escapeHtml(w)}</p>`).join("");
+}
+
+function withWork(data) {
+  const page = object(data?.page), busy = list(data?.running).some(r => ["task", "private_task", "runner"].includes(r?.what) && r.state !== "decision");
+  const mark = a => (object(a) ? {...a, in_progress: true} : a);
+  return page && busy ? {...page, next_action: mark(page.next_action), steps: list(page.steps).map(s => (object(s) ? {...s, next_action: mark(s.next_action)} : s))} : page;
+}
+
+function lessonDetailSpec(parts, state, now) {
+  const rawKind = parts[0] || "", kind = rawKind === "bio" ? "life" : rawKind === "hist" ? "history" : rawKind, slug = parts.slice(1).join("/");
+  if (!kind || !slug) return {notFound: true, title: "Lesson not found", message: "The address does not name a lesson."};
+  const key = `${kind}/${slug}`, detail = state.detailKey === key ? state.detail : null;
+  if (!detail) {
+    if (state.detailKey === key && state.detailError) {
+      const pulls = list(object(state.activity?.pulls)?.[routeOf(kind, slug)] || object(state.activity?.pulls)?.[key]);
+      if (pulls.length) {
+        const meta = waitingMetaFor({kind, slug, running: false}, pulls, state, now);
+        const links = meta.prNumbers.map(n => {
+          const pr = meta.prs.find(x => x.number === n), url = safeHttpUrl(pr?.url) || (content.files ? `${content.files}/pull/${n}` : null);
+          const label = cleanHeadline(pr?.title || "") || `open change ${n}`;
+          return url ? `<a class="lr-primary-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${titleHtml(label)} ↗</a>` : escapeHtml(label);
+        }).join(" ");
+        return {title: pageTitle({kind, slug}), headingBadgeHtml: `<a class="lr-tag" href="${escapeHtml(courseHref(kind))}">${escapeHtml(kind)}</a>`,
+          bodyHtml: `<p class="muted">Written and waiting as an open change (${escapeHtml([meta.dayLabel, meta.whoLabel].filter(Boolean).join(" · "))}).</p>${links}`};
+      }
+      return {notFound: true, title: "Lesson not found", message: failureText(state.detailError, true)};
+    }
+    return {loading: true, title: words(slug) || "Loading lesson…"};
   }
-  return `<p>${escapeHtml(what)}</p><p>${escapeHtml(after)}</p>`
-    + '<p class="muted">This sends a request and grants no approval.</p>';
+  const page = withWork(detail);
+  if (!page) return {notFound: true, title: "Lesson not found", message: "This lesson is not in the current records."};
+  const address = publicAddress(page);
+  const primaryLink = isPublic(page) && address
+    ? `<a class="lr-primary-link" href="${escapeHtml(address)}" target="_blank" rel="noopener noreferrer">Open the public page ↗</a>` : '<p class="muted">Not online yet.</p>';
+  const courseLink = `<a class="lr-tag" href="${escapeHtml(courseHref(isCoverage(page) ? "kubedojo" : page.kind))}">${escapeHtml(isCoverage(page) ? "KubeDojo" : page.kind_title || page.kind)}</a>`;
+  const liveNotice = detail.live || state.detailLiveError ? liveHtml(object(detail.live), state.detailLiveError, now) : "";
+  const staleNotice = detail.stale ? `<p class="warn">${escapeHtml(oldReadingLine(detail.collected_at, now))}</p>` : "";
+  const nextHtml = isCoverage(page) ? "" : `<div class="lr-section"><h3>What comes next</h3>${renderRunning(detail, now)}<p>${escapeHtml(list(detail.work).length ? "Follow the open change above." : nextText(page))}</p>${pageActions(page, now)}</div>`;
+  return {
+    title: pageTitle(page), headingBadgeHtml: courseLink,
+    bodyHtml: staleNotice + liveNotice + primaryLink + renderVersions(page, detail.work, now)
+      + (isCoverage(page) ? "" : renderPeopleAndFindings(page, now)) + nextHtml
+      + renderStepsFold(page, now) + renderChanges(detail, now) + renderPlaces(page, now) + renderBackgroundFold(page),
+  };
 }
 
-const PREVIEW_MS = 5000;  // not-a-parameter: as long as a press may wait for the preview
+// ---- Legacy ?view=steps, ?view=plan, notices & request dialog ----
 
-/** What the program starts after this button, where it stops, and what the same steps took before. */
+function renderStepsRef(data) {
+  const kinds = list(data?.kinds).filter(object);
+  if (!kinds.length) return '<p class="muted">No list of steps could be read.</p>';
+  return kinds.map(k => `<h3>${escapeHtml(k.title || k.kind)}</h3>` + table(
+    ["Step", "What is planned", "Who", "Needed to go public", "Pages without proof"],
+    list(k.steps).filter(object).map((s, i) => [text(`${i + 1}. ${stepName(s)}`), text(s.title), text(roleName(s.who) || "not recorded"),
+      text(s.required_for_publish === true ? "yes" : s.required_for_publish === false ? "no" : "not known"), text(object(k.missing_by_step)?.[s.id] ?? "not known")]), true)).join("");
+}
+
+function renderPlanRef(data) {
+  const kinds = list(data?.kinds).filter(object);
+  if (!kinds.length) return '<p class="muted">No plan could be read.</p>';
+  return table(["Course", "In the plan", "No files yet", "Outside the plan", "Merged, not online"], kinds.map(k => {
+    const p = object(k.plan_comparison) || {}, ok = p.plan_list_available === true;
+    return [td(`<a href="${escapeHtml(courseHref(k.kind))}">${escapeHtml(k.title || k.kind)}</a>`), text(ok ? p.planned_total : "no plan list"),
+      text(ok ? p.planned_without_files : "not known"), text(ok ? p.unplanned_public_count : "not known"), text(p.merged_not_public_count ?? "not known")];
+  }), true);
+}
+
+const sentenceReason = r => (Object.hasOwn(CALL_REASONS, r ?? "") ? CALL_REASONS[r] : words(r) || "no reason given");
+
+function failureText(error, isPage) {
+  const msg = String(error?.message || error), status = Number(/HTTP (\d{3})/.exec(msg)?.[1] || 0);
+  if (status === 404) return isPage ? "This lesson is not in the current records." : "The list of lessons could not be found.";
+  if (status === 400) return "This address is not written correctly.";
+  if (status === 503) return "The records are being collected. New numbers come in about half a minute.";
+  if (status) return `The Monitor could not answer (error ${status}).`;
+  return /abort|timed? ?out/i.test(msg) ? "The Monitor did not answer in time." : "The Monitor could not be reached.";
+}
+
+function noticeHtml(state, now = Date.now()) {
+  const out = [];
+  if (state.pagesError && state.pages) out.push(`${failureText(state.pagesError, false)} ${oldReadingLine(state.pages.collected_at, now)}`);
+  else if (state.pagesStale && state.pages) out.push(oldReadingLine(state.pages.collected_at, now));
+  if (state.pages?.availability === "ok" && state.pages.git_available === false) out.push("The file history could not be read, so dates and authors can be missing.");
+  return out.map(line => `<p class="warn">${escapeHtml(line)}</p>`).join("");
+}
+
 function toldText(page, told) {
-  if (!told) return "It is not known now which steps follow and how long they take.";
-  const title = id => { const step = list(page.steps).find(item => item.id === id); return step ? stepName(step) : id; };
-  const following = list(told.steps).map(title), says = [];
-  const minutes = Math.max(1, Math.round((told.seconds || 0) / 60));
-  says.push(following.length ? `These steps follow by themselves: ${following.join(" → ")}.` : "No step starts by itself.");
+  if (!told) return "It is not known right now which steps follow and how long they take.";
+  const title = id => { const s = list(page.steps).find(x => x.id === id); return s ? stepName(s) : id; };
+  const following = list(told.steps).map(title), says = [following.length ? `These steps follow: ${following.join(" → ")}.` : "No step starts by itself."];
   if (told.stops_at) says.push(`Then it stops at “${title(told.stops_at)}”: ${told.reason}.`);
-  if (list(told.may_repeat).length) says.push(`A change of the text can also repeat ${names(told.may_repeat.map(title))}.`);
   if (!following.length) return says.join(" ");
-  if (list(told.private).length) says.push(`${names(told.private.map(title))} starts only when its private text is in place.`);
-  const points = told.weekly_points && Object.entries(told.weekly_points);
-  says.push(told.seconds == null ? "How long they take is unknown." : `Last time they took ${minutes} min.`);
-  // Two equal readings of a meter do not show that nothing was used.
-  says.push(points ? `They used ${names(points.map(([pool, used]) => `${used || "no measurable"}${used ? "%" : " part"} of the weekly allowance of ${pool}`))}.`
-    : "How much weekly allowance they use is unknown.");
+  says.push(told.seconds == null ? "How long they take is unknown." : `Last time they took ${Math.max(1, Math.round(told.seconds / 60))} min.`);
+  const pts = told.weekly_points && Object.entries(told.weekly_points);
+  says.push(pts ? `Used ${names(pts.map(([a, u]) => `${u || "no measurable"}${u ? "%" : " part"} of ${shortAccountName(a) || a}`))}.` : "Weekly usage is unknown.");
   return says.join(" ");
 }
 
@@ -1036,631 +1050,224 @@ async function tellSteps(page, action, key, line, patience = PREVIEW_MS) {
     const late = new Promise((_, stop) => { timer = setTimeout(() => stop(new Error()), patience); });
     const {data} = await Promise.race([Machinery.fetchJson(`${requestsUrl(page)}?preview=true`), late]);
     told = action === "repair" ? data.preview?.repair : data.preview?.redo?.[key];
-  } catch { /* The window says that it is unknown. */ }
+  } catch {}
   clearTimeout(timer);
   line.textContent = toldText(page, told);
 }
 
 function confirmRequest(page, button, onReceipt) {
-  const {action, key} = button.dataset;
-  const dialog = document.getElementById("page-confirm");
-  if (dialog.open) return;
+  const {action, key} = button.dataset, dialog = document.getElementById("page-confirm");
+  if (!dialog || dialog.open) return;
   const fault = action === "fault";
   dialog.innerHTML = `<h2 id="request-title">${ACTIONS[action]}</h2><strong>${escapeHtml(pageTitle(page))}</strong>`
-    + preview(page, action, key)
-    + (action === "redo" || action === "repair" ? '<p id="request-steps" aria-live="polite">Looking up which steps follow…</p>' : "")
-    + `<label>${fault ? "What is wrong?" : "Note for the coordinator (optional)"}<textarea maxlength="1000" ${fault ? "required" : ""}></textarea></label>`
-    + '<small>Up to 1,000 characters. Leave out private information.</small><p role="alert"></p>'
-    + '<div class="pl-actions"><button type="button" class="pl-action" autofocus>Cancel</button>'
-    + `<button type="button" class="pl-action primary">${action === "stop" ? "Confirm stop" : "Send request"}</button></div>`;
-  const [cancel, send] = dialog.querySelectorAll("button");
-  const note = dialog.querySelector("textarea"), error = dialog.querySelector("[role=alert]");
+    + (action === "redo" || action === "repair" ? '<p id="request-steps" aria-live="polite">Checking which steps follow…</p>' : "")
+    + `<label>${fault ? "What is wrong?" : "Note (optional)"}<textarea maxlength="1000" ${fault ? "required" : ""}></textarea></label>`
+    + '<p role="alert"></p><div class="lr-actions"><button type="button" class="lr-action" autofocus>Cancel</button>'
+    + `<button type="button" class="lr-action primary">${action === "stop" ? "Confirm stop" : "Send request"}</button></div>`;
+  const [cancel, send] = dialog.querySelectorAll("button"), note = dialog.querySelector("textarea"), err = dialog.querySelector("[role=alert]");
   const slot = `${requestsUrl(page)}:${action}:${key}`;
-  note.oninput = () => { error.textContent = ""; };
+  note.oninput = () => { err.textContent = ""; };
   cancel.onclick = () => dialog.close();
-  dialog.oncancel = event => { if (cancel.disabled) event.preventDefault(); };
   send.onclick = async event => {
     if (send.disabled || event.detail > 1) return;
-    if (fault && !note.value.trim()) { error.textContent = "Describe the fault before sending."; note.focus(); return; }
-    send.disabled = cancel.disabled = note.disabled = true;
-    error.textContent = "Sending…";
+    if (fault && !note.value.trim()) { err.textContent = "Describe the fault before sending."; note.focus(); return; }
+    send.disabled = cancel.disabled = note.disabled = true; err.textContent = "Sending…";
     try {
-      // Only a random retry key survives reload, never the note. A link contains neither.
-      const saved = sessionStorage.getItem(slot);
-      const settled = saved && list(page.orders).some(o => o.request_id === saved && !orderState(page, o)[1]);
-      const id = action === "stop" ? key : saved && !settled ? saved : crypto.randomUUID().replaceAll("-", "");
+      const id = action === "stop" ? key : sessionStorage.getItem(slot) || crypto.randomUUID().replaceAll("-", "");
       sessionStorage.setItem(slot, id);
-      const body = {action, request_id: id, words: note.value};
-      if (action !== "stop") body.revision = page.request_revision;
-      if (action === "redo") body.step = key;
-      const response = await fetch(requestsUrl(page), {method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify(body), signal: AbortSignal.timeout(15000), redirect: "error"});
-      const result = await response.json();
-      if (!response.ok) {
-        if (response.status < 500) sessionStorage.removeItem(slot);
-        error.textContent = response.status === 429 ? "The limit is 20 requests an hour. Please try later."
-          : response.status === 409 ? "This request or the plan has changed. Close this window and refresh before sending."
-          : response.status === 400 || response.status === 422 ? "Check the step and remove private details or control characters."
-          : "The request could not be confirmed. Refresh the page to check it.";
+      const body = {action, request_id: id, words: note.value, ...(action !== "stop" ? {revision: page.request_revision} : {}), ...(action === "redo" ? {step: key} : {})};
+      const resp = await fetch(requestsUrl(page), {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body), signal: AbortSignal.timeout(15000), redirect: "error"});
+      const result = await resp.json();
+      if (!resp.ok) {
+        if (resp.status < 500) sessionStorage.removeItem(slot);
+        err.textContent = resp.status === 429 ? "Too many requests this hour. Please try later." : resp.status === 409 ? "This request or the plan changed. Close and refresh." : "The request could not be confirmed.";
         return;
       }
       if (!Array.isArray(result.orders)) throw new Error();
-      sessionStorage.removeItem(slot);
-      dialog.close();
-      onReceipt(result.orders);
-    } catch {
-      error.textContent = "No confirmation arrived. Retry with the same note or reload to check the request.";
-    } finally {
-      send.disabled = cancel.disabled = note.disabled = false;
-    }
+      sessionStorage.removeItem(slot); dialog.close(); onReceipt(result.orders);
+    } catch { err.textContent = "No confirmation arrived. Retry or reload to check."; }
+    finally { send.disabled = cancel.disabled = note.disabled = false; }
   };
   dialog.showModal();
   if (fault) note.focus();
-  if (action !== "redo" && action !== "repair") return;
-  send.disabled = true;  // Nobody orders what they could not read yet.
-  tellSteps(page, action, key, dialog.querySelector("#request-steps")).then(() => { send.disabled = false; });
+  if (action === "redo" || action === "repair") { send.disabled = true; tellSteps(page, action, key, dialog.querySelector("#request-steps")).then(() => { send.disabled = false; }); }
 }
 
-
-function renderStep(step, page) {
-  const [, label] = STATUSES[statusOf(step)];
-  if (isCoverage(page)) {
-    return `<li data-detail-key="step:${escapeHtml(step.id)}">${mark(step)}<div><h4>${escapeHtml(stepName(step))}</h4>`
-      + `<p>${escapeHtml(label)}</p></div></li>`;
-  }
-  const older = step.plan_version?.status === "older_plan_valid" ? ' <span class="pl-tag">Done under an older plan</span>' : "";
-  const action = object(step.next_action);
-  const same = action && object(page.next_action)?.id === action.id;
-  const next = action ? `<dt>Next</dt><dd>${escapeHtml(`${same ? "This is the next step of the page. " : ""}${startText(action, step)}`)}</dd>` : "";
-  return `<li data-detail-key="step:${escapeHtml(step.id)}">${mark(step)}<div><h4>${escapeHtml(stepName(step))}: ${escapeHtml(label.toLowerCase())}${older}</h4>`
-    + `<dl class="pl-facts"><dt>Planned</dt><dd>${escapeHtml(object(step.planned)?.title || step.title || "Not known")}</dd>`
-    + `<dt>Actual</dt><dd>${actualHtml(step)}</dd><dt>Difference</dt><dd>${escapeHtml(differenceText(step, list(page.steps)))}</dd>${next}</dl>`
-    + `${renderPoints(step)}${stepDetails(step)}${stepActions(page, step)}</div></li>`;
+function resolveInitialHash(search, currentHash) {
+  if (currentHash && currentHash !== "#") return currentHash;
+  const q = new URLSearchParams(search || ""), pageParam = q.get("page"), kindParam = q.get("kind"), trackParam = q.get("track"), viewParam = q.get("view");
+  if (pageParam && pageParam.includes("/")) { const [k, ...rest] = pageParam.split("/"); return lessonHref(k === "bio" ? "life" : k === "hist" ? "history" : k, rest.join("/")); }
+  if (kindParam) { const nk = normalizeKind(kindParam); return nk === "kubedojo" && trackParam ? courseHref("kubedojo", "part", trackParam) : courseHref(nk); }
+  if (trackParam) return courseHref("kubedojo", "part", trackParam);
+  return viewParam === "steps" || viewParam === "plan" ? detailHref("", "list", viewParam) : "";
 }
 
-function fold(key, label, html) {
-  return `<details data-detail-key="${key}"><summary>${label}</summary>${html}</details>`;
-}
-
-function renderBackground(page) {
-  const tasks = list(page.tasks).filter(object), files = list(page.sources).filter(object);
-  const sounds = list(page.recordings).filter(object), pulls = list(page.pull_requests).filter(object);
-  const out = [];
-  if (tasks.length) out.push(fold("tasks", `${count(tasks.length, "agent run", "agent runs")} found for this page`,
-    "<p>Most are found by the files they changed, so work that this page shares with others can be here.</p>"
-    + table(["Who", "What", "Started", "Result", "Task"], tasks.map(task => [
-      text(modelName(task.model) || "not recorded"), text(task.mode === "read-only" ? "checked" : "wrote"),
-      text(day(task.started_at) || "not recorded"), text(words(task.status) || "not known"), text(task.task_id),
-    ]), true)));
-  if (pulls.length) out.push(fold("pulls", count(pulls.length, "change", "changes") + " to its files",
-    `<ul>${pulls.map(pull => `<li>${pullRequest(pull.number) || "without a number"}</li>`).join("")}</ul>`));
-  if (files.length) out.push(fold("files", "What it was made from",
-    `<ul>${files.map(file => `<li>${escapeHtml(file.path)}${file.exists === false ? " <b>(missing)</b>" : ""}</li>`).join("")}</ul>`));
-  if (sounds.length) out.push(fold("sounds", count(sounds.length, "recording", "recordings"),
-    table(["Word or sentence", "What the check heard", "Length"], sounds.map(sound => [
-      td(titleHtml(sound.text || "not recorded")), td(titleHtml(sound.heard || "not recorded")),
-      text(Number.isFinite(sound.seconds) ? `${sound.seconds} s` : "not known"),
-    ]), true)));
-  return out.length ? `<h3>Behind it</h3>${out.join("")}` : "";
-}
-
-// A page in work has two rows: what is public now, and each new version in an open pull request.
-function renderVersions(page, work) {
-  if (!work.length) return versionHistory(page);
-  const said = item => {
-    const {label, html} = stepCells(item);
-    return `${html}<p>${escapeHtml(label)}.</p>`;
-  };
-  const rows = work.map(item => {
-    const url = safeHttpUrl(item.url);
-    const name = `pull request ${item.number}`;
-    const state = item.merged_at ? `Merged ${day(item.merged_at)}. It is not in our files yet.`
-      : `${item.draft ? "A draft. " : ""}Last change to its files: ${day(item.changed_at) || "not known"}.`;
-    const open = list(item.steps).filter(step => !settled(step));
-    return `<li data-detail-key="work:${escapeHtml(item.number)}"><h3>New version in work</h3>`
-      + (item.versions?.selected ? `<p><b>Version ${escapeHtml(item.versions.selected.version)}</b> · ${escapeHtml(item.versions.selected.change)}</p>` : "")
-      + `<p>${url ? `<a href="${escapeHtml(url)}">${escapeHtml(name)}</a>` : escapeHtml(name)} · ${titleHtml(item.title || "")}</p>`
-      + (item.steps ? said(item) + (open.length ? fold(`work-open:${escapeHtml(item.number)}`, `${count(open.length, "step", "steps")} still open`,
-        `<ul>${open.map(step => `<li>${escapeHtml(`${stepName(step)}: ${differenceText(step, item.steps)}`)}</li>`).join("")}</ul>`) : "")
-        : `<p class="warn">${escapeHtml(`Its steps are not known. ${reasonText(item.reason) || words(item.reason)}`)}</p>`)
-      + `<p class="muted">${escapeHtml(state)}</p></li>`;
-  }).join("");
-  return `<ul class="pl-rows pl-now"><li><h3>${isPublic(page) ? "Public now" : "In our files now"}</h3>${versionHistory(page)}${said(page)}</li>${rows}</ul>`;
-}
-
-// ---- What runs now and what changed ----
-
-const RUN_STATES = {
-  done: "finished", failed: "failed", timeout: "ran out of time", cancelled: "was stopped", crashed: "broke off",
-  no_deliverable: "ended without a result", rate_limited: "was stopped by a usage limit", blocked: "is blocked",
-  running: "runs", waiting: "waits", stopped: "was stopped", queued: "waits for its start", needs_finalize: "is being closed",
-};
-const CHECK_STATES = {running: "runs", success: "passed", neutral: "passed", failure: "failed", cancelled: "was stopped", timed_out: "ran out of time", action_required: "needs an action"};
-const VERDICTS = {APPROVED: "approved it", CHANGES_REQUESTED: "asked for changes", BLOCKED: "could not decide"};
-const said = (table, value) => (Object.hasOwn(table, value ?? "") ? table[value] : words(value) || "has no known state");
-const nameOf = id => (id ? stepName({id}) : null);
-const versionLink = number => (number ? ` · ${pullRequest(number)}` : "");
-
-const partOf = row => (row.part ? `, part ${row.part}` : "");
-
-function runningText(row) {
-  const who = modelName(row.who) || "Somebody";
-  if (row.what === "task") {
-    const does = row.state === "running" ? (row.mode === "read-only" ? "reads and checks it" : "works on it") : said(RUN_STATES, row.state);
-    return `${nameOf(row.step) || (row.pr && row.mode === "read-only" ? "A review of the new version" : "No step is recorded")}: ${who} ${does}`;
-  }
-  if (row.what === "private_task") return "A private reading runs. Its details are not shown";
-  if (row.what === "runner") {
-    if (row.state === "decision") return `The page runner needs a decision${row.reason ? `: ${words(row.reason)}` : ""}`;
-    return `${nameOf(row.step) || "The next step"}${partOf(row)}: the page runner ${said(RUN_STATES, row.state)}${row.try > 1 ? `, try ${row.try}` : ""}${row.reason ? `. Reason: ${words(row.reason)}` : ""}`;
-  }
-  if (row.what === "queue") return `It waits in the merge queue${Number.isSafeInteger(row.position) ? `, place ${row.position}` : ""}`;
-  if (row.what === "publication") return `It is ${row.state === "deploy" ? "in our files" : "merged"} and waits to reach ${row.state === "deploy" ? "" : "our files and "}the public site`;
-  return `The check “${row.name}” ${said(CHECK_STATES, row.state)}`;
-}
-
-function renderRunning(data) {
-  if (!Array.isArray(data.running)) return "";
-  const rows = data.running.filter(object);
-  const active = rows.filter(row => (row.what !== "check" || row.state === "running") && row.state !== "decision");
-  const held = rows.filter(row => !active.includes(row));
-  const item = row => `<li>${escapeHtml(runningText(row))}${row.since ? `, since ${escapeHtml(day(row.since) || "a time that is not known")}` : ""}${versionLink(row.pr)}</li>`;
-  const person = needsDecision(data.page) ? DECISIONS[data.page.next_action.decision_reason] || DECISIONS.workflow_decision_required : "";
-  return `<div class="pl-next"><h3>What runs now</h3>${active.length ? `<ul>${active.map(item).join("")}</ul>` : "<p>Nothing runs now.</p>"}`
-    + (held.length ? `<p class="warn">The new version cannot go on:</p><ul>${held.map(item).join("")}</ul>` : "")
-    + (person ? `<p>It waits for a person. ${escapeHtml(person)}</p>` : "") + "</div>";
-}
-
-function changeText(row) {
-  const who = modelName(row.who) || "";
-  const why = row.reason ? ` ${reasonText(row.reason) || `Reason: ${words(row.reason)}.`}` : "";
-  if (row.what === "review") return `${who || "A reviewer"} ${said(VERDICTS, row.state)}.`;
-  if (row.what === "task") return `${who || "A run"} (${row.mode === "read-only" ? "reading" : "writing"}) ${said(RUN_STATES, row.state)}.${why}`;
-  if (row.what === "attempt") return `${nameOf(row.step) || "A step"}${partOf(row)}, try ${row.try ?? "not known"}: ${said(RUN_STATES, row.state)}.${why}`;
-  if (row.what === "step") return `${nameOf(row.step)}: ${STATUSES[statusOf({status: row.state})][1].toLowerCase()}${who ? `, by ${names(String(row.who).split(", ").map(modelName))}` : ""}.${why}`;
-  if (row.what === "files") return "The files of the new version changed.";
-  if (row.what === "published") return "This version reached the public site.";
-  if (row.what === "merged") return "The new version was merged.";
-  if (row.what === "closed") return "The new version was given up: its pull request was closed.";
-  if (row.what === "queue") return row.state === "removed" ? `The new version left the merge queue.${why}` : "The new version entered the merge queue.";
-  return `The check “${row.name}” ${said(CHECK_STATES, row.state)}.`;
-}
-
-function renderChanges(data) {
-  if (!Array.isArray(data.changes)) return "";
-  const rows = data.changes.filter(object).map(row => `<li><span class="muted">${escapeHtml(day(row.at) || "no time")}</span> ${escapeHtml(changeText(row))}${versionLink(row.pr)}</li>`);
-  const recent = 6;
-  return `<h3>What changed, the newest first</h3>${rows.length ? `<ul class="pl-changes">${rows.slice(0, recent).join("")}</ul>` : "<p>No change is recorded.</p>"}`
-    + (rows.length > recent ? fold("changes", `${count(rows.length - recent, "earlier change", "earlier changes")}`, `<ul class="pl-changes">${rows.slice(recent).join("")}</ul>`) : "");
-}
-
-const OWN_SOURCES = {files: "Our own files", tasks: "The list of tasks", messages: "The messages", history: "The page history"};
-const SOURCE_REASONS = {
-  github_rate_limited: "The limit of calls is reached.",
-};
-
-// Each source that is late or silent is named with its age. Its last answer stays on the page.
-function sourceText(source, now) {
-  const read = toDate(source.read_at);
-  const from = read ? `What you see from there is from ${clockUtc(read)} (${plainAge((now - read) / 1000) || "age not known"}).` : "Nothing from there is shown.";
-  if (source.id === "files" && source.state === "late" && source.reason === "files_behind_github") {
-    const since = toDate(source.since);
-    return `Our copy of the merged files is behind GitHub. The change of ${day(source.since) || "a time that is not known"}`
-      + ` (${(since && plainAge((now - since) / 1000)) || "age not known"}) is not here yet.${read ? ` Our copy was read at ${clockUtc(read)}.` : ""}`;
-  }
-  if (Object.hasOwn(OWN_SOURCES, source.id) && source.state === "late") return `${OWN_SOURCES[source.id]} was not read in time. ${from}`;
-  if (Object.hasOwn(OWN_SOURCES, source.id)) return `${OWN_SOURCES[source.id]} cannot be read at the moment. ${from}`;
-  if (source.state === "reading") return "GitHub is being read. A new version in work can be missing here.";
-  if (source.state === "late") return `GitHub was not read in time. ${from}`;
-  return `GitHub cannot be read at the moment. ${SOURCE_REASONS[source.reason] ? `${SOURCE_REASONS[source.reason]} ` : ""}${from}`;
-}
-
-// The line above the page. It changes with every look, the page below only when something happened.
-function liveHtml(live, silent = null, now = Date.now()) {
-  if (!live) return '<p class="warn">The live view does not answer. These are the stored records, and versions in work are not shown.</p>';
-  const looked = toDate(live.looked_at);
-  const warnings = list(live.sources).filter(source => source?.state !== "ok").map(source => sourceText(source, now));
-  if (silent) warnings.unshift(`${silent} Newer changes can be missing here.`);
-  const age = looked ? plainAge((now - looked) / 1000) : null;
-  return `<p>Last change: <b>${escapeHtml(day(live.changed_at) || "not known")}</b> · Last look: <b>${looked ? clockUtc(looked) : "not known"}</b>${age ? ` (${escapeHtml(age)})` : ""}</p>`
-    + warnings.map(line => `<p class="warn">${escapeHtml(line)}</p>`).join("");
-}
-
-// The records of the public page do not know who works on a new version. The live answer does.
-function withWork(data) {
-  const page = object(data.page);
-  const busy = list(data.running).some(row => ["task", "private_task", "runner"].includes(row?.what) && row.state !== "decision");
-  const told = action => (object(action) ? {...action, in_progress: true} : action);
-  return page && busy ? {...page, next_action: told(page.next_action),
-    steps: list(page.steps).map(step => (object(step) ? {...step, next_action: told(step.next_action)} : step))} : page;
-}
-
-function renderPage(data) {
-  const page = withWork(data);
-  if (!page) return "<p>Not known: the answer holds no page.</p>";
-  const steps = list(page.steps).filter(object);
-  const done = steps.filter(step => step.status === "done").length;
-  const accepted = steps.filter(isAccepted).length;
-  const earlier = steps.filter(predates).length;
-  const address = publicAddress(page);
-  const link = isPublic(page) && address ? ` · <a data-detail-key="public" href="${escapeHtml(address)}">Open the public page</a>` : "";
-  const summary = isCoverage(page) ? reasonLine(page)
-    : steps.length
-    ? `${count(steps.length, "step is", "steps are")} planned. ${done} ${done === 1 ? "is" : "are"} done, with proof.`
-      + (earlier ? ` The page predates record keeping for ${count(earlier, "step", "steps")}.` : "")
-      + (accepted ? ` ${accepted} ${accepted === 1 ? "was" : "were"} accepted without being done.` : "")
-      + (isPublic(page) && openSteps(page).length ? ` The page is public with ${count(openSteps(page).length, "step", "steps")} still open.` : "")
-    : "Not known: the records name no steps for this page.";
-  return `<h3 class="pl-title">${titleHtml(pageTitle(page))}</h3>`
-    + `<p><span class="muted">${escapeHtml(page.kind_title || page.kind || "")}${isCoverage(page) ? "" : page.slug ? ` · ${escapeHtml(page.slug)}` : ""}</span>${link}${tags(page)}</p>`
-    + renderVersions(page, list(data.work).filter(object)) + `<p>${escapeHtml(summary)}</p>` + renderRunning(data)
-    + (isCoverage(page) ? "" : `<div class="pl-next"><h3>What happens next</h3><p>${escapeHtml(
-      list(data.work).length ? "Follow the open steps in each version in work above." : nextText(page))}</p>${pageActions(page)}</div>`)
-    + renderChanges(data)
-    + `<h3>Where it is</h3>${renderPlaces(page)}<h3>${isCoverage(page) ? "Recorded checks" : "The steps"}</h3>${KEY}<ol class="pl-steps">${steps.map(step => renderStep(step, page)).join("")}</ol>`
-    + renderBackground(page);
-}
-
-// ---- The steps and the plan ----
-
-function renderSteps(data) {
-  const kinds = list(data.kinds).filter(object);
-  if (!kinds.length) return "<p>Not known: no list of steps can be read.</p>";
-  return kinds.map(kind => `<h3 class="pl-group">${escapeHtml(kind.title || kind.kind)}</h3>` + table(
-    ["Step", "What is planned", "Who", "Needed to go public", "Pages without valid proof"],
-    list(kind.steps).filter(object).map((step, index) => [
-      text(`${index + 1}. ${stepName(step)}`), text(step.title), text(roleName(step.who) || "not recorded"),
-      text(step.required_for_publish === true ? "yes" : step.required_for_publish === false ? "no" : "not known"),
-      text(object(kind.missing_by_step)?.[step.id] ?? "not known"),
-    ]), true)).join("");
-}
-
-function renderPlan(data) {
-  const kinds = list(data.kinds).filter(object);
-  if (!kinds.length) return "<p>Not known: no plan can be read.</p>";
-  const link = (kind, state, value) => (Number.isSafeInteger(value) && value > 0
-    ? td(`<a href="/pages?kind=${encodeURIComponent(kind.kind)}&amp;state=${state}">${value}</a>`) : text(value ?? "not known"));
-  return "<p>The plan, our files and the public site can differ. This table counts where they do.</p>"
-    + table(["Kind", "Pages in the plan", "No files yet", "Public or meant to be, but not in the plan", "Merged, but not confirmed as public"], kinds.map(kind => {
-      const plan = object(kind.plan_comparison) || {};
-      const known = plan.plan_list_available === true;
-      return [
-        text(kind.title || kind.kind),
-        text(known ? plan.planned_total : "not known: there is no list of planned pages"),
-        known ? link(kind, "planned", plan.planned_without_files) : text("not known"),
-        known ? link(kind, "unplanned", plan.unplanned_public_count) : text("not known"),
-        link(kind, "hidden", plan.merged_not_public_count),
-      ];
-    }), true)
-    + "<h3>How to read it</h3><ul><li>What happened is always worked out from proofs. Nobody types it in.</li>"
-    + "<li>If the plan changes, a step that was done before shows “done under an older plan”.</li>"
-    + "<li>“Merged” means that the page is finished in our files. It is public only when the site shows it.</li>"
-    + "<li>For old pages many steps have no record. The page then says so and does not guess.</li></ul>";
-}
-
-// ---- State of the answer ----
-
-const sentenceReason = reason => CALL_REASONS[reason] || words(reason) || "the call gives no reason";
-
-// Said before everything else: an answer that is old, partial or empty never looks like a full one.
-function noticeHtml(data, reading, failure = null) {
-  const out = [];
-  if (failure) out.push(`${failure} You see the last answer, from ${clockUtc(reading.receivedAt)}.`);
-  const fresh = panelFreshness(reading);
-  if (data.availability !== "ok") out.push(`Not known: ${sentenceReason(data.reason)}.`);
-  else if (data.stale === true || fresh.state === "stale") out.push(`These records are old${fresh.age === null ? "" : ` (${plainAge(fresh.age)})`}. Newer changes can be missing here.`);
-  else if (fresh.state === "unknown") out.push("It is not known how old these records are.");
-  if (data.availability === "ok" && data.git_available === false) out.push("The history of the files could not be read, so dates, links and authors can be missing.");
-  const errors = list(data.workflow_errors).filter(object);
-  const notes = errors.length ? `<details data-detail-key="errors"><summary>${count(errors.length, "part", "parts")} of the plan could not be read</summary><ul>${
-    errors.map(error => `<li>${escapeHtml(`${error.file}: ${words(error.error)}`)}</li>`).join("")}</ul></details>` : "";
-  return out.map(line => `<p class="warn">${escapeHtml(line)}</p>`).join("") + notes;
-}
-
-function failureText(error, isPage) {
-  const message = String(error?.message || error);
-  const status = Number(/HTTP (\d{3})/.exec(message)?.[1] || 0);
-  if (status === 404) {
-    return isPage ? "This page is not part of the page history. The address may be wrong, or the records cannot be read at the moment."
-      : "This Monitor does not have the list of pages yet.";
-  }
-  if (status === 400) return "This address is not written correctly.";
-  if (status === 503) return "The records are being collected. This page tries again every 30 seconds.";
-  if (status) return `The Monitor could not answer (error ${status}).`;
-  return /abort|timed? ?out/i.test(message) ? "The Monitor did not answer in time." : "The Monitor could not be reached, or its answer could not be read.";
-}
-
-// ---- The address holds the view, the page and the filters, so it can be sent to somebody ----
-
-function parseAddress(search) {
-  const query = new URLSearchParams(search);
-  const page = query.get("page");
-  const view = page !== null ? "page" : ["steps", "plan"].includes(query.get("view")) ? query.get("view") : "all";
-  const state = query.get("state") || "";
-  return {
-    view, page,
-    filter: {kind: query.get("kind") || "", state: STATES.some(([id]) => id === state) ? state : "", text: query.get("find") || ""},
-  };
-}
-
-function filterAddress(filter) {
-  const query = new URLSearchParams();
-  if (filter.kind) query.set("kind", filter.kind);
-  if (filter.state) query.set("state", filter.state);
-  if (filter.text.trim()) query.set("find", filter.text.trim());
-  const search = query.toString();
-  return search ? `/pages?${search}` : "/pages";
-}
-
-function sourceUrl(address, base = DETAIL_URL) {
-  if (address.view !== "page") return LIST_URL;
-  const [kind, ...slug] = address.page.split("/");
-  return `${base}/${encodeURIComponent(kind)}/${encodeURIComponent(slug.join("/"))}`;
-}
-
-function render(address, data, reading, opened, failure = null, selectedTrack = null) {
-  const notice = noticeHtml(data, reading, failure);
-  if (data.availability !== "ok") return notice;
-  // The runner can retain a once-fresh answer after its age limit or a failed refresh.
-  if (failure || data.stale || panelFreshness(reading).state !== "fresh") {
-    const unverified = page => page && {...page, canRequest: false,
-      release: page.release?.ready ? {...page.release, ready: false, verdict: "unknown"} : page.release};
-    data = {...data, stale: true, page: unverified(data.page), pages: list(data.pages).map(unverified)};
-  }
-  const body = address.view === "page" ? renderPage(data) : address.view === "steps" ? renderSteps(data)
-    : address.view === "plan" ? renderPlan(data) : renderList(data, address.filter, opened, selectedTrack);
-  return notice + body;
-}
-
-// An older Monitor sends the same row fields inline. Expand a compact answer once, before filtering.
-function expandList(data) {
-  if (!Array.isArray(data.row_states)) return data;
-  return {...data, pages: list(data.pages).map(page => ({...data.row_states[page.row_state], ...page}))};
-}
+// ---- Boot & live polling ----
 
 function boot() {
-  const address = parseAddress(location.search);
-  const isPage = address.view === "page";
-  const opened = new Set();
-  const element = id => document.getElementById(id);
-  useRepository(element("pages").dataset.repository);
-  let last = null;   // the last good answer; it stays on the page when a later call fails
-  let failure = null;   // why the newest call gave nothing; it stays until a call succeeds
-  let orders = [], revision = 0;
-  let stored = false;   // the page has no live view: no step file names its kind
-  let taken = null;   // an answer that the live look already has, for the next painting
-  let first = isPage, activity = null;
-  let selectedTrack = new URLSearchParams(location.search).get("track") || null;
+  const el = id => document.getElementById(id);
+  useRepository(el("pages-overview")?.dataset?.repository);
+  const state = {
+    pages: null, pagesReading: null, pagesStale: false, pagesError: null,
+    activity: null, activityError: null, journal: null, journalError: null, prs: null, brief: null,
+    detailKey: null, detail: null, detailError: null, detailLiveError: null, detailStoredOnly: false, ordersRevision: 0,
+  };
+  const initialHash = resolveInitialHash(location.search, location.hash);
+  if (initialHash && initialHash !== location.hash) {
+    if (typeof history?.replaceState === "function") history.replaceState(null, "", `/pages${initialHash}`);
+    else location.hash = initialHash;
+  }
+  let router = null, detailBusy = false, wakeTimer = null;
 
-  element("pages-heading").textContent = {all: "All pages", page: "One page", steps: "The steps", plan: "The plan"}[address.view];
-  element("pages-views").innerHTML = [["all", "/pages", isPage ? "← All pages" : "All pages"], ["steps", "/pages?view=steps", "The steps"], ["plan", "/pages?view=plan", "The plan"]]
-    .map(([view, href, label]) => `<a href="${href}"${view === address.view ? ' aria-current="page"' : ""}>${label}</a>`).join("");
-
-  function paintFilters(data) {
-    if (address.view !== "all" || data.availability !== "ok") return;
-    const {filter} = address, pages = activePages(data).filter(object);
-    const inKind = pages.filter(page => !filter.kind || page.kind === filter.kind);
-    const kinds = list(data.kinds).filter(object).map(kind => [kind.kind, `${kind.title || kind.kind} (${pages.filter(page => page.kind === kind.kind).length})`]);
-    if (filter.kind && !kinds.some(([id]) => id === filter.kind)) kinds.push([filter.kind, `${filter.kind} (0)`]);
-    const options = (select, entries, value) => {
-      const html = entries.map(([id, label]) => `<option value="${escapeHtml(id)}">${escapeHtml(label)}</option>`).join("");
-      if (select.dataset.html !== html) { select.innerHTML = html; select.dataset.html = html; }
-      select.value = value;
-    };
-    options(element("filter-kind"), [["", `All kinds (${pages.length})`], ...kinds], filter.kind);
-    options(element("filter-state"), STATES.map(([id, label, test]) => [id, `${label} (${inKind.filter(test).length})`]), filter.state);
-    element("pages-filters").hidden = false;
-    const shown = pages.filter(page => matches(page, filter)).length;
-    element("pages-count").textContent = `${shown} of ${count(pages.length, "page", "pages")}`;
-    element("pages-count").hidden = false;
+  function paintOverview(now = Date.now()) {
+    const fresh = state.pagesReading ? panelFreshness(state.pagesReading, now) : null;
+    state.pagesStale = Boolean(state.pages && (state.pages.stale || (fresh && fresh.state !== "fresh")));
+    replaceHtmlPreservingFocus(el("pages-notice"), noticeHtml(state, now));
+    replaceHtmlPreservingFocus(el("pages-new-content"), renderNewColumn(state, now));
+    replaceHtmlPreservingFocus(el("pages-how-far-content"), renderHowFarColumn(state));
+    const status = el("last-refresh"), retry = el("refresh-retry");
+    if (!status) return;
+    if (state.pagesError && !state.pages) { status.textContent = "Could not refresh"; status.className = "bad"; if (retry) retry.hidden = false; }
+    else if (state.pagesStale && state.pages) { status.textContent = oldReadingLine(state.pages.collected_at, now); status.className = "warn"; if (retry) retry.hidden = false; }
+    else if (state.pages) { status.textContent = `Updated ${readerClock(state.pagesReading?.receivedAt || now, now)}`; status.className = "muted"; if (retry) retry.hidden = true; }
   }
 
-  function repaint() {
-    if (!last) return;
-    paintFilters(last.data);
-    replaceHtmlPreservingFocus(element("pages-content"), render(address, last.data, last, opened, failure, selectedTrack));
-  }
-
-  function paintLive(silent = null) {
-    const box = element("pages-live");
-    box.hidden = !last || stored;
-    if (last) box.innerHTML = liveHtml(object(last.data.live), silent);
-  }
-
-  // The stored records help only when there is no live answer yet: they can be older than what is on the page.
-  async function readPage(url) {
-    const answer = taken;
-    taken = null;
-    if (answer) return answer;
-    if (first) {
-      first = false;
-      try {
-        const snapshot = await Machinery.fetchJson(url);
-        if (snapshot.data.availability === "ok") return snapshot;
-      } catch { /* The live route can answer while the stored snapshot warms. */ }
-    }
-    try {
-      const reading = await Machinery.fetchJson(sourceUrl(address, LIVE_URL));
-      stored = false;
-      return reading;
-    } catch (error) {
-      if (last?.data.live) throw error;
-      stored = /HTTP 404/.test(String(error?.message));
-      return Machinery.fetchJson(url);
-    }
-  }
-
-  let looking = false;
-  async function lookAgain() {
-    const shown = object(last?.data.live);
-    if (looking || stored || document.visibilityState === "hidden") return;
-    looking = true;
-    try {
-      if (!shown) {   // the first live answer failed: ask again now, and not at the next refresh of the panel
-        await runner.loadPanel(runner.panels[0]);
-        return;
-      }
-      const reading = await Machinery.fetchJson(`${sourceUrl(address, LIVE_URL)}?known=${encodeURIComponent(shown.revision)}`);
-      if (last.data.live !== shown) return;   // the page was painted again in the meantime
-      const unchanged = reading.data.unchanged === true;
-      const data = unchanged ? {...last.data, ...reading.data} : reading.data;
-      if (unchanged && !failure && data.stale === last.data.stale) {
-        last = {...reading, data};
-        paintLive();
-      } else {
-        taken = {...reading, data};
-        await runner.loadPanel(runner.panels[0]);
-      }
-    } catch (error) {
-      paintLive(failureText(error, true));
-    } finally {
-      taken = null;
-      looking = false;
-    }
+  function repaint(now = Date.now()) {
+    paintOverview(now);
+    if (router) router.render(state);
+    if (!router?.current()) restoreReturnPosition(document, window);
   }
 
   async function readOrders(page) {
-    const before = revision;
+    const rev = state.ordersRevision;
     try {
       const receipt = await Machinery.fetchJson(requestsUrl(page));
       if (!Array.isArray(receipt.data.orders)) throw new Error();
-      if (before !== revision || page !== last?.data.page) return;
-      orders = page.orders = receipt.data.orders;
-      page.canRequest = !!page.request_revision && last.data.stale === false && !failure;
+      if (rev !== state.ordersRevision || page !== state.detail?.page) return;
+      page.orders = receipt.data.orders; page.ordersUnavailable = false; page.canRequest = !state.detail.stale; repaint();
     } catch {
-      if (before !== revision || page !== last?.data.page) return;
-      page.ordersUnavailable = true;
+      if (rev !== state.ordersRevision || page !== state.detail?.page) return;
+      page.ordersUnavailable = true; page.canRequest = false; repaint();
     }
-    repaint();
   }
 
-  let firstPaint = true;
-  const runner = createPanelRunner({
-    singleAsOf: true,
-    fetchJson: async url => {
-      const reading = await (isPage ? readPage(url) : Machinery.fetchJson(url));
-      if (!isPage) reading.data = {...expandList(reading.data), activity};
-      else if (reading.data.page) reading.data.page.orders = orders;
-      return reading;
-    },
-    panels: [{
-      id: "pages",
-      label: "The page history",
-      urls: [sourceUrl(address)],
-      withReadings: true,
-      onData: ([data]) => {
-        if (!isPage || !data.page) return;
-        if (data.page.workflow_sha256) readOrders(data.page);
-        if (firstPaint && !data.live) queueMicrotask(lookAgain);
-        firstPaint = false;
-      },
-      render: (data, readings) => {
-        failure = data.availability === "ok" ? null : `The Monitor has no newer records: ${sentenceReason(data.reason)}.`;
-        if (!failure) last = readings[0];
-        else if (last) return render(address, last.data, last, opened, failure, selectedTrack);
-        if (isPage && object(data.page)) document.title = `${pageTitle(data.page)} — How each page was made — Machinery`;
-        paintFilters(data);
-        if (isPage) paintLive();
-        return render(address, data, readings[0], opened, null, selectedTrack);
-      },
-      renderError: error => {
-        failure = failureText(error, isPage);
-        if (isPage) paintLive(failure);
-        if (last) return render(address, last.data, last, opened, failure, selectedTrack);
-        return `<p class="warn">${escapeHtml(failure)}</p>${isPage ? '<p><a href="/pages">Look for it in all pages</a></p>' : ""}`;
-      },
-      retry: data => data.availability === "warming",
-    }],
-  });
-
-  function onFilter() {
-    address.filter = {kind: element("filter-kind").value, state: element("filter-state").value, text: element("filter-text").value};
-    history.replaceState(null, "", filterAddress(address.filter));
-    repaint();
-  }
-  element("filter-text").value = address.filter.text;
-  element("pages-filters").addEventListener("input", onFilter);
-  element("pages-filters").addEventListener("submit", event => event.preventDefault());
-  element("pages-content").addEventListener("click", event => {
-    const button = event.target.closest("button[data-action]");
-    if (button?.dataset.action && last?.data.page) {
-      confirmRequest(last.data.page, button, receipts => {
-        revision++;
-        orders = last.data.page.orders = receipts;
-        last.data.page.ordersUnavailable = false;
-        repaint();
-        element("pages-status").textContent = "Request recorded. The page history has been updated.";
-      });
-      return;
+  async function loadLessonDetail(kind, slug, {livePoll = false} = {}) {
+    const key = `${kind}/${slug}`;
+    if (detailBusy) return;
+    detailBusy = true;
+    if (state.detailKey !== key) {
+      Object.assign(state, {detailKey: key, detail: null, detailError: null, detailLiveError: null, detailStoredOnly: false});
+      state.ordersRevision += 1;
     }
-    const kdCard = event.target.closest("button[data-kd-track]");
-    if (kdCard?.dataset.kdTrack) {
-      const next = kdCard.dataset.kdTrack;
-      selectedTrack = selectedTrack === next ? null : next;
-      repaint();
-      if (selectedTrack) element("kd-track-drawer")?.focus?.();
-      return;
-    }
-    if (event.target.closest("button[data-kd-close]")) {
-      selectedTrack = null;
-      repaint();
-      return;
-    }
-    const group = event.target.closest("button[data-group]")?.dataset.group;
-    if (!group) return;
-    if (!opened.delete(group)) opened.add(group);
-    repaint();
-  });
-  runner.start();
-  if (isPage) {
-    setInterval(lookAgain, LIVE_EVERY_MS);
-    document.addEventListener("visibilitychange", lookAgain);
-  } else if (address.view === "all") {
-    const box = element("pages-live");
-    const paintActivity = (data, failed = false) => {
-      const now = Date.now(), observed = toDate(data?.activity?.read_at);
-      const age = observed && plainAge((now - observed) / 1000);
-      const warning = failed || ["unreachable", "late"].includes(data?.activity?.state)
-        ? "Live activity could not be refreshed." : !data?.head ? "Collecting live activity." : null;
-      const gitWarning = data?.head && data.github && data.github.state !== "ok" ? sourceText(data.github, now) : null;
-      box.textContent = [observed && `Activity as of ${clockUtc(observed)}${age ? ` (${age})` : ""}`,
-        data?.head && "Merged revision " + data.head.slice(0, 10),
-        data?.head && (data.deployed ? "Published revision " + data.deployed.slice(0, 10) : "Publication unknown"),
-        warning, gitWarning].filter(Boolean).join(" · ");
-    };
-    let wakeTimer = null, wakeRetries = 0;
-    const refresh = async () => {
-      if (looking || document.visibilityState === "hidden") return;
-      looking = true;
-      box.hidden = false;
+    const storedUrl = `${DETAIL_URL}/${encodeURIComponent(kind)}/${encodeURIComponent(slug)}`;
+    const liveBase = `${LIVE_URL}/${encodeURIComponent(kind)}/${encodeURIComponent(slug)}`;
+    try {
+      if (livePoll && state.detailStoredOnly) return;
+      if (livePoll && state.detail?.live?.revision) {
+        const res = await Machinery.fetchJson(`${liveBase}?known=${encodeURIComponent(state.detail.live.revision)}`);
+        if (state.detailKey !== key) return;
+        state.detailLiveError = null; state.detail = res.data.unchanged === true ? {...state.detail, ...res.data} : res.data; repaint(); return;
+      }
       try {
-        const {data} = await Machinery.fetchJson(LIVE_URL);
-        paintActivity(data.head ? data : activity || data, !data.head && data.activity?.state === "unreachable");
-        const warming = !data.head
-          || data.activity?.state === "late"
-          || data.github?.state === "reading"
-          || data.github?.state === "late";
-        if (warming && wakeRetries < 2 && !wakeTimer) {
-          wakeRetries += 1;
-          wakeTimer = setTimeout(() => { wakeTimer = null; refresh(); }, LIVE_WAKE_MS);
-        } else if (!warming) {
-          wakeRetries = 0;
-        }
-        if (!data.head) return;
-        const changed = !activity || JSON.stringify([activity.running, activity.pulls]) !== JSON.stringify([data.running, data.pulls]);
-        activity = data;
-        if (last && changed) { last.data.activity = activity; repaint(); }
-      } catch {
-        paintActivity(activity, true);
-      } finally { looking = false; }
-    };
-    refresh();
-    setInterval(refresh, LIVE_EVERY_MS);
-    document.addEventListener("visibilitychange", () => { wakeRetries = 0; refresh(); });
+        const liveRes = await Machinery.fetchJson(liveBase);
+        if (state.detailKey !== key) return;
+        state.detail = liveRes.data; state.detailError = null; state.detailLiveError = null; state.detailStoredOnly = false;
+      } catch (liveErr) {
+        if (state.detailKey !== key) return;
+        if (/HTTP 404/.test(String(liveErr?.message))) state.detailStoredOnly = true;
+        else state.detailLiveError = failureText(liveErr, true);
+        if (!state.detail) { const snap = await Machinery.fetchJson(storedUrl); if (state.detailKey !== key) return; state.detail = snap.data; state.detailError = null; }
+      }
+      repaint();
+      if (state.detail?.page?.workflow_sha256) readOrders(state.detail.page);
+    } catch (err) {
+      if (state.detailKey !== key) return;
+      if (!state.detail) state.detailError = err; else state.detailLiveError = failureText(err, true);
+      repaint();
+    } finally { detailBusy = false; }
   }
+
+  async function lookAgain() {
+    if (document.visibilityState === "hidden") return;
+    const route = router?.current();
+    if (route && (route.kind === "lesson" || route.kind === "page") && route.parts.length >= 2) {
+      const k = route.parts[0] === "bio" ? "life" : route.parts[0] === "hist" ? "history" : route.parts[0];
+      await loadLessonDetail(k, route.parts.slice(1).join("/"), {livePoll: true}); return;
+    }
+    try {
+      state.activity = (await Machinery.fetchJson(LIVE_URL)).data; state.activityError = null; repaint();
+      if ((state.activity?.github?.state === "reading" || state.activity?.github?.state === "late") && !wakeTimer) {
+        wakeTimer = setTimeout(() => { wakeTimer = null; lookAgain(); }, LIVE_WAKE_MS);
+      }
+    } catch (err) { state.activityError = err; repaint(); }
+  }
+
+  async function loadAll() {
+    const [pagesR, liveR, journalR, prsR, briefR] = await Promise.allSettled([
+      Machinery.fetchJson(LIST_URL), Machinery.fetchJson(LIVE_URL), Machinery.fetchJson(JOURNAL_URL),
+      Machinery.fetchJson(PRS_URL), Machinery.fetchJson(BRIEF_URL),
+    ]);
+    if (pagesR.status === "fulfilled") { state.pagesReading = pagesR.value; state.pages = expandList(pagesR.value.data); state.pagesError = null; } else state.pagesError = pagesR.reason;
+    if (liveR.status === "fulfilled") {
+      state.activity = liveR.value.data; state.activityError = null;
+      if ((state.activity?.github?.state === "reading" || state.activity?.github?.state === "late") && !wakeTimer) {
+        wakeTimer = setTimeout(() => { wakeTimer = null; lookAgain(); }, LIVE_WAKE_MS);
+      }
+    } else state.activityError = liveR.reason;
+    if (journalR.status === "fulfilled") { state.journal = journalR.value.data; state.journalError = null; } else state.journalError = journalR.reason;
+    if (prsR.status === "fulfilled") state.prs = prsR.value.data;
+    if (briefR.status === "fulfilled") state.brief = briefR.value.data;
+    repaint();
+  }
+
+  router = createDetailRouter({
+    pageUrl: "/pages", pageLabel: "Lessons and results", overview: "pages-overview", detail: "pages-detail",
+    views: {
+      list(parts) {
+        const now = Date.now();
+        if (parts[0] === "new") {
+          const items = collectNewItems(state, now);
+          return {title: items.length ? `New: ${items.length}` : "New",
+            bodyHtml: journalNotice(state) + (items.length ? `<ul class="lr-list">${items.map(renderNewRow).join("")}</ul>` : '<p class="muted">Nothing new to show yet.</p>')};
+        }
+        if (parts[0] === "course") return courseDetailSpec(parts.slice(1), state, now);
+        if (parts[0] === "steps") return {title: "The steps", bodyHtml: renderStepsRef(state.pages)};
+        if (parts[0] === "plan") return {title: "The plan", bodyHtml: renderPlanRef(state.pages)};
+        return {notFound: true, title: "Not found", message: "This view does not exist."};
+      },
+      course(parts) { return courseDetailSpec(parts, state, Date.now()); },
+      project(parts) { return courseDetailSpec(parts, state, Date.now()); },
+      lesson(parts) { return lessonDetailSpec(parts, state, Date.now()); },
+      page(parts) { return lessonDetailSpec(parts, state, Date.now()); },
+    },
+    onRouteChange(route) {
+      if (route && (route.kind === "lesson" || route.kind === "page") && route.parts.length >= 2) {
+        const k = route.parts[0] === "bio" ? "life" : route.parts[0] === "hist" ? "history" : route.parts[0];
+        loadLessonDetail(k, route.parts.slice(1).join("/"));
+      }
+    },
+  });
+
+  el("pages-detail")?.addEventListener?.("click", event => {
+    const button = event.target?.closest?.("button[data-action]");
+    if (!button || !state.detail?.page) return;
+    confirmRequest(state.detail.page, button, nextOrders => {
+      state.ordersRevision += 1; state.detail.page.orders = nextOrders; state.detail.page.ordersUnavailable = false; repaint();
+    });
+  });
+  el("refresh-retry")?.addEventListener?.("click", () => { loadAll(); });
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") lookAgain(); });
+  const initialRoute = router.current();
+  if (initialRoute && (initialRoute.kind === "lesson" || initialRoute.kind === "page") && initialRoute.parts.length >= 2) {
+    const k = initialRoute.parts[0] === "bio" ? "life" : initialRoute.parts[0] === "hist" ? "history" : initialRoute.parts[0];
+    loadLessonDetail(k, initialRoute.parts.slice(1).join("/"));
+  }
+  loadAll();
+  setInterval(loadAll, Machinery.REFRESH_MS);
+  setInterval(lookAgain, LIVE_EVERY_MS);
 }
 
-if (typeof document === "object" && document?.getElementById("pages-content")) boot();
+if (typeof module === "undefined") document.addEventListener("DOMContentLoaded", boot, {once: true});
 </script>
 </body>
 </html>
