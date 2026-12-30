@@ -35,9 +35,8 @@ Every change tracked via a GH issue, or via the CTO-ordered brief when no issue 
 **Binding on EVERY agent — dispatched workers and drivers alike, every provider, every lane.**
 This is the canonical statement; other files point here instead of restating it.
 
-> **These are agent SOPs, not the primary safeguard.** An independent best-practice audit
-> (2026-07-25) put it bluntly: *"you are over-engineering review ritual and under-engineering merge
-> physics."* **Most** of the incidents these rules respond to are fixable at the **forge** — the direct
+> **These are agent SOPs, not the primary safeguard.** Enforce merge controls at the forge rather
+> than adding review ritual. **Most** of the incidents these rules respond to are fixable at the **forge** — the direct
 > push, the untested combination, the unenforceable review — and for those, prose is a poor substitute
 > for configuration. Read §8.6 first: it names those controls.
 > **But not all of them.** The false-completion incident (§8.3) was a **harness defect**, not a forge
