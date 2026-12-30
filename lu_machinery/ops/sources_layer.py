@@ -366,6 +366,34 @@ class ParameterSpec:
     old_name: str
     new_name: str
     description: str
+    values: Mapping[str, str] = field(default_factory=dict)
+    old_to_new_values: Mapping[str, str] = field(init=False)
+
+    def __post_init__(self) -> None:
+        reverse: dict[str, str] = {}
+        for uk_val, old_val in self.values.items():
+            reverse.setdefault(old_val, uk_val)
+        object.__setattr__(self, "old_to_new_values", reverse)
+
+    def translate_inbound(self, value: Any) -> Any:
+        """Map Ukrainian parameter values to upstream values; unmapped values pass unchanged."""
+        if not self.values:
+            return value
+        if isinstance(value, str):
+            return self.values.get(value, value)
+        if isinstance(value, list):
+            return [self.values.get(item, item) if isinstance(item, str) else item for item in value]
+        return value
+
+    def translate_outbound(self, value: Any) -> Any:
+        """Map upstream parameter values back to Ukrainian when echoed in responses."""
+        if not self.old_to_new_values:
+            return value
+        if isinstance(value, str):
+            return self.old_to_new_values.get(value, value)
+        if isinstance(value, list):
+            return [self.old_to_new_values.get(item, item) if isinstance(item, str) else item for item in value]
+        return value
 
 
 @dataclass(frozen=True)
@@ -381,11 +409,13 @@ class ToolSpec:
     param_old_to_new: Mapping[str, str] = field(init=False)
     param_new_to_old: Mapping[str, str] = field(init=False)
     param_by_old: Mapping[str, ParameterSpec] = field(init=False)
+    param_by_new: Mapping[str, ParameterSpec] = field(init=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "param_old_to_new", {p.old_name: p.new_name for p in self.parameters})
         object.__setattr__(self, "param_new_to_old", {p.new_name: p.old_name for p in self.parameters})
         object.__setattr__(self, "param_by_old", {p.old_name: p for p in self.parameters})
+        object.__setattr__(self, "param_by_new", {p.new_name: p for p in self.parameters})
 
     def exposed_name(self, names: str = "latin") -> str:
         """Return the tool name exposed on the wire for ``names`` (``cyrillic`` or ``latin``)."""
@@ -499,7 +529,20 @@ def parse_tools_table(data: object) -> ToolsTable:
             if p_new in seen_param_new:
                 raise ValueError(f"{ctx}.parameters has duplicate new_name {p_new!r}")
             seen_param_new.add(p_new)
-            param_specs.append(ParameterSpec(old_name=p_old, new_name=p_new, description=p_desc))
+            raw_values = p_val.get("values")
+            values_map: dict[str, str] = {}
+            if raw_values is not None:
+                if not isinstance(raw_values, dict):
+                    raise ValueError(f"{ctx}.parameters[{p_old!r}].values must be a JSON object")
+                for uk_v, old_v in raw_values.items():
+                    if not isinstance(uk_v, str) or not uk_v or not isinstance(old_v, str) or not old_v:
+                        raise ValueError(
+                            f"{ctx}.parameters[{p_old!r}].values must map non-empty strings to non-empty strings"
+                        )
+                    values_map[uk_v] = old_v
+            param_specs.append(
+                ParameterSpec(old_name=p_old, new_name=p_new, description=p_desc, values=values_map)
+            )
 
         tool_labels = _validate_labels(entry.get("labels"), f"{ctx}.labels")
         merged_labels = dict(shared_labels)
@@ -856,8 +899,11 @@ def transform_json_value(
                 return _transform_tag_list(node, labels)
             return [_walk(item, under_query=under_query) for item in node]
 
-        if not isinstance(node, str) or under_query or field_name is None:
+        if not isinstance(node, str) or field_name is None:
             return node
+        if under_query:
+            param_spec = spec.param_by_old.get(field_name)
+            return param_spec.translate_outbound(node) if param_spec is not None else node
 
         if field_name in _TOOL_NAME_FIELDS:
             if node == spec.old_name:
@@ -953,6 +999,30 @@ def _sanitize_schema_node(schema: Mapping[str, Any]) -> dict[str, Any]:
     return clean
 
 
+def _apply_parameter_values_to_schema(prop_schema: dict[str, Any], param: ParameterSpec) -> None:
+    """Expose Ukrainian parameter values (and translated defaults) in the JSON Schema."""
+    if not param.values:
+        return
+    uk_values = list(param.values.keys())
+    if "default" in prop_schema:
+        prop_schema["default"] = param.translate_outbound(prop_schema["default"])
+    if prop_schema.get("type") == "array" and isinstance(prop_schema.get("items"), dict):
+        items_schema = dict(prop_schema["items"])
+        if isinstance(items_schema.get("enum"), list):
+            items_schema["enum"] = [
+                param.old_to_new_values.get(v, v) if isinstance(v, str) else v for v in items_schema["enum"]
+            ]
+        else:
+            items_schema["enum"] = uk_values
+        prop_schema["items"] = items_schema
+    elif isinstance(prop_schema.get("enum"), list):
+        prop_schema["enum"] = [
+            param.old_to_new_values.get(v, v) if isinstance(v, str) else v for v in prop_schema["enum"]
+        ]
+    else:
+        prop_schema["enum"] = uk_values
+
+
 def build_exposed_tool(
     upstream_tool: Mapping[str, Any],
     spec: ToolSpec,
@@ -975,6 +1045,7 @@ def build_exposed_tool(
         raw_prop = upstream_props.get(param.old_name)
         prop_schema = _sanitize_schema_node(raw_prop) if isinstance(raw_prop, dict) else {"type": "string"}
         prop_schema["description"] = param.description
+        _apply_parameter_values_to_schema(prop_schema, param)
         properties[param.new_name] = prop_schema
         if param.old_name in required_set:
             required.append(param.new_name)
@@ -1331,13 +1402,14 @@ class SourcesLayerServer:
 
         upstream_args: dict[str, Any] = {}
         for arg_k, arg_v in raw_args.items():
-            if not isinstance(arg_k, str) or arg_k not in spec.param_new_to_old:
+            if not isinstance(arg_k, str) or arg_k not in spec.param_by_new:
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "error": {"code": -32602, "message": f"Unknown parameter: {arg_k}"},
                 }
-            upstream_args[spec.param_new_to_old[arg_k]] = arg_v
+            param_spec = spec.param_by_new[arg_k]
+            upstream_args[param_spec.old_name] = param_spec.translate_inbound(arg_v)
 
         try:
             upstream_reply = self.upstream.call_tool(spec.old_name, upstream_args)
