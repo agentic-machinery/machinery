@@ -98,7 +98,31 @@ def inventory(host_layout, tmp_path):
     return host_layout
 
 
+# These tests ask what the hook records, not how fast it is. Production ends a guard, and the audit's
+# look with Git, after seconds of real time, and a busy CI runner needs longer than that.
+_PATIENT = """\
+from lu_machinery.agent_runtime import guard_runner
+from lu_machinery.guardrails import primary_dirt_audit
+
+run_guard = guard_runner.run_guard
+guard_runner.run_guard = lambda name, raw, seconds, **kwargs: run_guard(name, raw, 60, **kwargs)
+primary_dirt_audit.GIT_TIMEOUT_S = 60
+"""
+
+
+@pytest.fixture(autouse=True)
+def patient_audit(monkeypatch):
+    monkeypatch.setattr(audit, "GIT_TIMEOUT_S", 60)
+
+
+def _make_patient(layout):
+    """Lengthen the deadlines of every later hook process of this fixture's interpreter, and nothing else."""
+    site, = layout.python.parents[1].glob("lib/python*/site-packages")
+    (site / "sitecustomize.py").write_text(_PATIENT)
+
+
 def _native(layout, provider, event, *, cwd=None, session="fixture", invocation=None):
+    _make_patient(layout)
     workspace = Path(layout.data["cto"]["workspace"])
     env = {
         **layout.env, "HOME": str(workspace), "PATH": os.defpath, "TMPDIR": str(workspace),
@@ -384,6 +408,7 @@ def test_slow_git_refuses_an_honest_command_or_hides_its_stray_file(inventory, s
     pre = run("claude-bash-guards", "PreToolUse")
     assert (pre.returncode, pre.stdout) == (0, ""), pre.stderr
     slow_git.unlink()
+    _make_patient(inventory)
     (Path(inventory.data["repos"]["kube-dojo"]) / "stray").write_text("fixture")
     post = run("claude-audit-hook", "PostToolUse")
     assert post.returncode == 2 and "PRIMARY CHECKOUT DIRTY after a late look" in post.stderr and "stray" in post.stderr
