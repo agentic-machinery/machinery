@@ -2627,6 +2627,100 @@ def _spawnable_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     return ctx
 
 
+@pytest.fixture
+def lesson_product(tmp_path, monkeypatch):
+    """Give the Monitor and spawned analytics processes the same changing product."""
+    from lu_machinery.api.product_contribution import PRODUCT_DATA, PRODUCT_DATA_SCHEMA
+
+    root = tmp_path / "product"
+    data = root / PRODUCT_DATA
+    data.parent.mkdir(parents=True)
+    data.write_text(json.dumps({
+        "schema": PRODUCT_DATA_SCHEMA, "schema_version": 1, "product_api": "scripts.lessons",
+    }))
+    (root / "scripts" / "__init__.py").touch()
+    (root / "scripts" / "lessons.py").write_text("""
+from pathlib import Path
+from lu_machinery.api.product_contribution import ProductContribution
+
+root = Path(__file__).parents[1]
+def build_api(context):
+    return ProductContribution(static_files={"lesson.html": root / "lesson.html", "other.js": root / "other.js"})
+""")
+    (root / "other.js").write_text("other")
+    page = root / "lesson.html"
+    page.write_text("lesson")
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(root))
+    return page
+
+
+def test_analytics_child_survives_deleted_product_page(tmp_path, monkeypatch, lesson_product):
+    """A stale product in a warm holder or a fresh import in a replacement must not stop statistics."""
+    ctx = _spawnable_context(tmp_path, monkeypatch)
+    app = create_app(ctx, disable_background_loops=True)
+    spec = SNAPSHOT_SPECS_BY_KEY["model-stats:7d:page"]
+    collector = SnapshotCollector(ctx, specs=[spec], include_metrics=False)
+    collector.writer.open()
+
+    def refresh():
+        assert asyncio.run(collector._run_analytics([spec])) == {spec.key: True}
+
+    try:
+        with TestClient(app) as client:
+            assert client.get("/lesson").text == "lesson"
+            refresh()
+            lesson_product.unlink()
+            assert client.get("/lesson").status_code == 404
+            assert client.get("/other.js").text == "other"
+            refresh()
+            collector._holders.pop(False).stop()
+            refresh()
+    finally:
+        collector.close()
+
+
+def test_only_fresh_product_load_refuses_missing_page(tmp_path, lesson_product):
+    """Reusing a checked contribution must not reopen files, but a new Monitor must check them."""
+    from dataclasses import replace
+
+    from lu_machinery.api.product_contribution import ProductEntryError, load_product
+
+    ctx = fixture_context(tmp_path)
+    product = load_product(ctx)
+    lesson_product.unlink()
+    with pytest.raises(ProductEntryError):
+        create_app(ctx)
+    with pytest.raises(ProductEntryError):
+        create_app(ctx, product=replace(product, static_files={"new.js": lesson_product}))
+    with TestClient(create_app(ctx, product=product, disable_background_loops=True)) as client:
+        assert client.get("/lesson").status_code == 404
+
+
+def _holder_with_bad_entry(pipe):
+    async def render(batch, output):
+        from lu_machinery.api.product_contribution import ProductEntryError
+
+        raise ProductEntryError(f"static_files['index.html']: cannot open {batch.database.parent / 'index.html'}")
+
+    snapshot_collector._render_analytics = render
+    snapshot_collector._serve_batches(pipe)
+
+
+def test_failed_analytics_child_logs_product_entry_without_path(tmp_path, monkeypatch, caplog):
+    """Keep the useful declaration in the parent warning without disclosing any filesystem path."""
+    ctx = _spawnable_context(tmp_path, monkeypatch)
+    monkeypatch.setattr(snapshot_collector, "_serve_batches", _holder_with_bad_entry)
+    spec = SNAPSHOT_SPECS_BY_KEY["model-stats:7d:page"]
+    collector = SnapshotCollector(ctx, specs=[spec], include_metrics=False)
+    collector.writer.open()
+    try:
+        assert asyncio.run(collector._run_analytics([spec])) == {spec.key: False}
+    finally:
+        collector.close()
+    assert any("ProductEntryError" in line and "static_files['index.html']" in line for line in caplog.messages)
+    assert str(tmp_path) not in caplog.text
+
+
 def test_process_report_child_builds_its_shifts_from_the_inventory_it_already_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
