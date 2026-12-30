@@ -50,7 +50,7 @@ from lu_machinery.agent_runtime.usage import has_headroom
 from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import physical_lines
 from lu_machinery.common.release_layout import is_release_root
-from lu_machinery.common.repo_root import ProductRootError, machinery_path
+from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.common.task_store_paths import bind_collector_batch
 from lu_machinery.control_plane.storage import StoreId, assert_component_supported
 from lu_machinery.github_check_rollup import group_collapsed_by_name
@@ -67,8 +67,9 @@ except ImportError:
 from lu_machinery.orchestration import issue_stream_audit as isa
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, learn_ukrainian_slug, resolve_active_fleet_repo
 
-from . import config, orient_steering, subscriptions
+from . import config as config
 from . import delegate_router as delegate_api
+from . import orient_steering, subscriptions
 from . import runtime_router as runtime_api
 from . import state_router as state_api
 from ._signal_log import install_signal_logging
@@ -121,7 +122,6 @@ from .panel_values import parse_iso_datetime as _parse_iso_datetime
 from .planning import warm_planning
 from .preload import preload_all
 from .product_contribution import (
-    PRODUCT_DATA,
     OrientSection,
     ProductContribution,
     checked_product,
@@ -2914,26 +2914,14 @@ def create_app(
     return factory_app
 
 
-def _product_data_present() -> bool:
-    """The selected product checkout holds the product entry data; no product checkout means no."""
-    try:
-        monitor_paths = config.PRODUCT_ROOT / PRODUCT_DATA
-    except ProductRootError:
-        return False
-    return not monitor_paths.is_symlink() and monitor_paths.is_file()
+# Importing the factory (including in analytics holders) must not load a
+# product. The ASGI server requests main:app at startup, before serving.
+app: FastAPI
 
 
-# Build the production app at import when the product checkout (product_root, C-4746)
-# holds its product data. An extracted machinery tree has no product checkout, so import
-# stays product-free and the first use of app builds it. A missing product checkout or
-# file still refuses that build.
-if _product_data_present():
-    app = create_app(production_context())
-else:
-
-    def __getattr__(name: str) -> Any:
-        if name != "app":
-            raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-        application = create_app(production_context())
-        globals()["app"] = application
-        return application
+def __getattr__(name: str) -> Any:
+    if name != "app":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    application = create_app(production_context())
+    globals()["app"] = application
+    return application
