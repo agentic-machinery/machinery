@@ -704,7 +704,7 @@ def _guard_launch_cleanup(path: Path, spec: TaskSpec, record: dict, exc: BaseExc
 def _take_over_from_seat(turn: dict) -> None:
     """Give a starting turn the live runs that a T3 Code seat before it on the stream leaves. They need no parent field."""
     try:
-        left = seat_parent.taken_over(turn["orchestrator"]["stream"])
+        left = seat_parent.taken_over(turn["orchestrator"]["stream"], turn["run_nonce"])
     except (OSError, ValueError, LookupError, TypeError, RuntimeError, sqlite3.Error) as exc:
         # The turn must start. Its workers still end and report to whoever holds the stream.
         print(f"dispatcher: the workers of the seat before this turn are unknown: {type(exc).__name__}", file=sys.stderr)

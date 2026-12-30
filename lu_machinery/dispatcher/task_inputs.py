@@ -78,6 +78,7 @@ class CallerIdentity:
     task_id: str | None = None
     run_nonce: str | None = None
     seat: seat_parent.Seat | None = None
+    adopted: tuple[tuple[str, str], ...] = ()  # the runs that a calling turn took over
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,7 +231,8 @@ def authorize_caller(
     ):
         raise _refuse("caller_identity_mismatch")
 
-    return CallerIdentity(kind="task", task_id=caller_id, run_nonce=caller_nonce)
+    adopted = tuple((run["task_id"], run["run_nonce"]) for run in caller_record.get(lineage.ADOPTED_CHILDREN_KEY) or ())
+    return CallerIdentity(kind="task", task_id=caller_id, run_nonce=caller_nonce, adopted=adopted)
 
 
 def _stream_child(caller: CallerIdentity, record: Mapping[str, Any]) -> bool:
@@ -240,11 +242,7 @@ def _stream_child(caller: CallerIdentity, record: Mapping[str, Any]) -> bool:
     """
     if caller.kind == "seat":
         return caller.seat is not None and seat_parent.owns(caller.seat, record)
-    if caller.kind != "task" or caller.task_id is None or seat_parent.KEY not in record:
-        return False
-    turn = store.read(caller.task_id, caller.run_nonce) or {}
-    return {"task_id": record.get("task_id"), "run_nonce": record.get("run_nonce")} in (
-        turn.get(lineage.ADOPTED_CHILDREN_KEY) or [])
+    return seat_parent.KEY in record and (record.get("task_id"), record.get("run_nonce")) in caller.adopted
 
 
 def check_source_authorization(caller: CallerIdentity, source_record: Mapping[str, Any]) -> None:

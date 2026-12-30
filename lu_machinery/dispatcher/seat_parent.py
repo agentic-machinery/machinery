@@ -74,7 +74,7 @@ def exists(name: str) -> bool:
     return match is not None and (default_database_path().parent / f"t3-seat-{match[1]}").is_dir()
 
 
-def _service(pid: int | None = None, proc: Path = Path("/proc"), *, parents: bool = True) -> str | None:
+def _service(pid: int | None = None, proc: Path = Path("/proc")) -> str | None:
     """The number of the seat's service around this process.
 
     The dispatcher runs each start in a scope of its own, as a child of the command that the seat called. That
@@ -85,29 +85,44 @@ def _service(pid: int | None = None, proc: Path = Path("/proc"), *, parents: boo
         try:
             if match := _SERVICE.search((proc / str(pid) / "cgroup").read_text()):
                 return match[1]
-            if not parents:
-                return None
             pid = int((proc / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[1])
         except OSError, IndexError, ValueError:
             return None
     return None
 
 
+def _tried_by_the_queue(ticket: Mapping[str, Any]) -> bool:
+    """Whether the live process that claimed this start in the queue is the parent of this one."""
+    from lu_machinery.dispatcher import queue
+
+    # A start that was prepared for later has one waiter of its own, which claims nothing.
+    claimed = dict(ticket.get("trying") or ticket)
+    return claimed.get("pid") == os.getppid() and queue._alive_member(claimed)
+
+
 def caller(env: Mapping[str, str], ticket: Mapping[str, Any] | None = None) -> Seat | None:
     """The seat that calls, None for any other caller. ``SeatRefused`` when a seat is claimed or entered but not proved.
 
     A start that waited runs again outside the service, perhaps after the seat has ended. The queue's own
-    ``ticket`` then says who ordered it, as it does for a turn.
+    ``ticket`` then says who ordered it, as it does for a turn, but only to the process that the queue made for it.
     """
+    if ticket is not None and _tried_by_the_queue(ticket):
+        if not (kept := ticket.get(KEY)):
+            return None
+        try:
+            return Seat(ticket["parent_stream"], ticket["submitter"], **kept)
+        except (LookupError, TypeError) as exc:
+            raise SeatRefused(
+                f"seat_not_proved: the waiting start names no whole seat ({type(exc).__name__})"
+            ) from None
+    number = _service()
+    if ticket is not None and (number is not None or ticket.get(KEY)):
+        raise SeatRefused("seat_not_proved: only the queue can use a waiting start")
     if cto_safe_mode.is_worker(env):
-        # A worker runs in a scope of its own, never in the service of the seat that ordered it.
-        if _service(parents=False) is not None:
+        # The seat's service is no parent of a worker: the start that made the worker has ended.
+        if number is not None:
             raise SeatRefused("seat_not_proved: a process of a T3 Code seat claims to be a dispatched task")
         return None
-    if ticket is not None:
-        kept = ticket.get(KEY)
-        return Seat(ticket["parent_stream"], ticket["submitter"], **kept) if kept else None
-    number = _service()
     if number is None and env.get(f"{ENV_PREFIX}HARNESS") != T3_HOLDER_HARNESS:
         return None
     if number is None:
@@ -155,16 +170,27 @@ def _started_in(run: Mapping[str, Any], stream: str) -> int | None:
     return int(lease.generation)
 
 
+def _kept_by_turns(stream: str) -> set[tuple[object, object]]:
+    """The runs that turns on ``stream`` took over and keep, because they still run."""
+    from lu_machinery.dispatcher.lineage import ADOPTED_CHILDREN_KEY
+    from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
+
+    turns = store.list_tasks(active_only=True, match_record=lambda run: orchestrator_stream(run) == stream)
+    return {(run["task_id"], run["run_nonce"]) for turn in turns for run in turn.get(ADOPTED_CHILDREN_KEY) or ()}
+
+
 def owns(seat: Seat, run: Mapping[str, Any]) -> bool:
     """Whether ``seat`` is the parent of ``run``: this claim or an earlier holder of the same stream ordered it."""
     started = _started_in(run, seat.stream)
-    return started is not None and started <= seat.generation
+    if started is None or started > seat.generation:
+        return False
+    return (run.get("task_id"), run.get("run_nonce")) not in _kept_by_turns(seat.stream)
 
 
-def taken_over(stream: str) -> list[dict[str, str]]:
-    """The live and waiting runs that a turn on ``stream`` gets because a seat held the stream before it.
+def taken_over(stream: str, run_nonce: str) -> list[dict[str, str]]:
+    """The live and waiting runs that the turn ``run_nonce`` gets because a seat held ``stream`` right before it.
 
-    Runs that a turn left to another turn without a seat in between need the proof in ``lineage``, as ever.
+    A turn right after another turn needs the proof in ``lineage``, as ever.
     """
     from lu_machinery.dispatcher import queue
 
@@ -173,16 +199,17 @@ def taken_over(stream: str) -> list[dict[str, str]]:
         return []
     streams = SessionStreamStore(SessionStreamDatabase(path))
     with streams._read_snapshot() as connection:
-        last = connection.execute(
-            "SELECT MAX(generation) FROM lease_events WHERE stream_id = ? AND holder_harness = ?",
-            (stream, T3_HOLDER_HARNESS),
-        ).fetchone()[0]
-    if last is None:
+        before = connection.execute(
+            "SELECT holder_harness FROM lease_events"
+            " WHERE stream_id = ? AND holder_instance_id != ? ORDER BY generation DESC LIMIT 1",
+            (stream, run_nonce),
+        ).fetchone()
+    if before is None or before["holder_harness"] != T3_HOLDER_HARNESS:
         return []
+    kept = _kept_by_turns(stream)
 
     def left(run: Mapping[str, Any]) -> bool:
-        started = _started_in(run, stream)
-        return started is not None and started <= last
+        return _started_in(run, stream) is not None and (run.get("task_id"), run.get("run_nonce")) not in kept
 
     waiting = [ticket for ticket in queue.tickets() if not ticket.get("cancelling") and queue._alive(ticket)]
     runs = [*store.list_tasks(active_only=True, match_record=left), *(ticket for ticket in waiting if left(ticket))]

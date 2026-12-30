@@ -865,7 +865,8 @@ class Submission:
         # Removed here, so no worker or nested dispatch inherits it.
         if own := os.environ.pop(TICKET_ENV, None):
             name, _, run_nonce = own.partition(":")
-            self.ticket = _load(directory() / name, run_nonce)
+            # A name only: no path may lead to a file outside the queue.
+            self.ticket = _load(directory() / name, run_nonce) if Path(name).name == name else None
             if self.ticket is None:
                 raise ValueError(_GONE)
 

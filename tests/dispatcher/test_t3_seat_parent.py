@@ -259,6 +259,10 @@ def test_a_start_that_waited_keeps_its_seat(box):
     assert "queued at position 1 (limit hit: write_workers)" in ordered.stderr
     task = ordered.stdout.split()
     box.streams.end()
+    waiting = next((box.tasks / "admission-queue").glob("*.json")).name
+    box.enter({queue.TICKET_ENV: f"{waiting}:{task[1]}"})
+    stolen = ("dispatch", "--agent", "sol", "--model", "echo", "--prompt", "y")
+    assert "seat_not_proved" in box.cli(*stolen, expected=2).stderr
     box.enter({})
     box.limit(2)
     record = box.settle(task, expected=1)
@@ -298,7 +302,35 @@ def test_the_kernel_names_the_seat(tmp_path):
         (tmp_path / str(pid) / "stat").write_text(f"{pid} (a) b) S {10 if pid == 11 else 1} 0 0")
     assert [seat_parent._service(pid, tmp_path) for pid in groups] == ["491", "491", None, None, None]
     assert seat_parent._service(99, tmp_path) is None
-    assert seat_parent._service(11, tmp_path, parents=False) is None
+
+
+def test_only_the_queue_uses_a_waiting_start(streams, monkeypatch):
+    """Whoever can read a waiting start gets the rights of the seat that ordered it, or hides its own seat behind it."""
+    env = streams.seat()
+    tried = {"pid": os.getppid(), "process_start": worker._identity(os.getppid())}
+    ordered = {**ordered_by(env), "submitter": "seat-491", "pid": 1, "process_start": None}
+    plain = {"submitter": "claude-cto", "pid": 1, "process_start": None}
+    outside: dict[str, str] = {}
+    assert seat_parent.caller(outside, {**ordered, "trying": tried}).mailbox == "seat-491"
+    assert seat_parent.caller(outside, {**plain, "trying": tried}) is None
+    assert seat_parent.caller(outside, {**ordered, **tried}).stream == STREAM  # the one waiter of a prepared start
+    assert seat_parent.caller(outside, plain) is None
+    another = {"pid": os.getpid(), "process_start": worker._identity(os.getpid())}
+    ended = {**tried, "process_start": "gone"}
+    damaged = {**ordered, "parent_seat": {"generation": 1}, "trying": tried}
+    for ticket in (ordered, {**ordered, "trying": another}, {**ordered, "trying": ended}, damaged):
+        with pytest.raises(seat_parent.SeatRefused):
+            seat_parent.caller(outside, ticket)
+    become(monkeypatch, env)
+    for ticket in (ordered, plain):
+        with pytest.raises(seat_parent.SeatRefused):
+            seat_parent.caller(os.environ, ticket)
+
+    (store.tasks_dir() / "admission-queue").mkdir()
+    (store.tasks_dir() / "forged.json").write_text(json.dumps({"run_nonce": "f" * 32}))
+    monkeypatch.setenv(queue.TICKET_ENV, f"../forged.json:{'f' * 32}")
+    with pytest.raises(ValueError, match="queue_ticket_gone"):
+        queue.Submission([])
 
 
 def test_only_the_seat_of_the_ctos_stream_is_the_cto(streams, monkeypatch, capsys):
@@ -408,9 +440,26 @@ def test_a_turn_takes_over_from_a_seat(streams, monkeypatch):
     ended_turn = {**first, "status": "done"}
     _write_task(tasks, "turn-1", run_nonce="a" * 32, status="done", mode="workspace-write", extra=ended_turn)
     streams.leave()
-    second = {"task_id": "turn-2", **streams.turn("turn-2", "b" * 32)}
+    second = {"run_nonce": "b" * 32, **streams.turn("turn-2", "b" * 32)}
     worker._take_over_from_seat(second)
-    assert "of-turn-1" not in [run["task_id"] for run in second["adopted_children"]]
+    assert "adopted_children" not in second  # another turn was before it, not a seat
+
+    # A turn whose claim ran out keeps what it took over for as long as it runs.
+    streams.leave()
+    become(monkeypatch, streams.seat())
+    for status, answer in (
+        ("running", {"result_unavailable": "caller_not_parent"}),
+        ("done", {"result": "sealed reply\n"}),
+    ):
+        extra = {**first, "status": status}
+        _write_task(tasks, "turn-1", run_nonce="a" * 32, status=status, mode="workspace-write", extra=extra)
+        assert reply(ended) == answer
+        streams.end()
+        third = {"run_nonce": "c" * 32, **streams.turn(f"turn-3-{status}", "c" * 32)}
+        worker._take_over_from_seat(third)
+        assert ("older" in [run["task_id"] for run in third.get("adopted_children", [])]) == (status == "done")
+        streams.leave()
+        become(monkeypatch, streams.seat())
 
 
 def test_a_mailbox_belongs_to_a_seat_that_was_started_here(streams):
