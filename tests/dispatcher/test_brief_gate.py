@@ -23,6 +23,12 @@ SOURCE = "MANIFEST.in"
 pytestmark = pytest.mark.usefixtures("configured_roots")
 
 
+@pytest.fixture(autouse=True)
+def own_message_store(tmp_path, monkeypatch):
+    """A refused start writes a letter. The store that all tests of one process share must not get it."""
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(tmp_path / "fleet-comms"))
+
+
 def inspect(tmp_path, text, *flags, mode="workspace-write"):
     args = cli.build_parser().parse_args([
         "dispatch", "--agent", "codex", "--model", current_sol(), "--task-id", "adm-worker",

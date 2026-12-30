@@ -991,6 +991,7 @@ tests/fixtures/product_tree/.github/workflows/ci.yml
 tests/fixtures/product_tree/.mcp/servers/sources/server.py
 tests/fixtures/product_tree/.nvmrc
 tests/fixtures/product_tree/agents_extensions/agy/hooks.json
+tests/fixtures/product_tree/agents_extensions/shared/agents/cto.md
 tests/fixtures/product_tree/agents_extensions/shared/rules/core-curriculum.md
 tests/fixtures/product_tree/agents_extensions/shared/settings.json
 tests/fixtures/product_tree/docs/review-protocol.md

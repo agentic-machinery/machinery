@@ -555,6 +555,37 @@ _LANE_OWN = (
     "--append-system-prompt",
     "--append-system-prompt-file",
 )
+# The fields of an agent's file and the types that Claude 2.1.358 takes for them in --agents.
+_AGENT_FIELDS: dict[str, tuple[type, ...]] = {
+    **dict.fromkeys(
+        ("description", "model", "initialPrompt", "permissionMode", "memory", "isolation", "color"), (str,)
+    ),
+    "effort": (str, int),
+    "maxTurns": (int,),
+    "background": (bool,),
+    **dict.fromkeys(("tools", "disallowedTools", "skills", "mcpServers"), (list,)),
+}
+
+
+def _agent_field(key: str, value: object) -> object:
+    """Give one field of an agent's file the form that --agents takes, with the same meaning. Never guess."""
+    if isinstance(value, str):
+        if key in ("tools", "disallowedTools"):
+            # Claude splits an entry of these lists itself, by its own rule for "Bash(git log:*, x), Read".
+            value = [value]
+        elif key == "skills":
+            # Here it does not, and "a, b" as one entry would load no skill without a word.
+            value = value.replace(",", " ").split()
+    entries = (str, dict) if key == "mcpServers" else (str,)
+    kind, known = type(value).__name__, type(value) in _AGENT_FIELDS.get(key, ())
+    if isinstance(value, list):
+        kind = f"list of {', '.join(sorted({type(item).__name__ for item in value}))}"
+        known = known and all(isinstance(item, entries) for item in value)
+    if not known:
+        raise T3ReadError(
+            f"the lane's agent has the field {key} with the type {kind}, which this launcher cannot pass on"
+        )
+    return value
 
 
 @dataclass(frozen=True)
@@ -580,7 +611,7 @@ class LaneStart:
         found, error = _parse_frontmatter(self.text)
         if error or found is None:
             raise T3ReadError("the lane's agent cannot be read")
-        fields = {key: value for key, value in found.items() if key != "name"}
+        fields = {key: _agent_field(key, value) for key, value in found.items() if key != "name"}
         body = self.text.split("\n---", 1)[1].partition("\n")[2].strip()
         first = f"Your first instruction, valid once at the start of this session:\n{self.prompt}"
         fields["prompt"] = "\n\n".join((body, self.rules, first))
