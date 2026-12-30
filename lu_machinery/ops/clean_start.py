@@ -42,16 +42,18 @@ from lu_machinery.common import json_depth
 from lu_machinery.config_layer.agent_defaults import load_agent_defaults
 
 UK_WORD_RE = re.compile(r"[А-Яа-яіїєґІЇЄҐ][А-Яа-яіїєґІЇЄҐ'’ʼ\u0301-]*")
-EN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z']+")
+EN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z']+|(?<![A-Za-z0-9_])[AIa](?![A-Za-z0-9_])")
 
-ENGLISH_BLOCK_WORD_LIMIT = 20  # not-a-parameter: AC-04 specification threshold
+ENGLISH_BLOCK_WORD_LIMIT = 0  # not-a-parameter: zero-English policy for Ukrainian runs
 PREVIEW_CHARS = 80  # not-a-parameter: AC-03 display column width
 NOT_VISIBLE = "not visible"
+_PREFLIGHT_UK_SENTENCE = "Привітайся одним реченням."
 
 _META_FILE = "clean_start_meta.json"
 _AGY_TOKEN_NAME = "antigravity-oauth-token"
 _AGY_CLEAN_AGENT_NAME = "clean"
 _SUBPROCESS_TIMEOUT_S = 180  # not-a-parameter: clean-start CLI call safety bound
+_PREFLIGHT_TIMEOUT_S = 180  # not-a-parameter: short canary pre-flight bound
 _PROBE_TIMEOUT_S = 60  # not-a-parameter: local MCP list pre-check bound
 _AGY_PRINT_TIMEOUT = "150s"  # not-a-parameter: clean-start AGY print bound
 _JSON_MAX_DEPTH = 512  # not-a-parameter: bounded JSON parser depth
@@ -109,6 +111,21 @@ class CountRow:
     preview: str
     is_tool: bool
     visible: bool = True
+    full_text: str = ""
+
+
+@dataclass(frozen=True)
+class EnglishViolation:
+    """One unallowed English leak found in a non-tool received block."""
+
+    block: str
+    origin: str
+    words: tuple[str, ...]
+    text: str
+
+
+class EnglishLeakError(RuntimeError):
+    """Raised when a Ukrainian pre-flight start receives unallowed English text."""
 
 
 @dataclass(frozen=True)
@@ -132,16 +149,70 @@ def preview_text(text: str, limit: int = PREVIEW_CHARS) -> str:
     return flat[:limit]
 
 
+def load_allow_rest(path: Path | None) -> tuple[str, ...]:
+    """Read verbatim allowed text blocks from ``--allow-rest FILE`` (separated by ``---`` lines)."""
+    if path is None:
+        return ()
+    raw = path.read_text(encoding="utf-8")
+    if not raw.strip():
+        return ()
+    parts = re.split(r"\r?\n---\r?\n", raw)
+    return tuple(part.strip("\r\n") for part in parts if part.strip("\r\n"))
+
+
+def strip_allowed_text(text: str, allow_rest: Sequence[str]) -> str:
+    """Remove exact verbatim occurrences of each ``allow_rest`` block from ``text``."""
+    residual = text
+    for allowed in sorted(allow_rest, key=len, reverse=True):
+        if allowed:
+            residual = residual.replace(allowed, "")
+    return residual
+
+
+def find_english_violations(
+    report: CountReport,
+    *,
+    allow_rest: Sequence[str] = (),
+    max_english_words: int = ENGLISH_BLOCK_WORD_LIMIT,
+) -> list[EnglishViolation]:
+    """Find every visible non-tool block with unallowed English words."""
+    violations: list[EnglishViolation] = []
+    for row in report.rows:
+        if row.is_tool or not row.visible:
+            continue
+        source_text = row.full_text if row.full_text else row.preview
+        residual = strip_allowed_text(source_text, allow_rest)
+        words = tuple(EN_WORD_RE.findall(residual))
+        if len(words) > max_english_words:
+            violations.append(
+                EnglishViolation(
+                    block=row.block,
+                    origin=row.origin,
+                    words=words,
+                    text=residual.strip(),
+                )
+            )
+    return violations
+
+
+def format_violations(violations: Sequence[EnglishViolation]) -> str:
+    """Format unallowed English leaks with exact place, words, and text."""
+    lines = ["Refused: unallowed English words found in Ukrainian start:"]
+    for v in violations:
+        excerpt = " ".join(v.text.split())
+        lines.append(f"  - place: {v.block} ({v.origin}) | words ({len(v.words)}): {', '.join(v.words)}")
+        lines.append(f"    text: {excerpt}")
+    return "\n".join(lines)
+
+
 def has_english_violation(
     report: CountReport,
     *,
+    allow_rest: Sequence[str] = (),
     max_english_words: int = ENGLISH_BLOCK_WORD_LIMIT,
 ) -> bool:
-    """Whether any visible non-tool block exceeds ``max_english_words`` English words."""
-    return any(
-        (not row.is_tool) and row.visible and (row.en_words or 0) > max_english_words
-        for row in report.rows
-    )
+    """Whether any visible non-tool block contains unallowed English words."""
+    return bool(find_english_violations(report, allow_rest=allow_rest, max_english_words=max_english_words))
 
 
 def _extract_content_text(content: Any) -> str:
@@ -229,6 +300,7 @@ def parse_codex_rollout(path: Path) -> CountReport:
                         en_words=en,
                         preview=preview_text(base_text),
                         is_tool=False,
+                        full_text=base_text,
                     )
                 )
             else:
@@ -259,6 +331,7 @@ def parse_codex_rollout(path: Path) -> CountReport:
                         en_words=en,
                         preview=preview_text(text),
                         is_tool=False,
+                        full_text=text,
                     )
                 )
             elif ptype == "additional_tools":
@@ -275,6 +348,7 @@ def parse_codex_rollout(path: Path) -> CountReport:
                                 en_words=en,
                                 preview=preview_text(f"{tool_name}: {desc}" if desc else tool_name),
                                 is_tool=True,
+                                full_text=combined,
                             )
                         )
             elif ptype in {"function_call", "custom_tool_call", "mcp_tool_call"}:
@@ -295,6 +369,7 @@ def parse_codex_rollout(path: Path) -> CountReport:
                         en_words=en,
                         preview=preview_text(text),
                         is_tool=True,
+                        full_text=text,
                     )
                 )
         elif event_type == "token_usage_record" and input_tokens is None:
@@ -386,6 +461,7 @@ def parse_agy_transcript(path: Path) -> CountReport:
                     en_words=en,
                     preview=preview_text(text),
                     is_tool=False,
+                    full_text=text,
                 )
             )
         elif etype == "SYSTEM_MESSAGE":
@@ -399,6 +475,7 @@ def parse_agy_transcript(path: Path) -> CountReport:
                     en_words=en,
                     preview=preview_text(text),
                     is_tool=False,
+                    full_text=text,
                 )
             )
         elif etype == "PLANNER_RESPONSE":
@@ -436,6 +513,7 @@ def parse_agy_transcript(path: Path) -> CountReport:
                     en_words=en,
                     preview=preview_text(text),
                     is_tool=True,
+                    full_text=text,
                 )
             )
 
@@ -937,6 +1015,36 @@ def run_reviewer(
     return meta_path
 
 
+def run_clean_start(
+    *,
+    role: str,
+    set_dir: Path,
+    out_dir: Path,
+    message_file: Path | None = None,
+    language: str | None = None,
+    allow_rest_file: Path | None = None,
+) -> Path:
+    """Run ``role`` with optional Ukrainian zero-English pre-flight check before the real work."""
+    allow_rest = load_allow_rest(allow_rest_file)
+    runner = run_writer if role == "writer" else run_reviewer
+
+    if language == "uk":
+        out = _prepare_out_dir(out_dir)
+        preflight_dir = out / "preflight"
+        canary_file = out / "_preflight_message.txt"
+        canary_file.write_text(_PREFLIGHT_UK_SENTENCE + "\n", encoding="utf-8")
+        try:
+            runner(set_dir=set_dir, out_dir=preflight_dir, message_file=canary_file)
+        finally:
+            canary_file.unlink(missing_ok=True)
+        preflight_report = count_session(preflight_dir)
+        violations = find_english_violations(preflight_report, allow_rest=allow_rest)
+        if violations:
+            raise EnglishLeakError(format_violations(violations))
+
+    return runner(set_dir=set_dir, out_dir=out_dir, message_file=message_file)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m lu_machinery.ops.clean_start",
@@ -949,10 +1057,13 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--set", dest="set_dir", required=True, type=Path, help="Folder with instructions.md and prompt.md")
     run_p.add_argument("--out", dest="out_dir", required=True, type=Path, help="Output folder for session record and logs")
     run_p.add_argument("--message", dest="message_file", type=Path, default=None, help="File replacing prompt.md")
+    run_p.add_argument("--language", choices=("uk", "en"), default=None, help="Declared language (uk runs a pre-flight zero-English gate)")
+    run_p.add_argument("--allow-rest", dest="allow_rest_file", type=Path, default=None, help="File of verbatim English blocks allowed if unremovable")
 
     count_p = sub.add_parser("count", help="Print language word-count table for a clean-start run directory.")
     count_p.add_argument("--out", dest="out_dir", required=True, type=Path, help="Output folder from a run")
     count_p.add_argument("--language", choices=("uk", "en"), default=None, help="Declared prompt language")
+    count_p.add_argument("--allow-rest", dest="allow_rest_file", type=Path, default=None, help="File of verbatim English blocks allowed if unremovable")
     return parser
 
 
@@ -961,10 +1072,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "run":
         try:
-            if args.role == "writer":
-                meta_path = run_writer(set_dir=args.set_dir, out_dir=args.out_dir, message_file=args.message_file)
-            else:
-                meta_path = run_reviewer(set_dir=args.set_dir, out_dir=args.out_dir, message_file=args.message_file)
+            meta_path = run_clean_start(
+                role=args.role,
+                set_dir=args.set_dir,
+                out_dir=args.out_dir,
+                message_file=args.message_file,
+                language=args.language,
+                allow_rest_file=args.allow_rest_file,
+            )
         except Exception as exc:
             print(f"clean_start run failed: {exc}", file=sys.stderr)
             return 1
@@ -973,12 +1088,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         report = count_session(args.out_dir)
+        allow_rest = load_allow_rest(args.allow_rest_file)
     except Exception as exc:
         print(f"clean_start count failed: {exc}", file=sys.stderr)
         return 2
     print(format_table(report))
-    if args.language == "uk" and has_english_violation(report):
-        return 1
+    if args.language == "uk":
+        violations = find_english_violations(report, allow_rest=allow_rest)
+        if violations:
+            print(format_violations(violations), file=sys.stderr)
+            return 1
     return 0
 
 

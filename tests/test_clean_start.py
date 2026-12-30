@@ -16,11 +16,6 @@ _ENGLISH_30_WORDS = (
     "eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty "
     "twentyone twentytwo twentythree twentyfour twentyfive twentysix twentyseven twentyeight twentynine thirty"
 )
-_ENGLISH_20_WORDS = (
-    "one two three four five six seven eight nine ten "
-    "eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty"
-)
-_ENGLISH_21_WORDS = _ENGLISH_20_WORDS + " twentyone"
 
 
 def _write_jsonl(path: Path, records: list[dict[str, Any]]) -> Path:
@@ -157,7 +152,7 @@ def _codex_fixture(
 def _agy_fixture(
     out_dir: Path,
     *,
-    user_content: str = "<USER_REQUEST>\nПривітайся одним реченням.\n</USER_REQUEST>",
+    user_content: str = "Привітайся одним реченням.",
     system_message: str | None = None,
     tool_answer: str | None = None,
     assistant_reply: str = "Вітаю!",
@@ -331,15 +326,91 @@ def test_agy_ukrainian_with_30_english_words_in_user_block_fails(
     assert "user message" in out
 
 
-def test_english_word_threshold_boundary_20_passes_21_fails(tmp_path: Path) -> None:
-    """Exactly 20 English words in a non-tool block passes under --language uk; 21 fails."""
-    out_ok = tmp_path / "ok20"
-    out_bad = tmp_path / "bad21"
-    _codex_fixture(out_ok, extra_developer=_ENGLISH_20_WORDS)
-    _codex_fixture(out_bad, extra_developer=_ENGLISH_21_WORDS)
+def test_session_with_one_english_word_is_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Zero English words pass under --language uk; even a single English word in a non-tool block is refused."""
+    out_ok = tmp_path / "ok0"
+    out_one = tmp_path / "bad1"
+    _codex_fixture(out_ok)
+    _codex_fixture(out_one, extra_developer="Примітка: hello")
 
     assert clean_start.main(["count", "--out", str(out_ok), "--language", "uk"]) == 0
-    assert clean_start.main(["count", "--out", str(out_bad), "--language", "uk"]) == 1
+    capsys.readouterr()
+
+    rc = clean_start.main(["count", "--out", str(out_one), "--language", "uk"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "developer message" in captured.err
+    assert "hello" in captured.err
+
+
+def test_allow_rest_requires_verbatim_match(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """--allow-rest permits an exact verbatim English block and refuses any single unallowed word."""
+    unremovable = "Fixed wrapper text from CLI."
+    _codex_fixture(tmp_path, extra_developer=unremovable)
+
+    allow_exact = tmp_path / "allow_exact.txt"
+    allow_exact.write_text(unremovable + "\n", encoding="utf-8")
+    assert clean_start.main(["count", "--out", str(tmp_path), "--language", "uk", "--allow-rest", str(allow_exact)]) == 0
+    capsys.readouterr()
+
+    allow_mismatch = tmp_path / "allow_mismatch.txt"
+    allow_mismatch.write_text("Fixed wrapper text from other CLI.\n", encoding="utf-8")
+    rc = clean_start.main(["count", "--out", str(tmp_path), "--language", "uk", "--allow-rest", str(allow_mismatch)])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "developer message" in err
+
+
+def test_run_language_uk_preflight_refuses_one_english_word_before_real_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """run --language uk runs a canary Ukrainian sentence first and aborts before the real prompt if any English leaks."""
+    set_dir = tmp_path / "set"
+    set_dir.mkdir()
+    (set_dir / "instructions.md").write_text("Інструкція.\n", encoding="utf-8")
+    (set_dir / "prompt.md").write_text("Справжнє завдання.\n", encoding="utf-8")
+
+    real_codex_home = tmp_path / "real-codex"
+    real_codex_home.mkdir()
+    (real_codex_home / "auth.json").write_text('{"token":"placeholder"}\n', encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(real_codex_home))
+
+    fake_server = tmp_path / "server.py"
+    fake_server.write_text("# stub\n", encoding="utf-8")
+    monkeypatch.setattr(clean_start, "_sources_launch", lambda: (Path("/usr/bin/python3"), fake_server))
+    monkeypatch.setattr(clean_start, "sources_tool_sets", lambda _srv: (("verify_word",), ()))
+    monkeypatch.setattr(clean_start.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    seen_prompts: list[str] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["mcp", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout='[{"name":"sources"}]', stderr="")
+        seen_prompts.append(kwargs["input"])
+        codex_home = Path(kwargs["env"]["CODEX_HOME"])
+        _write_jsonl(
+            codex_home / "sessions" / "2026" / "12" / "30" / "rollout-sim.jsonl",
+            [
+                {"type": "session_meta", "payload": {"base_instructions": {"text": "Інструкція."}}},
+                {"type": "response_item", "payload": {"type": "message", "role": "developer", "content": [{"text": "leaked"}]}},
+                {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"text": kwargs["input"]}]}},
+            ],
+        )
+        Path(cmd[cmd.index("-o") + 1]).write_text("Привіт!\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(clean_start.subprocess, "run", fake_run)
+
+    out_dir = tmp_path / "out-refused"
+    rc = clean_start.main(["run", "--role", "writer", "--set", str(set_dir), "--out", str(out_dir), "--language", "uk"])
+    err = capsys.readouterr().err
+
+    assert rc == 1
+    assert len(seen_prompts) == 1  # only the canary ran; real prompt never started
+    assert "Справжнє завдання." not in seen_prompts[0]
+    assert "leaked" in err
+    assert "developer message" in err
+    assert not (out_dir / "clean_start_meta.json").exists()
 
 
 def test_preview_is_capped_at_80_chars_and_single_line(tmp_path: Path) -> None:
