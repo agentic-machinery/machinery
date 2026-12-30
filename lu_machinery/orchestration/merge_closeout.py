@@ -781,6 +781,7 @@ def run_merge_closeout(
 # changes the closeout result: every failure is logged and the read state says what is unknown.
 
 _CI_GATE = "CI Gate"
+_MAX_CI_ATTEMPTS = 200  # not-a-parameter: bounds the GitHub reads of one landing
 
 
 def _gh_json(repo_root: Path, path: str, *, paginate: bool = False) -> Any:
@@ -873,7 +874,9 @@ def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: d
     Membership is positive: the PR's head branch carried no other PR while this one was open
     (``_branch_is_this_prs``), and a run counts only when it ran on that branch from the PR's head repository and
     was created while the PR was open (``created_at`` to ``merged_at``). The workflow is the one whose pull-request
-    CI Gate run is for the final head on that branch. Every listing must be provably complete (``_pages``) and every
+    CI Gate run is for the final head on that branch. Where the final head has no CI Gate check at all, the workflows
+    are those the fleet registry names as required for the repository, and one of them must have run on the final
+    head. Every listing must be provably complete (``_pages``) and every
     row must match the listing's own filters (head, check name, workflow, event, branch); each CI Gate check row
     must name the run fetched for it (id, head, check suite) and appear once, and the workflow listing must hold
     every CI Gate run of this PR, each once. Ids must be positive ints (``_github_id``) and names well-formed
@@ -881,8 +884,7 @@ def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: d
     and repository bounds first, then the PR-number check. A missing or blank branch, head repository, event or
     time, a malformed, partial or contradictory listing, run, membership or attempt payload, or a run inside those
     bounds naming another PR is None (unknown), never an empty or partial set. An
-    attempt that started after the merge is not part of the PR's CI wait. Reads stop once more attempts exist than
-    one event may carry (the event then says ``oversize``).
+    attempt that started after the merge is not part of the PR's CI wait. More than ``_MAX_CI_ATTEMPTS`` are None.
     """
     from lu_machinery.github_check_rollup import actions_run_id  # lazy-ok: telemetry only
     from lu_machinery.telemetry import emit  # lazy-ok: telemetry stays off the closeout import path
@@ -932,7 +934,8 @@ def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: d
                 or not _github_id(suite_id):
             return None
         suites.setdefault(run_id, set()).add(suite_id)
-    workflows, gate_ids = set(), set()
+    workflows: set[int | str] = set()
+    gate_ids = set()
     for run_id, suite_ids in sorted(suites.items()):
         gate_run = _gh_json(repo_root, f"repos/{slug}/actions/runs/{run_id}")
         if (not isinstance(gate_run, dict) or not _github_id(gate_run.get("id")) or gate_run["id"] != run_id
@@ -946,20 +949,31 @@ def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: d
             return None
         workflows.add(gate_run["workflow_id"])
         gate_ids.add(run_id)
-    if len(workflows) != 1:
+    if not rows:
+        from lu_machinery.review import repair_round  # lazy-ok: telemetry only
+
+        try:
+            workflows.update(repair_round.required_workflows(slug))
+        except repair_round.RepairRefused:
+            return None  # the registry cannot say which workflows count
+    elif len(workflows) != 1:
         return None  # no CI Gate run of this PR for the final head, or several workflows claim it
-    (workflow,) = workflows
-    runs = _pages(_gh_json(repo_root, f"repos/{slug}/actions/workflows/{workflow}/runs?event=pull_request"
-                                      f"&branch={quote(head_ref, safe='')}&per_page=100", paginate=True),
-                  "workflow_runs")
-    if runs is None:
-        return None
-    ids = [run.get("id") if isinstance(run, dict) else None for run in runs]
-    if (not all(_github_id(run_id) for run_id in ids) or len(set(ids)) != len(ids) or not gate_ids <= set(ids)
-            or any(not _github_id(run.get("workflow_id")) or run["workflow_id"] != workflow
-                   or run.get("event") != "pull_request"
-                   or run.get("head_branch") != head_ref for run in runs)):
-        return None  # duplicate or missing runs, or rows the listing's own filters should have excluded
+    runs: list[Any] = []
+    for workflow in sorted(workflows, key=str):
+        name = workflow if isinstance(workflow, int) else workflow.rsplit("/", 1)[-1]
+        found = _pages(_gh_json(repo_root, f"repos/{slug}/actions/workflows/{name}/runs?event=pull_request"
+                                           f"&branch={quote(head_ref, safe='')}&per_page=100", paginate=True),
+                       "workflow_runs")
+        if found is None or any(
+                not isinstance(run, dict) or not _github_id(run.get("workflow_id"))
+                or (run["workflow_id"] != workflow if isinstance(workflow, int)
+                    else str(run.get("path")).split("@", 1)[0] != workflow)
+                or run.get("event") != "pull_request" or run.get("head_branch") != head_ref for run in found):
+            return None  # an unreadable listing, or rows its own filters should have excluded
+        runs.extend(found)
+    ids = [run.get("id") for run in runs]
+    if not all(_github_id(run_id) for run_id in ids) or len(set(ids)) != len(ids) or not gate_ids <= set(ids):
+        return None  # duplicate or missing runs
     attempts: list[Any] = []
     for run in runs:
         verdict = ours(run)
@@ -968,11 +982,9 @@ def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: d
         if not verdict:
             continue
         latest = run.get("run_attempt")
-        if type(latest) is not int or latest < 1:
+        if type(latest) is not int or latest < 1 or len(attempts) + latest > _MAX_CI_ATTEMPTS:
             return None
         for number_ in range(1, latest + 1):
-            if len(attempts) > emit.MAX_GROUP_LINKS:
-                return attempts  # oversize already: no further reads
             attempt = run if number_ == latest else _gh_json(
                 repo_root, f"repos/{slug}/actions/runs/{run.get('id')}/attempts/{number_}")
             if not _attempt_of(run, attempt, number_):
@@ -982,6 +994,8 @@ def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: d
                 return None
             if started <= until:
                 attempts.append(attempt)
+    if not rows and not any(attempt.get("head_sha") == head_sha for attempt in attempts):
+        return None  # no required workflow ran on the final head: nothing shows that these are its checks
     return attempts
 
 

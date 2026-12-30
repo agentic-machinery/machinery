@@ -434,6 +434,37 @@ def test_profile_survives_placed_dispatch_wait_and_verdict_recording(placed, mon
     assert json.loads(capsys.readouterr().out)["status"] == "posted"
 
 
+def test_review_of_a_placed_writer_names_the_run_that_wrote_the_change(placed, monkeypatch, capsys):
+    """A review started for a writer on the second server lost the writer's trace, so no review time joined its run."""
+    from lu_machinery.telemetry import emit
+
+    writer = emit.mint_trace()
+    placed.path.write_text(json.dumps({**json.loads(placed.path.read_text()), **writer}))
+    foreign = emit.traceparent(emit.mint_trace())
+    monkeypatch.setenv(emit.TRACEPARENT_ENV, foreign)  # main's own process may belong to another run
+    seen = {}
+
+    def admit(args, _submission=None):
+        seen.update(cli._parent_linkage("review-child"), trace=emit.mint_trace())
+        emit.join_inbound_trace(seen["trace"], os.environ)
+        print("review-child", "e" * 32, sep="\n")
+        return 0
+
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    monkeypatch.setattr(cli, "_dispatch", admit)
+    assert cli.main([
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--effort", "high", "--worktree",
+        "--mode", "read-only", "--require-review-verdict", "--review-profile", "code", "--risk", "high", "--job-kind", "code_review",
+        "--repo", "machinery", "--pr", "17", "--pinned-head", placed.pr["headRefOid"], "--branch", BRANCH,
+        "--prompt", "Review PR",
+    ]) == 0
+    capsys.readouterr()
+    assert seen["parent_run_nonce"] == NONCE
+    assert seen["review_author_span"]["span_id"] == writer["span_id"]
+    assert (seen["trace"]["trace_id"], seen["trace"]["parent_span_id"]) == (writer["trace_id"], writer["span_id"])
+    assert os.environ[emit.TRACEPARENT_ENV] == foreign
+
+
 def test_placed_helper_registers_on_authority_and_uses_its_own_inbox(placed, monkeypatch, capsys, tmp_path):
     """A peer-local start leaves the helper unknown to the authority, unable to ask or collect a reply."""
     from lu_machinery.fleet_comms import cli as mail

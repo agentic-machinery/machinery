@@ -16,7 +16,7 @@ import os
 import re
 import stat
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -1741,7 +1741,8 @@ def ci_attempts(attempts: object) -> tuple[str, list[dict[str, Any]] | None]:
     Each attempt is keyed by ``(run_id, run_attempt)`` (an identical repeated read adds nothing; a conflicting one is
     ``missing``) and starts at its own
     ``run_started_at``, so a rerun never inherits its first attempt's times; it ends at ``updated_at`` once its
-    status is ``completed``, else null. ``None`` (not read) or any malformed attempt is ``missing``.
+    status is ``completed``, else null. ``None`` (not read) or any malformed attempt is ``missing``. More attempts
+    than one event may carry are first reduced to those that add CI time (``_without_covered``).
     """
     if not isinstance(attempts, list):
         return "missing", None
@@ -1758,9 +1759,35 @@ def ci_attempts(attempts: object) -> tuple[str, list[dict[str, Any]] | None]:
         if not _ci_attempt_ok(item) or found.get(key, item) != item:
             return "missing", None  # malformed, or one attempt read twice with different contents: unknown
         found[key] = item
-    if len(found) > MAX_GROUP_LINKS:
+    kept = list(found.values()) if len(found) <= MAX_GROUP_LINKS else _without_covered(found.values())
+    if len(kept) > MAX_GROUP_LINKS:
         return "oversize", None
-    return "recorded", [found[key] for key in sorted(found, key=lambda key: (found[key]["started_at"], key))]
+    return "recorded", sorted(kept, key=lambda item: (item["started_at"], item["run_id"], item["run_attempt"]))
+
+
+def _without_covered(attempts: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``attempts`` without those that add no CI time: other attempts of the same head cover them end to end.
+
+    A repository with several required workflows runs them side by side on every head. The covered time of each head
+    stays exactly the same, and every head keeps an attempt. An attempt with no end is kept and covers nothing.
+    """
+    def length(item: Mapping[str, Any]) -> float:
+        return (datetime.fromisoformat(item["completed_at"] or item["started_at"])
+                - datetime.fromisoformat(item["started_at"])).total_seconds()
+
+    kept = list(attempts)
+    for item in sorted(kept, key=length):
+        if item["completed_at"] is None:
+            continue
+        reach: str | None = None  # how far the others cover without a gap; same-form UTC texts compare as times
+        for start, end in sorted((other["started_at"], other["completed_at"]) for other in kept
+                                 if other is not item and other["head_sha"] == item["head_sha"]
+                                 and other["completed_at"] is not None):
+            if start <= (reach or item["started_at"]) <= end:
+                reach = end
+        if reach is not None and reach >= item["completed_at"]:
+            kept = [other for other in kept if other is not item]
+    return kept
 
 
 def pr_landed_event(*, repo: str, visibility: str, pr: int, head_sha: str, merged_at: str, timeline: object,

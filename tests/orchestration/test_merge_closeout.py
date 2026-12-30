@@ -6,6 +6,7 @@ import re
 import subprocess
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -1941,3 +1942,72 @@ def test_missing_local_revision_has_its_own_actionable_refusal(tmp_path):
         # Every revision exists, so an absent workflow keeps the filter code.
         with pytest.raises(refusal, match=r"^CLOSEOUT_CONDITIONAL_PATHS_UNKNOWN$"):
             mc.lifecycle_observation._conditional_applies(pull, {"files": ["notes.md"]}, workflow)
+
+
+_FIRST, _FINAL = "a" * 40, "b" * 40
+
+
+@pytest.fixture
+def ungated_pr(monkeypatch):
+    """A merged PR of a repository without a CI Gate check: two required workflows ran on both of its heads."""
+    paths = [".github/workflows/build.yml", ".github/workflows/scan.yml"]
+    closeout_fixtures.fleet_row(monkeypatch, required_workflow=paths)
+    head = {"ref": "topic", "sha": _FINAL, "repo": {"full_name": "org/repo"}}
+    pull = {"number": 77, "head": {**head, "label": "org:topic"}, "created_at": "2026-12-29T08:00:00Z",
+            "merged_at": "2026-12-29T12:00:00Z"}
+
+    def run(number, workflow, sha, hour, attempt=1):
+        return {"id": number, "workflow_id": 700 + workflow, "path": f"{paths[workflow]}@main", "event": "pull_request",
+                "head_branch": "topic", "head_sha": sha, "head_repository": {"full_name": "org/repo"},
+                "pull_requests": [], "run_attempt": attempt, "status": "completed",
+                "created_at": f"2026-12-29T{hour:02}:00:00Z", "run_started_at": f"2026-12-29T{hour:02}:0{attempt}:00Z",
+                "updated_at": f"2026-12-29T{hour:02}:3{attempt}:00Z"}
+
+    listings = {"build.yml": [run(1, 0, _FIRST, 9), run(2, 0, _FINAL, 10, attempt=2)],
+                "scan.yml": [run(3, 1, _FIRST, 9), run(4, 1, _FINAL, 10), run(5, 1, _FINAL, 7)]}
+    checks: list = []
+
+    def github(_root, path, *, paginate=False):
+        path = path.removeprefix("repos/org/repo/")
+        if path.startswith("pulls?"):
+            return [[pull]]
+        if "/check-runs?" in path:
+            return [{"total_count": len(checks), "check_runs": checks}]
+        if path.startswith("actions/workflows/"):
+            rows = listings[path.split("/")[2]]
+            return [{"total_count": len(rows), "workflow_runs": rows}]
+        assert path == "actions/runs/2/attempts/1"
+        return {**listings["build.yml"][1], "run_attempt": 1, "run_started_at": "2026-12-29T10:00:30Z"}
+
+    monkeypatch.setattr(mc, "_gh_json", github)
+    return SimpleNamespace(listings=listings, checks=checks,
+                           read=lambda: mc._ci_attempts(Path("."), "org/repo", 77, _FINAL, pull))
+
+
+def test_landing_without_a_ci_gate_records_every_required_workflow(ungated_pr):
+    """A repository with no check named CI Gate landed every pull request with unknown CI."""
+    attempts = ungated_pr.read()
+    # Run 5 started before the pull request was opened: it is not part of its wait.
+    assert attempts is not None
+    assert sorted((row["id"], row["run_attempt"], row["head_sha"]) for row in attempts) == [
+        (1, 1, _FIRST), (2, 1, _FINAL), (2, 2, _FINAL), (3, 1, _FIRST), (4, 1, _FINAL)]
+
+
+@pytest.mark.parametrize("defect", ["final_head_unchecked", "foreign_workflow", "unreadable_gate", "registry_refuses"])
+def test_landing_without_proof_of_its_ci_stays_unknown(ungated_pr, monkeypatch, defect):
+    """Missing evidence must never read as a complete CI history."""
+    from lu_machinery.review import repair_round
+
+    if defect == "final_head_unchecked":
+        for rows in ungated_pr.listings.values():
+            rows[:] = [row for row in rows if row["head_sha"] != _FINAL]
+    elif defect == "foreign_workflow":
+        ungated_pr.listings["scan.yml"][0]["path"] = ".github/workflows/other.yml"
+    elif defect == "unreadable_gate":
+        ungated_pr.checks.append({"id": 9, "name": "CI Gate", "head_sha": _FINAL})
+    else:
+        def refuse(_slug):
+            raise repair_round.RepairRefused(repair_round.EVIDENCE, "no such row")
+
+        monkeypatch.setattr(repair_round, "required_workflows", refuse)
+    assert ungated_pr.read() is None
