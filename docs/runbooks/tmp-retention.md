@@ -456,7 +456,7 @@ from a directory. Deleting that directory strands the server: it keeps
 running with no way for a client to connect. This is how a swept
 `/tmp/tmux-<uid>` left the CTO seat unrestartable.
 
-Both sweeps therefore read `/proc/net/unix` and treat every directory that
+`tmp_sweep` therefore reads `/proc/net/unix` and treats every directory that
 contains, at any depth the sweep would remove, a socket node bound by a
 listener (flags word `00010000`, path column) as held. The bound path is
 compared as written and as resolved. Any other bound path, a relative one or
@@ -464,18 +464,14 @@ an abstract `@name`, matches every socket node with the same final name,
 because the table does not say which directory it is relative to; this can
 hold a tree needlessly, never release one.
 
-- `tmp_leak_sweep`: a listener keeps the candidate (`live_process`); once the
-  listener is closed the stale socket file no longer holds the tree and the
-  age, ownership and process rules decide as usual.
-- `tmp_sweep`: a live listener is `live_socket`. Any other socket, including
+- A live listener is reported as `live_socket`. Any other socket, including
   the file a closed listener leaves behind, stays `special_file`, because the
   ledger's manifest cannot describe a socket.
 - If `/proc/net/unix` cannot be read, its header is not the expected one, it
   has no row or does not end in a newline (a truncated read; a live host
   always has Unix sockets), or any row does not parse, the answer is unknown
-  and the candidate is kept (`liveness_unknown` in `tmp_leak_sweep`; a socket tree
-  stays `special_file` in `tmp_sweep`). Hosts without it, such as macOS,
-  remove nothing here.
+  and a socket tree stays `special_file`. Hosts without `/proc/net/unix`, such
+  as macOS, remove nothing here.
 - The name exclusions above stay: `tmux-*`, `ssh-*`, `claude-*`, `systemd-*`
   and dot entries are never candidates, listener or not.
 
@@ -490,13 +486,6 @@ types when a process scan cannot establish that they are unused. The CTO
 owns follow-up work on reclaiming scratch containing either type.
 
 ### Process coverage
-
-The legacy `lu_machinery.orchestration.tmp_leak_sweep` entry point uses the same
-`reap_attributed_temp` deletion engine as this sweep. It records each
-candidate's device/inode during discovery and passes that identity to the
-engine after its liveness recheck. Live or unknown candidates remain in
-place. This convergence does not resolve the process-inspection privilege
-requirement below (#9702).
 
 For the general temp scratch above, the sweep reads `/proc/<pid>/cwd`,
 `/proc/<pid>/fd` and `/proc/<pid>/maps` for every process. Pytest scratch does
@@ -1075,7 +1064,6 @@ Before resuming, set `archive` to the absolute `.jsonl.gz` path. With no existin
 | Auto mode report | Scans older sessions once across both forms. Read errors propagate. Subagent files stay plain. |
 | Context guard, CTO service, driver state, stop and start hooks, session canary | Live or resumable lanes stay plain even after long idle periods. No archive lookup for missing live identities. |
 | Claude and ACPX adapters | Inspect their own run before settlement. Missing evidence stays unavailable. ACP sessions lack the native dispatch init record. |
-| Home session inventory and retention check | Enumerate all regular files including gzip by age. Unmeasurable roots remain unknown. |
 | Codex adapter, dispatcher, watchdog, digest and native resume | Older rollouts stay plain. Native Codex 0.180.0 dropped a synthetic gzip-only session from thread/list and refused thread/read while the database retained its plain path. |
 
 ## uv cache size and growth (#10827)

@@ -926,7 +926,7 @@ def test_unreadable_listener_table_keeps_a_socket_tree_held(inventory, monkeypat
     with endpoint:
         endpoint.bind("endpoint")
         endpoint.listen()
-        monkeypatch.setattr("lu_machinery.orchestration.tmp_leak_sweep._NET_UNIX", tmp_path / "missing")
+        monkeypatch.setattr("lu_machinery.hygiene.tmp_sweep._NET_UNIX", tmp_path / "missing")
         report = inventory.run(apply=True)
         assert path.exists() and report["rows"][0]["reason"] == "special_file"
 
@@ -1721,3 +1721,73 @@ def test_incomplete_borrower_scan_holds_plain_bare_repos_without_git(inventory, 
         held = inventory.run(_skip_held_trees=True, apply=apply)["rows"][0]
         assert (held["decision"], held["reason"]) == ("preserve", "borrowed_objects_unknown")
         assert not calls and bare.is_dir()
+
+
+_NET_UNIX_HEADER = "Num       RefCount Protocol Flags    Type St Inode Path\n"
+
+
+def _net_unix_row(flags: int, inode: int, path: str | None) -> str:
+    """One /proc/net/unix row as the kernel prints it."""
+    row = f"0000000000000000: 00000002 00000000 {flags:08X} 0001 01 {inode:5d}"
+    return row + (f" {path}" if path is not None else "") + "\n"
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "",
+        "not a header\n",
+        "Num\n",
+        _NET_UNIX_HEADER + "0000: 00000002 00000000 zzzz 0001 01 1 /x\n",
+        _NET_UNIX_HEADER + "short line\n",
+        _NET_UNIX_HEADER,
+        _NET_UNIX_HEADER.rstrip("\n"),
+        _NET_UNIX_HEADER + "0000000000000000: 00000002 00000000 00010000 0001 01 12345",
+        _NET_UNIX_HEADER + _net_unix_row(0, 1, "/run/a") + "0000000000000000: 00000002 00000000 00010000 0001 01 12",
+        _NET_UNIX_HEADER + _net_unix_row(0x10000, 1, "/run/a").rstrip("\n"),
+        _NET_UNIX_HEADER + "0000000000000000: 00000002 00000000 00010000 0001 01 /srv/review-4004/s\n",
+        _NET_UNIX_HEADER + _net_unix_row(0x10000, 1, "/run/a\nb"),
+    ],
+)
+def test_malformed_listener_table_is_unknown(tmp_path: Path, table: str) -> None:
+    """Defect class: truncated or malformed /proc/net/unix parsed as an empty listener set."""
+    net_unix = tmp_path / "unix"
+    net_unix.write_text(table, encoding="utf-8")
+    assert sweep.listening_socket_paths(net_unix) is None
+
+
+def test_listener_table_parsing_keeps_only_bound_listening_paths(tmp_path: Path) -> None:
+    """Defect class: non-listening sockets misclassified as listeners or valid bound paths dropped."""
+    net_unix = tmp_path / "unix"
+    net_unix.write_text(
+        _NET_UNIX_HEADER
+        + _net_unix_row(0x10000, 1, "/run/a b/listen")
+        + _net_unix_row(0, 2, "/run/connected")
+        + _net_unix_row(0x10000, 3, "@abstract")
+        + _net_unix_row(0x10000, 4, None)
+        + _net_unix_row(0x10000, 5, "rel/sock")
+        + _net_unix_row(0x10000, 6, " lead")
+        + _net_unix_row(0x10001, 7, "/run/flagged"),
+        encoding="utf-8",
+    )
+    paths = sweep.listening_socket_paths(net_unix)
+    assert paths is not None
+    assert {"/run/a b/listen", "@abstract", "rel/sock", " lead", "/run/flagged"} <= paths
+    assert "/run/connected" not in paths
+
+
+@pytest.mark.parametrize(
+    "bound",
+    ["s", "./s", "deep/../s", "deep//s", "../review-4004/s", "/srv/../srv/review-4004/s", " s", "@s"],
+)
+def test_equivalent_spellings_of_a_listener_path_hold_the_node(tmp_path: Path, bound: str) -> None:
+    """Defect class: relative or non-canonical listener spellings miss a bound socket node."""
+    node = tmp_path / "review-4004" / bound.rpartition("/")[2]
+    net_unix = tmp_path / "unix"
+    net_unix.write_text(_NET_UNIX_HEADER + _net_unix_row(0x10000, 1, bound), encoding="utf-8")
+    listeners = sweep.listening_socket_paths(net_unix)
+    assert listeners is not None
+    if bound.startswith("/"):
+        node = Path(os.path.realpath(bound))
+    assert sweep.socket_node_listening(node, listeners)
+    assert not sweep.socket_node_listening(node.with_name("other"), listeners)

@@ -66,7 +66,7 @@ from lu_machinery.common.repo_root import (
 from lu_machinery.common.scratch import resolve_scratch_root
 from lu_machinery.common.task_scratch import recover_orphans as recover_task_scratch
 from lu_machinery.dispatcher.store import retention_hold_disposition
-from lu_machinery.hygiene import branch_sweep, fetch_refspecs, home_session_retention_check
+from lu_machinery.hygiene import branch_sweep, fetch_refspecs
 from lu_machinery.maintenance.claude_session_scratch import sweep_sessions
 from lu_machinery.orchestration import backup_failure_alert, disk_watermark_alert, worktree_git
 from lu_machinery.orchestration.execution_safe_git import GIT
@@ -85,7 +85,6 @@ from lu_machinery.orchestration.task_record_store import (
     iter_indexed_task_records,
     task_archive_lock,
 )
-from lu_machinery.orchestration.tmp_leak_sweep import sweep_tmp_leaks
 from lu_machinery.review.isolation import sweep_review_temp_orphans
 
 # This package's import name, from the unresolved file location: never from __package__, which a
@@ -2274,7 +2273,7 @@ def _repo_result_unlocked(repo_root: Path, *, apply: bool, github: GitHubReads |
     try:
         result["orphans"] = find_orphaned_worktree_directories(repo_root)
         result["maintenance"] = {"action": "scheduled_separately", "ok": True, "detail": None}
-        # These three scans have host roots, independent of the checkout. Record
+        # These two scans have host roots, independent of the checkout. Record
         # one successful pass per run and mode. On error the next repo retries.
         if apply in github.host_sweeps_done:
             return result
@@ -2287,22 +2286,6 @@ def _repo_result_unlocked(repo_root: Path, *, apply: bool, github: GitHubReads |
                     result["errors"].append(f"review temp sweep encountered {sweep_res['errors']} error(s)")
             except Exception as exc:
                 result["errors"].append(f"review temp sweep failed: {exc}")
-        try:
-            leak_res = sweep_tmp_leaks(apply=apply)
-            result["tmp_leak_sweep"] = {
-                "roots_reaped": leak_res.get("roots_reaped", 0),
-                "bytes_freed": leak_res.get("bytes_freed", 0),
-                "candidates": leak_res.get("candidates", 0),
-                "skipped_live": leak_res.get("skipped_live", 0),
-                "inventory_only": leak_res.get("inventory_only", 0),
-                "inventory_bytes": leak_res.get("inventory_bytes", 0),
-                "errors": leak_res.get("errors", 0),
-                "disk_pressure": leak_res.get("disk_pressure"),
-            }
-            if leak_res.get("errors"):
-                result["errors"].append(f"tmp leak sweep encountered {leak_res['errors']} error(s)")
-        except Exception as exc:
-            result["errors"].append(f"tmp leak sweep failed: {exc}")
         # #8738: recover scratch leases whose owners and child groups are provably dead.
         # Release cuts (#2165) use the same lease under the configured state root.
         try:
@@ -2627,8 +2610,6 @@ def build_public_summary(
         },
         "repositories": repos_summary,
     }
-    if "home_session_retention" in receipt:
-        public_payload["home_session_retention"] = receipt["home_session_retention"]
     if "session_transcripts" in receipt:
         public_payload["session_transcripts"] = receipt["session_transcripts"]
     if "claude_session_scratch" in receipt:
@@ -2907,8 +2888,6 @@ def main(argv: list[str] | None = None) -> int:
         receipt_path = write_receipt(receipt, args.receipt_dir.expanduser().resolve())
         print(json.dumps(build_public_summary(receipt, receipt_path), ensure_ascii=False, sort_keys=True))
         return 1 if receipt["summary"]["errors"] else 0
-    home_session_retention = home_session_retention_check.build_report()
-    receipt["home_session_retention"] = home_session_retention
     receipt["batch_state_retention"] = batch_state_retention_reports(state_roots, apply=bool(args.apply))
     receipt["claude_session_scratch"] = sweep_sessions(
         rollover_roots=[Path(root) / ".agent/thread-rollovers/claude" for root in state_roots],
@@ -2938,8 +2917,6 @@ def main(argv: list[str] | None = None) -> int:
         receipt["summary"]["errors"] += receipt["disk_watermark_alert"]["errors"]
         if receipt["disk_watermark_alert"]["errors"]:
             sys.stderr.write(f"{receipt['disk_watermark_alert']['detail']}\n")
-    for line in home_session_retention_check.warning_lines(home_session_retention):
-        sys.stderr.write(f"{line}\n")
     receipt_path = write_receipt(receipt, args.receipt_dir.expanduser().resolve())
     public_summary = build_public_summary(receipt, receipt_path)
     print(json.dumps(public_summary, ensure_ascii=False, sort_keys=True))

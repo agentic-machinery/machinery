@@ -4088,11 +4088,6 @@
       "message": "Item \"None\" of \"None | dict[str, str]\" has no attribute \"pop\""
     },
     {
-      "path": "lu_machinery/orchestration/archived_thread_cleanup.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"contextmanager\" has incompatible type \"Callable[[Path], Iterable[TextIO]]\"; expected \"Callable[[Path], Iterator[Never]]\""
-    },
-    {
       "path": "lu_machinery/orchestration/claudex_supervisor.py",
       "code": "arg-type",
       "message": "Argument 1 to \"is_terminal_state\" has incompatible type \"Any | None\"; expected \"RolloverState | str\""

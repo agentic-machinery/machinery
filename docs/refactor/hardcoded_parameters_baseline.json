@@ -1409,9 +1409,6 @@
   "lu_machinery/hygiene/fetch_refspecs.py": {
    "interval_timeout": 2
   },
-  "lu_machinery/hygiene/inventory_home_sessions.py": {
-   "interval_timeout": 1
-  },
   "lu_machinery/hygiene/issue_upkeep.py": {
    "interval_timeout": 3,
    "limit": 9,
@@ -1691,10 +1688,6 @@
   "lu_machinery/orchestration/agent_ledger.py": {
    "limit": 2
   },
-  "lu_machinery/orchestration/archived_thread_cleanup.py": {
-   "interval_timeout": 5,
-   "limit": 2
-  },
   "lu_machinery/orchestration/backup_failure_alert.py": {
    "interval_timeout": 1,
    "limit": 4,
@@ -1770,9 +1763,6 @@
    "host_port": 1,
    "interval_timeout": 3,
    "limit": 2
-  },
-  "lu_machinery/orchestration/install_archived_thread_cleanup_launchd.py": {
-   "interval_timeout": 3
   },
   "lu_machinery/orchestration/install_backup_timer.py": {
    "interval_timeout": 2
@@ -1944,10 +1934,6 @@
    "provider_account": 1,
    "recipient_channel": 3,
    "threshold": 2
-  },
-  "lu_machinery/orchestration/tmp_leak_sweep.py": {
-   "interval_timeout": 4,
-   "path": 1
   },
   "lu_machinery/orchestration/validate_fleet_taxonomy.py": {
    "limit": 2

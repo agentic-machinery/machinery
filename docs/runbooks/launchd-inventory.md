@@ -72,28 +72,6 @@ dispatch worktree.
   render|install|status|uninstall`.
 - Reference: [Worktree cleanup](worktree-cleanup.md).
 
-### `com.learn-ukrainian.codex-archived-thread-cleanup`
-
-- Purpose: deterministic cleanup of old archived Codex threads.
-- Program: `/bin/bash --noprofile --norc
-  scripts/orchestration/run_archived_thread_cleanup.sh --apply` with both
-  `--repo-root` and an absolute `--codex-binary`. The wrapper execs the
-  primary `.venv/bin/python`. `Program` must stay `/bin/bash` so a venv
-  rebuild cannot invalidate launchd LWCR (exit 78; #6937, #6941).
-- Schedule: Sundays at 03:00 local (`StartCalendarInterval`, weekday 0);
-  `RunAtLoad` is false.
-- Delete authority: `codex delete --force` through the supported Codex CLI,
-  only for archived, unpinned, inactive threads older than 30 days that pass
-  the two-observation gate at least seven days apart with an unchanged safety
-  fingerprint. It never unlinks session files or edits Codex's state database
-  directly.
-- State, receipts, and logs: `~/.codex/thread-cleanup/` — outside the
-  repository.
-- Manage: `.venv/bin/python
-  scripts/orchestration/install_archived_thread_cleanup_launchd.py
-  render|install|status|uninstall`.
-- Reference: [Archived thread cleanup](archived-thread-cleanup.md).
-
 ## Invariants
 
 - launchd opens each job's `StandardOutPath` and `StandardErrorPath` by name
@@ -107,13 +85,13 @@ dispatch worktree.
 
 - Logs and receipts of scheduled jobs must live outside the repository so
   they survive a checkout loss and remain available for forensics.
-  `worktree-cleanup` and `codex-archived-thread-cleanup` comply under
-  `~/.codex/`; `backup` logs under `~/Library/Logs/learn-ukrainian-backup/`.
+  `worktree-cleanup` complies under `~/.codex/`; `backup` logs under
+  `~/Library/Logs/learn-ukrainian-backup/`.
   The `monitor-api` service is the intentional exception: its launchd logs
   are gitignored runtime state inside the checkout and are recreated on
   restart, not audit receipts.
 - Delete authority stays scoped and fail-closed as listed above. No project
   LaunchAgent may delete outside its documented guard set; the 2026-07-29
-  forensics cleared `worktree-cleanup` and `codex-archived-thread-cleanup`
-  for the checkout loss on exactly this evidence.
+  forensics cleared `worktree-cleanup` for the checkout loss on exactly this
+  evidence.
 - Uninstalling a job preserves its receipts and logs for audit.
