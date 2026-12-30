@@ -3776,7 +3776,7 @@ def _list_left_files(task_fd: int, folder: str, left: list[str]) -> None:
         os.mkdir(folder, 0o700, dir_fd=task_fd)
     fd = open_directory_component(task_fd, folder)
     try:
-        os.fchmod(fd, 0o700)
+        os.fchmod(fd, 0o700)  # owner only. nosemgrep: python.lang.security.audit.insecure-file-permissions
         with contextlib.suppress(FileNotFoundError):  # the worker's own entry of that name stays, under another one
             os.rename(NOT_COLLECTED, f"{NOT_COLLECTED}.{uuid.uuid4().hex}", src_dir_fd=fd, dst_dir_fd=fd)
         with os.fdopen(safe_open_below(fd, NOT_COLLECTED, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "w") as stream:
