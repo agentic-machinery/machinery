@@ -10,7 +10,9 @@ import json
 import subprocess
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from http.client import BadStatusLine, IncompleteRead, RemoteDisconnected
 from pathlib import Path
+from urllib.error import URLError
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
@@ -495,8 +497,8 @@ def test_require_closed_pr_refuses_malformed_payload_and_ignores_deleted_fork(
     assert bad_report["failures"] == [{"name": "stale", "reason": "malformed closed PR"}]
 
 
-def test_actual_git_lease_deletion_and_moved_ref_refusal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class: git push --force-with-lease fails to delete matching ref or overwrites a moved ref."""
+@pytest.fixture
+def local_remote(tmp_path, monkeypatch):
     remote = tmp_path / "owned.git"
     local = tmp_path / "local"
     local.mkdir()
@@ -514,14 +516,57 @@ def test_actual_git_lease_deletion_and_moved_ref_refusal(tmp_path: Path, monkeyp
     first = run("rev-parse", "HEAD")
     run("-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "second")
     second = run("rev-parse", "HEAD")
-    run("fetch", str(local), f"{first}:refs/heads/matching", f"{second}:refs/heads/moved", cwd=remote)
 
     monkeypatch.chdir(local)
+    return run, remote, local, first, second
+
+
+def test_actual_git_lease_deletion_and_moved_ref_refusal(local_remote):
+    """Defect class: git push --force-with-lease fails to delete matching ref or overwrites a moved ref."""
+    run, remote, local, first, second = local_remote
+    run("fetch", str(local), f"{first}:refs/heads/matching", f"{second}:refs/heads/moved", cwd=remote)
     m.delete(m.Candidate("matching", first, NOW, False))
     assert run("ls-remote", "origin", "refs/heads/matching") == ""
     with pytest.raises(m.Unknown):
         m.delete(m.Candidate("moved", first, NOW, False))
     assert run("ls-remote", "origin", "refs/heads/moved") == f"{second}\trefs/heads/moved"
+
+
+def test_cleanup_handles_unusual_refs_and_never_credits_an_absent_ref(local_remote, monkeypatch):
+    run, remote, local, first, second = local_remote
+    with pytest.raises(m.Unknown):
+        m.delete(m.Candidate("absent", first, NOW, False))
+
+    # From a local Git advertisement through discovery and the final check to a real leased push.
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    names = ["-option", "topic/quote'\";$(false)", "topic/`false`"]
+    run(
+        "fetch",
+        str(local),
+        f"{second}:refs/heads/main",
+        f"{second}:refs/heads/moved",
+        *(f"{first}:refs/heads/{n}" for n in names),
+        cwd=remote,
+    )
+    real_git = m.git
+    _wire_source_env(monkeypatch)
+    monkeypatch.setenv("GITHUB_SHA", second)
+    checkout_git = m.git
+    monkeypatch.setattr(m, "git", lambda *args: real_git(*args) if args[0] == "rev-parse" else checkout_git(*args))
+    api = StubAPI()
+    monkeypatch.setattr(api, "ls_remote", lambda: run("ls-remote", "--heads", "origin"))
+    api.objects["branches/main"] = _branch("main", second, True)
+    api.objects[f"contents/{m.KEEP_PATH}?ref={second}"] = _keep("moved")
+    api.objects[f"git/commits/{first}"] = {"sha": first, "committer": {"date": "2026-12-20T12:00:00Z"}}
+    for name in names:
+        api.objects["branches/" + quote(name, safe="")] = _branch(name, first)
+    report = m.cleanup(api, NOW)
+    assert not report["failures"] and report["source_sha"] == second
+    assert {item["name"] for item in report["deleted"]} == set(names)
+    assert run("ls-remote", "--heads", "origin").splitlines() == [
+        f"{second}\trefs/heads/main",
+        f"{second}\trefs/heads/moved",
+    ]
 
 
 def test_machinery_workflow_and_keep_file_contract() -> None:
@@ -954,3 +999,475 @@ def test_non_utc_clock_fails_closed_when_all_branches_excluded(monkeypatch):
     report = m.cleanup(api, NOW.replace(tzinfo=None))
     assert report["deleted"] == []
     assert report["failures"] == [{"reason": "clock must be UTC"}]
+
+
+@pytest.mark.parametrize(
+    ("event", "input_value", "preview"),
+    [
+        ("schedule", "", False),
+        ("workflow_dispatch", "false", False),
+        ("workflow_dispatch", "true", True),
+        ("workflow_dispatch", "", True),
+    ],
+)
+def test_normalized_workflow_reaches_cleanup_and_only_live_mode_deletes(
+    tmp_path, monkeypatch, capsys, event, input_value, preview
+):
+    """Both events must reach final verification, but a manual preview must never call delete."""
+    workflow = yaml.safe_load((ROOT / ".github/workflows/stale-branch-cleanup.yml").read_text())
+    triggers = workflow.get("on", workflow.get(True))
+    step = workflow["jobs"]["cleanup"]["steps"][-1]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    m.git("init", "--quiet")
+    origin = f"https://github.com/{REPO}"
+    m.git("remote", "add", "origin", origin)
+    m.git("remote", "set-url", "--push", "origin", origin)
+    real_git = m.git
+    _wire_source_env(monkeypatch)
+    monkeypatch.setenv("REPO", REPO)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+    monkeypatch.setenv("DRY_RUN", input_value)
+    # Execute the workflow setup and capture the exact argv without starting a network client.
+    script = 'python() { printf "%s\\n" "$@"; }\n' + step["run"]
+    argv = subprocess.check_output(["bash", "-ec", script], text=True, timeout=30).splitlines()
+    assert argv[:2] == ["-m", "lu_machinery.hygiene.remote_branch_cleanup"]
+    monkeypatch.setattr(m, "git", lambda *args: HEAD if args[0] == "rev-parse" else real_git(*args))
+    api = StubAPI()
+    api.pages_by_endpoint["pulls?state=closed&head=agentic-machinery%3Astale"] = [[_pr(state="closed")]]
+    monkeypatch.setattr(m, "GitHub", lambda *args: api)
+    deleted = []
+    monkeypatch.setattr(m, "delete", deleted.append)
+    assert m.main(argv[2:]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["source_sha"] == HEAD
+    receipt = [{"name": "stale", "sha": OLD}]
+    if preview:
+        assert deleted == [] and report["deleted"] == []
+        assert report["would_delete"] == receipt
+        assert report["default_protection"] == {"name": "main", "rest": True, "classic": False, "rules": 1}
+        dry_run = triggers["workflow_dispatch"]["inputs"]["dry_run"]
+        assert dry_run["default"] is True and dry_run["type"] == "boolean"
+        assert step["env"]["DRY_RUN"] == "${{ inputs.dry_run }}"
+    else:
+        assert [candidate.name for candidate in deleted] == ["stale"]
+        assert report["deleted"] == receipt and "would_delete" not in report
+
+
+@pytest.mark.parametrize("fault", ["hidden", "missing", "moved", "forbidden", "classic", "count"])
+def test_preview_cannot_claim_visibility_without_matching_protected_default(monkeypatch, fault):
+    """A silent null/zero response or a failed control query must not certify protection visibility."""
+    _wire_source_env(monkeypatch)
+
+    def obscure(result):
+        ref = result["data"]["repository"]["r0"]
+        if fault == "hidden":
+            ref["rules"]["totalCount"] = 0
+        elif fault == "missing":
+            del ref["branchProtectionRule"]
+        elif fault == "classic":
+            ref["branchProtectionRule"] = {"id": 123}
+        elif fault == "count":
+            ref["rules"]["totalCount"] = True
+        elif fault == "moved":
+            ref["target"]["oid"] = MOVED
+        else:
+            result["errors"] = [{"type": "FORBIDDEN", "message": "no access"}]
+
+    client, calls = _wire_http(monkeypatch, StubAPI(), obscure)
+    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("preview called delete"))
+    report = m.cleanup(client, NOW, dry_run=True)
+    assert report["failures"] and not report["deleted"] and not report["would_delete"]
+    assert "default_protection" not in report
+    assert len(calls) == 6 and client.remaining == 494
+
+
+@pytest.fixture
+def guarded_api(monkeypatch):
+    _wire_source_env(monkeypatch)
+    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("untrusted evidence allowed deletion"))
+    return StubAPI()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("GITHUB_REF", "refs/tags/main"),
+        ("GITHUB_REF", "refs/heads/topic"),
+        ("GITHUB_SHA", OLD),
+        ("GITHUB_EVENT_NAME", "push"),
+    ],
+)
+def test_untrusted_event_or_revision_stops_discovery(guarded_api, monkeypatch, field, value):
+    monkeypatch.setenv(field, value)
+    assert m.cleanup(guarded_api, NOW)["failures"] and not guarded_api.batches
+
+
+@pytest.mark.parametrize("push", [True, False])
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"https://github.com/{REPO}",
+        f"http://github.com/{REPO}.git",
+        f"https://user@github.com/{REPO}.git",
+        f"https://github.com:443/{REPO}.git",
+        f"https://github.com/{REPO}.git?query",
+        f"https://github.com/{REPO}.git#fragment",
+        f"https://elsewhere.test/{REPO}.git",
+        "https://github.com/someone/else.git",
+        f"https://github.com/{REPO}.git\nhttps://github.com/{REPO}.git",
+    ],
+)
+def test_noncanonical_or_multiple_origin_urls_refused(guarded_api, monkeypatch, push, url):
+    original = m.git
+
+    def git(*args):
+        if args[0] == "remote" and ("--push" in args) == push:
+            return url + "\n"
+        return original(*args)
+
+    monkeypatch.setattr(m, "git", git)
+    assert m.cleanup(guarded_api, NOW)["failures"] and not guarded_api.batches
+
+
+@pytest.mark.parametrize(
+    ("validate", "values"),
+    [
+        (m.branch_name, ["../bad", "a..b", "foo.lock", "a\nb", "a\u202eb", "", None, 123, "a:b", "a b", "*wild"]),
+        (m.sha, [None, "x", "a" * 39, "A" * 40, OLD + ";bad"]),
+        (m.repository, [None, "", "https://github.com/a/b", "a/b/c", "a/..", "a/repo?x", "-x/y\n"]),
+        (m.utc_timestamp, ["", "2026-02-30T00:00:00Z", "2026-10-15", "2026-10-15T12:00:00+00:00", 123]),
+    ],
+)
+def test_invalid_identity_or_date_never_becomes_evidence(validate, values):
+    for value in values:
+        with pytest.raises(m.Unknown):
+            validate(value)
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "patch"),
+    [
+        ("", {"full_name": "other/repo"}),
+        ("branches/main", {"name": "other"}),
+        *(("", {"id": value}) for value in (None, True, "1300192", 0, -1)),
+        *(
+            (f"contents/{m.KEEP_PATH}?ref={HEAD}", patch)
+            for patch in (
+                {"sha": OLD},
+                {"type": "symlink"},
+                {"encoding": "utf-8"},
+                {"content": "!"},
+                {"content": None},
+                _keep("bad ref\n"),
+            )
+        ),
+    ],
+)
+def test_untrusted_repository_default_or_keep_file_stops_inventory(guarded_api, endpoint, patch):
+    guarded_api.objects[endpoint].update(patch)
+    assert m.cleanup(guarded_api, NOW)["failures"] and not guarded_api.batches
+
+
+def test_empty_advertisement_cannot_confirm_default(guarded_api):
+    guarded_api.pages_by_endpoint["branches"].clear()
+    assert m.cleanup(guarded_api, NOW)["failures"]
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"baseRefName": "bad ref"},
+        {"baseRepository": {"nameWithOwner": "other/repo"}},
+        {"headRepository": None},
+        {"state": "CLOSED"},
+    ],
+)
+def test_invalid_open_pr_stops_discovery(guarded_api, monkeypatch, patch):
+    page = _open_pr_page([[_pr(name="topic")]], None)
+    page["nodes"][0].update(patch)
+    monkeypatch.setattr(guarded_api, "open_pr_page", lambda after: page)
+    assert m.cleanup(guarded_api, NOW)["failures"] and not guarded_api.batches
+
+
+def test_nondefault_main_future_commit_and_stacked_fork_base_survive(guarded_api, monkeypatch):
+    api = guarded_api
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/trunk")
+    api.objects[""]["default_branch"] = "trunk"
+    api.objects[f"contents/{m.KEEP_PATH}?ref={HEAD}"] = _keep("")
+    api.objects[f"git/commits/{MOVED}"]["committer"]["date"] = "2026-12-26T12:00:00Z"
+    rows = [_branch("trunk", HEAD), _branch("main"), _branch("future", MOVED), _branch("base")]
+    for row in rows:
+        api.objects["branches/" + row["name"]] = row
+    api.pages_by_endpoint["branches"] = [rows]
+    api.pages_by_endpoint["pulls?state=open"] = [[_pr(repo="fork/repo", base_name="base")]]
+    report = m.cleanup(api, NOW)
+    assert not report["failures"] and {row["name"] for row in report["retained"]} == {"trunk", "main", "future", "base"}
+
+
+@pytest.mark.parametrize("change", ["id", "protection", "unknown", "keep", "reopened", "base"])
+def test_final_verification_vetoes_changed_evidence(guarded_api, change):
+    api = guarded_api
+
+    def mutate(endpoint):
+        if endpoint == "" and api.calls.count("") == 2:
+            if change == "id":
+                api.objects[""]["id"] += 1
+            elif change in {"protection", "unknown"}:
+                api.objects["branches/stale"]["protected"] = True if change == "protection" else None
+            elif change == "keep":
+                api.objects[f"contents/{m.KEEP_PATH}?ref={HEAD}"] = _keep("stale\n")
+            else:
+                api.pages_by_endpoint["pulls?state=open"] = [
+                    [_pr() if change == "reopened" else _pr(name="stack", base_name="stale")]
+                ]
+        return None
+
+    api.on_get = mutate
+    report = m.cleanup(api, NOW)
+    assert api.calls.count("") == 2 and not report["deleted"]
+    if change in {"id", "unknown"}:
+        assert report["failures"][0]["name"] == "stale"
+    else:
+        assert not report["failures"] and "stale" in {r["name"] for r in report["retained"]}
+
+
+CLOSED = "pulls?state=closed&head=agentic-machinery%3Astale"
+NEXT = f"https://api.github.com/repositories/{REPO_ID}/{CLOSED}&per_page=100&page=2"
+
+
+def test_closed_pr_id_link_preserves_filters_and_full_page_needs_sentinel():
+    api = StubAPI()
+    api.repository_id = REPO_ID
+    api.on_get = lambda endpoint: ([{"n": 0}], f'<{NEXT}>; rel="next"') if endpoint.endswith("page=1") else None
+    api.pages_by_endpoint[CLOSED] = [[], [{"n": i} for i in range(1, 101)]]
+    assert api.pages(CLOSED) == [{"n": i} for i in range(101)]
+    assert api.calls == [f"{CLOSED}&per_page=100&page={page}" for page in (1, 2, 3)]
+
+
+@pytest.mark.parametrize(
+    ("data", "link"),
+    [
+        ({}, ""),
+        ([None], ""),
+        ([{}] * 101, ""),
+        ([], "garbage"),
+        ([], f'<{NEXT}>; rel="next"'),
+        ([{}], f'<{NEXT}>; rel="last"'),
+        *(
+            ([{}], f'<{NEXT.replace(old, new)}>; rel="next"')
+            for old, new in [
+                (str(REPO_ID), "1"),
+                (f"repositories/{REPO_ID}", "repos/other/repo"),
+                ("pulls", "issues"),
+                ("api.github.com", "elsewhere.test"),
+                ("https:", "http:"),
+                ("api.", "user@api."),
+                (".com", ".com:443"),
+                (".com", ".com:65536"),
+                (".com", ".com:bad"),
+                ("api.", "[api."),
+                (".com", ".com：443"),
+                ("page=2", "page=2#fragment"),
+                ("state=closed&", ""),
+                ("state=closed", "state=open"),
+                ("state=closed", "state=closed&state=open"),
+                ("&head=agentic-machinery%3Astale", ""),
+                ("stale", "other"),
+                ("per_page=100&", ""),
+                ("100", "100&per_page=100"),
+                ("100", "30"),
+                ("page=2", "page=1"),
+                ("page=2", "page=3"),
+                ("page=2", "page=2&page=3"),
+                ("page=2", "page=NaN"),
+                ("page=2", "page=2&base=main"),
+                ("page=2", "page=" + "9" * 5000),
+            ]
+        ),
+    ],
+    ids=lambda value: "link" if isinstance(value, str) and len(value) > 200 else None,
+)
+def test_malformed_closed_pr_page_refused_before_following_link(guarded_api, data, link):
+    api = guarded_api
+    api.pages_by_endpoint[CLOSED] = [[_pr(state="closed")]]
+    api.on_get = lambda endpoint: (data, link) if endpoint.startswith(CLOSED) else None
+    report = m.cleanup(api, NOW, require_closed_pr=True)
+    assert report["failures"] and api.calls[-1] == f"{CLOSED}&per_page=100&page=1"
+
+
+def test_client_reads_fresh_from_fixed_endpoint_without_redirect_or_revalidation(monkeypatch):
+    client = m.GitHub(REPO, "fixture")
+    calls = []
+
+    def open_request(request, timeout):
+        calls.append(request.full_url)
+        assert request.get_header("Authorization") == "Bearer fixture"
+        assert request.get_header("Accept") == "application/vnd.github+json"
+        assert request.get_header("X-github-api-version") == "2022-11-28"
+        assert request.get_header("Cache-control") == "no-cache"
+        assert request.get_header("If-none-match") is None and timeout == 30
+        return _response({"read": len(calls)}, etag='"fixture"', link=NEXT)
+
+    monkeypatch.setattr(client.opener, "open", open_request)
+    for n in (1, 2):
+        assert client.get("branches/topic%2Ffix") == ({"read": n}, NEXT)
+    assert calls == [f"https://api.github.com/repos/{REPO}/branches/topic%2Ffix"] * 2
+    redirect = next(handler for handler in client.opener.handlers if isinstance(handler, m.NoRedirect))
+    with pytest.raises(m.Unknown):
+        redirect.redirect_request(None, None, 302, "", {}, "https://elsewhere.test")
+
+
+@pytest.mark.parametrize("status", [204, 302, 304, 429])
+def test_non_success_status_never_reuses_previous_data_or_retries_rate_hold(monkeypatch, status):
+    client = m.GitHub(REPO, "fixture")
+    calls = []
+
+    def open_request(request, timeout):
+        calls.append(request.full_url)
+        if len(calls) == 1:
+            return _response({"protected": False})
+        return _response({}, status, **({"Retry-After": "60"} if status == 429 else {}))
+
+    monkeypatch.setattr(client.opener, "open", open_request)
+    assert client.object("branches/stale") == {"protected": False}
+    with pytest.raises(m.Unknown):
+        client.object("branches/stale")
+    if status == 429:
+        with pytest.raises(m.Unknown):
+            client.object("branches/stale")
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    "fault", ["link", "json", "truncated", "utf8", "status", "url", "os", "incomplete", "disconnect"]
+)
+def test_cli_transport_failure_keeps_only_prior_receipts_and_appends_sanitized_summary(
+    monkeypatch, tmp_path, capsys, fault
+):
+    """Fail the second final REST check and repeat after the first branch has disappeared."""
+    _wire_source_env(monkeypatch)
+    api = StubAPI()
+    api.objects["branches/second"] = _branch("second")
+    rows = api.pages_by_endpoint["branches"][0]
+    rows.append(api.objects["branches/second"])
+    for number, name in enumerate(("stale", "second"), 1):
+        api.pages_by_endpoint[CLOSED.replace("stale", name)] = [[_pr(number=number, name=name, state="closed")]]
+    client, _ = _wire_http(monkeypatch, api, lambda _: None)
+    original = client.opener.open
+    confirmed = []
+    summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+
+    def remove(candidate):
+        confirmed.append(candidate.name)
+        rows.remove(api.objects[f"branches/{candidate.name}"])
+
+    def broken(request, timeout):
+        if "%3Asecond" not in request.full_url:
+            return original(request, timeout)
+        if fault == "link":
+            return _response([_pr(name="second", state="closed")], link='<https://[private-payload>; rel="next"')
+        if fault in {"status", "url", "os"}:
+            raise {"status": BadStatusLine, "url": URLError, "os": OSError}[fault]("private-payload")
+        response = _response({})
+        if fault in {"incomplete", "disconnect"}:
+
+            def read():
+                if fault == "incomplete":
+                    raise IncompleteRead(b"private-payload", 100)
+                raise RemoteDisconnected("private-payload")
+
+            response.read = read
+        else:
+            response.write({"json": b"private-payload", "truncated": b'[{"name":', "utf8": b"\xff"}[fault])
+            response.seek(0)
+        return response
+
+    monkeypatch.setattr(client.opener, "open", broken)
+    monkeypatch.setattr(m, "GitHub", lambda *args: client)
+    monkeypatch.setattr(m, "delete", remove)
+    expected_summary = ""
+    for receipts in ([{"name": "stale", "sha": OLD}], []):
+        assert m.main(["--repo", REPO, "--require-closed-pr"]) == 1
+        captured = capsys.readouterr()
+        report = json.loads(captured.out)
+        assert report["deleted"] == receipts and report["failures"][0]["name"] == "second"
+        assert confirmed == ["stale"] and not captured.err
+        assert all(text not in captured.out for text in ("private-payload", "https://", "Bearer", "fixture"))
+        expected_summary += "## Remote branch cleanup\n\n" + "".join(
+            "    " + line for line in captured.out.splitlines(True)
+        )
+        assert summary.read_text() == expected_summary
+
+
+def test_cli_help_and_missing_authentication_exit(monkeypatch, capsys):
+    with pytest.raises(SystemExit) as exc:
+        m.main(["--help"])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    # The CLI help contract lets an operator find the preview flag and interpret its output.
+    assert "--repo" in help_text and "--dry-run" in help_text
+    assert "would_delete" in help_text and "GITHUB_STEP_SUMMARY" in help_text
+    assert "docs/runbooks/remote-branch-cleanup.md" in help_text
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setattr(m, "GitHub", lambda *args: pytest.fail("client created without authentication"))
+    assert m.main(["--repo", REPO]) == 1
+    assert json.loads(capsys.readouterr().out)["deleted"] == []
+
+
+@pytest.mark.parametrize("failure", ["refused", "timeout", "spawn", "no-receipt"])
+def test_failed_git_operation_never_implies_deletion_from_absence(monkeypatch, capsys, tmp_path, failure):
+    """No receipt for the vanished second branch, no leaked diagnostics and no shell interpolation."""
+    _wire_source_env(monkeypatch)
+    api = StubAPI()
+    first = "-quote'\";$(false)"
+    api.objects["branches/" + quote(first, safe="")] = _branch(first)
+    rows = api.pages_by_endpoint["branches"][0]
+    rows.insert(1, _branch(first))
+    original = subprocess.run
+    attempts = []
+
+    def run(args, **kwargs):
+        if "push" not in args:
+            return original(args, **kwargs)
+        name = (first, "stale")[len(attempts)]
+        attempts.append(name)
+        ref = f"refs/heads/{name}"
+        assert args == [
+            "git",
+            "-c",
+            "remote.origin.mirror=false",
+            "-c",
+            "push.followTags=false",
+            "push",
+            "--porcelain",
+            f"--force-with-lease={ref}:{OLD}",
+            "--no-follow-tags",
+            "origin",
+            f":{ref}",
+        ]
+        assert not kwargs.get("shell") and kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
+        rows.remove(_branch(name))
+        if name == first:
+            return subprocess.CompletedProcess(args, 0, f"-\t:{ref}\t[deleted]\n", "")
+        if failure == "spawn":
+            raise OSError("private diagnostics")
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(args, 60, stderr="private diagnostics")
+        return subprocess.CompletedProcess(
+            args, int(failure == "refused"), f"=\t:{ref}\t[up to date]\n", "private diagnostics"
+        )
+
+    summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setattr(m, "GitHub", lambda *args: api)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert m.main(["--repo", REPO]) == 1
+    captured = capsys.readouterr()
+    assert "private diagnostics" not in captured.out + summary.read_text() and not captured.err
+    report = json.loads(captured.out)
+    assert attempts == [first, "stale"] and report["failures"][0]["name"] == "stale"
+    assert report["deleted"] == [{"name": first, "sha": OLD}]
+    assert json.loads(summary.read_text().split("\n\n", 1)[1]) == report
