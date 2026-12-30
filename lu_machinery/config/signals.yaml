@@ -683,7 +683,7 @@ signals:
       - {kind: ui_predicate, ref: "pages.html:journalNotice"}
       - {kind: ui_predicate, ref: "pages.html:renderNewColumn"}
       - {kind: ui_predicate, ref: "pages.html:renderCourseOverviewRow"}
-      - {kind: ui_predicate, ref: "pages.html:renderKubeDojoOverviewRow"}
+      - {kind: ui_predicate, ref: "pages.html:kdThreeGroups"}
       - {kind: ui_predicate, ref: "pages.html:renderHowFarColumn"}
       - {kind: ui_predicate, ref: "pages.html:onlineCell"}
       - {kind: ui_predicate, ref: "pages.html:courseDetailSpec"}

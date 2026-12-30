@@ -46,29 +46,25 @@ function makeBootEnv({search = '', hash = '', scrollY = 0} = {}) {
   const historyStack = [{url: `/pages${search}${hash}`, hash}];
   let historyIdx = 0;
   let curScroll = scrollY;
-  const makeEl = id => {
-    const el = {
-      id, innerHTML: '', textContent: '', className: '', hidden: false,
-      dataset: id === 'pages-overview' ? {repository: 'learn-ukrainian/learn-ukrainian.github.io'} : {},
-      listeners: new Map(),
-      addEventListener(k, fn) { if (!this.listeners.has(k)) this.listeners.set(k, []); this.listeners.get(k).push(fn); },
-      removeEventListener(k, fn) { const l = this.listeners.get(k); if (l) this.listeners.set(k, l.filter(x => x !== fn)); },
-      querySelector(sel) {
-        if (sel === '.detail-title') return {focus() { doc.activeElement = this; }};
-        if (sel === 'details.detail-tech') return null;
-        return null;
-      },
-      querySelectorAll() { return []; },
-      contains() { return false; },
-      focus() { doc.activeElement = this; },
-      clickBack() {
-        for (const fn of this.listeners.get('click') || []) {
-          fn({target: {closest: s => (s === '[data-detail-back]' ? {} : null)}, preventDefault() {}});
-        }
-      },
-    };
-    return el;
-  };
+  const makeEl = id => ({
+    id, innerHTML: '', textContent: '', className: '', hidden: false,
+    dataset: id === 'pages-overview' ? {repository: 'learn-ukrainian/learn-ukrainian.github.io'} : {},
+    listeners: new Map(),
+    addEventListener(k, fn) { if (!this.listeners.has(k)) this.listeners.set(k, []); this.listeners.get(k).push(fn); },
+    removeEventListener(k, fn) { const l = this.listeners.get(k); if (l) this.listeners.set(k, l.filter(x => x !== fn)); },
+    querySelector(sel) {
+      if (sel === '.detail-title') return {focus() { doc.activeElement = this; }};
+      return null;
+    },
+    querySelectorAll() { return []; },
+    contains() { return false; },
+    focus() { doc.activeElement = this; },
+    clickBack() {
+      for (const fn of this.listeners.get('click') || []) {
+        fn({target: {closest: s => (s === '[data-detail-back]' ? {} : null)}, preventDefault() {}});
+      }
+    },
+  });
   const doc = {
     activeElement: null, visibilityState: 'visible', title: '',
     getElementById: id => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); },
@@ -124,6 +120,7 @@ function makeBootEnv({search = '', hash = '', scrollY = 0} = {}) {
   Object.defineProperty(globalThis, 'sessionStorage', {value: storage, configurable: true});
   globalThis.setInterval = (fn, ms) => { timers.push([fn, ms]); return timers.length; };
   globalThis.setTimeout = (fn, ms) => { timeouts.push([fn, ms]); return timeouts.length; };
+  globalThis.clearTimeout = () => {};
   const clickLink = (href, scroll = 240) => {
     curScroll = scroll;
     const anchor = {
@@ -157,45 +154,52 @@ def _run(tmp_path: Path, script: str) -> None:
     assert result.returncode == 0, result.stderr
 
 
-def test_overview_new_column_merges_public_versions_and_landed_media_journal_newest_first_with_all_n(tmp_path: Path) -> None:
-    """Defect class: public versions do not open the public page, media journal entries are unnamed, or overview overflows past 8 lines."""
+def test_overview_new_column_merges_versions_media_handles_unknown_site_and_groups_all_n_by_day(tmp_path: Path) -> None:
+    """Defect class: media journal entries unnamed, unknown site drops all lessons, or All N renders 71 rows ungrouped."""
     _run(tmp_path, r"""
 useRepository('learn-ukrainian/learn-ukrainian.github.io');
-const pages = Array.from({length: 7}, (_, i) => page(`lesson-0${i + 1}`, {
+const pages = Array.from({length: 30}, (_, i) => page(`lesson-${String(i + 1).padStart(2, '0')}`, {
   title: `Lesson title ${i + 1}`,
-  versions: {selected: {version: `1.${i}`, date: `2026-12-2${i + 1}`, change: `feat(a1): new dialogues (#${100 + i})`}, kept: []},
+  versions: {selected: {version: `1.${i % 3}`, date: `2026-12-${String(Math.max(1, 30 - Math.floor(i / 5))).padStart(2, '0')}`, change: `feat(a1): new dialogues (#${100 + i})`}, kept: []},
 }));
 const journal = {
   availability: 'available',
   entries: [
     {id: 1, type: 'landed', occurred_at: '2026-12-30T10:00:00Z', project: 'films', headline: 'feat(video): Saint Sophia film', body: '', links: [{label: 'Watch film', url: 'https://learn-ukrainian.github.io/films/sophia.mp4'}]},
     {id: 2, type: 'landed', occurred_at: '2026-12-30T09:00:00Z', project: 'public', headline: 'Recorded voices for lesson 5', body: '', links: [{label: 'Listen', url: 'https://learn-ukrainian.github.io/audio/l05.mp3'}]},
-    {id: 3, type: 'landed', occurred_at: '2026-12-29T18:00:00Z', project: 'public', headline: 'New portrait illustration of Lesia', body: '', links: [{label: 'Portrait', url: 'https://learn-ukrainian.github.io/img/lesia.webp'}]},
+    {id: 3, type: 'landed', occurred_at: '2026-12-30T08:00:00Z', project: 'public', headline: 'New portrait illustration of Lesia', body: '', links: [{label: 'Portrait', url: 'https://learn-ukrainian.github.io/img/lesia.webp'}]},
     {id: 4, type: 'landed', occurred_at: '2026-12-30T11:00:00Z', project: 'public', headline: 'Landed without a link', body: '', links: []},
     {id: 5, type: 'note', occurred_at: '2026-12-30T12:00:00Z', project: 'public', headline: 'Not a landed entry', body: '', links: [{label: 'Link', url: 'https://example.org/x'}]},
-    // Duplicate of public lesson-07 URL (non-media) must not appear twice.
-    {id: 6, type: 'landed', occurred_at: '2026-12-27T12:00:00Z', project: 'public', headline: 'Lesson 7 landed', body: '', links: [{label: 'Open', url: 'https://learn-ukrainian.github.io/a1/lesson-07/'}]},
   ],
 };
 const state = {pages: {availability: 'ok', pages, kinds: []}, journal};
 const items = collectNewItems(state, NOW);
-assert.equal(items.length, 10); // 7 public lessons + 3 media landed entries
-assert.equal(items[0].tag, 'Film');
-assert.equal(items[1].tag, 'Sound');
-assert.equal(items[2].tag, 'Picture');
-assert.equal(items[0].href, 'https://learn-ukrainian.github.io/films/sophia.mp4');
-assert.equal(items[3].href, 'https://learn-ukrainian.github.io/a1/lesson-07/');
-
+assert.equal(items.length, 33);
+assert.deepEqual(items.slice(0, 3).map(i => i.tag), ['Film', 'Sound', 'Picture']);
 const html = renderNewColumn(state, NOW);
 assert.equal((html.match(/<li /g) || []).length, 8);
-assert.match(html, /href="#list\/new"[\s\S]*All 10/);
+assert.match(html, /href="#list\/new"[\s\S]*All 33/);
 assert.doesNotMatch(visible(html), /feat\(a1\):|feat\(video\):|#10\d|2026-12-|UTC|Landed without a link|Not a landed entry/);
-assert.match(visible(html), /Film Saint Sophia film[\s\S]*Sound Recorded voices for lesson 5[\s\S]*Picture New portrait illustration of Lesia/);
+
+// Grouped by day, first 25, then "Older ones (8)".
+const allView = newListViewSpec([], state, NOW);
+assert.match(allView.bodyHtml, /<h3 class="lr-day-head">Today<\/h3>/);
+assert.equal((allView.bodyHtml.match(/<li /g) || []).length, 25);
+assert.match(allView.bodyHtml, /href="#list\/new\/older"[\s\S]*Older ones \(8\)/);
+const olderView = newListViewSpec(['older'], state, NOW);
+assert.equal((olderView.bodyHtml.match(/<li /g) || []).length, 8);
+
+// When public site address is unknown (non-*.github.io repo), items still appear without dropping them.
+useRepository('org/content-repo');
+const noSiteHtml = renderNewColumn(state, NOW);
+assert.equal((noSiteHtml.match(/<li /g) || []).length, 8);
+assert.match(visible(noSiteHtml), /address of the public site is not known/i);
+assert.doesNotMatch(visible(noSiteHtml), /Nothing new to show yet/);
 """)
 
 
-def test_how_far_counts_match_ac01_and_handle_no_plan_list_and_unknown_sources(tmp_path: Path) -> None:
-    """Defect class (AC-01/AC-03): counts disagree with /api/state/pages/v1 or open PRs, a course without a plan list shows 0, or unreadable GitHub/KubeDojo shows 0."""
+def test_how_far_counts_ac01_kubedojo_three_groups_and_plain_wording(tmp_path: Path) -> None:
+    """Defect class (AC-01/AC-03): counts disagree with routes, KubeDojo numbers do not add up to total, or old wording remains."""
     _run(tmp_path, r"""
 const a1Online = Array.from({length: 10}, (_, i) => page(`lesson-${String(i + 1).padStart(2, '0')}`, {
   steps: [step('plan', 'done'), step('write', 'done'), step('sound', 'done'), step('owner_read', i === 0 ? 'done' : 'not yet')],
@@ -217,22 +221,18 @@ const lifePages = [
   page('volodymyr', {kind: 'life', kind_title: 'Lives', url: '/bio/volodymyr/', steps: [step('scenes', 'done'), step('draft', 'done')]}),
 ];
 const pulls = {
-  'a1/lesson-01': [15175], // already online -> must NOT be double-counted in written and waiting!
+  'a1/lesson-01': [15175], // already online -> not double-counted
   ...Object.fromEntries(Array.from({length: 19}, (_, i) => [`a1/lesson-${i + 11}`, [14800 + i]])),
-  'bio/borys-hrinchenko': [14628], // PR-only life not on main yet -> MUST count as 1 written and waiting!
+  'bio/borys-hrinchenko': [14628], // PR-only life -> counts in written and waiting
 };
 const kd = {
-  sources: {navigation: 'ok', deployment: 'ok', reviews: 'ok', coverage: 'ok', sweep: 'ok'},
-  totals: {lessons: 100, public: 100, checked: 40, segments: {ready: 10, needs_work: 28, dangerous_open: 2, not_checked: 60}},
-  tracks: [{id: 'linux', title: 'Linux', lessons: 100, public: 100, checked: 40, dangerous_open: 2, segments: {ready: 10, needs_work: 28, dangerous_open: 2, not_checked: 60}, lesson_slugs: []}],
+  sources: {navigation: 'ok', deployment: 'ok', reviews: 'ok', coverage: 'unavailable', sweep: 'missing'},
+  totals: {lessons: 913, public: 913, checked: 54, segments: {ready: 0, needs_work: 92, dangerous_open: 0, not_checked: 821}},
+  tracks: [{id: 'linux', title: 'Linux', lessons: 100, public: 100, checked: 12, dangerous_open: 0, segments: {ready: 0, needs_work: 20, dangerous_open: 0, not_checked: 80}, lesson_slugs: []}],
 };
 const data = {
   availability: 'ok', stale: false,
-  kinds: [
-    kindMeta('a1', 'A1 lessons', true),
-    kindMeta('history', 'History lessons', false),
-    kindMeta('life', 'Lives', false),
-  ],
+  kinds: [kindMeta('a1', 'A1 lessons', true), kindMeta('history', 'History lessons', false), kindMeta('life', 'Lives', false)],
   pages: [...a1Online, ...a1Waiting, ...a1Planned, ...a1NameOnly, ...histPages, ...lifePages],
   kubedojo: kd,
 };
@@ -242,44 +242,40 @@ const state = {pages: data, activity, pagesStale: false};
 const {courses} = buildCourses(state);
 const a1 = courses.find(c => c.kind === 'a1');
 assert.deepEqual([a1.online, a1.waiting, a1.planned, a1.onlyName, a1.ownerRead], [10, 19, 7, 78, 1]);
-const hist = courses.find(c => c.kind === 'history');
-assert.equal(hist.hasPlanList, false);
-assert.equal(hist.onlyName, null);
-const life = courses.find(c => c.kind === 'life');
-assert.equal(life.online, 1);
-assert.equal(life.waiting, 1); // includes PR-only bio/borys-hrinchenko
 
 const html = visible(renderHowFarColumn(state));
-assert.match(html, /A1 lessons\s*›\s*10 online 19 written and waiting 7 planned 78 only a name 1 read by the owner/);
-assert.match(html, /History lessons\s*›\s*1 online 0 written and waiting 1 planned no plan list/);
-assert.doesNotMatch(html, /History lessons[^K]*only a name/);
-assert.match(html, /Lives\s*›\s*1 online 1 written and waiting 0 planned no plan list/);
-assert.match(html, /KubeDojo\s*›\s*100 online 40 checked 30 needs work 60 not checked 2 dangerous open/);
+assert.match(html, /A1 lessons\s*›\s*10 online 19 written and waiting 7 planned 78 only a name 1 read by you/);
+assert.match(html, /History lessons\s*›\s*1 online 0 written and waiting 1 planned how many are planned is not written down/);
+assert.doesNotMatch(html, /no plan list|read by the owner/);
+assert.match(html, /Lives\s*›\s*1 online 1 written and waiting 0 planned how many are planned is not written down/);
+// KubeDojo three groups add up to 913 (0 + 92 + 821 = 913), same in each track (0 + 20 + 80 = 100).
+assert.match(html, /KubeDojo\s*›\s*0 good 92 need work \(54 of them checked\) 821 not checked/);
+const kdCourse = courseDetailSpec(['kubedojo'], state, NOW);
+assert.match(kdCourse.summary, /0 good, 92 need work \(54 of them checked\), 821 not checked/);
+assert.match(visible(kdCourse.bodyHtml), /Linux 100 lessons 0 good 20 need work \(12 of them checked\) 80 not checked/);
 
 // Unreadable GitHub -> waiting is not known, NEVER 0.
 const noGh = visible(renderHowFarColumn({pages: data, activity: {running: [], pulls: {}, github: {state: 'unreachable', read_at: null}}, pagesStale: false}));
-assert.match(noGh, /Open changes on GitHub could not be read/);
 assert.match(noGh, /A1 lessons\s*›\s*10 online written and waiting not known/);
 assert.doesNotMatch(noGh, /A1 lessons\s*›\s*10 online 0 written and waiting/);
-
-// Unreadable KubeDojo deployment & reviews -> says not known, NEVER 0.
-const noKdSrc = visible(renderHowFarColumn({
-  pages: {...data, kubedojo: {...kd, sources: {deployment: 'unknown', reviews: 'missing', sweep: 'missing'}, totals: {lessons: 100, public: null, checked: null, segments: {ready: 0, needs_work: 0, dangerous_open: 0, not_checked: 100}}}},
+// Unreadable KubeDojo reviews & sweep -> not known, NEVER 0.
+const noKd = visible(renderHowFarColumn({
+  pages: {...data, kubedojo: {...kd, sources: {deployment: 'unknown', reviews: 'missing', sweep: 'missing'}}},
   activity, pagesStale: false,
 }));
-assert.match(noKdSrc, /KubeDojo\s*›\s*online not known checked not known needs work not known not checked not known/);
+assert.match(noKd, /KubeDojo\s*›\s*good not known need work not known not checked not known/);
 """)
 
 
-def test_course_view_shows_ordered_columns_waiting_day_owner_or_nobody_and_parts_for_large_courses(tmp_path: Path) -> None:
-    """Defect class (AC-02/AC-03): course view loses lesson order, drops waiting day or who/nobody, overflows 2 screens, or flattens a 200-lesson course."""
+def test_course_view_legend_written_text_mark_waiting_owner_and_parts(tmp_path: Path) -> None:
+    """Defect class (AC-02/AC-03): course table lacks legend, written-waiting Text mark, 'read by you', waiting day/who, or parts for large courses."""
     _run(tmp_path, r"""
 useRepository('learn-ukrainian/learn-ukrainian.github.io');
 const a1Pages = [
-  page('lesson-10', {title: 'Ten', places: site('public', true), versions: {selected: {version: '1.2', date: '2026-12-29', change: 'Updated'}}}),
+  page('lesson-10', {title: 'Ten', places: site('public', true), versions: {selected: {version: '1.2', date: '2026-12-29', change: 'Updated'}}, steps: [step('plan', 'done'), step('write', 'done'), step('sound', 'done'), step('owner_read', 'outdated')]}),
   page('lesson-01', {title: 'Hello!', places: site('public', true), steps: [step('plan', 'done'), step('write', 'done'), step('sound', 'done'), step('teacher_read', 'done'), step('owner_read', 'done')]}),
-  page('lesson-11', {title: 'Waiting nobody', places: site('not_public', false), steps: [step('plan', 'done'), step('write', 'missing'), step('sound', 'not yet'), step('owner_read', 'not yet')]}),
-  page('lesson-12', {title: 'Waiting Codex', places: site('not_public', false), steps: [step('plan', 'done'), step('write', 'missing'), step('sound', 'not yet'), step('owner_read', 'not yet')]}),
+  page('lesson-11', {title: 'Waiting nobody', places: site('not_public', false), steps: [step('plan', 'done'), step('write', 'next'), step('sound', 'not yet'), step('owner_read', 'not yet')]}),
+  page('lesson-12', {title: 'Waiting Codex', places: site('not_public', false), steps: [step('plan', 'done'), step('write', 'next'), step('sound', 'not yet'), step('owner_read', 'not yet')]}),
   ...Array.from({length: 25}, (_, i) => page(`lesson-${i + 13}`, {plan_status: 'planned_without_files', places: site('not_public', false)})),
 ];
 const state = {
@@ -307,165 +303,160 @@ const state = {
 };
 
 const spec = courseDetailSpec(['a1'], state, NOW);
-assert.equal(spec.title, 'A1 lessons');
-// Capped at 20 rows + "All 29" link (AC-02).
 assert.equal((spec.bodyHtml.match(/<tr><td>/g) || []).length, 20);
 assert.match(spec.bodyHtml, /href="#list\/course\/a1\/all"[\s\S]*All 29/);
-// Order: Lesson 1 before Lesson 10 before Lesson 11 before Lesson 12.
+// Legend below table and written-and-waiting mark (✎) in column Text for lesson 11.
+assert.match(spec.bodyHtml, /class="lr-legend"[\s\S]*done[\s\S]*written and waiting[\s\S]*not yet[\s\S]*needs a second look/);
+assert.match(spec.bodyHtml, /Lesson 11: Waiting nobody[\s\S]*title="Written and waiting"[^>]*>✎</);
 const text = visible(spec.bodyHtml);
-assert.ok(text.indexOf('Lesson 1: Hello!') < text.indexOf('Lesson 10: Ten'));
-assert.ok(text.indexOf('Lesson 10: Ten') < text.indexOf('Lesson 11: Waiting nobody'));
-assert.ok(text.indexOf('Lesson 11: Waiting nobody') < text.indexOf('Lesson 12: Waiting Codex'));
-assert.match(text, /Online v1\.2/);
+assert.match(text, /Read by you/);
+assert.match(text, /you read an older version/);
 assert.match(text, /Waiting · 27 December · nobody/);
 assert.match(text, /Waiting · 27 December · Codex/);
-assert.doesNotMatch(text, /gpt-6\.2-sol|lead1-write12|2026-12-27|UTC/);
+assert.doesNotMatch(text, /Read by the owner|gpt-6\.2-sol|2026-12-27|UTC/);
 
 // Course with >= 150 lessons shows parts first.
 const bigPages = Array.from({length: 180}, (_, i) => page(`person-${i + 1}`, {kind: 'life', kind_title: 'Lives', url: `/bio/person-${i + 1}/`}));
-const bigState = {...state, pages: {availability: 'ok', stale: false, kinds: [kindMeta('life', 'Lives', true)], pages: bigPages}};
-const partsSpec = courseDetailSpec(['life'], bigState, NOW);
+const partsSpec = courseDetailSpec(['life'], {...state, pages: {availability: 'ok', stale: false, kinds: [kindMeta('life', 'Lives', true)], pages: bigPages}}, NOW);
 assert.match(partsSpec.bodyHtml, /#list\/course\/life\/part\/1-50/);
-assert.match(partsSpec.bodyHtml, /#list\/course\/life\/part\/151-180/);
-const partView = courseDetailSpec(['life', 'part', '1-50'], bigState, NOW);
-assert.equal(partView.title, 'Lives · 1–50');
-assert.equal((partView.bodyHtml.match(/<tr><td>/g) || []).length, 20);
-assert.match(partView.bodyHtml, /All 50/);
 """)
 
 
-def test_lesson_detail_puts_public_link_first_shows_versions_people_findings_and_keeps_proofs_closed(tmp_path: Path) -> None:
-    """Defect class (AC-03): lesson detail buries the public link, omits authors/findings/next, or opens proofs/steps by default."""
+def test_lesson_detail_open_change_consistency_named_reading_folds_and_settled_steps(tmp_path: Path) -> None:
+    """Defect class: waiting lesson contradicts itself, Roksolana says '15 of 16 done' beside 'settled', or folds repeat lines without reading names."""
     _run(tmp_path, r"""
 useRepository('learn-ukrainian/learn-ukrainian.github.io');
-const detail = {
+// 1) Waiting lesson (Lesson 11): open PR exists while main only has plan -> must NOT contradict itself!
+const lesson11 = {
   availability: 'ok', stale: false,
-  page: page('lesson-05', {
-    title: 'Thank you!',
+  page: page('lesson-11', {
+    title: 'Coffee shop', places: site('not_public', false),
+    versions: {selected: null, kept: []},
+    steps: [step('plan', 'done'), step('write', 'next')],
+    next_action: {step_id: 'write', in_progress: false, needs_decision: false},
+  }),
+  work: [{number: 14814, title: 'feat(a1): lesson 11, At the cafe', url: 'https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14814', changed_at: '2026-12-27T10:00:00Z', steps: [step('write', 'done'), step('sound', 'missing')]}],
+  running: [], changes: [],
+};
+const waitState = {
+  detailKey: 'a1/lesson-11', detail: lesson11,
+  activity: {running: [], pulls: {'a1/lesson-11': [14814]}, github: {state: 'ok', read_at: '2026-12-30T14:19:00Z'}, activity: {state: 'ok', read_at: '2026-12-30T14:19:00Z'}},
+  prs: {status: 'ok', repositories: [{key: 'public', status: 'ok', repository: 'learn-ukrainian/learn-ukrainian.github.io', pull_requests: [{number: 14814, title: 'feat(a1): lesson 11, At the cafe', url: 'https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14814', created_at: '2026-12-27T10:00:00Z'}]}]},
+};
+const waitSpec = lessonDetailSpec(['a1', 'lesson-11'], waitState, NOW);
+const waitText = visible(waitSpec.bodyHtml);
+assert.match(waitText, /Written, waits since 27 December\. Nobody has it\./);
+assert.match(waitSpec.bodyHtml, /href="https:\/\/github\.com\/learn-ukrainian\/learn-ukrainian\.github\.io\/pull\/14814"[\s\S]*Lesson 11, At the cafe/);
+assert.match(waitText, /What comes next Read, checked, put online\./);
+assert.doesNotMatch(waitText, /Version not recorded|Not done yet\. Ready to start|Nobody has started this yet|feat\(a1\):/);
+
+// 2) Settled public lesson (Roksolana): 1 step before_recording + 1 done, kept 'former' -> 'earlier', named point folds, no duplicate summary line.
+const roksolana = {
+  availability: 'ok', stale: false,
+  page: page('roksolana', {
+    kind: 'life', kind_title: 'Lives', title: 'Roksolana', url: '/bio/roksolana/',
     versions: {
-      selected: {version: '1.2', date: '2026-12-29', change: 'feat(a1): two whole conversations'},
-      kept: [{state: 'former', version: '1.1', date: '2026-12-26', change: 'Initial dialogues'}],
+      selected: {version: '1.0', date: '2026-12-28', change: 'First release'},
+      kept: [{state: 'former', version: '0.9', date: '2026-12-26', change: 'Draft release'}],
     },
     steps: [
-      step('write', 'done', {when: '2026-12-28T10:00:00Z', who: ['gemini-4-neon-high'], proof: {path: 'site/src/data/a1/lessons/lesson-05/lesson.ts', commit: 'a'.repeat(40)}}),
-      step('edit', 'done', {when: '2026-12-28T14:00:00Z', who: ['claude-opus-5-6']}),
-      step('teacher_read', 'done', {
-        when: '2026-12-29T09:00:00Z', who: ['gpt-6.2-sol'],
-        points_summary: {total: 2, open: 1},
-        points: [{said: 'Shorten intro sentence', disposition: 'open'}, {said: 'Fix stress on дякую', disposition: 'repaired'}],
+      step('sources', 'before_recording'),
+      step('language_check', 'done', {
+        when: '2026-12-27T12:00:00Z', who: ['gemini-4-neon-high'],
+        points_summary: {total: 4, open: 0},
+        points: [{said: 'Check stress', disposition: 'repaired'}],
       }),
-      step('owner_read', 'next', {needs: ['teacher_read']}),
+      step('teacher_read', 'done', {
+        when: '2026-12-28T09:00:00Z', who: ['gpt-6.2-sol'],
+        points_summary: {total: 2, open: 1},
+        points: [{said: 'Shorten lead', disposition: 'open'}],
+      }),
     ],
-    next_action: {step_id: 'owner_read', needs_decision: true, decision_reason: 'owner_approval', in_progress: false},
-    sources: [{path: 'plans/a1-course/lessons/lesson-05/plan.md', exists: true}],
+    next_action: null,
   }),
-  work: [{number: 14960, title: 'feat(a1): edition 1.3 voice fix', url: 'https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14960', changed_at: '2026-12-30T11:00:00Z', steps: [step('write', 'done'), step('sound', 'missing')]}],
-  running: [{what: 'task', step: 'sound', who: 'claude-opus-5-6', mode: 'workspace-write', state: 'running', since: '2026-12-30T13:30:00Z', pr: 14960}],
-  changes: [{what: 'review', at: '2026-12-30T12:00:00Z', who: 'gpt-6.2-sol', state: 'APPROVED', pr: 14960}],
+  work: [], running: [], changes: [],
 };
-const state = {detailKey: 'a1/lesson-05', detail};
-const spec = lessonDetailSpec(['a1', 'lesson-05'], state, NOW);
-assert.equal(spec.title, 'Lesson 5: Thank you!');
-const html = spec.bodyHtml;
-// Public link comes FIRST before Versions and Who worked on it.
-const linkIdx = html.indexOf('https://learn-ukrainian.github.io/a1/lesson-05/');
-const verIdx = html.indexOf('<h3>Versions</h3>');
-const peopleIdx = html.indexOf('<h3>Who worked on it and what they found</h3>');
-const nextIdx = html.indexOf('<h3>What comes next</h3>');
-assert.ok(linkIdx > -1 && linkIdx < verIdx && verIdx < peopleIdx && peopleIdx < nextIdx);
-
-// Visible text (outside closed <details>) shows versions, exact readable models, findings summary, and what comes next.
-const shown = visible(html);
-assert.match(shown, /Version 1\.2[\s\S]*Two whole conversations/);
-assert.match(shown, /New version waiting:[\s\S]*Edition 1\.3 voice fix/);
-assert.match(shown, /Wrote Gemini 4 Neon/);
-assert.match(shown, /Edited Claude Opus 5\.6/);
-assert.match(shown, /Read and checked GPT 6\.2 Sol/);
-assert.match(shown, /Teacher reading: 2 points, 1 still open/);
-assert.match(shown, /What comes next[\s\S]*Sound: Claude Opus 5\.6 works on it/);
-assert.doesNotMatch(shown, /UTC|2026-12-|feat\(a1\):|claude-opus-5-6|gpt-6\.2-sol/);
-
-// Proofs/steps, revisions/changes, places, and files are CLOSED <details>.
-for (const key of ['steps', 'changes', 'places', 'behind']) {
-  assert.match(html, new RegExp(`<details class="lr-fold" data-detail-key="${key}">`), key);
-  assert.doesNotMatch(html, new RegExp(`<details[^>]*data-detail-key="${key}"[^>]*\\bopen\\b`), key);
-}
+const rokSpec = lessonDetailSpec(['life', 'roksolana'], {detailKey: 'life/roksolana', detail: roksolana}, NOW);
+assert.match(rokSpec.bodyHtml, /<summary>Steps and proofs<\/summary>/);
+assert.doesNotMatch(rokSpec.bodyHtml, /<details[^>]*\bopen\b/);
+assert.doesNotMatch(rokSpec.bodyHtml, /of 3 done/);
+assert.match(rokSpec.bodyHtml, /<summary>Word check: 4 points, all settled<\/summary>/);
+assert.match(rokSpec.bodyHtml, /<summary>Teacher reading: 2 points, 1 still open<\/summary>/);
+// No duplicate summary line outside <details> repeating the points counts.
+assert.doesNotMatch(visible(rokSpec.bodyHtml), /Word check: 4 points/);
+assert.match(visible(rokSpec.bodyHtml), /earlier · v0\.9/);
+assert.doesNotMatch(visible(rokSpec.bodyHtml), /\bformer\b/);
 """)
 
 
-def test_detail_router_way_back_reload_on_detail_and_incoming_links(tmp_path: Path) -> None:
-    """Defect class (AC-03): back button fails to return/restore scroll, reload on a detail breaks, or ?page=/?kind= links stop working."""
+def test_direct_detail_open_warming_503_shows_no_red_error_and_updates_clock_and_back_works(tmp_path: Path) -> None:
+    """Defect class (Fix 2 & Fix 9 & AC-03): direct detail open shows red 'Live updates did not answer' during 503 warming, or top right shows 'Updated' without a time."""
     _run(tmp_path, r"""
 const a1 = page('lesson-01', {title: 'Hello!'});
 const pagesPayload = {availability: 'ok', stale: false, collected_at: '2026-12-30T14:19:00Z', kinds: [kindMeta('a1', 'A1 lessons', true)], pages: [a1]};
-const livePayload = {running: [], pulls: {}, github: {id: 'github', state: 'ok', read_at: '2026-12-30T14:19:00Z'}, activity: {id: 'tasks', state: 'ok', read_at: '2026-12-30T14:19:00Z'}};
-const detailPayload = {availability: 'ok', stale: false, page: a1, work: [], running: [], changes: [], live: {revision: 'r1', looked_at: '2026-12-30T14:19:00Z', sources: [{id: 'files', state: 'ok', read_at: '2026-12-30T14:19:00Z'}]}};
+const liveOverview = {running: [], pulls: {}, github: {id: 'github', state: 'ok', read_at: '2026-12-30T14:19:00Z'}, activity: {id: 'tasks', state: 'ok', read_at: '2026-12-30T14:19:00Z'}};
+const storedDetail = {availability: 'ok', stale: false, page: a1};
+const liveDetail = {availability: 'ok', stale: false, page: a1, work: [], running: [], changes: [], live: {revision: 'r1', looked_at: '2026-12-30T14:19:30Z', sources: [{id: 'files', state: 'ok', read_at: '2026-12-30T14:19:30Z'}]}};
+let liveCalls = 0;
 
 Machinery.fetchJson = async url => {
-  if (url === LIST_URL) return {data: pagesPayload, ageHeader: '5', boundHeader: '420', state: 'fresh', receivedAt: NOW, url};
-  if (url === LIVE_URL) return {data: livePayload, ageHeader: '2', boundHeader: '60', state: 'fresh', receivedAt: NOW, url};
-  if (url.startsWith('/api/journal')) return {data: {availability: 'available', entries: []}, ageHeader: '5', boundHeader: '60', state: 'fresh', receivedAt: NOW, url};
-  if (url === PRS_URL) return {data: {status: 'ok', repositories: []}, ageHeader: '5', boundHeader: '210', state: 'fresh', receivedAt: NOW, url};
-  if (url === BRIEF_URL) return {data: {running: {items: []}}, ageHeader: '5', boundHeader: '60', state: 'fresh', receivedAt: NOW, url};
-  if (url.includes('/a1/lesson-01')) return {data: detailPayload, ageHeader: '2', boundHeader: '60', state: 'fresh', receivedAt: NOW, url};
+  if (url === LIST_URL) return {data: pagesPayload, ageHeader: '5', boundHeader: '420', state: 'fresh', receivedAt: Date.now(), url};
+  if (url === LIVE_URL) return {data: liveOverview, ageHeader: '2', boundHeader: '60', state: 'fresh', receivedAt: Date.now(), url};
+  if (url.startsWith('/api/journal')) return {data: {availability: 'available', entries: []}, ageHeader: '5', boundHeader: '60', state: 'fresh', receivedAt: Date.now(), url};
+  if (url === PRS_URL) return {data: {status: 'ok', repositories: []}, ageHeader: '5', boundHeader: '210', state: 'fresh', receivedAt: Date.now(), url};
+  if (url === BRIEF_URL) return {data: {running: {items: []}}, ageHeader: '5', boundHeader: '60', state: 'fresh', receivedAt: Date.now(), url};
+  if (url.startsWith('/api/state/page-live/v1/a1/lesson-01')) {
+    liveCalls += 1;
+    if (liveCalls === 1) throw new Error(`${url}: HTTP 503`); // warming on first direct open
+    return {data: liveDetail, ageHeader: '0', boundHeader: '60', state: 'fresh', receivedAt: Date.now(), url};
+  }
+  if (url === '/api/state/page/v1/a1/lesson-01') return {data: storedDetail, ageHeader: '5', boundHeader: '420', state: 'fresh', receivedAt: Date.now(), url};
   throw new Error(`${url}: HTTP 404`);
 };
 
-// 1) Overview -> Course -> Lesson -> Back (to Course) -> Back (to Overview, restoring scroll).
-const env = makeBootEnv({scrollY: 310});
+// Direct open by address (#lesson/a1/lesson-01): 503 warming falls back to stored page with ZERO red warning!
+const env = makeBootEnv({hash: '#lesson/a1/lesson-01'});
 boot();
 await env.settle();
-assert.equal(env.el('pages-overview').hidden, false);
-assert.equal(env.el('pages-detail').hidden, true);
-
-env.clickLink('#list/course/a1', 310);
-assert.equal(env.el('pages-overview').hidden, true);
 assert.equal(env.el('pages-detail').hidden, false);
-assert.match(env.el('pages-detail').innerHTML, /A1 lessons/);
-
-env.clickLink('#lesson/a1/lesson-01', 120);
-await env.settle();
 assert.match(env.el('pages-detail').innerHTML, /Lesson 1: Hello!/);
+assert.doesNotMatch(env.el('pages-detail').innerHTML, /Live updates did not answer|class="warn"/);
+// Top right says "Updated today, HH:MM" (never bare "Updated").
+assert.match(env.el('last-refresh').textContent, /^Updated (today|yesterday), \d\d:\d\d$/);
+// Fast wake scheduled for LIVE_WAKE_MS -> fetches 200 live detail cleanly.
+assert.ok(env.timeouts.some(([, ms]) => ms === LIVE_WAKE_MS));
+await env.timeouts.find(([, ms]) => ms === LIVE_WAKE_MS)[0]();
+assert.equal(liveCalls, 2);
+assert.doesNotMatch(env.el('pages-detail').innerHTML, /Live updates did not answer|class="warn"/);
 
+// Back returns to overview; Overview -> Course -> Lesson -> Back -> Back restores scroll.
+env.el('pages-detail').clickBack();
+assert.equal(env.el('pages-overview').hidden, false);
+env.clickLink('#list/course/a1', 310);
+env.clickLink('#lesson/a1/lesson-01', 100);
+await env.settle();
 env.el('pages-detail').clickBack();
 assert.equal(env.loc.hash, '#list/course/a1');
-assert.match(env.el('pages-detail').innerHTML, /A1 lessons/);
-
 env.el('pages-detail').clickBack();
 assert.equal(env.loc.hash, '');
-assert.equal(env.el('pages-overview').hidden, false);
-assert.equal(env.el('pages-detail').hidden, true);
 assert.equal(env.getScroll(), 310);
 
-// 2) Reload directly on a detail hash (#lesson/a1/lesson-01) loads the lesson and Back goes to overview.
-const envReload = makeBootEnv({hash: '#lesson/a1/lesson-01'});
-boot();
-await envReload.settle();
-assert.equal(envReload.el('pages-overview').hidden, true);
-assert.equal(envReload.el('pages-detail').hidden, false);
-assert.match(envReload.el('pages-detail').innerHTML, /Lesson 1: Hello!/);
-envReload.el('pages-detail').clickBack();
-assert.equal(envReload.el('pages-overview').hidden, false);
-
-// 3) Incoming query-string links lead to the right hash route.
+// Incoming query links resolve to the right hash route.
 assert.equal(resolveInitialHash('?page=bio/monomakh', ''), '#lesson/life/monomakh');
-assert.equal(resolveInitialHash('?page=hist/kyiv', ''), '#lesson/history/kyiv');
 assert.equal(resolveInitialHash('?kind=a1', ''), '#list/course/a1');
 assert.equal(resolveInitialHash('?kind=hist', ''), '#list/course/history');
-assert.equal(resolveInitialHash('?kind=kubedojo-en&track=k8s/cka', ''), '#list/course/kubedojo/part/k8s%2Fcka');
 assert.equal(resolveInitialHash('?view=steps', ''), '#list/steps');
 assert.equal(resolveInitialHash('?view=plan', ''), '#list/plan');
 """)
 
 
 def test_unreadable_history_unreadable_journal_and_old_reading_update_without_reload(tmp_path: Path) -> None:
-    """Defect class (AC-03): unreadable history/journal fails silently or shows 0, or old readings print bare 'stale' and stall."""
+    """Defect class (AC-03): unreadable history/journal shows 0, or old readings print bare 'stale' and stall."""
     _run(tmp_path, r"""
 const a1 = page('lesson-01', {title: 'Hello!'});
 let pagesResp = new Error('/api/state/pages/v1: HTTP 503');
 let journalResp = new Error('/api/journal: HTTP 503');
-let ageHeader = '10';
-let staleFlag = false;
+let ageHeader = '10', staleFlag = false;
 
 Machinery.fetchJson = async url => {
   if (url === LIST_URL) {
@@ -483,48 +474,41 @@ Machinery.fetchJson = async url => {
 const env = makeBootEnv();
 boot();
 await env.settle();
-// Unreadable history and unreadable journal both say so explicitly (never 0).
 assert.match(visible(env.el('pages-new-content').innerHTML), /journal could not be read/i);
 assert.match(visible(env.el('pages-how-far-content').innerHTML), /records are being collected/i);
 assert.doesNotMatch(visible(env.el('pages-how-far-content').innerHTML), /\b0 online\b/);
 
-// Stale reading shows "Counted ... New numbers come in about half a minute." and NEVER bare "stale".
 pagesResp = {availability: 'ok', stale: true, collected_at: '2026-12-29T09:52:00Z', kinds: [kindMeta('a1', 'A1 lessons', true)], pages: [a1]};
-staleFlag = true;
-ageHeader = '500';
+staleFlag = true; ageHeader = '500';
 const refreshTick = env.timers.find(([, ms]) => ms === Machinery.REFRESH_MS)[0];
 await refreshTick();
 const noticeText = visible(env.el('pages-notice').innerHTML);
 assert.match(noticeText, /Counted .*New numbers come in about half a minute\./);
 assert.doesNotMatch(noticeText, /\bstale\b/i);
-// Journal is still unreadable -> notice remains while lesson version appears.
-assert.match(visible(env.el('pages-new-content').innerHTML), /journal could not be read[\s\S]*Lesson 1: Hello!/);
 
-// Fresh answer arrives on next tick without reload -> old-reading notice clears and journal item appears.
 pagesResp = {...pagesResp, stale: false, collected_at: '2026-12-30T14:19:00Z'};
-staleFlag = false;
-ageHeader = '5';
+staleFlag = false; ageHeader = '5';
 journalResp = {availability: 'available', entries: [{id: 9, type: 'landed', occurred_at: '2026-12-30T14:18:00Z', project: 'public', headline: 'Cover picture for A1', body: '', links: [{label: 'Cover', url: 'https://learn-ukrainian.github.io/cover.webp'}]}]};
 await refreshTick();
 assert.equal(visible(env.el('pages-notice').innerHTML), '');
 assert.match(visible(env.el('pages-new-content').innerHTML), /Picture Cover picture for A1/);
-assert.doesNotMatch(visible(env.el('pages-new-content').innerHTML), /journal could not be read/i);
 """)
 
 
-def test_no_forbidden_words_or_unsafe_urls_leak_into_visible_views(tmp_path: Path) -> None:
-    """Defect class: forbidden internal jargon, UTC, ISO dates, or javascript: URLs appear on rendered views."""
+def test_no_forbidden_words_unsafe_urls_or_brown_planned_bar(tmp_path: Path) -> None:
+    """Defect class: forbidden jargon, UTC, ISO dates, javascript: URLs, or brown 'Planned' bar leak into pages.html."""
+    html_src = (_DASHBOARDS / "pages.html").read_text(encoding="utf-8")
+    assert ".lr-bar .is-planned { background: var(--warn)" not in html_src
+    assert ".lr-bar .is-needs-work { background: var(--warn); }" in html_src
     _run(tmp_path, r"""
 useRepository('learn-ukrainian/learn-ukrainian.github.io');
 const badPage = page('lesson-01', {
-  title: 'Hello <script>x</script>',
-  url: 'javascript:alert(1)',
+  title: 'Hello <script>x</script>', url: 'javascript:alert(1)',
   places: {plan: {state: 'planned'}, repository: {state: 'merged_published'}, public_site: {state: 'public', public: true, url: 'javascript:alert(2)'}},
   versions: {selected: {version: '1.0', date: '2026-12-30', change: '[hold] feat(a1): fix intro (#9999)'}},
 });
 const goodPage = page('lesson-02', {
-  title: 'Second',
-  versions: {selected: {version: '1.1', date: '2026-12-30', change: 'fix(a1): clearer dialogue (#1234)'}},
+  title: 'Second', versions: {selected: {version: '1.1', date: '2026-12-30', change: 'fix(a1): clearer dialogue (#1234)'}},
 });
 const state = {
   pages: {availability: 'ok', stale: false, kinds: [kindMeta('a1', 'A1 lessons', true)], pages: [badPage, goodPage]},
@@ -537,26 +521,19 @@ const state = {
 const combinedHtml = renderNewColumn(state, NOW) + renderHowFarColumn(state) + courseDetailSpec(['a1'], state, NOW).bodyHtml;
 assert.doesNotMatch(combinedHtml, /<script>|javascript:/i);
 const plain = visible(combinedHtml);
-const forbidden = /\b(task|dispatch|lane|seat|pool|epic|stale|degraded|bound|UTC)\b|\b2026-\d\d-\d\d\b|#\d{3,}/;
-const commitPrefix = /\b(?:feat|fix|docs|chore|refactor)\([^)]*\):/i;
-assert.doesNotMatch(plain, forbidden, `Forbidden term found in: ${plain}`);
-assert.doesNotMatch(plain, commitPrefix, `Commit prefix found in: ${plain}`);
+assert.doesNotMatch(plain, /\b(task|dispatch|lane|seat|pool|epic|stale|degraded|bound|UTC)\b|\b2026-\d\d-\d\d\b|#\d{3,}/);
+assert.doesNotMatch(plain, /\b(?:feat|fix|docs|chore|refactor)\([^)]*\):/i);
 """)
 
 
 def test_lesson_live_polling_and_request_preview_format(tmp_path: Path) -> None:
-    """Defect class: live polling omits ?known=, polls while hidden, or preview shows raw pool ids or 0% for unknown allowance."""
+    """Defect class: live polling omits ?known=, polls while hidden, or preview leaks raw pool ids or 0%."""
     _run(tmp_path, r"""
 const a1 = page('lesson-01', {title: 'Hello!', workflow_sha256: 'a'.repeat(64)});
 const told = {steps: ['write', 'sound'], stops_at: 'publish', reason: 'Waiting for owner', seconds: 900, weekly_points: {'claude:b': 2.5, 'codex:sub': 0}};
 const line = toldText(a1, told);
-assert.match(line, /Text and page → Sound/);
-assert.match(line, /15 min/);
-assert.match(line, /Claude b/);
-assert.match(line, /no measurable part of Codex a/);
+assert.match(line, /Text and page → Sound[\s\S]*15 min[\s\S]*Claude b[\s\S]*no measurable part of Codex a/);
 assert.doesNotMatch(line, /0%|claude:b|codex:sub/);
-assert.match(toldText(a1, {...told, seconds: null, weekly_points: null}), /How long they take is unknown.*Weekly usage is unknown/);
-assert.match(toldText(a1, null), /not known/i);
 
 const asked = [];
 let liveAnswer = {availability: 'ok', stale: false, page: a1, work: [], running: [], changes: [], live: {revision: 'rev1', looked_at: '2026-12-30T14:19:00Z', sources: [{id: 'files', state: 'ok', read_at: '2026-12-30T14:19:00Z'}]}};

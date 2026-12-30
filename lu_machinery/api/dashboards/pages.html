@@ -38,9 +38,13 @@
   .lr-bar i { min-width: 4px; display: block; }
   .lr-bar .is-online { background: var(--ok); }
   .lr-bar .is-waiting { background: var(--pace-unused); }
-  .lr-bar .is-planned { background: var(--warn); }
+  .lr-bar .is-planned { background: var(--muted); opacity: .55; }
+  .lr-bar .is-needs-work { background: var(--warn); }
   .lr-bar .is-danger { background: var(--bad); }
-  .lr-bar .is-rest { background: var(--muted); opacity: .35; }
+  .lr-bar .is-rest { background: var(--muted); opacity: .22; }
+  .lr-legend { margin: 8px 0 0; font-size: 13px; color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+  .lr-day-head { margin: 14px 0 4px; font-size: 13.5px; color: var(--muted); text-transform: none; }
+  .lr-day-head:first-child { margin-top: 2px; }
   .lr-counts { margin: 2px 0 0; font-size: 13.5px; color: var(--muted); font-variant-numeric: tabular-nums; display: flex; flex-wrap: wrap; gap: 2px 12px; }
   .lr-counts b { color: var(--fg); font-weight: 600; }
   .lr-counts .is-warn { color: var(--warn); font-weight: 600; }
@@ -137,7 +141,7 @@ const LIST_URL = "/api/state/pages/v1", DETAIL_URL = "/api/state/page/v1", LIVE_
 const REQUESTS_URL = "/api/state/page-requests/v1", JOURNAL_URL = "/api/journal?type=landed&view=monitor&since=30d&limit=100";
 const PRS_URL = "/api/git/pull-requests", BRIEF_URL = "/api/monitor/brief/v1";
 const LIVE_EVERY_MS = 5000, LIVE_WAKE_MS = 1500, PREVIEW_MS = 5000; // not-a-parameter: UI polling and dialog wait timers
-const NEW_OVERVIEW_LIMIT = 8, COURSE_PREVIEW_LIMIT = 20, PARTS_THRESHOLD = 150, PART_BLOCK_SIZE = 50; // not-a-parameter: screen-height caps
+const NEW_OVERVIEW_LIMIT = 8, NEW_ALL_LIMIT = 25, COURSE_PREVIEW_LIMIT = 20, PARTS_THRESHOLD = 150, PART_BLOCK_SIZE = 50; // not-a-parameter: screen-height caps
 
 const content = {files: null, site: null, slug: null};
 const KIND_ALIASES = Object.freeze({bio: "life", hist: "history", kubedojo: "kubedojo", "kubedojo-en": "kubedojo"});
@@ -149,7 +153,7 @@ const STEP_NAMES = Object.freeze({
   source_check: "Source check", language_check: "Word check", fact_check: "Fact check", additions: "Additions", render: "Page",
   hidden_page: "Hidden page", teacher_read: "Teacher reading", ukrainian_check: "Check of the Ukrainian",
   ukrainian_review: "Ukrainian review", teacher_repairs: "Repairs", teacher_reread: "Second reading", review: "Final review",
-  review_of_record: "Final review", final_read: "Final reading", owner_read: "Read by the owner", publish: "Going public",
+  review_of_record: "Final review", final_read: "Final reading", owner_read: "Read by you", publish: "Going public",
   published: "Going public", version: "Version", live_check: "Look at the public page",
 });
 const STATUSES = Object.freeze({
@@ -266,8 +270,12 @@ function modelName(value) {
   return out.join(" ");
 }
 
-const readerClock = (v, now = Date.now()) => (!v ? "" : /^\d{4}-\d{2}-\d{2}$/.test(String(v).trim()) ? formatReaderDay(String(v).trim(), now) : formatReaderClock(String(v).trim(), now));
-const readerDay = (v, now = Date.now()) => (v ? formatReaderDay(String(v).trim(), now) : "");
+function readerClock(v, now = Date.now()) {
+  if (v === null || v === undefined || v === "") return "";
+  if (typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v.trim())) return formatReaderDay(v.trim(), now);
+  return formatReaderClock(v, now);
+}
+const readerDay = (v, now = Date.now()) => (v === null || v === undefined || v === "" ? "" : formatReaderDay(typeof v === "string" ? v.trim() : new Date(v).toISOString(), now));
 
 function oldReadingLine(iso, now = Date.now()) {
   return formatOldReading(iso, now);
@@ -412,8 +420,8 @@ function collectNewItems(state, now = Date.now()) {
   if (state.pages?.availability === "ok") {
     for (const p of list(state.pages.pages).filter(object)) {
       if (isCoverage(p) || !isPublic(p)) continue;
-      const href = publicAddress(p); if (!href) continue;
-      seenUrls.add(normUrl(href));
+      const href = publicAddress(p);
+      if (href) seenUrls.add(normUrl(href));
       const sel = object(p.versions?.selected), iso = sel?.date || p.published_at || null;
       items.push({
         kind: "page", sortMs: toDate(iso)?.getTime() ?? 0, title: pageTitle(p), href,
@@ -445,14 +453,33 @@ function collectNewItems(state, now = Date.now()) {
   return items;
 }
 
-function renderNewRow(item) {
+function renderNewRow(item, {showDay = true} = {}) {
   const sub = [item.change, item.version].filter(Boolean).join(" · ");
   const detailLink = item.detailUrl ? `<a href="${escapeHtml(item.detailUrl)}">Details</a>` : "";
+  const titleNode = item.href
+    ? `<a class="lr-new-title" href="${escapeHtml(item.href)}" target="_blank" rel="noopener noreferrer">${titleHtml(item.title)}</a>`
+    : `<span class="lr-new-title">${titleHtml(item.title)}</span>`;
   return `<li data-detail-key="${escapeHtml(item.key)}"><div class="lr-new-row"><div class="lr-new-main">`
-    + `<span class="lr-kind-tag${item.isMedia ? " is-media" : ""}">${escapeHtml(item.tag)}</span>`
-    + `<a class="lr-new-title" href="${escapeHtml(item.href)}" target="_blank" rel="noopener noreferrer">${titleHtml(item.title)}</a>`
+    + `<span class="lr-kind-tag${item.isMedia ? " is-media" : ""}">${escapeHtml(item.tag)}</span>${titleNode}`
     + `${sub ? `<p class="lr-new-sub">${escapeHtml(sub)}</p>` : ""}</div>`
-    + `<div class="lr-new-meta">${item.day ? `<span>${escapeHtml(item.day)}</span>` : ""}${detailLink}</div></div></li>`;
+    + `<div class="lr-new-meta">${showDay && item.day ? `<span>${escapeHtml(item.day)}</span>` : ""}${detailLink}</div></div></li>`;
+}
+
+function renderNewGrouped(items) {
+  const groups = [];
+  for (const item of items) {
+    const rawDay = item.day || "Day not recorded";
+    const label = rawDay.charAt(0).toUpperCase() + rawDay.slice(1);
+    const last = groups[groups.length - 1];
+    if (last && last.label === label) last.items.push(item);
+    else groups.push({label, items: [item]});
+  }
+  return groups.map(g => `<h3 class="lr-day-head">${escapeHtml(g.label)}</h3><ul class="lr-list">${g.items.map(it => renderNewRow(it, {showDay: false})).join("")}</ul>`).join("");
+}
+
+function publicAddressNote(items) {
+  return items.some(it => it.kind === "page" && !it.href)
+    ? '<p class="muted">The address of the public site is not known here, so public links are not shown.</p>' : "";
 }
 
 function journalNotice(state) {
@@ -468,7 +495,24 @@ function renderNewColumn(state, now = Date.now()) {
   if (!items.length) return notices.join("") + (notices.length ? "" : '<p class="muted">Nothing new to show yet.</p>');
   const more = items.length > NEW_OVERVIEW_LIMIT
     ? `<a class="lr-all-link" href="${escapeHtml(detailHref("", "list", "new"))}"><span>All ${items.length}</span><span aria-hidden="true">\u203A</span></a>` : "";
-  return notices.join("") + `<ul class="lr-list">${items.slice(0, NEW_OVERVIEW_LIMIT).map(renderNewRow).join("")}</ul>${more}`;
+  return notices.join("") + publicAddressNote(items) + `<ul class="lr-list">${items.slice(0, NEW_OVERVIEW_LIMIT).map(it => renderNewRow(it)).join("")}</ul>${more}`;
+}
+
+function newListViewSpec(parts, state, now = Date.now()) {
+  const items = collectNewItems(state, now), notes = journalNotice(state) + publicAddressNote(items);
+  if (parts[0] === "older") {
+    const older = items.slice(NEW_ALL_LIMIT);
+    return {title: older.length ? `Older ones: ${older.length}` : "Older ones",
+      bodyHtml: notes + (older.length ? renderNewGrouped(older) : '<p class="muted">No older items.</p>')};
+  }
+  const shown = items.slice(0, NEW_ALL_LIMIT);
+  const more = items.length > NEW_ALL_LIMIT
+    ? `<a class="lr-all-link" href="${escapeHtml(detailHref("", "list", "new", "older"))}"><span>Older ones (${items.length - NEW_ALL_LIMIT})</span><span aria-hidden="true">\u203A</span></a>` : "";
+  return {
+    title: items.length > NEW_ALL_LIMIT ? "New" : (items.length ? `New: ${items.length}` : "New"),
+    summary: items.length > NEW_ALL_LIMIT ? `Newest ${shown.length} of ${items.length}, grouped by day.` : "",
+    bodyHtml: notes + (shown.length ? renderNewGrouped(shown) + more : '<p class="muted">Nothing new to show yet.</p>'),
+  };
 }
 
 // ---- Right: "How far" ----
@@ -522,30 +566,47 @@ const barHtml = parts => {
   return vis.length ? `<div class="lr-bar" aria-hidden="true">${vis.map(([c, n]) => `<i class="${c}" style="flex:${n}"></i>`).join("")}</div>` : "";
 };
 
+function kdThreeGroups(segments, checkedVal, sources, stale) {
+  const segs = kdSegmentsFor(segments, stale);
+  const checkedKnown = sources?.reviews === "ok" || sources?.sweep === "ok";
+  if (!checkedKnown) {
+    return {
+      segs,
+      html: ['<span class="is-warn">good not known</span>', '<span class="is-warn">need work not known</span>', '<span class="is-warn">not checked not known</span>'].join(""),
+      text: "good not known · need work not known · not checked not known",
+    };
+  }
+  const good = segs.ready, needWork = segs.needs_work + segs.dangerous_open, notChecked = segs.not_checked;
+  const checkedNeed = Number.isSafeInteger(checkedVal) ? Math.max(0, Math.min(needWork, checkedVal - good)) : null;
+  const dangerNote = sources?.sweep === "ok" && segs.dangerous_open > 0 ? `, ${segs.dangerous_open} dangerous` : "";
+  const needSub = checkedNeed !== null && needWork > 0 ? ` (${checkedNeed} of them checked${dangerNote})`
+    : dangerNote ? ` (${dangerNote.slice(2)})` : "";
+  const needWord = needWork === 1 ? "needs" : "need";
+  const html = [
+    `<span><b>${good}</b> good</span>`,
+    `<span${segs.dangerous_open > 0 && sources?.sweep === "ok" ? ' class="is-bad"' : ""}><b>${needWork}</b> ${needWord} work${escapeHtml(needSub)}</span>`,
+    `<span><b>${notChecked}</b> not checked</span>`,
+  ].join("");
+  return {segs, html, text: `${good} good, ${needWork} ${needWord} work${needSub}, ${notChecked} not checked`};
+}
+
 function renderCourseOverviewRow(c) {
   const bits = [`<span><b>${c.online}</b> online</span>`,
     c.waiting === null ? '<span class="is-warn">written and waiting not known</span>' : `<span><b>${c.waiting}</b> written and waiting</span>`,
     `<span><b>${c.planned}</b> planned</span>`,
-    c.hasPlanList ? `<span><b>${c.onlyName}</b> only a name</span>` : "<span>no plan list</span>"];
-  if (c.hasOwnerStep) bits.push(c.ownerRead === null ? '<span class="is-warn">read by the owner not known</span>' : `<span><b>${c.ownerRead}</b> read by the owner</span>`);
+    c.hasPlanList ? `<span><b>${c.onlyName}</b> only a name</span>` : "<span>how many are planned is not written down</span>"];
+  if (c.hasOwnerStep) bits.push(c.ownerRead === null ? '<span class="is-warn">read by you not known</span>' : `<span><b>${c.ownerRead}</b> read by you</span>`);
   const bar = barHtml([["is-online", c.online], ["is-waiting", c.waiting || 0], ["is-planned", c.planned], ["is-rest", c.onlyName || 0]]);
   return `<li><a class="lr-course-link" href="${escapeHtml(courseHref(c.kind))}" data-detail-key="course:${escapeHtml(c.kind)}">`
     + `<div class="lr-course-head"><b>${escapeHtml(c.title)}</b><span class="lr-chev" aria-hidden="true">\u203A</span></div>${bar}<div class="lr-counts">${bits.join("")}</div></a></li>`;
 }
 
 function renderKubeDojoOverviewRow({kd, stale}) {
-  const src = object(kd.sources) || {}, tot = object(kd.totals) || {}, segs = kdSegmentsFor(tot.segments, stale);
-  const checkedKnown = src.reviews === "ok" || src.sweep === "ok", onlineKnown = src.deployment === "ok" && Number.isSafeInteger(tot.public);
-  const bits = [
-    onlineKnown ? `<span><b>${tot.public}</b> online</span>` : '<span class="is-warn">online not known</span>',
-    checkedKnown && Number.isSafeInteger(tot.checked) ? `<span><b>${tot.checked}</b> checked</span>` : '<span class="is-warn">checked not known</span>',
-    checkedKnown ? `<span><b>${segs.needs_work + segs.dangerous_open}</b> needs work</span>` : '<span class="is-warn">needs work not known</span>',
-    checkedKnown ? `<span><b>${segs.not_checked}</b> not checked</span>` : '<span class="is-warn">not checked not known</span>',
-  ];
-  if (src.sweep === "ok" && segs.dangerous_open > 0) bits.push(`<span class="is-bad"><b>${segs.dangerous_open}</b> dangerous open</span>`);
-  const bar = barHtml([["is-online", segs.ready], ["is-danger", segs.dangerous_open], ["is-planned", segs.needs_work], ["is-rest", segs.not_checked]]);
+  const src = object(kd.sources) || {}, tot = object(kd.totals) || {};
+  const g = kdThreeGroups(tot.segments, tot.checked, src, stale);
+  const bar = barHtml([["is-online", g.segs.ready], ["is-danger", g.segs.dangerous_open], ["is-needs-work", g.segs.needs_work], ["is-rest", g.segs.not_checked]]);
   return `<li><a class="lr-course-link" href="${escapeHtml(courseHref("kubedojo"))}" data-detail-key="course:kubedojo">`
-    + `<div class="lr-course-head"><b>KubeDojo</b><span class="lr-chev" aria-hidden="true">\u203A</span></div>${bar}<div class="lr-counts">${bits.join("")}</div></a></li>`;
+    + `<div class="lr-course-head"><b>KubeDojo</b><span class="lr-chev" aria-hidden="true">\u203A</span></div>${bar}<div class="lr-counts">${g.html}</div></a></li>`;
 }
 
 function renderHowFarColumn(state) {
@@ -602,19 +663,32 @@ function ownerReadCell(page, stale) {
   if (!s) return text("—", "lr-c muted");
   if (stale || s.status === "unknown") return text("Not known", "lr-c muted");
   if (s.status === "done") return td('<span class="lr-mark done" title="Read in the newest version" aria-hidden="true">✓</span>', "lr-c");
-  return text(s.status === "outdated" ? "Older version" : "Not yet", "lr-c muted");
+  return text(s.status === "outdated" ? "you read an older version" : "Not yet", "lr-c muted");
 }
+
+function textStepCell(page) {
+  const step = ["write", "draft", "first_draft"].map(id => list(page.steps).find(s => s?.id === id)).find(Boolean);
+  if (!isPublic(page) && list(page.pulls).length > 0 && step?.status !== "done") {
+    return td('<span class="lr-mark next" title="Written and waiting" aria-hidden="true">✎</span>', "lr-c");
+  }
+  return step ? td(markHtml(step), "lr-c") : text("—", "lr-c muted");
+}
+
+const COURSE_LEGEND = '<p class="lr-legend"><span><span class="lr-mark done" aria-hidden="true">✓</span> done</span>'
+  + '<span><span class="lr-mark next" aria-hidden="true">✎</span> written and waiting</span>'
+  + '<span><span class="lr-mark wait" aria-hidden="true">·</span> not yet</span>'
+  + '<span><span class="lr-mark open" aria-hidden="true">!</span> needs a second look</span></p>';
 
 function renderCourseTable(course, pages, state, now, showAll, allUrl) {
   const ordered = sortCoursePages(pages, course.kind), shown = showAll ? ordered : ordered.slice(0, COURSE_PREVIEW_LIMIT);
-  const headers = ["Lesson", "Plan", "Text", ...(course.hasSoundStep ? ["Sound"] : []), "Checked", "Online", ...(course.hasOwnerStep ? ["Read by the owner"] : [])];
+  const headers = ["Lesson", "Plan", "Text", ...(course.hasSoundStep ? ["Sound"] : []), "Checked", "Online", ...(course.hasOwnerStep ? ["Read by you"] : [])];
   const rows = shown.map(p => {
     const prUrl = p.openChangeOnly ? waitingMetaFor(p, p.pulls, state, now).prs[0]?.url : null;
     const href = p.openChangeOnly && safeHttpUrl(prUrl) ? safeHttpUrl(prUrl) : lessonHref(p.kind, p.slug);
     const ext = p.openChangeOnly && safeHttpUrl(prUrl) ? ' target="_blank" rel="noopener noreferrer"' : "";
     const cells = [
       td(`<a href="${escapeHtml(href)}"${ext}>${titleHtml(pageTitle(p))}</a>`),
-      stepCell(p, ["plan", "scenes", "sources"]), stepCell(p, ["write", "draft", "first_draft"]),
+      stepCell(p, ["plan", "scenes", "sources"]), textStepCell(p),
       ...(course.hasSoundStep ? [stepCell(p, ["sound"])] : []),
       checkedCell(p), onlineCell(p, state, now),
       ...(course.hasOwnerStep ? [ownerReadCell(p, state.pagesStale)] : []),
@@ -624,7 +698,7 @@ function renderCourseTable(course, pages, state, now, showAll, allUrl) {
   const head = `<thead><tr>${headers.map((h, i) => `<th${i > 0 && h !== "Online" ? ' class="lr-c"' : ""}>${escapeHtml(h)}</th>`).join("")}</tr></thead>`;
   const more = !showAll && ordered.length > COURSE_PREVIEW_LIMIT
     ? `<a class="lr-all-link" href="${escapeHtml(allUrl)}"><span>All ${ordered.length}</span><span aria-hidden="true">\u203A</span></a>` : "";
-  return `<div class="lr-table-wrap"><table class="lr-table">${head}<tbody>${rows}</tbody></table></div>${more}`;
+  return `<div class="lr-table-wrap"><table class="lr-table">${head}<tbody>${rows}</tbody></table></div>${COURSE_LEGEND}${more}`;
 }
 
 function buildWorkflowParts(course) {
@@ -638,21 +712,14 @@ function buildWorkflowParts(course) {
 
 const courseSummaryText = c => [
   `${c.online} online`, c.waiting === null ? "written and waiting not known" : `${c.waiting} written and waiting`,
-  `${c.planned} planned`, c.hasPlanList ? `${c.onlyName} only a name` : "no list of what is planned",
-  ...(c.hasOwnerStep ? [c.ownerRead === null ? "read by the owner not known" : `${c.ownerRead} read by the owner`] : []),
+  `${c.planned} planned`, c.hasPlanList ? `${c.onlyName} only a name` : "how many are planned is not written down",
+  ...(c.hasOwnerStep ? [c.ownerRead === null ? "read by you not known" : `${c.ownerRead} read by you`] : []),
 ].join(" · ");
 
 function renderKubeDojoCourse({kd, pages, stale}, rest) {
-  const src = object(kd.sources) || {}, tot = object(kd.totals) || {}, segs = kdSegmentsFor(tot.segments, stale);
+  const src = object(kd.sources) || {}, tot = object(kd.totals) || {};
   const tracks = list(kd.tracks).filter(object), bySlug = new Map(pages.map(p => [p.slug, p]));
-  const onlineKnown = src.deployment === "ok" && Number.isSafeInteger(tot.public);
-  const checkedKnown = src.reviews === "ok" || src.sweep === "ok";
-  const summary = [
-    onlineKnown ? `${tot.public} online` : "online not known",
-    checkedKnown && Number.isSafeInteger(tot.checked) ? `${tot.checked} checked` : "checked not known",
-    checkedKnown ? `${segs.needs_work + segs.dangerous_open} needs work` : "needs work not known",
-    checkedKnown ? `${segs.not_checked} not checked` : "not checked not known",
-  ].join(" · ");
+  const summary = kdThreeGroups(tot.segments, tot.checked, src, stale).text;
   if (rest[0] === "part" && rest[1]) {
     const track = tracks.find(t => t.id === rest[1]);
     if (!track) return {notFound: true, title: "Part not found", message: "This KubeDojo part is not in the current list."};
@@ -670,18 +737,11 @@ function renderKubeDojoCourse({kd, pages, stale}, rest) {
       bodyHtml: `<div class="lr-table-wrap"><table class="lr-table"><thead><tr><th>Lesson</th><th class="lr-c">Checked</th><th class="lr-c">Lab</th><th>Needs</th></tr></thead><tbody>${rows}</tbody></table></div>${more}`};
   }
   const cards = tracks.map(t => {
-    const ts = kdSegmentsFor(t.segments, stale);
-    const bits = [
-      Number.isSafeInteger(t.public) ? `${t.public} online` : "online not known",
-      checkedKnown && Number.isSafeInteger(t.checked) ? `${t.checked} checked` : "checked not known",
-      checkedKnown ? `${ts.needs_work + ts.dangerous_open} needs work` : "needs work not known",
-      checkedKnown ? `${ts.not_checked} not checked` : "not checked not known",
-      ...(src.sweep === "ok" && t.dangerous_open > 0 ? [`${t.dangerous_open} dangerous open`] : []),
-    ];
+    const g = kdThreeGroups(t.segments, t.checked, src, stale);
     return `<a class="lr-part" href="${escapeHtml(courseHref("kubedojo", "part", t.id))}">`
       + `<div class="lr-part-head"><b>${escapeHtml(t.title)}</b><span class="muted">${escapeHtml(count(t.lessons, "lesson", "lessons"))}</span></div>`
-      + barHtml([["is-online", ts.ready], ["is-danger", ts.dangerous_open], ["is-planned", ts.needs_work], ["is-rest", ts.not_checked]])
-      + `<div class="lr-counts">${bits.map(b => `<span>${escapeHtml(b)}</span>`).join("")}</div></a>`;
+      + barHtml([["is-online", g.segs.ready], ["is-danger", g.segs.dangerous_open], ["is-needs-work", g.segs.needs_work], ["is-rest", g.segs.not_checked]])
+      + `<div class="lr-counts">${g.html}</div></a>`;
   }).join("");
   const extra = object(kd.excluded)?.parked_uk
     ? `<details class="lr-fold"><summary>Parked Ukrainian pages (${kd.excluded.parked_uk})</summary><p class="muted">Ukrainian pages on KubeDojo stand apart from the English lesson totals.</p></details>` : "";
@@ -771,13 +831,14 @@ function renderPoints(step) {
   const points = list(step.points).filter(object);
   if (!points.length) return "";
   const sum = object(step.points_summary), total = Number.isSafeInteger(sum?.total) ? sum.total : points.length;
-  const open = Number.isSafeInteger(sum?.open) ? `, ${sum.open} still open` : "";
+  const openCount = Number.isSafeInteger(sum?.open) ? sum.open : points.filter(pt => pt.disposition === "open").length;
+  const openLabel = openCount > 0 ? `${openCount} still open` : "all settled";
   const rows = points.map(pt => {
     const disp = Object.hasOwn(DISPOSITIONS, pt.disposition ?? "") ? DISPOSITIONS[pt.disposition] : words(pt.disposition) || "not known";
     const more = [pt.place, pt.why, pt.reason ? `Reason: ${pt.reason}` : ""].filter(Boolean);
     return `<li>${titleHtml(String(pt.said || pt.issue || pt.summary || pt.word || ""))} <b>(${escapeHtml(disp)})</b>${more.map(l => `<br><span class="muted">${titleHtml(String(l))}</span>`).join("")}</li>`;
   }).join("");
-  return `<details><summary>${count(total, "point", "points")} found${open}</summary><ul class="lr-points">${rows}</ul></details>`;
+  return `<details class="lr-fold"><summary>${escapeHtml(stepName(step))}: ${escapeHtml(count(total, "point", "points"))}, ${escapeHtml(openLabel)}</summary><ul class="lr-points">${rows}</ul></details>`;
 }
 
 function renderPeopleAndFindings(page, now) {
@@ -788,12 +849,7 @@ function renderPeopleAndFindings(page, now) {
       if (!ids.includes(s.id)) continue;
       for (const w of list(s.who)) { const m = modelName(w); if (m && !people.includes(m)) people.push(m); }
       if (s.when) whens.push(s.when);
-      const pts = list(s.points).filter(object), sum = object(s.points_summary);
-      if (pts.length || Number.isSafeInteger(sum?.total)) {
-        const total = Number.isSafeInteger(sum?.total) ? sum.total : pts.length;
-        notes.push(`${stepName(s)}: ${count(total, "point", "points")}${Number.isSafeInteger(sum?.open) ? `, ${sum.open} still open` : ""}`);
-      } else if (s.status === "done" && (s.when || list(s.who).length)) notes.push(`${stepName(s)}: passed`);
-      else if (s.status === "read") notes.push(`${stepName(s)}: read, points not recorded yet`);
+      if (s.status === "read") notes.push(`${stepName(s)}: read, points not recorded yet`);
     }
     const latest = whens.sort().at(-1);
     return {people, day: latest ? readerDay(latest, now) : "", notes};
@@ -803,20 +859,26 @@ function renderPeopleAndFindings(page, now) {
   const read = gather(["teacher_read", "teacher_reread", "ukrainian_check", "ukrainian_review", "language_check", "source_check", "fact_check", "final_read", "owner_read"]);
   const line = g => (g.people.length ? `${names(g.people)}${g.day ? ` (${g.day})` : ""}` : "Not recorded");
   const allPoints = steps.filter(s => list(s.points).length > 0).map(renderPoints).join("");
+  const extraNote = !allPoints ? (read.notes.length ? `<p>${escapeHtml(read.notes.join(" · "))}</p>` : '<p class="muted">No reading findings recorded.</p>')
+    : (read.notes.length ? `<p>${escapeHtml(read.notes.join(" · "))}</p>` : "");
   return `<div class="lr-section"><h3>Who worked on it and what they found</h3><dl class="lr-facts">`
     + `<dt>Wrote</dt><dd>${escapeHtml(line(wrote))}</dd><dt>Edited</dt><dd>${escapeHtml(line(edited))}</dd>`
     + `<dt>Read and checked</dt><dd>${escapeHtml(line(read))}</dd></dl>`
-    + (read.notes.length ? `<p>${escapeHtml(read.notes.join(" · "))}</p>` : '<p class="muted">No reading findings recorded.</p>')
-    + `${allPoints}</div>`;
+    + `${extraNote}${allPoints}</div>`;
 }
 
-function renderVersions(page, work, now) {
+function renderVersions(page, work, now, hasOpenUnpublished = false) {
   const out = [];
   if (!isCoverage(page)) {
     const sel = object(page.versions?.selected);
-    const cur = sel ? `<b>Version ${escapeHtml(sel.version)}</b>${sel.date ? ` · ${escapeHtml(readerDay(sel.date, now))}` : ""}${sel.change ? ` · ${escapeHtml(cleanHeadline(sel.change))}` : ""}` : "<b>Version not recorded</b>";
-    const kept = list(page.versions?.kept).map(r => `<li>${escapeHtml(r.state || "previous")} · v${escapeHtml(r.version)}${r.date ? ` · ${escapeHtml(readerDay(r.date, now))}` : ""}${r.change ? ` · ${escapeHtml(cleanHeadline(r.change))}` : ""}</li>`).join("");
-    out.push(`<p>${cur}</p>${kept ? `<ul aria-label="Earlier versions">${kept}</ul>` : ""}`);
+    if (sel || !hasOpenUnpublished) {
+      const cur = sel ? `<b>Version ${escapeHtml(sel.version)}</b>${sel.date ? ` · ${escapeHtml(readerDay(sel.date, now))}` : ""}${sel.change ? ` · ${escapeHtml(cleanHeadline(sel.change))}` : ""}` : "<b>Version not recorded</b>";
+      const kept = list(page.versions?.kept).map(r => {
+        const st = r.state === "former" ? "earlier" : (r.state || "earlier");
+        return `<li>${escapeHtml(st)} · v${escapeHtml(r.version)}${r.date ? ` · ${escapeHtml(readerDay(r.date, now))}` : ""}${r.change ? ` · ${escapeHtml(cleanHeadline(r.change))}` : ""}</li>`;
+      }).join("");
+      out.push(`<p>${cur}</p>${kept ? `<ul aria-label="Earlier versions">${kept}</ul>` : ""}`);
+    }
   }
   for (const item of list(work).filter(object)) {
     const url = safeHttpUrl(item.url), title = cleanHeadline(item.title || "") || `open change ${item.number}`;
@@ -910,7 +972,8 @@ function pageActions(page, now) {
 function renderStepsFold(page, now) {
   const steps = list(page.steps).filter(object);
   if (!steps.length) return "";
-  const done = steps.filter(s => s.status === "done").length;
+  const open = openSteps(page);
+  const labelText = open.length ? `Steps and proofs (open: ${open.map(stepName).join(", ")})` : "Steps and proofs";
   const rows = steps.map(s => {
     const [, label] = STATUSES[statusOf(s)], who = list(s.who).map(modelName);
     const actual = !s.when && !s.proof && !who.length
@@ -923,7 +986,7 @@ function renderStepsFold(page, now) {
       + (isCoverage(page) ? "" : `<dl class="lr-facts"><dt>Planned</dt><dd>${escapeHtml(object(s.planned)?.title || s.title || "Not known")}</dd><dt>Actual</dt><dd>${actual}</dd><dt>Difference</dt><dd>${escapeHtml(differenceText(s, steps))}</dd></dl>`)
       + `${promptHtml}${page.canRequest && s.requestable ? actionBtn("redo", s.id) : ""}</div></li>`;
   }).join("");
-  return `<details class="lr-fold" data-detail-key="steps"><summary>Steps and proofs (${done} of ${steps.length} done)</summary><ol class="lr-steps">${rows}</ol></details>`;
+  return `<details class="lr-fold" data-detail-key="steps"><summary>${escapeHtml(labelText)}</summary><ol class="lr-steps">${rows}</ol></details>`;
 }
 
 function renderBackgroundFold(page) {
@@ -938,7 +1001,7 @@ function renderBackgroundFold(page) {
 const LIVE_SOURCE_LABELS = Object.freeze({files: "Our files", tasks: "Work list", messages: "Messages", history: "Page history", github: "GitHub"});
 
 function liveHtml(live, silent = null, now = Date.now()) {
-  if (!live) return '<p class="warn">Live updates did not answer. Showing the stored reading.</p>';
+  if (!live) return silent ? `<p class="warn">${escapeHtml(silent)}</p>` : "";
   const warnings = list(live.sources).filter(s => s?.state !== "ok").map(s => {
     const label = Object.hasOwn(LIVE_SOURCE_LABELS, s.id ?? "") ? LIVE_SOURCE_LABELS[s.id] : "A source";
     const from = s.read_at ? ` Last reading from ${readerClock(s.read_at, now)}.` : "";
@@ -954,22 +1017,35 @@ function withWork(data) {
   return page && busy ? {...page, next_action: mark(page.next_action), steps: list(page.steps).map(s => (object(s) ? {...s, next_action: mark(s.next_action)} : s))} : page;
 }
 
+function openWaitingHeader(page, workItems, pulls, detailRunning, state, now) {
+  const allNums = [...new Set([...list(pulls), ...workItems.map(w => w.number).filter(Number.isSafeInteger)])];
+  const meta = waitingMetaFor(page, allNums, state, now);
+  const workDates = workItems.map(w => w.changed_at).filter(Boolean).sort();
+  const dayLabel = meta.dayLabel && meta.dayLabel !== "day not known" ? meta.dayLabel : (workDates[0] ? readerDay(workDates[0], now) : "");
+  const activeWho = list(detailRunning).filter(r => r?.what === "task" && r.state === "running").map(r => displayWho(r.who)).filter(Boolean);
+  const whoLabel = activeWho.length ? names([...new Set(activeWho)]) : meta.whoLabel;
+  const sinceText = dayLabel ? `waits since ${dayLabel}` : "waits";
+  const whoText = whoLabel === "nobody" ? "Nobody has it." : whoLabel === "not known" ? "Who has it is not known." : whoLabel === "in work" ? "Somebody is working on it." : `${whoLabel} has it.`;
+  const links = allNums.map(n => {
+    const w = workItems.find(x => x.number === n), pr = meta.prs.find(x => x.number === n);
+    const url = safeHttpUrl(w?.url) || safeHttpUrl(pr?.url) || (content.files ? `${content.files}/pull/${n}` : null);
+    const label = cleanHeadline(w?.title || pr?.title || "") || `open change ${n}`;
+    return url ? `<a class="lr-primary-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${titleHtml(label)} ↗</a>` : `<span class="lr-tag">${titleHtml(label)}</span>`;
+  }).join(" ");
+  return `<p><b>Written, ${escapeHtml(sinceText)}. ${escapeHtml(whoText)}</b></p>${links}`;
+}
+
 function lessonDetailSpec(parts, state, now) {
   const rawKind = parts[0] || "", kind = rawKind === "bio" ? "life" : rawKind === "hist" ? "history" : rawKind, slug = parts.slice(1).join("/");
   if (!kind || !slug) return {notFound: true, title: "Lesson not found", message: "The address does not name a lesson."};
   const key = `${kind}/${slug}`, detail = state.detailKey === key ? state.detail : null;
+  const actPulls = list(object(state.activity?.pulls)?.[routeOf(kind, slug)] || object(state.activity?.pulls)?.[key]);
   if (!detail) {
     if (state.detailKey === key && state.detailError) {
-      const pulls = list(object(state.activity?.pulls)?.[routeOf(kind, slug)] || object(state.activity?.pulls)?.[key]);
-      if (pulls.length) {
-        const meta = waitingMetaFor({kind, slug, running: false}, pulls, state, now);
-        const links = meta.prNumbers.map(n => {
-          const pr = meta.prs.find(x => x.number === n), url = safeHttpUrl(pr?.url) || (content.files ? `${content.files}/pull/${n}` : null);
-          const label = cleanHeadline(pr?.title || "") || `open change ${n}`;
-          return url ? `<a class="lr-primary-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${titleHtml(label)} ↗</a>` : escapeHtml(label);
-        }).join(" ");
+      if (actPulls.length) {
         return {title: pageTitle({kind, slug}), headingBadgeHtml: `<a class="lr-tag" href="${escapeHtml(courseHref(kind))}">${escapeHtml(kind)}</a>`,
-          bodyHtml: `<p class="muted">Written and waiting as an open change (${escapeHtml([meta.dayLabel, meta.whoLabel].filter(Boolean).join(" · "))}).</p>${links}`};
+          bodyHtml: openWaitingHeader({kind, slug, running: false}, [], actPulls, [], state, now)
+            + '<div class="lr-section"><h3>What comes next</h3><p>Read, checked, put online.</p></div>'};
       }
       return {notFound: true, title: "Lesson not found", message: failureText(state.detailError, true)};
     }
@@ -978,15 +1054,20 @@ function lessonDetailSpec(parts, state, now) {
   const page = withWork(detail);
   if (!page) return {notFound: true, title: "Lesson not found", message: "This lesson is not in the current records."};
   const address = publicAddress(page);
+  const workItems = list(detail.work).filter(object);
+  const hasOpenUnpublished = !isPublic(page) && (workItems.length > 0 || actPulls.length > 0);
   const primaryLink = isPublic(page) && address
-    ? `<a class="lr-primary-link" href="${escapeHtml(address)}" target="_blank" rel="noopener noreferrer">Open the public page ↗</a>` : '<p class="muted">Not online yet.</p>';
+    ? `<a class="lr-primary-link" href="${escapeHtml(address)}" target="_blank" rel="noopener noreferrer">Open the public page ↗</a>`
+    : hasOpenUnpublished ? openWaitingHeader(page, workItems, actPulls, detail.running, state, now)
+    : '<p class="muted">Not online yet.</p>';
   const courseLink = `<a class="lr-tag" href="${escapeHtml(courseHref(isCoverage(page) ? "kubedojo" : page.kind))}">${escapeHtml(isCoverage(page) ? "KubeDojo" : page.kind_title || page.kind)}</a>`;
-  const liveNotice = detail.live || state.detailLiveError ? liveHtml(object(detail.live), state.detailLiveError, now) : "";
+  const liveNotice = state.detailWarming ? "" : (detail.live || state.detailLiveError ? liveHtml(object(detail.live), state.detailLiveError, now) : "");
   const staleNotice = detail.stale ? `<p class="warn">${escapeHtml(oldReadingLine(detail.collected_at, now))}</p>` : "";
-  const nextHtml = isCoverage(page) ? "" : `<div class="lr-section"><h3>What comes next</h3>${renderRunning(detail, now)}<p>${escapeHtml(list(detail.work).length ? "Follow the open change above." : nextText(page))}</p>${pageActions(page, now)}</div>`;
+  const nextLine = hasOpenUnpublished ? "Read, checked, put online." : list(detail.work).length ? "Follow the open change above." : nextText(page);
+  const nextHtml = isCoverage(page) ? "" : `<div class="lr-section"><h3>What comes next</h3>${renderRunning(detail, now)}<p>${escapeHtml(nextLine)}</p>${pageActions(page, now)}</div>`;
   return {
     title: pageTitle(page), headingBadgeHtml: courseLink,
-    bodyHtml: staleNotice + liveNotice + primaryLink + renderVersions(page, detail.work, now)
+    bodyHtml: staleNotice + liveNotice + primaryLink + renderVersions(page, detail.work, now, hasOpenUnpublished)
       + (isCoverage(page) ? "" : renderPeopleAndFindings(page, now)) + nextHtml
       + renderStepsFold(page, now) + renderChanges(detail, now) + renderPlaces(page, now) + renderBackgroundFold(page),
   };
@@ -1008,7 +1089,7 @@ function renderPlanRef(data) {
   if (!kinds.length) return '<p class="muted">No plan could be read.</p>';
   return table(["Course", "In the plan", "No files yet", "Outside the plan", "Merged, not online"], kinds.map(k => {
     const p = object(k.plan_comparison) || {}, ok = p.plan_list_available === true;
-    return [td(`<a href="${escapeHtml(courseHref(k.kind))}">${escapeHtml(k.title || k.kind)}</a>`), text(ok ? p.planned_total : "no plan list"),
+    return [td(`<a href="${escapeHtml(courseHref(k.kind))}">${escapeHtml(k.title || k.kind)}</a>`), text(ok ? p.planned_total : "how many are planned is not written down"),
       text(ok ? p.planned_without_files : "not known"), text(ok ? p.unplanned_public_count : "not known"), text(p.merged_not_public_count ?? "not known")];
   }), true);
 }
@@ -1110,14 +1191,14 @@ function boot() {
   const state = {
     pages: null, pagesReading: null, pagesStale: false, pagesError: null,
     activity: null, activityError: null, journal: null, journalError: null, prs: null, brief: null,
-    detailKey: null, detail: null, detailError: null, detailLiveError: null, detailStoredOnly: false, ordersRevision: 0,
+    detailKey: null, detail: null, detailError: null, detailLiveError: null, detailWarming: false, detailStoredOnly: false, ordersRevision: 0,
   };
   const initialHash = resolveInitialHash(location.search, location.hash);
   if (initialHash && initialHash !== location.hash) {
     if (typeof history?.replaceState === "function") history.replaceState(null, "", `/pages${initialHash}`);
     else location.hash = initialHash;
   }
-  let router = null, detailBusy = false, wakeTimer = null;
+  let router = null, detailBusy = false, wakeTimer = null, detailWakeTimer = null;
 
   function paintOverview(now = Date.now()) {
     const fresh = state.pagesReading ? panelFreshness(state.pagesReading, now) : null;
@@ -1156,7 +1237,8 @@ function boot() {
     if (detailBusy) return;
     detailBusy = true;
     if (state.detailKey !== key) {
-      Object.assign(state, {detailKey: key, detail: null, detailError: null, detailLiveError: null, detailStoredOnly: false});
+      if (detailWakeTimer) { clearTimeout(detailWakeTimer); detailWakeTimer = null; }
+      Object.assign(state, {detailKey: key, detail: null, detailError: null, detailLiveError: null, detailWarming: false, detailStoredOnly: false});
       state.ordersRevision += 1;
     }
     const storedUrl = `${DETAIL_URL}/${encodeURIComponent(kind)}/${encodeURIComponent(slug)}`;
@@ -1166,16 +1248,25 @@ function boot() {
       if (livePoll && state.detail?.live?.revision) {
         const res = await Machinery.fetchJson(`${liveBase}?known=${encodeURIComponent(state.detail.live.revision)}`);
         if (state.detailKey !== key) return;
-        state.detailLiveError = null; state.detail = res.data.unchanged === true ? {...state.detail, ...res.data} : res.data; repaint(); return;
+        state.detailLiveError = null; state.detailWarming = false;
+        state.detail = res.data.unchanged === true ? {...state.detail, ...res.data} : res.data; repaint(); return;
       }
       try {
         const liveRes = await Machinery.fetchJson(liveBase);
         if (state.detailKey !== key) return;
-        state.detail = liveRes.data; state.detailError = null; state.detailLiveError = null; state.detailStoredOnly = false;
+        state.detail = liveRes.data; state.detailError = null; state.detailLiveError = null; state.detailWarming = false; state.detailStoredOnly = false;
       } catch (liveErr) {
         if (state.detailKey !== key) return;
-        if (/HTTP 404/.test(String(liveErr?.message))) state.detailStoredOnly = true;
-        else state.detailLiveError = failureText(liveErr, true);
+        const msg = String(liveErr?.message || liveErr);
+        if (/HTTP 404/.test(msg)) {
+          state.detailStoredOnly = true; state.detailLiveError = null; state.detailWarming = false;
+        } else if (/HTTP 503/.test(msg)) {
+          // Live reader warms in the background (~1.5s); show stored page calmly without an error banner.
+          state.detailWarming = true; state.detailLiveError = null;
+          if (!detailWakeTimer) detailWakeTimer = setTimeout(() => { detailWakeTimer = null; lookAgain(); }, LIVE_WAKE_MS);
+        } else {
+          state.detailWarming = false; state.detailLiveError = failureText(liveErr, true);
+        }
         if (!state.detail) { const snap = await Machinery.fetchJson(storedUrl); if (state.detailKey !== key) return; state.detail = snap.data; state.detailError = null; }
       }
       repaint();
@@ -1225,11 +1316,7 @@ function boot() {
     views: {
       list(parts) {
         const now = Date.now();
-        if (parts[0] === "new") {
-          const items = collectNewItems(state, now);
-          return {title: items.length ? `New: ${items.length}` : "New",
-            bodyHtml: journalNotice(state) + (items.length ? `<ul class="lr-list">${items.map(renderNewRow).join("")}</ul>` : '<p class="muted">Nothing new to show yet.</p>')};
-        }
+        if (parts[0] === "new") return newListViewSpec(parts.slice(1), state, now);
         if (parts[0] === "course") return courseDetailSpec(parts.slice(1), state, now);
         if (parts[0] === "steps") return {title: "The steps", bodyHtml: renderStepsRef(state.pages)};
         if (parts[0] === "plan") return {title: "The plan", bodyHtml: renderPlanRef(state.pages)};
@@ -1257,11 +1344,6 @@ function boot() {
   });
   el("refresh-retry")?.addEventListener?.("click", () => { loadAll(); });
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") lookAgain(); });
-  const initialRoute = router.current();
-  if (initialRoute && (initialRoute.kind === "lesson" || initialRoute.kind === "page") && initialRoute.parts.length >= 2) {
-    const k = initialRoute.parts[0] === "bio" ? "life" : initialRoute.parts[0] === "hist" ? "history" : initialRoute.parts[0];
-    loadLessonDetail(k, initialRoute.parts.slice(1).join("/"));
-  }
   loadAll();
   setInterval(loadAll, Machinery.REFRESH_MS);
   setInterval(lookAgain, LIVE_EVERY_MS);
