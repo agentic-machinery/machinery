@@ -201,35 +201,42 @@ assert.equal(count(true, "runs_out").runsOut, 1);
 
 
 def test_computer_tokens_appear_by_their_account_without_changing_quota() -> None:
-    """Defect class: owner-computer tokens attach to the wrong account or feed measured quota cells."""
+    """Defect class: owner-computer tokens leak into quota readings, drop a computer, or open unrequested."""
     script = r"""
 const assert = require("node:assert/strict"), fs = require("node:fs");
 const Machinery = require(process.argv[1]), html = fs.readFileSync(process.argv[2], "utf8");
 const inline = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1];
-const renderOwnComputerUsage = new Function("Machinery",
-  inline.split("\nlet ownReports;")[0] + "\nreturn renderOwnComputerUsage;")(Machinery);
+const {renderAccounts, renderOwnComputerUsage} = new Function("Machinery",
+  inline.split("\nlet ownReports")[0] + "\nreturn {renderAccounts, renderOwnComputerUsage};")(Machinery);
 const now = Date.now();
 Date.now = () => now;
-const account = (pool, name) => ({pool, account: name, used_pct: 25, reading: {status: "fresh", age_s: 0}});
+const account = (pool, name) => ({pool, account: name, used_pct: 25, verdict: "ok",
+  resets_at: new Date(now + 86400000).toISOString(), reading: {status: "fresh", age_s: 0}});
 const pace = {state: "fresh", age_s: 0, bound_s: 900,
   accounts: [account("claude:a", "Claude a"), account("codex:a", "Codex a"), account("codex:b", "Codex b")]};
 const reading = {receivedAt: now, ageHeader: "0"};
 const reports = {
   accounts: {"claude:a": {input: 11, output: 44, cache_read: 33, cache_write: 22},
     "codex:a": {input: 77, output: 0, cache_read: 1, cache_write: 0}},
-  computers: [{computer: "own-mac", availability: "available"}, {computer: "own-windows", availability: "missing"}],
+  computers: [
+    {computer: "own-mac", availability: "available"},
+    {computer: "own-windows", availability: "missing"},
+    {computer: "own-linux", availability: "partial"},
+  ],
 };
-const page = Machinery.renderPaceTable(pace, reading, now, null, null, model => renderOwnComputerUsage(model, reports));
-const baseline = Machinery.renderPaceTable(pace, reading, now);
-const row = (page, pool) => page.match(new RegExp(`<tr[^>]*data-pool="${pool}"[^>]*>[\\s\\S]*?</tr>`))[0];
-assert.match(row(page, "claude:a"), /11 input · 44 output · 33 cache read · 22 cache write/);
-assert.match(row(page, "codex:a"), /77 input · 0 output · 1 cache read · 0 cache write/);
-assert.match(row(page, "codex:b"), /No tokens reported for this account/);
-assert.match(page, /Windows · no report file yet/);
+const accountsHtml = renderAccounts(pace, reading, now, null, null);
+const computersHtml = renderOwnComputerUsage(reports);
+assert.match(computersHtml, /^<details class="budget-fold"[^>]*>/);
+assert.doesNotMatch(computersHtml, /<details[^>]* open\b/);
+assert.match(computersHtml, /1\/3 reporting · 2 accounts/);
+assert.match(computersHtml, /Claude a[\s\S]*11 input · 44 output · 33 cache read · 22 cache write/);
+assert.match(computersHtml, /Codex a[\s\S]*77 input · 0 output · 1 cache read · 0 cache write/);
+assert.match(computersHtml, /Windows · no report file yet/);
+assert.match(computersHtml, /own-linux · partial reports/);
 for (const pool of ["claude:a", "codex:a", "codex:b"]) {
-  const measured = page => row(page, pool).split("</td>").slice(1).join("</td>");
-  assert.equal(measured(page), measured(baseline));
-  assert.match(measured(page), /75%/);
+  const card = accountsHtml.match(new RegExp(`<details[^>]*data-pool="${pool}"[^>]*>[\\s\\S]*?</details>`))[0];
+  assert.match(card, /75 % left/);
+  assert.doesNotMatch(card, /11 input|77 input/);
 }
 """
     result = subprocess.run(
@@ -241,35 +248,41 @@ for (const pool of ["claude:a", "codex:a", "codex:b"]) {
 
 
 def test_slow_computer_reports_enrich_the_already_rendered_account_table() -> None:
-    """Defect class: the optional-source deadline discards a healthy report or a slow report delays quota rendering."""
+    """Defect class: a slow computer report delays quota rendering or fails to fill the closed Computers list."""
     script = r"""
 const assert = require("node:assert/strict"), fs = require("node:fs");
 const Machinery = require(process.argv[1]), html = fs.readFileSync(process.argv[2], "utf8");
 const inline = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1];
-const content = {innerHTML: ""};
-globalThis.document = {getElementById: id => id === "brief-pace-content" ? content : null};
+const elements = {
+  "brief-pace-content": {innerHTML: ""},
+  "prepaid-credits-content": {innerHTML: ""},
+  "computers-content": {innerHTML: ""},
+};
+globalThis.document = {getElementById: id => elements[id] || null, querySelectorAll: () => []};
 const reply = data => ({ok: true, text: async () => JSON.stringify(data),
   headers: {get: name => name === "X-Snapshot-Age-S" ? "0" : null}});
 const report = Promise.withResolvers();
-const account = {pool: "claude:a", account: "Claude a", used_pct: 25, reading: {status: "fresh", age_s: 0}};
+const account = {pool: "claude:a", account: "Claude a", used_pct: 25, verdict: "ok",
+  resets_at: new Date(Date.now() + 86400000).toISOString(), reading: {status: "fresh", age_s: 0}};
 globalThis.fetch = async url => {
   if (url === "/api/fleet/seats?view=own-computers") return report.promise;
   if (url === "/api/state/pace/v1") return reply({state: "fresh", age_s: 0, bound_s: 900, accounts: [account]});
   if (url.startsWith("/api/state/routing-budget")) return reply({subscriptions: {providers: []}});
-  return reply({state: "ok"});
+  return reply({state: "ok", credit_pools: []});
 };
 const runner = new Function("Machinery", inline.split("runner.start();")[0] + "return runner;")(Machinery);
 (async () => {
   await runner.refreshAll();
-  assert.match(content.innerHTML, /75% left/);
-  assert.doesNotMatch(content.innerHTML, /181 input/);
+  assert.match(elements["brief-pace-content"].innerHTML, /75 % left/);
+  assert.match(elements["computers-content"].innerHTML, /loading/);
+  assert.doesNotMatch(elements["computers-content"].innerHTML, /181 input/);
   report.resolve(reply({own_computers: {
     accounts: {"claude:a": {input: 181, output: 22, cache_read: 33, cache_write: 44}},
     computers: [{computer: "own-mac", availability: "available"}],
   }}));
   await new Promise(resolve => setImmediate(resolve));
-  assert.match(content.innerHTML, /181 input · 22 output · 33 cache read · 44 cache write/);
-  assert.match(content.innerHTML, /75% left/);
+  assert.match(elements["computers-content"].innerHTML, /181 input · 22 output · 33 cache read · 44 cache write/);
+  assert.match(elements["brief-pace-content"].innerHTML, /75 % left/);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
     result = subprocess.run(

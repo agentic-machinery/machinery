@@ -2163,3 +2163,371 @@ def test_uv_cache_git_marker_mutated_before_apply_stays(inventory, monkeypatch):
     assert report["rows"][0]["decision"] == "preserve"
     assert report["rows"][0]["reason"] == "proof_changed"
     assert path.is_dir()
+
+
+def test_borrowed_object_targets_skips_provably_empty_unreadable_dir_and_names_others(inventory, monkeypatch):
+    """Defect class (#3198): an empty mode-0000 dir on ext4/xfs/tmpfs spoils borrower discovery, or non-empty/other unreadable dirs go unnamed."""
+    donor = inventory.make(name="impl-8755-donor")
+    bare = donor / "nested.git"
+    subprocess.run(["git", "init", "-q", "--bare", "--template=", str(bare)], check=True)
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 3 * 86400))
+    blocked_empty = inventory.root / "blocked-empty"
+    blocked_empty.mkdir()
+    blocked_nonempty = inventory.root / "blocked-nonempty"
+    (blocked_nonempty / "sub").mkdir(parents=True)
+    blocked_objects = inventory.root / "repo-dir" / "objects"
+    blocked_objects.mkdir(parents=True)
+    blocked_info = inventory.root / "other-dir" / "info"
+    blocked_info.mkdir(parents=True)
+    try:
+        # 1. Empty mode-0000 dir (st_nlink == 2) on ext4/xfs/tmpfs does not spoil completeness.
+        os.chmod(blocked_empty, 0o000)
+        for fs_type in ("ext4", "xfs", "tmpfs"):
+            monkeypatch.setattr(sweep.topology, "_fs_type_for_path", lambda _p, t=fs_type: t)
+            pairs, complete = sweep.borrowed_object_targets(inventory.root)
+            assert complete is True and pairs == []
+            assert sweep._BORROWER_UNREADABLE == []
+
+        # 2. Same empty dir on unsupported or unknown filesystem still fails closed and is named in report + summary.
+        for fs_type in ("btrfs", None):
+            monkeypatch.setattr(sweep.topology, "_fs_type_for_path", lambda _p, t=fs_type: t)
+            report = inventory.run(apply=False)
+            row = next(r for r in report["rows"] if r["name"] == donor.name)
+            assert row["reason"] == "borrowed_objects_unknown"
+            assert str(blocked_empty) in report["borrowed_objects_unreadable"]
+            assert str(blocked_empty) in sweep.summarize(report)["borrowed_objects_unreadable"]
+
+        # 3. Unreadable dir with a subdirectory (st_nlink == 3) fails closed even on ext4 and is named.
+        monkeypatch.setattr(sweep.topology, "_fs_type_for_path", lambda _p: "ext4")
+        os.chmod(blocked_nonempty, 0o000)
+        report = inventory.run(apply=False)
+        assert str(blocked_nonempty) in report["borrowed_objects_unreadable"]
+        assert str(blocked_empty) not in report["borrowed_objects_unreadable"]
+        os.chmod(blocked_nonempty, 0o700)
+
+        # 4. Unreadable 'objects' or 'info' dir (even with st_nlink == 2) fails closed on ext4 and is named.
+        os.chmod(blocked_objects, 0o000)
+        pairs, complete = sweep.borrowed_object_targets(inventory.root)
+        assert complete is False and str(blocked_objects / "info" / "alternates") in sweep._BORROWER_UNREADABLE
+        os.chmod(blocked_objects, 0o700)
+
+        os.chmod(blocked_info, 0o000)
+        pairs, complete = sweep.borrowed_object_targets(inventory.root)
+        assert complete is False and str(blocked_info) in sweep._BORROWER_UNREADABLE
+        os.chmod(blocked_info, 0o700)
+
+        # 5. Searchable, unlistable mode-0100 dir (st_nlink == 2 with symlinked objects) fails closed and is named (F3).
+        searchable = inventory.root / "searchable-repo"
+        searchable.mkdir()
+        target_objects = inventory.root / "external-objects"
+        (target_objects / "info").mkdir(parents=True)
+        (searchable / "objects").symlink_to(target_objects)
+        try:
+            os.chmod(searchable, 0o100)
+            for fs_type in ("ext4", "tmpfs"):
+                monkeypatch.setattr(sweep.topology, "_fs_type_for_path", lambda _p, t=fs_type: t)
+                pairs, complete = sweep.borrowed_object_targets(inventory.root)
+                assert complete is False and str(searchable) in sweep._BORROWER_UNREADABLE
+        finally:
+            os.chmod(searchable, 0o700)
+    finally:
+        for d in (blocked_empty, blocked_nonempty, blocked_objects, blocked_info):
+            if d.exists():
+                os.chmod(d, 0o700)
+
+
+def test_apply_reuses_borrower_walk_across_batches_and_rechecks_alternates_before_removal(inventory, monkeypatch):
+    """Defect class (#3198): apply repeats full borrower walks per batch or misses an alternates update made between batches."""
+    c1 = inventory.make(name="impl-batch-1")
+    c2 = inventory.make(name="impl-batch-2")
+    c3 = inventory.make(name="impl-batch-3")
+    for task_id in ("impl-batch-1", "impl-batch-2", "impl-batch-3"):
+        (inventory.tasks / f"{task_id}.json").write_text(
+            json.dumps({"task_id": task_id, "status": "done", "finished_at": "2020-01-01T00:00:00Z"})
+        )
+    # Pre-existing borrower whose alternates file initially points to an unrelated path.
+    borrower_alt = inventory.root / "borrower-repo" / "objects" / "info" / "alternates"
+    borrower_alt.parent.mkdir(parents=True)
+    borrower_alt.write_text("/nonexistent/unrelated\n")
+    monkeypatch.setattr(sweep, "BATCH_ENTRIES", 1)
+    monkeypatch.setattr(sweep, "monotonic", lambda: 100.0)
+
+    walks = []
+    real_borrowers = sweep.borrowed_object_targets
+
+    def observe(root, extra_roots=()):
+        walks.append(root)
+        return real_borrowers(root, extra_roots)
+
+    real_move = sweep.move_entry
+
+    def edit_alternates_after_batch1(path, *args, **kwargs):
+        result = real_move(path, *args, **kwargs)
+        if path == c1:
+            borrower_alt.write_text(f"/nonexistent/unrelated\n{c2}\n")
+        return result
+
+    monkeypatch.setattr(sweep, "borrowed_object_targets", observe)
+    monkeypatch.setattr(sweep, "move_entry", edit_alternates_after_batch1)
+    report = inventory.run(apply=True)
+    by_name = {r["name"]: r for r in report["rows"]}
+    assert walks == [inventory.root]  # 1 full walk across all 3 batches
+    assert by_name[c1.name]["decision"] == "quarantined"
+    assert by_name[c2.name]["decision"] == "preserve" and by_name[c2.name]["reason"] == "borrowed_git_objects"
+    assert by_name[c3.name]["decision"] == "quarantined"
+    assert c2.is_dir() and not c1.exists() and not c3.exists()
+
+
+def test_shared_borrower_cache_reuses_apply_walk_until_window_expires(inventory, monkeypatch):
+    """Defect class (#3198): consecutive apply passes sharing one root set repeat full borrower walks inside PURGE_BATCH_S."""
+    inventory.make(name="impl-cache-1")
+    (inventory.tasks / "impl-cache-1.json").write_text(
+        json.dumps({"task_id": "impl-cache-1", "status": "done", "finished_at": "2020-01-01T00:00:00Z"})
+    )
+    clock = [100.0]
+    monkeypatch.setattr(sweep, "monotonic", lambda: clock[0])
+    walks = []
+    real_borrowers = sweep.borrowed_object_targets
+
+    def observe(root, extra_roots=()):
+        walks.append(clock[0])
+        return real_borrowers(root, extra_roots)
+
+    monkeypatch.setattr(sweep, "borrowed_object_targets", observe)
+    shared: dict = {}
+    assert inventory.run(apply=True, _preview=shared)["quarantined_entries"] == 1
+    assert walks == [100.0]
+    # Second apply pass inside the 10-minute window reuses the cached walk.
+    inventory.make(name="impl-cache-2")
+    (inventory.tasks / "impl-cache-2.json").write_text(
+        json.dumps({"task_id": "impl-cache-2", "status": "done", "finished_at": "2020-01-01T00:00:00Z"})
+    )
+    clock[0] = 200.0
+    assert inventory.run(apply=True, _preview=shared)["quarantined_entries"] == 1
+    assert walks == [100.0]
+    # Past PURGE_BATCH_S, a fresh walk runs.
+    inventory.make(name="impl-cache-3")
+    (inventory.tasks / "impl-cache-3.json").write_text(
+        json.dumps({"task_id": "impl-cache-3", "status": "done", "finished_at": "2020-01-01T00:00:00Z"})
+    )
+    clock[0] = 100.0 + sweep.PURGE_BATCH_S + 1
+    assert inventory.run(apply=True, _preview=shared)["quarantined_entries"] == 1
+    assert walks == [100.0, 100.0 + sweep.PURGE_BATCH_S + 1]
+
+
+def test_recheck_borrowers_fails_closed_and_names_unreadable_alternates_before_removal(inventory, monkeypatch):
+    """Defect class (#3198): an alternates file becoming unreadable or non-regular before removal fails to protect even a standalone object pool."""
+    c1 = inventory.make(name="impl-unr-1")
+    c2 = inventory.make(name="impl-unr-2")  # plain standalone object pool (no .git markers, F4)
+    for task_id in ("impl-unr-1", "impl-unr-2"):
+        (inventory.tasks / f"{task_id}.json").write_text(
+            json.dumps({"task_id": task_id, "status": "done", "finished_at": "2020-01-01T00:00:00Z"})
+        )
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 3 * 86400))
+    borrower_alt = inventory.root / "borrower-repo" / "objects" / "info" / "alternates"
+    borrower_alt.parent.mkdir(parents=True)
+    borrower_alt.write_text("/nonexistent/unrelated\n")
+    symlink_target = inventory.root / "real-alt-list"
+    symlink_target.write_text(f"{c2}\n")
+    monkeypatch.setattr(sweep, "BATCH_ENTRIES", 1)
+    monkeypatch.setattr(sweep, "monotonic", lambda: 100.0)
+    real_move = sweep.move_entry
+
+    def break_alternates_after_first(path, *args, **kwargs):
+        result = real_move(path, *args, **kwargs)
+        if path == c1:
+            borrower_alt.unlink()
+            borrower_alt.symlink_to(symlink_target)
+        return result
+
+    monkeypatch.setattr(sweep, "move_entry", break_alternates_after_first)
+    report = inventory.run(apply=True)
+    by_name = {r["name"]: r for r in report["rows"]}
+    assert by_name[c1.name]["decision"] == "quarantined"
+    assert by_name[c2.name]["decision"] == "preserve"
+    assert by_name[c2.name]["reason"] == "borrowed_objects_unknown"
+    assert str(borrower_alt) in report["borrowed_objects_unreadable"]
+    assert c2.is_dir()
+    # Purge of already-quarantined plain directory c1 also fails closed when alternates is a symlink.
+    with monkeypatch.context() as mp:
+        mp.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 12 * 86400))
+        purge_report = inventory.run(apply=True)
+    assert purge_report["purged_entries"] == 0
+    assert any(r["name"] == c1.name and r["reason"] == "purge_borrowed_objects_unknown" for r in purge_report["rows"])
+    assert str(borrower_alt) in purge_report["borrowed_objects_unreadable"]
+
+
+def test_recheck_tracks_empty_alternates_and_new_shared_clone_between_batches(inventory, monkeypatch):
+    """Defect class (#3198 F1): initially empty alternates or a git clone --shared under an existing nested dir is missed by cached walks."""
+    c1 = inventory.make(name="impl-f1-1")
+    c2 = inventory.make(name="impl-f1-2")
+    c3 = inventory.make(name="impl-f1-3")
+    subprocess.run(["git", "init", "-q", "--bare", "--template=", str(c3 / "repo.git")], check=True)
+    for task_id in ("impl-f1-1", "impl-f1-2", "impl-f1-3"):
+        (inventory.tasks / f"{task_id}.json").write_text(
+            json.dumps({"task_id": task_id, "status": "done", "finished_at": "2020-01-01T00:00:00Z"})
+        )
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 3 * 86400))
+    empty_alt = inventory.root / "empty-borrower" / "objects" / "info" / "alternates"
+    empty_alt.parent.mkdir(parents=True)
+    empty_alt.write_text("")
+    nested_top = inventory.root / "nested-ws"
+    nested_parent = nested_top / "level2"
+    nested_parent.mkdir(parents=True)
+    top_mtime_before = nested_top.lstat().st_mtime_ns
+    monkeypatch.setattr(sweep, "BATCH_ENTRIES", 1)
+    monkeypatch.setattr(sweep, "monotonic", lambda: 100.0)
+    walks = []
+    real_borrowers = sweep.borrowed_object_targets
+
+    def observe(root, extra_roots=()):
+        walks.append(root)
+        return real_borrowers(root, extra_roots)
+
+    real_move = sweep.move_entry
+
+    def mutate_after_first(path, *args, **kwargs):
+        result = real_move(path, *args, **kwargs)
+        if path == c1:
+            empty_alt.write_text(f"{c2}\n")
+            subprocess.run(
+                ["git", "clone", "-q", "--shared", str(c3 / "repo.git"), str(nested_parent / "late-clone")],
+                check=True,
+            )
+        return result
+
+    monkeypatch.setattr(sweep, "borrowed_object_targets", observe)
+    monkeypatch.setattr(sweep, "move_entry", mutate_after_first)
+    report = inventory.run(apply=True)
+    by_name = {r["name"]: r for r in report["rows"]}
+    assert nested_top.lstat().st_mtime_ns == top_mtime_before
+    assert walks == [inventory.root]
+    assert by_name[c1.name]["decision"] == "quarantined"
+    assert by_name[c2.name]["decision"] == "preserve" and by_name[c2.name]["reason"] == "borrowed_git_objects"
+    assert by_name[c3.name]["decision"] == "preserve" and by_name[c3.name]["reason"] == "borrowed_git_objects"
+    assert c2.is_dir() and c3.is_dir()
+
+
+def test_borrower_recheck_runs_at_apply_purge_and_offload_removal_boundaries(inventory, monkeypatch, tmp_path):
+    """Defect class (#3198 F2): borrower appearing during quarantine/purge intent write or final offload copy proof removes a borrowed path."""
+    # 1. Apply boundary: borrower appears during Ledger.append("quarantine") right before rename.
+    c1 = inventory.make(name="impl-f2-apply")
+    (inventory.tasks / "impl-f2-apply.json").write_text(
+        json.dumps({"task_id": "impl-f2-apply", "status": "done", "finished_at": "2020-01-01T00:00:00Z"})
+    )
+    alt = inventory.root / "borrower-f2" / "objects" / "info" / "alternates"
+    alt.parent.mkdir(parents=True)
+    alt.write_text("")
+    real_append = sweep.Ledger.append
+    events: list[str] = []
+
+    def borrow_on_quarantine_intent(self, record):
+        res = real_append(self, record)
+        events.append(record["event"])
+        if record["event"] == "quarantine" and record.get("original_path") == str(c1):
+            alt.write_text(f"{c1}\n")
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sweep.Ledger, "append", borrow_on_quarantine_intent)
+        report = inventory.run(apply=True)
+    by_name = {r["name"]: r for r in report["rows"]}
+    assert by_name[c1.name]["decision"] == "preserve" and by_name[c1.name]["reason"] == "borrowed_git_objects"
+    assert c1.is_dir() and "quarantine_failed" in events
+
+    # 2. Purge boundary: borrower appears during Ledger.append("purge") right before deletion.
+    alt.write_text("")
+    assert inventory.run(apply=True)["quarantined_entries"] == 1
+    held = next(inventory.root.glob(sweep.QUARANTINE_PREFIX + "*")) / c1.name
+    events.clear()
+
+    def borrow_on_purge_intent(self, record):
+        res = real_append(self, record)
+        events.append(record["event"])
+        if record["event"] == "purge":
+            alt.write_text(f"{held}\n")
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() + 8 * 86400))
+        mp.setattr(sweep.Ledger, "append", borrow_on_purge_intent)
+        report = inventory.run(apply=True)
+    assert report["purged_entries"] == 0
+    assert report["rows"][0]["reason"] == "purge_borrowed_git_objects"
+    assert held.is_dir() and "purge_failed" in events
+
+    # 3. Offload boundary (fresh entry): borrower appears during final _copy_digest(target) AFTER Ledger.append("copied").
+    alt.write_text("")
+    c2 = inventory.make(name="impl-f2-offload")
+    (inventory.tasks / "impl-f2-offload.json").write_text(
+        json.dumps({"task_id": "impl-f2-offload", "status": "done", "finished_at": "2020-01-01T00:00:00Z"})
+    )
+    disk_dest = tmp_path / "var-tmp-dest"
+    disk_dest.mkdir()
+    real_copy_digest = sweep._copy_digest
+    offload_held_path: list[Path] = []
+    copied_seen = [False]
+    events.clear()
+
+    def track_copied(self, record):
+        res = real_append(self, record)
+        events.append(record["event"])
+        if record["event"] == "copied":
+            copied_seen[0] = True
+        return res
+
+    def borrow_on_final_offload_digest(path, **kwargs):
+        res = real_copy_digest(path, **kwargs)
+        if path.name == c2.name and sweep.QUARANTINE_PREFIX in str(path):
+            offload_held_path.append(path)
+        if copied_seen[0] and path.name == c2.name and sweep._TRANSFER_PREFIX in str(path) and offload_held_path:
+            alt.write_text(f"{offload_held_path[0]}\n")
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sweep.topology, "_fs_type_for_path", lambda p: "tmpfs" if p == inventory.root else "ext4")
+        mp.setattr(sweep, "_VAR_TMP", disk_dest)
+        mp.setattr(sweep, "_disk_problem", lambda _: None)
+        mp.setattr(sweep.Ledger, "append", track_copied)
+        mp.setattr(sweep, "_copy_digest", borrow_on_final_offload_digest)
+        report = inventory.run(apply=True)
+    by_name = {r["name"]: r for r in report["rows"]}
+    assert by_name[c2.name]["decision"] == "preserve" and by_name[c2.name]["reason"] == "purge_borrowed_git_objects"
+    assert copied_seen[0] and "copy_failed" in events
+    assert offload_held_path and offload_held_path[0].is_dir()
+    assert not list(disk_dest.iterdir())
+
+
+def test_failed_incremental_rescan_stays_incomplete_for_consecutive_candidates(inventory, monkeypatch):
+    """Defect class (#3198 R3 F1): failed incremental rescan publishes child dir_sigs and lets the next candidate move a borrowed donor."""
+    c1 = inventory.make(name="impl-r3-1")
+    c2 = inventory.make(name="impl-r3-2")
+    c3 = inventory.make(name="impl-r3-3")
+    for task_id in ("impl-r3-1", "impl-r3-2", "impl-r3-3"):
+        (inventory.tasks / f"{task_id}.json").write_text(
+            json.dumps({"task_id": task_id, "status": "done", "finished_at": "2020-01-01T00:00:00Z"})
+        )
+    monkeypatch.setattr(sweep, "BATCH_ENTRIES", 1)
+    monkeypatch.setattr(sweep, "monotonic", lambda: 100.0)
+    hidden = inventory.root / "late-searchable"
+    real_move = sweep.move_entry
+
+    def create_unlistable_after_first(path, *args, **kwargs):
+        res = real_move(path, *args, **kwargs)
+        if path == c1:
+            hidden.mkdir()
+            os.chmod(hidden, 0o100)
+        return res
+
+    monkeypatch.setattr(sweep, "move_entry", create_unlistable_after_first)
+    try:
+        report = inventory.run(apply=True)
+        by_name = {r["name"]: r for r in report["rows"]}
+        assert by_name[c1.name]["decision"] == "quarantined"
+        assert by_name[c2.name]["decision"] == "preserve" and by_name[c2.name]["reason"] == "borrowed_objects_unknown"
+        assert by_name[c3.name]["decision"] == "preserve" and by_name[c3.name]["reason"] == "borrowed_objects_unknown"
+        assert str(hidden) in report["borrowed_objects_unreadable"]
+        assert c2.is_dir() and c3.is_dir()
+    finally:
+        if hidden.exists():
+            os.chmod(hidden, 0o700)

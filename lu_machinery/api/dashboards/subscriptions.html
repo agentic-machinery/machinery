@@ -8,7 +8,7 @@
 <script src="/machinery.js"></script>
 <link rel="stylesheet" href="/machinery.css">
 </head>
-<body>
+<body data-monitor-budget>
 <a class="skip" href="#main">Skip to main content</a>
 <header class="machinery-topbar" data-machinery-topbar>
   <div class="header-top">
@@ -31,519 +31,479 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
-  <section class="wide stacked" id="subs">
-    <h2>Limits and subscriptions <a class="more" href="/ai-accounts">Prepaid credits →</a> <span class="age" id="usage-age">Loading…</span></h2>
+  <section class="wide" id="subs" aria-labelledby="subs-title">
+    <h2 id="subs-title">Accounts <span class="age" id="brief-pace-age"></span></h2>
     <p id="brief-pace-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="brief-pace-content">Loading…</div>
+  </section>
+  <section class="wide stacked budget-folds" id="budget-lists" aria-label="More budget details">
+    <div id="prepaid-credits-content"></div>
     <p id="usage-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="usage-content">Loading…</div>
-  </section>
-  <section class="wide stacked" id="voice-limits">
-    <h2>Daily limits of the voice models <span class="age" id="voice-limits-age">Loading…</span></h2>
     <p id="voice-limits-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="voice-limits-content">Loading…</div>
+    <div id="computers-content"></div>
   </section>
 </main>
 <script>
 "use strict";
 const {
-  escapeHtml, toDate, utc, span, plainAge, relative, validPct, pct, table, text, unknown,
-  readingState, freshnessCell, subscriptionChips, PLAN_PROBLEMS, createPanelRunner, poolDisplayLabel,
-  accountPanel, renderPaceTable, fetchJson, replaceHtmlPreservingFocus,
+  escapeHtml, toDate, validPct, pct, table, td, text, unknown, readingState, subscriptionChips,
+  PLAN_PROBLEMS, createPanelRunner, poolDisplayLabel, accountPanel,
+  accountRowsFromBriefPace, fetchJson, replaceHtmlPreservingFocus,
 } = Machinery;
 
-function labelAccount(value) {
-  return typeof poolDisplayLabel === "function" ? poolDisplayLabel(value) : value;
-}
-
-const LIMITS_NUMBER = new Intl.NumberFormat("en-US", {maximumFractionDigits: 2});
-const LIMIT_REASONS = {
-  stale_reading: "reading is stale", stale: "reading is stale", no_reading: "no reading yet",
-  reset_passed: "reset passed; awaiting next reading", reset_unknown: "reset time not reported",
-  too_early_in_window: "too early in the window for a forecast", lower_bound_spend: "lower-bound spend only; exact burn unknown",
-  balance_unmeasured: "balance not measured", burn_rate_not_measured: "burn rate not measured",
-  ...PLAN_PROBLEMS, recent_use_unknown: "less than an hour measured since the last reset",
-  no_expiry: "no renewal or expiry date", partial_cycle: "too early in the credit cycle for a forecast",
-  weekly_used_up: "weekly window used up", session_used_up: "5-hour window used up", credit_used_up: "credit balance used up",
-  conserve: "held by conserve plan", cto_reserve: "held for CTO reserve",
+const labelAccount = v => (typeof poolDisplayLabel === "function" ? poolDisplayLabel(v) : v);
+const NUM = new Intl.NumberFormat("en-US", {maximumFractionDigits: 2});
+const TOKENS = new Intl.NumberFormat("en-US", {notation: "compact", maximumFractionDigits: 1});
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const REASONS = {
+  stale_reading: "last reading is too old to show", stale: "last reading is too old to show", no_reading: "no reading yet",
+  reset_passed: "refill passed; waiting for next reading", reset_unknown: "refill time unknown",
+  too_early_in_window: "too early in the week for a forecast", lower_bound_spend: "lower-bound spend only",
+  balance_unmeasured: "balance not measured", burn_rate_not_measured: "speed not measured", recent_use_unknown: "less than an hour measured",
+  no_expiry: "no renewal or end date", weekly_used_up: "weekly allowance used up", session_used_up: "5-hour window used up",
+  credit_used_up: "credit balance used up", conserve: "held to save allowance", cto_reserve: "held in reserve",
+  not_reported: "not reported", ...PLAN_PROBLEMS,
 };
-const plainReason = code => !code ? "" : Object.hasOwn(LIMIT_REASONS, code) ? LIMIT_REASONS[code] : String(code).replaceAll("_", " ");
-const formatAmount = (v, unit) => typeof v !== "number" || !Number.isFinite(v) ? null
-  : unit === "USD" ? `$${LIMITS_NUMBER.format(v)} USD` : unit ? `${LIMITS_NUMBER.format(v)} ${unit}` : LIMITS_NUMBER.format(v);
-const limitName = item => ({
-  account: labelAccount(item.account || item.pool_id || "Unknown"),
-  kind: item.kind_label || (item.window === "session" ? "5-hour" : item.window === "credit" ? "Prepaid credit" : "Weekly"),
-});
+const plainReason = c => (!c ? "" : Object.hasOwn(REASONS, c) ? REASONS[c] : String(c).replaceAll("_", " "));
+const capFirst = s => (s ? s[0].toUpperCase() + s.slice(1) : "");
+const reportedDate = v => { const d = toDate(v); return d && d.getTime() > 0 ? d : null; };
+const fmtMoney = (v, u) => (typeof v !== "number" || !Number.isFinite(v) ? null : u === "USD" ? `$${NUM.format(v)} USD` : u ? `${NUM.format(v)} ${u}` : NUM.format(v));
+const serverLabel = n => (n === "main" ? "main server" : n === "host-peer" ? "second server" : n || "");
+const isSidePool = r => /^agy:claude_gpt\b/.test(r.pool || "") || r.watchOnly === true;
+const fold = (id, key, title, meta, body) => `<details class="budget-fold" id="${id}" data-fold-key="${key}">`
+  + `<summary>${escapeHtml(title)} <span class="budget-fold-meta">${escapeHtml(meta)}</span></summary><div class="budget-fold-body">${body}</div></details>`;
+const pad2 = n => String(n).padStart(2, "0");
+const fmtTimeOnly = iso => { const d = reportedDate(iso); return d ? `${pad2(d.getHours())}:${pad2(d.getMinutes())}` : ""; };
+const fmtLocal = iso => { const d = reportedDate(iso); return d ? `${d.getDate()} ${MONTHS[d.getMonth()]}, ${pad2(d.getHours())}:${pad2(d.getMinutes())}` : ""; };
+const sameLocalDay = (a, b) => { const da = reportedDate(a), db = reportedDate(b); return Boolean(da && db && da.getFullYear() === db.getFullYear() && da.getMonth() === db.getMonth() && da.getDate() === db.getDate()); };
+const fmtDay = iso => {
+  const m = typeof iso === "string" && /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (m) return `${Number(m[3])} ${MONTHS[Number(m[2]) - 1]}`;
+  const d = reportedDate(iso);
+  return d ? `${d.getDate()} ${MONTHS[d.getMonth()]}` : "";
+};
+const unit = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
-function routingSummary(routing) {
-  const s = routing?.state, why = plainReason(routing?.reason);
-  if (s === "admitting") return {text: why ? `Routing: admitting work now (${why})` : "Routing: admitting work now", cls: "ok"};
-  if (s === "pinned_only") return {text: "Routing: pinned work only", cls: "muted"};
-  if (s === "not_routed") return {text: "Routing: not used for dispatches", cls: "muted"};
-  if (s === "held") return {text: `Routing: held${why ? ` (${why})` : ""}`, cls: "bad"};
-  return {text: `Routing: unknown${why ? ` (${why})` : ""}`, cls: "muted"};
+function plainDuration(seconds) {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return "";
+  const s = Math.floor(seconds);
+  if (s < 60) return unit(s, "second", "seconds");
+  const totalMin = Math.round(seconds / 60);
+  if (totalMin < 60) return unit(totalMin, "minute", "minutes");
+  if (totalMin < 1440) { const h = Math.floor(totalMin / 60), m = totalMin % 60; return `${unit(h, "hour", "hours")}${m ? ` ${unit(m, "minute", "minutes")}` : ""}`; }
+  const totalHours = Math.round(seconds / 3600), d = Math.floor(totalHours / 24), h = totalHours % 24;
+  return `${unit(d, "day", "days")}${h ? ` ${unit(h, "hour", "hours")}` : ""}`;
 }
+const plainAgo = s => { const dur = plainDuration(s); return dur ? `${dur} ago` : ""; };
+const plainIn = s => (typeof s === "number" && Number.isFinite(s) && s > 0 ? `in ${plainDuration(Math.max(60, s))}` : "");
+const plainRelative = (iso, now = Date.now()) => { const d = reportedDate(iso); if (!d) return ""; const diff = (d.getTime() - now) / 1000; return diff >= 0 ? plainIn(diff) : plainAgo(-diff); };
 
-const SUBS_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const SUBS_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
-function formatResetDate(iso) {
-  const d = toDate(iso);
-  if (!d) return "";
-  const day = SUBS_WEEKDAYS[d.getUTCDay()];
-  const month = SUBS_MONTHS[d.getUTCMonth()];
-  const hh = String(d.getUTCHours()).padStart(2, "0");
-  const mm = String(d.getUTCMinutes()).padStart(2, "0");
-  return `${day} ${d.getUTCDate()} ${month}, ${hh}:${mm} UTC`;
+function ageSpanHtml(ageS, boundS, receivedAt, {withAgo = false} = {}) {
+  const valid = typeof ageS === "number" && Number.isFinite(ageS) && ageS >= 0;
+  const label = valid ? (withAgo ? plainAgo(ageS) : plainDuration(ageS)) : "age unknown";
+  const boundAttr = typeof boundS === "number" && Number.isFinite(boundS) ? ` data-acct-bound="${boundS}"` : "";
+  const attrs = valid ? ` data-budget-age="${ageS}" data-budget-received="${receivedAt}"${boundAttr}${withAgo ? ' data-age-mode="ago"' : ""}` : "";
+  return `<span${attrs}>${escapeHtml(label)}</span>`;
 }
-
-function formatResetTimeLeft(seconds) {
-  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return "";
-  const totalMin = Math.max(1, Math.round(seconds / 60));
-  if (totalMin >= 1440) {
-    const totalHours = Math.round(seconds / 3600);
-    const d = Math.floor(totalHours / 24);
-    const h = totalHours % 24;
-    return h ? `in ${d} ${d === 1 ? "day" : "days"} ${h} h` : `in ${d} ${d === 1 ? "day" : "days"}`;
+function tickBudgetAges(now = Date.now()) {
+  if (typeof document !== "object" || !document || typeof document.querySelectorAll !== "function") return;
+  for (const el of document.querySelectorAll("[data-budget-age]")) {
+    const base = Number(el.dataset?.budgetAge), received = Number(el.dataset?.budgetReceived);
+    if (!Number.isFinite(base) || !Number.isFinite(received)) continue;
+    const total = base + Math.max(0, (now - received) / 1000);
+    const next = el.dataset?.ageMode === "ago" ? plainAgo(total) : plainDuration(total);
+    if (next && el.textContent !== next) el.textContent = next;
   }
-  if (totalMin >= 60) {
-    const h = Math.floor(totalMin / 60);
-    const m = totalMin % 60;
-    return m ? `in ${h} h ${m} min` : `in ${h} h`;
-  }
-  return `in ${totalMin} min`;
 }
 
-function formatWeeklyResetParts(iso, now = Date.now()) {
-  const d = reportedReset(iso);
-  if (!d || d.getTime() <= now) return null;
-  const dateText = `resets ${formatResetDate(iso)}`;
-  const leftText = formatResetTimeLeft((d.getTime() - now) / 1000);
-  return {dateText, leftText, text: leftText ? `${dateText} · ${leftText}` : dateText};
+function signInEntries(raw, norm, snapshotStale) {
+  if (snapshotStale) return {state: "unavailable", servers: []};
+  if (norm && norm.state !== "unavailable") return norm;
+  if (!raw || typeof raw !== "object" || raw.reason === "unavailable" || raw.reason === "stale_reading") return {state: "unavailable", servers: []};
+  if (raw.reason === "pending") return {state: "pending", servers: []};
+  const peers = (Array.isArray(raw.servers) ? raw.servers : []).map(s => ({
+    server: s.server || "peer", loggedIn: s.logged_in, expiresAt: s.expires_at || null, reasonCode: s.reason_code || s.reason || null,
+  }));
+  if (raw.reason === "no_sign_in_reader") return peers.length ? {state: "ok", servers: peers} : {state: "no_reader", servers: []};
+  return {state: "ok", servers: [{server: peers.length ? "main" : null, loggedIn: raw.logged_in,
+    expiresAt: raw.expires_at || null, reasonCode: raw.status === "signed_in" ? null : (raw.reason || null)}, ...peers]};
 }
 
-function renderWeeklyResetHtml(iso, now = Date.now()) {
-  const parts = formatWeeklyResetParts(iso, now);
-  if (!parts) return "";
-  return `<span class="reset-date">${escapeHtml(parts.dateText)}</span>`
-    + (parts.leftText ? ` · <span class="reset-in">${escapeHtml(parts.leftText)}</span>` : "");
+function accountState(row, now) {
+  const side = isSidePool(row), offset = side ? 4 : 0;
+  const outServers = row.signIn?.state === "ok" && Array.isArray(row.signIn.servers)
+    ? row.signIn.servers.filter(s => s.loggedIn === false || Boolean(reportedDate(s.expiresAt)?.getTime() <= now)) : [];
+  if (outServers.length) return {word: "signed out", cls: "is-signed-out", tier: side ? 0.5 : 0, sortAt: 0, outServers};
+  if (row.exhausted || row.verdict === "used_up") return {word: "runs out", cls: "is-runs-out", tier: 1 + offset, sortAt: 0, outServers};
+  if (row.verdict === "too_fast") return {word: "runs out", cls: "is-runs-out", tier: 2 + offset, sortAt: reportedDate(row.runsOutAt)?.getTime() ?? Infinity, outServers};
+  if (row.verdict === "ok" || row.verdict === "too_slow") return {word: "lasts", cls: "is-lasts", tier: 4 + offset, sortAt: Infinity, outServers};
+  return {word: "unknown", cls: "is-unknown", tier: 3 + offset, sortAt: Infinity, outServers};
 }
 
-function comesBackHtml(item, withRelative = true) {
-  if (!item.comes_back_at) return null;
-  if (item.comes_back_kind !== "expiry" && item.comes_back_kind !== "renewal" && item.window === "weekly") {
-    const parts = formatWeeklyResetParts(item.comes_back_at);
-    if (parts) {
-      return withRelative && parts.leftText
-        ? `<span class="reset-date">${escapeHtml(parts.dateText)}</span> · <span class="reset-in">${escapeHtml(parts.leftText)}</span>`
-        : `<span class="reset-date">${escapeHtml(parts.dateText)}</span>`;
+function accountTimesHtml(row, state, now, receivedAt, {wholeStale, wholeAgeUnknown, boundS}) {
+  const fullIso = row.announcedResetAt || row.resetsAt, full = !row.resetPassed && reportedDate(fullIso) ? fmtLocal(fullIso) : "";
+  if (state.word === "signed out") {
+    const named = state.outServers.map(s => serverLabel(s.server)).filter(Boolean);
+    const prefix = named.length ? `Signed out (${named.join(", ")})` : "Signed out";
+    if (row.reading.status === "fresh" && (row.exhausted || row.verdict === "used_up")) return escapeHtml(`${prefix} · used up${full ? ` · full ${full}` : ""}`);
+    if (row.reading.status === "fresh" && row.verdict === "too_fast" && reportedDate(row.runsOutAt)) {
+      const fullShort = full && sameLocalDay(row.runsOutAt, fullIso) ? fmtTimeOnly(fullIso) : full;
+      return escapeHtml(`Signed out · runs out ${fmtLocal(row.runsOutAt)}${fullShort ? ` · full ${fullShort}` : ""}`);
     }
+    return escapeHtml(full ? `${prefix} · full ${full}` : row.reading.status === "missing" ? `${prefix} · no reading yet` : prefix);
   }
-  const verb = item.comes_back_kind === "expiry" ? "expires" : item.comes_back_kind === "renewal" ? "renews" : "resets";
-  const rel = withRelative ? relative(item.comes_back_at) : "";
-  return escapeHtml(`${verb} ${utc(item.comes_back_at)}${rel ? ` (${rel})` : ""}`);
+  if (state.word === "runs out") {
+    const fullPart = full ? `full ${full}` : "refill time unknown";
+    if (row.exhausted || row.verdict === "used_up") return escapeHtml(`Used up now · ${fullPart}`);
+    const outDt = reportedDate(row.runsOutAt);
+    if (!outDt) return escapeHtml(`Runs out before refill · ${fullPart}`);
+    const fullShort = full && sameLocalDay(row.runsOutAt, fullIso) ? `full ${fmtTimeOnly(fullIso)}` : fullPart;
+    return escapeHtml(`${outDt.getTime() <= now ? "Expected empty" : "Runs out"} ${fmtLocal(row.runsOutAt)} · ${fullShort}`);
+  }
+  if (state.word === "lasts") {
+    const left = validPct(row.leftPct) ? (row.leftPct > 0 && row.leftPct < 1 ? "Under 1 % left" : `${Math.round(row.leftPct)} % left`) : "Lasts";
+    return escapeHtml(`${left} · ${full ? `full ${full}` : "refill time unknown"}`);
+  }
+  if (row.kind === "sign_in_only") return "Sign-in only on another server";
+  if (wholeStale || wholeAgeUnknown) return wholeAgeUnknown ? "Waiting for a verified check" : "Waiting for a fresh check";
+  if (row.reading.status === "stale") {
+    return typeof row.reading.ageS === "number" && row.reading.ageS >= boundS
+      ? `Too old to show (${ageSpanHtml(row.reading.ageS, boundS, receivedAt)})` : "Last reading is too old to show";
+  }
+  if (row.reading.status === "missing") return escapeHtml(capFirst(plainReason(row.reading.reason) || "no reading yet"));
+  if (row.resetPassed) return "Refill passed · waiting for next reading";
+  const serverNote = row.word && row.word !== "unknown" && !/\bUTC\b/.test(row.word) ? row.word : "";
+  return escapeHtml(`${capFirst(serverNote || plainReason(row.unknownReason) || "cannot be judged")}${full ? ` · full ${full}` : ""}`);
 }
 
-function renderLimitRow(item, receivedAt) {
-  const {account, kind} = limitName(item);
-  const routing = routingSummary(item.routing);
-  const noun = item.comes_back_kind === "expiry" ? "expiry" : item.comes_back_kind === "renewal" ? "renewal" : "reset";
-  let rowCls = "is-unknown", forecastCls = "muted", forecastHtml = "";
-  if (item.category === "runs_out") {
-    rowCls = item.exhausted ? "is-exhausted" : "is-runs-out";
-    forecastCls = "";
-    const parts = [];
-    if (item.exhausted) {
-      parts.push('<strong class="bad">Used up now</strong>');
-      if (item.shortfall_s > 0) parts.push(escapeHtml(`${span(item.shortfall_s)} until ${noun}`));
-      const back = comesBackHtml(item, false);
-      if (back) parts.push(back);
-    } else {
-      const past = item.runs_out_at && toDate(item.runs_out_at) <= Date.now();
-      parts.push(past
-        ? `<strong class="bad">Projected to have run out at ${escapeHtml(utc(item.runs_out_at))}; awaiting next reading</strong>`
-        : `<strong class="warn">${escapeHtml(item.forecast || `Runs out before ${noun}`)}</strong>`);
-      const back = comesBackHtml(item);
-      if (back) parts.push(back);
-    }
-    forecastHtml = parts.join(" · ");
-  } else if (item.category === "unspent") {
-    const red = item.severity === "red";
-    rowCls = red ? "is-unspent-red" : "is-unspent-amber";
-    forecastCls = "";
-    const amt = item.forecast || "unspent allowance projected";
-    const back = comesBackHtml(item);
-    forecastHtml = `<span class="${red ? "bad" : "warn"}"><span class="headroom-pill">${red ? "RED" : "AMBER"}</span>${escapeHtml(amt)}</span>${back ? ` · ${back}` : ""}`;
-  } else if (item.category === "fine") {
-    rowCls = "is-fine";
-    forecastCls = "";
-    forecastHtml = '<span class="limits-fine">Fine</span>';
-  } else {
-    const parts = [escapeHtml(item.forecast || `Unknown: ${plainReason(item.reason) || "cannot be judged"}`)];
-    if (item.window === "credit" && typeof item.balance === "number") parts.push(escapeHtml(`${formatAmount(item.balance, item.unit)} left`));
-    const back = comesBackHtml(item);
-    if (back) parts.push(back);
-    forecastHtml = parts.join(" · ");
+function accountDetails(row, now, boundS, receivedAt) {
+  const old = row.reading.status === "stale", missing = row.reading.status === "missing", signOnly = row.kind === "sign_in_only";
+  const leftShort = signOnly ? "—" : old ? "too old" : missing ? "no reading" : row.resetPassed ? "waiting"
+    : validPct(row.leftPct) ? (row.leftPct > 0 && row.leftPct < 1 ? "< 1 % left" : `${Math.round(row.leftPct)} % left`) : "unknown";
+  const leftDetail = validPct(row.leftPct)
+    ? `${row.leftPct > 0 && row.leftPct < 1 ? "under 1 % left" : `${Math.round(row.leftPct)} % left`} · ${validPct(row.shouldBeLeftPct) ? `${Math.round(row.shouldBeLeftPct)} % expected by now` : "expected share unknown"}`
+    : leftShort;
+  const hasBurn = typeof row.burnPpPerH === "number" && Number.isFinite(row.burnPpPerH);
+  const hasNeed = typeof row.needPpPerH === "number" && Number.isFinite(row.needPpPerH);
+  const speed = old ? "too old to show" : missing ? "no reading"
+    : hasBurn && hasNeed ? `uses ${row.burnPpPerH.toFixed(1)} % an hour, ${row.needPpPerH.toFixed(1)} % would last`
+    : hasBurn ? `uses ${row.burnPpPerH.toFixed(1)} % an hour` : hasNeed ? `${row.needPpPerH.toFixed(1)} % an hour would last` : "speed unknown";
+  const speedShort = hasBurn ? `${row.burnPpPerH.toFixed(1)} % an hour` : (old ? "too old" : "—");
+  const hasFlight = typeof row.inFlight === "number" && Number.isFinite(row.inFlight);
+  const inUseShort = signOnly ? "—" : row.watchOnly ? "no fleet work" : old ? "too old" : hasFlight ? String(row.inFlight) : "unknown";
+  const inUseDetail = signOnly ? "—" : row.watchOnly ? "no fleet work" : old ? "too old to show" : hasFlight ? `${row.inFlight} in use now` : "in-use count unknown";
+  const fh = row.fiveHour;
+  let fiveHour = signOnly ? "not read here" : old ? "too old to show" : missing ? "no reading" : !fh ? "unknown"
+    : fh.status === "none" ? "none" : fh.status !== "ok" && fh.reason === "not_reported" ? "not reported" : "unknown";
+  if (!signOnly && !old && !missing && fh?.status === "ok" && validPct(fh.leftPct)) {
+    const dt = reportedDate(fh.resetsAt);
+    fiveHour = fh.resetPassed || (dt && dt.getTime() <= now) ? "refill passed · waiting for next reading"
+      : `${Math.round(fh.leftPct)} % left · ${dt ? `${fh.usedPct >= 99 ? "free " : "full "}${plainIn((dt.getTime() - now) / 1000)}` : "refill time unknown"}`;
   }
-  const src = item.reading_source === "provider" ? "Provider · " : item.reading_source === "estimate" ? "Estimate · " : "";
-  const ageS = typeof item.reading_age_s === "number" && Number.isFinite(item.reading_age_s) ? item.reading_age_s : null;
-  const ageAttrs = ageS !== null ? ` data-limit-age="${ageS}" data-limit-received="${receivedAt}" data-limit-cat="${escapeHtml(item.category || "")}"` : "";
-  return `<li class="limit-row ${rowCls}">`
-    + `<div class="limit-row-head"><span class="limit-name">${escapeHtml(account)}</span><span class="limit-kind">${escapeHtml(kind)}</span></div>`
-    + `<div class="limit-facts"><span class="limit-forecast ${forecastCls}">${forecastHtml}</span>`
-    + `<span class="limit-routing ${routing.cls}">${escapeHtml(routing.text)}</span></div>`
-    + `<span class="limit-meta">${escapeHtml(src)}<span${ageAttrs}>${escapeHtml(ageS !== null ? plainAge(ageS) : "reading age unknown")}</span></span></li>`;
-}
-
-function limitsHeadline(limits) {
-  const runsOut = limits.runs_out || [], unspent = limits.unspent || [], unknownList = limits.unknown || [];
-  if (runsOut.length) {
-    const first = runsOut[0], {account, kind} = limitName(first);
-    const ex = runsOut.filter(i => i.exhausted).length, proj = runsOut.length - ex;
-    const past = !first.exhausted && first.runs_out_at && toDate(first.runs_out_at) <= Date.now();
-    const timing = first.exhausted ? `${account} (${kind}) is used up now`
-      : past ? `${account} (${kind}) was projected to have run out at ${utc(first.runs_out_at)}; awaiting next reading`
-      : `${account} (${kind}) runs out first ${first.runs_out_at ? relative(first.runs_out_at) : "before reset"}`;
-    const route = first.routing?.state === "admitting" ? " (routing still admits work)"
-      : first.routing?.state === "held" ? " (routing is held)" : "";
-    const extra = runsOut.length === 1 ? "" : ex && proj ? ` — ${ex} used up, ${proj} more projected to run out` : ` — ${runsOut.length} limits total`;
-    return `${timing}${route}${extra}.`;
-  }
-  if (unspent.length) {
-    const first = unspent[0], {account, kind} = limitName(first), back = first.comes_back_at ? relative(first.comes_back_at) : "";
-    return `No limit is projected to run out before reset. Nearest unspent reset: ${account} (${kind})${back ? ` ${back}` : ""}.`;
-  }
-  if (unknownList.length) return `No limit is known to run out, but ${unknownList.length} limit${unknownList.length === 1 ? "" : "s"} could not be judged.`;
-  return "All measured limits are on pace.";
-}
-
-function renderLimitsBlock(aiAccounts, receivedAt = Date.now(), covered = null) {
-  const limits = aiAccounts?.limits;
-  if (!limits || typeof limits !== "object") {
-    if (covered) return "";
-    return '<div class="limits-lead" id="limits-summary"><p class="limits-headline">Limits ranking is warming or unavailable.</p>'
-      + '<p class="limits-scope">Shared fleet allowances (global across all projects). Forecast and routing are checked separately.</p></div>';
-  }
-  const keep = item => {
-    if (!covered) return true;
-    if (item.window === "weekly" || item.window === "session") return !covered.pools.has(item.pool_id);
-    if (item.window === "credit") return !covered.creditIds.has(item.id);
-    return true;
-  };
-  // Keep the original ranking for the headline, even when the first row is a different account.
-  const items = [limits.runs_out, limits.unspent, limits.fine, limits.unknown]
-    .flatMap(group => Array.isArray(group) ? group : []).filter(keep)
-    .sort((a, b) => {
-      const left = limitName(a), right = limitName(b);
-      return String(left.account).localeCompare(String(right.account)) || String(left.kind).localeCompare(String(right.kind));
+  const items = Array.isArray(row.credits) ? row.credits : [];
+  const creditLines = !items.length ? [row.creditSourceMissing ? "Not measured" : "None"] : items.map(c => {
+    if (c.stale) return "Too old to show";
+    const endDate = fmtDay(c.expiresAt), verb = c.kind === "plan_credits" ? "renews" : /^gemini:/.test(c.id) ? "our own end date:" : "ends";
+    const endNote = endDate ? `${verb} ${endDate}` : "no end date";
+    return c.balance === null || c.status !== "ok" ? `Not measured (${endNote})` : `${fmtMoney(c.balance, c.unit)} · ${endNote}`;
+  });
+  const measuredCredit = items.find(c => !c.stale && c.status === "ok" && c.balance !== null);
+  const creditShort = !items.length ? (row.creditSourceMissing ? "not measured" : "none") : measuredCredit ? fmtMoney(measuredCredit.balance, measuredCredit.unit) : items[0].stale ? "too old" : "not measured";
+  const p = row.plan;
+  const plan = signOnly ? "—" : !p || p.status !== "ok" ? "unknown"
+    : p.cancelled ? (!p.ends_on ? "cancelled, end date unknown" : `${p.ended ? "ended" : "ends"} ${fmtDay(p.ends_on)}${typeof p.days_to_end === "number" ? ` (${unit(p.days_to_end, "day", "days")})` : ""}`)
+    : !p.next_renewal_on ? "not set" : `renews ${fmtDay(p.next_renewal_on)}${typeof p.days_to_renewal === "number" ? ` (in ${unit(p.days_to_renewal, "day", "days")})` : ""}`;
+  const si = row.signIn;
+  let signInShort = "unknown", signInLines = [{text: "Unknown", tone: "is-unknown"}];
+  if (si?.kind === "api_key") { signInShort = "API key"; signInLines = [{text: "API key", tone: "muted"}]; }
+  else if (si?.state === "pending") { signInShort = "checking…"; signInLines = [{text: "Checking…", tone: "muted"}]; }
+  else if (si?.state === "no_reader" || (si?.state === "ok" && !si.servers?.length)) { signInShort = "no reader"; signInLines = [{text: "No sign-in reader", tone: "muted"}]; }
+  else if (si?.state === "ok") {
+    let anyOut = false, anyUnk = false;
+    signInLines = si.servers.map(s => {
+      const pre = s.server ? `${serverLabel(s.server)} · ` : "", exp = reportedDate(s.expiresAt);
+      const why = s.reasonCode ? ` (${String(s.reasonCode).replaceAll("_", " ")})` : "";
+      if (exp && exp.getTime() <= now) { anyOut = true; return {text: `${pre}signed out · ended ${plainRelative(s.expiresAt, now)}`, tone: "is-signed-out"}; }
+      if (s.loggedIn === false) { anyOut = true; return {text: `${pre}signed out`, tone: "is-signed-out"}; }
+      const ends = exp ? ` · ${plainIn((exp.getTime() - now) / 1000)}` : "";
+      if (s.loggedIn !== true) { anyUnk = true; return {text: `${pre}unknown${why}${ends}`, tone: "is-unknown"}; }
+      return {text: `${pre}signed in${why}${ends}`, tone: "is-lasts"};
     });
-  if (covered && !items.length) return "";
-  const headline = covered
-    ? '<p class="limits-scope">Other limits not listed in the account table above. Forecast and routing come from separate sources.</p>'
-    : `<p class="limits-headline">${escapeHtml(limitsHeadline(limits))}</p>`
-      + '<p class="limits-scope">Shared fleet allowances (global across all projects). Forecast and routing come from separate sources.</p>';
-  return `<div class="limits-lead" id="limits-summary">`
-    + headline
-    + `<ul class="limits-list">${items.map(item => renderLimitRow(item, receivedAt)).join("")}</ul></div>`;
-}
-
-// A provider's unset reset time arrives as the Unix epoch: at or before it, no reset was reported.
-function reportedReset(value) {
-  const moment = toDate(value);
-  return moment && moment.getTime() > 0 ? moment : null;
-}
-
-const RESET_SOURCES = {codexbar_oauth: "CodexBar OAuth", codex_native: "Codex", agy_cli_usage: "Gemini /usage",
-  grok_native: "Grok", cursor_native: "Cursor"};
-const RESET_REASONS = {inventory_not_reported: "no reset credit inventory", source_unavailable: "meter unavailable",
-  inventory_invalid: "invalid inventory", meter_stale: "stale inventory", reset_observed: "awaiting updated inventory"};
-
-function resetCreditsCell(inventory, snapshotStale) {
-  const seen = reportedReset(inventory?.last_used_at);
-  const event = seen ? [`early reset seen ${relative(inventory.last_used_at)}`] : [];
-  if (snapshotStale) return text(["stale inventory", ...event].join(" · "), "muted");
-  if (inventory?.status !== "ok" || !Number.isSafeInteger(inventory.available_count)) {
-    const reason = RESET_REASONS[inventory?.reason_code] || "no inventory reading";
-    return text([reason, RESET_SOURCES[inventory?.source], ...event].filter(Boolean).join(" · "), "muted");
+    signInShort = anyOut ? "signed out" : anyUnk ? "unknown" : "signed in";
   }
-  const expiries = (inventory.expires_at || []).map(expiry => {
-    const time = reportedReset(expiry);
-    return expiry === null ? "no expiry" : time ? `expires ${time.toISOString().replace(".000Z", "Z")}` : "expiry unknown";
-  });
-  return text([inventory.available_count, ...expiries, ...event].join(" · "), inventory.available_count ? "ok" : "");
+  const resetIso = row.announcedResetAt || row.resetsAt, resetDt = reportedDate(resetIso), rc = row.resetCredits;
+  const rcNote = rc?.count > 0 ? ` · +${unit(rc.count, "free reset", "free resets")}${rc.earliestExpiry ? ` (until ${fmtDay(rc.earliestExpiry)})` : ""}` : "";
+  const reset = signOnly ? "Not read here" : old ? "Too old to show" : missing ? "No reading" : !resetDt ? "Refill time unknown"
+    : row.resetPassed || resetDt.getTime() <= now ? `Refill passed · waiting for next reading (${fmtLocal(resetIso)})${rcNote}`
+    : `${fmtLocal(resetIso)} (${plainIn((resetDt.getTime() - now) / 1000)})${row.announcedResetAt ? " · announced" : ""}${rcNote}`;
+  const aged = typeof row.reading.ageS === "number" && row.reading.ageS >= boundS;
+  const checkedShort = row.reading.status === "fresh" ? ageSpanHtml(row.reading.ageS, boundS, receivedAt, {withAgo: true})
+    : old ? (aged ? `too old (${ageSpanHtml(row.reading.ageS, boundS, receivedAt)})` : "too old") : missing ? "no reading" : "unknown";
+  const checkedDetail = row.reading.reason === "sign_in_only" ? "sign-in only"
+    : missing ? escapeHtml(`no reading${row.reading.reason ? ` (${plainReason(row.reading.reason)})` : ""}`)
+    : old ? (aged ? `too old to show (${ageSpanHtml(row.reading.ageS, boundS, receivedAt)})` : "too old to show")
+    : ageSpanHtml(row.reading.ageS, boundS, receivedAt, {withAgo: true});
+  return {leftShort, leftDetail, speed, speedShort, inUseShort, inUseDetail, fiveHour, creditShort, creditLines, plan, signInShort, signInLines, reset, checkedShort, checkedDetail};
 }
 
-const PROBE_REASONS = {
-  ok: null, fresh: null, NEED_KEY: "needs an API key", NEED_PROBE: "not probed yet",
-  unknown: "probe result unknown", unavailable: "probe unavailable",
-  unsupported: "balance probe is not supported", error: "probe failed", stale: "probe is stale",
-  binding_unavailable: "credit budget unavailable", invalid_credit_settings: "invalid credit settings",
-  grant_not_started: "credit grant has not started", incomplete_estimate: "incomplete task usage",
-};
-
-function probeReason(state) {
-  if (!state) return null;
-  if (Object.hasOwn(PROBE_REASONS, state)) return PROBE_REASONS[state];
-  return String(state).replaceAll("_", " ").toLowerCase();
-}
-
-function apiRows(budget) {
-  const accounts = {...budget.api_accounts};
-  if (budget.codex_api_credit) accounts["codex:api"] = budget.codex_api_credit;
-  const nameOf = ([name, row]) => row.source === "dispatch_token_estimate" ? "Codex API" : name;
-  return Object.entries(accounts).sort((a, b) => nameOf(a).localeCompare(nameOf(b))).map(entry => {
-    const name = nameOf(entry), row = entry[1];
-    const state = readingState(row.freshness, row.age_s, budget.diagnostics?.stale_threshold_s);
-    if (row.source === "dispatch_token_estimate") {
-      const usd = new Intl.NumberFormat("en-US", {style: "currency", currency: "USD", maximumFractionDigits: 6});
-      const amount = value => typeof value === "number" ? usd.format(value) : "unknown";
-      const figures = state === "fresh" ? [
-        `${amount(row.usage_daily_usd)} spent today (UTC)`,
-        `${amount(row.usage_usd)} spent since grant`,
-        `${amount(row.estimated_remaining_usd)} remaining`,
-      ] : [];
-      const values = [
-        ...figures, `${amount(row.reference_budget_usd)} reference budget`,
-        row.price_table_date ? `Estimate at ${row.price_table_date} prices` : "Estimate",
-        probeReason(row.balance_probe_state),
-      ].filter(Boolean).join(" · ");
-      return [text(name), text(values, state === "fresh" ? "" : "muted"),
-        freshnessCell(state, row.age_s),
-        text(state === "fresh" && row.status === "near_cap" ? "credit warning" : null, "warn")];
+function renderAccounts(pace, reading, now, credits, creditReading) {
+  if (!Array.isArray(pace?.accounts)) return '<p class="muted">The accounts could not be read.</p>';
+  const snapAge = Machinery.panelAgeSeconds(reading, now);
+  const origAge = typeof pace.age_s === "number" && Number.isFinite(pace.age_s) ? pace.age_s : 0;
+  const elapsed = snapAge === null ? null : Math.max(0, snapAge - origAge, reading?._elapsedS || 0);
+  const creditElapsed = Machinery.panelAgeSeconds(creditReading, now);
+  const wholeStale = pace.state === "stale" || reading?.state === "stale" || (elapsed !== null && typeof pace.bound_s === "number" && elapsed > pace.bound_s);
+  const wholeAgeUnknown = !wholeStale && elapsed === null;
+  const section = {
+    ...pace,
+    state: elapsed === null && pace.age_s === null && pace.state === "unknown" ? "unknown" : wholeStale || wholeAgeUnknown ? "stale" : pace.state,
+    credit_pools: credits?.credit_pools,
+  };
+  const model = accountRowsFromBriefPace(section, reading, now, elapsed ?? 0, creditElapsed ?? Infinity), boundS = model.boundS;
+  const rawByPool = new Map(pace.accounts.filter(a => a?.pool).map(a => [a.pool, a]));
+  const rows = model.rows.filter(r => r.kind !== "credit_only").map(row => {
+    const raw = rawByPool.get(row.pool), fresh = row.reading.status === "fresh" && !row.resetPassed;
+    const rowCredits = [...(row.credits || [])];
+    if (raw?.credits_left && raw.credits_left.status !== "none" && !rowCredits.some(c => c.kind === "plan_credits")) {
+      const cl = raw.credits_left;
+      rowCredits.push({id: `${row.pool}:credits`, account: labelAccount(row.account), kind: "plan_credits",
+        unit: cl.unit || "credits", balance: fresh && cl.status === "ok" && typeof cl.balance === "number" ? cl.balance : null,
+        expiresAt: cl.expires_at || null, ageS: row.reading.ageS, stale: row.reading.status === "stale",
+        status: row.reading.status === "stale" ? "stale" : (fresh && cl.status === "ok" ? "ok" : "unknown")});
     }
-    const balance = typeof row.total_balance === "number" ? `${row.total_balance.toFixed(2)} ${row.currency || ""}`.trim() + " balance"
-      : typeof row.limit_remaining_usd === "number" ? `$${row.limit_remaining_usd.toFixed(2)} left` : null;
-    const spent = typeof row.usage_weekly_usd === "number" ? `$${row.usage_weekly_usd.toFixed(2)} this week` : null;
-    const figures = [balance, spent].filter(Boolean);
-    const probe = probeReason(row.balance_probe_state);
-    let values = "unknown";
-    let valueClass = "muted";
-    if (state === "fresh") {
-      values = [...figures, probe].filter(Boolean).join("; ") || null;
-      valueClass = "";
-    } else if (state === "last_good") {
-      const marked = figures.length ? `${figures.join("; ")} (last good)` : null;
-      values = [marked, probe].filter(Boolean).join("; ") || "unknown";
-      valueClass = "warn";
-    }
-    return [text(name), text(values, valueClass),
-      freshnessCell(state, row.age_s),
-      text(row.health?.healthy === false ? "unhealthy" : null, "bad")];
-  });
+    const enriched = {...row, credits: rowCredits, runsOutAt: fresh ? (raw?.runs_out_at || null) : null,
+      exhausted: fresh && (raw?.exhausted === true || row.verdict === "used_up"),
+      signIn: signInEntries(raw?.sign_in, row.signIn, model.snapshotStale)};
+    return {row: enriched, state: accountState(enriched, now)};
+  }).sort((a, b) => a.state.tier - b.state.tier || a.state.sortAt - b.state.sortAt
+    || String(labelAccount(a.row.account)).localeCompare(String(labelAccount(b.row.account))));
+
+  const wholeAgeS = snapAge !== null ? snapAge : (typeof pace.age_s === "number" && Number.isFinite(pace.age_s) ? pace.age_s : null);
+  const notice = wholeStale
+    ? `<p class="budget-notice is-stale">The last check is too old to show${wholeAgeS !== null && wholeAgeS >= boundS ? ` (${ageSpanHtml(wholeAgeS, boundS, now)})` : ""} — figures withheld until refreshed.</p>`
+    : wholeAgeUnknown ? '<p class="budget-notice is-stale">Could not confirm when this was checked — figures withheld until refreshed.</p>'
+    : pace.state === "partial" ? '<p class="budget-notice">Some accounts could not be read.</p>' : "";
+  if (!rows.length) return notice + '<p class="muted">No active accounts reported.</p>';
+  const head = '<div class="acct-grid-head" aria-hidden="true">'
+    + ["Account", "Status", "Runs out & full again", "Week left", "Speed", "In use", "5-hour", "Credit", "Plan", "Sign-in", "Checked"]
+      .map(h => `<span>${escapeHtml(h)}</span>`).join("") + "</div>";
+  const cards = rows.map(({row, state}) => {
+    const name = labelAccount(row.account), d = accountDetails(row, now, boundS, model.receivedAt);
+    const notes = [row.word && row.word !== "unknown" && !/\bUTC\b/.test(row.word) ? capFirst(row.word) : "",
+      row.routingHeld ? `Held: ${row.routingHeld}` : "", row.planProblem ? `Plan not used: ${row.planProblem}` : "",
+      row.watchOnly ? "Watched only — no fleet work runs here" : ""].filter(Boolean);
+    return `<details class="acct-card ${state.cls}" data-pool="${escapeHtml(row.pool || "")}" data-detail-key="${escapeHtml(`acct-${row.pool || name}`)}">`
+      + `<summary class="acct-summary"><span class="acct-s-name">${escapeHtml(name)}</span>`
+      + `<span class="acct-s-word ${state.cls}">${escapeHtml(state.word)}</span>`
+      + `<span class="acct-s-times">${accountTimesHtml(row, state, now, model.receivedAt, {wholeStale, wholeAgeUnknown, boundS})}</span>`
+      + [d.leftShort, d.speedShort, d.inUseShort, d.fiveHour.split(" · ")[0], d.creditShort, d.plan.split(" (")[0], d.signInShort]
+        .map(v => `<span class="acct-s-col">${escapeHtml(v)}</span>`).join("")
+      + `<span class="acct-s-col">${d.checkedShort}</span></summary>`
+      + `<div class="acct-card-body"><dl class="acct-detail-grid">`
+      + `<dt>Week</dt><dd>${escapeHtml(d.leftDetail)}${notes.length ? `<div class="muted">${escapeHtml(notes.join(" · "))}</div>` : ""}</dd>`
+      + `<dt>Full again</dt><dd>${escapeHtml(d.reset)}</dd><dt>Speed &amp; use</dt><dd>${escapeHtml(`${d.speed} · ${d.inUseDetail}`)}</dd>`
+      + `<dt>5-hour</dt><dd>${escapeHtml(d.fiveHour)}</dd><dt>Credit</dt><dd>${d.creditLines.map(l => `<div>${escapeHtml(l)}</div>`).join("")}</dd>`
+      + `<dt>Plan</dt><dd>${escapeHtml(d.plan)}</dd><dt>Sign-in</dt><dd>${d.signInLines.map(l => `<div class="${escapeHtml(l.tone)}">${escapeHtml(l.text)}</div>`).join("")}</dd>`
+      + `<dt>Checked</dt><dd>${d.checkedDetail}</dd></dl></div></details>`;
+  }).join("");
+  return notice + head + `<div class="acct-cards">${cards}</div>`;
 }
+
+// ---- Prepaid API credits closed list (from /api/ai-accounts/v1) ----
+
+const FIGURE_SOURCES = {provider: "Provider", estimate: "Estimate"};
+const PROBE_REASONS = {ok: null, fresh: null, NEED_KEY: "needs an API key", NEED_PROBE: "not checked yet",
+  unknown: "check result unknown", unavailable: "check unavailable", unsupported: "balance check not supported",
+  error: "check failed", stale: "too old to show", binding_unavailable: "credit budget unavailable",
+  invalid_credit_settings: "invalid credit settings", grant_not_started: "credit grant has not started", incomplete_estimate: "incomplete task usage"};
+function creditFigureCell(figure, format, note, receivedAt, {staleAfterS = null, forceStale = false} = {}) {
+  const ageS = typeof figure?.age_s === "number" && Number.isFinite(figure.age_s) && figure.age_s >= 0 ? figure.age_s : null;
+  if (figure?.value == null || !Object.hasOwn(FIGURE_SOURCES, figure.source) || ageS === null) return text("Unknown", "muted");
+  if (forceStale || (typeof staleAfterS === "number" && staleAfterS > 0 && ageS > staleAfterS)) {
+    return td(`Unknown<br><span class="muted">too old to show (<span data-figure-age="${escapeHtml(ageS)}" data-figure-received="${escapeHtml(receivedAt)}" data-age-mode="dur">${escapeHtml(plainDuration(ageS))}</span>)</span>`, "muted");
+  }
+  return td(`${escapeHtml(format(figure.value))}<br><span class="muted">${escapeHtml(FIGURE_SOURCES[figure.source])} · <span data-figure-age="${escapeHtml(ageS)}" data-figure-received="${escapeHtml(receivedAt)}">${escapeHtml(plainAgo(ageS))}</span>${note ? ` · ${escapeHtml(note)}` : ""}</span>`);
+}
+function tickFigureAges(now = Date.now()) {
+  if (typeof document !== "object" || !document || typeof document.querySelectorAll !== "function") return;
+  for (const el of document.querySelectorAll("[data-figure-age]")) {
+    const base = Number(el.dataset?.figureAge), received = Number(el.dataset?.figureReceived);
+    if (!Number.isFinite(base) || !Number.isFinite(received)) continue;
+    const total = base + Math.max(0, (now - received) / 1000), next = el.dataset?.ageMode === "dur" ? plainDuration(total) : plainAgo(total);
+    if (next && el.textContent !== next) el.textContent = next;
+  }
+}
+function renderCodexGrantNote(budget) {
+  const row = budget?.codex_api_credit;
+  if (!row || row.source !== "dispatch_token_estimate") return "";
+  const st = readingState(row.freshness, row.age_s, budget.diagnostics?.stale_threshold_s);
+  const usd = v => (typeof v === "number" && Number.isFinite(v) ? `$${NUM.format(v)} USD` : "unknown");
+  const period = row.starts_on ? `since ${fmtDay(row.starts_on) || row.starts_on}` : "since grant";
+  const parts = st === "fresh" ? [`${usd(row.usage_daily_usd)} today`, `${usd(row.usage_usd)} ${period}`, `${usd(row.estimated_remaining_usd)} left`] : ["too old to show"];
+  if (typeof row.reference_budget_usd === "number") parts.push(`${usd(row.reference_budget_usd)} grant`);
+  const probe = row.balance_probe_state ? (Object.hasOwn(PROBE_REASONS, row.balance_probe_state) ? PROBE_REASONS[row.balance_probe_state] : String(row.balance_probe_state).replaceAll("_", " ")) : "";
+  if (probe) parts.push(probe);
+  return `<p class="limits-scope"><strong>Codex API (${escapeHtml(period)}):</strong> ${escapeHtml(parts.join(" · "))}.${st === "fresh" && row.status === "near_cap" ? ' <span class="budget-notice is-stale">credit warning</span>' : ""}</p>`;
+}
+function renderPrepaidCredits(aiAccounts, receivedAt = Date.now(), {staleAfterS = null, elapsedS = 0, budget = null} = {}) {
+  if (!aiAccounts || !Array.isArray(aiAccounts.credit_pools)) {
+    return fold("budget-prepaid", "prepaid-credits", "Prepaid API credits", "could not be read", '<p class="muted">Prepaid API credits could not be read: the source did not answer.</p>' + renderCodexGrantNote(budget));
+  }
+  const pools = aiAccounts.credit_pools, configBad = aiAccounts.pool_configuration_readable !== true;
+  const boundS = typeof staleAfterS === "number" && staleAfterS > 0 ? staleAfterS : (budget?.diagnostics?.stale_threshold_s || null);
+  const apiMap = budget?.api_accounts || {}, expiring = pools.filter(r => r.pace_reason === "credit_expiring_unspent").length;
+  const meta = configBad ? "could not be read" : !pools.length ? "none configured" : [unit(pools.length, "credit", "credits"), expiring ? `${expiring} run out of time before they are used` : ""].filter(Boolean).join(" · ");
+  const ageFig = f => (f && typeof f.age_s === "number" && Number.isFinite(f.age_s) ? {...f, age_s: f.age_s + Math.max(0, elapsedS)} : f);
+  const rows = pools.map(row => {
+    const money = v => [NUM.format(v), row.unit].filter(Boolean).join(" "), name = row.kind === "plan_credits" ? `${row.account} plan credits` : row.account;
+    const spendNote = row.spent_lower_bound ? "Lower bound" : row.spend_since ? `Since ${fmtDay(row.spend_since) || row.spend_since}` : row.spend_scope || "";
+    const expNote = row.pace_reason === "credit_expiring_unspent" ? "Runs out of time before it is used" : /^gemini:/.test(String(row.id || "")) ? "Our own end date" : "";
+    const apiKey = String(row.id || "").split(":")[0], probeState = apiMap[apiKey] ? readingState(apiMap[apiKey].freshness, apiMap[apiKey].age_s, boundS) : null;
+    const opts = {staleAfterS: boundS, forceStale: probeState === "stale" || probeState === "last_good"};
+    return [text(name), creditFigureCell(ageFig(row.granted), money, "", receivedAt, opts), creditFigureCell(ageFig(row.spent), money, spendNote, receivedAt, opts),
+      creditFigureCell(ageFig(row.left), money, "", receivedAt, opts), creditFigureCell(ageFig(row.expires_at), fmtDay, expNote, receivedAt, opts)];
+  });
+  const projects = pools.filter(r => r.project_usage_24h);
+  const projectHtml = projects.length ? "<h3>Gemini project usage (24 hours)</h3>" + table(["Account", "Requests", "Input tokens"], projects.map(r => [
+    text(r.account), creditFigureCell(ageFig(r.project_usage_24h.requests), v => NUM.format(v), "", receivedAt, {staleAfterS: boundS}),
+    creditFigureCell(ageFig(r.project_usage_24h.input_tokens), v => NUM.format(v), "", receivedAt, {staleAfterS: boundS}),
+  ]), true) : "";
+  const body = (configBad ? '<p class="budget-notice is-stale">The prepaid credit settings could not be read.</p>' : "") + renderCodexGrantNote(budget)
+    + (configBad && !rows.length ? "" : table(["Account", "Granted", "Spent", "Left", "Ends"], rows, true) + projectHtml);
+  return fold("budget-prepaid", "prepaid-credits", "Prepaid API credits", meta, body);
+}
+
+// ---- Usage now & details closed lists ----
+
+const RESET_SOURCES = {codexbar_oauth: "CodexBar OAuth", codex_native: "Codex", agy_cli_usage: "Gemini /usage", grok_native: "Grok", cursor_native: "Cursor"};
+const RESET_REASONS = {inventory_not_reported: "no free reset inventory", source_unavailable: "meter unavailable", inventory_invalid: "invalid inventory", meter_stale: "inventory too old to show", reset_observed: "waiting for updated inventory"};
+const BURN_REASONS = {reading_stale: "too old to show", reading_unknown: "no reading", no_baseline: "no earlier reading yet", reset_in_window: "refilled during this window"};
+const poolLabel = id => (id === "grok" ? "Grok bot" : /^(claude|codex):([a-z])$/.test(id) ? `${capFirst(id.split(":")[0])} ${id.split(":")[1]}` : labelAccount(id));
 
 function cursorUsage(budget) {
-  const cursor = budget?.agents?.cursor;
-  const freshness = readingState(cursor?.freshness, cursor?.age_s, budget?.diagnostics?.stale_threshold_s);
-  const needsLogin = cursor?.probe_state === "NEED_LOGIN" || cursor?.login_state === "NEED_LOGIN";
-  const reason = !budget ? "routing budget did not answer"
-    : needsLogin ? "sign-in required"
-    : cursor?.codexbar?.reason_code === "provider_error" ? "usage probe failed"
-    : freshness === "stale" || freshness === "last_good" ? "last reading is stale"
-    : "no current usage reading";
-  const rows = [["auto", "Cursor Auto"], ["api", "Cursor API"]].map(([key, label]) => {
-    const window = cursor?.provider_windows?.[key];
-    const remaining = validPct(window?.remaining_pct) ? window.remaining_pct
-      : validPct(window?.used_pct) ? 100 - window.used_pct : null;
-    const reading = freshness === "fresh" && !needsLogin && remaining !== null
-      ? text(`${pct(remaining)} left`) : text(`Unavailable (${reason})`, "muted");
-    return [text(label), reading];
+  const c = budget?.agents?.cursor, fresh = readingState(c?.freshness, c?.age_s, budget?.diagnostics?.stale_threshold_s);
+  const login = c?.probe_state === "NEED_LOGIN" || c?.login_state === "NEED_LOGIN";
+  const reason = !budget ? "source did not answer" : login ? "sign-in required" : c?.codexbar?.reason_code === "provider_error" ? "usage check failed"
+    : fresh === "stale" || fresh === "last_good" ? "last reading is too old to show" : "no current usage reading";
+  const rows = [["auto", "Cursor Auto"], ["api", "Cursor API"]].map(([k, label]) => {
+    const w = c?.provider_windows?.[k], left = validPct(w?.remaining_pct) ? w.remaining_pct : validPct(w?.used_pct) ? 100 - w.used_pct : null;
+    return [text(label), fresh === "fresh" && !login && left !== null ? text(`${pct(left)} left`) : text(`Unavailable (${reason})`, "muted")];
   });
-  rows.push([text("Free resets"), resetCreditsCell(cursor?.reset_credits, budget?.diagnostics?.stale)]);
+  const inv = c?.reset_credits, seen = reportedDate(inv?.last_used_at), ev = seen ? [`early reset seen ${plainRelative(inv.last_used_at)}`] : [];
+  let resetCell;
+  if (budget?.diagnostics?.stale) resetCell = text(["too old to show", ...ev].join(" · "), "muted");
+  else if (inv?.status !== "ok" || !Number.isSafeInteger(inv.available_count)) {
+    resetCell = text([RESET_REASONS[inv?.reason_code] || "no inventory reading", RESET_SOURCES[inv?.source], ...ev].filter(Boolean).join(" · "), "muted");
+  } else {
+    const exp = (inv.expires_at || []).map(x => (x === null ? "no end date" : reportedDate(x) ? `ends ${fmtLocal(x)}` : "end date unknown"));
+    resetCell = text([inv.available_count, ...exp, ...ev].join(" · "), inv.available_count ? "ok" : "");
+  }
+  rows.push([text("Free resets"), resetCell]);
   return table(["Cursor window", "Remaining"], rows, true);
 }
 
-const POOL_LABELS = {
-  "claude:a": "Claude a", "claude:b": "Claude b", "codex:a": "Codex a", "codex:b": "Codex b",
-  "agy:gemini": "Gemini account a (Gemini)", "agy:gemini:b": "Gemini account b (Gemini)",
-  "agy:claude_gpt": "Gemini account a (Claude/GPT)", "agy:claude_gpt:b": "Gemini account b (Claude/GPT)",
-};
-
-// Measured burn per pool and the tasks behind it (``measured_burn`` in each routing-budget pool row, #2955).
-const BURN_REASONS = {
-  reading_stale: "reading is stale", reading_unknown: "no reading", no_baseline: "no earlier reading yet",
-  reset_in_window: "refilled during this window",
-};
-const COMPACT_TOKENS = new Intl.NumberFormat("en-US", {notation: "compact", maximumFractionDigits: 1});
-
-function burnText(window, label) {
-  const rate = window?.pp_per_hour;
-  return typeof rate === "number" && Number.isFinite(rate) ? `${label}: ${rate.toFixed(1)} pp/h`
-    : `${label}: unknown${BURN_REASONS[window?.reason] ? ` (${BURN_REASONS[window.reason]})` : ""}`;
-}
-
-function consumerItem(item) {
-  const who = [item.role, item.model, item.lane].filter(Boolean).join(" · ");
-  const used = typeof item.last_hour_tokens === "number"
-    ? `${item.lower_bound ? "at least " : ""}${COMPACT_TOKENS.format(item.last_hour_tokens)} tokens` : "tokens unknown";
-  const share = validPct(item.share_pct) ? `${item.estimated ? "~" : ""}${pct(item.share_pct)}` : "share unknown";
-  return `<li><strong>${escapeHtml(share)}</strong> ${escapeHtml(item.task || "unknown task")}`
-    + ` <span class="muted">${escapeHtml([who, used].filter(Boolean).join(" · "))}</span></li>`;
-}
-
-function consumersHtml(consumers) {
-  if (!consumers) return '<span class="limit-meta">Top consumers: unknown</span>';
-  const top = Array.isArray(consumers.top_consumers) ? consumers.top_consumers : [];
-  const missing = consumers.unmeasured_tasks > 0
-    ? `${consumers.unmeasured_tasks} more task(s) report no usage yet and are not in the shares.` : "";
-  return (top.length ? `<ol class="limit-meta">${top.map(consumerItem).join("")}</ol>`
-    : '<span class="limit-meta">No measured token use in the last hour.</span>')
-    + (missing ? `<span class="limit-meta">${escapeHtml(missing)}</span>` : "");
-}
-
 function renderPoolBurn(budget) {
-  const pools = budget?.pools || {}, staleAfter = budget?.diagnostics?.stale_threshold_s || 900;
-  const measured = Object.entries(POOL_LABELS).filter(([id]) => pools[id]?.measured_burn)
-    .sort(([, a], [, b]) => a.localeCompare(b));
-  const head = '<div class="limits-group" id="pool-burn"><h3>Burn now, and what causes it</h3>';
-  if (!measured.length) {
-    return `${head}<p class="muted">Pool burn is unknown: the Monitor has not measured it yet.</p></div>`;
+  if (!budget?.pools || typeof budget.pools !== "object") {
+    return fold("budget-pool-burn", "pool-burn", "Usage now", "could not be read", '<p class="muted">Usage could not be read: the source did not answer.</p>');
   }
-  const items = measured.map(([id, label]) => {
-    const row = pools[id].measured_burn, read = toDate(row.read_at);
-    // The response can be served from a stored copy, so its age comes from the reading's own time.
-    const ageS = read ? Math.max(0, (Date.now() - read.getTime()) / 1000) : null;
-    const known = row.reading_state === "known" && ageS !== null && ageS <= staleAfter && validPct(row.remaining_pct);
-    // A row the server already withdrew says why; one that went stale since then is stale.
-    const burn = known || row.reading_state !== "known" ? row.burn
-      : {"15m": {reason: "reading_stale"}, "1h": {reason: "reading_stale"}};
-    const refill = known && reportedReset(row.resets_at) ? `refills ${relative(row.resets_at)} (${utc(row.resets_at)})` : "refill time unknown";
-    return `<li class="limit-row${known ? "" : " is-unknown"}">`
-      + `<div class="limit-row-head"><span class="limit-name">${escapeHtml(label)}</span>`
+  const staleAfter = budget.diagnostics?.stale_threshold_s || 900, staleSnap = budget.diagnostics?.stale === true;
+  const measured = Object.entries(budget.pools).filter(([, v]) => v?.measured_burn)
+    .map(([id, v]) => [poolLabel(id), v.measured_burn]).sort(([a], [b]) => String(a).localeCompare(String(b)));
+  if (!measured.length) return fold("budget-pool-burn", "pool-burn", "Usage now", "not measured yet", '<p class="muted">Usage is unknown: the Monitor has not measured it yet.</p>');
+  const burnStr = (w, l) => (typeof w?.pp_per_hour === "number" && Number.isFinite(w.pp_per_hour)
+    ? `${l}: ${w.pp_per_hour.toFixed(1)} % an hour` : `${l}: unknown${BURN_REASONS[w?.reason] ? ` (${BURN_REASONS[w.reason]})` : ""}`);
+  let active = 0;
+  const items = measured.map(([label, row]) => {
+    const read = toDate(row.read_at), ageS = read ? Math.max(0, (Date.now() - read.getTime()) / 1000) : null;
+    const known = !staleSnap && row.reading_state === "known" && ageS !== null && ageS <= staleAfter && validPct(row.remaining_pct);
+    const burn = known || row.reading_state !== "known" ? row.burn : {"15m": {reason: "reading_stale"}, "1h": {reason: "reading_stale"}};
+    if (known && typeof burn?.["1h"]?.pp_per_hour === "number" && burn["1h"].pp_per_hour > 0) active += 1;
+    const refill = known && reportedDate(row.resets_at) ? `full ${plainRelative(row.resets_at)} (${fmtLocal(row.resets_at)})` : "refill time unknown";
+    const cons = staleSnap ? null : row.consumers, top = Array.isArray(cons?.top_consumers) ? cons.top_consumers : [];
+    const consHtml = !cons ? '<span class="limit-meta">Top users: unknown</span>'
+      : (top.length ? `<ol class="limit-meta">${top.map(it => {
+          const who = [it.role, it.model, it.lane].filter(Boolean).join(" · ");
+          const used = typeof it.last_hour_tokens === "number" ? `${it.lower_bound ? "at least " : ""}${TOKENS.format(it.last_hour_tokens)} tokens` : "tokens unknown";
+          const share = validPct(it.share_pct) ? `${it.estimated ? "~" : ""}${pct(it.share_pct)}` : "share unknown";
+          return `<li><strong>${escapeHtml(share)}</strong> ${escapeHtml(it.task || "unknown task")} <span class="muted">${escapeHtml([who, used].filter(Boolean).join(" · "))}</span></li>`;
+        }).join("")}</ol>` : '<span class="limit-meta">No measured token use in the last hour.</span>')
+      + (cons.unmeasured_tasks > 0 ? `<span class="limit-meta">${escapeHtml(`${cons.unmeasured_tasks} more task(s) report no usage yet and are not in the shares.`)}</span>` : "");
+    return `<li class="limit-row${known ? "" : " is-unknown"}"><div class="limit-row-head"><span class="limit-name">${escapeHtml(label)}</span>`
       + `<span class="limit-kind">${escapeHtml(known ? `${pct(row.remaining_pct)} left` : "left unknown")}</span></div>`
-      + `<div class="limit-facts"><span>${escapeHtml(burnText(burn?.["15m"], "15 min"))}</span>`
-      + `<span>${escapeHtml(burnText(burn?.["1h"], "1 h"))}</span><span>${escapeHtml(refill)}</span></div>`
-      + consumersHtml(budget.diagnostics?.stale ? null : row.consumers)
-      + `<span class="limit-meta">${escapeHtml(ageS === null ? "never read" : `read ${plainAge(ageS)}`)}</span></li>`;
+      + `<div class="limit-facts"><span>${escapeHtml(burnStr(burn?.["15m"], "15 minutes"))}</span><span>${escapeHtml(burnStr(burn?.["1h"], "1 hour"))}</span><span>${escapeHtml(refill)}</span></div>`
+      + `${consHtml}<span class="limit-meta">${escapeHtml(ageS === null ? "never checked" : `checked ${plainAgo(ageS)}`)}</span></li>`;
   });
-  return `${head}<p class="limits-scope">pp/h is percentage points of the weekly allowance per hour. Shares are of`
-    + " the pool's measured tokens in the last hour, cached input included; ~ marks an estimate.</p>"
-    + `<ul class="limits-list">${items.join("")}</ul></div>`;
+  const meta = staleSnap ? "too old to show" : `${unit(measured.length, "account", "accounts")}${active ? ` · ${active} in use now` : ""}`;
+  return fold("budget-pool-burn", "pool-burn", "Usage now", meta,
+    '<p class="limits-scope">Speed is share of the weekly allowance used per hour. Shares are of measured tokens in the last hour, cached input included; ~ marks an estimate.</p>'
+    + `<ul class="limits-list" id="pool-burn">${items.join("")}</ul>`);
 }
+
+function renderUsage(subs, budget, logins) {
+  const old = budget?.diagnostics?.stale === true, notes = [];
+  if (!subs) notes.push("Subscription account snapshot unavailable.");
+  if (!old && typeof budget?.unattributed_in_flight === "number" && budget.unattributed_in_flight > 0) {
+    notes.push(`${budget.unattributed_in_flight} running task(s) recorded no subscription account and are not counted on any account.`);
+  }
+  if (!budget?.pools || typeof budget.pools !== "object") notes.push("Usage targets and in-flight counts could not be read: the source did not answer.");
+  const facts = subs?.sources?.plan_facts, cache = subs?.sources?.usage_cache;
+  if (facts?.reason_code) notes.push(`Plan facts: ${facts.reason_code === "not_configured" ? "not set up" : facts.reason_code}; renewal and plan show unknown.`);
+  if (cache && cache.status !== "ok") notes.push(`Usage cache: ${cache.status}.`);
+  const rows = (subs?.providers || []).flatMap(p => p.accounts || []).sort((a, b) => String(labelAccount(a.account)).localeCompare(String(labelAccount(b.account))));
+  for (const row of rows) {
+    if (row.reading?.status === "unknown" && row.reading.reason_code) notes.push(`${labelAccount(row.account)}: ${plainReason(row.reading.reason_code)}.`);
+  }
+  const ended = rows.filter(r => r.plan?.ended).map(r => `${labelAccount(r.account)} (ended ${fmtDay(r.plan.ends_on) || r.plan.ends_on})`);
+  if (ended.length) notes.push(`Hidden, subscription ended: ${ended.join(", ")}.`);
+  if (logins === null || logins === undefined) notes.push("Sign-in state unknown: the sign-in reader did not answer.");
+  const emailErrors = {unconfigured: "not configured", refused: "refused", unconfirmed: "unconfirmed", unavailable: "unavailable"};
+  for (const login of [logins?.accounts, logins?.servers].flatMap(r => (Array.isArray(r) ? r : []))) {
+    if (Object.hasOwn(emailErrors, login?.owner_email_error)) {
+      notes.push(`Sign-in alert email for ${labelAccount(login.account)} (${serverLabel(login.server || "main")}): ${emailErrors[login.owner_email_error]}.`);
+    }
+  }
+  const oldHtml = old ? '<p class="warn">The last usage reading is too old to show — figures withheld until refreshed.</p>' : "";
+  const detailMeta = old ? "too old to show" : notes.length ? unit(notes.length, "note", "notes") : "Cursor & notes";
+  return renderPoolBurn(budget) + fold("budget-details", "details", "Details", detailMeta,
+    oldHtml + notes.map(n => `<p class="muted">${escapeHtml(n)}</p>`).join("") + `<h3>Cursor windows</h3>${cursorUsage(budget)}`);
+}
+
+// ---- Computers & voice models closed lists ----
 
 const OWN_REPORTS_URL = "/api/fleet/seats?view=own-computers";
 const OWN_ACCOUNT = /^(claude|codex):[a-z]$/;
+const COMPUTER_NAMES = {"own-mac": "Mac", "own-windows": "Windows"};
 
-function reportedTokenText(totals) {
-  const count = key => Number.isSafeInteger(totals[key]) ? LIMITS_NUMBER.format(totals[key]) : "unknown";
-  return `${count("input")} input · ${count("output")} output · ${count("cache_read")} cache read · ${count("cache_write")} cache write`;
-}
-
-function renderOwnComputerUsage(model, report) {
-  if (!Array.isArray(report?.computers)) {
-    return report === undefined ? '<p class="muted">Reading computer reports…</p>'
-      : '<p class="muted">Computer reports unavailable.</p>';
-  }
-  const {accounts, computers} = report;
-  const hasReadings = computers.some(computer => computer.availability !== "unavailable");
-  const shown = new Set();
-  for (const row of model.rows) {
-    if (typeof row.account !== "string") continue;
-    const account = row.account.toLowerCase().replace(" ", ":");
-    if (!OWN_ACCOUNT.test(account)) continue;
-    shown.add(account);
-    row.ownComputerUsage = accounts?.[account] ? reportedTokenText(accounts[account])
-      : hasReadings ? "No tokens reported for this account" : "Unavailable";
-  }
-  const notes = [];
-  for (const computer of computers) {
-    const name = {"own-mac": "Mac", "own-windows": "Windows"}[computer.computer];
-    if (!name || computer.availability === "available") continue;
+function renderOwnComputerUsage(report) {
+  if (report === undefined) return fold("budget-computers", "computers", "Computers", "loading…", '<p class="muted">Reading computer reports…</p>');
+  if (!Array.isArray(report?.computers)) return fold("budget-computers", "computers", "Computers", "could not be read", '<p class="muted">Computer reports could not be read.</p>');
+  const {accounts, computers} = report, okCount = computers.filter(c => c.availability === "available").length;
+  const notes = computers.filter(c => c.availability !== "available").map(c => {
     const status = {missing: "no report file yet", partial: "partial reports", unavailable: "reports unavailable"};
-    notes.push(`${name} · ${status[computer.availability] ?? "reports unavailable"}.`);
-  }
-  const rows = Object.entries(accounts ?? {}).filter(([key]) => OWN_ACCOUNT.test(key) && !shown.has(key))
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([key, totals]) => {
-      const [tool, letter] = key.split(":");
-      return [text(`${tool === "claude" ? "Claude" : "Codex"} ${letter}`), text(reportedTokenText(totals))];
-    });
-  const extraAccounts = rows.length
-    ? "<h3>Other reported accounts</h3>" + table(["Account", "Computer-reported tokens in the last 7 days"], rows, true) : "";
-  return extraAccounts + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("");
+    return `${COMPUTER_NAMES[c.computer] || c.computer || "Computer"} · ${status[c.availability] ?? "reports unavailable"}.`;
+  });
+  const tokenText = t => ["input", "output", "cache_read", "cache_write"]
+    .map((k, i) => `${Number.isSafeInteger(t[k]) ? NUM.format(t[k]) : "unknown"} ${["input", "output", "cache read", "cache write"][i]}`).join(" · ");
+  const rows = Object.entries(accounts ?? {}).filter(([k]) => OWN_ACCOUNT.test(k)).sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, t]) => { const [tool, letter] = k.split(":"); return [text(`${capFirst(tool)} ${letter}`), text(tokenText(t))]; });
+  const meta = !computers.length ? "no reports yet" : `${okCount}/${computers.length} reporting · ${unit(rows.length, "account", "accounts")}`;
+  const body = (rows.length ? table(["Account", "Computer-reported tokens in the last 7 days"], rows, true) : '<p class="muted">No account tokens reported in the last 7 days.</p>')
+    + notes.map(n => `<p class="muted">${escapeHtml(n)}</p>`).join("");
+  return fold("budget-computers", "computers", "Computers", meta, body);
 }
 
-const detailState = {extra: false};
-function renderUsage(subs, budget, logins, aiAccounts = null, receivedAt = Date.now(), pace = null) {
-  if (typeof document === "object" && document && typeof document.getElementById === "function") {
-    const e = document.getElementById("subs-extra-detail");
-    if (e) detailState.extra = Boolean(e.open);
-  }
-  const covered = Array.isArray(pace?.accounts) ? {
-    pools: new Set(pace.accounts.map(row => row.pool)),
-    creditIds: new Set((aiAccounts?.credit_pools || [])
-      .filter(row => row.id === "gemini:a:api_credit" || row.id === "gemini:b:api_credit"
-        || pace.accounts.some(account => account.account === row.account))
-      .map(row => row.id)),
-  } : null;
-  const snapshotStale = budget?.diagnostics?.stale === true, unattributed = budget?.unattributed_in_flight;
-  const notes = [];
-  if (!subs) notes.push("Subscription account snapshot unavailable.");
-  if (!snapshotStale && typeof unattributed === "number" && unattributed > 0)
-    notes.push(`${unattributed} running task(s) recorded no subscription account and are not counted on any pool.`);
-  if (!budget?.pools || typeof budget.pools !== "object")
-    notes.push("Routing budget pool targets and in-flight counts unavailable: the routing budget did not answer.");
-  const facts = subs?.sources?.plan_facts, cache = subs?.sources?.usage_cache;
-  if (facts?.reason_code) notes.push(`Plan facts: ${facts.reason_code === "not_configured" ? "not configured" : facts.reason_code}; renewal and plan show unknown.`);
-  if (cache && cache.status !== "ok") notes.push(`Usage cache: ${cache.status}.`);
-  const rows = (subs?.providers || []).flatMap(p => p.accounts || [])
-    .sort((a, b) => String(labelAccount(a.account)).localeCompare(String(labelAccount(b.account))));
-  for (const row of rows) {
-    if (row.reading?.status === "unknown" && row.reading.reason_code) {
-      notes.push(`${labelAccount(row.account)}: ${plainReason(row.reading.reason_code)}.`);
-    }
-  }
-  const ended = rows.filter(r => r.plan?.ended)
-    .map(r => `${labelAccount(r.account)} (ended ${r.plan.ends_on})`);
-  if (ended.length) notes.push(`Hidden, subscription ended: ${ended.join(", ")}.`);
-  if (logins === null || logins === undefined) notes.push("Sign-in state unknown: the sign-in reader did not answer.");
-
-  const tableHtml = (snapshotStale ? '<p class="warn">Stale routing budget — pool figures withheld until refreshed.</p>' : "")
-    + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("");
-  const otherLimitsHtml = renderLimitsBlock(aiAccounts, receivedAt, covered);
-  const burnHtml = renderPoolBurn(budget);
-  const api = budget ? table(["API account", "Balance / spend", "Reading", ""], apiRows(budget), true)
-    : unknown("API account balances: the routing budget did not answer");
-  return tableHtml
-    + otherLimitsHtml
-    + burnHtml
-    + `<details class="subs-details" id="subs-extra-detail"${detailState.extra ? " open" : ""}>`
-    + `<summary>Cursor windows and API account balances</summary>${cursorUsage(budget)}${api}</details>`;
-}
-
-function tickLimitAges(now = Date.now()) {
-  if (typeof document !== "object" || !document || typeof document.querySelectorAll !== "function") return;
-  for (const el of document.querySelectorAll("[data-limit-age]")) {
-    const base = Number(el.dataset?.limitAge), received = Number(el.dataset?.limitReceived);
-    if (!Number.isFinite(base) || !Number.isFinite(received)) continue;
-    const total = base + Math.max(0, (now - received) / 1000);
-    const stale = total > 900 && el.dataset?.limitCat !== "unknown", ageText = plainAge(total);
-    if (!ageText) continue;
-    const next = stale ? `${ageText} (stale — forecast withheld until refreshed)` : ageText;
-    if (el.textContent !== next) el.textContent = next;
-    if (stale) {
-      if (el.classList) el.classList.add("warn");
-      const fc = el.closest?.(".limit-row")?.querySelector?.(".limit-forecast");
-      if (fc && fc.textContent !== "Unknown: reading is stale") { fc.textContent = "Unknown: reading is stale"; fc.className = "limit-forecast muted"; }
-    }
-  }
-}
-
-let ownReports;
-let readingOwnReports = false;
-
+let ownReports, readingOwnReports = false;
+function paintComputers() { const box = typeof document === "object" && document ? document.getElementById("computers-content") : null; if (box) replaceHtmlPreservingFocus(box, renderOwnComputerUsage(ownReports)); }
 async function refreshOwnReports() {
+  paintComputers();
   if (readingOwnReports) return;
   readingOwnReports = true;
-  // The journal read gets the normal request timeout. Quota rendering can finish first.
   const reading = await fetchJson(OWN_REPORTS_URL).catch(() => null);
   readingOwnReports = false;
   ownReports = reading?.data?.own_computers ?? null;
-  const content = document.getElementById("brief-pace-content");
-  if (content && accounts.ok) {
-    const readings = accounts.readings;
-    replaceHtmlPreservingFocus(content, accounts.render(readings[0].data, readings[1].data, readings, Date.now()));
-  }
+  paintComputers();
 }
 
 const VOICE_REASONS = {
@@ -551,57 +511,87 @@ const VOICE_REASONS = {
   provider_error: "the provider's meter did not answer", not_read_yet: "no reading yet", stale_reading: "the last reading is too old",
   new_day: "a new day began, waiting for its first reading", clock_changed: "the server's clock was set back, waiting for a new reading",
 };
-
-// The page may outlive its last answer, so it checks the reading's age and the end of the day itself. A reading from
-// the future is the server's to refuse: here it only means that this browser's clock is behind.
 function voiceLimitRow(row, staleAfterS, now) {
   const states = {ok: ["OK", "ok"], left_over: ["Will be left over", "warn"], used_up: ["Used up", "bad"]};
-  const readAt = toDate(row.read_at), nextDay = toDate(row.next_day_at);
-  const ageS = readAt ? Math.max(0, (now - readAt.getTime()) / 1000) : null;
-  const reason = row.state === "unknown" ? row.reason
-    : !nextDay || nextDay.getTime() <= now ? "new_day" : ageS === null || ageS > staleAfterS ? "stale_reading" : null;
-  const [label, cls] = reason ? [`Unknown: ${VOICE_REASONS[reason] || "no reason given"}`, "muted"]
-    : states[row.state] || ["Unknown", "muted"];
-  const count = value => reason ? text("unknown", "muted") : text(value);
+  const readAt = toDate(row.read_at), nextDay = toDate(row.next_day_at), ageS = readAt ? Math.max(0, (now - readAt.getTime()) / 1000) : null;
+  const reason = row.state === "unknown" ? row.reason : !nextDay || nextDay.getTime() <= now ? "new_day" : ageS === null || ageS > staleAfterS ? "stale_reading" : null;
+  const [label, cls] = reason ? [`Unknown: ${VOICE_REASONS[reason] || "no reason given"}`, "muted"] : states[row.state] || ["Unknown", "muted"];
+  const count = v => (reason ? text("unknown", "muted") : text(v));
   return [text(row.model), text(row.account_label), count(row.used_today), count(row.left),
-    text(`${row.limit} (read ${row.limit_read_on})`), text(label, cls), text(plainAge(ageS) || "never read", "muted")];
+    text(`${row.limit} (checked ${fmtDay(row.limit_read_on) || row.limit_read_on})`), text(label, cls), text(ageS !== null ? plainAgo(ageS) : "never checked", "muted")];
 }
-
 function renderVoiceLimits(data, now = Date.now()) {
-  if (!Array.isArray(data?.limits)) return unknown("the daily limits did not answer");
-  const nextDay = toDate(data.next_day_at), left = nextDay ? formatResetTimeLeft((nextDay.getTime() - now) / 1000) : "";
-  const day = left ? `The provider's day ends ${formatResetDate(data.next_day_at)}, ${left}.` : "The provider's day has ended.";
-  return `<p class="limits-scope">${escapeHtml(`${day} Recordings still left then are lost.`)}</p>`
-    + table(["Model", "Account", "Used today", "Left", "Limit a day", "State", "Reading"],
-      data.limits.map(row => voiceLimitRow(row, data.stale_after_s, now)), true);
+  if (!Array.isArray(data?.limits)) return fold("budget-voice", "voice-limits", "Voice models", "could not be read", unknown("the daily limits did not answer"));
+  const nextDay = toDate(data.next_day_at), left = nextDay ? plainIn((nextDay.getTime() - now) / 1000) : "";
+  const day = left ? `The provider's day ends ${fmtLocal(data.next_day_at)}, ${left}.` : "The provider's day has ended.";
+  let usedUp = 0, unk = 0;
+  const rows = data.limits.map(row => {
+    const cells = voiceLimitRow(row, data.stale_after_s, now);
+    if (cells[5].includes("Used up")) usedUp += 1;
+    else if (cells[5].includes("Unknown")) unk += 1;
+    return cells;
+  });
+  const meta = !rows.length ? "no limits reported" : [unit(rows.length, "limit", "limits"), usedUp ? `${usedUp} used up` : "", unk ? `${unk} unknown` : "", !usedUp && !unk ? "all OK" : ""].filter(Boolean).join(" · ");
+  return fold("budget-voice", "voice-limits", "Voice models", meta,
+    `<p class="limits-scope">${escapeHtml(`${day} Recordings still left then are lost.`)}</p>`
+    + table(["Model", "Account", "Used today", "Left", "Limit a day", "State", "Checked"], rows, true));
 }
 
-const accounts = accountPanel(["/api/state/pace/v1", "/api/ai-accounts/v1"],
-  (pace, reading, now, credits, creditReading) => renderPaceTable(
-    pace, reading, now, credits, creditReading, model => renderOwnComputerUsage(model, ownReports)));
-accounts.onData = refreshOwnReports;
-accounts.onError = () => { ownReports = undefined; };
+let latestPrepaid = {aiAccounts: null, reading: null, paceBoundS: null, budget: null};
+function paintPrepaidCredits(now = Date.now()) {
+  const box = typeof document === "object" && document ? document.getElementById("prepaid-credits-content") : null;
+  if (!box) return;
+  const elapsedS = latestPrepaid.reading ? (Machinery.panelAgeSeconds(latestPrepaid.reading, now) ?? 0) : 0;
+  const staleAfterS = (latestPrepaid.reading && Machinery.panelBoundSeconds(latestPrepaid.reading)) || latestPrepaid.paceBoundS || null;
+  replaceHtmlPreservingFocus(box, renderPrepaidCredits(latestPrepaid.aiAccounts, now, {staleAfterS, elapsedS, budget: latestPrepaid.budget}));
+}
+function budgetDeadlineMask(pace, credits, creditReading, now) {
+  const passed = stamp => Boolean(reportedDate(stamp) && reportedDate(stamp).getTime() <= now);
+  const cBound = (creditReading && Machinery.panelBoundSeconds(creditReading)) || pace?.bound_s || null;
+  const cElapsed = creditReading ? (Machinery.panelAgeSeconds(creditReading, now) ?? 0) : 0;
+  const signIns = items => (Array.isArray(items) ? items : []).flatMap(x => [passed(x?.runs_out_at), passed(x?.sign_in?.expires_at),
+    ...(Array.isArray(x?.sign_in?.servers) ? x.sign_in.servers.map(s => passed(s?.expires_at)) : [])]);
+  const creditExp = (Array.isArray(credits?.credit_pools) ? credits.credit_pools : []).flatMap(p =>
+    ["granted", "spent", "left", "expires_at"].map(k => typeof p?.[k]?.age_s === "number" && cBound !== null && p[k].age_s + cElapsed > cBound));
+  return [...signIns(pace?.accounts), ...signIns(pace?.other_server_sign_ins), ...creditExp].join("|");
+}
+const accounts = accountPanel(["/api/state/pace/v1", "/api/ai-accounts/v1"], renderAccounts);
+const baseAccountsTick = accounts.onTick;
+accounts.onData = (data, _latest, readings, now) => {
+  latestPrepaid = {...latestPrepaid, aiAccounts: data[1], reading: readings?.[1] || null, paceBoundS: data[0]?.bound_s || null};
+  accounts.budgetMask = budgetDeadlineMask(data[0], data[1], readings?.[1] || null, now);
+  paintPrepaidCredits(now); refreshOwnReports();
+};
+accounts.onError = () => { latestPrepaid = {...latestPrepaid, aiAccounts: null, reading: null}; paintPrepaidCredits(Date.now()); ownReports = undefined; paintComputers(); };
+accounts.onTick = (panel, latest, chips, now) => {
+  baseAccountsTick(panel, latest, chips, now);
+  const r = panel.readings;
+  if (Array.isArray(r?.[0]?.data?.accounts)) {
+    const nextMask = budgetDeadlineMask(r[0].data, r[1]?.data, r[1] || null, now);
+    if (panel.budgetMask !== nextMask) {
+      panel.budgetMask = nextMask;
+      const content = typeof document === "object" && document ? document.getElementById("brief-pace-content") : null;
+      if (content) replaceHtmlPreservingFocus(content, panel.render(r[0].data, r[1]?.data, r, now));
+      paintPrepaidCredits(now);
+    }
+  }
+  tickBudgetAges(now); tickFigureAges(now);
+};
+
 const PANELS = [
   accounts,
   {
-    id: "usage",
-    label: "Subscriptions",
-    urls: ["/api/state/routing-budget?include_subscriptions=true", "/api/runtime/logins", accounts.urls[1], accounts.urls[0]],
-    sourceLabels: ["Routing budget", "Sign-in", "Limits", "Pace"],
-    withReadings: true,
-    render: (budget, logins, aiAccounts, pace, readings, renderNow) =>
-      renderUsage(budget?.subscriptions, budget, logins, aiAccounts, readings?.[2]?.receivedAt ?? renderNow, pace),
-    onData: (data, latest) => { latest.logins = data[1]; latest.aiAccounts = data[2]; },
-    onError: latest => { latest.logins = null; latest.aiAccounts = null; },
-    retry: (budget, logins, aiAccounts) => !budget?.subscriptions || !logins || logins.state === "pending" || !aiAccounts,
-    onTick: (_panel, _latest, _chips, now) => { tickLimitAges(now); },
+    id: "usage", label: "Subscriptions", urls: ["/api/state/routing-budget?include_subscriptions=true", "/api/runtime/logins"], sourceLabels: ["Usage", "Sign-in"],
+    render: (budget, logins) => renderUsage(budget?.subscriptions, budget, logins),
+    renderError(error) { const e = Machinery.panelError(this, error); return fold("budget-pool-burn", "pool-burn", "Usage now", "could not be read", e) + fold("budget-details", "details", "Details", "could not be read", e); },
+    onData: (data, latest) => { latest.logins = data[1]; latestPrepaid.budget = data[0]; paintPrepaidCredits(Date.now()); },
+    onError: latest => { latest.logins = null; latestPrepaid.budget = null; },
+    retry: (budget, logins) => !budget?.subscriptions || !logins || logins.state === "pending",
   },
   {
-    id: "voice-limits",
-    label: "Daily voice limits",
-    urls: ["/api/provider-limits/v1"],
-    sourceLabels: ["Daily limits"],
+    id: "voice-limits", label: "Daily voice limits", urls: ["/api/provider-limits/v1"], sourceLabels: ["Daily limits"],
     render: data => renderVoiceLimits(data),
+    renderError(error) { return fold("budget-voice", "voice-limits", "Voice models", "could not be read", Machinery.panelError(this, error)); },
     onTick: (panel, _latest, _chips, now) => {
       if (!panel.ok) return;
       const html = renderVoiceLimits(panel.readings[0].data, now), content = document.getElementById("voice-limits-content");
@@ -610,11 +600,7 @@ const PANELS = [
   },
 ];
 
-const runner = createPanelRunner({
-  panels: PANELS,
-  optionalUrls: new Set(["/api/runtime/logins", ...accounts.urls]),
-  renderChips: latest => subscriptionChips(latest.usage?.subscriptions, latest.logins, "#subs").join(""),
-});
+const runner = createPanelRunner({panels: PANELS, optionalUrls: new Set(["/api/runtime/logins", ...accounts.urls]), singleAsOf: true});
 runner.start();
 </script>
 </body>

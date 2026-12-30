@@ -675,8 +675,11 @@
     mountTopBar();
     mountTheme(preference);
     loadVersion();
-    const home = typeof document === "object" && Boolean(document.body?.hasAttribute?.("data-monitor-home"));
-    if (!home) mountOwnerWaits(fetchJson, {external: false});
+    if (typeof document === "object" && (
+      document.body?.hasAttribute?.("data-monitor-home")
+      || document.body?.hasAttribute?.("data-monitor-budget")
+    )) return;
+    mountOwnerWaits(fetchJson, {external: false});
   }
 
   // ---- Fetch & formatting ----
