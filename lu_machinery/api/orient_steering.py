@@ -27,6 +27,7 @@ import sys
 from collections import Counter
 from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
+from functools import cache
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
@@ -469,6 +470,51 @@ def build_packet(ctx: Any, *, now: datetime | None = None) -> dict[str, Any]:
 _BRIEF_TELEMETRY_TTL_S = 60.0
 _FUTURE_SKEW_S = 5.0
 _AUTO_DEP_RE = re.compile(r"^(?:build|chore)\(deps(?:-dev)?\)\s*:|^deps\s*:|\bdependabot\b", re.IGNORECASE)
+_UNSAFE_URL_RE = re.compile(r"[\s\x00-\x1f\x7f\\\u202a-\u202e\u2066-\u2069\u200e\u200f\u2028\u2029]")
+_WORK_PROGRESS_VALUES = frozenset({
+    "waiting", "working", "pull_request_open", "checks_failed", "in_review", "approved", "merged",
+})
+_WORK_RESULT_KINDS = frozenset({"pull_request", "page", "picture", "sound"})
+_HOST_FS_PREFIX_RE = re.compile(r"^/(?:home|users|volumes|private|opt|srv|tmp|var|etc|proc|root)(?:/|$)", re.IGNORECASE)
+
+
+def _safe_work_result_url(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or cleaned != value or len(cleaned) > 1024 or _UNSAFE_URL_RE.search(cleaned):
+        return None
+    if cleaned.startswith("/"):
+        if cleaned.startswith("//"):
+            return None
+        path_only = cleaned.split("?", 1)[0].split("#", 1)[0]
+        if any(seg in {".", ".."} for seg in path_only.split("/")) or _HOST_FS_PREFIX_RE.match(path_only):
+            return None
+        return cleaned
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return None
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        return None
+    return cleaned
+
+
+def _clean_work_results(raw: object, public: bool, readers: Any) -> list[dict[str, str]]:
+    if not public or not isinstance(raw, list):
+        return []
+    out: list[dict[str, str]] = []
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            continue
+        kind = entry.get("kind")
+        if not isinstance(kind, str) or kind not in _WORK_RESULT_KINDS:
+            continue
+        url = _safe_work_result_url(entry.get("url"))
+        label = _clean_text(entry.get("label"), readers)
+        if url and label:
+            out.append({"kind": kind, "url": url, "label": label})
+    return out
 
 
 def _clean_text(value: object, readers: Any, *, max_len: int = 160) -> str | None:
@@ -548,12 +594,25 @@ def _combine_brief(sources: Mapping[str, dict[str, Any]]) -> dict[str, Any]:
 
 def _confirmed_title(item: Mapping[str, Any], confirmed: frozenset[tuple[str, str]], readers: Any) -> dict[str, Any]:
     """The row as the page gets it. Checked again: an old snapshot may outlive GitHub's last confirmation."""
-    public = item["repository"] in {key for key, _slug in confirmed}
-    withheld = item["title_withheld"] or (item["title"] is not None and not public)
+    from . import snapshot_store  # noqa: PLC0415 - server reader only
+
+    confirmed_keys = {key for key, _slug in confirmed}
+    public = item["repository"] in confirmed_keys
+    may_show = getattr(snapshot_store, "may_show_brief_title", None)
+    title_allowed = may_show(item["repository"], confirmed_keys) if callable(may_show) else public
+    withheld = item["title_withheld"] or (item["title"] is not None and not title_allowed)
     # The store checks a shown repository once more when it serves an older brief. Without a key the label is a general one.
-    return {**item, "repository": item["repository"] if public else None,
-            "project": item["project"] if public or item["repository"] is None else None,
-            "title": None if withheld else _clean_text(item["title"], readers), "title_withheld": withheld}
+    out = {**item, "repository": item["repository"] if public else None,
+           "project": item["project"] if public or item["repository"] is None else None,
+           "title": None if withheld else _clean_text(item["title"], readers), "title_withheld": withheld}
+    if "progress" in item:
+        raw_progress = item.get("progress")
+        out["progress"] = (
+            raw_progress if public and isinstance(raw_progress, str) and raw_progress in _WORK_PROGRESS_VALUES else None
+        )
+    if "results" in item:
+        out["results"] = _clean_work_results(item.get("results"), public and not item.get("private"), readers)
+    return out
 
 
 def _brief_running(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
@@ -639,13 +698,70 @@ def _brief_cloud(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], 
             "items": [_confirmed_title(item, confirmed, readers) for item in work["items"]]}
 
 
+@cache
+def _lane_area_labels() -> dict[str, str]:
+    """Build lane/alias -> human area name map from coordinator_reporting.yaml and fleet_taxonomy.yaml."""
+    import yaml  # noqa: PLC0415 - server reader only
+
+    from lu_machinery.common.repo_root import machinery_path  # noqa: PLC0415 - server reader only
+
+    epic_labels: dict[int, str] = {}
+    labels: dict[str, str] = {}
+    try:
+        rep = yaml.safe_load(machinery_path("config/coordinator_reporting.yaml").read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        rep = {}
+    for stream in rep.get("streams") or []:
+        if not isinstance(stream, Mapping):
+            continue
+        name = stream.get("area_name") or stream.get("name")
+        if isinstance(stream.get("epic"), int) and isinstance(name, str) and name.strip():
+            epic_labels[stream["epic"]] = name.strip()
+    for area in rep.get("areas") or []:
+        if isinstance(area, Mapping) and isinstance(area.get("id"), str) and isinstance(area.get("name"), str):
+            labels[area["id"].strip().lower()] = area["name"].strip()
+    try:
+        tax = yaml.safe_load(machinery_path("config/fleet_taxonomy.yaml").read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        tax = {}
+    for area_key, area_cfg in (tax.get("areas") or {}).items():
+        if not isinstance(area_key, str) or not isinstance(area_cfg, Mapping):
+            continue
+        matched: str | None = None
+        for epic in area_cfg.get("epics") or []:
+            if isinstance(epic, Mapping) and isinstance(epic.get("number"), int) and epic["number"] in epic_labels:
+                matched = epic_labels[epic["number"]]
+                break
+        if matched is None:
+            continue
+        keys = [area_key, *(a for a in (area_cfg.get("aliases") or []) if isinstance(a, str))]
+        for k in keys:
+            labels.setdefault(k.strip().lower(), matched)
+    return labels
+
+
+def _lane_display_name(lane: object) -> str | None:
+    if not isinstance(lane, str) or not lane.strip():
+        return None
+    raw = lane.strip()
+    if raw == "Withheld":
+        return raw
+    return _lane_area_labels().get(raw.lower(), raw)
+
+
 def _brief_needs_answer(ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
     payload, bound = readers.journal.stored_owner_waits(ctx), int(OWNER_WAITS_FRESH_S)
     if payload is None or payload.get("availability") != "available":
         reason = "owner_waits_pending" if payload is None else f"owner_waits_{_token(payload.get('availability')) or 'unknown'}"
         return {**_brief_src("owner_waits", None, bound, now, reason=reason), "total": None, "items": [], "owner_waits": payload}
     projected = readers.journal._monitor_owner_waits(payload, monitor, confirmed)
-    meta, items = _brief_src("owner_waits", projected.get("as_of"), bound, now), projected.get("items") or []
+    meta = _brief_src("owner_waits", projected.get("as_of"), bound, now)
+    raw_items = projected.get("items") or []
+    items = [
+        {**item, "lane_label": _lane_display_name(item.get("lane"))}
+        if isinstance(item, Mapping) else item
+        for item in raw_items
+    ]
     known = meta["state"] != "unknown"
     return {**meta, "total": len(items) if known else None, "items": items if known else [], "owner_waits": projected}
 
@@ -698,6 +814,7 @@ def _brief_coordinators(ctx: Any, readers: Any, now: datetime, request: Any, wai
             "reporting_policy_unavailable" if data.get("reporting_policy_available") is not True else "coordinators_unavailable")
         return _brief_src("coordinators", None, bound, now, reason=reason), [], True
     meta, items = _brief_src("coordinators", None, bound, now, age_s=age), []
+    planned_starts: list[dict[str, str]] = []
     counts = {"working": 0, "waiting": 0, "attention": 0, "unowned": 0, "resting": 0, "unknown": 0, "total": 0}
     for row in data.get("coordinators") or []:
         # External registrations have no local turn to monitor in the brief.
@@ -705,6 +822,12 @@ def _brief_coordinators(ctx: Any, readers: Any, now: datetime, request: Any, wai
             continue
         counts["total"] += 1
         os_val = row.get("owner_state")
+        name, blocker = _clean_text(row.get("name"), readers, max_len=64) or "Coordinator", _clean_text(row.get("blocker"), readers, max_len=90)
+        planned_at = _stamp(row.get("next_start")) if os_val == "planned" else None
+        if planned_at is not None:
+            counts["resting"] += 1
+            planned_starts.append({"name": name, "at": planned_at})
+            continue
         if row.get("attention") is True:
             counts["attention"] += 1
         elif os_val == "works" or (os_val is None and row.get("state") == "running"):
@@ -717,7 +840,6 @@ def _brief_coordinators(ctx: Any, readers: Any, now: datetime, request: Any, wai
             counts["resting"] += 1
         else:
             counts["unknown"] += 1
-        name, blocker = _clean_text(row.get("name"), readers, max_len=64) or "Coordinator", _clean_text(row.get("blocker"), readers, max_len=90)
         # What a coordinator reported before it ended blocks nobody any more.
         has_blocker = bool(row.get("roster_state") == "assigned" and blocker and blocker.lower() != "none reported" and blocker not in wait_whats)
         is_missing = row.get("state") == "missing"
@@ -729,11 +851,19 @@ def _brief_coordinators(ctx: Any, readers: Any, now: datetime, request: Any, wai
         details = [*([ "ended without a successor"] if is_ended_no_succ else ["not running"] if is_missing else []),
                    *(["late report (overdue)" if late_only else "report overdue"] if is_overdue else []),
                    *([blocker] if has_blocker and blocker else [])]
-        who = "CTO / launcher" if (is_missing or is_ended_no_succ) else (f"{name} coordinator" if name != "CTO" else "CTO")
+        who = "CTO" if (is_missing or is_ended_no_succ) else (name if name != "CTO" else "CTO")
+        next_step = (
+            "The CTO starts a successor" if (is_missing or is_ended_no_succ)
+            else "Expected to report in" if late_only
+            else "Working on the blocker" if has_blocker
+            else "The CTO checks on it"
+        )
         items.append({"_tier": 5 if late_only else 1, "kind": "coordinator", "source": "coordinators", "title": name, "who": who,
+                      "next_step": next_step,
                       "detail": " · ".join(details) or "needs attention", "url": "/fleet#owners",
                       "project_name": None, "since": _stamp(row.get("last_report_at"))})
     meta["owners"] = counts
+    meta["planned_starts"] = sorted(planned_starts, key=lambda x: (x["at"], x["name"].lower()))
     return meta, items, bool(items) or meta["state"] != "fresh"
 
 
@@ -750,7 +880,7 @@ def _brief_sign_ins(readers: Any, now: datetime) -> tuple[dict[str, Any], list[d
         ended = not row["logged_in"] or end is None or datetime.fromisoformat(end) <= now
         items.append({"_tier": 0, "kind": "sign_in", "source": "sign_ins", "title": f"{row['account']} on {server}", "who": "Owner",
                       "detail": "sign in again" + (", it does not work now" if ended else f" before {end[:10]}, it works until then"),
-                      "url": "/subscriptions", "project_name": None, "since": None})
+                      "urgent": ended, "url": "/subscriptions", "project_name": None, "since": None})
     return _brief_src("sign_ins", None, bound, now, age_s=max(0.0, (now - asked_at).total_seconds())), items
 
 
@@ -761,7 +891,13 @@ def _is_auto_dep_pr(pr: Mapping[str, Any]) -> bool:
 
 
 def _brief_prs_and_repos(
-    ctx: Any, readers: Any, monitor: Any, now: datetime, wait_refs: set[str],
+    ctx: Any,
+    readers: Any,
+    monitor: Any,
+    now: datetime,
+    wait_refs: set[str],
+    active_task_ids: frozenset[str] = frozenset(),
+    active_pr_urls: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, Any], list[dict[str, Any]], int, dict[str, Any], list[str]]:
     prs, bound = readers.prs, int(readers.prs.PULL_REQUESTS_FRESHNESS_BOUND_S)
     stored = prs.stored_pull_requests(ctx, schedule_refresh=False)
@@ -771,10 +907,16 @@ def _brief_prs_and_repos(
     # Read live_by_repository strictly cache-only (wake=False); git_hygiene_router._live_workers wakes a dormant writer.
     active_reading = readers.delegate.active_snapshot(ctx).read_stored(wake=False)
     live_workers: dict[str, int] | None = None
+    running_task_ids: set[str] = set(active_task_ids)
     if active_reading is not None and active_reading[1] <= prs.LIVE_WORKERS_MAX_AGE_S:
         raw_counts = active_reading[0].get("live_by_repository") if isinstance(active_reading[0], dict) else None
         if isinstance(raw_counts, dict):
             live_workers = {k: v for k, v in raw_counts.items() if isinstance(k, str) and type(v) is int}
+        raw_tasks = active_reading[0].get("tasks") if isinstance(active_reading[0], dict) else None
+        if isinstance(raw_tasks, list):
+            for task in raw_tasks:
+                if isinstance(task, Mapping) and isinstance(tid := task.get("task_id"), str) and tid:
+                    running_task_ids.add(tid)
     payload = prs._with_live_workers(stored[0], live_workers)
     if payload.get("status") != "ok":
         return _brief_src("pull_requests", payload.get("observed_at"), bound, now, reason=f"pull_requests_{_token(payload.get('reason')) or 'unknown'}"), [], 0, empty_repos, []
@@ -813,6 +955,11 @@ def _brief_prs_and_repos(
                 continue
             if not (ci_bad or ms in {"blocked", "dirty", "behind"}):
                 continue
+            # Pull requests whose author is still working on them are not wrong.
+            pr_task = pr.get("task_reference")
+            pr_url = _safe_url(pr.get("url"))
+            if (isinstance(pr_task, str) and pr_task in running_task_ids) or (pr_url and pr_url in active_pr_urls):
+                continue
             if private:
                 private_count += 1
                 continue
@@ -823,13 +970,15 @@ def _brief_prs_and_repos(
                 auto_deps.append((label, ci_bad))
                 continue
             why = "checks failed" if ci_bad else {"dirty": "merge conflict", "behind": "behind main"}.get(str(ms), "cannot merge")
+            needs_repair = ci_bad or ms in {"dirty", "behind"}
             items.append({"_tier": 3 if ci_bad else 4,
                           "kind": "pull_request", "source": "pull_requests",
                           "title": _clean_text(pr.get("title"), readers, max_len=110) or f"PR #{num}",
                           "ref_label": f"#{num}" if num else None, "project_name": label,
-                          "who": "PR author" if ci_bad or ms in {"dirty", "behind"} else "Reviewer / PR author",
+                          "who": "Nobody has it yet" if needs_repair else "Waiting for a reviewer",
+                          "next_step": "Needs a worker to repair and merge" if needs_repair else "Waiting for review approval",
                           "detail": why,
-                          "url": _safe_url(pr.get("url")) or "/pull-requests", "since": _stamp(pr.get("created_at"))})
+                          "url": pr_url or "/pull-requests", "since": _stamp(pr.get("created_at"))})
         summary.update(drafts=drafts, held=held, queued=queued)
     if auto_deps:
         dep_repos = list(dict.fromkeys(r for r, _ in auto_deps))
@@ -839,7 +988,8 @@ def _brief_prs_and_repos(
         items.append({"_tier": 6, "kind": "dependency_updates", "source": "pull_requests", "count": n,
                       "title": f"{n} automated dependency update{'s' if n != 1 else ''}", "ref_label": None,
                       "project_name": dep_repos[0] if len(dep_repos) == 1 else None,
-                      "who": "PR author", "detail": dep_why, "url": "/pull-requests", "since": None})
+                      "who": "Technical debt and hygiene", "next_step": "Updates or closes them",
+                      "detail": dep_why, "url": "/pull-requests", "since": None})
     reason = "some_repositories_unreadable" if unreadable or payload.get("coverage_partial") else None
     if not reason and any(row["coverage_note"] for row in repo_rows):
         reason = "pull_request_counts_incomplete"
@@ -880,7 +1030,7 @@ def _brief_planning_blockers(ctx: Any, readers: Any, monitor: Any, now: datetime
         resolved = _clean_text(row.get("title") or issue_titles.get(ref.lower()), readers, max_len=100)
         items.append({"_tier": 2, "_weight": -(total or 0), "_direct": -(direct or 0),
                       "kind": "issue", "source": "planning", "title": resolved or f"Issue #{num}",
-                      "ref_label": f"#{num}" if resolved else None, "project_name": proj, "who": f"{proj} stream",
+                      "ref_label": f"#{num}" if resolved else None, "project_name": proj, "who": f"{proj} lead",
                       "detail": f"blocks {total} issue{'s' if total != 1 else ''}" if total else "blocks other issues",
                       "url": _safe_url(f"https://github.com/{slug}/issues/{num}") or "/projects", "since": _stamp(row.get("created_at"))})
     state = status if status in {"partial", "stale"} else None
@@ -1043,10 +1193,40 @@ def _brief_running_out(
         fault = "no_limit_reading"
     meta = _brief_src("ai_accounts", min(stamps) if stamps else None, int(subs.STALE_AFTER_S), now,
                       reason=fault, state="partial" if fault and stamps else None)
-    ranked = [*limits["runs_out"], *limits["unspent"]]
-    return {**meta, "lead": limits["lead"], "items": ranked[:10], "total": len(ranked),
+    routed_pools = set((config or {}).get("subscription_pools") or ())
+
+    def _is_primary_routed(item: Mapping[str, Any]) -> bool:
+        if item.get("window") == "credit":
+            return False
+        pool_id = str(item.get("pool_id") or "")
+        if config is not None:
+            return pool_id in routed_pools
+        return True
+
+    runs_out_sorted = [
+        {**item, "routed_primary": _is_primary_routed(item)}
+        for item in sorted(
+            limits["runs_out"],
+            key=lambda i: (
+                0 if _is_primary_routed(i) else 1,
+                0 if i.get("exhausted") else 1,
+                i["runs_out_in_s"] if i.get("runs_out_in_s") is not None else math.inf,
+                -(i.get("shortfall_s") or 0),
+                i.get("id") or "",
+            ),
+        )
+    ]
+    unspent_tagged = [{**item, "routed_primary": _is_primary_routed(item)} for item in limits["unspent"]]
+    ranked = [*runs_out_sorted, *unspent_tagged]
+    unmeasured_weekly = sorted({
+        str(item["account"])
+        for item in limits["unknown"]
+        if isinstance(item, Mapping) and item.get("window") == "weekly" and isinstance(item.get("account"), str) and item["account"]
+    })
+    return {**meta, "lead": runs_out_sorted[0] if runs_out_sorted else limits["lead"], "items": ranked[:20], "total": len(ranked),
             "runs_out_count": len(limits["runs_out"]), "unspent_count": len(limits["unspent"]),
             "fine_count": len(limits["fine"]), "unknown_count": len(limits["unknown"]),
+            "unmeasured_weekly_accounts": unmeasured_weekly,
             "unknown_items": limits["unknown"][:5], "more_url": "/subscriptions"}
 
 
@@ -1058,6 +1238,7 @@ def _brief_delivered(ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[
     h_bound, h_obs = int(ms.HISTORY_FRESHNESS_BOUND_SECONDS), _stamp(history.get("observed_at"))
     items: list[dict[str, Any]] = []
     unreadable: list[str] = []
+    public_by_project: dict[str, int] = {}
     total_24h, private_24h, covered_repos = 0, 0, 0
     if history.get("status") == "pending" or h_obs is None:
         h_meta = _brief_src("milestones_history", None, h_bound, now, reason=f"milestones_history_{_token(history.get('status')) or 'pending'}")
@@ -1075,6 +1256,8 @@ def _brief_delivered(ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[
             if private:
                 private_24h += n24
                 continue
+            if n24 > 0:
+                public_by_project[label] = public_by_project.get(label, 0) + n24
             for pr in repo.get("landed_recently") or []:
                 if not isinstance(pr, Mapping) or (at := _stamp(pr.get("merged_at"))) is None or datetime.fromisoformat(at.replace("Z", "+00:00")) < cutoff:
                     continue
@@ -1125,6 +1308,7 @@ def _brief_delivered(ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[
                     if e["type"] in {"decision", "applied"} and occurred >= cutoff:
                         proj_row = visible[e["project"]]
                         journal_count += 1
+                        public_by_project[proj_row["label"]] = public_by_project.get(proj_row["label"], 0) + 1
                         items.append({"kind": e["type"], "source": "journal", "project": proj_row["label"], "project_key": proj_row["key"],
                                       "number": None, "title": _clean_text(e.get("headline"), readers, max_len=110) or e["type"], "url": "/journal", "at": at})
                 j_truncated = j_payload.get("next_offset") is not None and (oldest is None or oldest > cutoff)
@@ -1139,11 +1323,20 @@ def _brief_delivered(ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[
             else:
                 j_meta = j_raw_meta
     items.sort(key=lambda i: i.get("at") or "", reverse=True)
+    by_project: list[dict[str, Any]] = [
+        {"project": label, "count": count, "private": False}
+        for label, count in public_by_project.items()
+        if count > 0
+    ]
+    if private_24h > 0:
+        by_project.append({"project": "Private work", "count": private_24h, "private": True})
+    by_project.sort(key=lambda r: (-r["count"], r["project"].lower()))
     sources = {"milestones_history": h_meta, "journal": j_meta}
     comb = _combine_brief(sources)
     return {**comb, "sources": sources, "total_24h": total_24h + journal_count if covered_repos > 0 else None,
             "journal_24h_total": journal_count if j_meta["state"] in {"fresh", "partial"} else None,
-            "private_24h_total": private_24h, "unreadable_repositories": unreadable, "items": items[:20], "more_url": "/projects"}
+            "private_24h_total": private_24h, "by_project": by_project if covered_repos > 0 else [],
+            "unreadable_repositories": unreadable, "items": items[:20], "more_url": "/projects"}
 
 
 def _brief_failures(ctx: Any, readers: Any, now: datetime) -> dict[str, Any]:
@@ -1255,8 +1448,22 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
     running = safe("task_store", lambda: _brief_running(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "total": None, "waiting": None, "unseen_servers": [], "server_reports": [], "items": []})
     ended = safe("task_store", lambda: _brief_ended(ctx, readers, confirmed, now, request), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), **_NOTHING_ENDED})
     cloud = safe("cloud_agents", lambda: _brief_cloud(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "branches_age_s": None, "items": []})
+    active_task_ids: set[str] = set()
+    active_pr_urls: set[str] = set()
+    for row in running.get("items") or []:
+        if not isinstance(row, Mapping) or row.get("state") in {"gone", "waiting_gone"}:
+            continue
+        if isinstance(tid := row.get("task_id"), str) and tid:
+            active_task_ids.add(tid)
+        for res in row.get("results") or []:
+            if isinstance(res, Mapping) and res.get("kind") == "pull_request" and isinstance(u := res.get("url"), str):
+                active_pr_urls.add(u)
     coord_meta, coord_items, coord_prob = safe("coordinators", lambda: _brief_coordinators(ctx, readers, now, request, wait_whats), lambda r: (_brief_src("coordinators", None, 60, now, reason=r), [], True))
-    pr_meta, pr_items, pr_priv, repo_status, pr_unread = safe("pull_requests", lambda: _brief_prs_and_repos(ctx, readers, monitor, now, wait_refs), lambda r: (_brief_src("pull_requests", None, 210, now, reason=r), [], 0, {"repositories": [], "unattributed_workers": None, "main_ci_problem": False}, []))
+    pr_meta, pr_items, pr_priv, repo_status, pr_unread = safe(
+        "pull_requests",
+        lambda: _brief_prs_and_repos(ctx, readers, monitor, now, wait_refs, frozenset(active_task_ids), frozenset(active_pr_urls)),
+        lambda r: (_brief_src("pull_requests", None, 210, now, reason=r), [], 0, {"repositories": [], "unattributed_workers": None, "main_ci_problem": False}, []),
+    )
     plan_meta, plan_items, plan_priv = safe("planning", lambda: _brief_planning_blockers(ctx, readers, monitor, now, wait_refs), lambda r: (_brief_src("planning", None, 420, now, reason=r), [], 0))
     login_meta, login_items = safe("sign_ins", lambda: _brief_sign_ins(readers, now), lambda r: (_brief_src("sign_ins", None, 1200, now, reason=r), []))
     blk_sources = {"coordinators": {**coord_meta, "problem": coord_prob}, "pull_requests": pr_meta, "planning": plan_meta, "sign_ins": login_meta}
@@ -1296,17 +1503,49 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
                 {"schema_version": readers.state.PACE_SCHEMA_VERSION, "generated_at": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
                  "bound_s": 900, "active_count": 0, "accounts": []})
     delivered = safe("milestones_history", lambda: _brief_delivered(ctx, readers, monitor, confirmed, now),
-                     {"bound_s": 5400, "sources": {}, "total_24h": None, "private_24h_total": 0, "unreadable_repositories": [], "items": [], "more_url": "/projects"})
+                     {"bound_s": 5400, "sources": {}, "total_24h": None, "private_24h_total": 0, "by_project": [], "unreadable_repositories": [], "items": [], "more_url": "/projects"})
 
     def _alerts() -> dict[str, Any]:
         raw, bound = readers.ops.stored_alerts(ctx), int(readers.ops.ALERTS_STALE_AFTER_S)
         if raw is None or raw.get("status") != "ok":
-            return {**_brief_src("alerts", (raw or {}).get("observed_at"), bound, now, reason="alerts_pending" if raw is None else f"alerts_{_token(raw.get('reason_code')) or 'unknown'}"), "firing": None, "critical": 0, "heartbeat": None, "problem": True, "url": "/machinery#alerts"}
+            return {**_brief_src("alerts", (raw or {}).get("observed_at"), bound, now, reason="alerts_pending" if raw is None else f"alerts_{_token(raw.get('reason_code')) or 'unknown'}"), "firing": None, "critical": 0, "heartbeat": None, "problem": True, "items": [], "url": "/machinery#alerts"}
         probs = [a for a in raw.get("alerts") or [] if isinstance(a, Mapping) and a.get("severity") != "info"]
+        grouped: dict[str, dict[str, Any]] = {}
+        for alert in probs:
+            key = str(alert.get("alertname") or alert.get("title") or "unknown")
+            title = _clean_text(alert.get("title"), readers) or "Unknown alert"
+            owner = _clean_text(alert.get("owner"), readers)
+            next_step = _clean_text(alert.get("next_step"), readers)
+            subject = _clean_text(alert.get("subject"), readers)
+            sev = "critical" if alert.get("severity") == "critical" else "warning"
+            starts_at = _stamp(alert.get("starts_at"))
+            raw_name = alert.get("alertname")
+            alertname = raw_name if isinstance(raw_name, str) and _ALERT.fullmatch(raw_name) else None
+            entry = grouped.get(key)
+            if entry is None:
+                grouped[key] = {
+                    "alertname": alertname,
+                    "severity": sev,
+                    "title": title,
+                    "owner": owner,
+                    "next_step": next_step,
+                    "subjects": [subject] if subject else [],
+                    "count": 1,
+                    "since": starts_at,
+                }
+            else:
+                entry["count"] += 1
+                if sev == "critical":
+                    entry["severity"] = "critical"
+                if subject and subject not in entry["subjects"]:
+                    entry["subjects"].append(subject)
+                if starts_at and (entry["since"] is None or starts_at < entry["since"]):
+                    entry["since"] = starts_at
+        alert_items = sorted(grouped.values(), key=lambda x: (0 if x["severity"] == "critical" else 1, x["since"] or "", x["title"]))
         meta, hb = _brief_src("alerts", raw.get("observed_at"), bound, now), raw.get("heartbeat") is True
-        return {**meta, "firing": len(probs), "critical": sum(a.get("severity") == "critical" for a in probs), "heartbeat": hb, "problem": bool(probs) or not hb or meta["state"] != "fresh", "url": "/machinery#alerts"}
+        return {**meta, "firing": len(probs), "critical": sum(a.get("severity") == "critical" for a in probs), "heartbeat": hb, "problem": bool(probs) or not hb or meta["state"] != "fresh", "items": alert_items, "url": "/machinery#alerts"}
 
-    alerts = safe("alerts", _alerts, {"bound_s": 60, "firing": None, "critical": 0, "heartbeat": None, "problem": True, "url": "/machinery#alerts"})
+    alerts = safe("alerts", _alerts, {"bound_s": 60, "firing": None, "critical": 0, "heartbeat": None, "problem": True, "items": [], "url": "/machinery#alerts"})
     failures = safe("telemetry", lambda: _brief_failures(ctx, readers, now), {"bound_s": int(TELEMETRY_FRESH_S), "failed_work": None, "refused_starts": None, "reporting_faults": None, "window_hours": 24, "log_complete": None, "url": "/telemetry"})
     disk = safe("disk", lambda: _brief_disk(ctx, readers, now), {"bound_s": 120, "problem": None, "summary": None, "url": "/machinery#disk"})
     history = _map(delivered.get("sources"))

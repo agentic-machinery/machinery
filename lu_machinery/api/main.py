@@ -2209,7 +2209,7 @@ def _dashboard_file(dashboards_dir: Path, path: str, product: ProductContributio
 
 
 def _machinery_nav_html(current_file: str | None) -> str:
-    """The shared Monitor navigation: four group leads on the first row, the current group's other pages on the second.
+    """The shared Monitor navigation: the four primary pages (Home, Projects, Budget, Health), nothing else.
 
     No script is required. The current page carries both ``aria-current="page"`` and visually
     hidden text (" (current page)") so every screen reader announces it in text. Pages a product
@@ -2233,14 +2233,7 @@ def _machinery_nav_html(current_file: str | None) -> str:
         link(by_file[lead_file].url, group_label, is_current=(lead_file == current_file), in_group=(active_group == group_key))
         for group_key, group_label, lead_file in NAV_GROUPS
     )
-    out = f'<span class="nav-row nav-primary">{primary}</span>'
-    if active_group is not None:
-        lead_file = {g: f for g, _, f in NAV_GROUPS}[active_group]
-        sub_pages = [p for p in PAGE_CONTRACTS if p.nav_group == active_group and p.file != lead_file]
-        if sub_pages:
-            sub = "".join(link(p.url, p.nav_label, is_current=(p.file == current_file)) for p in sub_pages)
-            out += f'<span class="nav-row nav-group">{sub}</span>'
-    return out
+    return f'<span class="nav-row nav-primary">{primary}</span>'
 
 
 def _machinery_page_response(page: Path, current_file: str) -> HTMLResponse:

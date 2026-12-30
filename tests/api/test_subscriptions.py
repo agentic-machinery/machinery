@@ -177,14 +177,10 @@ def test_the_watch_is_silent_about_the_grok_bot_otherwise(
 def test_the_pages_tell_the_reset_and_do_not_count_the_grok_bot_as_room() -> None:
     """Defect class: the row has no reset, an old reading keeps one, or its unused share calls for work."""
     script = r"""
-const assert = require("node:assert/strict"), fs = require("node:fs");
-const Machinery = require(process.argv[1]), html = fs.readFileSync(process.argv[2], "utf8");
-const after = html.slice(html.indexOf('<script src="/machinery.js"></script>'));
-const inline = after.slice(after.indexOf("<script>") + 8);
-const {renderBriefPace} = new Function("Machinery",
-  inline.slice(0, inline.indexOf("\nconst FOLD_PANELS = {")) + "\nreturn {renderBriefPace};")(Machinery);
+const assert = require("node:assert/strict");
+const Machinery = require(process.argv[1]);
 const now = Date.parse("2026-12-18T20:00:00Z");
-const page = (status, resets_at) => renderBriefPace({state: "fresh", age_s: 60, bound_s: 900, accounts: [
+const page = (status, resets_at) => Machinery.renderPaceTable({state: "fresh", age_s: 60, bound_s: 900, accounts: [
   {account: "Grok bot", pool: "grok", status: "on_pace", used_pct: 40, target_used_pct: 50, resets_at,
    forecast: "used 40 %", reading: {status, age_s: 60}}]}, {receivedAt: now, ageHeader: "0"}, now);
 assert.match(page("fresh", "2026-12-22T08:00:00Z"), /Grok bot<\/strong>[\s\S]*60% left[\s\S]*should be 50%[\s\S]*Tue 22 Dec, 08:00 UTC[\s\S]*in 3 d 12 h/);
@@ -199,8 +195,8 @@ for (const [status, key] of [["red", "redCount"], ["amber", "amberCount"], ["unk
 assert.equal(count(true, "runs_out").runsOut, 1);
 """
     result = subprocess.run(
-        ["node", "-e", script, str(machinery_path("api/dashboards/machinery.js")),
-         str(machinery_path("api/dashboards/index.html"))], capture_output=True, text=True, timeout=15, check=False)
+        ["node", "-e", script, str(machinery_path("api/dashboards/machinery.js"))],
+        capture_output=True, text=True, timeout=15, check=False)
     assert result.returncode == 0, result.stderr
 
 

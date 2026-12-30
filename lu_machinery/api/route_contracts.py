@@ -1193,7 +1193,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
 
 
 NAV_GROUPS: tuple[tuple[str, str, str], ...] = (
-    ("brief", "Brief", "index.html"),
+    ("home", "Home", "index.html"),
     ("projects", "Projects", "projects.html"),
     ("budget", "Budget", "subscriptions.html"),
     ("health", "Health", "telemetry.html"),
@@ -1203,21 +1203,18 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "index.html",
         "/machinery",
-        "Daily Monitor brief: needs your answer, the agents working now, the tasks that finished and failed, blocked work, limits running out, 24h delivered work, one-line "
-        "machinery trouble and one-line area-owner counts linking to /fleet#owners above folded Alerts, Disk, Tools and Repository main CI / live workers detail "
-        "tables.",
-        "GET /api/monitor/brief/v1, /api/state/pace/v1 and /api/ai-accounts/v1 for the account table, "
-        "and GET /api/journal?since=24h&limit=100&view=monitor after first paint, plus "
-        "on-demand folded detail reads from GET /api/ops/v1/alerts, "
-        "/api/ops/v1/disk and /api/ops/v1/tool-readiness when opened or reporting a problem.",
-        "HTTP reads every 30 seconds; a local one-second monotonic clock advances every reading's age and turns expired "
-        "readings stale without reload while preserving focus, selection, scroll and opened disclosures.",
+        "Home: what needs you, what is wrong, what runs by project (with tap-to-open agents), "
+        "what finished in 24 hours, which accounts run out before they are full again, an optional "
+        "Talk to the CTO link, and a closed Other pages list.",
+        "GET /api/monitor/brief/v1.",
+        "HTTP reads every 30 seconds; a local one-second monotonic clock advances every section's age and marks "
+        "stale or unreadable readings explicitly without showing zero while preserving focus, selection and opened disclosures.",
         ("humans", "operators"),
-        "The daily brief home; full capacity, worker and pull-request tables live on /subscriptions, /fleet and /pull-requests.",
+        "The Monitor home page; full project, budget, health and legacy views live on their dedicated pages.",
         "medium if a stale reading is read as current",
-        "keep as the machinery overview home",
-        label="Brief",
-        nav_group="brief",
+        "keep as the machinery home",
+        label="Home",
+        nav_group="home",
     ),
     PageContract(
         "projects.html",
@@ -1407,7 +1404,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "low; loopback-only API, read-only display with plain-text bodies",
         "keep",
         label="Journal",
-        nav_group="brief",
+        nav_group="home",
     ),
     PageContract(
         "news.html",
@@ -1420,7 +1417,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "low; loopback-only API, read-only escaped plain-text rendering with explicit untrusted external data markers",
         "keep",
         label="News",
-        nav_group="brief",
+        nav_group="home",
     ),
     PageContract(
         "retros.html",
@@ -1435,7 +1432,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "low; loopback-only API, read-only display with plain-text cells",
         "keep",
         label="Retros",
-        nav_group="brief",
+        nav_group="home",
     ),
     PageContract(
         "releases.html",

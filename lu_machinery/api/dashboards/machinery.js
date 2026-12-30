@@ -31,14 +31,14 @@
     if (typeof label !== "string" || !label) return label ?? null;
     return Object.hasOwn(GEMINI_POOL_LABELS, label) ? GEMINI_POOL_LABELS[label] : label;
   }
-  // Shared top navigation bar definition: rendered identically across all Monitor pages.
-  // Server-rendered __MACHINERY_NAV__ remains as no-JS fallback inside #machinery-nav.
+  // Shared top navigation bar definition: four entries (Home, Projects, Budget, Health) on every page.
+  // Secondary pages remain registered so normalizeTopBarPath highlights their parent group.
   const TOPBAR_GROUPS = Object.freeze([
     Object.freeze({
-      key: "brief",
-      label: "Brief",
+      key: "home",
+      label: "Home",
       pages: Object.freeze([
-        Object.freeze({url: "/machinery", label: "Brief", file: "index.html", aliases: Object.freeze(["/", "/index", "/index.html"])}),
+        Object.freeze({url: "/machinery", label: "Home", file: "index.html", aliases: Object.freeze(["/", "/index", "/index.html"])}),
         Object.freeze({url: "/journal", label: "Journal", file: "journal.html"}),
         Object.freeze({url: "/news", label: "News", file: "news.html"}),
         Object.freeze({url: "/retros", label: "Retros", file: "retros.html"}),
@@ -100,24 +100,19 @@
 
   function renderTopBarNav(pathname, extraProductHtml = "") {
     const activeUrl = normalizeTopBarPath(pathname);
-    const groupsHtml = TOPBAR_GROUPS.map(group => {
+    const links = TOPBAR_GROUPS.map(group => {
+      const lead = group.pages[0];
       const groupActive = activeUrl !== null && group.pages.some(page => page.url === activeUrl);
-      const links = group.pages.map((page, index) => {
-        const isCurrent = page.url === activeUrl;
-        const classes = [];
-        if (index === 0) classes.push("nav-lead");
-        if (index === 0 && groupActive && !isCurrent) classes.push("in-group");
-        const attrs = [];
-        if (classes.length) attrs.push(`class="${classes.join(" ")}"`);
-        if (isCurrent) attrs.push('aria-current="page"');
-        const attrStr = attrs.length ? ` ${attrs.join(" ")}` : "";
-        const sr = isCurrent ? '<span class="visually-hidden"> (current page)</span>' : "";
-        return `<a href="${escapeHtml(page.url)}"${attrStr}>${escapeHtml(page.label)}${sr}</a>`;
-      }).join("");
-      const groupClass = groupActive ? "nav-row nav-topbar-group is-active-group" : "nav-row nav-topbar-group";
-      return `<span class="${groupClass}" data-nav-group="${escapeHtml(group.key)}">${links}</span>`;
+      const isCurrent = lead.url === activeUrl;
+      const attrs = [];
+      if (groupActive && !isCurrent) attrs.push('class="in-group"');
+      if (isCurrent) attrs.push('aria-current="page"');
+      const attrStr = attrs.length ? ` ${attrs.join(" ")}` : "";
+      const sr = isCurrent ? '<span class="visually-hidden"> (current page)</span>' : "";
+      return `<a href="${escapeHtml(lead.url)}"${attrStr}>${escapeHtml(group.label)}${sr}</a>`;
     }).join("");
-    return extraProductHtml ? `${groupsHtml}${extraProductHtml}` : groupsHtml;
+    const primary = `<span class="nav-row nav-primary">${links}</span>`;
+    return extraProductHtml ? `${primary}${extraProductHtml}` : primary;
   }
 
   function mountTopBar(doc = typeof document === "object" ? document : null, pathname = null) {
@@ -192,26 +187,42 @@
     else document.documentElement.dataset.theme = mode;
   }
 
+  function effectiveThemeDark(mode) {
+    if (mode === "dark") return true;
+    if (mode === "light") return false;
+    return typeof window === "object" && window && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-color-scheme: dark)").matches
+      : false;
+  }
+
   function mountTheme(preference) {
     const control = document.getElementById("theme-toggle");
     if (!control) return;
-    control.innerHTML = '<div class="theme-options" role="group" aria-label="Color theme">'
-      + Object.entries(THEMES).map(([mode, label]) =>
-        `<button type="button" data-mode="${mode}">${label}</button>`).join("")
-      + '</div><span class="theme-memory muted" role="status"></span>';
-    const buttons = control.querySelectorAll("button");
+    control.innerHTML = '<button type="button" class="theme-switch"></button>'
+      + '<span class="theme-memory muted" role="status"></span>';
+    const button = control.querySelector("button");
     const memory = control.querySelector(".theme-memory");
     function paint() {
-      for (const button of buttons) button.setAttribute("aria-pressed", String(button.dataset.mode === preference.mode));
+      const isDark = effectiveThemeDark(preference.mode);
+      const nextLabel = isDark ? "Switch to light theme" : "Switch to dark theme";
+      button.textContent = isDark ? "\u2600" : "\u263E";
+      button.setAttribute("aria-label", nextLabel);
+      button.setAttribute("title", nextLabel);
+      button.setAttribute("aria-pressed", String(isDark));
       const notice = preference.saved ? "" : "Storage unavailable. Theme applies to this page.";
       if (memory.textContent !== notice) memory.textContent = notice;
     }
-    for (const button of buttons) button.addEventListener("click", () => {
-      preference.mode = button.dataset.mode;
+    button.addEventListener("click", () => {
+      preference.mode = effectiveThemeDark(preference.mode) ? "light" : "dark";
       preference.saved = writeStoredTheme(preference.mode);
       applyTheme(preference.mode);
       paint();
     });
+    if (typeof window === "object" && window && typeof window.matchMedia === "function") {
+      window.matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", () => {
+        if (preference.mode === "auto") paint();
+      });
+    }
     paint();
   }
 
@@ -664,8 +675,8 @@
     mountTopBar();
     mountTheme(preference);
     loadVersion();
-    const external = typeof document === "object" && Boolean(document.body?.hasAttribute?.("data-monitor-home"));
-    mountOwnerWaits(fetchJson, {external});
+    const home = typeof document === "object" && Boolean(document.body?.hasAttribute?.("data-monitor-home"));
+    if (!home) mountOwnerWaits(fetchJson, {external: false});
   }
 
   // ---- Fetch & formatting ----
@@ -687,7 +698,17 @@
     const requestedMono = snapshotClockStamp();
     try {
       const response = await fetch(url, {signal: controller.signal, headers: {Accept: "application/json"}});
-      if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+      if (!response.ok) {
+        const err = new Error(`${url}: HTTP ${response.status}`);
+        err.status = response.status;
+        if (response.status === 403 && typeof response.text === "function") {
+          try {
+            const body = JSON.parse(await response.text());
+            if (body && typeof body.reason === "string") err.reason = body.reason;
+          } catch {}
+        }
+        throw err;
+      }
       // Stamp when the response arrives, not when the request starts, and not after the body is parsed.
       const receivedAt = Date.now();
       const receivedMono = snapshotClockStamp();

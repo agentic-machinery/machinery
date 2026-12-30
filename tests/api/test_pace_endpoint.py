@@ -1200,23 +1200,14 @@ def test_daily_brief_pace_bars_render_all_statuses_accessibility_and_staleness()
     """Defect class: daily brief pace bars misorder or drop active accounts, fail to cap runs_dry visually at 100%,
     omit non-colour status labels or sign-in flags, fabricate zero for unknown burn, or display stale figures."""
     js_path = machinery_path("api/dashboards/machinery.js")
-    index_path = machinery_path("api/dashboards/index.html")
+    subs_path = machinery_path("api/dashboards/subscriptions.html")
     node_code = r"""
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const Machinery = require(process.argv[1]);
 const html = fs.readFileSync(process.argv[2], "utf8");
-assert.match(html, /id="brief-pace"/);
 assert.match(html, /id="brief-pace-content"/);
-
-const marker = '<script src="/machinery.js"></script>';
-const after = html.slice(html.indexOf(marker) + marker.length);
-const inline = after.slice(after.indexOf("<script>") + "<script>".length, after.indexOf("</script>"));
-const body = inline.slice(0, inline.indexOf("\nconst FOLD_PANELS = {"));
-const api = new Function(
-  "Machinery",
-  body + "\nreturn {renderBriefPace};"
-)(Machinery);
+const api = {renderBriefPace: (section, reading, now, credits, creditReading) => Machinery.renderPaceTable(section, reading, now, credits, creditReading)};
 
 const nowMs = Date.parse("2026-12-18T20:00:00Z");
 const section = {
@@ -1382,7 +1373,7 @@ assert.match(verdictOut, /Used up/);
 assert.match(verdictOut, /Unknown/);
 """
     res = subprocess.run(
-        ["node", "-e", node_code, str(js_path), str(index_path)],
+        ["node", "-e", node_code, str(js_path), str(subs_path)],
         capture_output=True,
         text=True,
         timeout=15,
@@ -1527,20 +1518,10 @@ def test_daily_brief_pace_bars_render_codex_a_credits_left_and_unknown_never_gue
     """Defect class (#3009): daily brief pace UI omits Codex a 'credits left', guesses a balance
     when unreadable/missing, or fails to withhold credits left when the section ages stale."""
     js_path = machinery_path("api/dashboards/machinery.js")
-    index_path = machinery_path("api/dashboards/index.html")
     node_code = r"""
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
 const Machinery = require(process.argv[1]);
-const html = fs.readFileSync(process.argv[2], "utf8");
-const marker = '<script src="/machinery.js"></script>';
-const after = html.slice(html.indexOf(marker) + marker.length);
-const inline = after.slice(after.indexOf("<script>") + "<script>".length, after.indexOf("</script>"));
-const body = inline.slice(0, inline.indexOf("\nconst FOLD_PANELS = {"));
-const api = new Function(
-  "Machinery",
-  body + "\nreturn {renderBriefPace};"
-)(Machinery);
+const api = {renderBriefPace: (section, reading, now, credits, creditReading) => Machinery.renderPaceTable(section, reading, now, credits, creditReading)};
 
 const nowMs = Date.parse("2026-12-19T07:20:00Z");
 function mkSection(creditsLeft) {
@@ -1603,7 +1584,7 @@ assert.match(staleHtml, /⚠ stale/);
 assert.doesNotMatch(staleHtml, /1,250\.5 credits/);
 """
     res = subprocess.run(
-        ["node", "-e", node_code, str(js_path), str(index_path)],
+        ["node", "-e", node_code, str(js_path)],
         capture_output=True,
         text=True,
         timeout=15,
@@ -2079,28 +2060,23 @@ def test_rolling_early_reset_even_pace_matches_across_apis_and_pages(tmp_path, m
     assert plain_states["agy:gemini"]["target_used_pct"] == plain_by_pool["agy:gemini"]["target_used_pct"] == 82.7
     assert plain_states["agy:gemini:b"]["target_used_pct"] == plain_by_pool["agy:gemini:b"]["target_used_pct"] == 16.1
 
-    # Both pages render the exact same reset wording and even-pace numbers, and Overview omits the non-blocking 5h window.
+    # Subscriptions renders the shared account table with the exact reset wording and even-pace numbers.
     dashboards = machinery_path("api/dashboards")
     node_code = r"""
 const assert = require("node:assert/strict"), fs = require("node:fs");
 const Machinery = require(process.argv[1]);
-const idxHtml = fs.readFileSync(process.argv[2], "utf8");
-const subsHtml = fs.readFileSync(process.argv[3], "utf8");
+const subsHtml = fs.readFileSync(process.argv[2], "utf8");
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
 const nowMs = Date.parse(input.now);
 Date.now = () => nowMs;
 const stripTags = s => String(s).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-
-const idxAfter = idxHtml.slice(idxHtml.indexOf('<script src="/machinery.js"></script>'));
-const idxInline = idxAfter.slice(idxAfter.indexOf("<script>") + 8);
-const {renderBriefPace} = new Function("Machinery", idxInline.slice(0, idxInline.indexOf("\nconst FOLD_PANELS = {")) + "\nreturn {renderBriefPace};")(Machinery);
 
 const subsAfter = subsHtml.slice(subsHtml.indexOf('<script src="/machinery.js"></script>'));
 const subsInline = subsAfter.slice(subsAfter.indexOf("<script>") + 8);
 const {accounts} = new Function("Machinery", subsInline.slice(0, subsInline.indexOf("\nconst PANELS = [")) + "\nreturn {accounts};")(Machinery);
 const reading = {receivedAt: nowMs, ageHeader: "0"};
 
-const overviewOut = renderBriefPace(input.pace, reading, nowMs, input.pace, reading);
+const overviewOut = Machinery.renderPaceTable(input.pace, reading, nowMs, input.pace, reading);
 const overviewText = stripTags(overviewOut);
 const subsOut = accounts.render(input.pace, input.pace, [reading, reading], nowMs);
 const subsText = stripTags(subsOut);
@@ -2111,7 +2087,6 @@ assert.ok(overviewText.includes(expectedResetA), overviewText);
 assert.ok(subsText.includes(expectedResetA), subsText);
 assert.ok(overviewText.includes(expectedResetB), overviewText);
 assert.ok(subsText.includes(expectedResetB), subsText);
-// Both pages render the exact same share-left and should-be-left numbers from the same shared table code.
 assert.ok(overviewText.includes("63% left should be 63%"), overviewText);
 assert.ok(subsText.includes("63% left should be 63%"), subsText);
 assert.ok(overviewText.includes("91% left should be 89%"), overviewText);
@@ -2125,7 +2100,7 @@ assert.equal(Machinery.formatAccountTimeLeft(104400), "in 1 d 5 h");
 assert.equal(Machinery.formatAccountTimeLeft(172800), "in 2 d");
 """
     res = subprocess.run(
-        ["node", "-e", node_code, str(dashboards / "machinery.js"), str(dashboards / "index.html"), str(dashboards / "subscriptions.html")],
+        ["node", "-e", node_code, str(dashboards / "machinery.js"), str(dashboards / "subscriptions.html")],
         input=json.dumps({"now": _iso(now), "pace": pace}),
         capture_output=True, text=True, timeout=15, check=False,
     )
@@ -2299,13 +2274,11 @@ const extractTableRows = html => {
     cells: [...m[2].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map(c => stripTags(c[1])),
   }));
 };
-const idxInline = idxHtml.slice(idxHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst FOLD_PANELS = {")[0];
 const subsInline = subsHtml.slice(subsHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst PANELS = [")[0];
-const {renderBriefPace} = new Function("Machinery", idxInline + "\nreturn {renderBriefPace};")(Machinery);
 const {accounts} = new Function("Machinery", subsInline + "\nreturn {accounts};")(Machinery);
 const reading = {receivedAt: nowMs, ageHeader: "0"};
 
-const briefOut = renderBriefPace(input.pace, reading, nowMs, input.pace, reading);
+const briefOut = Machinery.renderPaceTable(input.pace, reading, nowMs, input.pace, reading);
 const subsOut = accounts.render(input.pace, input.pace, [reading, reading], nowMs);
 const briefRows = extractTableRows(briefOut);
 const subsRows = extractTableRows(subsOut);
@@ -2415,13 +2388,11 @@ const extractTableRows = html => {
     cells: [...r[2].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map(c => stripTags(c[1])),
   }));
 };
-const idxInline = idxHtml.slice(idxHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst FOLD_PANELS = {")[0];
 const subsInline = subsHtml.slice(subsHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst PANELS = [")[0];
-const {renderBriefPace} = new Function("Machinery", idxInline + "\nreturn {renderBriefPace};")(Machinery);
 const {accounts} = new Function("Machinery", subsInline + "\nreturn {accounts};")(Machinery);
 const reading = {receivedAt: nowMs, ageHeader: "0"};
 
-const briefRows = extractTableRows(renderBriefPace(input.pace, reading, nowMs, input.pace, reading));
+const briefRows = extractTableRows(Machinery.renderPaceTable(input.pace, reading, nowMs, input.pace, reading));
 const subsRows = extractTableRows(accounts.render(input.pace, input.pace, [reading, reading], nowMs));
 assert.deepEqual(briefRows.map(r => r.pool), subsRows.map(r => r.pool));
 for (let i = 0; i < briefRows.length; i += 1) {
