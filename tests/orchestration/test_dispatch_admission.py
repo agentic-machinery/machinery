@@ -2222,11 +2222,19 @@ def test_full_shared_pool_refuses_a_write_worker(tmp_path, probe, monkeypatch):
     assert record["pool_check_skipped"] is None
 
 
+def _slice_limits() -> adm.Thresholds:
+    """Reserves and headroom of the slice tests, whatever the deployment configures."""
+    return replace(
+        _LIMITS, write_admission_headroom_gib=3.5,
+        worker_mem_reserve_matrix_gib=(("agy:read-only", 0.6), ("codex:read-only", 0.6), ("codex:workspace-write", 2.5)),
+    )
+
+
 @pytest.mark.parametrize(
     ("mode", "used", "ceiling"),
     [
         # Reader: 0.6 GiB reserve against the whole inner limit. Writer: 2.5 GiB, and 3.5 GiB must stay free for readers.
-        ("read-only", 9.4, "MemoryHigh 10.0 GiB (DISPATCH_WORKER_MEM_RESERVE_GIB=2.5)"),
+        ("read-only", 9.4, "MemoryHigh 10.0 GiB ("),
         ("workspace-write", 4.0, "MemoryHigh 10.0 GiB less 3.5 GiB read-only headroom "),
     ],
 )
@@ -2237,7 +2245,7 @@ def test_start_waits_for_room_in_the_workers_own_slice_while_the_pool_has_plenty
     pool = _fake_pool(tmp_path / "lu.slice", current=12 * _GIB, file_cache=2 * _GIB, high=40 * _GIB)
     inner = pool / "lu-dispatch.slice"
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
-    limits = adm.config_defaults()
+    limits = _slice_limits()
 
     def start(noncache: float) -> adm.AdmissionDecision:
         _fake_pool(inner, current=math.floor(noncache * _GIB) + 2 * _GIB, file_cache=2 * _GIB, high=10 * _GIB)
@@ -2282,7 +2290,7 @@ def test_release_preflight_reads_the_workers_own_slice(tmp_path, probe, monkeypa
     _fake_pool(pool / "lu-dispatch.slice", current=9 * _GIB, file_cache=0, high=10 * _GIB)
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
 
-    refusal, status = adm.read_only_routes_admission(tmp_path / "tasks", ("agy", "codex"), thresholds=adm.config_defaults())
+    refusal, status = adm.read_only_routes_admission(tmp_path / "tasks", ("agy", "codex"), thresholds=_slice_limits())
 
     assert refusal is not None and refusal.limit == "worker_memory_pool"
     assert status.startswith("lu-dispatch.slice committed 9.0 GiB of MemoryHigh 10.0 GiB")

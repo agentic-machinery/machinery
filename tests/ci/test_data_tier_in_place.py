@@ -404,6 +404,20 @@ def test_full_shared_pool_is_a_stop_condition(tmp_path: Path, monkeypatch: pytes
 
 @pytest.mark.usefixtures('configured_roots', '_no_live_pool')
 @pytest.mark.reads_content
+def test_full_worker_slice_stops_the_run_when_the_pool_has_no_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """After a rollback of the lu.slice limits the check returned before it looked at lu-dispatch.slice (#2960)."""
+    gib = 1024**3
+    pool = _fake_slice(tmp_path / "lu.slice", current=9 * gib, file_cache=0)
+    _fake_slice(pool / "lu-dispatch.slice", current=9 * gib, file_cache=0, high=str(10 * gib))
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    _slice_show(monkeypatch, current=9 * gib, maximum=16 * gib)
+
+    with pytest.raises(data_tier.DataTierError, match=r"lu-dispatch\.slice non-cache use 9\.0 GiB plus a 4 GiB"):
+        data_tier.require_memory()
+
+
+@pytest.mark.usefixtures('configured_roots', '_no_live_pool')
+@pytest.mark.reads_content
 def test_shared_pool_with_cache_only_pressure_passes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     gib = 1024**3
     pool = _fake_slice(tmp_path / "lu.slice", current=28 * gib, file_cache=14 * gib, high=str(28 * gib))
