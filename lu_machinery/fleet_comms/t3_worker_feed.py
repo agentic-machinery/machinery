@@ -12,6 +12,7 @@ import os
 import re
 import signal
 import sqlite3
+import stat
 import sys
 import textwrap
 import threading
@@ -191,23 +192,33 @@ def questions(root: Path) -> dict[str, float]:
             GROUP BY m.sender""")}
 
 
-def listed(tasks: Path, since: float) -> tuple[set[str], list[str]]:
-    """The names of all records, and of those that may run or were written since then.
+def listed(tasks: Path, since: float) -> tuple[set[str], list[str] | None]:
+    """The names of all records, and of those that may run or were written since then. A failed listing raises.
 
     The store holds tens of thousands of settled records. The dispatcher keeps an index of them for its own count
     of live workers. An unchanged record in that index is settled, any other one has to be read, however old it is.
+    Without the index nobody knows which records from before that time those are, and the second answer is None. A
+    small store never gets an index: the dispatcher reads it whole, and so does this.
     """
-    from lu_machinery.orchestration import dispatch_admission
+    from lu_machinery.orchestration import dispatch_admission, task_record_store
 
-    tasks.stat()  # the listing below calls a missing store empty
     settled = dispatch_admission._load_terminal_cache(dispatch_admission._terminal_cache_path(tasks))
-    names, unsettled = set(), []
-    for name, _, info in dispatch_admission._scan_dir_json_entries(tasks):
-        names.add(name)
-        if info is not None and (info.st_mtime >= since or settled.get(name, ())[:5] != (
-                info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)):
-            unsettled.append(name)
-    return names, unsettled
+    names, unsettled, unknown = set(), [], False
+    # The dispatcher's own listing calls a folder empty that it cannot read.
+    with os.scandir(tasks) as entries:
+        for entry in entries:
+            if not entry.name.endswith(".json") or entry.name.endswith(task_record_store._DISPATCHER_SIDECAR_SUFFIXES):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:  # just archived
+                continue
+            names.add(entry.name)
+            if stat.S_ISREG(info.st_mode) and (info.st_mtime >= since or settled.get(entry.name, ())[:5] != (
+                    info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)):
+                unsettled.append(entry.name)
+                unknown |= not settled and info.st_mtime < since
+    return names, None if unknown and len(names) >= dispatch_admission._TERMINAL_CACHE_MIN_FILES else unsettled
 
 
 def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float, recent: float) -> bool:
@@ -215,9 +226,9 @@ def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float, recent: 
     active = {}
     untitled: list[tuple[Row, Row]] = []
     names, unsettled = listed(tasks, now - recent)
-    # So many mean that the index is missing or old. Reading them all once took 860 MB, so wait for the index.
-    complete = len(unsettled) <= _READS
-    paths = {Path(name).stem: tasks / name for name in unsettled} if complete else {}
+    # Too many mean that the index is old. Reading them all once took 860 MB, so wait for the next index.
+    complete = unsettled is not None and len(unsettled) <= _READS
+    paths = {Path(name).stem: tasks / name for name in unsettled or ()} if complete else {}
     for row in rows.values():
         if "plain" not in row:  # titled before plain words
             row["name"] = neutral(row["task"])

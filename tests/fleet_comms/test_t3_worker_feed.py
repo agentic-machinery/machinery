@@ -339,12 +339,12 @@ def test_failure_after_a_good_run_of_the_same_task_is_shown(trial):
 
 
 @pytest.fixture
-def full_store(trial, monkeypatch):
-    """Thousands of settled records from yesterday, the dispatcher's index of them, and what a pass opens."""
+def full_store(trial, monkeypatch, request):
+    """Settled records from yesterday, thousands or few, and which records a pass opens."""
     service, server = trial
     template = json.loads(_write_task(service.tasks, "old0", status="done").read_text())
     template["finished_at"] = (datetime.now(UTC) - timedelta(days=1)).isoformat()
-    for number in range(3000):
+    for number in range(getattr(request, "param", 3000)):
         name = f"old{number}"
         (service.tasks / f"{name}.json").write_text(json.dumps({**template, "task_id": name}))
         aged(service.tasks / f"{name}.json")
@@ -393,6 +393,7 @@ def test_a_pass_opens_no_settled_record_and_misses_no_worker(full_store):
     assert set(opened) == {"ended", "archived", "silent"}
 
 
+@pytest.mark.parametrize("full_store", [3000, dispatch_admission._TERMINAL_CACHE_MIN_FILES], indirect=True)
 def test_without_the_index_a_pass_keeps_its_rows_and_reads_no_store(full_store):
     """Defect class: a missing or old index makes a pass read every record, or its rows look ended."""
     service, server, opened = full_store
@@ -411,6 +412,30 @@ def test_without_the_index_a_pass_keeps_its_rows_and_reads_no_store(full_store):
     cache.write_bytes(kept)
     assert service.tick(server)
     assert {row["task"] for row in service.load()["rows"].values()} == {"known", "new"}
+
+
+def test_a_store_that_cannot_be_listed_changes_nothing(trial, monkeypatch):
+    """Defect class: a failed listing passes for an empty store, so every running worker seems to wait and a new one
+    is missing without a word."""
+    service, server = trial
+    _write_task(service.tasks, "known")
+    assert service.tick(server)
+    before = service.load()
+    _write_task(service.tasks, "new")
+    listing = os.scandir
+
+    def refused(path="."):
+        if path == service.tasks:
+            raise PermissionError(path)
+        return listing(path)
+
+    with monkeypatch.context() as lost:
+        lost.setattr(os, "scandir", refused)
+        with pytest.raises(PermissionError):
+            service.tick(server)
+        assert service.load() == before
+    assert service.tick(server)
+    assert {row["task"]: row["state"] for row in service.load()["rows"].values()} == {"known": "runs", "new": "runs"}
 
 
 def test_run_replaced_by_an_unlisted_one_does_not_stay_live(trial):

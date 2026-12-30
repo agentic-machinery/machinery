@@ -99,11 +99,12 @@ needs this file. Supervise one instance per server.
 The loop polls the hot task directory at the Fleet seat wait interval
 (`seat_wait.poll_interval_seconds`, also the MCP timeout). It opens only records
 that are recent, unfinished in its own map, or missing from the dispatcher's
-index of settled records. If that index is missing or old, the loop finds no new
-workers and prints `worker feed incomplete, retrying`. The rows that it has stay
-right. The next start of a worker renews the index. The loop checks the archive
-for missing tracked runs and looks for unexpired queued or claimed questions
-without consuming them. T3 launches are idle. Each composer turn starts a short
+index of settled records. If that index is missing or old, or the directory
+cannot be listed, the loop finds no new workers and prints `worker feed
+incomplete, retrying`. The rows that it has are kept. The next start of a worker
+renews the index. The loop checks the archive for missing tracked runs and looks
+for unexpired queued or claimed questions without consuming them. T3 launches
+are idle. Each composer turn starts a short
 ACP handler. The provider uses the active run's original web or mobile message,
 ignoring ACP prompt instructions. No model is needed.
 
