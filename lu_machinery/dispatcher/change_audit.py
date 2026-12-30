@@ -3,14 +3,12 @@
 import os
 import re
 from contextlib import suppress
-from datetime import UTC, datetime
 from pathlib import Path
 
 from lu_machinery.common import json_depth
 from lu_machinery.dispatcher import change_capture, change_report, git, ownership, placement_base, store
 
 _SENDER = "dispatcher"  # not-a-parameter: this component's own name on its messages
-_IMMEDIATE = frozenset({"agent.claude", "agent.codex", "agent.gemini", "agent.mcp", "checkout.primary", "checkout.product", "units.system"})
 
 
 def _alert(key: str, message: str, *, digest: bool = False) -> str:
@@ -30,24 +28,47 @@ def _alert(key: str, message: str, *, digest: bool = False) -> str:
     return receipt.message_id
 
 
-def _notify_drift(resource: str, key: str, info: dict | None, record: dict) -> str:
-    span, raw, note = *((info.get("span"), info.get("files")) if isinstance(info, dict) else (None, None)), store.tasks_dir().parent / "change-audit" / "drift-notices.json"
-    times = sorted(f"{t:%Y-%m-%d %H:%M}" for v in (span if isinstance(span, list) else []) if (t := (datetime.fromtimestamp(v, UTC) if type(v) is int and 0 < v < 2**35 else store.parse_utc_timestamp(v)))) or sorted(f"{t:%Y-%m-%d %H:%M}" for v in (record.get("started_at"), record.get("finished_at")) if (t := store.parse_utc_timestamp(v)))
-    names = [change_capture.safe_name(n) for n in (raw[:10] if isinstance(raw, list) else []) if isinstance(n, str) and n]
-    message = f"Protected resource drift ({resource}, {'unknown window' if not times else f'{times[0]} UTC' if times[0] == times[-1] else f'{times[0]}..{times[-1][11:] if times[0][:10] == times[-1][:10] else times[-1]} UTC'}){f': {", ".join(names)}{f" (+{info["total"] - len(names)} more)" if isinstance(info, dict) and type(info.get("total")) is int and info["total"] > len(names) else ""}' if names else ''}. Writer unknown. Check Monitor."
-    alert_key, digest = change_capture.digest([key, message]), resource not in _IMMEDIATE
+def _drift_window(record: dict) -> str:
+    times = sorted(f"{t:%Y-%m-%d %H:%M}" for v in (record.get("started_at"), record.get("finished_at"))
+                   if (t := store.parse_utc_timestamp(v)))
+    if not times:
+        return "unknown window"
+    if times[0] == times[-1]:
+        return f"{times[0]} UTC"
+    return f"{times[0]}..{times[-1][11:] if times[0][:10] == times[-1][:10] else times[-1]} UTC"
+
+
+def _read_drift_note(note: Path) -> dict[str, str] | None:
     try:
-        with git._file_lock(note.with_suffix(".lock"), busy_message="drift notice lock busy", timeout=git.WORKTREE_LOCK_TIMEOUT, create_parent=True):
-            try:
-                dir_fd = os.open(note.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-                try:
-                    with os.fdopen(store.safe_open_below(dir_fd, note.name, os.O_RDONLY), "rb") as stream:
-                        seen: dict[str, str] | None = dict(s) if isinstance(s := json_depth.loads(stream.read().decode("utf-8"), max_depth=store._JSON_MAX_DEPTH), dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in s.items()) else {}
-                finally:
-                    os.close(dir_fd)
-            except (OSError, ValueError, RecursionError) as exc:
-                seen = {} if isinstance(exc, (FileNotFoundError, ValueError, RecursionError)) else None
-            if seen and key in seen:
+        dir_fd = os.open(note.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            with os.fdopen(store.safe_open_below(dir_fd, note.name, os.O_RDONLY), "rb") as stream:
+                raw = json_depth.loads(stream.read().decode("utf-8"), max_depth=store._JSON_MAX_DEPTH)
+        finally:
+            os.close(dir_fd)
+    except (OSError, ValueError, RecursionError) as exc:
+        return {} if isinstance(exc, (FileNotFoundError, ValueError, RecursionError)) else None
+    return dict(raw) if isinstance(raw, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in raw.items()) else {}
+
+
+def _notify_drift(resource: str, key: str, record: dict) -> str:
+    window, raw_id = _drift_window(record), record.get("task_id")
+    task_id: str | None = None
+    if isinstance(raw_id, str):
+        with suppress(ValueError):
+            store._validate_task_id(raw_id)
+            task_id = raw_id
+    message = (
+        f"Protected resource drift ({resource}, {window}, task {task_id}). "
+        f'Writer unknown. Details: "$LU_PYTHON" -I -m lu_machinery.dispatch status {task_id}'
+        if task_id else f"Protected resource drift ({resource}, {window}). Writer unknown. Check Monitor."
+    )
+    alert_key, digest = change_capture.digest([key, message]), resource == "units.user" or resource.startswith("product.")
+    note = store.tasks_dir().parent / "change-audit" / "drift-notices.json"
+    try:
+        with git._file_lock(note.with_suffix(".lock"), busy_message="drift notice lock busy",
+                            timeout=git.WORKTREE_LOCK_TIMEOUT, create_parent=True):
+            if (seen := _read_drift_note(note)) and key in seen:
                 return seen[key]
             receipt = _alert(alert_key, message, digest=digest)
             if seen is not None:
@@ -58,7 +79,7 @@ def _notify_drift(resource: str, key: str, info: dict | None, record: dict) -> s
         return _alert(alert_key, message, digest=digest)
 
 
-def _notify(record: dict, audit: dict, drift: dict | None = None) -> None:
+def _notify(record: dict, audit: dict) -> None:
     receipts = audit.setdefault("notifications", {})
     if audit["unreported"] or audit["out_of_scope"] or audit["inventory_incomplete"]:
         key = change_capture.digest([record["task_id"], record["run_nonce"]])
@@ -67,8 +88,9 @@ def _notify(record: dict, audit: dict, drift: dict | None = None) -> None:
         if key not in receipts:
             receipts[key] = _alert(key, message, digest=True)  # the task has ended; the Monitor keeps the discrepancy
     for resource in audit["actual"]["protected"]:
-        if (key := change_capture.digest([resource, *audit["fingerprints"][resource]])) not in receipts:
-            receipts[key] = _notify_drift(resource, key, drift.get(resource) if isinstance(drift, dict) else None, record)
+        key = change_capture.digest([resource, *audit["fingerprints"][resource]])
+        if key not in receipts:
+            receipts[key] = _notify_drift(resource, key, record)
 
 
 def _paths(data: dict, key: str, gaps: set[str], *, outside: bool = False) -> set[str]:
@@ -82,7 +104,7 @@ def _paths(data: dict, key: str, gaps: set[str], *, outside: bool = False) -> se
     return valid
 
 
-def _compare(record: dict, audit: dict, files: set[str], drift: dict | None = None) -> None:
+def _compare(record: dict, audit: dict, files: set[str]) -> None:
     actual = audit["actual"]
     report = audit["reported"] or {}
     outside = set(actual["outside"])
@@ -106,7 +128,7 @@ def _compare(record: dict, audit: dict, files: set[str], drift: dict | None = No
     record["change_audit_alert"] = audit["alert"]
     if audit["alert"]:
         try:
-            _notify(record, audit, drift)
+            _notify(record, audit)
         except Exception as exc:
             audit["notification_error"] = type(exc).__name__
             audit["gaps"].append("alert_delivery_failed")
@@ -201,7 +223,7 @@ def settle(record: dict, tree: Path, *, placed: bool, drafts: list[str] | None =
         audit["actual"]["protected"] = sorted(k for k, (a, b) in fingerprints.items()
                                               if a and b and a != b and k not in forwarded)
         audit["gaps"] = sorted(gaps)
-        _compare(record, audit, files, observed.get("drift") if isinstance(observed.get("drift"), dict) else None)
+        _compare(record, audit, files)
     except Exception:
         audit["gaps"].append("capture_failed")
     change_report.enforce(record)

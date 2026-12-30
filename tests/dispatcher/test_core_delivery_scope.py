@@ -4,7 +4,6 @@ import json
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -539,22 +538,20 @@ def test_real_fleet_delivery_for_scope_violation_is_idempotent(tmp_path, monkeyp
 
 
 def test_only_guard_and_agent_config_drift_reaches_the_coordinator_alone(tmp_path, monkeypatch):
-    """Defect class: routine protected drift (units.user, product data) interrupts the coordinator, or guard/agent/system config drift waits."""
+    """Defect class: routine protected drift (units.user, product.*) interrupts the coordinator, or agent.*/checkout.*/units.system drift waits."""
     from lu_machinery.fleet_comms import authority
 
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
     monkeypatch.setattr(authority, "open_authority_service", lambda: authority.AuthorityService(root=tmp_path / "plane"))
+    immediate_resources = ("agent.claude", "agent.codex", "agent.gemini", "agent.mcp",
+                           "checkout.primary", "checkout.product", "units.system")
+    digest_resources = ("units.user", "product.data", "product.sources")
     change_audit._notify({"task_id": "work", "run_nonce": "n",
                           "started_at": "2026-12-30T03:18:00+00:00", "finished_at": "2026-12-30T03:23:00+00:00"}, {
         "unreported": ["a"], "out_of_scope": [], "inventory_incomplete": False,
-        "actual": {"protected": ["agent.claude", "checkout.primary", "checkout.product", "product.data", "units.system", "units.user"]},
-        "fingerprints": {
-            "agent.claude": ["a" * 64, "b" * 64],
-            "checkout.primary": ["1" * 64, "2" * 64],
-            "checkout.product": ["3" * 64, "4" * 64],
-            "product.data": ["c" * 64, "d" * 64],
-            "units.system": ["5" * 64, "6" * 64],
-            "units.user": ["e" * 64, "f" * 64],
-        },
+        "actual": {"protected": [*immediate_resources, *digest_resources]},
+        "fingerprints": {name: [f"{i:064x}", f"{i + 1:064x}"]
+                         for i, name in enumerate([*immediate_resources, *digest_resources], start=1)},
     })
     with authority.AuthorityService(root=tmp_path / "plane") as service:
         by_kind: dict[str, list[str]] = {}
@@ -564,13 +561,15 @@ def test_only_guard_and_agent_config_drift_reaches_the_coordinator_alone(tmp_pat
     assert set(by_kind) == {"message", authority.NOTICE_DIGEST_KIND}
     immediate = "\n".join(by_kind["message"])
     digest_body = "\n".join(by_kind[authority.NOTICE_DIGEST_KIND])
-    for name in ("agent.claude", "checkout.primary", "checkout.product", "units.system"):
-        assert f"Protected resource drift ({name}" in immediate
+    for name in immediate_resources:
+        assert f"Protected resource drift ({name}, 2026-12-30 03:18..03:23 UTC, task work)" in immediate
         assert name not in digest_body
-    assert "units.user" not in immediate and "product.data" not in immediate
+    for name in digest_resources:
+        assert name not in immediate
+        assert f"Protected resource drift ({name}, 2026-12-30 03:18..03:23 UTC, task work)" in digest_body
+    assert "lu_machinery.dispatch status work" in immediate
+    assert "lu_machinery.dispatch status work" in digest_body
     assert "Change audit alert for task work" in digest_body
-    assert "Protected resource drift (units.user" in digest_body
-    assert "Protected resource drift (product.data" in digest_body
 
 
 def _setup_units_replay(tmp_path, monkeypatch, file_count=6):
@@ -611,7 +610,7 @@ def _claim_all(plane: Path) -> list[tuple[str, str]]:
 
 
 def test_replay_eleven_tasks_one_change_of_six_units_sends_one_digest_notice(tmp_path, monkeypatch):
-    """AC-01: 11 running tasks seeing one change of six unit files emit 1 digest notice and 11 drift records."""
+    """AC-01: 11 running tasks seeing one change of six unit files emit 1 filename-free digest notice and 11 drift records."""
     from lu_machinery.fleet_comms import authority
 
     root, units, changed, plane = _setup_units_replay(tmp_path, monkeypatch, file_count=6)
@@ -620,12 +619,9 @@ def test_replay_eleven_tasks_one_change_of_six_units_sends_one_digest_notice(tmp
              started_at="2026-12-30T03:15:00+00:00", finished_at=f"2026-12-30T03:{23 + i:02d}:00+00:00")
         for i in range(11)
     ]
-    start_ts = int(datetime(2026, 12, 30, 3, 19, tzinfo=UTC).timestamp())
     for offset, name in enumerate(changed):
-        target = units / name
-        target.write_text(f"after-secret-{offset}")
-        ts = start_ts + offset * 36  # spans 03:19..03:22 UTC
-        os.utime(target, (ts, ts))
+        (units / name).write_text(f"after-secret-{offset}")
+    (units / "ghp_abcdefghijklmnopqrstuvwxyz1234.service").write_text("secret-named")
     calls = []
     real_alert = change_audit._alert
     monkeypatch.setattr(change_audit, "_alert", lambda *a, **kw: (calls.append((a, kw)), real_alert(*a, **kw))[1])
@@ -643,30 +639,11 @@ def test_replay_eleven_tasks_one_change_of_six_units_sends_one_digest_notice(tmp
     assert len(delivered) == 1
     kind, body = delivered[0]
     assert kind == authority.NOTICE_DIGEST_KIND
-    assert "units.user" in body and "03:19" in body and "03:22" in body
-    for name in changed:
-        assert name in body
-    assert "keep-a.service" not in body and "keep-b.service" not in body
+    assert "units.user" in body and "2026-12-30 03:15..03:23 UTC" in body
+    assert "task task-0" in body and "lu_machinery.dispatch status task-0" in body
+    for name in (*changed, "keep-a.service", "keep-b.service", "ghp_abcdefghijklmnopqrstuvwxyz1234.service"):
+        assert name not in body
     assert str(tmp_path) not in body and ".config/systemd/user" not in body and "secret" not in body
-
-
-def test_drift_notice_caps_file_names_at_ten_with_remaining_count(tmp_path, monkeypatch):
-    """Defect class: a bulk directory change floods the notice with hundreds of names or leaks paths."""
-    from lu_machinery.fleet_comms import authority
-
-    root, units, changed, plane = _setup_units_replay(tmp_path, monkeypatch, file_count=12)
-    record = dict(task(root), task_id="bulk", started_at="2026-12-30T03:15:00+00:00", finished_at="2026-12-30T03:25:00+00:00")
-    for name in changed:
-        (units / name).write_text("bulk-secret")
-    change_audit.settle(record, root, placed=False)
-    delivered = _claim_all(plane)
-    assert len(delivered) == 1 and delivered[0][0] == authority.NOTICE_DIGEST_KIND
-    body = delivered[0][1]
-    for name in changed[:10]:
-        assert name in body
-    assert changed[10] not in body and changed[11] not in body
-    assert "+2 more" in body
-    assert str(tmp_path) not in body and "bulk-secret" not in body
 
 
 def test_second_change_and_change_back_each_send_new_drift_notice(tmp_path, monkeypatch):
@@ -765,20 +742,29 @@ def test_crash_between_notice_and_note_still_delivers_at_least_one_notice(tmp_pa
 
 
 def test_unreadable_drift_note_still_sends_notice(tmp_path, monkeypatch):
-    """AC-02: a corrupt or unreadable drift note fails open to at least one notice, never none."""
+    """AC-02: empty, wrong, old, symlinked, over-nested, or refused drift note fails open to at least one notice."""
     from lu_machinery.fleet_comms import authority
 
     root, units, changed, plane = _setup_units_replay(tmp_path, monkeypatch, file_count=1)
     note = tmp_path / "change-audit" / "drift-notices.json"
     note.parent.mkdir(parents=True, exist_ok=True)
-    note.write_text("{corrupt json", encoding="utf-8")
-    r1 = dict(task(root), task_id="corrupt-note", run_nonce="1" * 32)
-    (units / changed[0]).write_text("after-corrupt")
-    change_audit.settle(r1, root, placed=False)
-    delivered = _claim_all(plane)
-    assert len(delivered) == 1 and delivered[0][0] == authority.NOTICE_DIGEST_KIND
+    for idx, payload in enumerate(("", "{corrupt json", "[]", json.dumps({"old": 123}), "[" * 200 + "]" * 200)):
+        note.write_text(payload, encoding="utf-8")
+        rec = dict(task(root), task_id=f"bad-note-{idx}", run_nonce=f"{idx:032x}")
+        (units / changed[0]).write_text(f"after-bad-{idx}")
+        change_audit.settle(rec, root, placed=False)
+        delivered = _claim_all(plane)
+        assert len(delivered) == 1 and delivered[0][0] == authority.NOTICE_DIGEST_KIND
 
-    # Directory where the note file belongs (unreadable regular file).
+    # Old/stale note entry for another change does not suppress a new change and stays preserved.
+    note.write_text(json.dumps({"older-key": "older-id"}), encoding="utf-8")
+    r_old = dict(task(root), task_id="old-note", run_nonce="a" * 32)
+    (units / changed[0]).write_text("after-old")
+    change_audit.settle(r_old, root, placed=False)
+    assert len(_claim_all(plane)) == 1
+    assert "older-key" in json.loads(note.read_text(encoding="utf-8"))
+
+    # Directory where the note file belongs (refused non-regular entry).
     note.unlink()
     note.mkdir()
     r2 = dict(task(root), task_id="dir-note", run_nonce="2" * 32)
@@ -787,7 +773,7 @@ def test_unreadable_drift_note_still_sends_notice(tmp_path, monkeypatch):
     delivered2 = _claim_all(plane)
     assert len(delivered2) == 1 and delivered2[0][0] == authority.NOTICE_DIGEST_KIND
 
-    # Symlinked drift note (drift-note-symlink) must never be trusted to suppress a drift notice.
+    # Symlinked drift note (drift-note-symlink) must never be trusted to suppress a drift notice or be clobbered.
     note.rmdir()
     r3 = dict(task(root), task_id="symlink-note", run_nonce="3" * 32)
     (units / changed[0]).write_text("after-symlink")
@@ -801,76 +787,63 @@ def test_unreadable_drift_note_still_sends_notice(tmp_path, monkeypatch):
     assert len(delivered3) == 1 and delivered3[0][0] == authority.NOTICE_DIGEST_KIND
     assert note.is_symlink()
 
-    # Over-nested JSON exceeding max_depth (drift-note-depth) must fail open and still publish.
+    # Refused (unreadable 0o000) regular file fails open without clobbering.
     note.unlink()
-    note.write_text("[" * 200 + "]" * 200, encoding="utf-8")
-    r4 = dict(task(root), task_id="deep-note", run_nonce="4" * 32)
-    (units / changed[0]).write_text("after-deep")
-    change_audit.settle(r4, root, placed=False)
-    delivered4 = _claim_all(plane)
-    assert len(delivered4) == 1 and delivered4[0][0] == authority.NOTICE_DIGEST_KIND
+    r4 = dict(task(root), task_id="chmod-note", run_nonce="4" * 32)
+    (units / changed[0]).write_text("after-chmod")
+    r4_obs = change_capture.observe(root, r4["audit_before"])
+    r4_key = change_capture.digest(["units.user", *r4_obs["fingerprints"]["units.user"]])
+    note.write_text(json.dumps({r4_key: "unreadable-id"}), encoding="utf-8")
+    if os.geteuid() != 0:
+        os.chmod(note, 0o000)
+        try:
+            change_audit.settle(r4, root, placed=False)
+            delivered4 = _claim_all(plane)
+            assert len(delivered4) == 1 and delivered4[0][0] == authority.NOTICE_DIGEST_KIND
+        finally:
+            os.chmod(note, 0o600)
+
+    # Symlinked change-audit parent directory must never be trusted or written through.
+    note.unlink()
+    note.with_suffix(".lock").unlink(missing_ok=True)
+    note.parent.rmdir()
+    real_dir = tmp_path / "real-audit-dir"
+    real_dir.mkdir()
+    r5 = dict(task(root), task_id="symlink-dir", run_nonce="5" * 32)
+    (units / changed[0]).write_text("after-symlink-dir")
+    r5_obs = change_capture.observe(root, r5["audit_before"])
+    r5_key = change_capture.digest(["units.user", *r5_obs["fingerprints"]["units.user"]])
+    (real_dir / note.name).write_text(json.dumps({r5_key: "spoof-dir-id"}), encoding="utf-8")
+    note.parent.symlink_to(real_dir)
+    change_audit.settle(r5, root, placed=False)
+    delivered5 = _claim_all(plane)
+    assert len(delivered5) == 1 and delivered5[0][0] == authority.NOTICE_DIGEST_KIND
+    assert note.parent.is_symlink()
+    assert json.loads((real_dir / note.name).read_text(encoding="utf-8")) == {r5_key: "spoof-dir-id"}
 
 
-def test_drift_hardening_encoding_identity_peer_binding_span_and_retry(tmp_path, monkeypatch):
-    """Defect classes: surrogate basename UTF-8 failure, settle/merged/release key split, peer key spoofing, out-of-range peer span, and retry payload mismatch."""
+def test_drift_midnight_window_merged_dedup_retry_and_invalid_task_id(tmp_path, monkeypatch):
+    """Defect classes: past-midnight truncation, settle/merged key split, retry idempotency mismatch, and unsafe task_id in command."""
     from lu_machinery.fleet_comms import authority
 
     root, units, changed, plane = _setup_units_replay(tmp_path, monkeypatch, file_count=1)
-    # 1. Non-UTF-8 surrogate, credential-shaped, and prefixed-credential filenames are redacted in both audit_before and notice.
-    (units / "pre_ghp_abcdefghijklmnopqrstuvwxyz1234.service").write_text("before")
-    r_utf = dict(task(root), task_id="bad-utf8", run_nonce="1" * 32)
-    assert "ghp_abcdefghijklmnopqrstuvwxyz1234" not in json.dumps(r_utf["audit_before"])
-    (units / "bad-\udcff.service").write_text("x")
-    (units / "pre_ghp_abcdefghijklmnopqrstuvwxyz1234.service").write_text("after")
-    (units / "foo_sk-ant-api03-abcdefghijklmnop1234.service").write_text("x")
-    (units / "token=mysecretvalue.service").write_text("x")
-    change_audit.settle(r_utf, root, placed=False)
-    assert "alert_delivery_failed" not in r_utf["change_audit"]["gaps"]
-    d_utf = _claim_all(plane)
-    assert len(d_utf) == 1 and "bad-?.service" in d_utf[0][1]
-    for secret in ("ghp_abcdefghijklmnopqrstuvwxyz1234", "sk-ant-api03-abcdefghijklmnop1234", "mysecretvalue"):
-        assert secret not in d_utf[0][1]
-    assert "[REDACTED_SECRET]" in d_utf[0][1]
-
-    # 1b. Tracked checkout edits include the changed filename in the immediate drift notice.
-    primary = tmp_path / "primary-tracked"
-    run_git(root, "clone", ".", str(primary))
-    monkeypatch.setattr(change_capture, "resources", lambda: {"checkout.primary": primary})
-    r_chk = dict(task(root), task_id="chk-edit", run_nonce="9" * 32)
-    (primary / "old").write_text("tracked-edit")
-    change_audit.settle(r_chk, root, placed=False)
-    d_chk = _claim_all(plane)
-    assert len(d_chk) == 1 and d_chk[0][0] == "message" and "old" in d_chk[0][1]
-    monkeypatch.setattr(change_capture, "resources", lambda: {"units.user": units})
-
-    # 2. Same transition across new settle, merged(), and an older audit_before lacking protected_entries shares one key -> 1 notice.
-    r_new = dict(task(root, {"files": ["old"], "outside": []}), task_id="rel-new", run_nonce="2" * 32)
-    r_old = dict(task(root), task_id="rel-old", run_nonce="3" * 32)
-    r_old["audit_before"] = {k: v for k, v in r_old["audit_before"].items() if k not in ("protected_entries", "at")}
-    (units / changed[0]).write_text("rel-boundary")
     calls: list[str] = []
     real_alert = change_audit._alert
     monkeypatch.setattr(change_audit, "_alert", lambda k, m, **kw: (calls.append(k), real_alert(k, m, **kw))[1])
-    change_audit.settle(r_new, root, placed=False)
-    change_audit.merged(r_new, ["old"])
-    change_audit.settle(r_old, root, placed=False)
+
+    # 1. Past midnight preserves both UTC dates; single-minute and missing timestamps format cleanly.
+    r_mid = dict(task(root, {"files": ["old"], "outside": []}), task_id="midnight-1", run_nonce="1" * 32,
+                 started_at="2026-12-30T23:55:00+00:00", finished_at="2026-12-31T00:05:00+00:00")
+    (units / changed[0]).write_text("past-midnight")
+    change_audit.settle(r_mid, root, placed=False)
+    change_audit.merged(r_mid, ["old"])  # same transition via merged() emits no duplicate
     assert len(calls) == 1
-    assert len(_claim_all(plane)) == 1
+    d_mid = _claim_all(plane)
+    assert len(d_mid) == 1 and d_mid[0][0] == authority.NOTICE_DIGEST_KIND
+    assert "2026-12-30 23:55..2026-12-31 00:05 UTC" in d_mid[0][1]
+    assert "task midnight-1" in d_mid[0][1] and "lu_machinery.dispatch status midnight-1" in d_mid[0][1]
 
-    # 3. Placed peer spoofing an already-reported drift key or out-of-range span cannot suppress or crash notice.
-    seen_key = next(iter(r_new["change_audit"]["notifications"]))
-    peer_spoof = {
-        "files": [], "dirty": [], "gaps": [], "fingerprints": {"units.user": ["c" * 64, "d" * 64]},
-        "drift": {"units.user": {"key": seen_key, "span": [10**20, 10**20], "files": ["u.service"], "total": 1}},
-    }
-    r_peer = dict(task(root), task_id="peer-spoof", run_nonce="4" * 32, audit_peer=peer_spoof,
-                  started_at="2026-12-30T03:19:00+00:00", finished_at="2026-12-30T03:22:00+00:00")
-    change_audit.settle(r_peer, root, placed=True)
-    assert "alert_delivery_failed" not in r_peer["change_audit"]["gaps"]
-    d_peer = _claim_all(plane)
-    assert len(d_peer) == 1 and d_peer[0][0] == authority.NOTICE_DIGEST_KIND and "03:19..03:22 UTC" in d_peer[0][1]
-
-    # 4. Retry with a different task window after note-write failure must not fail on Fleet idempotency mismatch.
+    # 2. Retry with a different task ID/window after note-write failure must not fail on Fleet idempotency mismatch.
     peer_retry = {"files": [], "dirty": [], "gaps": [], "fingerprints": {"units.user": ["e" * 64, "f" * 64]}}
     real_write = change_audit.placement_base._write_json
     monkeypatch.setattr(change_audit.placement_base, "_write_json", Mock(side_effect=OSError("disk full")))
@@ -889,9 +862,18 @@ def test_drift_hardening_encoding_identity_peer_binding_span_and_retry(tmp_path,
     assert len(calls) == before_t3
     assert len(_claim_all(plane)) == 1
 
+    # 3. Synthetic call with invalid task_id or missing/bad timestamps falls back safely without shell metacharacters.
+    change_audit._notify({"task_id": "../bad; rm -rf", "started_at": "not-a-date", "finished_at": None}, {
+        "unreported": [], "out_of_scope": [], "inventory_incomplete": False,
+        "actual": {"protected": ["units.user"]}, "fingerprints": {"units.user": ["7" * 64, "8" * 64]},
+    })
+    d_bad = _claim_all(plane)
+    assert len(d_bad) == 1 and "unknown window" in d_bad[0][1] and "Check Monitor." in d_bad[0][1]
+    assert "rm -rf" not in d_bad[0][1] and "dispatch status" not in d_bad[0][1]
 
-def test_placed_peer_without_drift_details_still_deduplicates_and_uses_digest(tmp_path, monkeypatch):
-    """CLASS-FIRST: an older peer capture with fingerprints only still deduplicates into one digest notice."""
+
+def test_placed_peer_capture_deduplicates_into_one_digest_notice(tmp_path, monkeypatch):
+    """Defect class: placed peer captures with fingerprints fail to deduplicate or bypass digest routing."""
     from lu_machinery.fleet_comms import authority
 
     root, _, _, plane = _setup_units_replay(tmp_path, monkeypatch, file_count=1)
@@ -907,7 +889,8 @@ def test_placed_peer_without_drift_details_still_deduplicates_and_uses_digest(tm
     assert len(calls) == 1
     delivered = _claim_all(plane)
     assert len(delivered) == 1 and delivered[0][0] == authority.NOTICE_DIGEST_KIND
-    assert "units.user" in delivered[0][1] and "03:19" in delivered[0][1]
+    assert "units.user" in delivered[0][1] and "2026-12-30 03:19..03:22 UTC" in delivered[0][1]
+    assert "task old-peer-0" in delivered[0][1] and "lu_machinery.dispatch status old-peer-0" in delivered[0][1]
 
 
 def test_boundary_inventory_is_checked_for_identity_and_does_not_leak_host_paths(tmp_path):

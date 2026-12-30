@@ -3,22 +3,16 @@
 import hashlib
 import json
 import os
-import re
 import stat
 import subprocess
 import time
 from pathlib import Path
 
-from lu_machinery import secret_redactor
 from lu_machinery.common import json_depth, repo_root
 from lu_machinery.dispatcher import git
 
 _ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 LIMIT = 4096
-
-
-def safe_name(name: str) -> str:
-    return secret_redactor.redact_text(re.sub(r"(?:github_pat_|gh[pousr]_|sk-(?:ant-|proj-)?|AIza|AKIA|ASIA|xox[abprs]-|crsr_|key_[0-9A-Fa-f]{16})[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", secret_redactor.REDACTION, re.sub(r"[\r\n\t]+", " ", Path(name).name).encode("utf-8", "replace").decode())) or ""
 
 
 def digest(value: object) -> str:
@@ -90,7 +84,7 @@ def _dirty(tree: Path, deadline: float, *, primary: bool = False, gaps: list[str
     return rows
 
 
-def fingerprint(key: str, root: Path, deadline: float, entries: dict[str, object] | None = None) -> str:
+def fingerprint(key: str, root: Path, deadline: float) -> str:
     if key.startswith("product."):
         if key == "product.sources" and root.is_symlink():
             from lu_machinery.storage.topology import inspect_selector
@@ -111,9 +105,7 @@ def fingerprint(key: str, root: Path, deadline: float, entries: dict[str, object
                 raise TimeoutError
             s = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if not stat.S_ISDIR(s.st_mode):
-                rows[str(Path(folder) / name)] = (row := (s.st_dev, s.st_ino, s.st_size, s.st_mode, s.st_mtime_ns, s.st_ctime_ns))
-                if entries is not None:
-                    entries[digest(str(Path(folder, name).relative_to(root)))[:16]] = [safe_name(name), *row]
+                rows[str(Path(folder) / name)] = (s.st_dev, s.st_ino, s.st_size, s.st_mode, s.st_mtime_ns, s.st_ctime_ns)
     return digest(rows)
 
 
@@ -143,7 +135,7 @@ def protected_paths() -> dict[str, Path]:
 def snapshot(tree: Path, paths: dict[str, Path] | None = None) -> dict:
     deadline = time.monotonic() + 5
     gaps: list[str] = []
-    state: dict = {"protected": {}, "protected_entries": {}, "clean_checkouts": {}, "dirty": {}, "gaps": gaps, "at": int(time.time())}
+    state: dict = {"protected": {}, "clean_checkouts": {}, "dirty": {}, "gaps": gaps}
     try:
         state["head"] = _git(tree, deadline, "rev-parse", "HEAD").decode().strip()
         state["dirty"] = _dirty(tree, deadline, gaps=gaps)
@@ -161,11 +153,11 @@ def snapshot(tree: Path, paths: dict[str, Path] | None = None) -> dict:
                 # Commit, then branch ("HEAD" when detached).
                 position = _git(path, deadline, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD").decode().split()
                 dirty = _dirty(path, deadline, primary=True)
-                state["protected"][key], state["protected_entries"][key] = digest([position, dirty]), {digest(n)[:16]: [safe_name(n), v] for n, v in dirty.items()}
+                state["protected"][key] = digest([position, dirty])
                 if not dirty:
                     state["clean_checkouts"][key] = position
             else:
-                state["protected"][key] = fingerprint(key, path, deadline, state["protected_entries"].setdefault(key, {}))
+                state["protected"][key] = fingerprint(key, path, deadline)
         except _ERRORS:
             gaps.append(key.replace(".", "_"))
     return state
@@ -198,13 +190,8 @@ def observe(tree: Path, before: dict, start: str | None = None, *, committed: li
     clean = before.get("clean_checkouts", {})
     forwarded = sorted(key for key, position in after["clean_checkouts"].items()
                        if clean.get(key, position) != position and _fast_forwarded(paths[key], clean[key], position, deadline))
-    drift: dict[str, dict[str, object]] = {}
-    for k in sorted(k for k in old.keys() & new.keys() if old[k] and new[k] and old[k] != new[k] and k not in forwarded):
-        b_ent, a_ent = before.get("protected_entries", {}).get(k), after["protected_entries"].get(k)
-        changed = [n for n in b_ent.keys() | a_ent.keys() if b_ent.get(n) != a_ent.get(n)] if (isinstance(b_ent, dict) and isinstance(a_ent, dict) and (b_ent or a_ent)) else []
-        drift[k] = {"span": [min(m), max(m)] if (m := [v[5] // 10**9 for n in changed if isinstance(v := a_ent.get(n), list) and len(v) >= 6 and type(v[5]) is int]) else [before.get("at"), after.get("at")], **({"files": (dn := sorted(str((a_ent.get(n) or b_ent.get(n))[0]) for n in changed))[:10], "total": len(dn)} if changed else {"files": [safe_name(paths[k].name)], "total": 1} if k in paths and not k.startswith("checkout.") else {})}
     return {"head": head, "files": sorted(files), "dirty": dirty, "fingerprints": {k: [old.get(k), new.get(k)] for k in old.keys() | new.keys()},
-            "fast_forwarded": forwarded, "drift": drift, "gaps": sorted(gaps)}
+            "fast_forwarded": forwarded, "gaps": sorted(gaps)}
 
 
 def bound_peer(capture: dict, limit: int) -> None:
