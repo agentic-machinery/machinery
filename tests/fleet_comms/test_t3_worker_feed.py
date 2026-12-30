@@ -358,7 +358,7 @@ def test_ended_rows_are_forgotten_after_the_window(trial):
 def test_notification_and_log_keep_secrets_local(trial):
     service, server = trial
     secret = "ghp_" + "Z" * 36
-    path, tid = start(service, server, "test-person-" + secret)
+    path, tid = start(service, server, "test-person-" + secret, repo="machinery", data_class="public-code")
     assert secret not in str(server.calls) and "person" not in str(server.calls)
     logs = service.tasks / "logs"
     logs.mkdir()
@@ -373,6 +373,39 @@ def test_notification_and_log_keep_secrets_local(trial):
     log.symlink_to(path)
     with pytest.raises(UnsafeEntryError):
         service.answer(tid)
+
+
+@pytest.mark.parametrize("fields", [
+    {"repo": "infra-private", "data_class": "public-code"},
+    {"repo": "not-registered", "data_class": "public-code"},
+    {"repo": "machinery"},
+    {"repo": "machinery", "data_class": "private-input"},
+    {"repo": "machinery", "data_class": "public-code", "options": {"data_class": "private-code"}},
+])
+def test_state_of_a_run_not_stated_public_keeps_log_and_task_number_here(trial, fields):
+    service, server = trial
+    path, tid = start(service, server, "planted-person", **fields)
+    logs = service.tasks / "logs"
+    logs.mkdir()
+    (logs / f"{path.stem}.stdout.log").write_text("planted private line\n")
+    server.composer(tid, "query", "state")
+    assert service.answer(tid) == "State running"
+
+
+def test_state_keeps_the_log_here_while_the_registry_is_unreadable(trial, monkeypatch):
+    service, server = trial
+    path, tid = start(service, server, "planted-person", repo="machinery", data_class="public-code")
+    logs = service.tasks / "logs"
+    logs.mkdir()
+    (logs / f"{path.stem}.stdout.log").write_text("planted line\n")
+    server.composer(tid, "query", "state")
+    assert "planted line" in service.answer(tid)
+
+    def unreadable():
+        raise OSError("planted")
+
+    monkeypatch.setattr(feed, "registry", unreadable)
+    assert service.answer(tid) == "State running"
 
 
 def test_lost_reply_redelivers_neither_message_and_reused_task_is_fenced(trial):
