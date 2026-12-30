@@ -2785,7 +2785,7 @@ def _private_party(tasks_dir: Path, repos: Mapping[str, Any]) -> Callable[[str],
     @cache
     def private(name: str) -> bool | None:
         try:
-            store.record_path(name)
+            store._validate_task_id(name)
         except ValueError:
             return False  # a seat's name that no task can have
         try:

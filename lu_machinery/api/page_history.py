@@ -440,10 +440,13 @@ def message_rows(plane_root: Path, *, since: datetime, pages: Collection[str], p
     start = since.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
     try:
         with ArtifactStore.open_readonly(root=plane_root) as store:
+            # A group and its deliveries commit together. Read messages first so a concurrent
+            # publish cannot give us a message whose recipients we already missed.
+            messages = store.connection.execute(_MESSAGES, (start,)).fetchall()
             recipients: defaultdict[str, list[str]] = defaultdict(list)
             for message_id, name in store.connection.execute(_RECIPIENTS, (start,)):
                 recipients[message_id].append(name)
-            for row in store.connection.execute(_MESSAGES, (start,)).fetchall():
+            for row in messages:
                 message_id, kind, sender, recipient, created_at, inline, artifact_id, provenance = tuple(row)
                 parties = [sender, *([recipient] if recipient else recipients.get(message_id, []))]
                 text_hint = inline if inline and any(prefix in inline for prefix in prefixes) else ""

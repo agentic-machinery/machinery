@@ -300,6 +300,32 @@ def test_a_record_and_its_calls_hold_no_secret_server_path_tutor_text_or_private
         "None", "private_task", "private_tutor_text"]
 
 
+def test_group_published_between_queries_cannot_lose_its_private_recipient(
+    ctx: MonitorContext, tmp_path: Path, seats: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A concurrent group publish lets the sender alone authorize a private message."""
+    root = tmp_path / "plane"
+    _write_json(ctx.roots.resolved_tasks_dir / "hidden.json", _record("hidden", ticket_source_private=True))
+    with AuthorityService(root=root) as service, monkeypatch.context() as patch:
+        reader = ArtifactStore.open_readonly(root)
+        patch.setattr(ArtifactStore, "open_readonly", lambda root: reader)
+        queries = 0
+
+        def publish_on_second_read(sql: str) -> None:
+            nonlocal queries
+            if "FROM comms_messages" in sql:
+                queries += 1
+                if queries == 2:
+                    service.publish_message(sender="claude-cto", body=f"Confidential order about {PAGE}",
+                                            recipients=("codex", "hidden"))
+
+        reader.connection.set_trace_callback(publish_on_second_read)
+        assert not _page(ctx, tmp_path)["history"]["messages"]
+    assert not page_history.read(ctx.roots.batch_state_dir, PAGE)["fleet_messages"]
+    message, = _page(ctx, tmp_path)["history"]["messages"]
+    assert message["text_withheld"] == "private_task" and not message.get("text")
+
+
 def test_undecided_recipient_skips_the_message_before_reading_its_body(
     ctx: MonitorContext, tmp_path: Path, seats: None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
