@@ -258,18 +258,6 @@ function formatAlertSubject(value) {
   return raw;
 }
 
-function formatServerDisplayName(value) {
-  if (typeof value !== "string" || !value.trim()) return "Another server";
-  const raw = value.trim();
-  const low = raw.toLowerCase();
-  if (low === "host-peer") return "The second server";
-  if (low === "host-main" || low === "host-teacher" || low === "main") return "The main server";
-  if (low === "the other servers") return "The other servers";
-  if (low === "another server") return "Another server";
-  if (low.startsWith("host-")) return `The ${raw.slice(5)} server`;
-  return raw;
-}
-
 function formatRepairSince(iso, now = Date.now()) {
   const dt = toDate(iso);
   if (!dt) return "";
@@ -480,7 +468,9 @@ function renderWrong(brief, reading = null, now = Date.now()) {
     }
   }
 
-  const blkItems = Array.isArray(brief?.blocked?.items) ? brief.blocked.items : [];
+  const blkItems = Array.isArray(brief?.blocked?.home_repairs)
+    ? brief.blocked.home_repairs
+    : (Array.isArray(brief?.blocked?.items) ? brief.blocked.items : []);
   if (coordSt.state !== "unknown") {
     for (const item of blkItems) {
       if (item?.kind !== "coordinator") continue;
@@ -645,20 +635,11 @@ function renderRuns(brief, reading = null, now = Date.now()) {
     };
   }
 
-  const unseenDetails = Array.isArray(section.unseen_server_details) && section.unseen_server_details.length
-    ? section.unseen_server_details.filter(d => d && typeof d.name === "string" && d.name.trim())
-    : (Array.isArray(section.unseen_servers) ? section.unseen_servers.filter(Boolean).map(s => ({name: formatServerDisplayName(s), since: null})) : []);
-  const partial = st.state === "partial" || unseenDetails.length > 0;
-  const countText = `What runs: ${partial ? "at least " : ""}${section.total}`;
+  const countText = `What runs: ${section.total}`;
 
   const notes = [];
-  for (const srv of unseenDetails) {
-    const verb = /servers$/i.test(srv.name) ? "have" : "has";
-    const sinceText = srv.since ? ` since ${formatClock(srv.since, now)}` : "";
-    notes.push(`<p class="home-note warn">${escapeHtml(`${srv.name} ${verb} not reported${sinceText}.`)}</p>`);
-  }
   if (st.state === "stale") notes.push(`<p class="home-note warn">Old reading (${escapeHtml(formatAge(st.ageS))}) — running agents may have changed.</p>`);
-  if (st.state === "partial" && !unseenDetails.length) notes.push(`<p class="home-note warn">Not complete: ${escapeHtml(plainReason(st.reason) || "some records unreadable")}.</p>`);
+  if (st.state === "partial") notes.push(`<p class="home-note warn">Not complete: ${escapeHtml(plainReason(st.reason) || "some records unreadable")}.</p>`);
 
   const items = Array.isArray(section.items) ? section.items : [];
   const active = [];
@@ -710,6 +691,8 @@ function renderFinished(brief, reading = null, now = Date.now()) {
   const elapsed = briefElapsedSeconds(reading, now);
   const histSrc = section?.sources?.milestones_history || section;
   const st = sourceFreshness(histSrc, elapsed);
+  const journalRaw = section?.sources?.journal;
+  const jSt = journalRaw ? sourceFreshness(journalRaw, elapsed) : null;
   const unreadable = Array.isArray(section?.unreadable_repositories) ? section.unreadable_repositories.filter(Boolean) : [];
   if (st.state === "unknown" || typeof section?.total_24h !== "number") {
     return {
@@ -720,12 +703,17 @@ function renderFinished(brief, reading = null, now = Date.now()) {
   const notes = [];
   if (st.state === "stale") notes.push(`<p class="home-note warn">Old reading (${escapeHtml(formatAge(st.ageS))}).</p>`);
   if (unreadable.length) notes.push(`<p class="home-note warn">Could not read: ${escapeHtml(unreadable.join(", "))}.</p>`);
+  const journalGap = jSt !== null && jSt.state !== "fresh";
+  if (jSt?.state === "unknown") notes.push('<p class="home-note warn">Could not read journal entries.</p>');
+  else if (jSt?.state === "stale") notes.push(`<p class="home-note warn">Old journal reading (${escapeHtml(formatAge(jSt.ageS))}).</p>`);
+  else if (jSt?.state === "partial") notes.push('<p class="home-note warn">Journal reading is incomplete.</p>');
 
   const hasByProject = Array.isArray(section.by_project);
   const rows = hasByProject ? section.by_project.filter(r => r && typeof r.count === "number" && r.count > 0) : [];
 
-  const heading = `Finished in 24 hours: ${unreadable.length ? "at least " : ""}${section.total_24h}`;
-  if (!rows.length && section.total_24h === 0 && !unreadable.length) {
+  const incomplete = unreadable.length > 0 || journalGap;
+  const heading = `Finished in 24 hours: ${incomplete ? "at least " : ""}${section.total_24h}`;
+  if (!rows.length && section.total_24h === 0 && !incomplete) {
     return {heading, html: notes.join("") + '<p class="home-quiet">Nothing finished in the last 24 hours.</p>'};
   }
   if (!rows.length && section.total_24h > 0) {
@@ -788,7 +776,7 @@ function unmeasuredWeeklyAccounts(section) {
   const unknownItems = Array.isArray(section?.unknown_items) ? section.unknown_items : [];
   return [...new Set(
     unknownItems
-      .filter(item => item && item.window === "weekly")
+      .filter(item => item && item.window === "weekly" && (item.left_pct === null || item.left_pct === undefined))
       .map(item => String(poolDisplayLabel(item.account || item.pool_id || "")))
       .filter(Boolean)
   )];

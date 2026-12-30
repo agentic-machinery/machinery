@@ -1409,13 +1409,11 @@ def test_brief_verdict_distinguishes_unforecastable_limits_from_failed_readings(
     journal["observed_at"] = stamp
     work["readable"] = False
     fault("Running agents", "unknown", "task_store_unreadable")
-    work.update(readable=True, unseen_servers=["peer"], server_reports=[])
-    fault("Running agents", "partial", "peer_task_report_missing")
-    work.update(unseen_servers=[], server_reports=[{"server": "peer", "age_s": 1, "complete": False}])
-    fault("Running agents", "partial", "peer_task_report_incomplete")
-    work["server_reports"][0].update(complete=True, age_s=3600)
-    fault("Running agents", "partial", "peer_task_report_stale")
-    work["server_reports"][0]["age_s"] = 5
+    work.update(readable=True, complete=False)
+    fault("Running agents", "partial", "some_task_records_unreadable")
+    work.update(complete=True, queue_readable=False)
+    fault("Running agents", "partial", "waiting_starts_unreadable")
+    work["queue_readable"] = True
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (stores[which], 1.0) if which != fleet_workers_router.CLOUD_WORK else None)
     fault("Cloud agents", "unknown", "cloud_agents_not_read_yet")
 
@@ -1559,8 +1557,7 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
 
     item = {"task_id": "job", "title": "Repair /home/someone/queue", "started_at": _z(_NOW - timedelta(minutes=5)),
             "state": "working", "server": "main", "depth": 0, "private": False, "repository": "pub", "project": "Pub", "title_withheld": False}
-    work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "total": 1, "waiting": 0, "items": [item],
-            "server_reports": [{"server": "host-peer", "age_s": 100.4, "complete": True}]}
+    work = {"readable": True, "complete": True, "queue_readable": True, "total": 1, "waiting": 0, "items": [item]}
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, _which: (work, 4.0))
     unconfirmed = orient_steering.build_brief(ctx, now=_NOW)["running"]["items"][0]
     assert [unconfirmed[name] for name in ("title", "title_withheld", "repository", "project")] == [None, True, None, None]
@@ -1568,13 +1565,11 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
     monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
     running = orient_steering.build_brief(ctx, now=_NOW)["running"]
     assert (running["state"], running["age_s"], running["total"], running["waiting"]) == ("fresh", 4.0, 1, 0)
-    assert running["server_reports"] == [{"server": "host-peer", "age_s": 104, "complete": True}]
+    assert "unseen_servers" not in running and "server_reports" not in running
     assert (running["items"][0]["age_s"], running["items"][0]["title_withheld"], running["items"][0]["repository"]) == (300, False, "pub")
     assert running["items"][0]["title"].startswith("Repair ") and "/home/someone" not in running["items"][0]["title"]
 
-    for gap, reason in (({"server_reports": [{"server": "host-peer", "age_s": 1.0, "complete": False}]}, "peer_task_report_incomplete"),
-                        ({"unseen_servers": ["host-peer"], "server_reports": []}, "peer_task_report_missing"),
-                        ({"queue_readable": False}, "waiting_starts_unreadable"),
+    for gap, reason in (({"queue_readable": False}, "waiting_starts_unreadable"),
                         ({"complete": False}, "some_task_records_unreadable")):
         work.update(gap)
         partial = orient_steering.build_brief(ctx, now=_NOW)["running"]
@@ -1726,7 +1721,13 @@ def test_monitor_brief_excludes_failing_prs_with_active_author_and_maps_lane_and
              "shortfall_s": 3600, "reading_at": _z(_NOW), "reading_source": "provider"},
         ],
     })
-    monkeypatch.setattr(subscriptions, "subscriptions_snapshot", lambda now=None: {"providers": []})
+    monkeypatch.setattr(subscriptions, "subscriptions_snapshot", lambda now=None: {
+        "providers": [{"accounts": [
+            {"account": "Codex a", "plan": {"ended": False},
+             "reading": {"status": "fresh", "read_at": _z(_NOW)},
+             "weekly": {"status": "ok", "used_pct": 17.0}},
+        ]}],
+    })
     monkeypatch.setattr(subscriptions, "pool_statuses", lambda *_a, **_kw: {})
     monkeypatch.setattr(subscriptions, "with_announced_reset", lambda states, *_a, **_kw: states)
     monkeypatch.setattr(subscriptions, "pace_config_or_none", lambda: {
@@ -1745,12 +1746,9 @@ def test_monitor_brief_excludes_failing_prs_with_active_author_and_maps_lane_and
     assert brief["running_out"]["unmeasured_weekly_accounts"] == []
 
 
-def test_monitor_brief_alert_fields_and_unseen_server_details(tmp_path, monkeypatch, clean_caches):
-    """Defect class (#3973): needs_owner, down_for_owner, and meaning from alert snapshots are dropped by the brief,
-    or unseen servers lose their human name and last-reported timestamp."""
-    from types import SimpleNamespace
-
-    from lu_machinery.api import fleet_workers_router, ops_router
+def test_monitor_brief_alert_owner_and_down_fields(tmp_path, monkeypatch, clean_caches):
+    """Defect class (#3973): needs_owner, down_for_owner, and meaning from alert snapshots are dropped by the brief."""
+    from lu_machinery.api import ops_router
 
     ctx = fixture_context(tmp_path)
     monkeypatch.setattr(ops_router, "stored_alerts", lambda _ctx: {
@@ -1766,10 +1764,6 @@ def test_monitor_brief_alert_fields_and_unseen_server_details(tmp_path, monkeypa
              "needs_owner": True, "down_for_owner": False},
         ],
     })
-    work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": ["host-peer"],
-            "total": 0, "waiting": 0, "items": [], "server_reports": []}
-    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (work, 2.0) if which == fleet_workers_router.RUNNING_WORK else None)
-    ctx.stores.report_store["host-peer"] = SimpleNamespace(document={"collected_at": _z(_NOW - timedelta(minutes=15))})
 
     brief = orient_steering.build_brief(ctx, now=_NOW)
     alerts_by_name = {a["alertname"]: a for a in brief["machinery"]["alerts"]["items"]}
@@ -1778,6 +1772,69 @@ def test_monitor_brief_alert_fields_and_unseen_server_details(tmp_path, monkeypa
     assert alerts_by_name["LearningSiteDown"]["meaning"] == "Learners cannot open lessons."
     assert alerts_by_name["CliSignedOut"]["needs_owner"] is True
     assert alerts_by_name["CliSignedOut"]["down_for_owner"] is False
-    assert brief["running"]["unseen_server_details"] == [
-        {"name": "The second server", "since": _z(_NOW - timedelta(minutes=15))},
-    ]
+
+
+def test_monitor_brief_home_repairs_survive_25_planning_blockers_and_weekly_meter_vs_forecast(tmp_path, monkeypatch, clean_caches):
+    """Defect class (PR #4177 F6, F7): 20+ planning blockers push failing PRs out of blocked.items[:20],
+    or a freshly measured weekly meter with no forecast yet is labeled as unmeasured."""
+    from lu_machinery.api import ai_accounts, model_stats_router, subscriptions
+
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
+    monkeypatch.setattr(model_stats_router, "stored_planning", lambda _ctx, cache_only=True, monitor=False: {
+        "issues": {
+            "status": "ok", "observed_at": _z(_NOW),
+            "blockers": [
+                {"ref": f"own/pub#{i}", "private": False, "title": f"Blocker {i}", "total": 30 - i, "direct": 1}
+                for i in range(1, 26)
+            ],
+        },
+    })
+    monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda _ctx, schedule_refresh=False: ({
+        "status": "ok", "observed_at": _z(_NOW), "repositories": [{
+            "key": "pub", "name": "Pub", "repository": "own/pub", "private": False, "status": "ok", "open_total": 1,
+            "default_branch": {"ci": "success"},
+            "pull_requests": [
+                {"number": 77, "title": "Unattended red PR", "ci": "failure", "merge_state": "blocked",
+                 "draft": False, "held": False, "task_reference": None,
+                 "url": "https://github.com/own/pub/pull/77", "created_at": _z(_NOW)},
+            ],
+        }],
+    }, 1.0))
+    monkeypatch.setattr(subscriptions, "shown_pool_ids", lambda: {"Codex a": "codex:a", "Codex b": "codex:b"})
+    monkeypatch.setattr(subscriptions, "subscriptions_snapshot", lambda now=None: {
+        "providers": [{
+            "accounts": [
+                # Fresh weekly meter (12% used -> 88% left) even if forecast is unknown (recent_use_unknown): NOT unmeasured!
+                {"account": "Codex a", "plan": {"ended": False},
+                 "reading": {"status": "fresh", "read_at": _z(_NOW)},
+                 "weekly": {"status": "ok", "used_pct": 12.0}},
+                # Stale/missing weekly meter: IS unmeasured!
+                {"account": "Codex b", "plan": {"ended": False},
+                 "reading": {"status": "stale", "read_at": _z(_NOW - timedelta(hours=2))},
+                 "weekly": {"status": "unknown"}},
+            ],
+        }],
+    })
+    monkeypatch.setattr(subscriptions, "pool_statuses", lambda *_a, **_kw: {})
+    monkeypatch.setattr(subscriptions, "with_announced_reset", lambda states, *_a, **_kw: states)
+    monkeypatch.setattr(subscriptions, "pace_config_or_none", lambda: {
+        "subscription_pools": {"codex:a": {}, "codex:b": {}}, "credit_pools": {}, "unspent_headroom": {},
+    })
+    monkeypatch.setattr(ai_accounts, "build_limits", lambda **_kw: {
+        "lead": None, "runs_out": [], "unspent": [], "fine": [],
+        "unknown": [
+            {"id": "codex:a:weekly", "pool_id": "codex:a", "account": "Codex a", "window": "weekly",
+             "reason": "recent_use_unknown", "left_pct": 88.0, "reading_at": _z(_NOW), "reading_source": "provider"},
+            {"id": "codex:b:weekly", "pool_id": "codex:b", "account": "Codex b", "window": "weekly",
+             "reason": "stale_reading", "left_pct": None, "reading_at": _z(_NOW - timedelta(hours=2)), "reading_source": "provider"},
+        ],
+    })
+
+    brief = orient_steering.build_brief(ctx, now=_NOW)
+    # Legacy blocked.items[:20] is full of planning issues, but blocked.home_repairs still carries PR #77!
+    assert len(brief["blocked"]["items"]) == 20
+    assert all(i["kind"] == "issue" for i in brief["blocked"]["items"])
+    assert [i["ref_label"] for i in brief["blocked"]["home_repairs"] if i["kind"] == "pull_request"] == ["#77"]
+    # Codex a has a fresh weekly meter (88% left) -> NOT unmeasured; Codex b has a stale meter -> unmeasured.
+    assert brief["running_out"]["unmeasured_weekly_accounts"] == ["Codex b"]

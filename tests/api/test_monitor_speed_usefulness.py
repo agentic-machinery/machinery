@@ -1899,6 +1899,30 @@ assert.equal(noByProject.heading, 'Finished in 24 hours: 276');
 assert.match(noByProject.html, /By project: not read yet\./);
 assert.doesNotMatch(noByProject.html, /<i>72<\/i>|<i>1<\/i>/);
 
+// F4: Fresh zero-merge milestones with unreadable/partial journal never claims "Nothing finished" and qualifies the total.
+const journalGapFin = renderFinished({
+  delivered: {
+    ...fresh, state: 'partial', total_24h: 0, by_project: [],
+    sources: {milestones_history: fresh, journal: {state: 'unknown', age_s: null, bound_s: 300, reason: 'journal_not_cached'}},
+  },
+}, null, now);
+assert.equal(journalGapFin.heading, 'Finished in 24 hours: at least 0');
+assert.match(journalGapFin.html, /Could not read journal entries\./);
+assert.doesNotMatch(journalGapFin.html, /Nothing finished in the last 24 hours\./);
+
+// F6: renderWrong uses blocked.home_repairs so 20+ planning blockers in blocked.items never hide failing PRs.
+const repairsFromDedicated = renderWrong({
+  machinery: {alerts: {...fresh, firing: 0, heartbeat: true, items: []}, failures: {...fresh, failed_work: 0}},
+  blocked: {
+    sources: {coordinators: fresh, pull_requests: fresh},
+    items: Array.from({length: 20}, (_, i) => ({kind: 'issue', title: `Issue ${i}`, detail: 'blocks 2 issues'})),
+    home_repairs: [{kind: 'pull_request', project_name: 'machinery', title: 'Unattended PR', detail: 'checks failed'}],
+  },
+}, null, now);
+assert.match(repairsFromDedicated.html, /We are repairing 1 thing/);
+assert.match(repairsFromDedicated.html, /Unattended PR/);
+assert.doesNotMatch(repairsFromDedicated.html, /Everything works\./);
+
 // Budget on Home shows ONLY primary routed accounts running out early (never plan credits or Claude/GPT side pools),
 // folds >4 items for phone while showing all on desktop, and never counts non-weekly windows as unmeasured accounts.
 const budgetHtml = renderBudget({
@@ -2021,8 +2045,7 @@ const now = Date.parse('2026-12-30T11:30:00Z');
 const fresh = {state: 'fresh', age_s: 5, bound_s: 180};
 const brief = {
   running: {
-    ...fresh, state: 'partial', total: 3, waiting: 1,
-    unseen_servers: ['host-b', 'host-c', 'host-d'],
+    ...fresh, total: 3, waiting: 1,
     items: [
       {task_id: 'lu-1', project: 'Learn Ukrainian', private: false, title: 'Add voices to A1 lesson <1>',
        started_at: '2026-12-30T10:05:00Z', state: 'working', progress: 'pull_request_open',
@@ -2052,17 +2075,8 @@ const brief = {
   ]}}},
 };
 const out = renderRuns(brief, null, now);
-assert.equal(out.heading, 'What runs: at least 3');
-assert.match(out.html, /The b server has not reported\./);
-assert.match(out.html, /The c server has not reported\./);
-assert.match(out.html, /The d server has not reported\./);
-assert.doesNotMatch(out.html, /host-b|host-c|host-d/);
-const oneUnseen = renderRuns({running: {...brief.running,
-  unseen_servers: ['host-peer'],
-  unseen_server_details: [{name: 'The second server', since: '2026-12-30T11:05:00Z'}],
-}}, null, now);
-assert.match(oneUnseen.html, /The second server has not reported since \d\d:\d\d\./);
-assert.doesNotMatch(oneUnseen.html, /host-peer/);
+assert.equal(out.heading, 'What runs: 3');
+assert.doesNotMatch(out.html, /at least|did not report|not reported/);
 assert.match(out.html, /Add voices to A1 lesson &lt;1&gt;/);
 assert.match(out.html, /Pull request open/);
 assert.match(out.html, /PR #99/);

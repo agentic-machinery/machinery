@@ -615,80 +615,26 @@ def _confirmed_title(item: Mapping[str, Any], confirmed: frozenset[tuple[str, st
     return out
 
 
-def _server_display_name(raw: object) -> str:
-    if not isinstance(raw, str) or not raw.strip():
-        return "Another server"
-    text = raw.strip()
-    low = text.lower()
-    if low == "host-peer":
-        return "The second server"
-    if low in ("host-main", "host-teacher", "main"):
-        return "The main server"
-    if low == "the other servers":
-        return "The other servers"
-    if low == "another server":
-        return "Another server"
-    if low.startswith("host-"):
-        return f"The {text[5:]} server"
-    return text
-
-
-def _unseen_server_since(ctx: Any, server: str) -> str | None:
-    store = getattr(getattr(ctx, "stores", None), "report_store", None)
-    if store is None:
-        return None
-    raw_entry = None
-    if isinstance(store, Mapping):
-        raw_entry = store.get(server)
-    else:
-        getter = getattr(store, "get", None)
-        if callable(getter):
-            try:
-                raw_entry = getter(server)
-            except (KeyError, TypeError, AttributeError, ValueError):
-                raw_entry = None
-    if raw_entry is None:
-        return None
-    doc = getattr(raw_entry, "document", None)
-    if isinstance(doc, Mapping):
-        return _stamp(doc.get("collected_at"))
-    if isinstance(raw_entry, Mapping):
-        return _stamp(raw_entry.get("collected_at") or _map(raw_entry.get("document")).get("collected_at"))
-    return None
-
-
 def _brief_running(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
     """Who works on what: running, starting and queued tasks, helpers below their starter."""
-    from .project_state_store import freshness_from_age  # noqa: PLC0415 - server reader only
-
     bound = int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S)
-    empty: dict[str, Any] = {"total": None, "waiting": None, "unseen_servers": [], "unseen_server_details": [], "server_reports": [], "items": []}
+    empty: dict[str, Any] = {"total": None, "waiting": None, "items": []}
     stored = readers.workers.stored_work(ctx, readers.workers.RUNNING_WORK)
     if stored is None:
         return {**_brief_src("task_store", None, bound, now, reason="task_store_not_read_yet"), **empty}
     work, age = stored
     if not work["readable"]:
         return {**_brief_src("task_store", None, bound, now, reason="task_store_unreadable"), **empty}
-    reports = [{**report, "age_s": report["age_s"] + age} for report in work["server_reports"]]
-    reason = ("some_task_records_unreadable" if not work["complete"] else "waiting_starts_unreadable" if not work["queue_readable"]
-              else "peer_task_report_missing" if work["unseen_servers"]
-              else "peer_task_report_incomplete" if any(r["complete"] is not True for r in reports)
-              else "peer_task_report_stale" if any(freshness_from_age(r["age_s"]) != "fresh" for r in reports) else None)
+    reason = ("some_task_records_unreadable" if not work["complete"]
+              else "waiting_starts_unreadable" if not work["queue_readable"] else None)
     items = []
     for item in work["items"]:
         started = _stamp(item["started_at"])
         since = (now - datetime.fromisoformat(started.replace("Z", "+00:00"))).total_seconds() if started else None
         items.append({**_confirmed_title(item, confirmed, readers),
                       "age_s": round(since) if since is not None and since >= 0 else None})
-    unseen_details = [
-        {"name": _server_display_name(srv), "since": _unseen_server_since(ctx, srv)}
-        for srv in work["unseen_servers"]
-        if isinstance(srv, str) and srv.strip()
-    ]
     meta = _brief_src("task_store", None, bound, now, age_s=age, state="partial" if reason else None, reason=reason)
-    return {**meta, "total": work["total"], "waiting": work["waiting"] if work["queue_readable"] else None,
-            "unseen_servers": work["unseen_servers"], "unseen_server_details": unseen_details, "items": items,
-            "server_reports": [{**r, "age_s": round(r["age_s"])} for r in reports]}
+    return {**meta, "total": work["total"], "waiting": work["waiting"] if work["queue_readable"] else None, "items": items}
 
 
 def _brief_ended(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], now: datetime, request: Any) -> dict[str, Any]:
@@ -1264,9 +1210,16 @@ def _brief_running_out(
     unspent_tagged = [{**item, "routed_primary": _is_primary_routed(item)} for item in limits["unspent"]]
     ranked = [*runs_out_sorted, *unspent_tagged]
     unmeasured_weekly = sorted({
-        str(item["account"])
-        for item in limits["unknown"]
-        if isinstance(item, Mapping) and item.get("window") == "weekly" and isinstance(item.get("account"), str) and item["account"]
+        name
+        for name, pool_id in subs.shown_pool_ids().items()
+        if (config is None or pool_id in routed_pools)
+        and (row := rows.get(name, {})) is not None
+        and _map(row.get("plan")).get("ended") is not True
+        and (
+            _map(row.get("reading")).get("status") != "fresh"
+            or _map(row.get("weekly")).get("status") != "ok"
+            or subs._window_used_pct(_map(row.get("weekly"))) is None
+        )
     })
     return {**meta, "lead": runs_out_sorted[0] if runs_out_sorted else limits["lead"], "items": ranked[:20], "total": len(ranked),
             "runs_out_count": len(limits["runs_out"]), "unspent_count": len(limits["unspent"]),
@@ -1490,7 +1443,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
                     wait_refs.add(f"{slug}#{num}".lower())
             if isinstance(r.get("url"), str) and (m := re.match(r"^https://github\.com/([^/]+/[^/]+)/(?:issues|pull)/(\d+)$", r["url"])):
                 wait_refs.add(f"{m.group(1)}#{m.group(2)}".lower())
-    running = safe("task_store", lambda: _brief_running(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "total": None, "waiting": None, "unseen_servers": [], "server_reports": [], "items": []})
+    running = safe("task_store", lambda: _brief_running(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "total": None, "waiting": None, "items": []})
     ended = safe("task_store", lambda: _brief_ended(ctx, readers, confirmed, now, request), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), **_NOTHING_ENDED})
     cloud = safe("cloud_agents", lambda: _brief_cloud(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "branches_age_s": None, "items": []})
     active_task_ids: set[str] = set()
@@ -1515,9 +1468,11 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
     raw_blk = [*login_items, *coord_items, *plan_items, *pr_items]
     raw_blk.sort(key=lambda i: (i.get("_tier", 9), i.get("_weight", 0), i.get("_direct", 0), i.get("since") or ""))
     blk_items = [{k: v for k, v in item.items() if not k.startswith("_")} for item in raw_blk]
+    home_repairs = [item for item in blk_items if item.get("kind") in ("coordinator", "pull_request", "dependency_updates")]
     blk_priv = pr_priv + plan_priv
     blk_total = sum(int(i.get("count", 1)) for i in blk_items) + blk_priv
     blocked = {**_combine_brief(blk_sources), "sources": blk_sources, "items": blk_items[:20],
+               "home_repairs": home_repairs,
                "total": blk_total if any(s["state"] != "unknown" for s in blk_sources.values()) else None, "private_count": blk_priv, "more_url": "/projects"}
     subs_bundle: dict[str, Any] = {}
 
