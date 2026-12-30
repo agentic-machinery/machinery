@@ -9,6 +9,44 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.180"></a>
+## [0.1.180] - 2026-12-30
+
+### Added
+
+- Catch quick PR failures before the first push ([#4098](https://github.com/agentic-machinery/machinery/pull/4098))
+- A way back without a lane, and only the project folder ([#4103](https://github.com/agentic-machinery/machinery/pull/4103))
+- Say in plain words what each T3 worker does ([#4102](https://github.com/agentic-machinery/machinery/pull/4102))
+- A T3 Code coordinator has the dispatcher's rights ([#4104](https://github.com/agentic-machinery/machinery/pull/4104))
+- Report a failed turn, and set Git's author ([#4109](https://github.com/agentic-machinery/machinery/pull/4109))
+- A T3 Code coordinator starts in a repository without its own checks ([#4110](https://github.com/agentic-machinery/machinery/pull/4110))
+- List live workers and only recent results in T3 ([#4105](https://github.com/agentic-machinery/machinery/pull/4105))
+- The CTO seat in T3 Code starts in its folder outside Git ([#4116](https://github.com/agentic-machinery/machinery/pull/4116))
+- A T3 Code coordinator hands over to a fresh session by itself ([#4118](https://github.com/agentic-machinery/machinery/pull/4118))
+- A T3 Code coordinator is the parent of its workers ([#4117](https://github.com/agentic-machinery/machinery/pull/4117))
+
+### Changed
+
+- Keep lesson checkouts within one course ([#4099](https://github.com/agentic-machinery/machinery/pull/4099))
+- Record the 29 December 20:00 UTC observation ([#4121](https://github.com/agentic-machinery/machinery/pull/4121))
+
+### Fixed
+
+- Keep cleanup moving past a damaged run ([#4094](https://github.com/agentic-machinery/machinery/pull/4094))
+- Give private PR reviewers the description and checks for the reviewed commit ([#4100](https://github.com/agentic-machinery/machinery/pull/4100))
+- Keep account counts until startup readings settle ([#4095](https://github.com/agentic-machinery/machinery/pull/4095))
+- Require a fresh diagnosis after every two failed PRs ([#4096](https://github.com/agentic-machinery/machinery/pull/4096))
+- Find the registered checkout when a queued review starts ([#4108](https://github.com/agentic-machinery/machinery/pull/4108))
+- Explain owner-place waits ([#4111](https://github.com/agentic-machinery/machinery/pull/4111))
+- A background command after the turn no longer costs the seat ([#4119](https://github.com/agentic-machinery/machinery/pull/4119))
+- Mail reaches a coordinator whose background command still runs ([#4120](https://github.com/agentic-machinery/machinery/pull/4120))
+- The owner's app shows a log only for stated public work ([#4124](https://github.com/agentic-machinery/machinery/pull/4124))
+- Read cli_health schedule, map unlabelled servers, and warn on unknown columns ([#4122](https://github.com/agentic-machinery/machinery/pull/4122))
+
+### Removed
+
+- Retire the unused task artifact packer ([#4113](https://github.com/agentic-machinery/machinery/pull/4113))
+
 <a id="v0.1.179"></a>
 ## [0.1.179] - 2026-12-29
 
@@ -4489,7 +4527,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.179...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.180...HEAD
+[0.1.180]: https://github.com/agentic-machinery/machinery/compare/v0.1.179...v0.1.180
 [0.1.179]: https://github.com/agentic-machinery/machinery/compare/v0.1.178...v0.1.179
 [0.1.178]: https://github.com/agentic-machinery/machinery/compare/v0.1.177...v0.1.178
 [0.1.177]: https://github.com/agentic-machinery/machinery/compare/v0.1.176...v0.1.177
