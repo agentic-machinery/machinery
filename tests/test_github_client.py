@@ -139,3 +139,124 @@ def test_native_api_graphql_primary_stops_only_its_window(tmp_path, include):
     assert (failed.github_result.reason, failed.github_result.reset_at) == ("pool_exhausted", RESET)
     assert gh.run(VIEW, client=client, runner=runner, capture_output=True).returncode == 75
     assert len(calls) == (1 if include else 2)
+
+
+class Minute:
+    def __init__(self, monkeypatch):
+        self.now = START
+        self.waits = []
+        monkeypatch.setattr(gh, "time", self)
+        monkeypatch.setattr(gh.github_usage, "time", self)
+
+    def time(self):
+        return self.now
+
+    monotonic = time
+
+    def sleep(self, seconds):
+        assert 0 < seconds <= 60
+        self.waits.append(seconds)
+        self.now += seconds
+
+
+@pytest.mark.parametrize(("burst", "background"), [(134, 0), (92, 60)])
+def test_incident_minute_preserves_starts_reviews_and_ordinary_reads(tmp_path, monkeypatch, burst, background):
+    """Replay the two bursts. A refusal on the last unpaced call would hold the whole server."""
+    clock = Minute(monkeypatch)
+    arrivals = []
+    limit = burst + background - 1
+
+    def accepted():
+        arrivals.append(clock.now)
+        return sum(at > clock.now - 60 for at in arrivals) <= limit
+
+    def native(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, b"", b"") if accepted() else subprocess.CompletedProcess(
+            argv, 1, b"", SECONDARY
+        )
+
+    def send(*args):
+        if not accepted():
+            return gh.Response(403, {"Retry-After": "60"}, b'{"message":"secondary rate limit"}')
+        return gh.Response(200, {}, b'{"data":{}}')
+
+    def client():
+        return gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send, runner=native)
+
+    for index in range(background):
+        monkeypatch.setenv(gh.github_usage.TASK_ENV, f"background-{index % 4}")
+        assert client().request("POST", "graphql", payload=READ).error is None
+    monkeypatch.setenv(gh.github_usage.TASK_ENV, "hot")
+
+    advance = clock.sleep
+
+    def during_wait(seconds):
+        monkeypatch.setattr(clock, "sleep", advance)
+        assert not clock.waits and len(arrivals) == background + 60
+        before = clock.now
+        assert client().request("PUT", "repos/o/r/pulls/1/merge").error is None
+        assert gh.run(["gh", "pr", "review", "1"], client=client(), native=True, capture_output=True).returncode == 0
+        with monkeypatch.context() as patch:
+            patch.setenv(gh.github_usage.TASK_ENV, "dispatch")
+            assert client().request("GET", "repos/o/r").error is None
+            assert clock.now - before < 2
+            patch.setenv(gh.github_usage.TASK_ENV, "ordinary")
+            for _ in range(19):
+                assert client().request("GET", "user").error is None
+            assert clock.now == before
+        advance(seconds)
+
+    monkeypatch.setattr(clock, "sleep", during_wait)
+    for _ in range(burst):
+        if background:
+            assert gh.run(VIEW, client=client(), native=True, timeout=None, capture_output=True).returncode == 0
+        else:
+            assert client().request("POST", "graphql", payload=READ, timeout=None).error is None
+    assert clock.waits == ([60] if background else [60, 60])
+    assert len(arrivals) == burst + background + 22
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_last_slot_is_reserved_before_io_and_wait_spends_the_deadline(tmp_path, monkeypatch, native):
+    """A second client can't spend a slot in flight, or give the transport the whole timeout after waiting."""
+    clock = Minute(monkeypatch)
+    sent = []
+    with gh.GitHubClient(cache_dir=tmp_path)._db() as db:
+        for index in range(59):
+            gh.github_usage.record(db, endpoint="GET user", status=304, now=START - 57 + index / 2)
+        for outcome in ("refused", "cache_hit"):
+            gh.github_usage.record(db, endpoint="GET user", status=None, outcome=outcome)
+
+    def runner(argv, **kwargs):
+        sent.append(kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    def transport(method, endpoint, headers, body, timeout):
+        sent.append(timeout)
+        return gh.Response(200, {}, b'{"data":{}}')
+
+    other = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, runner=runner, transport=transport)
+
+    def call(timeout):
+        if native:
+            return gh.run(VIEW, client=other, native=True, timeout=timeout, capture_output=True)
+        return other.request("POST", "graphql", payload=READ, timeout=timeout)
+
+    def in_flight(*args):
+        with gh.time_limit(2):
+            refused = call(None)
+        if native:
+            assert refused.returncode == 75
+            refused = refused.github_result
+        assert (refused.error, refused.reset_at) == ("github_rate_limited", START + 3)
+        assert not sent and not clock.waits
+        return gh.Response(200, {}, b"{}")
+
+    first = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=in_flight)
+    assert first.request("GET", "user").error is None
+    result = call(5)
+    assert (result.returncode == 0 if native else result.error is None)
+    assert clock.waits == [3] and sent == [2]
+    totals = gh.github_usage.pools(tmp_path)
+    assert sum(row["sent"] for row in totals) == 61
+    assert sum(row["refused"] for row in totals) == 2

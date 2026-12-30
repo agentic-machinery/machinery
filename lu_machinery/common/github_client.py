@@ -81,6 +81,7 @@ CACHE_SCHEMA = (
     f"CREATE INDEX cache_retention ON cache(at,scope,key,{_CACHE_BYTES}) WHERE {_CACHE_RESPONSE}",
 )
 
+CALLS_PER_MINUTE = 60
 RESERVE = 10
 """GraphQL and search pools: a non-landing call is refused at or below this many remaining."""
 LANDING_RESERVE = 500
@@ -2172,7 +2173,8 @@ class GitHubClient:
                             "CREATE INDEX ", "CREATE INDEX IF NOT EXISTS "
                         )
                     )
-                _maintain_cache(db, self.clock(), self.cache_ttl_seconds, self.cache_max_bytes)
+                if not quick:
+                    _maintain_cache(db, self.clock(), self.cache_ttl_seconds, self.cache_max_bytes)
                 break
             except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError) as error:
                 if self.cache_dir is not None:
@@ -2203,7 +2205,7 @@ class GitHubClient:
             # eight writers near the cap then wait past the lock timeout. Commit the
             # response first, then prune in its own transaction so the deletes commit
             # before this connection closes.
-            if changed:
+            if changed and not quick:
                 with db:
                     _maintain_cache(db, self.clock(), self.cache_ttl_seconds, self.cache_max_bytes)
         except sqlite3.DatabaseError as error:
@@ -2234,7 +2236,51 @@ class GitHubClient:
                     raise
                 self.cache_dir = None
 
-    def _count(self, endpoint, status, *, pool, outcome="sent", limit=None):
+    def _pace(self, request, endpoint, pool, timeout):
+        """Reserve a send in usage before I/O, across processes. Never sleep with SQLite open."""
+        deadline = _REQUESTS_END.get()
+        if timeout is not None:
+            deadline = min(deadline or math.inf, time.monotonic() + timeout)
+        waited = False
+        slot = None
+        while request.call_class != "landing":
+            kept = self.cache_dir, self._memory_db
+            try:
+                with self._db(quick=True) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    at = time.time()
+                    github_usage.record(db, endpoint=endpoint, status=None, pool=pool, now=at)
+                    # Include the provisional row. The next slot opens when the 60th prior send expires.
+                    row = db.execute(
+                        "SELECT at FROM usage WHERE at>? AND at<=? AND caller=? AND coalesce(outcome,'sent')='sent' "
+                        "ORDER BY at DESC LIMIT 1 OFFSET ?", (at - 60, at, github_usage.caller(), CALLS_PER_MINUTE),
+                    ).fetchone()
+                    if row is None:
+                        slot = db.execute("SELECT last_insert_rowid()").fetchone()[0], at
+                        break
+                    db.rollback()
+            except (sqlite3.Error, OSError):
+                slot = None  # Usage is best effort, independently of admission and budget observations.
+                break
+            finally:
+                self.cache_dir, self._memory_db = kept
+            if request.inspect is not None and request.inspect():
+                break
+            wait = max(0, row[0] + 60 - time.time())
+            if deadline is not None and time.monotonic() + wait >= deadline:
+                return timeout, None, ("secondary_hold", math.ceil(self.clock() + wait))
+            time.sleep(wait)
+            waited = True
+            refusal = self._read(lambda db: _admit(db, self.scope, request, self.clock(), caller_budget=self._effective_budget()))
+            if refusal:
+                return timeout, None, refusal
+        if waited and deadline is not None:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                return timeout, slot, ("secondary_hold", math.ceil(self.clock() + 1))
+        return timeout, slot, None
+
+    def _count(self, endpoint, status, *, pool, outcome="sent", limit=None, slot=None):
         """Count one call in a short transaction of its own, after the call's writes committed.
 
         ``limit`` is the refusal or limit response's ``(reason, reset_at)``; the row keeps the
@@ -2249,6 +2295,15 @@ class GitHubClient:
         kept = self.cache_dir, self._memory_db
         try:
             with suppress(sqlite3.Error, OSError), self._db(quick=True) as db:
+                if slot is not None:
+                    if status == 599:
+                        db.execute("DELETE FROM usage WHERE rowid=? AND at=?", slot)
+                    else:
+                        db.execute(
+                            "UPDATE usage SET status=?,outcome=?,reason=?,reset_in=? WHERE rowid=? AND at=?",
+                            (status, outcome, reason, reset_in, *slot),
+                        )
+                    return
                 github_usage.record(
                     db, endpoint=endpoint, status=status, pool=pool, outcome=outcome, reason=reason, reset_in=reset_in
                 )
@@ -2450,15 +2505,19 @@ class GitHubClient:
             return _limited(reason, reset)
 
         template = github_usage.endpoint_template(method, resource_path)
-        if refusal is not None:
+
+        def refused_response(refusal, slot=None):
             if budget_policy is not None and resource == "core" and normalized.settled_class() is None:
                 budget_policy.note_refusal()
             answer = deferred(*refusal)
             if normalized.settled_class() != "landing":
                 self._count(
-                    template, None, pool=resource, outcome="cache_hit" if answer.stale else "refused", limit=refusal
+                    template, None, pool=resource, outcome="cache_hit" if answer.stale else "refused", limit=refusal, slot=slot
                 )
             return answer
+
+        if refusal is not None:
+            return refused_response(refusal)
         if monitor_pr_version and prior_version == monitor_pr_version and cached_headers.get("etag"):
             try:
                 saved = _cached_value(cached)
@@ -2469,13 +2528,20 @@ class GitHubClient:
                 if isinstance(saved, list) and all(isinstance(row, dict) for row in saved):
                     self._count(template, None, pool=resource, outcome="cache_hit")
                     return Result(saved, headers=cached_headers)
+        try:
+            timeout, slot, refusal = self._pace(normalized, template, resource, timeout)
+        except GitHubUnpreparedRequest as refused:
+            return _unprepared(refused.reason)
+        now = self.clock()
+        if refusal:
+            return refused_response(refusal, slot)
         reserved_core_budget = False
         if budget_policy is not None and resource == "core" and normalized.settled_class() is None:
             admitted, cap_refusal = budget_policy.reserve(now, observed_core=observed_core)
             if not admitted and cap_refusal is not None:
                 answer = deferred(*cap_refusal)
                 self._count(
-                    template, None, pool=resource, outcome="cache_hit" if answer.stale else "refused", limit=cap_refusal
+                    template, None, pool=resource, outcome="cache_hit" if answer.stale else "refused", limit=cap_refusal, slot=slot
                 )
                 return answer
             reserved_core_budget = True
@@ -2493,6 +2559,8 @@ class GitHubClient:
             if resp_pool == "core" and resp_budget is not None and not _observation_reset_ignored("core", resp_budget[1], now):
                 response_core = resp_budget
         finally:
+            if slot and (sent_status is None or sent_status == 599):
+                self._count(template, 599, pool=resource, slot=slot)
             if reserved_core_budget and budget_policy is not None:
                 # 304 Not Modified does not consume GitHub core quota; 599 has no confirmed response.
                 budget_policy.release(
@@ -2535,10 +2603,10 @@ class GitHubClient:
             # Keep a missing JSON document distinct from a valid JSON null.
             result.value = response.body
         value = result.value
-        # Counted once the call's own writes are committed, in a transaction of its own: a row SQLite
-        # refuses, or space it takes, can never cost the budget observation. 599 is this client's own
-        # transport failure without a confirmed response. A landing call is not counted at all.
+        # 599 has no confirmed response. Landing calls never count.
         counted = response.status != 599 and normalized.settled_class() != "landing"
+        if slot and not counted and response.status != 599:
+            self._count(template, 599, pool=resource, slot=slot)
         # ``limited`` reconciled with the budgets other callers committed, read before this call's
         # own writes: what the refusal reports when those writes cannot get the writer lock. A
         # reader still gets in while another connection holds that lock without committing.
@@ -2567,6 +2635,12 @@ class GitHubClient:
                             committed = _stored_refusal(
                                 committed, db, self.scope, (resource,), normalized.settled_class(), now
                             )
+                        # Complete ordinary reads before any budget writes, so a failed usage update
+                        # cannot roll them back. Share their commit instead of forcing another sync.
+                        if counted and slot and not limited and response.status in (200, 304) and (budget or cacheable):
+                            with suppress(sqlite3.Error):
+                                db.execute("UPDATE usage SET status=? WHERE rowid=? AND at=?", (response.status, *slot))
+                                counted = False
                         if budget is not None:
                             remaining, reset = budget
                             _store_budget(db, self.scope, observed_pool, remaining, reset, now=now)
@@ -2631,7 +2705,7 @@ class GitHubClient:
             return result
         finally:
             if counted:
-                self._count(template, response.status, pool=resource, limit=limited)
+                self._count(template, response.status, pool=resource, limit=limited, slot=slot)
 
 
 def _api_hosts(host):
@@ -4953,17 +5027,25 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
     template = (
         github_usage.endpoint_template(request.method, request.path) if request.path else github_usage.command_label(args)
     )
+    timeout = kwargs["timeout"] if preserve_argv and "timeout" in kwargs else kwargs.get("timeout") or 30
+    slot = None
+    if refusal is None:
+        try:
+            timeout, slot, refusal = client._pace(request, template, pool, timeout)
+        except GitHubUnpreparedRequest as refused:
+            return _result_process(args, _unprepared(refused.reason), {}, kwargs)
+        now = client.clock()
     if refusal is not None:
         if budget_policy is not None and "core" in pools and request.settled_class() is None:
             budget_policy.note_refusal()
         if request.settled_class() != "landing":
-            client._count(template, None, pool=pool, outcome="refused", limit=refusal)
+            client._count(template, None, pool=pool, outcome="refused", limit=refusal, slot=slot)
         return _result_process(args, _limited(*refusal), {}, kwargs)
     reserved_core_budget = False
     if budget_policy is not None and "core" in pools and request.settled_class() is None:
         admitted, cap_refusal = budget_policy.reserve(now, observed_core=observed_core)
         if not admitted and cap_refusal is not None:
-            client._count(template, None, pool=pool, outcome="refused", limit=cap_refusal)
+            client._count(template, None, pool=pool, outcome="refused", limit=cap_refusal, slot=slot)
             return _result_process(args, _limited(*cap_refusal), {}, kwargs)
         reserved_core_budget = True
     executable = client.env.get("AGENT_REAL_GH", "gh")
@@ -4974,6 +5056,8 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
         try:
             executable = real_gh({**client.env, "AGENT_ORIGINAL_PATH": client.env.get("PATH", os.defpath)})
         except PublishBlocked:
+            if slot:
+                client._count(template, 599, pool=pool, slot=slot)
             if reserved_core_budget and budget_policy is not None:
                 budget_policy.release(now, charged=False)
             return _result_process(args, Result(error="github_transport_unavailable"), {}, kwargs)
@@ -4988,7 +5072,7 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
         input=kwargs.get("input").encode() if isinstance(kwargs.get("input"), str) else kwargs.get("input"),
         env=client.env,
         cwd=_cwd(client),
-        timeout=kwargs.get("timeout", 30) if preserve_argv else kwargs.get("timeout") or 30,
+        timeout=timeout,
         capture_output=True,
         check=False,
     )
@@ -5020,6 +5104,10 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
             resp_budget = _budget_headers(resp_headers)
             if resp_pool == "core" and resp_budget is not None and not _observation_reset_ignored("core", resp_budget[1], now):
                 response_core = resp_budget
+    except BaseException:
+        if slot:
+            client._count(template, 599, pool=pool, slot=slot)
+        raise
     finally:
         if reserved_core_budget and budget_policy is not None:
             budget_policy.release(
@@ -5035,11 +5123,13 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
     try:
         limited = _native_limit(client, request, pools, native.returncode, response, error, runner)
     finally:
-        if counted:
-            # Counted once, after it ran, however many requests gh made for it, with GitHub's status when gh
+        if counted and (not slot or response is not None or limited):
+            # One slot however many requests gh made for it, with GitHub's status when gh
             # printed it. A landing command is not counted. A command whose request admission could not read
             # is named by its known command words.
-            client._count(template, response.status if response is not None else None, pool=pool, limit=limited)
+            client._count(template, response.status if response is not None else None, pool=pool, limit=limited, slot=slot)
+        elif slot and not counted:
+            client._count(template, 599, pool=pool, slot=slot)
     if limited is not None:
         if budget_policy is not None and "core" in pools and request.settled_class() is None:
             budget_policy.note_refusal()

@@ -62,3 +62,13 @@ reset triggers one fresh rate query. If it fails or finds a healthy window,
 
 Secondary or ambiguous rate-limit text still delays ordinary calls across
 pools. Only an authentic Retry-After can hold landing calls.
+
+## Bursts from one caller
+
+Each caller in `usage` gets 60 sends per rolling minute across REST, GraphQL
+and native commands. A native command counts once. Cache hits and refusals
+cost nothing. Landing and review operations bypass this wait. Other callers,
+including worker starts, keep their own slots. A wait that cannot fit the
+deadline returns `github_rate_limited` with `secondary_hold` and the next
+slot time. It creates no shared hold. A send reserves its row before I/O.
+If the cache is unavailable, pacing is best effort.
