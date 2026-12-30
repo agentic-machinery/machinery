@@ -38,7 +38,16 @@ from .model import (
     sha256_text,
 )
 from .store import T3_HOLDER_HARNESS, LeaseConflictError, SessionStreamStore
-from .t3_unit import SLICE, STOP_SIGNALS, SeatBusy, SeatUnit, UnitError, manager_environment
+from .t3_unit import (
+    _CALLER_ONLY,
+    SIGN_IN_VARIABLES,
+    SLICE,
+    STOP_SIGNALS,
+    SeatBusy,
+    SeatUnit,
+    UnitError,
+    manager_environment,
+)
 
 
 class T3ReadError(ValueError):
@@ -185,13 +194,15 @@ class T3Code:
             or not latest.startswith(prefix)
             or not latest[len(prefix) :].isdigit()
             or int(run[len(prefix) :]) > int(latest[len(prefix) :])
-            or row["status"] not in ("running", "completed", "interrupted", "cancelled", "failed")
+            or row["status"] not in ("running", "waiting", "completed", "interrupted", "cancelled", "failed")
             or "activeRunId" not in row
             or "error" not in detail
             or (row["status"] in ("running", "completed") and detail["error"] is not None)
         ):
             raise T3ReadError("unsupported T3 thread")
-        running = row["status"] == "running"
+        # T3 says "waiting" for a run with an open question, and then names that run as active. It says the same
+        # when the turn is over and only a background command still works, and then no run is active.
+        running = row["status"] == "running" or (row["status"] == "waiting" and active is not None)
         terminal = archived
         if (active is not None) != running or (running and (archived or row["settled"])):
             raise T3ReadError("contradictory T3 run")
@@ -458,6 +469,9 @@ _T3_RIGHTS = (
 _OUR_RIGHTS = ("--permission-mode", "--allowedTools", "--disallowedTools", "--mcp-config")
 
 
+MODE = "dontAsk"  # not-a-parameter: the mode of the dispatcher's own command
+
+
 def coordinator_rights(sign_in: str, product: str) -> list[str]:
     """The options that the dispatcher gives to an orchestrator turn, taken from its own command."""
     from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
@@ -479,13 +493,13 @@ def coordinator_rights(sign_in: str, product: str) -> list[str]:
     return [*taken, "--strict-mcp-config", "--setting-sources=" + ("" if "--setting-sources" in argv else "user")]
 
 
-def _without_t3_rights(args: list[str]) -> list[str]:
+def _without(names: tuple[str, ...], args: list[str]) -> list[str]:
     kept, dropping = [], False
     for arg in args:
         if arg.startswith("--"):
             name, equals, _ = arg.partition("=")
-            dropping = name in _T3_RIGHTS and not equals
-            if name in _T3_RIGHTS:
+            dropping = name in names and not equals
+            if name in names:
                 continue
         elif dropping:
             continue
@@ -493,9 +507,186 @@ def _without_t3_rights(args: list[str]) -> list[str]:
     return kept
 
 
-def claude_args(args: list[str], database: Path, stream: str, checks: Checks, rights: list[str]) -> list[str]:
+# What the CTO service reads before it starts Claude. Read beside the seat: T3 Code's service cannot see all of it.
+_HOST = """
+import json
+from lu_machinery.host_context import hook_environment, load_host_context
+from lu_machinery.session_supervisor import cto_start_policy
+host = load_host_context()
+print(json.dumps([str(host.cto.workspace), hook_environment(host), cto_start_policy(host.cto.starter)]))
+"""
+# The CTO service's own start of Claude, as a dry run: it claims, writes and starts nothing.
+# A test compares the result with the service's real one.
+_OLD_START = r"""
+set -eu
+/usr/bin/env -0
+printf '@@seat@@'
+source "$SELECTOR_PROFILE"
+export LU_FLEET_REPO_SELECTOR_FILE LC_WORKSPACE_ROOT="$REPO"
+export CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1
+export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false
+role_text=$(cat "$CFG/CTO-ROLE-PROMPT.txt")
+[[ -n "$role_text" ]]
+export BASH_ENV="$0" LAUNCHER_DRY_RUN=1 LAUNCHER_DRY_RUN_ARGV_FILE=/dev/fd/3
+"$LAUNCHER" --epic epics --effort "$EFFORT" "$KICK" -- "$@" --append-system-prompt "$role_text" 3>&1 1>&2
+"""
+# Bash reads this before the launcher, which then ends with the environment that its Claude would get.
+# The private words and values go through the pipe only. A crash leaves no copy of them.
+_LISTEN = r"""
+unset BASH_ENV
+_seat_end() {
+  launcher_drop_unneeded_secrets >&2 || return
+  printf '@@seat@@' >&3
+  "${LC_CHILD_ENV_COMMAND[@]}" /usr/bin/env -0 >&3
+}
+trap _seat_end EXIT
+"""
+# T3 Code's own tools are no part of the old start.
+_NO_T3_TOOLS = "--disallowedTools=mcp__t3-code"
+# The mode in which Claude runs with a lane's own options. Other options start no seat.
+_LANE_MODES: dict[tuple[str, ...], str] = {("--dangerously-skip-permissions",): "bypassPermissions"}
+_LANE_OWN = (
+    "--model",
+    "--effort",
+    "--agent",
+    "--agents",
+    "--mcp-config",
+    "--settings",
+    "--append-system-prompt",
+    "--append-system-prompt-file",
+)
+
+
+@dataclass(frozen=True)
+class LaneStart:
+    """What the lane's old launcher gives to Claude."""
+
+    model: str
+    effort: str
+    rules: str
+    agent: str
+    text: str
+    rights: tuple[str, ...]
+    prompt: str
+    environment: dict[str, str]
+
+    def options(self) -> list[str]:
+        """The rules core, the role and the first prompt travel in the agent's text.
+
+        T3 Code replaces an added system prompt with its own, and Claude ignores a prompt argument in T3's input form.
+        """
+        from lu_machinery.lint.lint_agent_skills import _parse_frontmatter
+
+        found, error = _parse_frontmatter(self.text)
+        if error or found is None:
+            raise T3ReadError("the lane's agent cannot be read")
+        fields = {key: value for key, value in found.items() if key != "name"}
+        body = self.text.split("\n---", 1)[1].partition("\n")[2].strip()
+        first = f"Your first instruction, valid once at the start of this session:\n{self.prompt}"
+        fields["prompt"] = "\n\n".join((body, self.rules, first))
+        return [
+            f"--model={self.model}",
+            f"--effort={self.effort}",
+            f"--agent={self.agent}",
+            f"--agents={canonical_json({self.agent: fields})}",
+            *self.rights,
+            _NO_T3_TOOLS,
+            # The folder's own rules, skills and hooks, as in the old start. It was compared with its deployment.
+            "--setting-sources=user,project",
+        ]
+
+
+def _beside(command: list[str], project: Path, own: Mapping[str, str]) -> subprocess.CompletedProcess[bytes]:
+    """Run one of our programs with the environment of our user manager, outside the walls of T3 Code's service."""
+    argv = ["systemd-run", "--user", "--pipe", "--wait", "--collect", "--quiet", "--expand-environment=no"]
+    argv += [f"--working-directory={project}", *(f"--setenv={name}" for name in own), "--", *command]
+    # No shell. Every word is ours or an option of this seat's operator.
+    return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        argv, env={**manager_environment(), **own}, capture_output=True, timeout=timing()["stop_seconds"], check=False
+    )
+
+
+def _pairs(text: str) -> dict[str, str]:
+    return dict(pair.split("=", 1) for pair in text.split("\0") if pair)
+
+
+def lane_start(
+    name: str,
+    stream: str,
+    project: Path,
+    folder: Path,
+    own: Mapping[str, str],
+    passed: Mapping[str, str],
+    sign_in: str,
+) -> LaneStart:
+    """Verify the lane's folder as its old start does, and read what that start would give to Claude there.
+
+    ``own`` are the operator's values for this seat. ``passed`` adds what T3 Code set.
+    """
+    from lu_machinery.common.repo_root import machinery_path
+    from lu_machinery.ops.driver_lanes import load_registry
+
+    lane = next((item for item in load_registry().lanes if item.name == name), None)
+    if lane is None or lane.launcher != "start-claude-cto.sh" or lane.provider_args not in _LANE_MODES:
+        raise UnitError("no lane that starts in a folder outside Git with rights this launcher knows")
+    asked = _beside([sys.executable, "-I", "-c", _HOST], project, own)
+    if asked.returncode:
+        raise UnitError("the host's CTO start cannot be read")
+    workspace, host, policy = json_depth.loads(asked.stdout.decode(), max_depth=timing()["json_depth"])
+    if (workspace, policy["REPO"], policy["LAUNCHER"]) != (
+        *(str(project), str(project)),
+        str(machinery_path(lane.launcher)),
+    ):
+        raise UnitError("the project is not the folder that the host starts its CTO in, or its launcher is another")
+    deploy = [sys.executable, "-I", "-m", "lu_machinery.agent_deploy", "--workspace", "--check", "--project-root"]
+    if _beside([*deploy, str(project)], project, own).returncode:
+        raise UnitError("the folder differs from its deployment. Run agent_deploy --workspace --check there")
+    host |= {key: value for key, value in policy.items() if not key.startswith("ACCOUNT_")}
+    account = policy[f"ACCOUNT_{sign_in.upper()}"]
+    listen = folder / "listen"
+    listen.write_text(_LISTEN)
+    # What T3 Code set goes the same way, so the old launcher's own cleaning applies to it.
+    given = {key: value for key, value in passed.items() if key.isidentifier() and not _CALLER_ONLY.fullmatch(key)}
+    command = ["bash", "--noprofile", "--norc", "-c", _OLD_START, str(listen), *lane.provider_args]
+    ran = _beside(command, project, {**given, **host, "CLAUDE_CONFIG_DIR": account})
+    parts = ran.stdout.decode().split("@@seat@@")
+    if ran.returncode or len(parts) != 3 or f"would claim lease stream={stream} " not in ran.stderr.decode():
+        raise UnitError(f"the old start of lane {name} cannot be read for this stream. It ended with {ran.returncode}")
+    words = parts[1].split("\0")[:-1]
+
+    def pick(flag: str) -> str:
+        at = words.index(flag)
+        return [words.pop(at), words.pop(at)][1]
+
+    form = UnitError(f"the old start of lane {name} has another form")
+    try:
+        model, effort, agent, rules = map(pick, ("--model", "--effort", "--agent", "--append-system-prompt"))
+    except ValueError as exc:
+        raise form from exc
+    *rest, prompt = words
+    if rest != ["claude", *lane.provider_args] or not rules.startswith("<rules-core "):
+        raise form
+    before, after = _pairs(parts[0]), _pairs(parts[2])
+    if wrong := sorted(key for key, value in own.items() if after.get(key) != value):
+        raise UnitError(f"the lane itself sets or removes {', '.join(wrong)}. Leave it out of --env")
+    # The user manager would add again what the old launcher removed. The seat's service unsets the sign-in values.
+    environment = dict.fromkeys(before.keys() - after.keys() - set(SIGN_IN_VARIABLES), "") | after
+    # T3 Code chooses the sign-in's folder, and the seat's starter checks the account.
+    environment.pop("CLAUDE_CONFIG_DIR", None)
+    if "CLAUDE_CONFIG_DIR" in passed:
+        environment["CLAUDE_CONFIG_DIR"] = passed["CLAUDE_CONFIG_DIR"]
+    try:
+        text = (project / ".claude/agents" / f"{agent}.md").read_text()
+    except OSError as exc:
+        raise UnitError(f"the folder has no agent of lane {name}") from exc
+    return LaneStart(model, effort, rules, agent, text, lane.provider_args, prompt, environment)
+
+
+def claude_args(
+    args: list[str], database: Path, stream: str, checks: Checks, rights: list[str], mode: str = MODE
+) -> list[str]:
     """Merge into the SDK's flag settings so the checks and the gate travel with this provider only."""
-    args = _without_t3_rights(args)
+    args = _without(_T3_RIGHTS, args)
     # Project and local settings are writable by Claude. Neither may disable the gate.
     sources = [i for i, arg in enumerate(args) if arg.partition("=")[0] == "--setting-sources"]
     if len(sources) > 1:
@@ -518,7 +709,7 @@ def claude_args(args: list[str], database: Path, stream: str, checks: Checks, ri
         raise T3ReadError("Claude hooks disabled")
     if "permissions" in settings:
         raise T3ReadError("T3 permissions would replace the repository's")
-    gate_args = (str(database), stream, str(checks.folder), checks.digest)
+    gate_args = (str(database), stream, str(checks.folder), checks.digest, mode)
     command = shlex.join([sys.executable, "-I", "-m", "lu_machinery.hooks.t3_seat_gate", *gate_args])
     gate = {"type": "command", "command": command, "timeout": policy["hook_seconds"], "onFailure": "block"}
     required = checks.settings
@@ -528,6 +719,8 @@ def claude_args(args: list[str], database: Path, stream: str, checks: Checks, ri
     for event in ("UserPromptSubmit", "PreToolUse"):
         hooks.setdefault(event, []).append({"hooks": [gate]})
     settings["hooks"] = hooks
+    if "disableAllHooks" in required:
+        settings["disableAllHooks"] = required["disableAllHooks"]
     # A summary prepared by a second Claude would run beside the holder.
     settings["precomputeCompactionEnabled"] = False
     settings["env"] = {**settings.get("env", {}), **required.get("env", {})}
@@ -666,6 +859,16 @@ def _keep(seat: Seat, unit: SeatUnit, thread: str, stop: Event) -> None:
             return
 
 
+def _settings_probe(args: list[str]) -> bool:
+    """T3's hook-disabled settings and account probe. It has no thread, no seat and T3's own folder."""
+    return (
+        not any(arg.partition("=")[0] in ("--session-id", "--resume", "--model") for arg in args)
+        and "--no-session-persistence" in args
+        and "--strict-mcp-config" in args
+        and "T3CODE_THREAD_ID" not in os.environ
+    )
+
+
 def _launch(
     seat: Seat,
     unit: SeatUnit,
@@ -675,19 +878,13 @@ def _launch(
     own: Mapping[str, str],
     args: list[str],
     memory: int | None = None,
+    lane: str | None = None,
 ) -> int:
     asked = seat.adapter.now()
     flags = [
         (i, arg.partition("=")) for i, arg in enumerate(args) if arg.partition("=")[0] in ("--session-id", "--resume")
     ]
-    if (
-        not flags
-        and "--no-session-persistence" in args
-        and "--strict-mcp-config" in args
-        and "T3CODE_THREAD_ID" not in os.environ
-        and "--model" not in args
-    ):
-        # T3's hook-disabled settings/usage probe has no thread and no seat credentials.
+    if _settings_probe(args):
         return subprocess.call(
             ["claude", *args],
             executable=claude,
@@ -710,14 +907,25 @@ def _launch(
     with unit.admission(policy["stop_seconds"] + policy["command_seconds"], allowed):
         unit.refuse_barred()  # the seat can be ended between the last question and the lock
         settle(seat, unit)
-        checks = Checks(*t3_hooks.read(project, unit.folder / "hooks"))
-        rights = coordinator_rights(sign_in, own.get("LU_PRODUCT_ROOT", ""))
-        command = [str(claude), *claude_args(args, seat.store.database.path, seat.stream, checks, rights)]
+        surroundings, mode = seat_environment(own), MODE
+        if lane is None:
+            checks = Checks(*t3_hooks.read(project, unit.folder / "hooks"))
+            rights = coordinator_rights(sign_in, own.get("LU_PRODUCT_ROOT", ""))
+        else:
+            old = lane_start(lane, seat.stream, project, unit.folder, own, surroundings, sign_in)
+            # Claude reads the hooks from the verified folder. Ours adds the gate, and no file there can turn it off.
+            nothing = unit.folder / "none"
+            nothing.mkdir(mode=0o700, exist_ok=True)
+            checks = Checks({"hooks": {}, "disableAllHooks": False}, nothing, t3_hooks.digest(nothing))
+            rights, mode = old.options(), _LANE_MODES[old.rights]
+            args = _without(_LANE_OWN, args)
+            surroundings = old.environment
+        command = [str(claude), *claude_args(args, seat.store.database.path, seat.stream, checks, rights, mode)]
         lease = seat.start(thread, native, resume=flag == "--resume", asked=asked)
         try:
             return unit.run(
                 command,
-                {**seat_environment(own), **environment(lease)},
+                {**surroundings, **environment(lease)},
                 sign_in=sign_in,
                 memory=memory or policy["seat_memory_mb"],
             )
@@ -738,6 +946,12 @@ def main() -> int:
     parser.add_argument("--slice", default=SLICE, help="Common slice of all seats, with a memory limit")
     parser.add_argument("--memory-mb", type=int, help="Limit of this seat. Default: seat_memory_mb in t3_seats.yaml")
     parser.add_argument(
+        "--lane", help="Lane in driver_lanes.json whose old start this seat repeats. Needs --outside-git"
+    )
+    parser.add_argument(
+        "--outside-git", action="store_true", help="The project is the lane's folder outside every Git checkout"
+    )
+    parser.add_argument(
         "--env", type=_pair, action="append", default=[], metavar="NAME=VALUE", help="Set for Claude and for our mail"
     )
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -754,6 +968,8 @@ def main() -> int:
         parser.error("keeper takes no provider arguments")
     if options.claude is not None and options.sign_in is None:
         parser.error("name the Claude sign-in")
+    if options.outside_git != (options.lane is not None):
+        parser.error("--lane and --outside-git belong together")
     if options.memory_mb is not None and options.memory_mb <= 0:
         parser.error("the memory limit must be positive")
     adapter = T3Code(lambda *args: _read_cli(options.t3, options.project, *args), instance=options.instance)
@@ -778,12 +994,14 @@ def main() -> int:
         if args in (["--version"], ["auth", "status", "--json"]):
             return subprocess.call(["claude", *args], executable=options.claude, timeout=timing()["command_seconds"])
         # Hooks and rules protect the folder in which Claude stands. From a worktree the project itself is open.
-        if not Path.cwd().samefile(options.project):
+        if not _settings_probe(args) and not Path.cwd().samefile(options.project):
             raise UnitError(
                 "a coordinator works in its project folder. Start its conversation in the current checkout, not in a worktree"
             )
         own = dict(options.env)
-        return _launch(seat, unit, options.claude, options.project, options.sign_in, own, args, options.memory_mb)
+        return _launch(
+            seat, unit, options.claude, options.project, options.sign_in, own, args, options.memory_mb, options.lane
+        )
     except _FAILURES as exc:
         # Our own refusals carry fixed reasons. Other text could quote a private path or value.
         ours = isinstance(exc, (UnitError, T3ReadError, LeaseConflictError, t3_hooks.HookSetError))

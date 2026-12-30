@@ -3572,7 +3572,6 @@ lu_machinery/hygiene/disk_census.py	90	interval_timeout	_DEADLINE_STRIDE	2048	va
 lu_machinery/hygiene/disk_census.py	271	limit	max_depth	8	value		medium:split
 lu_machinery/hygiene/fetch_refspecs.py	31	interval_timeout	_LS_REMOTE_TIMEOUT_S	60	value		low:pinned
 lu_machinery/hygiene/fetch_refspecs.py	32	interval_timeout	_GIT_TIMEOUT_S	30	value		medium:split
-lu_machinery/hygiene/inventory_home_sessions.py	34	interval_timeout	DEFAULT_RETENTION_DAYS	14.0	value		low:pinned
 lu_machinery/hygiene/issue_upkeep.py	44	interval_timeout	DEFAULT_STALE_DAYS	14	value		low:pinned
 lu_machinery/hygiene/issue_upkeep.py	45	threshold	DEFAULT_TITLE_RATIO	0.9	value		low:pinned
 lu_machinery/hygiene/issue_upkeep.py	48	limit	MIN_BODY_LINE	40	value		low:pinned
@@ -4129,13 +4128,6 @@ lu_machinery/orchestration/admission_shadow.py	158	interval_timeout		days=1	valu
 lu_machinery/orchestration/admission_shadow.py	194	limit	max_depth	512	value		medium:split
 lu_machinery/orchestration/agent_ledger.py	117	limit	max_depth	512	value		medium:split
 lu_machinery/orchestration/agent_ledger.py	381	limit	max_depth	512	value		medium:split
-lu_machinery/orchestration/archived_thread_cleanup.py	30	interval_timeout	RETENTION_DAYS	30	value		low:pinned
-lu_machinery/orchestration/archived_thread_cleanup.py	31	interval_timeout	OBSERVATION_INTERVAL_DAYS	7	value		low:pinned
-lu_machinery/orchestration/archived_thread_cleanup.py	131	limit	max_depth	512	value		medium:split
-lu_machinery/orchestration/archived_thread_cleanup.py	366	interval_timeout	timeout	120	value		medium:split
-lu_machinery/orchestration/archived_thread_cleanup.py	376	limit	attempts	5	value		low:pinned
-lu_machinery/orchestration/archived_thread_cleanup.py	384	interval_timeout	read_window_seconds	0.25	value		low:pinned
-lu_machinery/orchestration/archived_thread_cleanup.py	389	interval_timeout	sleep_seconds	0.1	value		low:pinned
 lu_machinery/orchestration/backup_failure_alert.py	44	recipient_channel	CHANNEL	cto	value	signals.yaml:signals.owner	high:shadow
 lu_machinery/orchestration/backup_failure_alert.py	46	recipient_channel	RECIPIENT	claude-cto	value	code_owners.yaml:main_owner; code_owners.yaml:areas.owner; driver_lanes.json:guard_sender; +1 more	high:shadow
 lu_machinery/orchestration/backup_failure_alert.py	47	recipient_channel	SENDER	sre-timers	value	fleet_communications.yaml:seat_wait.routine_mail_rules.senders	high:shadow
@@ -4261,9 +4253,6 @@ lu_machinery/orchestration/handoff_ready.py	42	interval_timeout	DEFAULT_GH_TIMEO
 lu_machinery/orchestration/handoff_ready.py	73	limit	max_depth	512	value		medium:split
 lu_machinery/orchestration/handoff_ready.py	91	interval_timeout	timeout	6	value		low:pinned
 lu_machinery/orchestration/handoff_ready.py	92	limit	max_depth	512	value		medium:split
-lu_machinery/orchestration/install_archived_thread_cleanup_launchd.py	39	interval_timeout	DEFAULT_HOUR	3	value		low:pinned
-lu_machinery/orchestration/install_archived_thread_cleanup_launchd.py	40	interval_timeout	DEFAULT_LAUNCHCTL_TIMEOUT_SECONDS	30.0	value		medium:split
-lu_machinery/orchestration/install_archived_thread_cleanup_launchd.py	73	interval_timeout	hour	23	gate		medium:split
 lu_machinery/orchestration/install_backup_timer.py	86	interval_timeout	timeout	60	value		medium:split
 lu_machinery/orchestration/install_backup_timer.py	103	interval_timeout	timeout	60	value		medium:split
 lu_machinery/orchestration/install_data_tier_timer.py	55	interval_timeout	timeout	60	value		medium:split
@@ -4637,11 +4626,6 @@ lu_machinery/orchestration/thread_handoff.py	4562	model_id	.model	gpt-6.3-astra	
 lu_machinery/orchestration/thread_handoff.py	4583	recipient_channel	agent	claude-atlas	gate	area_assignments.yaml:assignments.atlas.slots	high:gate
 lu_machinery/orchestration/thread_handoff.py	4583	recipient_channel	agent	claude-infra	gate	agent_defaults.yaml:agents.claude-infra; area_assignments.yaml:assignments.infra.slots; driver_lanes.json:lanes.sender	high:gate
 lu_machinery/orchestration/thread_handoff.py	4585	recipient_channel	agent	codex-infra	gate	area_assignments.yaml:assignments.infra.slots	high:gate
-lu_machinery/orchestration/tmp_leak_sweep.py	57	interval_timeout	DEFAULT_MIN_AGE_S	2 * 60 * 60	value		medium:split
-lu_machinery/orchestration/tmp_leak_sweep.py	58	interval_timeout	DEFAULT_PRESSURE_MIN_AGE_S	30 * 60	value		medium:split
-lu_machinery/orchestration/tmp_leak_sweep.py	148	path		/tmp	value		medium:split
-lu_machinery/orchestration/tmp_leak_sweep.py	234	interval_timeout	timeout	5	value		medium:split
-lu_machinery/orchestration/tmp_leak_sweep.py	541	interval_timeout	timeout	60	value		medium:split
 lu_machinery/orchestration/validate_fleet_taxonomy.py	193	limit	max_depth	512	value		medium:split
 lu_machinery/orchestration/validate_fleet_taxonomy.py	204	limit	max_depth	512	value		medium:split
 lu_machinery/orchestration/worker_leftovers.py	109	limit	MAX_RECORDED_PROCESSES	20	value		low:pinned

@@ -48,6 +48,33 @@ Nothing asks the owner for permission. What is not allowed is refused at once, a
 
 The repository's own deny rules and hooks apply on top.
 
+## The coordinator and its workers
+
+The dispatcher treats a seat as the parent of the workers that it starts. No option is needed. Two things prove the seat at each command: its environment carries the exact current claim of its stream, and the kernel says that the command runs inside `lu-t3-seat-<number>.service`. A name or an environment alone proves nothing. A process inside that service is always this seat, whatever `--initiator` says.
+
+One claim allows one holder, so a worker belongs to whoever holds its stream now. After a change from a dispatched turn to a seat, or back, the new holder has the workers that still run. A turn that still runs keeps its own and those that it took over.
+
+| What | Dispatched turn | Seat | Test in `tests/dispatcher/test_t3_seat_parent.py` |
+| --- | --- | --- | --- |
+| Is named as the one who ordered | By its task | By its mailbox, also when the command says `claude-cto` | `test_a_seat_orders_reads_hands_on_and_hears_like_a_turn` |
+| Hears of a worker's end | Yes | In its mailbox. After the seat has ended, `claude-cto` hears | `test_a_start_that_waited_keeps_its_seat` |
+| Reads the text with `wait --reply --run-nonce` | Finished read-only workers and reviews | Every finished worker, also one that writes | the first test |
+| Hands a result on with `stage-result` | To its own running workers and to itself | To its own running workers that may write. One that only reads gets it at its start, with `--input-from-task`. A seat has no task folder, so it reads for itself with `wait --reply` | the first test |
+| Limit of live workers and of reviews | For each turn | The same numbers, counted for the whole stream | `test_a_seat_has_the_limits_of_a_turn_for_its_whole_stream` |
+| A start that waited runs later for the same parent | Yes | Yes, also when the seat has ended meanwhile. Only the queue itself can use it | `test_a_start_that_waited_keeps_its_seat`, `test_only_the_queue_uses_a_waiting_start` |
+| Takes over workers of the holder before it | From a turn with the proof in its order, from a seat right before it always | From a turn that ended and from earlier sessions of the seat | `test_a_turn_takes_over_from_a_seat`, `test_a_seat_takes_over_from_a_turn_that_ended` |
+| Gives the owner's priority or starts a turn | No | No. Only the seat of the CTO's own stream does | `test_only_the_seat_of_the_ctos_stream_is_the_cto` |
+
+A stranger, an ended seat and the seat of another stream are refused. Each refusal is in the first test. `seat_not_proved` means that the claim or the service does not fit. `caller_not_parent` means that the worker belongs to another stream.
+
+The mailbox of a seat is `seat-<number>`. The seat of the CTO's stream keeps `claude-cto`. This command prints the name, and the seat role must use the same one for the waker:
+
+```sh
+/opt/machinery/bin/python -I -m lu_machinery.dispatcher.seat_parent epic:491
+```
+
+Mail to `seat-<number>` is accepted once that seat was started on this host, because its folder beside the store then exists. A mistyped number is refused. Mail stays when the seat ends and waits for its next start.
+
 ## The repository's checks
 
 At each start the launcher reads the project's hooks, their scripts, permissions and environment from `refs/remotes/origin/main`, together with the hooks of the installed release. It gives them to Claude in the launch settings beside our gate. A coordinator works in the folder given as `--project`, and the launcher refuses every other one, for example a worktree that T3 Code made for the conversation. Hooks and rules protect the folder in which Claude stands, so from a worktree the project itself would be open. Start the conversation in the project folder: leave out `--worktree` in `t3 thread start`, and pick the current checkout on T3 Code's page. The project folder may be read-only for the T3 service. Project and local settings are ignored because the seat could rewrite them. A changed copy of the checks denies every further tool call of the session.
@@ -56,17 +83,55 @@ A hook that names a script outside Git stops the start and is named. Move that s
 
 The gate runs on UserPromptSubmit and PreToolUse with a three-second timeout. Claude's [hook failure policy](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails) covers missing commands, crashes and timeouts. The gate checks the current store row, the full launch identity and the remaining lease. A store read failure or a mismatched holder exits 2. T3 Code's own tools are outside a coordinator's rights. Should they come back, the gate still blocks `delegate_task` because stopping a coordinator would also stop its delegated tasks. It also blocks `t3_thread_organize` with `archive` for any conversation holding a seat. Settling stays available.
 
+## The CTO in a folder outside Git
+
+The CTO works in a generated folder that is no Git checkout. Its wrapper names the lane and says so:
+
+```sh
+exec /opt/machinery/bin/python -I -m lu_machinery.session_streams.t3_code \
+  --stream epic:10453 --lane cto --outside-git --project /srv/cto --sign-in a \
+  --database /srv/machinery/streams.sqlite3 --t3 /opt/t3/t3 --instance seat-cto \
+  --claude /opt/claude/claude -- "$@"
+```
+
+Both options belong together, and `cto` is the only lane they accept. At each start the launcher does this beside T3 Code's service and refuses the start if one step fails:
+
+1. It reads how the host starts its CTO. The project must be that folder.
+2. It runs `agent_deploy --workspace --check` there. A difference, or a `.git` in the folder or above it, refuses. After a new release run the deployment first, as for the tmux start.
+3. It runs the CTO service's own start line as a dry run, which claims and starts nothing. From it come the model, the effort, the rules core, the role text, the first message and the environment.
+
+The rights are the lane's `provider_args` in `driver_lanes.json`. The gate demands the mode that belongs to them. Every other seat keeps the dispatcher's rights and `dontAsk`.
+
+Claude reads hooks, rules and skills from the checked folder, as in the terminal. The launcher adds the gate, and no setting in the folder can switch it off. T3 Code replaces an added system prompt with its own, and Claude ignores a first message on the command line there. So the rules core, the role and the first message travel in the text of the agent `cto`. Like the old start's, that text is visible in the process list of the server.
+
+Everything that T3 Code or `--env` sets goes through the old launcher's own cleaning, which removes for example a foreign model address. What T3 Code chose in its launch settings is dropped. Leave out every `--env` that the lane sets or removes itself. A contradiction refuses the start and names the variable. These things differ from the terminal on purpose: the claim is made in the store and names the conversation, the seat runs in its own service instead of the terminal's scope, T3 Code's own tools are denied, and the start runs no provider probe. The weekly limit of the old start applies here too. The wrapper then ends with 2, as at every refusal, and its reason names the inner exit code 7. The test `test_the_cto_seat_starts_as_the_old_launcher_starts_it` compares both starts key by key and lists each difference with its reason.
+
+T3 Code's page offers `Initialize Git` for such a folder. Do not use it: the next start would be refused.
+
 ## What holds the seat
 
 The launcher checks the exact `mcp:<uuid>` in both `t3 thread show` and the project's `t3 thread list`. It binds the UUID to the store's app-thread task and the Claude session ID to its instance. It checks the turn, provider instance and timestamps. Each read pair must finish within ten seconds. A message that waits behind a running turn is no fault. A new launch needs a recent running turn. Claude may start again later in a turn of the conversation that already holds the seat.
 
-The keeper reads T3 every minute and renews the exact 900-second lease. The timing settings and the limits live in `lu_machinery/config/t3_seats.yaml`. The keeper follows fresh provider sessions in that conversation. A missing or contradictory answer cannot renew the lease. An archived conversation stops renewal and closes after its end is proved. A turn that shows no new sign for 30 minutes and has no open question is reported once to claude-cto. Nobody stops it, because a long test looks the same. A last turn that failed and was followed by none for five minutes is reported to claude-cto with its kind, for example a usage limit, and the reset if T3 Code names it. The seat stays held. The same limit is reported once a day, however many messages fail.
+The keeper reads T3 every minute and renews the exact 900-second lease. The timing settings and the limits live in `lu_machinery/config/t3_seats.yaml`. The keeper follows fresh provider sessions in that conversation. A missing or contradictory answer cannot renew the lease. An archived conversation stops renewal and closes after its end is proved. A turn that shows no new sign for 30 minutes and has no open question is reported once to claude-cto. Nobody stops it, because a long test looks the same. A turn that is over while a background command still works keeps the claim: T3 Code calls that `waiting` and names no active run. With an open question it says `waiting` too, but names the run, and that counts as a running turn. A last turn that failed and was followed by none for five minutes is reported to claude-cto with its kind, for example a usage limit, and the reset if T3 Code names it. The seat stays held. The same limit is reported once a day, however many messages fail.
 
 The store records `open` before Claude starts and `rolling` after the proved end. A resume returns the same holder to `open`. When its lease has expired, the old claim is closed with that proof and a new one is taken. A fresh turn with a new Claude session ID advances the generation and fence together.
 
 ## Hand-over and recovery
 
-Use `t3 thread send <thread> --fresh <message>` for a hand-over in the same conversation. The claim never lapses in between.
+A coordinator hands over to a fresh session of its own conversation before its context is full. The [waker](t3-code-waker.md) runs this. Nobody clears its holder file or starts it again.
+
+1. By itself: the waker counts the compactions of the running session in Claude's own record, once a minute. The limit is the one of the dispatcher's supervisor, `coordinator_handoff_compactions` in `context_profiles.yaml`, today 4.
+2. By itself: at the limit the seat gets one mail with the request and the exact command.
+3. **The coordinator** settles that mail, starts no new workers and writes its note: open work, running workers with run nonces, promises, next actions.
+4. **The coordinator** runs `python -I -m lu_machinery.session_streams.t3_handover ready /path/of/note.md` and ends its turn. A note that is missing, empty or older than the request is refused with one sentence.
+5. By itself: after that turn the first message goes to the same conversation with a fresh context and names the note. The claim passes on in one step. Its number goes up by one, as with every fresh session.
+6. By itself: mail that arrives meanwhile waits until the first turn of the fresh session has ended. Workers go on and report to the same mailbox.
+7. No answer: a second request after 30 minutes (`quiet_seconds`), and after 30 more one mail to claude-cto. The seat is never stopped for this and its mail goes on.
+8. Stuck after `ready`: claude-cto gets one mail with the reason and the note's path, and the mail of the seat waits. An owner's Stop holds the hand-over too.
+9. To go on by hand, repair the reason and send the note with `t3 thread send <thread> --fresh <message>`. The waker sees the new session and lets the mail through.
+10. If the waker cannot read the claim or the record, claude-cto hears of it once a day. It looks in the store of this host, or in the one given to it with `--database`.
+
+The state is in `handover.json` in the seat's folder. Each step is written there first, so the waker can be stopped at any point. Do not edit the file. A damaged one holds the mail and is reported to claude-cto. When no first message of the hand-over is under way, remove it, and the waker counts again.
 
 When a start fails, T3 Code shows only that Claude ended. The launcher prints the reason to its standard error, also when the seat ran out of memory. If the end of the last Claude cannot be proved, the start is refused and claude-cto gets one message. Find the reason first:
 

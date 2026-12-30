@@ -634,3 +634,16 @@ def test_peer_and_correction_preserve_admitted_context_without_promoting_brief_t
     monkeypatch.setattr(rules_core, "machinery_path", lambda rel: invalid if rel == rules_core.START_REL else source(rel))
     with pytest.raises(ValueError, match="start_page_unavailable"):
         world.build(spec, {})
+
+
+def test_placed_reviewer_gets_temporary_and_delivery_locations(tmp_path):
+    """Reviewers used the permanent handoff directory as scratch for unpacked checkouts."""
+    spec = replace(spec_at(tmp_path, "codex"), mode="read-only", options={"require_review_verdict": "True"})
+    view = tmp_path / "view"
+    view.mkdir()
+    original = spec.prompt_file.read_bytes()
+    body = runtime_context.build(spec, {}, placed_tasks=view).stdin
+    header, request = body.split(b"\n</dispatch-context>\n\n", 1)
+    assert request == original
+    assert b"$TMPDIR" in header and b"delivery.artifacts" in header
+    assert spec.prompt_file.read_bytes() == original

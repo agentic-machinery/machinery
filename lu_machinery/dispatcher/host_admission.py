@@ -23,7 +23,7 @@ from typing import Any, TypeGuard
 
 from lu_machinery.common import admission_memory, json_depth, test_slots
 from lu_machinery.common.task_store_paths import tasks_dir
-from lu_machinery.dispatcher import lineage, placement, store
+from lu_machinery.dispatcher import lineage, placement, seat_parent, store
 from lu_machinery.dispatcher.store import RefusalReason
 from lu_machinery.orchestration import dispatch_admission as legacy
 from lu_machinery.orchestration import worktree_prep
@@ -1219,7 +1219,9 @@ def check_turn_child_cap(
     mode: str | None = None,
     review: bool = False,
 ) -> None:
-    """Refuse a child dispatch when its orchestrator turn has no free live-child slots.
+    """Refuse a child dispatch when its orchestrator turn or T3 Code seat has no free live-child slots.
+
+    A seat counts the live runs of its whole stream, so a fresh session or a change from a turn frees no slot.
 
     Verified read-only review dispatches (``review=True`` with ``mode`` read-only or omitted)
     use ``max_review_children_per_turn`` and refuse with :attr:`RefusalReason.TURN_REVIEW_CHILD_CAP`.
@@ -1229,8 +1231,10 @@ def check_turn_child_cap(
         return
     parent_id = linkage.get("parent_task_id")
     parent_nonce = linkage.get("parent_run_nonce")
-    if not isinstance(parent_id, str) or not parent_id:
+    stream = linkage["parent_stream"] if seat_parent.KEY in linkage else None
+    if stream is None and (not isinstance(parent_id, str) or not parent_id):
         return
+    parent = f"turn {parent_id}" if stream is None else f"the seat of {stream}"
     is_review = bool(review) and (mode is None or mode == "read-only")
     try:
         limits = thresholds or legacy.load_thresholds()
@@ -1239,9 +1243,10 @@ def check_turn_child_cap(
             raise ValueError(f"invalid turn child cap {cap!r}")
         count = legacy.count_turn_children(
             tasks_dir(),
-            parent_id,
+            parent_id or "",
             parent_nonce if isinstance(parent_nonce, str) else None,
             review=is_review,
+            **({} if stream is None else {"stream": stream}),
         )
     except (AttributeError, OSError, ValueError) as exc:
         failure = f"orchestrator_child_cap_unknown: {exc}"
@@ -1251,13 +1256,13 @@ def check_turn_child_cap(
     if count >= cap:
         if is_review:
             failure = (
-                f"orchestrator_review_child_cap_reached: turn {parent_id} has {count}/{cap} live review children "
+                f"orchestrator_review_child_cap_reached: {parent} has {count}/{cap} live review children "
                 f"({legacy.ENV_MAX_REVIEW_CHILDREN_PER_TURN}={cap})"
             )
             refusal_reason = RefusalReason.TURN_REVIEW_CHILD_CAP
         else:
             failure = (
-                f"orchestrator_child_cap_reached: turn {parent_id} has {count}/{cap} live children "
+                f"orchestrator_child_cap_reached: {parent} has {count}/{cap} live children "
                 f"({legacy.ENV_MAX_CHILDREN_PER_TURN}={cap})"
             )
             refusal_reason = RefusalReason.TURN_CHILD_CAP

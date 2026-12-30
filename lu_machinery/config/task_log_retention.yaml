@@ -3,8 +3,6 @@
 schema_version: task-log-retention.v1
 # Retire eligible random-ID refusals and orphan locks in apply mode (#3198).
 retire_refusals: true
-pack_artifacts: false
-artifact_index_bytes: 33554432
 refused_age_days: 1
 compression:
   compress_tracker_logs: true

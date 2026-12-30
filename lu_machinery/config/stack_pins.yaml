@@ -2,6 +2,10 @@
 # Components Dependabot does not update. review_by is the next review, not an expiry.
 # Agent CLIs: 2026-10-30. uv: 2026-12-20 (reviewed 2026-11-20). Every other row: 2026-11-16.
 # pinned: unknown and source: host means the repository does not pin a version.
+# lu-cli-health.timer runs every 6h; intake accepts readings up to interval_s + margin_s.
+cli_health_schedule:
+  interval_s: 21600
+  margin_s: 3600
 pins:
   - name: claude-code
     release_watch: {github: anthropics/claude-code, classify: true}

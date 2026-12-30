@@ -3853,3 +3853,187 @@ def test_documented_drive_epic_seat_wait_command_executes_in_lead_env(
     assert out["recipient"] == "claude-infra"
     assert out["mail"]["body"] == "order: check status"
 
+
+@pytest.fixture
+def seat_graphql(monkeypatch):
+    """Serve GitHub-shaped responses and count sends at the shared client's boundary."""
+    from lu_machinery.common import github_client
+    from tests.orchestration.test_pr_wait import RECORDER_LOGIN
+
+    nodes, costs = {}, []
+
+    def request(_client, method, endpoint, *, payload, **_kwargs):
+        assert (method, endpoint) == ("POST", "graphql")
+        query = payload["query"]
+        fields = {}
+        numbers = [int(n) for n in re.findall(r"pullRequest\(number:\s*(\d+)\)", query)]
+        for n in numbers:
+            fields[f"p_{n}"] = nodes.get(n)
+        if "pullRequests(" in query:
+            opened = [node for node in nodes.values() if node["state"] == "OPEN"]
+            if "nodes { ...PrWaitFields }" in query:
+                cost = 6  # Incident query, also sampled with 2 or 3 numbered aliases.
+            else:
+                cost = 1
+                opened = [{k: row[k] for k in ("number", "isCrossRepository", "headRefName")} for row in opened]
+            fields["pullRequests"] = {"nodes": opened, "pageInfo": {"hasNextPage": False}}
+        else:
+            cost = 2 if len(numbers) == 25 else 1
+        costs.append(cost)
+        data = {"viewer": {"login": RECORDER_LOGIN}, "rateLimit": {"cost": cost},
+                "repository": fields, "r0": fields}
+        return github_client.Result(value={"data": data})
+
+    monkeypatch.setattr(github_client.GitHubClient, "request", request)
+    return nodes, costs
+
+
+def test_ten_waiting_leads_share_hour_of_pr_reads(isolated_env, seat_graphql):
+    """Separate leads watching disjoint workers cannot each spend a repo scan per interval."""
+    from tests.orchestration.test_pr_wait import REPO, _gql_pr_node
+
+    plane, _, _ = isolated_env
+    nodes, costs = seat_graphql
+    clock = FakeClock()
+    leads = [seat_wait._PRWatcher(state_path=plane / f"lead-{i}.json") for i in range(10)]
+    for n in range(1, 26):
+        nodes[n] = _gql_pr_node(n, head_ref=f"branch-{n}", comments_truncated=True)
+    for _ in range(80):
+        for i, lead in enumerate(leads):
+            workers = [
+                {"task_id": f"worker-{n}", "status": "running", "repo": REPO, "branches": (f"branch-{n}",)}
+                for n in nodes if n % 10 == i
+            ]
+            events, rows = lead.poll(workers=workers, now_mono=clock.mono, now_utc=clock.utc.timestamp())
+            assert not events
+            assert {row["number"] for row in rows} == {n for n in nodes if n % 10 == i}
+        clock.advance(45)
+    assert sum(costs) <= 400, (len(costs), sum(costs))
+
+
+@pytest.mark.parametrize("event", ["merged", "ci_red", "verdict_rejected", "opened"])
+def test_shared_pr_refresh_wakes_owner_by_next_poll(isolated_env, seat_graphql, event):
+    """A second lead must observe the first lead's refresh without another request or TTL."""
+    from tests.orchestration.test_pr_wait import REPO, _gql_pr_node, _gql_verdict_comment
+
+    plane, tasks, _ = isolated_env
+    nodes, costs = seat_graphql
+    clock = FakeClock()
+    lead = "turn-observer"
+    _write_worker_task(tasks, lead, run_nonce="a" * 32, orchestrator_stream_id="epic:1")
+    if event == "opened":
+        _write_worker_task(tasks, "worker", run_nonce="b" * 32, parent_task_id=lead,
+                           repo=REPO, worktree_branch="new")
+    else:
+        nodes[7] = _gql_pr_node(7)
+    peer = seat_wait._PRWatcher(state_path=plane / "seat_wait_state" / "peer.json", explicit_prs=[(REPO, 7)])
+    shared_sends = []
+
+    def publish(seconds):
+        clock.sleep(seconds)
+        if event == "merged":
+            nodes[7] = _gql_pr_node(7, state="MERGED", merged=True, merge_sha="d" * 40)
+        elif event == "ci_red":
+            nodes[7]["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"][0]["conclusion"] = "FAILURE"
+        elif event == "verdict_rejected":
+            nodes[7] = _gql_pr_node(7, comments=[_gql_verdict_comment("CHANGES_REQUESTED")])
+        else:
+            nodes[7] = _gql_pr_node(7, head_ref="new")
+        if clock.mono == 1045:
+            peer.poll(workers=[], now_mono=clock.mono, now_utc=clock.utc.timestamp())
+            shared_sends.append(len(costs))
+
+    payload, ok = run_seat_wait(
+        recipient=lead, worker_id=lead, timeout=46, watch_parent_task_id=lead, deliver_mail=True,
+        root=plane, tasks_dir=tasks, prs=[] if event == "opened" else [(REPO, 7)],
+        clock=clock.monotonic, sleep_fn=publish, utc_now=clock.utc_now,
+    )
+    assert ok and payload.get("pr_event") == event, payload
+    assert payload["pr_events"][0]["number"] == 7
+    assert clock.mono == 1045 and shared_sends == [len(costs)]
+
+
+@pytest.mark.parametrize("reason", ["pool_exhausted", "retry_after"])
+def test_shared_hold_reports_once_and_does_not_delay_local_wakes(isolated_env, monkeypatch, capsys, reason):
+    """A hold must survive rearming without repeat probes or blocking mail and worker ends."""
+    from lu_machinery.common import github_client
+
+    plane, tasks, _ = isolated_env
+    clock = FakeClock()
+    calls = []
+    reset = int(clock.utc.timestamp()) + 300
+
+    def refuse(*_args, **_kwargs):
+        calls.append(clock.mono)
+        return github_client.Result(error="github_rate_limited", reason=reason, reset_at=reset)
+
+    monkeypatch.setattr(github_client.GitHubClient, "request", refuse)
+    lead = "lead-budget"
+    _write_worker_task(tasks, lead, run_nonce="a" * 32, orchestrator_stream_id="epic:1")
+    worker = _write_worker_task(tasks, "worker", run_nonce="b" * 32, parent_task_id=lead)
+
+    def wait(timeout):
+        return run_seat_wait(
+            recipient=lead, worker_id=lead, timeout=timeout, watch_parent_task_id=lead, deliver_mail=True,
+            root=plane, tasks_dir=tasks, prs=[("owner/repo", 1)],
+            clock=clock.monotonic, sleep_fn=clock.sleep, utc_now=clock.utc_now,
+        )[0]
+
+    assert wait(100)["event"] == "timeout"
+    _publish(plane, sender="worker", recipient=lead, body="question: review?")
+    assert wait(10)["event"] == "mail"
+    worker.write_text(json.dumps({**json.loads(worker.read_text()), "status": "done"}))
+    assert wait(10)["event"] == "workers"
+    assert clock.mono == 1100 and calls == [1000]
+    assert capsys.readouterr().err.count(reason) == 1
+
+
+def test_joining_lead_does_not_move_expiry_or_refetch_its_peers(isolated_env, seat_graphql):
+    """Cold arrivals must not multiply a large watch list or postpone an existing watch."""
+    from tests.orchestration.test_pr_wait import REPO, _gql_pr_node
+
+    plane, _, _ = isolated_env
+    nodes, costs = seat_graphql
+    clock = FakeClock()
+    for n in range(1, 26):
+        nodes[n] = _gql_pr_node(n, comments_truncated=True)
+    first = seat_wait._PRWatcher(state_path=plane / "first.json", explicit_prs=[(REPO, n) for n in range(1, 25)])
+    second = seat_wait._PRWatcher(state_path=plane / "second.json", explicit_prs=[(REPO, 25)])
+
+    def poll(lead):
+        return lead.poll(workers=[], now_mono=clock.mono, now_utc=clock.utc.timestamp())[0]
+
+    assert not poll(first)
+    clock.advance(44)
+    assert not poll(second)
+    nodes[1] = _gql_pr_node(1, state="MERGED", merged=True)
+    clock.advance(1)
+    assert [event["number"] for event in poll(first)] == [1]
+    assert not poll(second)
+    assert costs == [1, 1, 2]
+
+
+def test_failed_shared_read_stays_unknown_until_next_interval(isolated_env, monkeypatch):
+    """A gateway failure must not make each waiter immediately retry the same request."""
+    from lu_machinery.common import github_client
+    from tests.orchestration.test_pr_wait import REPO, _gql_pr_node
+
+    plane, _, _ = isolated_env
+    clock = FakeClock()
+    calls = []
+
+    def request(*_args, **_kwargs):
+        calls.append(clock.mono)
+        if clock.mono == 1000:
+            return github_client.Result(status=502, error="github_unavailable")
+        return github_client.Result(value={"data": {"r0": {"p_9": _gql_pr_node(9, state="MERGED")}}})
+
+    monkeypatch.setattr(github_client.GitHubClient, "request", request)
+    leads = [seat_wait._PRWatcher(state_path=plane / f"lead-{i}.json", explicit_prs=[(REPO, 9)]) for i in range(2)]
+    for state in ("unknown", "MERGED"):
+        for lead in leads:
+            events, rows = lead.poll(workers=[], now_mono=clock.mono, now_utc=clock.utc.timestamp())
+            assert rows[0]["state"] == state
+            assert bool(events) == (state == "MERGED")
+        clock.advance(45)
+    assert calls == [1000, 1045]

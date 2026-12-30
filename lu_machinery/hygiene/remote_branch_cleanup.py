@@ -611,12 +611,35 @@ def validate_source(api: GitHub, evidence: Evidence) -> None:
         raise Unknown("execution requires the current trusted default-branch revision")
 
 
+def _default_protection(api: GitHub, evidence: Evidence) -> dict:
+    """Compare discovery's exact-ref fields with REST on a ref normally excluded from batches."""
+    name = evidence.default
+    ref = api.batch((name,), None)["r0"]
+    candidate = _batch_candidate(ref, name)
+    if candidate is None or candidate.sha != evidence.revision:
+        raise Unknown("default ref absent or changed during protection check")
+    classic = ref.get("branchProtectionRule")
+    classic_id = classic.get("id") if isinstance(classic, dict) else None
+    rules = ref.get("rules")
+    count = rules.get("totalCount") if isinstance(rules, dict) else None
+    if (
+        "branchProtectionRule" not in ref
+        or (classic is not None and (not isinstance(classic_id, str) or not classic_id))
+        or type(count) is not int
+        or count < 0
+        or candidate.protected != (name in evidence.protected)
+    ):
+        raise Unknown("unknown or inconsistent default branch protection")
+    return {"name": name, "rest": name in evidence.protected, "classic": classic is not None, "rules": count}
+
+
 def cleanup(
     api: GitHub,
     now: datetime,
     *,
     allow_private: bool = False,
     require_closed_pr: bool = False,
+    dry_run: bool = False,
 ) -> dict:
     report: dict = {
         "deleted": [],
@@ -626,12 +649,16 @@ def cleanup(
         "git_version": git("--version").strip(),
         "clock_utc": now.isoformat(),
     }
+    if dry_run:
+        report["would_delete"] = []
     try:
         if now.tzinfo != UTC:
             raise Unknown("clock must be UTC")
         initial, heads = read_evidence(api, allow_private=allow_private)
         validate_source(api, initial)
         report["source_sha"] = initial.revision
+        if dry_run:
+            report["default_protection"] = _default_protection(api, initial)
         excluded = _excluded(initial, api.repo)
         pending = []
         for name in heads:
@@ -705,8 +732,12 @@ def cleanup(
                         }
                     )
                     continue
-                delete(current)
-                report["deleted"].append({"name": name, "sha": current.sha})
+                receipt = {"name": name, "sha": current.sha}
+                if dry_run:
+                    report["would_delete"].append(receipt)
+                else:
+                    delete(current)
+                    report["deleted"].append(receipt)
             except BudgetReached:
                 # The cap is checked before each read, including retries and pagination.
                 # No push can start with partial evidence.
@@ -726,14 +757,19 @@ def main(argv: list[str] | None = None) -> int:
         description="Delete eligible GitHub branches at least 48 hours old.\n"
         "Use only in the default-branch scheduled/manual workflow; never for local worktree cleanup.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"Example: python -m {_mod('hygiene', 'remote_branch_cleanup')} --repo owner/name\n"
-        "Outputs: JSON stdout and GITHUB_STEP_SUMMARY; conditional remote branch deletes.\n"
+        epilog=f"Example: python -m {_mod('hygiene', 'remote_branch_cleanup')} --repo owner/name --dry-run\n"
+        "Outputs: JSON stdout and GITHUB_STEP_SUMMARY; --dry-run reports would_delete without pushing.\n"
         "Exit codes: 0 completed (possibly deferred by budget); 1 unknown evidence or deletion failure.\n"
         "Related: docs/runbooks/remote-branch-cleanup.md, #10945.\n"
         "Requires GH_TOKEN and GitHub Actions event/ref/SHA environment; no local apply mode.",
     )
     parser.add_argument(
         "--repo", required=True, help="Exact owner/repository identity, e.g. owner/name"
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Compare default branch protection and report eligible branches without deleting them (default off)",
     )
     parser.add_argument(
         "--allow-private",
@@ -752,15 +788,13 @@ def main(argv: list[str] | None = None) -> int:
             raise Unknown("missing or mismatched workflow identity/token")
         client = GitHub(repo, os.environ["GH_TOKEN"])
         now = datetime.now(UTC)
-        if args.allow_private or args.require_closed_pr:
-            report = cleanup(
-                client,
-                now,
-                allow_private=args.allow_private,
-                require_closed_pr=args.require_closed_pr,
-            )
-        else:
-            report = cleanup(client, now)
+        report = cleanup(
+            client,
+            now,
+            allow_private=args.allow_private,
+            require_closed_pr=args.require_closed_pr,
+            dry_run=args.dry_run,
+        )
     except Unknown as exc:
         report = {"deleted": [], "failures": [{"reason": str(exc)}]}
     rendered = json.dumps(report, ensure_ascii=True, indent=2)

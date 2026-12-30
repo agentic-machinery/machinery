@@ -37,8 +37,6 @@ def _isolated_task_scratch_root(tmp_path_factory, monkeypatch) -> Path:
     monkeypatch.setenv("LU_STATE_ROOT", str(tmp_path_factory.mktemp("state-root")))
     session_root = root / f"claude-{os.getuid()}"
     monkeypatch.setattr(cleanup, "sweep_sessions", lambda **kwargs: sweep_sessions(session_root, **kwargs))
-    real_tmp_sweep = cleanup.sweep_tmp_leaks
-    monkeypatch.setattr(cleanup, "sweep_tmp_leaks", lambda **kwargs: real_tmp_sweep(tmp_roots=[root], **kwargs))
     return root
 
 
@@ -157,8 +155,6 @@ def test_default_repositories_come_from_configured_roots(tmp_path: Path, monkeyp
         "sweep_sessions",
         lambda **kwargs: seen.setdefault("rollover", kwargs["rollover_roots"]) and {"summary": {"errors": 0}},
     )
-    monkeypatch.setattr(cleanup.home_session_retention_check, "build_report", lambda: {})
-    monkeypatch.setattr(cleanup.home_session_retention_check, "warning_lines", lambda _report: [])
     monkeypatch.setattr(cleanup, "build_public_summary", lambda *_args: {})
     assert cleanup.main(["--receipt-dir", str(tmp_path / "receipts")]) == 0
     assert seen["git"] == [configured_roots.product, configured_roots.primary, repos / local_name]
@@ -197,8 +193,6 @@ def test_main_sweeps_sessions_once_and_reports_counts_only(tmp_path: Path, monke
         "build_receipt",
         lambda *_args, **_kwargs: {"observed_at": "2026-10-03T00:00:00Z", "summary": {"errors": 0}, "repositories": []},
     )
-    monkeypatch.setattr(cleanup.home_session_retention_check, "build_report", lambda: {})
-    monkeypatch.setattr(cleanup.home_session_retention_check, "warning_lines", lambda _report: [])
     args = [
         "--repo-root",
         str(tmp_path / "first"),
@@ -225,8 +219,6 @@ def test_main_session_error_is_recorded_and_returns_failure(tmp_path: Path, monk
         "build_receipt",
         lambda *_args, **_kwargs: {"observed_at": "2026-10-03T00:00:00Z", "summary": {"errors": 0}, "repositories": []},
     )
-    monkeypatch.setattr(cleanup.home_session_retention_check, "build_report", lambda: {})
-    monkeypatch.setattr(cleanup.home_session_retention_check, "warning_lines", lambda _report: [])
     monkeypatch.setattr(cleanup, "sweep_sessions", lambda **_kwargs: {"summary": {"errors": 2}})
     assert cleanup.main(["--repo-root", str(tmp_path), "--receipt-dir", str(tmp_path / "receipts")]) == 1
     summary = json.loads(capsys.readouterr().out)
@@ -251,8 +243,6 @@ def test_main_nested_lease_json_writes_receipt_and_keeps_scratch(tmp_path: Path,
         "build_receipt",
         lambda *_args, **_kwargs: {"observed_at": "2026-10-03T00:00:00Z", "summary": {"errors": 0}, "repositories": []},
     )
-    monkeypatch.setattr(cleanup.home_session_retention_check, "build_report", lambda: {})
-    monkeypatch.setattr(cleanup.home_session_retention_check, "warning_lines", lambda _report: [])
     receipts = tmp_path / "receipts"
     assert cleanup.main(["--repo-root", str(tmp_path), "--receipt-dir", str(receipts)]) == 1
     summary = json.loads(capsys.readouterr().out)
@@ -389,7 +379,6 @@ def test_scheduled_apply_reports_rescue_candidates(tmp_path: Path, monkeypatch) 
     monkeypatch.setattr(cleanup, "find_orphaned_worktree_directories", lambda _repo: [])
     monkeypatch.setattr(cleanup, "_git_maintenance", lambda _repo, *, apply: {"ok": True})
     monkeypatch.setattr(cleanup, "sweep_review_temp_orphans", lambda: {"errors": 0})
-    monkeypatch.setattr(cleanup, "sweep_tmp_leaks", lambda apply=False: {"errors": 0})
 
     result = cleanup._repo_result(repo, apply=True)
     assert calls == ["rescue"]
@@ -939,11 +928,6 @@ def test_hourly_fetch_never_starts_maintenance(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(cleanup, "cleanup_untracked_local_branches", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(cleanup, "find_orphaned_worktree_directories", lambda _repo: [])
     monkeypatch.setattr(cleanup, "sweep_review_temp_orphans", lambda: {"errors": 0})
-    monkeypatch.setattr(
-        cleanup,
-        "sweep_tmp_leaks",
-        lambda apply=False: {"errors": 0, "roots_reaped": 0, "bytes_freed": 0, "candidates": 0, "skipped_live": 0},
-    )
     monkeypatch.setattr(
         cleanup,
         "recover_task_scratch",
@@ -1953,11 +1937,6 @@ def test_repo_result_fetch_failure_keeps_and_reports(tmp_path: Path, monkeypatch
     monkeypatch.setattr(cleanup, "find_orphaned_worktree_directories", lambda _repo: [])
     monkeypatch.setattr(cleanup, "_git_maintenance", lambda _repo, *, apply: {"ok": True})
     monkeypatch.setattr(cleanup, "sweep_review_temp_orphans", lambda: {"errors": 0})
-    monkeypatch.setattr(
-        cleanup,
-        "sweep_tmp_leaks",
-        lambda apply=False: {"errors": 0, "roots_reaped": 0, "bytes_freed": 0, "candidates": 0, "skipped_live": 0},
-    )
 
     result = cleanup._repo_result(repo, apply=True)
 
@@ -2253,7 +2232,7 @@ def test_build_public_summary_zero_path_dumps(tmp_path: Path) -> None:
     assert "t2" not in dumped
 
 
-def _stub_repo_hooks(monkeypatch, *, leak_sweep_calls: list[bool]) -> None:
+def _stub_repo_hooks(monkeypatch) -> None:
     monkeypatch.setattr(cleanup, "_worktree_prune", lambda _repo, *, apply: {"ok": True})
     monkeypatch.setattr(cleanup.worktree_git, "_live_cwd_paths", lambda _repo: set())
     monkeypatch.setattr(cleanup, "cleanup_gone_local_branches", lambda *_args, **_kwargs: [])
@@ -2262,14 +2241,6 @@ def _stub_repo_hooks(monkeypatch, *, leak_sweep_calls: list[bool]) -> None:
     monkeypatch.setattr(cleanup, "find_orphaned_worktree_directories", lambda _repo: [])
     monkeypatch.setattr(cleanup, "_git_maintenance", lambda _repo, *, apply: {"ok": True})
     monkeypatch.setattr(cleanup, "sweep_review_temp_orphans", lambda: {"errors": 0})
-    monkeypatch.setattr(
-        cleanup,
-        "sweep_tmp_leaks",
-        lambda apply=False: (
-            leak_sweep_calls.append(apply)
-            or {"errors": 0, "roots_reaped": 0, "bytes_freed": 0, "candidates": 0, "skipped_live": 0}
-        ),
-    )
 
 
 def _plant_dead_orphan(root: Path, *, age_s: float) -> Path:
@@ -2289,8 +2260,7 @@ def test_scheduled_dry_run_reports_task_scratch_without_mutation(tmp_path: Path,
     root = Path(os.environ["LU_SCRATCH_ROOT"])
     orphan = _plant_dead_orphan(root, age_s=10 * 3600)
     repo = _repo(tmp_path)
-    calls: list[bool] = []
-    _stub_repo_hooks(monkeypatch, leak_sweep_calls=calls)
+    _stub_repo_hooks(monkeypatch)
 
     result = cleanup._repo_result(repo, apply=False)
 
@@ -2310,8 +2280,7 @@ def test_scheduled_apply_reclaims_proven_orphan_and_reports_counts_only(tmp_path
     release_orphan = _plant_dead_orphan(state, age_s=10 * 3600)
     live = task_scratch.allocate("8738-live", root=root)  # lock held: must be preserved
     repo = _repo(tmp_path)
-    calls: list[bool] = []
-    _stub_repo_hooks(monkeypatch, leak_sweep_calls=calls)
+    _stub_repo_hooks(monkeypatch)
     try:
         result = cleanup._repo_result(repo, apply=True)
     finally:
@@ -2338,8 +2307,7 @@ def test_scheduled_apply_reclaims_proven_orphan_and_reports_counts_only(tmp_path
 
 def test_scheduled_recovery_failure_is_reported_not_fatal(tmp_path: Path, monkeypatch) -> None:
     repo = _repo(tmp_path)
-    calls: list[bool] = []
-    _stub_repo_hooks(monkeypatch, leak_sweep_calls=calls)
+    _stub_repo_hooks(monkeypatch)
 
     def boom(*, apply: bool, root: Path):
         raise RuntimeError("namespace exploded")
@@ -2797,7 +2765,6 @@ def test_scheduled_cleanup_reports_live_task_overrun_on_either_host_and_preserve
                               (cleanup.disk_watermark_alert, "fleet_comms_publisher", lambda _r: lambda m, k, r: sent.append((m, k, r))),
                               (cleanup, "build_receipt", lambda *_a, **_kw: {"observed_at": "2026-12-27T13:00:00Z", "summary": {"errors": 0}, "repositories": []}),
                               (cleanup, "batch_state_retention_reports", lambda *_a, **_kw: []), (cleanup, "sweep_sessions", lambda **_kw: {"summary": {"errors": 0}}),
-                              (cleanup.home_session_retention_check, "build_report", lambda: {}), (cleanup.home_session_retention_check, "warning_lines", lambda _r: []),
                               (cleanup, "disk_watermark_alert_report", lambda _d: {"detail": "ok", "errors": 0})):
         monkeypatch.setattr(target, name, val)
     tid, nonce = f"runaway-{host_kind}", "b" * 32
@@ -2944,10 +2911,9 @@ def test_gone_upstreams_screened_together_and_rechecked_on_delete(tmp_path, monk
 
 
 def test_host_sweeps_run_once_for_fleet_and_retry_an_incomplete_pass(tmp_path, monkeypatch):
-    calls = []
     reviews = []
     recoveries = []
-    _stub_repo_hooks(monkeypatch, leak_sweep_calls=calls)
+    _stub_repo_hooks(monkeypatch)
     monkeypatch.setattr(cleanup, "_fetch_origin", lambda _: subprocess.CompletedProcess([], 0, "", ""))
     monkeypatch.setattr(cleanup, "settle_unrecorded_worktrees", lambda *a, **kw: [])
     monkeypatch.setattr(cleanup, "report_terminal_worktrees", lambda _: {"tasks": []})
@@ -2964,7 +2930,7 @@ def test_host_sweeps_run_once_for_fleet_and_retry_an_incomplete_pass(tmp_path, m
         (repo / ".git").mkdir(parents=True)
         results.append(cleanup._repo_result_unlocked(repo, apply=True, github=github))
     assert [len(row["errors"]) for row in results] == [1, 0, 0]
-    assert len(calls) == len(reviews) == len(recoveries) == 2
+    assert len(reviews) == len(recoveries) == 2
     assert "task_scratch_recovery" in results[1]
     assert "task_scratch_recovery" not in results[2]
 

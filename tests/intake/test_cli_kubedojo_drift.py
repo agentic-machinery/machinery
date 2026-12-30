@@ -165,15 +165,214 @@ def test_fleet_versions_use_fresh_health_only_and_do_not_hide_an_unreadable_peer
     assert [i.event_key for i in collect().items] == [i.event_key for i in result.items]
 
     del samples[2:]
-    sample("server-2", "1.0.0", age=7201)
+    sample("server-2", "1.0.0", age=8 * 3600)
     stale = collect()
     assert len(stale.items) == 1 and "server-2=unknown" in stale.items[0].summary
+    assert stale.status == "degraded"
+    assert any("server-2" in err for err in stale.errors)
     del samples[2:]
     missing = collect()
     assert len(missing.items) == 1 and "server-2=unknown" in missing.items[0].summary
+    assert missing.status == "degraded"
+    assert any("server-2" in err for err in missing.errors)
     sample("server-2", "1.1.0")
     same = collect()
     assert len(same.items) == 1 and "server-2=1.1.0" in same.items[0].summary
+    assert same.status == "ok" and same.errors == ()
+
+
+def test_fleet_versions_follow_interval_setting_distinguish_instances_and_warn_on_unknown_column(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: hardcoded 2h freshness drops 6h timer readings, unlabelled instances collide/leak addresses, or an all-unknown server column looks ok."""
+    now = datetime(2026, 12, 29, 5, 30, tzinfo=UTC)
+    pins_path = tmp_path / "stack_pins.yaml"
+    pins_path.write_text(
+        "cli_health_schedule:\n"
+        "  interval_s: 21600\n"
+        "  margin_s: 3600\n"
+        "pins:\n"
+        "  - name: agy\n"
+        "    pinned: unknown\n"
+        "    source: host\n"
+        "    release_watch: {manifest: true, classify: true}\n"
+        "    cli_health: {cli: agy, latest: {kind: url_json, url: 'https://example.invalid/manifest.json'}}\n"
+        "  - name: claude-code\n"
+        "    pinned: unknown\n"
+        "    source: host\n"
+        "    release_watch: {github: anthropics/claude-code, classify: true}\n"
+        "    cli_health: {cli: claude}\n"
+        "  - name: codex\n"
+        "    pinned: '0.180.0'\n"
+        "    source: repo\n"
+        "    release_watch: {github: openai/codex, page_size: 2, classify: true}\n"
+        "    cli_health: {cli: codex}\n"
+        "  - name: opencode\n"
+        "    pinned: unknown\n"
+        "    source: host\n"
+        "    release_watch: {github: anomalyco/opencode, page_size: 2}\n"
+        "    cli_health: {cli: opencode}\n",
+        encoding="utf-8",
+    )
+
+    def fake_fetch(url: str, *_: Any) -> bytes:
+        if "manifest.json" in url:
+            return b'{"version":"1.6.5","release_notes":"Minor update."}'
+        if "anthropics/claude-code" in url:
+            return b'[{"tag_name":"v2.1.358","body":"Fix."}]'
+        if "openai/codex" in url:
+            return b'[{"tag_name":"rust-v0.180.0","body":"Fix."}]'
+        if "anomalyco/opencode" in url:
+            return b'[{"tag_name":"v1.19.6","body":"Fix."}]'
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    def node_samples(
+        *, job: str, instance: str, versions: dict[str, str], age_s: int, extra: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
+        base: dict[str, Any] = {"job": job, "instance": instance, **(extra or {})}
+        rows: list[dict[str, Any]] = [
+            {
+                "metric": {**base, "__name__": "lu_cli_health_info", "cli": cli, "installed": ver},
+                "value": [now.timestamp(), "1"],
+            }
+            for cli, ver in versions.items()
+        ]
+        rows.append(
+            {
+                "metric": {**base, "__name__": "lu_cli_health_last_run_timestamp_seconds"},
+                "value": [now.timestamp(), str(now.timestamp() - age_s)],
+            }
+        )
+        return rows
+
+    main_vers = {"agy": "1.6.5", "claude": "2.1.358", "codex": "0.180.0", "opencode": "1.19.6"}
+    peer_vers = {"agy": "1.6.4", "claude": "2.1.358", "codex": "0.179.0", "opencode": "1.19.6"}
+    secret_main = "10.99.0.10:9100"
+    secret_peer = "10.99.0.20:9100"
+    secret_host = "private-peer-node.internal"
+
+    # 1. Six-hour reading + two unlabelled servers with different versions: both accepted, drift reported, addresses hidden.
+    samples_6h = (
+        node_samples(job="node", instance=secret_main, versions=main_vers, age_s=6 * 3600)
+        + node_samples(
+            job="node_remote", instance=secret_peer, versions=peer_vers, age_s=6 * 3600, extra={"host": secret_host},
+        )
+    )
+    monkeypatch.setattr(cli_watch, "_prometheus_vector", lambda _: samples_6h, raising=False)
+    res_6h = cli_watch.collect_cli_releases(stack_pins_path=pins_path, now=now, fetcher=fake_fetch)
+    assert res_6h.status == "ok"
+    assert res_6h.errors == ()
+    assert res_6h.metadata["clis"]["agy"]["installed_by_server"] == {"server-1": "1.6.5", "server-2": "1.6.4"}
+    assert res_6h.metadata["clis"]["claude"]["installed_by_server"] == {"server-1": "2.1.358", "server-2": "2.1.358"}
+    assert res_6h.metadata["clis"]["codex"]["installed_by_server"] == {"server-1": "0.180.0", "server-2": "0.179.0"}
+    assert res_6h.metadata["clis"]["opencode"]["installed_by_server"] == {"server-1": "1.19.6", "server-2": "1.19.6"}
+    # Pinned version shown where set; host-unpinned tools do not read as pinned=unknown.
+    assert res_6h.metadata["clis"]["codex"]["pinned"] == "0.180.0"
+    assert res_6h.metadata["clis"]["claude"]["pinned"] is None
+    drift_sources = {i.source for i in res_6h.items if i.event_key.startswith("cli-drift:")}
+    assert drift_sources == {"cli-watch:agy", "cli-watch:codex"}
+    serialized = json.dumps([i.to_dict() for i in res_6h.items] + [res_6h.metadata, list(res_6h.errors)])
+    for private_token in (secret_main, secret_peer, secret_host, "10.99.0"):
+        assert private_token not in serialized
+    codex_item = next(i for i in res_6h.items if i.event_key == "cli:codex:0.180.0")
+    claude_item = next(i for i in res_6h.items if i.event_key == "cli:claude:2.1.358")
+    assert "pinned=0.180.0" in codex_item.summary
+    assert "pinned=unknown" not in claude_item.summary
+    assert "unpinned" in claude_item.summary
+
+    # 2. Eight-hour reading on server-1: stays unknown and warns (never ok).
+    samples_8h = (
+        node_samples(job="node", instance=secret_main, versions=main_vers, age_s=8 * 3600)
+        + node_samples(job="node_remote", instance=secret_peer, versions=peer_vers, age_s=6 * 3600)
+    )
+    monkeypatch.setattr(cli_watch, "_prometheus_vector", lambda _: samples_8h, raising=False)
+    res_8h = cli_watch.collect_cli_releases(stack_pins_path=pins_path, now=now, fetcher=fake_fetch)
+    assert res_8h.status == "degraded"
+    assert any("stale" in err and "server-1" in err for err in res_8h.errors)
+    assert all(meta["installed_by_server"]["server-1"] == "unknown" for meta in res_8h.metadata["clis"].values())
+    assert res_8h.metadata["clis"]["codex"]["installed_by_server"]["server-2"] == "0.179.0"
+
+    # 3. Missing second server: server-1 has real versions, server-2 stays unknown and warns (never ok).
+    samples_one = node_samples(job="node", instance=secret_main, versions=main_vers, age_s=15_600)
+    monkeypatch.setattr(cli_watch, "_prometheus_vector", lambda _: samples_one, raising=False)
+    res_missing = cli_watch.collect_cli_releases(stack_pins_path=pins_path, now=now, fetcher=fake_fetch)
+    assert res_missing.status == "degraded"
+    assert any("missing" in err and "server-2" in err for err in res_missing.errors)
+    assert res_missing.metadata["clis"]["claude"]["installed_by_server"] == {"server-1": "2.1.358", "server-2": "unknown"}
+
+    # 3b. Missing main server (only job="node_remote" present): peer stays in server-2 and warns missing server-1.
+    samples_peer_only = node_samples(
+        job="node_remote", instance=secret_peer, versions=peer_vers, age_s=15_600, extra={"host": secret_host},
+    )
+    monkeypatch.setattr(cli_watch, "_prometheus_vector", lambda _: samples_peer_only, raising=False)
+    res_peer_only = cli_watch.collect_cli_releases(stack_pins_path=pins_path, now=now, fetcher=fake_fetch)
+    assert res_peer_only.status == "degraded"
+    assert "cli_health_missing:server-1" in res_peer_only.errors
+    assert res_peer_only.metadata["clis"]["codex"]["installed_by_server"] == {"server-1": "unknown", "server-2": "0.179.0"}
+
+    # 4. Shortened setting in stack_pins.yaml controls freshness with no second number in code.
+    pins_path.write_text(
+        pins_path.read_text(encoding="utf-8").replace("interval_s: 21600\n  margin_s: 3600", "interval_s: 3600\n  margin_s: 600"),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cli_watch, "_prometheus_vector", lambda _: samples_6h, raising=False)
+    res_custom = cli_watch.collect_cli_releases(stack_pins_path=pins_path, now=now, fetcher=fake_fetch)
+    assert res_custom.status == "degraded"
+    assert all(
+        meta["installed_by_server"] == {"server-1": "unknown", "server-2": "unknown"}
+        for meta in res_custom.metadata["clis"].values()
+    )
+
+    # 5. Prometheus query failure, missing timestamp, empty info, and explicit server conflict all warn and never read ok.
+    pins_path.write_text(
+        pins_path.read_text(encoding="utf-8").replace("interval_s: 3600\n  margin_s: 600", "interval_s: 21600\n  margin_s: 3600"),
+        encoding="utf-8",
+    )
+
+    def fail_prom(_: str) -> list[dict[str, Any]]:
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(cli_watch, "_prometheus_vector", fail_prom, raising=False)
+    res_down = cli_watch.collect_cli_releases(stack_pins_path=pins_path, now=now, fetcher=fake_fetch)
+    assert res_down.status == "degraded"
+    assert "cli_health_unavailable:prometheus" in res_down.errors
+    assert all(
+        meta["installed_by_server"] == {"server-1": "unknown", "server-2": "unknown"}
+        for meta in res_down.metadata["clis"].values()
+    )
+
+    # Fresh timestamp with zero lu_cli_health_info rows for watched CLIs warns as empty.
+    empty_ts = [
+        {"metric": {"job": "node", "instance": secret_main, "__name__": "lu_cli_health_last_run_timestamp_seconds"},
+         "value": [now.timestamp(), str(now.timestamp() - 60)]},
+        {"metric": {"job": "node_remote", "instance": secret_peer, "__name__": "lu_cli_health_last_run_timestamp_seconds"},
+         "value": [now.timestamp(), str(now.timestamp() - 60)]},
+    ]
+    monkeypatch.setattr(cli_watch, "_prometheus_vector", lambda _: empty_ts, raising=False)
+    res_empty = cli_watch.collect_cli_releases(stack_pins_path=pins_path, now=now, fetcher=fake_fetch)
+    assert res_empty.status == "degraded"
+    assert "cli_health_empty:server-1" in res_empty.errors
+    assert "cli_health_empty:server-2" in res_empty.errors
+
+    # Two distinct scrape targets claiming the same explicit server label conflict -> unknown + warning.
+    conflict_samples = (
+        node_samples(job="node", instance=secret_main, versions=main_vers, age_s=60, extra={"server": "server-1"})
+        + node_samples(job="node_remote", instance=secret_peer, versions=peer_vers, age_s=60, extra={"server": "server-1"})
+    )
+    monkeypatch.setattr(cli_watch, "_prometheus_vector", lambda _: conflict_samples, raising=False)
+    res_conflict = cli_watch.collect_cli_releases(stack_pins_path=pins_path, now=now, fetcher=fake_fetch)
+    assert res_conflict.status == "degraded"
+    assert "cli_health_conflict:server-1" in res_conflict.errors
+    assert res_conflict.metadata["clis"]["codex"]["installed_by_server"]["server-1"] == "unknown"
+
+    # Invalid schedule fails closed.
+    pins_path.write_text(
+        pins_path.read_text(encoding="utf-8").replace("interval_s: 21600", "interval_s: 0"),
+        encoding="utf-8",
+    )
+    res_bad = cli_watch.collect_cli_releases(stack_pins_path=pins_path, now=now, fetcher=fake_fetch)
+    assert res_bad.status == "error"
+    assert "invalid_release_watch" in res_bad.errors
 
 
 def test_fleet_prefix_does_not_cut_a_verified_line_in_storage(

@@ -136,13 +136,26 @@ def sendable(text: str, slug: str, private: tuple[str, ...]) -> bool:
     return True
 
 
+def data_classes(record: Row) -> list[str]:
+    values = record.get("data_class"), (record.get("options") or {}).get("data_class")
+    return [value for value in values if value is not None]
+
+
+def log_may_leave(record: Row) -> bool:
+    """Stricter than a title, which is checked word by word: a log needs a public repository and a stated public class."""
+    try:
+        classes = data_classes(record)
+        return record.get("repo") in registry()[0] and bool(classes) and all(c.startswith("public-") for c in classes)
+    except _UNAVAILABLE:
+        return False
+
+
 def label(record: Row, tasks: Path) -> tuple[str, bool]:
     """The title without its state, and whether it is final. Titles leave the host, so doubt stays neutral."""
     name = neutral(record["task_id"])
     try:
         public, private = registry()
-        classes = record.get("data_class"), (record.get("options") or {}).get("data_class")
-        if record.get("repo") not in public or any(c is not None and not c.startswith("public-") for c in classes):
+        if record.get("repo") not in public or not all(c.startswith("public-") for c in data_classes(record)):
             return name, True
         project, slug = public[record["repo"]]
         name = neutral(record["task_id"], project)
@@ -416,6 +429,8 @@ class Feed:
             if text.strip().lower() == "state":
                 state = current["status"] + (", settling" if current.get("settling_at") else "")
                 state += ", asks" if row["state"] == "asks" else ""
+                if not log_may_leave(current):
+                    return f"State {state}"  # the app reaches phones, and a task number can name a person
                 about = redact_text(f"Task {tid}\n\nState {state}")
                 return f"{about}\n\n{tail(self.tasks, tid)}"
             if current.get("settling_at") or current["status"] not in ("running", "spawning"):

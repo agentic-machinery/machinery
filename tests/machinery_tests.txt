@@ -528,8 +528,6 @@ tests/hygiene/test_checkout_lock.py
 tests/hygiene/test_codex_rollout_reconcile.py
 tests/hygiene/test_disk_census.py
 tests/hygiene/test_fetch_refspecs.py
-tests/hygiene/test_home_session_retention_check.py
-tests/hygiene/test_inventory_home_sessions.py
 tests/hygiene/test_issue_upkeep.py
 tests/hygiene/test_lane_disk_retention.py
 tests/hygiene/test_lesson_sources.py
@@ -570,7 +568,6 @@ tests/maintenance/test_batch_state_retention.py
 tests/maintenance/test_claude_session_scratch.py
 tests/maintenance/test_github_cache.py
 tests/maintenance/test_session_transcripts.py
-tests/maintenance/test_task_artifact_pack.py
 tests/maintenance/test_task_log_retention.py
 tests/ops/test_clear_stale_git_lock.py
 tests/ops/test_context_cost_report.py
@@ -593,7 +590,6 @@ tests/orchestration/task_family/test_rollover.py
 tests/orchestration/task_family/test_rollover_registry.py
 tests/orchestration/test_admission_shadow.py
 tests/orchestration/test_admission_queue.py
-tests/orchestration/test_archived_thread_cleanup.py
 tests/orchestration/test_backup_failure_alert.py
 tests/orchestration/test_check_worktree_cleanup_integrity.py
 tests/orchestration/test_claudex_supervisor.py
@@ -619,7 +615,6 @@ tests/orchestration/test_execution_safe_git_partial_clone.py
 tests/orchestration/test_exited_successor_registry.py
 tests/orchestration/test_git_optional_locks_entry_points.py
 tests/orchestration/test_handoff_ready.py
-tests/orchestration/test_install_archived_thread_cleanup_launchd.py
 tests/orchestration/test_integration_sweep.py
 tests/orchestration/test_interrupted_caller_matrix.py
 tests/orchestration/test_issue_stream_audit.py
@@ -659,7 +654,6 @@ tests/orchestration/test_task_record_store.py
 tests/orchestration/test_task_storage_alert.py
 tests/orchestration/test_thread_handoff.py
 tests/orchestration/test_thread_handoff_confirmation.py
-tests/orchestration/test_tmp_leak_sweep.py
 tests/orchestration/test_validate_fleet_taxonomy.py
 tests/orchestration/test_worker_leftovers.py
 tests/orchestration/test_worktree_artifacts.py
@@ -696,6 +690,7 @@ tests/session_canary/test_session_canary_muse_lane.py
 tests/session_canary/test_session_canary_stream_resolution.py
 tests/session_canary/test_shared_hydration.py
 tests/session_streams/test_t3_code.py
+tests/session_streams/test_t3_handover.py
 tests/session_streams/test_t3_hooks.py
 tests/storage/test_lesson_sources_backup.py
 tests/storage/test_needs_artifact_hook.py
@@ -821,6 +816,7 @@ tests/dispatcher/test_scratch_rendezvous.py
 tests/dispatcher/test_site_deps_node.py
 tests/dispatcher/test_status_many.py
 tests/dispatcher/test_task_inputs.py
+tests/dispatcher/test_t3_seat_parent.py
 tests/review/test_review_verdict_parser.py
 tests/review/test_routing_amendment_11327.py
 tests/review/test_second_seat.py

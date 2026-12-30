@@ -22,7 +22,6 @@ import pytest
 from lu_machinery.common import safe_unit_install
 from lu_machinery.common.safe_unit_install import InstallError
 from lu_machinery.orchestration import (
-    install_archived_thread_cleanup_launchd,
     install_backup_timer,
     install_data_tier_timer,
     install_mac_project_state_launchd,
@@ -104,30 +103,6 @@ def _backup(tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch) -> Inst
     )
 
 
-def _archived(tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch) -> Installer:
-    module = install_archived_thread_cleanup_launchd
-    repo = _primary(tmp_path)
-    _executable(repo / ".venv" / "bin" / "python")
-    codex = tmp_path / "bin" / "codex"
-    _executable(codex)
-    loaded = iter([SimpleNamespace(returncode=1, stdout="", stderr="not loaded")])
-    monkeypatch.setattr(module, "_loaded_readback", lambda: next(loaded, _launchctl_ok()))
-    monkeypatch.setattr(module, "_launchctl", _launchctl_ok)
-    install = ["install", "--home", str(home), "--repo-root", str(repo), "--codex-binary", str(codex)]
-    return Installer(
-        module,
-        module.plist_path(home),
-        home / "Library",
-        lambda mode: module.main(
-            {
-                "apply": install,
-                "check": ["status", "--home", str(home)],
-                "uninstall": ["uninstall", "--home", str(home)],
-            }[mode]
-        ),
-    )
-
-
 def _project_state(tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch) -> Installer:
     module = install_mac_project_state_launchd
     monkeypatch.setattr(module, "_launchctl", _launchctl_ok)
@@ -163,7 +138,6 @@ INSTALLERS = {
     "tmp_sweep": _tmp_sweep,
     "data_tier": _data_tier,
     "backup": _backup,
-    "archived_thread_cleanup": _archived,
     "mac_project_state": _project_state,
     "worktree_cleanup": _worktree,
 }
@@ -285,7 +259,7 @@ def test_link_raced_in_before_rename_is_replaced(
     assert not [path.name for path in installer.unit.parent.iterdir() if path.name.endswith(".tmp")]
 
 
-LAUNCHD_CLIS = ("archived_thread_cleanup", "worktree_cleanup")
+LAUNCHD_CLIS = ("worktree_cleanup",)
 
 
 @pytest.mark.parametrize("operation", ("apply", "check", "uninstall"))
@@ -335,7 +309,6 @@ def test_launchd_cli_refuses_a_symlinked_home_or_ancestor(
 
 
 STATE_DIRECTORIES = {
-    "archived_thread_cleanup": (".codex", ".codex/thread-cleanup", ".codex/thread-cleanup/logs"),
     "mac_project_state": (".codex", ".codex/project-state-reporter", ".codex/project-state-reporter/logs"),
     "worktree_cleanup": (
         ".codex",

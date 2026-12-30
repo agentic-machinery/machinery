@@ -50,9 +50,12 @@ untried here.
 - The feed archives its own rows that fall out and deletes none. They stay out,
   also when a place becomes free. A worker whose record vanished without a
   result counts as live and shows `waits`.
-- Send `state` to see the task number, the exact state and up to 12 lines and
-  2,000 characters of stdout. The provider reads a bounded tail, drops a partial
-  first line and uses the machinery secret redactor before shortening. Treat the
+- Send `state` to see the exact state. The answer leaves the server, so the task
+  number and up to 12 lines and 2,000 characters of stdout follow only for a run
+  of a public project whose recorded data class begins with `public-`. A run
+  without a data class counts as private, and so does every run while the project
+  list cannot be read. The provider reads a bounded tail, drops a partial first
+  line and uses the machinery secret redactor before shortening. Treat the
   result as private.
 - Other composer text goes to Fleet as information from **owner's app, not
   verified**. It grants no approval. `delivered` means Fleet accepted the mail.

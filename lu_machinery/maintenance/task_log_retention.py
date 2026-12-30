@@ -15,8 +15,6 @@ import stat
 import subprocess
 import time
 import uuid
-import zipfile
-import zlib
 from bisect import bisect_left
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
@@ -28,7 +26,6 @@ from typing import Any
 
 from lu_machinery import state_paths
 from lu_machinery.api import model_stats_rows
-from lu_machinery.common.nofollow_walk import ComponentOpenError
 from lu_machinery.common.task_log_io import (
     COMPRESS_TMP_RE as _COMPRESS_TMP_RE,
 )
@@ -47,7 +44,6 @@ from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.fleet import regenerable_output
 from lu_machinery.fleet.pr_owner_check import fetch_open_prs
 from lu_machinery.hygiene.batch_state_retention import RETENTION_LIST, load_holds
-from lu_machinery.maintenance import task_artifact_pack
 from lu_machinery.orchestration import (
     dispatch_admission,
     fleet_repos,
@@ -505,8 +501,6 @@ class Entry:
     compress_eligible: bool = False
     tracker_compressible: bool = False
     compress_reason: str = "not_applicable"
-    pack_net: int = 0
-    packed_files: dict[str, tuple[int, ...]] | None = None
     artifact_fingerprint: tuple[tuple[str, tuple[int, ...]], ...] | None = None
 
     @property
@@ -638,10 +632,7 @@ def _inventory(task_root: Path, fds: dict[str, int], mounts: frozenset[str], han
                     handoffs.add(scratch.artifact_reference(fd, name), task_id)
                 except (OSError, ValueError, RecursionError):
                     handoffs.complete = False
-            if (not task_id and parent != "logs" and stat.S_ISREG(info.st_mode)
-                    and name.endswith((".artifacts.zip", ".artifacts.index")) and _task_id(name.rsplit(".", 2)[0])):
-                entry.kind, entry.state, entry.reason = "artifact_pack", "held", "packed_deliverable"
-            elif kind == _LOCK:
+            if kind == _LOCK:
                 entry.state, entry.reason = "held", "stable_lock"
             elif task_id is not None:
                 expected_type = stat.S_ISDIR if kind in _SIDE_DIRS else stat.S_ISREG
@@ -910,9 +901,6 @@ def _apply_family(
                         raise ValueError("task tree changed or crossed a mount")
                     if entry.artifact_fingerprint is not None and regenerable_output.artifact_tree_fingerprint(child, device=held.st_dev, mount_id=mount) != entry.artifact_fingerprint:
                         raise ValueError("artifact tree changed under lock")
-                    for suffix, identity in (entry.packed_files or {}).items():
-                        if _entry_identity(os.stat(entry.name + suffix, dir_fd=fd, follow_symlinks=False)) != identity:
-                            raise ValueError("verified archive changed")
                     _rmtree_fd(child, device=held.st_dev, mount_id=mount)
                     _rmdir_held(fd, entry.name, held_fd=child, held_st=held)
             else:
@@ -997,8 +985,6 @@ class SweepResult:
     compressed_before_bytes: int = 0
     compressed_after_bytes: int = 0
     cleaned_tmp: int = 0
-    pack_bytes: int = 0
-    packs: int = 0
     tests: scratch.TestArtifacts = field(default_factory=scratch.TestArtifacts)
     test_deferred_by_reason: Counter[str] = field(default_factory=Counter)
     test_tasks: Counter[str] = field(default_factory=Counter)
@@ -1128,7 +1114,6 @@ def sweep(
         roots.callback(os.close, tasks_fd)
         keep = _keep_set(task_root, apply=apply)
         artifact_roots = keep.published_roots if published_roots is None else published_roots
-        published = task_artifact_pack.Published(artifact_roots)
         fds = {"": tasks_fd}
         for parent in (ARCHIVE_DIR_NAME, "logs"):
             if (child := _open_child(tasks_fd, parent, roots)) is not None:
@@ -1234,28 +1219,9 @@ def sweep(
                                     hold = "unsafe_family_entry" if unsafe else (None if old_anchors else "anchor_too_recent")
                             elif hold is None:
                                 hold = check_orphan(entry)
-                            # Require a verified archive or publication proof for nonempty artifacts.
+                            # Require publication proof for nonempty artifacts.
                             eligible_reason = "past_floor"
-                            if (hold is None and entry.kind == ".artifacts" and entry.inodes > 1
-                                    and settings.get("pack_artifacts") is True and records):
-                                hold = "artifact_reader"
-                                if (not unsafe and newest and newest.timestamp() < min(cutoff, now - 7 * 86400)
-                                        and not any(entry.name + "/" in json.dumps(r) for r, _ in records.values())):
-                                    try:
-                                        with ExitStack() as opened:
-                                            fd = fds[entry.parent]
-                                            child = _open_child(fd, entry.name, opened)
-                                            if child is None:
-                                                raise FileNotFoundError(entry.name)
-                                            entry.artifact_fingerprint, entry.pack_net, entry.packed_files = task_artifact_pack.pack(
-                                                fd, entry.name, child, published, apply=apply,
-                                                index_bytes=settings.get("artifact_index_bytes", _MAX_RECORD_BYTES),
-                                            )
-                                        hold, eligible_reason = None, "packed"
-                                    except (OSError, ValueError, RecursionError, ComponentOpenError, subprocess.SubprocessError,
-                                            KeyError, TypeError, zipfile.BadZipFile, RuntimeError, zlib.error, EOFError):
-                                        hold = "artifact_pack_withheld"
-                            elif hold is None and entry.kind == ".artifacts" and entry.inodes > 1:
+                            if hold is None and entry.kind == ".artifacts" and entry.inodes > 1:
                                 root_mount = fd_mount_id(fds[entry.parent])
                                 proof = regenerable_output.prove_reclaimable_artifacts(
                                     fds[entry.parent], entry.name, task_root / entry.path, roots=artifact_roots,
@@ -1286,12 +1252,6 @@ def sweep(
                                 entry.compress_reason = "past_compress_floor"
                             else:
                                 entry.compress_reason = c_hold
-                    if settings.get("pack_artifacts") and any(
-                        e.kind == ".artifacts" and e.state == "held" for e in family
-                    ):
-                        for anchor in family:
-                            if anchor.kind == _RECORD and anchor.state == "eligible":
-                                anchor.state, anchor.reason = "held", "artifact_anchor"
                     if retire and reason is None and (not records or len(family) <= 2):
                         _retire(task_id, family, names, keep, records, newest, refusal_floor)
                     if apply and any(entry.state == "eligible" for entry in family):
@@ -1306,10 +1266,7 @@ def sweep(
                                 if entry.state == "eligible" and entry.reason != "deleted":
                                     entry.state, entry.reason = "held", "family_apply_interrupted"
                     for entry in family:
-                        if entry.packed_files and entry.reason == ("deleted" if apply else "packed"):
-                            result.pack_bytes += entry.pack_net
-                            result.packs += 1
-                        entry.artifact_fingerprint = entry.packed_files = None
+                        entry.artifact_fingerprint = None
                     # Clean orphan staging links after expiry unlink so unlinking a hard-linked tmp
                     # never bumps a doomed .gz file's ctime before _apply_family checks it (#3718 F3).
                     # Settlement itself stages .compress.*.tmp files, so default --apply cleans them too (#3859 F1).
@@ -1398,7 +1355,6 @@ def _receipt(
     return {
         "as_of": as_of.isoformat(),
         "code_sha": code_sha,
-        "pack_net_bytes": result.pack_bytes, "packs": result.packs,
         "test_artifacts": {
             **result.tests.summary(), "by_kind": result.tests.kinds, "bytes_by_kind": result.tests.sizes,
             "largest": result.test_tasks.most_common(10), "deferred": result.test_deferred,
@@ -1461,7 +1417,6 @@ def _journal(result: SweepResult, *, apply: bool, started: float) -> None:
         f"test_bytes={result.tests.size if result.withheld == 'none' else 'unknown'} "
         f"test_by_kind={kinds if result.withheld == 'none' else 'unknown'} test_deferred={result.test_deferred} "
         f"test_deferred_by_reason={deferred if result.withheld == 'none' else 'unknown'} "
-        f"packs={result.packs} pack_net_gb={result.pack_bytes / 1e9:.9f} "
         f"compressed_entries={result.compressed} "
         f"compressed_before_bytes={result.compressed_before_bytes} "
         f"compressed_after_bytes={result.compressed_after_bytes} "
@@ -1575,7 +1530,6 @@ def main(argv: list[str] | None = None) -> int:
                 receipt_settings = {
                     "policy": _POLICY, "payload_days": args.min_age_days, "record_days": args.record_age_days,
                     "refused_age_days": settings.get("refused_age_days", 1),
-                    "pack_artifacts": settings.get("pack_artifacts", False),
                     "retire_refusals": settings.get("retire_refusals", False),
                     "compress_tracker_logs": comp_cfg.get("compress_tracker_logs", True),
                     "inputs_days": args.inputs_age_days, "compress_days": compress_age_days,

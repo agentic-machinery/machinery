@@ -1153,7 +1153,24 @@ def _validate_reliability_checklist(data: Any, file_path: Path) -> None:
 
 def _validate_stack_pins(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    _check_keys(root, file_path, "", required=frozenset({"pins"}), allowed=frozenset({"pins"}))
+    _check_keys(
+        root,
+        file_path,
+        "",
+        required=frozenset({"pins"}),
+        allowed=frozenset({"pins", "cli_health_schedule"}),
+    )
+    if "cli_health_schedule" in root:
+        sched = _require_dict(root["cli_health_schedule"], file_path, "cli_health_schedule")
+        _check_keys(
+            sched,
+            file_path,
+            "cli_health_schedule",
+            required=frozenset({"interval_s", "margin_s"}),
+            allowed=frozenset({"interval_s", "margin_s"}),
+        )
+        _require_int(sched.get("interval_s"), file_path, "cli_health_schedule.interval_s", min_val=1)
+        _require_int(sched.get("margin_s"), file_path, "cli_health_schedule.margin_s", min_val=0)
     pins = _require_list(root["pins"], file_path, "pins")
     if not pins:
         _fail(file_path, "pins", "empty pin list")
@@ -2256,11 +2273,7 @@ def _validate_t3_seats(data: Any, file_path: Path) -> None:
 def _validate_task_log_retention(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     keys = frozenset({"schema_version", "compression", "task_storage"})
-    _check_keys(root, file_path, "", required=keys, allowed=keys | {"artifact_index_bytes", "pack_artifacts", "retire_refusals", "refused_age_days"})
-    if "artifact_index_bytes" in root:
-        _require_int(root["artifact_index_bytes"], file_path, "artifact_index_bytes", min_val=1)
-    if "pack_artifacts" in root:
-        _require_bool(root["pack_artifacts"], file_path, "pack_artifacts")
+    _check_keys(root, file_path, "", required=keys, allowed=keys | {"retire_refusals", "refused_age_days"})
     if "retire_refusals" in root:
         _require_bool(root["retire_refusals"], file_path, "retire_refusals")
     if "refused_age_days" in root:

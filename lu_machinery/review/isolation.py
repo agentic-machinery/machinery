@@ -310,6 +310,21 @@ def _review_temp_reap_onexc(root: Path):
     return repair
 
 
+def refuse_git_checkout_removal(target: Path) -> None:
+    """Keep linked Git worktrees out of scratch-only recursive removal (#9645)."""
+
+    def scan_failed(error: OSError) -> None:
+        raise error
+
+    for root, directories, files in os.walk(target, onerror=scan_failed, followlinks=False):
+        if ".git" in files or (".git" in directories and (Path(root) / ".git").is_symlink()):
+            raise ValueError("linked Git worktree metadata found; use guarded worktree cleanup")
+        if ".git" in directories:
+            # Ordinary disposable clones own a metadata directory; linked
+            # worktrees point to external metadata with a .git file instead.
+            directories.remove(".git")
+
+
 def _remove_review_temp_tree(root: Path) -> None:
     """Hardened removal after the caller has proven root ownership."""
     try:
@@ -325,8 +340,6 @@ def _remove_review_temp_tree(root: Path) -> None:
     # before scanning so legitimate scratch trees remain removable.
     restore_review_temp_tree_permissions(root)
     # Legacy review scratch names must never authorize worktree removal.
-    from lu_machinery.orchestration.tmp_leak_sweep import refuse_git_checkout_removal
-
     try:
         refuse_git_checkout_removal(root)
     except ValueError as exc:

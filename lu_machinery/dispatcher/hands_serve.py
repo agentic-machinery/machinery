@@ -1012,18 +1012,28 @@ class Host:
                 payload = json.dumps(self._settle_scratch(h), sort_keys=True, separators=(",", ":")).encode("utf-8")
                 data = payload[:min(limit, self.settings.chunk_bytes)]
                 return {"len": len(data)}, data
-        with self._quiet_launch(h, n, name) as launch:
-            if name == "kept-size":
-                kept = launch
-                from lu_machinery.dispatcher import scratch
-
-                census = scratch._StorageCensus(scratch.task_scratch.mount_points())
-                census.measure(kept, "artifacts", expect_dir=True)
-                if census.incomplete:
-                    raise Refusal("size_unknown")
-                size = str(census.totals()["total_bytes"]).encode()
-                data = size[offset:offset + min(limit, self.settings.chunk_bytes)]
+        if name == "kept-launch":
+            with self._quiet_launch(h, n, "kept-size") as kept:
+                launches = kept / "launches"
+                if (self.run_dir(h).exists() or not (launches / str(n)).is_dir()
+                        or any(name.isdigit() and int(name) > n for name in _names(launches))):
+                    raise Refusal("identity_mismatch")
+                data = str(n).encode()[offset:offset + min(limit, self.settings.chunk_bytes)]
                 return {"len": len(data)}, data
+        if name == "kept-size":
+            from lu_machinery.dispatcher import scratch
+
+            with self._quiet_launch(h, n, name) as launch:
+                kept = launch
+            # This is an estimate only. A concurrent release can invalidate it.
+            census = scratch._StorageCensus(scratch.task_scratch.mount_points())
+            census.measure(kept, "artifacts", expect_dir=True)
+            if census.incomplete or not kept.is_dir():
+                raise Refusal("size_unknown")
+            size = str(census.totals()["total_bytes"]).encode()
+            data = size[offset:offset + min(limit, self.settings.chunk_bytes)]
+            return {"len": len(data)}, data
+        with self._quiet_launch(h, n, name) as launch:
             seal_path = launch / "seal"
             if name == "seal":
                 if not _synced(seal_path):
@@ -1038,10 +1048,8 @@ class Host:
                         fd = _open_regular(launch / "out", name)
                     except Refusal:  # a power loss can take a sealed file: never "this launch has no such file"
                         raise Refusal("sealed_file_missing") from None
-                elif name.startswith("artifact-"):
+                elif name.startswith("artifact-") or name in {"recovery-manifest", "recovery-bundle"}:
                     fd = None  # the first manifest request can require a large export
-                elif name in {"recovery-manifest", "recovery-bundle"}:
-                    fd = _open_regular(self._exported_recovery(h, launch), name)
                 else:
                     raise Refusal("not_listed")
         if fd is None:
@@ -1050,7 +1058,8 @@ class Host:
             directory = os.open(launch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 fcntl.flock(directory, fcntl.LOCK_EX)
-                fd = _open_regular(self._exported_artifacts(h, launch), name)
+                export = self._exported_artifacts if name.startswith("artifact-") else self._exported_recovery
+                fd = _open_regular(export(h, launch), name)
             finally:
                 os.close(directory)
         try:
@@ -1364,12 +1373,14 @@ class Host:
                             saved = _fd_digest(bundle.fileno()) == meta["bundle"]
                     if saved:
                         _remove_durable(trash / "checkout")
-            elif not keep:
-                _remove_durable(trash)
             for area in (run.parent, trash.parent):
                 if area.is_dir():
                     placement_base._fsync_dir(area)  # an interrupted release may have moved or deleted it, not synced
-            return {}
+        # The tombstone and rename are durable. Concurrent releases can finish the same
+        # deletion, and a crash leaves the same target for the next release.
+        if not keep:
+            _remove_durable(trash)
+        return {}
 
     def _move_durable(self, source: Path, target: Path) -> None:
         """Rename a whole run directory between areas of the state root, both directories synced after."""
