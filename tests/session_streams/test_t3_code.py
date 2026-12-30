@@ -1169,6 +1169,33 @@ def test_a_coordinator_in_tmux_is_named_as_the_holder(seat):
         gate.admits(THREAD)
 
 
+def test_the_keeper_waits_while_the_terminal_holds_the_seat(seat, manager, monkeypatch, capsys):
+    """It ended with "badly formed UUID" and rang. Its service then started it again, every few seconds."""
+    gate, native = seat
+    unit, _ = manager
+    tmux(gate.store, native.now)
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        if len(waits) == 3:
+            gate.store.force_release_remote_session(
+                stream_id=STREAM, actor_agent="operator", actor_host_id="local", reason="test", now=native.now
+            )
+            gate.start(THREAD, str(uuid4()))
+        return len(waits) == 4
+
+    stop = Event()
+    monkeypatch.setattr(stop, "wait", wait)
+    t3_code._keep(gate, unit, THREAD, stop)
+    # Three looks at the terminal's claim, then the first minute of the seat's own.
+    assert len(waits) == 4 and min(waits) >= 60
+    assert gate.store.lease_projection(STREAM)[0].holder.harness == t3_code.HARNESS
+    assert not native.alerts
+    said = capsys.readouterr().err.splitlines()
+    assert len(said) == 1 and "terminal holds this seat" in said[0]
+
+
 def test_another_conversation_is_refused_without_waiting_for_the_living_one(seat, manager, monkeypatch, tmp_path):
     """The living launcher holds admission for hours. A wait would hang T3 and then settle a seat of others."""
     gate, native = seat

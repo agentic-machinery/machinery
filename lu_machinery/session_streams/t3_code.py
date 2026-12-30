@@ -863,11 +863,20 @@ def _reclaim(seat: Seat, unit: SeatUnit) -> None:
 
 def _keep(seat: Seat, unit: SeatUnit, thread: str, stop: Event) -> None:
     """Run outside T3's process tree. Each tick binds to a single current fence."""
+    said = False
     while True:
         projection = seat.store.lease_projection(seat.stream)
         if not projection or projection[1] != "active":
             return
         lease = projection[0]
+        if lease.holder.harness != HARNESS:
+            # Its service starts this program again whenever it ends, so it waits here for as long as that lasts.
+            if not said:
+                print("The terminal holds this seat, so this keeper does nothing until it lets go.", file=sys.stderr)
+            said = True
+            if stop.wait(timing()["renew_seconds"]):
+                return
+            continue
         if lease.holder != holder(thread, lease.holder.instance_id):
             return
         try:

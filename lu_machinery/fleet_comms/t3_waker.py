@@ -12,6 +12,8 @@ import re
 import signal
 import sqlite3
 import sys
+import time
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
@@ -20,11 +22,15 @@ from threading import Event
 from typing import Any, Protocol
 
 from lu_machinery.common import json_depth
+from lu_machinery.dispatcher import seat_parent
 from lu_machinery.fleet_comms import peer_relay, seat_wait
 from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT, AuthorityDelivery, AuthorityService
 from lu_machinery.orchestration import pr_wait
 from lu_machinery.orchestration.task_family.storage import atomic_write_json
-from lu_machinery.session_streams.db import default_database_path
+from lu_machinery.session_streams.db import SessionStreamDatabase, default_database_path
+from lu_machinery.session_streams.model import parse_timestamp
+from lu_machinery.session_streams.store import T3_HOLDER_HARNESS, SessionStreamStore
+from lu_machinery.session_streams.t3_code import timing
 from lu_machinery.session_streams.t3_handover import ENDED, Handover
 
 _PROTOCOL = "2026-07-28"
@@ -80,6 +86,13 @@ def _digest(*parts: str) -> str:
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
+def mail_owner(subject: str, body: str, key: str) -> str:
+    """The way that also reports a CTO seat that is down. Its settings come from this program's environment."""
+    from lu_machinery.ops.context_guard import owner_email_sender
+
+    return owner_email_sender(lambda line: print(line, file=sys.stderr))(subject, body, key)
+
+
 @dataclass(frozen=True)
 class Waker:
     root: Path
@@ -87,6 +100,8 @@ class Waker:
     holder: Path
     t3: Thread
     handover: Handover | None = None
+    mail: Callable[[str, str, str], str] = mail_owner
+    now: Callable[[], float] = time.time
 
     def forward(self, fact: dict[str, Any]) -> None:
         """Give a watcher fact a Fleet delivery before its watcher can forget it."""
@@ -107,6 +122,8 @@ class Waker:
                 return "held"
             if gate.read().strip() != f"{self.recipient} {self.t3.thread}":
                 return "off"
+            if self.elsewhere():
+                return "held"
             if self.handover and (state := self.handover.step(self)):
                 return state
             event, ok = seat_wait.run_seat_wait(
@@ -117,6 +134,23 @@ class Waker:
             if event["event"] != "mail":
                 return str(event["event"])
             return self.wake(event["mail"]["delivery_id"])
+
+    def elsewhere(self) -> bool:
+        """Whether the terminal holds this seat. Its coordinator reads the mail, and a turn here would be refused."""
+        if self.handover is None or not self.handover.database.is_file():
+            return False
+        store = SessionStreamStore(SessionStreamDatabase(self.handover.database))
+        # The launcher and the keeper make this folder for each seat of T3 Code.
+        for folder in self.handover.database.parent.glob("t3-seat-[1-9]*"):
+            stream = "epic:" + folder.name.removeprefix("t3-seat-")
+            claim = store.lease_projection(stream)
+            if (
+                claim and claim[1] == "active" and claim[0].holder.harness != T3_HOLDER_HARNESS
+                and parse_timestamp(claim[0].expires_at).timestamp() > self.now()
+                and seat_parent.mailbox(stream) == self.recipient
+            ):
+                return True
+        return False
 
     def read(self) -> dict[str, Any]:
         page = self.t3.call(
@@ -157,6 +191,8 @@ class Waker:
         # the turn over the answer is there. This mail then belongs to the fresh session.
         if self.handover and (state := self.handover.step(self)):
             return state
+        if self.elsewhere():
+            return "held"
 
         runs = {run["runId"]: run["status"] for run in page["recentRuns"]}
         if self.stopped(page):
@@ -247,7 +283,31 @@ class Waker:
                 ),
                 idempotency_key="owner-stop-" + _digest(self.t3.thread, last),
             )
+        self.tell_owner(
+            _digest(self.t3.thread, last), "The CTO is stopped and has mail",
+            "Somebody pressed Stop in the CTO's conversation in T3 Code. New mail waits there, and nothing wakes the CTO "
+            "until you write in that conversation. One line is enough.",
+            wait=True,
+        )
         return True
+
+    def tell_owner(self, key: str, subject: str, body: str, *, wait: bool = False) -> None:
+        """For the CTO's seat, claude-cto is the very one that stands still. So the owner gets one e-mail as well.
+
+        After a Stop the owner has a minute to write on. A mail that was not sent is tried again after a minute.
+        """
+        if self.recipient != DURABLE_CTO_RECIPIENT:
+            return
+        record = self.root / "seat_wait_state" / f"t3-owner-{key}.json"
+        try:
+            last = json_depth.loads(record.read_text(), max_depth=1)  # not-a-parameter: flat record
+        except FileNotFoundError:
+            last = {"at": self.now() if wait else 0, "mail": "waits"}
+            atomic_write_json(record, last)
+        # Nobody knows whether an unconfirmed one arrived, and a second could be one too many.
+        if last["mail"] in ("sent", "unconfirmed") or self.now() - last["at"] < timing()["renew_seconds"]:
+            return
+        atomic_write_json(record, {"at": self.now(), "mail": self.mail(subject, body, key)})
 
     def release(self, run: str) -> None:
         atomic_write_json(self._released(run), {"released": run})
@@ -261,6 +321,10 @@ class Waker:
                 body=f"{reason} Pending delivery {delivery.delivery_id} for {self.recipient}.",
                 idempotency_key="wake-fault-" + key,
             )
+        self.tell_owner(
+            _digest(key), "The CTO does not get its mail",
+            f"{reason} Mail waits for the CTO in T3 Code, and its waker has stopped. Tell the guard who oversees T3 Code.",
+        )
         return "fault"
 
 
