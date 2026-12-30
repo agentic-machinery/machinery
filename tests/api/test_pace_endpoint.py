@@ -2108,14 +2108,14 @@ const subsText = stripTags(subsOut);
 const expectedResetA = "Sat 26 Dec, 21:51 UTC in 1 d 5 h";
 const expectedResetB = "Thu 31 Dec, 13:44 UTC in 5 d 21 h";
 assert.ok(overviewText.includes(expectedResetA), overviewText);
-assert.ok(subsText.includes(expectedResetA), subsText);
+assert.ok(subsText.includes("Sat 26 Dec, 21:51 UTC (in 1 d 5 h)"), subsText);
 assert.ok(overviewText.includes(expectedResetB), overviewText);
-assert.ok(subsText.includes(expectedResetB), subsText);
-// Both pages render the exact same share-left and should-be-left numbers from the same shared table code.
+assert.ok(subsText.includes("Thu 31 Dec, 13:44 UTC (in 5 d 21 h)"), subsText);
+// Both pages render the exact same share-left and should-be-left numbers from the same pace projection.
 assert.ok(overviewText.includes("63% left should be 63%"), overviewText);
-assert.ok(subsText.includes("63% left should be 63%"), subsText);
+assert.ok(subsText.includes("63% left · should be 63%"), subsText);
 assert.ok(overviewText.includes("91% left should be 89%"), overviewText);
-assert.ok(subsText.includes("91% left should be 89%"), subsText);
+assert.ok(subsText.includes("91% left · should be 89%"), subsText);
 assert.equal(Machinery.formatAccountTimeLeft(30), "in 1 m");
 assert.equal(Machinery.formatAccountTimeLeft(2400), "in 40 m");
 assert.equal(Machinery.formatAccountTimeLeft(3600), "in 1 h");
@@ -2302,20 +2302,13 @@ const extractTableRows = html => {
 const idxInline = idxHtml.slice(idxHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst FOLD_PANELS = {")[0];
 const subsInline = subsHtml.slice(subsHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst PANELS = [")[0];
 const {renderBriefPace} = new Function("Machinery", idxInline + "\nreturn {renderBriefPace};")(Machinery);
-const {accounts} = new Function("Machinery", subsInline + "\nreturn {accounts};")(Machinery);
+const {accounts, renderPrepaidCredits} = new Function("Machinery", subsInline + "\nreturn {accounts, renderPrepaidCredits};")(Machinery);
 const reading = {receivedAt: nowMs, ageHeader: "0"};
 
 const briefOut = renderBriefPace(input.pace, reading, nowMs, input.pace, reading);
 const subsOut = accounts.render(input.pace, input.pace, [reading, reading], nowMs);
+const prepaidOut = renderPrepaidCredits(input.pace, nowMs);
 const briefRows = extractTableRows(briefOut);
-const subsRows = extractTableRows(subsOut);
-assert.deepEqual(briefRows.map(r => r.pool), subsRows.map(r => r.pool));
-for (let i = 0; i < briefRows.length; i += 1) {
-  // Compare all 11 columns: Account, Verdict, Weekly left, Reset, Speed, Agents, 5-hour, Credit, Plan, Sign-in.
-  for (const col of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
-    assert.equal(briefRows[i].cells[col], subsRows[i].cells[col], `pool=${briefRows[i].pool} col=${col}`);
-  }
-}
 const codexA = briefRows.find(r => r.pool === "codex:a");
 assert.ok(codexA.cells[9].includes("main · ") && codexA.cells[9].includes("host-peer · "), codexA.cells[9]);
 const peerOnly = briefRows.find(r => r.cells[0] === "AGY b");
@@ -2324,6 +2317,14 @@ const gemA = briefRows.find(r => r.pool === "gemini:a:api_credit");
 const gemB = briefRows.find(r => r.pool === "gemini:b:api_credit");
 assert.ok(gemA.cells[7].includes("$63.72 USD"), gemA.cells[7]);
 assert.ok(gemB.cells[7].includes("not measured"), gemB.cells[7]);
+// Budget shows the same peer sign-ins (signed-out first) and places Google AI plan credits in the closed prepaid list.
+const subsCards = [...subsOut.matchAll(/<details class="acct-card[^"]*" data-pool="([^"]*)"[^>]*>([\s\S]*?)<\/details>/g)]
+  .map(m => ({pool: m[1], text: stripTags(m[2])}));
+assert.ok(subsCards[0].text.includes("AGY b") && subsCards[0].text.includes("signed out"), JSON.stringify(subsCards[0]));
+const subsCodexA = subsCards.find(c => c.pool === "codex:a");
+assert.ok(subsCodexA && subsCodexA.text.includes("main · ") && subsCodexA.text.includes("host-peer · "), JSON.stringify(subsCodexA));
+assert.ok(stripTags(prepaidOut).includes("63.72 USD"), prepaidOut);
+assert.ok(stripTags(prepaidOut).includes("Google AI plan b") && stripTags(prepaidOut).includes("Unknown"), prepaidOut);
 """
     res = subprocess.run(
         ["node", "-e", node_code, str(dashboards / "machinery.js"), str(dashboards / "index.html"), str(dashboards / "subscriptions.html")],
@@ -2422,19 +2423,17 @@ const {accounts} = new Function("Machinery", subsInline + "\nreturn {accounts};"
 const reading = {receivedAt: nowMs, ageHeader: "0"};
 
 const briefRows = extractTableRows(renderBriefPace(input.pace, reading, nowMs, input.pace, reading));
-const subsRows = extractTableRows(accounts.render(input.pace, input.pace, [reading, reading], nowMs));
-assert.deepEqual(briefRows.map(r => r.pool), subsRows.map(r => r.pool));
-for (let i = 0; i < briefRows.length; i += 1) {
-  for (const col of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
-    assert.equal(briefRows[i].cells[col], subsRows[i].cells[col], `pool=${briefRows[i].pool} col=${col}`);
-  }
-}
+const subsOut = accounts.render(input.pace, input.pace, [reading, reading], nowMs);
+const subsCard = pool => stripTags(subsOut.match(new RegExp(`<details[^>]*data-pool="${pool}"[^>]*>[\\s\\S]*?</details>`))?.[0] || "");
 const claudeA = briefRows.find(r => r.pool === "claude:a");
 const claudeB = briefRows.find(r => r.pool === "claude:b");
 const codexA = briefRows.find(r => r.pool === "codex:a");
 assert.ok(claudeA.cells[2].includes("80% left should be 75%"), claudeA.cells[2]);
 assert.ok(claudeB.cells[1].includes("held: 5-hour window used up"), claudeB.cells[1]);
 assert.ok(codexA.cells[3].includes("+2 free resets (ends 2027-01-14)"), codexA.cells[3]);
+assert.ok(subsCard("claude:a").includes("80% left · should be 75%"), subsCard("claude:a"));
+assert.ok(subsCard("claude:b").includes("Routing held: 5-hour window used up"), subsCard("claude:b"));
+assert.ok(subsCard("codex:a").includes("+2 free resets (ends 2027-01-14)"), subsCard("codex:a"));
 """
     res = subprocess.run(
         ["node", "-e", node_code, str(dashboards / "machinery.js"), str(dashboards / "index.html"), str(dashboards / "subscriptions.html")],

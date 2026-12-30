@@ -173,34 +173,46 @@ const brief = (() => {
 return runner;})();
 const accountTable = id => document.getElementById(id).innerHTML.match(/<table class="acct-table">[\s\S]*?<\/table>/)?.[0];
 const row = (html, pool) => html.split('<tr').find(r => r.includes('data-pool="' + pool + '"'));
+const card = (html, pool) => html.match(new RegExp(`<details[^>]*data-pool="${pool}"[^>]*>[\\s\\S]*?</details>`))?.[0] || "";
 async function refresh() {
   await brief.refreshBrief();
-  const first = accountTable("brief-pace-content");
-  assert.match(first, /Codex a[\s\S]*Codex b/);
+  const briefHtml = accountTable("brief-pace-content");
+  assert.match(briefHtml, /Codex a[\s\S]*Codex b/);
   document.getElementById("brief-pace-content").innerHTML = "";
   await budget.refreshAll();
-  assert.equal(first, accountTable("brief-pace-content"));
-  return first;
+  const budgetHtml = document.getElementById("brief-pace-content").innerHTML;
+  return {briefHtml, budgetHtml};
 }
 (async () => {
   const first = await refresh();
-  assert.match(row(first, "codex:a"), /27% left[\s\S]*1\.25 pp\/h/);
-  assert.match(row(first, "codex:a"), /data-acct-age="70"/);
-  assert.match(row(first, "codex:b"), /data-acct-age="860"/);
+  assert.match(row(first.briefHtml, "codex:a"), /27% left[\s\S]*1\.25 pp\/h/);
+  assert.match(row(first.briefHtml, "codex:a"), /data-acct-age="70"/);
+  assert.match(row(first.briefHtml, "codex:b"), /data-acct-age="860"/);
+  assert.match(card(first.budgetHtml, "codex:a"), /27% left[\s\S]*1\.25 pp\/h/);
+  assert.match(card(first.budgetHtml, "codex:a"), /data-acct-age="70"/);
+  assert.match(card(first.budgetHtml, "codex:b"), /data-acct-age="860"/);
   current = pace([peer, reset]);
-  const after = row(await refresh(), "codex:a");
+  const next = await refresh();
+  const after = row(next.briefHtml, "codex:a");
   assert.match(after, /less than 1 h measured[\s\S]*100% left[\s\S]*target unknown/);
   assert.doesNotMatch(after, /1\.25 pp\/h|empty 2 h|On plan/i);
   assert.match(after, /data-label="Agents"[^>]*>0</);
+  const afterCard = card(next.budgetHtml, "codex:a");
+  assert.match(afterCard, /acct-s-word is-unknown">unknown</);
+  assert.match(afterCard, /100% left[\s\S]*target unknown/);
+  assert.doesNotMatch(afterCard, /1\.25 pp\/h|empty 2 h/);
   globalThis.performance.now = () => 600000;
   brief.accounts.onTick(brief.accounts, null, null, now + 600000);
-  const later = accountTable("brief-pace-content");
+  const laterBrief = accountTable("brief-pace-content");
   document.getElementById("brief-pace-content").innerHTML = "";
   for (const panel of budget.panels) panel.onTick?.(panel, budget.latest, null, now + 600000);
-  assert.equal(later, accountTable("brief-pace-content"));
-  assert.match(row(later, "codex:a"), /100% left/);
-  assert.match(row(later, "codex:b"), /STALE/);
-  assert.doesNotMatch(row(later, "codex:b"), /73% left|1\.25 pp\/h/);
+  const laterBudget = document.getElementById("brief-pace-content").innerHTML;
+  assert.match(row(laterBrief, "codex:a"), /100% left/);
+  assert.match(row(laterBrief, "codex:b"), /STALE/);
+  assert.doesNotMatch(row(laterBrief, "codex:b"), /73% left|1\.25 pp\/h/);
+  assert.match(card(laterBudget, "codex:a"), /100% left/);
+  assert.match(card(laterBudget, "codex:b"), /Reading is stale/);
+  assert.doesNotMatch(card(laterBudget, "codex:b"), /73% left|1\.25 pp\/h/);
 })().catch(error => {console.error(error); process.exitCode = 1;});
 """
     )
@@ -268,7 +280,7 @@ def test_home_hides_stale_subscription_quota_and_api_balances():
         + _machinery_js_prelude()
         + "(() => {\n"
         + subs_script
-        + "\nglobalThis.renderUsage = renderUsage; globalThis.apiRows = apiRows;\n})();\n"
+        + "\nglobalThis.renderUsage = renderUsage; globalThis.renderPrepaidCredits = renderPrepaidCredits;\n})();\n"
         + "(() => {\n"
         + overview_script
         + "\nglobalThis.renderAlerts = renderAlerts; globalThis.renderChips = renderChips; globalThis.renderBriefLimits = renderBriefLimits;\n})();\n"
@@ -361,20 +373,23 @@ try {
 }
 assert.equal(fakeEl.textContent, '6 min old');
 assert.ok(!classes.has('warn'));
-const apiAccountRow = {freshness: 'fresh', age_s: 60, total_balance: 42, currency: 'USD', usage_weekly_usd: 9};
-const api = reading => apiRows({api_accounts: {Fixture: {...apiAccountRow, ...reading}},
-  diagnostics: {stale_threshold_s: 900}}).flat().join('');
-assert.match(api({}), /42\.00 USD balance/);
-assert.match(api({}), /9\.00 this week/);
-for (const reading of [{age_s: 1800}, {freshness: 'stale'}, {freshness: 'unknown'}, {age_s: null}])
-  assert.doesNotMatch(api(reading), /42\.00|9\.00/);
-const lastGood = api({freshness: 'stale_last_good', balance_probe_state: 'NEED_KEY'});
-assert.match(lastGood, /42\.00 USD balance/);
-assert.match(lastGood, /\$9\.00 this week \(last good\)/);
-assert.match(lastGood, /Last good reading, 1m old/);
-assert.match(lastGood, /needs an API key/);
-assert.doesNotMatch(lastGood, /STALE_LAST_GOOD|NEED_KEY/);
-assert.match(lastGood, /class="warn">Last good reading/);
+const prepaidFresh = renderPrepaidCredits({
+  pool_configuration_readable: true,
+  credit_pools: [{id: 'deepseek:api_credit', account: 'DeepSeek', unit: 'USD',
+    left: {value: 42, source: 'provider', age_s: 60}, spent: {value: 9, source: 'provider', age_s: 60},
+    granted: {value: null, source: 'unknown', age_s: null}, expires_at: {value: null, source: 'unknown', age_s: null}}],
+}, baseNow);
+assert.match(prepaidFresh, /42 USD/);
+assert.match(prepaidFresh, /9 USD/);
+assert.match(prepaidFresh, /1 min old/);
+const prepaidMissing = renderPrepaidCredits({
+  pool_configuration_readable: false,
+  credit_pools: [{id: 'deepseek:api_credit', account: 'DeepSeek', unit: 'USD',
+    left: {value: null, source: 'unknown', age_s: null}, spent: {value: 9, source: 'unknown', age_s: null}}],
+}, baseNow);
+assert.match(prepaidMissing, /prepaid pool configuration is unreadable/);
+assert.doesNotMatch(prepaidMissing, /9 USD/);
+assert.match(renderPrepaidCredits(null, baseNow), /Prepaid API credits could not be read/);
 const known = {title: 'Approved change not merged', meaning: 'Held over 30 minutes.', next_step: 'The owner lands it.', owner: 'CTO'};
 const pool = {title: 'Subscription pool will run out early', meaning: 'Ends before reset.', next_step: 'Work goes elsewhere.', owner: 'Model, account and server routing'};
 const named = renderAlerts({status: 'ok', heartbeat: true, alerts: [
@@ -1891,136 +1906,90 @@ assert.match(stripTags(renderDocuments({date: '2026-12-08', documents: null})), 
 """)
 
 
-def test_subscriptions_page_consolidates_tables_drops_clutter_and_uses_gemini_labels():
-    """Defect class: subscriptions.html duplicates Burn Plan + Subscriptions in two tables, prints raw AGY
-    labels or paused-SubQ/catalog clutter, or leaks stale pool targets/verdicts into the unified rows."""
+def test_subscriptions_page_shows_two_line_attention_first_accounts_and_closed_lists():
+    """Defect class: Budget puts calm accounts before signed-out/runs-out accounts, duplicates rows, leaks stale figures or raw AGY labels, or leaves detail lists open."""
     dashboards = machinery_path("api/dashboards")
     subs_html = (dashboards / "subscriptions.html").read_text(encoding="utf-8")
     assert "SubQ credit balance" not in subs_html
     assert "Current catalog models" not in subs_html
-    assert 'href="/ai-accounts"' in subs_html
+    assert len(subs_html.splitlines()) < 621
 
     _node(
         _DOM
         + _machinery_js_prelude()
         + _page_script("subscriptions.html", until="\nconst PANELS = [")
         + r"""
-Date.now = () => Date.parse('2030-01-01T12:00:00Z');
-function stripTags(s) { return String(s).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(); }
+const now = Date.parse('2030-01-01T12:00:00Z');
+Date.now = () => now;
+const stripTags = s => String(s).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 const freshRow = (account, pool, extra = {}) => ({
   account, pool, reading: {status: 'fresh', age_s: 45, read_at: '2030-01-01T11:59:15Z'},
   used_pct: 36, target_used_pct: 40, resets_at: '2030-01-05T00:00:00Z',
-  verdict: 'ok', in_flight: 2, ...extra,
+  verdict: 'ok', in_flight: 2, sign_in: {status: 'signed_in', logged_in: true, servers: []}, ...extra,
 });
-const pace = {state: 'partial', bound_s: 900, accounts: [
-  freshRow('Codex a', 'codex:a', {reset_credits: {status: 'ok', available_count: 1, expires_at: ['2030-01-06T00:00:00Z']}}),
-  freshRow('AGY Gemini', 'agy:gemini'), freshRow('AGY b Gemini', 'agy:gemini:b'),
-  freshRow('AGY Claude/GPT', 'agy:claude_gpt', {plan_problem: 'other_window'}),
-  freshRow('AGY b Claude/GPT', 'agy:claude_gpt:b'),
+const pace = {state: 'partial', age_s: 45, bound_s: 900, accounts: [
+  freshRow('Claude a', 'claude:a', {verdict: 'too_slow', used_pct: 48}),
+  freshRow('Codex b', 'codex:b', {verdict: 'too_fast', runs_out_at: '2030-01-03T06:00:00Z', resets_at: '2030-01-06T00:00:00Z',
+    credits_left: {status: 'ok', balance: 0, unit: 'credits'}}),
+  freshRow('Codex a', 'codex:a', {verdict: 'too_fast', runs_out_at: '2030-01-02T04:00:00Z', resets_at: '2030-01-06T00:00:00Z'}),
+  freshRow('AGY Gemini', 'agy:gemini', {sign_in: {status: 'signed_in', logged_in: true, servers: [
+    {server: 'peer-2', logged_in: true}, {server: 'peer-3', logged_in: false}]}}),
+  freshRow('AGY b Claude/GPT', 'agy:claude_gpt:b', {verdict: 'used_up', exhausted: true, used_pct: 100, resets_at: '2030-01-02T10:00:00Z'}),
+  {account: 'Claude b', pool: 'claude:b', reading: {status: 'unknown', age_s: null, read_at: null, reason: 'no_reading'},
+    sign_in: {status: 'signed_in', logged_in: true}},
 ]};
-const budget = {diagnostics: {stale: false}, unattributed_in_flight: 1, pools: {}, api_accounts: {}};
-const subs = {providers: []};
-const logins = {state: 'ok', accounts: []};
-const show = (pace, limits = null, routing = budget) => {
-  const reading = {ageHeader: '0', receivedAt: Date.now()};
-  const table = Machinery.renderPaceTable(pace, reading, Date.now(), limits, reading);
-  return table + renderUsage(subs, routing, logins, limits, Date.now(), pace);
-};
-function claudeSession(extra) {
-  const account = freshRow("Claude b", "claude:b", extra);
-  const html = show({...pace, accounts: [account]});
-  const rows = [...html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)].map(m => stripTags(m[1]));
-  return rows.find(r => r.startsWith("Claude b")) || "";
-}
-const omitted = {status: "unknown", reason: "not_reported"};
-assert.match(claudeSession({five_hour: omitted}), /not reported/);
-assert.match(claudeSession({five_hour: {status: "ok", used_pct: 100}}), /0% left reset unknown/);
-const aged = claudeSession({reading: {status: "stale", age_s: 901}, five_hour: omitted});
-assert.match(aged, /stale/i);
-assert.doesNotMatch(aged, /not reported/);
-const html = show(pace);
-const plain = stripTags(html);
-
-// Only one subscription table, unfolded at the top (no <details> around it), no duplicate Burn Plan table.
-assert.doesNotMatch(html, /id="subs-accounts-detail"/);
-const tables = [...html.matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/g)].map(m => stripTags(m[1]));
-assert.equal(tables.filter(t => t.includes('Weekly left')).length, 1);
-assert.equal(tables.filter(t => t.includes('Weekly: actual vs target')).length, 0);
-assert.doesNotMatch(plain, /Burn plan: each pool/);
-assert.doesNotMatch(plain, /Current catalog models/);
-assert.doesNotMatch(plain, /\bAGY\b/);
-
-// Plain Gemini account a/b labels + shared target (should be left), in-flight, and drain-plan note.
-assert.match(plain, /Gemini account a \(Gemini\)/);
-assert.match(plain, /Gemini account b \(Gemini\)/);
-assert.match(plain, /Gemini account a \(Claude\/GPT\)/);
-assert.match(plain, /Gemini account b \(Claude\/GPT\)/);
-assert.match(plain, /should be 60%/);
-assert.match(plain, /plan is for another week/);
-assert.match(plain, /1 running task\(s\) recorded no subscription account/);
-
-// A stale budget cannot override a fresh pace reading. The account snapshot has its own age.
-const staleBudgetHtml = show(pace, null, {...budget, diagnostics: {stale: true}});
-assert.match(staleBudgetHtml, /Stale routing budget/);
-assert.match(staleBudgetHtml, /should be 60%/);
-const stalePlain = stripTags(show({...pace, state: 'stale'}));
-assert.match(stalePlain, /reading is stale/);
-assert.doesNotMatch(stalePlain, /should be 60%|2030-01-06T00:00:00Z/);
-const mixedPace = {...pace, accounts: [
-  {...pace.accounts[0], reading: {status:'stale', age_s: 901}},
-  freshRow('Codex b', 'codex:b', {verdict:'too_fast', target_used_pct: 31.4, burn_pp_per_h: 0.3,
-    required_burn_pp_per_h: 0.6, word: 'empty 36 hours too early', word_kind: 'too_fast'}),
-]};
-const mixedHtml = show(mixedPace);
-const rowByAccount = (fragment, acct) => {
-  const rows = [...fragment.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)].map(m => stripTags(m[1]));
-  return rows.find(r => r.startsWith(acct));
-};
-const staleCodexA = rowByAccount(mixedHtml, 'Codex a');
-assert.ok(staleCodexA, 'expected Codex a row');
-assert.match(staleCodexA, /reading is stale/);
-assert.doesNotMatch(staleCodexA, /2030-01-02T12:00:00Z/);
-assert.doesNotMatch(staleCodexA, /should be 60%/);
-
-const freshCodexB = rowByAccount(mixedHtml, 'Codex b');
-assert.ok(freshCodexB, 'expected Codex b row');
-assert.match(freshCodexB, /should be 69%/);
-assert.match(freshCodexB, /0\.30 pp\/h need 0\.60 pp\/h/);
-assert.match(freshCodexB, /▲ Empty 36 hours too early/);
-
-// A missing pace snapshot cannot revive the previous budget figures.
-assert.doesNotMatch(show(null), /Weekly left/);
-
-// AC-02: renderUsage does not duplicate boxes for accounts already shown in the table, while non-table limits still appear after it.
-const aiLimits = {
+const aiAccounts = {
+  pool_configuration_readable: true,
   credit_pools: [
     {id: 'gemini:a:api_credit', account: 'Google AI plan a', unit: 'USD',
-      left: {value: 63.72, source: 'estimate', age_s: 30}, expires_at: {value: '2030-02-01T00:00:00Z', source: 'estimate', age_s: 30}},
-    {id: 'gemini:b:api_credit', account: 'Google AI plan b', unit: 'USD',
-      left: {value: null, source: 'unknown', age_s: null}, expires_at: {value: '2030-02-01T00:00:00Z', source: 'estimate', age_s: 30}},
+      left: {value: 63.72, source: 'estimate', age_s: 120}, expires_at: {value: '2030-02-01T00:00:00Z', source: 'estimate', age_s: 120}},
+    {id: 'deepseek:api_credit', account: 'DeepSeek', unit: 'USD',
+      left: {value: 0.97, source: 'provider', age_s: 60}, expires_at: {value: null, source: 'unknown', age_s: null}},
   ],
-  limits: {
-    runs_out: [{id: 'codex:b:weekly', pool_id: 'codex:b', account: 'Codex b', window: 'weekly', kind_label: 'Weekly', category: 'runs_out', exhausted: false, forecast: 'runs out early'}],
-    unspent: [],
-    fine: [],
-    unknown: [
-      {id: 'gemini:b:api_credit', pool_id: 'gemini:b:api_credit', account: 'Google AI plan b', window: 'credit', kind_label: 'Prepaid credit', category: 'unknown', reason: 'balance_unmeasured'},
-      {id: 'deepseek:api_credit', pool_id: 'deepseek:api_credit', account: 'DeepSeek', window: 'credit', kind_label: 'Prepaid credit', category: 'unknown', reason: 'no_expiry', balance: 0.97, unit: 'USD'},
-    ],
-  },
 };
-const withLimitsHtml = show(mixedPace, aiLimits);
-const withoutAccount = show({...mixedPace, accounts: []}, {
-  credit_pools: [{id:"codex:b:api_credit", account:"Codex b", left:{value:12, age_s:30}}],
-  limits: {unknown:[{id:"codex:b:api_credit", account:"Codex b", window:"credit", category:"unknown", balance:12, unit:"USD"}]},
-});
-assert.match(withoutAccount, /Codex b[\s\S]*12 USD left/);
-const [beforeLimits, afterLimits = ''] = withLimitsHtml.split('id="limits-summary"');
-assert.match(beforeLimits, /Google AI plan a[\s\S]*\$63\.72 USD[\s\S]*our own end date: 2030-02-01/);
-assert.match(beforeLimits, /Google AI plan b[\s\S]*not measured[\s\S]*our own end date: 2030-02-01/);
-assert.ok(afterLimits.includes('DeepSeek'), 'non-table API limit should appear after the account table');
-assert.ok(!afterLimits.includes('Codex b'), 'table-covered weekly limit must not be repeated in boxes');
-assert.ok(!afterLimits.includes('Google AI plan b'), 'table-covered Google AI plan credit must not be repeated in boxes');
+const reading = {ageHeader: '45', receivedAt: now};
+const acctsHtml = renderAccounts(pace, reading, now, aiAccounts, {ageHeader: '0', receivedAt: now});
+const poolsInOrder = [...acctsHtml.matchAll(/data-pool="([^"]+)"/g)].map(m => m[1]);
+// Attention first: signed out (even on a 3rd server), exhausted, runs out soonest, unknown, then lasts.
+assert.deepEqual(poolsInOrder, ['agy:gemini', 'agy:claude_gpt:b', 'codex:a', 'codex:b', 'claude:b', 'claude:a']);
+assert.doesNotMatch(acctsHtml, /\bAGY\b/);
+// Standalone prepaid credit pools live in the closed Prepaid API credits list, not duplicated in accounts.
+assert.doesNotMatch(acctsHtml, /Google AI plan a|DeepSeek/);
+// Every account card starts closed and carries its plain word and times.
+const card = pool => acctsHtml.match(new RegExp(`<details[^>]*data-pool="${pool}"[^>]*>[\\s\\S]*?</details>`))[0];
+assert.doesNotMatch(acctsHtml, /<details[^>]* open\b/);
+assert.match(card('agy:gemini'), /acct-s-word is-signed-out">signed out<[\s\S]*Signed out \(peer-3\)/);
+assert.match(card('agy:claude_gpt:b'), /acct-s-word is-runs-out">runs out<[\s\S]*Used up now · full 2 Jan 10:00 UTC/);
+assert.match(card('codex:a'), /acct-s-word is-runs-out">runs out<[\s\S]*Runs out 2 Jan 04:00 · full 6 Jan 00:00 UTC/);
+assert.match(card('codex:b'), /0 credits/);
+assert.match(card('claude:b'), /acct-s-word is-unknown">unknown<[\s\S]*No reading yet/);
+assert.match(card('claude:a'), /acct-s-word is-lasts">lasts<[\s\S]*52% left · full 5 Jan 00:00 UTC/);
+
+// Stale snapshot withdraws all figures and marks reading stale; missing snapshot says why.
+const staleHtml = stripTags(renderAccounts({...pace, state: 'stale'}, reading, now, aiAccounts, {ageHeader: '0', receivedAt: now}));
+assert.match(staleHtml, /Stale reading/);
+assert.doesNotMatch(staleHtml, /52% left|Runs out 2 Jan/);
+assert.match(renderAccounts(null, reading, now, null, null), /subscription account snapshot unavailable/);
+
+// Prepaid API credits closed list shows counts, figure ages, and advances ages on tick.
+const prepaidHtml = renderPrepaidCredits(aiAccounts, now);
+assert.match(prepaidHtml, /<details class="budget-fold"[^>]*>/);
+assert.doesNotMatch(prepaidHtml, /<details[^>]* open\b/);
+assert.match(prepaidHtml, /Prepaid API credits[\s\S]*2 pools/);
+assert.match(prepaidHtml, /63\.72 USD[\s\S]*2 min old[\s\S]*Our own end date/);
+assert.match(prepaidHtml, /0\.97 USD[\s\S]*1 min old/);
+const fakeAge = {dataset: {figureAge: '60', figureReceived: String(now)}, textContent: '1 min old'};
+document.querySelectorAll = sel => sel === '[data-figure-age]' ? [fakeAge] : [];
+tickFigureAges(now + 180000);
+assert.equal(fakeAge.textContent, '4 min old');
+
+// Usage renders Pool usage and Details as closed lists without repeating prepaid API credits.
+const usageHtml = renderUsage({providers: []}, {diagnostics: {stale: false}, unattributed_in_flight: 1, pools: {}}, {state: 'ok', accounts: []});
+assert.doesNotMatch(usageHtml, /<details[^>]* open\b/);
+assert.match(usageHtml, /Pool usage[\s\S]*0 pools/);
+assert.match(usageHtml, /Details[\s\S]*1 note/);
+assert.match(usageHtml, /1 running task\(s\) recorded no subscription account/);
+assert.doesNotMatch(usageHtml, /id="limits-summary"|API account balances/);
 """
     )
 
@@ -2053,85 +2022,6 @@ const fakeAgeEl = {dataset: {figureAge: '120', figureReceived: String(t0)}, text
 document.querySelectorAll = sel => sel === '[data-figure-age]' ? [fakeAgeEl] : [];
 tickFigureAges(t0 + 180000);
 assert.equal(fakeAgeEl.textContent, '5 min old');
-""")
-
-
-def test_subscriptions_limits_block_renders_name_order_separate_routing_and_ticks_ages():
-    """Defect class: Subscriptions ranks rows by urgency instead of display name, merges forecast and routing, leaks AGY/codes, or freezes ages."""
-    _node(_DOM + _machinery_js_prelude()
-          + _page_script("subscriptions.html", until="\nconst PANELS = [")
-          + r"""
-const now = Date.parse('2030-01-01T09:00:00Z');
-Date.now = () => now;
-const aiAccounts = {
-  limits: {
-    runs_out: [
-      {id: 'agy:claude_gpt:b:weekly', account: 'AGY b Claude/GPT', window: 'weekly', kind_label: 'Weekly',
-        category: 'runs_out', exhausted: true, runs_out_at: '2030-01-01T08:58:00Z', runs_out_in_s: 0,
-        shortfall_s: 172800, comes_back_at: '2030-01-03T09:00:00Z', comes_back_kind: 'reset',
-        reading_age_s: 120, reading_source: 'provider',
-        routing: {state: 'held', reason: 'weekly_used_up', source: 'pool_status'}},
-      {id: 'codex:a:weekly', account: 'Codex a', window: 'weekly', kind_label: 'Weekly',
-        category: 'runs_out', exhausted: false, runs_out_at: '2030-01-01T11:00:00Z', runs_out_in_s: 7200,
-        forecast: 'at this speed used up on 1 Jan 11:00 UTC, 4 hours too early',
-        shortfall_s: 14400, comes_back_at: '2030-01-01T15:00:00Z', comes_back_kind: 'reset',
-        reading_age_s: 60, reading_source: 'provider',
-        routing: {state: 'admitting', reason: null, source: 'pool_status'}},
-    ],
-    unspent: [
-      {id: 'agy:gemini:b:weekly', account: 'AGY b Gemini', window: 'weekly', kind_label: 'Weekly',
-        category: 'unspent', severity: 'red', projected_left_pct: 27, forecast: 'at this speed 27 % is left over',
-        comes_back_at: '2030-01-02T09:00:00Z', comes_back_kind: 'reset',
-        reading_age_s: 120, reading_source: 'provider',
-        routing: {state: 'admitting', reason: null, source: 'pool_status'}},
-    ],
-    fine: [
-      {id: 'agy:gemini:session', account: 'AGY Gemini', window: 'session', kind_label: '5-hour',
-        category: 'fine', reading_age_s: 60, reading_source: 'provider',
-        routing: {state: 'admitting', reason: null, source: 'pool_status'}},
-    ],
-    unknown: [
-      {id: 'gemini:a:api_credit', account: 'Google AI plan a', window: 'credit', kind_label: 'Prepaid credit',
-        category: 'unknown', reason: 'burn_rate_not_measured', balance: 94.43, unit: 'USD',
-        comes_back_at: '2030-02-01T00:00:00Z', comes_back_kind: 'expiry',
-        reading_age_s: 180, reading_source: 'estimate',
-        routing: {state: 'pinned_only', reason: 'api_key_route', source: 'credit_pool'}},
-    ],
-  },
-};
-const html = renderLimitsBlock(aiAccounts, now);
-assert.doesNotMatch(html, /\bAGY\b/);
-assert.doesNotMatch(html, /weekly_used_up|burn_rate_not_measured/);
-assert.match(limitsHeadline(aiAccounts.limits), /Gemini account b \(Claude\/GPT\).*used up now/);
-const names = [...html.matchAll(/class="limit-name">([^<]+)</g)].map(match => match[1]);
-assert.deepEqual(names, ["Codex a", "Gemini account a (Gemini)", "Gemini account b (Claude/GPT)",
-  "Gemini account b (Gemini)", "Google AI plan a"]);
-// Two limits of the same account must not trade places as one runs out.
-const weekly = aiAccounts.limits.runs_out[1];
-const session = {...weekly, window: "session", kind_label: "5-hour"};
-for (const [urgent, other] of [[weekly, session], [session, weekly]]) {
-  const limits = {runs_out: [urgent], fine: [{...other, category: "fine"}]};
-  const both = renderLimitsBlock({limits}, now);
-  assert.deepEqual([...both.matchAll(/class="limit-kind">([^<]+)</g)].map(m => m[1]), ["5-hour", "Weekly"]);
-}
-assert.match(html, /Used up now/);
-assert.match(html, /Routing: held \(weekly window used up\)/);
-assert.match(html, /at this speed used up on 1 Jan 11:00 UTC, 4 hours too early/);
-assert.match(html, /Routing: admitting work now/);
-assert.match(html, /at this speed 27 % is left over/);
-assert.match(html, /Gemini account a \(Gemini\)[\s\S]*5-hour[\s\S]*Fine/);
-assert.match(html, /Unknown: burn rate not measured · \$94\.43 USD left · expires 2030-02-01 00:00Z/);
-assert.match(html, /Shared fleet allowances \(global across all projects\)/);
-
-const ageNode = {dataset: {limitAge: '60', limitReceived: String(now), limitCat: 'runs_out'}, textContent: '1 min old',
-  classes: new Set(), classList: {add(c) { ageNode.classes.add(c); }}};
-document.querySelectorAll = sel => sel === '[data-limit-age]' ? [ageNode] : [];
-tickLimitAges(now + 120000);
-assert.equal(ageNode.textContent, '3 min old');
-assert.equal(ageNode.classes.has('warn'), false);
-tickLimitAges(now + 900000);
-assert.match(ageNode.textContent, /16 min old \(stale/);
-assert.equal(ageNode.classes.has('warn'), true);
 """)
 
 
@@ -2206,7 +2096,7 @@ def test_stacked_cards_keep_line_breaks_and_block_cells_on_phone():
     assert mobile_match, "expected @media (max-width: 640px) block in machinery.css"
     mobile = mobile_match.group("body")
     assert re.search(r"\.stacked\s+td\s+br\s*\{\s*display:\s*initial\s*;", mobile), "stacked cards must restore <br> line breaks"
-    assert re.search(r"\.stacked\s+td,\s*\.stacked\s+table\.subs\s+td\s*\{[^}]*display:\s*block\s*;", mobile), (
+    assert re.search(r"\.stacked\s+td\s*\{[^}]*display:\s*block\s*;", mobile), (
         "stacked cells must be display: block, never flex, so inline links do not split into 1-letter columns"
     )
     assert not re.search(r"\.stacked\s+td\b[^}]*display:\s*flex", mobile)
