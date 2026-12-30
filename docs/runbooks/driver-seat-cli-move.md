@@ -73,8 +73,12 @@ Leave consumption to the supervisor. Stop if the supported path would drop
 a reference.
 
 The successor uses its own launcher worker identity to receive from the new
-slot. Check the returned delivery before acting. An empty inbox needs no
-acknowledgment. For each delivery, check prior effects, apply only the
+slot. Check the returned delivery before acting. A successful single
+`deliveries receive` with `"delivery": null` means there is no delivery to claim now. It
+needs no acknowledgment. If the command fails, keep the order open and
+check the recipient and worker identity before trying again.
+
+For each delivery, check prior effects, apply only the
 remaining authorized work and record the verified outcome. Acknowledge that
 delivery with its returned fence. Follow the
 [delivery rules](../../agents_extensions/shared/rules/fleet-comms-coordination.md)

@@ -34,7 +34,6 @@ from lu_machinery.agent_runtime.target_admission import (
     stored_kimi_row,
 )
 from lu_machinery.common import json_depth
-from lu_machinery.common.github_client import loads_strict_json
 from lu_machinery.control_plane.storage import (
     Authority,
     ControlPlaneUnsupportedComponentError,
@@ -403,7 +402,9 @@ def _waiting_worker(name: str) -> bool:
     return False
 
 
-def _task_standing(name: str, *, worker_only: bool = False) -> Literal["live", "settled", "unknown"] | None:
+def _task_standing(
+    name: str, *, worker_only: bool = False, include_queue: bool = True,
+) -> Literal["live", "settled", "unknown"] | None:
     """A dispatch task is live while queued, spawning or running, settled at a terminal status.
 
     ``None`` only when the store proves no task record has this id; ``unknown``
@@ -421,7 +422,7 @@ def _task_standing(name: str, *, worker_only: bool = False) -> Literal["live", "
         # The queue retires a previous run before admitting a new one. An existing record
         # takes precedence over a stale ticket, including during cancellation or settlement.
         if record is None:
-            return "live" if _waiting_worker(name) else None
+            return "live" if include_queue and _waiting_worker(name) else None
     except (OSError, ValueError, KeyError, TypeError):
         return "unknown"
     status = display_status(record) if isinstance(record, Mapping) else None
@@ -532,6 +533,8 @@ def _require_readable_recipients(names: Iterable[str]) -> None:
 
 
 def _safe_json_mapping(value: Mapping[str, Any] | None) -> dict[str, Any]:
+    from lu_machinery.common.github_client import loads_strict_json
+
     if value is None:
         return {}
     try:
@@ -2848,6 +2851,20 @@ class AuthorityService:
             reclaimed += 1
         return reclaimed
 
+    def _has_settled_recipient_tx(self) -> bool:
+        """Only a terminal task record can trigger the settled-only sweep.
+
+        Check the same open recipients under the claim transaction before
+        loading the roster. A ticket without a record cannot be terminal.
+        The full classifier still protects registered names and aliases
+        before any delivery or subscription can be removed.
+        """
+        rows = self._conn.execute(
+            """SELECT recipient FROM authority_deliveries WHERE state IN ('queued', 'running')
+               UNION SELECT recipient FROM authority_channel_subscribers"""
+        )
+        return any(_task_standing(str(row["recipient"]), include_queue=False) == "settled" for row in rows)
+
     def _reclaim_expired_deliveries_tx(
         self,
         now: str,
@@ -2917,7 +2934,7 @@ class AuthorityService:
             reclaimed += 1
         if cleanup_expired:
             self._notify_cleanup_expiry_summary_tx(cleanup_expired)
-        if cleanup_ids is None:
+        if cleanup_ids is None and self._has_settled_recipient_tx():
             roster = _load_recipient_roster()
             for row, reason in self._unreadable_deliveries_tx(roster, settled_only=True):
                 if self._stored_kimi_delivery(row):
@@ -3596,6 +3613,8 @@ class AuthorityService:
 
     @staticmethod
     def _decode_mapping(raw: object, *, field: str) -> dict[str, Any]:
+        from lu_machinery.common.github_client import loads_strict_json
+
         if not isinstance(raw, str):
             raise AuthorityServiceError(f"{field}_corrupt")
         try:

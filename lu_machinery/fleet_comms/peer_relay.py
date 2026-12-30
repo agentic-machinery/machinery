@@ -776,12 +776,14 @@ def _scope(record: Mapping[str, Any]) -> dict[str, Any]:
 
 def _scope_reply(record: Mapping[str, Any], unread_stop: Any) -> dict[str, Any]:
     """Main's ``scope`` reply; priority sits beside ``status`` so ``SCOPE_FIELDS`` stays unchanged across releases."""
-    from lu_machinery.dispatcher import queue
-
     payload: dict[str, Any] = {
         "scope": _scope(record), "status": record["status"], "worker_mail": True,
         "unread_stop": unread_stop, "content_included": False,
     }
+    if "priority" not in record:
+        return payload
+    from lu_machinery.dispatcher import queue
+
     if record.get("priority") == queue.OWNER_PRIORITY:
         payload["priority"] = queue.OWNER_PRIORITY
         if isinstance(reason := record.get("priority_reason"), str) and reason.strip():
@@ -1110,7 +1112,6 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
         resolve_active_fleet_repo,
         same_repository,
     )
-    from lu_machinery.review import record_cf_verdict as recorder
 
     verb = request["verb"]
     repo = record.get("repo")
@@ -1143,6 +1144,8 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
         child, own = _review_child(request, record)
     number, head = (child.get("pr"), child.get("pinned_head")) if child else (request.get("pr"), request["head"])
     if number is None and child is None and verb == "review-resolve":
+        from lu_machinery.review import record_cf_verdict as recorder
+
         try:
             number = recorder._pr(repository, request.get("branch", recorded), None)["number"]
         except (OSError, ValueError, KeyError, recorder.RecordError):
@@ -1259,6 +1262,8 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
                 _require_resolved_route(
                     request, record, repo, repository, number, head, hashlib.sha256(body.encode()).hexdigest())
             return _dispatch_review(request, record, body, repo, number, head, branch)
+        from lu_machinery.review import record_cf_verdict as recorder
+
         if verb == "review-budget":
             args = ["--repository", repository, "--pr", str(number)]
             if "profile" in request:
@@ -2669,7 +2674,6 @@ def _serve_coordinator(server: str, request: Mapping[str, Any], body: str, calle
 
 def _review_reply(child: dict[str, Any], *, include_result: bool = True) -> int:
     from lu_machinery.dispatcher import store
-    from lu_machinery.review import record_cf_verdict as recorder
 
     task, nonce = child["task_id"], child["run_nonce"]
     fields = ("task_id", "run_nonce", "status", "agent", "model", "resolved_model", "resolved_model_known",
@@ -2682,6 +2686,8 @@ def _review_reply(child: dict[str, Any], *, include_result: bool = True) -> int:
     elif child["status"] in {"failed", "crashed"} and child.get("provider_started_at") is None:
         reply["refusal_reason"] = _never_ran_because(child)
     if child["status"] == "done":
+        from lu_machinery.review import record_cf_verdict as recorder
+
         try:
             sealed, result = recorder._task(task, store.tasks_dir())
         except (OSError, ValueError, recorder.RecordError):

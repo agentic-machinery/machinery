@@ -14,6 +14,13 @@ from psycopg.conninfo import make_conninfo
 _PG_DSN_ENV = "LEARN_UKRAINIAN_CP_PG_DSN"
 
 
+@pytest.fixture(autouse=True)
+def isolate_peer_relay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep local fixture mail in the test store even on a placed worker."""
+    for name in ("LU_FLEET_COMMS_RELAY", "LU_FLEET_COMMS_SSH_CONFIG", "LU_PLACED_WORKTREE"):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture(scope="session")
 def fleet_comms_pg_dsn(worker_id: str) -> Iterator[str]:
     """One disposable database for every PG test in this worker process.

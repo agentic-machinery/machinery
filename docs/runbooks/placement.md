@@ -569,6 +569,16 @@ memory on main. The target is at most 300 new logins per comparable hour with no
 in mail delay. A login per poll warrants checking the launch record, directory permissions
 and whether the SSH configuration changed.
 
+In the first hour, from the deployed revision’s checkout with `LU_TASK_SCRATCH`
+set to a private scratch directory, run `"$LU_PYTHON" -I tests/fleet_comms/relay_cpu.py`.
+Read `known_59_cpu_s` against 17 seconds for 42 empty receives, 13 running review
+waits and four review dispatch plans. The original sample did not identify 11
+other requests. `with_11_scope_cpu_s` estimates the 70-call total against 20
+seconds if those were scope queries. Each row averages 20 fresh processes and
+includes waited children. This offline check replaces the forge and launch,
+so compare actual dispatch CPU separately. The default relayed mail poll interval
+remains 30 seconds when waiting only for mail and 45 seconds with a PR or review.
+
 ### Read-only helpers of a placed writer
 
 Use `dispatch --mode read-only --worktree` with the helper's agent, model, task ID and brief.

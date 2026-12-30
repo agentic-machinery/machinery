@@ -1148,14 +1148,20 @@ def test_deadline_and_lost_lease_cannot_strand_a_live_workers_stop(plane, capsys
 
 def test_settled_parents_expired_stop_cannot_strand_another_recorders_review(plane, monkeypatch):
     """The recorder can proceed for a settled parent, but a stop for the recorder still blocks."""
-    from lu_machinery.fleet_comms import authority
+    from lu_machinery.dispatcher import store
     from lu_machinery.review import record_cf_verdict as recorder
 
     parent = "task-parent"
-    monkeypatch.setattr(authority, "_recipient_standing", lambda name, _: "live_task" if name == parent else "registered")
+    tasks = store.tasks_dir()
+    tasks.mkdir(exist_ok=True, parents=True)
+
+    def set_status(name, status):
+        (tasks / f"{name}.json").write_text(json.dumps({"schema_version": 2, "task_id": name, "status": status}))
+
+    set_status(parent, "running")
+    set_status("current-recorder", "running")
     order = publish(plane, kind="stop", recipient=parent)
-    monkeypatch.setattr(authority, "_task_standing", lambda name: "settled" if name == parent else None)
-    monkeypatch.setattr(authority, "_recipient_standing", lambda name, _: "settled_task" if name == parent else "registered")
+    set_status(parent, "done")
     with AuthorityService(root=plane) as service:
         service.reclaim_expired_deliveries()
         assert service.get_delivery(order.delivery_ids[0]).state == "expired"
