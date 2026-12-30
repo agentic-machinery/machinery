@@ -1422,18 +1422,19 @@ def _brief_prompt_surprises(ctx: Any, readers: Any, owner_waits_payload: Mapping
 
 
 def _stored_pages_snapshot(ctx: Any, readers: Any, now: datetime) -> tuple[Mapping[str, Any], float] | None:
-    if readers.snapshot_store.is_snapshot_serve_mode(ctx):
-        db_path = readers.snapshot_store.resolve_snapshot_db_path(ctx)
-        rec = readers.snapshot_store.SnapshotReader(db_path).read_page_view("list") if db_path is not None else None
-        if rec is not None and not rec.unavailable and rec.status_code == 200:
-            try:
-                parsed = json_depth.loads(rec.body, max_depth=32)  # not-a-parameter: JSON nesting guard (#3973)
-            except (ValueError, RecursionError):
-                return None
-            return (parsed, max(0.0, now.timestamp() - rec.collected_at)) if isinstance(parsed, Mapping) else None
-        return None
-    stored = readers.page_life_router.stored_snapshot(ctx, schedule_refresh=False)
-    return (stored[0], stored[1]) if stored is not None and isinstance(stored[0], Mapping) else None
+    if not readers.snapshot_store.is_snapshot_serve_mode(ctx):
+        stored = readers.page_life_router.stored_snapshot(ctx, schedule_refresh=False)
+        if stored is not None and isinstance(stored[0], Mapping):
+            return (stored[0], stored[1])
+    reader = readers.snapshot_store.get_snapshot_reader(ctx)
+    rec = reader.read_page_view("list") or reader.read_snapshot("state:pages:v1")
+    if rec is not None and not rec.unavailable and rec.status_code == 200:
+        try:
+            parsed = json_depth.loads(rec.body, max_depth=32)  # not-a-parameter: JSON nesting guard (#3973)
+        except (ValueError, RecursionError):
+            return None
+        return (parsed, max(0.0, now.timestamp() - rec.collected_at)) if isinstance(parsed, Mapping) else None
+    return None
 
 
 def _iter_stored_pages(snapshot: Mapping[str, Any]) -> list[tuple[Mapping[str, Any], Mapping[str, Any]]]:
@@ -1475,24 +1476,24 @@ def _page_unread_by_owner(page: Mapping[str, Any], state: Mapping[str, Any]) -> 
 
 
 def _stored_journal_payload(ctx: Any, readers: Any) -> Mapping[str, Any] | None:
-    with readers.journal._JOURNAL_HTTP_CACHE_LOCK:
-        cached = [(ts, val) for k, (ts, val) in readers.journal._JOURNAL_HTTP_CACHE.items()
-                  if len(k) >= 4 and k[1] is None and k[2] is None and k[3] in {"24h", "7d", "30d", "all"}]
-    if cached:
-        best = max(cached, key=lambda pair: pair[0])[1]
-        return best if isinstance(best, Mapping) else None
-    if readers.snapshot_store.is_snapshot_serve_mode(ctx) and (db_path := readers.snapshot_store.resolve_snapshot_db_path(ctx)) is not None:
-        reader = readers.snapshot_store.SnapshotReader(db_path)
-        for snap_key in ("journal:default", "journal:monitor", "journal:monitor:24h:100"):
-            rec = reader.read_snapshot(snap_key)
-            if rec is None or rec.unavailable or rec.status_code != 200:
-                continue
-            try:
-                parsed = json_depth.loads(rec.body, max_depth=32)  # not-a-parameter: JSON nesting guard (#3973)
-            except (ValueError, RecursionError):
-                continue
-            if isinstance(parsed, Mapping):
-                return parsed
+    if not readers.snapshot_store.is_snapshot_serve_mode(ctx):
+        with readers.journal._JOURNAL_HTTP_CACHE_LOCK:
+            cached = [(ts, val) for k, (ts, val) in readers.journal._JOURNAL_HTTP_CACHE.items()
+                      if len(k) >= 4 and k[1] is None and k[2] is None and k[3] in {"24h", "7d", "30d", "all"}]
+        if cached:
+            best = max(cached, key=lambda pair: pair[0])[1]
+            return best if isinstance(best, Mapping) else None
+    reader = readers.snapshot_store.get_snapshot_reader(ctx)
+    for snap_key in ("journal:monitor:24h:100", "journal:monitor", "journal:default"):
+        rec = reader.read_snapshot(snap_key)
+        if rec is None or rec.unavailable or rec.status_code != 200:
+            continue
+        try:
+            parsed = json_depth.loads(rec.body, max_depth=32)  # not-a-parameter: JSON nesting guard (#3973)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(parsed, Mapping):
+            return parsed
     return None
 
 

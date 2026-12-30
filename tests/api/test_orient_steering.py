@@ -1987,6 +1987,45 @@ def test_monitor_brief_new_home_sections_and_unreadable_states(tmp_path, monkeyp
     assert unreadable_brief["unread_lessons"]["total"] is None
     assert unreadable_brief["new_since_yesterday"]["total"] is None
 
+    # Snapshot-store fallback reads page_view("list") and journal:monitor:24h:100 when in-process caches are empty.
+    from lu_machinery.api import snapshot_store
+
+    db = snapshot_store.snapshot_db_path(ctx)
+    writer = snapshot_store.SnapshotStoreWriter(db)
+    try:
+        list_body = json.dumps({
+            "availability": "ok", "collected_at": _z(_NOW),
+            "pages": [{"kind": "a1", "slug": "lesson-01", "title": "Lesson 1", "url": "/a1/lesson-01/",
+                       "published_at": _z(_NOW - timedelta(hours=1)), "row_state": 0,
+                       "versions": {"selected": {"version": "2.0", "date": _NOW.date().isoformat(), "change": "Audio fixed"}}}],
+            "row_states": [{"plan_status": "planned", "steps": [{"id": "owner_read", "status": "missing"}],
+                            "places": {"public_site": {"public": True, "state": "public", "url": "https://learn-ukrainian.github.io/a1/lesson-01/"}}}],
+        }).encode("utf-8")
+        j_body = json.dumps({
+            "availability": "available", "observed_at": _z(_NOW), "monitor": {"status": "ok"}, "total": 1, "next_offset": None,
+            "projects": [{"key": "public", "label": "Learn Ukrainian", "private": False}],
+            "entries": [{"id": 9, "type": "landed", "project": "public", "headline": "fix(a1): Fix quiz", "occurred_at": _z(_NOW - timedelta(hours=1)),
+                         "links": [{"label": "PR #99", "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/99"}]}],
+        }).encode("utf-8")
+        writer.open()
+        idx_etag = snapshot_store.compute_etag(b"{}")
+        writer.write_snapshot(
+            key="state:pages:v1", status_code=200, content_type="application/json", body=b"{}",
+            collected_at=_NOW.timestamp(), observed_at=_NOW.timestamp(), stale_after_s=300.0,
+            page_batch=snapshot_store.PageBatch(b"{}", [("list", idx_etag, list_body, snapshot_store.compute_etag(list_body))], None),
+        )
+        writer.write_snapshot(
+            key="journal:monitor:24h:100", status_code=200, content_type="application/json", body=j_body,
+            headers={}, collected_at=_NOW.timestamp(), observed_at=_NOW.timestamp(), stale_after_s=300.0,
+        )
+    finally:
+        writer.close()
+    _clear_brief_caches()
+    store_brief = orient_steering.build_brief(ctx, now=_NOW)
+    assert store_brief["unread_lessons"]["total"] == 1
+    assert store_brief["new_since_yesterday"]["total"] == 2
+    assert {i["title"] for i in store_brief["new_since_yesterday"]["items"]} == {"Lesson 1", "Fix quiz"}
+
 
 def test_monitor_brief_alerts_carry_owner_marks_and_suppress_duplicate_cto_incident(tmp_path, monkeypatch, clean_caches):
     """Defect class (#3973): brief alerts omit true-only owner marks, leak marks onto unknown warnings,
