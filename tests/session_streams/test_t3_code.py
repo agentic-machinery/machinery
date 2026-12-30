@@ -1704,6 +1704,82 @@ def test_a_changed_folder_or_one_inside_git_starts_no_cto(cto_folder, tmp_path):
     assert start().agent == "cto"
 
 
+# A byte copy of the role file that we deploy for the CTO, from learn-ukrainian.github.io at
+# cf224d029ce97ea5b91a7751ef1ebbe9cefe9641 (.github/product-consumer.pin).
+CTO_ROLE = Path(__file__).parents[1] / "fixtures/product_tree/agents_extensions/shared/agents/cto.md"
+
+
+def _agent_of(text: str) -> dict:
+    """The agent that Claude gets in --agents for a role file with this text."""
+    start = t3_code.LaneStart("m", "high", "Rules.", "cto", text, (BYPASS,), "Go.", {})
+    (word,) = [word for word in start.options() if word.startswith("--agents=")]
+    return json.loads(word.partition("=")[2])["cto"]
+
+
+def test_the_deployed_cto_role_has_the_types_that_claude_takes():
+    """Claude ends at once when a list field of --agents is a text. The deployed file says ``tools: "*"``."""
+    agent = _agent_of(CTO_ROLE.read_text())
+    lists = {key for key in agent if key in ("tools", "disallowedTools", "skills", "mcpServers")}
+    assert {"tools", "skills"} <= lists
+    for key, value in agent.items():
+        if key in lists:
+            assert isinstance(value, list) and all(isinstance(item, str) for item in value), key
+        else:
+            assert isinstance(value, str), key
+    assert agent["tools"] == ["*"]
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ('tools: "*"', {"tools": ["*"]}),
+        # Claude splits an entry of these two lists itself, with brackets.
+        ("tools: Read, Bash", {"tools": ["Read, Bash"]}),
+        ("disallowedTools: Bash(git log:*, x), Read", {"disallowedTools": ["Bash(git log:*, x), Read"]}),
+        ("tools: [Read, Bash]", {"tools": ["Read", "Bash"]}),
+        ("tools: []", {"tools": []}),
+        # It does not split an entry of this one.
+        ("skills: cto, verify", {"skills": ["cto", "verify"]}),
+        ("skills: cto verify", {"skills": ["cto", "verify"]}),
+        ("mcpServers: [sources, {own: {command: x}}]", {"mcpServers": ["sources", {"own": {"command": "x"}}]}),
+        ("maxTurns: 5", {"maxTurns": 5}),
+        ("background: true", {"background": True}),
+        ("model: m", {"model": "m"}),
+    ],
+)
+def test_a_field_of_the_role_keeps_its_meaning(line, expected):
+    """A text in a list field becomes a list that Claude reads as it reads the text in a file."""
+    agent = _agent_of(f"---\nname: cto\ndescription: x\n{line}\n---\nLead.\n")
+    del agent["prompt"]
+    assert agent == {"description": "x"} | expected
+
+
+def test_a_role_without_list_fields_gets_none():
+    """An added empty list would take every tool away."""
+    assert _agent_of("---\nname: cto\ndescription: x\n---\nLead.\n").keys() == {"description", "prompt"}
+
+
+@pytest.mark.parametrize(
+    ("line", "field", "kind"),
+    [
+        ("tools: 5", "tools", "int"),
+        ("tools:", "tools", "NoneType"),
+        ("tools: {Read: true}", "tools", "dict"),
+        ("tools: [Read, 5]", "tools", "int"),
+        ("skills: true", "skills", "bool"),
+        ("mcpServers: sources", "mcpServers", "str"),
+        ("model: 5", "model", "int"),
+        ("model: [m]", "model", "list"),
+        ("maxTurns: true", "maxTurns", "bool"),
+        ("futureField: x", "futureField", "str"),
+    ],
+)
+def test_a_role_with_an_unknown_type_is_refused_by_name(line, field, kind):
+    """Claude would end without a seat, or drop the field. The refusal names both, and no value of the role."""
+    with pytest.raises(T3ReadError, match=rf"field {field} with the type .*\b{kind}\b"):
+        _agent_of(f"---\nname: cto\ndescription: x\n{line}\n---\nLead.\n")
+
+
 RULES = "<rules-core seat=core>...</rules-core>\n\nRole."
 WORDS = ["claude", "--model", "m", "--effort", "high", "--agent", "cto", BYPASS, "--append-system-prompt", RULES, "Go."]
 
