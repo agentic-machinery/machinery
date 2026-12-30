@@ -2263,10 +2263,11 @@ class GitHubClient:
                         db.execute("SAVEPOINT pace_try")
                         github_usage.record(db, endpoint=endpoint, status=None, pool=pool, now=at)
                         rowid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
-                        prior = [r[0] for r in db.execute(
+                        rows = db.execute(
                             "SELECT at FROM usage WHERE at>? AND at<=? AND caller=? AND coalesce(outcome,'sent')='sent' "
                             "AND rowid!=? ORDER BY at ASC", (at - 60, at, caller, rowid),
-                        ).fetchall()]
+                        ).fetchall()
+                        prior = [r[0] for r in rows]
                         # Earlier tickets in pace_queue each reserve a slot ahead of this caller.
                         if len(prior) + ahead < CALLS_PER_MINUTE:
                             slot = rowid, at
