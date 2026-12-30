@@ -1194,9 +1194,15 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
 
 NAV_GROUPS: tuple[tuple[str, str, str], ...] = (
     ("home", "Home", "index.html"),
+    ("lessons", "Lessons and results", "pages.html"),
     ("projects", "Projects", "projects.html"),
-    ("budget", "Budget", "subscriptions.html"),
-    ("health", "Health", "telemetry.html"),
+    ("accounts", "Accounts", "subscriptions.html"),
+    ("agents", "Agents", "fleet.html"),
+    ("model-stats", "Model statistics and efficiency", "model-stats.html"),
+    ("servers", "Servers and problems", "telemetry.html"),
+    ("news", "News", "news.html"),
+    ("journal", "Journal", "journal.html"),
+    ("decisions", "Decisions", "retros.html"),
 )
 
 PAGE_CONTRACTS: tuple[PageContract, ...] = (
@@ -1252,8 +1258,8 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "Primary budget view; carries prepaid API credits in a closed list alongside /ai-accounts until /ai-accounts is retired.",
         "medium if a stale reading is read as current",
         "keep",
-        label="Budget",
-        nav_group="budget",
+        label="Accounts",
+        nav_group="accounts",
     ),
     PageContract(
         "ai-accounts.html",
@@ -1266,7 +1272,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "medium if a reader overlooks the age of provider or estimated figures",
         "use for fleet prepaid credit checks",
         label="AI Accounts",
-        nav_group="budget",
+        nav_group="accounts",
     ),
     PageContract(
         "fleet.html",
@@ -1291,8 +1297,8 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "transcript reading; delivery browsing and message reading live on /comms.",
         "medium if a stale reading is read as current; transcript redaction covers secrets and filesystem paths only",
         "keep",
-        label="Fleet",
-        nav_group="health",
+        label="Agents",
+        nav_group="agents",
     ),
     PageContract(
         "comms.html",
@@ -1312,7 +1318,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "medium if a stale delivery list is read as live; body redaction covers secrets and filesystem paths only",
         "keep",
         label="Comms",
-        nav_group="health",
+        nav_group="servers",
     ),
     PageContract(
         "pull-requests.html",
@@ -1342,8 +1348,8 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "Shows requests alongside the proof of work. Only the coordinator can start work.",
         "high; confirmed clicks send bounded, unverified requests",
         "keep",
-        label="Page history",
-        nav_group="projects",
+        label="Lessons and results",
+        nav_group="lessons",
     ),
     PageContract(
         "prompts.html",
@@ -1358,7 +1364,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "low; read-only, says what could not be read",
         "keep",
         label="Regular prompts",
-        nav_group="projects",
+        nav_group="agents",
     ),
     PageContract(
         "routing.html",
@@ -1374,7 +1380,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "medium if a review row's model is read as the resolver's pick",
         "keep",
         label="Routing",
-        nav_group="budget",
+        nav_group="servers",
     ),
     PageContract(
         "model-stats.html",
@@ -1391,8 +1397,8 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "/subscriptions and the machinery home.",
         "medium if a low-sample rate is read as a verdict",
         "keep",
-        label="Model statistics",
-        nav_group="budget",
+        label="Model statistics and efficiency",
+        nav_group="model-stats",
     ),
     PageContract(
         "journal.html",
@@ -1405,7 +1411,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "low; loopback-only API, read-only display with plain-text bodies",
         "keep",
         label="Journal",
-        nav_group="home",
+        nav_group="journal",
     ),
     PageContract(
         "news.html",
@@ -1418,7 +1424,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "low; loopback-only API, read-only escaped plain-text rendering with explicit untrusted external data markers",
         "keep",
         label="News",
-        nav_group="home",
+        nav_group="news",
     ),
     PageContract(
         "retros.html",
@@ -1432,8 +1438,8 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "Dedicated page for looking back at how retro decisions were delivered.",
         "low; loopback-only API, read-only display with plain-text cells",
         "keep",
-        label="Retros",
-        nav_group="home",
+        label="Decisions",
+        nav_group="decisions",
     ),
     PageContract(
         "releases.html",
@@ -1446,7 +1452,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "low; reports unknown for missing evidence",
         "keep",
         label="Releases",
-        nav_group="health",
+        nav_group="servers",
     ),
     PageContract(
         "telemetry.html",
@@ -1458,8 +1464,8 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "Dedicated Monitor UI over the telemetry query API; metric charts stay in Grafana.",
         "low; inherits /api/telemetry/v1 caller scoping (private tasks and host Grafana URLs stay behind the trusted local body-read guard) and contains no hardcoded localhost:PORT literals",
         "keep",
-        label="Health",
-        nav_group="health",
+        label="Servers and problems",
+        nav_group="servers",
     ),
 )
 

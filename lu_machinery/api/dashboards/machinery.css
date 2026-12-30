@@ -159,15 +159,26 @@ nav.pages a:hover {
   border-color: var(--line);
 }
 
-nav.pages a .nav-icon {
-  display: none;
-  width: 20px;
-  height: 20px;
-  flex: 0 0 auto;
-}
-
 nav.pages a .nav-label {
   display: inline;
+}
+
+nav.pages .nav-sub {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  padding-inline-start: 6px;
+  border-inline-start: 1px solid var(--line);
+}
+
+nav.pages a.nav-sub-link {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+nav.pages a.nav-sub-link[aria-current="page"] {
+  color: var(--link);
 }
 
 .cto-btn {
@@ -187,6 +198,21 @@ nav.pages a .nav-label {
 }
 
 .cto-btn:hover {
+  text-decoration: underline;
+}
+
+nav.pages a.nav-cto {
+  background: var(--soft);
+  border: 1px solid var(--ok);
+  color: var(--ok);
+  font-weight: 600;
+  padding: 6px 12px;
+  border-radius: 9px;
+}
+
+nav.pages a.nav-cto:hover {
+  background: var(--soft);
+  border-color: var(--ok);
   text-decoration: underline;
 }
 
@@ -333,83 +359,85 @@ nav.pages a .nav-label {
   }
 }
 
-/* ---- Phone app chrome (<= 700pt): sticky top line + thumb-reachable bottom bar ---- */
-@media (max-width: 700px) {
-  body {
-    padding-bottom: calc(68px + env(safe-area-inset-bottom, 0px));
-  }
-  .cto-btn {
-    min-height: 44px;
-    padding: 0 12px;
-    font-size: 14.5px;
-    flex: 0 0 auto;
+/* ---- Desktop left sidebar menu (>= 960px); narrow screens wrap at top ---- */
+@media (min-width: 960px) {
+  body:has(#machinery-nav) {
+    padding-left: 236px;
   }
   #machinery-nav {
     position: fixed;
+    top: 0;
     left: 0;
-    right: 0;
     bottom: 0;
-    z-index: 40;
-    width: 100%;
-    max-width: none;
-    margin: 0;
+    width: 236px;
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 16px 12px 18px;
     background: var(--card);
-    border-top: 1px solid var(--line);
-    padding: 4px 6px calc(4px + env(safe-area-inset-bottom, 0px));
-    box-shadow: 0 -2px 10px rgba(0, 0, 0, 0.06);
+    border-right: 1px solid var(--line);
+    overflow-y: auto;
   }
   #machinery-nav .nav-primary {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+  #machinery-nav a {
+    display: block;
+    padding: 7px 10px;
+    border-radius: 8px;
+    font-size: 14px;
+    line-height: 1.3;
+  }
+  #machinery-nav .nav-sub {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+    margin: 2px 0 6px 10px;
+    padding-inline-start: 10px;
+    border-inline-start: 2px solid var(--line);
+  }
+  #machinery-nav a.nav-sub-link {
+    padding: 4px 8px;
+    font-size: 13px;
+  }
+  #machinery-nav a.nav-cto {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-top: 8px;
+    width: 100%;
+    text-align: center;
+    min-height: 38px;
+  }
+  .header-nav:has(#chips:empty) {
+    display: none;
+  }
+}
+
+@media (max-width: 959px) {
+  #machinery-nav {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+    width: 100%;
+  }
+  #machinery-nav .nav-primary {
+    display: flex;
+    flex-wrap: wrap;
     gap: 4px;
     width: 100%;
   }
-  #machinery-nav .nav-product-group {
-    display: none;
-  }
-  #machinery-nav a {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 2px;
-    min-height: 48px;
-    padding: 4px 2px;
-    border-radius: 10px;
-    border: 1.5px solid transparent;
-    font-size: 11.5px;
-    line-height: 1.15;
-    font-weight: 500;
-    text-align: center;
-    white-space: nowrap;
-    position: relative;
-  }
-  #machinery-nav a .nav-icon {
-    display: block;
-    width: 20px;
-    height: 20px;
-  }
-  #machinery-nav a[aria-current="page"],
-  #machinery-nav a.in-group {
-    background: var(--soft);
-    border-color: var(--ok);
-    color: var(--ok);
-    font-weight: 700;
-  }
-  #machinery-nav a[aria-current="page"] .nav-icon,
-  #machinery-nav a.in-group .nav-icon {
-    stroke-width: 2.3;
-  }
-  #machinery-nav a[aria-current="page"]::before,
-  #machinery-nav a.in-group::before {
-    content: "";
-    position: absolute;
-    top: -5px;
-    left: 22%;
-    right: 22%;
-    height: 3px;
-    border-radius: 999px;
-    background: var(--ok);
+  #machinery-nav a.nav-cto {
+    min-height: 36px;
+    padding: 4px 12px;
+    font-size: 13.5px;
   }
 }
 
@@ -1618,32 +1646,31 @@ progress.goal-progress.is-stale::-moz-progress-bar {
 }
 
 @media (max-width: 700px) {
-  header { position: sticky; top: 0; z-index: 30; padding: 6px 12px; gap: 4px; }
+  header { position: static; padding: 8px 12px; gap: 6px; }
   header .purpose { display: none; }
-  .header-top { flex-wrap: nowrap; gap: 6px 8px; justify-content: space-between; align-items: center; }
-  .header-nav { height: 0; margin: 0; padding: 0; gap: 0; overflow: visible; }
+  .header-top { flex-wrap: wrap; gap: 6px 8px; justify-content: space-between; align-items: center; }
   .title { flex: 1 1 auto; gap: 0 6px; min-width: 0; }
   header h1 { font-size: 18px; line-height: 1.2; }
   .refresh { font-size: 12px; }
-  .theme-switch { min-width: 44px; min-height: 44px; }
+  .theme-switch { min-width: 36px; min-height: 36px; }
 }
 
 @media (max-width: 640px) {
   #machinery-version { font-size: 11px; }
-  /* Touch targets inside main stay 44 px tall; compact header controls stay on one row. */
+  /* Touch targets inside main stay 44 px tall; compact header controls stay tidy. */
   button.retry { min-height: 44px; min-width: 44px; padding: 6px 14px; }
   header button.retry { min-height: 28px; min-width: 28px; padding: 2px 8px; font-size: 11px; flex: 0 0 auto; }
   .theme-switch { min-width: 32px; min-height: 32px; padding: 0 6px; font-size: 15px; }
   nav.pages {
     flex-direction: row;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     align-items: center;
     gap: 4px;
     width: 100%;
     overflow-x: visible;
   }
-  .nav-row { flex-wrap: nowrap; flex: 0 0 auto; gap: 4px; }
-  nav.pages a { padding: 4px 8px; font-size: 13px; line-height: 1.25; white-space: nowrap; flex: 0 0 auto; }
+  .nav-row { flex-wrap: wrap; gap: 4px; }
+  nav.pages a { padding: 4px 8px; font-size: 13px; line-height: 1.25; }
   header .chips { display: none; }
   main { padding: 8px 10px; gap: 8px; }
   section { padding: 8px 10px; }

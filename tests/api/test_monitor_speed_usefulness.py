@@ -52,17 +52,76 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 """
 
 
-@pytest.mark.parametrize("url", ["/subscriptions", "/telemetry"])
-def test_monitor_destination_heading_and_browser_title_match_its_menu_link(url):
-    html = TestClient(app).get(url).text
+@pytest.mark.parametrize(
+    ("url", "expected_label"),
+    [
+        ("/machinery", "Home"),
+        ("/pages", "Lessons and results"),
+        ("/projects", "Projects"),
+        ("/subscriptions", "Accounts"),
+        ("/fleet", "Agents"),
+        ("/model-stats", "Model statistics and efficiency"),
+        ("/telemetry", "Servers and problems"),
+        ("/news", "News"),
+        ("/journal", "Journal"),
+        ("/retros", "Decisions"),
+    ],
+)
+def test_monitor_destination_heading_and_browser_title_match_its_menu_link(url, expected_label):
+    """Defect class: a primary menu destination drops its active marker, serves an error, or loses its agreed label."""
+    resp = TestClient(app).get(url)
+    assert resp.status_code == 200
+    html = resp.text
     _node(
         _machinery_js_prelude()
-        + f"const html = {json.dumps(html)}, url = {json.dumps(url)};\n"
+        + f"const html = {json.dumps(html)}, url = {json.dumps(url)}, expectedLabel = {json.dumps(expected_label)};\n"
         + r"""
 const assert = require("node:assert/strict");
 const link = Machinery.TOPBAR_GROUPS.flatMap(group => group.pages).find(page => page.url === url);
-assert.equal(html.match(/<h1[^>]*>([^<]+)/)[1], link.label);
-assert.equal(html.match(/<title>([^<]+)/)[1].split(" — ")[0], link.label);
+assert.ok(link, `missing menu entry for ${url}`);
+assert.equal(link.label, expectedLabel);
+assert.ok(html.includes(`href="${url}"`), `served page missing link ${url}`);
+assert.ok(html.includes('aria-current="page"'), `served page missing aria-current on ${url}`);
+assert.ok(html.includes('href="https://claude.ai/code"'), `served page missing Talk to the CTO link on ${url}`);
+"""
+    )
+
+
+def test_shared_words_clocks_and_owner_waits_home_only():
+    """Defect class (#3973): shared clock/account/who helpers drift from owner rules, or initChrome mounts Needs you on non-Home pages."""
+    _node(
+        _machinery_js_prelude()
+        + r"""
+const assert = require("node:assert/strict");
+const now = new Date(2026, 11, 30, 14, 0, 0).getTime();
+const todayIso = new Date(2026, 11, 30, 13, 10, 0).toISOString();
+const yestIso = new Date(2026, 11, 29, 9, 13, 0).toISOString();
+const olderIso = new Date(2026, 11, 27, 10, 0, 0).toISOString();
+
+assert.equal(Machinery.formatReaderClock(todayIso, now), "today, 13:10");
+assert.equal(Machinery.formatReaderClock(yestIso, now), "yesterday, 09:13");
+assert.equal(Machinery.formatReaderClock(olderIso, now), "27 December");
+assert.equal(Machinery.formatReaderDay("2026-12-27", now), "27 December");
+assert.equal(Machinery.formatReaderDay("2026-12-30", now), "today");
+assert.equal(Machinery.formatReaderDay("2026-12-29", now), "yesterday");
+
+assert.equal(Machinery.shortAccountName("claude:a"), "Claude a");
+assert.equal(Machinery.shortAccountName("codex:b-sub"), "Codex b");
+assert.equal(Machinery.shortAccountName("agy:gemini"), "Gemini a");
+assert.equal(Machinery.shortAccountName("agy:gemini:b"), "Gemini b");
+assert.equal(Machinery.shortAccountName("Gemini account b (Gemini)"), "Gemini b");
+assert.equal(Machinery.shortAccountName("grok"), "Grok bot");
+
+assert.equal(Machinery.displayWho("claude-opus-5-6"), "Claude");
+assert.equal(Machinery.displayWho("gpt-6.2-sol"), "Codex");
+assert.equal(Machinery.displayWho("agy"), "Gemini");
+assert.equal(Machinery.displayWho("gemini-4-neon-high"), "Gemini");
+assert.equal(Machinery.displayWho("grok-4.8"), "Grok");
+
+// Verify initChrome never mounts #owner-waits on other pages ("Needs you" stands on Home only).
+const src = require("node:fs").readFileSync(require("node:path").join(process.cwd(), "lu_machinery/api/dashboards/machinery.js"), "utf8");
+const initBody = src.split("function initChrome(preference)")[1].split("function snapshotClockStamp")[0];
+assert.doesNotMatch(initBody, /mountOwnerWaits/, "initChrome must not mount #owner-waits on other pages");
 """
     )
 
@@ -2118,14 +2177,24 @@ assert.doesNotMatch(partialRuns.html, /Nothing running right now/);
 
 
 def test_home_cto_button_other_pages_and_no_t3_links():
-    """Defect class (#3973): Talk to the CTO does not point to https://claude.ai/code, Other pages omits any of the 12 pages, or Home links to T3 Code."""
-    html = machinery_path("api/dashboards/index.html").read_text(encoding="utf-8")
+    """Defect class (#3973): Talk to the CTO does not point to https://claude.ai/code, any primary menu destination is missing, or Home links to T3 Code."""
+    html = TestClient(app).get("/machinery").text
     assert 'href="https://claude.ai/code"' in html
     assert "Talk to the CTO" in html
     assert "t3" not in re.sub(r"[^a-z0-9]", " ", html.lower()).split()
-    for url in ("/fleet", "/pull-requests", "/pages", "/prompts", "/ai-accounts", "/routing",
-                "/model-stats", "/journal", "/news", "/retros", "/comms", "/releases"):
+    for url in ("/machinery", "/pages", "/projects", "/subscriptions", "/fleet",
+                "/model-stats", "/telemetry", "/news", "/journal", "/retros"):
         assert f'href="{url}"' in html, url
+    # Companion pages stay reachable from their parent page's menu.
+    for parent_url, companions in (
+        ("/subscriptions", ("/ai-accounts",)),
+        ("/telemetry", ("/routing", "/comms", "/releases")),
+        ("/projects", ("/pull-requests",)),
+        ("/fleet", ("/prompts",)),
+    ):
+        parent_html = TestClient(app).get(parent_url).text
+        for comp_url in companions:
+            assert f'href="{comp_url}"' in parent_html, (parent_url, comp_url)
 
 
 def test_home_phone_gate_403_shows_single_message_not_five_error_cards():

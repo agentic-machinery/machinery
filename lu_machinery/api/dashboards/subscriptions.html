@@ -146,40 +146,53 @@ function accountState(row, now) {
   return {word: "unknown", cls: "is-unknown", tier: 3 + offset, sortAt: Infinity, outServers};
 }
 
-function accountTimesHtml(row, state, now, receivedAt, {wholeStale, wholeAgeUnknown, boundS}) {
+function accountTimesText(row, state, now, {wholeStale = false, wholeAgeUnknown = false, boundS = null} = {}) {
   const fullIso = row.announcedResetAt || row.resetsAt, full = !row.resetPassed && reportedDate(fullIso) ? fmtLocal(fullIso) : "";
   if (state.word === "signed out") {
     const named = state.outServers.map(s => serverLabel(s.server)).filter(Boolean);
     const prefix = named.length ? `Signed out (${named.join(", ")})` : "Signed out";
-    if (row.reading.status === "fresh" && (row.exhausted || row.verdict === "used_up")) return escapeHtml(`${prefix} · used up${full ? ` · full ${full}` : ""}`);
+    if (row.reading.status === "fresh" && (row.exhausted || row.verdict === "used_up")) return `${prefix} · used up${full ? ` · full ${full}` : ""}`;
     if (row.reading.status === "fresh" && row.verdict === "too_fast" && reportedDate(row.runsOutAt)) {
       const fullShort = full && sameLocalDay(row.runsOutAt, fullIso) ? fmtTimeOnly(fullIso) : full;
-      return escapeHtml(`Signed out · runs out ${fmtLocal(row.runsOutAt)}${fullShort ? ` · full ${fullShort}` : ""}`);
+      return `Signed out · runs out ${fmtLocal(row.runsOutAt)}${fullShort ? ` · full ${fullShort}` : ""}`;
     }
-    return escapeHtml(full ? `${prefix} · full ${full}` : row.reading.status === "missing" ? `${prefix} · no reading yet` : prefix);
+    return full ? `${prefix} · full ${full}` : row.reading.status === "missing" ? `${prefix} · no reading yet` : prefix;
   }
   if (state.word === "runs out") {
     const fullPart = full ? `full ${full}` : "refill time unknown";
-    if (row.exhausted || row.verdict === "used_up") return escapeHtml(`Used up now · ${fullPart}`);
+    if (row.exhausted || row.verdict === "used_up") return `Used up now · ${fullPart}`;
     const outDt = reportedDate(row.runsOutAt);
-    if (!outDt) return escapeHtml(`Runs out before refill · ${fullPart}`);
+    if (!outDt) return `Runs out before refill · ${fullPart}`;
     const fullShort = full && sameLocalDay(row.runsOutAt, fullIso) ? `full ${fmtTimeOnly(fullIso)}` : fullPart;
-    return escapeHtml(`${outDt.getTime() <= now ? "Expected empty" : "Runs out"} ${fmtLocal(row.runsOutAt)} · ${fullShort}`);
+    return `${outDt.getTime() <= now ? "Expected empty" : "Runs out"} ${fmtLocal(row.runsOutAt)} · ${fullShort}`;
   }
   if (state.word === "lasts") {
     const left = validPct(row.leftPct) ? (row.leftPct > 0 && row.leftPct < 1 ? "Under 1 % left" : `${Math.round(row.leftPct)} % left`) : "Lasts";
-    return escapeHtml(`${left} · ${full ? `full ${full}` : "refill time unknown"}`);
+    return `${left} · ${full ? `full ${full}` : "refill time unknown"}`;
   }
   if (row.kind === "sign_in_only") return "Sign-in only on another server";
   if (wholeStale || wholeAgeUnknown) return wholeAgeUnknown ? "Waiting for a verified check" : "Waiting for a fresh check";
   if (row.reading.status === "stale") {
     return typeof row.reading.ageS === "number" && row.reading.ageS >= boundS
-      ? `Too old to show (${ageSpanHtml(row.reading.ageS, boundS, receivedAt)})` : "Last reading is too old to show";
+      ? `Too old to show (${plainAge(row.reading.ageS)})` : "Last reading is too old to show";
   }
-  if (row.reading.status === "missing") return escapeHtml(capFirst(plainReason(row.reading.reason) || "no reading yet"));
+  if (row.reading.status === "missing") return capFirst(plainReason(row.reading.reason) || "no reading yet");
   if (row.resetPassed) return "Refill passed · waiting for next reading";
   const serverNote = row.word && row.word !== "unknown" && !/\bUTC\b/.test(row.word) ? row.word : "";
-  return escapeHtml(`${capFirst(serverNote || plainReason(row.unknownReason) || "cannot be judged")}${full ? ` · full ${full}` : ""}`);
+  return `${capFirst(serverNote || plainReason(row.unknownReason) || "cannot be judged")}${full ? ` · full ${full}` : ""}`;
+}
+
+function accountTimesHtml(row, state, now, receivedAt, opts = {}) {
+  const {wholeStale = false, wholeAgeUnknown = false, boundS = null} = opts;
+  if (
+    state.word !== "signed out" && state.word !== "runs out" && state.word !== "lasts"
+    && row.kind !== "sign_in_only" && !wholeStale && !wholeAgeUnknown
+    && row.reading.status === "stale"
+    && typeof row.reading.ageS === "number" && row.reading.ageS >= boundS
+  ) {
+    return `Too old to show (${ageSpanHtml(row.reading.ageS, boundS, receivedAt)})`;
+  }
+  return escapeHtml(accountTimesText(row, state, now, opts));
 }
 
 function accountDetails(row, now, boundS, receivedAt) {
@@ -335,7 +348,7 @@ function findAccountEntry(query, rows) {
 }
 
 function accountDetailSentence(row, state, view) {
-  const plainTimes = accountTimesHtml(row, state, view.now, view.receivedAt, view).replace(/<[^>]+>/g, "");
+  const plainTimes = accountTimesText(row, state, view.now, view);
   if (state.word === "signed out") return `${plainTimes}. Only you can sign in again.`;
   if (state.word === "runs out") return `${plainTimes}.`;
   if (state.word === "lasts") return `On track to last until refill: ${plainTimes}.`;

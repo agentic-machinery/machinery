@@ -22,26 +22,155 @@
     AGY: "Gemini",
   });
 
+  const SHORT_ACCOUNT_LABELS = Object.freeze({
+    "claude:a": "Claude a",
+    "claude:b": "Claude b",
+    "Claude a": "Claude a",
+    "Claude b": "Claude b",
+    "codex:sub": "Codex a",
+    "codex:b-sub": "Codex b",
+    "Codex a": "Codex a",
+    "Codex b": "Codex b",
+    "agy:gemini": "Gemini a",
+    "agy:gemini:b": "Gemini b",
+    "AGY Gemini": "Gemini a",
+    "AGY b Gemini": "Gemini b",
+    "Gemini account a (Gemini)": "Gemini a",
+    "Gemini account b (Gemini)": "Gemini b",
+    "agy:claude_gpt": "Gemini a (Claude/GPT)",
+    "agy:claude_gpt:b": "Gemini b (Claude/GPT)",
+    "AGY Claude/GPT": "Gemini a (Claude/GPT)",
+    "AGY b Claude/GPT": "Gemini b (Claude/GPT)",
+    "Gemini account a (Claude/GPT)": "Gemini a (Claude/GPT)",
+    "Gemini account b (Claude/GPT)": "Gemini b (Claude/GPT)",
+    "grok": "Grok bot",
+    "grok:bot": "Grok bot",
+    "Grok": "Grok bot",
+    "Grok bot": "Grok bot",
+  });
+
+  const AREA_LABELS = Object.freeze({
+    devops: "Servers and security",
+    infra: "Technical debt and hygiene",
+    machinery: "Technical debt and hygiene",
+    "tech-debt": "Technical debt and hygiene",
+    monitor: "Monitor: API and pages",
+    core: "A1 lessons",
+    "curriculum-upgrade": "A1 lessons",
+    seminars: "Folk stories",
+    folk: "Folk stories",
+    bio: "History and lives",
+    routing: "Model, account and server routing",
+    "regular-prompts": "Regular prompts",
+    films: "Our films",
+    "our-films": "Our films",
+    cto: "CTO",
+    epics: "CTO",
+    practice: "Practice Hub",
+    atlas: "Word Atlas",
+    "open-model-data": "Word-card data",
+    harness: "Corpus channels",
+    hramatka: "Hramatka",
+  });
+
   function displayAgent(agent) {
     if (typeof agent !== "string" || !agent) return agent ?? null;
     return agent.trim().toLowerCase() === "agy" ? "Gemini" : agent;
+  }
+
+  function displayWho(value) {
+    if (typeof value !== "string" || !value.trim()) return null;
+    const raw = value.trim().toLowerCase();
+    if (raw.includes("claude") || raw.includes("opus") || raw.includes("sonnet") || raw.includes("haiku")) return "Claude";
+    if (raw.includes("codex") || raw.includes("gpt") || raw.includes("openai")) return "Codex";
+    if (raw.includes("gemini") || raw === "agy" || raw.startsWith("agy:") || raw.startsWith("agy/") || raw.includes("neon") || raw.includes("hydrogen")) return "Gemini";
+    if (raw.includes("grok") || raw.includes("xai")) return "Grok";
+    return value.trim();
   }
 
   function poolDisplayLabel(label) {
     if (typeof label !== "string" || !label) return label ?? null;
     return Object.hasOwn(GEMINI_POOL_LABELS, label) ? GEMINI_POOL_LABELS[label] : label;
   }
-  // Shared top navigation bar definition: four entries (Home, Projects, Budget, Health) on every page.
-  // Secondary pages remain registered so normalizeTopBarPath highlights their parent group.
+
+  function shortAccountName(label) {
+    if (typeof label !== "string" || !label.trim()) return label ?? null;
+    const raw = label.trim();
+    if (Object.hasOwn(SHORT_ACCOUNT_LABELS, raw)) return SHORT_ACCOUNT_LABELS[raw];
+    const mapped = poolDisplayLabel(raw);
+    if (mapped && Object.hasOwn(SHORT_ACCOUNT_LABELS, mapped)) return SHORT_ACCOUNT_LABELS[mapped];
+    return mapped || raw;
+  }
+
+  function formatAreaName(value) {
+    if (typeof value !== "string" || !value.trim()) return "";
+    const raw = value.trim();
+    const key = raw.toLowerCase();
+    return Object.hasOwn(AREA_LABELS, key) ? AREA_LABELS[key] : raw;
+  }
+
+  function sameLocalDay(a, b) {
+    return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  }
+
+  function formatLocalHHMM(date) {
+    return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  }
+
+  function formatLocalDayMonth(date, ref = null) {
+    try {
+      const sameYear = !ref || date.getFullYear() === ref.getFullYear();
+      const opts = sameYear ? {day: "numeric", month: "long"} : {day: "numeric", month: "long", year: "numeric"};
+      return new Intl.DateTimeFormat("en-GB", opts).format(date);
+    } catch {
+      return `${date.getDate()} ${date.toLocaleString("en-GB", {month: "long"})}`;
+    }
+  }
+
+  function formatReaderClock(iso, now = Date.now()) {
+    const dt = toDate(iso);
+    if (!dt) return "";
+    const ref = new Date(now);
+    if (sameLocalDay(dt, ref)) return `today, ${formatLocalHHMM(dt)}`;
+    const yest = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() - 1);
+    if (sameLocalDay(dt, yest)) return `yesterday, ${formatLocalHHMM(dt)}`;
+    const tom = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() + 1);
+    if (sameLocalDay(dt, tom)) return `tomorrow, ${formatLocalHHMM(dt)}`;
+    return formatLocalDayMonth(dt, ref);
+  }
+
+  function formatReaderDay(iso, now = Date.now()) {
+    if (typeof iso !== "string" || !iso.trim()) return "";
+    const raw = iso.trim();
+    const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+    const dt = dateOnly
+      ? new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]))
+      : toDate(raw);
+    if (!dt || Number.isNaN(dt.getTime())) return "";
+    const ref = new Date(now);
+    if (sameLocalDay(dt, ref)) return "today";
+    const yest = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() - 1);
+    if (sameLocalDay(dt, yest)) return "yesterday";
+    const tom = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() + 1);
+    if (sameLocalDay(dt, tom)) return "tomorrow";
+    return formatLocalDayMonth(dt, ref);
+  }
+
+  // Shared Monitor menu definition: ten agreed entries on the left on desktop, wrapping on narrow screens.
+  // Companion pages stay reachable under their parent entry when that group is active.
   const TOPBAR_GROUPS = Object.freeze([
     Object.freeze({
       key: "home",
       label: "Home",
       pages: Object.freeze([
         Object.freeze({url: "/machinery", label: "Home", file: "index.html", aliases: Object.freeze(["/", "/index", "/index.html"])}),
-        Object.freeze({url: "/journal", label: "Journal", file: "journal.html"}),
-        Object.freeze({url: "/news", label: "News", file: "news.html"}),
-        Object.freeze({url: "/retros", label: "Retros", file: "retros.html"}),
+      ]),
+    }),
+    Object.freeze({
+      key: "lessons",
+      label: "Lessons and results",
+      pages: Object.freeze([
+        Object.freeze({url: "/pages", label: "Lessons and results", file: "pages.html"}),
       ]),
     }),
     Object.freeze({
@@ -50,28 +179,60 @@
       pages: Object.freeze([
         Object.freeze({url: "/projects", label: "Projects", file: "projects.html"}),
         Object.freeze({url: "/pull-requests", label: "Pull requests", file: "pull-requests.html"}),
-        Object.freeze({url: "/pages", label: "Page history", file: "pages.html"}),
+      ]),
+    }),
+    Object.freeze({
+      key: "accounts",
+      label: "Accounts",
+      pages: Object.freeze([
+        Object.freeze({url: "/subscriptions", label: "Accounts", file: "subscriptions.html"}),
+        Object.freeze({url: "/ai-accounts", label: "AI Accounts", file: "ai-accounts.html"}),
+      ]),
+    }),
+    Object.freeze({
+      key: "agents",
+      label: "Agents",
+      pages: Object.freeze([
+        Object.freeze({url: "/fleet", label: "Agents", file: "fleet.html"}),
         Object.freeze({url: "/prompts", label: "Regular prompts", file: "prompts.html"}),
       ]),
     }),
     Object.freeze({
-      key: "budget",
-      label: "Budget",
+      key: "model-stats",
+      label: "Model statistics and efficiency",
       pages: Object.freeze([
-        Object.freeze({url: "/subscriptions", label: "Budget", file: "subscriptions.html"}),
-        Object.freeze({url: "/ai-accounts", label: "AI Accounts", file: "ai-accounts.html"}),
-        Object.freeze({url: "/routing", label: "Routing", file: "routing.html"}),
-        Object.freeze({url: "/model-stats", label: "Model statistics", file: "model-stats.html"}),
+        Object.freeze({url: "/model-stats", label: "Model statistics and efficiency", file: "model-stats.html"}),
       ]),
     }),
     Object.freeze({
-      key: "health",
-      label: "Health",
+      key: "servers",
+      label: "Servers and problems",
       pages: Object.freeze([
-        Object.freeze({url: "/telemetry", label: "Health", file: "telemetry.html"}),
-        Object.freeze({url: "/fleet", label: "Fleet", file: "fleet.html"}),
+        Object.freeze({url: "/telemetry", label: "Servers and problems", file: "telemetry.html"}),
+        Object.freeze({url: "/routing", label: "Routing", file: "routing.html"}),
         Object.freeze({url: "/comms", label: "Comms", file: "comms.html"}),
         Object.freeze({url: "/releases", label: "Releases", file: "releases.html"}),
+      ]),
+    }),
+    Object.freeze({
+      key: "news",
+      label: "News",
+      pages: Object.freeze([
+        Object.freeze({url: "/news", label: "News", file: "news.html"}),
+      ]),
+    }),
+    Object.freeze({
+      key: "journal",
+      label: "Journal",
+      pages: Object.freeze([
+        Object.freeze({url: "/journal", label: "Journal", file: "journal.html"}),
+      ]),
+    }),
+    Object.freeze({
+      key: "decisions",
+      label: "Decisions",
+      pages: Object.freeze([
+        Object.freeze({url: "/retros", label: "Decisions", file: "retros.html"}),
       ]),
     }),
   ]);
@@ -101,20 +262,8 @@
   const CTO_URL = "https://claude.ai/code"; // not-a-parameter: owner-facing Talk to the CTO link
   const NAV_RETURN_KEY = "machinery-nav-return";
   const NAV_RESTORE_KEY = "machinery-scroll-restore";
-  const DETAIL_KINDS = Object.freeze(["project", "agent", "warning", "server", "failure", "account", "list"]);
-  const NAV_ICONS = Object.freeze({
-    home: '<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
-    projects: '<rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="4" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="6" rx="1.5"/><rect x="14" y="14" width="7" height="6" rx="1.5"/>',
-    budget: '<path d="M4 17a8 8 0 1 1 16 0"/><path d="M12 17l4-5"/><circle cx="12" cy="17" r="1.5"/>',
-    health: '<path d="M3 12h4l2.5-6 4 12 2.5-6H21"/>',
-  });
+  const DETAIL_KINDS = Object.freeze(["project", "agent", "warning", "server", "failure", "account", "list", "lesson", "page", "result", "change"]);
   let activeDetailRouter = null;
-
-  function navIconSvg(groupKey) {
-    const paths = Object.hasOwn(NAV_ICONS, groupKey) ? NAV_ICONS[groupKey] : "";
-    if (!paths) return "";
-    return `<svg class="nav-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
-  }
 
   function pageLabelForPath(pathname) {
     const norm = normalizeTopBarPath(pathname);
@@ -128,36 +277,30 @@
 
   function renderTopBarNav(pathname, extraProductHtml = "") {
     const activeUrl = normalizeTopBarPath(pathname);
-    const links = TOPBAR_GROUPS.map(group => {
+    const parts = [];
+    for (const group of TOPBAR_GROUPS) {
       const lead = group.pages[0];
       const groupActive = activeUrl !== null && group.pages.some(page => page.url === activeUrl);
       const isCurrent = lead.url === activeUrl;
       const attrs = [`data-nav-group="${escapeHtml(group.key)}"`];
       if (groupActive && !isCurrent) attrs.push('class="in-group"');
       if (isCurrent) attrs.push('aria-current="page"');
-      const attrStr = ` ${attrs.join(" ")}`;
       const sr = isCurrent ? '<span class="visually-hidden"> (current page)</span>' : "";
-      const icon = navIconSvg(group.key);
-      return `<a href="${escapeHtml(lead.url)}"${attrStr}>${icon}<span class="nav-label">${escapeHtml(group.label)}</span>${sr}</a>`;
-    }).join("");
-    const primary = `<span class="nav-row nav-primary">${links}</span>`;
-    return extraProductHtml ? `${primary}${extraProductHtml}` : primary;
-  }
-
-  function ensureCtoLink(doc, header) {
-    if (!doc || !header || typeof doc.createElement !== "function" || typeof header.querySelector !== "function") return;
-    if (header.querySelector(".cto-btn")) return;
-    const topRow = header.querySelector(".header-top, .home-bar") || header;
-    if (!topRow || typeof topRow.insertBefore !== "function") return;
-    const link = doc.createElement("a");
-    link.className = "cto-btn";
-    link.href = CTO_URL;
-    link.target = "_blank";
-    link.rel = "noopener noreferrer";
-    link.textContent = "Talk to the CTO";
-    const themeToggle = typeof topRow.querySelector === "function" ? topRow.querySelector("#theme-toggle") : null;
-    if (themeToggle && themeToggle.parentNode === topRow) topRow.insertBefore(link, themeToggle);
-    else if (typeof topRow.appendChild === "function") topRow.appendChild(link);
+      parts.push(`<a href="${escapeHtml(lead.url)}" ${attrs.join(" ")}><span class="nav-label">${escapeHtml(group.label)}</span>${sr}</a>`);
+      if (groupActive && group.pages.length > 1) {
+        const subLinks = group.pages.slice(1).map(page => {
+          const subCurrent = page.url === activeUrl;
+          const subAttrs = [`data-nav-group="${escapeHtml(group.key)}"`, 'class="nav-sub-link"'];
+          if (subCurrent) subAttrs.push('aria-current="page"');
+          const subSr = subCurrent ? '<span class="visually-hidden"> (current page)</span>' : "";
+          return `<a href="${escapeHtml(page.url)}" ${subAttrs.join(" ")}><span class="nav-label">${escapeHtml(page.label)}</span>${subSr}</a>`;
+        }).join("");
+        parts.push(`<span class="nav-sub" data-nav-sub-for="${escapeHtml(group.key)}">${subLinks}</span>`);
+      }
+    }
+    const primary = `<span class="nav-row nav-primary">${parts.join("")}</span>`;
+    const cto = `<a href="${escapeHtml(CTO_URL)}" class="cto-btn nav-cto" id="cto-chat-link" target="_blank" rel="noopener noreferrer">Talk to the CTO</a>`;
+    return extraProductHtml ? `${primary}${extraProductHtml}${cto}` : `${primary}${cto}`;
   }
 
   function mountTopBar(doc = typeof document === "object" ? document : null, pathname = null) {
@@ -171,7 +314,6 @@
         header.setAttribute("data-machinery-topbar", "");
         header.setAttribute("data-topbar-mounted", "true");
       }
-      ensureCtoLink(doc, header);
     }
     const nav = doc.getElementById("machinery-nav");
     if (!nav) return header;
@@ -482,7 +624,7 @@
         lastRenderedDetail = null;
       }
 
-      const renderer = views[route.kind];
+      const renderer = Object.hasOwn(views, route.kind) ? views[route.kind] : null;
       const spec = typeof renderer === "function"
         ? renderer(route.parts, {
           route,
@@ -1173,11 +1315,6 @@
     mountTopBar();
     mountTheme(preference);
     loadVersion();
-    if (typeof document === "object" && (
-      document.body?.hasAttribute?.("data-monitor-home")
-      || document.body?.hasAttribute?.("data-monitor-budget")
-    )) return;
-    mountOwnerWaits(fetchJson, {external: false});
   }
 
   // ---- Fetch & formatting ----
@@ -3024,7 +3161,13 @@
     pp,
     resetsInSeconds,
     displayAgent,
+    displayWho,
     poolDisplayLabel,
+    shortAccountName,
+    AREA_LABELS,
+    formatAreaName,
+    formatReaderClock,
+    formatReaderDay,
     taskAccountPool,
     signInAccount,
     signInCell,

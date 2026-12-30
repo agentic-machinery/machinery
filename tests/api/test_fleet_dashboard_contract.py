@@ -614,10 +614,27 @@ def test_all_dashboard_pages_share_single_topbar_contract_and_highlight_current_
             f"{filename}: inline <style> must not override shared header styling"
         )
 
-    # Verify Machinery.mountTopBar renders the exact same 4 navigation links across every page URL
-    # and marks aria-current on the 4 lead pages or class="in-group" on secondary pages.
+    # Verify Machinery.mountTopBar renders the 10 primary menu links in order, companion links under
+    # their active parent, and Talk to the CTO below across all 16 pages.
     page_urls = [page.url for page in PAGE_CONTRACTS]
-    lead_urls = ["/machinery", "/projects", "/subscriptions", "/telemetry"]
+    lead_urls = [
+        "/machinery",
+        "/pages",
+        "/projects",
+        "/subscriptions",
+        "/fleet",
+        "/model-stats",
+        "/telemetry",
+        "/news",
+        "/journal",
+        "/retros",
+    ]
+    companions_by_lead = {
+        "/projects": ["/pull-requests"],
+        "/subscriptions": ["/ai-accounts"],
+        "/fleet": ["/prompts"],
+        "/telemetry": ["/routing", "/comms", "/releases"],
+    }
     node_out = subprocess.run(
         [
             "node", "-e",
@@ -626,11 +643,18 @@ const assert = require("node:assert/strict");
 const M = require("./machinery.js");
 const urls = JSON.parse(process.argv[1]);
 const leadUrls = JSON.parse(process.argv[2]);
+const companionsByLead = JSON.parse(process.argv[3]);
 assert.equal(typeof M.mountTopBar, "function");
 assert.equal(typeof M.renderTopBarNav, "function");
 assert.equal(typeof M.normalizeTopBarPath, "function");
 
-const allRendered = urls.map(url => {
+const parentOf = new Map();
+for (const lead of leadUrls) {
+  parentOf.set(lead, lead);
+  for (const child of (companionsByLead[lead] || [])) parentOf.set(child, lead);
+}
+
+for (const url of urls) {
   const nav = {
     innerHTML: "",
     querySelectorAll: () => [],
@@ -651,32 +675,36 @@ const allRendered = urls.map(url => {
   assert.ok(classes.has("machinery-topbar"));
   const links = [...nav.innerHTML.matchAll(/<a href="([^"]+)"([^>]*)>([\\s\\S]*?)<\\/a>/g)]
     .map(m => ({href: m[1], attrs: m[2], inner: m[3]}));
+  const activeParent = parentOf.get(url);
+  const expectedUrls = [];
+  for (const lead of leadUrls) {
+    expectedUrls.push(lead);
+    if (lead === activeParent && companionsByLead[lead]) {
+      expectedUrls.push(...companionsByLead[lead]);
+    }
+  }
+  expectedUrls.push("https://claude.ai/code");
+  assert.deepEqual(links.map(l => l.href), expectedUrls, `wrong menu links on ${url}`);
   const current = links.filter(l => l.attrs.includes('aria-current="page"')).map(l => l.href);
   const srCurrent = links.filter(l => l.inner.includes('(current page)')).map(l => l.href);
   const inGroup = links.filter(l => l.attrs.includes('class="in-group"')).map(l => l.href);
+  assert.deepEqual(current, [url], `wrong aria-current on ${url}`);
+  assert.deepEqual(srCurrent, [url], `wrong screen-reader current marker on ${url}`);
   if (leadUrls.includes(url)) {
-    assert.deepEqual(current, [url], `wrong aria-current on ${url}`);
-    assert.deepEqual(srCurrent, [url], `wrong screen-reader current marker on ${url}`);
     assert.deepEqual(inGroup, [], `unexpected in-group on lead ${url}`);
   } else {
-    assert.deepEqual(current, [], `unexpected aria-current on secondary ${url}`);
-    assert.deepEqual(srCurrent, [], `unexpected sr current on secondary ${url}`);
-    assert.equal(inGroup.length, 1, `missing in-group parent on secondary ${url}`);
+    assert.deepEqual(inGroup, [activeParent], `missing in-group parent on companion ${url}`);
   }
-  return links.map(l => l.href);
-});
-
-for (let i = 1; i < allRendered.length; i += 1) {
-  assert.deepEqual(allRendered[i], allRendered[0], `divergent top bar link list on ${urls[i]}`);
 }
-assert.deepEqual(allRendered[0], leadUrls);
+
 assert.equal(M.normalizeTopBarPath("/"), "/machinery");
 assert.equal(M.normalizeTopBarPath("/index.html"), "/machinery");
 assert.equal(M.normalizeTopBarPath("/news.html"), "/news");
-process.stdout.write(JSON.stringify({count: allRendered[0].length, urls: allRendered[0]}));
+process.stdout.write(JSON.stringify({count: leadUrls.length, urls: leadUrls}));
 """,
             json.dumps(page_urls),
             json.dumps(lead_urls),
+            json.dumps(companions_by_lead),
         ],
         cwd=dashboards_dir,
         check=True,
@@ -685,24 +713,24 @@ process.stdout.write(JSON.stringify({count: allRendered[0].length, urls: allRend
         timeout=10,
     ).stdout
     summary = json.loads(node_out)
-    assert summary["count"] == 4
+    assert summary["count"] == 10
     assert summary["urls"] == lead_urls
 
-    # Defect class (mobile app chrome): phone <=700px keeps a sticky compact top line and fixed safe-area bottom bar.
+    # Defect class (desktop left menu, narrow wrapping menu, no phone bottom bar):
+    # desktop >=960px pins #machinery-nav to the left; narrow screens wrap at top and never pin to bottom.
     css_text = (dashboards_dir / "machinery.css").read_text(encoding="utf-8")
     assert "header.machinery-topbar" not in css_text, (
-        "machinery.css must not use higher-specificity header.machinery-topbar selector that overrides mobile @media header rule"
+        "machinery.css must not use higher-specificity header.machinery-topbar selector that overrides @media header rules"
     )
     assert re.search(
-        r"@media\s*\(max-width:\s*700px\)\s*\{\s*header\s*\{[^}]*position:\s*sticky",
+        r"@media\s*\(min-width:\s*960px\)\s*\{[\s\S]*?#machinery-nav\s*\{[^}]*position:\s*fixed[^}]*left:\s*0",
+        css_text,
+    ), "machinery.css must pin #machinery-nav at the left on desktop (>=960px)"
+    assert not re.search(
+        r"#machinery-nav\s*\{[^}]*bottom:\s*0[^}]*safe-area-inset-bottom",
         css_text,
         re.DOTALL,
-    ), "machinery.css must keep compact sticky mobile top line at <=700px"
-    assert re.search(
-        r"#machinery-nav\s*\{[^}]*position:\s*fixed[^}]*bottom:\s*0[^}]*safe-area-inset-bottom",
-        css_text,
-        re.DOTALL,
-    ), "machinery.css must pin #machinery-nav to the bottom with safe-area-inset-bottom on phone"
+    ), "phone bottom tab bar must not remain in machinery.css"
 
 
 def test_fleet_owners_panel_attention_unowned_resting_and_ledger() -> None:

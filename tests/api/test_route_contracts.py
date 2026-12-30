@@ -153,7 +153,7 @@ def test_unknown_browser_path_gets_html_404_with_nav(tmp_path):
     browser = {"accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
     assert client.get("/fleet", headers=browser).text == "<p>fleet.html</p>"
     by_file = {page.file: page for page in route_contracts.PAGE_CONTRACTS}
-    links = [by_file[lead_file].url for _, _, lead_file in route_contracts.NAV_GROUPS] + ["/"]
+    links = [by_file[lead_file].url for _, _, lead_file in route_contracts.NAV_GROUPS] + ["https://claude.ai/code", "/"]
     for path in ("/not-a-monitor-page", "/a/b/", "/fleet/", "/fleet.html/", "/machinery/", "/index.html/", "/apix", "/files-x"):
         response = client.get(path, headers=browser)
         assert (response.status_code, response.headers["content-type"]) == (404, "text/html; charset=utf-8"), path
@@ -223,11 +223,20 @@ def test_monitor_navigation_lists_the_pages_the_product_declares(tmp_path, monke
     request = Request({"type": "http", "app": SimpleNamespace(state=SimpleNamespace(product=product))})
     context = SimpleNamespace(roots=SimpleNamespace(dashboards_dir=tmp_path))
     by_file = {c.file: c for c in route_contracts.PAGE_CONTRACTS}
-    primary = [(by_file[lead_file].url, html.escape(group_label)) for _, group_label, lead_file in route_contracts.NAV_GROUPS]
-    lead_by_group = {g: f for g, _, f in route_contracts.NAV_GROUPS}
+    lead_files = {lead_file for _, _, lead_file in route_contracts.NAV_GROUPS}
+    companions_by_group: dict[str, list[route_contracts.PageContract]] = {}
+    for page in route_contracts.PAGE_CONTRACTS:
+        if page.file not in lead_files:
+            companions_by_group.setdefault(page.nav_group, []).append(page)
     for contract in route_contracts.PAGE_CONTRACTS:
-        # The shared nav lists only the four primary pages (Home, Projects, Budget, Health), nothing else.
-        expected = primary
+        # The shared nav lists the ten primary entries in order, active group's companion links, and Talk to the CTO.
+        expected: list[tuple[str, str]] = []
+        for group_key, group_label, lead_file in route_contracts.NAV_GROUPS:
+            expected.append((by_file[lead_file].url, html.escape(group_label)))
+            if group_key == contract.nav_group:
+                for comp in companions_by_group.get(group_key, []):
+                    expected.append((comp.url, html.escape(comp.label)))
+        expected.append(("https://claude.ai/code", "Talk to the CTO"))
         for path in (contract.url.lstrip("/"), "index" if contract.file == "index.html" else contract.file):
             body = main.serve_static(path, request, context).body.decode("utf-8")
             links = re.findall(r'<a href="([^"]*)"([^>]*)>(.*?)</a>', body)
@@ -238,9 +247,8 @@ def test_monitor_navigation_lists_the_pages_the_product_declares(tmp_path, monke
                 "Curriculum dashboard", "Q&amp;A &quot;x&quot;", "Blank", "ab c", "Space",
                 "Machinery", "Reports", "Notes", "Again notes", "Nul", "Tab", "Dup notes", "Dashes", "/--",
             } for _, label in stripped), path
-            expected_current = [contract.url] if contract.file == lead_by_group[contract.nav_group] else []
-            assert [href for href, attrs, _ in links if 'aria-current="page"' in attrs] == expected_current, path
-            assert [href for href, _, inner in links if "(current page)" in inner] == expected_current, path
+            assert [href for href, attrs, _ in links if 'aria-current="page"' in attrs] == [contract.url], path
+            assert [href for href, _, inner in links if "(current page)" in inner] == [contract.url], path
 
 
 def test_unusable_static_declaration_is_rejected_at_load_not_linked(tmp_path, monkeypatch):
@@ -491,8 +499,24 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
         assert response.path == dashboards / asset
     by_file = {contract.file: contract for contract in route_contracts.PAGE_CONTRACTS}
     lead_by_group = {group: lead for group, _, lead in route_contracts.NAV_GROUPS}
-    assert len(route_contracts.NAV_GROUPS) == 4
-    assert [label for _, label, _ in route_contracts.NAV_GROUPS] == ["Home", "Projects", "Budget", "Health"]
+    lead_files = set(lead_by_group.values())
+    companions_by_group: dict[str, list[route_contracts.PageContract]] = {}
+    for p in route_contracts.PAGE_CONTRACTS:
+        if p.file not in lead_files:
+            companions_by_group.setdefault(p.nav_group, []).append(p)
+    assert len(route_contracts.NAV_GROUPS) == 10
+    assert [label for _, label, _ in route_contracts.NAV_GROUPS] == [
+        "Home",
+        "Lessons and results",
+        "Projects",
+        "Accounts",
+        "Agents",
+        "Model statistics and efficiency",
+        "Servers and problems",
+        "News",
+        "Journal",
+        "Decisions",
+    ]
     assert {page.nav_group for page in route_contracts.PAGE_CONTRACTS} == set(lead_by_group)
     for page in route_contracts.PAGE_CONTRACTS:
         slug = page.url.lstrip("/")
@@ -508,16 +532,20 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
             assert main.serve_static("index", request, context).body == response.body
         else:
             assert main.serve_static(page.file, request, context).body == response.body
-        # The shared navigation is in the served HTML (no script needed): four entries (Home, Projects, Budget, Health),
-        # nothing else in the row.
+        # The shared navigation is in the served HTML (no script needed): ten primary entries in order,
+        # companion links under their active parent, and Talk to the CTO below.
         nav = re.search(r'<nav class="pages" id="machinery-nav"[^>]*>(.*?)</nav>', body, re.S)
         assert nav, page.file
         links = re.findall(r'<a href="([^"]*)"([^>]*)>(.*?)</a>', nav.group(1))
-        expected_urls = [by_file[lead].url for _, _, lead in route_contracts.NAV_GROUPS]
+        expected_urls: list[str] = []
+        for group_key, _, lead in route_contracts.NAV_GROUPS:
+            expected_urls.append(by_file[lead].url)
+            if group_key == page.nav_group:
+                expected_urls.extend(comp.url for comp in companions_by_group.get(group_key, []))
+        expected_urls.append("https://claude.ai/code")
         assert [href for href, _, _ in links] == expected_urls, page.file
-        expected_current = [page.url] if page.file == lead_by_group[page.nav_group] else []
-        assert [href for href, attrs, _ in links if 'aria-current="page"' in attrs] == expected_current, page.file
-        assert [href for href, _, inner in links if '<span class="visually-hidden"> (current page)</span>' in inner] == expected_current, page.file
+        assert [href for href, attrs, _ in links if 'aria-current="page"' in attrs] == [page.url], page.file
+        assert [href for href, _, inner in links if '<span class="visually-hidden"> (current page)</span>' in inner] == [page.url], page.file
         in_group_links = [href for href, attrs, _ in links if 'class="in-group"' in attrs]
         if page.file != lead_by_group[page.nav_group]:
             assert in_group_links == [by_file[lead_by_group[page.nav_group]].url], page.file
