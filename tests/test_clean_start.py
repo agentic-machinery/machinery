@@ -426,6 +426,11 @@ def test_run_writer_builds_isolated_home_symlinks_auth_and_uses_message_override
     assert "[skills.bundled]\nenabled = false" in config_toml
     assert 'approval_policy = "never"' in config_toml
     assert "project_doc_max_bytes = 0" in config_toml
+    assert "include_permissions_instructions = false" in config_toml
+    assert "include_environment_context = false" in config_toml
+    assert "include_environment_context_time = false" in config_toml
+    assert "include_collaboration_mode_instructions = false" in config_toml
+    assert "include_apps_instructions = false" in config_toml
     assert "[mcp_servers.sources]" in config_toml
     assert "query_wikipedia" not in config_toml
 
