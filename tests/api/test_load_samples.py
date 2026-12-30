@@ -41,10 +41,12 @@ def observed(monkeypatch):
 
 @pytest.mark.parametrize("load", [0, 19.9, 20])
 def test_below_or_at_threshold_never_scans_or_writes(tmp_path, monkeypatch, observed, load):
+    state = tmp_path / "state"
+    state.mkdir()
     monkeypatch.setattr(sampler.os, "getloadavg", lambda: (load, 30, 30))
-    assert sampler.sample(tmp_path) is False
+    assert sampler.sample(state) is False
     observed.assert_not_called()
-    assert list(tmp_path.iterdir()) == []
+    assert list(state.iterdir()) == []
 
 
 def test_above_threshold_has_only_attribution_fields(tmp_path, observed):
