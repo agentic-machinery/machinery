@@ -638,3 +638,69 @@ def test_ephemeral_app_server_count_and_page_extract_tools_thoughts_answer_token
     assert "Перевіряю наголос у словнику." in html_text
     assert "pereviryty_slovo" in html_text and "Готовий текст про том II." in html_text
     assert "Roman numerals counted as numbers: 3" in html_text
+
+
+def test_only_tools_routes_writer_and_reviewer_through_sources_layer_for_cut_from(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """clean_start --only-tools routes writer (_DynamicToolBridge) and reviewer (_resolve_mcp_server) through sources_layer so cut_from applies in English."""
+    tools_file = tmp_path / "tools-cut.json"
+    tools_file.write_text(
+        json.dumps(
+            {
+                "server": "словник",
+                "tools": [
+                    {
+                        "old_name": "query_slovnyk_me",
+                        "new_name": "словник_мережевий",
+                        "description": "Пошук.",
+                        "parameters": {"word": {"new_name": "слово", "description": "Слово."}},
+                        "cut_from": ["Значення в інших словниках"],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    class _SlovnykUpstream(_FakeUpstreamClient):
+        def call_tool(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+            self.calls.append((name, dict(arguments)))
+            txt = (
+                "**ВТС — entry for 'реально'**\n\nреально — прислівник."
+                " Значення в інших словниках Словник української мови в 11 томах"
+            )
+            return {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": txt}], "isError": False}}
+
+    fake = _SlovnykUpstream(
+        tools=[
+            {
+                "name": "query_slovnyk_me",
+                "description": "Lookup on slovnyk.me",
+                "inputSchema": {"type": "object", "properties": {"word": {"type": "string"}}, "required": ["word"]},
+            }
+        ]
+    )
+    monkeypatch.setattr(clean_start, "_sources_launch", lambda: (Path("/fake/python"), Path("/fake/sources.py")))
+    monkeypatch.setattr(clean_start, "sources_tool_sets", lambda _p: (("query_slovnyk_me", "verify_word"), ("write_entry",)))
+
+    rec_path = tmp_path / "en_bridge_rec.jsonl"
+    with clean_start._DynamicToolBridge(only_tools_file=tools_file, record_path=rec_path, upstream=fake) as bridge:
+        listed = bridge.list_dynamic_tools()
+        assert [t["name"] for t in listed] == ["query_slovnyk_me"]
+        resp = bridge.call_tool("query_slovnyk_me", {"word": "реально"})
+    ans = resp["contentItems"][0]["text"]
+    assert "entry for 'реально'" in ans
+    assert "реально — прислівник." in ans
+    assert "11 томах" not in ans
+    assert "Значення в інших словниках" not in ans
+    rec = json.loads(rec_path.read_text(encoding="utf-8").splitlines()[0])
+    assert rec["cut_chars"] > 0 and "11 томах" not in rec_path.read_text(encoding="utf-8")
+
+    srv = clean_start._resolve_mcp_server(None, only_tools_file=tools_file, record_path=rec_path)
+    assert srv.name == "sources"
+    assert "lu_machinery.ops.sources_layer" in srv.args
+    assert "--only-tools" in srv.args
+    assert srv.allowed_tools == ("query_slovnyk_me",)
+    assert "verify_word" in srv.denied_tools

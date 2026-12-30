@@ -386,3 +386,192 @@ def test_cli_stdio_roundtrip_over_fake_upstream_subprocess(tmp_path: Path) -> No
     assert json.loads(replies[2]["result"]["content"][0]["text"]) == {"стан": "добре", "word": "хата"}
     rec = json.loads(rec_path.read_text(encoding="utf-8").splitlines()[0])
     assert rec["old_tool"] == "verify_word" and rec["remaining_latin_words"] == ["word"]
+
+
+def test_cut_from_ukrainian_tools_removes_tail_from_first_marker_and_records_count_only(tmp_path: Path) -> None:
+    """Ukrainian --tools mode cuts from the earliest cut_from marker to end and records cut_chars without storing cut text."""
+    table = _make_table(
+        [
+            {
+                "old_name": "query_slovnyk_me",
+                "new_name": "словник_мережевий",
+                "description": "Пошук у словнику.",
+                "parameters": {
+                    "word": {"new_name": "слово", "description": "Слово."},
+                    "dict": {"new_name": "словник", "description": "Словник.", "values": {"втс": "vts"}},
+                },
+                "labels": {"entry for": "заголовне_слово", "URL": "посилання", "Source": "джерело"},
+                "cut_from": ["Інший маркер", "Значення в інших словниках"],
+            }
+        ]
+    )
+    vts_body = (
+        "**Великий тлумачний словник — entry for 'реально'**\n"
+        "**URL**: https://slovnyk.me/dict/vts/realno\n"
+        "**Source**: slovnyk.me\n\n"
+        "реально реа́льно Присл. до реальний 1-3), 5). Джерело: ВТС на Slovnyk.me"
+    )
+    tail = (
+        " Значення в інших словниках реально — РЕА́ЛЬНО. Програма КПРС... "
+        "Словник української мови в 11 томах Інший маркер хвіст"
+    )
+    reply = {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": vts_body + tail}], "isError": False}}
+    rec_path = tmp_path / "uk_rec.jsonl"
+    srv = sources_layer.SourcesLayerServer(table, _FakeUpstream([], {"query_slovnyk_me": reply}), record_path=rec_path, names="latin")
+
+    out = srv.call_exposed_tool("slovnyk_merezhevyi", {"слово": "реально", "словник": "втс"})
+    text = out["result"]["content"][0]["text"]
+    assert "заголовне_слово 'реально'" in text
+    assert "Присл. до реальний 1-3), 5). Джерело: ВТС на Slovnyk.me" in text
+    assert "Значення в інших словниках" not in text
+    assert "11 томах" not in text
+
+    raw_rec_line = rec_path.read_text(encoding="utf-8").splitlines()[0]
+    rec = json.loads(raw_rec_line)
+    assert rec["cut_chars"] == len(tail)
+    assert rec["sum11_outside_cut_reported"] is False
+    assert "11 томах" not in raw_rec_line
+    assert "Значення в інших словниках" not in raw_rec_line
+    assert "КПРС" not in raw_rec_line
+
+
+def test_cut_from_english_only_tools_removes_tail_without_translating_and_records_count_only(tmp_path: Path) -> None:
+    """English --only-tools mode preserves English tool names/labels while cutting cut_from tail and recording cut_chars only."""
+    table = _make_table(
+        [
+            {
+                "old_name": "query_slovnyk_me",
+                "new_name": "словник_мережевий",
+                "description": "Пошук у словнику.",
+                "parameters": {"word": {"new_name": "слово", "description": "Слово."}},
+                "labels": {"entry for": "заголовне_слово", "URL": "посилання"},
+                "cut_from": ["Значення в інших словниках"],
+            }
+        ]
+    )
+    upstream_tools = [
+        {
+            "name": "query_slovnyk_me",
+            "description": "Live single-query lookup.",
+            "inputSchema": {"type": "object", "properties": {"word": {"type": "string"}, "dict": {"type": "string"}}, "required": ["word"]},
+        },
+        {"name": "other_tool", "description": "Hidden.", "inputSchema": {"type": "object", "properties": {}}},
+    ]
+    kept_part = "**ВТС — entry for 'синтаксис'**\n**URL**: https://slovnyk.me/dict/vts/s\n\nсинтаксис — розділ граматики."
+    tail = " Значення в інших словниках синтаксис — Словник української мови в 11 томах"
+    reply = {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": kept_part + tail}], "isError": False}}
+
+    rec_path = tmp_path / "en_rec.jsonl"
+    up = _FakeUpstream(upstream_tools, {"query_slovnyk_me": reply})
+    srv = sources_layer.SourcesLayerServer(table, up, record_path=rec_path, only_tools=True)
+
+    listed = srv.list_exposed_tools()
+    assert [t["name"] for t in listed] == ["query_slovnyk_me"]
+    assert listed[0]["description"] == "Live single-query lookup."
+
+    out = srv.call_exposed_tool("query_slovnyk_me", {"word": "синтаксис", "dict": "vts"})
+    assert up.calls == [("query_slovnyk_me", {"word": "синтаксис", "dict": "vts"})]
+    text = out["result"]["content"][0]["text"]
+    assert text == kept_part
+    assert "entry for 'синтаксис'" in text
+    assert "11 томах" not in text
+
+    raw_rec_line = rec_path.read_text(encoding="utf-8").splitlines()[0]
+    rec = json.loads(raw_rec_line)
+    assert rec["tool"] == "query_slovnyk_me"
+    assert rec["cut_chars"] == len(tail)
+    assert rec["sum11_outside_cut_reported"] is False
+    assert "11 томах" not in raw_rec_line
+
+
+def test_answer_without_cut_from_marker_stays_byte_for_byte_identical() -> None:
+    """When no cut_from marker appears in the answer, both English and Ukrainian outputs stay byte-for-byte identical with cut_chars == 0."""
+    tool_base = {
+        "old_name": "query_slovnyk_me",
+        "new_name": "словник_мережевий",
+        "description": "Пошук у словнику.",
+        "parameters": {"word": {"new_name": "слово", "description": "Слово."}},
+        "labels": {"entry for": "заголовне_слово", "URL": "посилання"},
+    }
+    table_with_cut = _make_table([{**tool_base, "cut_from": ["Значення в інших словниках"]}])
+    table_without_cut = _make_table([tool_base])
+    raw_text = "**ВТС — entry for 'хата'**\n**URL**: https://slovnyk.me/dict/vts/khata\n\nхата ха́та -и, ж. Житловий будинок.   \n"
+    reply = {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": raw_text}], "isError": False}}
+
+    srv_en = sources_layer.SourcesLayerServer(table_with_cut, _FakeUpstream([], {"query_slovnyk_me": reply}), only_tools=True)
+    en_out = srv_en.call_exposed_tool("query_slovnyk_me", {"word": "хата"})
+    assert en_out["result"]["content"][0]["text"].encode("utf-8") == raw_text.encode("utf-8")
+    assert srv_en.records[-1]["cut_chars"] == 0
+
+    srv_uk_cut = sources_layer.SourcesLayerServer(table_with_cut, _FakeUpstream([], {"query_slovnyk_me": reply}), names="latin")
+    srv_uk_plain = sources_layer.SourcesLayerServer(table_without_cut, _FakeUpstream([], {"query_slovnyk_me": reply}), names="latin")
+    uk_cut = srv_uk_cut.call_exposed_tool("slovnyk_merezhevyi", {"слово": "хата"})["result"]["content"][0]["text"]
+    uk_plain = srv_uk_plain.call_exposed_tool("slovnyk_merezhevyi", {"слово": "хата"})["result"]["content"][0]["text"]
+    assert uk_cut.encode("utf-8") == uk_plain.encode("utf-8")
+    assert srv_uk_cut.records[-1]["cut_chars"] == 0
+
+
+def test_sum11_outside_cut_strips_dictionary_list_entry_or_reports_non_list() -> None:
+    """'11 томах' outside cut_from is removed when standing in a dictionary list (bullet, inline, JSON) and otherwise reported in the record."""
+    table = _make_table(
+        [
+            {
+                "old_name": "query_slovnyk_me",
+                "new_name": "словник_мережевий",
+                "description": "Пошук.",
+                "parameters": {"word": {"new_name": "слово", "description": "Слово."}},
+                "labels": {},
+            }
+        ]
+    )
+
+    with pytest.raises(ValueError, match="cut_from"):
+        _make_table([{**{"old_name": "a", "new_name": "а", "description": "д", "parameters": {}}, "cut_from": [""]}])
+
+    # 1. Bullet list of dictionaries -> entry dropped, neighbors preserved, not reported as remaining.
+    bullet_text = (
+        "Доступні словники:\n"
+        "- Великий тлумачний словник\n"
+        "- Словник української мови в 11 томах\n"
+        "- Словник української мови у 20 томах\n"
+    )
+    srv_bullet = sources_layer.SourcesLayerServer(
+        table,
+        _FakeUpstream([], {"query_slovnyk_me": {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": bullet_text}], "isError": False}}}),
+        only_tools=True,
+    )
+    res_bullet = srv_bullet.call_exposed_tool("query_slovnyk_me", {"word": "хата"})["result"]["content"][0]["text"]
+    assert "11 томах" not in res_bullet
+    assert "Великий тлумачний словник" in res_bullet and "у 20 томах" in res_bullet
+    assert srv_bullet.records[-1]["cut_chars"] > 0
+    assert srv_bullet.records[-1]["sum11_outside_cut_removed"] == 1
+    assert srv_bullet.records[-1]["sum11_outside_cut_reported"] is False
+
+    # 2. Inline slovnyk.me list without cut_from -> only the SUM-11 entry dropped.
+    inline_text = (
+        "здача зда́ча -і, ж. Лишок грошей. Джерело: ВТС на Slovnyk.me "
+        "здача — зда́ча іменник Орфографічний словник української мови "
+        "здача — ЗДА́ЧА, і, ж. Колг. Укр. Словник української мови в 11 томах "
+        "здача — Здача, -чі ж. Словник української мови Грінченка"
+    )
+    srv_inline = sources_layer.SourcesLayerServer(
+        table,
+        _FakeUpstream([], {"query_slovnyk_me": {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": inline_text}], "isError": False}}}),
+        only_tools=True,
+    )
+    res_inline = srv_inline.call_exposed_tool("query_slovnyk_me", {"word": "здача"})["result"]["content"][0]["text"]
+    assert "11 томах" not in res_inline and "Колг. Укр." not in res_inline
+    assert "Лишок грошей." in res_inline and "Словник української мови Грінченка" in res_inline
+    assert srv_inline.records[-1]["sum11_outside_cut_reported"] is False
+
+    # 3. Non-list prose mentioning "11 томах" -> kept and reported in the record.
+    prose_text = "У примітці згадано багатотомне видання в 11 томах без переліку джерел."
+    srv_prose = sources_layer.SourcesLayerServer(
+        table,
+        _FakeUpstream([], {"query_slovnyk_me": {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": prose_text}], "isError": False}}}),
+        only_tools=True,
+    )
+    res_prose = srv_prose.call_exposed_tool("query_slovnyk_me", {"word": "том"})["result"]["content"][0]["text"]
+    assert res_prose == prose_text
+    assert srv_prose.records[-1]["cut_chars"] == 0
+    assert srv_prose.records[-1]["sum11_outside_cut_reported"] is True

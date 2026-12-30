@@ -824,6 +824,19 @@ class _McpServerSpec:
         return {"name": self.name, "command": self.command, "args": list(self.args), "env": dict(self.env)}
 
 
+def _sources_layer_env() -> dict[str, str]:
+    pkg_root = str(Path(__file__).resolve().parents[2])
+    pp = [pkg_root]
+    for item in (os.environ.get("PYTHONPATH") or "").split(os.pathsep):
+        if item and (abs_item := os.path.abspath(item)) not in pp:
+            pp.append(abs_item)
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "PYTHONPATH": os.pathsep.join(pp)}
+    for key in ("LU_PRODUCT_ROOT", "LU_STATE_ROOT", "LU_HOST_CONTEXT"):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
+    return env
+
+
 def _resolve_mcp_server(
     tools_file: Path | None,
     *,
@@ -838,29 +851,24 @@ def _resolve_mcp_server(
         resolved = tools_file.resolve()
         table = sources_layer.load_tools_table(resolved)
         declared = None if names_mode == "cyrillic" else tuple(t.exposed_name(names_mode) for t in table.tools)
-        pkg_root = str(Path(__file__).resolve().parents[2])
-        pp = [pkg_root]
-        for item in (os.environ.get("PYTHONPATH") or "").split(os.pathsep):
-            if item and (abs_item := os.path.abspath(item)) not in pp:
-                pp.append(abs_item)
-        env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "PYTHONPATH": os.pathsep.join(pp)}
-        for key in ("LU_PRODUCT_ROOT", "LU_STATE_ROOT", "LU_HOST_CONTEXT"):
-            if os.environ.get(key):
-                env[key] = os.environ[key]
         args = ["-m", "lu_machinery.ops.sources_layer", "--tools", str(resolved), "--names", names_mode]
         if record_path is not None:
             args.extend(["--record", str(record_path)])
-        return _McpServerSpec(table.server_wire_name, str(Path(sys.executable)), tuple(args), env, declared)
+        return _McpServerSpec(table.server_wire_name, str(Path(sys.executable)), tuple(args), _sources_layer_env(), declared)
 
     python_bin, sources_server = _sources_launch()
     readers, writers = sources_tool_sets(sources_server)
     base_env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
     if only_tools_file is not None:
-        selected = tuple(t.old_name for t in sources_layer.load_tools_table(only_tools_file.resolve()).tools)
+        resolved = only_tools_file.resolve()
+        selected = tuple(t.old_name for t in sources_layer.load_tools_table(resolved).tools)
         if unsupported := sorted(set(selected) - set(readers)):
             raise ValueError(f"--only-tools contains non-read-only or unknown sources tools: {unsupported!r}")
         denied = tuple(sorted((set(readers) | set(writers)) - set(selected)))
-        return _McpServerSpec("sources", str(python_bin), tuple(sources_server_args(sources_server)), base_env, selected, denied)
+        args = ["-m", "lu_machinery.ops.sources_layer", "--only-tools", str(resolved)]
+        if record_path is not None:
+            args.extend(["--record", str(record_path)])
+        return _McpServerSpec("sources", str(Path(sys.executable)), tuple(args), _sources_layer_env(), selected, denied)
     return _McpServerSpec("sources", str(python_bin), tuple(sources_server_args(sources_server)), base_env, readers, writers)
 
 
@@ -957,12 +965,14 @@ class _DynamicToolBridge:
         _, sources_server = _sources_launch()
         readers, _ = sources_tool_sets(sources_server)
         if self.only_tools_file is not None:
-            selected = tuple(t.old_name for t in sources_layer.load_tools_table(self.only_tools_file).tools)
+            table = sources_layer.load_tools_table(self.only_tools_file)
+            selected = tuple(t.old_name for t in table.tools)
             if unsupported := sorted(set(selected) - set(readers)):
                 raise ValueError(f"--only-tools contains non-read-only or unknown sources tools: {unsupported!r}")
-            self._allowed_english = selected
-        else:
-            self._allowed_english = tuple(readers)
+            self._layer = sources_layer.SourcesLayerServer(table, self._upstream, record_path=self.record_path, only_tools=True)
+            self.server_name = "sources"
+            return self
+        self._allowed_english = tuple(readers)
         self._allowed_english_set = frozenset(self._allowed_english)
         self.server_name = "sources"
         return self
@@ -1455,7 +1465,7 @@ def record_codex_request(
     out, work_dir, codex_home, fake_home, files_staged = _prepare_codex_dirs(out_dir, instructions_text, files_dir)
     request_path, request_2_path = out / _REQUEST_BODY_FILE, out / _REQUEST_BODY_2_FILE
     events_path, response_path = out / _APP_SERVER_EVENTS_FILE, out / "response.txt"
-    layer_record = out / "sources_layer_record.jsonl" if tools_file is not None else None
+    layer_record = out / "sources_layer_record.jsonl" if (tools_file is not None or only_tools_file is not None) else None
 
     with _DynamicToolBridge(tools_file=tools_file, only_tools_file=only_tools_file, record_path=layer_record) as bridge:
         dynamic_tools = bridge.list_dynamic_tools()
@@ -1516,7 +1526,7 @@ def run_writer(
     (codex_home / "config.toml").write_text(_render_app_server_codex_config(), encoding="utf-8")
 
     env = {"PATH": os.environ.get("PATH") or "/usr/bin:/bin", "HOME": str(fake_home), "CODEX_HOME": str(codex_home), "LC_ALL": "C.UTF-8", **NO_RENEWAL_ENV}
-    layer_record = out / "sources_layer_record.jsonl" if tools_file is not None else None
+    layer_record = out / "sources_layer_record.jsonl" if (tools_file is not None or only_tools_file is not None) else None
     auth_link = codex_home / "auth.json"
     os.symlink(real_auth, auth_link)
     try:
@@ -1601,7 +1611,7 @@ def run_reviewer(
         raise RuntimeError("agy binary not found on PATH")
     real_token = _active_agy_token_path()
     out = _prepare_out_dir(out_dir)
-    layer_record = out / "sources_layer_record.jsonl" if tools_file is not None else None
+    layer_record = out / "sources_layer_record.jsonl" if (tools_file is not None or only_tools_file is not None) else None
     server = _resolve_mcp_server(tools_file, only_tools_file=only_tools_file, names_mode="latin", record_path=layer_record)
     work_dir, agy_home = out / "work", out / "agy-home"
     cfg_dir, app_data = agy_home / ".gemini" / "config", agy_home / ".gemini" / "antigravity-cli"

@@ -125,6 +125,10 @@ _PROTECTED_SPAN_RE = re.compile(
 _HEX_DIGEST_RE = re.compile(r"\b[0-9a-fA-F]{16,}\b")
 _PCT_ESCAPE_RE = re.compile(r"%[0-9a-fA-F]{2}")
 _LATIN_WORD_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]+(?:[_'-][A-Za-z]+)*(?:[0-9]+)?(?![A-Za-z0-9])")
+_FORBIDDEN_SUM11_TEXT = "11 томах"
+_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
+_INLINE_HEADWORD_ENTRY_RE = re.compile(r"(?:^|(?<=\s))([А-Яа-яіїєґІЇЄҐ'’ʼ-]+)\s+—\s+")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 
 def _apply_case(latin: str, *, upper: bool, all_caps: bool) -> str:
@@ -245,6 +249,7 @@ class ToolSpec:
     parameters: tuple[ParameterSpec, ...]
     labels: Mapping[str, str]
     drop: frozenset[str] = field(default_factory=frozenset)
+    cut_from: tuple[str, ...] = ()
     table_labels: Mapping[str, str] = field(default_factory=dict)
     tool_labels: Mapping[str, str] = field(default_factory=dict)
     shared_labels: Mapping[str, str] = field(default_factory=dict)
@@ -313,6 +318,14 @@ def _validate_drop(raw: object, context: str) -> frozenset[str]:
     if not isinstance(raw, list) or any(not isinstance(x, str) or not x.strip() for x in raw):
         raise ValueError(f"{context} must be a JSON list of non-empty field name strings")
     return frozenset(raw)
+
+
+def _validate_cut_from(raw: object, context: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or any(not isinstance(x, str) or not x.strip() for x in raw):
+        raise ValueError(f"{context} must be a JSON list of non-empty marker strings")
+    return tuple(raw)
 
 
 def _validate_labels(raw: object, context: str) -> dict[str, str]:
@@ -414,6 +427,7 @@ def parse_tools_table(data: object) -> ToolsTable:
 
         tool_labels = _validate_labels(entry.get("labels"), f"{ctx}.labels")
         tool_drop = _validate_drop(entry.get("drop"), f"{ctx}.drop")
+        tool_cut_from = _validate_cut_from(entry.get("cut_from"), f"{ctx}.cut_from")
         merged_labels = {**shared_labels, **tool_labels}
         effective_table_labels = {**table_fallback_labels, **merged_labels}
         specs.append(
@@ -425,6 +439,7 @@ def parse_tools_table(data: object) -> ToolsTable:
                 parameters=tuple(param_specs),
                 labels=merged_labels,
                 drop=shared_drop | tool_drop,
+                cut_from=tool_cut_from,
                 table_labels=effective_table_labels,
                 tool_labels=tool_labels,
                 shared_labels=shared_labels,
@@ -971,6 +986,240 @@ def _result_is_error(result: Mapping[str, Any]) -> bool:
     return sc.get("disposition") != "ambiguous" and sc.get("status") == "error"
 
 
+@dataclass
+class CutStats:
+    """Character cut count and forbidden-source guard counts for one tool call (never holds cut text)."""
+
+    cut_chars: int = 0
+    sum11_removed: int = 0
+    sum11_reported: bool = False
+
+
+def cut_text_from_markers(text: str, markers: Sequence[str]) -> tuple[str, int]:
+    """Leave out everything from the earliest marker in *markers* to the end of *text*.
+
+    Returns ``(kept_text, cut_chars)``. When no marker appears, *text* is returned unchanged
+    byte for byte with ``cut_chars == 0``.
+    """
+    if not text or not markers:
+        return text, 0
+    earliest: int | None = None
+    for marker in markers:
+        if not marker:
+            continue
+        idx = text.find(marker)
+        if idx != -1 and (earliest is None or idx < earliest):
+            earliest = idx
+    if earliest is None:
+        return text, 0
+    kept = text[:earliest].rstrip()
+    return kept, len(text) - len(kept)
+
+
+def _strip_sum11_inline_dict_list(line: str) -> tuple[str, int]:
+    """Drop a single entry/sentence holding ``11 томах`` when *line* lists multiple dictionaries."""
+    if _FORBIDDEN_SUM11_TEXT not in line.casefold() or line.casefold().count("словник") < 2:
+        return line, 0
+
+    matches = list(_INLINE_HEADWORD_ENTRY_RE.finditer(line))
+    if matches:
+        head_counts = Counter(m.group(1).casefold() for m in matches)
+        repeated = {h for h, cnt in head_counts.items() if cnt >= 2}
+        if repeated:
+            starts = [m.start() for m in matches if m.group(1).casefold() in repeated]
+            prefix = line[: starts[0]]
+            kept_entries: list[str] = []
+            removed = 0
+            for idx, start in enumerate(starts):
+                end = starts[idx + 1] if idx + 1 < len(starts) else len(line)
+                seg = line[start:end]
+                if _FORBIDDEN_SUM11_TEXT in seg.casefold():
+                    removed += 1
+                else:
+                    kept_entries.append(seg)
+            if removed:
+                rebuilt = (prefix + "".join(kept_entries)).rstrip()
+                return rebuilt, removed
+
+    if ";" in line:
+        parts = line.split(";")
+        if len(parts) >= 2 and sum(1 for p in parts if "словник" in p.casefold()) >= 2:
+            kept_parts = [p for p in parts if _FORBIDDEN_SUM11_TEXT not in p.casefold()]
+            removed = len(parts) - len(kept_parts)
+            if removed and kept_parts:
+                return ";".join(kept_parts), removed
+
+    sentences = _SENTENCE_SPLIT_RE.split(line)
+    if len(sentences) >= 2 and sum(1 for s in sentences if "словник" in s.casefold()) >= 2:
+        kept_sents = [s for s in sentences if _FORBIDDEN_SUM11_TEXT not in s.casefold()]
+        removed = len(sentences) - len(kept_sents)
+        if removed and kept_sents:
+            return " ".join(kept_sents), removed
+
+    return line, 0
+
+
+def _guard_sum11_text(text: str) -> tuple[str, int, int, bool]:
+    """Remove a ``11 томах`` sentence/entry when it stands in a list of dictionaries; otherwise flag it."""
+    if _FORBIDDEN_SUM11_TEXT not in text.casefold():
+        return text, 0, 0, False
+
+    lines = text.splitlines(keepends=True)
+    dict_lines = sum(1 for ln in lines if "словник" in ln.casefold())
+    has_dict_mention = dict_lines >= 1
+    removed_count = 0
+    out_lines: list[str] = []
+
+    for raw_line in lines:
+        if _FORBIDDEN_SUM11_TEXT not in raw_line.casefold():
+            out_lines.append(raw_line)
+            continue
+        if raw_line.endswith("\r\n"):
+            body, eol = raw_line[:-2], "\r\n"
+        elif raw_line.endswith("\n"):
+            body, eol = raw_line[:-1], "\n"
+        else:
+            body, eol = raw_line, ""
+        line_dicts = body.casefold().count("словник")
+        if _LIST_ITEM_RE.match(body) and has_dict_mention:
+            removed_count += 1
+            continue
+        if len(lines) >= 2 and dict_lines >= 2 and line_dicts <= 1:
+            removed_count += 1
+            continue
+        cleaned_body, inline_removed = _strip_sum11_inline_dict_list(body)
+        if inline_removed:
+            removed_count += inline_removed
+            out_lines.append(cleaned_body + eol)
+        else:
+            out_lines.append(raw_line)
+
+    cleaned = "".join(out_lines)
+    reported = _FORBIDDEN_SUM11_TEXT in cleaned.casefold()
+    return cleaned, max(0, len(text) - len(cleaned)), removed_count, reported
+
+
+def _json_contains_sum11(node: Any) -> bool:
+    if isinstance(node, str):
+        return _FORBIDDEN_SUM11_TEXT in node.casefold()
+    if isinstance(node, dict):
+        return any(_json_contains_sum11(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_json_contains_sum11(item) for item in node)
+    return False
+
+
+def _cut_json_markers(node: Any, markers: Sequence[str], stats: CutStats) -> tuple[Any, bool]:
+    if not markers:
+        return node, False
+    if isinstance(node, str):
+        kept, cut_n = cut_text_from_markers(node, markers)
+        if cut_n:
+            stats.cut_chars += cut_n
+            return kept, True
+        return node, False
+    if isinstance(node, list):
+        changed = False
+        out: list[Any] = []
+        for item in node:
+            new_item, item_changed = _cut_json_markers(item, markers, stats)
+            changed = changed or item_changed
+            out.append(new_item)
+        return (out, True) if changed else (node, False)
+    if isinstance(node, dict):
+        changed = False
+        out_dict: dict[Any, Any] = {}
+        for k, v in node.items():
+            new_v, v_changed = _cut_json_markers(v, markers, stats)
+            changed = changed or v_changed
+            out_dict[k] = new_v
+        return (out_dict, True) if changed else (node, False)
+    return node, False
+
+
+def _filter_json_for_cut_and_sum11(node: Any, markers: Sequence[str], stats: CutStats) -> tuple[Any, bool]:
+    node, cut_changed = _cut_json_markers(node, markers, stats)
+    if not _json_contains_sum11(node):
+        return node, cut_changed
+
+    def _walk(cur: Any) -> tuple[Any, bool]:
+        if isinstance(cur, list):
+            changed = False
+            kept_items: list[Any] = []
+            for item in cur:
+                if _json_contains_sum11(item):
+                    stats.cut_chars += len(item) if isinstance(item, str) else len(json.dumps(item, ensure_ascii=False))
+                    stats.sum11_removed += 1
+                    changed = True
+                else:
+                    kept_items.append(item)
+            return (kept_items, True) if changed else (cur, False)
+        if isinstance(cur, dict):
+            changed = False
+            out_dict: dict[Any, Any] = {}
+            for k, v in cur.items():
+                new_v, v_changed = _walk(v)
+                changed = changed or v_changed
+                out_dict[k] = new_v
+            return (out_dict, True) if changed else (cur, False)
+        if isinstance(cur, str):
+            cleaned, rm_chars, rm_count, reported = _guard_sum11_text(cur)
+            stats.cut_chars += rm_chars
+            stats.sum11_removed += rm_count
+            stats.sum11_reported = stats.sum11_reported or reported
+            return (cleaned, True) if cleaned != cur else (cur, False)
+        return cur, False
+
+    walked, guard_changed = _walk(node)
+    return walked, (cut_changed or guard_changed)
+
+
+def _filter_text_channel(text: str, markers: Sequence[str], stats: CutStats) -> str:
+    if text.lstrip().startswith(("{", "[")):
+        try:
+            parsed = json_depth.loads(text, max_depth=_JSON_MAX_DEPTH)
+        except (ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            filtered, changed = _filter_json_for_cut_and_sum11(parsed, markers, stats)
+            return json.dumps(filtered, ensure_ascii=False, indent=2) if changed else text
+    kept, cut_n = cut_text_from_markers(text, markers)
+    stats.cut_chars += cut_n
+    cleaned, rm_chars, rm_count, reported = _guard_sum11_text(kept)
+    stats.cut_chars += rm_chars
+    stats.sum11_removed += rm_count
+    stats.sum11_reported = stats.sum11_reported or reported
+    return cleaned
+
+
+def filter_tool_result(result: Mapping[str, Any], spec: ToolSpec) -> tuple[dict[str, Any], CutStats]:
+    """Apply ``cut_from`` and the ``11 томах`` guard without translating labels (used by both languages)."""
+    content_stats = CutStats()
+    out: dict[str, Any] = {}
+    if isinstance(raw_content := result.get("content"), list):
+        out["content"] = [
+            {**item, "text": _filter_text_channel(item["text"], spec.cut_from, content_stats)}
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
+            else item
+            for item in raw_content
+        ]
+    else:
+        out["content"] = []
+
+    sc_stats = CutStats()
+    if result.get("structuredContent") is not None:
+        filtered_sc, _ = _filter_json_for_cut_and_sum11(result["structuredContent"], spec.cut_from, sc_stats)
+        out["structuredContent"] = filtered_sc
+
+    out["isError"] = bool(result.get("isError") is True)
+    combined = CutStats(
+        cut_chars=max(content_stats.cut_chars, sc_stats.cut_chars),
+        sum11_removed=max(content_stats.sum11_removed, sc_stats.sum11_removed),
+        sum11_reported=content_stats.sum11_reported or sc_stats.sum11_reported,
+    )
+    return out, combined
+
+
 def transform_tool_result(
     result: Mapping[str, Any],
     spec: ToolSpec,
@@ -978,11 +1227,17 @@ def transform_tool_result(
     names: str = "latin",
     dropped_counts: Counter[str] | None = None,
     missing_labels: Counter[str] | None = None,
+    cut_stats: CutStats | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Transform a ``tools/call`` result using *spec* and return ``(result, remaining_latin_words)``."""
-    is_error = _result_is_error(result)
+    """Apply cuts/guards and transform a ``tools/call`` result using *spec*; return ``(result, remaining_latin_words)``."""
+    filtered, stats = filter_tool_result(result, spec)
+    if cut_stats is not None:
+        cut_stats.cut_chars = stats.cut_chars
+        cut_stats.sum11_removed = stats.sum11_removed
+        cut_stats.sum11_reported = stats.sum11_reported
+    is_error = _result_is_error(filtered)
     out: dict[str, Any] = {"content": []}
-    if isinstance(raw_content := result.get("content"), list):
+    if isinstance(raw_content := filtered.get("content"), list):
         out["content"] = [
             {
                 **item,
@@ -994,16 +1249,16 @@ def transform_tool_result(
             else item
             for item in raw_content
         ]
-    if result.get("structuredContent") is not None:
+    if filtered.get("structuredContent") is not None:
         out["structuredContent"] = transform_json_value(
-            result["structuredContent"],
+            filtered["structuredContent"],
             spec,
             is_error=is_error,
             names=names,
             dropped_counts=dropped_counts,
             missing_labels=missing_labels,
         )
-    out["isError"] = bool(result.get("isError") is True)
+    out["isError"] = bool(filtered.get("isError") is True)
     return out, extract_result_latin_words(out)
 
 
@@ -1241,6 +1496,7 @@ class SourcesLayerServer:
         *,
         record_path: Path | None = None,
         names: str = "latin",
+        only_tools: bool = False,
     ) -> None:
         if names not in _NAME_MODES:
             raise ValueError(f"names must be one of {sorted(_NAME_MODES)}, got {names!r}")
@@ -1248,6 +1504,7 @@ class SourcesLayerServer:
         self.upstream = upstream
         self.record_path = record_path
         self.names = names
+        self.only_tools = only_tools
         self.records: list[dict[str, Any]] = []
         self._exposed_tools_cache: list[dict[str, Any]] | None = None
 
@@ -1276,7 +1533,10 @@ class SourcesLayerServer:
         for spec in self.table.tools:
             if spec.old_name not in by_name:
                 raise UpstreamError(f"configured tool {spec.old_name!r} is missing from upstream sources server")
-            exposed.append(build_exposed_tool(by_name[spec.old_name], spec, names=self.names))
+            if self.only_tools:
+                exposed.append(by_name[spec.old_name])
+            else:
+                exposed.append(build_exposed_tool(by_name[spec.old_name], spec, names=self.names))
         self._exposed_tools_cache = exposed
         return exposed
 
@@ -1312,14 +1572,16 @@ class SourcesLayerServer:
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
         if method == "initialize":
             proto = params.get("protocolVersion")
+            srv_name = "sources" if self.only_tools else self.table.server_wire_name
+            srv_inst = "sources" if self.only_tools else self.table.server_display_name
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
                     "protocolVersion": proto if isinstance(proto, str) and proto else _DEFAULT_PROTOCOL_VERSION,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": self.table.server_wire_name, "version": _SERVER_VERSION},
-                    "instructions": self.table.server_display_name,
+                    "serverInfo": {"name": srv_name, "version": _SERVER_VERSION},
+                    "instructions": srv_inst,
                 },
             }
         if method == "tools/list":
@@ -1333,19 +1595,27 @@ class SourcesLayerServer:
 
     def _handle_tools_call(self, req_id: Any, params: Mapping[str, Any]) -> dict[str, Any]:
         tool_name = params.get("name")
-        spec = self.table.tool_by_exposed_name(tool_name, self.names) if isinstance(tool_name, str) else None
+        if not isinstance(tool_name, str):
+            spec = None
+        elif self.only_tools:
+            spec = self.table.by_old_name.get(tool_name)
+        else:
+            spec = self.table.tool_by_exposed_name(tool_name, self.names)
         if spec is None:
             return self._rpc_error(req_id, -32601, f"Unknown tool: {tool_name}")
         raw_args = {} if params.get("arguments") is None else params.get("arguments")
         if not isinstance(raw_args, dict):
             return self._rpc_error(req_id, -32602, "Tool arguments must be an object")
 
-        upstream_args: dict[str, Any] = {}
-        for arg_k, arg_v in raw_args.items():
-            if not isinstance(arg_k, str) or arg_k not in spec.param_by_new:
-                return self._rpc_error(req_id, -32602, f"Unknown parameter: {arg_k}")
-            pspec = spec.param_by_new[arg_k]
-            upstream_args[pspec.old_name] = pspec.translate_inbound(arg_v)
+        if self.only_tools:
+            upstream_args = dict(raw_args)
+        else:
+            upstream_args = {}
+            for arg_k, arg_v in raw_args.items():
+                if not isinstance(arg_k, str) or arg_k not in spec.param_by_new:
+                    return self._rpc_error(req_id, -32602, f"Unknown parameter: {arg_k}")
+                pspec = spec.param_by_new[arg_k]
+                upstream_args[pspec.old_name] = pspec.translate_inbound(arg_v)
 
         try:
             upstream_reply = self.upstream.call_tool(spec.old_name, upstream_args)
@@ -1363,16 +1633,29 @@ class SourcesLayerServer:
 
         dropped_counts: Counter[str] = Counter()
         missing_labels: Counter[str] = Counter()
-        transformed, latin_words = transform_tool_result(
-            raw_result, spec, names=self.names, dropped_counts=dropped_counts, missing_labels=missing_labels
-        )
+        cut_stats = CutStats()
+        if self.only_tools:
+            transformed, cut_stats = filter_tool_result(raw_result, spec)
+            latin_words = extract_result_latin_words(transformed)
+        else:
+            transformed, latin_words = transform_tool_result(
+                raw_result,
+                spec,
+                names=self.names,
+                dropped_counts=dropped_counts,
+                missing_labels=missing_labels,
+                cut_stats=cut_stats,
+            )
         self._append_record(
             {
-                "tool": spec.exposed_name(self.names),
+                "tool": spec.old_name if self.only_tools else spec.exposed_name(self.names),
                 "cyrillic_name": spec.display_name,
                 "latin_name": spec.wire_name,
                 "old_tool": spec.old_name,
                 "is_error": _result_is_error(raw_result),
+                "cut_chars": cut_stats.cut_chars,
+                "sum11_outside_cut_removed": cut_stats.sum11_removed,
+                "sum11_outside_cut_reported": cut_stats.sum11_reported,
                 "dropped_count": sum(dropped_counts.values()),
                 "dropped_fields": dict(dropped_counts.most_common()),
                 "missing_labels": sorted(missing_labels),
@@ -1433,7 +1716,15 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         prog="python -m lu_machinery.ops.sources_layer",
         description="Ukrainian stdio MCP layer over the existing sources dictionary server.",
     )
-    parser.add_argument("--tools", required=True, type=Path, help="Path to the JSON tools table.")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--tools", type=Path, default=None, help="Path to the JSON tools table (Ukrainian layer).")
+    mode.add_argument(
+        "--only-tools",
+        dest="only_tools",
+        type=Path,
+        default=None,
+        help="Path to the JSON tools table (English passthrough with cut_from and forbidden-source guard).",
+    )
     parser.add_argument("--names", choices=("cyrillic", "latin"), default="latin", help="Wire tool name script.")
     parser.add_argument("--record", type=Path, default=None, help=f"Optional JSONL tool-call log (or set {_RECORD_ENV}).")
     parser.add_argument("--upstream-cmd", nargs="+", default=None, help="Optional explicit stdio command for upstream sources.")
@@ -1442,9 +1733,10 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
-    table = load_tools_table(args.tools)
+    only_tools = args.only_tools is not None
+    table = load_tools_table(args.only_tools if only_tools else args.tools)
     record_path = args.record or (Path(os.environ[_RECORD_ENV]) if os.environ.get(_RECORD_ENV) else None)
-    server = SourcesLayerServer(table, _build_upstream(args), record_path=record_path, names=args.names)
+    server = SourcesLayerServer(table, _build_upstream(args), record_path=record_path, names=args.names, only_tools=only_tools)
     return server.serve_stdio()
 
 
