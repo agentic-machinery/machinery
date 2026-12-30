@@ -307,6 +307,7 @@ tests/ops/test_page_browser.py
 tests/ops/test_page_conditions.py
 tests/ops/test_page_proof.py
 tests/ops/test_page_proof_links.py
+tests/ops/test_page_proof_text_repair.py
 tests/ops/test_page_runner.py
 tests/ops/test_page_public.py
 tests/ops/test_page_state.py
