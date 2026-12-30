@@ -31,19 +31,22 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
-  <section class="wide" id="subs" aria-labelledby="subs-title">
-    <h2 id="subs-title">Accounts <span class="age" id="brief-pace-age"></span></h2>
-    <p id="brief-pace-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
-    <div id="brief-pace-content">Loading…</div>
-  </section>
-  <section class="wide stacked budget-folds" id="budget-lists" aria-label="More budget details">
-    <div id="prepaid-credits-content"></div>
-    <p id="usage-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
-    <div id="usage-content">Loading…</div>
-    <p id="voice-limits-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
-    <div id="voice-limits-content">Loading…</div>
-    <div id="computers-content"></div>
-  </section>
+  <div id="budget-overview">
+    <section class="wide" id="subs" aria-labelledby="subs-title">
+      <h2 id="subs-title">Accounts <span class="age" id="brief-pace-age"></span></h2>
+      <p id="brief-pace-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+      <div id="brief-pace-content">Loading…</div>
+    </section>
+    <section class="wide stacked budget-folds" id="budget-lists" aria-label="More budget details">
+      <div id="prepaid-credits-content"></div>
+      <p id="usage-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+      <div id="usage-content">Loading…</div>
+      <p id="voice-limits-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+      <div id="voice-limits-content">Loading…</div>
+      <div id="computers-content"></div>
+    </section>
+  </div>
+  <div id="budget-detail" class="detail-host" hidden></div>
 </main>
 <script>
 "use strict";
@@ -51,6 +54,7 @@ const {
   escapeHtml, toDate, validPct, pct, table, td, text, unknown, readingState, subscriptionChips,
   PLAN_PROBLEMS, createPanelRunner, poolDisplayLabel, accountPanel,
   accountRowsFromBriefPace, fetchJson, replaceHtmlPreservingFocus,
+  detailHref, createDetailRouter,
 } = Machinery;
 
 const labelAccount = v => (typeof poolDisplayLabel === "function" ? poolDisplayLabel(v) : v);
@@ -248,8 +252,10 @@ function accountDetails(row, now, boundS, receivedAt) {
   return {leftShort, leftDetail, speed, speedShort, inUseShort, inUseDetail, fiveHour, creditShort, creditLines, plan, signInShort, signInLines, reset, checkedShort, checkedDetail};
 }
 
-function renderAccounts(pace, reading, now, credits, creditReading) {
-  if (!Array.isArray(pace?.accounts)) return '<p class="muted">The accounts could not be read.</p>';
+let latestAccountView = {loaded: false, rows: [], boundS: null, receivedAt: Date.now(), wholeStale: false, wholeAgeUnknown: false, now: Date.now()};
+
+function buildAccountView(pace, reading, now, credits, creditReading) {
+  if (!Array.isArray(pace?.accounts)) return null;
   const snapAge = Machinery.panelAgeSeconds(reading, now);
   const origAge = typeof pace.age_s === "number" && Number.isFinite(pace.age_s) ? pace.age_s : 0;
   const elapsed = snapAge === null ? null : Math.max(0, snapAge - origAge, reading?._elapsedS || 0);
@@ -279,36 +285,125 @@ function renderAccounts(pace, reading, now, credits, creditReading) {
     return {row: enriched, state: accountState(enriched, now)};
   }).sort((a, b) => a.state.tier - b.state.tier || a.state.sortAt - b.state.sortAt
     || String(labelAccount(a.row.account)).localeCompare(String(labelAccount(b.row.account))));
-
   const wholeAgeS = snapAge !== null ? snapAge : (typeof pace.age_s === "number" && Number.isFinite(pace.age_s) ? pace.age_s : null);
+  return {rows, boundS, receivedAt: model.receivedAt, wholeStale, wholeAgeUnknown, wholeAgeS, paceState: pace.state, now};
+}
+
+function accountRowLinkHtml(entry, view) {
+  const {row, state} = entry;
+  const {now, boundS, receivedAt, wholeStale, wholeAgeUnknown} = view;
+  const name = labelAccount(row.account), d = accountDetails(row, now, boundS, receivedAt);
+  const href = typeof detailHref === "function" ? detailHref("", "account", row.pool || name) : `#account/${encodeURIComponent(row.pool || name)}`;
+  return `<a class="acct-card acct-row-link ${state.cls}" data-pool="${escapeHtml(row.pool || "")}" data-detail-key="${escapeHtml(`acct-${row.pool || name}`)}" href="${escapeHtml(href)}">`
+    + `<span class="acct-summary"><span class="acct-s-name">${escapeHtml(name)}</span>`
+    + `<span class="acct-s-word ${state.cls}">${escapeHtml(state.word)}</span>`
+    + `<span class="acct-s-times">${accountTimesHtml(row, state, now, receivedAt, {wholeStale, wholeAgeUnknown, boundS})}</span>`
+    + [d.leftShort, d.speedShort, d.inUseShort, d.fiveHour.split(" · ")[0], d.creditShort, d.plan.split(" (")[0], d.signInShort]
+      .map(v => `<span class="acct-s-col">${escapeHtml(v)}</span>`).join("")
+    + `<span class="acct-s-col">${d.checkedShort}</span></span></a>`;
+}
+
+function renderAccounts(pace, reading, now, credits, creditReading) {
+  const view = buildAccountView(pace, reading, now, credits, creditReading);
+  if (!view) {
+    latestAccountView = {loaded: true, rows: [], boundS: null, receivedAt: now, wholeStale: false, wholeAgeUnknown: false, now};
+    return '<p class="muted">The accounts could not be read.</p>';
+  }
+  latestAccountView = {loaded: true, ...view};
+  const {rows, boundS, wholeStale, wholeAgeUnknown, wholeAgeS, paceState} = view;
   const notice = wholeStale
     ? `<p class="budget-notice is-stale">The last check is too old to show${wholeAgeS !== null && wholeAgeS >= boundS ? ` (${ageSpanHtml(wholeAgeS, boundS, now)})` : ""} — figures withheld until refreshed.</p>`
     : wholeAgeUnknown ? '<p class="budget-notice is-stale">Could not confirm when this was checked — figures withheld until refreshed.</p>'
-    : pace.state === "partial" ? '<p class="budget-notice">Some accounts could not be read.</p>' : "";
+    : paceState === "partial" ? '<p class="budget-notice">Some accounts could not be read.</p>' : "";
   if (!rows.length) return notice + '<p class="muted">No active accounts reported.</p>';
   const head = '<div class="acct-grid-head" aria-hidden="true">'
     + ["Account", "Status", "Runs out & full again", "Week left", "Speed", "In use", "5-hour", "Credit", "Plan", "Sign-in", "Checked"]
       .map(h => `<span>${escapeHtml(h)}</span>`).join("") + "</div>";
-  const cards = rows.map(({row, state}) => {
-    const name = labelAccount(row.account), d = accountDetails(row, now, boundS, model.receivedAt);
-    const notes = [row.word && row.word !== "unknown" && !/\bUTC\b/.test(row.word) ? capFirst(row.word) : "",
-      row.routingHeld ? `Held: ${row.routingHeld}` : "", row.planProblem ? `Plan not used: ${row.planProblem}` : "",
-      row.watchOnly ? "Watched only — no fleet work runs here" : ""].filter(Boolean);
-    return `<details class="acct-card ${state.cls}" data-pool="${escapeHtml(row.pool || "")}" data-detail-key="${escapeHtml(`acct-${row.pool || name}`)}">`
-      + `<summary class="acct-summary"><span class="acct-s-name">${escapeHtml(name)}</span>`
-      + `<span class="acct-s-word ${state.cls}">${escapeHtml(state.word)}</span>`
-      + `<span class="acct-s-times">${accountTimesHtml(row, state, now, model.receivedAt, {wholeStale, wholeAgeUnknown, boundS})}</span>`
-      + [d.leftShort, d.speedShort, d.inUseShort, d.fiveHour.split(" · ")[0], d.creditShort, d.plan.split(" (")[0], d.signInShort]
-        .map(v => `<span class="acct-s-col">${escapeHtml(v)}</span>`).join("")
-      + `<span class="acct-s-col">${d.checkedShort}</span></summary>`
-      + `<div class="acct-card-body"><dl class="acct-detail-grid">`
-      + `<dt>Week</dt><dd>${escapeHtml(d.leftDetail)}${notes.length ? `<div class="muted">${escapeHtml(notes.join(" · "))}</div>` : ""}</dd>`
-      + `<dt>Full again</dt><dd>${escapeHtml(d.reset)}</dd><dt>Speed &amp; use</dt><dd>${escapeHtml(`${d.speed} · ${d.inUseDetail}`)}</dd>`
-      + `<dt>5-hour</dt><dd>${escapeHtml(d.fiveHour)}</dd><dt>Credit</dt><dd>${d.creditLines.map(l => `<div>${escapeHtml(l)}</div>`).join("")}</dd>`
-      + `<dt>Plan</dt><dd>${escapeHtml(d.plan)}</dd><dt>Sign-in</dt><dd>${d.signInLines.map(l => `<div class="${escapeHtml(l.tone)}">${escapeHtml(l.text)}</div>`).join("")}</dd>`
-      + `<dt>Checked</dt><dd>${d.checkedDetail}</dd></dl></div></details>`;
-  }).join("");
+  const cards = rows.map(entry => accountRowLinkHtml(entry, view)).join("");
   return notice + head + `<div class="acct-cards">${cards}</div>`;
+}
+
+function findAccountEntry(query, rows) {
+  if (!query || !Array.isArray(rows)) return null;
+  const q = String(query).trim().toLowerCase();
+  return rows.find(({row}) => {
+    const pool = String(row.pool || "").toLowerCase();
+    const acct = String(row.account || "").toLowerCase();
+    const disp = String(labelAccount(row.account) || "").toLowerCase();
+    return q === pool || q === acct || q === disp;
+  }) || null;
+}
+
+function accountDetailSentence(row, state, view) {
+  const plainTimes = accountTimesHtml(row, state, view.now, view.receivedAt, view).replace(/<[^>]+>/g, "");
+  if (state.word === "signed out") return `${plainTimes}. Only you can sign in again.`;
+  if (state.word === "runs out") return `${plainTimes}.`;
+  if (state.word === "lasts") return `On track to last until refill: ${plainTimes}.`;
+  return `${plainTimes}.`;
+}
+
+function accountDetailSpec(name) {
+  if (!latestAccountView.loaded) {
+    return {loading: true, title: labelAccount(name) || name || "Account"};
+  }
+  const hit = findAccountEntry(name, latestAccountView.rows);
+  if (!hit) {
+    return {notFound: true, title: "Account not found", message: "This account is not in the current Monitor reading."};
+  }
+  const {row, state} = hit;
+  const display = labelAccount(row.account);
+  const d = accountDetails(row, latestAccountView.now, latestAccountView.boundS, latestAccountView.receivedAt);
+  const notes = [
+    row.word && row.word !== "unknown" && !/\bUTC\b/.test(row.word) ? capFirst(row.word) : "",
+    row.routingHeld ? `Held: ${row.routingHeld}` : "",
+    row.planProblem ? `Plan not used: ${row.planProblem}` : "",
+    row.watchOnly ? "Watched only — no fleet work runs here" : "",
+  ].filter(Boolean);
+  const factsHtml = [
+    `<div class="detail-fact-card"><h3>Weekly allowance</h3><p>${escapeHtml(d.leftDetail)}</p>${notes.length ? `<p class="muted">${escapeHtml(notes.join(" · "))}</p>` : ""}</div>`,
+    `<div class="detail-fact-card"><h3>Full again</h3><p>${escapeHtml(d.reset)}</p></div>`,
+    `<div class="detail-fact-card"><h3>Speed and use</h3><p>${escapeHtml(`${d.speed} · ${d.inUseDetail}`)}</p></div>`,
+    `<div class="detail-fact-card"><h3>5-hour window</h3><p>${escapeHtml(d.fiveHour)}</p></div>`,
+    `<div class="detail-fact-card"><h3>Credit</h3><div>${d.creditLines.map(l => `<div>${escapeHtml(l)}</div>`).join("")}</div></div>`,
+    `<div class="detail-fact-card"><h3>Plan</h3><p>${escapeHtml(d.plan)}</p></div>`,
+    `<div class="detail-fact-card"><h3>Sign-in</h3><div>${d.signInLines.map(l => `<div class="${escapeHtml(l.tone)}">${escapeHtml(l.text)}</div>`).join("")}</div></div>`,
+    `<div class="detail-fact-card"><h3>Last checked</h3><p>${d.checkedDetail}</p></div>`,
+  ].join("");
+  const techRows = [
+    row.pool ? `Pool: ${row.pool}` : "",
+    row.reading?.status ? `Reading: ${row.reading.status}${row.reading.reason ? ` (${row.reading.reason})` : ""}` : "",
+    row.verdict ? `Verdict: ${row.verdict}` : "",
+    row.resetsAt ? `Reset timestamp: ${row.resetsAt}` : "",
+  ].filter(Boolean);
+  return {
+    title: display,
+    headingBadgeHtml: `<span class="acct-s-word ${state.cls}">${escapeHtml(state.word)}</span>`,
+    summary: accountDetailSentence(row, state, latestAccountView),
+    factsHtml,
+    technicalHtml: techRows.length ? techRows.map(line => `<div>${escapeHtml(line)}</div>`).join("") : "",
+  };
+}
+
+function budgetListSpec(kind) {
+  if (!latestAccountView.loaded) return {loading: true, title: "Accounts"};
+  const onlyRunningOut = kind === "budget" || kind === "runs-out";
+  const rows = onlyRunningOut
+    ? latestAccountView.rows.filter(({state}) => state.word === "runs out" || state.word === "signed out")
+    : latestAccountView.rows;
+  const title = onlyRunningOut ? "Accounts running out early" : "All accounts";
+  if (!rows.length) {
+    return {
+      title,
+      summary: onlyRunningOut ? "No account runs out before it is full again." : "No active accounts reported.",
+      bodyHtml: "",
+    };
+  }
+  const cards = rows.map(entry => accountRowLinkHtml(entry, latestAccountView)).join("");
+  return {
+    title: `${title}: ${rows.length}`,
+    summary: "Tap any account for its full allowance, refill time, credit, and sign-in details.",
+    bodyHtml: `<div class="acct-cards">${cards}</div>`,
+  };
 }
 
 // ---- Prepaid API credits closed list (from /api/ai-accounts/v1) ----
@@ -555,14 +650,21 @@ function budgetDeadlineMask(pace, credits, creditReading, now) {
     ["granted", "spent", "left", "expires_at"].map(k => typeof p?.[k]?.age_s === "number" && cBound !== null && p[k].age_s + cElapsed > cBound));
   return [...signIns(pace?.accounts), ...signIns(pace?.other_server_sign_ins), ...creditExp].join("|");
 }
+let budgetRouter = null;
 const accounts = accountPanel(["/api/state/pace/v1", "/api/ai-accounts/v1"], renderAccounts);
 const baseAccountsTick = accounts.onTick;
 accounts.onData = (data, _latest, readings, now) => {
   latestPrepaid = {...latestPrepaid, aiAccounts: data[1], reading: readings?.[1] || null, paceBoundS: data[0]?.bound_s || null};
   accounts.budgetMask = budgetDeadlineMask(data[0], data[1], readings?.[1] || null, now);
   paintPrepaidCredits(now); refreshOwnReports();
+  budgetRouter?.render();
 };
-accounts.onError = () => { latestPrepaid = {...latestPrepaid, aiAccounts: null, reading: null}; paintPrepaidCredits(Date.now()); ownReports = undefined; paintComputers(); };
+accounts.onError = () => {
+  latestAccountView = {loaded: true, rows: [], boundS: null, receivedAt: Date.now(), wholeStale: false, wholeAgeUnknown: false, now: Date.now()};
+  latestPrepaid = {...latestPrepaid, aiAccounts: null, reading: null};
+  paintPrepaidCredits(Date.now()); ownReports = undefined; paintComputers();
+  budgetRouter?.render();
+};
 accounts.onTick = (panel, latest, chips, now) => {
   baseAccountsTick(panel, latest, chips, now);
   const r = panel.readings;
@@ -573,6 +675,7 @@ accounts.onTick = (panel, latest, chips, now) => {
       const content = typeof document === "object" && document ? document.getElementById("brief-pace-content") : null;
       if (content) replaceHtmlPreservingFocus(content, panel.render(r[0].data, r[1]?.data, r, now));
       paintPrepaidCredits(now);
+      budgetRouter?.render();
     }
   }
   tickBudgetAges(now); tickFigureAges(now);
@@ -599,6 +702,19 @@ const PANELS = [
     },
   },
 ];
+
+if (typeof createDetailRouter === "function" && typeof document === "object" && document.getElementById?.("budget-detail")) {
+  budgetRouter = createDetailRouter({
+    pageUrl: "/subscriptions",
+    pageLabel: "Budget",
+    overview: "budget-overview",
+    detail: "budget-detail",
+    views: {
+      account: ([name]) => accountDetailSpec(name),
+      list: ([kind]) => budgetListSpec(kind),
+    },
+  });
+}
 
 const runner = createPanelRunner({panels: PANELS, optionalUrls: new Set(["/api/runtime/logins", ...accounts.urls]), singleAsOf: true});
 runner.start();

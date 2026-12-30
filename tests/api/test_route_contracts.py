@@ -1380,8 +1380,7 @@ const wrongOut = renderWrong({
     items: [{kind: 'coordinator', title: 'Our films', detail: 'ended without a successor', who: 'CTO / launcher'}]},
 });
 assert.match(wrongOut.html, /We are repairing 1 thing/);
-assert.match(wrongOut.html, /Our films: has no lead now/);
-assert.match(wrongOut.html, /The CTO is starting a successor/);
+assert.match(wrongOut.html, /href="\/telemetry#list\/warnings"/);
 const runsOut = renderRuns({
   running: {state: 'fresh', age_s: 5, bound_s: 60, total: 0, items: []},
   blocked: {sources: {coordinators: {state: 'fresh', age_s: 5, bound_s: 60, planned_starts: [{name: 'A1 lessons', at: '2026-12-30T09:02:00Z'}]}}},

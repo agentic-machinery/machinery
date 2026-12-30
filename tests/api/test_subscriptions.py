@@ -234,7 +234,7 @@ assert.match(computersHtml, /Codex a[\s\S]*77 input · 0 output · 1 cache read 
 assert.match(computersHtml, /Windows · no report file yet/);
 assert.match(computersHtml, /own-linux · partial reports/);
 for (const pool of ["claude:a", "codex:a", "codex:b"]) {
-  const card = accountsHtml.match(new RegExp(`<details[^>]*data-pool="${pool}"[^>]*>[\\s\\S]*?</details>`))[0];
+  const card = accountsHtml.match(new RegExp(`<a[^>]*data-pool="${pool}"[^>]*>[\\s\\S]*?</a>`))[0];
   assert.match(card, /75 % left/);
   assert.doesNotMatch(card, /11 input|77 input/);
 }

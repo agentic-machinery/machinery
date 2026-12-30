@@ -12,7 +12,7 @@
 <a class="skip" href="#main">Skip to main content</a>
 <header class="machinery-topbar" data-machinery-topbar>
   <div class="home-bar">
-    <h1 class="visually-hidden">Home</h1>
+    <h1 class="home-page-title visually-hidden">Home</h1>
     <p class="purpose visually-hidden">What needs you, what is wrong, what runs, what finished in 24 hours, and budget.</p>
     <nav class="pages" id="machinery-nav" aria-label="Pages">__MACHINERY_NAV__</nav>
     <div id="theme-toggle"></div>
@@ -81,28 +81,14 @@
 <script>
 "use strict";
 const {
-  escapeHtml, safeHttpUrl, safeOwnerWaitHref, toDate, utc, span, plainAge, clockUtc,
+  escapeHtml, safeOwnerWaitHref, toDate, plainAge, clockUtc,
   poolDisplayLabel, fetchJson, snapshotClockStamp, isRefusal, failureSentence,
-  sourceFreshness, taskAccountPool, taskName,
+  sourceFreshness, detailHref, restoreReturnPosition,
 } = Machinery;
 
 const BRIEF_URL = "/api/monitor/brief/v1";
-const MAX_PHONE_BUDGET_ITEMS = 4;
+const MAX_OVERVIEW_ROWS = 4;
 const RUN_ID_RE = /^[a-f0-9]{32}$/i;
-const PROGRESS_LABELS = Object.freeze({
-  waiting: "Waiting",
-  working: "Working",
-  pull_request_open: "Pull request open",
-  checks_failed: "Checks failed",
-  in_review: "In review",
-  approved: "Approved",
-  merged: "Merged",
-});
-const RESULT_KINDS = new Set(["pull_request", "page", "picture", "sound"]);
-const ENDPOINT_ACCOUNTS = Object.freeze({
-  "openai-a": "OpenAI API a", "openai-b": "OpenAI API b",
-  "gemini-a": "Gemini API a", "gemini-b": "Gemini API b",
-});
 const AREA_LABELS = Object.freeze({
   devops: "Servers and security",
   infra: "Technical debt and hygiene",
@@ -126,19 +112,12 @@ const AREA_LABELS = Object.freeze({
   harness: "Corpus channels",
   hramatka: "Hramatka",
 });
-const UNSAFE_URL_RE = /[\s\x00-\x1f\x7f\\\u202a-\u202e\u2066-\u2069\u200e\u200f\u2028\u2029]/;
 
 function formatAreaName(value) {
   if (typeof value !== "string" || !value.trim()) return "";
   const raw = value.trim();
   const key = raw.toLowerCase();
   return Object.hasOwn(AREA_LABELS, key) ? AREA_LABELS[key] : raw;
-}
-
-function safeHref(value) {
-  if (typeof value !== "string" || !value || UNSAFE_URL_RE.test(value)) return null;
-  if (value.startsWith("/") && !value.startsWith("//")) return value;
-  return safeHttpUrl(value);
 }
 
 function plainReason(code) {
@@ -221,33 +200,6 @@ function formatHeaderStamp(iso) {
   return `${formatDayMonth(dt)}, ${formatTimeHHMM(dt)}`;
 }
 
-const manualFoldState = new Map();
-
-function foldOpenAttr(key) {
-  const open = manualFoldState.get(key) === true;
-  return ` data-home-fold="${escapeHtml(key)}" data-rendered-state="${open ? "1" : "0"}"${open ? " open" : ""}`;
-}
-
-function workAccount(item) {
-  return item?.agent === "opencode" ? ENDPOINT_ACCOUNTS[item.endpoint] || null : taskAccountPool(item);
-}
-
-function safeResultLinks(results) {
-  if (!Array.isArray(results) || !results.length) return [];
-  const out = [];
-  for (const r of results) {
-    if (!r || typeof r !== "object" || !RESULT_KINDS.has(r.kind)) continue;
-    const href = safeHref(r.url);
-    const label = typeof r.label === "string" ? r.label.trim() : "";
-    if (href && label) out.push({kind: r.kind, href, label, external: !href.startsWith("/")});
-  }
-  return out;
-}
-
-// ---- Card 1: What needs you ----
-// One rule: only what waits for an answer of the owner or what only the owner can do (sign in again, needs_owner alerts).
-// Never coordinators without a successor, never blocked pull requests, never brief.lead fallbacks.
-
 function formatAlertSubject(value) {
   if (typeof value !== "string" || !value.trim()) return "";
   const raw = value.trim();
@@ -279,6 +231,7 @@ function groupAlertCauses(rawAlerts) {
     const existing = groups.get(key);
     if (!existing) {
       groups.set(key, {
+        alertname: a.alertname ? String(a.alertname) : "",
         severity: a.severity === "critical" ? "critical" : "warning",
         title: String(a.title || "Alert firing"),
         meaning,
@@ -286,6 +239,7 @@ function groupAlertCauses(rawAlerts) {
         needs_owner: a.needs_owner === true,
         down_for_owner: a.down_for_owner === true,
         own_check: a.own_check === true,
+        rawSubjects: [...new Set(rawSubjects.map(String))],
         subjects: [...new Set(subjects)],
         count,
         since,
@@ -298,6 +252,7 @@ function groupAlertCauses(rawAlerts) {
       if (a.down_for_owner === true) existing.down_for_owner = true;
       existing.own_check = existing.own_check && (a.own_check === true);
       if (since && (!existing.since || since < existing.since)) existing.since = since;
+      for (const s of rawSubjects) if (!existing.rawSubjects.includes(String(s))) existing.rawSubjects.push(String(s));
       for (const s of subjects) if (!existing.subjects.includes(s)) existing.subjects.push(s);
     }
   }
@@ -312,6 +267,16 @@ function alertDisplayTitle(g) {
     promoted: promoteSubject,
   };
 }
+
+function warningDetailUrl(g) {
+  const name = g.alertname || g.title || "alert";
+  const subj = g.rawSubjects?.[0] || "";
+  return detailHref("/telemetry", "warning", name, subj);
+}
+
+// ---- Card 1: What needs you ----
+// One rule: only what waits for an answer of the owner or what only the owner can do (sign in again, needs_owner alerts).
+// Never coordinators without a successor, never blocked pull requests, never brief.lead fallbacks.
 
 function renderNeeds(brief, reading = null, now = Date.now()) {
   const elapsed = briefElapsedSeconds(reading, now);
@@ -335,8 +300,11 @@ function renderNeeds(brief, reading = null, now = Date.now()) {
     const urgent = item.urgent === true || /does not work now/i.test(String(item.detail || ""));
     const tag = urgent ? '<span class="home-tag is-urgent">urgent</span>' : '<span class="home-tag">soon</span>';
     const detail = item.detail ? `${item.detail}. Only you can do this.` : "Only you can do this.";
-    rows.push(`<li>${tag}<b>Please sign in to ${escapeHtml(item.title || "your account")}</b>`
-      + `<span class="home-who">${escapeHtml(detail)}</span></li>`);
+    const href = detailHref("/subscriptions", "account", item.pool_id || item.title || "account");
+    rows.push(`<li><a class="home-row-link" href="${escapeHtml(href)}">`
+      + `<span class="home-row-text">${tag}<b>Please sign in to ${escapeHtml(item.title || "your account")}</b>`
+      + `<span class="home-who">${escapeHtml(detail)}</span></span>`
+      + '<i class="home-chev" aria-hidden="true">\u203A</i></a></li>');
   }
   for (const g of ownerAlerts) {
     const tag = g.severity === "critical" ? '<span class="home-tag is-urgent">urgent</span>' : '<span class="home-tag">soon</span>';
@@ -344,9 +312,11 @@ function renderNeeds(brief, reading = null, now = Date.now()) {
     const subj = !promoted && g.subjects.length ? `${g.subjects.join(", ")}.` : "";
     const sinceText = g.since ? `since ${formatRepairSince(g.since, now)}` : "";
     const meta = [subj, g.meaning, sinceText].filter(Boolean).join(" ");
-    rows.push(`<li>${tag}<b>${escapeHtml(title)}</b>`
+    const href = warningDetailUrl(g);
+    rows.push(`<li><a class="home-row-link" href="${escapeHtml(href)}">`
+      + `<span class="home-row-text">${tag}<b>${escapeHtml(title)}</b>`
       + (meta ? `<span class="home-who">${escapeHtml(meta)}</span>` : "")
-      + "</li>");
+      + '</span><i class="home-chev" aria-hidden="true">\u203A</i></a></li>');
   }
   for (const item of waits) {
     const asked = item.since ? `Asked ${formatClock(item.since, now)}` : "";
@@ -391,46 +361,23 @@ function renderNeeds(brief, reading = null, now = Date.now()) {
   };
 }
 
-// ---- Card 2: What is wrong / repairs ----
-// Only things down for the owner (down_for_owner) appear open and red.
-// Everything else stands behind one calm closed line ("We are repairing N things"), or "Everything works.".
+// ---- Card 2: What is wrong ----
+// Only things down for the owner (down_for_owner) appear open and red, linking to /telemetry#warning/<name>/<subject>.
+// Everything else stands as one calm line ("We are repairing N things") linking to /telemetry#list/warnings (Health draws details).
 
-function renderStatusRow(entry) {
-  const tag = entry.down ? '<span class="home-tag is-urgent">down</span>' : "";
-  const meaningHtml = entry.meaning ? `<span class="home-who">${escapeHtml(entry.meaning)}</span>` : "";
-  const whoHtml = entry.who ? `<span class="home-who">${escapeHtml(entry.who)}</span>` : "";
-  const linkHtml = entry.link
-    ? `<div class="home-links"><a href="${escapeHtml(entry.link.href)}">${escapeHtml(entry.link.label)}</a></div>`
-    : "";
-  return `<li>${tag}<b>${escapeHtml(entry.title)}</b>${meaningHtml}${whoHtml}${linkHtml}</li>`;
-}
-
-function alertRepairEntry(g, now) {
+function renderDownRow(g, now) {
   const {title, promoted} = alertDisplayTitle(g);
   const subj = !promoted && g.subjects.length ? `${g.subjects.join(", ")}. ` : "";
   const since = g.since ? `, since ${formatRepairSince(g.since, now)}` : "";
   const area = g.owner ? formatAreaName(g.owner) : "";
   const repairLine = area ? `${area} is repairing it${since}` : `Nobody has it yet${since}`;
-  return {
-    down: g.down_for_owner === true,
-    title,
-    meaning: g.meaning || "",
-    who: `${subj}${repairLine}`.trim(),
-  };
-}
-
-function coordinatorRepairLine(item, now) {
-  const since = item.since ? `, since ${formatRepairSince(item.since, now)}` : "";
-  const detail = String(item.detail || "").toLowerCase();
-  if (detail.includes("without a successor") || detail.includes("not running")) {
-    return `The CTO is starting a successor${since}`;
-  }
-  if (detail.includes("overdue")) {
-    return `${item.title || "Area"} is expected to report in${since}`;
-  }
-  const who = typeof item.who === "string" ? item.who.trim() : "";
-  if (!who || /cto\s*\/\s*launcher/i.test(who)) return `The CTO is checking on it${since}`;
-  return `${formatAreaName(who)} is repairing it${since}`;
+  const who = `${subj}${repairLine}`.trim();
+  const href = warningDetailUrl(g);
+  return `<li><a class="home-row-link is-down" href="${escapeHtml(href)}">`
+    + `<span class="home-row-text"><span class="home-tag is-urgent">down</span><b>${escapeHtml(title)}</b>`
+    + (g.meaning ? `<span class="home-who">${escapeHtml(g.meaning)}</span>` : "")
+    + (who ? `<span class="home-who">${escapeHtml(who)}</span>` : "")
+    + '</span><i class="home-chev" aria-hidden="true">\u203A</i></a></li>';
 }
 
 function renderWrong(brief, reading = null, now = Date.now()) {
@@ -448,37 +395,21 @@ function renderWrong(brief, reading = null, now = Date.now()) {
   const diskSt = diskTracked ? sourceFreshness(disk, elapsed) : null;
 
   const downItems = [];
-  const repairItems = [];
+  let repairCount = 0;
+
   if (alertSt.state !== "unknown") {
-    if (alerts.heartbeat === false) {
-      repairItems.push({title: "Alert heartbeat is missing", meaning: "", who: "Servers and security is repairing it"});
-    }
+    if (alerts.heartbeat === false) repairCount += 1;
     if (Array.isArray(alerts.items) && alerts.items.length) {
       let hasOwnCheck = false;
       for (const g of groupAlertCauses(alerts.items)) {
         if (g.needs_owner) continue;
-        if (g.down_for_owner) {
-          downItems.push(alertRepairEntry(g, now));
-        } else if (g.own_check) {
-          hasOwnCheck = true;
-        } else {
-          repairItems.push(alertRepairEntry(g, now));
-        }
+        if (g.down_for_owner) downItems.push(g);
+        else if (g.own_check) hasOwnCheck = true;
+        else repairCount += 1;
       }
-      if (hasOwnCheck) {
-        repairItems.push({
-          title: "Some of our own checks need repair",
-          meaning: "Nothing you use is touched.",
-          who: "",
-        });
-      }
+      if (hasOwnCheck) repairCount += 1;
     } else if (typeof alerts.firing === "number" && alerts.firing > 0) {
-      repairItems.push({
-        title: `${alerts.firing} ${alerts.firing === 1 ? "alert is" : "alerts are"} firing`,
-        meaning: "",
-        who: "Causes are listed on Health.",
-        link: {href: "/telemetry", label: "Open Health"},
-      });
+      repairCount += 1;
     }
   }
 
@@ -487,67 +418,29 @@ function renderWrong(brief, reading = null, now = Date.now()) {
     : (Array.isArray(brief?.blocked?.items) ? brief.blocked.items : []);
   if (coordSt.state !== "unknown") {
     for (const item of blkItems) {
-      if (item?.kind !== "coordinator") continue;
-      const rawDetail = String(item.detail || "needs attention");
-      const detail = rawDetail.replace(/ended without a successor/gi, "has no lead now");
-      repairItems.push({
-        title: `${item.title || "Area"}: ${detail}`,
-        meaning: "",
-        who: coordinatorRepairLine(item, now),
-      });
+      if (item?.kind === "coordinator") repairCount += 1;
     }
   }
 
   if (diskTracked && diskSt.state !== "unknown" && disk.problem === true) {
-    repairItems.push({
-      title: `Disk space: ${disk.summary || "over limit"}`,
-      meaning: "",
-      who: "Technical debt and hygiene is repairing it",
-    });
+    repairCount += 1;
   }
 
   if (failSt.state !== "unknown" && typeof failSrc.failed_work === "number" && failSrc.failed_work > 0) {
-    repairItems.push({
-      title: `${failSrc.failed_work} ${failSrc.failed_work === 1 ? "task" : "tasks"} failed in ${failSrc.window_hours || 24} hours`,
-      meaning: "",
-      who: "Technical debt and hygiene is reviewing failed runs",
-    });
+    repairCount += 1;
   }
 
   if (prSt.state !== "unknown") {
-    const prGroups = new Map();
+    const prGroups = new Set();
     for (const item of blkItems) {
       if (item?.kind === "dependency_updates") {
-        repairItems.push({
-          title: `${item.project_name ? `${item.project_name}: ` : ""}${item.title || "Automated dependency updates"} (${item.detail || "blocked"})`,
-          meaning: "",
-          who: "Technical debt and hygiene is repairing it",
-        });
+        repairCount += 1;
         continue;
       }
       if (item?.kind !== "pull_request") continue;
-      const key = `${item.project_name || ""}|${item.detail || "cannot merge"}`;
-      const g = prGroups.get(key) || {project: item.project_name || "", detail: item.detail || "cannot merge", items: []};
-      g.items.push(item);
-      prGroups.set(key, g);
+      prGroups.add(`${item.project_name || ""}|${item.detail || "cannot merge"}`);
     }
-    for (const g of prGroups.values()) {
-      const who = g.detail === "cannot merge" ? "Waiting for a reviewer" : "Nobody has it yet";
-      if (g.items.length === 1) {
-        const one = g.items[0];
-        repairItems.push({
-          title: `${g.project ? `${g.project}: ` : ""}${one.title || "Pull request"} — ${g.detail}`,
-          meaning: "",
-          who,
-        });
-      } else {
-        repairItems.push({
-          title: `${g.project ? `${g.project}: ` : ""}${g.items.length} pull requests — ${g.detail}`,
-          meaning: "",
-          who,
-        });
-      }
-    }
+    repairCount += prGroups.size;
   }
 
   const unreadable = [];
@@ -569,21 +462,20 @@ function renderWrong(brief, reading = null, now = Date.now()) {
     ? `What is wrong: ${incomplete ? "at least " : ""}${downItems.length}`
     : "What is wrong";
 
-  if (!hasDown && !repairItems.length && !incomplete) {
+  if (!hasDown && repairCount === 0 && !incomplete) {
     return {heading, hasDown: false, html: notes.join("") + '<p class="home-quiet">Everything works.</p>'};
   }
-  const downHtml = hasDown ? `<ul class="home-list">${downItems.map(renderStatusRow).join("")}</ul>` : "";
-  const repairsLabel = `We are repairing ${repairItems.length} ${repairItems.length === 1 ? "thing" : "things"}`;
-  const repairsHtml = repairItems.length
-    ? `<details class="home-fold"${foldOpenAttr("wrong-repairs")}>`
-      + `<summary><span class="fold-label">${escapeHtml(repairsLabel)}</span><i>${repairItems.length}</i></summary>`
-      + `<ul class="home-list">${repairItems.map(renderStatusRow).join("")}</ul></details>`
+  const downHtml = hasDown ? `<ul class="home-list">${downItems.map(g => renderDownRow(g, now)).join("")}</ul>` : "";
+  const repairsLabel = `We are repairing ${repairCount} ${repairCount === 1 ? "thing" : "things"}`;
+  const repairsHtml = repairCount > 0
+    ? `<div class="${hasDown ? "home-more-row" : ""}"><a class="home-row-link home-repair-link" href="/telemetry#list/warnings">`
+      + `<span>${escapeHtml(repairsLabel)}</span><i class="home-chev" aria-hidden="true">\u203A</i></a></div>`
     : "";
   return {heading, hasDown, html: notes.join("") + downHtml + repairsHtml};
 }
 
 // ---- Card 3: What runs ----
-// Total, unseen servers named in plain words below the heading, one row per project (tap opens agents), planned starts below.
+// Overview rows link directly to /projects#project/<name> (or /projects#list/running); Projects draws the agent details.
 
 function hasApprovedPrivateTitle(item) {
   return item?.private === true
@@ -591,38 +483,6 @@ function hasApprovedPrivateTitle(item) {
     && typeof item?.title === "string"
     && item.title.trim().length > 0
     && !RUN_ID_RE.test(item.title.trim());
-}
-
-function renderAgentRow(item, elapsed, now) {
-  const isPrivate = item.private === true;
-  const titledPrivate = hasApprovedPrivateTitle(item);
-  const rawTitle = (!isPrivate || titledPrivate) && typeof item.title === "string" ? item.title.trim() : "";
-  const titleText = (isPrivate && !titledPrivate)
-    ? (taskName(item) || "Private agent")
-    : (rawTitle && !RUN_ID_RE.test(rawTitle) ? rawTitle : (taskName(item) || ""));
-  const progLabel = !isPrivate && Object.hasOwn(PROGRESS_LABELS, item.progress) ? PROGRESS_LABELS[item.progress] : "";
-  const progClass = item.progress === "checks_failed" ? "home-tag" : "home-tag is-prog";
-  const progHtml = progLabel ? `<span class="${progClass}">${escapeHtml(progLabel)}</span>` : "";
-
-  const sinceText = item.started_at
-    ? `since ${formatClock(item.started_at, now)}`
-    : (typeof item.age_s === "number" && elapsed !== null ? `for ${span(item.age_s + elapsed)}` : "");
-  const model = item.observed_model || item.model || "";
-  const account = workAccount(item) || "";
-  const deskParts = [model, account].filter(Boolean).join(" · ");
-  const deskHtml = deskParts ? `<span class="agent-desk">${sinceText ? " · " : ""}${escapeHtml(deskParts)}</span>` : "";
-  const metaHtml = (sinceText || deskHtml) ? `<span class="agent-meta">${escapeHtml(sinceText)}${deskHtml}</span>` : "";
-
-  const results = isPrivate ? [] : safeResultLinks(item.results);
-  const resultsHtml = results.length
-    ? `<div class="agent-results">${results.map(r =>
-        `<a href="${escapeHtml(r.href)}"${r.external ? ' target="_blank" rel="noopener noreferrer"' : ""}>${escapeHtml(r.label)}</a>`
-      ).join("")}</div>`
-    : "";
-
-  const lead = titleText ? `<b>${escapeHtml(titleText)}</b>` : "";
-  const key = escapeHtml(item.task_id || titleText || "");
-  return `<li${key ? ` data-detail-key="agent-${key}"` : ""}>${progHtml}${lead}${metaHtml}${resultsHtml}</li>`;
 }
 
 function renderPlannedStarts(planned, now) {
@@ -639,7 +499,6 @@ function renderPlannedStarts(planned, now) {
 
 function renderRuns(brief, reading = null, now = Date.now()) {
   const section = brief?.running;
-  const elapsed = briefElapsedSeconds(reading, now);
   const st = briefSectionState(section, reading, now);
   const plannedHtml = renderPlannedStarts(brief?.blocked?.sources?.coordinators?.planned_starts, now);
   if (st.state === "unknown" || typeof section?.total !== "number") {
@@ -654,14 +513,14 @@ function renderRuns(brief, reading = null, now = Date.now()) {
 
   const notes = [];
   if (st.state === "stale") notes.push(`<p class="home-note warn">Old reading (${escapeHtml(formatAge(st.ageS))}) — running agents may have changed.</p>`);
-  if (st.state === "partial") notes.push(`<p class="home-note warn">Not complete: ${escapeHtml(plainReason(st.reason) || "some records unreadable")}.</p>`);
+  if (isPartial) notes.push(`<p class="home-note warn">Not complete: ${escapeHtml(plainReason(st.reason) || "some records unreadable")}.</p>`);
 
   const items = Array.isArray(section.items) ? section.items : [];
   const active = [];
-  const waiting = [];
+  let waitingCount = 0;
   for (const item of items) {
     if (!item || item.state === "gone") continue;
-    if (item.state === "waiting" || item.state === "waiting_gone") waiting.push(item);
+    if (item.state === "waiting" || item.state === "waiting_gone") waitingCount += 1;
     else active.push(item);
   }
 
@@ -669,29 +528,30 @@ function renderRuns(brief, reading = null, now = Date.now()) {
   for (const item of active) {
     const hidePrivate = item.private === true && !hasApprovedPrivateTitle(item);
     const proj = hidePrivate ? "Private work" : (item.project || "Other work");
-    const list = byProject.get(proj) || [];
-    list.push(item);
-    byProject.set(proj, list);
+    byProject.set(proj, (byProject.get(proj) || 0) + 1);
   }
-  const groups = [...byProject.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+  const groups = [...byProject.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
 
-  const folds = groups.map(([name, rows]) => {
-    const key = `run-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
-    return `<details class="home-fold"${foldOpenAttr(key)}>`
-      + `<summary><span class="fold-label">${escapeHtml(name)}</span><i>${rows.length}</i></summary>`
-      + `<ul class="agent-list">${rows.map(item => renderAgentRow(item, elapsed, now)).join("")}</ul>`
-      + "</details>";
+  const shown = groups.slice(0, MAX_OVERVIEW_ROWS);
+  const rows = shown.map(([name, count]) => {
+    const href = detailHref("/projects", "project", name);
+    return `<li><a class="home-row-link" href="${escapeHtml(href)}">`
+      + `<span>${escapeHtml(name)}</span>`
+      + `<i>${count}<span class="home-chev" aria-hidden="true"> \u203A</span></i></a></li>`;
   });
 
-  if (waiting.length) {
-    folds.push(`<details class="home-fold"${foldOpenAttr("run-waiting")}>`
-      + `<summary><span class="fold-label">Waiting to start</span><i>${waiting.length}</i></summary>`
-      + `<ul class="agent-list">${waiting.map(item => renderAgentRow(item, elapsed, now)).join("")}</ul>`
-      + "</details>");
+  if (waitingCount > 0) {
+    rows.push(`<li><a class="home-row-link" href="/projects#list/waiting">`
+      + `<span>Waiting to start</span>`
+      + `<i>${waitingCount}<span class="home-chev" aria-hidden="true"> \u203A</span></i></a></li>`);
   }
 
-  const body = folds.length
-    ? folds.join("")
+  const moreHtml = groups.length > MAX_OVERVIEW_ROWS
+    ? `<a class="home-all-link" href="/projects#list/running">All ${groups.length} projects \u203A</a>`
+    : "";
+
+  const body = rows.length
+    ? `<ul class="home-list home-link-list">${rows.join("")}</ul>${moreHtml}`
     : (isPartial
       ? ""
       : (st.state === "stale"
@@ -742,15 +602,23 @@ function renderFinished(brief, reading = null, now = Date.now()) {
   if (!rows.length && section.total_24h > 0) {
     return {heading, html: notes.join("") + '<p class="home-quiet">By project: not read yet.</p>'};
   }
-  const grid = rows.length
-    ? `<div class="home-grid">${rows.map(r => `<span>${escapeHtml(r.project)}</span><i>${r.count}</i>`).join("")}</div>`
+  const shown = rows.slice(0, MAX_OVERVIEW_ROWS);
+  const listHtml = shown.length
+    ? `<ul class="home-list home-link-list">${shown.map(r => {
+        const href = detailHref("/projects", "project", r.project);
+        return `<li><a class="home-row-link" href="${escapeHtml(href)}">`
+          + `<span>${escapeHtml(r.project)}</span>`
+          + `<i>${r.count}<span class="home-chev" aria-hidden="true"> \u203A</span></i></a></li>`;
+      }).join("")}</ul>`
     : "";
-  return {heading, html: notes.join("") + grid};
+  const moreHtml = rows.length > MAX_OVERVIEW_ROWS
+    ? `<a class="home-all-link" href="/projects#list/finished">All ${rows.length} projects \u203A</a>`
+    : "";
+  return {heading, html: notes.join("") + listHtml + moreHtml};
 }
 
 // ---- Card 5: Budget ----
-// Names only accounts that run out before they are full again.
-// Ordered by when work is hurt: primary routed pools first, then side/credit pools.
+// Names only primary routed accounts that run out before they are full again; each line opens /subscriptions#account/<name>.
 
 function isPrimaryRoutedBudget(item) {
   if (typeof item?.routed_primary === "boolean") return item.routed_primary;
@@ -789,7 +657,10 @@ function renderBudgetRow(item, now) {
     ? '<span class="bad">used up now</span>'
     : (outDt ? `runs out about ${escapeHtml(formatClock(item.runs_out_at, now))}` : "runs out before it is full again");
   const back = item.comes_back_at ? `, full again ${escapeHtml(formatClock(item.comes_back_at, now))}` : "";
-  return `<li><b>${escapeHtml(label)}</b>: ${whenHtml}${back}</li>`;
+  const href = detailHref("/subscriptions", "account", item.pool_id || item.account || label);
+  return `<li><a class="home-row-link" href="${escapeHtml(href)}">`
+    + `<span class="home-row-text"><b>${escapeHtml(label)}</b>: ${whenHtml}${back}</span>`
+    + '<i class="home-chev" aria-hidden="true">\u203A</i></a></li>';
 }
 
 function unmeasuredWeeklyAccounts(section) {
@@ -835,23 +706,19 @@ function renderBudget(brief, reading = null, now = Date.now()) {
     return notes.join("") + `<p class="home-quiet">${escapeHtml(quiet)}</p>`;
   }
 
-  const head = items.slice(0, MAX_PHONE_BUDGET_ITEMS);
-  const rest = items.slice(MAX_PHONE_BUDGET_ITEMS);
-  const headHtml = `<ul class="home-list">${head.map(item => renderBudgetRow(item, now)).join("")}</ul>`;
-  const restHtml = rest.length
-    ? `<ul class="home-list budget-rest-desk">${rest.map(item => renderBudgetRow(item, now)).join("")}</ul>`
-      + `<details class="home-fold home-more-fold budget-rest-phone"${foldOpenAttr("budget-more")}>`
-      + `<summary><span class="fold-label">Show ${rest.length} more</span><i>${rest.length}</i></summary>`
-      + `<ul class="home-list">${rest.map(item => renderBudgetRow(item, now)).join("")}</ul></details>`
+  const head = items.slice(0, MAX_OVERVIEW_ROWS);
+  const headHtml = `<ul class="home-list home-link-list">${head.map(item => renderBudgetRow(item, now)).join("")}</ul>`;
+  const moreHtml = items.length > MAX_OVERVIEW_ROWS
+    ? `<a class="home-all-link" href="/subscriptions#list/budget">All ${items.length} \u203A</a>`
     : "";
 
   const extra = missingWeekly.length
     ? `<div class="home-more">Not measured: ${escapeHtml(missingWeekly.join(", "))}</div>`
     : "";
-  return notes.join("") + headHtml + restHtml + extra;
+  return notes.join("") + headHtml + moreHtml + extra;
 }
 
-// ---- Brief runner: one read (/api/monitor/brief/v1), 1s age clock, stable disclosures ----
+// ---- Brief runner: one read (/api/monitor/brief/v1), 1s age clock, focus-safe updates ----
 
 let briefReading = null;
 let briefRefreshError = null;
@@ -868,9 +735,9 @@ function announceOnce(id, message) {
   el.textContent = message;
 }
 
-function canUpdateNode(el, focusKept = false) {
+function canUpdateNode(el) {
   if (!el || typeof document !== "object" || !document) return false;
-  if (!focusKept && el.contains && document.activeElement && el.contains(document.activeElement)) return false;
+  if (el.contains && document.activeElement && el.contains(document.activeElement)) return false;
   const sel = document.getSelection?.();
   if (sel?.rangeCount && !sel.isCollapsed && sel.getRangeAt(0)?.intersectsNode?.(el)) return false;
   return true;
@@ -879,28 +746,14 @@ function canUpdateNode(el, focusKept = false) {
 function setHtmlStable(id, html) {
   if (lastRenderedHtml.get(id) === html) return;
   const el = document.getElementById(id);
-  const held = document.activeElement?.tagName === "SUMMARY" && el?.contains?.(document.activeElement)
-    ? document.activeElement.parentElement?.dataset?.homeFold : null;
-  if (!el || !canUpdateNode(el, Boolean(held))) return;
+  if (!el || !canUpdateNode(el)) return;
   el.innerHTML = html;
   lastRenderedHtml.set(id, html);
-  if (held) el.querySelector(`details[data-home-fold="${held}"] > summary`)?.focus({preventScroll: true});
 }
 
 function setTextStable(id, value) {
   const el = document.getElementById(id);
   if (el && el.textContent !== value) el.textContent = value;
-}
-
-function recordFoldToggle(event) {
-  const details = event?.target;
-  const key = details?.dataset?.homeFold;
-  if (!key) return;
-  const expected = details.dataset.renderedState === "1";
-  if (Boolean(details.open) === expected) return;
-  details.dataset.renderedState = details.open ? "1" : "0";
-  if (details.open) manualFoldState.set(key, true);
-  else manualFoldState.delete(key);
 }
 
 const CONTENT_IDS = [
@@ -948,6 +801,7 @@ function paintBrief(now = Date.now()) {
     if (statusEl.textContent !== next) statusEl.textContent = next;
     statusEl.className = staleNote ? "warn" : "";
   }
+  if (typeof restoreReturnPosition === "function") restoreReturnPosition();
 }
 
 function isPhoneGateRefusal(error) {
@@ -1000,44 +854,42 @@ async function refreshBrief() {
     }
     setPhoneGateMode(false);
     const refused = isRefusal(error);
-    if (!refused && briefReading?.data) {
-      briefRefreshError = {sentence: failureSentence(error), at: clockUtc()};
+    const at = clockUtc(new Date());
+    if (refused) {
+      briefReading = null;
+      briefRefreshError = null;
+      pendingErrorHtml = '<p class="home-note warn">This page is not available in this view.</p>';
+      for (const id of CONTENT_IDS) setHtmlStable(id, pendingErrorHtml);
+      const statusEl = document.getElementById("last-refresh");
+      if (statusEl) {
+        statusEl.textContent = `Not available in this view, ${at}`;
+        statusEl.className = "muted";
+      }
+      if (retryBtn) retryBtn.hidden = true;
+    } else if (briefReading) {
+      briefRefreshError = {at};
       paintBrief(Date.now());
       if (retryBtn) retryBtn.hidden = false;
-      return;
+    } else {
+      pendingErrorHtml = `<p class="home-note bad">${escapeHtml(failureSentence(error))}</p>`;
+      for (const id of CONTENT_IDS) setHtmlStable(id, pendingErrorHtml);
+      const statusEl = document.getElementById("last-refresh");
+      if (statusEl) {
+        statusEl.textContent = `Couldn't refresh, ${at}`;
+        statusEl.className = "bad";
+      }
+      if (retryBtn) retryBtn.hidden = false;
     }
-    briefReading = null;
-    briefRefreshError = null;
-    const msg = refused
-      ? '<p class="home-quiet">This page is not available in this view.</p>'
-      : `<p class="error">${escapeHtml(failureSentence(error))}</p>`;
-    pendingErrorHtml = msg;
-    for (const id of CONTENT_IDS) setHtmlStable(id, msg);
-    setTextStable("home-needs-head", "What needs you");
-    setTextStable("home-wrong-head", "What is wrong");
-    document.getElementById("home-wrong")?.classList?.remove?.("is-wrong");
-    setTextStable("home-runs-head", "What runs");
-    setTextStable("home-finished-head", "Finished in 24 hours");
-    const statusEl = document.getElementById("last-refresh");
-    if (statusEl) {
-      statusEl.textContent = refused ? `Not available in this view, ${clockUtc()}` : `Couldn't refresh, ${clockUtc()}`;
-      statusEl.className = refused ? "muted" : "bad";
-    }
-    if (retryBtn) retryBtn.hidden = refused;
   } finally {
     briefBusy = false;
   }
 }
 
 function startBrief() {
-  if (typeof document === "object" && document && typeof document.addEventListener === "function") {
-    document.addEventListener("toggle", recordFoldToggle, true);
-    const retryBtn = document.getElementById("refresh-retry");
-    if (retryBtn) retryBtn.addEventListener("click", () => { refreshBrief(); });
-  }
+  document.getElementById("refresh-retry")?.addEventListener("click", () => refreshBrief());
   refreshBrief();
-  setInterval(refreshBrief, Machinery.REFRESH_MS);
-  setInterval(() => { paintBrief(Date.now()); }, Machinery.DISPLAY_CLOCK_MS);
+  setInterval(refreshBrief, 30000);
+  setInterval(() => paintBrief(Date.now()), 1000); // not-a-parameter: 1-second local age display tick
 }
 
 startBrief();

@@ -2073,25 +2073,26 @@ const stripTags = s => String(s).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").t
 
 const subsAfter = subsHtml.slice(subsHtml.indexOf('<script src="/machinery.js"></script>'));
 const subsInline = subsAfter.slice(subsAfter.indexOf("<script>") + 8);
-const {accounts} = new Function("Machinery", subsInline.slice(0, subsInline.indexOf("\nconst PANELS = [")) + "\nreturn {accounts};")(Machinery);
+const {accounts, accountDetailSpec} = new Function("Machinery", subsInline.slice(0, subsInline.indexOf("\nconst PANELS = [")) + "\nreturn {accounts, accountDetailSpec};")(Machinery);
 const reading = {receivedAt: nowMs, ageHeader: "0"};
 
 const overviewOut = Machinery.renderPaceTable(input.pace, reading, nowMs, input.pace, reading);
 const overviewText = stripTags(overviewOut);
-const subsOut = accounts.render(input.pace, input.pace, [reading, reading], nowMs);
-const subsText = stripTags(subsOut);
+accounts.render(input.pace, input.pace, [reading, reading], nowMs);
+const detailA = stripTags(accountDetailSpec("agy:gemini").factsHtml);
+const detailB = stripTags(accountDetailSpec("agy:gemini:b").factsHtml);
 
 const expectedResetA = "Sat 26 Dec, 21:51 UTC in 1 d 5 h";
 const expectedResetB = "Thu 31 Dec, 13:44 UTC in 5 d 21 h";
 assert.ok(overviewText.includes(expectedResetA), overviewText);
-assert.ok(subsText.includes("in 1 day 5 hours"), subsText);
+assert.ok(detailA.includes("in 1 day 5 hours"), detailA);
 assert.ok(overviewText.includes(expectedResetB), overviewText);
-assert.ok(subsText.includes("in 5 days 21 hours"), subsText);
+assert.ok(detailB.includes("in 5 days 21 hours"), detailB);
 // Both pages render the exact same share-left and expected-left numbers from the same pace projection.
 assert.ok(overviewText.includes("63% left should be 63%"), overviewText);
-assert.ok(subsText.includes("63 % left · 63 % expected by now"), subsText);
+assert.ok(detailA.includes("63 % left · 63 % expected by now"), detailA);
 assert.ok(overviewText.includes("91% left should be 89%"), overviewText);
-assert.ok(subsText.includes("91 % left · 89 % expected by now"), subsText);
+assert.ok(detailB.includes("91 % left · 89 % expected by now"), detailB);
 assert.equal(Machinery.formatAccountTimeLeft(30), "in 1 m");
 assert.equal(Machinery.formatAccountTimeLeft(2400), "in 40 m");
 assert.equal(Machinery.formatAccountTimeLeft(3600), "in 1 h");
@@ -2276,7 +2277,7 @@ const extractTableRows = html => {
   }));
 };
 const subsInline = subsHtml.slice(subsHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst PANELS = [")[0];
-const {accounts, renderPrepaidCredits} = new Function("Machinery", subsInline + "\nreturn {accounts, renderPrepaidCredits};")(Machinery);
+const {accounts, accountDetailSpec, renderPrepaidCredits} = new Function("Machinery", subsInline + "\nreturn {accounts, accountDetailSpec, renderPrepaidCredits};")(Machinery);
 const reading = {receivedAt: nowMs, ageHeader: "0"};
 
 const briefOut = Machinery.renderPaceTable(input.pace, reading, nowMs, input.pace, reading);
@@ -2291,12 +2292,12 @@ const gemA = briefRows.find(r => r.pool === "gemini:a:api_credit");
 const gemB = briefRows.find(r => r.pool === "gemini:b:api_credit");
 assert.ok(gemA.cells[7].includes("$63.72 USD"), gemA.cells[7]);
 assert.ok(gemB.cells[7].includes("not measured"), gemB.cells[7]);
-// Budget shows the same peer sign-ins (signed-out first) and places Google AI plan credits in the closed prepaid list.
-const subsCards = [...subsOut.matchAll(/<details class="acct-card[^"]*" data-pool="([^"]*)"[^>]*>([\s\S]*?)<\/details>/g)]
+// Budget shows signed-out first on overview, serves per-server sign-ins in /subscriptions#account/<name>, and folds prepaid credits.
+const subsCards = [...subsOut.matchAll(/<a class="acct-card[^"]*" data-pool="([^"]*)"[^>]*>([\s\S]*?)<\/a>/g)]
   .map(m => ({pool: m[1], text: stripTags(m[2])}));
 assert.ok(subsCards[0].text.includes("AGY b") && subsCards[0].text.includes("signed out"), JSON.stringify(subsCards[0]));
-const subsCodexA = subsCards.find(c => c.pool === "codex:a");
-assert.ok(subsCodexA && subsCodexA.text.includes("main server · ") && subsCodexA.text.includes("second server · "), JSON.stringify(subsCodexA));
+const subsCodexDetail = stripTags(accountDetailSpec("codex:a").factsHtml);
+assert.ok(subsCodexDetail.includes("main server · ") && subsCodexDetail.includes("second server · "), subsCodexDetail);
 assert.ok(stripTags(prepaidOut).includes("63.72 USD"), prepaidOut);
 assert.ok(stripTags(prepaidOut).includes("Google AI plan b") && stripTags(prepaidOut).includes("Unknown"), prepaidOut);
 """
@@ -2391,21 +2392,21 @@ const extractTableRows = html => {
   }));
 };
 const subsInline = subsHtml.slice(subsHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst PANELS = [")[0];
-const {accounts} = new Function("Machinery", subsInline + "\nreturn {accounts};")(Machinery);
+const {accounts, accountDetailSpec} = new Function("Machinery", subsInline + "\nreturn {accounts, accountDetailSpec};")(Machinery);
 const reading = {receivedAt: nowMs, ageHeader: "0"};
 
 const briefRows = extractTableRows(Machinery.renderPaceTable(input.pace, reading, nowMs, input.pace, reading));
-const subsOut = accounts.render(input.pace, input.pace, [reading, reading], nowMs);
-const subsCard = pool => stripTags(subsOut.match(new RegExp(`<details[^>]*data-pool="${pool}"[^>]*>[\\s\\S]*?</details>`))?.[0] || "");
+accounts.render(input.pace, input.pace, [reading, reading], nowMs);
+const subsDetail = pool => stripTags(accountDetailSpec(pool).factsHtml);
 const claudeA = briefRows.find(r => r.pool === "claude:a");
 const claudeB = briefRows.find(r => r.pool === "claude:b");
 const codexA = briefRows.find(r => r.pool === "codex:a");
 assert.ok(claudeA.cells[2].includes("80% left should be 75%"), claudeA.cells[2]);
 assert.ok(claudeB.cells[1].includes("held: 5-hour window used up"), claudeB.cells[1]);
 assert.ok(codexA.cells[3].includes("+2 free resets (ends 2027-01-14)"), codexA.cells[3]);
-assert.ok(subsCard("claude:a").includes("80 % left · 75 % expected by now"), subsCard("claude:a"));
-assert.ok(subsCard("claude:b").includes("Held: 5-hour window used up"), subsCard("claude:b"));
-assert.ok(subsCard("codex:a").includes("+2 free resets (until 14 January)"), subsCard("codex:a"));
+assert.ok(subsDetail("claude:a").includes("80 % left · 75 % expected by now"), subsDetail("claude:a"));
+assert.ok(subsDetail("claude:b").includes("Held: 5-hour window used up"), subsDetail("claude:b"));
+assert.ok(subsDetail("codex:a").includes("+2 free resets (until 14 January)"), subsDetail("codex:a"));
 """
     res = subprocess.run(
         ["node", "-e", node_code, str(dashboards / "machinery.js"), str(dashboards / "index.html"), str(dashboards / "subscriptions.html")],
