@@ -25,6 +25,9 @@ VERSIONED = re.compile(r"(?:(?:bio|hist)/[a-z0-9]+(?:-[a-z0-9]+)*|a1/lesson-[0-9
 DIGEST = re.compile("[a-f0-9]{64}")
 VOWEL_TABLE = "scripts/a1_course/vowels.py"
 SENTENCES = re.compile("[a-f0-9]{8}(?: [a-f0-9]{8})*")
+_STEP_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+_PUBLIC_LINK = re.compile(r"https://[^\s<>\"']+")
+_PROMPT_LANGUAGES = frozenset({"en", "uk"})
 
 
 class Invalid(ValueError):
@@ -563,6 +566,69 @@ def parse_units(raw: bytes | None) -> dict[str, str | None]:
     except (UnicodeDecodeError, csv.Error):
         return {}
     return units
+
+
+def parse_prompt_languages(raw: bytes | None) -> dict[tuple[str, str], str | None]:
+    """Read plans/prompt-language.tsv (kind, slug, prompt_language). Ambiguous or invalid rows prove nothing."""
+    if not raw:
+        return {}
+    result: dict[tuple[str, str], str | None] = {}
+    cols = ("kind", "slug", "prompt_language")
+    try:
+        rows = csv.DictReader(io.StringIO(raw.decode("utf-8-sig")), delimiter="\t", strict=True)
+        if not rows.fieldnames or any(rows.fieldnames.count(k) != 1 for k in cols):
+            return {}
+        for row in rows:
+            if None in row or any(row[k] is None for k in cols):
+                continue
+            kind, slug, lang = (row[k].strip() for k in cols)
+            if kind and slug:
+                result[kind, slug] = lang if (kind, slug) not in result and lang in _PROMPT_LANGUAGES else None
+    except (UnicodeDecodeError, csv.Error):
+        return {}
+    return result
+
+
+def edition_manifest_record_sha(
+    raw: bytes, page: str, edition_sha256: str, *, bundle_sha256: str | None = None, max_depth: int,
+) -> str | None:
+    """Return the blob sha256 of ``plans/teacher-reads/<page>.json`` from a kept manifest, or None if absent."""
+    if bundle_sha256 is not None and hashlib.sha256(raw).hexdigest() != bundle_sha256:
+        raise Invalid("edition manifest digest mismatch")
+    meta = decode(raw, max_depth=max_depth)
+    if (not isinstance(meta, dict) or meta.get("schema") != "page-bundle.v1" or meta.get("page") != page
+            or meta.get("sha256") != edition_sha256 or not isinstance(meta.get("files"), dict)):
+        raise Invalid("invalid edition manifest")
+    blob_sha = meta["files"].get(f"plans/teacher-reads/{page}.json")
+    if blob_sha is None and f"plans/teacher-reads/{page}.json" not in meta["files"]:
+        return None
+    if not isinstance(blob_sha, str) or not DIGEST.fullmatch(blob_sha):
+        raise Invalid("invalid edition record digest")
+    return blob_sha
+
+
+def edition_record(raw: bytes, page: str, *, expected_sha256: str | None = None, max_depth: int) -> dict[str, Any]:
+    """Read only the small step and role fields of an edition record. Reader prose never leaves this function."""
+    if expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise Invalid("edition record digest mismatch")
+    data = decode(raw, max_depth=max_depth)
+    record("teacher_read", data, page, {})
+    roles = {}
+    for role in ("writer", "editor", "reviewer"):
+        val = data.get(role)
+        if val is not None and (not isinstance(val, str) or not val.strip() or not val.isprintable()):
+            raise Invalid(f"invalid {role}")
+        roles[role] = val.strip() if isinstance(val, str) else None
+    recorded_at, times, verdicts = data.get("recorded_at"), dict(data.get("step_timestamps") or {}), dict(data.get("verdicts") or {})
+    if any(not isinstance(sid, str) or not _STEP_ID.fullmatch(sid) for sid in times):
+        raise Invalid("invalid step id")
+    if isinstance(recorded_at, str) and "teacher_read" not in times:
+        times["teacher_read"] = recorded_at
+    if any(not isinstance(v, str) or not _PUBLIC_LINK.fullmatch(v) or not v.isprintable() for v in verdicts.values()):
+        raise Invalid("invalid verdict link")
+    step_ids = list(dict.fromkeys((*times, *verdicts)))
+    steps = [{"id": sid, "when": times.get(sid), **({"url": verdicts[sid]} if sid in verdicts else {})} for sid in step_ids]
+    return {**roles, "recorded_at": recorded_at, "steps": steps}
 
 
 def empty_said_rows(raw: bytes | None) -> dict[str, str]:

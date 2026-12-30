@@ -277,3 +277,86 @@ def test_predecessors_allows_ukrainian_check_before_clean_reading_and_keeps_fina
         assert "teacher_read" in uk_other
         reread_other = page_state.predecessors("teacher_reread", ["teacher_repairs"], other_change, steps, a1=True)
         assert "teacher_repairs" in reread_other
+
+
+def test_edition_record_strips_reader_prose_and_refuses_bad_digest_or_foreign_page():
+    """Defect class: reader texts leak out of the edition reader, or tampered/foreign blobs are accepted."""
+    import hashlib
+
+    raw_obj = {
+        "page": "a1/lesson-01",
+        "writer": "claude-opus-5-6",
+        "editor": "gpt-6.3-astra",
+        "reviewer": "gemini-4-neon",
+        "recorded_at": "2026-12-26T20:58:14Z",
+        "step_timestamps": {"write": "2026-12-26T17:25:35Z", "final_read": "2026-12-26T22:45:57Z"},
+        "verdicts": {"final_read": "https://github.com/org/repo/pull/1#issuecomment-1"},
+        "response": "PRIVATE_RESPONSE_TEXT",
+        "must": [{"place": "1", "issue": "PRIVATE_MUST_TEXT", "status": "repaired", "proof": "fixed"}],
+        "about_plan": ["PRIVATE_PLAN_NOTE"],
+    }
+    raw = json.dumps(raw_obj).encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    parsed = page_state.edition_record(raw, "a1/lesson-01", expected_sha256=digest, max_depth=16)
+    assert parsed["writer"] == "claude-opus-5-6"
+    assert parsed["editor"] == "gpt-6.3-astra"
+    assert parsed["reviewer"] == "gemini-4-neon"
+    assert parsed["steps"] == [
+        {"id": "write", "when": "2026-12-26T17:25:35Z"},
+        {"id": "final_read", "when": "2026-12-26T22:45:57Z", "url": "https://github.com/org/repo/pull/1#issuecomment-1"},
+        {"id": "teacher_read", "when": "2026-12-26T20:58:14Z"},
+    ]
+    serialized = json.dumps(parsed)
+    for forbidden in ("PRIVATE_RESPONSE_TEXT", "PRIVATE_MUST_TEXT", "PRIVATE_PLAN_NOTE", "response", "must", "about_plan"):
+        assert forbidden not in serialized
+
+    with pytest.raises(page_state.Invalid):
+        page_state.edition_record(raw, "a1/lesson-01", expected_sha256="0" * 64, max_depth=16)
+    with pytest.raises(page_state.Invalid):
+        page_state.edition_record(raw, "a1/lesson-02", expected_sha256=digest, max_depth=16)
+    bad_verdict = json.dumps({**raw_obj, "verdicts": {"final_read": "javascript:alert(1)"}}).encode()
+    with pytest.raises(page_state.Invalid):
+        page_state.edition_record(bad_verdict, "a1/lesson-01", max_depth=16)
+
+
+def test_edition_manifest_record_sha_distinguishes_absent_record_from_damaged_manifest():
+    """Defect class: a manifest without a teacher-read record looks damaged, or a bad bundle_sha256/schema is accepted."""
+    import hashlib
+
+    page, ed_sha, blob_sha = "a1/lesson-01", "a" * 64, "b" * 64
+    base = {"schema": "page-bundle.v1", "page": page, "sha256": ed_sha, "files": {}, "shared": {}, "baseline": None}
+    no_rec = json.dumps(base).encode()
+    assert page_state.edition_manifest_record_sha(no_rec, page, ed_sha, max_depth=16) is None
+
+    with_rec = json.dumps({**base, "files": {f"plans/teacher-reads/{page}.json": blob_sha}}).encode()
+    bundle_sha = hashlib.sha256(with_rec).hexdigest()
+    assert page_state.edition_manifest_record_sha(with_rec, page, ed_sha, bundle_sha256=bundle_sha, max_depth=16) == blob_sha
+
+    with pytest.raises(page_state.Invalid):
+        page_state.edition_manifest_record_sha(with_rec, page, ed_sha, bundle_sha256="0" * 64, max_depth=16)
+    with pytest.raises(page_state.Invalid):
+        page_state.edition_manifest_record_sha(with_rec, "a1/lesson-02", ed_sha, max_depth=16)
+    bad_ref = json.dumps({**base, "files": {f"plans/teacher-reads/{page}.json": "not-a-sha"}}).encode()
+    with pytest.raises(page_state.Invalid):
+        page_state.edition_manifest_record_sha(bad_ref, page, ed_sha, max_depth=16)
+
+
+def test_parse_prompt_languages_accepts_en_uk_and_rejects_ambiguous_or_unknown():
+    """Defect class: unknown prompt language values or duplicate conflicting rows are accepted as recorded."""
+    tsv = (
+        b"kind\tslug\tprompt_language\n"
+        b"a1\tlesson-01\ten\n"
+        b"bio\tivan-bohun\tuk\n"
+        b"a1\tlesson-02\tfr\n"
+        b"a1\tlesson-03\ten\n"
+        b"a1\tlesson-03\tuk\n"
+    )
+    parsed = page_state.parse_prompt_languages(tsv)
+    assert parsed == {
+        ("a1", "lesson-01"): "en",
+        ("bio", "ivan-bohun"): "uk",
+        ("a1", "lesson-02"): None,
+        ("a1", "lesson-03"): None,
+    }
+    assert page_state.parse_prompt_languages(None) == {}
+    assert page_state.parse_prompt_languages(b"wrong\theader\n") == {}

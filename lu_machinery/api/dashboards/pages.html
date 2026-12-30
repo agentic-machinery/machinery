@@ -82,6 +82,8 @@
   .pl-now h3 { margin: 0 0 2px; color: var(--fg); }
   #pages-live p { margin: 0 0 4px; }
   .pl-next ul, .pl-changes { margin: 4px 0; padding-left: 20px; }
+  .pl-editions p { margin: 2px 0; }
+  .pl-edition-steps { margin: 2px 0 6px; padding-left: 18px; font-size: 13px; color: var(--muted); }
   .pl-changes { max-width: 90ch; overflow-wrap: anywhere; }
   .pl-changes li { margin: 4px 0; }
   .pl-group { font-size: 14px; color: var(--fg); margin: 18px 0 2px; }
@@ -479,22 +481,52 @@ function reasonLine(page) {
   return isComplete(page) ? completeText(page) : `Next: ${nextText(page)}`;
 }
 
-function versionHistory(page) {
+const nextVersion = sel => !sel?.version || sel.version === "0.9" ? "1.0" : sel.version.replace(/^draft of /, "");
+const promptLanguageText = lang => lang === "en" ? "Language of the prompt: English"
+  : lang === "uk" ? "Language of the prompt: Ukrainian" : "Language of the prompt not recorded";
+
+function renderEditionSteps(edition) {
+  const ed = object(edition);
+  if (!ed) return "";
+  if (ed.status === "unreadable") return '<p class="warn">The record of this edition cannot be read</p>';
+  if (ed.status === "none") return '<p class="muted">Made before the steps were recorded</p>';
+  if (ed.status !== "ok") return "";
+  const roles = [ed.writer && `written by ${modelName(ed.writer)}`, ed.editor && `edited by ${modelName(ed.editor)}`,
+    ed.reviewer && `read by ${modelName(ed.reviewer)}`].filter(Boolean);
+  const who = roles.length ? `<p class="muted">${escapeHtml(roles.join(", ").replace(/^[a-z]/, c => c.toUpperCase()) + ".")}</p>` : "";
+  const items = list(ed.steps).filter(object).map(item => {
+    const actors = list(item.who).map(modelName).filter(Boolean), link = safeHttpUrl(item.url);
+    return `<li>${[escapeHtml(stepName(item)), day(item.when) && escapeHtml(day(item.when)),
+      actors.length && `by ${escapeHtml(names(actors))}`, link && `<a href="${escapeHtml(link)}" target="_blank" rel="noopener">verdict</a>`,
+    ].filter(Boolean).join(" · ")}</li>`;
+  }).join("");
+  return who + (items ? `<ul class="pl-edition-steps">${items}</ul>` : "");
+}
+
+function versionHistory(page, detail = false) {
   if (isCoverage(page)) return "";
   const versions = object(page.versions);
+  const editions = detail ? object(page.editions) : null;
   const release = object(page.release);
   const describe = row => escapeHtml(`${row.version} · ${day(row.date)} · ${row.change}`);
   const selected = versions?.selected;
   const current = selected ? `Version ${describe(selected)}` : "Version unknown";
-  const kept = list(versions?.kept).map(row => `<li>${escapeHtml(row.state)} · ${describe(row)}</li>`).join("");
+  const keptEditions = list(editions?.kept);
+  const kept = list(versions?.kept).map((row, idx) => {
+    const ed = object(keptEditions[idx])?.sha256 === row.sha256 ? keptEditions[idx] : null;
+    return `<li>${escapeHtml(row.state)} · ${describe(row)}${ed ? renderEditionSteps(ed) : ""}</li>`;
+  }).join("");
   const missing = list(release?.missing).map(id => stepName({id}));
   if (!selected) missing.push("version record");
   if (!release || release.verdict === "unknown") missing.push("publication check unverified");
-  if (selected?.version === "0.9") missing.push("release version");
+  if (selected?.version === "0.9" || selected?.version?.startsWith("draft of ")) missing.push("release version");
   const extra = Object.entries(page.publication?.steps || {}).filter(([id]) => !list(page.steps).some(s => s.id === id))
     .map(([id, verdict]) => escapeHtml(stepName({id}) + " · " + verdict));
-  const note = release?.ready ? "Release checks passed" : `For 1.0: ${names(missing) || "proof unknown"}`;
-  return `<div class="pl-editions"><b>${current}</b> · ${escapeHtml(note)}`
+  const note = release?.ready ? "Release checks passed" : `For ${nextVersion(selected)}: ${names(missing) || "proof unknown"}`;
+  const selEd = object(editions?.selected);
+  const lang = selEd ? ` · ${escapeHtml(promptLanguageText(selEd.prompt_language))}` : "";
+  return `<div class="pl-editions"><b>${current}</b> · ${escapeHtml(note)}${lang}`
+    + (selEd ? renderEditionSteps(selEd) : "")
     + (extra.length ? "<p>" + extra.join(", ") + "</p>" : "")
     + (kept ? `<ul aria-label="Kept versions">${kept}</ul>` : "") + "</div>";
 }
@@ -1146,10 +1178,15 @@ function renderBackground(page) {
 
 // A page in work has two rows: what is public now, and each new version in an open pull request.
 function renderVersions(page, work) {
-  if (!work.length) return versionHistory(page);
+  if (!work.length) return versionHistory(page, true);
   const said = item => {
     const {label, html} = stepCells(item);
     return `${html}<p>${escapeHtml(label)}.</p>`;
+  };
+  const draftSteps = item => {
+    if (object(item.editions?.selected)) return renderEditionSteps(item.editions.selected);
+    const done = list(item.steps).filter(s => object(s) && s.status === "done" && (s.when || list(s.who).length));
+    return done.length ? renderEditionSteps({status: "ok", steps: done}) : "";
   };
   const rows = work.map(item => {
     const url = safeHttpUrl(item.url);
@@ -1157,15 +1194,19 @@ function renderVersions(page, work) {
     const state = item.merged_at ? `Merged ${day(item.merged_at)}. It is not in our files yet.`
       : `${item.draft ? "A draft. " : ""}Last change to its files: ${day(item.changed_at) || "not known"}.`;
     const open = list(item.steps).filter(step => !settled(step));
+    const sel = object(item.versions?.selected);
+    const when = sel?.date && day(sel.date) ? ` · ${escapeHtml(day(sel.date))}` : "";
+    const lang = sel ? ` · ${escapeHtml(promptLanguageText(item.editions?.selected?.prompt_language ?? item.prompt_language))}` : "";
+    const forNext = sel && open.length ? ` · For ${escapeHtml(nextVersion(sel))}: ${escapeHtml(names(open.map(stepName)))}` : "";
     return `<li data-detail-key="work:${escapeHtml(item.number)}"><h3>New version in work</h3>`
-      + (item.versions?.selected ? `<p><b>Version ${escapeHtml(item.versions.selected.version)}</b> · ${escapeHtml(item.versions.selected.change)}</p>` : "")
+      + (sel ? `<p><b>Version ${escapeHtml(sel.version)}</b>${when} · ${escapeHtml(sel.change)}${forNext}${lang}</p>` : "")
       + `<p>${url ? `<a href="${escapeHtml(url)}">${escapeHtml(name)}</a>` : escapeHtml(name)} · ${titleHtml(item.title || "")}</p>`
-      + (item.steps ? said(item) + (open.length ? fold(`work-open:${escapeHtml(item.number)}`, `${count(open.length, "step", "steps")} still open`,
+      + (item.steps ? said(item) + draftSteps(item) + (open.length ? fold(`work-open:${escapeHtml(item.number)}`, `${count(open.length, "step", "steps")} still open`,
         `<ul>${open.map(step => `<li>${escapeHtml(`${stepName(step)}: ${differenceText(step, item.steps)}`)}</li>`).join("")}</ul>`) : "")
         : `<p class="warn">${escapeHtml(`Its steps are not known. ${reasonText(item.reason) || words(item.reason)}`)}</p>`)
       + `<p class="muted">${escapeHtml(state)}</p></li>`;
   }).join("");
-  return `<ul class="pl-rows pl-now"><li><h3>${isPublic(page) ? "Public now" : "In our files now"}</h3>${versionHistory(page)}${said(page)}</li>${rows}</ul>`;
+  return `<ul class="pl-rows pl-now"><li><h3>${isPublic(page) ? "Public now" : "In our files now"}</h3>${versionHistory(page, true)}${said(page)}</li>${rows}</ul>`;
 }
 
 // ---- What runs now and what changed ----

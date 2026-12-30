@@ -4089,6 +4089,104 @@ def _deployed_versions(root: Path, page: str, commit: str) -> dict[str, Any] | N
         return None
 
 
+@lru_cache(maxsize=4096)
+def _read_edition_blob(root: Path, blob_sha: str, page: str) -> dict[str, Any]:
+    """Kept record blobs never change; keep only the small fields by sha256. Failures raise and are not cached."""
+    raw_path = root / "site/page-versions/blobs" / blob_sha
+    try:
+        resolved = raw_path.resolve()
+        if not resolved.is_relative_to(root) and not resolved.is_relative_to(root.resolve()):
+            raise page_state.Invalid("edition record outside root")
+    except (OSError, ValueError) as exc:
+        raise page_state.Invalid("unreadable edition record") from exc
+    raw = _read_regular_bytes(raw_path)
+    if raw is None:
+        raise page_state.Invalid("missing or unreadable edition record")
+    return page_state.edition_record(raw, page, expected_sha256=blob_sha, max_depth=_MAX_JSON_DEPTH)
+
+
+def _git_blob(root: Path, commit: str, rel: str) -> tuple[bytes | None, bool]:
+    if not re.fullmatch("[0-9a-f]{40}", commit):
+        return None, False
+    try:
+        def git(*args: str) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.run(["git", "--no-optional-locks", *args], cwd=root, env=sanitized_git_env(),
+                                  timeout=_GIT_TIMEOUT_S, capture_output=True, check=False)
+        if git("cat-file", "-e", f"{commit}:{rel}").returncode != 0:
+            return None, False
+        blob = git("cat-file", "blob", f"{commit}:{rel}")
+        return (blob.stdout, True) if blob.returncode == 0 and len(blob.stdout) <= _MAX_JSON_BYTES else (None, True)
+    except (OSError, subprocess.SubprocessError):
+        return None, True
+
+
+def _edition_payload(base: dict[str, Any], rec: Mapping[str, Any], step_order: Mapping[str, int]) -> dict[str, Any]:
+    ordered = sorted(enumerate(rec["steps"]), key=lambda p: (step_order.get(str(p[1]["id"]), len(step_order)), p[0]))
+    return {**base, "status": "ok", **{k: rec[k] for k in ("writer", "editor", "reviewer", "recorded_at")},
+            "steps": [dict(step) for _, step in ordered]}
+
+
+def _kept_edition(root: Path, page: str, row: Mapping[str, Any], step_order: Mapping[str, int]) -> dict[str, Any]:
+    base = {k: row[k] for k in ("version", "date", "change", "sha256", "state")}
+    sha, bundle_sha = str(row["sha256"]), row.get("bundle_sha256")
+    rel = f"site/page-versions/{page}/{sha}/{bundle_sha}.json" if isinstance(bundle_sha, str) else f"site/page-versions/{page}/{sha}/manifest.json"
+    manifest_path = _resolve_under(root, rel)
+    if manifest_path is None:
+        return {**base, "status": "unreadable", "steps": []}
+    if not manifest_path.exists() and not manifest_path.is_symlink():
+        return {**base, "status": "unreadable" if bundle_sha is not None else "none", "steps": []}
+    try:
+        raw_manifest = _read_regular_bytes(manifest_path, max_bytes=_MAX_WORKFLOW_BYTES)
+        if raw_manifest is None:
+            raise page_state.Invalid("unreadable manifest")
+        blob_sha = page_state.edition_manifest_record_sha(
+            raw_manifest, page, sha, bundle_sha256=bundle_sha if isinstance(bundle_sha, str) else None, max_depth=_MAX_JSON_DEPTH,
+        )
+        if blob_sha is None:
+            return {**base, "status": "none", "steps": []}
+        blob_rel, proposal = f"site/page-versions/blobs/{blob_sha}", _PROPOSAL.get()
+        if proposal is not None and (blob_rel in proposal.removed or (proposal.root / blob_rel).exists()):
+            blob_path = _resolve_under(root, blob_rel)
+            raw_blob = _read_regular_bytes(blob_path) if blob_path is not None else None
+            if raw_blob is None:
+                raise page_state.Invalid("missing proposal blob")
+            rec = page_state.edition_record(raw_blob, page, expected_sha256=blob_sha, max_depth=_MAX_JSON_DEPTH)
+        else:
+            rec = _read_edition_blob(root, blob_sha, page)
+    except page_state.Invalid:
+        return {**base, "status": "unreadable", "steps": []}
+    return _edition_payload(base, rec, step_order)
+
+
+def _selected_edition(
+    root: Path, page: str, selected: Mapping[str, Any], evaluated_steps: Sequence[Mapping[str, Any]],
+    step_order: Mapping[str, int], *, prompt_language: str | None, proposal: Proposal | None,
+    deployed_head: str | None, use_deployed: bool,
+) -> dict[str, Any]:
+    base = {**{k: selected[k] for k in ("version", "date", "change", "sha256")}, "prompt_language": prompt_language}
+    tr_rel, raw, has_file = f"plans/teacher-reads/{page}.json", None, False
+    if use_deployed and deployed_head:
+        raw, has_file = _git_blob(root, deployed_head, tr_rel)
+    elif proposal is None or (tr_rel in proposal.commits and tr_rel not in proposal.removed):
+        path = _resolve_under(root, tr_rel)
+        if proposal is not None or (path is not None and (path.exists() or path.is_symlink())):
+            has_file, raw = True, (_read_regular_bytes(path) if path is not None else None)
+    if has_file:
+        try:
+            if raw is None:
+                raise page_state.Invalid("unreadable")
+            rec = page_state.edition_record(raw, page, max_depth=_MAX_JSON_DEPTH)
+        except page_state.Invalid:
+            return {**base, "status": "unreadable", "steps": []}
+        return _edition_payload(base, rec, step_order) if any(rec.values()) else {**base, "status": "none", "steps": []}
+    done = [] if use_deployed else [
+        {"id": s["id"], "when": s.get("when"), **({"who": list(s["who"])} if s.get("who") else {})}
+        for s in evaluated_steps if s.get("status") == "done" and (s.get("when") or s.get("who"))
+    ]
+    return ({**base, "status": "ok", "writer": None, "editor": None, "reviewer": None, "recorded_at": None, "steps": done}
+            if done else {**base, "status": "none", "steps": []})
+
+
 def _lesson_footer(page: str, deployment: str) -> bytes:
     """Only public lessons, from the configured site."""
     from lu_machinery.ops.page_proof import SITE  # noqa: PLC0415  # lazy-ok: the publisher uses workflow readers
@@ -5529,6 +5627,13 @@ def collect_page_life_snapshot(
     if accepted_path is not None and accepted_path.is_file():
         accepted_words = page_state.accepted_words(_read_json_file(accepted_path))
 
+    prompt_languages_path = _resolve_under(root, "plans/prompt-language.tsv")
+    prompt_languages = page_state.parse_prompt_languages(
+        _read_regular_bytes(prompt_languages_path, max_bytes=_MAX_WORKFLOW_BYTES)
+        if prompt_languages_path is not None and prompt_languages_path.is_file()
+        else None
+    )
+
     # Cache waiting lists keyed by repo-relative path.
     waiting_lists: dict[str, dict[str, str]] = {}
 
@@ -6413,6 +6518,20 @@ def collect_page_life_snapshot(
                 except (OSError, ValueError, subprocess.SubprocessError):
                     versions = None
 
+            editions: dict[str, Any] | None = None
+            if versions is not None:
+                step_order = {s["id"]: i for i, s in enumerate(wf["steps"])}
+                lang_hits = [prompt_languages[k] for k in dict.fromkeys(((kind, slug), (public_key.partition("/")[0], slug))) if k in prompt_languages]
+                prompt_lang = None if use_deployed or not lang_hits or any(v is None for v in lang_hits) or len(set(lang_hits)) != 1 else lang_hits[0]
+                editions = {
+                    "selected": _selected_edition(
+                        root, public_key, versions["selected"], evaluated_steps, step_order,
+                        prompt_language=prompt_lang, proposal=proposal,
+                        deployed_head=deployed_head, use_deployed=use_deployed,
+                    ),
+                    "kept": [_kept_edition(root, public_key, row, step_order) for row in versions["kept"]],
+                }
+
             if not plan_list_available:
                 plan_status = "no_plan_list"
             elif planned_entry is not None:
@@ -6540,6 +6659,7 @@ def collect_page_life_snapshot(
                 "published": published,
                 "published_at": published_at if announcement and places["public_site"]["public"] else None,
                 "versions": versions,
+                "editions": editions,
                 "publication": publication,
                 "release": page_state.release(None if use_deployed else versions, checked, evaluated_steps),
                 "workflow_file": wf["workflow_file"],
