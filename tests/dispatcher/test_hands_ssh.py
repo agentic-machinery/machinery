@@ -1866,6 +1866,64 @@ def test_stray_entries_in_tombstones_are_skipped_and_do_not_break_list(peer: Pee
     assert not peer.host.tombstone(old_h).exists()
 
 
+def test_oversized_stray_batch_bounds_warnings_within_ssh_reply_limit_and_preserves_distinct_names(
+    peer: PeerHost, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: an oversized batch of stray entries pushes ``list`` warnings past ``SshHands.reply_max_bytes``
+    and makes the entire inventory unreadable (``HandsReplyLost``), or lossy byte replacement collapses distinct
+    non-UTF-8 filenames into identical warnings."""
+    spec = {"branch": "review/x", "origin_url": ORIGIN, "head": peer.head, "base": peer.head}
+    prepared = peer.call("prepare", h=H, task_id=TASK, nonce=NONCE, spec=spec)
+    assert prepared[0]["ok"], prepared
+
+    runs_dir = peer.host.root / "runs"
+    distinct = [os.fsdecode(b"bad-\x80"), os.fsdecode(b"bad-\xff"), "bad-?"]
+    for name in distinct:
+        (runs_dir / name).write_bytes(b"")
+    distinct_reply = peer.call("list")[0]
+    assert distinct_reply["ok"] is True and set(distinct_reply["runs"]) == {H}
+    assert len(set(distinct_reply["warnings"])) == 3
+
+    tombstones = peer.host.root / "tombstones"
+    tombstones.mkdir(exist_ok=True)
+    stray_count = 3700
+    for i in range(stray_count):
+        (tombstones / f"backup-{i:04d}-{'x' * 240}").write_bytes(b"")
+
+    raw_replies: list[bytes] = []
+
+    def transport(argv: list[str], stdin: bytes, _timeout: float, limit: int, *_rest: Any, **_kw: Any) -> tuple[int | None, bytes, bool]:
+        out = io.BytesIO()
+        code = hs.serve(peer.host, argv[-1], io.BytesIO(stdin), out)
+        payload = out.getvalue()
+        raw_replies.append(payload)
+        if len(payload) > limit:
+            return None, payload[:limit], True
+        return code, payload, True
+
+    monkeypatch.setattr(hands_ssh, "_run", transport)
+    hands = SshHands(
+        SERVER, address=LOOPBACK, host_key_alias=SERVER, identity_file="/key", known_hosts_file="/known",
+        bind_address=LOOPBACK, private_network_subnet_cidr="127.0.0.0/8",
+    )
+    inventory = pl._inventory(hands)
+    assert set(inventory) == {H}
+    assert (inventory[H].task_id, inventory[H].nonce) == (TASK, NONCE)
+    assert len(raw_replies[-1]) <= hands.reply_max_bytes
+
+    reply = json.loads(raw_replies[-1].decode("utf-8"))
+    warnings = reply["warnings"]
+    match = re.fullmatch(r"omitted (\d+) stray entries", warnings[-1])
+    assert match is not None, warnings[-1]
+    assert (len(warnings) - 1) + int(match.group(1)) == stray_count + len(distinct)
+
+    # When even the omitted-count warning does not fit, warnings are dropped so runs still travel.
+    base_len = len(json.dumps({"ok": True, "runs": reply["runs"]}, sort_keys=True, separators=(",", ":")).encode()) + 1
+    monkeypatch.setattr(hs, "_LIST_REPLY_MAX_BYTES", base_len + 5)
+    tight = peer.call("list")[0]
+    assert tight["ok"] is True and set(tight["runs"]) == {H} and "warnings" not in tight
+
+
 # ----------------------------------------------------------------------------------------------- real sshd
 
 

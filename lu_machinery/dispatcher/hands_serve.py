@@ -59,6 +59,7 @@ PROTOCOL = 1
 PRESSURE_REQUEST = b"P"
 PRESSURE_FIELDS = ("cpu_avg10", "cpu_avg60", "io_full_avg60", "sample_age_s")
 REQUEST_MAX_BYTES = 4096
+_LIST_REPLY_MAX_BYTES = 1024 * 1024  # not-a-parameter: matches SshHands default reply_max_bytes ceiling
 MAX_LAUNCH = 9999
 MAX_SIZE = 2**53
 MONITOR_HOST_ID_ENV = "LU_MONITOR_HOST_ID"  # the Fleet server identity telemetry emitters read
@@ -1395,7 +1396,7 @@ class Host:
         for name in _names(self.root / "staging"):
             _remove_durable(self.root / "staging" / name)
 
-    def _expire_tombstones(self, warnings: list[str] | None = None) -> None:
+    def _expire_tombstones(self, warnings: list[str]) -> None:
         """Best effort: delete tombstones older than ``tombstone_retention_s`` whose run has no directory left in
         ``runs/`` or ``trash/`` and no pending ``task_scratch`` awaiting settlement. A failure is reported on stderr
         and retried by the next ``list``; it never decides an answer."""
@@ -1403,8 +1404,7 @@ class Host:
             expired = time.time() - self.settings.tombstone_retention_s
             for name in _names(self.root / "tombstones"):
                 if not _is_run_name(name):
-                    if warnings is not None:
-                        warnings.append(_stray_warning("tombstones", name))
+                    warnings.append(f"skipped stray tombstones entry: {name!r}")
                     continue
                 tombstone = self.root / "tombstones" / name
                 if (tombstone.lstat().st_mtime < expired and not self.run_dir(name).exists()
@@ -1438,14 +1438,14 @@ class Host:
             rows = {}
             for h in names:
                 if not _is_run_name(h):
-                    warnings.append(_stray_warning("runs", h))
+                    warnings.append(f"skipped stray runs entry: {h!r}")
                     continue
                 identity = _read_doc(self.root / "runs" / h / "run.json") or {}
                 rows[h] = {
                     "task_id": identity.get("task_id"), "nonce": identity.get("nonce"), "units": self.launches(h),
                     "run_dir": True, "fence": self._fenced(h),
                 }
-            return {"runs": rows, **({"warnings": warnings} if warnings else {})}
+            return {"runs": rows, **({"warnings": kept} if warnings and (kept := _bound_list_warnings(rows, warnings)) else {})}
 
     # -- inside the unit
 
@@ -2022,8 +2022,21 @@ def _is_run_name(name: str) -> bool:
     return bool(_H.fullmatch(name))
 
 
-def _stray_warning(area: str, name: str) -> str:
-    return f"skipped stray {area} entry: {name.encode('utf-8', 'replace').decode('utf-8')}"
+def _bound_list_warnings(rows: dict[str, Any], warnings: list[str]) -> list[str]:
+    base = len(json.dumps({"ok": True, "runs": rows}, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()) + 1
+    left = _LIST_REPLY_MAX_BYTES - base - len(b',"warnings":[]')
+    kept: list[str] = []
+    for index, item in enumerate(warnings):
+        need, omitted = len(json.dumps(item).encode()) + bool(kept), len(warnings) - index
+        reserve = len(json.dumps(f"omitted {omitted - 1} stray entries").encode()) + 1 if omitted > 1 else 0
+        if need + reserve <= left:
+            kept.append(item)
+            left -= need
+            continue
+        if len(json.dumps(tail := f"omitted {omitted} stray entries").encode()) + bool(kept) <= left:
+            kept.append(tail)
+        break
+    return kept
 
 
 def _names(directory: Path) -> list[str]:
