@@ -62,3 +62,4 @@ reset triggers one fresh rate query. If it fails or finds a healthy window,
 
 Secondary or ambiguous rate-limit text still delays ordinary calls across
 pools. Only an authentic Retry-After can hold landing calls.
+Each `usage` caller can send 60 non-landing calls per rolling minute across REST, GraphQL and native `gh`.

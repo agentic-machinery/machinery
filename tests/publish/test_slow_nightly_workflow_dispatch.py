@@ -1330,6 +1330,18 @@ def test_dismissal_batches_pr_states_in_bounded_requests_and_fails_closed_on_reo
             super().__init__(**kwargs)
 
     monkeypatch.setattr(github_client, "GitHubClient", RawHttpClient)
+    # Pacing must stop a dismissal before the write, even with entirely valid evidence.
+    with monkeypatch.context() as paced:
+        paced.setattr(github_client.github_usage, "caller", lambda: "busy-reader")
+        with RawHttpClient()._db() as db:
+            for _ in range(60):
+                github_client.github_usage.record(db, endpoint="GET user", status=200)
+        limited = pub.publish(
+            "code-scanning-dismiss", repo="unit/public", number=1, reason="false positive",
+            comment=comment, runner=None, capture_output=True, text=True,
+        )
+        assert limited.returncode == 75 and http_writes == [] and http_state["gql_calls"] == 0
+        assert json.loads(limited.stdout)["reason"] == "secondary_hold"
     answer = pub.publish(
         "code-scanning-dismiss", repo="unit/public", number=1, reason="false positive",
         comment=comment, runner=None, capture_output=True, text=True,
@@ -1348,12 +1360,15 @@ def test_dismissal_batches_pr_states_in_bounded_requests_and_fails_closed_on_reo
         b'\xef\xbb\xbf{"data":{"repository":' + valid_repo_json.encode("utf-8") + b"}}",
         b"\xff",
     ]
-    for phase in (1, 2):
-        for raw_body in raw_http_bad_bodies:
-            http_state.update(gql_calls=0, phase=phase, override=github_client.Response(200, {}, raw_body))
-            with pytest.raises(gate.PublishBlocked, match="DISMISSAL_TRIAGE_REFUSED"):
-                pub.publish("code-scanning-dismiss", repo="unit/public", number=1, reason="false positive", comment=comment, runner=None)
-            assert http_state["gql_calls"] == phase and http_writes == []
+    # Independent malformed responses must each reach the intended preflight phase.
+    with monkeypatch.context() as cases:
+        for phase in (1, 2):
+            for index, raw_body in enumerate(raw_http_bad_bodies):
+                cases.setattr(github_client.github_usage, "caller", lambda name=f"case-{phase}-{index}": name)
+                http_state.update(gql_calls=0, phase=phase, override=github_client.Response(200, {}, raw_body))
+                with pytest.raises(gate.PublishBlocked, match="DISMISSAL_TRIAGE_REFUSED"):
+                    pub.publish("code-scanning-dismiss", repo="unit/public", number=1, reason="false positive", comment=comment, runner=None)
+                assert http_state["gql_calls"] == phase and http_writes == []
 
     # Typed rate-limit handling stays intact across the raw-response GraphQL seam (exit 75, zero writes).
     http_state.update(

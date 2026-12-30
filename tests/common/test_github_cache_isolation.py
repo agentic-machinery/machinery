@@ -367,6 +367,7 @@ print(json.dumps({"disk": client.cache_dir is not None, "shared_budget_observed"
     processes = [
         subprocess.Popen(
             [sys.executable, "-c", script, str(tmp_path), str(index), str(Path(gh.__file__).resolve().parents[2])],
+            env={**os.environ, gh.github_usage.TASK_ENV: f"cache-reader-{index}"},
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
