@@ -14,7 +14,7 @@ from lu_machinery.session_streams import SessionState, SessionStreamDatabase, Se
 from lu_machinery.session_streams.hooks import lease_from_environment
 from lu_machinery.session_streams.model import parse_timestamp, utc_now
 from lu_machinery.session_streams.store import LeaseConflictError
-from lu_machinery.session_streams.t3_code import holder, timing
+from lu_machinery.session_streams.t3_code import MODE, holder, timing
 
 DENIED = "This Claude session cannot confirm that it holds the seat."
 
@@ -23,7 +23,9 @@ class ToolDenied(LeaseConflictError):
     """Only fixed, user-facing reasons may leave the hook."""
 
 
-def check(store: SessionStreamStore, stream: str, env: Mapping[str, str], payload: dict, now: datetime) -> None:
+def check(
+    store: SessionStreamStore, stream: str, env: Mapping[str, str], payload: dict, now: datetime, mode: str = MODE
+) -> None:
     if payload["hook_event_name"] not in ("UserPromptSubmit", "PreToolUse"):
         raise ValueError("unexpected hook")
     expected = lease_from_environment({key: value for key, value in env.items() if key.startswith("SESSION_STREAM_")})
@@ -34,8 +36,8 @@ def check(store: SessionStreamStore, stream: str, env: Mapping[str, str], payloa
         if row["session_state"] != SessionState.OPEN or parse_timestamp(row["heartbeat_at"]) > now:
             raise LeaseConflictError("seat is not open")
         if payload["hook_event_name"] == "PreToolUse":
-            # T3 can change the mode of a living Claude. The launcher starts it in this one only.
-            if payload["permission_mode"] != "dontAsk":
+            # T3 can change the mode of a living Claude. The launcher names the one in which it started this seat.
+            if payload["permission_mode"] != mode:
                 raise ToolDenied("The rights of this coordinator were changed after its start. Start a fresh session.")
             tool = payload["tool_name"]
             if not isinstance(tool, str) or not tool:
@@ -57,13 +59,13 @@ def check(store: SessionStreamStore, stream: str, env: Mapping[str, str], payloa
 
 def main(argv: list[str] | None = None) -> int:
     try:
-        path, stream, folder, expected = sys.argv[1:] if argv is None else argv
+        path, stream, folder, expected, mode = sys.argv[1:] if argv is None else argv
         if not Path(path).is_absolute():
             raise ValueError("absolute store path required")
         if t3_hooks.digest(Path(folder)) != expected:
             raise ToolDenied("The checks of this repository were changed after the start of this session.")
         store = SessionStreamStore(SessionStreamDatabase(path))
-        check(store, stream, os.environ, json_depth.load(sys.stdin, max_depth=timing()["json_depth"]), utc_now())
+        check(store, stream, os.environ, json_depth.load(sys.stdin, max_depth=timing()["json_depth"]), utc_now(), mode)
     except ToolDenied as exc:
         print(exc, file=sys.stderr)
         return 2

@@ -56,6 +56,31 @@ A hook that names a script outside Git stops the start and is named. Move that s
 
 The gate runs on UserPromptSubmit and PreToolUse with a three-second timeout. Claude's [hook failure policy](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails) covers missing commands, crashes and timeouts. The gate checks the current store row, the full launch identity and the remaining lease. A store read failure or a mismatched holder exits 2. T3 Code's own tools are outside a coordinator's rights. Should they come back, the gate still blocks `delegate_task` because stopping a coordinator would also stop its delegated tasks. It also blocks `t3_thread_organize` with `archive` for any conversation holding a seat. Settling stays available.
 
+## The CTO in a folder outside Git
+
+The CTO works in a generated folder that is no Git checkout. Its wrapper names the lane and says so:
+
+```sh
+exec /opt/machinery/bin/python -I -m lu_machinery.session_streams.t3_code \
+  --stream epic:10453 --lane cto --outside-git --project /srv/cto --sign-in a \
+  --database /srv/machinery/streams.sqlite3 --t3 /opt/t3/t3 --instance seat-cto \
+  --claude /opt/claude/claude -- "$@"
+```
+
+Both options belong together, and `cto` is the only lane they accept. At each start the launcher does this beside T3 Code's service and refuses the start if one step fails:
+
+1. It reads how the host starts its CTO. The project must be that folder.
+2. It runs `agent_deploy --workspace --check` there. A difference, or a `.git` in the folder or above it, refuses. After a new release run the deployment first, as for the tmux start.
+3. It runs the CTO service's own start line as a dry run, which claims and starts nothing. From it come the model, the effort, the rules core, the role text, the first message and the environment.
+
+The rights are the lane's `provider_args` in `driver_lanes.json`. The gate demands the mode that belongs to them. Every other seat keeps the dispatcher's rights and `dontAsk`.
+
+Claude reads hooks, rules and skills from the checked folder, as in the terminal. The launcher adds the gate, and no setting in the folder can switch it off. T3 Code replaces an added system prompt with its own, and Claude ignores a first message on the command line there. So the rules core, the role and the first message travel in the text of the agent `cto`. Like the old start's, that text is visible in the process list of the server.
+
+Everything that T3 Code or `--env` sets goes through the old launcher's own cleaning, which removes for example a foreign model address. What T3 Code chose in its launch settings is dropped. Leave out every `--env` that the lane sets or removes itself. A contradiction refuses the start and names the variable. These things differ from the terminal on purpose: the claim is made in the store and names the conversation, the seat runs in its own service instead of the terminal's scope, T3 Code's own tools are denied, and the start runs no provider probe. The weekly limit of the old start applies here too. The wrapper then ends with 2, as at every refusal, and its reason names the inner exit code 7. The test `test_the_cto_seat_starts_as_the_old_launcher_starts_it` compares both starts key by key and lists each difference with its reason.
+
+T3 Code's page offers `Initialize Git` for such a folder. Do not use it: the next start would be refused.
+
 ## What holds the seat
 
 The launcher checks the exact `mcp:<uuid>` in both `t3 thread show` and the project's `t3 thread list`. It binds the UUID to the store's app-thread task and the Claude session ID to its instance. It checks the turn, provider instance and timestamps. Each read pair must finish within ten seconds. A message that waits behind a running turn is no fault. A new launch needs a recent running turn. Claude may start again later in a turn of the conversation that already holds the seat.
