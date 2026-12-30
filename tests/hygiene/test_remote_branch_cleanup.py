@@ -81,8 +81,6 @@ def _ref(name, head, date="2026-12-20T12:00:00Z"):
         "name": name,
         "prefix": "refs/heads/",
         "target": {"oid": head, "committedDate": date},
-        "branchProtectionRule": None,
-        "rules": {"totalCount": 0},
     }
 
 
@@ -153,8 +151,6 @@ class StubAPI(m.GitHub):
             head = branch["commit"]["sha"]
             date = self.objects[f"git/commits/{head}"]["committer"]["date"]
             result[f"r{i}"] = _ref(name, head, date)
-            if branch.get("protected") is not False:
-                result[f"r{i}"]["rules"] = {"totalCount": 1} if branch.get("protected") else None
             if cursors is not None:
                 key = "pulls?state=closed&head=" + quote(f"{REPO.split('/')[0]}:{name}", safe="")
                 pages = self.pages_by_endpoint.get(key, [[]])
@@ -286,26 +282,29 @@ def test_open_pr_cursor_survives_open_and_close_before_boundary(monkeypatch):
     assert not api.batches
 
 
-@pytest.mark.parametrize("protection", ["unknown", "ruleset", "classic"])
-def test_discovery_requires_explicit_absence_of_protection(monkeypatch, protection):
-    """A missing rule count or active protection in discovery vetoes a later unprotected REST response."""
+@pytest.mark.parametrize("protection", [True, None, 0, "false", "absent"])
+@pytest.mark.parametrize("read", [1, 2])
+def test_rest_protection_must_be_explicitly_false_on_both_reads(monkeypatch, protection, read):
+    """Protection, including an unknown flag on either read, vetoes an otherwise eligible deletion."""
     _wire_source_env(monkeypatch)
     api = StubAPI()
 
-    def protect(result):
-        ref = result["data"]["repository"]["r0"]
-        if protection == "unknown":
-            ref.pop("rules", None)
-        elif protection == "ruleset":
-            ref["rules"] = {"totalCount": 1}
-        else:
-            ref["branchProtectionRule"] = {"id": "protected"}
+    def protect(endpoint):
+        if endpoint == "branches/stale" and api.calls.count(endpoint) == read:
+            row = _branch()
+            if protection == "absent":
+                del row["protected"]
+            else:
+                row["protected"] = protection
+            return row, ""
+        return None
 
-    client, _ = _wire_http(monkeypatch, api, protect)
-    deleted = []
-    monkeypatch.setattr(m, "delete", deleted.append)
+    api.on_get = protect
+    client, _ = _wire_http(monkeypatch, api, lambda _: None)
+    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("unverified protection allowed deletion"))
     report = m.cleanup(client, NOW)
-    assert not report["failures"] and not deleted
+    assert not report["failures"] and not report["deleted"]
+    assert api.calls.count("branches/stale") == read
     assert "stale" in {r["name"] for r in report["retained"]}
 
 
@@ -742,7 +741,7 @@ def test_discovery_does_not_spend_per_branch_calls_on_old_unmatched_heads(monkey
 
 
 def test_exclusions_cost_no_individual_reads_or_batch_slots(monkeypatch):
-    """Static exclusions use no batch slots. Protection is checked in the exact ref batch."""
+    """Static exclusions use no batch slots. Only the remaining old head needs a protection read."""
     _wire_source_env(monkeypatch)
     api = StubAPI()
     names = ["salvage/a", "claude/cto-opus56-seatX", "locked", "keep", "topic", "base", "gh-readonly-queue/q"]
@@ -753,7 +752,7 @@ def test_exclusions_cost_no_individual_reads_or_batch_slots(monkeypatch):
         api.objects["branches/" + quote(name, safe="")] = _branch(name, protected=name == "locked")
     report = m.cleanup(api, NOW)
     assert not report["failures"] and len(report["retained"]) == len(names) + 1
-    assert api.batches == [["locked"]] and len(api.calls) == 5
+    assert api.batches == [["locked"]] and api.calls[5:] == ["branches/locked"]
 
 
 @pytest.mark.parametrize("change", ["name", "head", "protection"])
@@ -781,7 +780,7 @@ def test_default_change_stops_before_any_deletion(monkeypatch, change):
     monkeypatch.setattr(m, "delete", lambda _: pytest.fail("deletion after default changed"))
     report = m.cleanup(api, NOW)
     assert report["failures"] and not report["deleted"]
-    assert "branches/stale" not in api.calls
+    assert api.calls.count("branches/stale") == 1  # Discovery only. No final read after the default change.
 
 
 def test_discovery_cannot_authorize_moved_head_or_closed_pr_that_no_longer_matches(monkeypatch):
@@ -821,7 +820,7 @@ def _wire_http(monkeypatch, api, mutate, remaining=1000):
                 value.removeprefix("refs/heads/") for key, value in body["variables"].items() if key.startswith("ref")
             ]
             assert names and "committedDate" in body["query"]
-            assert "branchProtectionRule" in body["query"] and "rules(first:1)" in body["query"]
+            assert "branchProtectionRule" not in body["query"] and "rules(" not in body["query"]
             cursors = {name: body["variables"].get(f"after{i}") for i, name in enumerate(names)}
             fields = api.batch(names, cursors if "pullRequests" in body["query"] else None)
             result = {"data": {"repository": {"databaseId": REPO_ID, "nameWithOwner": REPO, **fields}}}
@@ -935,13 +934,14 @@ def test_budget_pause_preserves_deferred_candidate_and_rechecks_it_next_day(monk
         api.pages_by_endpoint["branches"][0].remove(api.objects[f"branches/{candidate.name}"])
 
     monkeypatch.setattr(m, "delete", remove)
-    first, calls = _wire_http(monkeypatch, api, lambda _: None, remaining=514)
+    with monkeypatch.context() as first_day:
+        first, calls = _wire_http(first_day, api, lambda _: None, remaining=515)
+        first_day.setattr(m, "GitHub", lambda *args: first)
+        assert m.main(["--repo", REPO, "--require-closed-pr"]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert deleted == ["stale"] and report["deferred"] == 1
+        assert first.reads == len(calls) == 15
     second, _ = _wire_http(monkeypatch, api, lambda _: None)
-    monkeypatch.setattr(m, "GitHub", lambda *args: first)
-    assert m.main(["--repo", REPO, "--require-closed-pr"]) == 0
-    report = json.loads(capsys.readouterr().out)
-    assert deleted == ["stale"] and report["deferred"] == 1
-    assert len(calls) <= 15
     next_day = m.cleanup(second, NOW + timedelta(days=1), require_closed_pr=True)
     assert not next_day["failures"] and next_day["deferred"] == 0
     assert deleted == ["stale", "second"]
@@ -984,11 +984,11 @@ def test_extra_final_pr_page_cannot_overrun_budget_or_authorize_partial_match(mo
         [_pr(state="closed", number=2)],
     ]
     client, calls = _wire_http(monkeypatch, api, lambda _: None)
-    client.remaining = 15  # 5 inventory + 2 discovery + 8 final, one short of the second REST page
+    client.remaining = 16  # 5 inventory + 2 batches + 1 protection + 8 final, one short of the second REST page
     monkeypatch.setattr(m, "delete", lambda _: pytest.fail("partial final PR evidence"))
     report = m.cleanup(client, NOW, require_closed_pr=True)
     assert not report["failures"] and report["deferred"] == 1
-    assert len(calls) == 15 and "state=closed" in calls[-1]
+    assert len(calls) == 16 and "state=closed" in calls[-1]
 
 
 def test_non_utc_clock_fails_closed_when_all_branches_excluded(monkeypatch):
@@ -1045,7 +1045,7 @@ def test_normalized_workflow_reaches_cleanup_and_only_live_mode_deletes(
     if preview:
         assert deleted == [] and report["deleted"] == []
         assert report["would_delete"] == receipt
-        assert report["default_protection"] == {"name": "main", "rest": True, "classic": False, "rules": 1}
+        assert report["default_protection"] == {"name": "main", "rest": True}
         dry_run = triggers["workflow_dispatch"]["inputs"]["dry_run"]
         assert dry_run["default"] is True and dry_run["type"] == "boolean"
         assert step["env"]["DRY_RUN"] == "${{ inputs.dry_run }}"
@@ -1054,32 +1054,20 @@ def test_normalized_workflow_reaches_cleanup_and_only_live_mode_deletes(
         assert report["deleted"] == receipt and "would_delete" not in report
 
 
-@pytest.mark.parametrize("fault", ["hidden", "missing", "moved", "forbidden", "classic", "count"])
-def test_preview_cannot_claim_visibility_without_matching_protected_default(monkeypatch, fault):
-    """A silent null/zero response or a failed control query must not certify protection visibility."""
+def test_preview_counts_protection_reads_and_defers_before_exceeding_budget(monkeypatch):
+    """A second otherwise eligible head must wait when only the first fits with both REST reads."""
     _wire_source_env(monkeypatch)
-
-    def obscure(result):
-        ref = result["data"]["repository"]["r0"]
-        if fault == "hidden":
-            ref["rules"]["totalCount"] = 0
-        elif fault == "missing":
-            del ref["branchProtectionRule"]
-        elif fault == "classic":
-            ref["branchProtectionRule"] = {"id": 123}
-        elif fault == "count":
-            ref["rules"]["totalCount"] = True
-        elif fault == "moved":
-            ref["target"]["oid"] = MOVED
-        else:
-            result["errors"] = [{"type": "FORBIDDEN", "message": "no access"}]
-
-    client, calls = _wire_http(monkeypatch, StubAPI(), obscure)
+    api = StubAPI()
+    api.pages_by_endpoint["branches"][0].append(_branch("next"))
+    api.objects["branches/next"] = _branch("next")
+    client, calls = _wire_http(monkeypatch, api, lambda _: None)
+    client.remaining = 14
     monkeypatch.setattr(m, "delete", lambda _: pytest.fail("preview called delete"))
     report = m.cleanup(client, NOW, dry_run=True)
-    assert report["failures"] and not report["deleted"] and not report["would_delete"]
-    assert "default_protection" not in report
-    assert len(calls) == 6 and client.remaining == 494
+    assert report["would_delete"] == [{"name": "stale", "sha": OLD}] and not report["deleted"]
+    assert not report["failures"] and report["candidates"] == 2 and report["deferred"] == 1
+    assert report["reads"] == len(calls) == 14 and client.remaining == 0
+    assert api.calls.count("branches/stale") == 2 and "branches/next" not in api.calls
 
 
 @pytest.fixture
@@ -1205,7 +1193,7 @@ def test_nondefault_main_future_commit_and_stacked_fork_base_survive(guarded_api
     assert not report["failures"] and {row["name"] for row in report["retained"]} == {"trunk", "main", "future", "base"}
 
 
-@pytest.mark.parametrize("change", ["id", "protection", "unknown", "keep", "reopened", "base"])
+@pytest.mark.parametrize("change", ["id", "head", "protection", "unknown", "keep", "reopened", "base"])
 def test_final_verification_vetoes_changed_evidence(guarded_api, change):
     api = guarded_api
 
@@ -1213,6 +1201,8 @@ def test_final_verification_vetoes_changed_evidence(guarded_api, change):
         if endpoint == "" and api.calls.count("") == 2:
             if change == "id":
                 api.objects[""]["id"] += 1
+            elif change == "head":
+                api.objects["branches/stale"] = _branch(head=MOVED)
             elif change in {"protection", "unknown"}:
                 api.objects["branches/stale"]["protected"] = True if change == "protection" else None
             elif change == "keep":
@@ -1226,7 +1216,7 @@ def test_final_verification_vetoes_changed_evidence(guarded_api, change):
     api.on_get = mutate
     report = m.cleanup(api, NOW)
     assert api.calls.count("") == 2 and not report["deleted"]
-    if change in {"id", "unknown"}:
+    if change == "id":
         assert report["failures"][0]["name"] == "stale"
     else:
         assert not report["failures"] and "stale" in {r["name"] for r in report["retained"]}
