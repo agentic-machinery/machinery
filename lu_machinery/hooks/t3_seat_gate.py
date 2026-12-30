@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from queue import SimpleQueue
-from threading import Thread
+from threading import Event, Thread
 
 from lu_machinery.common import json_depth
 from lu_machinery.session_streams import SessionState, SessionStreamDatabase, SessionStreamStore, t3_hooks
@@ -86,18 +86,20 @@ def refusal(line: bytes) -> bytes | None:
 
 def only_questions(command: list[str]) -> int:
     """Run Claude and pass each line on, both ways. Only a request for permission is answered here."""
-    # The service gives these signals to every process of the seat. Claude ends first, as without this program.
-    for number in STOP_SIGNALS:
-        signal.signal(number, lambda *_: None)
     # No shell. The launcher wrote this command.
     claude = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
         command, stdin=subprocess.PIPE, stdout=subprocess.PIPE
     )
+    # The service gives these signals to every process of the seat. Claude ends first, as without this program.
+    # Before Claude is there, a stop ends this program, so it cannot start a Claude that never heard of the stop.
+    for number in STOP_SIGNALS:
+        signal.signal(number, lambda *_: None)
     to_claude, from_claude = claude.stdin, claude.stdout
     if to_claude is None or from_claude is None:
         raise RuntimeError("no pipes to Claude")
     # One writer, so an answer never cuts a line of T3 Code, and reading Claude never waits for writing to it.
     lines: SimpleQueue[bytes | None] = SimpleQueue()
+    showing = Event()
 
     def listen() -> None:
         for line in sys.stdin.buffer:
@@ -122,15 +124,20 @@ def only_questions(command: list[str]) -> int:
                 if answer:
                     lines.put(answer)
                 else:
+                    showing.set()
                     sys.stdout.buffer.write(line)
                     sys.stdout.buffer.flush()
+                    showing.clear()
 
     threads = [Thread(target=work, daemon=True) for work in (listen, write, show)]
     for thread in threads:
         thread.start()
     status = claude.wait()
-    # A command that Claude left behind can keep its output open.
-    threads[-1].join(timing()["command_seconds"])
+    # A command that Claude left behind can keep its output open. A line that T3 Code reads slowly is no such case.
+    shown = threads[-1]
+    shown.join(timing()["command_seconds"])
+    while shown.is_alive() and showing.is_set():
+        shown.join(timing()["command_seconds"])
     # An ordinary exit would wait for the thread that still listens to T3 Code.
     os._exit(status if status >= 0 else 128 - status)
 

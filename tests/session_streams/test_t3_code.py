@@ -1737,6 +1737,38 @@ def test_only_questions_reach_the_page_and_permissions_are_refused_before_it():
     seat_process.stdin.close()
 
 
+def test_a_stop_before_claude_is_there_starts_no_claude():
+    """The service signals only the processes that it finds. A Claude started after that would work on."""
+    program = """
+import os, signal, subprocess, sys
+from lu_machinery.hooks import t3_seat_gate
+start = subprocess.Popen
+def late(*args, **kwargs):
+    os.kill(os.getpid(), signal.SIGTERM)
+    return start(*args, **kwargs)
+subprocess.Popen = late
+t3_seat_gate.only_questions([sys.executable, "-c", "print('started')"])
+"""
+    ran = subprocess.run([sys.executable, "-I", "-c", program], stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
+    assert (ran.returncode, ran.stdout) == (-signal.SIGTERM, b"")
+
+
+def test_a_last_line_that_is_read_late_arrives_whole():
+    """Claude's result can be larger than a pipe, and its end must not cut the line."""
+    program = """
+from lu_machinery.hooks import t3_seat_gate
+import sys
+t3_seat_gate.timing = lambda: {"command_seconds": 0.2}
+t3_seat_gate.only_questions([sys.executable, "-c", "print('x' * 300000)"])
+"""
+    seat_process = subprocess.Popen([sys.executable, "-I", "-c", program], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    with pytest.raises(subprocess.TimeoutExpired):
+        seat_process.wait(3)
+    assert len(seat_process.stdout.read()) == 300001
+    assert seat_process.wait(30) == 0
+    seat_process.stdin.close()
+
+
 def test_a_request_that_cannot_be_read_ends_the_seat():
     """Passed on, it would be a card. Dropped, it would hold the turn for ever."""
     request = """{"type": "control_request", "request_id": "1", "request": {"subtype": "can_use_tool"}}"""
