@@ -13,11 +13,26 @@ to 40 characters. A running worker shows nothing else. `asks`, `waits`, `failed`
 or `done` stands in front when it applies. Rows that ask are pinned. T3's own
 completion badge describes the last composer turn.
 
-Titles and notifications can leave the host. A heading is used only if its
-project is public in `lu_machinery/config/fleet_repos.yaml` and the order has no
-private data class. Every other or unknown project reads `Private project:
-review`, with up to three approved work words from the task ID. A heading is
-dropped whole, leaving `Machinery: review`, if it holds any of these:
+Titles and notifications can leave the host. The dispatcher writes into each
+new record what the app may show, `app_shows`: `text` or `state`. A run with
+`state` reads `Private project: review`, with up to three approved work words
+from the task ID, and shows no log. One function answers for titles and logs,
+`answer` in [`shown.py`](../../lu_machinery/dispatcher/shown.py). It says `text`
+only if all of this holds:
+
+- The project is public in `lu_machinery/config/fleet_repos.yaml`, or it is
+  `infra-private`. The same goes for the project of its card.
+- The run has no private data class.
+- Every staged result comes from a public run that may show text itself. A file
+  from `--input`, or one laid into `.inputs` by hand, makes the run `state`.
+- A continued run continues one that may show text.
+- The starter did not ask for `state`. Use `--app-shows state` for work with
+  private material in a project that would show text. No flag asks for more.
+
+A private result that is staged during the run turns it to `state` for good. A
+record without the field, or with an unknown value, is `state`. The field changes
+nothing else about a run. The `text` heading of an order is also checked word by
+word. It is dropped whole, leaving `Machinery: review`, if it holds any of these:
 
 - a secret, a mail address, a link or domain, or a slash, backslash or tilde
 - more than six digits, also grouped as in a phone number or a date
@@ -57,9 +72,8 @@ untried here.
   result counts as live and shows `waits`.
 - Send `state` to see the exact state. The answer leaves the server, so the task
   number and up to 12 lines and 2,000 characters of stdout follow only for a run
-  of a public project whose recorded data class begins with `public-`. A run
-  without a data class counts as private, and so does every run while the project
-  list cannot be read. The provider reads a bounded tail, drops a partial first
+  that may show `text`. While the project list cannot be read, no run may. The
+  provider reads a bounded tail, drops a partial first
   line and uses the machinery secret redactor before shortening. Treat the
   result as private.
 - Other composer text goes to Fleet as information from **owner's app, not

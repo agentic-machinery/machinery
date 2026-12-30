@@ -18,7 +18,7 @@ from lu_machinery.fleet_comms import t3_worker_feed as feed
 from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.lib.readonly_sqlite import open_readonly
 from lu_machinery.opsec.needles import ENV_NEEDLES_FILE
-from lu_machinery.orchestration import dispatch_admission
+from lu_machinery.orchestration import dispatch_admission, fleet_repos
 from tests.fleet_comms.test_seat_wait import _write_task
 from tests.fleet_comms.test_seat_wait import isolated_env as isolated_env
 
@@ -118,7 +118,7 @@ def change(path, **values):
 
 def start(service, server, name="build", order=None, **fields):
     path = _write_task(service.tasks, name)
-    change(path, started_at=(datetime.now(UTC) - timedelta(minutes=1)).isoformat(), **fields)
+    change(path, started_at=(datetime.now(UTC) - timedelta(minutes=1)).isoformat(), **{"app_shows": "text", **fields})
     if order is not None:
         change(path, prompt_sha256=hashlib.sha256(order.encode()).hexdigest())
         path.with_suffix(".prompt").write_text(order)
@@ -557,7 +557,7 @@ def test_ended_rows_are_forgotten_after_the_window(trial):
 def test_notification_and_log_keep_secrets_local(trial):
     service, server = trial
     secret = "ghp_" + "Z" * 36
-    path, tid = start(service, server, "test-person-" + secret, repo="machinery", data_class="public-code")
+    path, tid = start(service, server, "test-person-" + secret, repo="machinery")
     assert secret not in str(server.calls) and "person" not in str(server.calls)
     logs = service.tasks / "logs"
     logs.mkdir()
@@ -575,13 +575,13 @@ def test_notification_and_log_keep_secrets_local(trial):
 
 
 @pytest.mark.parametrize("fields", [
-    {"repo": "infra-private", "data_class": "public-code"},
-    {"repo": "not-registered", "data_class": "public-code"},
-    {"repo": "machinery"},
+    {"repo": "hramatka"},
+    {"repo": "not-registered"},
+    {"repo": "machinery", "app_shows": None},  # as in a record from before the field
+    {"repo": "machinery", "app_shows": "state", "data_class": "public-code"},
     {"repo": "machinery", "data_class": "private-input"},
-    {"repo": "machinery", "data_class": "public-code", "options": {"data_class": "private-code"}},
 ])
-def test_state_of_a_run_not_stated_public_keeps_log_and_task_number_here(trial, fields):
+def test_state_of_a_run_without_text_keeps_log_and_task_number_here(trial, fields):
     service, server = trial
     path, tid = start(service, server, "planted-person", **fields)
     logs = service.tasks / "logs"
@@ -593,7 +593,7 @@ def test_state_of_a_run_not_stated_public_keeps_log_and_task_number_here(trial, 
 
 def test_state_keeps_the_log_here_while_the_registry_is_unreadable(trial, monkeypatch):
     service, server = trial
-    path, tid = start(service, server, "planted-person", repo="machinery", data_class="public-code")
+    path, tid = start(service, server, "planted-person", repo="machinery")
     logs = service.tasks / "logs"
     logs.mkdir()
     (logs / f"{path.stem}.stdout.log").write_text("planted line\n")
@@ -603,7 +603,7 @@ def test_state_keeps_the_log_here_while_the_registry_is_unreadable(trial, monkey
     def unreadable():
         raise OSError("planted")
 
-    monkeypatch.setattr(feed, "registry", unreadable)
+    monkeypatch.setattr(fleet_repos, "load_fleet_repos", unreadable)
     assert service.answer(tid) == "State running"
 
 
@@ -655,13 +655,16 @@ def titles(server):
     ("# Alarms", {"data_class": "public-code"}, "Machinery: Alarms"),
     ("# " + "Repair the slow search index " * 9, {}, "Machinery: Repair the slow search index…"),
     ("no heading\n#hashtag\n## Second level", {}, "Machinery: review"),
+    ("# Alarms", {"repo": "infra-private"}, "Infra private: Alarms"),
+    ("# Planted secret plan", {"app_shows": None}, "Private project: review"),
+    ("# Planted secret plan", {"app_shows": "state"}, "Private project: review"),
     ("# Planted secret plan", {"repo": "hramatka"}, "Private project: review"),
     ("# Planted secret plan", {"repo": "never-registered"}, "Private project: review"),
     ("# Planted secret plan", {"repo": None}, "Private project: review"),
     ("# Planted secret plan", {"data_class": "private-input"}, "Private project: review"),
     ("# Planted secret plan", {"options": {"data_class": "private-code"}}, "Private project: review"),
 ])
-def test_only_a_public_order_names_its_work(trial, order, fields, title):
+def test_only_an_order_with_text_names_its_work(trial, order, fields, title):
     service, server = trial
     start(service, server, "review-1", order, **{"repo": "machinery", **fields})
     assert titles(server) == [title]
@@ -681,6 +684,28 @@ def test_heading_with_a_private_detail_never_leaves(trial, monkeypatch, tmp_path
     assert titles(server) == ["Machinery: review"]
 
 
+def test_a_private_projects_heading_meets_the_rules_for_public_text(trial, monkeypatch, tmp_path):
+    """Defect class: the publication check skips a private project's own slug, so its title leaves unchecked."""
+    service, server = trial
+    (tmp_path / "rules").mkdir()
+    asked = []
+    monkeypatch.setattr(feed.prepublish, "check_texts", lambda slug, texts, *, environment: asked.append(slug))
+    start(service, server, "review-1", "# Alarms", repo="infra-private")
+    public = {slug for repo in fleet_repos.load_fleet_repos().values() if repo.authorized_visibility == "public" for slug in repo.slugs}
+    assert asked and set(asked) <= public
+
+
+def test_a_run_that_closes_loses_its_words(trial):
+    """Defect class: a private input arrives during the run, and the words of the order stay in the list."""
+    service, server = trial
+    path, tid = start(service, server, "review-1", "# Alarms", repo="machinery")
+    assert server.thread(tid)["title"] == "Machinery: Alarms"
+    change(path, app_shows="state")
+    for _ in range(2):
+        assert service.tick(server)
+    assert titles(server) == ["Machinery: Alarms", "Private project: review"]
+
+
 def test_a_refused_heading_neither_leaves_nor_holds_back_its_neighbours(trial, monkeypatch, tmp_path):
     """Defect class: headings are checked together, and the refusal of one frees or blanks another."""
     service, server = trial
@@ -697,7 +722,7 @@ def test_a_refused_heading_neither_leaves_nor_holds_back_its_neighbours(trial, m
     for name, word in (("audit-1", "Amber"), ("build-1", "Birch"), ("mail-1", "Queue"), ("review-1", "Amber")):
         path = _write_task(service.tasks, name)
         order = f"# {word} repair"
-        change(path, repo="machinery", prompt_sha256=hashlib.sha256(order.encode()).hexdigest())
+        change(path, repo="machinery", app_shows="text", prompt_sha256=hashlib.sha256(order.encode()).hexdigest())
         path.with_suffix(".prompt").write_text(order)
     assert service.tick(server)
     assert sorted(titles(server)) == ["Machinery: Queue repair", "Machinery: audit", "Machinery: build", "Machinery: review"]
@@ -739,7 +764,8 @@ def test_only_the_recorded_order_gives_the_title(trial):
     assert all(row["plain"] for row in service.load()["rows"].values())
 
 
-def test_older_rows_are_renamed_once_and_never_launched_again(trial):
+@pytest.mark.parametrize("missing", [("plain", "shows"), ("shows",)], ids=["first map", "map of 0.1.183"])
+def test_older_rows_are_renamed_once_and_never_launched_again(trial, missing):
     service, server = trial
     path, tid = start(service, server, "build-1", "# Alarms", repo="machinery")
     ended, second = start(service, server, "review-1", "# Queue", repo="machinery")
@@ -754,7 +780,8 @@ def test_older_rows_are_renamed_once_and_never_launched_again(trial):
     lost.unlink()
     data = service.load()
     for row in data["rows"].values():
-        del row["plain"]
+        for name in missing:
+            del row[name]
         row["name"] = "build a60901 · machinery"
         server.save(dict(server.thread(row["thread"]), title=row["state"] + " · " + row["name"]))
     service.state.write_text(json.dumps(data))

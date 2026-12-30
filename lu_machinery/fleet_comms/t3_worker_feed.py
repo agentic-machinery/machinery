@@ -30,6 +30,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.common.task_store_paths import read_cached_task_record, tasks_dir
 from lu_machinery.config_layer.loader import packaged_config_path, read_runtime_yaml
+from lu_machinery.dispatcher import shown
 from lu_machinery.lib.readonly_sqlite import open_readonly
 from lu_machinery.opsec import prepublish
 from lu_machinery.opsec.needles import load_needles
@@ -96,17 +97,22 @@ def neutral(tid: str, project: str = "Private project") -> str:
 
 @cache
 def registry() -> tuple[dict[str, tuple[str, str]], tuple[str, ...]]:
-    """Public projects as key to shown name and slug, and every name of the others. Restart after a change."""
-    shown = monitor_declarations(default_config_path())
-    public, private = {}, []
-    for key, repo in load_fleet_repos().items():
-        if repo.authorized_visibility == "public":
-            block = shown.get(key)
+    """Projects with text as key to shown name and slug, and every name of the private ones. Restart after a change.
+
+    The slug chooses the publication rules for a title. A private project's own slug would switch them off.
+    """
+    declared = monitor_declarations(default_config_path())
+    repos = load_fleet_repos()
+    named, private = {}, []
+    for key, repo in repos.items():
+        public = repo.authorized_visibility == "public"
+        if shown.at_start({"repo": key}) == shown.TEXT:
+            block = declared.get(key)
             name = block.get("name") if isinstance(block, dict) else None
-            public[key] = (str(name or key.replace("-", " ").capitalize()), repo.github)
-        else:
+            named[key] = (str(name or key.replace("-", " ").capitalize()), (repo if public else repos["machinery"]).github)
+        if not public:
             private += [key, repo.local_name, *(slug.split("/")[1] for slug in repo.slugs)]
-    return public, tuple(private)
+    return named, tuple(private)
 
 
 def heading(record: Row, tasks: Path) -> str:
@@ -151,34 +157,21 @@ def sendable(texts: set[str], slug: str, private: tuple[str, ...]) -> set[str]:
     return set(clean)
 
 
-def data_classes(record: Row) -> list[str]:
-    values = record.get("data_class"), (record.get("options") or {}).get("data_class")
-    return [value for value in values if value is not None]
-
-
-def log_may_leave(record: Row) -> bool:
-    """Stricter than a title, which is checked word by word: a log needs a public repository and a stated public class."""
-    try:
-        classes = data_classes(record)
-        return record.get("repo") in registry()[0] and bool(classes) and all(c.startswith("public-") for c in classes)
-    except _UNAVAILABLE:
-        return False
-
-
 def label(new: list[tuple[Row, Row]], tasks: Path) -> None:
     """Give each row the title of its record, without the state, and say whether it is final.
 
-    Titles leave the host, so doubt stays neutral. One check for a project's headings loads the private rules once.
+    ``shown.answer`` decides for a title as for a log. Titles leave the host, so doubt stays neutral, and a heading is
+    also checked word by word. One check for a project's headings loads the private rules once.
     """
     asked: dict[tuple[str, str], list[tuple[Row, str]]] = {}
     for row, record in new:
-        row.update(name=neutral(record["task_id"]), plain=False)
+        row.update(name=neutral(record["task_id"]), plain=False, shows=shown.answer(record))
         try:
-            public, _ = registry()
-            if record.get("repo") in public and all(c.startswith("public-") for c in data_classes(record)):
-                row["name"] = neutral(record["task_id"], public[record["repo"]][0])
+            if row["shows"] == shown.TEXT:
+                named = registry()[0][record["repo"]]
+                row["name"] = neutral(record["task_id"], named[0])
                 if text := heading(record, tasks):
-                    asked.setdefault(public[record["repo"]], []).append((row, text))
+                    asked.setdefault(named, []).append((row, text))
                     continue
             row["plain"] = True
         except _UNAVAILABLE:
@@ -246,8 +239,8 @@ def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float, recent: 
     complete = unsettled is not None and len(unsettled) <= _READS
     paths = {Path(name).stem: tasks / name for name in unsettled or ()} if complete else {}
     for row in rows.values():
-        if "plain" not in row:  # titled before plain words
-            row["name"] = neutral(row["task"])
+        if "shows" not in row:  # titled before the dispatcher said what may be shown
+            row.update(name=neutral(row["task"]), plain=False)
         # An older map calls a cancelled run or a refused start failed. Its record may be in the archive by now.
         if not row["finished"] or not row.get("plain") or (row["state"] == "failed" and not row.get("gone")):
             name = row["task"] + ".json"
@@ -274,7 +267,7 @@ def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float, recent: 
             elif status == "running" and not task.get("settling_at"):
                 state = "asks" if pending.get(tid, 0) >= int(started) else "runs"
             row = rows.setdefault(key, dict(task=tid, nonce=nonce, started=started))
-            if not row.get("plain"):
+            if not row.get("plain") or row["shows"] != shown.answer(task):
                 untitled.append((row, task))
             row.update(state=state, finished=finished, began=ran)
             if state == "failed":
@@ -504,7 +497,7 @@ class Feed:
             if text.strip().lower() == "state":
                 state = current["status"] + (", settling" if current.get("settling_at") else "")
                 state += ", asks" if row["state"] == "asks" else ""
-                if not log_may_leave(current):
+                if shown.answer(current) != shown.TEXT:
                     return f"State {state}"  # the app reaches phones, and a task number can name a person
                 about = redact_text(f"Task {tid}\n\nState {state}")
                 return f"{about}\n\n{tail(self.tasks, tid)}"
