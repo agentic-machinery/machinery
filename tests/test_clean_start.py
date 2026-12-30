@@ -576,3 +576,169 @@ def test_run_reviewer_builds_isolated_agy_home_without_hooks_and_symlinks_token(
     assert "command(*)" in settings["permissions"]["deny"]
     assert "write_file(*)" in settings["permissions"]["deny"]
     assert "mcp(sources/query_wikipedia)" in settings["permissions"]["deny"]
+
+
+def test_run_writer_files_timeout_and_tools_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--files stages files read-only and enables file reading; --tools uses sources_layer under the declared server name; --timeout defaults to 3000."""
+    set_dir = tmp_path / "set"
+    set_dir.mkdir()
+    (set_dir / "instructions.md").write_text("Інструкція.\n", encoding="utf-8")
+    (set_dir / "prompt.md").write_text("Прочитай файл.\n", encoding="utf-8")
+
+    files_dir = tmp_path / "inputs"
+    files_dir.mkdir()
+    (files_dir / "draft.md").write_text("Текст уроку.\n", encoding="utf-8")
+
+    tools_file = tmp_path / "uk_tools.yaml"
+    tools_file.write_text("server_name: slovnyk\ntools:\n  - perevir_slovo\n", encoding="utf-8")
+
+    real_codex_home = tmp_path / "real-codex"
+    real_codex_home.mkdir()
+    (real_codex_home / "auth.json").write_text('{"token":"placeholder"}\n', encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(real_codex_home))
+    monkeypatch.setattr(clean_start.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    captured: dict[str, Any] = {}
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["mcp", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout='[{"name":"slovnyk"}]', stderr="")
+        captured["cmd"] = list(cmd)
+        captured["timeout"] = kwargs["timeout"]
+        captured["cwd"] = Path(kwargs["cwd"])
+        codex_home = Path(kwargs["env"]["CODEX_HOME"])
+        _write_jsonl(
+            codex_home / "sessions" / "2026" / "12" / "30" / "rollout-sim.jsonl",
+            [
+                {"type": "session_meta", "payload": {"base_instructions": {"text": "Інструкція."}}},
+                {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"text": kwargs["input"]}]}},
+                {"type": "response_item", "payload": {"type": "function_call", "call_id": "c1", "name": "exec_command"}},
+                {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "Текст уроку."}},
+            ],
+        )
+        Path(cmd[cmd.index("-o") + 1]).write_text("Готово.\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(clean_start.subprocess, "run", fake_run)
+
+    out_dir = tmp_path / "out-files-tools"
+    rc = clean_start.main(
+        [
+            "run",
+            "--role",
+            "writer",
+            "--set",
+            str(set_dir),
+            "--out",
+            str(out_dir),
+            "--files",
+            str(files_dir),
+            "--tools",
+            str(tools_file),
+        ]
+    )
+
+    assert rc == 0
+    assert captured["timeout"] == 3000
+    assert (out_dir / "work" / "draft.md").read_text(encoding="utf-8") == "Текст уроку.\n"
+    # With --files, shell_tool/unified_exec stay enabled under read-only sandbox so the agent can read files.
+    assert "shell_tool" not in captured["cmd"]
+    assert "unified_exec" not in captured["cmd"]
+    config_toml = (out_dir / "codex-home" / "config.toml").read_text(encoding="utf-8")
+    assert "[mcp_servers.slovnyk]" in config_toml
+    assert "lu_machinery.ops.sources_layer" in config_toml
+    assert str(tools_file.resolve()) in config_toml
+    assert "[mcp_servers.sources]" not in config_toml
+    report = clean_start.count_session(out_dir)
+    assert any(r.block == "file read" and r.uk_words == 2 for r in report.rows)
+
+
+def test_run_reviewer_files_and_tools_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reviewer with --files grants read_file on work dir and --add-dir; --tools replaces sources with sources_layer."""
+    set_dir = tmp_path / "set"
+    set_dir.mkdir()
+    (set_dir / "instructions.md").write_text("Рецензент.\n", encoding="utf-8")
+    (set_dir / "prompt.md").write_text("Перевір файл.\n", encoding="utf-8")
+
+    files_dir = tmp_path / "inputs"
+    files_dir.mkdir()
+    (files_dir / "lesson.md").write_text("Зміст уроку.\n", encoding="utf-8")
+
+    tools_file = tmp_path / "tools.json"
+    tools_file.write_text('{"server": "dovidnyk", "tools": ["slovo"]}\n', encoding="utf-8")
+
+    real_app_data = tmp_path / "real-agy"
+    real_app_data.mkdir()
+    (real_app_data / "antigravity-oauth-token").write_text("tok\n", encoding="utf-8")
+    monkeypatch.setenv("AGY_APP_DATA_DIR", str(real_app_data))
+    monkeypatch.setattr(clean_start.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    captured: dict[str, Any] = {}
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["mcp", "list"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="NAME      TYPE   STATUS   COMMAND/URL\ndovidnyk  stdio  enabled  /usr/bin/env\n", stderr=""
+            )
+        captured["cmd"] = list(cmd)
+        captured["timeout"] = kwargs["timeout"]
+        app_data = Path(kwargs["env"]["AGY_APP_DATA_DIR"])
+        _write_jsonl(
+            app_data / "brain" / "conv-2" / ".system_generated" / "logs" / "transcript_full.jsonl",
+            [
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Перевір файл."},
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "input_tokens": 2600,
+                    "tool_calls": [{"name": "read_file", "args": {"Path": "lesson.md"}}],
+                },
+                {"step_index": 2, "source": "MODEL", "type": "GENERIC", "content": "Зміст уроку."},
+                {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Добре."},
+            ],
+        )
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout='{"event":"result","result":{"status":"SUCCESS","response":"Добре."}}\n', stderr=""
+        )
+
+    monkeypatch.setattr(clean_start.subprocess, "run", fake_run)
+
+    out_dir = tmp_path / "out-agy-files"
+    rc = clean_start.main(
+        [
+            "run",
+            "--role",
+            "reviewer",
+            "--set",
+            str(set_dir),
+            "--out",
+            str(out_dir),
+            "--files",
+            str(files_dir),
+            "--tools",
+            str(tools_file),
+            "--timeout",
+            "600",
+        ]
+    )
+
+    assert rc == 0
+    assert "--add-dir" in captured["cmd"]
+    assert "600s" in captured["cmd"]
+    assert (out_dir / "work" / "lesson.md").read_text(encoding="utf-8") == "Зміст уроку.\n"
+    mcp_cfg = json.loads((out_dir / "agy-home" / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
+    assert list(mcp_cfg["mcpServers"]) == ["dovidnyk"]
+    assert "lu_machinery.ops.sources_layer" in mcp_cfg["mcpServers"]["dovidnyk"]["args"]
+    agent_md = (out_dir / "agy-home" / ".gemini" / "config" / "agents" / "clean.md").read_text(encoding="utf-8")
+    assert "- read_file" in agent_md
+    settings = json.loads(
+        (out_dir / "agy-home" / ".gemini" / "antigravity-cli" / "settings.json").read_text(encoding="utf-8")
+    )
+    assert f"read_file({(out_dir / 'work').resolve()})" in settings["permissions"]["allow"]
+    assert "mcp(dovidnyk/slovo)" in settings["permissions"]["allow"]
+    report = clean_start.count_session(out_dir)
+    assert any(r.block == "file read" and r.uk_words == 2 for r in report.rows)
+

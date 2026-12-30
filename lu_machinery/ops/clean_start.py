@@ -30,6 +30,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from lu_machinery.agent_runtime.codex_accounts import NO_RENEWAL_ENV, default_codex_home
 from lu_machinery.agent_runtime.review_mcp import (
     isolated_sources_mcp_config,
@@ -52,11 +54,16 @@ _PREFLIGHT_UK_SENTENCE = "Привітайся одним реченням."
 _META_FILE = "clean_start_meta.json"
 _AGY_TOKEN_NAME = "antigravity-oauth-token"
 _AGY_CLEAN_AGENT_NAME = "clean"
-_SUBPROCESS_TIMEOUT_S = 180  # not-a-parameter: clean-start CLI call safety bound
+_DEFAULT_RUN_TIMEOUT_S = 3000  # not-a-parameter: specification default for run --timeout
 _PREFLIGHT_TIMEOUT_S = 180  # not-a-parameter: short canary pre-flight bound
 _PROBE_TIMEOUT_S = 60  # not-a-parameter: local MCP list pre-check bound
-_AGY_PRINT_TIMEOUT = "150s"  # not-a-parameter: clean-start AGY print bound
+_AGY_TIMEOUT_GRACE_S = 30  # not-a-parameter: grace window beyond agy --print-timeout
 _JSON_MAX_DEPTH = 512  # not-a-parameter: bounded JSON parser depth
+_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_FILE_READ_TOOLS: frozenset[str] = frozenset(
+    {"read_file", "view_file", "shell", "exec_command", "shell_command", "local_shell_call"}
+)
+_CODEX_FILE_READ_FEATURES: frozenset[str] = frozenset({"shell_tool", "unified_exec"})
 
 _CODEX_DISABLE_FEATURES: tuple[str, ...] = (
     "hooks",
@@ -361,9 +368,10 @@ def parse_codex_rollout(path: Path) -> CountReport:
                 origin = str(payload.get("name") or call_names.get(call_id) or "tool")
                 text = _extract_content_text(payload.get("output"))
                 uk, en = word_counts(text)
+                block = "file read" if origin in _FILE_READ_TOOLS or ptype == "local_shell_call_output" else "tool answer"
                 rows.append(
                     CountRow(
-                        block="tool answer",
+                        block=block,
                         origin=origin,
                         uk_words=uk,
                         en_words=en,
@@ -505,9 +513,10 @@ def parse_agy_transcript(path: Path) -> CountReport:
                 payload = event.get("output") if event.get("output") is not None else event.get("result")
             text = _extract_content_text(payload)
             uk, en = word_counts(text)
+            block = "file read" if origin in _FILE_READ_TOOLS else "tool answer"
             rows.append(
                 CountRow(
-                    block="tool answer",
+                    block=block,
                     origin=origin,
                     uk_words=uk,
                     en_words=en,
@@ -632,14 +641,125 @@ def _sources_launch() -> tuple[Path, Path]:
     return py_bin, server
 
 
+@dataclass(frozen=True)
+class _McpServerSpec:
+    """Resolved stdio MCP server configuration for one clean-start run."""
+
+    name: str
+    command: str
+    args: tuple[str, ...]
+    env: dict[str, str]
+    allowed_tools: tuple[str, ...] | None
+    denied_tools: tuple[str, ...] = ()
+
+    def to_meta(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "command": self.command,
+            "args": list(self.args),
+            "env": dict(self.env),
+        }
+
+
+def _parse_tools_file(tools_file: Path) -> tuple[str, tuple[str, ...] | None]:
+    """Read server name and optional tool list from a JSON or YAML ``--tools FILE``."""
+    resolved = tools_file.resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"tools file not found: {resolved}")
+    raw = resolved.read_text(encoding="utf-8")
+    if resolved.suffix.lower() == ".json":
+        data = json_depth.loads(raw, max_depth=_JSON_MAX_DEPTH)
+    else:
+        data = yaml.safe_load(raw)
+    if not isinstance(data, Mapping):
+        raise ValueError(f"tools file must parse to a mapping: {resolved}")
+
+    server_raw = data.get("server_name")
+    if server_raw is None:
+        server_val = data.get("server")
+        if isinstance(server_val, str):
+            server_raw = server_val
+        elif isinstance(server_val, Mapping):
+            server_raw = server_val.get("name")
+    if server_raw is None:
+        server_raw = data.get("name")
+    if not isinstance(server_raw, str) or not _SERVER_NAME_RE.fullmatch(server_raw):
+        raise ValueError(f"tools file must declare a valid server name (server_name, server, or name): {resolved}")
+
+    declared_tools: tuple[str, ...] | None = None
+    raw_tools = data.get("tools")
+    if isinstance(raw_tools, list):
+        names: list[str] = []
+        for entry in raw_tools:
+            if isinstance(entry, str) and entry.strip():
+                names.append(entry.strip())
+            elif isinstance(entry, Mapping) and isinstance(entry.get("name"), str) and entry["name"].strip():
+                names.append(entry["name"].strip())
+        if names:
+            declared_tools = tuple(names)
+    elif isinstance(raw_tools, Mapping):
+        keys = [str(k).strip() for k in raw_tools if str(k).strip()]
+        if keys:
+            declared_tools = tuple(keys)
+    return server_raw, declared_tools
+
+
+def _resolve_mcp_server(tools_file: Path | None) -> _McpServerSpec:
+    """Resolve either the default ``sources`` server or ``sources_layer --tools FILE``."""
+    if tools_file is not None:
+        resolved = tools_file.resolve()
+        server_name, declared_tools = _parse_tools_file(resolved)
+        env: dict[str, str] = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
+        if os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        return _McpServerSpec(
+            name=server_name,
+            command=str(Path(sys.executable)),
+            args=("-m", "lu_machinery.ops.sources_layer", "--tools", str(resolved)),
+            env=env,
+            allowed_tools=declared_tools,
+            denied_tools=(),
+        )
+
+    python_bin, sources_server = _sources_launch()
+    readers, writers = sources_tool_sets(sources_server)
+    return _McpServerSpec(
+        name="sources",
+        command=str(python_bin),
+        args=tuple(sources_server_args(sources_server)),
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
+        allowed_tools=readers,
+        denied_tools=writers,
+    )
+
+
+def _stage_files(files_dir: Path, work_dir: Path) -> list[str]:
+    """Copy regular files from ``files_dir`` into ``work_dir`` read-only; refuse symlinks."""
+    root = files_dir.resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"files folder not found: {files_dir}")
+    staged: list[str] = []
+    for entry in sorted(root.rglob("*")):
+        rel = entry.relative_to(root)
+        if entry.is_symlink():
+            raise ValueError(f"refusing symlink in --files folder: {rel}")
+        dest = work_dir / rel
+        if entry.is_dir():
+            dest.mkdir(parents=True, exist_ok=True)
+        elif entry.is_file():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(entry, dest)
+            os.chmod(dest, 0o444)
+            staged.append(rel.as_posix())
+    return staged
+
+
 def _render_clean_codex_config(
     *,
     instructions_file: Path,
-    python_bin: Path,
-    sources_server: Path,
-    tools: Sequence[str],
+    server: _McpServerSpec,
 ) -> str:
-    """Render minimal Codex ``config.toml`` with custom instructions, no bundled skills, and only ``sources``."""
+    """Render minimal Codex ``config.toml`` with custom instructions, no bundled skills, and one MCP server."""
     lines = [
         "# Auto-generated by lu_machinery.ops.clean_start.",
         'approval_policy = "never"',
@@ -655,20 +775,38 @@ def _render_clean_codex_config(
         "[skills.bundled]",
         "enabled = false",
         "",
-        "[mcp_servers.sources]",
-        f"command = {json.dumps(str(python_bin))}",
-        "args = [" + ", ".join(json.dumps(arg) for arg in sources_server_args(sources_server)) + "]",
+        f"[mcp_servers.{server.name}]",
+        f"command = {json.dumps(server.command)}",
+        "args = [" + ", ".join(json.dumps(arg) for arg in server.args) + "]",
         "required = true",
-        f"enabled_tools = {json.dumps(list(tools))}",
-        'default_tools_approval_mode = "prompt"',
-        "",
-        "[mcp_servers.sources.env]",
-        'PATH = "/usr/bin:/bin"',
-        'LC_ALL = "C.UTF-8"',
     ]
-    for name in tools:
-        lines.extend(["", f"[mcp_servers.sources.tools.{name}]", 'approval_mode = "approve"'])
+    if server.allowed_tools is not None:
+        lines.append(f"enabled_tools = {json.dumps(list(server.allowed_tools))}")
+        lines.append('default_tools_approval_mode = "prompt"')
+    else:
+        lines.append('default_tools_approval_mode = "approve"')
+    lines.extend(["", f"[mcp_servers.{server.name}.env]"])
+    for key, val in server.env.items():
+        lines.append(f"{key} = {json.dumps(val)}")
+    if server.allowed_tools is not None:
+        for name in server.allowed_tools:
+            lines.extend(["", f"[mcp_servers.{server.name}.tools.{name}]", 'approval_mode = "approve"'])
     return "\n".join(lines) + "\n"
+
+
+def _agy_mcp_config(server: _McpServerSpec) -> dict[str, Any]:
+    """Build AGY ``mcp_config.json`` defining only ``server`` started via ``env -i``."""
+    if server.name == "sources" and len(server.args) == 2 and server.args[0] == "-I":
+        return isolated_sources_mcp_config(Path(server.command), Path(server.args[1]))
+    assignments = [f"{k}={v}" for k, v in server.env.items()]
+    return {
+        "mcpServers": {
+            server.name: {
+                "command": "/usr/bin/env",
+                "args": ["-i", *assignments, server.command, *server.args],
+            }
+        }
+    }
 
 
 def _real_codex_auth_path() -> Path:
@@ -689,8 +827,14 @@ def _active_agy_token_path() -> Path:
     return token
 
 
-def _verify_codex_sources_only(codex_bin: str, work_dir: Path, env: Mapping[str, str]) -> None:
-    """Fail closed unless ``codex mcp list --json`` reports exactly ``['sources']``."""
+def _verify_codex_sources_only(
+    codex_bin: str,
+    work_dir: Path,
+    env: Mapping[str, str],
+    *,
+    expected_server: str = "sources",
+) -> None:
+    """Fail closed unless ``codex mcp list --json`` reports exactly ``[expected_server]``."""
     proc = subprocess.run(
         [codex_bin, "mcp", "list", "--json"],
         cwd=work_dir,
@@ -706,12 +850,18 @@ def _verify_codex_sources_only(codex_bin: str, work_dir: Path, env: Mapping[str,
     if not isinstance(servers, list):
         raise RuntimeError("codex mcp list --json did not return a list")
     names = sorted(str(item.get("name")) for item in servers if isinstance(item, Mapping))
-    if names != ["sources"]:
-        raise RuntimeError(f"expected only ['sources'] MCP server, got {names!r}")
+    if names != [expected_server]:
+        raise RuntimeError(f"expected only [{expected_server!r}] MCP server, got {names!r}")
 
 
-def _verify_agy_sources_only(agy_bin: str, work_dir: Path, env: Mapping[str, str]) -> None:
-    """Fail closed unless ``agy mcp list`` reports only the enabled stdio ``sources`` server."""
+def _verify_agy_sources_only(
+    agy_bin: str,
+    work_dir: Path,
+    env: Mapping[str, str],
+    *,
+    expected_server: str = "sources",
+) -> None:
+    """Fail closed unless ``agy mcp list`` reports only the enabled stdio ``expected_server``."""
     proc = subprocess.run(
         [agy_bin, "mcp", "list"],
         cwd=work_dir,
@@ -724,8 +874,8 @@ def _verify_agy_sources_only(agy_bin: str, work_dir: Path, env: Mapping[str, str
     if proc.returncode != 0:
         raise RuntimeError(f"agy mcp list failed with exit {proc.returncode}")
     lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-    if len(lines) != 2 or not lines[0].startswith("NAME") or not lines[1].startswith("sources "):
-        raise RuntimeError("expected agy mcp list to report exclusively the sources server")
+    if len(lines) != 2 or not lines[0].startswith("NAME") or not lines[1].startswith(f"{expected_server} "):
+        raise RuntimeError(f"expected agy mcp list to report exclusively the {expected_server!r} server")
 
 
 def _load_set_inputs(set_dir: Path, message_file: Path | None) -> tuple[Path, str, str]:
@@ -758,6 +908,9 @@ def run_writer(
     set_dir: Path,
     out_dir: Path,
     message_file: Path | None = None,
+    files_dir: Path | None = None,
+    tools_file: Path | None = None,
+    timeout: float = _DEFAULT_RUN_TIMEOUT_S,
 ) -> Path:
     """Run the clean-start Codex writer and return the path to ``clean_start_meta.json``."""
     instructions_path, _, prompt_text = _load_set_inputs(set_dir, message_file)
@@ -767,8 +920,7 @@ def run_writer(
     if not codex_bin:
         raise RuntimeError("codex binary not found on PATH")
     real_auth = _real_codex_auth_path()
-    python_bin, sources_server = _sources_launch()
-    read_only_tools = sources_tool_sets(sources_server)[0]
+    server = _resolve_mcp_server(tools_file)
 
     out = _prepare_out_dir(out_dir)
     work_dir = out / "work"
@@ -778,6 +930,8 @@ def run_writer(
     codex_home.mkdir(mode=0o700)
     fake_home.mkdir(mode=0o700)
 
+    files_staged = _stage_files(files_dir, work_dir) if files_dir is not None else []
+
     # Copy instructions into out/ so the config references a stable self-contained path.
     staged_instructions = out / "instructions.md"
     staged_instructions.write_text(instructions_path.read_text(encoding="utf-8"), encoding="utf-8")
@@ -785,9 +939,7 @@ def run_writer(
     (codex_home / "config.toml").write_text(
         _render_clean_codex_config(
             instructions_file=staged_instructions,
-            python_bin=python_bin,
-            sources_server=sources_server,
-            tools=read_only_tools,
+            server=server,
         ),
         encoding="utf-8",
     )
@@ -800,6 +952,9 @@ def run_writer(
         **NO_RENEWAL_ENV,
     }
     response_path = out / "response.txt"
+    disabled_features = tuple(
+        f for f in _CODEX_DISABLE_FEATURES if not (files_dir is not None and f in _CODEX_FILE_READ_FEATURES)
+    )
     cmd = [
         codex_bin,
         "exec",
@@ -817,7 +972,7 @@ def run_writer(
         "--no-read-memories",
         "--enable",
         "skip_host_skill_discovery",
-        *[arg for feature in _CODEX_DISABLE_FEATURES for arg in ("--disable", feature)],
+        *[arg for feature in disabled_features for arg in ("--disable", feature)],
         "--json",
         "-C",
         str(work_dir),
@@ -829,7 +984,7 @@ def run_writer(
     auth_link = codex_home / "auth.json"
     os.symlink(real_auth, auth_link)
     try:
-        _verify_codex_sources_only(codex_bin, work_dir, env)
+        _verify_codex_sources_only(codex_bin, work_dir, env, expected_server=server.name)
         proc = subprocess.run(
             cmd,
             input=prompt_text,
@@ -837,7 +992,7 @@ def run_writer(
             env=env,
             capture_output=True,
             text=True,
-            timeout=_SUBPROCESS_TIMEOUT_S,
+            timeout=timeout,
             check=False,
         )
     finally:
@@ -855,6 +1010,10 @@ def run_writer(
         "model": model,
         "effort": effort,
         "returncode": proc.returncode,
+        "timeout_s": timeout,
+        "server_name": server.name,
+        "mcp_server": server.to_meta(),
+        "files_staged": files_staged,
         "session_record": session_rel,
         "response_file": response_path.name if response_path.is_file() else None,
     }
@@ -891,6 +1050,9 @@ def run_reviewer(
     set_dir: Path,
     out_dir: Path,
     message_file: Path | None = None,
+    files_dir: Path | None = None,
+    tools_file: Path | None = None,
+    timeout: float = _DEFAULT_RUN_TIMEOUT_S,
 ) -> Path:
     """Run the clean-start AGY reviewer and return the path to ``clean_start_meta.json``."""
     _, instructions_text, prompt_text = _load_set_inputs(set_dir, message_file)
@@ -899,8 +1061,7 @@ def run_reviewer(
     if not agy_bin:
         raise RuntimeError("agy binary not found on PATH")
     real_token = _active_agy_token_path()
-    python_bin, sources_server = _sources_launch()
-    readers, writers = sources_tool_sets(sources_server)
+    server = _resolve_mcp_server(tools_file)
 
     out = _prepare_out_dir(out_dir)
     work_dir = out / "work"
@@ -912,23 +1073,29 @@ def run_reviewer(
     agents_dir.mkdir(parents=True, mode=0o700)
     app_data.mkdir(parents=True, mode=0o700)
 
-    mcp_cfg = isolated_sources_mcp_config(python_bin, sources_server)
+    files_staged = _stage_files(files_dir, work_dir) if files_dir is not None else []
+
+    mcp_cfg = _agy_mcp_config(server)
     (cfg_dir / "mcp_config.json").write_text(json.dumps(mcp_cfg, indent=2) + "\n", encoding="utf-8")
 
-    settings = {
-        "permissions": {
-            "allow": [f"mcp(sources/{name})" for name in readers],
-            "deny": ["command(*)", "write_file(*)", *(f"mcp(sources/{name})" for name in writers)],
-        }
-    }
+    allow_rules: list[str] = []
+    if files_dir is not None:
+        allow_rules.append(f"read_file({work_dir.resolve()})")
+    if server.allowed_tools is not None:
+        allow_rules.extend(f"mcp({server.name}/{name})" for name in server.allowed_tools)
+    else:
+        allow_rules.append(f"mcp({server.name}/*)")
+    deny_rules = ["command(*)", "write_file(*)", *(f"mcp({server.name}/{name})" for name in server.denied_tools)]
+    settings = {"permissions": {"allow": allow_rules, "deny": deny_rules}}
     (app_data / "settings.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
 
+    agent_tools_yaml = "tools:\n  - read_file\n  - list_dir" if files_dir is not None else "tools: []"
     agent_md = (
         "---\n"
         f"name: {_AGY_CLEAN_AGENT_NAME}\n"
         "description: Clean start reviewer\n"
         "mainAgent: true\n"
-        "tools: []\n"
+        f"{agent_tools_yaml}\n"
         "skills: []\n"
         "---\n\n"
         f"{instructions_text.rstrip()}\n"
@@ -949,6 +1116,7 @@ def run_reviewer(
         )
         + "\n"
     )
+    print_timeout = f"{max(1, int(timeout))}s"
     cmd = [
         agy_bin,
         "--no-server",
@@ -963,15 +1131,17 @@ def run_reviewer(
         "--output-format",
         "stream-json",
         "--print-timeout",
-        _AGY_PRINT_TIMEOUT,
+        print_timeout,
         "--log-file",
         str(log_file),
     ]
+    if files_dir is not None:
+        cmd.extend(["--add-dir", str(work_dir)])
 
     token_link = app_data / _AGY_TOKEN_NAME
     os.symlink(real_token, token_link)
     try:
-        _verify_agy_sources_only(agy_bin, work_dir, env)
+        _verify_agy_sources_only(agy_bin, work_dir, env, expected_server=server.name)
         proc = subprocess.run(
             cmd,
             input=stdin_payload,
@@ -979,7 +1149,7 @@ def run_reviewer(
             env=env,
             capture_output=True,
             text=True,
-            timeout=_SUBPROCESS_TIMEOUT_S,
+            timeout=timeout + _AGY_TIMEOUT_GRACE_S,
             check=False,
         )
     finally:
@@ -1003,6 +1173,10 @@ def run_reviewer(
         "model": model,
         "effort": None,
         "returncode": proc.returncode,
+        "timeout_s": timeout,
+        "server_name": server.name,
+        "mcp_server": server.to_meta(),
+        "files_staged": files_staged,
         "session_record": session_rel,
         "response_file": response_path.name,
     }
@@ -1023,6 +1197,9 @@ def run_clean_start(
     message_file: Path | None = None,
     language: str | None = None,
     allow_rest_file: Path | None = None,
+    files_dir: Path | None = None,
+    tools_file: Path | None = None,
+    timeout: float = _DEFAULT_RUN_TIMEOUT_S,
 ) -> Path:
     """Run ``role`` with optional Ukrainian zero-English pre-flight check before the real work."""
     allow_rest = load_allow_rest(allow_rest_file)
@@ -1033,8 +1210,16 @@ def run_clean_start(
         preflight_dir = out / "preflight"
         canary_file = out / "_preflight_message.txt"
         canary_file.write_text(_PREFLIGHT_UK_SENTENCE + "\n", encoding="utf-8")
+        preflight_timeout = min(timeout, _PREFLIGHT_TIMEOUT_S)
         try:
-            runner(set_dir=set_dir, out_dir=preflight_dir, message_file=canary_file)
+            runner(
+                set_dir=set_dir,
+                out_dir=preflight_dir,
+                message_file=canary_file,
+                files_dir=files_dir,
+                tools_file=tools_file,
+                timeout=preflight_timeout,
+            )
         finally:
             canary_file.unlink(missing_ok=True)
         preflight_report = count_session(preflight_dir)
@@ -1042,7 +1227,14 @@ def run_clean_start(
         if violations:
             raise EnglishLeakError(format_violations(violations))
 
-    return runner(set_dir=set_dir, out_dir=out_dir, message_file=message_file)
+    return runner(
+        set_dir=set_dir,
+        out_dir=out_dir,
+        message_file=message_file,
+        files_dir=files_dir,
+        tools_file=tools_file,
+        timeout=timeout,
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1059,6 +1251,9 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--message", dest="message_file", type=Path, default=None, help="File replacing prompt.md")
     run_p.add_argument("--language", choices=("uk", "en"), default=None, help="Declared language (uk runs a pre-flight zero-English gate)")
     run_p.add_argument("--allow-rest", dest="allow_rest_file", type=Path, default=None, help="File of verbatim English blocks allowed if unremovable")
+    run_p.add_argument("--files", dest="files_dir", type=Path, default=None, help="Folder of files copied read-only into the agent working folder")
+    run_p.add_argument("--tools", dest="tools_file", type=Path, default=None, help="Tools spec file served via lu_machinery.ops.sources_layer")
+    run_p.add_argument("--timeout", type=float, default=_DEFAULT_RUN_TIMEOUT_S, help="Subprocess timeout in seconds (default: 3000)")
 
     count_p = sub.add_parser("count", help="Print language word-count table for a clean-start run directory.")
     count_p.add_argument("--out", dest="out_dir", required=True, type=Path, help="Output folder from a run")
@@ -1079,6 +1274,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 message_file=args.message_file,
                 language=args.language,
                 allow_rest_file=args.allow_rest_file,
+                files_dir=args.files_dir,
+                tools_file=args.tools_file,
+                timeout=args.timeout,
             )
         except Exception as exc:
             print(f"clean_start run failed: {exc}", file=sys.stderr)
