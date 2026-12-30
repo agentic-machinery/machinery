@@ -470,82 +470,138 @@ def test_forty_pages_in_many_threads_zero_lost_and_other_caller_unblocked(tmp_pa
     """AC-02/AC-04: 40 waiting pages (600 reads) in many threads lose 0 reads at <=60/min while another caller waits 0s."""
     local = threading.local()
     other_waits: list[float] = []
-    other_done = threading.Event()
+    other_sent_at: list[float] = []
     other_result: list[gh.Result] = []
-    minute1_full = threading.Event()
-    overtaken_sleeping = threading.Event()
-    minute2_full = threading.Event()
-    overtaken_rechecked = threading.Event()
+    page_send_times: list[float] = []
+    send_lock = threading.Lock()
+    db_lock = threading.Lock()
 
-    class SharedClock:
-        def __init__(self):
+    pages, reads_per_page, pool_workers = 40, 15, 7
+    total_reads = pages * reads_per_page
+
+    class CoordinatedClock:
+        """Advance fake time only when every active page_proof worker is parked in sleep (no in-flight send)."""
+
+        def __init__(self, active_workers: int):
             self.now = float(START)
-            self._lock = threading.Lock()
+            self.cond = threading.Condition()
+            self.active = active_workers
+            self.sleeping = 0
+            self.pending_targets: list[float] = []
+            self.minute1_full = False
+            self.overtaken_sleeping = False
+            self.other_done = False
+            self.minute2_full = False
             monkeypatch.setattr(gh, "time", self)
             monkeypatch.setattr(gh.github_usage, "time", self)
 
         def time(self):
-            with self._lock:
+            with self.cond:
                 local.last_wall = self.now
                 return self.now
 
         def monotonic(self):
-            with self._lock:
+            with self.cond:
                 return self.now
+
+        def _maybe_advance(self):
+            if self.active == 0 or self.sleeping < self.active:
+                return
+            if self.now == START and not self.other_done:
+                return
+            if self.now == START + 60 and not self.minute2_full:
+                self.minute2_full = True
+                self.cond.notify_all()
+                return
+            if self.pending_targets:
+                next_now = min(self.pending_targets)
+                if next_now > self.now:
+                    self.now = next_now
+                    self.cond.notify_all()
+
+        def worker_done(self, *, is_overtaken: bool = False):
+            with self.cond:
+                self.active -= 1
+                if is_overtaken:
+                    self.overtaken_sleeping = True
+                self._maybe_advance()
+                self.cond.notify_all()
+
+        def mark_other_done(self):
+            with self.cond:
+                self.other_done = True
+                self._maybe_advance()
+                self.cond.notify_all()
 
         def sleep(self, seconds):
             assert 0 < seconds <= 60
             who = getattr(local, "role", "pool")
             wall = getattr(local, "last_wall", self.now)
-            if who == "other":
-                other_waits.append(seconds)
-            elif who == "overtaken":
-                sleeps = getattr(local, "sleeps", 0) + 1
-                local.sleeps = sleeps
-                if sleeps == 1:
-                    overtaken_sleeping.set()
-                    assert minute2_full.wait(timeout=10), "minute 2 never filled while overtaken waiter slept"
+            target = wall + seconds
+            with self.cond:
+                if who == "other":
+                    other_waits.append(seconds)
+                    # Unblock clock advance so a broken shared-bucket query fails assertions instead of deadlocking.
+                    self.other_done = True
+                    self._maybe_advance()
+                    assert self.cond.wait_for(lambda: self.now >= target, timeout=10), "other caller sleep stalled"
                     return
-                overtaken_rechecked.set()
-            else:
-                if wall == START:
-                    minute1_full.set()
-                    assert overtaken_sleeping.wait(timeout=10), "overtaken waiter never entered minute-1 sleep"
-                elif wall == START + 60:
-                    minute2_full.set()
-                    assert overtaken_rechecked.wait(timeout=10), "overtaken waiter never re-checked at minute 2"
-            with self._lock:
-                target = wall + seconds
-                if target > self.now:
-                    self.now = target
+                if who == "overtaken":
+                    sleeps = getattr(local, "sleeps", 0) + 1
+                    local.sleeps = sleeps
+                    if sleeps == 1:
+                        self.sleeping += 1
+                        self.overtaken_sleeping = True
+                        self._maybe_advance()
+                        self.cond.notify_all()
+                        assert self.cond.wait_for(lambda: self.minute2_full, timeout=10), "minute 2 never filled"
+                        self.sleeping -= 1
+                        return
+                elif wall == START and not self.minute1_full:
+                    self.minute1_full = True
+                    self.cond.notify_all()
+                self.sleeping += 1
+                self.pending_targets.append(target)
+                self._maybe_advance()
+                assert self.cond.wait_for(lambda: self.now >= target, timeout=10), f"sleep until {target} stalled"
+                self.pending_targets.remove(target)
+                self.sleeping -= 1
 
-    clock = SharedClock()
-    monkeypatch.setattr(gh.github_usage, "caller", lambda: "other_program" if getattr(local, "role", "") == "other" else "page_proof")
-    # Avoid disk fsync stalls tripping SQLite's 250ms best-effort usage lock under 0ms fake-transport hammering.
-    orig_open_cache = gh._open_cache
+    clock = CoordinatedClock(active_workers=pool_workers + 1)
+    monkeypatch.setattr(
+        gh.github_usage,
+        "caller",
+        lambda: "other_program" if getattr(local, "role", "") == "other" else "page_proof",
+    )
+    # Serialize fixture SQLite transactions so OS scheduling delays cannot trip the 250ms best-effort fallback.
+    orig_db = gh.GitHubClient._db
 
-    def _fast_test_cache(path):
-        db = orig_open_cache(path)
-        db.execute("PRAGMA synchronous=OFF")
-        return db
+    @gh.contextmanager
+    def _serialized_fixture_db(self, *, quick=False):
+        with db_lock, orig_db(self, quick=quick) as db:
+            yield db
 
-    monkeypatch.setattr(gh, "_open_cache", _fast_test_cache)
-    with gh.GitHubClient(cache_dir=tmp_path)._db() as db:
-        db.execute("PRAGMA journal_mode=WAL")
+    monkeypatch.setattr(gh.GitHubClient, "_db", _serialized_fixture_db)
 
     def send(method, endpoint, headers, body, timeout):
+        now = clock.time()
+        with send_lock:
+            if getattr(local, "role", "") == "other":
+                other_sent_at.append(now)
+            else:
+                page_send_times.append(now)
         return gh.Response(200, {}, b"{}")
 
     def run_other():
         local.role = "other"
-        assert overtaken_sleeping.wait(timeout=10), "page_proof burst never entered pacing wait"
-        client = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send)
-        other_result.append(client.request("GET", "repos/o/r/issues/999", timeout=30, fresh=True))
-        other_done.set()
+        try:
+            with clock.cond:
+                assert clock.cond.wait_for(lambda: clock.overtaken_sleeping, timeout=10), "burst never entered pacing"
+            client = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send)
+            other_result.append(client.request("GET", "repos/o/r/issues/999", timeout=30, fresh=True))
+        finally:
+            clock.mark_other_done()
 
-    # 40 waiting pages x 15 reads = 600 reads across 8 concurrent threads (PAGES_AT_ONCE = 8; 7 pool + 1 overtaken).
-    pages, reads_per_page, pool_workers = 40, 15, 7
-    total_reads = pages * reads_per_page
     results: list[gh.Result] = []
     results_lock = threading.Lock()
     next_idx = iter(range(1, total_reads))
@@ -555,26 +611,29 @@ def test_forty_pages_in_many_threads_zero_lost_and_other_caller_unblocked(tmp_pa
         local.role = "overtaken"
         local.sleeps = 0
         try:
-            assert minute1_full.wait(timeout=10), "minute 1 never filled"
+            with clock.cond:
+                assert clock.cond.wait_for(lambda: clock.minute1_full, timeout=10), "minute 1 never filled"
             client = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send)
             res = client.request("GET", "repos/o/r/commits/c0", timeout=30, fresh=True)
             with results_lock:
                 results.append(res)
         finally:
-            overtaken_sleeping.set()
-            overtaken_rechecked.set()
+            clock.worker_done(is_overtaken=True)
 
     def pool_worker():
         local.role = "pool"
         client = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send)
-        while True:
-            with idx_lock:
-                idx = next(next_idx, None)
-            if idx is None:
-                return
-            res = client.request("GET", f"repos/o/r/commits/c{idx}", timeout=30, fresh=True)
-            with results_lock:
-                results.append(res)
+        try:
+            while True:
+                with idx_lock:
+                    idx = next(next_idx, None)
+                if idx is None:
+                    return
+                res = client.request("GET", f"repos/o/r/commits/c{idx}", timeout=30, fresh=True)
+                with results_lock:
+                    results.append(res)
+        finally:
+            clock.worker_done()
 
     other_thread = threading.Thread(target=run_other)
     overtaken_thread = threading.Thread(target=run_overtaken)
@@ -586,22 +645,15 @@ def test_forty_pages_in_many_threads_zero_lost_and_other_caller_unblocked(tmp_pa
     for t in [*workers, overtaken_thread, other_thread]:
         t.join(timeout=30)
         assert not t.is_alive()
-    assert other_done.is_set()
 
     lost = [r for r in results if r.error is not None]
     assert len(results) == total_reads
     assert not lost, f"lost {len(lost)} reads; first: {lost[0].error}/{lost[0].reason}"
-    with gh.GitHubClient(cache_dir=tmp_path)._db() as db:
-        page_arrivals = [
-            row[0]
-            for row in db.execute(
-                "SELECT at FROM usage WHERE caller='page_proof' AND coalesce(outcome,'sent')='sent' ORDER BY at ASC"
-            ).fetchall()
-        ]
-    assert len(page_arrivals) == total_reads
-    assert all(sum(at - 60 < t <= at for t in page_arrivals) <= gh.CALLS_PER_MINUTE for at in page_arrivals)
+    assert len(page_send_times) == total_reads
+    assert all(sum(at - 60 < t <= at for t in page_send_times) <= gh.CALLS_PER_MINUTE for at in page_send_times)
     assert clock.now - START >= 540
     assert other_result and other_result[0].error is None
+    assert other_sent_at == [START]
     assert other_waits == []
 
 
