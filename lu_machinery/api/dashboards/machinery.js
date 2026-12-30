@@ -46,7 +46,7 @@
     const r = v.trim().toLowerCase();
     if (/claude|opus|sonnet|haiku/.test(r)) return "Claude";
     if (/codex|gpt|openai/.test(r)) return "Codex";
-    if (r === "agy" || /^agy[:/]|gemini|neon|hydrogen/.test(r)) return "Gemini";
+    if (r === "agy" || /^agy[:/]/.test(r) || /gemini|neon|hydrogen/.test(r)) return "Gemini";
     if (/grok|xai/.test(r)) return "Grok";
     return v.trim();
   };
