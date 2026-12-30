@@ -1690,24 +1690,6 @@ class SourcesLayerServer:
         return 0
 
 
-def _load_custom_samples(path: Path, table: ToolsTable, *, names: str = "latin") -> list[tuple[str, dict[str, Any]]]:
-    raw = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
-    if not isinstance(raw, list) or not raw:
-        raise ValueError("samples file must be a non-empty JSON array")
-    samples: list[tuple[str, dict[str, Any]]] = []
-    for idx, item in enumerate(raw):
-        if not isinstance(item, dict) or not isinstance(item.get("tool"), str) or not isinstance(item.get("arguments", {}), dict):
-            raise ValueError(f"samples[{idx}] must have string 'tool' and object 'arguments'")
-        tool_ref, args = item["tool"], item.get("arguments", {})
-        if (spec := table.by_wire_name.get(tool_ref) or table.by_display_name.get(tool_ref)) is not None:
-            samples.append((spec.exposed_name(names), dict(args)))
-        elif (spec := table.by_old_name.get(tool_ref)) is not None:
-            samples.append((spec.exposed_name(names), {spec.param_old_to_new.get(k, k): v for k, v in args.items()}))
-        else:
-            raise ValueError(f"samples[{idx}].tool {tool_ref!r} is not in the tools table")
-    return samples
-
-
 def _build_upstream(args: argparse.Namespace) -> UpstreamClient:
     if getattr(args, "upstream_cmd", None):
         return StdioUpstreamClient(args.upstream_cmd)
