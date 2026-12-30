@@ -2690,8 +2690,7 @@ def _read_watched_prs(
         return dict((result.value if absent else result.require_fresh())["data"])
 
     index = query({
-        r: "pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: DESC})"
-           " { pageInfo { hasNextPage } nodes { number isCrossRepository headRefName } }"
+        r: "pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: DESC}) { pageInfo { hasNextPage } nodes { number isCrossRepository headRefName } }"
         for r in repos if branches[r]
     })
     truncated, discovered = set(), set()
