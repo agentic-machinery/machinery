@@ -19,6 +19,7 @@ symlinks the active ``antigravity-oauth-token`` and unlinks it on exit.
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import re
@@ -27,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,6 +57,7 @@ _PREFLIGHT_UK_SENTENCE = "Привітайся одним реченням."
 
 _META_FILE = "clean_start_meta.json"
 _TOOL_DESC_FILE = "tool_descriptions.json"
+_PAGE_FILE = "session_proof.html"
 _AGY_TOKEN_NAME = "antigravity-oauth-token"
 _AGY_CLEAN_AGENT_NAME = "clean"
 _DEFAULT_RUN_TIMEOUT_S = 3000  # not-a-parameter: specification default for run --timeout
@@ -1458,10 +1461,594 @@ def run_clean_start(
     )
 
 
+@dataclass(frozen=True)
+class _LookupRecord:
+    """One tool call or shell command made by the agent, paired with its answer."""
+
+    kind: str  # "tool call" or "command"
+    name: str
+    arguments: str
+    answer: str
+    is_file_read: bool = False
+
+
+@dataclass(frozen=True)
+class _ThoughtRecord:
+    """One reasoning/thought record visible (or noted as hidden) in the session."""
+
+    visible_text: str
+    hidden_note: str = ""
+
+
+@dataclass(frozen=True)
+class _EnglishWordRow:
+    """One distinct (word, category, place) occurrence for the proof sidebar."""
+
+    word: str
+    category: str
+    place: str
+    count: int
+
+
+@dataclass(frozen=True)
+class SessionProofData:
+    """Complete parsed session data used to render the single-file proof HTML page."""
+
+    report: CountReport
+    meta: dict[str, Any]
+    lookups: tuple[_LookupRecord, ...]
+    thoughts: tuple[_ThoughtRecord, ...]
+    answers: tuple[str, ...]
+    english_words: tuple[_EnglishWordRow, ...]
+    hidden_thought_note: str | None
+
+
+def _extract_codex_reasoning_summary(payload: Mapping[str, Any]) -> _ThoughtRecord:
+    """Extract visible summary text from a Codex reasoning item, noting encrypted content."""
+    summary = payload.get("summary")
+    parts: list[str] = []
+    if isinstance(summary, list):
+        for item in summary:
+            if isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+            elif isinstance(item, Mapping):
+                txt = item.get("text") or item.get("summary_text")
+                if isinstance(txt, str) and txt.strip():
+                    parts.append(txt.strip())
+    elif isinstance(summary, str) and summary.strip():
+        parts.append(summary.strip())
+    encrypted = bool(payload.get("encrypted_content"))
+    note = "Encrypted reasoning present; raw chain of thought is hidden by the provider." if encrypted else ""
+    return _ThoughtRecord(visible_text="\n".join(parts), hidden_note=note)
+
+
+def _format_arguments(raw: Any) -> str:
+    if isinstance(raw, str):
+        return raw
+    if raw is None:
+        return ""
+    return json.dumps(raw, ensure_ascii=False, indent=2)
+
+
+def _extract_command_text(name: str, arguments: str) -> str | None:
+    """Extract shell command text when a tool call runs a shell command."""
+    if name not in {"shell", "exec_command", "shell_command", "local_shell_call", "run_command"}:
+        return None
+    try:
+        parsed = json_depth.loads(arguments, max_depth=_JSON_MAX_DEPTH)
+    except ValueError:
+        return arguments
+    if isinstance(parsed, Mapping):
+        for key in ("cmd", "command", "CommandLine"):
+            val = parsed.get(key)
+            if isinstance(val, str):
+                return val
+            if isinstance(val, list):
+                return " ".join(str(x) for x in val)
+    return arguments
+
+
+def _extract_path_values(raw_args: str) -> list[str]:
+    """Extract file path values from JSON tool call arguments if present."""
+    try:
+        parsed = json_depth.loads(raw_args, max_depth=_JSON_MAX_DEPTH)
+    except ValueError:
+        return []
+    found: list[str] = []
+    if isinstance(parsed, Mapping):
+        for key, val in parsed.items():
+            if isinstance(val, str) and key.lower() in {"path", "file", "filepath", "filename", "directory", "dir"}:
+                found.append(val)
+    return found
+
+
+def _collect_codex_details(
+    session_path: Path,
+) -> tuple[list[_LookupRecord], list[_ThoughtRecord], list[str], bool]:
+    lookups: list[_LookupRecord] = []
+    thoughts: list[_ThoughtRecord] = []
+    answers: list[str] = []
+    has_hidden_thoughts = False
+    pending_calls: dict[str, tuple[str, str, bool]] = {}
+
+    for raw_line in session_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        event = json_depth.loads(line, max_depth=_JSON_MAX_DEPTH)
+        if not isinstance(event, Mapping):
+            continue
+        etype = event.get("type")
+        payload = event.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+
+        if etype == "response_item":
+            ptype = payload.get("type")
+            if ptype == "message" and str(payload.get("role") or "").lower() == "assistant":
+                txt = _extract_content_text(payload.get("content"))
+                if txt.strip():
+                    answers.append(txt)
+            elif ptype == "reasoning":
+                tr = _extract_codex_reasoning_summary(payload)
+                if tr.hidden_note:
+                    has_hidden_thoughts = True
+                thoughts.append(tr)
+            elif ptype in {"function_call", "custom_tool_call", "mcp_tool_call", "local_shell_call"}:
+                call_id = str(payload.get("call_id") or f"call_{len(pending_calls) + 1}")
+                name = str(payload.get("name") or ("local_shell_call" if ptype == "local_shell_call" else "tool"))
+                raw_args = payload.get("arguments")
+                if raw_args is None:
+                    raw_args = payload.get("input") if payload.get("input") is not None else payload.get("action")
+                args_str = _format_arguments(raw_args)
+                is_cmd = name in _FILE_READ_TOOLS or ptype == "local_shell_call"
+                pending_calls[call_id] = (name, args_str, is_cmd)
+            elif ptype in _CODEX_TOOL_OUTPUT_TYPES:
+                call_id = str(payload.get("call_id") or "")
+                name, args_str, is_cmd = pending_calls.pop(
+                    call_id,
+                    (str(payload.get("name") or "tool"), "", ptype == "local_shell_call_output"),
+                )
+                ans = _extract_content_text(payload.get("output"))
+                lookups.append(
+                    _LookupRecord(
+                        kind="command" if is_cmd else "tool call",
+                        name=name,
+                        arguments=args_str,
+                        answer=ans,
+                        is_file_read=is_cmd,
+                    )
+                )
+
+    for name, args_str, is_cmd in pending_calls.values():
+        lookups.append(
+            _LookupRecord(
+                kind="command" if is_cmd else "tool call",
+                name=name,
+                arguments=args_str,
+                answer="(no output recorded)",
+                is_file_read=is_cmd,
+            )
+        )
+    return lookups, thoughts, answers, has_hidden_thoughts
+
+
+def _collect_agy_details(
+    session_path: Path,
+) -> tuple[list[_LookupRecord], list[_ThoughtRecord], list[str], bool]:
+    lookups: list[_LookupRecord] = []
+    thoughts: list[_ThoughtRecord] = []
+    answers: list[str] = []
+    has_hidden_thoughts = False
+    pending_calls: list[tuple[str, str, bool]] = []
+
+    for raw_line in session_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        event = json_depth.loads(line, max_depth=_JSON_MAX_DEPTH)
+        if not isinstance(event, Mapping):
+            continue
+        etype = str(event.get("type") or "")
+        if etype == "PLANNER_RESPONSE":
+            thought_txt = event.get("thought") or event.get("thinking")
+            if isinstance(thought_txt, str) and thought_txt.strip():
+                thoughts.append(_ThoughtRecord(visible_text=thought_txt.strip()))
+            elif isinstance(event.get("thinking_tokens"), int) and event["thinking_tokens"] > 0:
+                has_hidden_thoughts = True
+            content = event.get("content")
+            if isinstance(content, str) and content.strip():
+                answers.append(content)
+            raw_calls = event.get("tool_calls")
+            if isinstance(raw_calls, list):
+                for call in raw_calls:
+                    if not isinstance(call, Mapping):
+                        continue
+                    name = str(call.get("name") or "tool")
+                    args = call.get("args")
+                    if name == "call_mcp_tool" and isinstance(args, Mapping):
+                        srv = args.get("ServerName")
+                        tool = args.get("ToolName")
+                        if isinstance(srv, str) and isinstance(tool, str):
+                            name = f"{srv}/{tool}"
+                            args = args.get("Arguments")
+                    is_read = name in _FILE_READ_TOOLS
+                    pending_calls.append((name, _format_arguments(args), is_read))
+        elif etype in {"GENERIC", "MCP_TOOL"}:
+            name, args_str, is_read = (
+                pending_calls.pop(0) if pending_calls else (str(event.get("tool_name") or etype.lower()), "", False)
+            )
+            payload = event.get("content")
+            if payload is None:
+                payload = event.get("output") if event.get("output") is not None else event.get("result")
+            ans = _extract_content_text(payload)
+            lookups.append(
+                _LookupRecord(
+                    kind="command" if name in {"run_command", "shell", "exec_command"} else "tool call",
+                    name=name,
+                    arguments=args_str,
+                    answer=ans,
+                    is_file_read=is_read,
+                )
+            )
+
+    for name, args_str, is_read in pending_calls:
+        lookups.append(
+            _LookupRecord(
+                kind="command" if name in {"run_command", "shell", "exec_command"} else "tool call",
+                name=name,
+                arguments=args_str,
+                answer="(no output recorded)",
+                is_file_read=is_read,
+            )
+        )
+    return lookups, thoughts, answers, has_hidden_thoughts
+
+
+def _collect_english_words(
+    report: CountReport,
+    meta: Mapping[str, Any],
+    lookups: Sequence[_LookupRecord],
+    thoughts: Sequence[_ThoughtRecord],
+    answers: Sequence[str],
+) -> tuple[_EnglishWordRow, ...]:
+    """Collect EVERY English word across the session with explicit category and place."""
+    counts: Counter[tuple[str, str, str]] = Counter()
+
+    def _add(text: str, category: str, place: str) -> None:
+        for word in EN_WORD_RE.findall(text):
+            counts[(word, category, place)] += 1
+
+    staged_files = meta.get("files_staged")
+    if isinstance(staged_files, list):
+        for rel in staged_files:
+            if isinstance(rel, str):
+                _add(rel, "file name", f"staged file ({rel})")
+
+    for idx, row in enumerate(report.rows, start=1):
+        if not row.visible:
+            continue
+        text = row.full_text if row.full_text else row.preview
+        if not row.is_tool:
+            _add(text, "received text", f"#{idx} {row.block} ({row.origin})")
+        elif row.block in {"sent as tool description", "tool description"}:
+            _add(row.origin, "tool name", f"tool description ({row.origin})")
+            body = text.removeprefix(row.origin)
+            _add(body, "tool description", f"tool description ({row.origin})")
+        elif row.block == "file read":
+            _add(text, "file read", f"#{idx} file read ({row.origin})")
+        else:
+            _add(text, "tool answer", f"#{idx} tool answer ({row.origin})")
+
+    for idx, lk in enumerate(lookups, start=1):
+        _add(lk.name, "tool name", f"lookup #{idx} ({lk.name})")
+        cmd_text = _extract_command_text(lk.name, lk.arguments)
+        if cmd_text is not None:
+            _add(cmd_text, "command", f"lookup #{idx} command ({lk.name})")
+        for pval in _extract_path_values(lk.arguments):
+            _add(pval, "file name", f"lookup #{idx} path ({lk.name})")
+        if cmd_text is None and lk.arguments:
+            _add(lk.arguments, "tool call args", f"lookup #{idx} args ({lk.name})")
+
+    for idx, tr in enumerate(thoughts, start=1):
+        if tr.visible_text:
+            _add(tr.visible_text, "thought", f"thought #{idx}")
+
+    for idx, ans in enumerate(answers, start=1):
+        _add(ans, "answer", f"answer #{idx}")
+
+    category_order = {
+        "received text": 0,
+        "file name": 1,
+        "command": 2,
+        "tool name": 3,
+        "tool call args": 4,
+        "file read": 5,
+        "tool answer": 6,
+        "tool description": 7,
+        "thought": 8,
+        "answer": 9,
+    }
+    ordered = sorted(
+        counts.items(),
+        key=lambda item: (category_order.get(item[0][1], 99), item[0][2], item[0][0].lower(), item[0][0]),
+    )
+    return tuple(
+        _EnglishWordRow(word=word, category=cat, place=place, count=cnt)
+        for (word, cat, place), cnt in ordered
+    )
+
+
+def build_session_proof(out_dir: Path) -> SessionProofData:
+    """Assemble full session timeline, thoughts, lookups, answer, and every English word."""
+    report = count_session(out_dir)
+    meta: dict[str, Any] = {}
+    meta_path = out_dir / _META_FILE
+    if meta_path.is_file():
+        loaded = json_depth.loads(meta_path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
+        if isinstance(loaded, Mapping):
+            meta = dict(loaded)
+
+    if report.cli == "codex":
+        lookups, thoughts, answers, has_hidden = _collect_codex_details(report.session_path)
+    else:
+        lookups, thoughts, answers, has_hidden = _collect_agy_details(report.session_path)
+
+    if not answers:
+        resp_file = out_dir / str(meta.get("response_file") or "response.txt")
+        if resp_file.is_file():
+            txt = resp_file.read_text(encoding="utf-8").strip()
+            if txt:
+                answers = [txt]
+
+    hidden_thought_note: str | None = None
+    if has_hidden:
+        hidden_thought_note = (
+            "The session record includes encrypted/unlogged reasoning tokens. "
+            "Internal model thoughts that the CLI hides cannot be shown here."
+        )
+    elif not thoughts:
+        hidden_thought_note = "The session record contains no visible internal reasoning text."
+
+    english_words = _collect_english_words(report, meta, lookups, thoughts, answers)
+    return SessionProofData(
+        report=report,
+        meta=meta,
+        lookups=tuple(lookups),
+        thoughts=tuple(thoughts),
+        answers=tuple(answers),
+        english_words=english_words,
+        hidden_thought_note=hidden_thought_note,
+    )
+
+
+def render_session_page(out_dir: Path) -> str:
+    """Render one standalone, phone-readable HTML proof page for ``out_dir``."""
+    data = build_session_proof(out_dir)
+    report = data.report
+    meta = data.meta
+    esc = html.escape
+
+    received_non_tool = [r for r in report.rows if not r.is_tool]
+    tool_desc_rows = [r for r in report.rows if r.is_tool and r.block in {"sent as tool description", "tool description"}]
+    hidden_blocks = [r.block for r in report.rows if not r.visible]
+    non_tool_uk = sum(r.uk_words or 0 for r in received_non_tool if r.visible)
+    non_tool_en = sum(r.en_words or 0 for r in received_non_tool if r.visible)
+    tool_uk = sum(r.uk_words or 0 for r in report.rows if r.is_tool and r.visible)
+    tool_en = sum(r.en_words or 0 for r in report.rows if r.is_tool and r.visible)
+    received_leaks = [w for w in data.english_words if w.category == "received text"]
+
+    staged_files = meta.get("files_staged") if isinstance(meta.get("files_staged"), list) else []
+    role_label = str(meta.get("role") or report.cli)
+    model_label = str(meta.get("model") or "unknown")
+    effort_label = str(meta.get("effort") or "default")
+
+    cannot_see_items = [
+        "Anything built into the model weights or provider-side hidden safety/system prompts by the model maker.",
+        data.hidden_thought_note or "Internal reasoning that the provider encrypts or omits from the local record.",
+    ]
+    if hidden_blocks:
+        cannot_see_items.append(
+            f"Blocks omitted by the {report.cli} CLI session record (never counted as zero): {', '.join(hidden_blocks)}."
+        )
+    if report.tool_descriptions_source:
+        cannot_see_items.append(f"How tool descriptions are known: {report.tool_descriptions_source}")
+    else:
+        cannot_see_items.append(
+            "Tool descriptions were not queried separately for this folder; any tool schema not logged by the CLI is marked 'not visible'."
+        )
+
+    cat_totals: Counter[str] = Counter()
+    for entry in data.english_words:
+        cat_totals[entry.category] += entry.count
+
+    parts: list[str] = [
+        "<!doctype html>",
+        '<html lang="en"><head><meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
+        f"<title>Clean-Start Proof ({esc(role_label)} / {esc(model_label)})</title>",
+        "<style>",
+        ":root{--bg:#f7f8fa;--card:#fff;--ink:#141923;--muted:#526071;--line:#dce2ea;--ok:#146c43;--okbg:#e8f6ee;--bad:#a61e22;--badbg:#fdecec;--warn:#7a4f01;--warnbg:#fff6df;--tag:#eef2f7}",
+        "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}",
+        "main{max-width:1280px;margin:0 auto;padding:16px}",
+        "h1{font-size:1.35rem;margin:0 0 8px}h2{font-size:1.1rem;margin:0 0 10px}h3{font-size:.98rem;margin:12px 0 6px}",
+        ".banner{background:var(--warnbg);border:1px solid #ecd38c;border-radius:10px;padding:14px 16px;margin-bottom:14px;color:var(--warn)}",
+        ".banner ul{margin:6px 0 0;padding-left:20px}",
+        ".verdict{border-radius:10px;padding:12px 16px;margin-bottom:14px;font-weight:600}",
+        ".verdict.ok{background:var(--okbg);color:var(--ok);border:1px solid #b8e2cb}",
+        ".verdict.bad{background:var(--badbg);color:var(--bad);border:1px solid #f2b8b8}",
+        ".meta{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}",
+        ".pill{background:var(--card);border:1px solid var(--line);border-radius:999px;padding:4px 10px;font-size:.86rem;color:var(--muted)}",
+        ".grid{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1.15fr);gap:16px;align-items:start}",
+        "@media(max-width:860px){.grid{grid-template-columns:1fr}}",
+        ".card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:14px}",
+        ".block{border-top:1px solid var(--line);padding:10px 0}.block:first-of-type{border-top:0;padding-top:0}",
+        ".block-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:.86rem;color:var(--muted);margin-bottom:6px}",
+        ".badge{display:inline-block;padding:2px 8px;border-radius:6px;background:var(--tag);color:var(--ink);font-size:.78rem;font-weight:600}",
+        ".badge.leak{background:var(--badbg);color:var(--bad)}.badge.file{background:#e7f1ff;color:#144a96}.badge.cmd{background:#f3e8ff;color:#5b21b6}.badge.tool{background:#e6f7f5;color:#0f5c54}",
+        "pre{margin:6px 0 0;padding:10px;background:#f3f5f8;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;font:13.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace}",
+        "details summary{cursor:pointer;font-weight:600;padding:4px 0}",
+        "table{width:100%;border-collapse:collapse;font-size:.86rem}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}",
+        "th{color:var(--muted);font-weight:600}",
+        "</style></head><body><main>",
+        f"<h1>Clean-Start Session Proof — {esc(role_label)} ({esc(model_label)})</h1>",
+        '<section class="banner"><strong>What this page cannot see (read first)</strong><ul>',
+        *(f"<li>{esc(item)}</li>" for item in cannot_see_items),
+        "</ul></section>",
+    ]
+
+    if non_tool_en == 0 and not hidden_blocks:
+        verdict_cls, verdict_txt = "ok", "Zero English words in everything the agent received outside tools."
+    elif non_tool_en == 0:
+        verdict_cls, verdict_txt = (
+            "ok",
+            f"Zero visible English words outside tools ({len(hidden_blocks)} CLI block(s) marked not visible above).",
+        )
+    else:
+        verdict_cls, verdict_txt = (
+            "bad",
+            f"Found {non_tool_en} English word(s) in non-tool text received by the agent ({len(received_leaks)} distinct place(s)).",
+        )
+    parts.append(f'<div class="verdict {verdict_cls}">{esc(verdict_txt)}</div>')
+
+    pills = [
+        f"CLI: {report.cli}",
+        f"Model: {model_label}",
+        f"Effort: {effort_label}",
+        f"Received non-tool: {non_tool_uk} UK / {non_tool_en} EN",
+        f"Tool text: {tool_uk} UK / {tool_en} EN",
+    ]
+    if report.input_tokens is not None:
+        pills.append(f"Turn-1 input tokens: {report.input_tokens}")
+    if staged_files:
+        pills.append(f"Staged files: {len(staged_files)}")
+    parts.append('<div class="meta">' + "".join(f'<span class="pill">{esc(p)}</span>' for p in pills) + "</div>")
+
+    parts.append('<div class="grid"><div class="col-session">')
+
+    # Section 1: What the agent received
+    parts.append('<section class="card"><h2>1. What the agent received</h2>')
+    if staged_files:
+        parts.append(
+            '<div class="block"><div class="block-head"><span class="badge file">file name</span>'
+            f"<span>Files staged read-only in working folder ({len(staged_files)})</span></div>"
+            f"<pre>{esc(chr(10).join(str(f) for f in staged_files))}</pre></div>"
+        )
+    for row in received_non_tool:
+        uk_s = str(row.uk_words) if row.visible and row.uk_words is not None else NOT_VISIBLE
+        en_s = str(row.en_words) if row.visible and row.en_words is not None else NOT_VISIBLE
+        badge_cls = "badge leak" if (row.visible and (row.en_words or 0) > 0) else "badge"
+        body = row.full_text if row.visible else row.preview
+        parts.append(
+            f'<div class="block"><div class="block-head"><span class="{badge_cls}">{esc(row.block)}</span>'
+            f"<span>from {esc(row.origin)}</span><span>UK: {esc(uk_s)} · EN: {esc(en_s)}</span></div>"
+            f"<pre>{esc(body)}</pre></div>"
+        )
+    if tool_desc_rows:
+        td_uk = sum(r.uk_words or 0 for r in tool_desc_rows)
+        td_en = sum(r.en_words or 0 for r in tool_desc_rows)
+        parts.append(
+            f'<div class="block"><details><summary>Sent as tool description ({len(tool_desc_rows)} tools · {td_uk} UK / {td_en} EN words)</summary>'
+        )
+        if report.tool_descriptions_source:
+            parts.append(f"<p style=\"font-size:.86rem;color:var(--muted)\">{esc(report.tool_descriptions_source)}</p>")
+        for row in tool_desc_rows:
+            parts.append(
+                f'<div class="block"><div class="block-head"><span class="badge tool">tool name</span>'
+                f"<strong>{esc(row.origin)}</strong><span>UK: {row.uk_words} · EN: {row.en_words}</span></div>"
+                f"<pre>{esc(row.full_text)}</pre></div>"
+            )
+        parts.append("</details></div>")
+    parts.append("</section>")
+
+    # Section 2: What it looked up
+    parts.append('<section class="card"><h2>2. What it looked up (tools &amp; file reads)</h2>')
+    if not data.lookups:
+        parts.append('<p style="color:var(--muted)">No tool calls or file reads were recorded in this session.</p>')
+    for idx, lk in enumerate(data.lookups, start=1):
+        kind_cls = "badge cmd" if lk.kind == "command" else "badge tool"
+        read_tag = ' <span class="badge file">file read</span>' if lk.is_file_read else ""
+        parts.append(
+            f'<div class="block"><div class="block-head"><span class="{kind_cls}">{esc(lk.kind)}</span>'
+            f"{read_tag}<strong>#{idx} {esc(lk.name)}</strong></div>"
+        )
+        if lk.arguments:
+            parts.append(f"<h3>Request / command</h3><pre>{esc(lk.arguments)}</pre>")
+        parts.append(f"<h3>Answer received</h3><pre>{esc(lk.answer)}</pre></div>")
+    parts.append("</section>")
+
+    # Section 3: What it wrote to itself
+    parts.append('<section class="card"><h2>3. What it wrote to itself (as far as the record shows)</h2>')
+    if not data.thoughts:
+        parts.append(f'<p style="color:var(--muted)">{esc(data.hidden_thought_note or "No reasoning recorded.")}</p>')
+    for idx, tr in enumerate(data.thoughts, start=1):
+        parts.append(f'<div class="block"><div class="block-head"><span class="badge">thought #{idx}</span></div>')
+        if tr.visible_text:
+            parts.append(f"<pre>{esc(tr.visible_text)}</pre>")
+        if tr.hidden_note:
+            parts.append(f'<p style="color:var(--warn);font-size:.88rem">{esc(tr.hidden_note)}</p>')
+        parts.append("</div>")
+    parts.append("</section>")
+
+    # Section 4: Its answer
+    parts.append('<section class="card"><h2>4. Its answer</h2>')
+    if not data.answers:
+        parts.append('<p style="color:var(--muted)">No final answer recorded.</p>')
+    for ans in data.answers:
+        parts.append(f'<div class="block"><pre>{esc(ans)}</pre></div>')
+    parts.append("</section></div>")  # end left column
+
+    # Right column: EVERY English word with where it came from
+    parts.append('<aside class="col-words"><section class="card">')
+    parts.append(f"<h2>Every English word ({sum(w.count for w in data.english_words)} total)</h2>")
+    parts.append(
+        '<p style="font-size:.86rem;color:var(--muted);margin-top:0">'
+        "File names, commands, and tool names are marked with their category and never omitted."
+        "</p>"
+    )
+    if cat_totals:
+        parts.append(
+            '<div class="meta">'
+            + "".join(f'<span class="pill">{esc(cat)}: {cnt}</span>' for cat, cnt in cat_totals.items())
+            + "</div>"
+        )
+    if not data.english_words:
+        parts.append('<p style="color:var(--ok);font-weight:600">No English words anywhere in the visible record.</p>')
+    else:
+        parts.append(
+            "<table><thead><tr><th>Word</th><th>Kind</th><th>×</th><th>Where it came from</th></tr></thead><tbody>"
+        )
+        badge_map = {
+            "received text": "badge leak",
+            "file name": "badge file",
+            "command": "badge cmd",
+            "tool name": "badge tool",
+        }
+        for entry in data.english_words:
+            bcls = badge_map.get(entry.category, "badge")
+            parts.append(
+                f"<tr><td><code>{esc(entry.word)}</code></td>"
+                f'<td><span class="{bcls}">{esc(entry.category)}</span></td>'
+                f"<td>{entry.count}</td>"
+                f"<td>{esc(entry.place)}</td></tr>"
+            )
+        parts.append("</tbody></table>")
+    parts.append("</section></aside></div></main></body></html>\n")
+    return "\n".join(parts)
+
+
+def write_session_page(out_dir: Path, html_path: Path | None = None) -> Path:
+    """Render and write the single-file HTML session proof page; return its path."""
+    target = html_path.resolve() if html_path is not None else (out_dir.resolve() / _PAGE_FILE)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(render_session_page(out_dir), encoding="utf-8")
+    return target
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m lu_machinery.ops.clean_start",
-        description="Run a clean-start agent and count received words by language.",
+        description="Run a clean-start agent, count received words by language, or build a proof page.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1480,6 +2067,10 @@ def _build_parser() -> argparse.ArgumentParser:
     count_p.add_argument("--out", dest="out_dir", required=True, type=Path, help="Output folder from a run")
     count_p.add_argument("--language", choices=("uk", "en"), default=None, help="Declared prompt language")
     count_p.add_argument("--allow-rest", dest="allow_rest_file", type=Path, default=None, help="File of verbatim English blocks allowed if unremovable")
+
+    page_p = sub.add_parser("page", help="Build a standalone mobile-readable HTML proof page for a run.")
+    page_p.add_argument("--out", dest="out_dir", required=True, type=Path, help="Output folder from a run")
+    page_p.add_argument("--html", dest="html_path", type=Path, default=None, help="Optional HTML file path (default: <out>/session_proof.html)")
     return parser
 
 
@@ -1503,6 +2094,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"clean_start run failed: {exc}", file=sys.stderr)
             return 1
         print(meta_path)
+        return 0
+
+    if args.command == "page":
+        try:
+            page_path = write_session_page(args.out_dir, args.html_path)
+        except Exception as exc:
+            print(f"clean_start page failed: {exc}", file=sys.stderr)
+            return 2
+        print(page_path)
         return 0
 
     try:

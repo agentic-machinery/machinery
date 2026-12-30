@@ -795,3 +795,122 @@ def test_probe_mcp_tools_records_sent_as_tool_description_with_parameters(tmp_pa
     assert clean_start.main(["count", "--out", str(out_dir), "--language", "uk"]) == 0
 
 
+def test_page_renders_complete_session_hidden_disclosure_and_every_english_word(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """page --out builds one phone-readable HTML file with hidden-limits banner, session timeline, and every English word marked by kind."""
+    rollout = _write_jsonl(
+        tmp_path / "codex-home" / "sessions" / "2026" / "12" / "30" / "rollout-page.jsonl",
+        [
+            {
+                "type": "session_meta",
+                "payload": {"base_instructions": {"text": "Ви — український автор. <script>alert(1)</script>"}},
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "message", "role": "user", "content": [{"text": "Прочитай чернетку."}]},
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "reasoning", "summary": [{"text": "Перевіряю файл."}], "encrypted_content": "abc"},
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": "c1",
+                    "name": "exec_command",
+                    "arguments": '{"cmd": "cat lesson_draft.md"}',
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call_output", "call_id": "c1", "output": "Текст із файлу."},
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": "c2",
+                    "name": "mcp__sources__verify_word",
+                    "arguments": '{"word": "привіт"}',
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call_output", "call_id": "c2", "output": "VESUM match: привіт"},
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "message", "role": "assistant", "content": [{"text": "Готово, перевірено!"}]},
+            },
+            {"type": "token_usage_record", "payload": {"usage": {"input_tokens": 2580}}},
+        ],
+    )
+    (tmp_path / "clean_start_meta.json").write_text(
+        json.dumps(
+            {
+                "role": "writer",
+                "cli": "codex",
+                "model": "gpt-6.3-astra",
+                "effort": "high",
+                "files_staged": ["lesson_draft.md"],
+                "session_record": str(rollout.relative_to(tmp_path)),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "tool_descriptions.json").write_text(
+        json.dumps(
+            {
+                "source": "Queried directly from the stdio MCP server 'sources' via JSON-RPC tools/list.",
+                "server_name": "sources",
+                "tools": [
+                    {
+                        "name": "verify_word",
+                        "description": "Verify word in VESUM.",
+                        "inputSchema": {"type": "object", "properties": {"word": {"type": "string"}}},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc = clean_start.main(["page", "--out", str(tmp_path)])
+    printed = capsys.readouterr().out.strip()
+
+    assert rc == 0
+    page_path = Path(printed)
+    assert page_path == (tmp_path / "session_proof.html").resolve()
+    html_text = page_path.read_text(encoding="utf-8")
+
+    # Mobile-friendly, script-free, XSS-escaped single HTML document.
+    assert '<meta name="viewport" content="width=device-width, initial-scale=1">' in html_text
+    assert "<script>" not in html_text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_text
+    # Open disclosure at top + tool-descriptions provenance.
+    assert "What this page cannot see" in html_text
+    assert "model maker" in html_text
+    assert "Encrypted reasoning present" in html_text
+    assert "JSON-RPC tools/list" in html_text
+    # Complete session sections: received, looked up, thoughts, answer.
+    assert "1. What the agent received" in html_text
+    assert "2. What it looked up" in html_text
+    assert "3. What it wrote to itself" in html_text
+    assert "4. Its answer" in html_text
+    assert "Перевіряю файл." in html_text
+    assert "Готово, перевірено!" in html_text
+    # Every English word listed with explicit category badges (file name, command, tool name, tool answer).
+    assert "file name" in html_text
+    assert "lesson_draft" in html_text
+    assert "command" in html_text
+    assert "<code>cat</code>" in html_text
+    assert "tool name" in html_text
+    assert "<code>verify</code>" in html_text
+    assert "<code>word</code>" in html_text
+    assert "sources/verify_word" in html_text
+    assert "<code>VESUM</code>" in html_text
+
+
+
