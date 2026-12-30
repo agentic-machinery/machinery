@@ -299,6 +299,14 @@ Main installs the verified tree in one rename. Check the task's `placement.artif
 | `none` | The worker left no file. |
 | `kept` | The copy was incomplete at settlement. The peer retains the files under `trash/<run>` and main notifies `claude-cto`. See the placement record for the latest copy outcome. |
 
+Under a host binding `tasks_dir()` names the peer's own task store, `batch_state/tasks` in its state
+root, also inside a launch. While a placed writer runs, `<task-id>.artifacts` in that store is therefore
+a link to the launch's folder, so files written there come home too. The link goes when the worker ends.
+The next launch of the task replaces a link that a crash left behind. A real folder or any other link
+of that name stays as it is, and the peer's task record says `artifacts_not_linked`. Files that the
+worker wrote there stay on the peer. `not-collected.json` in the collected folder gives their number
+and up to 200 names, and main sends one alert for the run. Fetch them by hand from the peer's store.
+
 If main cannot read the charge, task record, recorded settings or placement record, it leaves
 the run and its files on the peer. The charge still counts. Settlement sends one copy alert
 per run to `claude-cto` naming the unreadable record and continues with the other runs.

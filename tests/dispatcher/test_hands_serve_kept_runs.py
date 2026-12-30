@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import shutil
 import stat
 import subprocess
@@ -14,6 +15,7 @@ import pytest
 from lu_machinery.dispatcher import git, host_admission, worker
 from lu_machinery.dispatcher import placement as pl
 from lu_machinery.dispatcher.hands_ssh import SshHands
+from lu_machinery.hygiene import disk_census
 from lu_machinery.orchestration import dead_worker_state
 from lu_machinery.orchestration import scheduled_worktree_cleanup as cleanup
 from tests.dispatcher.test_hands_ssh import LOOPBACK, NONCE, SERVER, TASK, H, PeerHost
@@ -312,13 +314,13 @@ def test_a_start_defers_release_if_retention_replaces_the_copy_lock(tmp_path, mo
 class Transfer:
     """The real request parser, peer and SSH client with an in-memory pipe in place of ssh."""
 
-    def __init__(self, tmp_path, monkeypatch):
+    def __init__(self, tmp_path, monkeypatch, peer="peer"):
         import io
 
         from lu_machinery.dispatcher import hands_serve, hands_ssh
         from tests.dispatcher.test_hands_ssh import _BARE_SPEC, _bare_host
 
-        self.peer = _bare_host(tmp_path / "peer", monkeypatch)
+        self.peer = _bare_host(tmp_path / peer, monkeypatch)
         self.peer.prepare(H, TASK, NONCE, _BARE_SPEC)
         self.launch = self.peer.launch_dir(H, 1)
         self.source = self.launch / "out" / ".task" / f"{TASK}.artifacts"
@@ -1095,3 +1097,211 @@ def test_retries_end_only_when_both_parts_have_ended(copied, files, recovery, an
     reason, stopped = pl._retry_copy(index, copied.hands, pl.Charge(SERVER, TASK, NONCE, H, 0, ""),
                                      {"launch": 1, "artifacts": "kept"}, lambda _: False)
     assert (reason.removeprefix(prefix), stopped) == answer
+
+
+# A worker's own tool: it asks the package for the task store, as our commands do, and writes its hand-off there.
+_TOOL = """
+import os
+from lu_machinery.common.task_store_paths import tasks_dir
+folder = tasks_dir() / (os.environ["LEARN_UKRAINIAN_DISPATCH_TASK_ID"] + ".artifacts")
+folder.mkdir(exist_ok=True)
+(folder / "handoff.md").write_text("only copy")
+"""
+
+
+class PlacedWriter(Transfer):
+    """A placed write launch on a server with a host binding. The provider is a real process of the bound interpreter."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        from lu_machinery import host_context
+        from tests.conftest import HOST_BINDING_ENV_VARS
+        from tests.host_context.conftest import build_host_layout
+
+        self.host = build_host_layout(tmp_path / "host")
+        state = Path(self.host.data["state_root"])
+        super().__init__(tmp_path, monkeypatch, peer=state / "hands")
+        shutil.rmtree(self.launch / "out" / ".task")
+        self.shared = state / "batch_state" / "tasks" / f"{TASK}.artifacts"
+        for name in HOST_BINDING_ENV_VARS:
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(host_context.CONTEXT_ENV, str(self.host.file))
+        monkeypatch.setenv("LU_RUNTIME_TMP_BASE_ROOT", str(tmp_path))
+        monkeypatch.setenv(worker.ownership.TASK_ID_ENV, TASK)
+        self.patch = monkeypatch
+
+    def write(self, n=1, code=_TOOL):
+        """Run launch ``n`` to its end and return the server's own record of it."""
+        from types import SimpleNamespace
+
+        from lu_machinery.dispatcher import checks
+
+        out = self.peer.launch_dir(H, n) / "out"
+        out.mkdir(parents=True, exist_ok=True)
+        checkout = self.peer.run_dir(H) / "checkout"
+        checkout.mkdir(exist_ok=True)
+        request = dict(task_id=TASK, run_nonce=NONCE, agent="codex", model="m", effort="high", mode="workspace-write",
+                       provider=None, claude_account=None, codex_account=None, agy_account=None, agy_inputs=[],
+                       recipient="claude-cto", hard_timeout=60.0, silence_timeout=0.0, initial_response_timeout=60.0,
+                       options={"placement_github_networks": ""})
+        with self.patch.context() as unit:
+            for name, value in {"_placed_write_start": "a" * 40, "_push_gate_refusal": None, "_finish_placed_write": None}.items():
+                unit.setattr(worker, name, lambda *_a, _value=value, **_kw: _value)
+            unit.setattr(worker, "_admit_invocation", lambda _spec, invocation, _record: invocation)
+            unit.setattr(worker, "_placed_write_invocation", lambda invocation, _tree: invocation)
+            unit.setattr(worker, "_build_invocation", lambda spec, **_kw: worker.Invocation(
+                [str(self.host.python), "-I", "-B", "-c", code], b"",
+                {**self.host.env, worker.ownership.TASK_ID_ENV: TASK, "PATH": "/usr/bin:/bin"}, None))
+            unit.setattr(worker.providers, "load", lambda _agent: SimpleNamespace(terminal_result_observer=None))
+            unit.setattr(worker.scratch, "start", lambda *_: None)
+            unit.setattr(checks, "check_model_admission", lambda *_: None)
+            unit.setattr(pl, "validate_request", lambda *_a, **_kw: request)
+            status = worker.run_placed_provider(task_id=TASK, run_nonce=NONCE, launch_number=n, worktree=checkout,
+                                                run_dir=out, peer_state=self.peer.root, blobs={"prompt": b"", "spec": b""})
+        assert status == 0, (out / "stderr").read_text()
+        with self.run._locked() as record:
+            record["current_launch"] = n
+        path = out / ".task" / "task.json"
+        return json.loads(path.read_text()) if path.exists() else {}
+
+
+@pytest.fixture
+def placed(tmp_path, monkeypatch):
+    return PlacedWriter(tmp_path, monkeypatch)
+
+
+def test_a_file_written_to_the_servers_task_store_comes_home(placed):
+    """Defect class: tasks_dir() names the server's own store inside a placed launch, so a hand-off stayed there unseen."""
+    record = placed.write()
+    result = placed.run.collect_artifacts()
+    assert result["state"] == "promoted" and tree_of(placed.target) == {"handoff.md": (b"only copy", False)}
+    assert not placed.shared.is_symlink() and not placed.shared.exists() and "artifacts_not_linked" not in record
+
+
+def test_a_placed_writer_without_files_still_counts_as_none(placed):
+    """Defect class: the empty folder behind the link reaches main as a copy of nothing."""
+    placed.write(code="")
+    assert placed.run.collect_artifacts()["state"] == "none" and not placed.target.exists()
+
+
+@pytest.mark.parametrize("kind", ["folder", "foreign link"])
+def test_files_in_a_folder_that_main_does_not_collect_are_reported(placed, tmp_path, monkeypatch, kind):
+    """Defect class: an older folder of the same name takes the files, is replaced, or nobody hears of them."""
+    real = placed.shared if kind == "folder" else tmp_path / "elsewhere"
+    real.mkdir(parents=True)
+    (real / "old").write_text("not ours")
+    if kind != "folder":
+        placed.shared.parent.mkdir(parents=True)
+        placed.shared.symlink_to(real)
+    record = placed.write()
+    assert record["artifacts_not_linked"] == "FileExistsError"
+    assert tree_of(real) == {"old": (b"not ours", False), "handoff.md": (b"only copy", False)}
+    assert placed.shared.is_symlink() is (kind != "folder")
+    alert = Mock()
+    monkeypatch.setattr(worker.change_audit, "_alert", alert)
+    assert worker._collect_placed_artifacts(placed.run) is True
+    assert json.loads((placed.target / worker.NOT_COLLECTED).read_text()) == {"count": 1, "files": ["handoff.md"]}
+    (_, text), = (call.args for call in alert.call_args_list)
+    assert worker.NOT_COLLECTED in text and TASK in text
+
+
+def test_a_folder_put_in_place_of_the_link_is_reported(placed):
+    """Defect class: a worker that clears its folder first turns the link into a folder that nobody collects."""
+    placed.write(code=_TOOL.replace("folder.mkdir(exist_ok=True)", "folder.unlink(); folder.mkdir()"))
+    placed.run.collect_artifacts()
+    assert json.loads((placed.target / worker.NOT_COLLECTED).read_text())["files"] == ["handoff.md"]
+
+
+_DAMAGE = {
+    "folder removed": "own.rmdir()",
+    "folder is a link": "own.rmdir(); own.symlink_to(outside)",
+    "parent is a link": "own.parent.rename(own.parent.with_name('moved')); own.parent.symlink_to(outside)",
+    "folder is read-only": "own.chmod(0o500)",
+    "name is taken": "(own / 'not-collected.json').mkdir()",
+}
+
+
+@pytest.mark.parametrize("damage", _DAMAGE)
+def test_left_files_are_reported_whatever_the_worker_did_to_its_own_folder(placed, tmp_path, monkeypatch, damage):
+    """Defect class: a damaged launch folder loses the list, or a link in its path leads the list out of the launch."""
+    placed.shared.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    code = f"from pathlib import Path\nown, outside = Path({str(placed.source)!r}), Path({str(outside)!r})\n{_DAMAGE[damage]}\n"
+    placed.write(code=_TOOL + code)
+    alert = Mock()
+    monkeypatch.setattr(worker.change_audit, "_alert", alert)
+    worker._collect_placed_artifacts(placed.run)
+    assert alert.call_count == 1 and not [*outside.rglob("*.artifacts"), *outside.rglob("not-collected*")]
+    if "link" not in damage:  # main refuses a folder behind a link, and that is its alert
+        assert json.loads((placed.target / worker.NOT_COLLECTED).read_text())["files"] == ["handoff.md"]
+
+
+_NOT_A_LAUNCH = ["runs/../../elsewhere/out/.task", f"runs/{H}/launches/../../../../elsewhere/out/.task", "runs/fake/out/.task"]
+
+
+@pytest.mark.parametrize("target", _NOT_A_LAUNCH)
+def test_a_link_that_only_resembles_a_launch_link_is_foreign(placed, target):
+    """Defect class: a link that leaves the runs folder, or names no launch, is removed as if a crashed launch left it."""
+    link = f"{placed.peer.root}/{target}/{TASK}.artifacts"
+    placed.shared.parent.mkdir(parents=True)
+    placed.shared.symlink_to(link)
+    assert placed.write(code="")["artifacts_not_linked"] == "FileExistsError"
+    assert os.readlink(placed.shared) == link
+
+
+@pytest.mark.parametrize("target", ["runs/fake/out/.task", f"runs/{H}/launches/7/out/.task"])
+def test_files_behind_a_link_that_the_worker_changed_are_reported(placed, target):
+    """Defect class: a link that looks like another launch's hides the files that this worker wrote through it."""
+    other = placed.peer.root / target / f"{TASK}.artifacts"
+    swap = f"import os\nos.makedirs({str(other)!r}); os.unlink({str(placed.shared)!r}); os.symlink({str(other)!r}, {str(placed.shared)!r})\n"
+    placed.write(code=swap + _TOOL)
+    placed.run.collect_artifacts()
+    assert json.loads((placed.target / worker.NOT_COLLECTED).read_text())["files"] == ["handoff.md"]
+    assert (other / "handoff.md").read_text() == "only copy"
+
+
+@pytest.mark.parametrize("first", ["ended", "crashed"])
+def test_the_next_launch_of_a_run_takes_over_the_folder(placed, first):
+    """Defect class: a link left between its creation and the provider's start sends the next launch's files to the old one."""
+    folder = placed.source
+    if first == "ended":
+        placed.write(code="")
+    else:
+        folder.parent.mkdir()
+        dead = worker._collected_artifacts({"task_id": TASK}, folder, placed.peer.root)
+        dead.__enter__()  # never left: the process died before it started the provider
+        assert placed.shared.readlink() == folder
+    record = placed.write(2)
+    assert "artifacts_not_linked" not in record and not placed.shared.is_symlink() and tree_of(folder) == {}
+    assert placed.run.collect_artifacts()["state"] == "promoted"
+    assert tree_of(placed.target) == {"handoff.md": (b"only copy", False)}
+
+
+@pytest.mark.parametrize("task", ["../x", "a/b", "..", ""])
+def test_a_task_id_cannot_lead_the_link_out_of_the_store(placed, tmp_path, task):
+    """Defect class: a task ID with a path in it puts the link, or removes one, anywhere on the server."""
+    before = sorted(tmp_path.rglob("*"))
+    with pytest.raises(ValueError, match="task id"), worker._collected_artifacts(
+            {"task_id": task}, placed.launch / "x.artifacts", placed.peer.root):
+        pass
+    assert sorted(tmp_path.rglob("*")) == before
+
+
+def test_linked_files_count_once_in_the_disk_census(placed):
+    """Defect class: the disk census follows the link and counts a running worker's files twice."""
+    placed.source.parent.mkdir()
+    state = Path(placed.host.data["state_root"])
+
+    def used():
+        walker = disk_census._Walker(dev=state.stat().st_dev, deadline=float("inf"), clock=lambda: 0.0)
+        fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            return walker.walk(fd, os.fstat(fd), 1)[0]
+        finally:
+            os.close(fd)
+
+    with worker._collected_artifacts({"task_id": TASK}, placed.source, placed.peer.root):
+        (placed.shared / "large").write_bytes(b"x" * (1 << 20))
+        assert (placed.source / "large").is_file()
+        linked = used()
+    assert used() >= 1 << 20 and linked - used() < 64 << 10

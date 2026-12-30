@@ -583,6 +583,10 @@ def test_welcome_cannot_drop_protections_or_mistake_a_turn_for_a_writer(
         assert "only within your granted paths" in block
     else:
         assert "read-only researcher" in block
+    # On a peer only a writer is told where main collects its files.
+    placed = _launch_text(world.build(spec, {}, placed_tasks=tmp_path), agent)
+    assert (f"Put files for the recipient in {tmp_path}/{task}.artifacts/." in placed) == (role != "research")
+    assert "Put files for the recipient" not in text
     legacy = replace(spec, options={k: v for k, v in spec.options.items() if not k.startswith("start_")})
     old = _launch_text(world.build(legacy, {}), agent)
     assert old.startswith(rules_core.core_block()) and "<dispatch-context>" in old
