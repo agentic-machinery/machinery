@@ -9,6 +9,31 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.183"></a>
+## [0.1.183] - 2026-12-30
+
+### Added
+
+- Report idle Claude seats whose window cannot be read once per turn ([#4143](https://github.com/agentic-machinery/machinery/pull/4143))
+
+### Changed
+
+- Reduce CPU per placed relay request ([#4138](https://github.com/agentic-machinery/machinery/pull/4138))
+- Keep the machinery cases that stood only in learn-ukrainian ([#4150](https://github.com/agentic-machinery/machinery/pull/4150))
+- State language-lanes and forge-control rules neutrally ([#4155](https://github.com/agentic-machinery/machinery/pull/4155))
+
+### Fixed
+
+- Scan release archives and allowlist non-text binaries ([#4049](https://github.com/agentic-machinery/machinery/pull/4049))
+- Recognize labelled Claude input borders in idle wake ([#4139](https://github.com/agentic-machinery/machinery/pull/4139))
+- Avoid false push denials and resolve product venv in daily tool checks ([#4141](https://github.com/agentic-machinery/machinery/pull/4141))
+- Pace bursts per caller without delaying landings ([#4132](https://github.com/agentic-machinery/machinery/pull/4132))
+- The CTO starts in T3 Code with its real role file ([#4144](https://github.com/agentic-machinery/machinery/pull/4144))
+- Record CI and review time for every delivered task ([#4148](https://github.com/agentic-machinery/machinery/pull/4148))
+- Start a worker only when it fits under its own slice's limit ([#4149](https://github.com/agentic-machinery/machinery/pull/4149))
+- Read only live and recent records for the T3 worker view ([#4145](https://github.com/agentic-machinery/machinery/pull/4145))
+- Take back the scan of release archives (#4049) ([#4153](https://github.com/agentic-machinery/machinery/pull/4153))
+
 <a id="v0.1.182"></a>
 ## [0.1.182] - 2026-12-30 [YANKED]
 
@@ -4576,7 +4601,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.182...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.183...HEAD
+[0.1.183]: https://github.com/agentic-machinery/machinery/compare/v0.1.181...v0.1.183
 [0.1.182]: https://github.com/agentic-machinery/machinery/compare/v0.1.181...v0.1.182
 [0.1.181]: https://github.com/agentic-machinery/machinery/compare/v0.1.180...v0.1.181
 [0.1.180]: https://github.com/agentic-machinery/machinery/compare/v0.1.179...v0.1.180
