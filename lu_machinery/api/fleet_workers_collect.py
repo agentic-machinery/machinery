@@ -8,8 +8,10 @@ import hashlib
 import os
 import re
 import sqlite3
+import stat
 import threading
 import time
+import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import closing
@@ -21,7 +23,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from lu_machinery.api import config, delegate_router, git_hygiene_router, panel_values
+from lu_machinery.api import config, delegate_router, git_hygiene_router, opsec_sanitize, panel_values, snapshot_store
 from lu_machinery.api.delegate_router import _derived_task_status
 from lu_machinery.api.fleet_workers_models import (
     _AGENT_RE,
@@ -59,17 +61,23 @@ from lu_machinery.dispatcher.admission import review_typed
 from lu_machinery.dispatcher.providers.opencode import GEMINI_ENDPOINTS, OPENAI_ENDPOINTS
 from lu_machinery.dispatcher.types import NEVER_STARTED
 from lu_machinery.lib.readonly_sqlite import open_readonly
-from lu_machinery.orchestration.dispatch_admission import _ACTIVE_STATUS_MARKERS, NEVER_STARTED_LAUNCH_FIELDS
+from lu_machinery.orchestration.dispatch_admission import (
+    _ACTIVE_STATUS_MARKERS,
+    NEVER_STARTED_LAUNCH_FIELDS,
+    orchestrator_stream,
+)
 from lu_machinery.orchestration.dispatch_admission import (
     ACTIVE_STATUSES as _DELEGATE_ACTIVE_STATUSES,
 )
 from lu_machinery.orchestration.task_record_causes import counts_as_lost_work
 from lu_machinery.orchestration.task_record_store import (
+    ARCHIVE_DIR_NAME,
     TaskInventory,
     display_status,
     iter_indexed_task_records,
     iter_task_record_stats,
 )
+from lu_machinery.secret_redactor import redact_text
 from lu_machinery.session_streams.model import parse_timestamp
 from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
 from lu_machinery.telemetry import emit as telemetry_emit
@@ -111,6 +119,9 @@ def reset_workers_payload_cache() -> None:
         _WORKERS_PAYLOAD_CACHE.clear()
     with _SETTLED_TASK_STAMPS_LOCK:
         _SETTLED_TASK_STAMPS.clear()
+    with _AREA_NAMES_LOCK:
+        _AREA_NAMES_CACHE.clear()
+    _read_brief_title.cache_clear()
 
 
 def _workers_payload_cache_key(host_id: str | None) -> str:
@@ -814,6 +825,350 @@ def _placement_servers() -> tuple[str, ...] | None:
 _CLOCK_SLACK_S = 1.0  # not-a-parameter: a file system stamps a change a little before the clock says so
 _WORK_STATES = {"starting": "starting", "live": "working"}
 _QUEUED = ("waiting", "waiting_gone")
+_BRIEF_HEAD_BYTES = 32 * 1024  # not-a-parameter: bounded prefix read, clears shared rules without reading whole large briefs
+_BRIEF_TITLE_MAX_LEN = 160  # not-a-parameter: matches orient_steering._clean_text
+_AREA_NAMES_TTL_S = 60.0  # not-a-parameter: matches coordinator roster staleness
+_AREA_NAMES_CACHE: dict[str, tuple[float, dict[str, str]]] = {}
+_AREA_NAMES_LOCK = threading.Lock()
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
+_PR_REF_RE = re.compile(r"^(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]{0,8})$", re.ASCII)
+_GITHUB_PR_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100}/pull/[1-9][0-9]{0,8}$", re.ASCII)
+_SAFE_TASK_STEM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
+_H1_RE = re.compile(r"^#[ \t]+(.+)$")
+_TRAILING_HASH_RE = re.compile(r"[ \t]+#+[ \t]*$")
+_FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
+_RULES_TAG_OPEN_RE = re.compile(r"^<(rules(?:-[a-z0-9_-]+)?|shared-rules|system-rules|critical)\b[^>]*>", re.IGNORECASE)
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_TRAILING_PAREN_RE = re.compile(r"\s*\([^)]{1,80}\)\s*$")
+_REDACTION_ONLY_RE = re.compile(r"^(?:\[?(?:redacted(?:-path)?|removed)\]?[\s:;.,/-]*)+$", re.IGNORECASE)
+
+_SHARED_RULE_HEADINGS = frozenset({
+    "welcome",
+    "rules core",
+    "how you work",
+    "how we work",
+    "what we protect",
+    "ten rules",
+    "critical rules",
+    "shared rules",
+    "you lead a project",
+    "you review a change",
+    "operator expectations",
+    "unconditional invariants",
+    "delegated work must use git worktree",
+    "per-task model assignment",
+    "fleet shared doctrine",
+    "fleet driver routing",
+    "fleet role scorecard",
+    "fleet-comms coordination",
+    "task-scoped instruction reading",
+    "storage topology",
+    "storage topology v1",
+    "where the start rules went",
+    "rules — loaded via api",
+    "rules - loaded via api",
+    "design charter",
+    "catalog routing tables",
+})
+
+_SECTION_HEADINGS = frozenset({
+    "outcome", "problem", "context", "background", "scope", "in scope", "out of scope",
+    "non-goals", "non goals", "goal", "goals", "objective", "objectives", "limits",
+    "constraints", "rules", "dependencies", "acceptance criteria", "verification",
+    "verify", "proof", "work", "your work", "plan", "steps", "tasks", "deliverables",
+    "deliverable", "inputs", "input", "input contract", "notes", "references",
+    "summary", "status", "overview", "how", "report", "at the end of your report",
+    "before the first review", "order of the work", "merge gate", "conditions",
+    "handoff", "stop", "escalation", "questions", "load when", "what is known",
+    "where it stands", "what the page gets", "next steps", "checklist", "requirements",
+    "details", "instructions", "setup", "testing", "tests", "security", "privacy",
+    "budget", "timeout", "deadline", "timeline", "warnings", "caveats", "appendix",
+    "dispositions", "evidence at this head", "rules for every page", "the numbers",
+})
+
+_INTERNAL_ROW_KEYS = frozenset({
+    "card", "order_title", "stream", "_branches", "_prs", "_merged", "_page", "_title_repo",
+})
+
+
+def _area_names() -> dict[str, str]:
+    """Map each registered ``epic:<N>`` stream to its plain area name from the registry of area owners."""
+    now = time.monotonic()
+    with _AREA_NAMES_LOCK:
+        cached = _AREA_NAMES_CACHE.get("names")
+        if cached is not None and now - cached[0] < _AREA_NAMES_TTL_S:
+            return cached[1]
+    from lu_machinery.config_layer import load_config_data  # noqa: PLC0415  # lazy-ok: lightweight config reader
+    from lu_machinery.orchestration.issue_stream_audit import load_registry  # noqa: PLC0415
+
+    try:
+        roster: dict[str, tuple[str, list[str]]] = {}
+        anchors: dict[str, str] = {}
+        for repository in ("public", "machinery"):
+            for name, epics in load_registry(repo=repository).items():
+                if not epics:
+                    continue
+                display = (
+                    "Machinery epics" if name == "epics" and repository == "machinery"
+                    else "Curriculum epics" if name == "epics"
+                    else name.replace("-", " ").capitalize()
+                )
+                anchor = f"epic:{epics[0]}"
+                streams = [f"epic:{epic}" for epic in epics]
+                roster[anchor] = (display, streams)
+                for stream in streams:
+                    anchors[stream] = anchor
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        return {}
+    try:
+        policy = load_config_data("coordinator_reporting.yaml")
+        for row in policy.get("streams") or ():
+            found_anchor = anchors.get(f"epic:{row['epic']}")
+            area = row.get("area_name", row.get("name"))
+            if found_anchor is not None and isinstance(area, str) and area.strip():
+                roster[found_anchor] = (area.strip(), roster[found_anchor][1])
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        pass
+    names = {stream: display for display, streams in roster.values() for stream in streams}
+    with _AREA_NAMES_LOCK:
+        _AREA_NAMES_CACHE["names"] = (now, names)
+    return names
+
+
+def _clean_brief_title(value: object, *, max_len: int = _BRIEF_TITLE_MAX_LEN) -> str | None:
+    """Clean a single title line with the same sanitization and truncation as Monitor titles."""
+    if not isinstance(value, str):
+        return None
+    stripped = "".join(
+        " " if unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} else ch
+        for ch in value
+    )
+    stripped = _MD_LINK_RE.sub(r"\1", stripped).strip()
+    for wrapper in ("**", "__", "`"):
+        if len(stripped) > 2 * len(wrapper) and stripped.startswith(wrapper) and stripped.endswith(wrapper):
+            stripped = stripped[len(wrapper) : -len(wrapper)].strip()
+    sanitized = opsec_sanitize.sanitize_text(redact_text(stripped) or "")
+    cleaned = "".join(ch for ch in " ".join(sanitized.split()) if ch.isprintable()).strip()
+    if not cleaned or not any(ch.isalnum() for ch in cleaned) or _REDACTION_ONLY_RE.fullmatch(cleaned):
+        return None
+    if len(cleaned) <= max_len:
+        return cleaned
+    window = cleaned[:max_len]
+    min_sentence = max(20, int(max_len * 0.45))  # not-a-parameter: matches orient_steering._clean_text sentence boundary
+    for match in reversed(list(re.finditer(r"[.!?](?:\s|$)", window))):
+        end = match.start() + 1
+        if end >= min_sentence:
+            return window[:end].strip()
+    cut = cleaned[: max_len - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return f"{cut or cleaned[: max_len - 1]}…"
+
+
+def _is_non_title_heading(raw: str) -> bool:
+    """True when an H1 heading is a shared-rule header or generic section label rather than an order's title."""
+    norm = " ".join(raw.strip().lower().split()).strip(" :;—–-")
+    if not norm:
+        return True
+    candidates = {norm, _TRAILING_PAREN_RE.sub("", norm).strip(" :;—–-")}
+    for dash in (" — ", " – ", " - "):
+        if dash in norm:
+            candidates.add(norm.split(dash, 1)[0].strip(" :;—–-"))
+    return any(c in _SHARED_RULE_HEADINGS or c in _SECTION_HEADINGS for c in candidates if c)
+
+
+def _extract_order_title(text: str) -> str | None:
+    """The order's own H1 title line from the beginning of a brief, skipping shared rules, fences and section headings.
+
+    Only an H1 (``# ...``) outside ``<rules-core>``/rules blocks, HTML comments and code fences qualifies; ``##`` and
+    deeper headings are sections, and non-heading lines are never read out.
+    """
+    fence_char: str | None = None
+    fence_len = 0
+    skip_tag: str | None = None
+    in_comment = False
+    for raw_line in text.lstrip("\ufeff").splitlines():
+        line = raw_line.strip()
+        while True:
+            if skip_tag is not None:
+                close_token = f"</{skip_tag}>"
+                idx = line.lower().find(close_token)
+                if idx == -1:
+                    line = ""
+                    break
+                line = line[idx + len(close_token) :].strip()
+                skip_tag = None
+                continue
+            if in_comment:
+                idx = line.find("-->")
+                if idx == -1:
+                    line = ""
+                    break
+                line = line[idx + 3 :].strip()
+                in_comment = False
+                continue
+            if fence_char is not None:
+                if line and set(line) == {fence_char} and len(line) >= fence_len:
+                    fence_char = None
+                    fence_len = 0
+                line = ""
+                break
+            if line.startswith("<!--"):
+                in_comment = True
+                line = line[4:].strip()
+                continue
+            if (tag := _RULES_TAG_OPEN_RE.match(line)) is not None:
+                skip_tag = tag.group(1).lower()
+                line = line[tag.end() :].strip()
+                continue
+            if (fence := _FENCE_RE.match(line)) is not None:
+                fence_char = fence.group(1)[0]
+                fence_len = len(fence.group(1))
+                line = ""
+                break
+            break
+        if not line:
+            continue
+        if (match := _H1_RE.match(line)) is None:
+            continue
+        heading = _TRAILING_HASH_RE.sub("", match.group(1)).strip()
+        if _is_non_title_heading(heading):
+            continue
+        cleaned = _clean_brief_title(heading)
+        if cleaned is not None:
+            return cleaned
+    return None
+
+
+@lru_cache(maxsize=2048)
+def _read_brief_title(
+    path: Path, _stamp: tuple[int, int, int], expected_sha256: str | None,
+) -> str | None:
+    """Read at most ``_BRIEF_HEAD_BYTES`` from ``path`` once per file version and return only its cleaned H1 title."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            head = handle.read(_BRIEF_HEAD_BYTES)
+    except OSError:
+        return None
+    if (
+        expected_sha256 is not None
+        and info.st_size <= _BRIEF_HEAD_BYTES
+        and hashlib.sha256(head).hexdigest() != expected_sha256
+    ):
+        return None
+    return _extract_order_title(head.decode("utf-8", errors="replace"))
+
+
+def _order_title(
+    path: Path | None, record: Mapping[str, Any], *, tasks_dir: Path | None = None,
+) -> str | None:
+    """The cleaned title line of a task's stored ``.prompt`` file, read at most once per task version."""
+    task_id = record.get("task_id")
+    if not isinstance(task_id, str) or not _SAFE_TASK_STEM_RE.fullmatch(task_id):
+        return None
+    root = tasks_dir if tasks_dir is not None else (
+        path.parent.parent if path is not None and path.parent.name == ARCHIVE_DIR_NAME else (path.parent if path is not None else None)
+    )
+    if root is None:
+        return None
+    brief = root / f"{task_id}.prompt"
+    try:
+        info = brief.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    raw_sha = record.get("prompt_sha256")
+    expected_sha = raw_sha if isinstance(raw_sha, str) and _SHA64_RE.fullmatch(raw_sha) else None
+    archived = path is not None and path.parent.name == ARCHIVE_DIR_NAME
+    if archived and info.st_size > _BRIEF_HEAD_BYTES and (root / f"{task_id}.json").exists():
+        # A newer hot run of the same task_id may have replaced the sidecar prompt.
+        return None
+    return _read_brief_title(brief, (info.st_mtime_ns, info.st_size, info.st_ino), expected_sha)
+
+
+def _record_stream(record: Mapping[str, Any]) -> str | None:
+    try:
+        return orchestrator_stream(record)
+    except ValueError:
+        return None
+
+
+def _local_brief_title_repo(record: Mapping[str, Any], catalog: Mapping[str, Any]) -> str | None:
+    """Registry key of an opted-in private repository allowed to show its title line in the local brief alone."""
+    allowed = snapshot_store.LOCAL_BRIEF_TITLE_REPOS
+    if not allowed:
+        return None
+    raw_options = record.get("options")
+    options: Mapping[str, Any] = raw_options if isinstance(raw_options, Mapping) else {}
+    sources: tuple[Mapping[str, Any], ...] = (record, options)
+    if record.get("ticket_source_private") is True or any(source.get("data_class") is not None for source in sources):
+        return None
+    by_slug = {slug.lower(): key for key, repo in catalog.items() for slug in repo.slugs if slug.isascii()}
+    keys: set[str] = set()
+    for source in sources:
+        value = source.get("repo")
+        if value is not None:
+            if not isinstance(value, str) or value not in catalog:
+                return None
+            keys.add(value)
+        for field_name in ("repository", "repository_id"):
+            slug = source.get(field_name)
+            if slug is None:
+                continue
+            if not isinstance(slug, str) or not slug.isascii() or slug.strip().lower() not in by_slug:
+                return None
+            keys.add(by_slug[slug.strip().lower()])
+    if len(keys) != 1:
+        return None
+    (key,) = keys
+    if key not in allowed:
+        return None
+    if (ticket := telemetry_emit.ticket_reference(record.get("ticket"))) not in (None, "none"):
+        ticket_repo = by_slug.get(ticket.partition("#")[0].lower())
+        if ticket_repo not in {key} and (ticket_repo is None or catalog[ticket_repo].authorized_visibility != PUBLIC):
+            return None
+    return key
+
+
+def _task_pr_numbers(record: Mapping[str, Any], repo_slugs: frozenset[str]) -> list[int]:
+    """Pull request numbers recorded on a public task for its own repository, in order without duplicates."""
+    found: list[int] = []
+
+    def add(raw: object) -> None:
+        if type(raw) is int and 0 < raw < 1_000_000_000:
+            if raw not in found:
+                found.append(raw)
+        elif isinstance(raw, str) and (match := _PR_REF_RE.fullmatch(raw.strip())) is not None:
+            slug, num_text = match.group(1), match.group(2)
+            if slug is not None and slug.lower() not in repo_slugs:
+                return
+            num = int(num_text)
+            if num not in found:
+                found.append(num)
+
+    for field_name in ("delivery_prs", "opened_prs", "prs"):
+        values = record.get(field_name)
+        if isinstance(values, list):
+            for entry in values:
+                add(entry)
+    add(record.get("delivery_pr"))
+    return found
+
+
+def _record_is_merged(record: Mapping[str, Any], pr_numbers: list[int]) -> bool:
+    if not pr_numbers:
+        return False
+    msha = record.get("delivery_merge_sha")
+    if isinstance(msha, str) and _SHA40_RE.fullmatch(msha):
+        return True
+    if panel_values.timestamp(record.get("delivery_merged_at")) is not None:
+        return True
+    per_pr = record.get("delivery_pr_merged_at")
+    return isinstance(per_pr, Mapping) and any(panel_values.timestamp(v) is not None for v in per_pr.values())
 
 
 def _review_title(record: Mapping[str, Any]) -> str:
@@ -885,19 +1240,30 @@ def _other_servers() -> list[str]:
     return [name if _publishable_placement_id(name) else "another server" for name in _placement_servers() or ()]
 
 
-def _work_rows() -> Callable[..., dict[str, Any]]:
+def _work_rows(*, tasks_dir: Path | None = None, for_peer: bool = False) -> Callable[..., dict[str, Any]]:
     """What a page may show of one task record: valid identifiers and its accounts, with the public card for :func:`_titled`."""
     catalog = cache(delegate_router._fleet_catalog)
     projects = config.monitor_projects()
 
-    def row(record: Mapping[str, Any], *, review: bool, ended: bool = False) -> dict[str, Any]:
+    def row(
+        record: Mapping[str, Any], *, review: bool, ended: bool = False, path: Path | None = None,
+    ) -> dict[str, Any]:
         claimed = delegate_router._authoritative_task_repository(dict(record)) or record.get("repo")
-        if claimed in catalog():  # a queue ticket holds the registry key alone
-            claimed = catalog()[claimed].local_name
+        repos = catalog()
+        if claimed in repos:  # a queue ticket holds the registry key alone
+            claimed = repos[claimed].local_name
         shown = delegate_router._panel_task({**record, "repo": claimed}, catalog, projects)
-        private = record_visibility(record, repos=catalog()) != PUBLIC
+        private = record_visibility(record, repos=repos) != PUBLIC
         card = record.get("ticket")
-        return {
+        repo_key = next(
+            (key for key, repo in repos.items() if repo.local_name == shown["repo"] and repo.authorized_visibility == "public"),
+            None,
+        )
+        title_repo = None if (for_peer or not private) else _local_brief_title_repo(record, repos)
+        stream = None if (private or review) else _record_stream(record)
+        may_read_order = (not private and not review and stream is None) or (title_repo is not None and not review)
+        order_title = _order_title(path, record, tasks_dir=tasks_dir) if may_read_order else None
+        base: dict[str, Any] = {
             **{name: shown[name] for name in ("task_id", "agent", "model", "observed_model", "project",
                                              "claude_account", "agy_account", "research_role")},
             "mode": panel_values.choice(record.get("mode"), {"read-only", "workspace-write", "orchestrator"}),
@@ -907,25 +1273,115 @@ def _work_rows() -> Callable[..., dict[str, Any]]:
             "codex_account": shown["codex_account"] if record.get("codex_account") is not None else None,
             "endpoint": panel_values.choice(record.get("provider"), {*OPENAI_ENDPOINTS, *GEMINI_ENDPOINTS}),
             # Only a public repository has a key here and its own name as the project; any other has a general label.
-            "repository": next((key for key, repo in catalog().items() if repo.local_name == shown["repo"] and repo.authorized_visibility == "public"), None),
+            "repository": repo_key,
             "title": _review_title(record) if review and not private else None,
             "card": card if isinstance(card, str) and not private else None, "private": private,
             "started_at": panel_values.timestamp(record.get("started_at")),
+            "order_title": order_title if not private else (None if for_peer else order_title),
+            "stream": stream,
         }
+        if for_peer:
+            return base
+        repo_slugs = (
+            frozenset(slug.lower() for slug in repos[repo_key].slugs if slug.isascii())
+            if repo_key is not None and repo_key in repos
+            else frozenset()
+        )
+        branches = (
+            [b for b in dict.fromkeys((record.get("publish_branch"), record.get("worktree_branch")))
+             if isinstance(b, str) and b and len(b) <= 512]
+            if not private else []
+        )
+        pr_numbers = [] if (private or review or not repo_slugs) else _task_pr_numbers(record, repo_slugs)
+        page = None if (private or review) else telemetry_emit.page_reference(record.get("page"))
+        base.update({
+            "_branches": branches,
+            "_prs": pr_numbers,
+            "_merged": False if (private or review) else _record_is_merged(record, pr_numbers),
+            "_page": page,
+            "_title_repo": title_repo,
+        })
+        return base
 
     return row
 
 
-def _titled(ctx: MonitorContext) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Gives a row its title: that of the open issue on the task's card, never words of its brief.
+def _merged_pr_from_index(
+    slug: str, task_id: str | None, branches: list[str], started_at: str | None,
+) -> int | None:
+    """Newest merged PR number from the branch report's PR index matching this task's branch after start."""
+    with git_hygiene_router._pr_indexes_lock:
+        index = git_hygiene_router._pr_indexes.get(slug.lower())
+    if index is None:
+        return None
+    started = panel_values.parse_iso_datetime(started_at) if isinstance(started_at, str) else None
+    branch_set = set(branches)
+    with index.state:
+        if not (index.ready and index.complete) or index.failure is not None:
+            return None
+        matches: list[int] = []
+        for row in index.rows.values():
+            if row.get("state") != "merged":
+                continue
+            head_ref = row.get("head_ref")
+            if not isinstance(head_ref, str) or not head_ref:
+                continue
+            if branch_set:
+                if head_ref not in branch_set:
+                    continue
+            elif not task_id or head_ref.rsplit("/", 1)[-1] != task_id:
+                continue
+            updated = panel_values.parse_iso_datetime(row.get("updated_at"))
+            if started is not None and (updated is None or updated < started):
+                continue
+            num = row.get("number")
+            if type(num) is int and 0 < num < 1_000_000_000:
+                matches.append(num)
+    return max(matches, default=None)
 
-    Without a stored one, or when the issue belongs to another repository than the task, there is none, and the page
-    shows the task's name.
+
+def _titled(ctx: MonitorContext) -> Callable[..., dict[str, Any]]:
+    """Gives a row its plain title, progress and results, gated by GitHub's latest public confirmation.
+
+    Title precedence: review (as today) -> area name from registry of area owners -> order's own H1 title ->
+    open issue on the task's card -> None. Progress and results are filled only from stored readings and only
+    while the task's repository is confirmed public.
     """
     from . import planning  # noqa: PLC0415  # lazy-ok: import cycle
 
-    confirmed = {key for key, _slug in git_hygiene_router.confirmed_public_by_key(ctx)}
+    confirmed_pairs = git_hygiene_router.confirmed_public_by_key(ctx)
+    confirmed = {key for key, _slug in confirmed_pairs}
+    slug_by_key = {key: slug for key, slug in confirmed_pairs}
     stored = planning.stored_issues(ctx)
+    areas = _area_names()
+
+    open_by_branch: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    open_by_task: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    open_by_number: dict[tuple[str, int], dict[str, Any]] = {}
+    display_slug_by_key: dict[str, str] = dict(slug_by_key)
+    stored_prs = git_hygiene_router.stored_pull_requests(ctx, schedule_refresh=False)
+    if stored_prs is not None and isinstance(stored_prs[0], dict):
+        for repo_row in stored_prs[0].get("repositories") or ():
+            if not isinstance(repo_row, Mapping) or repo_row.get("status") != "ok" or repo_row.get("private") is not False:
+                continue
+            rkey = repo_row.get("key")
+            if not isinstance(rkey, str) or rkey not in confirmed:
+                continue
+            if isinstance(repo_slug := repo_row.get("repository"), str) and repo_slug:
+                display_slug_by_key[rkey] = repo_slug
+            for pr in repo_row.get("pull_requests") or ():
+                if not isinstance(pr, Mapping):
+                    continue
+                pr_dict = dict(pr)
+                num = pr_dict.get("number")
+                if type(num) is int and 0 < num < 1_000_000_000:
+                    open_by_number[(rkey, num)] = pr_dict
+                head_branch = pr_dict.get("_head_branch")
+                if isinstance(head_branch, str) and head_branch:
+                    open_by_branch.setdefault((rkey, head_branch), []).append(pr_dict)
+                task_ref = pr_dict.get("task_reference")
+                if isinstance(task_ref, str) and task_ref:
+                    open_by_task.setdefault((rkey, task_ref), []).append(pr_dict)
 
     def issue_title(card: str | None, repository: str | None) -> str | None:
         slug, _, number = (card or "").lower().partition("#")
@@ -938,24 +1394,151 @@ def _titled(ctx: MonitorContext) -> Callable[[dict[str, Any]], dict[str, Any]]:
         issue = open_issues.issues.get((slug, int(number)))
         return None if issue is None else issue.title
 
-    def titled(row: dict[str, Any]) -> dict[str, Any]:
-        title = None if row["private"] else row["title"] or issue_title(row["card"], row["repository"])
+    def matched_open_pr(
+        repo_key: str, task_id: str | None, branches: list[str], pr_numbers: list[int],
+    ) -> dict[str, Any] | None:
+        candidates: list[dict[str, Any]] = []
+        for branch in branches:
+            candidates.extend(open_by_branch.get((repo_key, branch), ()))
+        if task_id:
+            candidates.extend(open_by_task.get((repo_key, task_id), ()))
+        for num in pr_numbers:
+            if (pr := open_by_number.get((repo_key, num))) is not None:
+                candidates.append(pr)
+        valid = [pr for pr in candidates if type(pr.get("number")) is int]
+        return max(valid, key=lambda pr: pr["number"], default=None)
+
+    def pr_result(url: str, number: int) -> dict[str, str] | None:
+        return {"kind": "pull_request", "url": url, "label": f"PR #{number}"} if _GITHUB_PR_URL_RE.fullmatch(url) else None
+
+    def titled(row: dict[str, Any], *, mode: str = "cloud", result: str | None = None) -> dict[str, Any]:
+        private = row["private"]
+        repo_key = row["repository"]
+        title_repo = row.get("_title_repo") if private else repo_key
+        stream = row.get("stream")
+        area_title = areas.get(stream) if isinstance(stream, str) else None
+        order_title = row.get("order_title")
+        if private:
+            raw_title = order_title if isinstance(title_repo, str) else None
+        else:
+            raw_title = row["title"] or area_title or order_title or issue_title(row.get("card"), repo_key)
+        title = _clean_brief_title(raw_title) if isinstance(raw_title, str) else None
         # The registry calls the repository public; its title waits until GitHub's last reading does too.
-        withheld = title is not None and row["repository"] not in confirmed
-        return {**{name: value for name, value in row.items() if name != "card"},
-                "title": None if withheld else title, "title_withheld": withheld}
+        title_allowed = snapshot_store.may_show_brief_title(title_repo, confirmed)
+        withheld = title is not None and not title_allowed
+        out: dict[str, Any] = {
+            **{name: value for name, value in row.items() if name not in _INTERNAL_ROW_KEYS},
+            "repository": title_repo if (private and title_allowed) else repo_key,
+            "title": None if withheld else title,
+            "title_withheld": withheld,
+        }
+        if mode not in ("running", "ended"):
+            return out
+        public_confirmed = not private and isinstance(repo_key, str) and repo_key in confirmed
+        if not public_confirmed or (mode == "ended" and result in ("deferred", "not_started")):
+            out["progress"] = None
+            out["results"] = []
+            return out
+        is_review = bool(row.get("review"))
+        state = row.get("state")
+        if is_review:
+            if mode == "running":
+                out["progress"] = (
+                    "waiting" if state == "waiting"
+                    else "working" if state in ("starting", "working")
+                    else None
+                )
+            else:
+                out["progress"] = None
+            out["results"] = []
+            return out
+
+        if not isinstance(repo_key, str):
+            out["progress"] = None
+            out["results"] = []
+            return out
+        task_id = row.get("task_id") if isinstance(row.get("task_id"), str) else None
+        raw_branches = row.get("_branches")
+        branches: list[str] = raw_branches if isinstance(raw_branches, list) else []
+        raw_prs = row.get("_prs")
+        pr_numbers: list[int] = raw_prs if isinstance(raw_prs, list) else []
+        record_merged = bool(row.get("_merged"))
+        display_slug = display_slug_by_key.get(repo_key, slug_by_key[repo_key])
+        open_pr = matched_open_pr(repo_key, task_id, branches, pr_numbers)
+        index_merged_num = (
+            None if (record_merged or open_pr is not None)
+            else _merged_pr_from_index(slug_by_key[repo_key], task_id, branches, row.get("started_at"))
+        )
+
+        # Build results from stored readings (deduplicated by URL).
+        results: list[dict[str, str]] = []
+        seen_urls: set[str] = set()
+
+        def add_result(entry: dict[str, str] | None) -> None:
+            if entry is not None and entry["url"] not in seen_urls:
+                seen_urls.add(entry["url"])
+                results.append(entry)
+
+        if open_pr is not None:
+            num = open_pr["number"]
+            raw_url = open_pr.get("url")
+            url = raw_url if isinstance(raw_url, str) else f"https://github.com/{display_slug}/pull/{num}"
+            add_result(pr_result(url, num))
+        for num in pr_numbers:
+            add_result(pr_result(f"https://github.com/{display_slug}/pull/{num}", num))
+        if index_merged_num is not None:
+            add_result(pr_result(f"https://github.com/{display_slug}/pull/{index_merged_num}", index_merged_num))
+        if isinstance(page_ref := row.get("_page"), str) and page_ref:
+            add_result({"kind": "page", "url": f"/pages?page={page_ref}", "label": page_ref})
+
+        # Derive progress strictly from verified state and stored PR readings.
+        progress: str | None
+        if record_merged:
+            progress = "merged"
+        elif open_pr is not None:
+            ci = open_pr.get("ci")
+            review_state = open_pr.get("review")
+            if ci in ("failure", "error"):
+                progress = "checks_failed"
+            elif (mode == "running" and state == "in_review") or review_state in ("pending", "expected"):
+                progress = "in_review"
+            elif review_state == "success":
+                progress = "approved"
+            else:
+                progress = "pull_request_open"
+        elif index_merged_num is not None:
+            progress = "merged"
+        elif mode == "running":
+            progress = (
+                "waiting" if state == "waiting"
+                else "in_review" if state == "in_review"
+                else "working" if state in ("starting", "working")
+                else None
+            )
+        else:
+            progress = None
+
+        out["progress"] = progress
+        out["results"] = results
+        return out
 
     return titled
 
 
 def _store_work(
-    active: Iterable[tuple[Path, dict[str, Any]]], queued: Iterable[dict[str, Any]],
+    active: Iterable[tuple[Path, dict[str, Any]]],
+    queued: Iterable[dict[str, Any]],
+    *,
+    tasks_dir: Path | None = None,
+    for_peer: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], bool, bool]:
     """The rows of one task store by task, each with its ``parent``; whether all its records and all its tickets fit."""
-    shown = _work_rows()
+    shown = _work_rows(tasks_dir=tasks_dir, for_peer=for_peer)
 
-    def row(record: Mapping[str, Any], *, state: str, review: bool, parent: object) -> dict[str, Any]:
-        return {**shown(record, review=review), "state": state, "review": review,
+    def row(
+        record: Mapping[str, Any], *, state: str, review: bool, parent: object, path: Path | None = None,
+    ) -> dict[str, Any]:
+        return {**shown(record, review=review, path=path), "state": state, "review": review,
                 "parent": parent if isinstance(parent, str) else None, "limits": [], "server": _work_server(record)}
 
     items: dict[str, dict[str, Any]] = {}
@@ -964,7 +1547,7 @@ def _store_work(
         try:
             state = _WORK_STATES.get(_delegate_state(record["status"], alive=_derived_task_status(record)[1], pid=record.get("pid")) or "", "gone")
             items[str(record.get("task_id") or path.stem)] = row(
-                record, state=state, review=review_typed(record), parent=record.get("parent_task_id"))
+                record, state=state, review=review_typed(record), parent=record.get("parent_task_id"), path=path)
         except (TypeError, ValueError, AttributeError):  # a field of the wrong type costs this row, not the others
             complete = False
     for start in queued:
@@ -1028,7 +1611,7 @@ def own_work() -> dict[str, Any] | None:
             if tasks_dir.is_symlink():
                 return None
             active, records_readable = _own_active_records(tasks_dir)
-        items, complete, queue_readable = _store_work(active, queued)
+        items, complete, queue_readable = _store_work(active, queued, tasks_dir=tasks_dir, for_peer=True)
     except (OSError, RuntimeError, ValueError):
         return None
     return {
@@ -1062,7 +1645,7 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
         with batch.recheck_hot():
             scan = delegate_router._active_snapshot_tasks(ctx)
     active: list[tuple[Path, dict[str, Any]]] | None = scan["active_records"]
-    items, complete, queue_readable = _store_work(active or (), queued)
+    items, complete, queue_readable = _store_work(active or (), queued, tasks_dir=tasks_dir)
     reports, unseen = _peer_reports(ctx)
     server_reports = []
     for server, age_s, report in reports:
@@ -1091,7 +1674,7 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
         "queue_readable": tickets_readable and queue_readable, "unseen_servers": unseen,
         "server_reports": server_reports,
         "total": sum(state != "gone" and state not in _QUEUED for state in states), "waiting": states.count("waiting"),
-        "items": _below_their_starter({task_id: titled(item) for task_id, item in items.items()}),
+        "items": _below_their_starter({task_id: titled(item, mode="running") for task_id, item in items.items()}),
     }
 
 
@@ -1175,7 +1758,7 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
     since = (read_at - _ENDED_WINDOW).timestamp()
     found, complete = delegate_router.records_since(tasks_dir, since, archive=True)
     items: list[dict[str, Any]] = []
-    shown, titled = _work_rows(), _titled(ctx)
+    shown, titled = _work_rows(tasks_dir=tasks_dir), _titled(ctx)
     seen: set[tuple[str, str]] = set()
     for path, record, changed in found or ():
         status, run = record["status"], (str(record.get("task_id")), str(record.get("run_nonce")))
@@ -1210,7 +1793,11 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
                 result, code = "failed", _failure_code(event)
             else:
                 result, code = "finished", None
-            row = titled(shown(record, review=review_typed(record), ended=True))
+            row = titled(
+                shown(record, review=review_typed(record), ended=True, path=path),
+                mode="ended",
+                result=result,
+            )
             items.append({**row, "result": result, "code": code,
                           "ended_at": datetime.fromtimestamp(ended, UTC).isoformat()})
         except (TypeError, ValueError, AttributeError, OverflowError):  # a damaged field costs this task, not the others

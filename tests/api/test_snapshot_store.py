@@ -1148,11 +1148,17 @@ def test_a_stored_brief_names_a_task_and_its_project_only_while_the_repository_i
         writer.publish_visibility(snapshot_store.VisibilityProof(registry, pairs, now - decision_age))
     if withdrawn:
         writer.publish_visibility(None)
-    item = {"task_id": "job", "title": "Repair the queue", "title_withheld": False, "repository": "machinery", "project": "Machinery"}
+    item = {
+        "task_id": "job", "title": "Repair the queue", "title_withheld": False,
+        "repository": "machinery", "project": "Machinery",
+        "progress": "approved",
+        "results": [{"kind": "pull_request", "url": "https://github.com/agentic-machinery/machinery/pull/42", "label": "PR #42"}],
+    }
+    older_item = {"task_id": "legacy", "title": "Older row", "title_withheld": False, "repository": "machinery", "project": "Machinery"}
     brief = {
-        "running": {"total": 1, "items": [item, {"task_id": "untitled", "title": None, "title_withheld": False, "repository": None}]},
-        "ended": {"items": [item, {**item, "title": None}]},
-        "cloud": {"items": [item]},
+        "running": {"total": 1, "items": [item, {"task_id": "untitled", "title": None, "title_withheld": False, "repository": None, "progress": None, "results": []}]},
+        "ended": {"items": [item, {**item, "title": None, "progress": None, "results": []}, older_item]},
+        "cloud": {"items": [older_item]},
     }
     writer.write_snapshot(
         key="monitor:brief:v1", status_code=200, content_type="application/json", body=json.dumps(brief).encode(),
@@ -1165,12 +1171,53 @@ def test_a_stored_brief_names_a_task_and_its_project_only_while_the_repository_i
     first, second = response.json()["running"]["items"]
     ended = response.json()["ended"]
     [cloud] = response.json()["cloud"]["items"]
-    for row in (first, ended["items"][0], cloud):
+    for row in (first, ended["items"][0]):
         assert (row["title"], row["title_withheld"]) == (("Repair the queue", False) if shown else (None, True))
+        assert row["progress"] == ("approved" if shown else None)
+        assert row["results"] == (item["results"] if shown else [])
+    assert (cloud["title"], cloud["title_withheld"]) == (("Older row", False) if shown else (None, True))
+    assert "progress" not in cloud and "results" not in cloud
     for row in (first, *ended["items"], cloud):
         assert (row["repository"], row["project"]) == (("machinery", "Machinery") if shown else (None, None))
     assert ended["items"][1]["title_withheld"] is False
     assert second["title_withheld"] is False
+
+
+def test_local_brief_private_title_opt_in_is_empty_by_default_and_scoped_to_one_key(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Defect class: private titles leak when LOCAL_BRIEF_TITLE_REPOS is empty, or enabling one key leaks another
+    private repository's title or allows progress/results through without public confirmation."""
+    assert not snapshot_store.LOCAL_BRIEF_TITLE_REPOS
+
+    def brief_template() -> dict[str, Any]:
+        return {
+            "running": {
+                "items": [
+                    {
+                        "task_id": "infra-job", "title": "Rotate infra keys", "title_withheld": False,
+                        "repository": "infra-private", "project": "Private infrastructure", "private": True,
+                        "progress": "working", "results": [{"kind": "page", "url": "/pages?page=a1/lesson-01", "label": "a1/lesson-01"}],
+                    },
+                    {
+                        "task_id": "other-private", "title": "Other secret work", "title_withheld": False,
+                        "repository": "other-private", "project": "Private repository", "private": True,
+                        "progress": "working", "results": [],
+                    },
+                ],
+            },
+        }
+    empty_brief = brief_template()
+    assert snapshot_store._withhold_unconfirmed_titles(empty_brief, frozenset()) is True
+    for row in empty_brief["running"]["items"]:
+        assert (row["title"], row["progress"], row["results"], row["repository"]) == (None, None, [], None)
+
+    monkeypatch.setattr(snapshot_store, "LOCAL_BRIEF_TITLE_REPOS", frozenset({"infra-private"}))
+    opted_brief = brief_template()
+    assert snapshot_store._withhold_unconfirmed_titles(opted_brief, frozenset()) is True
+    infra, other = opted_brief["running"]["items"]
+    assert (infra["title"], infra["progress"], infra["results"]) == ("Rotate infra keys", None, [])
+    assert (other["title"], other["progress"], other["results"], other["repository"]) == (None, None, [], None)
 
 
 @pytest.mark.usefixtures("public_registry")

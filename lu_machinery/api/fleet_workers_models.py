@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 SEAT_MODELS = frozenset({"single", "multi"})
 MAX_WORKERS_PER_REPORT = 200
@@ -88,6 +88,8 @@ def worker_row_dict(row: WorkerRow) -> dict[str, object]:
 
 
 _ReportText = Annotated[str, StringConstraints(max_length=200)]  # not-a-parameter: far above any name in a row
+_OrderTitleText = Annotated[str, StringConstraints(max_length=160)]  # not-a-parameter: matches brief title bound
+_StreamText = Annotated[str, StringConstraints(pattern=r"^epic:[1-9][0-9]{0,6}$")]
 
 
 class PeerWork(BaseModel):
@@ -115,3 +117,23 @@ class PeerWork(BaseModel):
     started_at: _ReportText | None
     limits: list[Annotated[str, StringConstraints(pattern=r"^[a-z_]{1,64}$")]]
     server: _ReportText | None
+    order_title: _OrderTitleText | None = None
+    stream: _StreamText | None = None
+
+    @field_validator("order_title")
+    @classmethod
+    def _validate_order_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip() or not value.isprintable():
+            raise ValueError("invalid order_title")
+        return value
+
+    @model_validator(mode="after")
+    def _reject_private_words(self) -> PeerWork:
+        if self.private and (
+            self.order_title is not None or self.stream is not None
+            or self.card is not None or self.title is not None
+        ):
+            raise ValueError("private peer row must carry no words or card")
+        return self

@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -1962,8 +1962,26 @@ def _load_json_dict(body: bytes) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+# Registry keys of private repositories whose title line may be shown in the local-only brief.
+# Empty today: nothing private is shown. Only the owner may approve adding a key here.
+LOCAL_BRIEF_TITLE_REPOS: frozenset[str] = frozenset()
+
+
+def may_show_brief_title(repository: str | None, confirmed: Collection[str]) -> bool:
+    """Single gate for whether a task's title line may appear in the local-only brief.
+
+    A public repository needs GitHub's latest public confirmation (``confirmed``). A private
+    repository is allowed only when its registry key is in :data:`LOCAL_BRIEF_TITLE_REPOS`
+    (empty today), and only for its title line in the local brief — never progress, results,
+    peer reports, or any public route.
+    """
+    return isinstance(repository, str) and bool(repository) and (
+        repository in confirmed or repository in LOCAL_BRIEF_TITLE_REPOS
+    )
+
+
 def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs) -> bool:
-    """Drop the titles and project names of a stored brief that ``confirmed``, GitHub's latest decision, no longer covers.
+    """Drop the titles, project names, progress and results of a stored brief that ``confirmed``, GitHub's latest decision, no longer covers.
 
     True when one was dropped.
     """
@@ -1971,9 +1989,36 @@ def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs) 
     public = {key for key, _slug in confirmed}
     dropped = False
     for item in (row for section in sections for row in section.get("items") or ()):
+        repo = item.get("repository")
+        repo_confirmed = isinstance(repo, str) and repo in public
+        if repo_confirmed:
+            continue
         titled = item.get("title") is not None
-        if (titled or item.get("repository") is not None) and item.get("repository") not in public:
-            item.update(title=None, title_withheld=titled or item.get("title_withheld"), repository=None, project=None)
+        has_progress = item.get("progress") is not None
+        has_results = bool(item.get("results"))
+        if may_show_brief_title(repo if isinstance(repo, str) else None, public):
+            if has_progress or has_results:
+                updates: dict[str, Any] = {}
+                if "progress" in item:
+                    updates["progress"] = None
+                if "results" in item:
+                    updates["results"] = []
+                if updates:
+                    item.update(updates)
+                    dropped = True
+            continue
+        if titled or has_progress or has_results or repo is not None:
+            updates = {
+                "title": None,
+                "title_withheld": titled or item.get("title_withheld"),
+                "repository": None,
+                "project": None,
+            }
+            if "progress" in item:
+                updates["progress"] = None
+            if "results" in item:
+                updates["results"] = []
+            item.update(updates)
             dropped = True
     return dropped
 
