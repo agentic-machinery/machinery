@@ -539,30 +539,38 @@ def test_real_fleet_delivery_for_scope_violation_is_idempotent(tmp_path, monkeyp
 
 
 def test_only_guard_and_agent_config_drift_reaches_the_coordinator_alone(tmp_path, monkeypatch):
-    """Defect class: routine protected drift (units.user, product data) interrupts the coordinator, or guard/agent config drift waits."""
+    """Defect class: routine protected drift (units.user, product data) interrupts the coordinator, or guard/agent/system config drift waits."""
     from lu_machinery.fleet_comms import authority
 
     monkeypatch.setattr(authority, "open_authority_service", lambda: authority.AuthorityService(root=tmp_path / "plane"))
     change_audit._notify({"task_id": "work", "run_nonce": "n",
                           "started_at": "2026-12-30T03:18:00+00:00", "finished_at": "2026-12-30T03:23:00+00:00"}, {
         "unreported": ["a"], "out_of_scope": [], "inventory_incomplete": False,
-        "actual": {"protected": ["agent.claude", "product.data", "units.user"]},
+        "actual": {"protected": ["agent.claude", "checkout.primary", "checkout.product", "product.data", "units.system", "units.user"]},
         "fingerprints": {
             "agent.claude": ["a" * 64, "b" * 64],
+            "checkout.primary": ["1" * 64, "2" * 64],
+            "checkout.product": ["3" * 64, "4" * 64],
             "product.data": ["c" * 64, "d" * 64],
+            "units.system": ["5" * 64, "6" * 64],
             "units.user": ["e" * 64, "f" * 64],
         },
     })
     with authority.AuthorityService(root=tmp_path / "plane") as service:
-        got = {service.get_message(lease.delivery.message_id).kind:
-               service.read_message_body(lease.delivery.message_id)
-               for lease in service.claim_deliveries("claude-cto", "test", lease_seconds=60, max_attempts=3)}
-    assert set(got) == {"message", authority.NOTICE_DIGEST_KIND}
-    assert "Protected resource drift (agent.claude" in got["message"]
-    assert "units.user" not in got["message"] and "product.data" not in got["message"]
-    assert "Change audit alert for task work" in got[authority.NOTICE_DIGEST_KIND]
-    assert "Protected resource drift (units.user" in got[authority.NOTICE_DIGEST_KIND]
-    assert "Protected resource drift (product.data" in got[authority.NOTICE_DIGEST_KIND]
+        by_kind: dict[str, list[str]] = {}
+        for lease in service.claim_deliveries("claude-cto", "test", lease_seconds=60, max_attempts=3):
+            kind = service.get_message(lease.delivery.message_id).kind
+            by_kind.setdefault(kind, []).append(service.read_message_body(lease.delivery.message_id))
+    assert set(by_kind) == {"message", authority.NOTICE_DIGEST_KIND}
+    immediate = "\n".join(by_kind["message"])
+    digest_body = "\n".join(by_kind[authority.NOTICE_DIGEST_KIND])
+    for name in ("agent.claude", "checkout.primary", "checkout.product", "units.system"):
+        assert f"Protected resource drift ({name}" in immediate
+        assert name not in digest_body
+    assert "units.user" not in immediate and "product.data" not in immediate
+    assert "Change audit alert for task work" in digest_body
+    assert "Protected resource drift (units.user" in digest_body
+    assert "Protected resource drift (product.data" in digest_body
 
 
 def _setup_units_replay(tmp_path, monkeypatch, file_count=6):
@@ -808,13 +816,17 @@ def test_drift_hardening_encoding_identity_peer_binding_span_and_retry(tmp_path,
     from lu_machinery.fleet_comms import authority
 
     root, units, changed, plane = _setup_units_replay(tmp_path, monkeypatch, file_count=1)
-    # 1. Non-UTF-8 surrogate filename in units.user must still publish valid UTF-8 notice.
+    # 1. Non-UTF-8 surrogate and credential-shaped filenames in units.user publish valid, redacted UTF-8 notices.
     r_utf = dict(task(root), task_id="bad-utf8", run_nonce="1" * 32)
     (units / "bad-\udcff.service").write_text("x")
+    (units / "ghp_abcdefghijklmnopqrstuvwxyz1234.service").write_text("x")
+    (units / "token=mysecretvalue.service").write_text("x")
     change_audit.settle(r_utf, root, placed=False)
     assert "alert_delivery_failed" not in r_utf["change_audit"]["gaps"]
     d_utf = _claim_all(plane)
     assert len(d_utf) == 1 and "bad-?.service" in d_utf[0][1]
+    assert "ghp_abcdefghijklmnopqrstuvwxyz1234" not in d_utf[0][1] and "mysecretvalue" not in d_utf[0][1]
+    assert "[REDACTED_SECRET]" in d_utf[0][1]
 
     # 2. Same transition across new settle, merged(), and an older audit_before lacking protected_entries shares one key -> 1 notice.
     r_new = dict(task(root, {"files": ["old"], "outside": []}), task_id="rel-new", run_nonce="2" * 32)

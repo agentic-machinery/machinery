@@ -6,11 +6,12 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
+from lu_machinery import secret_redactor
 from lu_machinery.common import json_depth
 from lu_machinery.dispatcher import change_capture, change_report, git, ownership, placement_base, store
 
 _SENDER = "dispatcher"  # not-a-parameter: this component's own name on its messages
-_IMMEDIATE = frozenset({"agent.claude", "agent.codex", "agent.gemini", "agent.mcp"})
+_IMMEDIATE = frozenset({"agent.claude", "agent.codex", "agent.gemini", "agent.mcp", "checkout.primary", "checkout.product", "units.system"})
 
 
 def _alert(key: str, message: str, *, digest: bool = False) -> str:
@@ -35,7 +36,7 @@ def _notify_drift(resource: str, key: str, info: dict | None, record: dict) -> s
     times = (sorted(f"{t:%Y-%m-%d %H:%M}" for v in (span if isinstance(span, list) else []) if (t := (datetime.fromtimestamp(v, UTC) if type(v) is int and 0 < v < 2**35 else store.parse_utc_timestamp(v))))
              or sorted(f"{t:%Y-%m-%d %H:%M}" for v in (record.get("started_at"), record.get("finished_at")) if (t := store.parse_utc_timestamp(v))))
     win = "unknown window" if not times else f"{times[0]} UTC" if times[0] == times[-1] else f"{times[0]}..{times[-1][11:] if times[0][:10] == times[-1][:10] else times[-1]} UTC"
-    names = [re.sub(r"[\r\n\t]+", " ", Path(n).name).encode("utf-8", "replace").decode() for n in (raw[:10] if isinstance(raw, list) else []) if isinstance(n, str) and n]
+    names = [secret_redactor.redact_text(re.sub(r"[\r\n\t]+", " ", Path(n).name).encode("utf-8", "replace").decode()) or "" for n in (raw[:10] if isinstance(raw, list) else []) if isinstance(n, str) and n]
     total = info["total"] if isinstance(info, dict) and type(info.get("total")) is int else len(names)
     files = f": {', '.join(names)}{f' (+{total - len(names)} more)' if total > len(names) else ''}" if names else ""
     message, digest = f"Protected resource drift ({resource}, {win}){files}. Writer unknown. Check Monitor.", resource not in _IMMEDIATE
