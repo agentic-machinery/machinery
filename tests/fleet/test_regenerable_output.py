@@ -527,3 +527,211 @@ def test_prove_reclaimable_artifacts_publication_proof_and_fail_closed(tmp_path)
             assert check(f"{tag}.artifacts") == patterns.ArtifactProof(False, "task_deliverable")
     finally:
         os.close(pfd)
+
+
+def test_dir_tree_digest_canonical_order_empty_and_safety(tmp_path):
+    """Defect class: lu.dir_tree_sha256.v1 sorts by DFS instead of UTF-8 rel_path bytes or accepts symlinks/FIFOs."""
+    import hashlib
+
+    from lu_machinery.common.task_scratch import fd_mount_id
+
+    def digest_dir(folder):
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            mount = fd_mount_id(fd)
+            assert mount is not None
+            return patterns.dir_tree_digest(fd, device=os.fstat(fd).st_dev, mount_id=mount)
+        finally:
+            os.close(fd)
+
+    # Exact agreed empty-folder digest from contract with debt30-results-list3.
+    empty = tmp_path / "empty.artifacts"
+    empty.mkdir()
+    empty_res = digest_dir(empty)
+    assert (empty_res.files, empty_res.total_bytes, empty_res.sha256) == (
+        0,
+        0,
+        "12f8974587e6285f6c9425ec8a4e0d01ba6e34aeb2be3dcd85bd07e0032007b9",
+    )
+
+    # '-' (0x2D) must sort before '/' (0x2F): "a" < "a-b" < "a/x" < "empty-sub" < "українська.txt".
+    tree = tmp_path / "tree.artifacts"
+    (tree / "a").mkdir(parents=True)
+    (tree / "empty-sub").mkdir()
+    (tree / "a" / "x").write_bytes(b"hello")
+    (tree / "a-b").write_bytes(b"world!")
+    (tree / "українська.txt").write_text("привіт", encoding="utf-8")
+    actual = digest_dir(tree)
+
+    expected_hash = hashlib.sha256(b"lu.dir_tree_sha256.v1\x00")
+    expected_hash.update(b"dir\x00a\x00")
+    expected_hash.update(
+        b"file\x00a-b\x006\x00" + hashlib.sha256(b"world!").hexdigest().encode("ascii") + b"\x00"
+    )
+    expected_hash.update(
+        b"file\x00a/x\x005\x00" + hashlib.sha256(b"hello").hexdigest().encode("ascii") + b"\x00"
+    )
+    expected_hash.update(b"dir\x00empty-sub\x00")
+    uk_bytes = "привіт".encode()
+    expected_hash.update(
+        b"file\x00" + "українська.txt".encode() + b"\x00"
+        + str(len(uk_bytes)).encode("ascii") + b"\x00"
+        + hashlib.sha256(uk_bytes).hexdigest().encode("ascii") + b"\x00"
+    )
+    assert actual.files == 3
+    assert actual.total_bytes == 5 + 6 + len(uk_bytes)
+    assert actual.sha256 == expected_hash.hexdigest()
+
+    # Same size with other content changes the digest.
+    (tree / "a" / "x").write_bytes(b"HELLO")
+    changed = digest_dir(tree)
+    assert changed.total_bytes == actual.total_bytes and changed.sha256 != actual.sha256
+
+    # Symlink and FIFO fail closed.
+    sym = tmp_path / "sym.artifacts"
+    sym.mkdir()
+    (sym / "link").symlink_to(tree / "a-b")
+    with pytest.raises(ValueError, match="unsafe_artifact_entry"):
+        digest_dir(sym)
+
+    fifo_dir = tmp_path / "fifo.artifacts"
+    fifo_dir.mkdir()
+    os.mkfifo(fifo_dir / "pipe")
+    with pytest.raises(ValueError, match="unsafe_artifact_entry"):
+        digest_dir(fifo_dir)
+
+
+def test_backup_manifest_loader_and_fetchback_week_boundaries(tmp_path):
+    """Defect class: missing/old/incomplete/wrong manifest accepted, or 4-weekly / week-change fetchback miscalculated."""
+    from datetime import UTC, date, datetime, timedelta, timezone
+
+    tasks_root = tmp_path / "batch_state" / "tasks"
+    tasks_root.mkdir(parents=True)
+    as_of = datetime(2026, 12, 30, 10, 0, 0, tzinfo=UTC)
+    snap_started = datetime(2026, 12, 27, 3, 0, 0, tzinfo=UTC)  # Sunday
+    top_started = datetime(2026, 12, 30, 3, 0, 0, tzinfo=UTC)
+
+    def make_manifest(**overrides):
+        base = {
+            "schema": patterns.BACKUP_MANIFEST_SCHEMA,
+            "run": "20261230T030000Z",
+            "complete": True,
+            "status": "COMPLETE",
+            "generated_at": "2026-12-30T04:00:00Z",
+            "host": "main",
+            "tasks_root": str(tasks_root),
+            "snapshot": "a" * 64,
+            "snapshot_started": top_started.isoformat().replace("+00:00", "Z"),
+            "kept_until": "2027-01-05",
+            "retention_policy": {"keep_daily": 7, "keep_weekly": 6, "prune_weekday": 6},
+            "digest_format": patterns.BACKUP_DIGEST_FORMAT,
+            "folders_total": 1,
+            "folders_listed": 1,
+            "folders_pending": 0,
+            "incomplete_reason": None,
+            "folders": {
+                "w1.artifacts": {
+                    "snapshot": "b" * 64,
+                    "snapshot_started": snap_started.isoformat().replace("+00:00", "Z"),
+                    "kept_until": "2027-01-31",
+                    "weekly": True,
+                    "files": 0,
+                    "bytes": 0,
+                    "sha256": "12f8974587e6285f6c9425ec8a4e0d01ba6e34aeb2be3dcd85bd07e0032007b9",
+                    "excluded": [],
+                }
+            },
+        }
+        base.update(overrides)
+        return base
+
+    # Missing, unreadable, symlink, corrupt.
+    assert patterns.load_backup_manifest(None, as_of=as_of, tasks_root=tasks_root).error == "backup_manifest_missing"
+    assert patterns.load_backup_manifest(tmp_path / "absent.json", as_of=as_of, tasks_root=tasks_root).error == "backup_manifest_missing"
+    real = tmp_path / "real.json"
+    real.write_text(json.dumps(make_manifest()), encoding="utf-8")
+    link = tmp_path / "link.json"
+    link.symlink_to(real)
+    assert patterns.load_backup_manifest(link, as_of=as_of, tasks_root=tasks_root).error == "backup_manifest_unreadable"
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{truncated", encoding="utf-8")
+    assert patterns.load_backup_manifest(corrupt, as_of=as_of, tasks_root=tasks_root).error == "backup_manifest_unreadable"
+
+    # Valid manifest succeeds.
+    ok = patterns.load_backup_manifest(real, as_of=as_of, tasks_root=tasks_root)
+    assert ok.error is None and "w1.artifacts" in ok.folders
+
+    # Incomplete, invalid, wrong root, stale (>72h).
+    cases = [
+        ({"complete": False}, "backup_manifest_incomplete"),
+        ({"status": "INCOMPLETE"}, "backup_manifest_incomplete"),
+        ({"folders_pending": 1}, "backup_manifest_incomplete"),
+        ({"incomplete_reason": "time-budget-exceeded"}, "backup_manifest_incomplete"),
+        ({"folders_total": 2}, "backup_manifest_incomplete"),
+        ({"schema": "wrong.v1"}, "backup_manifest_invalid"),
+        ({"digest_format": "sha1"}, "backup_manifest_invalid"),
+        ({"snapshot_started": "2026-12-30T03:00:00"}, "backup_manifest_invalid"),  # naive
+        ({"generated_at": "2026-12-30T02:00:00Z"}, "backup_manifest_invalid"),  # before snapshot_started
+        ({"snapshot_started": (as_of + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+          "generated_at": (as_of + timedelta(hours=1, minutes=5)).isoformat().replace("+00:00", "Z")}, "backup_manifest_invalid"),
+        ({"tasks_root": str(tmp_path / "other")}, "backup_manifest_wrong_root"),
+        ({"snapshot_started": (as_of - timedelta(hours=72, seconds=1)).isoformat().replace("+00:00", "Z")}, "backup_manifest_stale"),
+    ]
+    for patch, expected_err in cases:
+        p = tmp_path / f"case-{expected_err}.json"
+        p.write_text(json.dumps(make_manifest(**patch)), encoding="utf-8")
+        assert patterns.load_backup_manifest(p, as_of=as_of, tasks_root=tasks_root).error == expected_err, patch
+
+    # Exactly 72h is still fresh.
+    edge_path = tmp_path / "edge72.json"
+    edge_path.write_text(
+        json.dumps(make_manifest(snapshot_started=(as_of - timedelta(hours=72)).isoformat().replace("+00:00", "Z"))),
+        encoding="utf-8",
+    )
+    assert patterns.load_backup_manifest(edge_path, as_of=as_of, tasks_root=tasks_root).error is None
+
+    # Condition 11: 4 weekly copies = 21 days (< 28), 5 weekly copies drops below 28 right past midnight on Monday!
+    pol4 = patterns.BackupRetentionPolicy(keep_daily=7, keep_weekly=4, prune_weekday=6)
+    pol5 = patterns.BackupRetentionPolicy(keep_daily=7, keep_weekly=5, prune_weekday=6)
+    pol6 = patterns.BackupRetentionPolicy(keep_daily=7, keep_weekly=6, prune_weekday=6)
+    assert patterns.safe_backup_kept_until(snap_started, pol4) == date(2027, 1, 17)
+    assert not patterns.backup_fetchback_sufficient(date(2027, 1, 17), as_of=snap_started + timedelta(hours=1))
+
+    until5 = patterns.safe_backup_kept_until(snap_started, pol5)
+    assert until5 == date(2027, 1, 24)
+    assert patterns.backup_fetchback_sufficient(until5, as_of=datetime(2026, 12, 27, 23, 59, 59, tzinfo=UTC))
+    assert not patterns.backup_fetchback_sufficient(until5, as_of=datetime(2026, 12, 28, 0, 0, 1, tzinfo=UTC))
+
+    until6 = patterns.safe_backup_kept_until(snap_started, pol6)
+    assert until6 == date(2027, 1, 31)
+    assert patterns.backup_fetchback_sufficient(until6, as_of=datetime(2027, 1, 3, 23, 59, 59, tzinfo=UTC))
+
+    # Non-UTC timezone shifts first unprotected UTC date earlier by 1 day when local midnight is before UTC midnight.
+    snap_plus2 = datetime(2026, 12, 27, 1, 0, 0, tzinfo=timezone(timedelta(hours=2)))
+    assert patterns.safe_backup_kept_until(snap_plus2, pol6) == date(2027, 1, 30)
+
+
+def test_media_classifier_signatures_extensions_and_unknown_binaries():
+    """Defect class: renamed PDF/media or unknown binary evades pre-rule 5 MB media hold, or plain UTF-8 text is misclassified."""
+    # Content signatures win even with misleading extensions.
+    assert patterns._is_media_file("notes.txt", b"%PDF-1.7\n...", 1024)
+    assert patterns._is_media_file("blob.dat", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16, 1024)
+    assert patterns._is_media_file("blob.dat", b"\xff\xd8\xff\xe0" + b"\x00" * 16, 1024)
+    assert patterns._is_media_file("blob.dat", b"\x00\x00\x00\x18ftypisom" + b"\x00" * 16, 1024)
+    assert patterns._is_media_file("blob.dat", b"OggS" + b"\x00" * 16, 1024)
+    assert patterns._is_media_file("blob.dat", b"ID3\x03\x00" + b"\x00" * 16, 1024)
+    assert patterns._is_media_file("blob.dat", b"RIFF\x00\x00\x00\x00WAVE", 1024)
+    assert patterns._is_media_file("blob.dat", b"RIFF\x00\x00\x00\x00WEBP", 1024)
+    assert patterns._is_media_file("blob.dat", b"\x1a\x45\xdf\xa3" + b"\x00" * 16, 1024)
+    # Extensions catch text-based media like SVG.
+    assert patterns._is_media_file("diagram.svg", b"<svg></svg>", 11)
+    # Unknown binary counts as media.
+    assert patterns._is_media_file("opaque.bin", b"\x00\xff\xfe\x01\x02unknown", 6_000_000)
+    # Plain UTF-8 text (including truncated multi-byte UTF-8 at probe boundary) is NOT media.
+    uk = ("їжак " * 2000).encode("utf-8")
+    assert not patterns._is_media_file("report.md", uk[: patterns._MEDIA_PROBE_BYTES], len(uk))
+    assert not patterns._is_media_file("data.json", b'{"ok": true}\n', 13)
+    # Known non-media binaries are NOT media.
+    assert not patterns._is_media_file("archive.gz", b"\x1f\x8b\x08\x00" + b"\x00" * 16, 6_000_000)
+    assert not patterns._is_media_file("index.sqlite", b"SQLite format 3\x00" + b"\x00" * 16, 6_000_000)
+    assert not patterns._is_media_file("repo.bundle", b"# v2 git bundle\n\x00\xff", 6_000_000)

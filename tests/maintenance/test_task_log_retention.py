@@ -2583,3 +2583,775 @@ def test_backfill_does_not_repeat_pacing_or_publish_duplicate_stats(tmp_path, mo
         record = json.loads((root / f"{name}.json").read_bytes())
         assert record["test_artifacts"] == {"folders": 1, "bytes": 0}
     assert (list(tasks.rglob("allowance-pacing.v1*")), rows.read_bytes() == before) == ([], True)
+
+
+def _future_backup_clock() -> tuple[datetime, datetime, datetime]:
+    """Return (as_of_wednesday, sunday_weekly_snap, top_nightly_snap) strictly after current kernel ctime."""
+    base = max(datetime.now(UTC) + timedelta(days=30), datetime(2027, 1, 13, 10, 0, 0, tzinfo=UTC))
+    # Align to Wednesday 10:00 UTC so previous Sunday is 3 days earlier (within 72h top-level + weekly snap).
+    days_to_wed = (2 - base.weekday()) % 7
+    as_of = (base + timedelta(days=days_to_wed)).replace(hour=10, minute=0, second=0, microsecond=0)
+    sunday_snap = (as_of - timedelta(days=3)).replace(hour=3, minute=0, second=0, microsecond=0)
+    top_snap = as_of.replace(hour=3, minute=0, second=0, microsecond=0)
+    return as_of, sunday_snap, top_snap
+
+
+def _freeze_retention_now(monkeypatch: pytest.MonkeyPatch, target: datetime) -> None:
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return target if tz is None else target.astimezone(tz)
+
+    monkeypatch.setattr(task_log_retention, "datetime", _FrozenDatetime)
+
+
+def _folder_manifest_entry(
+    folder: Path,
+    *,
+    snapshot: str,
+    snapshot_started: datetime,
+    kept_until: str,
+    weekly: bool = True,
+    excluded: list[dict[str, str]] | None = None,
+) -> dict[str, object]:
+    from lu_machinery.common.task_scratch import fd_mount_id
+    from lu_machinery.fleet import regenerable_output as ro
+
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        mount = fd_mount_id(fd)
+        assert mount is not None
+        digest = ro.dir_tree_digest(fd, device=os.fstat(fd).st_dev, mount_id=mount)
+    finally:
+        os.close(fd)
+    return {
+        "snapshot": snapshot,
+        "snapshot_started": snapshot_started.isoformat().replace("+00:00", "Z"),
+        "kept_until": kept_until,
+        "weekly": weekly,
+        "files": digest.files,
+        "bytes": digest.total_bytes,
+        "sha256": digest.sha256,
+        "excluded": excluded or [],
+    }
+
+
+def _write_backup_manifest(
+    path: Path,
+    tasks_root: Path,
+    folders: dict[str, dict[str, object]],
+    *,
+    top_snap: datetime,
+    keep_daily: int = 7,
+    keep_weekly: int = 6,
+    prune_weekday: int = 6,
+    **overrides: object,
+) -> Path:
+    from lu_machinery.fleet import regenerable_output as ro
+
+    policy = ro.BackupRetentionPolicy(keep_daily=keep_daily, keep_weekly=keep_weekly, prune_weekday=prune_weekday)
+    payload: dict[str, object] = {
+        "schema": ro.BACKUP_MANIFEST_SCHEMA,
+        "run": top_snap.strftime("%Y%m%dT%H%M%SZ"),
+        "complete": True,
+        "status": "COMPLETE",
+        "generated_at": (top_snap + timedelta(minutes=30)).isoformat().replace("+00:00", "Z"),
+        "host": "fixture",
+        "tasks_root": str(tasks_root),
+        "snapshot": "f" * 64,
+        "snapshot_started": top_snap.isoformat().replace("+00:00", "Z"),
+        "kept_until": ro.safe_backup_kept_until(top_snap, policy).isoformat(),
+        "retention_policy": {
+            "keep_daily": keep_daily,
+            "keep_weekly": keep_weekly,
+            "prune_weekday": prune_weekday,
+        },
+        "digest_format": ro.BACKUP_DIGEST_FORMAT,
+        "folders_total": len(folders),
+        "folders_listed": len(folders),
+        "folders_pending": 0,
+        "incomplete_reason": None,
+        "folders": folders,
+    }
+    payload.update(overrides)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def _write_worker_family(
+    tasks: Path,
+    task_id: str,
+    finished: datetime,
+    files: dict[str, bytes],
+    *,
+    archive_artifacts: bool = False,
+    **record_extra: object,
+) -> tuple[Path, Path]:
+    record_fields: dict[str, object] = {"mode": "workspace-write", "rules_seat": "worker"}
+    record_fields.update(record_extra)
+    _write_record(tasks, task_id, old=finished, **record_fields)
+    (tasks / f"{task_id}.prompt").write_text("worker prompt", encoding="utf-8")
+    reply = tasks / f"{task_id}.result"
+    reply.write_text("worker result\n", encoding="utf-8")
+    art_root = (tasks / "archive" if archive_artifacts else tasks) / f"{task_id}.artifacts"
+    art_root.mkdir(parents=True, exist_ok=True)
+    for rel, content in files.items():
+        target = art_root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    return tasks / f"{task_id}.json", art_root
+
+
+def test_backup_rule_switch_off_behaves_identically_to_today(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """AC-03: with the switch off, backed-up folders stay task_deliverable and existing expiry/records behave unchanged."""
+    from lu_machinery.fleet import regenerable_output as ro
+
+    tasks, _, logs, _, _, _ = _setup_store(tmp_path, monkeypatch)
+    as_of, sunday_snap, top_snap = _future_backup_clock()
+    _freeze_retention_now(monkeypatch, as_of)
+    old = as_of - timedelta(days=40)
+    rec, art = _write_worker_family(tasks, "w-off", old, {"report.md": b"unpublished\n"})
+    _write_log(logs, "w-off.stdout.log", 12, mtime=old)
+    _seed_stats(tasks)
+    kept = ro.safe_backup_kept_until(sunday_snap, ro.BackupRetentionPolicy(7, 6, 6)).isoformat()
+    manifest = _write_backup_manifest(
+        tmp_path / "manifest.json",
+        tasks,
+        {"w-off.artifacts": _folder_manifest_entry(art, snapshot="1" * 64, snapshot_started=sunday_snap, kept_until=kept)},
+        top_snap=top_snap,
+    )
+    del_log = tmp_path / "deletions.jsonl"
+    monkeypatch.setenv("LU_TASK_RESULTS_BACKUP_MANIFEST", str(manifest))
+    monkeypatch.setenv("LU_TASK_RESULTS_BACKUP_DELETION_LOG", str(del_log))
+    monkeypatch.delenv("LU_TASK_RETENTION_BACKUP_ARTIFACTS", raising=False)
+
+    # Report mode with switch off emits no backup fields and leaves folder held as task_deliverable.
+    assert task_log_retention.main([]) == 0
+    rep = _summary(capsys)
+    assert "backup_manifest" not in rep
+    assert _held(rep).get("task_deliverable") == 1
+
+    # Apply mode with switch off leaves .artifacts intact and expires the 40d record as today.
+    assert task_log_retention.main(["--apply"]) == 0
+    app = _summary(capsys)
+    assert "backup_manifest" not in app
+    assert art.is_dir() and (art / "report.md").read_bytes() == b"unpublished\n"
+    assert not rec.exists()
+    assert not del_log.exists()
+
+    # Scheduled mode refuses invalid env value or explicit --expire-backed-up-artifacts flag.
+    monkeypatch.setenv("LU_TASK_RETENTION_HOUR_UTC", str(as_of.hour))
+    monkeypatch.setenv("LU_TASK_RETENTION_APPLY", "1")
+    monkeypatch.setenv("LU_TASK_RETENTION_BACKUP_ARTIFACTS", "yes")
+    assert task_log_retention.main(["--scheduled"]) == 1
+    assert _summary(capsys)["withheld_source"] == "settings"
+    monkeypatch.setenv("LU_TASK_RETENTION_BACKUP_ARTIFACTS", "0")
+    assert task_log_retention.main(["--scheduled", "--expire-backed-up-artifacts"]) == 1
+    assert _summary(capsys)["withheld_source"] == "settings"
+
+
+def test_backup_rule_releases_verified_worker_and_logs_before_after_idempotently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Conditions 1, 5, 6, 10, 11, 12, 16: verified weekly backed-up worker results leave, log before+released, and repeat cleanly."""
+    from lu_machinery.fleet import regenerable_output as ro
+
+    tasks, _, _, _, _, _ = _setup_store(tmp_path, monkeypatch)
+    as_of, sunday_snap, top_snap = _future_backup_clock()
+    _freeze_retention_now(monkeypatch, as_of)
+    old = as_of - timedelta(days=10)
+    rec_hot, art_hot = _write_worker_family(tasks, "w-hot", old, {"out/report.md": b"worker output\n"})
+    rec_arch, art_arch = _write_worker_family(
+        tasks, "w-arch", old, {"notes.txt": b"archived output\n"}, archive_artifacts=True, mode="read-only",
+    )
+    # Legacy worker record without rules_seat field still qualifies when mode is worker and no lead signs exist.
+    legacy = json.loads(rec_arch.read_text(encoding="utf-8"))
+    legacy.pop("rules_seat", None)
+    rec_arch.write_text(json.dumps(legacy), encoding="utf-8")
+    _seed_stats(tasks)
+
+    kept = ro.safe_backup_kept_until(sunday_snap, ro.BackupRetentionPolicy(7, 6, 6)).isoformat()
+    manifest = _write_backup_manifest(
+        tmp_path / "manifest.json",
+        tasks,
+        {
+            "w-hot.artifacts": _folder_manifest_entry(art_hot, snapshot="1" * 64, snapshot_started=sunday_snap, kept_until=kept),
+            "archive/w-arch.artifacts": _folder_manifest_entry(art_arch, snapshot="2" * 64, snapshot_started=sunday_snap, kept_until=kept),
+        },
+        top_snap=top_snap,
+    )
+    del_log = tmp_path / "deletions.jsonl"
+    receipt = tmp_path / "dry-run-receipt.json"
+
+    # Dry run (AC-02 shape): reports eligible folders/bytes without deleting or writing deletion log.
+    assert task_log_retention.main([
+        "--expire-backed-up-artifacts",
+        "--backup-manifest", str(manifest),
+        "--backup-deletion-log", str(del_log),
+        "--receipt", str(receipt),
+        "--code-sha", "a" * 40,
+    ]) == 0
+    dry = _summary(capsys)
+    assert dry["backup_manifest"] == "ok"
+    assert dry["backup_eligible_folders"] == "2"
+    assert int(dry["backup_eligible_bytes"]) > 0
+    assert dry["backup_released_folders"] == "0"
+    assert "w-hot" not in repr(dry) and "w-arch" not in repr(dry)
+    assert art_hot.is_dir() and art_arch.is_dir() and not del_log.exists()
+    receipt_data = json.loads(receipt.read_text(encoding="utf-8"))
+    assert receipt_data["backup_artifacts"]["eligible_folders"] == 2
+    assert receipt_data["backup_artifacts"]["eligible_logical_bytes"] == len(b"worker output\n") + len(b"archived output\n")
+
+    # Apply releases both folders, keeps <30d records, and appends before + released 0600 JSONL lines.
+    assert task_log_retention.main([
+        "--apply",
+        "--expire-backed-up-artifacts",
+        "--backup-manifest", str(manifest),
+        "--backup-deletion-log", str(del_log),
+    ]) == 0
+    applied = _summary(capsys)
+    assert applied["errors"] == "0"
+    assert applied["backup_released_folders"] == "2"
+    assert applied["backup_released_bytes"] == str(len(b"worker output\n") + len(b"archived output\n"))
+    assert not art_hot.exists() and not art_arch.exists()
+    assert rec_hot.is_file() and rec_arch.is_file()
+    assert stat.S_IMODE(del_log.stat().st_mode) == 0o600
+    rows = [json.loads(line) for line in del_log.read_text(encoding="utf-8").splitlines()]
+    assert [(r["task"], r["event"], r["snapshot"], r["files"], r["size"]) for r in rows] == [
+        ("w-arch", "before", "2" * 64, 1, len(b"archived output\n")),
+        ("w-arch", "released", "2" * 64, 1, len(b"archived output\n")),
+        ("w-hot", "before", "1" * 64, 1, len(b"worker output\n")),
+        ("w-hot", "released", "1" * 64, 1, len(b"worker output\n")),
+    ]
+    assert all(r["time"] and r["sha256"] for r in rows)
+
+    # Second run is idempotent: nothing more deleted or logged.
+    assert task_log_retention.main([
+        "--apply",
+        "--expire-backed-up-artifacts",
+        "--backup-manifest", str(manifest),
+        "--backup-deletion-log", str(del_log),
+    ]) == 0
+    again = _summary(capsys)
+    assert again["backup_released_folders"] == "0" and again["errors"] == "0"
+    assert len(del_log.read_text(encoding="utf-8").splitlines()) == 4
+
+
+def test_backup_rule_holds_every_manifest_and_snapshot_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Conditions 1, 5, 6, 7, 11, 12 & AC-01: every bad manifest or bad folder proof keeps folder + record with explicit reason."""
+    from lu_machinery.fleet import regenerable_output as ro
+
+    tasks, _, _, _, _, _ = _setup_store(tmp_path, monkeypatch)
+    as_of, sunday_snap, top_snap = _future_backup_clock()
+    _freeze_retention_now(monkeypatch, as_of)
+    old = as_of - timedelta(days=40)
+
+    # 1. Bad manifest cases: missing, unreadable, incomplete, stale (>72h), wrong root.
+    rec_m, art_m = _write_worker_family(tasks, "manifest-check", old, {"a.txt": b"keep me\n"})
+    _seed_stats(tasks)
+    kept6 = ro.safe_backup_kept_until(sunday_snap, ro.BackupRetentionPolicy(7, 6, 6)).isoformat()
+    valid_entry = _folder_manifest_entry(art_m, snapshot="1" * 64, snapshot_started=sunday_snap, kept_until=kept6)
+
+    bad_manifests = [
+        ("backup_manifest_missing", tmp_path / "does-not-exist.json"),
+        ("backup_manifest_unreadable", tmp_path / "corrupt.json"),
+        ("backup_manifest_incomplete", _write_backup_manifest(
+            tmp_path / "incomplete.json", tasks, {"manifest-check.artifacts": valid_entry},
+            top_snap=top_snap, complete=False, status="INCOMPLETE", folders_pending=1, incomplete_reason="time-budget-exceeded",
+        )),
+        ("backup_manifest_stale", _write_backup_manifest(
+            tmp_path / "stale.json", tasks, {"manifest-check.artifacts": valid_entry},
+            top_snap=as_of - timedelta(hours=73),
+        )),
+        ("backup_manifest_wrong_root", _write_backup_manifest(
+            tmp_path / "wrong-root.json", tmp_path / "other_tasks", {"manifest-check.artifacts": valid_entry},
+            top_snap=top_snap,
+        )),
+    ]
+    (tmp_path / "corrupt.json").write_text("{not-json", encoding="utf-8")
+    for expected_reason, mpath in bad_manifests:
+        rc = task_log_retention.main(["--apply", "--expire-backed-up-artifacts", "--backup-manifest", str(mpath)])
+        out = _summary(capsys)
+        assert rc == 1 and out["backup_manifest"] == expected_reason
+        assert _held(out).get(expected_reason) == 1
+        assert _held(out).get("results_folder_present") == 1
+        assert art_m.is_dir() and rec_m.is_file()
+
+    # 2. Per-folder failures under a valid manifest (all 40d old so record retention is also verified).
+    cases: dict[str, tuple[Path, Path]] = {}
+    for name in (
+        "absent", "malformed", "excluded", "not-weekly", "short-fetchback",
+        "predates-end", "predates-change", "same-size-diff", "symlink-inside",
+    ):
+        cases[name] = _write_worker_family(tasks, name, old, {"payload.txt": b"abcdef"})
+    # Make predates-change file mtime newer than sunday_snap.
+    future_file = cases["predates-change"][1] / "payload.txt"
+    after_snap_ts = (sunday_snap + timedelta(hours=1)).timestamp()
+    os.utime(future_file, (after_snap_ts, after_snap_ts))
+    # Add symlink inside symlink-inside.artifacts.
+    (cases["symlink-inside"][1] / "escape").symlink_to(tasks / "absent.json")
+    _seed_stats(tasks)
+
+    monday_snap = sunday_snap + timedelta(days=1)
+    folders_map: dict[str, object] = {
+        "malformed.artifacts": {"snapshot": "bad"},
+        "excluded.artifacts": _folder_manifest_entry(
+            cases["excluded"][1], snapshot="2" * 64, snapshot_started=sunday_snap, kept_until=kept6,
+            excluded=[{"path": "secret.env", "reason": "credential-excluded"}],
+        ),
+        "not-weekly.artifacts": _folder_manifest_entry(
+            cases["not-weekly"][1], snapshot="3" * 64, snapshot_started=monday_snap, kept_until=kept6, weekly=False,
+        ),
+        "short-fetchback.artifacts": _folder_manifest_entry(
+            cases["short-fetchback"][1], snapshot="4" * 64, snapshot_started=sunday_snap,
+            kept_until=(as_of + timedelta(days=27)).date().isoformat(),
+        ),
+        "predates-end.artifacts": _folder_manifest_entry(
+            cases["predates-end"][1], snapshot="5" * 64, snapshot_started=sunday_snap, kept_until=kept6,
+        ),
+        "predates-change.artifacts": _folder_manifest_entry(
+            cases["predates-change"][1], snapshot="6" * 64, snapshot_started=sunday_snap, kept_until=kept6,
+        ),
+        "same-size-diff.artifacts": _folder_manifest_entry(
+            cases["same-size-diff"][1], snapshot="7" * 64, snapshot_started=sunday_snap, kept_until=kept6,
+        ),
+    }
+    # Rewrite same-size-diff with identical byte length (6 bytes) and restored mtime AFTER hashing manifest.
+    same_path = cases["same-size-diff"][1] / "payload.txt"
+    orig_stat = same_path.stat()
+    same_path.write_bytes(b"ABCDEF")
+    os.utime(same_path, (orig_stat.st_atime, orig_stat.st_mtime))
+    # Set predates-end task finished_at to 1 hour AFTER sunday_snap (still >7d? No: push predates-end snapshot before old).
+    prev_sunday = old - timedelta(days=1)
+    while prev_sunday.weekday() != 6:
+        prev_sunday -= timedelta(days=1)
+    # Use keep_weekly=14 so prev_sunday passes the 28-day date check and specifically hits backup_predates_task_end!
+    kept14 = ro.safe_backup_kept_until(prev_sunday, ro.BackupRetentionPolicy(7, 14, 6)).isoformat()
+    folders_map["predates-end.artifacts"] = _folder_manifest_entry(
+        cases["predates-end"][1], snapshot="5" * 64, snapshot_started=prev_sunday, kept_until=kept14,
+    )
+    manifest_ok = _write_backup_manifest(
+        tmp_path / "manifest-per-folder.json", tasks, folders_map,  # type: ignore[arg-type]
+        top_snap=top_snap, keep_weekly=14,
+    )
+    receipt = tmp_path / "per-folder-receipt.json"
+    assert task_log_retention.main([
+        "--expire-backed-up-artifacts", "--backup-manifest", str(manifest_ok),
+        "--receipt", str(receipt), "--code-sha", "b" * 40,
+    ]) == 0
+    _summary(capsys)
+    rows = {r["path"]: (r["state"], r["reason"]) for r in json.loads(receipt.read_text(encoding="utf-8"))["entries"]}
+    assert rows["absent.artifacts"] == ("held", "backup_folder_missing")
+    assert rows["malformed.artifacts"] == ("held", "backup_entry_invalid")
+    assert rows["excluded.artifacts"] == ("held", "backup_has_excluded_files")
+    assert rows["not-weekly.artifacts"] == ("held", "backup_not_weekly")
+    assert rows["short-fetchback.artifacts"] == ("held", "backup_fetchback_too_short")
+    assert rows["predates-end.artifacts"] == ("held", "backup_predates_task_end")
+    assert rows["predates-change.artifacts"] == ("held", "backup_predates_file_change")
+    assert rows["same-size-diff.artifacts"] == ("held", "backup_digest_mismatch")
+    assert rows["symlink-inside.artifacts"] == ("held", "artifact_proof_failed")
+    # Every held folder keeps its 40d task record (Condition 14).
+    for name in cases:
+        assert rows[f"{name}.json"] == ("held", "results_folder_present")
+
+    # Also test keep_weekly=4 (21 days < 28) fails even if manifest falsely claims a far-future kept_until.
+    rec_w4, art_w4 = _write_worker_family(tasks, "w4-policy", old, {"f.txt": b"x"})
+    _seed_stats(tasks)
+    manifest_w4 = _write_backup_manifest(
+        tmp_path / "manifest-w4.json",
+        tasks,
+        {"w4-policy.artifacts": _folder_manifest_entry(
+            art_w4, snapshot="9" * 64, snapshot_started=sunday_snap, kept_until="2027-06-01",
+        )},
+        top_snap=top_snap,
+        keep_weekly=4,
+    )
+    assert task_log_retention.main(["--apply", "--expire-backed-up-artifacts", "--backup-manifest", str(manifest_w4)]) == 0
+    out_w4 = _summary(capsys)
+    assert _held(out_w4).get("backup_fetchback_too_short") == 1
+    assert art_w4.is_dir() and rec_w4.is_file()
+
+
+def test_backup_rule_tracker_link_vs_mention_and_living_handoffs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Conditions 8, 13, 14: tracker link holds results, mere mention holds only record/order/answer/log, living task ref & unreadable handoff hold results."""
+    from lu_machinery.fleet import regenerable_output as ro
+
+    tasks, _, logs, _, _, _ = _setup_store(tmp_path, monkeypatch)
+    as_of, sunday_snap, top_snap = _future_backup_clock()
+    _freeze_retention_now(monkeypatch, as_of)
+    old = as_of - timedelta(days=40)
+
+    # Set up real _tracker_snapshot() separation test using _TrackerConnection.
+    conn = _TrackerConnection()
+    orig_exec = conn.execute
+
+    def execute(query: str, params: tuple = ()) -> _TrackerConnection:
+        res = orig_exec(query, params)
+        if "SELECT statement" in query:
+            conn.rows = [{"statement": "Mentioned mentioned-task in prose.", "source_ref": None, "done_when": None}]
+        elif "SELECT l.ref" in query:
+            conn.rows = [{"ref": "linked-task"}]
+        elif "SELECT e.claim" in query:
+            conn.rows = [{"claim": None, "command": None, "excerpt": "Evidence cites mentioned-task too."}]
+        return res
+
+    monkeypatch.setattr(conn, "execute", execute)
+    monkeypatch.setattr(driver_tracker, "connect", lambda: conn)
+    monkeypatch.setattr(task_log_retention, "_tracker_refs", task_log_retention._tracker_snapshot)
+
+    snap = task_log_retention._tracker_snapshot()
+    assert snap.links == frozenset({"linked-task"})
+    assert "mentioned-task" in snap.mentions and "linked-task" not in snap.mentions
+
+    # Create backed-up families for linked, mentioned, prompt-ref, record-ref, settled-ref.
+    fams: dict[str, tuple[Path, Path]] = {}
+    for tid in ("linked-task", "mentioned-task", "prompt-ref", "record-ref", "settled-ref"):
+        fams[tid] = _write_worker_family(tasks, tid, old, {"out.txt": f"data-{tid}".encode()})
+        _write_log(logs, f"{tid}.stdout.log", 20, mtime=old)
+
+    # Living task naming prompt-ref.artifacts in its order (.prompt) and record-ref.artifacts in its record (.json).
+    _write_record(
+        tasks, "living-reader", old=as_of, status="running", mode="workspace-write", rules_seat="worker",
+        options={"input": "Read record-ref.artifacts/out.txt"},
+    )
+    (tasks / "living-reader.prompt").write_text("Please inspect prompt-ref.artifacts before continuing.\n", encoding="utf-8")
+
+    # Settled task naming settled-ref.artifacts in its old prompt does NOT hold settled-ref.artifacts.
+    _write_record(tasks, "old-reader", old=old, status="done", mode="workspace-write", rules_seat="worker")
+    (tasks / "old-reader.prompt").write_text("Used settled-ref.artifacts/out.txt earlier.\n", encoding="utf-8")
+    _seed_stats(tasks)
+
+    kept = ro.safe_backup_kept_until(sunday_snap, ro.BackupRetentionPolicy(7, 6, 6)).isoformat()
+    manifest = _write_backup_manifest(
+        tmp_path / "manifest.json",
+        tasks,
+        {
+            f"{tid}.artifacts": _folder_manifest_entry(art, snapshot="a" * 64, snapshot_started=sunday_snap, kept_until=kept)
+            for tid, (_, art) in fams.items()
+        },
+        top_snap=top_snap,
+    )
+    del_log = tmp_path / "del.jsonl"
+
+    assert task_log_retention.main([
+        "--apply", "--expire-backed-up-artifacts",
+        "--backup-manifest", str(manifest),
+        "--backup-deletion-log", str(del_log),
+    ]) == 0
+    _summary(capsys)
+
+    # linked-task: everything stays.
+    assert fams["linked-task"][1].is_dir() and fams["linked-task"][0].is_file()
+    # mentioned-task: results folder leaves, but record, order (.prompt), answer (.result), and log ALL stay!
+    assert not fams["mentioned-task"][1].exists()
+    assert (tasks / "mentioned-task.json").is_file()
+    assert (tasks / "mentioned-task.prompt").is_file()
+    assert (tasks / "mentioned-task.result").is_file()
+    assert (logs / "mentioned-task.stdout.log").is_file()
+    # prompt-ref and record-ref: held by living-reader.
+    assert fams["prompt-ref"][1].is_dir() and fams["record-ref"][1].is_dir()
+    # settled-ref: released cleanly.
+    assert not fams["settled-ref"][1].exists()
+
+    # Unreadable handoff (.prompt symlink in hot dir) holds backed-up folders as handoff_unreadable.
+    rec_h, art_h = _write_worker_family(tasks, "after-handoff", old, {"x.txt": b"hold"})
+    (tasks / "broken-handoff.prompt").symlink_to(tmp_path / "missing-target")
+    _seed_stats(tasks)
+    manifest2 = _write_backup_manifest(
+        tmp_path / "manifest2.json",
+        tasks,
+        {"after-handoff.artifacts": _folder_manifest_entry(art_h, snapshot="b" * 64, snapshot_started=sunday_snap, kept_until=kept)},
+        top_snap=top_snap,
+    )
+    assert task_log_retention.main([
+        "--apply", "--expire-backed-up-artifacts", "--backup-manifest", str(manifest2),
+    ]) == 0
+    out2 = _summary(capsys)
+    assert _held(out2).get("handoff_unreadable") == 3
+    assert art_h.is_dir() and rec_h.is_file()
+
+
+def test_backup_rule_record_missing_reused_id_lead_six_months_and_record_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Conditions 9 & 14: missing record, reused task name, lead 183-day floor by record (never name), and record staying >= results."""
+    from lu_machinery.fleet import regenerable_output as ro
+
+    tasks, archive, _, _, _, _ = _setup_store(tmp_path, monkeypatch)
+    as_of, sunday_snap, top_snap = _future_backup_clock()
+    _freeze_retention_now(monkeypatch, as_of)
+    old_worker = as_of - timedelta(days=10)
+    lead_182 = as_of - timedelta(days=182)
+    lead_184 = as_of - timedelta(days=184)
+
+    # 1. Missing record (orphan .artifacts).
+    orphan_art = tasks / "orphan-no-rec.artifacts"
+    orphan_art.mkdir()
+    (orphan_art / "file.txt").write_bytes(b"orphan")
+    os.utime(orphan_art / "file.txt", (old_worker.timestamp(), old_worker.timestamp()))
+    os.utime(orphan_art, (old_worker.timestamp(), old_worker.timestamp()))
+
+    # 2. Task named like a lead ("turn-debt-lead99") whose RECORD proves worker -> leaves at 10d!
+    rec_named_lead, art_named_lead = _write_worker_family(tasks, "turn-debt-lead99", old_worker, {"ok.txt": b"worker"})
+
+    # 3. Task named like a worker whose RECORD has lead signs -> stays at 182d (and keeps its 182d record!).
+    lead_variants = [
+        ("worker-mode-orch", {"mode": "orchestrator", "rules_seat": "coordinator"}),
+        ("worker-missing-mode", {"mode": None}),
+        ("worker-orch-key", {"mode": "workspace-write", "orchestrator": {"stream": "epic:3198"}}),
+        ("worker-driver-role", {"mode": "read-only", "research_role": "driver"}),
+        ("worker-handoff-rcpt", {"mode": "workspace-write", store.HANDOFF_RECEIPT_KEY: {"receipt_id": "r1"}}),
+        ("worker-stage-link", {"mode": "workspace-write", "stage": "s1"}),
+        ("worker-successor", {"mode": "workspace-write", "successor": "next-turn"}),
+        ("worker-bad-seat", {"mode": "workspace-write", "rules_seat": "coordinator"}),
+    ]
+    lead_fams: list[tuple[Path, Path]] = []
+    for tid, extra in lead_variants:
+        frec, fart = _write_worker_family(tasks, tid, lead_182, {"notes.md": b"lead"}, **extra)
+        if extra.get("mode") is None:
+            raw = json.loads(frec.read_text(encoding="utf-8"))
+            raw.pop("mode", None)
+            frec.write_text(json.dumps(raw), encoding="utf-8")
+        lead_fams.append((frec, fart))
+
+    # 4. Lead older than 183 days (184d) with valid weekly backup -> leaves along with its record!
+    rec_old_lead, art_old_lead = _write_worker_family(
+        tasks, "old-lead", lead_184, {"done.md": b"old lead"}, mode="orchestrator", rules_seat="coordinator",
+    )
+
+    # 5. Task name used twice: earlier run was a lead, newer run was a worker -> whole family counts as lead (183d)!
+    rec_reused_lead, art_reused_lead = _write_worker_family(tasks, "reused-lead", old_worker, {"v2.txt": b"v2"}, run_nonce="b" * 32)
+    _write_record(
+        archive, "reused-lead", old=lead_182, name="reused-lead.20261101T000000Z.archived.json",
+        run_nonce="a" * 32, mode="orchestrator",
+    )
+
+    # 6. Task name used twice: earlier run 40d ago, newer run 2d ago -> stays task_too_recent!
+    rec_reused_recent, art_reused_recent = _write_worker_family(
+        tasks, "reused-recent", as_of - timedelta(days=2), {"v2.txt": b"fresh"}, run_nonce="c" * 32,
+    )
+    _write_record(
+        archive, "reused-recent", old=as_of - timedelta(days=40), name="reused-recent.20261101T000000Z.archived.json",
+        run_nonce="a" * 32, mode="workspace-write", rules_seat="worker",
+    )
+    _seed_stats(tasks)
+
+    kept = ro.safe_backup_kept_until(sunday_snap, ro.BackupRetentionPolicy(7, 6, 6)).isoformat()
+    all_arts = [
+        ("orphan-no-rec.artifacts", orphan_art),
+        ("turn-debt-lead99.artifacts", art_named_lead),
+        ("old-lead.artifacts", art_old_lead),
+        ("reused-lead.artifacts", art_reused_lead),
+        ("reused-recent.artifacts", art_reused_recent),
+        *[(f"{tid}.artifacts", fart) for (tid, _), (_, fart) in zip(lead_variants, lead_fams, strict=True)],
+    ]
+    manifest = _write_backup_manifest(
+        tmp_path / "manifest.json",
+        tasks,
+        {
+            key: _folder_manifest_entry(art, snapshot="c" * 64, snapshot_started=sunday_snap, kept_until=kept)
+            for key, art in all_arts
+        },
+        top_snap=top_snap,
+    )
+    del_log = tmp_path / "lead-del.jsonl"
+    assert task_log_retention.main([
+        "--apply", "--expire-backed-up-artifacts",
+        "--backup-manifest", str(manifest),
+        "--backup-deletion-log", str(del_log),
+    ]) == 0
+    out = _summary(capsys)
+    assert out["errors"] == "0"
+    assert out["backup_released_folders"] == "2"  # turn-debt-lead99 + old-lead
+    assert not art_named_lead.exists() and rec_named_lead.is_file()  # 10d < 30d record floor
+    assert not art_old_lead.exists() and not rec_old_lead.exists()  # 184d >= 183d and >= 30d
+    assert orphan_art.is_dir()
+    assert art_reused_lead.is_dir() and rec_reused_lead.is_file()
+    assert art_reused_recent.is_dir() and rec_reused_recent.is_file()
+    for frec, fart in lead_fams:
+        assert fart.is_dir() and frec.is_file()
+
+
+def test_backup_rule_pre_rule_media_hold_and_release_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Conditions 15 & 16: pre-rule >5 MB media/unknown binary stays until lead release list; post-rule media uses same 7d floor."""
+    from lu_machinery.fleet import regenerable_output as ro
+
+    tasks, _, _, hold_list, _, _ = _setup_store(tmp_path, monkeypatch)
+    as_of, sunday_snap, top_snap = _future_backup_clock()
+    _freeze_retention_now(monkeypatch, as_of)
+    pre_rule = datetime(2026, 12, 30, 23, 59, 59, tzinfo=UTC)
+    post_rule_old = datetime(2026, 12, 31, 0, 0, 0, tzinfo=UTC)
+    post_rule_recent = as_of - timedelta(days=3)
+
+    big_pdf = b"%PDF-1.7\n" + b"0" * 5_000_050
+    big_unknown_bin = b"\x00\xff\xfe\x01" + b"\xab" * 5_000_050
+    big_plain_text = b"plain utf-8 text\n" * 350_000  # > 5 MB plain text (not media)
+    small_pdf = b"%PDF-1.7\n" + b"0" * 100_000
+
+    _, art_pre_pdf = _write_worker_family(tasks, "pre-pdf", pre_rule, {"disguised.dat": big_pdf})
+    _, art_pre_bin = _write_worker_family(tasks, "pre-bin", pre_rule, {"opaque.bin": big_unknown_bin})
+    _, art_pre_approved = _write_worker_family(tasks, "pre-approved", pre_rule, {"clip.mp4": b"\x00\x00\x00\x18ftypisom" + b"\x00" * 5_000_050})
+    _, art_pre_held = _write_worker_family(tasks, "pre-held", pre_rule, {"doc.pdf": big_pdf})
+    _, art_pre_text = _write_worker_family(tasks, "pre-text", pre_rule, {"dump.txt": big_plain_text})
+    _, art_pre_small = _write_worker_family(tasks, "pre-small", pre_rule, {"tiny.pdf": small_pdf})
+    _, art_post_old = _write_worker_family(tasks, "post-old-media", post_rule_old, {"doc.pdf": big_pdf})
+    _, art_post_recent = _write_worker_family(tasks, "post-recent-media", post_rule_recent, {"doc.pdf": big_pdf})
+    _seed_stats(tasks)
+
+    hold_list.write_text(json.dumps({
+        "schema": "batch-state-retention.v1",
+        "holds": [{"path": "batch_state/tasks/pre-held.artifacts", "reason": "kept by lead"}],
+    }), encoding="utf-8")
+
+    kept = ro.safe_backup_kept_until(sunday_snap, ro.BackupRetentionPolicy(7, 6, 6)).isoformat()
+    all_arts = {
+        "pre-pdf.artifacts": art_pre_pdf,
+        "pre-bin.artifacts": art_pre_bin,
+        "pre-approved.artifacts": art_pre_approved,
+        "pre-held.artifacts": art_pre_held,
+        "pre-text.artifacts": art_pre_text,
+        "pre-small.artifacts": art_pre_small,
+        "post-old-media.artifacts": art_post_old,
+        "post-recent-media.artifacts": art_post_recent,
+    }
+    manifest = _write_backup_manifest(
+        tmp_path / "manifest.json",
+        tasks,
+        {
+            key: _folder_manifest_entry(art, snapshot="d" * 64, snapshot_started=sunday_snap, kept_until=kept)
+            for key, art in all_arts.items()
+        },
+        top_snap=top_snap,
+    )
+
+    # Without a release list: pre-rule >5 MB media & unknown binary stay; pre-rule text/small & post-rule >=7d media leave; post-rule 3d media stays!
+    del_log = tmp_path / "media-del.jsonl"
+    assert task_log_retention.main([
+        "--apply", "--expire-backed-up-artifacts",
+        "--backup-manifest", str(manifest),
+        "--backup-deletion-log", str(del_log),
+    ]) == 0
+    out1 = _summary(capsys)
+    assert out1["errors"] == "0"
+    assert _held(out1).get("media_lead_approval_required") == 3  # pre-pdf, pre-bin, pre-approved
+    assert not art_pre_text.exists() and not art_pre_small.exists() and not art_post_old.exists()
+    assert art_pre_pdf.is_dir() and art_pre_bin.is_dir() and art_pre_approved.is_dir()
+    assert art_pre_held.is_dir() and art_post_recent.is_dir()
+
+    # Malformed release list fails closed (exit 1) and releases nothing.
+    bad_rel = tmp_path / "bad-releases.json"
+    bad_rel.write_text('{"schema": "wrong", "releases": []}', encoding="utf-8")
+    assert task_log_retention.main([
+        "--apply", "--expire-backed-up-artifacts",
+        "--backup-manifest", str(manifest),
+        "--backup-deletion-log", str(del_log),
+        "--media-release-list", str(bad_rel),
+    ]) == 1
+    assert _held(_summary(capsys)).get("media_release_list_invalid") == 3
+    assert art_pre_approved.is_dir()
+
+    # Explicit release list releases ONLY pre-approved (pre-held stays held by batch_state_hold).
+    rel_list = tmp_path / "releases.json"
+    rel_list.write_text(json.dumps({
+        "schema": ro.MEDIA_RELEASE_LIST_SCHEMA,
+        "releases": ["pre-approved", {"task": "pre-held", "approved_by": "lead"}],
+    }), encoding="utf-8")
+    assert task_log_retention.main([
+        "--apply", "--expire-backed-up-artifacts",
+        "--backup-manifest", str(manifest),
+        "--backup-deletion-log", str(del_log),
+        "--media-release-list", str(rel_list),
+    ]) == 0
+    assert _summary(capsys)["backup_released_folders"] == "1"
+    assert not art_pre_approved.exists()
+    assert art_pre_pdf.is_dir() and art_pre_bin.is_dir() and art_pre_held.is_dir()
+
+
+def test_backup_rule_toctou_stopped_halfway_and_concurrent_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Conditions 10, 12, 14: under-lock same-size mutation refused, crash mid-delete logs before+failed and keeps record, concurrent lock holds."""
+    from lu_machinery.fleet import regenerable_output as ro
+
+    tasks, _, _, _, _, _ = _setup_store(tmp_path, monkeypatch)
+    as_of, sunday_snap, top_snap = _future_backup_clock()
+    _freeze_retention_now(monkeypatch, as_of)
+    old = as_of - timedelta(days=40)
+
+    rec_mut, art_mut = _write_worker_family(tasks, "mutated-under-lock", old, {"f.txt": b"123456"})
+    rec_mid, art_mid = _write_worker_family(tasks, "crash-mid-delete", old, {"f.txt": b"abcdef"})
+    rec_busy, art_busy = _write_worker_family(tasks, "concurrent-busy", old, {"f.txt": b"zzzzzz"})
+    _seed_stats(tasks)
+
+    kept = ro.safe_backup_kept_until(sunday_snap, ro.BackupRetentionPolicy(7, 6, 6)).isoformat()
+    manifest = _write_backup_manifest(
+        tmp_path / "manifest.json",
+        tasks,
+        {
+            "mutated-under-lock.artifacts": _folder_manifest_entry(art_mut, snapshot="1" * 64, snapshot_started=sunday_snap, kept_until=kept),
+            "crash-mid-delete.artifacts": _folder_manifest_entry(art_mid, snapshot="2" * 64, snapshot_started=sunday_snap, kept_until=kept),
+            "concurrent-busy.artifacts": _folder_manifest_entry(art_busy, snapshot="3" * 64, snapshot_started=sunday_snap, kept_until=kept),
+        },
+        top_snap=top_snap,
+    )
+    del_log = tmp_path / "toctou-del.jsonl"
+
+    # 1. Symlinked deletion log refuses before deleting anything.
+    sym_log = tmp_path / "sym-del.jsonl"
+    sym_log.symlink_to(tmp_path / "target.jsonl")
+    assert task_log_retention.main([
+        "--apply", "--expire-backed-up-artifacts",
+        "--backup-manifest", str(manifest),
+        "--backup-deletion-log", str(sym_log),
+    ]) == 1
+    _summary(capsys)
+    assert art_mut.is_dir() and rec_mut.is_file()
+
+    # 2. Mutate file with same size + other content right before _apply_family under lock;
+    #    fail _rmtree_fd on crash-mid-delete; hold task_state_lock on concurrent-busy.
+    real_apply = task_log_retention._apply_family
+    real_rmtree = task_log_retention._rmtree_fd
+
+    def mutate_before_apply(entries, records, fds, **kwargs):
+        if any(e.name == "mutated-under-lock.artifacts" and e.state == "eligible" for e in entries):
+            f = art_mut / "f.txt"
+            st = f.stat()
+            f.write_bytes(b"654321")
+            os.utime(f, (st.st_atime, st.st_mtime))
+        return real_apply(entries, records, fds, **kwargs)
+
+    def fail_mid_delete(fd, *, device, mount_id):
+        if os.fstat(fd).st_ino == art_mid.stat().st_ino:
+            raise OSError("simulated crash mid-delete")
+        return real_rmtree(fd, device=device, mount_id=mount_id)
+
+    with monkeypatch.context() as mp, task_state_lock(rec_busy):
+        mp.setattr(task_log_retention, "_apply_family", mutate_before_apply)
+        mp.setattr(task_log_retention, "_rmtree_fd", fail_mid_delete)
+        rc = task_log_retention.main([
+            "--apply", "--expire-backed-up-artifacts",
+            "--backup-manifest", str(manifest),
+            "--backup-deletion-log", str(del_log),
+        ])
+    out = _summary(capsys)
+    assert rc == 1
+    assert _held(out).get("unlink_refused") == 2
+    assert _held(out).get("task_lock_busy") >= 1
+    # All three folders AND their 40d records stay intact!
+    assert art_mut.is_dir() and rec_mut.is_file() and (art_mut / "f.txt").read_bytes() == b"654321"
+    assert art_mid.is_dir() and rec_mid.is_file()
+    assert art_busy.is_dir() and rec_busy.is_file()
+    # Deletion log has before + failed ONLY for crash-mid-delete (mutated-under-lock stopped before logging!).
+    rows = [json.loads(line) for line in del_log.read_text(encoding="utf-8").splitlines()]
+    assert [(r["task"], r["event"]) for r in rows] == [
+        ("crash-mid-delete", "before"),
+        ("crash-mid-delete", "failed"),
+    ]

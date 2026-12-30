@@ -233,7 +233,19 @@ def _json_references(value: object) -> set[str]:
     return set()
 
 
-def _tracker_refs() -> set[str]:
+@dataclass(frozen=True)
+class TrackerSnapshot:
+    """Separate purposeful tracker task links from prose/evidence mentions (#3198)."""
+
+    links: frozenset[str] = frozenset()
+    mentions: frozenset[str] = frozenset()
+
+    @property
+    def all_refs(self) -> frozenset[str]:
+        return self.links | self.mentions
+
+
+def _tracker_refs() -> TrackerSnapshot | set[str]:
     """Take one read-only database snapshot of the active tracker references."""
     import psycopg
 
@@ -243,7 +255,7 @@ def _tracker_refs() -> set[str]:
         raise ValueError("driver state unavailable") from error
 
 
-def _tracker_snapshot() -> set[str]:
+def _tracker_snapshot() -> TrackerSnapshot:
     with driver_tracker.connect() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         items = conn.execute(
@@ -261,7 +273,10 @@ def _tracker_snapshot() -> set[str]:
             "SELECT e.claim, e.command, e.excerpt FROM driver_state.evidence e "
             "JOIN driver_state.item i ON i.id=e.item_id WHERE i.status NOT IN ('done','dropped')"
         ).fetchall()
-    return {row["ref"] for row in links} | _json_references(items) | _json_references(evidence)
+    return TrackerSnapshot(
+        links=frozenset(row["ref"] for row in links if isinstance(row.get("ref"), str) and row["ref"]),
+        mentions=frozenset(_json_references(items) | _json_references(evidence)),
+    )
 
 
 def _ledger_refs(task_root: Path, active_slugs: dict[str, str]) -> set[str]:
@@ -382,6 +397,8 @@ class KeepSet:
     branches: dict[str, set[str]] = field(default_factory=dict)
     pr_task_refs: set[str] = field(default_factory=set)
     tracker: set[str] = field(default_factory=set)
+    tracker_links: set[str] = field(default_factory=set)
+    tracker_mentions: set[str] = field(default_factory=set)
     lifecycle: set[str] = field(default_factory=set)
     pauses: set[str] = field(default_factory=set)
     receipts: set[tuple[str, str]] = field(default_factory=set)
@@ -391,11 +408,24 @@ class KeepSet:
     withheld: str = "none"
     withheld_error: str = "none"
 
-    def reference_reason(self, task_id: str, *, inputs_only: bool = False, skip_tracker: bool = False) -> str | None:
+    def __post_init__(self) -> None:
+        if self.tracker and not self.tracker_links and not self.tracker_mentions:
+            self.tracker_links = set(self.tracker)
+        else:
+            self.tracker |= self.tracker_links | self.tracker_mentions
+
+    def reference_reason(
+        self, task_id: str, *, inputs_only: bool = False, skip_tracker: bool = False,
+        tracker_links_only: bool = False,
+    ) -> str | None:
         if not inputs_only and task_id in self.pr_task_refs:
             return "open_pr"
-        if not inputs_only and not skip_tracker and task_id in self.tracker:
-            return "driver_state"
+        if not inputs_only and not skip_tracker:
+            if tracker_links_only:
+                if task_id in self.tracker_links:
+                    return "driver_state"
+            elif task_id in self.tracker:
+                return "driver_state"
         if task_id in self.lifecycle:
             return "open_issue_lifecycle"
         if task_id in self.pauses:
@@ -404,10 +434,13 @@ class KeepSet:
 
     def record_reason(
         self, task_id: str, record: dict, *, inputs_only: bool = False, skip_tracker: bool = False,
+        tracker_links_only: bool = False,
     ) -> str | None:
         if not inputs_only and self._record_has_open_pr(record):
             return "open_pr"
-        if reason := self.reference_reason(task_id, inputs_only=inputs_only, skip_tracker=skip_tracker):
+        if reason := self.reference_reason(
+            task_id, inputs_only=inputs_only, skip_tracker=skip_tracker, tracker_links_only=tracker_links_only,
+        ):
             return reason
         attempt = record.get("review_attempt")
         if attempt is not None:
@@ -458,7 +491,15 @@ def _keep_set(task_root: Path, *, apply: bool) -> KeepSet:
                 keep.branches[alias.casefold()] = branches
             active_slugs.update({alias.casefold(): slug for alias in repo.slugs})
         source = "driver_state"
-        keep.tracker = _tracker_refs()
+        raw_tracker = _tracker_refs()
+        if isinstance(raw_tracker, TrackerSnapshot):
+            keep.tracker_links = set(raw_tracker.links)
+            keep.tracker_mentions = set(raw_tracker.mentions)
+            keep.tracker = set(raw_tracker.all_refs)
+        else:
+            keep.tracker = set(raw_tracker)
+            keep.tracker_links = set(raw_tracker)
+            keep.tracker_mentions = set()
         source = "issue_lifecycle"
         keep.lifecycle = _ledger_refs(task_root, active_slugs)
         source = "release_pause"
@@ -502,6 +543,9 @@ class Entry:
     tracker_compressible: bool = False
     compress_reason: str = "not_applicable"
     artifact_fingerprint: tuple[tuple[str, tuple[int, ...]], ...] | None = None
+    backup_proof: regenerable_output.BackupArtifactProof | None = None
+    backup_eligible: bool = False
+    backup_log_error: bool = False
 
     @property
     def path(self) -> Path:
@@ -562,15 +606,56 @@ def _allocated(info: os.stat_result, seen: set[tuple[int, int]]) -> int:
     return info.st_blocks * 512
 
 
+_ARTIFACT_REF_RE = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\.artifacts(?=$|[^A-Za-z0-9_.-])")
+_WORKER_MODES = frozenset({"read-only", "workspace-write"})
+_LEAD_PRESENCE_KEYS = frozenset({"orchestrator", store.HANDOFF_RECEIPT_KEY, "handoff_receipt", "adopted_children"})
+_LEAD_VALUE_KEYS = frozenset({"orchestrator_stream", "stream", "stage", "successor", "successor_of", "predecessor"})
+_LEAD_OPTION_KEYS = frozenset({"orchestrator", "orchestrator_stream", "stream", "stage", "successor", "successor_of", "predecessor"})
+_LEAD_ROLES = frozenset({"driver", "driving", "lead", "coordinator", "orchestrator"})
+
+
+def _is_worker_record(record: Mapping[str, Any]) -> bool:
+    """True only when the task record proves a worker with zero lead signs (#3198)."""
+    mode = record.get("mode")
+    if not isinstance(mode, str) or mode not in _WORKER_MODES or ("rules_seat" in record and record["rules_seat"] != "worker"):
+        return False
+    if isinstance(start_page := record.get("start_page"), str) and start_page.startswith("coordinator"):
+        return False
+    if "options" in record and record["options"] is not None and not isinstance(record["options"], dict):
+        return False
+    if any(k in record for k in _LEAD_PRESENCE_KEYS) or any(record.get(k) is not None for k in _LEAD_VALUE_KEYS):
+        return False
+    options = model_stats_rows._options(record)
+    if any(options.get(k) not in (None, "", "None") for k in _LEAD_OPTION_KEYS):
+        return False
+    return not any(
+        isinstance(role, str) and role.strip().casefold() in _LEAD_ROLES
+        for role in (record.get("research_role"), options.get("research_role"))
+    )
+
+
+def _is_worker_family(records: Mapping[tuple[str, str], tuple[dict, str]]) -> bool:
+    return bool(records) and all(_is_worker_record(record) for record, _ in records.values())
+
+
 @dataclass
 class _Handoffs:
     """Collect cross-task references once during inventory, before expiry can remove a prompt."""
 
     by_task: dict[str, list[str]] = field(default_factory=dict)
     complete: bool = True
+    living_complete: bool = True
+    _hot_refs: dict[str, set[str]] = field(default_factory=dict)
+    _hot_settled: dict[str, bool] = field(default_factory=dict)
 
-    def add(self, text: str, owner: str) -> None:
+    def add(self, text: str, owner: str, *, parent: str = "") -> None:
         text = scratch.reference_text(text)
+        if ".artifacts" not in text:
+            return
+        if parent == "":
+            refs = {match[1] for match in _ARTIFACT_REF_RE.finditer(text) if match[1] != owner}
+            if refs:
+                self._hot_refs.setdefault(owner, set()).update(refs)
         if ".artifacts/" not in text:
             return
         for line in text.splitlines():
@@ -584,6 +669,17 @@ class _Handoffs:
             for source in sources:
                 self.by_task.setdefault(source, []).append(line)
 
+    def note_hot_record(self, owner: str, settled: bool) -> None:
+        self._hot_settled[owner] = self._hot_settled.get(owner, True) and settled
+
+    def living_artifact_refs(self) -> set[str]:
+        """Task IDs whose ``.artifacts`` folder is named in an order or record of any living/unsettled task."""
+        refs: set[str] = set()
+        for owner, targets in self._hot_refs.items():
+            if not self._hot_settled.get(owner, False):
+                refs.update(targets)
+        return refs
+
 
 def _classify(parent: str, fd: int, name: str, handoffs: _Handoffs) -> tuple[str, str | None]:
     if parent == "logs":
@@ -593,17 +689,25 @@ def _classify(parent: str, fd: int, name: str, handoffs: _Handoffs) -> tuple[str
             return (_COMPRESS_TMP, match[1]) if _task_id(match[1]) else ("unknown", None)
         return "unknown", None
     if name.endswith(".json"):
+        known_non_record = any(name.endswith(suffix) for suffix in _SUFFIXES) or _routine_kind(name) is not None
         try:
             record, _ = _read_record(fd, name)
         except (OSError, ValueError):
+            if parent == "" and not known_non_record:
+                handoffs.living_complete = False
             # A receipt suffix can also be the suffix of a legitimate task
             # ID. Unreadable bytes cannot establish which writer owns it.
             return "unknown", None
         if record is not None:
             task_id = record.get("task_id")
             if _task_id(task_id) and task_id in _record_ids(name):
-                handoffs.add(json.dumps(record, ensure_ascii=False), task_id)
+                handoffs.add(json.dumps(record, ensure_ascii=False), task_id, parent=parent)
+                if parent == "":
+                    settled = _record_settlement(record, float("inf"))[0] is None
+                    handoffs.note_hot_record(task_id, settled)
                 return _RECORD, task_id
+            if parent == "" and not known_non_record:
+                handoffs.living_complete = False
             return "unknown", None
     if match := _STAMPED_SNAPSHOTS.fullmatch(name):
         return ".snapshots", f"{match['base']}.{match['tag']}.archived"
@@ -627,11 +731,17 @@ def _inventory(task_root: Path, fds: dict[str, int], mounts: frozenset[str], han
             container = not parent and name in fds
             kind, task_id = ("container", None) if container else _classify(parent, fd, name, handoffs)
             entry = Entry(parent, name, kind, task_id, info, _allocated(info, seen))
-            if task_id and kind == ".prompt" and stat.S_ISREG(info.st_mode):
-                try:
-                    handoffs.add(scratch.artifact_reference(fd, name), task_id)
-                except (OSError, ValueError, RecursionError):
+            if task_id and kind == ".prompt":
+                if stat.S_ISREG(info.st_mode):
+                    try:
+                        handoffs.add(scratch.artifact_reference(fd, name), task_id, parent=parent)
+                    except (OSError, ValueError, RecursionError):
+                        handoffs.complete = False
+                        if parent == "":
+                            handoffs.living_complete = False
+                elif parent == "":
                     handoffs.complete = False
+                    handoffs.living_complete = False
             if kind == _LOCK:
                 entry.state, entry.reason = "held", "stable_lock"
             elif task_id is not None:
@@ -805,12 +915,15 @@ def _retire(
 
 def _recorded_hold(
     task_id: str, records: dict[tuple[str, str], tuple[dict, str]], keep: KeepSet, *, too_recent: bool,
-    inputs_only: bool = False, skip_tracker: bool = False,
+    inputs_only: bool = False, skip_tracker: bool = False, tracker_links_only: bool = False,
 ) -> str | None:
     if too_recent:
         return "task_too_recent"
     for record, _ in records.values():
-        if reason := keep.record_reason(task_id, record, inputs_only=inputs_only, skip_tracker=skip_tracker):
+        if reason := keep.record_reason(
+            task_id, record, inputs_only=inputs_only, skip_tracker=skip_tracker,
+            tracker_links_only=tracker_links_only,
+        ):
             return reason
     return None
 
@@ -873,15 +986,60 @@ def _archive_matches(tasks_fd: int, archive_fd: int | None) -> bool:
     return archive_fd is not None and stat.S_ISDIR(current.st_mode) and os.path.samestat(current, os.fstat(archive_fd))
 
 
+def _append_backup_deletion_log(
+    log_path: Path, *, event: str, task_id: str, rel_path: str, proof: regenerable_output.BackupArtifactProof,
+) -> None:
+    """Append and fsync one private 0600 JSONL record for a backed-up results folder release."""
+    if not log_path.is_absolute():
+        raise ValueError("backup deletion log path must be absolute")
+    dir_fd = os.open(log_path.parent, _DIR_FLAGS)
+    try:
+        existed = True
+        try:
+            os.stat(log_path.name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            existed = False
+        fd = os.open(log_path.name, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                raise ValueError("unsafe backup deletion log")
+            if stat.S_IMODE(info.st_mode) != 0o600:  # not-a-parameter: owner-only private log mode
+                os.fchmod(fd, 0o600)
+            row = {
+                "schema": "task-results-backup-deletion.v1", "event": event, "task": task_id,
+                "path": rel_path, "snapshot": proof.snapshot, "time": datetime.now(UTC).isoformat(),
+                "files": proof.files, "size": proof.total_bytes, "sha256": proof.sha256,
+            }
+            payload = (json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                view = memoryview(payload)
+                written = 0
+                while written < len(view):
+                    written += os.write(fd, view[written:])
+                os.fsync(fd)
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            if not existed:
+                os.fsync(dir_fd)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+
+
 def _apply_family(
     entries: list[Entry], records: dict[tuple[str, str], tuple[dict, str]], fds: dict[str, int],
     *, check_orphan: Callable[[Entry], str | None] | None = None,
+    deletion_log: Path | None = None,
 ) -> tuple[int, int]:
     deleted = unlinked = 0
     for entry in entries:
         if entry.state != "eligible":
             continue
         fd = fds[entry.parent]
+        backup_before_logged = False
         try:
             if check_orphan is not None and check_orphan(entry) is not None:
                 raise ValueError("orphan changed under lock")
@@ -901,14 +1059,46 @@ def _apply_family(
                         raise ValueError("task tree changed or crossed a mount")
                     if entry.artifact_fingerprint is not None and regenerable_output.artifact_tree_fingerprint(child, device=held.st_dev, mount_id=mount) != entry.artifact_fingerprint:
                         raise ValueError("artifact tree changed under lock")
+                    if entry.backup_proof is not None:
+                        proof = entry.backup_proof
+                        if deletion_log is None or entry.task_id is None or proof.snapshot_started is None:
+                            raise ValueError("backup deletion log unavailable")
+                        live = regenerable_output.dir_tree_digest(child, device=held.st_dev, mount_id=mount)
+                        if (
+                            live.files != proof.files
+                            or live.total_bytes != proof.total_bytes
+                            or live.sha256 != proof.sha256
+                            or live.newest_change >= proof.snapshot_started.timestamp()
+                            or regenerable_output.artifact_tree_fingerprint(child, device=held.st_dev, mount_id=mount) != entry.artifact_fingerprint
+                        ):
+                            raise ValueError("backed-up artifact tree changed under lock")
+                        _append_backup_deletion_log(
+                            deletion_log, event="before", task_id=entry.task_id,
+                            rel_path=entry.path.as_posix(), proof=proof,
+                        )
+                        backup_before_logged = True
                     _rmtree_fd(child, device=held.st_dev, mount_id=mount)
                     _rmdir_held(fd, entry.name, held_fd=child, held_st=held)
             else:
                 os.unlink(entry.name, dir_fd=fd)
         except (OSError, ValueError, RecursionError, ContainmentError):
+            if backup_before_logged and entry.backup_proof is not None and deletion_log is not None and entry.task_id is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    _append_backup_deletion_log(
+                        deletion_log, event="failed", task_id=entry.task_id,
+                        rel_path=entry.path.as_posix(), proof=entry.backup_proof,
+                    )
             # Preserve the remaining anchors, including when a partial tree delete can be retried.
             entry.state, entry.reason = "held", "unlink_refused"
             return deleted, unlinked
+        if backup_before_logged and entry.backup_proof is not None and deletion_log is not None and entry.task_id is not None:
+            try:
+                _append_backup_deletion_log(
+                    deletion_log, event="released", task_id=entry.task_id,
+                    rel_path=entry.path.as_posix(), proof=entry.backup_proof,
+                )
+            except (OSError, ValueError):
+                entry.backup_log_error = True
         records.pop((entry.parent, entry.name), None)
         deleted += 1
         unlinked += entry.logical
@@ -988,6 +1178,10 @@ class SweepResult:
     tests: scratch.TestArtifacts = field(default_factory=scratch.TestArtifacts)
     test_deferred_by_reason: Counter[str] = field(default_factory=Counter)
     test_tasks: Counter[str] = field(default_factory=Counter)
+    backup_artifacts_enabled: bool = False
+    backup_manifest_status: str = "off"
+    backup_released: int = 0
+    backup_released_bytes: int = 0
 
     @property
     def test_deferred(self) -> int:
@@ -1077,6 +1271,10 @@ def sweep(
     published_roots: regenerable_output.PublishedArtifactRoots | None = None,
     as_of: float | None = None,
     settings: Mapping[str, Any] | None = None,
+    backup_artifacts: bool = False,
+    backup_manifest: Path | None = None,
+    backup_deletion_log: Path | None = None,
+    media_release_list: Path | None = None,
 ) -> SweepResult:
     """Use one plan for preview and apply, checking the complete collision history."""
     if not task_root.is_absolute():
@@ -1085,6 +1283,7 @@ def sweep(
         settings = load_config("task_log_retention.yaml").data
     compress_tracker_logs = settings.get("compression", {}).get("compress_tracker_logs", True) is True
     now = cutoff + DEFAULT_MIN_AGE_DAYS * 86400 if as_of is None else as_of
+    lead_cutoff = now - regenerable_output.LEAD_RESULTS_AGE_DAYS * 86400
     refusal_floor = now - settings.get("refused_age_days", 1) * 86400
     retire = not apply or settings.get("retire_refusals", False)
     if record_cutoff is None:
@@ -1098,7 +1297,7 @@ def sweep(
         if compress_min_bytes is None:
             compress_min_bytes = comp_cfg["min_bytes"]
     compress_floor = compress_cutoff
-    if (not all(map(math.isfinite, (cutoff, record_cutoff, input_floor, compress_floor, refusal_floor)))
+    if (not all(map(math.isfinite, (now, cutoff, record_cutoff, input_floor, compress_floor, refusal_floor, lead_cutoff)))
             or record_cutoff > cutoff or compress_floor < cutoff):
         raise ValueError(
             "cutoffs must be finite, with the record floor at least the payload floor "
@@ -1106,9 +1305,25 @@ def sweep(
         )
     if isinstance(compress_min_bytes, bool) or not isinstance(compress_min_bytes, int) or compress_min_bytes < 0:
         raise ValueError("compress_min_bytes must be a non-negative integer")
+    as_of_dt = datetime.fromtimestamp(now, UTC)
     mounts = mount_points()
     if mounts is None:
         return SweepResult(withheld="mount_inventory", errors=1)
+    loaded_manifest: regenerable_output.BackupManifest | None = None
+    loaded_releases = regenerable_output.MediaReleaseList()
+    deletion_log_path: Path | None = None
+    if backup_artifacts:
+        loaded_manifest = regenerable_output.load_backup_manifest(
+            backup_manifest, as_of=as_of_dt, tasks_root=task_root,
+        )
+        loaded_releases = regenerable_output.load_media_release_list(media_release_list)
+        deletion_log_path = (
+            backup_deletion_log
+            if backup_deletion_log is not None
+            else task_root.parent / "task_results_backup_deletions.jsonl"
+        )
+        if not deletion_log_path.is_absolute():
+            raise ValueError("backup deletion log path must be absolute")
     with ExitStack() as roots:
         tasks_fd = os.open(task_root, _DIR_FLAGS)
         roots.callback(os.close, tasks_fd)
@@ -1128,7 +1343,24 @@ def sweep(
 
         handoffs = _Handoffs()
         entries = _inventory(task_root, fds, mounts, handoffs)
-        result = SweepResult(entries, keep.withheld, withheld_error=keep.withheld_error)
+        result = SweepResult(
+            entries,
+            keep.withheld,
+            withheld_error=keep.withheld_error,
+            backup_artifacts_enabled=backup_artifacts,
+            backup_manifest_status=(
+                "off"
+                if not backup_artifacts or loaded_manifest is None
+                else ("ok" if loaded_manifest.error is None else loaded_manifest.error)
+            ),
+        )
+        if backup_artifacts and (
+            (loaded_manifest is not None and loaded_manifest.error is not None)
+            or loaded_releases.error is not None
+        ):
+            result.errors += 1
+        living_refs = handoffs.living_artifact_refs() if backup_artifacts else set()
+        handoffs_readable = handoffs.complete and handoffs.living_complete
         families: dict[str, list[Entry]] = defaultdict(list)
         for entry in entries:
             if entry.task_id is not None:
@@ -1176,11 +1408,19 @@ def sweep(
                             now if has_artifacts else cutoff,
                         )
                         reason, records, newest = _history(task_id, parents, family, latest_cutoff, keep)
-                    payload_hold = inputs_hold = compress_hold = None
+                    payload_hold = inputs_hold = compress_hold = artifact_link_hold = None
                     old_anchors = False
+                    earliest: datetime | None = None
+                    is_worker = False
                     if newest is not None:
                         settled_at = newest.timestamp()
+                        earliest = min(datetime.fromisoformat(rec["finished_at"]) for rec, _ in records.values())
+                        is_worker = _is_worker_family(records)
                         payload_hold = _recorded_hold(task_id, records, keep, too_recent=settled_at > cutoff)
+                        if backup_artifacts and has_artifacts:
+                            artifact_link_hold = _recorded_hold(
+                                task_id, records, keep, too_recent=settled_at > cutoff, tracker_links_only=True,
+                            )
                         if has_inputs:
                             inputs_hold = _recorded_hold(
                                 task_id, records, keep, too_recent=settled_at >= input_floor, inputs_only=True,
@@ -1219,20 +1459,55 @@ def sweep(
                                     hold = "unsafe_family_entry" if unsafe else (None if old_anchors else "anchor_too_recent")
                             elif hold is None:
                                 hold = check_orphan(entry)
-                            # Require publication proof for nonempty artifacts.
+                            # Require publication proof (or, when enabled, weekly backup proof) for artifacts.
                             eligible_reason = "past_floor"
-                            if hold is None and entry.kind == ".artifacts" and entry.inodes > 1:
-                                root_mount = fd_mount_id(fds[entry.parent])
-                                proof = regenerable_output.prove_reclaimable_artifacts(
-                                    fds[entry.parent], entry.name, task_root / entry.path, roots=artifact_roots,
-                                    expected_dev=os.fstat(fds[entry.parent]).st_dev, expected_mount=root_mount,
-                                ) if root_mount is not None else None
-                                if proof and proof.reclaimable:
-                                    eligible_reason, entry.artifact_fingerprint = proof.reason, proof.fingerprint
-                                else:
-                                    hold = proof.reason if proof else "artifact_proof_failed"
-                            elif hold is None and entry.kind == ".artifacts":
-                                entry.artifact_fingerprint = ()
+                            if entry.kind == ".artifacts":
+                                if (
+                                    backup_artifacts and reason is None and records and not is_worker
+                                    and newest is not None and newest.timestamp() > lead_cutoff
+                                    and hold in (None, "task_too_recent")
+                                ):
+                                    hold = "lead_too_recent"
+                                elif hold is None and entry.inodes > 1:
+                                    root_mount = fd_mount_id(fds[entry.parent])
+                                    proof = regenerable_output.prove_reclaimable_artifacts(
+                                        fds[entry.parent], entry.name, task_root / entry.path, roots=artifact_roots,
+                                        expected_dev=os.fstat(fds[entry.parent]).st_dev, expected_mount=root_mount,
+                                    ) if root_mount is not None else None
+                                    if proof and proof.reclaimable:
+                                        eligible_reason, entry.artifact_fingerprint = proof.reason, proof.fingerprint
+                                    else:
+                                        hold = proof.reason if proof else "artifact_proof_failed"
+                                elif hold is None:
+                                    if backup_artifacts and not records:
+                                        hold = "task_record_missing"
+                                    else:
+                                        entry.artifact_fingerprint = ()
+                                # Second reason (off by default): complete weekly backup kept >=28 more days.
+                                if backup_artifacts and loaded_manifest is not None and reason is None:
+                                    mere_mention_only = bool(records) and hold == "driver_state" and artifact_link_hold is None
+                                    if hold == "task_deliverable" or mere_mention_only:
+                                        if not records or newest is None or earliest is None:
+                                            hold = "task_record_missing"
+                                        elif not is_worker and newest.timestamp() > lead_cutoff:
+                                            hold = "lead_too_recent"
+                                        elif not handoffs_readable:
+                                            hold = "handoff_unreadable"
+                                        elif task_id in living_refs:
+                                            hold = "living_task_reference"
+                                        else:
+                                            root_mount = fd_mount_id(fds[entry.parent])
+                                            bproof = regenerable_output.prove_backed_up_artifacts(
+                                                fds[entry.parent], entry.name, entry.path.as_posix(),
+                                                task_id=task_id, manifest=loaded_manifest, media_releases=loaded_releases,
+                                                as_of=as_of_dt, newest_finished=newest, earliest_finished=earliest,
+                                                expected_dev=os.fstat(fds[entry.parent]).st_dev, expected_mount=root_mount,
+                                            ) if root_mount is not None else regenerable_output.BackupArtifactProof(False, "artifact_proof_failed")
+                                            if bproof.reclaimable:
+                                                hold, eligible_reason = None, bproof.reason
+                                                entry.artifact_fingerprint, entry.backup_proof, entry.backup_eligible = bproof.fingerprint, bproof, True
+                                            else:
+                                                hold = bproof.reason
                             entry.state, entry.reason = ("held", hold) if hold else ("eligible", eligible_reason)
                         if entry.state == "held" and _is_raw_stream_log(entry):
                             c_hold = reason
@@ -1252,14 +1527,29 @@ def sweep(
                                 entry.compress_reason = "past_compress_floor"
                             else:
                                 entry.compress_reason = c_hold
+                    # Condition 14 (behind the switch): the task record stays at least as long as its results folder.
+                    if backup_artifacts and any(e.kind == ".artifacts" and e.state != "eligible" for e in family):
+                        for entry in family:
+                            if entry.kind == _RECORD and entry.state == "eligible":
+                                entry.state, entry.reason = "held", "results_folder_present"
                     if retire and reason is None and (not records or len(family) <= 2):
                         _retire(task_id, family, names, keep, records, newest, refusal_floor)
                     if apply and any(entry.state == "eligible" for entry in family):
                         # Keep the hot record last so interruption leaves the normal by-ID anchor.
                         family.sort(key=lambda e: (e.kind == _LOCK, e.kind == _RECORD, e.kind == _RESULT, not e.parent, e.name))
-                        deleted, unlinked = _apply_family(family, records, fds, check_orphan=None if records else check_orphan)
+                        deleted, unlinked = _apply_family(
+                            family, records, fds,
+                            check_orphan=None if records else check_orphan,
+                            deletion_log=deletion_log_path,
+                        )
                         result.deleted += deleted
                         result.unlinked += unlinked
+                        for entry in family:
+                            if entry.backup_proof is not None and entry.reason == "deleted":
+                                result.backup_released += 1
+                                result.backup_released_bytes += entry.backup_proof.total_bytes
+                            if entry.backup_log_error:
+                                result.errors += 1
                         if any(entry.reason == "unlink_refused" for entry in family):
                             result.errors += 1
                             for entry in family:
@@ -1267,6 +1557,8 @@ def sweep(
                                     entry.state, entry.reason = "held", "family_apply_interrupted"
                     for entry in family:
                         entry.artifact_fingerprint = None
+                        entry.backup_proof = None
+                        entry.backup_log_error = False
                     # Clean orphan staging links after expiry unlink so unlinking a hard-linked tmp
                     # never bumps a doomed .gz file's ctime before _apply_family checks it (#3718 F3).
                     # Settlement itself stages .compress.*.tmp files, so default --apply cleans them too (#3859 F1).
@@ -1352,7 +1644,17 @@ def _receipt(
         for kind in sorted(samples):
             if index < len(samples[kind]) and len(examples) < 20:
                 examples.append(_entry_sample(samples[kind][index]))
-    return {
+    artifacts_held: Counter[str] = Counter()
+    backup_eligible_folders = backup_eligible_allocated = backup_eligible_logical = 0
+    for entry in result.entries:
+        if entry.kind == ".artifacts":
+            if entry.state == "eligible" and entry.backup_eligible:
+                backup_eligible_folders += 1
+                backup_eligible_allocated += entry.allocated
+                backup_eligible_logical += entry.logical
+            elif entry.state == "held":
+                artifacts_held[entry.reason] += 1
+    payload = {
         "as_of": as_of.isoformat(),
         "code_sha": code_sha,
         "test_artifacts": {
@@ -1385,6 +1687,18 @@ def _receipt(
         # census against du/find and check independently selected held-out tasks.
         "entries": [_entry_sample(entry) for entry in result.entries],
     }
+    if result.backup_artifacts_enabled:
+        payload["backup_artifacts"] = {
+            "enabled": True,
+            "manifest_status": result.backup_manifest_status,
+            "eligible_folders": backup_eligible_folders if result.withheld == "none" else None,
+            "eligible_allocated_bytes": backup_eligible_allocated if result.withheld == "none" else None,
+            "eligible_logical_bytes": backup_eligible_logical if result.withheld == "none" else None,
+            "released_folders": result.backup_released,
+            "released_bytes": result.backup_released_bytes,
+            "artifacts_held_by_reason": dict(sorted(artifacts_held.items())),
+        }
+    return payload
 
 
 def _journal(result: SweepResult, *, apply: bool, started: float) -> None:
@@ -1403,6 +1717,29 @@ def _journal(result: SweepResult, *, apply: bool, started: float) -> None:
     kinds = ",".join(f"{key}:{value}" for key, value in sorted(result.tests.kinds.items())) or "none"
     deferred = ",".join(f"{key}:{value}" for key, value in sorted(result.test_deferred_by_reason.items())) or "none"
     retirement = Counter(entry.reason for entry in result.entries if entry.state == "eligible")
+    backup_fields = ""
+    if result.backup_artifacts_enabled:
+        b_folders = sum(
+            1 for entry in result.entries
+            if entry.kind == ".artifacts" and entry.state == "eligible" and entry.backup_eligible
+        )
+        b_bytes = sum(
+            entry.allocated for entry in result.entries
+            if entry.kind == ".artifacts" and entry.state == "eligible" and entry.backup_eligible
+        )
+        b_held: Counter[str] = Counter(
+            entry.reason for entry in result.entries
+            if entry.kind == ".artifacts" and entry.state == "held"
+        )
+        b_held_str = ",".join(f"{key}:{b_held[key]}" for key in sorted(b_held)) or "none"
+        backup_fields = (
+            f" backup_manifest={result.backup_manifest_status}"
+            f" backup_eligible_folders={b_folders if result.withheld == 'none' else 'unknown'}"
+            f" backup_eligible_bytes={b_bytes if result.withheld == 'none' else 'unknown'}"
+            f" backup_released_folders={result.backup_released}"
+            f" backup_released_bytes={result.backup_released_bytes}"
+            f" artifacts_held_by_reason={b_held_str}"
+        )
     print(
         f"task-retention mode={'apply' if apply else 'report'} "
         f"status={'withheld' if result.withheld != 'none' else 'partial' if result.errors else 'complete'} "
@@ -1425,8 +1762,14 @@ def _journal(result: SweepResult, *, apply: bool, started: float) -> None:
         f"unknown_entries={counts['unknown']} errors={result.errors} duration_s={time.monotonic() - started:.3f} "
         f"held_by_reason={','.join(f'{key}:{held[key]}' for key in sorted(held)) or 'none'} "
         f"withheld_source={result.withheld} withheld_error={result.withheld_error}"
+        f"{backup_fields}"
     )
     print("task-retention-tracker", *(f"{key}={value}" for key, value in _tracker_compression(result).items()))
+
+
+def _env_path(name: str) -> Path | None:
+    raw = os.environ.get(name, "").strip()
+    return Path(raw) if raw else None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1436,6 +1779,7 @@ def main(argv: list[str] | None = None) -> int:
             "Examples:\n"
             "  .venv/bin/python -m lu_machinery.maintenance.task_log_retention\n"
             "  .venv/bin/python -m lu_machinery.maintenance.task_log_retention --receipt FILE --code-sha SHA\n"
+            "  .venv/bin/python -m lu_machinery.maintenance.task_log_retention --expire-backed-up-artifacts --backup-manifest FILE\n"
             "Outputs: public summary and tracker compression totals, plus an optional private JSON receipt.\n"
             "Exit codes: 0 complete or outside the schedule, 1 withheld or partial, 2 invalid arguments.\n"
             "Related: docs/runbooks/tmp-retention.md, issue #2089."
@@ -1452,10 +1796,18 @@ def main(argv: list[str] | None = None) -> int:
                         help="Lossless gzip floor for settled raw stdout/stderr logs, from configured minimum up to payload floor.")
     parser.add_argument("--compress-logs", action="store_true",
                         help="Compress eligible settled raw stdout/stderr logs when --apply is set (off by default).")
+    parser.add_argument("--expire-backed-up-artifacts", action="store_true",
+                        help="Release settled task .artifacts proven in a COMPLETE weekly backup kept >=28 days (off by default).")
+    parser.add_argument("--backup-manifest", type=Path, default=None,
+                        help="Path to local COMPLETE backup manifest JSON (or LU_TASK_RESULTS_BACKUP_MANIFEST).")
+    parser.add_argument("--backup-deletion-log", type=Path, default=None,
+                        help="Absolute path to private JSONL log for backed-up folder releases (or LU_TASK_RESULTS_BACKUP_DELETION_LOG).")
+    parser.add_argument("--media-release-list", type=Path, default=None,
+                        help="Explicit lead-approval JSON list for pre-rule >5 MB media folders (or LU_TASK_RESULTS_MEDIA_RELEASE_LIST).")
     parser.add_argument("--apply", action="store_true", help="Unlink eligible entries. Default is report-only.")
     parser.add_argument("--summary", action="store_true", help="Print the public summary (the default).")
     parser.add_argument("--scheduled", action="store_true",
-                        help="Run at the configured UTC hour. Use LU_TASK_RETENTION_APPLY=1 (and LU_TASK_LOG_COMPRESS=1 for compression).")
+                        help="Run at the configured UTC hour. Use LU_TASK_RETENTION_APPLY=1 (and LU_TASK_LOG_COMPRESS=1 / LU_TASK_RETENTION_BACKUP_ARTIFACTS=1).")
     parser.add_argument("--receipt", type=Path, help="Create a private JSON receipt at a new path in report-only mode.")
     parser.add_argument("--code-sha", help="Full Git commit SHA of the code running a private receipt.")
     args = parser.parse_args(argv)
@@ -1493,13 +1845,16 @@ def main(argv: list[str] | None = None) -> int:
             )
     apply = args.apply
     compress = args.compress_logs
+    backup_artifacts = args.expire_backed_up_artifacts
     if args.scheduled:
         try:
             hour = int(os.environ.get("LU_TASK_RETENTION_HOUR_UTC", str(DEFAULT_NIGHTLY_HOUR_UTC)))
             apply_value = os.environ.get("LU_TASK_RETENTION_APPLY", "0")
             compress_value = os.environ.get("LU_TASK_LOG_COMPRESS", "0")
+            backup_value = os.environ.get("LU_TASK_RETENTION_BACKUP_ARTIFACTS", "0")
             if (not 0 <= hour <= 23 or apply_value not in {"0", "1"} or compress_value not in {"0", "1"}
-                    or args.apply or args.compress_logs):
+                    or backup_value not in {"0", "1"}
+                    or args.apply or args.compress_logs or args.expire_backed_up_artifacts):
                 raise ValueError("invalid nightly retention settings")
         except ValueError:
             _journal(SweepResult(withheld="settings", errors=1), apply=False, started=started)
@@ -1508,6 +1863,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         apply = apply_value == "1"
         compress = apply and compress_value == "1"
+        backup_artifacts = apply and backup_value == "1"
+    backup_manifest = args.backup_manifest or _env_path("LU_TASK_RESULTS_BACKUP_MANIFEST") if backup_artifacts else None
+    backup_deletion_log = args.backup_deletion_log or _env_path("LU_TASK_RESULTS_BACKUP_DELETION_LOG") if backup_artifacts else None
+    media_release_list = args.media_release_list or _env_path("LU_TASK_RESULTS_MEDIA_RELEASE_LIST") if backup_artifacts else None
     try:
         result = sweep(
             tasks_dir(),
@@ -1520,6 +1879,10 @@ def main(argv: list[str] | None = None) -> int:
             apply=apply,
             compress=compress,
             compress_min_bytes=compress_min_bytes,
+            backup_artifacts=backup_artifacts,
+            backup_manifest=backup_manifest,
+            backup_deletion_log=backup_deletion_log,
+            media_release_list=media_release_list,
         )
     except (OSError, ValueError, RuntimeError, OverflowError) as error:
         result = SweepResult(withheld="task_inventory", errors=1, withheld_error=_error_code(error))
@@ -1533,7 +1896,8 @@ def main(argv: list[str] | None = None) -> int:
                     "retire_refusals": settings.get("retire_refusals", False),
                     "compress_tracker_logs": comp_cfg.get("compress_tracker_logs", True),
                     "inputs_days": args.inputs_age_days, "compress_days": compress_age_days,
-                    "compress_min_bytes": compress_min_bytes, "compress_logs": compress, "apply": apply,
+                    "compress_min_bytes": compress_min_bytes, "compress_logs": compress,
+                    "backup_artifacts": backup_artifacts, "apply": apply,
                 }
                 json.dump(_receipt(result, as_of, args.code_sha, receipt_settings), stream, sort_keys=True)
                 stream.write("\n")

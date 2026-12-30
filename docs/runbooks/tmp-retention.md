@@ -28,9 +28,10 @@ git show HEAD:lu_machinery/packaging/systemd/learn-ukrainian-tmp-sweep.service |
 
 - The [task retention pass](#dispatch-stdout-and-stderr-log-expiry-1206) checks
   its own schedule. For a nonempty `<task-id>.artifacts/` directory, expiry
-  also needs proof that every file is published or reproducible. One unique
-  file or a failed check keeps the directory. Inspect the dry-run reasons
-  before deciding what still needs publication.
+  also needs proof that every file is published or reproducible, or (when
+  explicitly enabled) proof from a COMPLETE weekly backup manifest kept at
+  least 28 more days. One unique file or a failed check keeps the directory.
+  Inspect the dry-run reasons before deciding what still needs publication.
 - The batch state report measures staleness. Only the separate
   `--batch-state` sweep expires explicitly covered scratch.
 - The system temp sweep purges expired quarantine entries, quarantines newly
@@ -996,6 +997,64 @@ affected tasks. Keep it private.
 These totals are separate from whole-entry expiry. Apply uses the existing
 retention switch and also runs normal expiry. Removed test folders have no
 recovery copy.
+
+#### Backed-up results folders (#3198)
+
+An off-by-default second rule lets `<task-id>.artifacts/` leave when a local
+COMPLETE weekly backup manifest proves the folder can still be fetched back for
+at least 28 more days. With the switch off, retention behaves identically to
+the existing publication-only rule.
+
+**Switch (off by default).** Opt in manually with
+`--expire-backed-up-artifacts --backup-manifest <path>` (or
+`LU_TASK_RESULTS_BACKUP_MANIFEST`). Scheduled runs (`--scheduled`) opt in only
+when both `LU_TASK_RETENTION_APPLY=1` and
+`LU_TASK_RETENTION_BACKUP_ARTIFACTS=1` (default `0`). Only the debt lead with
+`claude-cto`'s yes switches it on.
+
+```bash
+.venv/bin/python -m lu_machinery.maintenance.task_log_retention \
+  --expire-backed-up-artifacts --backup-manifest <path-to-manifest.json>
+```
+
+**Checks.** The sweep reads only the local manifest (`lu.offsite_backup.task_results.v1`,
+no backup login, `O_NOFOLLOW`) and requires `complete: true`, `status: "COMPLETE"`,
+`folders_pending: 0`, `incomplete_reason: null`, `folders_listed == folders_total == len(folders)`,
+matching `tasks_root`, and top-level `snapshot_started` at most 72 hours old. Any
+missing, unreadable, incomplete, wrong-root, invalid or stale manifest releases
+nothing, exits `1`, and reports why in `backup_manifest=` and `held_by_reason=`.
+A folder leaves as `backed_up_weekly` only when:
+
+- Every task record is settled and present (`task_record_missing` keeps orphans).
+  Whoever is not clearly a worker (`mode` in `read-only`/`workspace-write`,
+  `rules_seat` absent or `"worker"`, no lead signs — never by task-name pattern)
+  counts as a lead (183 days, `lead_too_recent`). Media use the same 7-day floor.
+- Only `.artifacts/` waives mere tracker mentions; purposeful links
+  (`driver_state.link`, `kind='task'`) still hold `.artifacts/`, and mere
+  mentions still hold the record, order, answer and logs. Any living task
+  order/record naming `<task-id>.artifacts` (`living_task_reference`) or
+  unreadable handoff (`handoff_unreadable`) holds the folder.
+- The folder entry has `weekly: true` (Sunday local date, `keep_weekly >= 1`),
+  `excluded: []`, `snapshot_started` strictly after the task's latest
+  `finished_at` and newest file change, and >=28 days remaining under both
+  `kept_until` and the policy-recomputed date across week changes.
+- Its `lu.dir_tree_sha256.v1` digest (UTF-8 byte order of relative POSIX paths),
+  file count and bytes match, and are re-verified under the task/archive locks
+  right before deletion.
+- Tasks ended before `2026-12-31T00:00:00Z` with >5 MB of film, sound, pictures,
+  PDF (signature first, then extension) or unknown binaries stay
+  (`media_lead_approval_required`) unless named in `--media-release-list` /
+  `LU_TASK_RESULTS_MEDIA_RELEASE_LIST` (`task-results-media-releases.v1`) and
+  free of `batch_state_retention.json` holds.
+- With the switch on, the `.json` record stays at least as long as `.artifacts/`
+  (`results_folder_present`).
+
+**Private deletion log.** Before deleting a backed-up folder, `--apply` appends
+and fsyncs mode `0600` JSONL (`event`: `"before"`, then `"released"` or `"failed"`)
+to `<batch_state>/task_results_backup_deletions.jsonl` (`--backup-deletion-log` /
+`LU_TASK_RESULTS_BACKUP_DELETION_LOG`) with `task`, `path`, `snapshot`, `time`,
+`files`, `size` and `sha256`. Nothing cleans this log, and private task names
+never enter the public journal line.
 
 #### Lossless compression of settled logs (#3169)
 

@@ -12,6 +12,7 @@ import subprocess
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -942,3 +943,381 @@ def prove_reclaimable_artifacts(parent_fd: int, name: str, path: Path, *, roots:
     finally:
         if root_fd is not None:
             os.close(root_fd)
+
+
+BACKUP_MANIFEST_SCHEMA = "lu.offsite_backup.task_results.v1"
+BACKUP_DIGEST_FORMAT = "lu.dir_tree_sha256.v1"
+MEDIA_RELEASE_LIST_SCHEMA = "task-results-media-releases.v1"
+_HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
+_RFC3339_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\Z")
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
+_BACKUP_JSON_MAX_DEPTH = 64  # not-a-parameter: fixed JSON depth bound for local backup manifest
+_BACKUP_MANIFEST_MAX_BYTES = 64 * 1024 * 1024  # not-a-parameter: local manifest read safety cap
+_MEDIA_RELEASE_LIST_MAX_BYTES = 4 * 1024 * 1024  # not-a-parameter: local media release list read safety cap
+_MEDIA_PROBE_BYTES = 8192  # not-a-parameter: header bytes inspected for media content signature
+BACKUP_MANIFEST_MAX_AGE_SECONDS = 72 * 3600  # not-a-parameter: 72-hour backup manifest freshness limit (#3198)
+BACKUP_MIN_FETCHBACK_DAYS = 28  # not-a-parameter: council-approved 28-day fetch-back guarantee (#3198)
+BACKUP_CLOCK_SKEW_SECONDS = 300  # not-a-parameter: 5-minute clock skew guard on backup timestamps
+LEAD_RESULTS_AGE_DAYS = 183  # not-a-parameter: six-month lead results retention floor (#3198)
+MEDIA_HOLD_THRESHOLD_BYTES = 5_000_000  # not-a-parameter: council-approved 5 MB pre-rule media hold threshold (#3198)
+MEDIA_RULE_CUTOFF_UTC = datetime(2026, 12, 31, 0, 0, 0, tzinfo=UTC)  # not-a-parameter: pre-rule media cutoff date (#3198)
+
+_MEDIA_SUFFIXES = frozenset({
+    ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".flv", ".mpg", ".mpeg", ".ts", ".m2ts", ".3gp", ".3g2", ".ogv",
+    ".mp3", ".wav", ".ogg", ".oga", ".opus", ".flac", ".m4a", ".m4b", ".aac", ".wma", ".aiff", ".aif", ".mid", ".midi", ".amr",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".avif", ".heic", ".heif", ".svg", ".svgz", ".ico", ".psd", ".raw", ".cr2", ".nef", ".dng",
+    ".pdf",
+})
+_MEDIA_MAGIC = (
+    b"%PDF-", b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"II*\x00", b"MM\x00*",
+    b"\x00\x00\x01\x00", b"\x00\x00\x02\x00", b"OggS", b"fLaC", b"ID3", b"MThd", b"\x1a\x45\xdf\xa3",
+    b"FLV\x01", b"\x30\x26\xb2\x75\x8e\x66\xcf\x11", b"\x00\x00\x01\xba", b"\x00\x00\x01\xb3", b"8BPS",
+)
+_NON_MEDIA_BINARY_PREFIXES = (
+    b"\x1f\x8b", b"\x28\xb5\x2f\xfd", b"\xfd7zXZ\x00", b"BZh", b"SQLite format 3\x00",
+    b"# v2 git bundle\n", b"# v3 git bundle\n", b"PACK", b"\xfftOc", b"\x7fELF", b"PAR1",
+)
+
+
+@dataclass(frozen=True)
+class BackupRetentionPolicy:
+    keep_daily: int
+    keep_weekly: int
+    prune_weekday: int
+
+
+@dataclass(frozen=True)
+class BackupFolderEntry:
+    snapshot: str
+    snapshot_started: datetime
+    kept_until: date
+    weekly: bool
+    files: int
+    bytes: int
+    sha256: str
+    excluded: tuple[dict[str, Any], ...] = ()
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class BackupManifest:
+    snapshot: str = ""
+    snapshot_started: datetime | None = None
+    generated_at: datetime | None = None
+    kept_until: date | None = None
+    retention_policy: BackupRetentionPolicy | None = None
+    folders: Mapping[str, BackupFolderEntry] = field(default_factory=dict)
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class MediaReleaseList:
+    approved: frozenset[str] = frozenset()
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class DirTreeDigest:
+    files: int
+    total_bytes: int
+    sha256: str
+    newest_change: float
+    media_bytes: int
+
+
+@dataclass(frozen=True)
+class BackupArtifactProof:
+    reclaimable: bool
+    reason: str
+    snapshot: str = ""
+    snapshot_started: datetime | None = None
+    files: int = 0
+    total_bytes: int = 0
+    sha256: str = ""
+    media_bytes: int = 0
+    fingerprint: tuple[tuple[str, tuple[int, ...]], ...] = ()
+
+
+def _parse_rfc3339(value: object) -> datetime | None:
+    if not isinstance(value, str) or _RFC3339_RE.fullmatch(value) is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _parse_iso_date(value: object) -> date | None:
+    if not isinstance(value, str) or _ISO_DATE_RE.fullmatch(value) is None:
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def safe_backup_kept_until(snapshot_started: datetime, policy: BackupRetentionPolicy) -> date:
+    """Last full UTC calendar date (inclusive) guaranteed to survive restic forget across week changes."""
+    snap_date = snapshot_started.date()
+    daily_until = snap_date + timedelta(days=max(0, policy.keep_daily - 1))
+    weekly_until = snap_date + timedelta(days=(policy.keep_weekly - 1) * 7) if snap_date.weekday() == 6 and policy.keep_weekly >= 1 else daily_until
+    kept_local = max(daily_until, weekly_until)
+    first_unprotected_utc = (
+        datetime(kept_local.year, kept_local.month, kept_local.day, tzinfo=snapshot_started.tzinfo)
+        + timedelta(days=1)  # not-a-parameter: next calendar day midnight boundary
+    ).astimezone(UTC)
+    return first_unprotected_utc.date() - timedelta(days=1)  # not-a-parameter: inclusive calendar date offset
+
+
+def backup_fetchback_sufficient(kept_until: date, *, as_of: datetime, min_days: int = BACKUP_MIN_FETCHBACK_DAYS) -> bool:
+    """True iff the inclusive UTC date ``kept_until`` remains fetchable for at least ``min_days`` past ``as_of``."""
+    end_exclusive = datetime(kept_until.year, kept_until.month, kept_until.day, tzinfo=UTC) + timedelta(days=1)  # not-a-parameter: exclusive UTC end-of-day boundary
+    return end_exclusive >= as_of.astimezone(UTC) + timedelta(days=min_days)
+
+
+def _read_regular_json(path: Path, *, max_bytes: int, max_depth: int) -> tuple[Any, str | None]:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "unreadable"
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+                return None, "unreadable"
+            raw = stream.read(max_bytes + 1)
+    except OSError:
+        return None, "unreadable"
+    if len(raw) > max_bytes:
+        return None, "unreadable"
+    try:
+        return json_depth.loads(raw, max_depth=max_depth), None
+    except (ValueError, RecursionError):
+        return None, "unreadable"
+
+
+def load_backup_manifest(path: Path | None, *, as_of: datetime, tasks_root: Path) -> BackupManifest:
+    """Read and validate the local COMPLETE backup manifest; fail closed with an explicit reason."""
+    if path is None:
+        return BackupManifest(error="backup_manifest_missing")
+    data, read_err = _read_regular_json(path, max_bytes=_BACKUP_MANIFEST_MAX_BYTES, max_depth=_BACKUP_JSON_MAX_DEPTH)
+    if read_err == "missing":
+        return BackupManifest(error="backup_manifest_missing")
+    if read_err is not None or not isinstance(data, dict):
+        return BackupManifest(error="backup_manifest_unreadable")
+    if data.get("schema") != BACKUP_MANIFEST_SCHEMA or data.get("digest_format") != BACKUP_DIGEST_FORMAT:
+        return BackupManifest(error="backup_manifest_invalid")
+    pending, total, listed, folders_raw = data.get("folders_pending"), data.get("folders_total"), data.get("folders_listed"), data.get("folders")
+    if (data.get("complete") is not True or data.get("status") != "COMPLETE" or data.get("incomplete_reason") is not None
+            or type(pending) is not int or pending != 0 or type(total) is not int or type(listed) is not int
+            or total < 0 or listed < 0 or not isinstance(folders_raw, dict) or listed != len(folders_raw) or total != listed):
+        return BackupManifest(error="backup_manifest_incomplete")
+    raw_root = data.get("tasks_root")
+    if not isinstance(raw_root, str) or not raw_root:
+        return BackupManifest(error="backup_manifest_invalid")
+    try:
+        if os.path.realpath(raw_root) != os.path.realpath(tasks_root):
+            return BackupManifest(error="backup_manifest_wrong_root")
+    except OSError:
+        return BackupManifest(error="backup_manifest_wrong_root")
+    snapshot, snapshot_started = data.get("snapshot"), _parse_rfc3339(data.get("snapshot_started"))
+    generated_at, kept_until, policy_raw = _parse_rfc3339(data.get("generated_at")), _parse_iso_date(data.get("kept_until")), data.get("retention_policy")
+    if (not isinstance(snapshot, str) or _HEX64_RE.fullmatch(snapshot) is None
+            or snapshot_started is None or generated_at is None or kept_until is None or not isinstance(policy_raw, dict)):
+        return BackupManifest(error="backup_manifest_invalid")
+    kd, kw, pw = policy_raw.get("keep_daily"), policy_raw.get("keep_weekly"), policy_raw.get("prune_weekday")
+    if type(kd) is not int or type(kw) is not int or type(pw) is not int or kd < 0 or kw < 0 or not 0 <= pw <= 6:
+        return BackupManifest(error="backup_manifest_invalid")
+    as_of_utc, snap_utc, gen_utc = as_of.astimezone(UTC), snapshot_started.astimezone(UTC), generated_at.astimezone(UTC)
+    skew = timedelta(seconds=BACKUP_CLOCK_SKEW_SECONDS)
+    if gen_utc < snap_utc or snap_utc > as_of_utc + skew or gen_utc > as_of_utc + skew:
+        return BackupManifest(error="backup_manifest_invalid")
+    if (as_of_utc - snap_utc).total_seconds() > BACKUP_MANIFEST_MAX_AGE_SECONDS:
+        return BackupManifest(error="backup_manifest_stale")
+    policy = BackupRetentionPolicy(keep_daily=kd, keep_weekly=kw, prune_weekday=pw)
+    parsed_folders: dict[str, BackupFolderEntry] = {}
+    for key, row in folders_raw.items():
+        if not isinstance(key, str) or not key or key.startswith("/") or key.endswith("/") or "\x00" in key or ".." in Path(key).parts:
+            return BackupManifest(error="backup_manifest_invalid")
+        if not isinstance(row, dict):
+            parsed_folders[key] = BackupFolderEntry("", snapshot_started, kept_until, False, 0, 0, "", (), "backup_entry_invalid")
+            continue
+        f_snap, f_started, f_kept = row.get("snapshot"), _parse_rfc3339(row.get("snapshot_started")), _parse_iso_date(row.get("kept_until"))
+        f_weekly, f_files, f_bytes, f_sha, f_excl = row.get("weekly"), row.get("files"), row.get("bytes"), row.get("sha256"), row.get("excluded")
+        if (not isinstance(f_snap, str) or _HEX64_RE.fullmatch(f_snap) is None or f_started is None or f_kept is None
+                or type(f_weekly) is not bool or type(f_files) is not int or f_files < 0
+                or type(f_bytes) is not int or f_bytes < 0 or not isinstance(f_sha, str) or _HEX64_RE.fullmatch(f_sha) is None
+                or not isinstance(f_excl, list) or any(not isinstance(item, dict) for item in f_excl)):
+            parsed_folders[key] = BackupFolderEntry("", snapshot_started, kept_until, False, 0, 0, "", (), "backup_entry_invalid")
+            continue
+        parsed_folders[key] = BackupFolderEntry(f_snap, f_started, f_kept, f_weekly, f_files, f_bytes, f_sha, tuple(f_excl))
+    return BackupManifest(snapshot, snapshot_started, generated_at, kept_until, policy, parsed_folders)
+
+
+def load_media_release_list(path: Path | None) -> MediaReleaseList:
+    """Read an explicit lead-approval list for pre-rule >5 MB media folders; absent means none approved."""
+    if path is None:
+        return MediaReleaseList()
+    data, read_err = _read_regular_json(path, max_bytes=_MEDIA_RELEASE_LIST_MAX_BYTES, max_depth=_BACKUP_JSON_MAX_DEPTH)
+    if read_err is not None or not isinstance(data, dict) or data.get("schema") != MEDIA_RELEASE_LIST_SCHEMA or not isinstance(data.get("releases"), list):
+        return MediaReleaseList(error="media_release_list_invalid")
+    approved: set[str] = set()
+    for item in data["releases"]:
+        name = item if isinstance(item, str) else (item.get("path") or item.get("task")) if isinstance(item, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            return MediaReleaseList(error="media_release_list_invalid")
+        approved.add(name.strip())
+    return MediaReleaseList(approved=frozenset(approved))
+
+
+def _is_plain_utf8(head: bytes) -> bool:
+    if b"\x00" in head:
+        return False
+    try:
+        head.decode("utf-8")
+        return True
+    except UnicodeDecodeError as exc:
+        return exc.start >= max(0, len(head) - 3)
+
+
+def _is_media_file(name: str, head: bytes, size: int) -> bool:
+    """Classify film, sound, pictures, PDF, and unknown binary files (signature first, else suffix)."""
+    if head.startswith(_MEDIA_MAGIC):
+        return True
+    if len(head) >= 12 and (
+        (head[:4] == b"RIFF" and head[8:12] in {b"WEBP", b"WAVE", b"AVI "})
+        or (head[:4] == b"FORM" and head[8:12] in {b"AIFF", b"AIFC"})
+        or head[4:8] == b"ftyp"
+    ):
+        return True
+    if len(head) >= 14 and head[:2] == b"BM" and head[6:10] == b"\x00\x00\x00\x00":
+        return True
+    if Path(name).suffix.casefold() in _MEDIA_SUFFIXES:
+        return True
+    if size <= 0 or _is_plain_utf8(head):
+        return False
+    return not (head.startswith(_NON_MEDIA_BINARY_PREFIXES) or (len(head) >= 12 and head[8:12] == b"DUCK"))
+
+
+def dir_tree_digest(dir_fd: int, *, device: int, mount_id: int) -> DirTreeDigest:
+    """Compute canonical ``lu.dir_tree_sha256.v1`` digest and media size via descriptor-safe walk."""
+    from lu_machinery.common.task_scratch import fd_mount_id
+
+    root_info = os.fstat(dir_fd)
+    if root_info.st_dev != device or fd_mount_id(dir_fd) != mount_id:
+        raise ValueError("unsafe_artifact_entry")
+    entries: list[tuple[bytes, bytes]] = []
+    files = total_bytes = media_bytes = 0
+    newest_change = root_info.st_mtime
+
+    def walk(cur_fd: int, prefix: str) -> None:
+        nonlocal files, total_bytes, media_bytes, newest_change
+        for name in sorted(os.listdir(cur_fd)):
+            info = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
+            if info.st_dev != device or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+                raise ValueError("unsafe_artifact_entry")
+            rel = f"{prefix}/{name}" if prefix else name
+            rel_bytes = rel.encode("utf-8", "strict")
+            if stat.S_ISDIR(info.st_mode):
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                try:
+                    held = os.fstat(child)
+                    if _file_identity(held) != _file_identity(info) or fd_mount_id(child) != mount_id:
+                        raise ValueError("unsafe_artifact_entry")
+                    newest_change = max(newest_change, held.st_mtime, held.st_ctime)
+                    entries.append((rel_bytes, b"dir\x00" + rel_bytes + b"\x00"))
+                    walk(child, rel)
+                finally:
+                    os.close(child)
+            else:
+                with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cur_fd), "rb") as fh:
+                    before = os.fstat(fh.fileno())
+                    if not stat.S_ISREG(before.st_mode) or _file_identity(before) != _file_identity(info):
+                        raise ValueError("unsafe_artifact_entry")
+                    file_hash, size, head = hashlib.sha256(), 0, b""
+                    while chunk := fh.read(_ARTIFACT_HASH_CHUNK):
+                        if not head:
+                            head = chunk[:_MEDIA_PROBE_BYTES]
+                        size += len(chunk)
+                        file_hash.update(chunk)
+                    if _file_identity(os.fstat(fh.fileno())) != _file_identity(before) or size != before.st_size:
+                        raise ValueError("artifact_changed_during_hash")
+                newest_change = max(newest_change, before.st_mtime, before.st_ctime)
+                files += 1
+                total_bytes += size
+                if _is_media_file(name, head, size):
+                    media_bytes += size
+                entries.append((
+                    rel_bytes,
+                    b"file\x00" + rel_bytes + b"\x00" + str(size).encode("ascii") + b"\x00" + file_hash.hexdigest().encode("ascii") + b"\x00",
+                ))
+
+    walk(dir_fd, "")
+    entries.sort(key=lambda item: item[0])
+    tree_hash = hashlib.sha256(BACKUP_DIGEST_FORMAT.encode("ascii") + b"\x00")
+    for _, record in entries:
+        tree_hash.update(record)
+    return DirTreeDigest(files, total_bytes, tree_hash.hexdigest(), newest_change, media_bytes)
+
+
+def prove_backed_up_artifacts(
+    parent_fd: int, name: str, rel_folder_key: str, *, task_id: str, manifest: BackupManifest,
+    media_releases: MediaReleaseList, as_of: datetime, newest_finished: datetime,
+    earliest_finished: datetime, expected_dev: int, expected_mount: int,
+) -> BackupArtifactProof:
+    """Prove a settled task's ``.artifacts`` folder matches a COMPLETE weekly backup kept >=28 more days."""
+    from lu_machinery.common.task_scratch import fd_mount_id
+
+    if manifest.error is not None:
+        return BackupArtifactProof(False, manifest.error)
+    if manifest.snapshot_started is None or manifest.retention_policy is None:
+        return BackupArtifactProof(False, "backup_manifest_invalid")
+    folder = manifest.folders.get(rel_folder_key)
+    if folder is None:
+        return BackupArtifactProof(False, "backup_folder_missing")
+    if folder.error is not None:
+        return BackupArtifactProof(False, folder.error)
+    if folder.excluded:
+        return BackupArtifactProof(False, "backup_has_excluded_files")
+    if not folder.weekly or folder.snapshot_started.weekday() != 6 or manifest.retention_policy.keep_weekly < 1:
+        return BackupArtifactProof(False, "backup_not_weekly")
+    if folder.snapshot_started.astimezone(UTC) > manifest.snapshot_started.astimezone(UTC):
+        return BackupArtifactProof(False, "backup_entry_invalid")
+    effective_until = min(folder.kept_until, safe_backup_kept_until(folder.snapshot_started, manifest.retention_policy))
+    if not backup_fetchback_sufficient(effective_until, as_of=as_of):
+        return BackupArtifactProof(False, "backup_fetchback_too_short")
+    if folder.snapshot_started.timestamp() <= newest_finished.timestamp():
+        return BackupArtifactProof(False, "backup_predates_task_end")
+    root_fd: int | None = None
+    try:
+        root_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        if os.fstat(root_fd).st_dev != expected_dev or fd_mount_id(root_fd) != expected_mount:
+            return BackupArtifactProof(False, "artifact_proof_failed")
+        fp_before = artifact_tree_fingerprint(root_fd, device=expected_dev, mount_id=expected_mount)
+        digest = dir_tree_digest(root_fd, device=expected_dev, mount_id=expected_mount)
+        fp_after = artifact_tree_fingerprint(root_fd, device=expected_dev, mount_id=expected_mount)
+        if fp_after != fp_before:
+            return BackupArtifactProof(False, "backup_folder_changed")
+    except ValueError as exc:
+        return BackupArtifactProof(False, "backup_folder_changed" if str(exc) == "artifact_changed_during_hash" else "artifact_proof_failed")
+    except (OSError, RecursionError):
+        return BackupArtifactProof(False, "artifact_proof_failed")
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
+    if digest.newest_change >= folder.snapshot_started.timestamp():
+        return BackupArtifactProof(False, "backup_predates_file_change")
+    if digest.files != folder.files or digest.total_bytes != folder.bytes or digest.sha256 != folder.sha256:
+        return BackupArtifactProof(False, "backup_digest_mismatch")
+    if earliest_finished.astimezone(UTC) < MEDIA_RULE_CUTOFF_UTC and digest.media_bytes > MEDIA_HOLD_THRESHOLD_BYTES:
+        if media_releases.error is not None:
+            return BackupArtifactProof(False, media_releases.error)
+        if task_id not in media_releases.approved and rel_folder_key not in media_releases.approved:
+            return BackupArtifactProof(False, "media_lead_approval_required")
+    return BackupArtifactProof(
+        True, "backed_up_weekly", folder.snapshot, folder.snapshot_started,
+        digest.files, digest.total_bytes, digest.sha256, digest.media_bytes, fp_after,
+    )
