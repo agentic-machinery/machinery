@@ -208,7 +208,7 @@ class CompactionResult:
     damaged_lines: tuple[int, ...] = ()
 
 
-def _sweep_record(line: bytes, *, pack: bool = True) -> Any:
+def _sweep_record(line: bytes, *, pack: bool = True, strict: bool = False) -> Any:
     """Decode large writer-produced manifests in batches. Other layouts use the ordinary reader."""
     marker = b',"manifest":['
     start = line.find(marker)
@@ -237,7 +237,21 @@ def _sweep_record(line: bytes, *, pack: bool = True) -> Any:
                 return record
         except (ValueError, RecursionError):
             pass
-    return json_depth.loads(line.decode("utf-8", errors="replace"), max_depth=json_depth.MAX_DEPTH_CEILING)
+    text = line.decode("utf-8") if strict else line.decode("utf-8", errors="replace")
+    return json_depth.loads(text, max_depth=json_depth.MAX_DEPTH_CEILING)
+
+
+def _format_line_ranges(lines: tuple[int, ...]) -> str:
+    parts: list[str] = []
+    start = end = lines[0]
+    for n in lines[1:]:
+        if n == end + 1:
+            end = n
+        else:
+            parts.append(str(start) if start == end else f"{start}-{end}")
+            start = end = n
+    parts.append(str(start) if start == end else f"{start}-{end}")
+    return ", ".join(parts)
 
 
 def _compact_line(entry: Entry) -> bytes:
@@ -347,7 +361,7 @@ class Ledger:
 
     def _compact_locked(self, min_reclaim_bytes: int) -> CompactionResult:
         try:
-            fd = os.open(self.path, os.O_RDONLY | _FILE_FLAGS)
+            fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK | _FILE_FLAGS)
         except FileNotFoundError:
             return CompactionResult(False, 0, 0, 0, 0)
         except OSError as error:
@@ -360,32 +374,44 @@ class Ledger:
                 bytes_before = info.st_size
                 if not bytes_before or (min_reclaim_bytes > 0 and bytes_before < min_reclaim_bytes):
                     return CompactionResult(False, bytes_before, bytes_before, 0, 0)
-                parsed, with_manifest, bad = [], set(), []
+                parsed, with_manifest, bad, pre_tainted = [], set(), [], set()
                 for lineno, raw in enumerate(handle, 1):
                     if raw in (b"\n", b"\r\n", b"\r"):
                         continue
                     try:
-                        rec = _sweep_record(raw, pack=False) if len(raw) > 4096 else json_depth.loads(raw.decode("utf-8", errors="replace"), max_depth=json_depth.MAX_DEPTH_CEILING)
+                        rec = _sweep_record(raw, pack=False, strict=True) if len(raw) > 4096 else json_depth.loads(raw.decode("utf-8"), max_depth=json_depth.MAX_DEPTH_CEILING)
+                    except UnicodeDecodeError:
+                        bad.append(lineno)
+                        with contextlib.suppress(ValueError, RecursionError):
+                            fallback = _sweep_record(raw, pack=False) if len(raw) > 4096 else json_depth.loads(raw.decode("utf-8", errors="replace"), max_depth=json_depth.MAX_DEPTH_CEILING)
+                            if isinstance(fallback, dict) and isinstance(fallback.get("ledger_id"), str):
+                                pre_tainted.add(fallback["ledger_id"])
+                        continue
                     except (ValueError, RecursionError):
                         bad.append(lineno)
                         continue
-                    if not (isinstance(rec, dict) and isinstance(rec.get("ledger_id"), str) and rec.get("event")) or (
-                        rec["event"] == "reconciled" and not isinstance(rec.get("outcome"), str)
-                    ):
+                    if not (isinstance(rec, dict) and isinstance(rec.get("ledger_id"), str) and rec.get("event")):
                         bad.append(lineno)
+                        continue
+                    if rec["event"] == "reconciled" and not isinstance(rec.get("outcome"), str):
+                        bad.append(lineno)
+                        pre_tainted.add(rec["ledger_id"])
                         continue
                     if rec["event"] == "quarantine" and ("manifest" in rec or "xattr_paths" in rec):
                         with_manifest.add(rec["ledger_id"])
                         rec.pop("manifest", None)
                         rec.pop("xattr_paths", None)
                     parsed.append((lineno, len(raw), rec))
-                fold_state: _FoldState = (parsed, set(), set(), {}, {}, {})
+                fold_state: _FoldState = (parsed, set(), pre_tainted, {}, {}, {})
                 entries, _ = self.entries(_fold_state=fold_state)
                 _, fold_bad, tainted, line_ids, counts, sizes = fold_state
                 damaged = tuple(sorted(set(bad) | fold_bad))
                 compactable = {
                     lid: _compact_line(e) for lid, e in entries.items()
-                    if e.state in TERMINAL_STATES and lid not in tainted and (counts[lid] > 1 or e.intent.get("compacted") is not True or lid in with_manifest)
+                    if e.state in TERMINAL_STATES
+                    and lid not in tainted
+                    and not (e.relocation and e.relocation.get("residue"))
+                    and (counts[lid] > 1 or e.intent.get("compacted") is not True or lid in with_manifest)
                 }
                 if not compactable or (min_reclaim_bytes > 0 and sum(sizes[lid] - len(ln) for lid, ln in compactable.items()) < min_reclaim_bytes):
                     return CompactionResult(False, bytes_before, bytes_before, 0, len(entries), damaged)
@@ -409,7 +435,7 @@ class Ledger:
                             out = compactable[lid]
                             emitted.add(lid)
                         else:
-                            out = raw if raw.endswith(b"\n") else raw + b"\n"
+                            out = raw
                         view = memoryview(out)
                         while view:
                             view = view[os.write(tmp_fd, view) :]
@@ -435,8 +461,7 @@ class Ledger:
         sync_directory(self.directory)
         self._synced = True
         if damaged:
-            shown = ", ".join(map(str, damaged[:10])) + ("..." if len(damaged) > 10 else "")
-            print(f"tmp-sweep ledger: kept {len(damaged)} damaged line(s) during compaction (lines {shown})", file=sys.stderr)
+            print(f"tmp-sweep ledger: kept {len(damaged)} damaged line(s) during compaction (lines {_format_line_ranges(damaged)})", file=sys.stderr)
         return CompactionResult(True, bytes_before, bytes_after, len(compactable), len(entries) - len(compactable), damaged)
 
     def append(self, record: dict[str, Any]) -> dict[str, Any]:
@@ -480,7 +505,7 @@ class Ledger:
 
     def _read(self, prefix: LedgerPrefix | None) -> tuple[list[dict[str, Any]], int]:
         try:
-            fd = os.open(self.path, os.O_RDONLY | _FILE_FLAGS)
+            fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK | _FILE_FLAGS)
         except FileNotFoundError:
             return [], 0
         except OSError as error:
@@ -490,6 +515,8 @@ class Ledger:
         digest = hashlib.sha256()
         try:
             with os.fdopen(fd, "rb") as handle:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise LedgerError("ledger is not a regular file")
                 # Only a read-only scheduled preview can supply a watch. An
                 # apply pass always verifies the bytes, even under the writer lock.
                 stamp = None
@@ -527,7 +554,12 @@ class Ledger:
                     except (ValueError, RecursionError):
                         malformed += 1
                         continue
-                    if isinstance(record, dict) and isinstance(record.get("ledger_id"), str) and record.get("event"):
+                    if (
+                        isinstance(record, dict)
+                        and isinstance(record.get("ledger_id"), str)
+                        and record.get("event")
+                        and not (record["event"] == "reconciled" and not isinstance(record.get("outcome"), str))
+                    ):
                         records.append(record)
                     else:
                         malformed += 1

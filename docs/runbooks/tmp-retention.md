@@ -653,8 +653,7 @@ be reclaimed from terminal entries (`purged`, `restored`, `returned`,
 `missing`, `at_origin`), the ledger compacts each terminal entry into one
 short `quarantine` line (`compacted: true`, `outcome`, path, owner, task,
 timestamps, sizes, file count, reason) without its `manifest` or `xattr_paths`.
-Held entries stay byte-identical; damaged lines are kept verbatim and their
-line numbers are named on stderr. Compaction writes a mode-0600 temporary file
+Held entries and relocated entries carrying copy residue stay byte-identical; damaged lines are kept verbatim and all their line numbers are named on stderr. Compaction writes a mode-0600 temporary file
 in the ledger directory, calls `fsync`, replaces `ledger.jsonl` atomically via
 `os.replace`, and syncs the directory. If a crash left
 a torn last line, the next write first ends it with a newline, so it stays
