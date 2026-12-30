@@ -15,6 +15,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -167,7 +168,15 @@ assert send("fleet-publish", question, "1" * 32) == 0
         assert {"Write", "Edit", "NotebookEdit"} <= set(flags[flags.index("--disallowedTools") + 1].split(","))
         assert not (view / "wb-test.artifacts").exists()  # The boundary owns creation and relaunch checks.
         assert {Path(flags[i + 1]) for i, flag in enumerate(flags) if flag == "--add-dir"} == {
-            view / "wb-test.artifacts", runtime_context.shared_root(), inputs,
+            write_boundary.scratch_tmp("wb-test"), view / "wb-test.artifacts", runtime_context.shared_root(), inputs,
+        }
+        from lu_machinery.dispatcher import output_schema
+
+        verdict_options = {"require_review_verdict": "True", **output_schema.bind_review_schema(None, checkout)}
+        verdict_spec = replace(spec, options=verdict_options)
+        verdict_flags = runtime_context.build(verdict_spec, env, placed_tasks=view if placed else None).argv[1:]
+        assert {Path(verdict_flags[i + 1]) for i, flag in enumerate(verdict_flags) if flag == "--add-dir"} == {
+            write_boundary.scratch_tmp("wb-test"), runtime_context.shared_root(), inputs,
         }
         script += """
 from pathlib import Path
