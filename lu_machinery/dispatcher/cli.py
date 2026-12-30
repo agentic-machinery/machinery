@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     import subprocess
 
     from lu_machinery.dispatcher.queue import Submission
+    from lu_machinery.dispatcher.seat_parent import Seat
     from lu_machinery.dispatcher.types import TaskSpec
 
 # The modules a command runs on, loaded when its code first runs and never for help or a usage error. They stay
@@ -879,8 +880,8 @@ def _resolve_priority(
     return None, None, False
 
 
-def _parent_linkage(task_id: str, queued_by: str | None = None) -> dict:
-    """The parent fields of a task dispatched from inside another task's run.
+def _parent_linkage(task_id: str, queued_by: str | None = None, seat: Seat | None = None) -> dict:
+    """The parent fields of a task dispatched from inside another task's run, or by a proved T3 Code ``seat``.
 
     A child of an orchestrator turn also names the turn's run nonce and stream, so the CTO can find
     it after a crash; a turn that is not running (settled or settling) dispatches nothing new. A start that
@@ -890,6 +891,8 @@ def _parent_linkage(task_id: str, queued_by: str | None = None) -> dict:
     from lu_machinery.dispatcher import ownership, store
     from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
 
+    if seat is not None:
+        return seat.linkage()
     parent = os.environ.get(ownership.TASK_ID_ENV)
     if not parent or parent == task_id:
         return {}
@@ -1111,6 +1114,26 @@ def _announce(task_id: str, run_nonce: str) -> None:
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
+def _seat_caller(args, ticket: dict | None) -> Seat | None:
+    """The T3 Code seat that dispatches. It is the initiator, whatever ``--initiator`` says.
+
+    Only the seat of the CTO's own stream is the CTO. No other seat gets the CTO's rights by a name.
+    """
+    from lu_machinery import cto_safe_mode
+    from lu_machinery.dispatcher import seat_parent
+
+    seat = seat_parent.caller(os.environ, ticket)
+    if seat is None:
+        return None
+    if args.initiator not in (None, seat.mailbox):
+        print(f"dispatcher: the initiator is this seat, {seat.mailbox}", file=sys.stderr)
+    args.initiator = seat.mailbox
+    if seat.mailbox != cto_safe_mode.CTO_SEAT and cto_safe_mode.is_cto_caller(os.environ):
+        for name in ("SESSION_SEAT", "SESSION_EPIC"):
+            os.environ.pop(name, None)
+    return seat
+
+
 def _dispatch(args, submission: Submission | None = None, *, worklist: dict | None = None, detached: bool = False) -> int:
     # One trace identity per dispatch, minted before anything of it exists: every refusal record, the admission hold,
     # the task record, the supervisor and a provider launched from ``child_env`` carry it. A dispatch started inside a traced run joins that trace
@@ -1147,6 +1170,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     from lu_machinery.review.language_lane import is_ukrainian_review
     from lu_machinery.telemetry import emit
 
+    ordering_seat = _seat_caller(args, submission.ticket if submission is not None else None)
     intake = vars(args).pop("worklist_intake", False)
     expected_digest = vars(args).pop("brief_sha256", None)
     if intake and (not args.dry_run or not args.task_card or not expected_digest or args.allow_open_dependency
@@ -1320,6 +1344,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             raw_task_inputs,
             env=os.environ,
             initiator=args.initiator,
+            seat=ordering_seat,
             repo_root=git.resolve_repo(args.repo)[0],
             existing_count=len(bound_inputs),
         )
@@ -1541,7 +1566,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         raise ValueError("task id already exists; choose a new task id")
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         queued_by = None if submission is None else submission.turn
-        linkage = _parent_linkage(task_id, queued_by)
+        linkage = _parent_linkage(task_id, queued_by, ordering_seat)
         author_span = linkage.pop("review_author_span", None)
         if args.mode == "read-only" and args.pr is not None and author_span is not None:
             refusal_context["review_author_span"] = author_span

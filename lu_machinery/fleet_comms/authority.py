@@ -455,10 +455,11 @@ def _load_recipient_roster() -> _RecipientRoster:
 def _recipient_standing(name: str, roster: _RecipientRoster, *, worker_only: bool = False) -> RecipientStanding:
     """Whether a drain will read ``name``: the one classifier every admission and removal path uses.
 
-    Registered names and dedicated supervisory and session inboxes already
-    have a drain. For other names, a verified alias is readable under its
-    stored name, even if its bare provider has no registered inbox. An
-    unreadable or changed alias source leaves these names unverified.
+    Registered names, dedicated supervisory and session inboxes and the
+    mailbox of a T3 Code seat that was started on this host already have a
+    drain. For other names, a verified alias is readable under its stored
+    name, even if its bare provider has no registered inbox. An unreadable or
+    changed alias source leaves these names unverified.
 
     ``not_registered`` and ``settled_task`` both need a complete roster (an
     incomplete one may hold the same name as a registered slot).
@@ -466,6 +467,14 @@ def _recipient_standing(name: str, roster: _RecipientRoster, *, worker_only: boo
     """
     if name in roster.registered or is_session_cto_recipient(name) or _SUPERVISORY_RECIPIENT_RE.fullmatch(name):
         return "registered"
+    if name.startswith("seat-"):
+        from lu_machinery.dispatcher import seat_parent
+
+        try:
+            if seat_parent.exists(name):
+                return "registered"
+        except (OSError, ValueError, RuntimeError):
+            return "unknown"
 
     from lu_machinery.agent_identity import resolve_recipient_alias
 
