@@ -53,6 +53,12 @@ from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
 from lu_machinery.common.scratch import ensure_scratch_root
 from lu_machinery.dispatcher import agy_sandbox
 from lu_machinery.dispatcher.agy_sandbox import REFUSED, Refused, _now, _remove, _write_private, _write_receipt
+from lu_machinery.dispatcher.environment import (
+    PLACED_BOUNDARY_KEY_ENV,
+    write_boundary_scratch_name,
+    write_boundary_scratch_path,
+    write_boundary_scratch_tmp,
+)
 from lu_machinery.dispatcher.providers import is_ukrainian_content_task
 from lu_machinery.ops.page_browser import HostBrowser, PageBrowserError
 from lu_machinery.review.language_lane import is_ukrainian_review
@@ -365,19 +371,27 @@ def draft_patch(task_file: Path) -> Path:
     return task_file.with_suffix(".patch")
 
 
-def scratch(task_id: str) -> Path:
-    if not _TASK_ID.fullmatch(task_id):
-        raise ValueError("write boundary: the task id is unsafe as a scratch name")
-    return ensure_scratch_root() / f"write-boundary-{task_id}"
+def scratch(task_id: str, *, placed_key: str | None = None) -> Path:
+    return ensure_scratch_root() / write_boundary_scratch_name(task_id, placed_key=placed_key)
 
 
-def discard(task_id: str) -> str | None:
+def scratch_tmp(task_id: str, *, placed_key: str | None = None) -> Path:
+    """The read-only boundary's private ``TMPDIR`` for ``task_id`` without creating any directory."""
+    return write_boundary_scratch_tmp(task_id, placed_key=placed_key)
+
+
+def discard(task_id: str, *, placed_key: str | None = None) -> str | None:
     """Remove the scratch of a launcher that was killed before its own cleanup; never raises."""
     try:
-        _remove(scratch(task_id))
+        _remove(write_boundary_scratch_path(task_id, placed_key=placed_key))
     except (OSError, ValueError) as exc:
         return f"{type(exc).__name__}: {exc}"[:300]
     return None
+
+
+def discard_placed(placed_key: str) -> str | None:
+    """Remove only one placed launch's ``placed-boundary-<h>-<n>`` scratch; never raises."""
+    return discard("placed", placed_key=placed_key)
 
 
 def credential_files(agent: str, env: dict[str, str]) -> list[Path]:
@@ -545,7 +559,7 @@ def declared_outputs(spec, invocation) -> list[Path]:
 
 def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
              placement_launch: int | None = None, placement_networks: tuple[str, ...] = (),
-             placement_state: Path | None = None) -> list[str]:
+             placement_state: Path | None = None, placed_key: str | None = None) -> list[str]:
     """The argv that runs ``invocation.argv`` inside the write boundary."""
     command = invocation.argv
     placed_agy = placement_launch is not None and spec.agent == "agy"
@@ -562,7 +576,8 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
         raise ValueError(f"write_boundary_refused: the {spec.agent} executable was not found")
     argv = [
         sys.executable, "-I", "-c", _BOOTSTRAP, str(machinery_path("dispatcher/write_boundary.py").parents[2]),
-        "--task-id", spec.task_id, "--worktree", str(spec.worktree), "--scratch", str(scratch(spec.task_id)),
+        "--task-id", spec.task_id, "--worktree", str(spec.worktree),
+        "--scratch", str(scratch(spec.task_id, placed_key=placed_key)),
         "--receipt", str(receipt_file(task_file)), "--mode", spec.mode,
     ]
     for path in declared_outputs(spec, invocation):
@@ -2676,17 +2691,22 @@ class _Boundary:
         env = {key: value for key, value in self.args.provider_env.items()
                if key not in {"SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "TMUX", "TMUX_PANE"}
                and not _github_credential_variable(key)}
-        # The bwrap argv selects the projection. Never forward the source path.
+        # The bwrap argv selects the projection. Never forward the source path or internal scratch key.
         env.pop(host_context.CONTEXT_ENV, None)
+        env.pop(PLACED_BOUNDARY_KEY_ENV, None)
         if gemini_key is not None:
             env.pop(opencode_provider.GEMINI_ACCOUNTS_FILE_ENV, None)
         (tmp / "scratch").mkdir(mode=0o700)
         (tmp / "run").mkdir(mode=0o700)
+        (tmp / "task").mkdir(mode=0o700)
         # The namespace has no DNS or route out; Node's own fetch uses the forwarder's proxy only when told to.
-        # The host's task scratch (/var/tmp/<task-id>) is read-only inside, so it moves under TMPDIR too; the worker
-        # still creates it on demand, and it goes with the boundary's private scratch.
+        # The host's task scratch (/var/tmp/<task-id>) is read-only inside, so it moves under TMPDIR too,
+        # pre-created so reviewers can use $LU_TASK_SCRATCH immediately, and goes with the boundary's scratch.
         env.update(TMPDIR=str(runtime), LU_SCRATCH_ROOT=str(runtime / "scratch"), XDG_RUNTIME_DIR=str(runtime / "run"),
                    LU_TASK_SCRATCH=str(runtime / "task"), GIT_TERMINAL_PROMPT="0", NODE_USE_ENV_PROXY="1", **{BROKER_ENV: _BROKER_INSIDE})
+        if login is not None:
+            # Native Claude/Bun consult these before the generic TMPDIR fallback (review/isolation.py).
+            env.update(CLAUDE_CODE_TMPDIR=str(runtime), CLAUDE_TMPDIR=str(runtime), BUN_TMPDIR=str(runtime))
         env["PATH"] = str(boundary / "bin") + os.pathsep + env.get("PATH", os.defpath)
         if agy_home is not None:
             from lu_machinery.agent_runtime import agy_accounts

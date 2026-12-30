@@ -308,7 +308,7 @@ class Hands(placement.InProcessHands):
             (shims / "git").write_text("#!/bin/sh\n")
             (shims / "git").chmod(0o755)
             monkeypatch.setenv(peer_relay.RELAY_ENV, "main-fleet")
-            monkeypatch.setattr(worker, "_build_invocation", lambda spec, *, placed_tasks: Invocation(
+            monkeypatch.setattr(worker, "_build_invocation", lambda spec, *, placed_tasks, placed_boundary_key=None: Invocation(
                 [sys.executable, *([] if self.write is None else [str(spec.final_file)])],
                 spec.prompt_file.read_bytes(), {"PATH": str(shims)}, spec.final_file))
             monkeypatch.setattr(worker.providers, "read_only_refusal", lambda *_: None)
@@ -4426,7 +4426,7 @@ def test_run_placed_provider_passes_agy_activity_observer_to_communicate(tmp_pat
     monkeypatch.setattr(worker, "_push_gate_refusal", lambda *_a, **_kw: None)
     monkeypatch.setattr(worker, "_admit_invocation", lambda _spec, inv, _rec: inv)
     monkeypatch.setattr(worker, "_placed_write_invocation", lambda inv, _wt: inv)
-    monkeypatch.setattr(worker, "_build_invocation", lambda spec, *, placed_tasks: Invocation(
+    monkeypatch.setattr(worker, "_build_invocation", lambda spec, *, placed_tasks, placed_boundary_key=None: Invocation(
         ["agy", "--log-file", str(log_file)], b"prompt", {}, spec.final_file,
     ))
     from lu_machinery.dispatcher import checks as dispatcher_checks

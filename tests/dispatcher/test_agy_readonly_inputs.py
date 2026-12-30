@@ -427,6 +427,7 @@ def test_read_only_agy_cannot_read_sibling_task_records(tmp_path, monkeypatch, c
     hook = '"$LU_PYTHON" -I -m lu_machinery.agent_runtime.agy_hook_config --run-hook agy-secret-print'
     script = (
         'set -eu; '
+        'test -d "$LU_TASK_SCRATCH"; '
         'grep -q "machinery.sandbox-state.v1" "$LU_HOST_CONTEXT"; '
         f'test "$(stat -c %a {shlex.quote(str(state))})" = 700; '
         f'if touch {shlex.quote(str(state / "unexpected"))} 2>/dev/null; then exit 3; fi; '
@@ -857,3 +858,56 @@ def test_read_only_agy_checks_a_built_page_in_the_sandboxed_browser(
     pages = json.loads(next(line for line in run.stdout.splitlines() if line.startswith("PAGES")).removeprefix("PAGES "))
     assert pages["titles"] == ["built-390", "built-1440"]
     assert ["ERR_FILE_NOT_FOUND" in text for text in pages["private"]] == [True] * (1 + len(_HIDDEN_SYSTEM)), pages["private"]
+
+
+def test_read_only_agy_sandbox_creates_and_exports_task_scratch(tmp_path, monkeypatch, configured_roots, host_layout):  # noqa: F811
+    """Defect class (#3198): read-only AGY sandbox omits LU_TASK_SCRATCH, so reviewers trying to use
+    $LU_TASK_SCRATCH inside the sandbox have no path."""
+    _, worktree = _linked_worktree(tmp_path)
+    _bind_agy_test_host(monkeypatch, host_layout, configured_roots.product)
+    task_id = "agy-scratch-env"
+    scratch_dir = tmp_path / f"scratch-{task_id}"
+    captured: dict[str, object] = {}
+
+    class _AbortAfterInspect(BaseException):
+        pass
+
+    real_popen = agy_sandbox.subprocess.Popen
+
+    def fake_popen(argv, *args, **kwargs):
+        if any("canary.py" in str(arg) for arg in argv):
+            captured["env"] = dict(kwargs["env"])
+            captured["task_dir_exists"] = (scratch_dir / "runtime" / "tmp" / "task").is_dir()
+            raise _AbortAfterInspect("stop before bwrap exec")
+        return real_popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(agy_sandbox.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(agy_sandbox, "_GhBroker", lambda *_a, **_kw: None)
+    monkeypatch.setattr(agy_sandbox, "MonitorReadEgress", lambda *_a, **_kw: None)
+    monkeypatch.setattr(agy_sandbox, "SourcesRelay", lambda *_a, **_kw: None)
+    monkeypatch.setattr("lu_machinery.agent_runtime.sources_read_only.sources_tool_sets", lambda: ((), ()))
+    monkeypatch.setattr("lu_machinery.dispatcher.write_boundary.github_networks", lambda: ())
+    monkeypatch.setattr("lu_machinery.agent_runtime.agy_accounts.default_state_projected", lambda: False)
+    monkeypatch.setattr(
+        "lu_machinery.review.isolation.prepare_host_sandbox",
+        lambda **_kw: SimpleNamespace(state_context=None, read_roots=(), binary=Path("/usr/bin/bwrap")),
+    )
+    monkeypatch.setattr(
+        "lu_machinery.review.isolation.wrap_argv_with_sandbox",
+        lambda inner, _sandbox, **_kw: list(inner),
+    )
+
+    argv, env = _launch(tmp_path, worktree, task_id, ["/bin/sh", "-c", "true"], [])
+    for k, v in env.items():
+        if k in ("AGY_APP_DATA_DIR", "PATH"):
+            monkeypatch.setenv(k, v)
+    with pytest.raises(_AbortAfterInspect):
+        agy_sandbox.main(argv[argv.index("--task-id"):])
+
+    assert captured["task_dir_exists"] is True
+    sandbox_env = captured["env"]
+    assert isinstance(sandbox_env, dict)
+    assert sandbox_env["TMPDIR"] == str(scratch_dir / "runtime" / "tmp")
+    assert sandbox_env["LU_TASK_SCRATCH"] == str(scratch_dir / "runtime" / "tmp" / "task")
+    # Scratch is removed even when the run breaks off.
+    assert not scratch_dir.exists()

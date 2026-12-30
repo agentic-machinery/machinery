@@ -3270,7 +3270,7 @@ class _Boundary:
         boundary.mkdir(mode=0o700)
         runtime.mkdir(mode=0o700)
         home, tmp, logs = runtime / "home", runtime / "tmp", runtime / "logs"
-        for directory in (home, tmp, logs):
+        for directory in (home, tmp, logs, tmp / "task"):
             directory.mkdir(mode=0o700)
         app = home / ".gemini" / "antigravity-cli"
         config = home / ".gemini" / "config"
@@ -3515,6 +3515,7 @@ class _Boundary:
             # The project's scratch root (scripts.common.scratch) defaults to a host path that is
             # read-only here; tests and probes run by a review write their scratch under TMPDIR.
             "LU_SCRATCH_ROOT": str(tmp),
+            "LU_TASK_SCRATCH": str(tmp / "task"),
             # The sandbox holds no Git credentials; a remote asking for them fails instead of prompting.
             "GIT_TERMINAL_PROMPT": "0",
         }

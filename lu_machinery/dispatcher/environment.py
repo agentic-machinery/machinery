@@ -1,6 +1,7 @@
 """Construct a provider environment without inherited infrastructure credentials."""
 
 import os
+import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ from lu_machinery.common.repo_root import (
     configured_primary_root,
     project_interpreter,
 )
+from lu_machinery.common.scratch import resolve_scratch_root
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.dispatcher import site_deps, store
 from lu_machinery.dispatcher.types import TaskSpec
@@ -41,10 +43,36 @@ TASK_SCRATCH_BASE = Path("/var/tmp")
 TASK_SCRATCH_PATH_MAX = 72
 
 
+_BOUNDARY_TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+PLACED_BOUNDARY_KEY_ENV = "LU_PLACED_BOUNDARY_KEY"
+PLACED_SCRATCH_KEY = re.compile(r"[0-9a-f]{24}-[1-9][0-9]*")
+
+
 def task_scratch_path(task_id: str) -> Path:
     """The task's scratch directory: exactly the base's child named by a valid task id; never created here."""
     store.record_path(task_id)  # raises ValueError for an id the task store would refuse
     return TASK_SCRATCH_BASE / task_id
+
+
+def write_boundary_scratch_name(task_id: str, *, placed_key: str | None = None) -> str:
+    """Directory name under the scratch root for one write-boundary launch."""
+    if not _BOUNDARY_TASK_ID.fullmatch(task_id):
+        raise ValueError("write boundary: the task id is unsafe as a scratch name")
+    if placed_key is not None:
+        if not PLACED_SCRATCH_KEY.fullmatch(placed_key):
+            raise ValueError("write boundary: the placed scratch key is unsafe")
+        return f"placed-boundary-{placed_key}"
+    return f"write-boundary-{task_id}"
+
+
+def write_boundary_scratch_path(task_id: str, *, placed_key: str | None = None) -> Path:
+    """The write boundary's private scratch root for ``task_id`` without creating any directory."""
+    return resolve_scratch_root() / write_boundary_scratch_name(task_id, placed_key=placed_key)
+
+
+def write_boundary_scratch_tmp(task_id: str, *, placed_key: str | None = None) -> Path:
+    """The read-only write boundary's private ``TMPDIR`` for ``task_id`` without creating any directory."""
+    return write_boundary_scratch_path(task_id, placed_key=placed_key) / "tmp"
 
 
 @dataclass(frozen=True, slots=True)
