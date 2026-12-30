@@ -813,6 +813,7 @@ tests/dispatcher/test_review_metadata.py
 tests/dispatcher/test_review_attempt.py
 tests/dispatcher/test_review_tools.py
 tests/dispatcher/test_scratch_rendezvous.py
+tests/dispatcher/test_shown.py
 tests/dispatcher/test_site_deps_node.py
 tests/dispatcher/test_status_many.py
 tests/dispatcher/test_task_inputs.py

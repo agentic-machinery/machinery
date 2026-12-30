@@ -260,6 +260,32 @@ def test_placed_orchestrator_launch_exports_coordinator_identity_and_enables_chi
         assert seen_verbs == ["turn-dispatch"]
 
 
+@pytest.mark.parametrize("command", ["dispatch", "coordinator-relay"])
+def test_a_start_that_asks_for_state_alone_reaches_main_with_that_wish(monkeypatch, tmp_path, command):
+    """Defect class: the relay drops or refuses the flag, so private work ordered from the peer shows its text."""
+    from lu_machinery.fleet_comms import cli as fleet_cli
+
+    sent: list[dict] = []
+    monkeypatch.setattr(peer_relay, "coordinator_forward", lambda _verb, fields, _body=None, **_kw: sent.append(fields) or 1)
+    order = ["--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "read-only", "--task-id", "worker-1", "--prompt", "Work",
+             "--app-shows", "state"]
+    if command == "dispatch":
+        with pytest.MonkeyPatch.context() as output:
+            output.setattr(peer_relay, "_print_started", lambda *_a: 0)
+            peer_relay.turn_dispatch(cli.build_parser().parse_args(["dispatch", *order]), None)
+    else:
+        args = fleet_cli.build_parser().parse_args(["coordinator-relay", "turn-dispatch", "--idempotency-key", "worker-1", *order])
+        args.func(args)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    request = {"verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE, **sent[0]}
+    assert set(sent[0]) <= peer_relay._COORDINATOR_DISPATCH_FIELDS
+    peer_relay._validate_coordinator_fields(request)
+    argv = peer_relay._coordinator_dispatch_argv(request, "Work", child_task_id="worker-1")
+    assert cli.build_parser().parse_args(argv).app_shows == "state"
+    with pytest.raises(peer_relay.Refused):
+        peer_relay._validate_coordinator_fields({**request, "app_shows": "text"})
+
+
 def test_coordinator_turn_dispatch_configures_host_context_in_bare_ssh_env(
     tmp_path, monkeypatch, capsys,
 ):

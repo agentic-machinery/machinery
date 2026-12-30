@@ -38,7 +38,17 @@ from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
 from lu_machinery.common import json_depth
 from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
 from lu_machinery.common.repo_root import MachineryConfigError
-from lu_machinery.dispatcher import agy_sandbox, git, lineage, ownership, placement, placement_base, seat_parent, store
+from lu_machinery.dispatcher import (
+    agy_sandbox,
+    git,
+    lineage,
+    ownership,
+    placement,
+    placement_base,
+    seat_parent,
+    shown,
+    store,
+)
 from lu_machinery.orchestration.task_record_store import (
     ARCHIVE_DIR_NAME,
     _is_dispatcher_sidecar,
@@ -297,6 +307,11 @@ def check_target_provider_eligible(
 def source_is_private(record: Mapping[str, Any]) -> bool:
     """Return True unless the source task record is strictly verified as public."""
     return emit.record_visibility(record) != emit.PUBLIC
+
+
+def taints_app_view(record: Mapping[str, Any]) -> bool:
+    """Whether a run that gets this source's result may no longer show text in the owner's app."""
+    return source_is_private(record) or shown.answer(record) != shown.TEXT
 
 
 def check_target_visibility(target_agent: object, items: Sequence[VerifiedTaskResult]) -> None:
@@ -799,6 +814,9 @@ def _record_provenance(
     if source_is_private(verified.record) and record.get("data_class") is None:
         record["data_class"] = PRIVATE_INPUT_DATA_CLASS
         changed = True
+    if record.get(shown.KEY) == shown.TEXT and taints_app_view(verified.record):
+        record[shown.KEY] = shown.STATE
+        changed = True
     existing_rows = record.get("task_inputs")
     rows: list[dict[str, Any]] = list(existing_rows) if isinstance(existing_rows, list) else []
     if not any(
@@ -889,6 +907,10 @@ def stage_result(
         check_target_authorization(caller, target_task_id, target_record)
         check_target_visibility(target_record.get("agent"), (verified,))
         local = placement.is_local_task(target_record)
+        if not local and target_record.get(shown.KEY) == shown.TEXT and taints_app_view(verified.record):
+            # Before the file leaves: a lost answer would otherwise leave the run's text open.
+            target_record[shown.KEY] = shown.STATE
+            store.replace(target_record, path=target_path, require_existing=True)
         if local:
             staged_rows, _ = stage_into_inputs(
                 target_task_id,

@@ -133,7 +133,7 @@ _COORDINATOR_DISPATCH_FIELDS = frozenset({
     "subject_seat", "subject_family",
     "task_card", "allow_open_dependency", "input_from_task", "read_path",
     "advisory_task", "advisory_role", "advisory_binding", "trial_role", "trial_qualified_task",
-    "advisor", "contributor_mode", "server", "rules",
+    "advisor", "contributor_mode", "server", "rules", "app_shows",
 })
 _COORDINATOR_FIELDS = {
     "turn-dispatch": _COORDINATOR_DISPATCH_FIELDS,
@@ -370,6 +370,8 @@ def _validate_coordinator_fields(request: Mapping[str, Any]) -> None:
         if "contributor_mode" in request and request["contributor_mode"] not in ("on", "off"):
             raise Refused("relay_request_invalid")
         if "rules" in request and request["rules"] != "short":
+            raise Refused("relay_request_invalid")
+        if "app_shows" in request and request["app_shows"] != "state":
             raise Refused("relay_request_invalid")
         if "server" in request:
             _token(request["server"], _SERVER)
@@ -1781,7 +1783,7 @@ def _coordinator_dispatch_argv(request: Mapping[str, Any], body: str, *, child_t
         "research_role", "research_task_family", "research_track", "language_lane",
         "review_profile", "risk", "review_author_model", "review_mode",
         "task_card", "advisory_task", "advisory_role", "advisory_binding",
-        "trial_role", "trial_qualified_task", "advisor", "contributor_mode", "server", "rules",
+        "trial_role", "trial_qualified_task", "advisor", "contributor_mode", "server", "rules", "app_shows",
     ):
         if key in request:
             argv.append(f"--{key.replace('_', '-')}={request[key]}")

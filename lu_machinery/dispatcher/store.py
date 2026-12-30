@@ -24,6 +24,7 @@ from lu_machinery.common.git_context import validate_plain_branch_name
 from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
 from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.common.task_store_paths import collector_task_batch, tasks_dir
+from lu_machinery.dispatcher import shown
 from lu_machinery.dispatcher.types import ReviewAttempt, StartRefusal
 from lu_machinery.orchestration.task_record_store import (
     ARCHIVE_DIR_NAME,
@@ -538,6 +539,9 @@ def _write(path: Path, record: dict, exclusive: bool = False, *, grant: dict | N
                 or (str(cur_dc).startswith("private-") and not str(record["data_class"]).startswith("private-"))
             ):
                 record["data_class"] = cur_dc
+            if shown.KEY in current:  # set once at the start, later only narrowed; no stale copy opens it again
+                both = current[shown.KEY], record.get(shown.KEY, current[shown.KEY])
+                record[shown.KEY] = shown.TEXT if both == (shown.TEXT, shown.TEXT) else shown.STATE
             if isinstance(current.get("task_inputs"), list):
                 merged = list(record["task_inputs"]) if isinstance(record.get("task_inputs"), list) else []
                 seen = {(r.get("source_task_id"), r.get("source_run_nonce")) for r in merged if isinstance(r, dict)}

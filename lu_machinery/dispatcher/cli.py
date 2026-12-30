@@ -244,6 +244,12 @@ def build_parser() -> argparse.ArgumentParser:
              "Default: role page when start-pages is enabled, otherwise core or content rules.",
     )
     dispatch.add_argument(
+        "--app-shows", choices=("state",), default=argparse.SUPPRESS,
+        help="Let the owner's app show only the state of this run, never its order or log, e.g. for work with private "
+             "material in a public project. It changes nothing else about the run, and no value allows more than the "
+             "default (default: text for a public project without private input, otherwise state)",
+    )
+    dispatch.add_argument(
         "--stream", metavar="STREAM", default=argparse.SUPPRESS,
         help="Canonical stream whose Monitor lease an orchestrator turn claims, e.g. epic:1122; refused while any "
              "active lease (a turn's or a legacy driver's, expired or not) holds it; needs --mode orchestrator "
@@ -1161,6 +1167,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         providers,
         queue,
         scope,
+        shown,
         store,
     )
     from lu_machinery.dispatcher.environment import probe_env
@@ -2070,6 +2077,14 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             sha=sha, spec=spec,
         )):
             raise ValueError(refusal)
+
+    def app_shows(record: dict[str, object]) -> str:
+        """What the owner's app may show of this run. Nothing here reads the answer again."""
+        private_input = any(task_inputs.taints_app_view(item.record) for item in verified_task_inputs)
+        return shown.at_start(
+            record, continues=source_record if continuation else None,
+            private_input=private_input or shown.unknown_inputs(options, path.with_suffix(".inputs")))
+
     spec_env: dict[str, str] | None = None
 
     def _spec_env() -> dict[str, str]:
@@ -2319,6 +2334,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             plan["task_inputs"] = [item.metadata(task_id, tasks_root=path.parent) for item in verified_task_inputs]
             if has_private_task_input and plan.get("data_class") is None:
                 plan["data_class"] = task_inputs.PRIVATE_INPUT_DATA_CLASS
+        plan[shown.KEY] = app_shows({"repo": info["key"], "options": options, **gate_fields})
         if previous is not None:
             # The real run settles this earlier run's tree and moves its record aside before its own hold.
             plan["relaunch_of"] = dict(
@@ -2549,6 +2565,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 record["task_inputs"] = [item.metadata(task_id) for item in verified_task_inputs]
                 if has_private_task_input and record.get("data_class") is None:
                     record["data_class"] = task_inputs.PRIVATE_INPUT_DATA_CLASS
+            record[shown.KEY] = app_shows(record)
         try:
             # Attach to a borrowed worktree under the per-worktree lock its settlement removes it under,
             # so an active record names it before any removal can start without blocking other worktrees.

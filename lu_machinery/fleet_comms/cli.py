@@ -763,6 +763,7 @@ def cmd_coordinator_relay(args: argparse.Namespace) -> int:
             "language_lane", "review_profile", "risk", "review_author_model", "review_mode",
             "task_card", "advisory_task", "advisory_role", "advisory_binding",
             "trial_role", "trial_qualified_task", "advisor", "contributor_mode", "server", "rules",
+            "app_shows",
         ):
             if (value := getattr(args, key, None)) is not None:
                 fields[key] = value
@@ -912,6 +913,8 @@ def _add_coordinator_relay_parser(sub: Any) -> None:
     td.add_argument("--advisor", choices=("opus",), default=None)
     td.add_argument("--contributor-mode", choices=("on", "off"), default=None)
     td.add_argument("--rules", choices=("short",), default=None)
+    td.add_argument("--app-shows", choices=("state",), default=None,
+                    help="Let the owner's app show only the state of this run (default: main decides)")
     for flag in (
         "owned-path", "research-owned-path", "sparse-include", "subject-seat",
         "subject-family", "allow-open-dependency", "input-from-task", "read-path",
