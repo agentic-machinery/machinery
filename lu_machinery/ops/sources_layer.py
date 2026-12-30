@@ -561,6 +561,7 @@ def _translate_json_primitive(
     missing_labels: Counter[str] | None = None,
 ) -> Any:
     """Replace JSON true/false/null using tool labels then top-level labels; list if missing."""
+    candidates: tuple[str, ...]
     if node is True:
         candidates, canonical = ("true", "True"), "true"
     elif node is False:
@@ -1084,7 +1085,7 @@ def _guard_sum11_text(text: str) -> tuple[str, int, int, bool]:
         if _LIST_ITEM_RE.match(body) and has_dict_mention:
             removed_count += 1
             continue
-        if len(lines) >= 2 and dict_lines >= 2 and line_dicts <= 1:
+        if len(lines) >= 2 and dict_lines >= 2 and line_dicts <= 1:  # not-a-parameter: two dictionary lines make a list
             removed_count += 1
             continue
         cleaned_body, inline_removed = _strip_sum11_inline_dict_list(body)
@@ -1293,9 +1294,11 @@ def _apply_parameter_values_to_schema(prop_schema: dict[str, Any], param: Parame
 
 def build_exposed_tool(upstream_tool: Mapping[str, Any], spec: ToolSpec, *, names: str = "latin") -> dict[str, Any]:
     """Build one exposed MCP ``Tool`` dictionary from upstream schema and *spec*."""
-    upstream_schema = upstream_tool.get("inputSchema") if isinstance(upstream_tool.get("inputSchema"), dict) else {}
-    upstream_props = upstream_schema.get("properties") if isinstance(upstream_schema.get("properties"), dict) else {}
-    required_set = set(upstream_schema.get("required") or ()) if isinstance(upstream_schema.get("required"), list) else set()
+    raw_schema = upstream_tool.get("inputSchema")
+    upstream_schema: dict[str, Any] = raw_schema if isinstance(raw_schema, dict) else {}
+    raw_props, raw_required = upstream_schema.get("properties"), upstream_schema.get("required")
+    upstream_props: dict[str, Any] = raw_props if isinstance(raw_props, dict) else {}
+    required_set = set(raw_required) if isinstance(raw_required, list) else set()
 
     properties: dict[str, Any] = {}
     required: list[str] = []
@@ -1384,7 +1387,8 @@ class StdioUpstreamClient:
             raise UpstreamError(f"upstream write failed: {exc}") from exc
 
     def _readline(self, deadline: float | None) -> str:
-        assert self._proc is not None and self._proc.stdout is not None
+        if self._proc is None or self._proc.stdout is None:
+            raise UpstreamError("upstream sources server stdout is unavailable")
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:

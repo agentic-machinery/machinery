@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -78,6 +79,7 @@ _PREFLIGHT_TIMEOUT_S = 180  # not-a-parameter: short pre-flight bound
 _PROBE_TIMEOUT_S = 60  # not-a-parameter: local probe bound
 _AGY_TIMEOUT_GRACE_S = 30  # not-a-parameter: grace window beyond agy --print-timeout
 _JSON_MAX_DEPTH = 512  # not-a-parameter: bounded JSON parser depth
+_COMMAND_ERRORS = (OSError, RuntimeError, ValueError, LookupError, subprocess.SubprocessError)
 
 _FILE_READ_TOOLS: frozenset[str] = frozenset(
     {"read_file", "view_file", "shell", "exec_command", "shell_command", "local_shell_call"}
@@ -298,10 +300,9 @@ def _extract_content_text(content: Any) -> str:
                     parts.append(item["content"])
         return "\n".join(parts)
     if isinstance(content, Mapping):
-        if isinstance(content.get("text"), str):
-            return content["text"]
-        if isinstance(content.get("output"), str):
-            return content["output"]
+        for key in ("text", "output"):
+            if isinstance(value := content.get(key), str):
+                return value
         return json.dumps(content, ensure_ascii=False)
     return ""
 
@@ -561,7 +562,7 @@ def _detect_session_record(out_dir: Path) -> tuple[str, Path]:
         if cand.name in {"stdout.jsonl", _APP_SERVER_EVENTS_FILE, "sources_layer_record.jsonl"}:
             continue
         first = next(_iter_jsonl(cand), None)
-        if first and first.get("type") in {"USER_INPUT", "PLANNER_RESPONSE", "SYSTEM_MESSAGE", "GENERIC", "MCP_TOOL"}:
+        if first and str(first.get("type") or "") in {"USER_INPUT", "PLANNER_RESPONSE", "SYSTEM_MESSAGE", "GENERIC", "MCP_TOOL"}:
             return "agy", cand
     raise FileNotFoundError(f"no Codex app-server event log or AGY transcript found under {out_dir}")
 
@@ -983,19 +984,20 @@ class _DynamicToolBridge:
             self._upstream = None
 
     def list_dynamic_tools(self) -> list[dict[str, Any]]:
-        assert self._upstream is not None
         if self._layer is not None:
             return [_to_dynamic_tool_spec(t) for t in self._layer.list_exposed_tools()]
-        assert self._allowed_english is not None
+        if self._upstream is None or self._allowed_english is None:
+            raise RuntimeError("the dictionary tools are not started")
         by_name = {str(t["name"]): t for t in self._upstream.list_tools() if isinstance(t, Mapping) and isinstance(t.get("name"), str)}
         if missing := [n for n in self._allowed_english if n not in by_name]:
             raise RuntimeError(f"configured English tools missing from upstream sources server: {missing!r}")
         return [_to_dynamic_tool_spec(by_name[n]) for n in self._allowed_english]
 
     def call_tool(self, tool_name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        assert self._upstream is not None
         if self._layer is not None:
             return sources_layer.mcp_reply_to_dynamic_tool_response(self._layer.call_exposed_tool(tool_name, arguments))
+        if self._upstream is None:
+            raise RuntimeError("the dictionary tools are not started")
         if tool_name not in self._allowed_english_set:
             return {"contentItems": [{"type": "inputText", "text": f"Unknown or disallowed tool: {tool_name}"}], "success": False}
         try:
@@ -1057,19 +1059,21 @@ def _run_codex_app_server(
     delta_chunks: list[str] = []
 
     with subprocess.Popen(cmd, cwd=work_dir, env=dict(env), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        stdin, stdout, stderr = proc.stdin, proc.stdout, proc.stderr
+        if stdin is None or stdout is None or stderr is None:
+            raise RuntimeError("codex app-server has no stdio pipes")
         stderr_chunks: list[bytes] = []
 
         def _drain_stderr() -> None:
-            while data := proc.stderr.read(65536):
+            while data := stderr.read(65536):
                 stderr_chunks.append(data)
 
         stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
         stderr_thread.start()
 
         def _send(payload: Mapping[str, Any]) -> None:
-            proc.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-            proc.stdin.flush()
+            stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+            stdin.flush()
 
         deadline = time.monotonic() + timeout
         pending = b""
@@ -1077,7 +1081,7 @@ def _run_codex_app_server(
         def _read_next() -> dict[str, Any] | None:
             nonlocal pending
             with selectors.DefaultSelector() as sel:
-                sel.register(proc.stdout, selectors.EVENT_READ)
+                sel.register(stdout, selectors.EVENT_READ)
                 while True:
                     while b"\n" in pending:
                         raw_line, pending = pending.split(b"\n", 1)
@@ -1090,7 +1094,7 @@ def _run_codex_app_server(
                         raise TimeoutError(f"codex app-server timed out after {timeout}s")
                     if not sel.select(min(remaining, 1.0)):
                         continue
-                    chunk = os.read(proc.stdout.fileno(), 65536)
+                    chunk = os.read(stdout.fileno(), 65536)
                     if not chunk:
                         if text := pending.decode("utf-8", errors="replace").strip():
                             pending = b""
@@ -1105,7 +1109,8 @@ def _run_codex_app_server(
             init_done = thread_started = False
             while (msg := _read_next()) is not None:
                 events.append(msg)
-                msg_id, method = msg.get("id"), msg.get("method")
+                msg_id, method, raw_params = msg.get("id"), msg.get("method"), msg.get("params")
+                params: Mapping[str, Any] = raw_params if isinstance(raw_params, Mapping) else {}
 
                 if not init_done and msg_id == 1 and method is None:
                     if "error" in msg:
@@ -1147,7 +1152,6 @@ def _run_codex_app_server(
                     if isinstance(turn_obj, Mapping) and isinstance(turn_obj.get("id"), str):
                         turn_id = turn_obj["id"]
                 elif isinstance(method, str) and "id" in msg:
-                    params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
                     if method == "item/tool/call":
                         raw_args = params.get("arguments")
                         if isinstance(raw_args, Mapping):
@@ -1161,7 +1165,6 @@ def _run_codex_app_server(
                     else:
                         _send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": f"unsupported server request in isolated mode: {method}"}})
                 else:
-                    params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
                     if method == "item/agentMessage/delta" and isinstance(params.get("delta"), str):
                         delta_chunks.append(params["delta"])
                     elif method == "item/completed":
@@ -1171,7 +1174,8 @@ def _run_codex_app_server(
                     elif method == "error" and params.get("willRetry") is False:
                         turn_error = _format_app_server_error(params.get("error") if params.get("error") is not None else params)
                     elif method == "turn/completed":
-                        turn_obj = params.get("turn") if isinstance(params.get("turn"), Mapping) else {}
+                        raw_turn = params.get("turn")
+                        turn_obj = raw_turn if isinstance(raw_turn, Mapping) else {}
                         turn_status = str(turn_obj.get("status") or "completed")
                         if isinstance(turn_obj.get("id"), str):
                             turn_id = turn_obj["id"]
@@ -1183,7 +1187,7 @@ def _run_codex_app_server(
                         break
         finally:
             with contextlib.suppress(OSError):
-                proc.stdin.close()
+                stdin.close()
             try:
                 proc.wait(timeout=3)  # not-a-parameter: child clean-exit grace
             except subprocess.TimeoutExpired:
@@ -1362,11 +1366,13 @@ def _default_simulated_tool_call(dynamic_tools: Sequence[Mapping[str, Any]]) -> 
     for tool in dynamic_tools:
         if not isinstance(tool, Mapping) or not (name := str(tool.get("name") or "")):
             continue
-        schema = tool.get("inputSchema") if isinstance(tool.get("inputSchema"), Mapping) else {}
-        props = schema.get("properties") if isinstance(schema.get("properties"), Mapping) else {}
-        req = [k for k in (schema.get("required") or ()) if isinstance(k, str) and k in props] if isinstance(schema.get("required"), list) else []
-        defaults = {"array": ["хата"], "integer": 1, "boolean": False}
-        args = {k: defaults.get(props[k].get("type") if isinstance(props[k], Mapping) else "string", "хата") for k in (req or list(props)[:1])}
+        raw_schema = tool.get("inputSchema")
+        schema: Mapping[str, Any] = raw_schema if isinstance(raw_schema, Mapping) else {}
+        raw_props, raw_required = schema.get("properties"), schema.get("required")
+        props = raw_props if isinstance(raw_props, Mapping) else {}
+        req = [k for k in raw_required if isinstance(k, str) and k in props] if isinstance(raw_required, list) else []
+        defaults: dict[Any, Any] = {"array": ["хата"], "integer": 1, "boolean": False}
+        args = {str(k): defaults.get(props[k].get("type") if isinstance(props[k], Mapping) else "string", "хата") for k in (req or list(props)[:1])}
         return name, args
     return None
 
@@ -1392,9 +1398,10 @@ class _LocalResponsesRecorder:
 
     @property
     def base_url(self) -> str:
-        assert self._server is not None
+        if self._server is None:
+            raise RuntimeError("the request recorder is not started")
         host, port = self._server.server_address[:2]
-        return f"http://{host}:{port}/v1"
+        return f"http://{host!s}:{port}/v1"
 
     def __enter__(self) -> _LocalResponsesRecorder:
         recorder = self
@@ -1411,7 +1418,7 @@ class _LocalResponsesRecorder:
                             target.parent.mkdir(parents=True, exist_ok=True)
                             target.write_text(formatted, encoding="utf-8")
                         recorder.captured_count += 1
-                except Exception as exc:
+                except (OSError, EOFError, RuntimeError, ValueError, zlib.error) as exc:
                     with recorder._lock:
                         recorder.last_error = str(exc)
                     self.send_response(400)
@@ -1459,7 +1466,8 @@ def record_codex_request(
     """Capture Codex Responses API request #1 (and request #2 after a tool answer) on loopback."""
     _, instructions_text, prompt_text = _load_set_inputs(set_dir, message_file)
     model, effort = _role_model_and_effort("writer")
-    assert effort is not None
+    if effort is None:
+        raise RuntimeError("the writer profile has no effort")
     if not (codex_bin := shutil.which("codex")):
         raise RuntimeError("codex binary not found on PATH")
     out, work_dir, codex_home, fake_home, files_staged = _prepare_codex_dirs(out_dir, instructions_text, files_dir)
@@ -1517,7 +1525,8 @@ def run_writer(
     """Run the clean-start Codex writer via isolated ``codex app-server`` and return ``clean_start_meta.json``."""
     _, instructions_text, prompt_text = _load_set_inputs(set_dir, message_file)
     model, effort = _role_model_and_effort("writer")
-    assert effort is not None
+    if effort is None:
+        raise RuntimeError("the writer profile has no effort")
     if not (codex_bin := shutil.which("codex")):
         raise RuntimeError("codex binary not found on PATH")
     real_auth = _real_codex_auth_path()
@@ -1588,9 +1597,9 @@ def _extract_agy_stream_response(stdout: str) -> str:
             isinstance(event, Mapping)
             and event.get("event") == "result"
             and isinstance(event.get("result"), Mapping)
-            and isinstance(event["result"].get("response"), str)
+            and isinstance(response := event["result"].get("response"), str)
         ):
-            return event["result"]["response"]
+            return response
     return ""
 
 
@@ -1695,7 +1704,7 @@ def _find_request_2_wrapper_violations(
         return []
     violations: list[EnglishViolation] = []
     for item in raw_input:
-        if not isinstance(item, Mapping) or item.get("type") not in _CODEX_TOOL_OUTPUT_TYPES:
+        if not isinstance(item, Mapping) or str(item.get("type") or "") not in _CODEX_TOOL_OUTPUT_TYPES:
             continue
         cid = str(item.get("call_id") or "")
         sent_output = _extract_content_text(item.get("output"))
@@ -1789,10 +1798,11 @@ def _extract_command_text(name: str, arguments: str) -> str | None:
         return arguments
     if isinstance(parsed, Mapping):
         for key in ("cmd", "command", "CommandLine"):
-            if isinstance(parsed.get(key), str):
-                return parsed[key]
-            if isinstance(parsed.get(key), list):
-                return " ".join(str(x) for x in parsed[key])
+            value = parsed.get(key)
+            if isinstance(value, str):
+                return value
+            if isinstance(value, list):
+                return " ".join(str(x) for x in value)
     return arguments
 
 
@@ -2130,7 +2140,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
             return 0
-        except Exception as exc:
+        except _COMMAND_ERRORS as exc:
             print(f"clean_start run failed: {exc}", file=sys.stderr)
             return 1
 
@@ -2151,7 +2161,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(format_violations(violations), file=sys.stderr)
                 return 1
             return 0
-        except Exception as exc:
+        except _COMMAND_ERRORS as exc:
             print(f"clean_start request failed: {exc}", file=sys.stderr)
             return 1
         finally:
@@ -2162,14 +2172,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             print(write_session_page(args.out_dir, args.html_path))
             return 0
-        except Exception as exc:
+        except _COMMAND_ERRORS as exc:
             print(f"clean_start page failed: {exc}", file=sys.stderr)
             return 2
 
     try:
         report = count_session(args.out_dir)
         allow_rest = load_allow_rest(args.allow_rest_file)
-    except Exception as exc:
+    except _COMMAND_ERRORS as exc:
         print(f"clean_start count failed: {exc}", file=sys.stderr)
         return 2
     print(format_table(report))

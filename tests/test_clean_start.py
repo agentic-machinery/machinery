@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import http.client
 import json
 import os
 import stat
 import subprocess
 import sys
-import urllib.request
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -67,16 +69,19 @@ def _post_fake_codex_request(codex_home: Path, body: dict[str, Any], env: Mappin
     for line in cfg.splitlines():
         if line.strip().startswith("base_url = "):
             url = json.loads(line.split("=", 1)[1].strip())
-            req = urllib.request.Request(
-                f"{url}/responses",
-                data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {env.get(clean_start._RECORDER_ENV_KEY, '')}",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            parts = urlsplit(url)
+            with contextlib.closing(http.client.HTTPConnection(parts.netloc, timeout=5)) as conn:
+                conn.request(
+                    "POST",
+                    f"{parts.path}/responses",
+                    body=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {env.get(clean_start._RECORDER_ENV_KEY, '')}",
+                    },
+                )
+                resp = conn.getresponse()
+                assert resp.status == 200
                 return resp.read()
     return None
 
@@ -297,15 +302,17 @@ def test_local_responses_recorder_captures_request_1_and_2_without_headers(tmp_p
                 ],
             },
         ):
-            r = urllib.request.Request(
-                f"{rec.base_url}/responses",
-                data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Authorization": "Bearer secret-do-not-save"},
-                method="POST",
-            )
-            with urllib.request.urlopen(r, timeout=5) as resp:
-                sse = resp.read().decode("utf-8")
-                assert "response.completed" in sse
+            parts = urlsplit(rec.base_url)
+            with contextlib.closing(http.client.HTTPConnection(parts.netloc, timeout=5)) as conn:
+                conn.request(
+                    "POST",
+                    f"{parts.path}/responses",
+                    body=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer secret-do-not-save"},
+                )
+                resp = conn.getresponse()
+                assert resp.status == 200
+                assert "response.completed" in resp.read().decode("utf-8")
 
     saved1 = req1.read_text(encoding="utf-8")
     assert "secret-do-not-save" not in saved1 and "Authorization" not in saved1
