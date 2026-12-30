@@ -25,6 +25,45 @@ MAX_FRONTMATTER_BYTES = 16 * 1024  # not-a-parameter: parser safety ceiling matc
 MAX_RULES = 64  # not-a-parameter: parser safety ceiling on dispatch_injection list length
 _RULE_KEYS = frozenset({"role", "path_globs", "onboarding", "runbooks"})
 _WILDCARD_CHARS = frozenset("*?")
+_IGNORED_README_ROOTS = frozenset({"docs", "tests"})
+
+
+def local_readme_path(path: str) -> str | None:
+    """Return ``<dir>/README.md`` for a file outside the root, ``docs/`` and ``tests/``, else ``None``."""
+    parent, sep, name = path.rpartition("/")
+    if not sep or name == "README.md" or parent.split("/", 1)[0] in _IGNORED_README_ROOTS:
+        return None
+    return f"{parent}/README.md"
+
+
+def _settings_rules(repo_root: Path) -> tuple[list[InjectionRule], list[str]]:
+    settings_path = _safe_file(repo_root, SETTINGS, allow_missing=True)
+    if settings_path is None:
+        return [], []
+    try:
+        config = catalogue.parse(_read_bounded(settings_path, SETTINGS, max_bytes=catalogue.MAX_CATALOGUE_BYTES))
+    except catalogue.CatalogueLoadError as exc:
+        raise ValueError(f"Fix {exc.code} in {SETTINGS}.") from None
+    raw_rules = config.get("dispatch_injection")
+    rules = _parse_rules(raw_rules, SETTINGS) if raw_rules is not None else []
+    raw_exclusions = config.get("exclusions")
+    exclusions = [item for item in raw_exclusions if isinstance(item, str)] if isinstance(raw_exclusions, list) else []
+    return rules, exclusions
+
+
+def _owned_local_readme(repo_root: Path, owned: str) -> str | None:
+    if not isinstance(owned, str):
+        return None
+    clean = owned.rstrip("/")
+    if (not clean or clean.startswith("/") or ".." in clean.split("/") or set(clean).intersection(":\\")
+            or str(PurePosixPath(clean)) != clean or not clean.isprintable() or catalogue.CONTROL_CHARS.search(clean)):
+        return None
+    probe = f"{clean}/_" if owned.endswith("/") or _safe_is_dir(repo_root, clean) else clean
+    return local_readme_path(probe)
+
+
+def _excluded(path: str, exclusions: Sequence[str]) -> bool:
+    return any(path.startswith(exc) if exc.endswith("/") else path == exc for exc in exclusions)
 
 
 @dataclass(frozen=True)
@@ -239,17 +278,7 @@ def deliver(
     if mode != "workspace-write" or orchestrator or not owned_paths:
         return prompt
     repo_root = repo.resolve()
-    settings_path = _safe_file(repo_root, SETTINGS, allow_missing=True)
-    if settings_path is None:
-        return prompt
-    try:
-        config = catalogue.parse(_read_bounded(settings_path, SETTINGS, max_bytes=catalogue.MAX_CATALOGUE_BYTES))
-    except catalogue.CatalogueLoadError as exc:
-        raise ValueError(f"Fix {exc.code} in {SETTINGS}.") from None
-    raw_rules = config.get("dispatch_injection")
-    if raw_rules is None:
-        return prompt
-    rules = _parse_rules(raw_rules, SETTINGS)
+    rules, exclusions = _settings_rules(repo_root)
 
     matched_roles: list[str] = []
     docs_to_deliver: list[tuple[str, str]] = []
@@ -271,6 +300,15 @@ def deliver(
             if runbook not in seen_paths:
                 seen_paths.add(runbook)
                 docs_to_deliver.append(("Runbook", runbook))
+
+    for owned in owned_paths:
+        readme_rel = _owned_local_readme(repo_root, owned)
+        if (readme_rel is None or readme_rel in seen_paths
+                or any(_excluded(p, exclusions) for p in (owned.rstrip("/"), readme_rel))
+                or _safe_file(repo_root, readme_rel, allow_missing=True) is None):
+            continue
+        seen_paths.add(readme_rel)
+        docs_to_deliver.append(("Module README", readme_rel))
 
     if not docs_to_deliver:
         return prompt
@@ -302,12 +340,13 @@ def deliver(
                 )
         sections.append(f"### {label}: `{rel}`\n\n{text.rstrip()}")
 
+    source = SETTINGS if matched_roles else "module README"
     header = [
         "---",
-        f"## Delivered Onboarding and Runbooks (from `{SETTINGS}`)",
-        "",
-        f"Matched role(s): {', '.join(matched_roles)}",
+        f"## Delivered Onboarding and Runbooks (from `{source}`)",
     ]
+    if matched_roles:
+        header.extend(["", f"Matched role(s): {', '.join(matched_roles)}"])
     if staleness_notes:
         header.extend(["", "### Review-Date Notes", *staleness_notes])
     block = "\n".join(header) + "\n\n" + "\n\n".join(sections) + "\n"

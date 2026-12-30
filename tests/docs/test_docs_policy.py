@@ -835,3 +835,153 @@ sys.exit(1)
     mismatch = subprocess.run(["bash", "-c", step["run"]], cwd=repo, env={**env, "PR_HEAD": base},
                               capture_output=True, text=True, timeout=30, check=False)
     assert mismatch.returncode != 0 and "untrusted" not in mismatch.stdout
+
+
+def test_changed_file_without_readme_emits_no_readme_warning_or_order_doc(repo, capsys):
+    """Defect class: a changed unmapped file with no sibling README triggers a spurious README warning or order injection."""
+    from lu_machinery.docs import order_docs
+
+    write(repo, "pkg/mod.py", "value = 1\n")
+    baseline(repo)
+    write(repo, "pkg/mod.py", "value = 2\n")
+    commit(repo)
+    result = prepared_check(repo, capsys, 0)
+    assert not any("README.md" in w for w in result["warnings"])
+    assert policy.lookup(policy.Tree.resolve(repo, "HEAD"), "pkg/mod.py")["documents"] == []
+    prompt = b"Change pkg/mod.py."
+    assert order_docs.deliver(repo, "workspace-write", ["pkg/mod.py"], prompt) == prompt
+
+
+def test_same_folder_readme_warns_when_stale_covers_code_root_and_delivers_with_order(repo, capsys, tmp_path):
+    """Defect class: same-folder module README is ignored by policy/lookup, fails to cover code_roots, or is omitted from orders."""
+    from lu_machinery.docs import order_docs
+    from lu_machinery.fleet_comms.peer_relay import _DELIVERED_DOCS
+
+    configure(repo, code_roots=["pkg/"])
+    write(repo, "pkg/mod.py", "value = 1\n")
+    write(repo, "pkg/README.md", "# Module pkg\n\nExplains the module.\n")
+    baseline(repo)
+
+    assert policy.lookup(policy.Tree.resolve(repo, "HEAD"), "pkg/mod.py")["documents"] == [
+        {"path": "pkg/README.md", "match": "readme"}
+    ]
+    # Code-only change warns (never refuses) and keeps code_roots covered without a settings entry.
+    write(repo, "pkg/mod.py", "value = 2\n")
+    commit(repo)
+    stale = prepared_check(repo, capsys, 0)
+    assert stale["undocumented"] == {"base": 0, "head": 0}
+    assert any("pkg/README.md" in w and "pkg/mod.py" in w for w in stale["warnings"])
+
+    # Date-only README edit warns asking for a Doc-Impact explanation.
+    write(repo, "pkg/README.md", "# Module pkg\n\nExplains the module.\n\nLast verified: 2026-12-30\n")
+    commit(repo)
+    dated = prepared_check(repo, capsys, 0)
+    assert any("pkg/README.md" in w and "Doc-Impact:" in w for w in dated["warnings"])
+
+    # Substantive README update clears the warning.
+    write(repo, "pkg/README.md", "# Module pkg\n\nExplains the module and its updated value.\n")
+    commit(repo)
+    clean = prepared_check(repo, capsys, 0)
+    assert not any("pkg/README.md" in w for w in clean["warnings"])
+
+    # Doc-Impact: none waives the README warning on an existing file.
+    git(repo, "reset", "--hard", "-q", "prepared")
+    write(repo, "pkg/mod.py", "value = 3\n")
+    commit(repo, "refactor\n\nDoc-Impact: none (internal rename)")
+    waived = prepared_check(repo, capsys, 0)
+    assert not any("pkg/README.md" in w for w in waived["warnings"])
+
+    # order_docs.deliver includes the same-folder README for file and directory owned paths (with peer_relay header).
+    prompt = b"Update pkg."
+    for owned in (["pkg/mod.py"], ["pkg"], ["pkg/"], ["pkg/mod.py", "pkg/other.py"]):
+        delivered = order_docs.deliver(repo, "workspace-write", owned, prompt).decode("utf-8")
+        assert _DELIVERED_DOCS in delivered
+        assert delivered.count("### Module README: `pkg/README.md`") == 1
+        assert "Explains the module." in delivered
+    assert order_docs.deliver(repo, "read-only", ["pkg/mod.py"], prompt) == prompt
+    assert order_docs.deliver(repo, "workspace-write", ["pkg/mod.py"], prompt, orchestrator=True) == prompt
+
+    # Works even without docs-as-code.yaml, and refuses symlinked READMEs.
+    bare = tmp_path / "bare"
+    write(bare, "mod/code.py", "pass\n")
+    write(bare, "mod/README.md", "Explains mod.\n")
+    bare_out = order_docs.deliver(bare, "workspace-write", ["mod/code.py"], prompt).decode("utf-8")
+    assert "### Module README: `mod/README.md`" in bare_out and "Explains mod." in bare_out
+    (bare / "mod/README.md").unlink()
+    (bare / "mod/README.md").symlink_to(tmp_path / "outside.md")
+    with pytest.raises(ValueError, match="symlink"):
+        order_docs.deliver(bare, "workspace-write", ["mod/code.py"], prompt)
+
+
+def test_parent_root_docs_and_tests_readmes_do_not_count(repo, capsys):
+    """Defect class: README in parent folder, repo root, docs/, or tests/ falsely matches a changed file or order."""
+    from lu_machinery.docs import order_docs
+
+    configure(repo, code_roots=["pkg/"])
+    write(repo, "README.md", "Root readme.\n")
+    write(repo, "root_mod.py", "x = 1\n")
+    write(repo, "pkg/README.md", "Parent readme.\n")
+    write(repo, "pkg/top.py", "x = 1\n")
+    write(repo, "docs/guide/README.md", "Docs index.\n")
+    write(repo, "docs/guide/page.md", "Page one.\n")
+    write(repo, "tests/fixtures/README.md", "Fixture notes.\n")
+    write(repo, "tests/fixtures/sample.py", "x = 1\n")
+    baseline(repo)
+
+    write(repo, "root_mod.py", "x = 2\n")
+    write(repo, "docs/guide/page.md", "Page two.\n")
+    write(repo, "tests/fixtures/sample.py", "x = 2\n")
+    commit(repo)
+    ignored = prepared_check(repo, capsys, 0)
+    assert not any("README.md" in w for w in ignored["warnings"])
+
+    # A new subfolder under code_roots with only a parent README stays undocumented and does not match parent README.
+    write(repo, "pkg/sub/mod.py", "x = 1\n")
+    commit(repo)
+    parent_only = prepared_check(repo, capsys, 1)
+    assert any("pkg/sub/" in e for e in parent_only["errors"])
+    assert not any("pkg/README.md" in w for w in parent_only["warnings"])
+
+    head = policy.Tree.resolve(repo, "HEAD")
+    prompt = b"Edit file."
+    for path in ("root_mod.py", "pkg/sub/mod.py", "docs/guide/page.md", "tests/fixtures/sample.py"):
+        assert policy.lookup(head, path)["documents"] == []
+        assert order_docs.deliver(repo, "workspace-write", [path], prompt) == prompt
+
+
+def test_settings_entry_takes_precedence_over_same_folder_readme(repo, capsys):
+    """Defect class: a sibling README weakens an explicit settings tie or emits a duplicate README warning."""
+    write(repo, "pkg/mod.py", "x = 1\n")
+    write(repo, "pkg/README.md", "Module pkg overview.\n")
+    write(repo, "docs/runbook.md", "Cross-part runbook.\n")
+    configure(repo, mappings={"app.py": ["manual.md"], "pkg/mod.py": ["docs/runbook.md"]})
+    baseline(repo)
+
+    assert policy.lookup(policy.Tree.resolve(repo, "HEAD"), "pkg/mod.py")["documents"] == [
+        {"path": "docs/runbook.md", "match": "exact"}
+    ]
+    # Updating only the sibling README still refuses because the explicit settings tie counts.
+    write(repo, "pkg/mod.py", "x = 2\n")
+    write(repo, "pkg/README.md", "Module pkg overview with updated text.\n")
+    commit(repo)
+    refused = prepared_check(repo, capsys, 1)
+    assert any("docs/runbook.md" in e for e in refused["errors"])
+
+    # Updating the settings-tied document satisfies the check with no stale-README warning.
+    git(repo, "reset", "--hard", "-q", "prepared")
+    write(repo, "pkg/mod.py", "x = 2\n")
+    write(repo, "docs/runbook.md", "Cross-part runbook with updated instructions.\n")
+    commit(repo)
+    passed = prepared_check(repo, capsys, 0)
+    assert not any("pkg/README.md" in w for w in passed["warnings"])
+
+    # A directory entry in settings also takes precedence over an implicit sibling README.
+    git(repo, "reset", "--hard", "-q", "prepared")
+    configure(repo, mappings={"app.py": ["manual.md"], "pkg/": ["docs/runbook.md"]})
+    commit(repo)
+    git(repo, "tag", "-f", "prepared")
+    write(repo, "pkg/mod.py", "x = 3\n")
+    commit(repo)
+    dir_res = prepared_check(repo, capsys, 0)
+    assert any("docs/runbook.md" in w for w in dir_res["warnings"])
+    assert not any("pkg/README.md" in w for w in dir_res["warnings"])
