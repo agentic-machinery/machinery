@@ -996,12 +996,7 @@ def export_artifacts(root: Path, out: Path, *, collect: bool = False,
     if collect and repositories and large:
         files, wanted = {}, set()
         held: dict[str, dict[str, str]] = {}
-
-        def note(_path: str, _mode: int, data: bytes) -> bool:
-            wanted.add(_git_blob(data))
-            return True
-
-        walk(note)
+        walk(lambda _path, _mode, data: wanted.add(_git_blob(data)) is None)  # only names, so no limit applies
         for origin, clone in repositories.items():
             with suppress(OSError, SubprocessError, write_boundary.Refused):  # its files travel
                 slug = urlsplit(origin).path.strip("/").removesuffix(".git")
