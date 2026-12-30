@@ -578,6 +578,14 @@ def _confirmed_title(item: Mapping[str, Any], confirmed: frozenset[tuple[str, st
     public = not is_private and repo_public
     withheld = item["title_withheld"] or (item["title"] is not None and not public)
     # The store checks a shown repository once more when it serves an older brief. Without a key the label is a general one.
+    if "results" in item:
+        raw_res = item.get("results")
+        safe_res = (
+            [r for r in raw_res if isinstance(r, Mapping) and (_safe_url(r.get("url")) or (isinstance(u := r.get("url"), str) and u.startswith("/") and not u.startswith("//")))]
+            if public and isinstance(raw_res, list) else []
+        )
+    else:
+        safe_res = None
     return {
         **item,
         "repository": repo if repo_public else None,
@@ -585,7 +593,7 @@ def _confirmed_title(item: Mapping[str, Any], confirmed: frozenset[tuple[str, st
         "title": None if withheld else _clean_text(item["title"], readers),
         "title_withheld": withheld,
         **({"progress": None} if not public and "progress" in item else {}),
-        **({"results": []} if not public and "results" in item else {}),
+        **({"results": safe_res} if safe_res is not None else {}),
     }
 
 
@@ -1431,7 +1439,8 @@ def _stored_pages_snapshot(ctx: Any, readers: Any, now: datetime) -> tuple[Mappi
 def _iter_stored_pages(snapshot: Mapping[str, Any]) -> list[tuple[Mapping[str, Any], Mapping[str, Any]]]:
     pages_val = snapshot.get("pages")
     if isinstance(pages_val, list):
-        states = snapshot.get("row_states") if isinstance(snapshot.get("row_states"), list) else []
+        raw_states = snapshot.get("row_states")
+        states: list[Any] = raw_states if isinstance(raw_states, list) else []
         return [
             (p, states[idx] if isinstance(idx := p.get("row_state"), int) and 0 <= idx < len(states) and isinstance(states[idx], Mapping) else p)
             for p in pages_val if isinstance(p, Mapping)
@@ -1470,7 +1479,8 @@ def _stored_journal_payload(ctx: Any, readers: Any) -> Mapping[str, Any] | None:
         cached = [(ts, val) for k, (ts, val) in readers.journal._JOURNAL_HTTP_CACHE.items()
                   if len(k) >= 4 and k[1] is None and k[2] is None and k[3] in {"24h", "7d", "30d", "all"}]
     if cached:
-        return max(cached, key=lambda pair: pair[0])[1]
+        best = max(cached, key=lambda pair: pair[0])[1]
+        return best if isinstance(best, Mapping) else None
     if readers.snapshot_store.is_snapshot_serve_mode(ctx) and (db_path := readers.snapshot_store.resolve_snapshot_db_path(ctx)) is not None:
         reader = readers.snapshot_store.SnapshotReader(db_path)
         for snap_key in ("journal:default", "journal:monitor", "journal:monitor:24h:100"):
@@ -1589,14 +1599,20 @@ def _brief_stands_still(coord_meta: Mapping[str, Any], running: Mapping[str, Any
     else:
         proj_meta = _brief_src("projects", running.get("observed_at"), run_bound, now, age_s=running.get("age_s"),
                                state="stale" if run_st == "stale" else None, reason=running.get("reason") if run_st == "stale" else None)
-        active = {v.strip().lower() for it in (running.get("items") or []) if isinstance(it, Mapping) and it.get("state") != "gone"
+        raw_run_items = running.get("items")
+        run_items: list[Any] = raw_run_items if isinstance(raw_run_items, list) else []
+        active = {v.strip().lower() for it in run_items if isinstance(it, Mapping) and it.get("state") != "gone"
                   for f in ("project", "repository") if isinstance(v := it.get(f), str) and v.strip()}
-        repo_rows = repo_status.get("repositories") if isinstance(repo_status.get("repositories"), list) else []
+        raw_repo_rows = repo_status.get("repositories")
+        repo_rows: list[Any] = raw_repo_rows if isinstance(raw_repo_rows, list) else []
         active.update(v.strip().lower() for r in repo_rows if isinstance(r, Mapping) and (_count(r.get("live_workers")) or 0) > 0
                       for f in ("name", "key") if isinstance(v := r.get(f), str) and v.strip())
-        wait_repos = {rk.lower() for it in (needs.get("items") or []) for ref in _map(_map(it).get("blocks")).get("public") or []
+        raw_needs_items = needs.get("items")
+        needs_items: list[Any] = raw_needs_items if isinstance(raw_needs_items, list) else []
+        wait_repos = {rk.lower() for it in needs_items for ref in _map(_map(it).get("blocks")).get("public") or []
                       if isinstance(ref, Mapping) and isinstance(rk := ref.get("repo"), str) and rk}
-        reasons = coord_meta.get("project_reasons") if isinstance(coord_meta.get("project_reasons"), Mapping) else {}
+        raw_reasons = coord_meta.get("project_reasons")
+        reasons: Mapping[str, Any] = raw_reasons if isinstance(raw_reasons, Mapping) else {}
         candidates, seen = [], set()
         for rk, proj in monitor.named.items():
             if proj.name.lower() not in seen:

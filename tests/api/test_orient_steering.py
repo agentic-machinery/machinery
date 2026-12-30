@@ -1798,12 +1798,12 @@ def test_monitor_brief_alert_owner_and_down_fields(tmp_path, monkeypatch, clean_
     brief = orient_steering.build_brief(ctx, now=_NOW)
     alerts_by_name = {a["alertname"]: a for a in brief["machinery"]["alerts"]["items"]}
     assert alerts_by_name["LearningSiteDown"]["down_for_owner"] is True
-    assert alerts_by_name["LearningSiteDown"]["needs_owner"] is False
-    assert alerts_by_name["LearningSiteDown"]["own_check"] is False
+    assert "needs_owner" not in alerts_by_name["LearningSiteDown"]
+    assert "own_check" not in alerts_by_name["LearningSiteDown"]
     assert alerts_by_name["LearningSiteDown"]["meaning"] == "Learners cannot open lessons."
     assert alerts_by_name["CliSignedOut"]["needs_owner"] is True
-    assert alerts_by_name["CliSignedOut"]["down_for_owner"] is False
-    assert alerts_by_name["CliSignedOut"]["own_check"] is False
+    assert "down_for_owner" not in alerts_by_name["CliSignedOut"]
+    assert "own_check" not in alerts_by_name["CliSignedOut"]
     assert alerts_by_name["SelfCheckStale"]["own_check"] is True
 
 
