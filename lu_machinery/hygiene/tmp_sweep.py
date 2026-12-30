@@ -1390,7 +1390,7 @@ def socket_unbound(node: Path) -> bool:
 
 
 def tree_facts(
-    path: Path, *, run_contents: bool = False, task_scratch: bool = False
+    path: Path, *, run_contents: bool = False, task_scratch: bool = False, transfer: bool = False
 ) -> tuple[int, float, float, str | None]:
     """Allocated bytes, latest write and latest change; refuse Git metadata, foreign owners and mounts.
 
@@ -1424,6 +1424,7 @@ def tree_facts(
         owner = os.geteuid()
         device = path.lstat().st_dev
         seen = set()
+        remaining_links: dict[int, int] = {}
         root = str(path)
         pending = [root]  # names, not Path objects: a scratch tree can hold 100,000 files
         while pending:
@@ -1435,6 +1436,13 @@ def tree_facts(
             if identity not in seen:
                 allocated += info.st_blocks * 512
                 seen.add(identity)
+            if transfer and not stat.S_ISDIR(info.st_mode):
+                # An external hard link cannot survive a filesystem change.
+                # Detect it in the existing walk, before writing a manifest.
+                if info.st_nlink > 1:
+                    remaining_links[info.st_ino] = remaining_links.get(info.st_ino, info.st_nlink) - 1
+                if stat.S_ISSOCK(info.st_mode) or (stat.S_ISREG(info.st_mode) and not info.st_mode & stat.S_IRUSR):
+                    reason = reason or "copy_unsupported"
             if not allow_scratch_artifacts and node == root and stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
                 reason = reason or "hardlinked_content"
             if not run_contents and not (
@@ -1468,6 +1476,8 @@ def tree_facts(
                 pending.extend([f"{node}/{name}" for name in names])
     except OSError:
         return allocated, newest, changed, "tree_unknown"
+    if any(remaining_links.values()):
+        reason = reason or "copy_unsupported"
     return allocated, newest, changed, reason or ("git_metadata" if has_git else None)
 
 
@@ -1795,6 +1805,7 @@ def classify_path(
     alternates: _BorrowerCheck = None,
     agy: bool = False,
     skip_held_trees: bool = False,
+    transfer: bool = False,
     _pending: dict[Path, str] | None = None,
 ) -> dict[str, Any]:
     """Return a privacy-safe inventory row and the proof used by the apply recheck.
@@ -1875,7 +1886,8 @@ def classify_path(
         elif now - max(info.st_mtime, info.st_ctime) < scratch.min_age_s:
             return row | {"reason": "too_young"}
     row["bytes"], newest, changed, tree_reason = (
-        tree_facts(path, task_scratch=True) if recorded_scratch else tree_facts(path)
+        tree_facts(path, task_scratch=recorded_scratch, transfer=transfer)
+        if recorded_scratch or transfer else tree_facts(path)
     )
     if skip_held_trees and not batch_state and tree_reason in (None, "git_metadata"):
         if matches and now - newest < min_age_s:
@@ -2785,7 +2797,10 @@ def _purge_screen(entry: Entry, task_root: Path, *, transfer_row: dict[str, Any]
             if root is None or root.get("mtime_ns") != info.st_mtime_ns:
                 return "purge_recent_write"
     recorded_scratch = _is_recorded_task_scratch_entry(entry)
-    size, _, changed, tree_reason = tree_facts(location, task_scratch=True) if recorded_scratch else tree_facts(location)
+    size, _, changed, tree_reason = (
+        tree_facts(location, task_scratch=recorded_scratch, transfer=transfer_row is not None)
+        if recorded_scratch or transfer_row is not None else tree_facts(location)
+    )
     git_checked = entry.intent.get("git_checked") is True
     if tree_reason == "git_metadata" and git_checked:
         # Check suspected deep writes before Git. A changed ctime alone can
@@ -3328,7 +3343,7 @@ def _sweep_locked(
                 worktrees=worktrees, managed=managed, now=time.time(), min_age_s=min_age_s,
                 scratch=scratch, agy=agy, batch_state=batch_state,
                 alternates=None if apply else check_borrowers,
-                skip_held_trees=skip_held_trees, _pending=queued,
+                skip_held_trees=skip_held_trees, transfer=offload, _pending=queued,
             )
 
         inspected = []
@@ -3391,7 +3406,7 @@ def _sweep_locked(
                         min_age_s=min_age_s,
                         scratch=scratch, agy=agy,
                         batch_state=batch_state,
-                        alternates=fresh_alt,
+                        alternates=fresh_alt, transfer=offload,
                     )
                     if fresh["reason"] in {"borrowed_objects_unknown", "borrowed_git_objects"}:
                         rows[index] = fresh

@@ -612,8 +612,9 @@ A `copy` record names the private destination. GNU `cp -a` preserves links,
 permissions and times. The sweep syncs files and directories and compares
 both trees, including extended attributes, ownership, internal hard links and
 SHA-256 of every regular file regardless of the ledger digest limit. It also
-checks the source fingerprint again. Unsupported nodes, links outside the
-tree, unreadable content or changed data fail the copy. A failed transfer
+checks the source fingerprint again. The initial scan reports `copy_unsupported`
+for sockets, files without owner read permission and hard links outside the
+tree. This avoids repeating a doomed transfer every hour. A failed transfer
 keeps an existing hold in place or returns a new candidate to its original
 name if free. Only after a durable `copied` record can the common reaper
 remove the source. The `relocated` record supplies the new path, device,

@@ -1238,6 +1238,7 @@ def tmpfs(box, monkeypatch):
 
 
 def test_tmpfs_copy_round_trip_and_worker_pass(tmpfs):
+    """Catch the worker sweep stealing disk holds or restore losing bytes, hard links or extended attributes."""
     path = tmpfs.tree()
     os.link(path / "run.sh", path / "second")
     os.setxattr(path / "run.sh", "user.test", b"saved")
@@ -1392,3 +1393,14 @@ def test_tmpfs_collected_hold_moves_and_remains_protected(tmpfs, monkeypatch):
     assert tmpfs.run(apply=True)["rows"][0]["reason"] == "purge_collected_files"
     assert sweep.restore(tmpfs.ledger, entry.ledger_id)["verified"]
     assert (path / "deep" / "payload").exists()
+
+
+def test_tmpfs_external_link_does_not_trigger_repeated_copy_and_ledger_growth(tmpfs):
+    path = tmpfs.tree()
+    outside = tmpfs.tmp / "outside"
+    os.link(path / "run.sh", outside)
+    assert tmpfs.run()["bytes_to_disk"] == 0
+    assert tmpfs.run(apply=True)["rows"][0]["decision"] == "preserve"
+    assert not tmpfs.entries() and outside.samefile(path / "run.sh")
+    outside.unlink()
+    assert tmpfs.run(apply=True)["bytes_to_disk"] > 0
