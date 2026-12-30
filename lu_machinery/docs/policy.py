@@ -532,12 +532,9 @@ def missing(tree: Tree, config: dict, roots: set[str]) -> dict[str, str]:
     result = {}
     covered = (*config["mappings"], *config["exclusions"])
     for path in tree.files:
-        if (
-            path.startswith(tuple(roots))
-            and not path.endswith("/README.md")
-            and not any(matches(path, key) for key in covered)
-            and local_readme(tree, path, config["exclusions"]) is None
-        ):
+        if (path.startswith(tuple(roots)) and not path.endswith("/README.md")
+                and not any(matches(path, key) for key in covered)
+                and local_readme(tree, path, config["exclusions"]) is None):
             result[path] = part(path, roots)
     return result
 
@@ -635,7 +632,10 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
         direct = mappings.get(path, [])
         nearby = [doc for k, docs in mappings.items() if k.endswith("/") and matches(path, k) for doc in docs]
         readme = None if direct or nearby else local_readme(head, path, after["exclusions"])
-        implicit = [readme] if readme else []
+        self_readme = (path.endswith("/README.md") and path in head.files
+                       and not any(matches(path, key) for key in after["exclusions"])
+                       and order_docs.local_readme_path(path[:-9] + "_") == path)
+        implicit = [readme] if readme else ([path] if self_readme else [])
         if path in prior or (path.startswith(tuple(roots)) and path not in base.files):
             unit = part(path, roots)
             added = additions.setdefault(unit, set())

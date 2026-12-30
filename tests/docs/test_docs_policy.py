@@ -985,3 +985,45 @@ def test_settings_entry_takes_precedence_over_same_folder_readme(repo, capsys):
     dir_res = prepared_check(repo, capsys, 0)
     assert any("docs/runbook.md" in w for w in dir_res["warnings"])
     assert not any("pkg/README.md" in w for w in dir_res["warnings"])
+
+
+def test_oversized_or_dot_or_symlinked_dir_implicit_readme_does_not_refuse_order(tmp_path):
+    """Defect class: an oversized folder README, '.' owned path, or symlinked parent folder refuses write orders."""
+    from lu_machinery.docs import order_docs
+    from lu_machinery.fleet_comms.peer_relay import _DELIVERED_DOCS
+
+    prompt = b"Edit A1 course files."
+    write(tmp_path, "plans/a1-course/words.tsv", "word\n")
+    (tmp_path / "plans/a1-course/README.md").write_bytes(b"# A1 Course\n" + b"a" * (order_docs.MAX_DOC_BYTES + 1024))
+    for owned in (["plans/a1-course"], ["plans/a1-course/words.tsv"]):
+        delivered = order_docs.deliver(tmp_path, "workspace-write", owned, prompt).decode("utf-8")
+        assert _DELIVERED_DOCS in delivered
+        assert "### Module README: `plans/a1-course/README.md`" in delivered
+        assert "read `plans/a1-course/README.md` in the checkout" in delivered
+        assert len(delivered) < order_docs.MAX_DOC_BYTES
+
+    # '.' owned path and an owned path below a symlinked folder are skipped cleanly without raising.
+    assert order_docs.deliver(tmp_path, "workspace-write", ["."], prompt) == prompt
+    target_dir = tmp_path / "real_dir"
+    target_dir.mkdir()
+    (tmp_path / "linked_dir").symlink_to(target_dir)
+    assert order_docs.deliver(tmp_path, "workspace-write", ["linked_dir/file.py"], prompt) == prompt
+
+
+def test_adding_first_readme_to_legacy_undocumented_part_clears_gap_in_both_modes(repo, capsys):
+    """Defect class: adding a first same-folder README to an undocumented code_roots part still fails or asks for a mapping."""
+    configure(repo, code_roots=["pkg/"])
+    write(repo, "pkg/old/mod.py", "value = 1\n")
+    baseline(repo)
+
+    write(repo, "pkg/old/mod.py", "value = 2\n")
+    write(repo, "pkg/old/README.md", "# Old module\n\nExplains what pkg/old does.\n")
+    commit(repo)
+
+    for extra in ([], ["--warn-legacy"]):
+        rc = policy.main(["--repo", str(repo), "--base", "prepared", *extra, "--json"])
+        data = json.loads(capsys.readouterr().out)
+        assert rc == 0, data
+        assert data["errors"] == []
+        assert not any("pkg/old/" in w for w in data["warnings"])
+        assert data["undocumented"] == {"base": 1, "head": 0}

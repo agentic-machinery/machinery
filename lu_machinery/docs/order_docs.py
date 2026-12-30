@@ -3,7 +3,7 @@
 Reads optional ``dispatch_injection`` entries from a repository's
 ``docs/knowledge/docs-as-code.yaml`` and appends the matched onboarding page and
 runbooks to the task prompt at dispatch time. Repositories without the settings
-file or without ``dispatch_injection`` receive the prompt unchanged.
+file or ``dispatch_injection`` still receive matching same-folder module ``README.md`` files.
 """
 
 from __future__ import annotations
@@ -36,34 +36,15 @@ def local_readme_path(path: str) -> str | None:
     return f"{parent}/README.md"
 
 
-def _settings_rules(repo_root: Path) -> tuple[list[InjectionRule], list[str]]:
-    settings_path = _safe_file(repo_root, SETTINGS, allow_missing=True)
-    if settings_path is None:
-        return [], []
-    try:
-        config = catalogue.parse(_read_bounded(settings_path, SETTINGS, max_bytes=catalogue.MAX_CATALOGUE_BYTES))
-    except catalogue.CatalogueLoadError as exc:
-        raise ValueError(f"Fix {exc.code} in {SETTINGS}.") from None
-    raw_rules = config.get("dispatch_injection")
-    rules = _parse_rules(raw_rules, SETTINGS) if raw_rules is not None else []
-    raw_exclusions = config.get("exclusions")
-    exclusions = [item for item in raw_exclusions if isinstance(item, str)] if isinstance(raw_exclusions, list) else []
-    return rules, exclusions
-
-
 def _owned_local_readme(repo_root: Path, owned: str) -> str | None:
     if not isinstance(owned, str):
         return None
     clean = owned.rstrip("/")
-    if (not clean or clean.startswith("/") or ".." in clean.split("/") or set(clean).intersection(":\\")
+    if (clean in ("", ".") or clean.startswith("/") or ".." in clean.split("/") or set(clean).intersection(":\\")
             or str(PurePosixPath(clean)) != clean or not clean.isprintable() or catalogue.CONTROL_CHARS.search(clean)):
         return None
-    probe = f"{clean}/_" if owned.endswith("/") or _safe_is_dir(repo_root, clean) else clean
-    return local_readme_path(probe)
-
-
-def _excluded(path: str, exclusions: Sequence[str]) -> bool:
-    return any(path.startswith(exc) if exc.endswith("/") else path == exc for exc in exclusions)
+    readme = local_readme_path(f"{clean}/_" if owned.endswith("/") or _safe_is_dir(repo_root, clean) else clean)
+    return readme if readme is not None and _safe_is_dir(repo_root, readme.rpartition("/")[0]) else None
 
 
 @dataclass(frozen=True)
@@ -167,6 +148,10 @@ def _safe_file(repo_root: Path, rel: str, *, allow_missing: bool = False) -> Pat
     return current
 
 
+class _OversizedDoc(ValueError):
+    """Raised by ``_read_bounded`` when a file exceeds its byte ceiling."""
+
+
 def _read_bounded(path: Path, rel: str, *, max_bytes: int) -> bytes:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -176,12 +161,14 @@ def _read_bounded(path: Path, rel: str, *, max_bytes: int) -> bytes:
     try:
         st = os.fstat(fd)
         _require(stat.S_ISREG(st.st_mode), f"Restore {rel!r} as a regular file.")
-        _require(st.st_size <= max_bytes, f"Reduce the size of {rel!r} to at most {max_bytes} bytes.")
+        if st.st_size > max_bytes:
+            raise _OversizedDoc(f"Reduce the size of {rel!r} to at most {max_bytes} bytes.")
         chunks: list[bytes] = []
         total = 0
         while chunk := os.read(fd, 65536):
             total += len(chunk)
-            _require(total <= max_bytes, f"Reduce the size of {rel!r} to at most {max_bytes} bytes.")
+            if total > max_bytes:
+                raise _OversizedDoc(f"Reduce the size of {rel!r} to at most {max_bytes} bytes.")
             chunks.append(chunk)
         return b"".join(chunks)
     finally:
@@ -270,15 +257,23 @@ def deliver(
     """Append matched onboarding and runbook pages to ``prompt`` for workspace-write tasks.
 
     Returns ``prompt`` unchanged for non-write or orchestrator tasks, repositories
-    without ``docs/knowledge/docs-as-code.yaml`` or ``dispatch_injection``, or
+    without matching rules or same-folder module ``README.md`` files, or
     tasks whose ``owned_paths`` match no rule. Fails closed with ``ValueError``
     when configured settings or matched documents are invalid, missing, symlinked,
-    or exceed size caps.
+    or exceed size caps (oversized implicit module ``README.md`` files are named by path).
     """
     if mode != "workspace-write" or orchestrator or not owned_paths:
         return prompt
     repo_root = repo.resolve()
-    rules, exclusions = _settings_rules(repo_root)
+    settings_path = _safe_file(repo_root, SETTINGS, allow_missing=True)
+    try:
+        config = catalogue.parse(_read_bounded(settings_path, SETTINGS, max_bytes=catalogue.MAX_CATALOGUE_BYTES)) if settings_path else {}
+    except catalogue.CatalogueLoadError as exc:
+        raise ValueError(f"Fix {exc.code} in {SETTINGS}.") from None
+    raw_rules = config.get("dispatch_injection")
+    rules = _parse_rules(raw_rules, SETTINGS) if raw_rules is not None else []
+    raw_exclusions = config.get("exclusions")
+    exclusions = [s for s in raw_exclusions if isinstance(s, str)] if isinstance(raw_exclusions, list) else []
 
     matched_roles: list[str] = []
     docs_to_deliver: list[tuple[str, str]] = []
@@ -304,7 +299,7 @@ def deliver(
     for owned in owned_paths:
         readme_rel = _owned_local_readme(repo_root, owned)
         if (readme_rel is None or readme_rel in seen_paths
-                or any(_excluded(p, exclusions) for p in (owned.rstrip("/"), readme_rel))
+                or any(p.startswith(e) if e.endswith("/") else p == e for e in exclusions for p in (owned.rstrip("/"), readme_rel))
                 or _safe_file(repo_root, readme_rel, allow_missing=True) is None):
             continue
         seen_paths.add(readme_rel)
@@ -321,7 +316,14 @@ def deliver(
         doc_path = _safe_file(repo_root, rel)
         if doc_path is None:
             raise ValueError(f"Restore missing order document {rel!r}.")
-        raw = _read_bounded(doc_path, rel, max_bytes=MAX_DOC_BYTES)
+        try:
+            cap = min(MAX_DOC_BYTES, MAX_TOTAL_BYTES - total_bytes) if label == "Module README" else MAX_DOC_BYTES
+            raw = _read_bounded(doc_path, rel, max_bytes=max(cap, 0))
+        except _OversizedDoc:
+            if label != "Module README":
+                raise
+            sections.append(f"### {label}: `{rel}`\n\nExceeds inline delivery limit; read `{rel}` in the checkout.")
+            continue
         total_bytes += len(raw)
         _require(total_bytes <= MAX_TOTAL_BYTES,
                  f"Reduce total delivered order documents to at most {MAX_TOTAL_BYTES} bytes.")
@@ -340,11 +342,7 @@ def deliver(
                 )
         sections.append(f"### {label}: `{rel}`\n\n{text.rstrip()}")
 
-    source = SETTINGS if matched_roles else "module README"
-    header = [
-        "---",
-        f"## Delivered Onboarding and Runbooks (from `{source}`)",
-    ]
+    header = ["---", f"## Delivered Onboarding and Runbooks (from `{SETTINGS if matched_roles else 'module README'}`)"]
     if matched_roles:
         header.extend(["", f"Matched role(s): {', '.join(matched_roles)}"])
     if staleness_notes:
