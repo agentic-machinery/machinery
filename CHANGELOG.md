@@ -9,6 +9,32 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.185"></a>
+## [0.1.185] - 2026-12-30
+
+### Added
+
+- Release backed-up ended task results behind a switch ([#4172](https://github.com/agentic-machinery/machinery/pull/4172))
+- Compact two-line Budget page with attention-first accounts and closed lists (#3973) ([#4178](https://github.com/agentic-machinery/machinery/pull/4178))
+- Allow private-gate brief read in shared body-read guard ([#4179](https://github.com/agentic-machinery/machinery/pull/4179))
+- Add order titles, progress, and results to running and ended work ([#4176](https://github.com/agentic-machinery/machinery/pull/4176))
+- Plain-language alert copy, owner marks, PublicSiteDown, and CtoCriticalIncident suppression ([#4183](https://github.com/agentic-machinery/machinery/pull/4183))
+
+### Changed
+
+- Compact terminal tmp-sweep ledger entries atomically ([#4170](https://github.com/agentic-machinery/machinery/pull/4170))
+- Reuse borrowed-object walk per sweep window and name unreadable paths ([#4174](https://github.com/agentic-machinery/machinery/pull/4174))
+- Surface non-blocking open notes in APPROVED comments ([#4181](https://github.com/agentic-machinery/machinery/pull/4181))
+
+### Fixed
+
+- Isolate and clean read-only boundary scratch (part 1 of 2) ([#4154](https://github.com/agentic-machinery/machinery/pull/4154))
+- Ignore uv sdist cache empty .git markers in tmp_sweep (#3198) ([#4168](https://github.com/agentic-machinery/machinery/pull/4168))
+- Grant read-only Claude reviews boundary scratch instead of artifacts (part 2 of 2) ([#4169](https://github.com/agentic-machinery/machinery/pull/4169))
+- Bring home files a placed worker wrote to the server's task store ([#4166](https://github.com/agentic-machinery/machinery/pull/4166))
+- Post one bounded journal entry per day in error_digest ([#4182](https://github.com/agentic-machinery/machinery/pull/4182))
+- Raise PACE_WAIT_SECONDS to 900 for untimed callers ([#4186](https://github.com/agentic-machinery/machinery/pull/4186))
+
 <a id="v0.1.184"></a>
 ## [0.1.184] - 2026-12-30
 
@@ -4618,7 +4644,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.184...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.185...HEAD
+[0.1.185]: https://github.com/agentic-machinery/machinery/compare/v0.1.184...v0.1.185
 [0.1.184]: https://github.com/agentic-machinery/machinery/compare/v0.1.183...v0.1.184
 [0.1.183]: https://github.com/agentic-machinery/machinery/compare/v0.1.181...v0.1.183
 [0.1.182]: https://github.com/agentic-machinery/machinery/compare/v0.1.181...v0.1.182
