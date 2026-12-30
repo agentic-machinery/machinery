@@ -148,7 +148,7 @@ rules use filesystem ages and their own exclusions.
 | Dispatch task scratch | The dispatch supervisor owns settlement cleanup. The settled-task pass quarantines attributed residue once its checks pass and purges it after the quarantine window; a recorded `task_scratch` is purged by the next run instead. When a settled directory matches its task record's recorded `task_scratch` path, device and inode, fixture `.git` metadata and hard-linked files inside it do not block quarantine or purge; a FIFO or a socket no process has bound does not either. Registered worktrees, mounts, foreign owners, live processes, task references and bound sockets still preserve it. |
 | Registered Git worktree | Worktree closeout and scheduled worktree cleanup. |
 | Unregistered Git tree or directory with hard-linked content (outside a recorded `task_scratch`) | Ended worker scratch saves and verifies unpublished Git work under `<state-root>/batch_state/cto-scratch-saved/<YYYYMMDD>/` before quarantine, checks external worktrees and `objects/info/alternates` borrowers, and allows directory hard links while keeping outside links intact; top-level hard-linked files stay preserved. |
-| Tree containing sockets or FIFOs (outside a recorded `task_scratch`) | The producer owns the endpoints and their cleanup. The settled-task sweep keeps these trees and can report `live_socket` or `special_file`. |
+| Tree containing live or unknown sockets, FIFOs or device nodes | The producer owns held endpoints and devices. The sweep keeps any tree with a bound/connected socket (`live_socket`/`special_file`), a held FIFO (`live_process`), an unreadable process or `/proc/net/unix` table, or a device node; a single-linked dead socket or idle FIFO in ended scratch no longer keeps it. |
 | `.lu-tmp-sweep-transfer-*` | The original root's ledger owns verified disk copies and incomplete transfers. |
 | `.lu-tmp-sweep-quarantine-*` | The sweep's ledger owns reconciliation, restore and scheduled purge. |
 | Other quarantine or recovery staging | The recovery job or staging owner. An entry with unknown provenance has no task-aware cleanup job. |
@@ -281,10 +281,8 @@ For disk census add `{"name":"worker_scratch","paths":[],"retention_days":1}` on
 `--unattributed-scratch`, an entry that no task owns is removed only when all
 of these hold:
 
-- It is a regular file or a real directory. Symlinks, sockets, FIFOs and
-  devices are kept. A directory that contains a socket or FIFO is kept; when
-  the socket is bound by a live listener the reason is `live_socket`, any
-  other socket or FIFO is `special_file` (see
+- It is a regular file or a real directory. Top-level symlinks, sockets, FIFOs and
+  devices are kept, as are directories holding a device node, a bound or connected socket (`live_socket` / `special_file`), a held FIFO (`live_process`), or an unknown endpoint probe; a single-linked dead socket or idle FIFO proven unheld from kernel records (`/proc/net/unix`, `connect`, and a complete `/proc` holder scan) no longer keeps an ended scratch directory (see
   [Listening sockets](#listening-sockets)).
 - The agent user owns the entry and everything inside it.
 - The entry itself is older than `--scratch-age-hours` (default 24), and
@@ -465,9 +463,7 @@ an abstract `@name`, matches every socket node with the same final name,
 because the table does not say which directory it is relative to; this can
 hold a tree needlessly, never release one.
 
-- A live listener is reported as `live_socket`. Any other socket, including
-  the file a closed listener leaves behind, stays `special_file`, because the
-  ledger's manifest cannot describe a socket.
+- A live listener is reported as `live_socket`, while a single-linked socket or named pipe proven unheld from `/proc/net/unix`, a kernel datagram `connect` probe, and a complete `/proc` holder scan (re-checked directly before quarantine and purge) no longer keeps an ended scratch directory.
 - If `/proc/net/unix` cannot be read, its header is not the expected one, it
   has no row or does not end in a newline (a truncated read; a live host
   always has Unix sockets), or any row does not parse, the answer is unknown
@@ -476,15 +472,9 @@ hold a tree needlessly, never release one.
 - The name exclusions above stay: `tmux-*`, `ssh-*`, `claude-*`, `systemd-*`
   and dot entries are never candidates, listener or not.
 
-A socket bound without listening (datagram) is not in the listener set; in
-`tmp_sweep` it is still kept as `special_file`.
-
-The Unix socket table covers the caller's network namespace. A pathname
-socket can be bound in another namespace, and the holder helper reports
-filesystem paths rather than socket descriptors. A process blocked opening
-a FIFO has no descriptor for that FIFO yet. The temp sweep keeps both
-types when a process scan cannot establish that they are unused. The CTO
-owns follow-up work on reclaiming scratch containing either type.
+A socket bound without listening (stream, seqpacket or datagram) or still named
+in `/proc/net/unix` is kept as `special_file`, as is any device node or an
+unreadable process scan (`liveness_unknown`).
 
 ### Process coverage
 
@@ -520,8 +510,7 @@ If `process_probe_complete` is `true` and `bytes_reclaimable` is zero, check
 `by_reason` and `bytes_by_reason` for the retention decisions. `unattributed`
 means the sweep found no matching task record. `git_metadata` and
 `hardlinked_content` protect unrecorded or inode-mismatched trees, while
-`live_socket` and `special_file` protect socket/FIFO trees even inside recorded
-task scratch. Use the ownership table to route those entries. See
+`live_socket` and `special_file` protect held or unclear socket/FIFO trees and device nodes. Use the ownership table to route those entries. See
 [Persistent temp ownership](#persistent-temp-ownership).
 
 ### Task coverage
