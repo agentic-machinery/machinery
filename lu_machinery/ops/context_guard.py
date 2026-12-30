@@ -77,7 +77,12 @@ idle state, human activity, and tmux input flags before typing one ``INBOX WAKE`
 line, and re-checks human activity, pane/agent ownership, the exact typed draft,
 and tmux input flags again before pressing Enter, at most once per 15 minutes.
 Unreadable mail or tmux telemetry fails closed without typing, and no handoff,
-exit, respawn or owner alert is triggered by this path.
+exit or respawn is triggered by this path. When a Claude seat is idle by its
+transcript record (last turn finished), has waiting mail for 15 minutes and its
+window layout cannot be read, the guard reports that finished turn once: by
+standalone owner email for ``cto`` (which cannot read Fleet mail while unwoken)
+and by ``CTO-ALERT`` for other Claude lanes. An unknown reading never starts
+and never ends a case; a new finished turn starts a new case.
 
 The same path wakes the seat for work that arrives without mail (#3179): settled
 CTO tasks that ``seat-wait`` has not reported yet, or fewer live CTO tasks than
@@ -114,9 +119,11 @@ import argparse
 import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
 import stat
 import subprocess
@@ -179,6 +186,12 @@ CLAUDE_RULE_LINE_RE = re.compile(r"^(?:─|━|═){10,}\s*$")
 CLAUDE_DIVIDER_LINE_RE = re.compile(r"^\s*(?:─|━|═){3,}\s*$")
 _CLAUDE_RULE_CHARS = frozenset(("─", "━", "═"))
 _CLAUDE_TOP_LABEL_MAX_LEN = 64  # not-a-parameter: Claude Code session label display bound
+_CLAUDE_TRANSCRIPT_TAIL_BYTES = 512 * 1024  # not-a-parameter: bounded tail read for JSONL turn-end inspection
+_CLAUDE_TRANSCRIPT_META_TYPES = frozenset(
+    ("file-history-snapshot", "last-prompt", "custom-title", "agent-name")
+)
+_CLAUDE_TRANSCRIPT_NEUTRAL_SYSTEM_SUBTYPES = frozenset(("stop_hook_summary", "informational", "local_command"))
+_CLAUDE_TRANSCRIPT_ACTIVE_STOP_REASONS = frozenset(("tool_use", "pause_turn", "max_tokens"))
 PANE_SAFE_SEND_FORMAT = "#{&&:#{==:#{pane_in_mode},0},#{&&:#{==:#{pane_synchronized},0},#{==:#{pane_input_off},0}}}"
 # A response line, optionally behind the CLI's response bullet. The guard's own
 # prompt quotes the token mid-sentence, so its echo never starts a line with it.
@@ -224,6 +237,8 @@ INBOX_WAKE_TICKS = 2
 INBOX_WAKE_COOLDOWN_SECONDS = 900
 INBOX_WAKE_STALE_TICK_SECONDS = 900
 INBOX_WAKE_PREFIX = "INBOX WAKE"
+# Report an idle Claude seat whose window cannot be read once mail has waited 15 minutes.
+UNREADABLE_WINDOW_ALERT_SECONDS = LEAD_MISSING_ALERT_SECONDS
 # Work without mail wakes the seat after 15 minutes idle, less a minute for timer and start-up jitter:
 # with 5-minute ticks a strict 15 would slip a late tick to 25 minutes (#3179).
 WORK_WAKE_IDLE_SECONDS = 840
@@ -246,6 +261,14 @@ class SeatWork:
 
     settled: int | None = None
     live: int | None = None
+
+
+@dataclass(frozen=True)
+class ClaudeTranscriptTurn:
+    """Observed main-chain turn state from a live Claude agent's transcript."""
+
+    status: str  # "finished" | "active" | "unknown"
+    turn_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -676,15 +699,20 @@ class Tmux:
                 paths.add(path)
         return paths.pop() if len(paths) == 1 else None
 
-    def claude_compaction_state(
+    @staticmethod
+    def _is_existing_file(path: Path) -> bool:
+        try:
+            return path.is_file()
+        except OSError:
+            return False
+
+    def _resolve_claude_transcript(
         self,
         agent: str,
         *,
         state_root_dir: Path | None = None,
-    ) -> ClaudeCompactionState | None:
-        """Read exact Claude compaction state for ``agent`` (``<pid>@<start>``), or None if unavailable."""
-        if not self.process_exists(agent):
-            return None
+    ) -> tuple[str | None, dict[str, Any] | None, Path | None]:
+        """Resolve ``(session_id, session_record, transcript_path)`` for a live Claude agent."""
         pid = agent.split("@", 1)[0]
         env = self._agent_environ(pid)
         session_id: str | None = None
@@ -700,7 +728,7 @@ class Tmux:
                     allowed = capsule_path.resolve().is_relative_to(capsules_root)
                 except OSError:
                     allowed = False
-            if allowed and capsule_path.is_file():
+            if allowed and self._is_existing_file(capsule_path):
                 try:
                     capsule = json_depth.loads(capsule_path.read_text(encoding="utf-8"), max_depth=8)
                 except (OSError, ValueError, RecursionError):
@@ -717,7 +745,7 @@ class Tmux:
         transcript_path: Path | None = None
         if record and isinstance(record.get("transcript_path"), str) and validate_transcript_path(record["transcript_path"]):
             candidate = Path(record["transcript_path"])
-            if candidate.is_file():
+            if self._is_existing_file(candidate):
                 transcript_path = candidate
         if transcript_path is None:
             transcript_path = self._open_claude_transcript(pid)
@@ -725,8 +753,20 @@ class Tmux:
             env_transcript = env.get("LEARN_UKRAINIAN_TRANSCRIPT_PATH", "")
             if env_transcript and validate_transcript_path(env_transcript):
                 candidate = Path(env_transcript)
-                if candidate.is_file():
+                if self._is_existing_file(candidate):
                     transcript_path = candidate
+        return session_id, record, transcript_path
+
+    def claude_compaction_state(
+        self,
+        agent: str,
+        *,
+        state_root_dir: Path | None = None,
+    ) -> ClaudeCompactionState | None:
+        """Read exact Claude compaction state for ``agent`` (``<pid>@<start>``), or None if unavailable."""
+        if not self.process_exists(agent):
+            return None
+        session_id, record, transcript_path = self._resolve_claude_transcript(agent, state_root_dir=state_root_dir)
 
         summary = (
             parse_claude_compactions(transcript_path, session_id=session_id)
@@ -751,6 +791,26 @@ class Tmux:
                 last_post_compact_base_tokens=record.get("last_post_compact_base_tokens"),
             )
         return None
+
+    def claude_transcript_turn(
+        self,
+        agent: str,
+        *,
+        state_root_dir: Path | None = None,
+    ) -> ClaudeTranscriptTurn:
+        """Inspect ``agent``'s Claude transcript tail: ``finished`` (with ``turn_id``), ``active``, or ``unknown``."""
+        try:
+            if not self.process_exists(agent):
+                return ClaudeTranscriptTurn("unknown")
+            session_id, _record, transcript_path = self._resolve_claude_transcript(agent, state_root_dir=state_root_dir)
+            if transcript_path is None:
+                return ClaudeTranscriptTurn("unknown")
+            turn = _claude_transcript_turn_state(transcript_path, session_id=session_id)
+            if not self.process_exists(agent):
+                return ClaudeTranscriptTurn("unknown")
+            return turn
+        except (TelemetryUnavailable, subprocess.SubprocessError, OSError):
+            return ClaudeTranscriptTurn("unknown")
 
     def human_activity(self, session: str, window_s: int) -> str | None:
         """Why a human may be using ``session``, or None when no client of it had input within ``window_s``.
@@ -847,12 +907,110 @@ class Tmux:
         return "sent" if entered.returncode == 0 else "enter_failed"
 
 
+def _claude_transcript_row_state(row: dict[str, Any]) -> str | None:
+    """Classify one main-chain Claude transcript row as ``finished``, ``active``, ``unknown``, or None to skip."""
+    rtype = row.get("type")
+    if not isinstance(rtype, str):
+        return "unknown"
+    if rtype in _CLAUDE_TRANSCRIPT_META_TYPES:
+        return None
+    if rtype in ("user", "progress"):
+        return "active"
+    if rtype == "system":
+        subtype = row.get("subtype")
+        if not isinstance(subtype, str):
+            return "unknown"
+        if subtype == "turn_duration":
+            return "finished"
+        if subtype == "compact_boundary":
+            return "active"
+        if subtype in _CLAUDE_TRANSCRIPT_NEUTRAL_SYSTEM_SUBTYPES:
+            return None
+        return "unknown"
+    if rtype == "assistant":
+        message = row.get("message")
+        if not isinstance(message, dict):
+            return "unknown"
+        content = message.get("content")
+        if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_use" for b in content):
+            return "active"
+        stop_reason = message.get("stop_reason")
+        if stop_reason == "end_turn":
+            return "finished"
+        if stop_reason is None or (isinstance(stop_reason, str) and stop_reason in _CLAUDE_TRANSCRIPT_ACTIVE_STOP_REASONS):
+            return "active"
+        return "unknown"
+    return "unknown"
+
+
+def _claude_transcript_turn_state(path: Path, *, session_id: str | None = None) -> ClaudeTranscriptTurn:
+    """Inspect the tail of one Claude JSONL transcript; return ``finished`` (with ``turn_id``), ``active``, or ``unknown``."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return ClaudeTranscriptTurn("unknown")
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+            return ClaudeTranscriptTurn("unknown")
+        start = max(0, info.st_size - _CLAUDE_TRANSCRIPT_TAIL_BYTES)
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            handle.seek(start)
+            chunk = handle.read(_CLAUDE_TRANSCRIPT_TAIL_BYTES + 1)
+    except OSError:
+        return ClaudeTranscriptTurn("unknown")
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    if len(chunk) > _CLAUDE_TRANSCRIPT_TAIL_BYTES or not chunk.endswith(b"\n"):
+        return ClaudeTranscriptTurn("unknown")
+    pos = start
+    indexed_lines: list[tuple[int, bytes]] = []
+    for raw_with_end in chunk.splitlines(keepends=True):
+        indexed_lines.append((pos, raw_with_end.rstrip(b"\r\n")))
+        pos += len(raw_with_end)
+    if start > 0 and indexed_lines:
+        indexed_lines = indexed_lines[1:]
+    for line_offset, raw in reversed(indexed_lines):
+        if not raw.strip():
+            continue
+        try:
+            row = json_depth.loads(raw.decode("utf-8"), max_depth=_JSON_MAX_DEPTH)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return ClaudeTranscriptTurn("unknown")
+        if not isinstance(row, dict):
+            return ClaudeTranscriptTurn("unknown")
+        if (
+            row.get("isSidechain") is True
+            or row.get("parent_tool_use_id") is not None
+            or row.get("parentToolUseID") is not None
+        ):
+            continue
+        row_sid = row.get("sessionId") or row.get("session_id")
+        if session_id is not None and isinstance(row_sid, str) and row_sid and row_sid != session_id:
+            return ClaudeTranscriptTurn("unknown")
+        verdict = _claude_transcript_row_state(row)
+        if verdict is None:
+            continue
+        if verdict == "finished":
+            digest = hashlib.sha256(raw).hexdigest()[:16]
+            return ClaudeTranscriptTurn("finished", f"{info.st_dev}:{info.st_ino}:{line_offset}:{digest}")
+        return ClaudeTranscriptTurn(verdict)
+    return ClaudeTranscriptTurn("unknown")
+
+
 def _unknown_unread(_recipient: str) -> int | None:
     return None
 
 
 def _never_paused() -> bool:
     return False
+
+
+def _unconfigured_owner_alert(_subject: str, _body: str, _key: str) -> str:
+    return "failed"
 
 
 @dataclass
@@ -866,6 +1024,7 @@ class Guard:
     unread_count: Callable[[str], int | None] = _unknown_unread
     seat_work: Callable[[], SeatWork] = SeatWork
     wake_paused: Callable[[], bool] = _never_paused
+    owner_alert: Callable[[str, str, str], str] = _unconfigured_owner_alert
     local: dict[str, dict[str, Any]] = field(default_factory=dict)
     now: Callable[[], dt.datetime] = utcnow
     # Saves the whole state; the forced relaunch calls it before the stop, so the scope it is about to end
@@ -1161,9 +1320,11 @@ class Guard:
         present, error = self.tmux.has_session(lane.session)
         if not present:
             self.log(f"{lane.name} {s['phase']}: tmux session {lane.session} missing")
+            self._clear_unreadable_window(s, keep_alerted=True)
             if lane.lead:
                 self._lead_missing_alert(lane, s, error)
                 if lane.kind == "claude" and isinstance(s.get("inbox_wake"), dict):
+                    self._clear_unreadable_window(s["inbox_wake"], keep_alerted=True)
                     self._reset_inbox_wake_streak(s["inbox_wake"], stamp=iso(self.now()), unread=None, idle=None)
             return
         s.pop("missing_since", None)
@@ -1180,10 +1341,17 @@ class Guard:
                     if s["phase"] == "watch" and st.get(lane.session) is s:
                         self._lead_inbox_wake(lane, st, text=text, snap=snap)
                     elif isinstance(s.get("inbox_wake"), dict):
+                        self._clear_unreadable_window(s["inbox_wake"])
                         self._reset_inbox_wake_streak(s["inbox_wake"], stamp=iso(self.now()), unread=None, idle=None)
+                elif lane.kind == "claude" and s["phase"] == "watch":
+                    current = st.get(lane.session)
+                    if isinstance(current, dict) and current is s:
+                        self._non_lead_unreadable_window_check(lane, st, current, text, snap)
             else:
                 if lane.lead and lane.kind == "claude" and isinstance(s.get("inbox_wake"), dict):
+                    self._clear_unreadable_window(s["inbox_wake"])
                     self._reset_inbox_wake_streak(s["inbox_wake"], stamp=iso(self.now()), unread=None, idle=None)
+                s.pop("unreadable_window", None)
                 self._handoff(lane, st, s, text, pct, snap)
         except TelemetryUnavailable as exc:
             if lane.lead and lane.kind == "claude" and isinstance(s.get("inbox_wake"), dict):
@@ -1223,6 +1391,7 @@ class Guard:
                 or 0x1F3FB <= code <= 0x1F3FF
                 or 0x1160 <= code <= 0x11FF
                 or 0xD7B0 <= code <= 0xD7FF
+                or code == 0xFFA0
             ):
                 return None
             if cat == "Mn":
@@ -1433,6 +1602,89 @@ class Guard:
             return cls._wrapped_parts_equal(parts, expected)
         return False
 
+    @staticmethod
+    def _is_box_drawing_line(line: str) -> bool:
+        """True when ``line`` looks like a horizontal border or box-drawing rule."""
+        stripped = line.strip()
+        if not stripped:
+            return False
+        if sum(1 for ch in stripped if 0x2500 <= ord(ch) <= 0x257F) >= 3:
+            return True
+        if len(stripped) >= 2 and 0x2500 <= ord(stripped[0]) <= 0x257F and 0x2500 <= ord(stripped[-1]) <= 0x257F:
+            return True
+        return len(stripped) >= 3 and set(stripped) <= {"-", "=", "_", "+", "|", " "}
+
+    @classmethod
+    def _claude_has_recognized_draft(cls, lines: list[str]) -> bool:
+        """True when ``lines`` clearly shows words drafted inside a recognized Claude prompt."""
+        tail_lines = lines[-12:]
+        offset = len(lines) - len(tail_lines)
+        divider_indices = [i for i, line in enumerate(tail_lines) if cls._is_claude_divider_line(line)]
+        if divider_indices:
+            bottom_idx = divider_indices[-1]
+            if (
+                len(tail_lines) - 1 - bottom_idx <= 4
+                and cls._claude_plain_rule(tail_lines[bottom_idx]) is not None
+                and not any(
+                    CLAUDE_PROMPT_LINE_RE.match(line) is not None for line in tail_lines[bottom_idx + 1 :]
+                )
+            ):
+                bottom_abs = offset + bottom_idx
+                for i in range(bottom_abs - 1, 0, -1):
+                    first = CLAUDE_BORDERED_DRAFT_RE.match(lines[i])
+                    if first is not None:
+                        if cls._claude_box_borders_match(lines[i - 1], lines[bottom_abs]):
+                            box_rest = lines[i + 1 : bottom_abs]
+                            if first.group(1).strip() != "" or any(row.strip() != "" for row in box_rest):
+                                return True
+                        break
+                    if cls._is_box_drawing_line(lines[i]) and not cls._claude_box_borders_match(
+                        lines[i], lines[bottom_abs]
+                    ):
+                        break
+        for idx in range(len(tail_lines) - 1, -1, -1):
+            match = CLAUDE_PROMPT_LINE_RE.match(tail_lines[idx])
+            if match is None:
+                continue
+            if idx > 0 and (
+                cls._is_claude_divider_line(tail_lines[idx - 1]) or cls._is_box_drawing_line(tail_lines[idx - 1])
+            ):
+                return False
+            if any(
+                cls._is_claude_divider_line(line) or cls._is_box_drawing_line(line) for line in tail_lines[idx:]
+            ):
+                return False
+            pct_idx = next(
+                (i for i in range(idx + 1, len(tail_lines)) if CLAUDE_PCT_RE.search(tail_lines[i]) is not None),
+                None,
+            )
+            if pct_idx is None or len(tail_lines) - 1 - pct_idx > 4:
+                return False
+            if any(CLAUDE_PROMPT_LINE_RE.match(line) is not None for line in tail_lines[pct_idx + 1 :]):
+                return False
+            between = tail_lines[idx + 1 : pct_idx]
+            return match.group(1).strip() != "" or any(row.strip() != "" for row in between)
+        return False
+
+    @classmethod
+    def _claude_window_unreadable(cls, text: str) -> bool:
+        """True when ``text`` is neither a readable idle prompt, busy turn, dialog, nor recognized draft."""
+        lines = text.splitlines()
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if not lines:
+            return True
+        tail_8 = "\n".join(lines[-8:])
+        if (
+            CLAUDE_BUSY_RE.search(tail_8) is not None
+            or any(marker in tail_8 for marker in EXIT_DIALOG)
+            or CLAUDE_QUESTION_RE.search(lines[-1]) is not None
+        ):
+            return False
+        if cls._claude_wake_idle_layout(text) is not None:
+            return False
+        return not cls._claude_has_recognized_draft(lines)
+
     def _verify_wake_before_enter(
         self, lane: Lane, snap: PaneSnapshot, target: str, expected_line: str, *, layout: str
     ) -> tuple[str, bool] | None:
@@ -1503,6 +1755,156 @@ class Guard:
         )
         wake.setdefault("last_wake_at", None)
 
+    @staticmethod
+    def _clear_unreadable_window(container: dict[str, Any], *, keep_alerted: bool = False) -> None:
+        existing = container.get("unreadable_window")
+        if (
+            keep_alerted
+            and isinstance(existing, dict)
+            and isinstance(existing.get("alerted_at"), str)
+            and existing["alerted_at"]
+        ):
+            return
+        container.pop("unreadable_window", None)
+
+    def _send_unreadable_window_alert(
+        self,
+        lane: Lane,
+        *,
+        since: str,
+        elapsed: float,
+        unread: int,
+        stamp: str,
+        use_owner_email: bool,
+    ) -> bool:
+        minutes = int(elapsed // 60)
+        key = f"unreadable-window-{lane.name}-{since}"
+        if use_owner_email:
+            subject = "Action required: CTO window cannot be read"
+            body = (
+                f"The CTO seat finished its turn and has had waiting mail for {minutes} minutes "
+                f"(since {since}), but the idle check cannot read its terminal window.\n"
+                "No automatic wake was typed.\n"
+                "Please write one line in the CTO's window to wake it, and check the idle-wake layout."
+            )
+            self.log(f"{lane.name} unreadable-window: idle by transcript with {unread} unread for {minutes}m; emailing owner")
+            return self.owner_alert(subject, body, key) in {"sent", "unconfirmed"}
+        self.log(f"{lane.name} unreadable-window: idle by transcript with {unread} unread for {minutes}m; alerting claude-cto")
+        sent = self.send(
+            CTO_INBOX_RECIPIENT,
+            f"CTO-ALERT {stamp}: {lane.name} finished its turn in its transcript and has {unread} unread "
+            f"Fleet Comms {'message' if unread == 1 else 'messages'} for {minutes} min (since {since}), "
+            f"but the guard cannot read its tmux window {lane.session}. "
+            "No wake was typed; write one line in its window and check the idle-wake layout.",
+            key,
+            ALERT,
+        )
+        return sent is not False
+
+    def _check_unreadable_window_alert(
+        self,
+        lane: Lane,
+        st: dict[str, Any],
+        container: dict[str, Any],
+        text: str,
+        snap: PaneSnapshot,
+        *,
+        unread: int | None,
+        use_owner_email: bool,
+    ) -> None:
+        """Report once per finished turn when an idle Claude seat has waiting mail > 15 min and an unreadable window."""
+        if unread == 0:
+            self._clear_unreadable_window(container, keep_alerted=True)
+            return
+        if type(unread) is not int or unread < 0:
+            # Unknown unread count never starts and never ends a case.
+            return
+        if snap.agent is None:
+            self._clear_unreadable_window(container)
+            return
+        if not self._claude_window_unreadable(text):
+            self._clear_unreadable_window(container, keep_alerted=True)
+            return
+        turn = self.tmux.claude_transcript_turn(snap.agent, state_root_dir=self.repo_root)
+        if turn.status == "unknown":
+            # Unknown transcript reading never starts and never ends a case.
+            return
+        if turn.status != "finished" or not turn.turn_id:
+            self._clear_unreadable_window(container)
+            return
+        stamp = iso(self.now())
+        raw_prev = container.get("unreadable_window")
+        prev: dict[str, Any] | None = (
+            raw_prev
+            if isinstance(raw_prev, dict)
+            and (raw_prev.get("pane_id"), raw_prev.get("agent_id"), raw_prev.get("turn_id"))
+            == (snap.pane, snap.agent, turn.turn_id)
+            else None
+        )
+        if prev is not None and isinstance(prev.get("alerted_at"), str) and prev["alerted_at"]:
+            prev["checked_at"] = stamp
+            return
+        prev_since = prev.get("since") if prev is not None else None
+        prev_since_age = self._safe_seconds_since(prev_since) if isinstance(prev_since, str) else None
+        since = (
+            prev_since
+            if (prev is not None and isinstance(prev_since, str) and prev_since_age is not None and prev_since_age >= 0)
+            else stamp
+        )
+        record = {
+            "since": since,
+            "checked_at": stamp,
+            "pane_id": snap.pane,
+            "agent_id": snap.agent,
+            "turn_id": turn.turn_id,
+            "alerted_at": None,
+        }
+        container["unreadable_window"] = record
+        elapsed = self._safe_seconds_since(since)
+        if elapsed is None or elapsed < UNREADABLE_WINDOW_ALERT_SECONDS:
+            self.log(
+                f"{lane.name} unreadable-window: idle by transcript with {unread} unread "
+                f"({int(elapsed or 0)}s/{UNREADABLE_WINDOW_ALERT_SECONDS}s); waiting"
+            )
+            return
+        if self._human(lane):
+            return
+        if self._send_unreadable_window_alert(
+            lane, since=since, elapsed=elapsed, unread=unread, stamp=stamp, use_owner_email=use_owner_email
+        ):
+            record["alerted_at"] = stamp
+            self.checkpoint(st)
+
+    def _non_lead_unreadable_window_check(
+        self,
+        lane: Lane,
+        st: dict[str, Any],
+        s: dict[str, Any],
+        text: str,
+        snap: PaneSnapshot,
+    ) -> None:
+        """Check non-lead Claude lanes for an unreadable window while idle by transcript with waiting mail."""
+        if snap.agent is None:
+            self._clear_unreadable_window(s)
+            return
+        if not self._claude_window_unreadable(text):
+            self._clear_unreadable_window(s, keep_alerted=True)
+            return
+        try:
+            in_mode, _synchronized, input_off = self.tmux.pane_input_flags(lane.target)
+        except (TelemetryUnavailable, subprocess.SubprocessError, OSError):
+            return
+        if in_mode or input_off:
+            self._clear_unreadable_window(s, keep_alerted=True)
+            return
+        try:
+            unread = self.unread_count(lane.sender)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error):
+            unread = None
+        if type(unread) is not int or unread < 0:
+            unread = None
+        self._check_unreadable_window_alert(lane, st, s, text, snap, unread=unread, use_owner_email=False)
+
     def _lead_inbox_wake(
         self,
         lane: Lane,
@@ -1525,6 +1927,7 @@ class Guard:
 
         if self.wake_paused():
             self.log(f"{lane.name} inbox-wake: the cto lane is paused or its pause is unreadable; no input")
+            self._clear_unreadable_window(wake, keep_alerted=True)
             self._reset_inbox_wake_streak(wake, stamp=stamp, unread=None, idle=None)
             return
         try:
@@ -1538,6 +1941,8 @@ class Guard:
         work = self.seat_work()
         wake.update(settled_count=work.settled, live_workers=work.live, worker_target=None)
         if not unread and not work.settled and work.live is None:
+            if unread == 0:
+                self._clear_unreadable_window(wake, keep_alerted=True)
             self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
             return
 
@@ -1547,6 +1952,7 @@ class Guard:
                 present, _error = self.tmux.has_session(lane.session)
                 if not present:
                     self.log(f"{lane.name} inbox-wake: tmux session {lane.session} missing (unread={unread})")
+                    self._clear_unreadable_window(wake, keep_alerted=True)
                     self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
                     return
                 if lane.restart_owner == "keeper":
@@ -1556,6 +1962,7 @@ class Guard:
                             f"{lane.name} inbox-wake: no unique live service pane in session {lane.session} "
                             f"(unread={unread}); no input"
                         )
+                        self._clear_unreadable_window(wake, keep_alerted=True)
                         self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
                         return
                     target = resolved
@@ -1568,6 +1975,7 @@ class Guard:
 
         if snap.agent is None:
             self.log(f"{lane.name} inbox-wake: no claude agent in session {lane.session} (unread={unread}); no input")
+            self._clear_unreadable_window(wake, keep_alerted=True)
             self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None, pane_id=snap.pane, agent_id=None)
             return
 
@@ -1580,6 +1988,7 @@ class Guard:
         if in_mode or input_off:
             state_reason = "in tmux mode" if in_mode else "input disabled"
             self.log(f"{lane.name} inbox-wake: pane {state_reason} (unread={unread}); streak reset")
+            self._clear_unreadable_window(wake, keep_alerted=True)
             self._reset_inbox_wake_streak(
                 wake, stamp=stamp, unread=unread, idle=False, pane_id=snap.pane, agent_id=snap.agent
             )
@@ -1598,7 +2007,11 @@ class Guard:
             self._reset_inbox_wake_streak(
                 wake, stamp=stamp, unread=unread, idle=False, pane_id=snap.pane, agent_id=snap.agent
             )
+            self._check_unreadable_window_alert(
+                lane, st, wake, text, snap, unread=unread, use_owner_email=lane.lead or lane.session == "cto"
+            )
             return
+        self._clear_unreadable_window(wake, keep_alerted=True)
 
         prev_checked_age = self._safe_seconds_since(prev_checked_at)
         prev_since = wake.get("idle_with_unread_since")
@@ -2603,6 +3016,37 @@ def cto_lane_paused() -> bool:
         return True
 
 
+def owner_email_sender(log: Callable[[str], None]) -> Callable[[str, str, str], str]:
+    """Send one plain-word owner email through ``StandaloneEmailNotifier`` (never retries unconfirmed DATA)."""
+
+    def send_owner(subject: str, body: str, key: str) -> str:
+        try:
+            from lu_machinery.signals.notify import RenderedExternalAlert, StandaloneEmailNotifier
+
+            notifier = StandaloneEmailNotifier()
+            if not notifier.is_configured():
+                log("owner email skipped: owner_email_unconfigured")
+                return "failed"
+            receipt = notifier.send(
+                alert=RenderedExternalAlert(subject=subject, body=body, failed_closed=False),
+                case_ref=f"SIG-{secrets.token_hex(6).upper()}",
+                idempotency_key=key,
+            )
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            log(f"owner email failed {type(exc).__name__}: {exc}")
+            return "failed"
+        if receipt.ok:
+            log(f"owner email ok {receipt.receipt_id}")
+            return "sent"
+        if receipt.error == "smtp_unconfirmed":
+            log("owner email unconfirmed (smtp_unconfirmed); not retrying to avoid duplicate mail")
+            return "unconfirmed"
+        log(f"owner email failed ({receipt.error or 'unknown'})")
+        return "failed"
+
+    return send_owner
+
+
 def fleet_sender(identity: str, log: Callable[[str], None]) -> Callable[[str, str, str, str], bool]:
     """Publish one guard message as ``identity``; ``kind`` is ``HANDOFF_REQUEST`` or ``ALERT``. False: not sent."""
 
@@ -2730,6 +3174,7 @@ def main(argv: list[str] | None = None) -> int:
             unread_count=unread_reader(db.parent if db is not None else None, log),
             seat_work=seat_work_reader(db.parent if db is not None else None, log),
             wake_paused=cto_lane_paused,
+            owner_alert=owner_email_sender(log),
             local=local,
             checkpoint=lambda current: save_state(state_path, current),
         )
