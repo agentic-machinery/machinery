@@ -345,6 +345,11 @@ def test_two_same_caller_waiters_both_arrive_and_stay_within_60_per_minute(tmp_p
     """AC-03: two callers with the same name contend for one slot; loser waits again and both arrive <= 60/min."""
     midnight_start = int(datetime(2026, 12, 30, 23, 59, 30, tzinfo=UTC).timestamp())
 
+    both_sleeping = threading.Event()
+    release_first = threading.Event()
+    release_second = threading.Event()
+    first_sent = threading.Event()
+
     class ContendedClock:
         def __init__(self):
             self.now = float(midnight_start)
@@ -359,13 +364,18 @@ def test_two_same_caller_waiters_both_arrive_and_stay_within_60_per_minute(tmp_p
 
         monotonic = time
 
+        def set_now(self, value):
+            with self._lock:
+                self.now = float(value)
+
         def sleep(self, seconds):
             assert 0 < seconds <= 60
             with self._lock:
-                start = self.now
                 self.waits.append(seconds)
-                if start + seconds > self.now:
-                    self.now = start + seconds
+                if len(self.waits) == 2:
+                    both_sleeping.set()
+            gate = release_first if seconds <= 2 else release_second
+            assert gate.wait(timeout=5), f"sleep({seconds}) gate was never released"
 
     clock = ContendedClock()
     arrivals = [midnight_start - 58.0, *([midnight_start - 10.0] * 59)]
@@ -379,12 +389,14 @@ def test_two_same_caller_waiters_both_arrive_and_stay_within_60_per_minute(tmp_p
         with arrival_lock:
             arrivals.append(clock.time())
             timeouts.append(timeout)
+            first_sent.set()
         return gh.Response(200, {}, b"{}")
 
     def runner(argv, **kwargs):
         with arrival_lock:
             arrivals.append(clock.time())
             timeouts.append(kwargs["timeout"])
+            first_sent.set()
         return subprocess.CompletedProcess(argv, 0, b"{}", b"")
 
     start_barrier = threading.Barrier(2, timeout=5)
@@ -403,13 +415,19 @@ def test_two_same_caller_waiters_both_arrive_and_stay_within_60_per_minute(tmp_p
     threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
     for t in threads:
         t.start()
+    assert both_sleeping.wait(timeout=5)
+    clock.set_now(midnight_start + 2)
+    release_first.set()
+    assert first_sent.wait(timeout=5)
+    clock.set_now(midnight_start + 50)
+    release_second.set()
     for t in threads:
         t.join(timeout=10)
         assert not t.is_alive()
 
     assert len(results) == 2 and all(ok for _, ok, _ in results), results
     assert timeouts == [30, 30]
-    assert sorted(clock.waits) in ([2, 48], [2, 50])
+    assert sorted(clock.waits) == [2, 50]
     # Crossed midnight UTC (23:59:30 -> 00:00:20) and never exceeded 60 sends in any 60s window.
     assert clock.now == midnight_start + 50
     assert all(sum(at - 60 < t <= at for t in arrivals) <= 60 for at in arrivals)
@@ -565,6 +583,9 @@ def test_fifo_order_prevents_indefinite_overtaking(tmp_path, monkeypatch):
     """AC-01: earlier queued waiters reserve slots before later arrivals across burst and staggered openings."""
     head_sleeping = threading.Event()
     early_sleeping = threading.Event()
+    all_late_sleeping = threading.Event()
+    all_min3_sleeping = threading.Event()
+    s2_sleeping = threading.Event()
     release_late = threading.Event()
     release_early = threading.Event()
     release_min3 = threading.Event()
@@ -574,6 +595,8 @@ def test_fifo_order_prevents_indefinite_overtaking(tmp_path, monkeypatch):
         def __init__(self):
             self.now = float(START)
             self._lock = threading.Lock()
+            self.late_first_sleeps = 0
+            self.late_second_sleeps = 0
             monkeypatch.setattr(gh, "time", self)
             monkeypatch.setattr(gh.github_usage, "time", self)
 
@@ -590,17 +613,29 @@ def test_fifo_order_prevents_indefinite_overtaking(tmp_path, monkeypatch):
         def sleep(self, seconds):
             assert 0 < seconds <= 60
             role = getattr(local_role, "name", "late")
+            sleeps = getattr(local_role, "sleeps", 0) + 1
+            local_role.sleeps = sleeps
             if role == "head":
                 head_sleeping.set()
                 assert release_early.wait(timeout=5), "head sleep was never released"
             elif role == "early":
                 early_sleeping.set()
                 assert release_early.wait(timeout=5), "early sleep was never released"
+            elif role == "stagger_second":
+                s2_sleeping.set()
+                assert release_late.wait(timeout=5), "stagger second sleep was never released"
+            elif sleeps == 1:
+                with self._lock:
+                    self.late_first_sleeps += 1
+                    if self.late_first_sleeps == 65:
+                        all_late_sleeping.set()
+                assert release_late.wait(timeout=5), "late minute-2 sleep was never released"
             else:
-                if not release_late.is_set():
-                    assert release_late.wait(timeout=5), "late minute-2 sleep was never released"
-                else:
-                    assert release_min3.wait(timeout=5), "late minute-3 sleep was never released"
+                with self._lock:
+                    self.late_second_sleeps += 1
+                    if self.late_second_sleeps == 7:
+                        all_min3_sleeping.set()
+                assert release_min3.wait(timeout=5), "late minute-3 sleep was never released"
 
     clock = GateClock()
     # 1) Burst opening: 60 slots full at START; head + early queue before 65 later arrivals.
@@ -613,6 +648,7 @@ def test_fifo_order_prevents_indefinite_overtaking(tmp_path, monkeypatch):
 
     def run_call(role, label, path_prefix="repos/o/r/issues"):
         local_role.name = role
+        local_role.sleeps = 0
         client = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send)
         res = client.request("GET", f"{path_prefix}/{label}", timeout=30, fresh=True)
         assert res.error is None, (role, label, res.error, res.reason)
@@ -628,29 +664,14 @@ def test_fifo_order_prevents_indefinite_overtaking(tmp_path, monkeypatch):
     later_threads = [threading.Thread(target=run_call, args=("late", f"b{i}", "repos/o/r/branches")) for i in range(65)]
     for t in later_threads:
         t.start()
-    wait_ev = threading.Event()
-    for _ in range(500):
-        with gh.GitHubClient(cache_dir=tmp_path)._db() as db:
-            queued = db.execute("SELECT count(*) FROM pace_queue").fetchone()[0]
-        if queued >= 67:
-            break
-        wait_ev.wait(0.002)
-    assert queued == 67
+    # Wait until all 65 late readers have actually entered their first sleep gate before opening minute 2.
+    assert all_late_sleeping.wait(timeout=5)
 
     # Minute 2 opens: release all 65 late threads FIRST while head & early stay parked.
-    # At most 58 late threads can take minute-2 slots because 2 slots stay reserved for head & early.
+    # At most 58 late threads can take minute-2 slots; the other 7 must reach their minute-3 sleep gate.
     clock.set_now(START + 60)
     release_late.set()
-    for _ in range(500):
-        with gh.GitHubClient(cache_dir=tmp_path)._db() as db:
-            min2_late = db.execute(
-                "SELECT count(*) FROM usage WHERE endpoint='GET repos/:repo/branches/:ref' AND at=?",
-                (START + 60,),
-            ).fetchone()[0]
-        if min2_late >= 58:
-            break
-        wait_ev.wait(0.002)
-    assert min2_late == 58
+    assert all_min3_sleeping.wait(timeout=5)
 
     # Now wake head and early at START + 60: both immediately claim their 2 reserved minute-2 slots.
     release_early.set()
@@ -684,7 +705,7 @@ def test_fifo_order_prevents_indefinite_overtaking(tmp_path, monkeypatch):
     # 2) Staggered 1-slot opening: head reserves the single START + 2 slot; follower reserves START + 50.
     stagger_dir = tmp_path / "stagger"
     head_sleeping.clear()
-    early_sleeping.clear()
+    s2_sleeping.clear()
     release_early.clear()
     release_late.clear()
     clock.set_now(START)
@@ -695,19 +716,16 @@ def test_fifo_order_prevents_indefinite_overtaking(tmp_path, monkeypatch):
 
     def run_stagger(role, ep):
         local_role.name = role
+        local_role.sleeps = 0
         c = gh.GitHubClient(cache_dir=stagger_dir, env={}, clock=clock.time, transport=send)
         assert c.request("GET", ep, timeout=30, fresh=True).error is None
 
     s1 = threading.Thread(target=run_stagger, args=("head", "repos/o/r/issues/1"))
     s1.start()
     assert head_sleeping.wait(timeout=5)
-    s2 = threading.Thread(target=run_stagger, args=("late", "repos/o/r/pulls/1"))
+    s2 = threading.Thread(target=run_stagger, args=("stagger_second", "repos/o/r/pulls/1"))
     s2.start()
-    for _ in range(500):
-        with gh.GitHubClient(cache_dir=stagger_dir)._db() as db:
-            if db.execute("SELECT count(*) FROM pace_queue").fetchone()[0] >= 2:
-                break
-        wait_ev.wait(0.002)
+    assert s2_sleeping.wait(timeout=5)
     clock.set_now(START + 2)
     release_early.set()
     s1.join(timeout=10)
@@ -929,24 +947,53 @@ def test_released_reservations_admit_timed_follower_immediately(tmp_path, monkey
     head.start()
     assert head_sleeping.wait(timeout=5)
 
-    # Release 1 reservation (59 active): 1 free slot is held for the parked head, so time_limit(5) refuses.
+    # Release 1 reservation (59 active): a fresh short time_limit caller uses live free capacity immediately (F6),
+    # whereas a second short time_limit caller sees 60 active again and refuses immediately.
     seed_client._count("GET user", 599, pool="core", slot=slots[0])
     follower = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send)
     with gh.time_limit(5):
-        refused = follower.request("GET", "repos/o/r/issues/2", timeout=30, fresh=True)
+        ok_one = follower.request("GET", "repos/o/r/issues/2", timeout=30, fresh=True)
+    assert ok_one.error is None
+    with gh.time_limit(5):
+        refused = follower.request("GET", "repos/o/r/issues/3", timeout=30, fresh=True)
     assert (refused.error, refused.reason, refused.reset_at) == ("github_rate_limited", "pacing", START + 60)
 
-    # Release a 2nd reservation (58 active): room exists for both head and timed follower -> succeeds immediately!
+    # Release 2 more reservations (58 active): room exists for both head and timed follower -> succeeds immediately (F4).
     seed_client._count("GET user", 599, pool="core", slot=slots[1])
+    seed_client._count("GET user", 599, pool="core", slot=slots[2])
     with gh.time_limit(5):
-        ok = follower.request("GET", "repos/o/r/issues/3", timeout=30, fresh=True)
-    assert ok.error is None
-    assert sent == [("repos/o/r/issues/3", 30)]
+        ok_two = follower.request("GET", "repos/o/r/issues/4", timeout=30, fresh=True)
+    assert ok_two.error is None
+    assert sent == [("repos/o/r/issues/2", 30), ("repos/o/r/issues/4", 30)]
 
     release_head.set()
     head.join(timeout=10)
     assert not head.is_alive()
     assert head_res[0].error is None
+
+
+def test_pace_queue_keeps_cache_sqlite_schema_exact_for_maintenance(tmp_path, monkeypatch):
+    """Pacing stores queue state in sibling pace.sqlite3 so cache.sqlite3 physical maintenance succeeds."""
+    from lu_machinery.maintenance import github_cache
+
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setattr(gh, "_cache_directory", lambda: cache_dir)
+    clock = Minute(monkeypatch)
+    client = gh.GitHubClient(
+        cache_dir=cache_dir,
+        env={},
+        clock=clock.time,
+        transport=lambda *_: gh.Response(200, {"X-RateLimit-Remaining": "499", "X-RateLimit-Reset": str(START + 3600)}, b'{"ok":true}'),
+    )
+    assert client.request("GET", "repos/o/r/issues/1").value == {"ok": True}
+    with client._db() as db:
+        github_cache._schema(db)
+        db.execute("INSERT INTO cache VALUES('deleted','payload',zeroblob(2097152),'invalid',NULL)")
+        db.execute("DELETE FROM cache WHERE scope='deleted'")
+    assert (cache_dir / "pace.sqlite3").is_file()
+    # Physical maintenance accepts the untouched cache.sqlite3 schema (and reclaims when ancestors are private).
+    result = github_cache.maintain(apply=True)
+    assert result.get("reason") != "wrong_schema", result
 
 
 def test_queued_waiters_honour_time_limit_stall_github_hold_and_landing_bypass(tmp_path, monkeypatch):

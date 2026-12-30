@@ -2125,6 +2125,7 @@ class GitHubClient:
         self._configure_host(canonical_host(self.env.get("GH_HOST", "github.com")))
         self.cache_dir = Path(cache_dir) if cache_dir is not None else _cache_directory()
         self._memory_db = None
+        self._pace_memory_db = None
 
     def _configure_host(self, host):
         """Select credentials and scope from an authority already canonicalised at entry."""
@@ -2240,6 +2241,32 @@ class GitHubClient:
                     raise
                 self.cache_dir = None
 
+    @contextmanager
+    def _pace_db(self):
+        """Open the sibling pace queue database beside cache.sqlite3 so cache.sqlite3's schema stays exact."""
+        if self.cache_dir is None:
+            if getattr(self, "_pace_memory_db", None) is None:
+                self._pace_memory_db = _open_cache(":memory:")
+            with self._pace_memory_db as db:
+                yield db
+            return
+        self.cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = self.cache_dir / "pace.sqlite3"
+        generation = github_usage.file_identity(path)
+        db = _open_cache(path)
+        try:
+            db.execute("PRAGMA busy_timeout=250")
+            with suppress(OSError):
+                os.chmod(path, 0o600)
+            with db:
+                yield db
+        except sqlite3.DatabaseError as error:
+            if github_usage.corrupt(error):
+                github_usage.set_aside(path, generation)
+            raise
+        finally:
+            db.close()
+
     def _pace(self, request, endpoint, pool, timeout):
         """Reserve a send in usage before I/O, FIFO per caller across processes. Never sleep with SQLite open."""
         requests_end, caller = _REQUESTS_END.get(), github_usage.caller()
@@ -2250,36 +2277,39 @@ class GitHubClient:
                 kept = self.cache_dir, self._memory_db
                 wait, refusal = 0.0, None
                 try:
-                    with _PACE_LOCK, self._db(quick=True) as db:
-                        db.execute("BEGIN IMMEDIATE")
+                    with _PACE_LOCK, self._pace_db() as pdb:
+                        pdb.execute("BEGIN IMMEDIATE")
                         at = time.time()
-                        db.execute("CREATE TABLE IF NOT EXISTS pace_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, caller TEXT, expires REAL)")
-                        db.execute("CREATE TABLE IF NOT EXISTS pace_progress (caller TEXT PRIMARY KEY, granted INTEGER NOT NULL)")
-                        db.execute("DELETE FROM pace_queue WHERE expires<=?", (at,))
+                        pdb.execute("CREATE TABLE IF NOT EXISTS pace_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, caller TEXT, expires REAL)")
+                        pdb.execute("CREATE TABLE IF NOT EXISTS pace_progress (caller TEXT PRIMARY KEY, granted INTEGER NOT NULL)")
+                        pdb.execute("DELETE FROM pace_queue WHERE expires<=?", (at,))
                         if ticket is None:
-                            ahead = db.execute("SELECT count(*) FROM pace_queue WHERE caller=?", (caller,)).fetchone()[0]
+                            ahead = pdb.execute("SELECT count(*) FROM pace_queue WHERE caller=?", (caller,)).fetchone()[0]
                         else:
-                            ahead = db.execute("SELECT count(*) FROM pace_queue WHERE caller=? AND id<?", (caller, ticket)).fetchone()[0]
-                        db.execute("SAVEPOINT pace_try")
-                        github_usage.record(db, endpoint=endpoint, status=None, pool=pool, now=at)
-                        rowid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
-                        rows = db.execute(
-                            "SELECT at FROM usage WHERE at>? AND at<=? AND caller=? AND coalesce(outcome,'sent')='sent' "
-                            "AND rowid!=? ORDER BY at ASC", (at - 60, at, caller, rowid),
-                        ).fetchall()
-                        prior = [r[0] for r in rows]
-                        # Earlier tickets in pace_queue each reserve a slot ahead of this caller.
-                        if len(prior) + ahead < CALLS_PER_MINUTE:
-                            slot = rowid, at
-                            db.execute("INSERT INTO pace_progress(caller, granted) VALUES(?,1) ON CONFLICT(caller) DO UPDATE SET granted=granted+1", (caller,))
-                            if ticket is not None:
-                                db.execute("DELETE FROM pace_queue WHERE id=?", (ticket,))
-                                ticket = None
-                            db.execute("RELEASE pace_try")
-                            break
-                        db.execute("ROLLBACK TO pace_try")
-                        db.execute("RELEASE pace_try")
-                        granted = (db.execute("SELECT granted FROM pace_progress WHERE caller=?", (caller,)).fetchone() or (0,))[0]
+                            ahead = pdb.execute("SELECT count(*) FROM pace_queue WHERE caller=? AND id<?", (caller, ticket)).fetchone()[0]
+                        with self._db(quick=True) as db:
+                            db.execute("BEGIN IMMEDIATE")
+                            github_usage.record(db, endpoint=endpoint, status=None, pool=pool, now=at)
+                            rowid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+                            rows = db.execute(
+                                "SELECT at FROM usage WHERE at>? AND at<=? AND caller=? AND coalesce(outcome,'sent')='sent' "
+                                "AND rowid!=? ORDER BY at ASC", (at - 60, at, caller, rowid),
+                            ).fetchall()
+                            prior = [r[0] for r in rows]
+                            # Earlier tickets reserve slots for queued callers; a fresh timed caller still uses live free slots.
+                            effective_ahead = 0 if requests_end is not None and ticket is None else ahead
+                            if len(prior) + effective_ahead < CALLS_PER_MINUTE:
+                                slot = rowid, at
+                                pdb.execute(
+                                    "INSERT INTO pace_progress(caller, granted) VALUES(?,1) ON CONFLICT(caller) DO UPDATE SET granted=granted+1",
+                                    (caller,),
+                                )
+                                if ticket is not None:
+                                    pdb.execute("DELETE FROM pace_queue WHERE id=?", (ticket,))
+                                    ticket = None
+                                break
+                            db.rollback()
+                        granted = (pdb.execute("SELECT granted FROM pace_progress WHERE caller=?", (caller,)).fetchone() or (0,))[0]
                         now_mono = time.monotonic()
                         if best_ahead is None or (ahead < best_ahead and granted > last_granted):
                             best_ahead, last_granted, progress_at = ahead, granted, now_mono
@@ -2289,15 +2319,15 @@ class GitHubClient:
                         wait_end = stall_end if requests_end is None else min(stall_end, requests_end)
                         if now_mono + wait >= wait_end:
                             if ticket is not None:
-                                db.execute("DELETE FROM pace_queue WHERE id=?", (ticket,))
+                                pdb.execute("DELETE FROM pace_queue WHERE id=?", (ticket,))
                                 ticket = None
                             refusal = ("pacing", math.ceil(self.clock() + (wait or 1)))
                         elif request.inspect is None or inspected:
                             expires = at + wait + 30
                             if ticket is None:
-                                ticket = db.execute("INSERT INTO pace_queue(caller, expires) VALUES(?,?)", (caller, expires)).lastrowid
-                            elif not db.execute("UPDATE pace_queue SET expires=? WHERE id=?", (expires, ticket)).rowcount:
-                                db.execute("INSERT OR IGNORE INTO pace_queue(id, caller, expires) VALUES(?,?,?)", (ticket, caller, expires))
+                                ticket = pdb.execute("INSERT INTO pace_queue(caller, expires) VALUES(?,?)", (caller, expires)).lastrowid
+                            elif not pdb.execute("UPDATE pace_queue SET expires=? WHERE id=?", (expires, ticket)).rowcount:
+                                pdb.execute("INSERT OR IGNORE INTO pace_queue(id, caller, expires) VALUES(?,?,?)", (ticket, caller, expires))
                 except (sqlite3.Error, OSError):
                     slot = None  # Usage is best effort, independently of admission and budget observations.
                     break
@@ -2319,12 +2349,8 @@ class GitHubClient:
                     return timeout, None, refusal
         finally:
             if ticket is not None:
-                kept = self.cache_dir, self._memory_db
-                try:
-                    with suppress(sqlite3.Error, OSError), _PACE_LOCK, self._db(quick=True) as db:
-                        db.execute("DELETE FROM pace_queue WHERE id=?", (ticket,))
-                finally:
-                    self.cache_dir, self._memory_db = kept
+                with suppress(sqlite3.Error, OSError), _PACE_LOCK, self._pace_db() as pdb:
+                    pdb.execute("DELETE FROM pace_queue WHERE id=?", (ticket,))
         if waited and requests_end is not None:
             left = requests_end - time.monotonic()
             if left <= 0:
