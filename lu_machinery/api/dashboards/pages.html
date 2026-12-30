@@ -482,30 +482,8 @@ function reasonLine(page) {
 }
 
 const nextVersion = sel => !sel?.version || sel.version === "0.9" ? "1.0" : sel.version.replace(/^draft of /, "");
-const promptLanguageHtml = lang => lang === "unreadable"
-  ? '<span class="warn">Language of the prompt cannot be read</span>'
-  : escapeHtml(lang === "en" ? "Language of the prompt: English"
-    : lang === "uk" ? "Language of the prompt: Ukrainian" : "Language of the prompt not recorded");
 
-function renderEditionSteps(edition) {
-  const ed = object(edition);
-  if (!ed) return "";
-  if (ed.status === "unreadable") return '<p class="warn">The record of this edition cannot be read</p>';
-  if (ed.status === "none") return '<p class="muted">Made before the steps were recorded</p>';
-  if (ed.status !== "ok") return "";
-  const roles = [ed.writer && `written by ${modelName(ed.writer)}`, ed.editor && `edited by ${modelName(ed.editor)}`,
-    ed.reviewer && `read by ${modelName(ed.reviewer)}`].filter(Boolean);
-  const who = roles.length ? `<p class="muted">${escapeHtml(roles.join(", ").replace(/^[a-z]/, c => c.toUpperCase()) + ".")}</p>` : "";
-  const items = list(ed.steps).filter(object).map(item => {
-    const actors = list(item.who).map(modelName).filter(Boolean), link = safeHttpUrl(item.url);
-    return `<li>${[escapeHtml(stepName(item)), day(item.when) && escapeHtml(day(item.when)),
-      actors.length && `by ${escapeHtml(names(actors))}`, link && `<a href="${escapeHtml(link)}" target="_blank" rel="noopener">verdict</a>`,
-    ].filter(Boolean).join(" · ")}</li>`;
-  }).join("");
-  return who + (items ? `<ul class="pl-edition-steps">${items}</ul>` : "");
-}
-
-function versionHistory(page, detail = false) {
+function versionHistory(page, detail = null) {
   if (isCoverage(page)) return "";
   const versions = object(page.versions);
   const editions = detail ? object(page.editions) : null;
@@ -516,7 +494,7 @@ function versionHistory(page, detail = false) {
   const keptEditions = list(editions?.kept);
   const kept = list(versions?.kept).map((row, idx) => {
     const ed = object(keptEditions[idx])?.sha256 === row.sha256 ? keptEditions[idx] : null;
-    return `<li>${escapeHtml(row.state)} · ${describe(row)}${ed ? renderEditionSteps(ed) : ""}</li>`;
+    return `<li>${escapeHtml(row.state)} · ${describe(row)}${ed ? detail.steps(ed) : ""}</li>`;
   }).join("");
   const missing = list(release?.missing).map(id => stepName({id}));
   if (!selected) missing.push("version record");
@@ -527,9 +505,9 @@ function versionHistory(page, detail = false) {
   const note = release?.ready ? "Release checks passed" : `For ${nextVersion(selected)}: ${names(missing) || "proof unknown"}`;
   const selEd = object(editions?.selected);
   const lang = detail && (selEd || Object.hasOwn(page, "prompt_language"))
-    ? ` · ${promptLanguageHtml(selEd ? selEd.prompt_language : page.prompt_language)}` : "";
+    ? ` · ${detail.language(selEd ? selEd.prompt_language : page.prompt_language)}` : "";
   return `<div class="pl-editions"><b>${current}</b> · ${escapeHtml(note)}${lang}`
-    + (selEd ? renderEditionSteps(selEd) : "")
+    + (selEd ? detail.steps(selEd) : "")
     + (extra.length ? "<p>" + extra.join(", ") + "</p>" : "")
     + (kept ? `<ul aria-label="Kept versions">${kept}</ul>` : "") + "</div>";
 }
@@ -1181,15 +1159,37 @@ function renderBackground(page) {
 
 // A page in work has two rows: what is public now, and each new version in an open pull request.
 function renderVersions(page, work) {
-  if (!work.length) return versionHistory(page, true);
+  const language = lang => lang === "unreadable"
+    ? '<span class="warn">Language of the prompt cannot be read</span>'
+    : escapeHtml(lang === "en" ? "Language of the prompt: English"
+      : lang === "uk" ? "Language of the prompt: Ukrainian" : "Language of the prompt not recorded");
+  const steps = edition => {
+    const ed = object(edition);
+    if (!ed) return "";
+    if (ed.status === "unreadable") return '<p class="warn">The record of this edition cannot be read</p>';
+    if (ed.status === "none") return '<p class="muted">Made before the steps were recorded</p>';
+    if (ed.status !== "ok") return "";
+    const roles = [ed.writer && `written by ${modelName(ed.writer)}`, ed.editor && `edited by ${modelName(ed.editor)}`,
+      ed.reviewer && `read by ${modelName(ed.reviewer)}`].filter(Boolean);
+    const who = roles.length ? `<p class="muted">${escapeHtml(roles.join(", ").replace(/^[a-z]/, c => c.toUpperCase()) + ".")}</p>` : "";
+    const items = list(ed.steps).filter(object).map(item => {
+      const actors = list(item.who).map(modelName).filter(Boolean), link = safeHttpUrl(item.url);
+      return `<li>${[escapeHtml(stepName(item)), day(item.when) && escapeHtml(day(item.when)),
+        actors.length && `by ${escapeHtml(names(actors))}`, link && `<a href="${escapeHtml(link)}" target="_blank" rel="noopener">verdict</a>`,
+      ].filter(Boolean).join(" · ")}</li>`;
+    }).join("");
+    return who + (items ? `<ul class="pl-edition-steps">${items}</ul>` : "");
+  };
+  const detail = {language, steps};
+  if (!work.length) return versionHistory(page, detail);
   const said = item => {
     const {label, html} = stepCells(item);
     return `${html}<p>${escapeHtml(label)}.</p>`;
   };
   const draftSteps = item => {
-    if (object(item.editions?.selected)) return renderEditionSteps(item.editions.selected);
+    if (object(item.editions?.selected)) return steps(item.editions.selected);
     const done = list(item.steps).filter(s => object(s) && s.status === "done" && (s.when || list(s.who).length));
-    return done.length ? renderEditionSteps({status: "ok", steps: done}) : "";
+    return done.length ? steps({status: "ok", steps: done}) : "";
   };
   const rows = work.map(item => {
     const url = safeHttpUrl(item.url);
@@ -1199,7 +1199,7 @@ function renderVersions(page, work) {
     const open = list(item.steps).filter(step => !settled(step));
     const sel = object(item.versions?.selected);
     const when = sel?.date && day(sel.date) ? ` · ${escapeHtml(day(sel.date))}` : "";
-    const lang = sel ? ` · ${promptLanguageHtml(item.editions?.selected?.prompt_language ?? item.prompt_language)}` : "";
+    const lang = sel ? ` · ${language(item.editions?.selected?.prompt_language ?? item.prompt_language)}` : "";
     const forNext = sel && open.length ? ` · For ${escapeHtml(nextVersion(sel))}: ${escapeHtml(names(open.map(stepName)))}` : "";
     return `<li data-detail-key="work:${escapeHtml(item.number)}"><h3>New version in work</h3>`
       + (sel ? `<p><b>Version ${escapeHtml(sel.version)}</b>${when} · ${escapeHtml(sel.change)}${forNext}${lang}</p>` : "")
@@ -1209,7 +1209,7 @@ function renderVersions(page, work) {
         : `<p class="warn">${escapeHtml(`Its steps are not known. ${reasonText(item.reason) || words(item.reason)}`)}</p>`)
       + `<p class="muted">${escapeHtml(state)}</p></li>`;
   }).join("");
-  return `<ul class="pl-rows pl-now"><li><h3>${isPublic(page) ? "Public now" : "In our files now"}</h3>${versionHistory(page, true)}${said(page)}</li>${rows}</ul>`;
+  return `<ul class="pl-rows pl-now"><li><h3>${isPublic(page) ? "Public now" : "In our files now"}</h3>${versionHistory(page, detail)}${said(page)}</li>${rows}</ul>`;
 }
 
 // ---- What runs now and what changed ----
