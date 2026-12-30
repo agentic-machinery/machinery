@@ -1,8 +1,10 @@
 
+import json
 import time
 
 import pytest
 
+from lu_machinery.agent_runtime import usage
 from lu_machinery.secret_redactor import REDACTION, redact_text, redact_value
 
 
@@ -351,3 +353,22 @@ def test_redact_text_handles_quoted_and_spaced_assignments():
 def _synthetic_publishing_rules(synthetic_opsec, publisher_transport, monkeypatch):
     """Use synthetic private tooling and an explicit destination for send spies."""
     monkeypatch.setenv("GH_REPO", "unit/public")
+
+
+def test_usage_records_and_their_write_errors_are_redacted(tmp_path, monkeypatch, capsys):
+    """Defect class: a provider error with a key in it reaches the usage log or stderr as it is."""
+    monkeypatch.setattr(usage, "_usage_dir", lambda: tmp_path)
+    record = {"agent": "probe", "entrypoint": "unit", "model": "m", "outcome": "error",
+              "error": f"API_KEY={_OPAQUE_TOKEN}"}
+    usage.write_record(record)
+    [log] = tmp_path.glob("usage_probe-unit_*.jsonl")
+    assert json.loads(log.read_text())["error"] == f"API_KEY={REDACTION}"
+
+    def fail(*args, **kwargs):
+        raise OSError(f"API_KEY={_OPAQUE_TOKEN}")
+
+    monkeypatch.setattr(usage, "_usage_file", fail)
+    usage.write_record(record)
+    printed = capsys.readouterr().err
+    assert REDACTION in printed
+    assert _OPAQUE_TOKEN not in printed

@@ -902,6 +902,19 @@ tests/test_regular_prompts.py
 tests/api/test_prompts_router.py
 # Unified account verdict and 36-hour fallback rule (machinery#3584).
 tests/dispatcher/test_pool_pace.py
+# Machinery cases that still stood only in learn-ukrainian (#3170).
+tests/agent_runtime/test_agy_read_only_paths.py
+tests/ai_agent_bridge/test_job_host_forward.py
+tests/api/test_docs_router.py
+tests/api/test_repository_authority.py
+tests/api/test_worktrees_router.py
+tests/dispatcher/test_advisory.py
+tests/dispatcher/test_site_deps_store.py
+tests/orchestration/test_agent_ledger.py
+tests/orchestration/test_closeout_run_evidence.py
+tests/publish/test_diagnostic_reads.py
+tests/review/test_reviewer_language_lanes.py
+tests/storage_callers/test_readonly_readers.py
 # [support]
 tests/host_context/__init__.py
 tests/host_context/conftest.py

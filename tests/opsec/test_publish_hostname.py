@@ -2772,3 +2772,93 @@ def test_release_accepts_clean_full_width_tar_header_neighbours(header_kind, tmp
     res = pub.publish("release-upload", repo="unit/public", tag="v1", assets=[pub.Asset(path)], env={}, runner=send)
     assert res.returncode == 0
     assert len(sent) == 1
+
+
+@pytest.mark.usefixtures('configured_roots', 'catalog')
+@pytest.mark.parametrize("inputs", [None, {}])
+def test_pages_dispatch_refuses_a_target_other_than_the_lesson_site(inputs, synthetic_opsec, tmp_path, monkeypatch):
+    """Defect class: a Pages workflow that needs a proved commit is started for a repository no proof covers."""
+    workflow = tmp_path / ".github/workflows/deploy-pages.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("on:\n  workflow_dispatch:\n    inputs:\n      sha: {type: string, required: true}\n")
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(tmp_path))
+
+    def sender(*args, **kwargs):
+        pytest.fail("send")
+
+    fields = {} if inputs is None else {"inputs": inputs}
+    with pytest.raises(gate.PublishBlocked):
+        pub.publish("workflow-run", repo="unit/public", workflow="deploy-pages.yml", ref="main", runner=sender, **fields)
+    args = ["workflow-run", "--repo", "unit/public", "--workflow", "deploy-pages.yml", "--ref", "main"]
+    if inputs is not None:
+        args += ["--inputs", json.dumps(inputs)]
+    assert pub.main(args, runner=sender) == 2
+
+
+def _named_rest_fixture(args):
+    endpoint = args[args.index("GET") + 1] if "GET" in args else ""
+    if endpoint == "rate_limit":
+        return {"resources": {"graphql": {"limit": 5000, "remaining": 4999, "used": 1, "reset": 2000}}}
+    if endpoint.startswith("search/issues?"):
+        return {"total_count": 0, "incomplete_results": False}
+    if "/pulls?" in endpoint:
+        return []
+    if "/pulls/" in endpoint:
+        return {"merged_at": None}
+    if endpoint.endswith("/parent"):
+        return {"number": 2, "html_url": "https://github.com/unit/public/issues/2", "repository_url": "https://api.github.com/repos/unit/public"}
+    if "/issues/" in endpoint:
+        return {"number": 1, "state": "open", "html_url": "https://github.com/unit/public/issues/1", "repository_url": "https://api.github.com/repos/unit/public", "body": "", "labels": []}
+    return {}
+
+
+@pytest.mark.usefixtures('configured_roots', 'catalog')
+@pytest.mark.parametrize("name,fields", [
+    ("budget", {}),
+    ("membership", {"number": 1}),
+    ("issue-scope", {"number": 1}),
+    ("issue-states", {"numbers": [1, 2]}),
+    ("merge-facts", {"batch": [("unit/public", 1)]}),
+    ("pr-bases", {"cursor": None}),
+])
+def test_named_reads_have_closed_endpoint_plans(name, fields):
+    """Defect class: a named read sends a mutation, more calls than planned, or a field from the caller."""
+    sent = []
+    def spy(args, **kwargs):
+        sent.append(args)
+        if "graphql" in args:
+            document = json.loads(Path(args[args.index("--input") + 1]).read_text())
+            assert document["query"].lstrip().startswith("query")
+            assert "mutation" not in document["query"]
+        return subprocess.CompletedProcess(args, 0, json.dumps(_named_rest_fixture(args)), "")
+    assert pub.read(name, repo="unit/public", runner=spy, env={}, **fields).returncode == 0
+    expected_counts = {"budget": 1, "membership": 1, "issue-scope": 2, "issue-states": 2, "merge-facts": 1, "pr-bases": 2}
+    assert len(sent) == expected_counts[name]
+    if name != "membership":
+        assert all("graphql" not in args and args[args.index("--method") + 1] == "GET" for args in sent)
+    with pytest.raises(gate.PublishBlocked):
+        pub.read(name, repo="unit/public", runner=spy, query="mutation{x}", **fields)
+    assert len(sent) == expected_counts[name]
+
+
+@pytest.mark.usefixtures('configured_roots', 'catalog')
+@pytest.mark.parametrize("command,targets", [
+    (["issue", "--repo", "unit/public", "--number", "3"], ["repos/unit/public/issues/3"]),
+    (["budget"], ["rate_limit"]),
+    (["membership-head", "--repo", "unit/public", "--number", "3", "--branch", "topic"],
+     [{"owner": "unit", "name": "public", "number": 3, "branch": "topic"}]),
+    (["issue-states", "--repo", "unit/public", "--numbers", "[3,4]"],
+     ["repos/unit/public/issues/3", "repos/unit/public/issues/4"]),
+])
+def test_named_read_shell_cli(command, targets):
+    """Defect class: a shell read asks for another resource than its selectors name."""
+    seen = []
+    def spy(args, **kwargs):
+        assert args[:2] == ["gh", "api"]
+        if "graphql" in args:
+            seen.append(json.loads(Path(args[args.index("--input") + 1]).read_text())["variables"])
+        else:
+            seen.append(args[args.index("GET") + 1].split("?")[0])
+        return subprocess.CompletedProcess(args, 0, json.dumps(_named_rest_fixture(args)), "")
+    assert pub.main(["read", *command], runner=spy) == 0
+    assert seen == targets
