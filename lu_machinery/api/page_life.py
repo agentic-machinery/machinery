@@ -2792,7 +2792,8 @@ def _private_party(tasks_dir: Path, repos: Mapping[str, Any]) -> Callable[[str],
             # A public telemetry event or an earlier inventory can predate this message.
             path = store._locate_record(tasks_dir, name)
             if path is None:
-                return False if name in authority._registered_recipients() else None
+                # The page request sender has no inbox. Other missing names need a known seat.
+                return False if name == _SENDER or name in authority._registered_recipients() else None
             before = path.lstat()
             if not stat.S_ISREG(before.st_mode):
                 return None
