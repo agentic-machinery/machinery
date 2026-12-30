@@ -1963,7 +1963,13 @@ def _load_json_dict(body: bytes) -> dict[str, Any] | None:
 
 
 def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs) -> bool:
-    """Drop the titles, project names, progress and results of a stored brief that ``confirmed``, GitHub's latest decision, no longer covers. True when one was dropped."""
+    """Drop the titles, project names, progress, results and alert repository subjects of a stored brief that
+    ``confirmed``, GitHub's latest decision, no longer covers.
+
+    True when any entry was masked.
+    """
+    from lu_machinery.api import ops_router  # noqa: PLC0415  # lazy-ok: other readers stay light
+
     sections = [section for name in ("running", "ended", "cloud") if isinstance(section := brief.get(name), dict)]
     public = {key for key, _slug in confirmed}
     dropped = False
@@ -2007,7 +2013,7 @@ def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs) 
                 updates["results"] = []
             item.update(updates)
             dropped = True
-    return dropped
+    return dropped | ops_router.redact_unconfirmed_brief_alert_repos(brief, confirmed)
 
 
 def _apply_dynamic_aging(

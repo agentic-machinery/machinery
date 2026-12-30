@@ -1887,3 +1887,107 @@ def test_monitor_brief_cloud_agents_say_unknown_and_withhold_an_unconfirmed_titl
     work["readable"] = False
     unread = orient_steering.build_brief(ctx, now=_NOW)["cloud"]
     assert (unread["state"], unread["reason"], unread["items"]) == ("unknown", "cloud_agents_unreadable", [])
+
+
+def test_monitor_brief_alerts_carry_owner_marks_and_suppress_duplicate_cto_incident(tmp_path, monkeypatch, clean_caches):
+    """Defect class (#3973): brief alerts omit true-only owner marks, leak marks onto unknown warnings,
+    or keep CtoCriticalIncident when its subject alert is already in the list."""
+    ctx = fixture_context(tmp_path)
+    recent = _z(_NOW - timedelta(seconds=10))
+    monkeypatch.setattr(ops_router, "stored_alerts", lambda _ctx: {
+        "status": "ok", "observed_at": recent, "heartbeat": True,
+        "alerts": [
+            {"alertname": "CliHealthSignedOut", "severity": "critical", "title": "An account is signed out",
+             "meaning": "Agents on this account stand still until you sign in again.", "owner": "Technical debt and hygiene",
+             "next_step": "The operator signs the account in again.", "subject": "Codex", "starts_at": recent,
+             "needs_owner": True},
+            {"alertname": "CtoCriticalIncident", "severity": "critical", "title": "A serious warning has not cleared",
+             "meaning": "Another critical warning keeps firing and needs follow-up from the CTO.", "owner": "CTO",
+             "next_step": "Open that alert.", "subject": "An account is signed out", "starts_at": recent},
+            {"alertname": "CtoCriticalIncident", "severity": "critical", "title": "A serious warning has not cleared",
+             "meaning": "Another critical warning keeps firing and needs follow-up from the CTO.", "owner": "CTO",
+             "next_step": "Open that alert.", "subject": None, "starts_at": recent},
+            {"alertname": "PublicSiteDown", "severity": "critical", "title": "A public learning site is down",
+             "meaning": "Learners cannot open the site: it has not answered properly for five minutes.", "owner": "CTO",
+             "next_step": "Republish.", "subject": "Learn Ukrainian", "starts_at": recent, "down_for_owner": True},
+            {"alertname": "AlloyScrapeDown", "severity": "warning", "title": "Server monitoring feed is missing",
+             "meaning": "One of our own checks is not running; nothing you use is touched.", "owner": "Servers and security",
+             "next_step": "Check.", "subject": None, "starts_at": recent, "own_check": True},
+            {"alertname": "UnrecognizedAlert", "severity": "warning", "title": None, "meaning": None,
+             "owner": None, "next_step": None, "subject": None, "starts_at": recent,
+             "needs_owner": True, "down_for_owner": True, "own_check": True},
+        ],
+    })
+    brief = orient_steering.build_brief(ctx, now=_NOW)
+    alerts = brief["machinery"]["alerts"]
+    assert alerts["firing"] == 5  # duplicate CtoCriticalIncident dropped
+    by_name = {item["alertname"]: item for item in alerts["items"]}
+    assert by_name["CliHealthSignedOut"]["needs_owner"] is True
+    assert "down_for_owner" not in by_name["CliHealthSignedOut"] and "own_check" not in by_name["CliHealthSignedOut"]
+    assert by_name["PublicSiteDown"]["down_for_owner"] is True
+    assert "needs_owner" not in by_name["PublicSiteDown"] and "own_check" not in by_name["PublicSiteDown"]
+    assert by_name["AlloyScrapeDown"]["own_check"] is True
+    assert "needs_owner" not in by_name["AlloyScrapeDown"] and "down_for_owner" not in by_name["AlloyScrapeDown"]
+    for mark in ("needs_owner", "down_for_owner", "own_check"):
+        assert mark not in by_name["UnrecognizedAlert"]
+    assert by_name["CtoCriticalIncident"]["count"] == 1
+    assert by_name["CtoCriticalIncident"]["subjects"] == []
+
+
+def test_monitor_brief_alerts_preserve_unknown_and_none_severity_and_pick_highest_in_group(
+    tmp_path, monkeypatch, clean_caches,
+):
+    """Defect class (PR #4180 F4): brief alert grouping coerces 'unknown' or 'none' severities to 'warning' or
+    fails to pick the highest severity in a multi-row group by ops_router._SEVERITY_RANK order."""
+    ctx = fixture_context(tmp_path)
+    recent = _z(_NOW - timedelta(seconds=10))
+    monkeypatch.setattr(ops_router, "stored_alerts", lambda _ctx: {
+        "status": "ok", "observed_at": recent, "heartbeat": True,
+        "alerts": [
+            {"alertname": "DiskAlmostFull", "severity": "unknown", "title": "Disk is nearly full",
+             "meaning": "Free space is low.", "owner": "Servers and security", "next_step": "Free space.",
+             "subject": "server-1", "starts_at": recent},
+            {"alertname": "AlloyScrapeDown", "severity": "none", "title": "Server monitoring feed is missing",
+             "meaning": "One of our own checks is not running.", "owner": "Servers and security",
+             "next_step": "Check.", "subject": None, "starts_at": recent, "own_check": True},
+            # Group with unknown + none -> highest is none (none > unknown).
+            {"alertname": "SecurityAlertsOpen", "severity": "unknown", "title": "Known weak points in parts we use",
+             "meaning": "Security alert.", "owner": "Servers and security", "next_step": "Inspect.",
+             "subject": "machinery", "starts_at": recent},
+            {"alertname": "SecurityAlertsOpen", "severity": "none", "title": "Known weak points in parts we use",
+             "meaning": "Security alert.", "owner": "Servers and security", "next_step": "Inspect.",
+             "subject": "labs", "starts_at": recent},
+            # Group with none + warning -> highest is warning (warning > none).
+            {"alertname": "TempRootBytesHigh", "severity": "none", "title": "Temporary server files use too much space",
+             "meaning": "Temp high.", "owner": "Technical debt and hygiene", "next_step": "Clean.",
+             "subject": "server-1", "starts_at": recent},
+            {"alertname": "TempRootBytesHigh", "severity": "warning", "title": "Temporary server files use too much space",
+             "meaning": "Temp high.", "owner": "Technical debt and hygiene", "next_step": "Clean.",
+             "subject": "server-2", "starts_at": recent},
+            # Group with warning then unknown -> stays warning (does not downgrade).
+            {"alertname": "SystemdUnitFailed", "severity": "warning", "title": "A background job failed",
+             "meaning": "Failed.", "owner": "Servers and security", "next_step": "Inspect.",
+             "subject": "job-a", "starts_at": recent},
+            {"alertname": "SystemdUnitFailed", "severity": "unknown", "title": "A background job failed",
+             "meaning": "Failed.", "owner": "Servers and security", "next_step": "Inspect.",
+             "subject": "job-b", "starts_at": recent},
+            # Group with unknown + critical -> highest is critical.
+            {"alertname": "CliHealthSignedOut", "severity": "unknown", "title": "An account is signed out",
+             "meaning": "Signed out.", "owner": "Technical debt and hygiene", "next_step": "Sign in.",
+             "subject": "Codex", "starts_at": recent, "needs_owner": True},
+            {"alertname": "CliHealthSignedOut", "severity": "critical", "title": "An account is signed out",
+             "meaning": "Signed out.", "owner": "Technical debt and hygiene", "next_step": "Sign in.",
+             "subject": "Claude", "starts_at": recent, "needs_owner": True},
+        ],
+    })
+    brief = orient_steering.build_brief(ctx, now=_NOW)
+    alerts = brief["machinery"]["alerts"]
+    assert alerts["firing"] == 10
+    assert alerts["critical"] == 1
+    by_name = {item["alertname"]: item for item in alerts["items"]}
+    assert by_name["DiskAlmostFull"]["severity"] == "unknown"
+    assert by_name["AlloyScrapeDown"]["severity"] == "none"
+    assert by_name["SecurityAlertsOpen"]["severity"] == "none"
+    assert by_name["TempRootBytesHigh"]["severity"] == "warning"
+    assert by_name["SystemdUnitFailed"]["severity"] == "warning"
+    assert by_name["CliHealthSignedOut"]["severity"] == "critical"

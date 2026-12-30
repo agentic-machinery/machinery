@@ -570,6 +570,7 @@ signals:
       - {kind: alert, ref: LokiScrapeDown}
       - {kind: alert, ref: ModelStatisticsMissing}
       - {kind: alert, ref: PageListMissing}
+      - {kind: alert, ref: PublicSiteDown}
       - {kind: alert, ref: RemoteHostLogHeartbeatProbeFailed}
       - {kind: alert, ref: RemoteHostLogShippingStopped}
       - {kind: alert, ref: RemoteHostPatchingTelemetryStale}
