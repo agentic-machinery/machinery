@@ -239,7 +239,7 @@ assert.match(computersHtml, /Windows · no report file yet/);
 assert.match(computersHtml, /own-linux · partial reports/);
 for (const pool of ["claude:a", "codex:a", "codex:b"]) {
   const card = accountsHtml.match(new RegExp(`<details[^>]*data-pool="${pool}"[^>]*>[\\s\\S]*?</details>`))[0];
-  assert.match(card, /75% left/);
+  assert.match(card, /75 % left/);
   assert.doesNotMatch(card, /11 input|77 input/);
 }
 """
@@ -277,7 +277,7 @@ globalThis.fetch = async url => {
 const runner = new Function("Machinery", inline.split("runner.start();")[0] + "return runner;")(Machinery);
 (async () => {
   await runner.refreshAll();
-  assert.match(elements["brief-pace-content"].innerHTML, /75% left/);
+  assert.match(elements["brief-pace-content"].innerHTML, /75 % left/);
   assert.match(elements["computers-content"].innerHTML, /loading/);
   assert.doesNotMatch(elements["computers-content"].innerHTML, /181 input/);
   report.resolve(reply({own_computers: {
@@ -286,7 +286,7 @@ const runner = new Function("Machinery", inline.split("runner.start();")[0] + "r
   }}));
   await new Promise(resolve => setImmediate(resolve));
   assert.match(elements["computers-content"].innerHTML, /181 input · 22 output · 33 cache read · 44 cache write/);
-  assert.match(elements["brief-pace-content"].innerHTML, /75% left/);
+  assert.match(elements["brief-pace-content"].innerHTML, /75 % left/);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
     result = subprocess.run(

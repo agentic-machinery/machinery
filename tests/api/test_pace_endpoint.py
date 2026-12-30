@@ -2108,14 +2108,14 @@ const subsText = stripTags(subsOut);
 const expectedResetA = "Sat 26 Dec, 21:51 UTC in 1 d 5 h";
 const expectedResetB = "Thu 31 Dec, 13:44 UTC in 5 d 21 h";
 assert.ok(overviewText.includes(expectedResetA), overviewText);
-assert.ok(subsText.includes("Sat 26 Dec, 21:51 UTC (in 1 d 5 h)"), subsText);
+assert.ok(subsText.includes("in 1 day 5 hours"), subsText);
 assert.ok(overviewText.includes(expectedResetB), overviewText);
-assert.ok(subsText.includes("Thu 31 Dec, 13:44 UTC (in 5 d 21 h)"), subsText);
-// Both pages render the exact same share-left and should-be-left numbers from the same pace projection.
+assert.ok(subsText.includes("in 5 days 21 hours"), subsText);
+// Both pages render the exact same share-left and expected-left numbers from the same pace projection.
 assert.ok(overviewText.includes("63% left should be 63%"), overviewText);
-assert.ok(subsText.includes("63% left · should be 63%"), subsText);
+assert.ok(subsText.includes("63 % left · 63 % expected by now"), subsText);
 assert.ok(overviewText.includes("91% left should be 89%"), overviewText);
-assert.ok(subsText.includes("91% left · should be 89%"), subsText);
+assert.ok(subsText.includes("91 % left · 89 % expected by now"), subsText);
 assert.equal(Machinery.formatAccountTimeLeft(30), "in 1 m");
 assert.equal(Machinery.formatAccountTimeLeft(2400), "in 40 m");
 assert.equal(Machinery.formatAccountTimeLeft(3600), "in 1 h");
@@ -2322,7 +2322,7 @@ const subsCards = [...subsOut.matchAll(/<details class="acct-card[^"]*" data-poo
   .map(m => ({pool: m[1], text: stripTags(m[2])}));
 assert.ok(subsCards[0].text.includes("AGY b") && subsCards[0].text.includes("signed out"), JSON.stringify(subsCards[0]));
 const subsCodexA = subsCards.find(c => c.pool === "codex:a");
-assert.ok(subsCodexA && subsCodexA.text.includes("main · ") && subsCodexA.text.includes("host-peer · "), JSON.stringify(subsCodexA));
+assert.ok(subsCodexA && subsCodexA.text.includes("main server · ") && subsCodexA.text.includes("second server · "), JSON.stringify(subsCodexA));
 assert.ok(stripTags(prepaidOut).includes("63.72 USD"), prepaidOut);
 assert.ok(stripTags(prepaidOut).includes("Google AI plan b") && stripTags(prepaidOut).includes("Unknown"), prepaidOut);
 """
@@ -2431,9 +2431,9 @@ const codexA = briefRows.find(r => r.pool === "codex:a");
 assert.ok(claudeA.cells[2].includes("80% left should be 75%"), claudeA.cells[2]);
 assert.ok(claudeB.cells[1].includes("held: 5-hour window used up"), claudeB.cells[1]);
 assert.ok(codexA.cells[3].includes("+2 free resets (ends 2027-01-14)"), codexA.cells[3]);
-assert.ok(subsCard("claude:a").includes("80% left · should be 75%"), subsCard("claude:a"));
-assert.ok(subsCard("claude:b").includes("Routing held: 5-hour window used up"), subsCard("claude:b"));
-assert.ok(subsCard("codex:a").includes("+2 free resets (ends 2027-01-14)"), subsCard("codex:a"));
+assert.ok(subsCard("claude:a").includes("80 % left · 75 % expected by now"), subsCard("claude:a"));
+assert.ok(subsCard("claude:b").includes("Held: 5-hour window used up"), subsCard("claude:b"));
+assert.ok(subsCard("codex:a").includes("+2 free resets (until 14 January)"), subsCard("codex:a"));
 """
     res = subprocess.run(
         ["node", "-e", node_code, str(dashboards / "machinery.js"), str(dashboards / "index.html"), str(dashboards / "subscriptions.html")],

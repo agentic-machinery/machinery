@@ -2223,17 +2223,17 @@ def test_pool_burn_names_consumers_on_the_page_without_private_detail(tmp_path) 
             served["codex:a"]["measured_burn"]["consumers"]["top_consumers"]] == [
         ("public-run", "epic:2955", 40.0), ("private task", None, 40.0), ("private task", None, 20.0)]
     page = _render_pool_burn(budget)
-    for shown in ("Codex a 60% left", "15 min: 8.0 pp/h", "1 h: 7.0 pp/h", "refills in", "40% public-run worker",
-                  "Codex b left unknown", "1 h: unknown"):
+    for shown in ("Codex a 60% left", "15 minutes: 8.0 % an hour", "1 hour: 7.0 % an hour", "full in", "40% public-run worker",
+                  "Codex b left unknown", "1 hour: unknown"):
         assert shown in page, (shown, page)
     served["codex:a"]["measured_burn"]["read_at"] = _z(_BURN_NOW - timedelta(minutes=16))
     served["codex:b"]["measured_burn"].update(reading_state="unknown", burn={
         "15m": {"pp_per_hour": None, "reason": "reading_unknown"}, "1h": {"pp_per_hour": None, "reason": "reading_unknown"}})
     budget["diagnostics"]["stale"] = True
     stale = _render_pool_burn(budget)
-    assert "15 min: unknown (reading is stale)" in stale and "15 min: unknown (no reading)" in stale
-    assert "public-run" not in stale and "refills" not in stale
-    assert "Codex a left unknown" in stale and "7.0 pp/h" not in stale
+    assert "15 minutes: unknown (too old to show)" in stale and "15 minutes: unknown (no reading)" in stale
+    assert "public-run" not in stale and "full in" not in stale
+    assert "Codex a left unknown" in stale and "7.0 % an hour" not in stale
 
     shared = generate_latest(_Families(pool_burn_attribution.metric_families(result, tasks=False))).decode()
     local = generate_latest(_Families(pool_burn_attribution.metric_families(result, tasks=True))).decode()
