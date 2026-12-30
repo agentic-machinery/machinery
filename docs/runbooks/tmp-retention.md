@@ -101,6 +101,21 @@ revision verification. Every eligible Git tree gets the full Git and
 worktree checks before a positive preview or rename. Discovering
 borrowers still checks alternates even outside recognizable repositories.
 
+One run walks each root set at most once per ten-minute window and re-reads
+discovered `objects/info/alternates` files (including initially empty ones),
+host `alternates` files, and any directory in the scanned tree whose signature
+changed right before quarantine rename, purge deletion, or offload source
+removal (after durable intent writes and final copy verification).
+
+An unreadable own-user mode-0000 directory with link count 2 on `ext4`, `xfs`
+or `tmpfs` (outside `objects`/`info` and not the scan root) proves it holds no
+subdirectories and cannot be traversed by Git, so it does not spoil
+completeness. Searchable unlistable directories (such as mode `0111`) and all
+other unreadable or non-regular paths still fail closed
+(`borrowed_objects_unknown` / `purge_borrowed_objects_unknown`, including for
+standalone object directories) and are listed under
+`borrowed_objects_unreadable` in the report and summary.
+
 When `held_trees_skipped` is true the command stops at the first sufficient
 reason to keep a directory. Its `bytes_by_reason` counts only measured
 entries. The 03 UTC run and standalone commands inventory held trees too.
