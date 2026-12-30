@@ -63,4 +63,4 @@ reset triggers one fresh rate query. If it fails or finds a healthy window,
 Secondary or ambiguous rate-limit text still delays ordinary calls across
 pools. Only an authentic Retry-After can hold landing calls.
 Each `usage` caller can send 60 non-landing calls per rolling minute across REST, GraphQL and native `gh`.
-A paced call waits up to 65 seconds for a slot without consuming its own single-call timeout; a caller-set `time_limit` still bounds wait plus read together, and a pacing refusal reports reason `pacing` and the time the slot opens.
+A paced call without its own `time_limit` waits up to 900 seconds (`PACE_WAIT_SECONDS`, covering about 900 waiting reads at 60 sends/minute) for a slot without consuming its own single-call timeout; waiting reads of the same caller have no ordering among themselves, another caller keeps its own 60/minute allowance and waits 0 seconds, a caller-set `time_limit` still bounds wait plus read together, and a pacing refusal reports reason `pacing` and the time the slot opens.
