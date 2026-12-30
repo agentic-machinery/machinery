@@ -7296,13 +7296,6 @@
       "path": "lu_machinery/orchestration/scheduled_worktree_cleanup.py",
       "code": "BLE001",
       "scope": "_repo_result_unlocked",
-      "line_fingerprint": "762a0332b304f1ddf9510a2119e517540c1766f56a63c16a2f1df3615b5bf5a4",
-      "occurrence": 4
-    },
-    {
-      "path": "lu_machinery/orchestration/scheduled_worktree_cleanup.py",
-      "code": "BLE001",
-      "scope": "_repo_result_unlocked",
       "line_fingerprint": "b2a246fdc7a5c97316b11beadd6ad954dca63b04f5d5e6b134662f1fe2e168b3",
       "occurrence": 0
     },
