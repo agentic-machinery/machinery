@@ -1301,12 +1301,73 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
     def _alerts() -> dict[str, Any]:
         raw, bound = readers.ops.stored_alerts(ctx), int(readers.ops.ALERTS_STALE_AFTER_S)
         if raw is None or raw.get("status") != "ok":
-            return {**_brief_src("alerts", (raw or {}).get("observed_at"), bound, now, reason="alerts_pending" if raw is None else f"alerts_{_token(raw.get('reason_code')) or 'unknown'}"), "firing": None, "critical": 0, "heartbeat": None, "problem": True, "url": "/machinery#alerts"}
-        probs = [a for a in raw.get("alerts") or [] if isinstance(a, Mapping) and a.get("severity") != "info"]
+            return {**_brief_src("alerts", (raw or {}).get("observed_at"), bound, now, reason="alerts_pending" if raw is None else f"alerts_{_token(raw.get('reason_code')) or 'unknown'}"), "firing": None, "critical": 0, "heartbeat": None, "problem": True, "items": [], "url": "/machinery#alerts"}
+        raw_probs = [a for a in raw.get("alerts") or [] if isinstance(a, Mapping) and a.get("severity") != "info"]
+        present_names = {
+            name for a in raw_probs
+            if isinstance(name := a.get("alertname"), str) and name not in {"CtoCriticalIncident", "UnrecognizedAlert"}
+        }
+        present_titles = {
+            title for a in raw_probs
+            if a.get("alertname") != "CtoCriticalIncident"
+            and isinstance(title := _clean_text(a.get("title"), readers), str)
+        }
+        probs = [
+            a for a in raw_probs
+            if not (
+                a.get("alertname") == "CtoCriticalIncident"
+                and isinstance(subj := _clean_text(a.get("subject"), readers), str)
+                and (subj in present_names or subj in present_titles)
+            )
+        ]
+        grouped: dict[str, dict[str, Any]] = {}
+        for alert in probs:
+            raw_name = alert.get("alertname")
+            alertname = raw_name if isinstance(raw_name, str) and _ALERT.fullmatch(raw_name) else None
+            title = _clean_text(alert.get("title"), readers) or "Unknown alert"
+            key = alertname or title
+            meaning = _clean_text(alert.get("meaning"), readers)
+            owner = _clean_text(alert.get("owner"), readers)
+            next_step = _clean_text(alert.get("next_step"), readers)
+            subject = _clean_text(alert.get("subject"), readers)
+            sev = "critical" if alert.get("severity") == "critical" else "warning"
+            marks = () if alertname in {None, "UnrecognizedAlert"} else tuple(
+                mark for mark in ("needs_owner", "down_for_owner", "own_check") if alert.get(mark) is True
+            )
+            starts_at = _stamp(alert.get("starts_at"))
+            entry = grouped.get(key)
+            if entry is None:
+                entry = {
+                    "alertname": alertname,
+                    "severity": sev,
+                    "title": title,
+                    "meaning": meaning,
+                    "owner": owner,
+                    "next_step": next_step,
+                    "subjects": [subject] if subject else [],
+                    "count": 1,
+                    "since": starts_at,
+                }
+                for mark in marks:
+                    entry[mark] = True
+                grouped[key] = entry
+            else:
+                entry["count"] += 1
+                if sev == "critical":
+                    entry["severity"] = "critical"
+                if meaning and not entry["meaning"]:
+                    entry["meaning"] = meaning
+                for mark in marks:
+                    entry[mark] = True
+                if subject and subject not in entry["subjects"]:
+                    entry["subjects"].append(subject)
+                if starts_at and (entry["since"] is None or starts_at < entry["since"]):
+                    entry["since"] = starts_at
+        alert_items = sorted(grouped.values(), key=lambda x: (0 if x["severity"] == "critical" else 1, x["since"] or "", x["title"]))
         meta, hb = _brief_src("alerts", raw.get("observed_at"), bound, now), raw.get("heartbeat") is True
-        return {**meta, "firing": len(probs), "critical": sum(a.get("severity") == "critical" for a in probs), "heartbeat": hb, "problem": bool(probs) or not hb or meta["state"] != "fresh", "url": "/machinery#alerts"}
+        return {**meta, "firing": len(probs), "critical": sum(a.get("severity") == "critical" for a in probs), "heartbeat": hb, "problem": bool(probs) or not hb or meta["state"] != "fresh", "items": alert_items, "url": "/machinery#alerts"}
 
-    alerts = safe("alerts", _alerts, {"bound_s": 60, "firing": None, "critical": 0, "heartbeat": None, "problem": True, "url": "/machinery#alerts"})
+    alerts = safe("alerts", _alerts, {"bound_s": 60, "firing": None, "critical": 0, "heartbeat": None, "problem": True, "items": [], "url": "/machinery#alerts"})
     failures = safe("telemetry", lambda: _brief_failures(ctx, readers, now), {"bound_s": int(TELEMETRY_FRESH_S), "failed_work": None, "refused_starts": None, "reporting_faults": None, "window_hours": 24, "log_complete": None, "url": "/telemetry"})
     disk = safe("disk", lambda: _brief_disk(ctx, readers, now), {"bound_s": 120, "problem": None, "summary": None, "url": "/machinery#disk"})
     history = _map(delivered.get("sources"))

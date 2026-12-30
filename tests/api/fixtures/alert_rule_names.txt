@@ -97,6 +97,7 @@ PRBacklogRising3Days
 PRNeedsOwner
 PageListMissing
 ProcessReportMissing
+PublicSiteDown
 PublicTelemetryEmitOrDropActive
 PublicTelemetryEventsMissing
 PublicTelemetryEventsStale
@@ -145,13 +146,6 @@ SubscriptionPoolRunsOutBeforeReset
 SubscriptionPoolStatusUnknown
 SystemdUnitCrashLooping
 SystemdUnitFailed
-T3CentreAlarmsProbeFailed
-T3CentreBindingMismatch
-T3CentreConnectDown
-T3CentreFrequentRestarts
-T3CentreMemoryHigh
-T3CentreUnresponsive
-T3CentreWorktreesOverBudget
 TeacherApiProbeDown
 TeacherApiScrapeDown
 TempHygieneStale

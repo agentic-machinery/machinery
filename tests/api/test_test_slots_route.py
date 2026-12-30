@@ -148,8 +148,10 @@ def test_alerts_route_emits_only_allowlisted_fields(client: TestClient, monkeypa
         "MonitorApiSlowRoute", "UsagePoolReadingStale", "CertExpirySoon", "DiskCritical", "DiskAlmostFull", "LuPaceStale",
         "UsagePoolRestored",
     ]
-    assert all(set(row) == {"alertname", "title", "meaning", "next_step", "subject", "owner", "severity", "starts_at"}
-               for row in body["alerts"])
+    base_keys = {"alertname", "title", "meaning", "next_step", "subject", "owner", "severity", "starts_at"}
+    mark_keys = {"needs_owner", "down_for_owner", "own_check"}
+    assert all(base_keys <= set(row) <= (base_keys | mark_keys) for row in body["alerts"])
+    assert all(row[mark] is True for row in body["alerts"] for mark in mark_keys if mark in row)
     by_name = {}
     for row in body["alerts"]:
         by_name.setdefault(row["alertname"], []).append(row)
@@ -157,6 +159,7 @@ def test_alerts_route_emits_only_allowlisted_fields(client: TestClient, monkeypa
     assert (unknown["title"], unknown["meaning"], unknown["next_step"], unknown["subject"], unknown["owner"]) == (
         None, None, None, None, None
     )
+    assert not (mark_keys & set(unknown))
     # Without PR visibility confirmation, a public-registry repo stays unconfirmed rather than claiming private.
     assert by_name["ApprovedNotLanded30m"][0]["subject"] == "a repository (visibility not confirmed yet)"
     assert by_name["ApprovedNotLanded30m"][0]["owner"] == "CTO"
@@ -175,7 +178,7 @@ def test_alerts_route_emits_only_allowlisted_fields(client: TestClient, monkeypa
     rule_names = (Path(__file__).parent / "fixtures" / "alert_rule_names.txt").read_text(
         encoding="utf-8"
     ).splitlines()
-    assert len(rule_names) == len(set(rule_names)) == 171
+    assert len(rule_names) == len(set(rule_names)) == 165
     names = [name.replace("*", "Example") for name in rule_names]
     names.append("StateRootDiskGrowthPrivateSuffix")
     alerts[:] = [
@@ -230,9 +233,15 @@ def test_alert_copy_and_owners_map_to_fleet_areas_from_config() -> None:
 
     copy = ops_router.alert_copy("TokenDataStale")
     assert copy is not None
-    title, meaning, next_step, _subject = ops_router._ALERT_TEXT["TokenDataStale"]
+    title, meaning, next_step, _subject, _marks = ops_router._ALERT_TEXT["TokenDataStale"]
     assert (copy["title"], copy["meaning"], copy["next_step"]) == (title, meaning, next_step)
     assert copy["owner"] == "Monitor: API and pages"
+    assert not ({"needs_owner", "down_for_owner", "own_check"} & set(copy))
+    public_site = ops_router.alert_copy("PublicSiteDown")
+    assert public_site is not None and public_site["owner"] == "CTO" and public_site.get("down_for_owner") is True
+    assert "needs_owner" not in public_site and "own_check" not in public_site
+    signed_out = ops_router.alert_copy("CliHealthSignedOut")
+    assert signed_out is not None and signed_out.get("needs_owner") is True
     assert ops_router.alert_owner("PRNeedsOwner") == "CTO"
     assert ops_router.alert_owner("SecretAgeUnknown") == "Servers and security"
     assert ops_router.alert_copy("NotARealAlert") is None
@@ -375,7 +384,7 @@ def test_alerts_resolve_five_missing_live_subjects_and_unit_suffix_rule(
         "no record of its age",
         "its record cannot be read",
     ]
-    assert by_name["CtoCriticalIncident"][0]["subject"] == "Command-line tool is signed out"
+    assert by_name["CtoCriticalIncident"][0]["subject"] == "An account is signed out"
     assert by_name["DiskCensusCategoryGrowth"][0]["subject"] == "Agent histories on server-1"
     assert by_name["DiskCensusCategoryOverLimit"][0]["subject"] == "Logs and telemetry on server-2"
     assert by_name["CleanupJobStale"][0]["subject"] == "learn-ukrainian-git-maintenance on server-1"
@@ -931,3 +940,142 @@ def test_slow_peer_leaves_time_for_the_next_peer(client: TestClient, monkeypatch
                         lambda: SimpleNamespace(servers=hands, hands=hands.__getitem__))
     assert client.get(ROUTE).json()["placement_servers"] == {
         "status": "ok", "servers": {"peer-1": None, "peer-2": counts}}
+
+
+def test_alert_table_uses_owner_words_within_length_limits() -> None:
+    """Defect class (AC-02): an alert title exceeds 45 chars, meaning exceeds 90 chars, uses internal
+    jargon, carries an unknown mark, or keeps a retired T3 Code row in _ALERT_TEXT."""
+    import re
+
+    banned = (
+        "lane", "operator", "timer", "unit", "collector", "telemetry", "probe", "scrape",
+        "WAL", "replica", "census", "textfile", "listener", "runner", "merge queue", "pool",
+    )
+    banned_re = re.compile(r"\b(?:" + "|".join(re.escape(w) + r"s?" for w in banned) + r")\b", re.IGNORECASE)
+    valid_marks = {"needs_owner", "down_for_owner", "own_check"}
+    retired_t3 = {
+        "T3CentreAlarmsProbeFailed", "T3CentreBindingMismatch", "T3CentreConnectDown",
+        "T3CentreFrequentRestarts", "T3CentreMemoryHigh", "T3CentreUnresponsive",
+        "T3CentreWorktreesOverBudget",
+    }
+
+    assert not (retired_t3 & set(ops_router._ALERT_TEXT))
+    for name, (title, meaning, next_step, _subject, marks) in ops_router._ALERT_TEXT.items():
+        assert 1 <= len(title) <= 45, f"{name} title too long ({len(title)}): {title!r}"
+        assert 1 <= len(meaning) <= 90, f"{name} meaning too long ({len(meaning)}): {meaning!r}"
+        assert next_step, f"{name} missing next_step"
+        assert not banned_re.search(title), f"{name} title uses banned word: {title!r}"
+        assert not banned_re.search(meaning), f"{name} meaning uses banned word: {meaning!r}"
+        assert set(marks) <= valid_marks and len(marks) == len(set(marks)), f"{name} invalid marks: {marks!r}"
+
+
+def test_cto_critical_incident_suppression_marks_and_public_site_down(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class (AC-03): CtoCriticalIncident duplicates an active or silenced alert instead of being
+    omitted, hides an undeterminable subject, drops owner marks, or mishandles PublicSiteDown sites."""
+    from datetime import UTC, datetime
+
+    from lu_machinery.api import orient_steering
+    from lu_machinery.api.state_helpers import cache_invalidate
+
+    now_dt = datetime(2030, 1, 8, 12, 0, tzinfo=UTC)
+    now_iso = "2030-01-08T11:59:50Z"
+    seen_paths: list[str] = []
+    raw_alerts = [
+        # Subject is active in the same list -> CtoCriticalIncident must be left out.
+        {"labels": {"alertname": "CliHealthSignedOut", "severity": "critical", "cli": "codex"},
+         "annotations": {}, "startsAt": now_iso, "status": {"state": "active"}},
+        {"labels": {"alertname": "CtoCriticalIncident", "severity": "critical", "incident": "CliHealthSignedOut"},
+         "annotations": {}, "startsAt": now_iso, "status": {"state": "active"}},
+        # Subject is silenced -> silenced alert not emitted AND its CtoCriticalIncident must be left out.
+        {"labels": {"alertname": "TeacherApiProbeDown", "severity": "critical"},
+         "annotations": {}, "startsAt": now_iso, "status": {"state": "suppressed", "silencedBy": ["silence-1"]}},
+        {"labels": {"alertname": "CtoCriticalIncident", "severity": "critical", "incident": "TeacherApiProbeDown"},
+         "annotations": {}, "startsAt": now_iso, "status": {"state": "active"}},
+        # Suppressed without silence (inhibited only) does NOT count as silenced -> stays visible.
+        {"labels": {"alertname": "LuApiProbeDown", "severity": "critical"},
+         "annotations": {}, "startsAt": now_iso, "status": {"state": "suppressed", "silencedBy": []}},
+        {"labels": {"alertname": "CtoCriticalIncident", "severity": "critical", "incident": "LuApiProbeDown"},
+         "annotations": {}, "startsAt": now_iso, "status": {"state": "active"}},
+        # Subject cannot be determined (missing incident label) -> stays visible.
+        {"labels": {"alertname": "CtoCriticalIncident", "severity": "critical"},
+         "annotations": {}, "startsAt": now_iso, "status": {"state": "active"}},
+        # PublicSiteDown: two sites are two entries; unlisted name never leaks.
+        {"labels": {"alertname": "PublicSiteDown", "severity": "critical", "name": "learn-ukrainian"},
+         "annotations": {}, "startsAt": now_iso, "status": {"state": "active"}},
+        {"labels": {"alertname": "PublicSiteDown", "severity": "critical", "name": "kube-dojo"},
+         "annotations": {}, "startsAt": now_iso, "status": {"state": "active"}},
+        {"labels": {"alertname": "PublicSiteDown", "severity": "critical", "name": "secret-site.example"},
+         "annotations": {}, "startsAt": now_iso, "status": {"state": "active"}},
+        # own_check, unmarked, and retired T3 Code alert (falls back to UnrecognizedAlert with no marks).
+        {"labels": {"alertname": "AlloyScrapeDown", "severity": "warning"},
+         "annotations": {}, "startsAt": now_iso, "status": {"state": "active"}},
+        {"labels": {"alertname": "DiskAlmostFull", "severity": "warning", "host": "server-1"},
+         "annotations": {}, "startsAt": now_iso, "status": {"state": "active"}},
+        {"labels": {"alertname": "T3CentreUnresponsive", "severity": "warning"},
+         "annotations": {}, "startsAt": now_iso, "status": {"state": "active"}},
+    ]
+
+    class Conn:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def request(self, _method, path, **_kw):
+            seen_paths.append(path)
+
+        def getresponse(self):
+            return SimpleNamespace(status=200, read=lambda _n: json.dumps(raw_alerts).encode())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(ops_router.http.client, "HTTPConnection", Conn)
+    cache_invalidate()
+    resp = client.get("/api/ops/v1/alerts")
+    assert resp.status_code == 200
+    assert seen_paths and "silenced=true" in seen_paths[0] and "inhibited=false" in seen_paths[0]
+    assert "secret-site.example" not in resp.text and "T3CentreUnresponsive" not in resp.text
+
+    rows = resp.json()["alerts"]
+    by_name: dict[str, list[dict]] = {}
+    for row in rows:
+        by_name.setdefault(row["alertname"], []).append(row)
+
+    # Silenced TeacherApiProbeDown is not emitted; its and active CliHealthSignedOut's CtoCriticalIncident are omitted.
+    assert "TeacherApiProbeDown" not in by_name
+    assert [r["subject"] for r in by_name["CtoCriticalIncident"]] == ["The Monitor is not answering", None]
+
+    # PublicSiteDown: two known sites + one unlisted fallback, owner CTO, down_for_owner only.
+    assert [r["subject"] for r in by_name["PublicSiteDown"]] == [
+        "Learn Ukrainian", "KubeDojo", "a site (name not listed)",
+    ]
+    for row in by_name["PublicSiteDown"]:
+        assert row["owner"] == "CTO" and row["down_for_owner"] is True
+        assert "needs_owner" not in row and "own_check" not in row
+
+    # Marks: true or absent; unknown / retired alert has none.
+    assert by_name["CliHealthSignedOut"][0]["needs_owner"] is True
+    assert "down_for_owner" not in by_name["CliHealthSignedOut"][0]
+    assert "own_check" not in by_name["CliHealthSignedOut"][0]
+    assert by_name["AlloyScrapeDown"][0]["own_check"] is True
+    assert "needs_owner" not in by_name["AlloyScrapeDown"][0]
+    assert "down_for_owner" not in by_name["AlloyScrapeDown"][0]
+    for mark in ("needs_owner", "down_for_owner", "own_check"):
+        assert mark not in by_name["DiskAlmostFull"][0]
+        assert mark not in by_name["UnrecognizedAlert"][0]
+    assert by_name["UnrecognizedAlert"][0]["title"] is None
+
+    # Brief projection reads the cached reading and keeps the same marks and CtoCriticalIncident suppression.
+    brief = orient_steering.build_brief(client.app.state.ctx, now=now_dt)
+    brief_by_name = {item["alertname"]: item for item in brief["machinery"]["alerts"]["items"]}
+    assert brief_by_name["CliHealthSignedOut"]["needs_owner"] is True
+    assert "down_for_owner" not in brief_by_name["CliHealthSignedOut"]
+    assert brief_by_name["PublicSiteDown"]["down_for_owner"] is True
+    assert brief_by_name["PublicSiteDown"]["subjects"] == ["Learn Ukrainian", "KubeDojo", "a site (name not listed)"]
+    assert brief_by_name["AlloyScrapeDown"]["own_check"] is True
+    assert "needs_owner" not in brief_by_name["DiskAlmostFull"]
+    assert "own_check" not in brief_by_name["UnrecognizedAlert"]
+    assert brief_by_name["CtoCriticalIncident"]["count"] == 2
+    assert brief_by_name["CtoCriticalIncident"]["subjects"] == ["The Monitor is not answering"]
+    cache_invalidate()

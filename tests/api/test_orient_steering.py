@@ -1866,3 +1866,48 @@ def test_monitor_brief_cloud_agents_say_unknown_and_withhold_an_unconfirmed_titl
     work["readable"] = False
     unread = orient_steering.build_brief(ctx, now=_NOW)["cloud"]
     assert (unread["state"], unread["reason"], unread["items"]) == ("unknown", "cloud_agents_unreadable", [])
+
+
+def test_monitor_brief_alerts_carry_owner_marks_and_suppress_duplicate_cto_incident(tmp_path, monkeypatch, clean_caches):
+    """Defect class (#3973): brief alerts omit true-only owner marks, leak marks onto unknown warnings,
+    or keep CtoCriticalIncident when its subject alert is already in the list."""
+    ctx = fixture_context(tmp_path)
+    recent = _z(_NOW - timedelta(seconds=10))
+    monkeypatch.setattr(ops_router, "stored_alerts", lambda _ctx: {
+        "status": "ok", "observed_at": recent, "heartbeat": True,
+        "alerts": [
+            {"alertname": "CliHealthSignedOut", "severity": "critical", "title": "An account is signed out",
+             "meaning": "Agents on this account stand still until you sign in again.", "owner": "Technical debt and hygiene",
+             "next_step": "The operator signs the account in again.", "subject": "Codex", "starts_at": recent,
+             "needs_owner": True},
+            {"alertname": "CtoCriticalIncident", "severity": "critical", "title": "A serious warning has not cleared",
+             "meaning": "Another critical warning keeps firing and needs follow-up from the CTO.", "owner": "CTO",
+             "next_step": "Open that alert.", "subject": "An account is signed out", "starts_at": recent},
+            {"alertname": "CtoCriticalIncident", "severity": "critical", "title": "A serious warning has not cleared",
+             "meaning": "Another critical warning keeps firing and needs follow-up from the CTO.", "owner": "CTO",
+             "next_step": "Open that alert.", "subject": None, "starts_at": recent},
+            {"alertname": "PublicSiteDown", "severity": "critical", "title": "A public learning site is down",
+             "meaning": "Learners cannot open the site: it has not answered properly for five minutes.", "owner": "CTO",
+             "next_step": "Republish.", "subject": "Learn Ukrainian", "starts_at": recent, "down_for_owner": True},
+            {"alertname": "AlloyScrapeDown", "severity": "warning", "title": "Server monitoring feed is missing",
+             "meaning": "One of our own checks is not running; nothing you use is touched.", "owner": "Servers and security",
+             "next_step": "Check.", "subject": None, "starts_at": recent, "own_check": True},
+            {"alertname": "UnrecognizedAlert", "severity": "warning", "title": None, "meaning": None,
+             "owner": None, "next_step": None, "subject": None, "starts_at": recent,
+             "needs_owner": True, "down_for_owner": True, "own_check": True},
+        ],
+    })
+    brief = orient_steering.build_brief(ctx, now=_NOW)
+    alerts = brief["machinery"]["alerts"]
+    assert alerts["firing"] == 5  # duplicate CtoCriticalIncident dropped
+    by_name = {item["alertname"]: item for item in alerts["items"]}
+    assert by_name["CliHealthSignedOut"]["needs_owner"] is True
+    assert "down_for_owner" not in by_name["CliHealthSignedOut"] and "own_check" not in by_name["CliHealthSignedOut"]
+    assert by_name["PublicSiteDown"]["down_for_owner"] is True
+    assert "needs_owner" not in by_name["PublicSiteDown"] and "own_check" not in by_name["PublicSiteDown"]
+    assert by_name["AlloyScrapeDown"]["own_check"] is True
+    assert "needs_owner" not in by_name["AlloyScrapeDown"] and "down_for_owner" not in by_name["AlloyScrapeDown"]
+    for mark in ("needs_owner", "down_for_owner", "own_check"):
+        assert mark not in by_name["UnrecognizedAlert"]
+    assert by_name["CtoCriticalIncident"]["count"] == 1
+    assert by_name["CtoCriticalIncident"]["subjects"] == []

@@ -2655,7 +2655,7 @@ assert.match(firstView, /Project mismatch/);
 assert.match(firstView, /Work not started \(refused before running\)/);
 assert.match(firstView, /3 tries/);
 assert.match(firstView, /Started later/);
-assert.match(firstView, /Token usage readings are stale/);
+assert.match(firstView, /Account usage totals are out of date/);
 assert.match(firstView, /Cost:<\/b> unknown \(token data is stale\)/);
 assert.match(firstView, /Concurrent alerts do not establish cause/);
 assert.match(firstView, /Time per stage for delivered work/);
