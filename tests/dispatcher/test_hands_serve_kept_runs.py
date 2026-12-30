@@ -2,13 +2,16 @@
 
 import hashlib
 import json
+import shutil
+import stat
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
-from lu_machinery.dispatcher import host_admission, worker
+from lu_machinery.dispatcher import git, host_admission, worker
 from lu_machinery.dispatcher import placement as pl
 from lu_machinery.dispatcher.hands_ssh import SshHands
 from lu_machinery.orchestration import dead_worker_state
@@ -857,3 +860,186 @@ def test_repeat_limit_waits_for_release_after_backoff_ceiling(refused, monkeypat
     wheel = "b" * 64
     refused.settle()
     assert not refused.trash.exists() and (refused.target / "notes").read_bytes() == b"ready"
+
+
+def run_git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=cwd,
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
+def tree_of(root: Path) -> dict[str, tuple[bytes, bool]]:
+    return {str(p.relative_to(root)): (p.read_bytes(), bool(p.stat().st_mode & stat.S_IXUSR))
+            for p in root.rglob("*") if p.is_file()}
+
+
+class Copied(Transfer):
+    """A result with an unpacked repository above both the file and the directory limit, and files of its own."""
+
+    def __init__(self, tmp_path, monkeypatch, folders):
+        super().__init__(tmp_path, monkeypatch)
+        origin = tmp_path / "origin"
+        origin.mkdir()
+        run_git(origin, "init", "-qb", "main")
+        for i in range(folders):
+            folder = origin / f"dir {i}"
+            folder.mkdir()
+            (folder / "a").write_text(f"a{i}")
+            (folder / "b").write_text(f"b{i}")
+        (origin / "tool").write_text("#!/bin/sh\r\n")
+        (origin / "tool").chmod(0o755)
+        (origin / "назва").write_text("old")
+        run_git(origin, "add", ".")
+        run_git(origin, "commit", "-qm", "one")
+        run_git(origin, "switch", "-qc", "topic")
+        (origin / "merged").write_text("came by a merge")
+        run_git(origin, "add", ".")
+        run_git(origin, "commit", "-qm", "topic")
+        run_git(origin, "switch", "-q", "main")
+        (origin / "назва").write_text("new")
+        run_git(origin, "commit", "-qam", "two")
+        run_git(origin, "merge", "-q", "--no-ff", "-m", "merge", "topic")
+        run_git(origin, "switch", "-qc", "side")
+        (origin / "side").write_text("only on a branch")
+        run_git(origin, "add", ".")
+        run_git(origin, "commit", "-qm", "side")
+        self.side = run_git(origin, "rev-parse", "side")
+        for clone in (self.peer.root / "primary", tmp_path / "main-clone"):
+            run_git(tmp_path, "clone", "-q", str(origin), str(clone))
+        self.main = tmp_path / "main-clone"
+        monkeypatch.setattr(git, "resolve_repo", lambda key: (self.main, {}) if key == "org/repo" else pytest.fail(key))
+        copy = self.source / "repo"
+        copy.mkdir()
+        archive = subprocess.run(["git", "archive", "side"], cwd=origin, check=True, capture_output=True).stdout
+        subprocess.run(["tar", "x", "-C", str(copy)], input=archive, check=True)
+        (copy / "dir 7" / "a").write_text("a7!")
+        (self.source / "old").write_text("old")  # published once, no longer on the tip
+        (self.source / "note.md").write_text("finding")
+        self.travels = {"note.md", "repo/side", "repo/dir 7/a"}
+
+    def forge(self, change) -> None:
+        """Let the peer send another list under a manifest that matches it."""
+        exported = self.peer._exported_artifacts(H, self.launch)
+        manifest = exported / pl.ARTIFACT_MANIFEST
+        doc = json.loads(manifest.read_text())
+        index = next(i for i, row in enumerate(doc["files"]) if row["path"] == doc["published"])
+        rows = json.loads((exported / f"artifact-{index}").read_text())
+        change({row["path"]: row for row in rows})
+        data = json.dumps(rows).encode()
+        (exported / f"artifact-{index}").write_bytes(data)
+        doc["files"][index].update(size=len(data), sha256=pl._sha256(data))
+        manifest.write_text(json.dumps(doc))
+
+
+@pytest.fixture
+def copied(tmp_path, monkeypatch):
+    monkeypatch.setattr(pl, "MAX_ARTIFACT_FILES", 10)
+    monkeypatch.setattr(pl, "_MAX_ARTIFACT_DIRS", 10)
+    return Copied(tmp_path, monkeypatch, 12)
+
+
+def test_only_unique_files_travel_and_the_list_restores_the_tree(tmp_path, monkeypatch):
+    """More files and folders than the limits allow used to refuse the whole result. One changed byte, or a blob
+    known only from a side branch, must travel."""
+    copied = Copied(tmp_path, monkeypatch, 1100)
+    assert len(tree_of(copied.source)) > pl.MAX_ARTIFACT_FILES and pl._MAX_ARTIFACT_DIRS < 1100
+    result = copied.run.collect_artifacts()
+    assert result["state"] == "promoted", result
+    installed = tree_of(copied.target)
+    assert installed.keys() == {*copied.travels, result["published"]} and result["count"] == 4
+    source = tree_of(copied.source)
+    assert all(installed[path][0] == source[path][0] for path in copied.travels)
+    rows = json.loads(installed[result["published"]][0])
+    assert {row["path"] for row in rows} == source.keys() - copied.travels
+    for row in rows[:3] + [row for row in rows if row["path"] in ("old", "repo/merged")]:
+        assert row["repository"] == "org/repo"
+        assert row["blob"] in run_git(copied.main, "ls-tree", "-r", row["commit"])
+    dest = tmp_path / "restored"
+    assert pl.restore_published(copied.target / result["published"], dest) == len(rows)
+    assert tree_of(dest) == source
+
+
+def test_a_result_inside_the_limits_travels_whole(copied):
+    """A published file that the worker handed over on purpose must stay readable without Git."""
+    for folder in (copied.source / "repo").glob("dir *"):
+        shutil.rmtree(folder)
+    result = copied.run.collect_artifacts()
+    assert result["state"] == "promoted" and "published" not in result
+    assert tree_of(copied.target).keys() == tree_of(copied.source).keys()
+
+
+@pytest.mark.parametrize("lie", ["side branch", "wrong commit", "wrong size", "twice", "escape", "unknown repository"])
+def test_a_false_list_is_refused(copied, monkeypatch, lie):
+    """Main must not give up the only copy of a file on the peer's word."""
+    if lie == "unknown repository":
+        monkeypatch.setattr(git, "resolve_repo", lambda key: (_ for _ in ()).throw(ValueError(key)))
+
+    def change(rows):
+        row = rows["repo/tool"]
+        if lie == "side branch":
+            row.update(blob=run_git(copied.main, "rev-parse", f"{copied.side}:side"), commit=copied.side, size=16)
+        elif lie == "wrong commit":
+            row["commit"] = copied.side
+        elif lie == "wrong size":
+            row["size"] += 1
+        elif lie == "twice":
+            row["path"] = "note.md"
+        elif lie == "escape":
+            row["path"] = "../tool"
+
+    copied.forge(change)
+    before = tree_of(copied.source)
+    assert worker._collect_placed_artifacts(copied.run) is False
+    result = copied.run.read()["artifacts"]
+    assert result["state"] == "kept" and result["error"].startswith("placement_import_refused:published_")
+    assert not copied.target.exists() and tree_of(copied.source) == before
+
+
+@pytest.mark.parametrize("point", ["stream", "check", "installed"])
+def test_a_crash_loses_nothing(copied, monkeypatch, tmp_path, point):
+    """Whatever main has when it dies, the peer keeps its files and the next attempt completes the same result."""
+    class Died(BaseException):
+        pass
+
+    def die(*_args, **_kwargs):
+        raise Died
+
+    before = tree_of(copied.source)
+    with monkeypatch.context() as patch:
+        if point == "stream":
+            copied.cut = 30
+        elif point == "check":
+            patch.setattr(pl, "_published_rows", die)
+        else:
+            rename = pl.os.rename
+
+            def renamed(source, *args, **kwargs):
+                rename(source, *args, **kwargs)
+                if Path(source).name == "tree":
+                    die()
+
+            patch.setattr(pl.os, "rename", renamed)
+        with pytest.raises((Died, pl.HandsReplyLost)):
+            copied.run.collect_artifacts()
+    assert "artifacts" not in copied.run.read() and tree_of(copied.source) == before
+    assert copied.target.exists() is (point == "installed")
+    result = copied.run.collect_artifacts()
+    assert result["state"] == "promoted"
+    pl.restore_published(copied.target / result["published"], tmp_path / "restored")
+    assert tree_of(tmp_path / "restored") == before
+
+
+def test_a_passing_recovery_failure_does_not_end_the_retries(copied):
+    """Files that can never travel used to stop the attempts for unfinished work that still could."""
+    index = pl.ChargeIndex(copied.run.path.parent)
+    charge = pl.Charge(SERVER, TASK, NONCE, H, 0, "")
+    omitted = {"state": "kept", "omitted": {"symlink": ["0" * 64]}, "error": "links"}
+    recovery = {"state": "kept", "error": "placement_import_refused:import_disk_floor"}
+
+    def attempt():
+        with copied.run._locked() as record:
+            record.update(artifacts=omitted, recovery_bundle=recovery)
+        return pl._retry_copy(index, copied.hands, charge, {"launch": 1, "artifacts": "kept"}, lambda _: False)
+
+    assert attempt() == ("placement_import_refused:import_disk_floor", False)
+    recovery["error"] = "placement_recovery_unbundled_files"
+    assert attempt()[1] is True

@@ -332,9 +332,10 @@ makes the next settlement eligible immediately and resets the pause.
 
 Read `reason`, `attempted` and `due` in the journal for the latest outcome and Unix times.
 An older journal can show only the initial reason until its first new attempt.
-Repeated file, directory or byte limits at the maximum pause set `waiting_for_release`.
+Repeated file, directory, byte or recovery size limits at the maximum pause set `waiting_for_release`.
 A missing or invalid placement record, missing retained source, unbundled work, final
-omissions or persistent digest mismatch at the maximum pause can set `stopped`. Both
+omissions or persistent digest mismatch at the maximum pause can set `stopped`. A final gap in
+the files does not end the attempts while the recovery bundle can still arrive, or the reverse. Both
 states have a null `due`. Stopped runs require operator investigation even after an upgrade.
 Keep the original and the journal. Identify the unique files, links and unfinished work
 for the hygiene owner before considering any removal. A deferred transfer still needs
@@ -354,6 +355,26 @@ with the same safety checks, use the task ID and run nonce from the terminal rec
 
 ```bash
 "$LU_PYTHON" -I -c 'import sys; from lu_machinery.dispatcher.worker import fetch_placed_artifacts as fetch; print(fetch(*sys.argv[1:]))' "$TASK" "$NONCE"
+```
+
+**A copy of a published repository.** When a tree is above the automatic or the hard limits, the
+peer leaves out each regular file whose Git blob is in a commit on `origin/main` of one of its
+clones. A list, `published-files-<digest>.json`, travels with the other files. Each row has the
+path, mode, blob, size, repository and one commit that brought the blob in. Only the files and
+folders that travel count toward the limits. A file with one changed byte, or a blob known only
+from another branch or a tag, travels. A tree inside the automatic limits travels whole.
+
+Main accepts the list only if its own clone, as last fetched, has each blob with that size in
+that commit of `origin/main`. Otherwise it installs nothing, the peer keeps the run and main
+tries again later. `placement_import_refused:published_unproven` means that main's clone is missing,
+unreadable or older than the peer's: fetch it. `published_invalid` means a malformed list.
+The receipt names the list in `published`. An older main refuses such a manifest and keeps the run.
+
+To make the whole tree again, give the list and a new directory. The command checks every row
+and every file, and leaves no directory after a failure. Files that travelled have no execute bit.
+
+```bash
+"$LU_PYTHON" -I -c 'import sys; from pathlib import Path; from lu_machinery.dispatcher.placement import restore_published as restore; print(restore(*map(Path, sys.argv[1:])))' "$LIST" "$NEW_DIRECTORY"
 ```
 
 For today's longest start lock check in seconds and largest promoted copy, use main's UTC
