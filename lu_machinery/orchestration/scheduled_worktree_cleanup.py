@@ -22,7 +22,7 @@ run invokes with salvage for the control plane whose records the dispatcher
 reads; every tree it keeps is listed with its reason (``retained``). Once the
 shared GitHub client's admission refuses a read, the run is degraded: no later
 GitHub read is sent and pull-request-dependent deletions are deferred.
-The separate ``--git-maintenance`` mode runs only bounded foreground GC.
+The separate ``--git-maintenance`` mode runs bounded GC and optional indexing.
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ import json
 import logging
 import os
 import re
+import resource
 import signal
 import stat
 import subprocess
@@ -74,6 +75,7 @@ from lu_machinery.orchestration.execution_safe_git import run_git as safe_git
 from lu_machinery.orchestration.fleet_repos import (
     FleetRepoError,
     canonical_repository,
+    learn_ukrainian_slug,
     load_fleet_repos,
     parse_ascii_positive_int,
     same_repository,
@@ -1911,17 +1913,27 @@ class _GCDeadlineExceeded(TimeoutError):
     pass
 
 
-def _run_gc(repo_root: Path, lock_fd: int) -> subprocess.CompletedProcess[str]:
-    command = [
-        GIT, "-c", "gc.autoDetach=false", "-c", "gc.auto=6700", "-c", "gc.autoPackLimit=50",
+def _run_gc(repo_root: Path, lock_fd: int, deadline: float) -> subprocess.CompletedProcess[str]:
+    return _bounded_git(
+        repo_root, lock_fd, deadline, "-c", "gc.autoDetach=false", "-c", "gc.auto=6700", "-c", "gc.autoPackLimit=50",
         "-c", "pack.threads=1", "-c", "pack.windowMemory=64m", "-c", "pack.deltaCacheSize=64m", "gc", "--auto",
-    ]
-    proc = subprocess.Popen(
-        command, cwd=repo_root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+
+
+def _bounded_git(
+    repo_root: Path, lock_fd: int, deadline: float, *args: str, data: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    if time.monotonic() >= deadline:
+        raise _GCDeadlineExceeded("maintenance deadline exceeded before Git command")
+    command = [GIT, *args]
+    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+    proc = subprocess.Popen(  # Fixed Git arguments, no shell. Pack names go through stdin.
+        command, cwd=repo_root, stdin=subprocess.PIPE if data is not None else None,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, env=worktree_git.sanitized_git_env(), start_new_session=True, pass_fds=(lock_fd,),
     )
     try:
-        stdout, stderr = proc.communicate(timeout=GC_DEADLINE_SECONDS)
+        stdout, stderr = proc.communicate(input=data, timeout=deadline - time.monotonic())
     except subprocess.TimeoutExpired:
         # Allow Git's signal handlers to remove its locks. Keep Git unreaped
         # during this grace period so its process-group id cannot be reused.
@@ -1934,9 +1946,119 @@ def _run_gc(repo_root: Path, lock_fd: int) -> subprocess.CompletedProcess[str]:
         try:
             proc.communicate(timeout=5)
         except subprocess.TimeoutExpired:
-            raise _GCDeadlineExceeded("GC deadline exceeded; SIGTERM and SIGKILL requested; output pipes remain open") from None
-        raise _GCDeadlineExceeded("GC deadline exceeded; SIGTERM grace and process-group SIGKILL requested") from None
+            raise _GCDeadlineExceeded("maintenance deadline exceeded; SIGTERM and SIGKILL requested; output pipes remain open") from None
+        raise _GCDeadlineExceeded("maintenance deadline exceeded; SIGTERM grace and process-group SIGKILL requested") from None
     return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+
+
+def _pack_inputs(packs: Path, width: int, *, selective: bool) -> list[str]:
+    names = {path.name for path in packs.iterdir()}
+    inputs = set()
+    for name in names:
+        if not (name.endswith(".promisor") or (not selective and name.endswith(".idx"))):
+            continue
+        stem = name.split(".", 1)[0]
+        if not re.fullmatch(rf"pack-[0-9a-f]{{{width}}}\.(promisor|idx)", name):
+            raise ValueError("invalid pack name")
+        for part in {name, stem + ".idx", stem + ".pack"}:
+            if part not in names or not stat.S_ISREG((packs / part).lstat().st_mode):
+                raise ValueError("incomplete or nonregular pack")
+        inputs.add(stem + ".idx")
+    return sorted(inputs)
+
+
+def _index_pack_count(index: Path) -> int | None:
+    # gitformat-pack: a standalone v1 MIDX has no base layers. Git verify alone
+    # cannot tell us whether the writer included every requested pack.
+    if not stat.S_ISREG(index.lstat().st_mode):
+        return None
+    with index.open("rb") as stream:
+        header = stream.read(12)
+    if len(header) != 12 or not header.startswith(b"MIDX\x01") or header[7]:
+        return None
+    return int.from_bytes(header[8:])
+
+
+def _index_cpu() -> float:
+    children = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return time.process_time() + children.ru_utime + children.ru_stime
+
+
+def _maintain_index(repo: Path, fd: int, deadline: float) -> dict[str, Any]:
+    """Prefer existing promisor copies without changing pack membership or fetch policy."""
+    mode = os.environ.get("LU_LESSON_MIDX")
+    report: dict[str, Any] = {"packs": 0}
+    started, cpu = time.monotonic(), _index_cpu()
+
+    def finish(status: str, detail: str | None = None) -> dict[str, Any]:
+        return dict(report, status=status, detail=detail, elapsed_seconds=time.monotonic() - started,
+                    cpu_seconds=_index_cpu() - cpu)
+
+    def git(*args: str, data: str | None = None) -> str:
+        proc = _bounded_git(repo, fd, deadline, *args, data=data)
+        if proc.returncode or (args[0] == "multi-pack-index" and proc.stderr):
+            raise RuntimeError(f"{args[0]} {args[1]} failed: {_failure(proc)}")
+        return proc.stdout.removesuffix("\n")
+
+    try:
+        if mode not in {"promisor", "all"}:
+            return finish("skipped", "pilot off")
+        if repo != default_public_repo().resolve():
+            return finish("skipped", "not the product primary")
+        if (
+            git("config", "--bool", "--default=false", "--get", "remote.origin.promisor") != "true"
+            or git("config", "--default=", "--get", "remote.origin.partialclonefilter") != "blob:none"
+        ):
+            return finish("skipped", "origin is not a blobless promisor")
+        slug = worktree_git._parse_github_origin(git("remote", "get-url", "--all", "origin"))
+        if not slug or not same_repository("/".join(slug), learn_ukrainian_slug()):
+            return finish("skipped", "not the lesson origin")
+        if git("config", "--bool", "--default=true", "--get", "core.multiPackIndex") != "true":
+            return finish("skipped", "multi-pack index disabled")
+        directory, algorithm = git(
+            "rev-parse", "--path-format=absolute", "--git-path", "objects/pack", "--show-object-format",
+        ).splitlines()
+        packs = Path(directory)
+        width = {"sha1": 40, "sha256": 64}.get(algorithm)
+        if not width or not packs.is_absolute() or not stat.S_ISDIR(packs.lstat().st_mode):
+            return finish("skipped", "unsupported pack layout")
+        index = packs / "multi-pack-index"
+        lock = packs / "multi-pack-index.lock"
+        entries = set(packs.iterdir())
+        if lock in entries:
+            return finish("deferred", "multi-pack index locked")
+        if packs / "multi-pack-index.d" in entries or any(p.match("multi-pack-index-*.bitmap") for p in entries):
+            return finish("deferred", "review incremental index or bitmap")
+        if index in entries and _index_pack_count(index) is None:
+            return finish("skipped", "unsupported index layout")
+
+        selective = mode == "promisor"
+        report["mode"] = mode
+        inputs = _pack_inputs(packs, width, selective=selective)
+        report["packs"] = len(inputs)
+        if not inputs:
+            return finish("skipped", "no eligible packs")
+        try:
+            if selective:
+                git("multi-pack-index", "write", "--stdin-packs", data="".join(name + "\n" for name in inputs))
+            else:
+                git("multi-pack-index", "write")
+        except RuntimeError:
+            if lock.exists():
+                return finish("deferred", "multi-pack index locked")
+            raise
+        git("multi-pack-index", "verify")
+        if _index_pack_count(index) != len(inputs) or inputs != _pack_inputs(packs, width, selective=selective):
+            return finish("failed", "incomplete index or pack snapshot changed")
+        if time.monotonic() >= deadline:
+            raise _GCDeadlineExceeded("maintenance deadline exceeded during index validation")
+        return finish("verified")
+    except _GCDeadlineExceeded as exc:
+        return finish("timeout", str(exc))
+    except (MachineryConfigError, FleetRepoError):
+        return finish("skipped", "lesson primary unknown")
+    except (OSError, ValueError, RuntimeError) as exc:
+        return finish("failed", str(exc))
 
 
 def _git_maintenance(repo_root: Path, *, apply: bool) -> dict[str, Any]:
@@ -1961,14 +2083,20 @@ def _git_maintenance(repo_root: Path, *, apply: bool) -> dict[str, Any]:
                 if not automatic_disabled:
                     return {"action": "refused_automatic", "ok": False, "detail": "ordinary Git requires gc.auto=0 and maintenance.auto=false"}
                 before = _run_git(repo_root, "count-objects", "-v")
-                proc = _run_gc(repo_root, fd)
-                after = _run_git(repo_root, "count-objects", "-v")
+                deadline = time.monotonic() + GC_DEADLINE_SECONDS
+                proc = _run_gc(repo_root, fd, deadline)
+                after = _bounded_git(repo_root, fd, deadline, "count-objects", "-v")
                 ok = proc.returncode == before.returncode == after.returncode == 0
-                return {
+                result: dict[str, Any] = {
                     "action": "ran", "ok": ok, "limits": limits,
                     "changed": before.stdout != after.stdout if ok else None,
                     "detail": None if ok else _failure(next(p for p in (proc, before, after) if p.returncode)),
                 }
+                if ok:
+                    index = result["index"] = _maintain_index(repo_root, fd, deadline)
+                    if index["status"] in {"failed", "timeout"}:
+                        result.update(ok=False, detail=index["detail"], action=index["status"])
+                return result
             finally:
                 os.close(fd)
     except (_GitHygieneBusy, BlockingIOError):
@@ -2496,7 +2624,7 @@ Outputs:
   only while refs/pull/<N>/head holds it and its issues are closed or a merged PR supersedes it.
   Expired no-PR agent branches are archived as bundles (branch_sweep), never plainly deleted.
   Large batch_state files are reported for their owners; they are never auto-deleted.
-  --git-maintenance runs only GC under verified cgroup limits and validation admission.
+  --git-maintenance runs GC and optional indexing under verified cgroup limits and validation admission.
 Exit codes:
   0 report written without errors; 1 cleanup errors; 2 invalid arguments.
 Related:
@@ -2525,7 +2653,7 @@ Related:
     )
     parser.add_argument(
         "--git-maintenance", action="store_true",
-        help="Run only bounded foreground GC, without other hygiene. Default: hourly hygiene without GC.",
+        help="Run bounded GC and optional indexing, without other hygiene. Default: hourly hygiene without GC.",
     )
     parser.add_argument("--apply", action="store_true", help="Apply safe cleanup candidates. Default: dry-run.")
     parser.add_argument("--task-storage-only", action="store_true", help="Preview task inbox notices without cleanup or publication.")

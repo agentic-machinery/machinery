@@ -988,8 +988,8 @@ The separate `learn-ukrainian-git-maintenance.timer` starts at 03:30 UTC.
 The hourly hygiene job and macOS launchd job perform no GC.
 
 The maintenance service invokes the same wrapper with `--git-maintenance --apply`,
-which runs only GC and writes its private receipt. It caps the whole process tree
-at 2 GiB memory, zero swap, one CPU and 32 tasks. Each repository has a 600-second
+which runs GC and optional indexing and writes its private receipt. It caps the
+whole process tree at 2 GiB memory, zero swap, one CPU and 32 tasks. Each repository has a 600-second
 foreground deadline. Timeout cleanup gives Git a five-second SIGTERM grace period
 without reaping it, then requests SIGKILL for the entire group before reaping Git.
 This lets Git clean up its locks while still terminating children that close their
@@ -1021,6 +1021,36 @@ remain driver responsibilities. A cgroup OOM kill is reported by systemd and may
 prevent the process from writing its JSON receipt; absence of a receipt is not success.
 This command does not remove incident temporary packs manually. Their disposition
 requires a supported Git operation with verified retention and concurrency semantics.
+
+#### Lesson tree index pilot (#3198)
+
+Off by default. Before live use, obtain approval and confirm the same repeated
+tree IDs on a permitted snapshot or trace. Set `LU_PRODUCT_ROOT` to the lesson
+primary and `LU_LESSON_MIDX=promisor` only in the bounded maintenance service.
+The registered lesson origin must be a `blob:none` promisor. Keep
+`core.multiPackIndex` enabled (Git's default).
+
+After successful GC, including a no-op, the same locks and remaining deadline
+cover [Git's index write and verification](https://git-scm.com/docs/git-multi-pack-index).
+Git indexes only complete promisor packs. [Git checks that index first](https://github.com/git/git/blob/v2.53.0/packfile.c#L1984-L2004)
+and still reads ordinary packs for local work. No markers or fetch options change.
+Read `maintenance.index` in the private receipt for `status`, `detail`, `packs`,
+`elapsed_seconds` and `cpu_seconds` (process and children). Check for `verified`.
+Review skips, incremental chains and multi-pack bitmaps before proceeding.
+Retry lock deferrals at the next run. An incomplete snapshot, failed verification
+or timeout fails maintenance.
+
+In a disposable clone, index after the first protective pack and refresh after
+scheduled pack turnover. Observe changing tips for a full hour across maintenance.
+Compare received object counts separately from new local pack bytes, repeated tree
+IDs, CPU and time per fetch. A static index cannot prefer future packs. Require
+at least 95% fewer repeated bytes and no slowdown. If large repeats persist,
+hold rollout and compare a separate complete clone with sufficient disk space.
+
+To roll back, replace the pilot setting with `LU_LESSON_MIDX=all` for one bounded
+run. Confirm `mode=all` and `status=verified` after `git multi-pack-index write`
+and `git multi-pack-index verify`, then unset the variable. Unsetting it alone
+leaves the last index in place. No objects need restoring. Existing packs remain.
 
 References: [Git GC configuration](https://git-scm.com/docs/git-gc),
 [systemd resource limits](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html).
