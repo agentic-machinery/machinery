@@ -1618,6 +1618,15 @@ def _red_ci_repaired(ports: AdvancePorts, rel_state: Mapping[str, Any], step: st
         return None
 
 
+def _superseded_review_head(pr_state: Mapping[str, Any]) -> str | None:
+    """Keep the displaced review across intermediate heads that never reached dispatch."""
+    head = pr_state.get("head")
+    prior = pr_state.get("red_ci_head")
+    if pr_state.get("review_dispatched_head") != head and isinstance(prior, str) and _SHA40_RE.fullmatch(prior):
+        return prior
+    return head if isinstance(head, str) else None
+
+
 def _advance_pr(
     ports: AdvancePorts,
     state_dir: Path,
@@ -1671,9 +1680,10 @@ def _advance_pr(
             )
         # A push can beat the next CI probe. Supersede only this PR's previous head
         # and let the normal CI gate decide when the replacement can be reviewed.
+        review_head = _superseded_review_head(pr_state)
         for head_key in _PR_HEAD_KEYS:
             pr_state.pop(head_key, None)
-        pr_state["red_ci_head"] = tracked_head
+        pr_state["red_ci_head"] = review_head
     if pr_state.get("pr") != pr.number or pr_state.get("head") != head_sha:
         pr_state["pr"] = pr.number
         pr_state["head"] = head_sha
@@ -2117,7 +2127,7 @@ def advance_release(
                         if resume and repaired is None and halted_step in {f"{stage_key}_head", f"{stage_key}_ci"}:
                             # Keep the PR/head binding through pending checks and same-head CI retries.
                             continue
-                        old_head = stage_state.get("head")
+                        old_head = _superseded_review_head(stage_state)
                         for tracked_key in ("pr", *_PR_HEAD_KEYS):
                             stage_state.pop(tracked_key, None)
                         if repaired is not None and halted_step == f"{stage_key}_ci":

@@ -1613,8 +1613,11 @@ def test_a_settlement_written_after_midnight_keeps_its_day(
 
 
 def test_parenthesized_refs_in_revert_title_is_not_a_revert_target() -> None:
-    title = "revert(ci): restore defaults (Refs #2049)"
-    assert process_report._links(title, "", frozenset(), {}, {}) == set()
+    for refs in ("Refs #2049", "Refs #29, Refs #100", "Refs #2049, #2050"):
+        title = f"revert(ci): restore defaults ({refs})"
+        assert process_report._links(title, "", frozenset(), {}, {}) == set()
+        target = f"revert(ci): restore #10 ({refs})"
+        assert process_report._links(target, "", frozenset(), {}, {}) == {(10, True)}
 
 
 def test_links_rejects_body_prose_and_misplaced_revert_title_numbers() -> None:

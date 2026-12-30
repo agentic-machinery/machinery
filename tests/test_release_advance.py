@@ -3197,7 +3197,7 @@ def test_red_ci_stop_stays_after_a_new_head_of_the_same_pr_is_green(tmp_path: Pa
 
 
 @pytest.mark.parametrize("stage", ["adopt", "post_release"])
-@pytest.mark.parametrize("replacement_ci", ["moved_before_red", "pending", "red"])
+@pytest.mark.parametrize("replacement_ci", ["moved_before_red", "pending", "red", "pending_then_fix", "red_then_fix"])
 def test_resume_supersedes_old_review_and_waits_for_replacement_ci(
     tmp_path: Path, stage: str, replacement_ci: str,
 ) -> None:
@@ -3229,7 +3229,8 @@ def test_resume_supersedes_old_review_and_waits_for_replacement_ci(
         ports.rollups[pr_key] = _green_rollup(new_head)
         assert _advance_after(ports, tmp_path, 2).step == f"{stage}_head"
     else:
-        ports.rollups[pr_key] = (_pending_rollup if replacement_ci == "pending" else _failing_rollup)(new_head)
+        pending = replacement_ci.startswith("pending")
+        ports.rollups[pr_key] = (_pending_rollup if pending else _failing_rollup)(new_head)
     ports.events.clear()
 
     def resume() -> release_advance.AdvanceReport:
@@ -3240,10 +3241,14 @@ def test_resume_supersedes_old_review_and_waits_for_replacement_ci(
 
     report = resume()
     if replacement_ci != "moved_before_red":
-        assert (report.status, report.step) == ("waiting" if replacement_ci == "pending" else "stopped", f"{stage}_ci")
+        assert (report.status, report.step) == ("waiting" if pending else "stopped", f"{stage}_ci")
         assert all(event == "notify" for event, _ in ports.events)
+        if replacement_ci.endswith("_then_fix"):
+            new_head = "c" * 40
+            ports.prs[key] = [dataclasses.replace(pr, head_sha=new_head)]
+            ports.qstatus[pr_key] = _qstatus(new_head)
         ports.rollups[pr_key] = _green_rollup(new_head)
-        report = resume() if replacement_ci == "red" else _advance_after(ports, tmp_path, 3)
+        report = resume() if replacement_ci in {"red", "pending_then_fix"} else _advance_after(ports, tmp_path, 3)
     assert (report.status, report.step) == ("advanced", f"{stage}_dispatch_review")
     assert [event for event, _ in ports.events if event != "notify"] == ["dispatch_review"]
 

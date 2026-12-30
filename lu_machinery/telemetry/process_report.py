@@ -401,7 +401,7 @@ _MAX_LINK_LINE_CHARS = 4_096  # not-a-parameter: per-line scan cap to keep _link
 _PREFIX_LOOKBACK = 64  # not-a-parameter: fixed prefix slice bound for explicit relation prefixes
 _FIX_TITLE = re.compile(r"^(?:fix|bugfix|hotfix)\b", re.I)
 _REVERT_TITLE = re.compile(r"^revert\b", re.I)
-_PARENTHETICAL_REFS = re.compile(r"\(\s*refs?\s*(?::\s*)?(?:pr\s+)?$", re.I)
+_PARENTHETICAL_REFS = re.compile(r"\(\s*refs?\b[^()]*$", re.I)
 _QUOTED_REVERT = re.compile(r'^revert\s+"(.+)"\s*$', re.I)
 _REVERT_TITLE_LEAD = re.compile(
     r"^(?:revert(?:\([^)]*\))?!?:\s*(?:revert(?:s|ed)?(?::\s*|\s+))?|revert(?:s|ed)?(?::\s*|\s+))(?:pr\s+)?$",
