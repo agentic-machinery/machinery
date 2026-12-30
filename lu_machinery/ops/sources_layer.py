@@ -356,6 +356,9 @@ def wire_name(name: str) -> str:
     return normalized
 
 
+_NAME_MODES: frozenset[str] = frozenset({"cyrillic", "latin"})
+
+
 @dataclass(frozen=True)
 class ParameterSpec:
     """Mapping for one exposed tool parameter."""
@@ -384,6 +387,14 @@ class ToolSpec:
         object.__setattr__(self, "param_new_to_old", {p.new_name: p.old_name for p in self.parameters})
         object.__setattr__(self, "param_by_old", {p.old_name: p for p in self.parameters})
 
+    def exposed_name(self, names: str = "latin") -> str:
+        """Return the tool name exposed on the wire for ``names`` (``cyrillic`` or ``latin``)."""
+        if names == "cyrillic":
+            return self.display_name
+        if names == "latin":
+            return self.wire_name
+        raise ValueError(f"unsupported names mode: {names!r}")
+
 
 @dataclass(frozen=True)
 class ToolsTable:
@@ -394,11 +405,21 @@ class ToolsTable:
     shared_labels: Mapping[str, str]
     tools: tuple[ToolSpec, ...]
     by_wire_name: Mapping[str, ToolSpec] = field(init=False)
+    by_display_name: Mapping[str, ToolSpec] = field(init=False)
     by_old_name: Mapping[str, ToolSpec] = field(init=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "by_wire_name", {t.wire_name: t for t in self.tools})
+        object.__setattr__(self, "by_display_name", {t.display_name: t for t in self.tools})
         object.__setattr__(self, "by_old_name", {t.old_name: t for t in self.tools})
+
+    def tool_by_exposed_name(self, name: str, names: str = "latin") -> ToolSpec | None:
+        """Resolve an exposed tool name for ``names`` (``cyrillic`` or ``latin``)."""
+        if names == "cyrillic":
+            return self.by_display_name.get(name)
+        if names == "latin":
+            return self.by_wire_name.get(name)
+        raise ValueError(f"unsupported names mode: {names!r}")
 
 
 def _validate_labels(raw: object, context: str) -> dict[str, str]:
@@ -809,6 +830,7 @@ def transform_json_value(
     *,
     is_error: bool = False,
     in_query: bool = False,
+    names: str = "latin",
 ) -> Any:
     """Replace JSON field names and whitelisted label/tag/status values without touching dictionary content."""
     labels = spec.labels
@@ -839,7 +861,7 @@ def transform_json_value(
 
         if field_name in _TOOL_NAME_FIELDS:
             if node == spec.old_name:
-                return spec.wire_name
+                return spec.exposed_name(names)
             return labels.get(node, node)
         if field_name in _TAG_COLON_FIELDS:
             return _replace_colon_tags(node, labels)
@@ -865,7 +887,7 @@ def transform_json_value(
     return _walk(value, under_query=in_query)
 
 
-def _transform_text_channel(text: str, spec: ToolSpec, *, is_error: bool) -> str:
+def _transform_text_channel(text: str, spec: ToolSpec, *, is_error: bool, names: str = "latin") -> str:
     stripped = text.lstrip()
     if stripped.startswith(("{", "[")):
         try:
@@ -873,7 +895,7 @@ def _transform_text_channel(text: str, spec: ToolSpec, *, is_error: bool) -> str
         except (ValueError, RecursionError):
             parsed = None
         if isinstance(parsed, (dict, list)):
-            transformed = transform_json_value(parsed, spec, is_error=is_error)
+            transformed = transform_json_value(parsed, spec, is_error=is_error, names=names)
             return json.dumps(transformed, ensure_ascii=False, indent=2)
     return transform_prose(text, spec.labels, is_error=is_error)
 
@@ -888,6 +910,8 @@ def _result_is_error(result: Mapping[str, Any]) -> bool:
 def transform_tool_result(
     result: Mapping[str, Any],
     spec: ToolSpec,
+    *,
+    names: str = "latin",
 ) -> tuple[dict[str, Any], list[str]]:
     """Transform a ``tools/call`` result using *spec* and return ``(result, remaining_latin_words)``."""
     is_error = _result_is_error(result)
@@ -899,7 +923,7 @@ def transform_tool_result(
         for item in raw_content:
             if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
                 new_item = dict(item)
-                new_item["text"] = _transform_text_channel(item["text"], spec, is_error=is_error)
+                new_item["text"] = _transform_text_channel(item["text"], spec, is_error=is_error, names=names)
                 new_content.append(new_item)
             else:
                 new_content.append(item)
@@ -909,7 +933,7 @@ def transform_tool_result(
 
     if "structuredContent" in result and result["structuredContent"] is not None:
         out["structuredContent"] = transform_json_value(
-            result["structuredContent"], spec, is_error=is_error
+            result["structuredContent"], spec, is_error=is_error, names=names
         )
 
     out["isError"] = bool(result.get("isError") is True)
@@ -929,7 +953,12 @@ def _sanitize_schema_node(schema: Mapping[str, Any]) -> dict[str, Any]:
     return clean
 
 
-def build_exposed_tool(upstream_tool: Mapping[str, Any], spec: ToolSpec) -> dict[str, Any]:
+def build_exposed_tool(
+    upstream_tool: Mapping[str, Any],
+    spec: ToolSpec,
+    *,
+    names: str = "latin",
+) -> dict[str, Any]:
     """Build one exposed MCP ``Tool`` dictionary from upstream schema and *spec*."""
     upstream_schema = upstream_tool.get("inputSchema")
     if not isinstance(upstream_schema, dict):
@@ -951,7 +980,7 @@ def build_exposed_tool(upstream_tool: Mapping[str, Any], spec: ToolSpec) -> dict
             required.append(param.new_name)
 
     exposed: dict[str, Any] = {
-        "name": spec.wire_name,
+        "name": spec.exposed_name(names),
         "description": spec.description,
         "inputSchema": {
             "type": "object",
@@ -1180,10 +1209,14 @@ class SourcesLayerServer:
         upstream: UpstreamClient,
         *,
         record_path: Path | None = None,
+        names: str = "latin",
     ) -> None:
+        if names not in _NAME_MODES:
+            raise ValueError(f"names must be one of {sorted(_NAME_MODES)}, got {names!r}")
         self.table = table
         self.upstream = upstream
         self.record_path = record_path
+        self.names = names
         self.records: list[dict[str, Any]] = []
         self._exposed_tools_cache: list[dict[str, Any]] | None = None
 
@@ -1209,7 +1242,7 @@ class SourcesLayerServer:
                 raise UpstreamError(
                     f"configured tool {spec.old_name!r} is missing from upstream sources server"
                 )
-            exposed.append(build_exposed_tool(by_name[spec.old_name], spec))
+            exposed.append(build_exposed_tool(by_name[spec.old_name], spec, names=self.names))
         self._exposed_tools_cache = exposed
         return exposed
 
@@ -1277,13 +1310,14 @@ class SourcesLayerServer:
 
     def _handle_tools_call(self, req_id: Any, params: Mapping[str, Any]) -> dict[str, Any]:
         tool_name = params.get("name")
-        if not isinstance(tool_name, str) or tool_name not in self.table.by_wire_name:
+        spec = self.table.tool_by_exposed_name(tool_name, self.names) if isinstance(tool_name, str) else None
+        if spec is None:
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "error": {"code": -32601, "message": f"Unknown tool: {tool_name}"},
             }
-        spec = self.table.by_wire_name[tool_name]
+        exposed_tool_name = spec.exposed_name(self.names)
 
         raw_args = params.get("arguments")
         if raw_args is None:
@@ -1310,7 +1344,7 @@ class SourcesLayerServer:
         except UpstreamError as exc:
             self._append_record(
                 {
-                    "tool": spec.wire_name,
+                    "tool": exposed_tool_name,
                     "old_tool": spec.old_name,
                     "is_error": True,
                     "error": str(exc),
@@ -1327,7 +1361,7 @@ class SourcesLayerServer:
             err_msg = "Upstream server returned non-object response"
             self._append_record(
                 {
-                    "tool": spec.wire_name,
+                    "tool": exposed_tool_name,
                     "old_tool": spec.old_name,
                     "is_error": True,
                     "error": err_msg,
@@ -1350,7 +1384,7 @@ class SourcesLayerServer:
             )
             self._append_record(
                 {
-                    "tool": spec.wire_name,
+                    "tool": exposed_tool_name,
                     "old_tool": spec.old_name,
                     "is_error": True,
                     "error": err_obj.get("message", ""),
@@ -1364,7 +1398,7 @@ class SourcesLayerServer:
             err_msg = "Upstream server returned invalid tool result"
             self._append_record(
                 {
-                    "tool": spec.wire_name,
+                    "tool": exposed_tool_name,
                     "old_tool": spec.old_name,
                     "is_error": True,
                     "error": err_msg,
@@ -1377,10 +1411,10 @@ class SourcesLayerServer:
                 "error": {"code": -32000, "message": err_msg},
             }
 
-        transformed, latin_words = transform_tool_result(raw_result, spec)
+        transformed, latin_words = transform_tool_result(raw_result, spec, names=self.names)
         self._append_record(
             {
-                "tool": spec.wire_name,
+                "tool": exposed_tool_name,
                 "old_tool": spec.old_name,
                 "is_error": _result_is_error(raw_result),
                 "remaining_latin_words": sorted(set(latin_words)),
@@ -1425,7 +1459,11 @@ class SourcesLayerServer:
         return 0
 
 
-def _build_default_samples_for_table(table: ToolsTable) -> list[tuple[str, dict[str, Any]]]:
+def _build_default_samples_for_table(
+    table: ToolsTable,
+    *,
+    names: str = "latin",
+) -> list[tuple[str, dict[str, Any]]]:
     """Select 10 sample questions covering the tools declared in *table*."""
     selected: list[tuple[str, dict[str, Any]]] = []
     for old_tool, old_args in DEFAULT_AUDIT_SAMPLES:
@@ -1434,7 +1472,7 @@ def _build_default_samples_for_table(table: ToolsTable) -> list[tuple[str, dict[
             continue
         if all(k in spec.param_old_to_new for k in old_args):
             mapped_args = {spec.param_old_to_new[k]: v for k, v in old_args.items()}
-            selected.append((spec.wire_name, mapped_args))
+            selected.append((spec.exposed_name(names), mapped_args))
     if len(selected) >= _SAMPLE_TARGET_COUNT:
         return selected[:_SAMPLE_TARGET_COUNT]
 
@@ -1446,17 +1484,22 @@ def _build_default_samples_for_table(table: ToolsTable) -> list[tuple[str, dict[
         word_idx += 1
         candidate: tuple[str, dict[str, Any]]
         if not spec.parameters:
-            candidate = (spec.wire_name, {})
+            candidate = (spec.exposed_name(names), {})
         else:
             first = spec.parameters[0]
             val: Any = [sample_word] if first.old_name in {"words"} else sample_word
-            candidate = (spec.wire_name, {first.new_name: val})
+            candidate = (spec.exposed_name(names), {first.new_name: val})
         if candidate not in selected:
             selected.append(candidate)
     return selected
 
 
-def _load_custom_samples(path: Path, table: ToolsTable) -> list[tuple[str, dict[str, Any]]]:
+def _load_custom_samples(
+    path: Path,
+    table: ToolsTable,
+    *,
+    names: str = "latin",
+) -> list[tuple[str, dict[str, Any]]]:
     raw = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
     if not isinstance(raw, list) or not raw:
         raise ValueError("samples file must be a non-empty JSON array")
@@ -1470,11 +1513,14 @@ def _load_custom_samples(path: Path, table: ToolsTable) -> list[tuple[str, dict[
             raise ValueError(f"samples[{idx}] must have string 'tool' and object 'arguments'")
         if tool_ref in table.by_wire_name:
             spec = table.by_wire_name[tool_ref]
-            samples.append((spec.wire_name, dict(args)))
+            samples.append((spec.exposed_name(names), dict(args)))
+        elif tool_ref in table.by_display_name:
+            spec = table.by_display_name[tool_ref]
+            samples.append((spec.exposed_name(names), dict(args)))
         elif tool_ref in table.by_old_name:
             spec = table.by_old_name[tool_ref]
             mapped = {spec.param_old_to_new.get(k, k): v for k, v in args.items()}
-            samples.append((spec.wire_name, mapped))
+            samples.append((spec.exposed_name(names), mapped))
         else:
             raise ValueError(f"samples[{idx}].tool {tool_ref!r} is not in the tools table")
     return samples
@@ -1486,7 +1532,7 @@ def run_sample_audit(
     samples: Sequence[tuple[str, Mapping[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     """Run sample questions through *server* and report every remaining Latin word."""
-    chosen = list(samples) if samples is not None else _build_default_samples_for_table(server.table)
+    chosen = list(samples) if samples is not None else _build_default_samples_for_table(server.table, names=server.names)
     report: list[dict[str, Any]] = []
     try:
         for idx, (tool_name, arguments) in enumerate(chosen, 1):
@@ -1568,6 +1614,12 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Path to the JSON table defining server name, tools, descriptions, parameters, and labels.",
     )
     parser.add_argument(
+        "--names",
+        choices=("cyrillic", "latin"),
+        default="latin",
+        help="Wire tool name script: cyrillic (for Codex) or latin KMU-2010 transliteration (for Gemini).",
+    )
+    parser.add_argument(
         "--record",
         type=Path,
         default=None,
@@ -1605,9 +1657,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if record_path is None and os.environ.get(_RECORD_ENV):
         record_path = Path(os.environ[_RECORD_ENV])
     upstream = _build_upstream(args)
-    server = SourcesLayerServer(table, upstream, record_path=record_path)
+    server = SourcesLayerServer(table, upstream, record_path=record_path, names=args.names)
     if args.audit_samples:
-        custom = _load_custom_samples(args.samples, table) if args.samples is not None else None
+        custom = _load_custom_samples(args.samples, table, names=args.names) if args.samples is not None else None
         report = run_sample_audit(server, samples=custom)
         sys.stdout.write(format_sample_audit(report) + "\n")
         return 0

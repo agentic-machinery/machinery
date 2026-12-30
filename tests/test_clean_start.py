@@ -654,6 +654,7 @@ def test_run_writer_files_timeout_and_tools_file(
     config_toml = (out_dir / "codex-home" / "config.toml").read_text(encoding="utf-8")
     assert "[mcp_servers.slovnyk]" in config_toml
     assert "lu_machinery.ops.sources_layer" in config_toml
+    assert "--names" in config_toml and "cyrillic" in config_toml
     assert str(tools_file.resolve()) in config_toml
     assert "[mcp_servers.sources]" not in config_toml
     report = clean_start.count_session(out_dir)
@@ -738,6 +739,8 @@ def test_run_reviewer_files_and_tools_file(tmp_path: Path, monkeypatch: pytest.M
     mcp_cfg = json.loads((out_dir / "agy-home" / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
     assert list(mcp_cfg["mcpServers"]) == ["dovidnyk"]
     assert "lu_machinery.ops.sources_layer" in mcp_cfg["mcpServers"]["dovidnyk"]["args"]
+    assert "--names" in mcp_cfg["mcpServers"]["dovidnyk"]["args"]
+    assert "latin" in mcp_cfg["mcpServers"]["dovidnyk"]["args"]
     agent_md = (out_dir / "agy-home" / ".gemini" / "config" / "agents" / "clean.md").read_text(encoding="utf-8")
     assert "- read_file" in agent_md
     settings = json.loads(

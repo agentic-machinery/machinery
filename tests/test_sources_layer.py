@@ -1175,3 +1175,57 @@ for raw in sys.stdin:
     )
     assert "10. [OK] poshuk_stylistyky" in audit.stdout
     assert "English" in audit.stdout
+
+
+def test_names_cyrillic_exposes_and_records_cyrillic_tool_name() -> None:
+    """--names cyrillic exposes Cyrillic tool names, routes calls by them, and records what the agent saw."""
+    table = sources_layer.parse_tools_table(
+        {
+            "server": "словник",
+            "tools": [
+                {
+                    "old_name": "verify_word",
+                    "new_name": "перевірити_форми",
+                    "description": "Тестовий опис перевірки форм.",
+                    "parameters": {"word": {"new_name": "слово", "description": "Слово."}},
+                    "labels": {"tool": "інструмент"},
+                }
+            ],
+        }
+    )
+    upstream = _FakeUpstream(
+        tools=[
+            {
+                "name": "verify_word",
+                "description": "Old English description",
+                "inputSchema": {"type": "object", "properties": {"word": {"type": "string"}}, "required": ["word"]},
+            }
+        ],
+        responses={
+            ("verify_word", "хата"): {
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"tool": "verify_word", "word": "хата"})}],
+                    "isError": False,
+                }
+            }
+        },
+    )
+    srv = sources_layer.SourcesLayerServer(table, upstream, names="cyrillic")
+    listed = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    assert listed is not None
+    assert [t["name"] for t in listed["result"]["tools"]] == ["перевірити_форми"]
+
+    # Latin wire name is rejected under --names cyrillic; Cyrillic name succeeds.
+    bad = srv.handle_message(
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "pereviryty_formy", "arguments": {"слово": "хата"}}}
+    )
+    assert bad is not None and "error" in bad
+
+    ok = srv.handle_message(
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "перевірити_форми", "arguments": {"слово": "хата"}}}
+    )
+    assert ok is not None and "result" in ok
+    body = json_depth.loads(ok["result"]["content"][0]["text"], max_depth=128)
+    assert body["інструмент"] == "перевірити_форми"
+    assert srv.records[-1]["tool"] == "перевірити_форми"
+

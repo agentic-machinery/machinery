@@ -46,6 +46,7 @@ from lu_machinery.agent_runtime.review_mcp import (
 from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
 from lu_machinery.common import json_depth
 from lu_machinery.config_layer.agent_defaults import load_agent_defaults
+from lu_machinery.ops import sources_layer
 
 UK_WORD_RE = re.compile(r"[А-Яа-яіїєґІЇЄҐ][А-Яа-яіїєґІЇЄҐ'’ʼ\u0301-]*")
 EN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z']+|(?<![A-Za-z0-9_])[AIa](?![A-Za-z0-9_])")
@@ -819,18 +820,47 @@ def _parse_tools_file(tools_file: Path) -> tuple[str, tuple[str, ...] | None]:
     return server_raw, declared_tools
 
 
-def _resolve_mcp_server(tools_file: Path | None) -> _McpServerSpec:
+def _resolve_mcp_server(
+    tools_file: Path | None,
+    *,
+    names_mode: str = "latin",
+    record_path: Path | None = None,
+) -> _McpServerSpec:
     """Resolve either the default ``sources`` server or ``sources_layer --tools FILE``."""
     if tools_file is not None:
         resolved = tools_file.resolve()
-        server_name, declared_tools = _parse_tools_file(resolved)
+        try:
+            table = sources_layer.load_tools_table(resolved)
+        except (ValueError, KeyError, TypeError):
+            server_name, declared_tools = _parse_tools_file(resolved)
+        else:
+            # Codex rejects Cyrillic in the MCP server name (^[a-zA-Z0-9_:@/.-]+$), and Gemini
+            # rejects it too, so both CLIs use the KMU-2010 wire server name while tool names
+            # follow names_mode (cyrillic for Codex, latin for Gemini).
+            server_name = table.server_wire_name
+            declared_tools = (
+                None
+                if names_mode == "cyrillic"
+                else tuple(tool.exposed_name(names_mode) for tool in table.tools)
+            )
         env: dict[str, str] = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
-        if os.environ.get("PYTHONPATH"):
-            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        for key in ("PYTHONPATH", "LU_PRODUCT_ROOT", "LU_STATE_ROOT", "LU_HOST_CONTEXT"):
+            if os.environ.get(key):
+                env[key] = os.environ[key]
+        args: list[str] = [
+            "-m",
+            "lu_machinery.ops.sources_layer",
+            "--tools",
+            str(resolved),
+            "--names",
+            names_mode,
+        ]
+        if record_path is not None:
+            args.extend(["--record", str(record_path)])
         return _McpServerSpec(
             name=server_name,
             command=str(Path(sys.executable)),
-            args=("-m", "lu_machinery.ops.sources_layer", "--tools", str(resolved)),
+            args=tuple(args),
             env=env,
             allowed_tools=declared_tools,
             denied_tools=(),
@@ -1140,9 +1170,9 @@ def run_writer(
     if not codex_bin:
         raise RuntimeError("codex binary not found on PATH")
     real_auth = _real_codex_auth_path()
-    server = _resolve_mcp_server(tools_file)
-
     out = _prepare_out_dir(out_dir)
+    layer_record = out / "sources_layer_record.jsonl" if tools_file is not None else None
+    server = _resolve_mcp_server(tools_file, names_mode="cyrillic", record_path=layer_record)
     work_dir = out / "work"
     codex_home = out / "codex-home"
     fake_home = out / "home"
@@ -1283,9 +1313,9 @@ def run_reviewer(
     if not agy_bin:
         raise RuntimeError("agy binary not found on PATH")
     real_token = _active_agy_token_path()
-    server = _resolve_mcp_server(tools_file)
-
     out = _prepare_out_dir(out_dir)
+    layer_record = out / "sources_layer_record.jsonl" if tools_file is not None else None
+    server = _resolve_mcp_server(tools_file, names_mode="latin", record_path=layer_record)
     work_dir = out / "work"
     agy_home = out / "agy-home"
     cfg_dir = agy_home / ".gemini" / "config"
