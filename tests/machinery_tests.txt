@@ -916,6 +916,7 @@ tests/orchestration/test_closeout_run_evidence.py
 tests/publish/test_diagnostic_reads.py
 tests/review/test_reviewer_language_lanes.py
 tests/storage_callers/test_readonly_readers.py
+tests/test_sources_layer.py
 # [support]
 tests/host_context/__init__.py
 tests/host_context/conftest.py
