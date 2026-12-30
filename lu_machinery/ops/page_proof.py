@@ -593,7 +593,7 @@ def _clean_lesson_reading(page, rec):
     )
 
 
-def readings(page, rec, runs, required):
+def readings(page, rec, runs, required, *, meta=None):
     """Yield the teacher proofs and return the run's end if one reading covered both steps."""
     response = rec.get("response")
     if not response or digest(response.encode()) != rec.get("response_sha256"):
@@ -678,6 +678,11 @@ def readings(page, rec, runs, required):
         for answer in answers[index:index + row.answer_count]:
             points.extend((version, point) for point in answer["must"])
         index += row.answer_count
+        if meta is not None:
+            if version == before:
+                meta.setdefault("first_runs", []).append(row.run)
+            if step == "teacher_reread" and (meta.get("reread_start") is None or row.span[0] < meta["reread_start"]):
+                meta["reread_start"] = row.span[0]
         proved.append(row)
         yield row
     if failed:
@@ -742,13 +747,19 @@ def whole_readings(rec):
     return [check for check in rec["checks"] if page_state.complete(check)]
 
 
-def source_check(page, rec, claim, runs, needed, public):
+def source_check(page, rec, claim, runs, needed, public, *, edition_two=False, writer=None):
     """Every present sentence needs a finished comparison, and enough companies must have read the whole page.
 
     A check that no run proves does not count and does not block, so a repeated reading always opens a page.
     What readers already had at the last publication was accepted then. Only the rest needs a run.
     """
     step = "source_check"
+    writer_family = None
+    if edition_two:
+        try:
+            writer_family = concrete_family(writer, what="writer")
+        except ValueError:
+            return [Step(page, step, 1, "unknown writer company")]
     if rec is None and public == {}:
         return wrong_time(page, step, claim, []) or [Step(page, step, 0, "nothing claimed, public before this check and record still to come")]
     for evidence in (rec, public):
@@ -767,6 +778,14 @@ def source_check(page, rec, claim, runs, needed, public):
     texts = [*(c.asked for c in found), " ".join(rec["sentences"].values()).split()]
     compared, families, rows, spans, unproved, used, partial = set(), set(), [], [], [], [], []
     for number, (check, day) in enumerate(checks, 1):
+        if writer_family:
+            try:
+                if concrete_family(check["checker"], what="checker") == writer_family:
+                    unproved.append(number)
+                    continue
+            except ValueError:
+                unproved.append(number)
+                continue
         # The site dates a check when the answer is recorded, at times just after midnight.
         mine = sorted((c for c in found if c.model == check["checker"] and 0 <= (day - c.end.date()).days <= 1), key=lambda c: c.start)
         # A long text may be asked in parts, one after the other.
@@ -862,7 +881,29 @@ def owner_read(page, rec, get, teacher, spec, base, path, sound_path, *, head_ti
     return Step(page, "owner_read", 0, "GitHub comment")
 
 
-def review(page, step, rec, runs, get):
+def _has_pre_repair_reading(runs, before_fp, family, cutoff):
+    """True if ``family`` has a finished run reading ``before_fp`` before ``cutoff``."""
+    for path in runs.prompt_matches(before_fp):
+        with suppress(FileNotFoundError, ValueError):
+            run = read_run(path)
+            times, fault = runs.finished(run) if run else (None, "missing")
+            if fault or not times or (cutoff is not None and times[1] > cutoff):
+                continue
+            if concrete_family(run.get("resolved_model") or run.get("model"), what="reviewer") != family:
+                continue
+            prompt = store.read_regular_bytes(runs.root / path.with_suffix(".prompt").name)
+            result = store.read_regular_bytes(path.with_suffix(".result"))
+            if (
+                digest(prompt) == run.get("prompt_sha256")
+                and mentions(prompt.decode(), before_fp)
+                and digest(result) == run.get("result_sha256")
+                and result.strip()
+            ):
+                return True
+    return False
+
+
+def review(page, step, rec, runs, get, *, edition_two=False, reread_start=None):
     link = rec.get("verdicts", {}).get(step, "")
     if not link or list(rec["verdicts"].values()).count(link) != 1:
         return Step(page, step, 1, "distinct verdict link")
@@ -912,13 +953,25 @@ def review(page, step, rec, runs, get):
     authors = re.findall(r"(?im)^(?:Authored by|Reviewer model):?[ \t]+(\S+)", body)
     if any(canonical_model_id(author) != canonical_model_id(reviewer) for author in authors):
         return Step(page, step, 1, "comment names a different reviewer")
-    if not all(rec.get(k) for k in ("writer", "editor", "reviewer")) or concrete_family(reviewer, what="reviewer") in {
+    uk_family = concrete_family(reviewer, what="reviewer")
+    if not all(rec.get(k) for k in ("writer", "editor", "reviewer")) or uk_family in {
         concrete_family(rec[k], what=k) for k in (("writer",) if step == "ukrainian_check" else ("writer", "editor"))
     }:
         return Step(page, step, 1, "independent reviewer")
+    if edition_two and step == "ukrainian_check" and uk_family == concrete_family(rec.get("model"), what="teacher"):
+        return Step(page, step, 1, "ukrainian check from the same company as teacher reading")
     row = runs.find(step, None, model=reviewer, fp=fp, answer=body.rstrip("\n").encode())
     if row.run and stamp < page_life._parse_utc_ts(row.run.get("running_at") or row.run["started_at"]).replace(microsecond=0):
         return Step(page, step, 1, "comment predates reviewer")
+    if edition_two and step == "ukrainian_check" and row.run:
+        before = rec.get("before_fingerprint")
+        if before and before != rec["fingerprint"]:
+            cutoff = repaired or reread_start
+            if fp == before:
+                if cutoff is not None and row.span[1] > cutoff:
+                    return Step(page, step, 1, "no reading of unrepaired text before repair")
+            elif not _has_pre_repair_reading(runs, before, uk_family, cutoff):
+                return Step(page, step, 1, "no reading of unrepaired text before repair")
     return row
 
 
@@ -2606,6 +2659,10 @@ def edition_at(page, read, get, head):
     return edition
 
 
+def _is_edition_two_plus(edition):
+    return bool(edition) and int(edition["selected"]["version"].removeprefix("draft of ").split(".", 1)[0]) >= 2
+
+
 def version(page, read, get, head):
     edition = edition_at(page, read, get, head)
     return Step(page, "version", 0, edition["selected"]["version"])
@@ -2783,7 +2840,15 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
         change = page_state.reading_change(rec, max_depth=page_life._MAX_JSON_DEPTH)
         a1 = kind == "a1" and slug != "index"
         runs = Runs(batch_state_dir(), page, files)
-        single_end = yield from readings(page, rec, runs, required)
+        edition, edition_exc = None, None
+        if page_state.VERSIONED.fullmatch(page):
+            try:
+                edition = edition_at(page, read, get, target_sha)
+            except (page_state.Invalid, *UNKNOWN) as exc:
+                edition_exc = exc
+        edition_two = _is_edition_two_plus(edition)
+        reading_meta: dict[str, Any] = {}
+        single_end = yield from readings(page, rec, runs, required, meta=reading_meta)
         if single_end:
             times.setdefault("teacher_read", single_end)
         # Linking a review of this very head would change the head. Only an unclaimed final
@@ -2794,7 +2859,11 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
             if step == "final_read" and final_on_head:
                 continue
             if step in required or step in rec.get("verdicts", {}):
-                yield review(page, step, rec, runs, get)
+                yield review(
+                    page, step, rec, runs, get,
+                    edition_two=edition_two,
+                    reread_start=reading_meta.get("reread_start"),
+                )
         sound_path = path("sound", "plans/a1-course/lessons/{slug}/receipt.json")
         if "sound" in required or "sound_check_run" in rec:
             step = "sound"
@@ -2810,7 +2879,10 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
 
             was_public = (base(SWITCH[kind].format(slug)) or {}).get("published") is True
             public_sources = (base(path(step, SOURCES)) or {}) if was_public else None
-            yield from source_check(page, sources, rec.get("step_timestamps", {}).get(step), runs, needed, public_sources)
+            yield from source_check(
+                page, sources, rec.get("step_timestamps", {}).get(step), runs, needed, public_sources,
+                edition_two=edition_two, writer=rec.get("writer"),
+            )
         step = "final_read" if final_on_head else "ukrainian_review"
         reviews = head_review(page, runs, get, path("teacher_read", RECORD), pr, target_sha, review_data,
                               record=rec if kind in NEW_WORKFLOWS else None, final_on_head=final_on_head)
@@ -2858,7 +2930,17 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
             yield row
         if page_state.VERSIONED.fullmatch(page):
             step = "version"
-            yield version(page, read, get, target_sha)
+            if edition_exc is not None:
+                raise edition_exc
+            if edition_two:
+                from lu_machinery.ops import page_comparison
+
+                step = "comparison"
+                yield page_comparison.verify_page_comparison(
+                    page, edition, rec, read, base, runs, reading_meta.get("first_runs", ()),
+                )
+            step = "version"
+            yield Step(page, "version", 0, edition["selected"]["version"])
     except page_state.Invalid as exc:
         yield Step(page, step, 1, str(exc))
     except github_client.GitHubRateLimited:
